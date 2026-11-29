@@ -58,20 +58,20 @@ fn r5_live_linux_arm64_ptrace_demand_fault_cow_and_trampoline() {
         .expect("create_address_space");
     let pspace = mm.platform_space(as_h).expect("platform_space");
 
-    let mut vcpu = platform
+    let vcpu = platform
         .new_vcpu(&VcpuConfig {
             id: VcpuId(0),
-            cpu_feature_mask: [0; 4],
+            cpu_features: Default::default(),
         })
         .expect("new_vcpu");
 
     // 1. Execute the fixed Rule H2 signal-return trampoline page directly (`mov x8, #139; svc #0`).
     let mut regs = Regs::default();
-    regs.general.pt.pc = ARM64_LAYOUT.sigreturn_trampoline_addr;
-    let exit = platform.run(&mut vcpu, &pspace, &mut regs).unwrap();
+    regs.pt.pc = ARM64_LAYOUT.sigreturn_trampoline_addr;
+    let exit = platform.run(vcpu, pspace, &mut regs).unwrap();
     assert_eq!(exit, Exit::Syscall);
     assert_eq!(
-        regs.general.pt.x[8],
+        regs.pt.x[8],
         syscall::SYS_RT_SIGRETURN,
         "Rule H2 trampoline page must invoke SYS_rt_sigreturn (139)"
     );
@@ -104,12 +104,12 @@ fn r5_live_linux_arm64_ptrace_demand_fault_cow_and_trampoline() {
 
     let sentinel = 0x0123_4567_89AB_CDEFu64;
     regs = Regs::default();
-    regs.general.pt.pc = code_va;
-    regs.general.pt.x[0] = data_va + 64;
-    regs.general.pt.x[1] = sentinel;
+    regs.pt.pc = code_va;
+    regs.pt.x[0] = data_va + 64;
+    regs.pt.x[1] = sentinel;
 
     // Guest faults on unmapped demand-zero page with ptrace Access::UNKNOWN -> mm maps it RW -> guest writes & reads back!
-    let exit_fault = platform.run(&mut vcpu, &pspace, &mut regs).unwrap();
+    let exit_fault = platform.run(vcpu, pspace, &mut regs).unwrap();
     match exit_fault {
         Exit::Fault { addr, access } => {
             assert_eq!(addr, data_va + 64);
@@ -125,9 +125,9 @@ fn r5_live_linux_arm64_ptrace_demand_fault_cow_and_trampoline() {
         other => panic!("expected demand-zero fault, got {other:?}"),
     }
 
-    let exit_done = platform.run(&mut vcpu, &pspace, &mut regs).unwrap();
+    let exit_done = platform.run(vcpu, pspace, &mut regs).unwrap();
     assert_eq!(exit_done, Exit::Syscall);
-    assert_eq!(regs.general.pt.x[2], sentinel);
+    assert_eq!(regs.pt.x[2], sentinel);
     assert_eq!(mm.read_guest_u64(as_h, data_va + 64).unwrap(), sentinel);
 
     // 3. Real arm64 ptrace imprecise Access::UNKNOWN read-then-write CoW break!
@@ -161,11 +161,11 @@ fn r5_live_linux_arm64_ptrace_demand_fault_cow_and_trampoline() {
     assert_eq!(pool.page_refcount(orig.extent, 0), 2);
 
     regs = Regs::default();
-    regs.general.pt.pc = cow_code_va;
-    regs.general.pt.x[0] = cow_va + 128;
+    regs.pt.pc = cow_code_va;
+    regs.pt.x[0] = cow_va + 128;
 
     // Read fault -> maps READ only (refcount stays 2).
-    match platform.run(&mut vcpu, &pspace, &mut regs).unwrap() {
+    match platform.run(vcpu, pspace, &mut regs).unwrap() {
         Exit::Fault { addr, access } => {
             assert_eq!(addr, cow_va + 128);
             assert_eq!(access, Access::UNKNOWN);
@@ -184,14 +184,14 @@ fn r5_live_linux_arm64_ptrace_demand_fault_cow_and_trampoline() {
 
     // Read succeeds, reaches first svc #0 with x1 == orig_val.
     assert_eq!(
-        platform.run(&mut vcpu, &pspace, &mut regs).unwrap(),
+        platform.run(vcpu, pspace, &mut regs).unwrap(),
         Exit::Syscall
     );
-    assert_eq!(regs.general.pt.x[1], orig_val);
+    assert_eq!(regs.pt.x[1], orig_val);
 
     // Replace x1 = new_val and continue into str x1, [x0] -> write fault with Access::UNKNOWN!
-    regs.general.pt.x[1] = new_val;
-    match platform.run(&mut vcpu, &pspace, &mut regs).unwrap() {
+    regs.pt.x[1] = new_val;
+    match platform.run(vcpu, pspace, &mut regs).unwrap() {
         Exit::Fault { addr, access } => {
             assert_eq!(addr, cow_va + 128);
             assert_eq!(access, Access::UNKNOWN);
@@ -210,13 +210,14 @@ fn r5_live_linux_arm64_ptrace_demand_fault_cow_and_trampoline() {
 
     // Write succeeds and ldr x2, [x0] reads new_val while original shared extent stays orig_val!
     assert_eq!(
-        platform.run(&mut vcpu, &pspace, &mut regs).unwrap(),
+        platform.run(vcpu, pspace, &mut regs).unwrap(),
         Exit::Syscall
     );
-    assert_eq!(regs.general.pt.x[2], new_val);
+    assert_eq!(regs.pt.x[2], new_val);
     assert_eq!(mm.read_guest_u64(as_h, cow_va + 128).unwrap(), new_val);
     assert_eq!(pool.read_u64(orig.extent, 128).unwrap(), orig_val);
 
+    platform.destroy_vcpu(vcpu).unwrap();
     pool.release_range(orig).unwrap();
     mm.destroy_address_space(&thread, as_h).unwrap();
     drop(mm);

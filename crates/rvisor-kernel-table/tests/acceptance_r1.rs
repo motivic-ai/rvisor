@@ -122,6 +122,10 @@ impl Host for TestHost {
         })
     }
 
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_region(len)
+    }
+
     fn map_readonly_private(
         &self,
         source_id: u64,
@@ -167,6 +171,15 @@ impl Host for TestHost {
         Ok(())
     }
 
+    fn discard_pages(
+        &self,
+        _region: RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+    ) -> Result<(), HostError> {
+        Err(HostError::Unsupported)
+    }
+
     fn dirty_pages(
         &self,
         _region: RegionId,
@@ -177,8 +190,17 @@ impl Host for TestHost {
         Err(HostError::Unsupported)
     }
 
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        buf.fill(0x5A);
+        Ok(())
+    }
+
     fn monotonic_nanos(&self) -> u64 {
         self.start.elapsed().as_nanos() as u64
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        self.monotonic_nanos()
     }
 
     fn realtime_nanos(&self) -> u64 {

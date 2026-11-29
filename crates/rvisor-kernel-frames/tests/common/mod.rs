@@ -131,12 +131,8 @@ impl MockHost {
     }
 }
 
-impl Host for MockHost {
-    fn page_size(&self) -> usize {
-        4096
-    }
-
-    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+impl MockHost {
+    fn alloc_zeroed_region(&self, len: usize) -> Result<HostRegion, HostError> {
         self.alloc_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(err) = self.injected_alloc_err.lock().unwrap().take() {
             return Err(err);
@@ -155,6 +151,20 @@ impl Host for MockHost {
             base,
             len: actual_len,
         })
+    }
+}
+
+impl Host for MockHost {
+    fn page_size(&self) -> usize {
+        4096
+    }
+
+    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_zeroed_region(len)
+    }
+
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_zeroed_region(len)
     }
 
     fn map_readonly_private(
@@ -203,6 +213,19 @@ impl Host for MockHost {
             .ok_or(HostError::NotFound)
     }
 
+    fn discard_pages(
+        &self,
+        region: RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+    ) -> Result<(), HostError> {
+        if self.regions.lock().unwrap().contains_key(&region) {
+            Ok(())
+        } else {
+            Err(HostError::NotFound)
+        }
+    }
+
     fn dirty_pages(
         &self,
         _region: RegionId,
@@ -214,7 +237,18 @@ impl Host for MockHost {
         Ok(0)
     }
 
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        for (idx, byte) in buf.iter_mut().enumerate() {
+            *byte = (idx as u8).wrapping_mul(31).wrapping_add(17);
+        }
+        Ok(())
+    }
+
     fn monotonic_nanos(&self) -> u64 {
+        0
+    }
+
+    fn boottime_nanos(&self) -> u64 {
         0
     }
 
