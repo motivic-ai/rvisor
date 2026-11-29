@@ -6,7 +6,8 @@
 
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rvisor_infra_log::rpc::{RpcError, WorkerSummary};
@@ -14,9 +15,11 @@ use rvisor_infra_log::{
     ExitOutcome, LogClient, LogError, PendingCreatesBatch, PlacementOutcome, ReadyReport,
     SharedShardLog,
 };
-use rvisor_protocol::{ExitRecord, JobId, LeaderTerm, PlacementRecord, ShardId, WorkerId};
+use rvisor_protocol::{
+    ExitRecord, JobId, LeaderTerm, PlacementEpoch, PlacementRecord, ShardId, WorkerId,
+};
 
-const REMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const REMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Result of attempting to commit an [`ExitRecord`] to the request log.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,8 +53,11 @@ pub enum PlacementAppendResult {
     JobNotLive(String),
     /// Log rejected due to stale or future `LeaderTerm`.
     LeaderTermMismatch(String),
-    /// Log rejected due to stale `PlacementEpoch`.
-    StaleEpoch(String),
+    /// Log rejected due to stale `PlacementEpoch` (carrying the minimum valid epoch if known).
+    StaleEpoch {
+        expected_min: Option<PlacementEpoch>,
+        message: String,
+    },
     /// Other rejection or transport error.
     Error(String),
 }
@@ -61,6 +67,7 @@ pub enum PlacementAppendResult {
 /// so a blocking `poll_pending_creates` never stalls worker events or exits.
 pub struct RemoteLogHandle {
     addr: SocketAddr,
+    stop: Arc<AtomicBool>,
     poll_client: Mutex<Option<LogClient>>,
     ops_client: Mutex<Option<LogClient>>,
 }
@@ -75,6 +82,7 @@ impl RemoteLogHandle {
                     Ok(pong) => {
                         let handle = Self {
                             addr: sa,
+                            stop: Arc::new(AtomicBool::new(false)),
                             poll_client: Mutex::new(None),
                             ops_client: Mutex::new(Some(client)),
                         };
@@ -97,22 +105,56 @@ impl RemoteLogHandle {
         }))
     }
 
+    fn signal_shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        // Drop any idle cached clients without blocking if an RPC is currently in flight;
+        // in-flight calls observe `stop` on return and will not reconnect or retry.
+        if let Ok(mut guard) = self.ops_client.try_lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.poll_client.try_lock() {
+            *guard = None;
+        }
+    }
+
     fn with_client<T, F>(&self, slot: &Mutex<Option<LogClient>>, mut f: F) -> Result<T, RpcError>
     where
         F: FnMut(&mut LogClient) -> Result<T, RpcError>,
     {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(RpcError::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "remote log handle shutting down",
+            )));
+        }
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
+            if self.stop.load(Ordering::Acquire) {
+                *guard = None;
+                return Err(RpcError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "remote log handle shutting down",
+                )));
+            }
             if guard.is_none() {
                 *guard = Some(LogClient::connect(self.addr, REMOTE_RPC_TIMEOUT)?);
             }
             let client = guard.as_mut().expect("client populated above");
             match f(client) {
-                Ok(val) => return Ok(val),
+                Ok(val) => {
+                    if self.stop.load(Ordering::Acquire) {
+                        *guard = None;
+                    }
+                    return Ok(val);
+                }
                 Err(err) => {
-                    // Drop potentially broken stream and retry once on transient I/O errors.
+                    // Drop potentially broken stream and retry at most once on transient I/O
+                    // errors, unless shutdown has been signaled.
                     *guard = None;
-                    if attempt == 1 || !matches!(err, RpcError::Io(_)) {
+                    if attempt == 1
+                        || self.stop.load(Ordering::Acquire)
+                        || !matches!(err, RpcError::Io(_))
+                    {
                         return Err(err);
                     }
                 }
@@ -143,10 +185,12 @@ impl LogHandle {
         matches!(self, Self::Embedded(_))
     }
 
-    /// Signal shutdown to wake blocked embedded long-pollers and RPC handlers.
+    /// Signal shutdown to wake blocked embedded long-pollers/RPC handlers and stop
+    /// remote log retries cleanly.
     pub fn signal_shutdown(&self) {
-        if let Self::Embedded(log) = self {
-            log.signal_shutdown();
+        match self {
+            Self::Embedded(log) => log.signal_shutdown(),
+            Self::Remote(remote) => remote.signal_shutdown(),
         }
     }
 
@@ -191,8 +235,11 @@ impl LogHandle {
                 Err(
                     err @ (LogError::StaleLeaderTerm { .. } | LogError::FutureLeaderTerm { .. }),
                 ) => PlacementAppendResult::LeaderTermMismatch(err.to_string()),
-                Err(err @ LogError::StalePlacementEpoch { .. }) => {
-                    PlacementAppendResult::StaleEpoch(err.to_string())
+                Err(err @ LogError::StalePlacementEpoch { expected_min, .. }) => {
+                    PlacementAppendResult::StaleEpoch {
+                        expected_min: Some(expected_min),
+                        message: err.to_string(),
+                    }
                 }
                 Err(err) => PlacementAppendResult::Error(err.to_string()),
             },
@@ -310,15 +357,27 @@ impl LogHandle {
 }
 
 fn classify_remote_placement_error(msg: String) -> PlacementAppendResult {
-    if msg.contains("is not live") || msg.contains("not found") {
+    if msg.starts_with("job ") && (msg.ends_with(" is not live") || msg.ends_with(" not found")) {
         PlacementAppendResult::JobNotLive(msg)
     } else if msg.starts_with("stale leader term") || msg.starts_with("future leader term") {
         PlacementAppendResult::LeaderTermMismatch(msg)
     } else if msg.starts_with("stale placement epoch") {
-        PlacementAppendResult::StaleEpoch(msg)
+        let expected_min = parse_expected_min_epoch(&msg);
+        PlacementAppendResult::StaleEpoch {
+            expected_min,
+            message: msg,
+        }
     } else {
         PlacementAppendResult::Error(msg)
     }
+}
+
+fn parse_expected_min_epoch(msg: &str) -> Option<PlacementEpoch> {
+    // Matches `LogError::StalePlacementEpoch` display format:
+    // "stale placement epoch for <shard>:<seq>: expected >= <min>, got <got>"
+    let (_, after) = msg.split_once("expected >= ")?;
+    let num_str = after.split([',', ' ']).next()?;
+    num_str.parse::<u64>().ok().map(PlacementEpoch)
 }
 
 fn classify_remote_exit_error(msg: String) -> ExitAppendResult {
@@ -328,5 +387,36 @@ fn classify_remote_exit_error(msg: String) -> ExitAppendResult {
         ExitAppendResult::StaleLeaderTerm
     } else {
         ExitAppendResult::Error(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_error_classification_is_strictly_anchored() {
+        assert!(matches!(
+            classify_remote_placement_error("job 0:5 is not live".into()),
+            PlacementAppendResult::JobNotLive(_)
+        ));
+        assert!(matches!(
+            classify_remote_placement_error("job 0:5 not found".into()),
+            PlacementAppendResult::JobNotLive(_)
+        ));
+        // Unanchored error mentioning "not found" must NOT be misclassified as JobNotLive.
+        assert!(matches!(
+            classify_remote_placement_error("io error: file not found".into()),
+            PlacementAppendResult::Error(_)
+        ));
+        assert!(matches!(
+            classify_remote_placement_error(
+                "stale placement epoch for 0:1: expected >= 7, got 3".into()
+            ),
+            PlacementAppendResult::StaleEpoch {
+                expected_min: Some(PlacementEpoch(7)),
+                ..
+            }
+        ));
     }
 }

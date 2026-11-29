@@ -20,6 +20,6 @@ pub use filter::{
 };
 pub use scheduler::{
     CancelPlacementOutcome, DEFAULT_FENCE_MARGIN_MS, DEFAULT_LEASE_DURATION_MS,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_TELEMETRY_INTERVAL_MS, LogMode, SchedulerConfig,
-    SchedulerServer,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_TELEMETRY_INTERVAL_MS, LogMode, MAX_LEASE_DURATION_MS,
+    MAX_SPAWN_BATCH_ITEMS, SchedulerConfig, SchedulerServer,
 };

@@ -290,12 +290,22 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
 
     // (1) Join ONLY a reclaimable worker first.
     let (mut reclaim_stream, reclaim_join) = join_mock_worker(sched_addr, "worker-reclaim", true);
-    let workers = log_client.list_workers().expect("list_workers");
-    assert!(
-        workers
+    let reg_deadline = Instant::now() + Duration::from_secs(1);
+    let mut registered = false;
+    while Instant::now() < reg_deadline {
+        let workers = log_client.list_workers().expect("list_workers");
+        if workers
             .iter()
-            .any(|w| w.worker_id == reclaim_join.worker_id && w.reclaimable),
-        "reclaimable worker must be registered immediately on join: {workers:?}"
+            .any(|w| w.worker_id == reclaim_join.worker_id && w.reclaimable)
+        {
+            registered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        registered,
+        "reclaimable worker must be registered immediately on join"
     );
 
     let now = now_unix_ms();

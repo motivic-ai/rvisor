@@ -30,7 +30,7 @@ pub struct PlacementCandidate<'a> {
     pub probe: &'a HostProbe,
     pub connected: bool,
     pub draining: bool,
-    pub lease_expires_at: Option<Instant>,
+    pub lease_expires_at: Instant,
     pub free_cpu_millis: u32,
     pub free_memory_mib: u32,
     pub active_jobs: u32,
@@ -79,7 +79,7 @@ pub fn filter_candidate(
     if candidate.draining {
         return Err(FilterReject::Draining);
     }
-    if candidate.lease_expires_at.is_some_and(|exp| now >= exp) {
+    if now >= candidate.lease_expires_at {
         return Err(FilterReject::LeaseExpired);
     }
 
@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn general_tier_excludes_reclaimable_and_spot_prefers_reclaimable() {
         let now = Instant::now();
-        let exp = Some(now + Duration::from_secs(30));
+        let exp = now + Duration::from_secs(30);
         let reclaimable_probe = base_probe(HostArch::Arm64, true);
         let steady_probe = base_probe(HostArch::Arm64, false);
         let excluded = HashSet::new();
@@ -321,7 +321,7 @@ mod tests {
             probe: &probe,
             connected: true,
             draining: false,
-            lease_expires_at: Some(now),
+            lease_expires_at: now,
             free_cpu_millis: 4000,
             free_memory_mib: 8192,
             active_jobs: 0,
@@ -336,7 +336,7 @@ mod tests {
             probe: &probe,
             connected: true,
             draining: true,
-            lease_expires_at: Some(now + Duration::from_secs(30)),
+            lease_expires_at: now + Duration::from_secs(30),
             free_cpu_millis: 4000,
             free_memory_mib: 8192,
             active_jobs: 0,
@@ -353,7 +353,7 @@ mod tests {
             probe: &probe,
             connected: true,
             draining: false,
-            lease_expires_at: Some(now + Duration::from_secs(30)),
+            lease_expires_at: now + Duration::from_secs(30),
             free_cpu_millis: 4000,
             free_memory_mib: 8192,
             active_jobs: 0,
