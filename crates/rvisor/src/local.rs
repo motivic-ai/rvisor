@@ -1083,7 +1083,7 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
     let create_req = CreateSandboxRequest::new()
         .with_request_id(req_id)
         .with_image("rvisor/smoke")
-        .with_tier(JobTier::General)
+        .with_tier(JobTier::OnDemand)
         .with_preemption_outcome(PreemptionOutcome::Move);
     let created = client
         .create_sandbox(&create_req)

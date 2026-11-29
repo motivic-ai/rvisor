@@ -33,24 +33,24 @@ static RUN_SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum LoadgenTier {
     #[default]
-    General,
+    OnDemand,
     Spot,
 }
 
 impl LoadgenTier {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::General => "general",
+            Self::OnDemand => "on-demand",
             Self::Spot => "spot",
         }
     }
 
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
-            "general" => Ok(Self::General),
+            "on-demand" => Ok(Self::OnDemand),
             "spot" => Ok(Self::Spot),
             other => Err(format!(
-                "invalid --tier `{other}`: expected `general` or `spot`"
+                "invalid --tier `{other}`: expected `on-demand` or `spot`"
             )),
         }
     }
@@ -69,7 +69,7 @@ pub struct LoadgenConfig {
     pub retries: usize,
     /// Whether to also issue `POST /v1/sandboxes/<id>/terminate` for each created sandbox.
     pub terminate: bool,
-    /// Job tier (`general` or `spot`) included in create payloads.
+    /// Job tier (`on-demand` or `spot`) included in create payloads.
     pub tier: LoadgenTier,
     /// Per-operation TCP read/write timeout.
     pub timeout: Duration,
@@ -83,7 +83,7 @@ impl Default for LoadgenConfig {
             concurrency: 4,
             retries: 0,
             terminate: false,
-            tier: LoadgenTier::General,
+            tier: LoadgenTier::OnDemand,
             timeout: Duration::from_secs(10),
         }
     }
@@ -1131,7 +1131,7 @@ mod tests {
             concurrency: 4,
             retries: 12,
             terminate: false,
-            tier: LoadgenTier::General,
+            tier: LoadgenTier::OnDemand,
             timeout: Duration::from_secs(5),
         })
         .expect("run loadgen against broken server");
@@ -1245,7 +1245,7 @@ mod tests {
             concurrency: 1,
             retries: 4,
             terminate: false,
-            tier: LoadgenTier::General,
+            tier: LoadgenTier::OnDemand,
             timeout: Duration::from_secs(1),
         };
         let worker = WorkerResult {
@@ -1391,7 +1391,7 @@ mod tests {
             concurrency: 1,
             retries: 8,
             terminate: false,
-            tier: LoadgenTier::General,
+            tier: LoadgenTier::OnDemand,
             timeout: Duration::from_secs(5),
         })
         .expect("run loadgen against fail-then-succeed server");
