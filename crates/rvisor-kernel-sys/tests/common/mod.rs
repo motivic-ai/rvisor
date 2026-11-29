@@ -180,13 +180,13 @@ mod host_impl {
     pub fn systrap_platform() -> Option<Arc<SeccompTrapPlatform>> {
         static SYSTRAP: OnceLock<Option<Arc<SeccompTrapPlatform>>> = OnceLock::new();
         SYSTRAP
-            .get_or_init(
-                || match SeccompTrapPlatform::with_registry(Arc::clone(&state().registry)) {
+            .get_or_init(|| {
+                match SeccompTrapPlatform::with_registry(Arc::clone(&state().registry)) {
                     Ok(p) => Some(Arc::new(p)),
                     Err(PlatformError::Unsupported) => None,
                     Err(err) => panic!("SeccompTrapPlatform::with_registry failed: {err}"),
-                },
-            )
+                }
+            })
             .clone()
     }
 
