@@ -158,11 +158,11 @@ impl Default for RegistryState {
     }
 }
 
-/// Validate that `id` is non-zero and carries a recognized hash algorithm tag.
+/// Validate that `id` is non-zero (non-zero digest) and carries a recognized hash algorithm tag.
 pub(crate) fn validate_blob_id(id: &BlobId) -> Result<(), RegistryError> {
-    if id.is_zero() {
+    if id.is_zero() || id.digest == [0u8; 32] {
         return Err(RegistryError::InvalidInput(
-            "BlobId must not be zero".into(),
+            "BlobId must not have a zero digest".into(),
         ));
     }
     id.tag
