@@ -484,8 +484,8 @@ fn run_server_conn(
             break;
         }
 
-        let mut readable = false;
-        let mut writable_or_woken = false;
+        let mut readable = events.is_empty();
+        let mut writable_or_woken = events.is_empty();
         for ev in events.iter() {
             if ev.token() == Token(0) {
                 if ev.is_readable() {
@@ -533,8 +533,9 @@ fn run_server_conn(
             }
         }
 
-        // 2. Flush outbound bytes.
-        if writable_or_woken {
+        // 2. Flush outbound bytes whenever buffered TLS/outbound data remains.
+        let _ = writable_or_woken;
+        {
             let write_ok = {
                 let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if transport.wants_write(&g.outbound) {

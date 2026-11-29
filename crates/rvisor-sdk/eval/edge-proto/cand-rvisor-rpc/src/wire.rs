@@ -482,45 +482,77 @@ impl MioTransport {
                 Ok(())
             }
             Self::TlsClient(tcp, tls) => {
-                while !src.is_empty() && !tls.is_handshaking() {
-                    let (a, _) = src.as_slices();
-                    match tls.writer().write(a) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            src.drain(..n);
+                loop {
+                    let mut fed_any = false;
+                    while !src.is_empty() && !tls.is_handshaking() {
+                        let (a, _) = src.as_slices();
+                        match tls.writer().write(a) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                src.drain(..n);
+                                fed_any = true;
+                            }
+                            Err(e) => return Err(e),
                         }
-                        Err(e) => return Err(e),
                     }
-                }
-                while tls.wants_write() {
-                    match tls.write_tls(tcp) {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e),
+                    let mut would_block = false;
+                    let mut wrote_any = false;
+                    while tls.wants_write() {
+                        match tls.write_tls(tcp) {
+                            Ok(0) => break,
+                            Ok(_) => wrote_any = true,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                would_block = true;
+                                break;
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if would_block
+                        || src.is_empty()
+                        || tls.is_handshaking()
+                        || (!fed_any && !wrote_any)
+                    {
+                        break;
                     }
                 }
                 Ok(())
             }
             Self::TlsServer(tcp, tls) => {
-                while !src.is_empty() && !tls.is_handshaking() {
-                    let (a, _) = src.as_slices();
-                    match tls.writer().write(a) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            src.drain(..n);
+                loop {
+                    let mut fed_any = false;
+                    while !src.is_empty() && !tls.is_handshaking() {
+                        let (a, _) = src.as_slices();
+                        match tls.writer().write(a) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                src.drain(..n);
+                                fed_any = true;
+                            }
+                            Err(e) => return Err(e),
                         }
-                        Err(e) => return Err(e),
                     }
-                }
-                while tls.wants_write() {
-                    match tls.write_tls(tcp) {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e),
+                    let mut would_block = false;
+                    let mut wrote_any = false;
+                    while tls.wants_write() {
+                        match tls.write_tls(tcp) {
+                            Ok(0) => break,
+                            Ok(_) => wrote_any = true,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                would_block = true;
+                                break;
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if would_block
+                        || src.is_empty()
+                        || tls.is_handshaking()
+                        || (!fed_any && !wrote_any)
+                    {
+                        break;
                     }
                 }
                 Ok(())
@@ -1367,8 +1399,8 @@ fn run_client_io_loop(mut poll: Poll, mut transport: MioTransport, shared: Arc<C
             break Some(format!("mio poll error: {e}"));
         }
 
-        let mut readable = false;
-        let mut writable_or_woken = false;
+        let mut readable = events.is_empty();
+        let mut writable_or_woken = events.is_empty();
         for ev in events.iter() {
             if ev.token() == Token(0) {
                 if ev.is_readable() {
@@ -1382,11 +1414,15 @@ fn run_client_io_loop(mut poll: Poll, mut transport: MioTransport, shared: Arc<C
             }
         }
 
-        // 1. Flush outbound bytes immediately when woken by a sender thread.
-        if writable_or_woken {
+        // 1. Flush outbound bytes whenever woken, writable, or pending bytes remain.
+        {
             let write_res = {
                 let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                transport.drive_write(&mut g.outbound)
+                if writable_or_woken || transport.wants_write(&g.outbound) {
+                    transport.drive_write(&mut g.outbound)
+                } else {
+                    Ok(())
+                }
             };
             if let Err(e) = write_res {
                 break Some(format!("transport write error: {e}"));
