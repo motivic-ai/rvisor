@@ -1,15 +1,15 @@
 # Network Swath Status & Architecture
 
 **Crates owned:** `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all strictly `#![forbid(unsafe_code)]` across every crate root, test, benchmark, and evaluation harness)
-**Permanent test suite on `main`:** **209 passed, 0 failed, 0 ignored** (`rvisor-kernel-net`: 126 incl. 71 ported gVisor TCP conformance tests; `rvisor-worker-switch`: 37; `rvisor-infra-edge`: 46 incl. 7 full 3-crate M6 E2E dataplane demos and 6 proxy-tier acceptance tests)
+**Permanent test suite on `main`:** **234 passed, 0 failed, 0 ignored** (`rvisor-kernel-net`: 138 incl. 71 ported gVisor TCP conformance tests and 8 VFS/FdTable/EpollRegistry/`SCM_RIGHTS`/`/proc/net` integration tests; `rvisor-worker-switch`: 37; `rvisor-infra-edge`: 59 incl. 7 full 3-crate M6 E2E dataplane demos, 6 proxy-tier acceptance tests, and 6 HTTP API ingress client/async-signer integration tests)
 
 **Cross-swath tracking issues:**
 - `#11` (`[to:storage]` `rvisor-ring` NIC seam) — **Closed** (verified end-to-end in PR `#85`)
 - `#12` (`[to:control]` worker/log/API/membership seams) — Open / aligned (`rvisor-worker --personality switch` wired in `04af93f`)
-- `#13` (`[to:kernel]` table/frames/fs/snapshot seams) — Open / aligned
+- `#13` (`[to:kernel]` table/frames/fs/snapshot/warden socket seams) — **Part 1 merged** on `main` (PR `#171`, `2e63f52`); Pass 2 proposal posted; Part 2 (`rvisor-kernel-sys` one-file-per-item socket/FD/epoll syscalls + live musl-static guest TCP round-trip + 3-column `native | runsc | rvisor` benchmark) prepared in worktree `net-sys-socket-syscalls` awaiting quota reset & PR `#167` merge
 - `#55` (`[to:network]` `#![forbid(unsafe_code)]` on `acceptance_t7_t10.rs`) — **Closed** (fixed in PR `#69`)
-- `#101` (`[to:network]` shared-address port-443 proxy tier & replica-pool balancing) — **Answered & implemented** in PR `#131` (`e590a41`)
-- `#105` (`[to:control]` `rvisor-infra-api` name/service directory & cert key source seam for `#101`) — Open / aligned with `control`
+- `#101` (`[to:network]` shared-address port-443 proxy tier & replica-pool balancing) — **Decided & implemented** in PR `#131` (`e590a41`); decision adopted into design docs
+- `#105` (`[to:control]` `rvisor-infra-api` name/service directory & cert key source seam for `#101`) — **`rvisor-infra-api` (PR `#145`, `dbe3a27`) and `rvisor-infra-edge` client/async-signer (PR `#166`, `dee14b4` + PR `#169`, `6be6380`) both merged on `main`**; aligned on remaining internal `/v1/internal/ingress/{wakeup,sign,certs/fetch}` routes
 
 ## Merged Packages & Deliverables
 
@@ -27,6 +27,10 @@
 | **Wire Harmonize + Benchmarks + #55** Canonical 48 B `RVTN` v2 tunnel across switch & edge, real UDP E2E test, Issue `#51` `BENCHMARKS.md` (switch & edge) | `rvisor-worker-switch`, `rvisor-infra-edge` | **Merged** | PR `#69` (`e4ba39c`) |
 | **Issue `#101` Proxy Tier** Shared-address port-443 empirical evaluation (`(a)` pass-through vs `(b)` shared TLS vs `(c)` tenant-boundary router + `HAProxy 2.8.32` yardstick) & production replica-pool proxy tier (`proxy_tier.rs`, balancing policies, scale-from-zero hold, dual draining, domain isolation, ACME HTTP-01) | `rvisor-infra-edge` | **Merged** | PR `#131` (`e590a41`) |
 | **Wave 3B M6 E2E Dataplane** All 7 full 3-crate M6 E2E dataplane demos (`NetStack` + `tls` <-> `SharedMemNicPort`/`Switch` <-> `EdgeUdpNode`/`SniProxyServer`), `m6_e2e_bench`, and consolidated `rvisor-kernel-net/BENCHMARKS.md` (incl. 6.18.58 T3/T4 re-run) | `rvisor-infra-edge`, `rvisor-kernel-net` | **Merged** | PR `#142` (`59394aa`) |
+| **Pass 2: `EdgeUdpNode` Blocking-RX** Replaced 1 ms idle poll with 3 per-socket blocking `recv_from` threads + condvar cold-lookup holds (**19.0x live RTT speedup**: `2,216.64 us` -> `116.84 us` p50) | `rvisor-infra-edge` | **Merged** | PR `#155` (`f2d1aef`) |
+| **Pass 2: Issue `#105` API Client & Async Signer** Pure-std HTTP/1.1 `ApiIngressDirectory` (TTL/negative cache, `directory_version`, live `ServicePool` reconciliation, `ReplicaState::Ready` `"ready"` compat), `AcmeChallengeLookup` + `AcmeHttp01Server::start_with_lookup`, `ApiReplicaWakeup`, `AsyncRemoteSignerPool` (RFC 8446 §4.4.3 prefix check + Hazard B:F4.3 per-tenant rate limiter), `HttpCertFetchClient` | `rvisor-infra-edge` | **Merged** | PR `#166` (`dee14b4`), PR `#169` (`6be6380`) |
+| **Pass 2: Issue `#13` Part 1 (VFS/Epoll/Procfs Socket Seam)** `sockabi` Linux binary codecs (`sockaddr_{in,in6,un,nl}`, `msghdr`, `cmsghdr` `SCM_RIGHTS`/`SCM_CREDENTIALS`), `NetSubsystem` + `FileOps` for `INET_SOCKET`/`UNIX_SOCKET`/`NETLINK_SOCKET` with `EpollRegistry` `WaitQueue`s + `SCM_RIGHTS` `FileDescription` pin accounting + `/proc/net/*` & `/proc/sys/net/*` `AttrOps` (0 warnings in `rvisor-kernel-net`) | `rvisor-kernel-net` | **Merged** | PR `#171` (`2e63f52`) |
+| **Pass 2: Issue `#13` Part 2 (In Progress)** One-file-per-item socket/FD/epoll syscalls in `rvisor-kernel-sys/src/sys/` + live musl-static x86-64 guest TCP round trip (`PtracePlatform` -> `NetSubsystem` -> `Switch` -> `EdgeUdpNode`) + 3-column `native \| runsc \| rvisor` benchmark | `rvisor-kernel-sys`, `rvisor-infra-edge` | Queued (quota reset) | Branch `net-sys-socket-syscalls` |
 
 ## What Other Swaths Can Rely On (Merged on `main`)
 
@@ -109,12 +113,11 @@ All measurements below were repeated **3 times back-to-back** in optimized build
   - Stateless L3/L4 router (`route_internet_packet_fast`, 48 B `RVTN` v2): **16.751 Mpps / 166.174 Gbps** (`59.7 ns/pkt` @ 1,240 B), **20.306 Mpps** (`49.2 ns/pkt` @ 104 B).
   - **Wave 3B 3-crate M6 E2E (`cargo bench -p rvisor-infra-edge --bench m6_e2e_bench`, 3-run median):**
     - Same-worker 64 KiB GSO bulk (`NetStack` <-> `SharedMemNicPort` <-> `Switch`): **35.65 Gbps** offloaded / **33.05 Gbps** software csum; cross-worker UDP `RVTN` v2 **2.40 Gbps** plain / **0.83 Gbps** HMAC-SHA256.
-    - 3-crate 64 B TCP + NAT + `SharedMemNicPort` + `Switch` + `EdgeRouter` RTT: **2.79 us p50 / 7.72 us p99** in-proc; **2,216.64 us p50** over live `EdgeUdpNode` loopback (dominated by `EdgeUdpNode`'s current 1 ms idle polling sleep).
-    - End-to-end live migration cutover pause (`NetStack` + TLS 1.3 + `SharedMemNicPort::drain_rx_from_checked` + lazy restore): **6.98 us p50** (1 conn, 16 queued RX) / **37.97 us p50** (64 conns, 64 queued RX).
+    - 3-crate 64 B TCP + NAT + `SharedMemNicPort` + `Switch` + `EdgeRouter` RTT: **2.67 us p50 / 7.73 us p99** in-proc; **116.84 us p50 / 209.34 us p99** over live `EdgeUdpNode` loopback (PR `#155`, `87cbc79` — **19.0x faster** than the initial `2,216.64 us` 1 ms poll baseline in the same run).
+    - End-to-end live migration cutover pause (`NetStack` + TLS 1.3 + `SharedMemNicPort::drain_rx_from_checked` + lazy restore): **7.34 us p50** (1 conn, 16 queued RX) / **35.74 us p50** (64 conns, 64 queued RX).
 
 ## Recommended Next Integration Steps (Cross-Swath & Optimization)
 
-1. **`EdgeUdpNode` blocking-recv / `epoll` wakeup (`rvisor-infra-edge/src/router.rs`):** Replace the 1 ms idle poll sleep with per-socket blocking `recv_from` threads (or `epoll`) to drop live loopback 3-crate RTT from `2.22 ms` to `< 60 us`.
-2. **Warden socket syscall & NIC driver wiring (`rvisor-kernel-sys` + `rvisor-warden`, `#13`):** Wire `socket`/`bind`/`listen`/`accept4`/`connect`/`send*`/`recv*`/`getsockopt`/`setsockopt`/`shutdown`/epoll/procfs onto `NetStack`, `UnixTable`, `InterfaceTable`, `sockopt`, and `WardenShmNicHandle`.
-3. **Control-plane ingress directory & cert key wire RPC (`rvisor-infra-api` <-> `rvisor-infra-edge`, `#105`):** Implement `IngressDirectory` and `ReplicaWakeup` backed by `rvisor-infra-api` and wire the async remote signer pool.
-4. **3-column end-to-end scoreboard (`rvisor-bench`):** Once M6 warden boot completes, add end-to-end guest networking benchmarks comparing native Linux, gVisor `runsc`, and `rvisor` on the same host and same run.
+1. **Issue `#13` Part 2 — Warden socket/FD/epoll syscalls & live guest TCP round trip (`rvisor-kernel-sys` + `rvisor-warden`, branch `net-sys-socket-syscalls`):** Land the 16 one-file-per-item socket syscalls + `read`/`write`/`close`/`ioctl`/`fcntl`/`openat`/`epoll_*`/`poll` on top of PR `#167` (`kernel-sys-x86-64`) & PR `#171` (`NetSubsystem`) for `kernel` lead review, then run a real musl-static x86-64 guest TCP round trip through `rvisor-kernel-net` -> `Switch` -> `EdgeUdpNode`.
+2. **3-column end-to-end guest TCP scoreboard (`native Linux` | `runsc release-20261123.2 --platform=systrap` | `rvisor`) with `devex`:** Measure the exact same musl-static guest TCP round-trip binary interleaved across all 3 columns on this host in one run.
+3. **Issue `#105` internal control-plane endpoints (`rvisor-infra-api` <-> `rvisor-infra-edge`):** Once `control` exposes `/v1/internal/ingress/wakeup`, `/v1/internal/ingress/{sign,certs/fetch}`, and `/v1/internal/aliases` on `rvisor-infra-api`, run live cross-process E2E verification against `ApiIngressDirectory`, `ApiReplicaWakeup`, and `AsyncRemoteSignerPool` (already merged in PRs `#166` & `#169`).
