@@ -174,6 +174,16 @@ impl LiveSnapshotter {
     ) -> Result<CommittedSnapshot, WardenError> {
         self.0.snapshot_live(store, options)
     }
+
+    /// Same as [`RunningSandbox::snapshot_and_end`].
+    pub fn snapshot_and_end(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+        end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
+    ) -> Result<CommittedSnapshot, WardenError> {
+        self.0.snapshot_and_end(store, options, end)
+    }
 }
 
 /// Handle to a live guest sandbox running `run_task_loop` on a dedicated OS thread.
@@ -1040,6 +1050,19 @@ impl RunningSandbox {
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError> {
         self.live_snapshot.snapshot_live(store, options)
+    }
+
+    /// A snapshot that ends the sandbox (`Stop`, `Move`): the guest stays stopped from
+    /// the capture through the commit and `end`, which sees the committed snapshot. If
+    /// `end` returns `true` the guest is killed before it can run again; otherwise
+    /// (and when the capture or commit fails) it resumes.
+    pub fn snapshot_and_end(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+        end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
+    ) -> Result<CommittedSnapshot, WardenError> {
+        self.live_snapshot.snapshot_and_end(store, options, end)
     }
 
     /// Cloneable [`Self::snapshot_live`] handle that can run on another thread.

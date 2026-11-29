@@ -28,7 +28,6 @@ use rvisor_protocol::{
 use rvisor_warden_snapshot::SnapshotManifest;
 use rvisor_worker::{SnapshotCommitEvent, SnapshotCommittedHook, WorkerConfig};
 
-const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 
 struct TempDir(PathBuf);
@@ -107,15 +106,12 @@ fn manifest_job_id(blob_dir: &Path, manifest: &BlobId) -> JobId {
         .job_id
 }
 
+/// The spinloop's SIGTERM handler, restored with the snapshot, makes it exit 0.
 fn assert_sigterm_exit(rec: &ExitRecord, job_id: JobId, epoch: PlacementEpoch) {
     assert_eq!((rec.job_id, rec.epoch), (job_id, epoch), "{rec:?}");
-    // A restored guest has no signal handlers yet (S5 does not capture them), so SIGTERM
-    // takes the default action there; the cold-booted spinloop handles it and exits 0.
-    assert!(
-        matches!(
-            (rec.reason, rec.exit_code),
-            (ExitReason::Exited, 0) | (ExitReason::Signaled, SIGTERM)
-        ),
+    assert_eq!(
+        (rec.reason, rec.exit_code),
+        (ExitReason::Exited, 0),
         "unexpected exit {rec:?}"
     );
 }
@@ -397,6 +393,90 @@ fn warden_answers_snapshot_before_exit_when_killed_mid_commit() {
         let mut b = Warden::spawn(&tmp.0, "b", &blob_dir);
         b.send(
             &manifest_start(job, e2, done.manifest, SpawnMode::Resume, 60_000),
+            1,
+        );
+        assert_eq!(b.recv(), (1, WardenControlMessage::Ready));
+        assert_sigterm_exit(&b.terminate().expect("resume exit record"), job, e2);
+    }
+}
+
+#[test]
+fn warden_stop_snapshot_ends_the_sandbox_as_moved() {
+    let tmp = TempDir::new("rvisor-s6-stop");
+    let blob_dir = tmp.0.join("blobs");
+    let spec_blob = put_spinloop_spec(&blob_dir);
+    let e1 = PlacementEpoch(1);
+
+    // With the worker's Terminate right after the reply, and with none (the hold ends).
+    let mut manifests = Vec::new();
+    for (n, terminate) in [(1u64, true), (2, false)] {
+        let job = JobId::new(7, 10 + n);
+        let mut a = Warden::spawn(&tmp.0, &format!("stop{n}"), &blob_dir);
+        a.send(
+            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                job_id: job,
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch: e1,
+                spec_blob,
+                lease_deadline_ms: 60_000,
+            }),
+            1,
+        );
+        assert_eq!(a.recv(), (1, WardenControlMessage::Ready));
+        let mode = if terminate {
+            SnapshotMode::Stop
+        } else {
+            SnapshotMode::Move
+        };
+        a.send(
+            &WardenControlMessage::Snapshot(WardenSnapshot {
+                epoch: e1,
+                mode,
+                parts: SnapshotParts::FS_AND_MEMORY,
+            }),
+            3,
+        );
+        let manifest = match a.recv() {
+            (3, WardenControlMessage::SnapshotCommitted(done)) => done.manifest,
+            other => panic!("expected SnapshotCommitted, got {other:?}"),
+        };
+        let replied = Instant::now();
+        if terminate {
+            a.send(
+                &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+                2,
+            );
+        }
+        let rec = loop {
+            match a.try_recv() {
+                None => panic!("warden closed its socket without Exited"),
+                Some((_, WardenControlMessage::Exited(rec))) => break rec,
+                Some(_) => {}
+            }
+        };
+        let held = replied.elapsed();
+        a.wait_exit_success();
+        assert_eq!(
+            (rec.job_id, rec.reason, rec.exit_code),
+            (job, ExitReason::Moved, 0)
+        );
+        if terminate {
+            assert!(
+                held < Duration::from_secs(4),
+                "held {held:?} after Terminate"
+            );
+        } else {
+            assert!(held >= Duration::from_secs(4), "held only {held:?}");
+        }
+        manifests.push((n, job, manifest));
+    }
+
+    for (n, job, manifest) in manifests {
+        let e2 = PlacementEpoch(2);
+        let mut b = Warden::spawn(&tmp.0, &format!("resume{n}"), &blob_dir);
+        b.send(
+            &manifest_start(job, e2, manifest, SpawnMode::Resume, 60_000),
             1,
         );
         assert_eq!(b.recv(), (1, WardenControlMessage::Ready));
