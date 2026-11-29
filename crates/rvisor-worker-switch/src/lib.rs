@@ -68,8 +68,10 @@ pub use switch::{
     SwitchStats, SystemMonotonicClock,
 };
 pub use tunnel::{
-    MAX_TUNNEL_PAYLOAD_LEN, MIN_TUNNEL_PROTOCOL_VERSION, MovedControlPayload, NonceGenerator,
+    AEAD_ENVELOPE_OVERHEAD, AEAD_ENVELOPE_PREFIX_LEN, AeadEnvelopePrefix, HMAC_TRAILER_LEN,
+    MAX_TUNNEL_PAYLOAD_LEN, MIN_TUNNEL_PROTOCOL_VERSION, MovedPayload, NonceGenerator,
     TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION, TunnelCrypto, TunnelError, TunnelFlags, TunnelHeader,
-    TunnelTransport, UdpTunnelTransport, decode_tunnel_datagram, encode_tunnel_datagram,
-    is_supported_tunnel_version,
+    TunnelMessageType, TunnelTransport, UdpTunnelTransport, decode_tunnel_datagram,
+    encode_moved_frame, encode_tunnel_datagram, encode_unknown_sandbox_frame,
+    is_supported_tunnel_version, negotiate_tunnel_version,
 };
