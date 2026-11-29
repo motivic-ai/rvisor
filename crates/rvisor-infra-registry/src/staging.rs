@@ -60,23 +60,27 @@
 //! ```
 //!
 //! Otherwise Phase 2 can permanently purge the staged blob before the stalled uploader
-//! publishes its root. Additionally, on an unversioned object store with
-//! `delete_staging_on_resurrect = true`, a resurrecting caller that stalls between `main.put`
-//! and `staging.delete(id, None)` across a full subsequent condemnation cycle could delete a
-//! freshly re-condemned copy; setting `condemn_grace_ms > max_resurrect_cleanup_stall_ms` or
-//! `delete_staging_on_resurrect = false` (letting Phase 2 clean stale `staging` duplicates)
-//! closes that window completely.
+//! publishes its root. [`StoreStagingTier::new`] defaults to lazy staging cleanup
+//! (`delete_staging_on_resurrect = false`), deferring stale `staging` duplicate removal to
+//! Phase 2 so a resurrecting reader/uploader never deletes from `staging` mid-flight (closing
+//! both the unversioned resurrect-stall delete race and cross-node concurrent-reader 404
+//! races). If eager staging deletion (`delete_staging_on_resurrect = true`) is explicitly
+//! enabled on a [`StoreStagingTier`], it passes the staging entry's captured `version_id` on
+//! versioned stores; on unversioned stores (`version_id = None`), callers must additionally
+//! ensure `condemn_grace_ms > max_resurrect_cleanup_stall_ms`, and cross-node readers that do
+//! not share an in-process `migration_epoch` may see a transient 404 unless they retry `main`
+//! once.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rvisor_blob::{
-    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, IndexEnvelope, LocalDirStore,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, IndexEnvelope, LocalDirStore, hex_encode,
 };
 
 use crate::clock::{Clock, SystemClock};
@@ -84,6 +88,10 @@ use crate::error::{DanglingReason, DanglingRef, RegistryError};
 use crate::gc::{GarbageCollector, GcReport};
 use crate::registry::ManifestRegistry;
 use crate::roots::{LiveRootSource, VolumeRootSource};
+
+/// Maximum retry attempts in [`StagingBlobStore`] lookup methods when `migration_epoch`
+/// advances concurrently mid-lookup.
+const MAX_MIGRATION_RETRIES: usize = 4;
 
 /// Common summary across garbage-collection strategies for comparison and control-plane wiring.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -273,6 +281,16 @@ impl StagingTier for LocalStagingTier {
         &*self.staging
     }
 
+    /// Move `id` from `main` to `staging` using atomic `fs::rename` plus `mtime` stamping and
+    /// migrating any `<root>/lm/<class>-<hex>.lm` leaf-manifest sidecar.
+    ///
+    /// # Concurrency Note (Version-Check TOCTOU)
+    /// Between verifying `expected_main_version` via `main.head(id)` and executing
+    /// `fs::rename(&main_path, &staging_path)`, a concurrent `LocalDirStore::put` of the same
+    /// content-addressed `BlobId` can replace `main_path`. In that window `fs::rename` moves the
+    /// newly written file atomically into `staging` (preserving exact bytes and stamping
+    /// `staging`'s `mtime` to `now_ms`), which is lossless (classified as `Condemned` rather than
+    /// `VersionRace`, at worst triggering one extra resurrection on next read).
     fn condemn(
         &self,
         id: &BlobId,
@@ -304,23 +322,42 @@ impl StagingTier for LocalStagingTier {
             Ok(()) => {
                 // POSIX rename(2) preserves the file's mtime; stamp the staging entry with
                 // condemnation time so Phase 2 enforces the full staging_grace_ms window.
-                let _ = touch_file_mtime(&staging_path, now_ms);
+                // Ignore ONLY NotFound (benign concurrent resurrect back to main); propagate
+                // any other error and restore staging -> main so an unstamped blob never
+                // bypasses staging_grace_ms.
+                if let Err(e) = touch_file_mtime(&staging_path, now_ms)
+                    && e.kind() != ErrorKind::NotFound
+                {
+                    let _ = fs::rename(&staging_path, &main_path);
+                    return Err(BlobError::Io(e));
+                }
+                move_leaf_manifest_sidecar(self.main.root(), self.staging.root(), id)?;
                 Ok(CondemnOutcome::Condemned { bytes: size })
             }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(CondemnOutcome::AlreadyAbsent),
             Err(e) if e.kind() == ErrorKind::CrossesDevices => {
                 // Cross-device fallback: write staging strictly BEFORE deleting main.
+                // Do NOT touch staging_path mtime before main.delete succeeds, because
+                // altering mtime_ns invalidates `staged_meta.version_id` used to clean up
+                // on a VersionMismatch race.
                 let bytes = match self.main.get(id) {
                     Ok(b) => b,
                     Err(BlobError::NotFound(_)) => return Ok(CondemnOutcome::AlreadyAbsent),
                     Err(err) => return Err(err),
                 };
                 let staged_meta = self.staging.put(id, &bytes)?;
-                let _ = touch_file_mtime(&staging_path, now_ms);
+                copy_leaf_manifest_sidecar(self.main.root(), self.staging.root(), id)?;
                 match self.main.delete(id, expected_main_version) {
-                    Ok(true) => Ok(CondemnOutcome::Condemned {
-                        bytes: bytes.len() as u64,
-                    }),
+                    Ok(true) => {
+                        if let Err(e) = touch_file_mtime(&staging_path, now_ms)
+                            && e.kind() != ErrorKind::NotFound
+                        {
+                            return Err(BlobError::Io(e));
+                        }
+                        Ok(CondemnOutcome::Condemned {
+                            bytes: bytes.len() as u64,
+                        })
+                    }
                     Ok(false) => Ok(CondemnOutcome::AlreadyAbsent),
                     Err(BlobError::VersionMismatch { .. }) => {
                         let _ = self.staging.delete(id, staged_meta.version_id.as_deref());
@@ -336,15 +373,15 @@ impl StagingTier for LocalStagingTier {
     fn resurrect(&self, id: &BlobId) -> Result<ResurrectOutcome, BlobError> {
         let main_path = self.main.blob_path(id)?;
         let staging_path = self.staging.blob_path(id)?;
-        let now_ms = self.clock.now_unix_ms();
 
-        // Bump migration_epoch BEFORE moving out of staging so any concurrent reader that
-        // missed `main` and subsequently misses `staging` detects the migration and retries.
-        self.migration_epoch.fetch_add(1, Ordering::SeqCst);
-
+        // Only bump `migration_epoch` when a blob is actually moved out of `staging` (not on
+        // `NotFound`), so true 404 misses do not trigger a redundant retry pass.
         match fs::rename(&staging_path, &main_path) {
             Ok(()) => {
+                self.migration_epoch.fetch_add(1, Ordering::SeqCst);
+                let now_ms = self.clock.now_unix_ms();
                 let touched_meta = touch_file_mtime(&main_path, now_ms).ok();
+                let _ = move_leaf_manifest_sidecar(self.staging.root(), self.main.root(), id);
                 if let Some(meta) = self.main.head(id)? {
                     return Ok(ResurrectOutcome::Resurrected { main_meta: meta });
                 }
@@ -368,6 +405,9 @@ impl StagingTier for LocalStagingTier {
                 }
             }
             Err(e) if e.kind() == ErrorKind::CrossesDevices => {
+                // Capture staging's version_id before copying so conditional staging.delete
+                // never wipes a newer re-condemned copy on versioned local stores.
+                let staging_ver = self.staging.head(id)?.and_then(|m| m.version_id);
                 let bytes = match self.staging.get(id) {
                     Ok(b) => b,
                     Err(BlobError::NotFound(_)) => {
@@ -379,10 +419,12 @@ impl StagingTier for LocalStagingTier {
                     }
                     Err(err) => return Err(err),
                 };
+                let now_ms = self.clock.now_unix_ms();
                 let meta = self.main.put(id, &bytes)?;
                 let _ = touch_file_mtime(&main_path, now_ms);
+                let _ = copy_leaf_manifest_sidecar(self.staging.root(), self.main.root(), id);
                 self.migration_epoch.fetch_add(1, Ordering::SeqCst);
-                let _ = self.staging.delete(id, None);
+                let _ = self.staging.delete(id, staging_ver.as_deref());
                 let fresh_meta = self.main.head(id)?.unwrap_or(meta);
                 Ok(ResurrectOutcome::Resurrected {
                     main_meta: fresh_meta,
@@ -449,7 +491,13 @@ impl StagingTier for LocalStagingTier {
 ///
 /// Enforces strict write-before-delete ordering in both directions:
 /// - `condemn`: `staging.put(id, bytes)` strictly **before** `main.delete(id, expected_ver)`.
-/// - `resurrect`: `main.put(id, bytes)` strictly **before** optional `staging.delete(id, None)`.
+/// - `resurrect`: `main.put(id, bytes)` strictly **before** optional version-checked
+///   `staging.delete(id, staging_ver)`.
+///
+/// Defaults to **lazy staging cleanup** (`delete_staging_on_resurrect = false`), deferring
+/// removal of stale `staging` duplicates to GC Phase 2. This avoids both the resurrect-stall
+/// delete race on unversioned stores and cross-node concurrent-reader 404 races during
+/// `staging_grace_ms`, while eliminating extra `HEAD`/`DELETE` round-trips on S3 resurrections.
 pub struct StoreStagingTier<M: BlobStore, S: BlobStore> {
     main: Arc<M>,
     staging: Arc<S>,
@@ -469,16 +517,27 @@ impl<M: BlobStore, S: BlobStore> std::fmt::Debug for StoreStagingTier<M, S> {
 }
 
 impl<M: BlobStore, S: BlobStore> StoreStagingTier<M, S> {
-    /// Construct a [`StoreStagingTier`] that eagerly deletes the stale `staging` copy after
-    /// `main.put` succeeds during `resurrect`.
+    /// Construct a [`StoreStagingTier`] using the safe default of lazy staging cleanup
+    /// (`delete_staging_on_resurrect = false`), letting GC Phase 2 remove stale duplicates
+    /// from `staging`.
     pub fn new(main: Arc<M>, staging: Arc<S>) -> Self {
-        Self::with_eager_staging_delete(main, staging, true)
+        Self::with_eager_staging_delete(main, staging, false)
     }
 
     /// Construct a [`StoreStagingTier`] with explicit control over whether `resurrect`
     /// deletes the stale `staging` copy immediately (`true`) or defers cleanup to Phase 2
-    /// (`false`, eliminating the unversioned resurrect-stall delete race and saving a `DELETE`
-    /// round-trip on S3 resurrections).
+    /// (`false`, recommended default).
+    ///
+    /// # Eager-Delete Caveats (`delete_staging_on_resurrect = true`)
+    /// - On versioned stores, `resurrect` captures `staging`'s `version_id` via `staging.head`
+    ///   before reading/deleting so a stalled resurrector cannot delete a newer re-condemned
+    ///   version.
+    /// - On unversioned stores (`version_id = None`), callers enabling eager delete must keep
+    ///   `condemn_grace_ms > max_resurrect_cleanup_stall_ms` so a stalled resurrector cannot
+    ///   delete a subsequently re-condemned copy.
+    /// - Across multiple nodes that do not share an in-process `migration_epoch`, eager delete
+    ///   can expose a concurrent reader between its `main` miss and `staging` check to a
+    ///   transient `NotFound` unless it retries `main` once.
     pub fn with_eager_staging_delete(
         main: Arc<M>,
         staging: Arc<S>,
@@ -547,6 +606,15 @@ impl<M: BlobStore, S: BlobStore> StagingTier for StoreStagingTier<M, S> {
     }
 
     fn resurrect(&self, id: &BlobId) -> Result<ResurrectOutcome, BlobError> {
+        let staging_ver = if self.delete_staging_on_resurrect {
+            let Some(meta) = self.staging.head(id)? else {
+                return Ok(ResurrectOutcome::NotInStaging);
+            };
+            meta.version_id
+        } else {
+            None
+        };
+
         let bytes = match self.staging.get(id) {
             Ok(b) => b,
             Err(BlobError::NotFound(_)) => return Ok(ResurrectOutcome::NotInStaging),
@@ -559,13 +627,22 @@ impl<M: BlobStore, S: BlobStore> StagingTier for StoreStagingTier<M, S> {
 
         if self.delete_staging_on_resurrect {
             self.migration_epoch.fetch_add(1, Ordering::SeqCst);
-            let _ = self.staging.delete(id, None);
+            let _ = self.staging.delete(id, staging_ver.as_deref());
         }
 
         Ok(ResurrectOutcome::Resurrected { main_meta })
     }
 
     fn resurrect_and_get(&self, id: &BlobId) -> Result<Option<Vec<u8>>, BlobError> {
+        let staging_ver = if self.delete_staging_on_resurrect {
+            let Some(meta) = self.staging.head(id)? else {
+                return Ok(None);
+            };
+            meta.version_id
+        } else {
+            None
+        };
+
         let bytes = match self.staging.get(id) {
             Ok(b) => b,
             Err(BlobError::NotFound(_)) => return Ok(None),
@@ -576,7 +653,7 @@ impl<M: BlobStore, S: BlobStore> StagingTier for StoreStagingTier<M, S> {
 
         if self.delete_staging_on_resurrect {
             self.migration_epoch.fetch_add(1, Ordering::SeqCst);
-            let _ = self.staging.delete(id, None);
+            let _ = self.staging.delete(id, staging_ver.as_deref());
         }
 
         Ok(Some(bytes))
@@ -662,6 +739,9 @@ pub enum StagingUploadOutcome {
 /// - **`staging` hit:** transparently resurrects the blob back into `main` and succeeds.
 /// - **True 404 miss:** 2 lookups (`main`, then `staging`) when no concurrent resurrection
 ///   occurred during the call.
+/// - **`delete()` and `list()`:** operate strictly on the active `main` tier (ignoring
+///   `staging`); garbage collection drives `staging` enumeration and purges directly via
+///   [`StagingTier`].
 pub struct StagingBlobStore<T: StagingTier + ?Sized = dyn StagingTier> {
     tier: Arc<T>,
     main_hits: AtomicU64,
@@ -718,25 +798,33 @@ impl<T: StagingTier + ?Sized> StagingBlobStore<T> {
         &self,
         id: &BlobId,
     ) -> Result<UploaderCheckOutcome, RegistryError> {
-        if let Some(meta) = self.tier.main_store().head(id)? {
-            self.main_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(UploaderCheckOutcome::MainHit(meta));
+        for attempt in 0..MAX_MIGRATION_RETRIES {
+            let epoch = self.tier.migration_epoch();
+            if let Some(meta) = self.tier.main_store().head(id)? {
+                self.main_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(UploaderCheckOutcome::MainHit(meta));
+            }
+
+            match self.tier.resurrect(id)? {
+                ResurrectOutcome::Resurrected { main_meta } => {
+                    self.staging_resurrections.fetch_add(1, Ordering::Relaxed);
+                    return Ok(UploaderCheckOutcome::ResurrectedFromStaging(main_meta));
+                }
+                ResurrectOutcome::AlreadyInMain { main_meta } => {
+                    self.main_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(UploaderCheckOutcome::MainHit(main_meta));
+                }
+                ResurrectOutcome::NotInStaging => {}
+            }
+
+            if attempt + 1 < MAX_MIGRATION_RETRIES && self.tier.migration_epoch() != epoch {
+                continue;
+            }
+            break;
         }
 
-        match self.tier.resurrect(id)? {
-            ResurrectOutcome::Resurrected { main_meta } => {
-                self.staging_resurrections.fetch_add(1, Ordering::Relaxed);
-                Ok(UploaderCheckOutcome::ResurrectedFromStaging(main_meta))
-            }
-            ResurrectOutcome::AlreadyInMain { main_meta } => {
-                self.main_hits.fetch_add(1, Ordering::Relaxed);
-                Ok(UploaderCheckOutcome::MainHit(main_meta))
-            }
-            ResurrectOutcome::NotInStaging => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                Ok(UploaderCheckOutcome::Missing)
-            }
-        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        Ok(UploaderCheckOutcome::Missing)
     }
 
     /// **Uploader Strategy A (full upload):** check `main`, then `staging` (resurrecting on
@@ -785,7 +873,7 @@ impl<T: StagingTier + ?Sized> BlobStore for StagingBlobStore<T> {
     }
 
     fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
-        for attempt in 0..2 {
+        for attempt in 0..MAX_MIGRATION_RETRIES {
             let epoch = self.tier.migration_epoch();
             match self.tier.main_store().get(id) {
                 Ok(bytes) => {
@@ -801,7 +889,7 @@ impl<T: StagingTier + ?Sized> BlobStore for StagingBlobStore<T> {
                 return Ok(bytes);
             }
 
-            if attempt == 0 && self.tier.migration_epoch() != epoch {
+            if attempt + 1 < MAX_MIGRATION_RETRIES && self.tier.migration_epoch() != epoch {
                 continue;
             }
             break;
@@ -812,7 +900,7 @@ impl<T: StagingTier + ?Sized> BlobStore for StagingBlobStore<T> {
     }
 
     fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
-        for attempt in 0..2 {
+        for attempt in 0..MAX_MIGRATION_RETRIES {
             let epoch = self.tier.migration_epoch();
             match self.tier.main_store().get_range(id, offset, len) {
                 Ok(bytes) => {
@@ -828,7 +916,7 @@ impl<T: StagingTier + ?Sized> BlobStore for StagingBlobStore<T> {
                 return Ok(bytes);
             }
 
-            if attempt == 0 && self.tier.migration_epoch() != epoch {
+            if attempt + 1 < MAX_MIGRATION_RETRIES && self.tier.migration_epoch() != epoch {
                 continue;
             }
             break;
@@ -839,7 +927,7 @@ impl<T: StagingTier + ?Sized> BlobStore for StagingBlobStore<T> {
     }
 
     fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
-        for attempt in 0..2 {
+        for attempt in 0..MAX_MIGRATION_RETRIES {
             let epoch = self.tier.migration_epoch();
             if let Some(meta) = self.tier.main_store().head(id)? {
                 self.main_hits.fetch_add(1, Ordering::Relaxed);
@@ -858,7 +946,7 @@ impl<T: StagingTier + ?Sized> BlobStore for StagingBlobStore<T> {
                 ResurrectOutcome::NotInStaging => {}
             }
 
-            if attempt == 0 && self.tier.migration_epoch() != epoch {
+            if attempt + 1 < MAX_MIGRATION_RETRIES && self.tier.migration_epoch() != epoch {
                 continue;
             }
             break;
@@ -868,10 +956,12 @@ impl<T: StagingTier + ?Sized> BlobStore for StagingBlobStore<T> {
         Ok(None)
     }
 
+    /// Operates strictly on `main` (ignoring `staging`).
     fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
         self.tier.main_store().delete(id, expected_version)
     }
 
+    /// Lists blobs strictly in `main` (ignoring `staging`).
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
         self.tier.main_store().list(class)
     }
@@ -1049,6 +1139,12 @@ impl From<StagingGcReport> for CollectionSummary {
 /// Reservation-free two-tier garbage collector that condemns unmarked blobs from `main` to
 /// `staging` in Phase 1 and permanently deletes untouched expired blobs from `staging` in
 /// Phase 2.
+///
+/// # Single-Active-Collector Invariant
+/// At most one GC sweep may execute at a time against a given `(main, staging)` pair
+/// (enforced operationally by leader election across processes, and serialized in-process on
+/// a single [`StagingGarbageCollector`] instance via an internal [`Mutex`] in [`Self::collect`])
+/// so Phase 1 condemnations never overlap with Phase 2 deletions.
 pub struct StagingGarbageCollector {
     config: StagingGcConfig,
     registry: Arc<ManifestRegistry>,
@@ -1057,6 +1153,7 @@ pub struct StagingGarbageCollector {
     live_roots: Arc<dyn LiveRootSource>,
     volume_roots: Arc<dyn VolumeRootSource>,
     clock: Arc<dyn Clock>,
+    collect_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for StagingGarbageCollector {
@@ -1087,6 +1184,7 @@ impl StagingGarbageCollector {
             live_roots,
             volume_roots,
             clock,
+            collect_lock: Mutex::new(()),
         })
     }
 
@@ -1317,18 +1415,14 @@ impl StagingGarbageCollector {
                     match self.tier.resurrect(&id)? {
                         ResurrectOutcome::Resurrected { .. } => {
                             resurrected_marked_count += 1;
-                            // If the tier uses lazy staging cleanup, remove the now-redundant
-                            // staging copy now that `main` is confirmed durable.
-                            if !self.tier.cleans_staging_on_resurrect() {
-                                self.tier.notify_staging_removed();
-                                let _ = self
-                                    .tier
-                                    .staging_store()
-                                    .delete(&id, staging_meta.version_id.as_deref());
-                            }
+                            // In lazy-del mode (`!cleans_staging_on_resurrect()`), defer
+                            // removing the stale `staging` duplicate to the next GC cycle
+                            // (where Phase 1's `main.list` confirms `id` in `main_surviving`
+                            // before deleting from `staging`).
                         }
                         ResurrectOutcome::AlreadyInMain { .. } => {
-                            cleaned_duplicate_count += 1;
+                            // Already present in `main` (e.g. concurrent resurrection);
+                            // nothing was deleted from `staging` here.
                         }
                         ResurrectOutcome::NotInStaging => {}
                     }
@@ -1462,7 +1556,11 @@ impl StagingGarbageCollector {
     }
 
     /// Run a complete fail-closed mark + condemn + purge cycle.
+    ///
+    /// Serialized per instance via an internal mutex so concurrent callers on the same
+    /// collector cannot overlap Phase 1 condemnations with Phase 2 purges.
     pub fn collect(&self) -> Result<StagingGcReport, RegistryError> {
+        let _guard = self.collect_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mark = self.mark()?;
         self.sweep(&mark)
     }
@@ -1472,6 +1570,70 @@ impl BlobCollector for StagingGarbageCollector {
     fn collect_summary(&self) -> Result<CollectionSummary, RegistryError> {
         self.collect().map(CollectionSummary::from)
     }
+}
+
+fn leaf_manifest_sidecar_path(root: &Path, id: &BlobId) -> Result<PathBuf, BlobError> {
+    let _alg = id.tag.algorithm()?;
+    let name = format!(
+        "{}-{}.lm",
+        id.tag.class().key_prefix(),
+        hex_encode(&id.digest)
+    );
+    Ok(root.join("lm").join(name))
+}
+
+fn move_leaf_manifest_sidecar(
+    src_root: &Path,
+    dst_root: &Path,
+    id: &BlobId,
+) -> Result<(), BlobError> {
+    let src = leaf_manifest_sidecar_path(src_root, id)?;
+    if !src.try_exists().unwrap_or(false) {
+        return Ok(());
+    }
+    let dst = leaf_manifest_sidecar_path(dst_root, id)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(&src, &dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == ErrorKind::CrossesDevices => {
+            copy_leaf_manifest_sidecar(src_root, dst_root, id)?;
+            match fs::remove_file(&src) {
+                Ok(()) => Ok(()),
+                Err(rm) if rm.kind() == ErrorKind::NotFound => Ok(()),
+                Err(rm) => Err(BlobError::Io(rm)),
+            }
+        }
+        Err(e) => Err(BlobError::Io(e)),
+    }
+}
+
+fn copy_leaf_manifest_sidecar(
+    src_root: &Path,
+    dst_root: &Path,
+    id: &BlobId,
+) -> Result<(), BlobError> {
+    let src = leaf_manifest_sidecar_path(src_root, id)?;
+    let bytes = match fs::read(&src) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(BlobError::Io(e)),
+    };
+    let dst = leaf_manifest_sidecar_path(dst_root, id)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    static LM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = LM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dst.with_file_name(format!(".tmp-lm-{}-{seq}", std::process::id()));
+    fs::write(&tmp, &bytes)?;
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(BlobError::Io(e));
+    }
+    Ok(())
 }
 
 fn touch_file_mtime(path: &Path, unix_ms: u64) -> io::Result<fs::Metadata> {

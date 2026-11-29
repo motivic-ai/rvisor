@@ -1057,12 +1057,12 @@ fn bench_2_fetch_latency() {
             );
         }
 
-        // staging hit + resurrection on S3 (eager vs lazy staging delete; 64 KiB and 1 MiB)
+        // staging hit + resurrection on S3 (lazy-del default vs versioned eager-del; 64 KiB and 1 MiB)
         for (sz_lbl, set) in [
             (format!("64KiB ({res_64k_s3})"), &blobs_64k[..res_64k_s3]),
             (format!("1MiB ({res_1m_s3})"), &blobs_1m[..res_1m_s3]),
         ] {
-            for eager in [true, false] {
+            for eager in [false, true] {
                 let elbl = if eager { "eager-del" } else { "lazy-del" };
                 let mut durs = Vec::new();
                 let mut st = TransportStats::default();
@@ -1359,13 +1359,15 @@ fn bench_3_uploader_cost() {
         let mut d_unv = Vec::new();
         let mut d_stga = Vec::new();
         let mut d_stgb = Vec::new();
-        let mut d_stga_sh = Vec::new();
+        let mut d_stga_sh_lazy = Vec::new();
+        let mut d_stga_sh_eager = Vec::new();
         let mut d_stgb_sh = Vec::new();
         let mut s_ver = TransportStats::default();
         let mut s_unv = TransportStats::default();
         let mut s_stga = TransportStats::default();
         let mut s_stgb = TransportStats::default();
-        let mut s_stga_sh = TransportStats::default();
+        let mut s_stga_sh_lazy = TransportStats::default();
+        let mut s_stga_sh_eager = TransportStats::default();
         let mut s_stgb_sh = TransportStats::default();
 
         for r in 0..runs {
@@ -1469,10 +1471,11 @@ fn bench_3_uploader_cost() {
                 transport.set_rtt_us(0);
             }
 
-            // Staging-hit-only on S3 (100 blobs sitting in staging): Strategy A vs Strategy B
+            // Staging-hit-only on S3 (100 blobs sitting in staging): Strategy A [lazy-del default],
+            // Strategy A [eager-del ver], and Strategy B [direct put]
             {
-                let bm = format!("up-s3-sha-m-{rtt_us}-{r}");
-                let bs = format!("up-s3-sha-s-{rtt_us}-{r}");
+                let bm = format!("up-s3-shal-m-{rtt_us}-{r}");
+                let bs = format!("up-s3-shal-s-{rtt_us}-{r}");
                 server.create_bucket(&bm, true);
                 server.create_bucket(&bs, true);
                 let s3_m = make_s3(&server, &bm, true, transport.clone());
@@ -1488,8 +1491,32 @@ fn bench_3_uploader_cost() {
                 for (id, bytes) in &stg_hit_blobs {
                     store.upload_with_staging_check(id, bytes).unwrap();
                 }
-                d_stga_sh.push(t0.elapsed());
-                s_stga_sh = transport.snapshot();
+                d_stga_sh_lazy.push(t0.elapsed());
+                s_stga_sh_lazy = transport.snapshot();
+                transport.set_rtt_us(0);
+            }
+            {
+                let bm = format!("up-s3-shae-m-{rtt_us}-{r}");
+                let bs = format!("up-s3-shae-s-{rtt_us}-{r}");
+                server.create_bucket(&bm, true);
+                server.create_bucket(&bs, true);
+                let s3_m = make_s3(&server, &bm, true, transport.clone());
+                let s3_s = make_s3(&server, &bs, true, transport.clone());
+                transport.set_rtt_us(0);
+                for (id, bytes) in &stg_hit_blobs {
+                    s3_s.put(id, bytes).unwrap();
+                }
+                let store = StagingBlobStore::new(Arc::new(
+                    StoreStagingTier::with_eager_staging_delete(s3_m, s3_s, true),
+                ));
+                transport.reset();
+                transport.set_rtt_us(rtt_us);
+                let t0 = Instant::now();
+                for (id, bytes) in &stg_hit_blobs {
+                    store.upload_with_staging_check(id, bytes).unwrap();
+                }
+                d_stga_sh_eager.push(t0.elapsed());
+                s_stga_sh_eager = transport.snapshot();
                 transport.set_rtt_us(0);
             }
             {
@@ -1530,12 +1557,17 @@ fn bench_3_uploader_cost() {
                 s_stgb,
             ),
             (
-                &format!("S3 staging-hit ({n_stg_hits}): Strategy A resurrect"),
-                &d_stga_sh,
-                s_stga_sh,
+                &format!("S3 stg-hit ({n_stg_hits}): Strategy A [lazy-del]"),
+                &d_stga_sh_lazy,
+                s_stga_sh_lazy,
             ),
             (
-                &format!("S3 staging-hit ({n_stg_hits}): Strategy B direct put"),
+                &format!("S3 stg-hit ({n_stg_hits}): Strategy A [eager-del]"),
+                &d_stga_sh_eager,
+                s_stga_sh_eager,
+            ),
+            (
+                &format!("S3 stg-hit ({n_stg_hits}): Strategy B direct put"),
                 &d_stgb_sh,
                 s_stgb_sh,
             ),
