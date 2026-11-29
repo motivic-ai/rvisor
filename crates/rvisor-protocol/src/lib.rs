@@ -18,7 +18,7 @@ pub use ids::{
 };
 pub use records::{
     AffinityHint, CreateFlags, CreateMode, ExitReason, ExitRecord, JobCreateRequest, JobKind,
-    JobTier, PlacementKind, PlacementRecord, PreemptionOutcome,
+    JobRuntime, JobTier, PlacementKind, PlacementRecord, PreemptionOutcome,
 };
 pub use warden::{WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate};
 pub use worker::{
