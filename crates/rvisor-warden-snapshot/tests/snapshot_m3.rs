@@ -156,10 +156,19 @@ impl Host for SnapshotTestHost {
 
     fn discard_pages(
         &self,
-        _region: RegionId,
-        _page_offset: usize,
-        _page_count: usize,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
     ) -> Result<(), HostError> {
+        let regions = self.regions.lock().unwrap();
+        let state = regions.get(&region).ok_or(HostError::NotFound)?;
+        let pages = state
+            .pages
+            .get(page_offset..page_offset + page_count)
+            .ok_or(HostError::InvalidArgument)?;
+        for byte in pages.iter().flat_map(|p| &p.0) {
+            byte.store(0, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -4967,6 +4976,236 @@ fn lazy_restore_keeps_private_file_links_across_restore_capture_restore() {
                 "{name}: unfaulted private file page {p}"
             );
         }
+    }
+}
+
+#[test]
+fn discarding_zero_folded_pages_keeps_neighbouring_content() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let q = QuiescenceDomain::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let pool = Arc::new(ExtentPool::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg = q.register();
+    let as_h = mm.create_address_space(&reg).unwrap();
+    let va = 0x7100_0000u64;
+    let pages = 32u64;
+    mm.mmap_anonymous(
+        &reg,
+        as_h,
+        va,
+        pages * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+
+    // Fault-around backs every page; only these hold data, page 5 is written zero.
+    let mut expected = vec![[0u8; PAGE_SIZE]; pages as usize];
+    let write = |p: u64, bytes: [u8; PAGE_SIZE], expected: &mut Vec<[u8; PAGE_SIZE]>| {
+        mm.copy_out(as_h, va + p * PAGE_SIZE_U64, &bytes).unwrap();
+        expected[p as usize] = bytes;
+    };
+    for p in [0, 3, 4, 15, 16, 31] {
+        write(p, page_pattern(7, p), &mut expected);
+    }
+    write(5, [0u8; PAGE_SIZE], &mut expected);
+
+    let input = CaptureInput {
+        tasks: &tasks,
+        stw: &stw,
+        quiescence: &q,
+        clock_rebase: None,
+        mm: Some(&mm),
+        address_spaces: &[(1, as_h)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let check = |expected: &[[u8; PAGE_SIZE]]| {
+        let mut buf = [0u8; PAGE_SIZE];
+        for (p, want) in expected.iter().enumerate() {
+            mm.copy_in(as_h, va + (p as u64) * PAGE_SIZE_U64, &mut buf)
+                .unwrap();
+            assert!(buf == *want, "page {p} changed by capture");
+        }
+    };
+
+    let mut lineage = SnapshotLineage::new();
+    let full = SnapshotEngine::capture_snapshot(
+        &input,
+        &store,
+        CaptureOptions::durable_full(JobId::new(1, 40), HostArch::Arm64),
+        &mut lineage,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(full.stats.zero_pages_folded, pages - 6);
+    assert_eq!(full.stats.zero_pages_discarded, pages - 6);
+    check(&expected);
+
+    // Delta path: write into a discarded page and zero a data page next to one.
+    write(1, page_pattern(8, 1), &mut expected);
+    write(3, [0u8; PAGE_SIZE], &mut expected);
+    write(4, page_pattern(8, 4), &mut expected);
+    let delta = SnapshotEngine::capture_snapshot(
+        &input,
+        &store,
+        CaptureOptions::durable_delta(JobId::new(1, 40), HostArch::Arm64),
+        &mut lineage,
+        |_| {},
+    )
+    .unwrap();
+    assert!(delta.stats.zero_pages_folded >= 1);
+    assert!(delta.stats.zero_pages_discarded >= 1);
+    check(&expected);
+
+    mm.destroy_address_space(&reg, as_h).unwrap();
+}
+
+/// `BlobStore` whose first `put` runs a live `pwrite` into `fc`, racing the background commit.
+struct PwriteOnFirstPut {
+    inner: MemoryStore,
+    mm: Arc<MmManager<MockPlatform>>,
+    fc: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>,
+    fired: AtomicBool,
+}
+
+impl BlobStore for PwriteOnFirstPut {
+    fn put(
+        &self,
+        id: &BlobId,
+        data: &[u8],
+    ) -> Result<rvisor_blob::BlobMeta, rvisor_blob::BlobError> {
+        if !self.fired.swap(true, Ordering::AcqRel) {
+            self.mm.write_file(self.fc, 0, b"LIVE DATA").unwrap();
+        }
+        self.inner.put(id, data)
+    }
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        self.inner.get(id)
+    }
+    fn get_range(
+        &self,
+        id: &BlobId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        self.inner.get_range(id, offset, len)
+    }
+    fn head(&self, id: &BlobId) -> Result<Option<rvisor_blob::BlobMeta>, rvisor_blob::BlobError> {
+        self.inner.head(id)
+    }
+    fn delete(
+        &self,
+        id: &BlobId,
+        expected_version: Option<&str>,
+    ) -> Result<bool, rvisor_blob::BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+    fn list(
+        &self,
+        class: Option<rvisor_blob::BlobClass>,
+    ) -> Result<Vec<(BlobId, rvisor_blob::BlobMeta)>, rvisor_blob::BlobError> {
+        self.inner.list(class)
+    }
+}
+
+/// A `pwrite` racing the commit to a clean zero `MAP_PRIVATE` file page reaches the live file
+/// and not the snapshot (issue 347: the capture freezes the page, so the write copies it up).
+#[test]
+fn live_pwrite_to_clean_private_file_page_survives_capture() {
+    let _h = test_host();
+    for discard in [false, true] {
+        let q = QuiescenceDomain::new();
+        let ts = TableSet::new(Arc::clone(&q));
+        let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+        let stw = StopTheWorldCoordinator::new();
+        let mm = Arc::new(
+            MmManager::new(
+                &ts,
+                Arc::new(ExtentPool::new()),
+                MockPlatform::new(),
+                MmConfig::default(),
+            )
+            .unwrap(),
+        );
+        let reg = q.register();
+        let as_h = mm.create_address_space(&reg).unwrap();
+        let fc = mm.create_file_content(&reg).unwrap();
+        mm.write_file(fc, 0, &[0u8; PAGE_SIZE]).unwrap();
+        let va = 0x7200_0000u64;
+        mm.mmap_file(
+            &reg,
+            as_h,
+            va,
+            PAGE_SIZE_U64,
+            rw_prot(),
+            MAP_PRIVATE | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+        let mut buf = [0u8; PAGE_SIZE];
+        mm.copy_in(as_h, va, &mut buf).unwrap();
+
+        let store: Arc<dyn BlobStore> = Arc::new(PwriteOnFirstPut {
+            inner: MemoryStore::new(),
+            mm: Arc::clone(&mm),
+            fc,
+            fired: AtomicBool::new(false),
+        });
+        let input = CaptureInput {
+            tasks: &tasks,
+            stw: &stw,
+            quiescence: &q,
+            clock_rebase: None,
+            mm: Some(&*mm),
+            address_spaces: &[(1, as_h)],
+            file_contents: &[],
+            tables: &[],
+            secrets_provider: None,
+        };
+        let mut options = CaptureOptions::durable_full(JobId::new(1, 41), HostArch::Arm64);
+        options.discard_zero_pages = discard;
+        let snap = SnapshotEngine::capture_snapshot(
+            &input,
+            &store,
+            options,
+            &mut SnapshotLineage::new(),
+            |_| {},
+        )
+        .unwrap();
+        let mut live = [0u8; 9];
+        mm.read_file(fc, 0, &mut live).unwrap();
+        assert_eq!(
+            &live, b"LIVE DATA",
+            "discard_zero_pages={discard}: live file write lost"
+        );
+        assert_eq!(
+            snap.stats.zero_pages_discarded, 0,
+            "file page must not be discarded"
+        );
+        let captured = rvisor_warden_snapshot::ExtentTreeReader::new(
+            Arc::clone(&store),
+            snap.manifest.memory_tree_root.unwrap(),
+        )
+        .read_page_bytes(address_space_object_id(1), va / PAGE_SIZE_U64)
+        .unwrap();
+        assert!(
+            captured.is_none_or(|page| page.iter().all(|&b| b == 0)),
+            "discard_zero_pages={discard}: the snapshot holds the page as it was at the stop"
+        );
+        mm.destroy_address_space(&reg, as_h).unwrap();
     }
 }
 

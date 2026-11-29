@@ -27,6 +27,7 @@ use rvisor_warden_snapshot::{
 use rvisor_worker_pager::{PagerClient, PagerClientBlobStore};
 
 use crate::error::WardenError;
+use crate::fs_mount::FsSnapshotGuard;
 
 /// Connect to a host `PagerDaemon` over its Unix socket (`rvisor-ring` shared-memory
 /// IPC) and wrap the session as a thread-safe [`PagerClientBlobStore`] usable directly
@@ -108,6 +109,7 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) clock_rebase: ClockRebase,
     pub(crate) profile_recorder: Option<Arc<BlobProfileRecorder>>,
     pub(crate) backings: Vec<Arc<SnapshotExtentBacking>>,
+    pub(crate) fs_guard: FsSnapshotGuard,
 }
 
 impl<P: Platform + 'static> LiveSnapshotState<P> {
@@ -162,16 +164,27 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 secrets_provider: None,
             };
             let kick = |task| self.vcpus.kick_task(task);
+            let check = || self.fs_guard.check();
             let Some(end) = end else {
-                let frozen =
-                    SnapshotEngine::prepare_snapshot_stw(&input, options, &lineage_guard, kick)?;
+                let frozen = SnapshotEngine::prepare_snapshot_stw_checked(
+                    &input,
+                    options,
+                    &lineage_guard,
+                    kick,
+                    check,
+                )?;
                 check_live_tasks(frozen.live_tasks_count())?;
                 break 'phase1 (frozen, commit);
             };
             // Ending modes: the world stays stopped through the commit, and the guest is
             // killed before it resumes, so it never runs past the captured point.
-            let (frozen, stopped) =
-                SnapshotEngine::prepare_snapshot_stopped(&input, options, &lineage_guard, kick)?;
+            let (frozen, stopped) = SnapshotEngine::prepare_snapshot_stopped(
+                &input,
+                options,
+                &lineage_guard,
+                kick,
+                check,
+            )?;
             check_live_tasks(frozen.live_tasks_count())?;
             let committed = frozen.commit_to_store(store)?;
             *lineage_guard = committed.lineage.clone();
@@ -450,6 +463,7 @@ mod tests {
                 clock_rebase: ClockRebase::new(),
                 profile_recorder: None,
                 backings: Vec::new(),
+                fs_guard: FsSnapshotGuard::detached(),
             };
 
             let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());

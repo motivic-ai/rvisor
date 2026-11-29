@@ -34,8 +34,8 @@ use rvisor_kernel_table::{
 };
 
 use crate::abi::{
-    Dirent, RENAME_NOREPLACE, S_IFCHR, S_IFDIR, S_IFLNK, S_IFREG, Stat, is_dir, mode_to_dtype,
-    validate_component_name,
+    Dirent, RENAME_EXCHANGE, RENAME_NOREPLACE, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat,
+    is_dir, mode_to_dtype, validate_component_name,
 };
 use crate::name::{FrozenStrTable, hash_name, hash_parent_name, host_to_errno};
 use crate::ops::FileKind;
@@ -663,6 +663,29 @@ impl CreateInodeSpec {
             size: len,
             symlink_target: Some(target),
             evictable: None,
+            explicit_ino: None,
+            content: Handle::INVALID,
+        }
+    }
+
+    /// A `mknod(2)` FIFO, socket or device node: `mode` carries type and permissions.
+    /// Character devices open as the device `rdev` names; FIFOs open a pipe.
+    pub fn special(mode: u32, rdev: u64) -> Self {
+        let file_kind = if mode & S_IFMT == S_IFCHR {
+            FileKind::CHAR_DEV
+        } else {
+            FileKind::UNKNOWN
+        };
+        Self {
+            mode,
+            uid: 0,
+            gid: 0,
+            rdev,
+            file_kind,
+            backend_id: 0,
+            size: 0,
+            symlink_target: None,
+            evictable: Some(false),
             explicit_ino: None,
             content: Handle::INVALID,
         }
@@ -2715,13 +2738,24 @@ impl Filesystem {
         old_trailing_slash: bool,
         new_trailing_slash: bool,
     ) -> Result<(), Errno> {
-        if (flags & !RENAME_NOREPLACE) != 0 {
+        if (flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE)) != 0
+            || flags == RENAME_NOREPLACE | RENAME_EXCHANGE
+            || (flags & RENAME_EXCHANGE != 0 && self.supports_lookup_miss)
+        {
             return Err(Errno::EINVAL);
         }
         validate_component_name(old_name)?;
         validate_component_name(new_name)?;
-        if old_name == b"." || old_name == b".." || new_name == b"." || new_name == b".." {
+        let is_dot = |n: &[u8]| n == b"." || n == b"..";
+        if is_dot(old_name) {
             return Err(Errno::EBUSY);
+        }
+        if is_dot(new_name) {
+            return Err(if flags & RENAME_NOREPLACE != 0 {
+                Errno::EEXIST
+            } else {
+                Errno::EBUSY
+            });
         }
 
         let old_name_hash = hash_name(old_name);
@@ -2879,8 +2913,12 @@ impl Filesystem {
                 (d_ino, src, dst)
             };
 
+            let exchange = flags & RENAME_EXCHANGE != 0;
             if dst_opt.is_some() && (flags & RENAME_NOREPLACE) != 0 {
                 return Err(Errno::EEXIST);
+            }
+            if dst_opt.is_none() && exchange {
+                return Err(Errno::ENOENT);
             }
             if dst_opt == Some(src_h) {
                 if old_trailing_slash || new_trailing_slash {
@@ -2938,6 +2976,22 @@ impl Filesystem {
                 }
             };
 
+            if let (true, Some(dst_guard)) = (exchange, dst_guard.as_ref()) {
+                return self.commit_exchange_locked(
+                    thread,
+                    &mut dir_guard,
+                    None,
+                    dir_inode,
+                    dir_inode,
+                    &src_guard,
+                    dst_guard,
+                    old_key_hash,
+                    new_key_hash,
+                    new_frozen_name,
+                    old_trailing_slash,
+                    new_trailing_slash,
+                );
+            }
             return self.commit_rename_locked(
                 thread,
                 &mut dir_guard,
@@ -3046,8 +3100,12 @@ impl Filesystem {
             (o_ino, n_ino, src, dst)
         };
 
+        let exchange = flags & RENAME_EXCHANGE != 0;
         if dst_opt.is_some() && (flags & RENAME_NOREPLACE) != 0 {
             return Err(Errno::EEXIST);
+        }
+        if dst_opt.is_none() && exchange {
+            return Err(Errno::ENOENT);
         }
 
         // CRITICAL CYCLE CHECK (Hazard A:F4 / O:D2.4):
@@ -3062,7 +3120,12 @@ impl Filesystem {
         if let Some(dst_h) = dst_opt
             && (dst_h == old_dir || self.is_ancestor_under_rename_lock(thread, dst_h, old_dir))
         {
-            return Err(Errno::ENOTEMPTY);
+            // An exchange would move `dst` into its own subtree instead.
+            return Err(if exchange {
+                Errno::EINVAL
+            } else {
+                Errno::ENOTEMPTY
+            });
         }
 
         // Lock `src` under `old_guard`, and optional `dst` under `new_guard`.
@@ -3081,6 +3144,22 @@ impl Filesystem {
             None => None,
         };
 
+        if let (true, Some(dst_guard)) = (exchange, dst_guard.as_ref()) {
+            return self.commit_exchange_locked(
+                thread,
+                &mut old_guard,
+                Some(&mut new_guard),
+                old_dir_inode,
+                new_dir_inode,
+                &src_guard,
+                dst_guard,
+                old_key_hash,
+                new_key_hash,
+                new_frozen_name,
+                old_trailing_slash,
+                new_trailing_slash,
+            );
+        }
         self.commit_rename_locked(
             thread,
             &mut old_guard,
@@ -3389,6 +3468,124 @@ impl Filesystem {
         }
 
         Ok((Some(src_old_name), replaced_dead))
+    }
+
+    /// `RENAME_EXCHANGE`: swap the locked `src` (under `old_guard`) and `dst` (under the new
+    /// directory) in place, names included, so both dentries and their open files survive.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_exchange_locked(
+        &self,
+        thread: &RegisteredThread,
+        old_guard: &mut RowWriteGuard<'_, Dentry>,
+        new_guard_opt: Option<&mut RowWriteGuard<'_, Dentry>>,
+        old_dir_inode: Handle<Inode>,
+        new_dir_inode: Handle<Inode>,
+        src_guard: &RowWriteGuard<'_, Dentry>,
+        dst_guard: &RowWriteGuard<'_, Dentry>,
+        old_key_hash: u64,
+        new_key_hash: u64,
+        new_frozen_name: Handle<FrozenStr>,
+        old_trailing_slash: bool,
+        new_trailing_slash: bool,
+    ) -> Result<RenameCleanup, Errno> {
+        let old_dir = old_guard.handle();
+        let new_dir = new_guard_opt.as_ref().map_or(old_dir, |ng| ng.handle());
+        let (src_h, dst_h) = (src_guard.handle(), dst_guard.handle());
+        if src_guard.read(&self.dir_state).mount_refcount > 0
+            || dst_guard.read(&self.dir_state).mount_refcount > 0
+        {
+            return Err(Errno::EBUSY);
+        }
+        let entry = |h: Handle<Dentry>| {
+            let pin = thread.pin();
+            let cold = self
+                .dentry_cold
+                .get(&pin, &self.dentries, h)
+                .ok_or(Errno::ENOENT)?;
+            let ino = cold.inode.load(Ordering::Acquire);
+            let mode = self.inode_mode_lockfree(&pin, ino).ok_or(Errno::ENOENT)?;
+            Ok::<_, Errno>((
+                ino,
+                cold.name.load(Ordering::Acquire),
+                cold.name_hash.load(Ordering::Acquire),
+                is_dir(mode),
+            ))
+        };
+        let (src_inode, src_name, src_hash, src_is_dir) = entry(src_h)?;
+        let (dst_inode, dst_name, dst_hash, dst_is_dir) = entry(dst_h)?;
+        if (old_trailing_slash && !src_is_dir) || (new_trailing_slash && !dst_is_dir) {
+            return Err(Errno::ENOTDIR);
+        }
+        if src_inode == dst_inode {
+            return Ok((Some(new_frozen_name), None));
+        }
+
+        let seq = |h: Handle<Dentry>| {
+            self.dentry_seq
+                .get_guarded(&self.dentries, h)
+                .expect("locked dentry must exist")
+        };
+        let (src_seq, dst_seq, old_seq) = (seq(src_h), seq(dst_h), seq(old_dir));
+        let new_seq_opt = (new_dir != old_dir).then(|| seq(new_dir));
+        {
+            let _rseq = self.rename_seq.write_begin();
+            let _oseq = old_seq.write_begin();
+            let _nseq = new_seq_opt.map(|s| s.write_begin());
+            let _sseq = src_seq.write_begin();
+            let _dseq = dst_seq.write_begin();
+
+            self.child_hash
+                .remove(&self.dentries, &self.hash_next, old_key_hash, src_h);
+            self.child_hash
+                .remove(&self.dentries, &self.hash_next, new_key_hash, dst_h);
+            if let Some(ng) = new_guard_opt {
+                let mut old_list = old_guard.read(&self.dir_state).children;
+                let mut new_list = ng.read(&self.dir_state).children;
+                let links = (&self.parent_owner, &self.dentries, &self.sibling_links);
+                old_list.remove_container(old_guard, links.0, links.1, links.2, src_h);
+                new_list.remove_container(ng, links.0, links.1, links.2, dst_h);
+                old_list.push_back_container(old_guard, links.0, links.1, links.2, dst_h);
+                new_list.push_back_container(ng, links.0, links.1, links.2, src_h);
+                old_guard.write(&self.dir_state).children = old_list;
+                ng.write(&self.dir_state).children = new_list;
+            }
+            for (h, parent, name, hash) in [
+                (src_h, new_dir, dst_name, dst_hash),
+                (dst_h, old_dir, src_name, src_hash),
+            ] {
+                let cold = self
+                    .dentry_cold
+                    .get_guarded(&self.dentries, h)
+                    .expect("locked dentry cold must exist");
+                cold.parent.store(parent, Ordering::Relaxed);
+                cold.name.store(name, Ordering::Relaxed);
+                cold.name_hash.store(hash, Ordering::Relaxed);
+            }
+            self.child_hash
+                .insert(&self.dentries, &self.hash_next, new_key_hash, src_h);
+            self.child_hash
+                .insert(&self.dentries, &self.hash_next, old_key_hash, dst_h);
+        }
+
+        let now = host().realtime_nanos();
+        for ino in [src_inode, dst_inode] {
+            let _ = self.update_inode_meta(ino, |m| m.ctime_ns = now);
+        }
+        // A directory moving between parents takes its `..` link with it.
+        let delta = i64::from(dst_is_dir) - i64::from(src_is_dir);
+        let dirs = if old_dir == new_dir {
+            vec![(old_dir_inode, 0)]
+        } else {
+            vec![(old_dir_inode, delta), (new_dir_inode, -delta)]
+        };
+        for (ino, d) in dirs {
+            let _ = self.update_inode_meta(ino, |m| {
+                m.nlink = m.nlink.saturating_add_signed(d as i32);
+                m.mtime_ns = now;
+                m.ctime_ns = now;
+            });
+        }
+        Ok((Some(new_frozen_name), None))
     }
 
     /// Returns `true` if `ancestor` is a strict ancestor of `node` (called while holding

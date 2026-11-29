@@ -31,6 +31,7 @@ use rvisor_warden_snapshot::{
 
 use crate::cli::ControlSocketArgs;
 use crate::error::{WardenError, warden_error_codes};
+use crate::fs_mount::SandboxFsConfig;
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
     LiveSnapshotter, RunningSandbox, SandboxCompletion, ensure_host_initialized, monotonic_nanos,
@@ -115,7 +116,9 @@ impl Drop for ControlCleanupGuard {
 /// Run `rvisor-warden` in standard control-socket mode using the host's native
 /// guest platform backend.
 pub fn run_control_socket(args: &ControlSocketArgs) -> Result<ControlRunOutcome, WardenError> {
-    run_control_socket_with_launcher(args, RunningSandbox::launch_native)
+    run_control_socket_with_fs_launcher(args, |boot, fs| {
+        RunningSandbox::launch_with_fs(args.platform, boot, fs)
+    })
 }
 
 /// Run `rvisor-warden` in control-socket mode with an injectable sandbox launcher
@@ -126,6 +129,18 @@ pub fn run_control_socket_with_launcher<F>(
 ) -> Result<ControlRunOutcome, WardenError>
 where
     F: FnMut(ResolvedColdBoot) -> Result<RunningSandbox, WardenError>,
+{
+    run_control_socket_with_fs_launcher(args, |boot, _fs| launcher(boot))
+}
+
+/// [`run_control_socket_with_launcher`] whose launcher also receives the job's
+/// [`SandboxFsConfig`] (root source and `/run/rvisor` identity).
+pub fn run_control_socket_with_fs_launcher<F>(
+    args: &ControlSocketArgs,
+    mut launcher: F,
+) -> Result<ControlRunOutcome, WardenError>
+where
+    F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
     // Rule: Bind the listening Unix control socket BEFORE booting any guest.
     // The warden NEVER connects out; the worker connects to it.
@@ -456,11 +471,11 @@ fn start_sandbox_from_blob_dir<F>(
     launcher: &mut F,
 ) -> Result<RunningSandbox, WardenError>
 where
-    F: FnMut(ResolvedColdBoot) -> Result<RunningSandbox, WardenError>,
+    F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
     let store = LocalDirStore::open(blob_dir)?;
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
-    launcher(boot)
+    launcher(boot, SandboxFsConfig::for_job(req.job_id))
 }
 
 /// Identity of the started sandbox, stamped on its [`ExitRecord`].
