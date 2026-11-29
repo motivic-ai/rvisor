@@ -342,6 +342,8 @@ struct CachedBlobEntry {
     presence: PresenceRecord,
     committed_bytes: u64,
     last_access: u64,
+    /// The tick the entry was made at: another value means another file.
+    generation: u64,
     /// Per-blob lock serializing `.pres` atomic writes across concurrent fetch units of the same blob.
     persist_lock: Arc<Mutex<()>>,
 }
@@ -717,6 +719,7 @@ struct FastHitInfo {
     unit_range: Option<(u32, u32)>,
     all_present: bool,
     path: PathBuf,
+    generation: u64,
 }
 
 /// Host sparse blob cache with trustless range verification, in-flight fetch deduplication,
@@ -913,9 +916,16 @@ impl PagerCache {
                 if let Some(entry) = guard.entries.get_mut(&blob_id) {
                     entry.last_access = tick;
                 }
-                // Opened under the lock, so the descriptor is the file just charged even if
-                // another session unpins and an eviction replaces it right after.
-                let (file, locked) = open_shared(&hit.path)?;
+                drop(guard);
+                // Opened outside the lock; the same generation afterwards proves the descriptor
+                // is the file just charged, and a replaced one is resolved again.
+                let opened = open_shared(&hit.path);
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.entries.get(&blob_id).map(|e| e.generation) != Some(hit.generation) {
+                    drop(guard);
+                    return self.resolve_internal(pin_for, blob_id, offset, len);
+                }
+                let (file, locked) = opened?;
                 if !locked {
                     guard.note_unlocked(pin_for, blob_id);
                 }
@@ -1505,6 +1515,7 @@ impl PagerCache {
                 presence,
                 committed_bytes: 0,
                 last_access: tick,
+                generation: tick,
                 persist_lock: Arc::new(Mutex::new(())),
             },
         );
@@ -1755,6 +1766,7 @@ impl PagerCache {
                     presence,
                     committed_bytes: 0,
                     last_access: tick,
+                    generation: tick,
                     persist_lock: Arc::new(Mutex::new(())),
                 });
             }
@@ -1934,6 +1946,7 @@ fn check_fast_hit(
         unit_range,
         all_present,
         path: entry.path.clone(),
+        generation: entry.generation,
     }))
 }
 
@@ -2062,6 +2075,7 @@ fn recover_from_disk(
                     presence: final_pres,
                     committed_bytes: committed,
                     last_access: tick,
+                    generation: tick,
                     persist_lock: Arc::new(Mutex::new(())),
                 },
             );
