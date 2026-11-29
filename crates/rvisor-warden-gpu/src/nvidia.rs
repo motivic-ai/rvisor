@@ -44,6 +44,7 @@ use crate::pinned::PinId;
 mod controls;
 mod rm_alloc;
 mod staged;
+mod uvm;
 
 // ---------------------------------------------------------------------------
 // NVIDIA ioctl command numbers & constants (public Linux open-gpu ABI values)
@@ -1122,6 +1123,10 @@ const fn is_safe_uvm_simple(cmd: u32) -> bool {
     matches!(
         cmd,
         c::UVM_PAGEABLE_MEM_ACCESS
+            | c::UVM_CREATE_RANGE_GROUP
+            | c::UVM_SET_RANGE_GROUP
+            | c::UVM_MIGRATE_RANGE_GROUP
+            | c::UVM_CREATE_EXTERNAL_RANGE
             | c::UVM_VALIDATE_VA_RANGE
             | c::UVM_FREE
             | c::UVM_UNSET_PREFERRED_LOCATION

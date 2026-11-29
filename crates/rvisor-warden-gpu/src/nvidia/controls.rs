@@ -490,9 +490,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             out[..LIST].copy_from_slice(&guest[..LIST]);
             if out.len() > LIST {
                 let failed = u32_at(out, LIST);
-                let v = self
-                    .find_by_host_gpu_id(failed)
-                    .map_or(INVALID_ID, |g| g.virtual_gpu_id);
+                // 0 (none) stays; an assigned GPU shows its virtual id, any other the invalid id.
+                let v = match self.find_by_host_gpu_id(failed) {
+                    Some(g) => g.virtual_gpu_id,
+                    None if failed == 0 => 0,
+                    None => INVALID_ID,
+                };
                 put_u32(out, LIST, v);
             }
             Ok(0)
