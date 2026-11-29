@@ -81,3 +81,7 @@ pool_stats: hits=85 misses=0 total_prestarted=93
 - Full guest manifest restore / clone fault-in cost inside the complete `rvisor-warden` runtime (this crate-level benchmark isolates worker process spawn, Unix control-socket bind/connect, and `WardenControlServer` `StartColdBoot -> Ready` RPC cost; a larger warden binary with host/KVM initialization will show an even larger absolute spawn cost).
 - Bare-metal Linux and native `arm64` Linux `fork`/`exec` scaling (measurements above ran on `x86_64` Linux `6.18.58.1` inside WSL2).
 - End-to-end guest comparison against `runsc` (belongs to the end-to-end suite in `rvisor-bench`).
+
+## Spawn-from-manifest to Ready through the worker
+
+The benchmark lives in `rvisor-warden`, which owns the warden binary it drives. Command, raw output and decision are in `crates/rvisor-warden/BENCHMARKS.md`, section "Spawn-to-Ready through `rvisor-worker`".

@@ -17,8 +17,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rvisor_protocol::{
-    ExitRecord, FrameHeader, WardenControlMessage, WardenStartColdBoot, WardenStatus,
-    WardenTerminate,
+    ExitRecord, FrameHeader, WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted,
+    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
 };
 
 use crate::error::{ControlError, FrameError, error_codes};
@@ -64,6 +64,14 @@ pub enum ControlCommand {
     StartColdBoot(WardenStartColdBoot),
     /// Terminate the sandbox (SIGTERM, followed by hard kill after `grace_ms`).
     Terminate(WardenTerminate),
+    /// Restore or clone the sandbox from a snapshot manifest and lease fence.
+    StartFromManifest(WardenStartFromManifest),
+    /// Take a live snapshot; answer with [`ControlHandle::notify_snapshot_result`].
+    Snapshot {
+        request: WardenSnapshot,
+        client_id: u64,
+        correlation_id: u64,
+    },
 }
 
 /// Cloneable handle for reporting warden lifecycle transitions from any runtime thread.
@@ -164,6 +172,29 @@ impl ControlHandle {
             let _ = entry.conn.send_frame(&frame);
         }
 
+        Ok(())
+    }
+
+    /// Answer a [`ControlCommand::Snapshot`] on the client connection that asked for it
+    /// (a no-op if that client has disconnected).
+    pub fn notify_snapshot_result(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+        result: Result<WardenSnapshotCommitted, (i32, String)>,
+    ) -> Result<(), ControlError> {
+        let msg = match result {
+            Ok(committed) => WardenControlMessage::SnapshotCommitted(committed),
+            Err((code, message)) => WardenControlMessage::Error { code, message },
+        };
+        let frame = msg.encode_frame(correlation_id)?;
+        let conn = {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.clients.get(&client_id).map(|e| Arc::clone(&e.conn))
+        };
+        if let Some(conn) = conn {
+            let _ = conn.send_frame(&frame);
+        }
         Ok(())
     }
 
@@ -366,6 +397,17 @@ impl WardenControlServer {
     /// to all currently connected clients.
     pub fn notify_exited(&self, record: ExitRecord) -> Result<(), ControlError> {
         self.handle().notify_exited(record)
+    }
+
+    /// Answer a [`ControlCommand::Snapshot`] on the client connection that asked for it.
+    pub fn notify_snapshot_result(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+        result: Result<WardenSnapshotCommitted, (i32, String)>,
+    ) -> Result<(), ControlError> {
+        self.handle()
+            .notify_snapshot_result(client_id, correlation_id, result)
     }
 
     /// Stop accepting new clients, close active client connections, join all
@@ -762,35 +804,38 @@ fn handle_client_message(
             }
             true
         }
-        WardenControlMessage::StartColdBoot(start) => {
+        WardenControlMessage::StartColdBoot(start) => begin_start(
+            client_id,
+            corr_id,
+            start.lease_deadline_ms,
+            ControlCommand::StartColdBoot(start),
+            conn,
+            shared,
+        ),
+        WardenControlMessage::StartFromManifest(start) => begin_start(
+            client_id,
+            corr_id,
+            start.lease_deadline_ms,
+            ControlCommand::StartFromManifest(start),
+            conn,
+            shared,
+        ),
+        WardenControlMessage::Snapshot(request) => {
             let err_msg: Option<&'static str> = {
-                let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                let state = &mut *guard;
-                match state.lifecycle {
-                    LifecycleState::Idle => {
-                        if let Some(tx) = state.cmd_tx.as_ref() {
-                            let fence = LeaseFence::from_start(&start);
-                            state.lifecycle = LifecycleState::Starting {
-                                start_client_id: client_id,
-                                start_correlation_id: corr_id,
-                            };
-                            state.lease_fence = Some(fence);
-
-                            if tx.send(ControlCommand::StartColdBoot(start)).is_err() {
-                                state.lifecycle = LifecycleState::Idle;
-                                state.lease_fence = None;
-                                Some("warden runtime command receiver closed")
-                            } else {
-                                None
-                            }
-                        } else {
-                            Some("warden control server is shutting down")
-                        }
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                match (state.lifecycle, state.cmd_tx.as_ref()) {
+                    (LifecycleState::Running, Some(tx)) => tx
+                        .send(ControlCommand::Snapshot {
+                            request,
+                            client_id,
+                            correlation_id: corr_id,
+                        })
+                        .err()
+                        .map(|_| "warden runtime command receiver closed"),
+                    (LifecycleState::Running, None) => {
+                        Some("warden control server is shutting down")
                     }
-                    LifecycleState::Starting { .. } | LifecycleState::Running => {
-                        Some("warden already started")
-                    }
-                    LifecycleState::Exited { .. } => Some("warden already exited"),
+                    _ => Some("snapshot requires a running sandbox"),
                 }
             };
             match err_msg {
@@ -883,6 +928,7 @@ fn handle_client_message(
         }
         WardenControlMessage::HelloAck { .. }
         | WardenControlMessage::RenewLeaseAck
+        | WardenControlMessage::SnapshotCommitted(_)
         | WardenControlMessage::Ready
         | WardenControlMessage::Status(_)
         | WardenControlMessage::Exited(_)
@@ -892,6 +938,52 @@ fn handle_client_message(
                 error_codes::UNEXPECTED_MESSAGE,
                 "unexpected server-only control message from client",
             )
+            .is_ok(),
+    }
+}
+
+/// Move an `Idle` warden to `Starting` and hand `command` to the runtime.
+fn begin_start(
+    client_id: u64,
+    corr_id: u64,
+    lease_deadline_ms: u64,
+    command: ControlCommand,
+    conn: &ClientConn,
+    shared: &Shared,
+) -> bool {
+    let err_msg: Option<&'static str> = {
+        let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
+        match state.lifecycle {
+            LifecycleState::Idle => {
+                if let Some(tx) = state.cmd_tx.as_ref() {
+                    state.lifecycle = LifecycleState::Starting {
+                        start_client_id: client_id,
+                        start_correlation_id: corr_id,
+                    };
+                    state.lease_fence = Some(LeaseFence::from_duration_ms(lease_deadline_ms));
+
+                    if tx.send(command).is_err() {
+                        state.lifecycle = LifecycleState::Idle;
+                        state.lease_fence = None;
+                        Some("warden runtime command receiver closed")
+                    } else {
+                        None
+                    }
+                } else {
+                    Some("warden control server is shutting down")
+                }
+            }
+            LifecycleState::Starting { .. } | LifecycleState::Running => {
+                Some("warden already started")
+            }
+            LifecycleState::Exited { .. } => Some("warden already exited"),
+        }
+    };
+    match err_msg {
+        None => true,
+        Some(msg) => conn
+            .send_error(corr_id, error_codes::INVALID_STATE, msg)
             .is_ok(),
     }
 }
