@@ -615,7 +615,7 @@ fn k5_vvar_clone_generation_and_odd_seqlock_torn_read_prevention() {
         updater
             .calibrate(mono, mono + 777, 1_000 + k, 100_000_000)
             .expect("stress calibrate");
-        if k % 50 == 0 {
+        if k.is_multiple_of(50) {
             updater.bump_clone_generation();
         }
         k += 1;
