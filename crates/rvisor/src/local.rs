@@ -19,10 +19,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
 use rvisor_sdk::{
-    Client, ClientConfig, CreateSandboxRequest, ExecRequest, ForkRequest, JobTier, JsonObject,
-    JsonValue, PreemptionOutcome, SnapshotMode, SnapshotRequest, TerminateOutcome, WaitOptions,
-    generate_request_id,
+    Client, ClientConfig, CreateSandboxRequest, Digest, ExecRequest, ForkRequest, JobTier,
+    JsonObject, JsonValue, PreemptionOutcome, SnapshotMode, SnapshotRequest, TerminateOutcome,
+    WaitOptions, generate_request_id,
 };
 
 use crate::sim::{SimConfig, SimServer};
@@ -57,7 +58,7 @@ impl LocalMode {
 /// Worker implementation to use in `--mode real`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum WorkerKind {
-    /// Full `rvisor-worker` paired with `rvisor-warden`.
+    /// Full `rvisor-worker` paired with `rvisor-warden` (`--worker real`).
     #[default]
     Warden,
     /// Protocol-only `rvisor-bench null-worker`.
@@ -70,7 +71,7 @@ impl WorkerKind {
             "warden" | "real" => Ok(Self::Warden),
             "null" => Ok(Self::Null),
             other => Err(format!(
-                "invalid --worker `{other}`: expected `warden` or `null`"
+                "invalid --worker `{other}`: expected `real` (alias `warden`) or `null`"
             )),
         }
     }
@@ -111,6 +112,7 @@ pub struct LocalUpOptions {
     pub env_file: Option<PathBuf>,
     pub addr_file: Option<PathBuf>,
     pub bin_dir: Option<PathBuf>,
+    pub fixtures_dir: Option<PathBuf>,
     pub strict_g1: bool,
     pub api_key: Option<String>,
     pub startup_timeout: Duration,
@@ -129,6 +131,7 @@ impl Default for LocalUpOptions {
             env_file: None,
             addr_file: None,
             bin_dir: None,
+            fixtures_dir: None,
             strict_g1: false,
             api_key: None,
             startup_timeout: Duration::from_secs(10),
@@ -163,7 +166,8 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// RAII child process guard that explicitly kills and reaps its tracked child PID on [`Drop`].
+/// RAII child process guard. On Unix the child leads its own process group, and [`Drop`]
+/// kills that group (so a worker's wardens go with it) before reaping the tracked PID.
 pub struct ChildGuard {
     label: String,
     child: Option<Child>,
@@ -174,6 +178,8 @@ pub struct ChildGuard {
 impl ChildGuard {
     pub fn spawn(cmd: &mut Command, label: impl Into<String>) -> Result<Self, String> {
         let label = label.into();
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(cmd, 0);
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -230,6 +236,12 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", child.id())])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -372,6 +384,7 @@ pub struct LocalStack {
     api_url: String,
     data_addr: Option<SocketAddr>,
     data_url: Option<String>,
+    guest: Option<LocalGuest>,
     backend: EffectiveBackend,
     strict_g1: bool,
     state_dir: PathBuf,
@@ -421,6 +434,7 @@ impl LocalStack {
                     api_url: format!("http://{}", real_parts.api_addr),
                     data_addr: None,
                     data_url: None,
+                    guest: real_parts.guest,
                     backend: real_parts.backend,
                     strict_g1: opts.strict_g1,
                     state_dir,
@@ -463,6 +477,9 @@ impl LocalStack {
             if let Some(ref data_url) = stack.data_url {
                 content.push_str(&format!("RVISOR_DATA_URL={data_url}\n"));
             }
+            if let Some(ref guest) = stack.guest {
+                content.push_str(&guest.env_lines());
+            }
             write_file_atomic(env_file, &content)?;
         }
 
@@ -489,6 +506,11 @@ impl LocalStack {
 
     pub fn backend(&self) -> EffectiveBackend {
         self.backend
+    }
+
+    /// Cold-boot guest seeded into the worker blob dir (`--worker real` only).
+    pub fn guest(&self) -> Option<&LocalGuest> {
+        self.guest.as_ref()
     }
 
     pub fn strict_g1(&self) -> bool {
@@ -526,6 +548,9 @@ impl LocalStack {
         println!("RVISOR_API_URL={}", self.api_url);
         if let Some(ref data_url) = self.data_url {
             println!("RVISOR_DATA_URL={data_url}");
+        }
+        if let Some(ref guest) = self.guest {
+            print!("{}", guest.env_lines());
         }
         let _ = io::Write::flush(&mut io::stdout());
     }
@@ -625,6 +650,7 @@ impl LocalStack {
             api_url,
             data_addr: None,
             data_url: None,
+            guest: None,
             backend: EffectiveBackend::Sim,
             strict_g1: opts.strict_g1,
             state_dir,
@@ -647,6 +673,7 @@ impl LocalStack {
             api_url: format!("http://{}", parts.api_addr),
             data_addr: None,
             data_url: None,
+            guest: parts.guest,
             backend: parts.backend,
             strict_g1: opts.strict_g1,
             state_dir,
@@ -676,6 +703,114 @@ struct RealParts {
     backend: EffectiveBackend,
     children: Vec<ChildGuard>,
     docker_cid: Option<DockerCidGuard>,
+    guest: Option<LocalGuest>,
+}
+
+/// Guest fixture seeded as a cold-boot spec into the local worker's blob dir.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalGuest {
+    pub name: String,
+    pub spec_digest: Digest,
+    pub image_digest: Digest,
+}
+
+impl LocalGuest {
+    fn env_lines(&self) -> String {
+        format!(
+            "RVISOR_SPEC_DIGEST={}\nRVISOR_IMAGE_DIGEST={}\n",
+            hex_encode(&self.spec_digest),
+            hex_encode(&self.image_digest)
+        )
+    }
+}
+
+/// Fixture booted by `--worker real` creates (built by `cargo xtask fixtures`).
+pub const DEFAULT_GUEST: &str = "spinloop";
+
+#[cfg(target_arch = "aarch64")]
+const FIXTURE_ARCH: (&str, &str) = ("RVISOR_FIXTURES_DIR", "aarch64-linux-musl");
+#[cfg(not(target_arch = "aarch64"))]
+const FIXTURE_ARCH: (&str, &str) = ("RVISOR_X86_64_FIXTURES_DIR", "x86_64-linux-musl");
+
+fn find_fixtures_dir(explicit: Option<&Path>, worker_bin: &Path) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit {
+        return Ok(dir.to_path_buf());
+    }
+    let (env_var, subdir) = FIXTURE_ARCH;
+    let candidates = env::var_os(env_var)
+        .map(PathBuf::from)
+        .into_iter()
+        // `<target>/<profile>/rvisor-worker` -> `<target>/fixtures/<arch>`.
+        .chain(
+            worker_bin
+                .parent()
+                .and_then(Path::parent)
+                .map(|t| t.join("fixtures").join(subdir)),
+        )
+        .chain(find_workspace_root().map(|r| r.join("target").join("fixtures").join(subdir)));
+    let mut tried = Vec::new();
+    for dir in candidates {
+        if dir.join(DEFAULT_GUEST).is_file() {
+            return Ok(dir);
+        }
+        tried.push(dir.display().to_string());
+    }
+    Err(format!(
+        "missing musl gate fixture `{DEFAULT_GUEST}` (run `cargo xtask fixtures` or pass `--fixtures-dir`; tried {})",
+        tried.join(", ")
+    ))
+}
+
+/// Store every fixture in `fixtures_dir` plus its `ColdBootSpec` into `blob_dir`.
+fn seed_fixture_blobs(blob_dir: &Path, fixtures_dir: &Path) -> Result<LocalGuest, String> {
+    let store = LocalDirStore::open(blob_dir)
+        .map_err(|e| format!("failed to open blob dir `{}`: {e}", blob_dir.display()))?;
+    let mut paths: Vec<PathBuf> = fs::read_dir(fixtures_dir)
+        .map_err(|e| format!("failed to read `{}`: {e}", fixtures_dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    paths.sort();
+    let mut default = None;
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        let bytes =
+            fs::read(&path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        let (image, _) = store
+            .put_data(&bytes)
+            .map_err(|e| format!("failed to store `{name}`: {e}"))?;
+        let spec = ColdBootSpec {
+            image,
+            argv: vec![name.clone()],
+            env: Vec::new(),
+        };
+        let (spec_id, _) = store
+            .put_cold_boot_spec(&spec)
+            .map_err(|e| format!("failed to store `{name}` cold-boot spec: {e}"))?;
+        let guest = LocalGuest {
+            name,
+            spec_digest: spec_id.digest,
+            image_digest: image.digest,
+        };
+        eprintln!(
+            "[rvisor local] seeded guest `{}` spec_digest={} image_digest={}",
+            guest.name,
+            hex_encode(&guest.spec_digest),
+            hex_encode(&guest.image_digest)
+        );
+        if guest.name == DEFAULT_GUEST {
+            default = Some(guest);
+        }
+    }
+    default.ok_or_else(|| {
+        format!(
+            "fixture `{DEFAULT_GUEST}` missing from `{}`",
+            fixtures_dir.display()
+        )
+    })
 }
 
 fn start_real_components(
@@ -702,12 +837,14 @@ fn start_real_components(
             opts.startup_timeout,
             opts.api_key.as_deref(),
             shutdown,
+            false,
         )?;
         return Ok(RealParts {
             api_addr: spec.api_addr,
             backend: EffectiveBackend::RealMacosDocker,
             children: vec![child],
             docker_cid: Some(docker_cid),
+            guest: None,
         });
     }
 
@@ -738,12 +875,14 @@ fn start_real_components(
             opts.startup_timeout,
             opts.api_key.as_deref(),
             shutdown,
+            false,
         )?;
         return Ok(RealParts {
             api_addr,
             backend: EffectiveBackend::RealLocalStack,
             children: vec![child],
             docker_cid: None,
+            guest: None,
         });
     }
 
@@ -782,6 +921,14 @@ fn start_real_components(
     for d in [&sched_state, &api_state, &blob_dir, &journal_dir] {
         fs::create_dir_all(d).map_err(|e| format!("failed to create `{}`: {e}", d.display()))?;
     }
+
+    let guest = match &worker_bins {
+        WorkerBins::Warden { worker_bin, .. } => {
+            let dir = find_fixtures_dir(opts.fixtures_dir.as_deref(), worker_bin)?;
+            Some(seed_fixture_blobs(&blob_dir, &dir)?)
+        }
+        WorkerBins::Null { .. } => None,
+    };
 
     let sched_addr_file = state_dir.join("sched.addr");
     let api_addr_file = state_dir.join("api.addr");
@@ -865,6 +1012,7 @@ fn start_real_components(
         opts.startup_timeout,
         opts.api_key.as_deref(),
         shutdown,
+        guest.is_some(),
     )?;
 
     Ok(RealParts {
@@ -872,6 +1020,7 @@ fn start_real_components(
         backend: EffectiveBackend::RealDirect,
         children: vec![sched_child, api_child, worker_child],
         docker_cid: None,
+        guest,
     })
 }
 
@@ -1042,6 +1191,7 @@ fn wait_for_health(
     timeout: Duration,
     api_key: Option<&str>,
     shutdown: Option<&AtomicBool>,
+    need_worker: bool,
 ) -> Result<(), String> {
     let mut cfg = ClientConfig::new(format!("http://{api_addr}"))
         .with_connect_timeout(Duration::from_millis(300))
@@ -1073,13 +1223,19 @@ fn wait_for_health(
         }
         if let Ok(health) = client.health()
             && health.is_ok()
+            && (!need_worker || client.list_workers().is_ok_and(|w| !w.is_empty()))
         {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(10));
     }
     Err(format!(
-        "API at http://{api_addr}/healthz did not become healthy within {timeout:?}"
+        "API at http://{api_addr}/healthz did not become healthy{} within {timeout:?}",
+        if need_worker {
+            " with a joined worker"
+        } else {
+            ""
+        }
     ))
 }
 
@@ -1192,6 +1348,10 @@ pub struct SmokeReport {
     pub exit_code: i32,
     pub exit_count: u64,
     pub m2_m3_status: String,
+    pub guest: Option<String>,
+    pub create_to_ready_us: Option<u64>,
+    pub terminate_to_exit_us: Option<u64>,
+    pub sigterm_retried: bool,
     pub elapsed_ms: u64,
 }
 
@@ -1222,10 +1382,30 @@ impl SmokeReport {
             "m2_m3_status".into(),
             JsonValue::from(self.m2_m3_status.as_str()),
         );
+        if let Some(ref guest) = self.guest {
+            obj.insert("guest".into(), JsonValue::from(guest.as_str()));
+        }
+        if let Some(us) = self.create_to_ready_us {
+            obj.insert("create_to_ready_us".into(), JsonValue::from(us));
+        }
+        if let Some(us) = self.terminate_to_exit_us {
+            obj.insert("terminate_to_exit_us".into(), JsonValue::from(us));
+        }
+        obj.insert(
+            "sigterm_retried".into(),
+            JsonValue::Bool(self.sigterm_retried),
+        );
         obj.insert("elapsed_ms".into(), JsonValue::from(self.elapsed_ms));
         JsonValue::Object(obj)
     }
 }
+
+/// Warden `Ready` precedes the guest's own `rt_sigaction(SIGTERM)`, so wait before terminating.
+/// Issue #338 tracks a guest-driven ready signal to replace both settles.
+pub const GUEST_SIGTERM_SETTLE: Duration = Duration::from_millis(250);
+pub const GUEST_SIGTERM_RETRY_SETTLE: Duration = Duration::from_secs(1);
+/// `128 + SIGTERM`: the guest died by the default action before installing its handler.
+pub const SIGTERM_DEFAULT_EXIT: i32 = 143;
 
 /// Run an end-to-end smoke suite against a fresh ephemeral local stack and cleanly tear it down.
 pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
@@ -1262,16 +1442,24 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
         ));
     }
 
-    // 2. Create + idempotent retry.
+    // 2. Create + idempotent retry. A seeded real guest is created with `wait_ready`.
     let req_id = generate_request_id();
-    let create_req = CreateSandboxRequest::new()
+    let mut create_req = CreateSandboxRequest::new()
         .with_request_id(req_id)
         .with_image("rvisor/smoke")
         .with_tier(JobTier::OnDemand)
         .with_preemption_outcome(PreemptionOutcome::Move);
+    if let Some(guest) = stack.guest() {
+        create_req = create_req
+            .with_spec_digest(guest.spec_digest)
+            .with_image_digest(guest.image_digest)
+            .with_wait_ready(true);
+    }
+    let create_start = Instant::now();
     let created = client
         .create_sandbox(&create_req)
         .map_err(|e| format!("create failed: {e}"))?;
+    let create_to_ready = create_start.elapsed();
     let retry = client
         .create_sandbox(&create_req)
         .map_err(|e| format!("idempotent create retry failed: {e}"))?;
@@ -1289,6 +1477,12 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
         .map_err(|e| format!("get_sandbox failed: {e}"))?;
     if fetched.job_id != created.job_id {
         return Err("get_sandbox returned mismatched job_id".into());
+    }
+    if stack.guest().is_some() && fetched.state != "running" {
+        return Err(format!(
+            "expected real guest to be running after wait_ready create, got state `{}`",
+            fetched.state
+        ));
     }
     let listed = client
         .list_sandboxes()
@@ -1353,20 +1547,42 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
     };
 
     // 5. Terminate + verify exact-once exit (exit_code=0, exit_count=1).
-    let term = client
-        .terminate_sandbox(created.job_id, Some(5000))
-        .map_err(|e| format!("terminate failed: {e}"))?;
-    let exited = client
-        .wait_for_exit(
-            created.job_id,
-            WaitOptions::new()
-                .with_poll_interval(Duration::from_millis(25))
-                .with_timeout(Duration::from_secs(10)),
-        )
-        .map_err(|e| format!("wait_for_exit failed: {e}"))?;
-    let exit = exited
-        .exit
-        .ok_or_else(|| "sandbox reported exited without exit record".to_owned())?;
+    let sigterm = |job_id, settle| -> Result<_, String> {
+        if stack.guest().is_some() {
+            thread::sleep(settle);
+        }
+        let term_start = Instant::now();
+        let term = client
+            .terminate_sandbox(job_id, Some(5000))
+            .map_err(|e| format!("terminate failed: {e}"))?;
+        let exited = client
+            .wait_for_exit(
+                job_id,
+                WaitOptions::new()
+                    .with_poll_interval(Duration::from_millis(5))
+                    .with_timeout(Duration::from_secs(10)),
+            )
+            .map_err(|e| format!("wait_for_exit failed: {e}"))?;
+        let exit = exited
+            .exit
+            .ok_or_else(|| "sandbox reported exited without exit record".to_owned())?;
+        Ok((term, exit, term_start.elapsed()))
+    };
+    let mut job_id = created.job_id;
+    let (mut term, mut exit, mut terminate_to_exit) = sigterm(job_id, GUEST_SIGTERM_SETTLE)?;
+    let sigterm_retried = stack.guest().is_some() && exit.exit_code == SIGTERM_DEFAULT_EXIT;
+    if sigterm_retried {
+        eprintln!(
+            "[rvisor local smoke] guest {} exited {SIGTERM_DEFAULT_EXIT}: SIGTERM beat its handler; retrying once with a fresh guest",
+            created.id_string()
+        );
+        let retry_req = create_req.clone().with_request_id(generate_request_id());
+        job_id = client
+            .create_sandbox(&retry_req)
+            .map_err(|e| format!("retry create failed: {e}"))?
+            .job_id;
+        (term, exit, terminate_to_exit) = sigterm(job_id, GUEST_SIGTERM_RETRY_SETTLE)?;
+    }
     if exit.exit_code != 0 || exit.exit_count != 1 {
         return Err(format!(
             "expected exit_code=0 and exit_count=1, got exit_code={} exit_count={}",
@@ -1376,7 +1592,7 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
 
     // Second terminate should report already_exited and preserve exit_count=1.
     let term2 = client
-        .terminate_sandbox(created.job_id, None)
+        .terminate_sandbox(job_id, None)
         .map_err(|e| format!("second terminate failed: {e}"))?;
     if term2.status != TerminateOutcome::AlreadyExited {
         return Err(format!(
@@ -1389,13 +1605,17 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
         backend: stack.backend(),
         strict_g1: stack.strict_g1(),
         api_url: stack.api_url().to_owned(),
-        job_id: created.id_string(),
+        job_id: rvisor_sdk::format_job_id(job_id),
         idempotent_retry_matched: true,
         workers_count: workers.len(),
         terminate_status: term.status.as_str().to_owned(),
         exit_code: exit.exit_code,
         exit_count: exit.exit_count,
         m2_m3_status,
+        guest: stack.guest().map(|g| g.name.clone()),
+        create_to_ready_us: stack.guest().map(|_| create_to_ready.as_micros() as u64),
+        terminate_to_exit_us: stack.guest().map(|_| terminate_to_exit.as_micros() as u64),
+        sigterm_retried,
         elapsed_ms: start.elapsed().as_millis() as u64,
     })
 }

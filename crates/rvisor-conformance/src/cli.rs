@@ -11,7 +11,10 @@ use crate::builder::{BuildConfig, BuildStatus, build_suite, format_duration_ms};
 use crate::catalog::{Catalog, Category, Preset, Tier};
 use crate::elf::{Arch, verify_static_elf};
 use crate::matrix::{ComparisonMatrix, HostMetadata, MatrixDiff, PassMatrix, RunnerColumn};
-use crate::runner::{RunConfig, RunnerKind, WardenMode, run_suite, validate_runner};
+use crate::runner::{
+    RunConfig, RunnerKind, WardenMode, resolve_rvisor_platform, run_suite, validate_runner,
+};
+use crate::triage::{TriageConfig, run_triage};
 
 /// Execute `rvisor-conformance` CLI arguments (excluding argv[0]).
 pub fn run_cli(args: &[String]) -> Result<(), String> {
@@ -27,12 +30,13 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         "compare" => cmd_compare(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
+        "triage" => cmd_triage(&args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
         }
         other => Err(format!(
-            "unknown subcommand `{other}` (expected `catalog`, `presets`, `build`, `run`, `compare`, `diff`, or `verify`)"
+            "unknown subcommand `{other}` (expected `catalog`, `presets`, `build`, `run`, `compare`, `diff`, `verify`, or `triage`)"
         )),
     }
 }
@@ -44,10 +48,11 @@ pub fn print_usage() {
          \x20 rvisor-conformance catalog --gvisor-dir <path> [--arch x86_64|aarch64] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--json] [--out <file>]\n\
          \x20 rvisor-conformance presets\n\
          \x20 rvisor-conformance build   --gvisor-dir <path> [--out-dir <dir>] [--cache-dir <dir>] [--arch x86_64|aarch64] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--jobs <n>] [--cxx <compiler>] [--force] [--rebuild-deps]\n\
-         \x20 rvisor-conformance run     [--bins-dir <dir>] [--runner native|rvisor|runsc] [--compare-runners native,runsc,rvisor|all] [--warden-bin <path>] [--warden-mode direct|control-socket] [--runsc-bin <path>] [--runsc-platform <plat>] [--jobs <n>] [--timeout <secs>] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--gtest-filter <pat>] [--matrix-md <path>] [--matrix-json <path>] [--compare <baseline.json>] [--fail-on-regression] [--no-verify-static]\n\
+         \x20 rvisor-conformance run     [--bins-dir <dir>] [--runner native|rvisor|runsc] [--compare-runners native,runsc,rvisor|all] [--warden-bin <path>] [--warden-mode direct|control-socket] [--rvisor-platform systrap|kvm|ptrace|auto] [--runsc-bin <path>] [--runsc-platform <plat>] [--jobs <n>] [--timeout <secs>] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--gtest-filter <pat>] [--matrix-md <path>] [--matrix-json <path>] [--compare <baseline.json>] [--fail-on-regression] [--no-verify-static]\n\
          \x20 rvisor-conformance compare [--native <json>] [--runsc <json>] [--rvisor <json>] [--native-reason <str>] [--runsc-reason <str>] [--rvisor-reason <str>] [--out-md <path>] [--out-json <path>]\n\
          \x20 rvisor-conformance diff    <baseline.json> <current.json> [--fail-on-regression]\n\
-         \x20 rvisor-conformance verify  <binary-or-dir> [--arch x86_64|aarch64]\n\n\
+         \x20 rvisor-conformance verify  <binary-or-dir> [--arch x86_64|aarch64]\n\
+         \x20 rvisor-conformance triage  [--bins-dir <dir>] [--rvisor-json <matrix.json>] [--jobs <n>] [--timeout <secs>] [--top <n>] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>]\n\n\
          Catalog tiers: g1-adjacent, single-thread, threaded\n\
          Presets:       tier0 (g1-adjacent), tier1 (vfs-proc), tier2 (threads-readiness-pty)\n\
          Categories:    fs, net, cgroup, privileged, signal, mm, process, ipc, time, arch-specific, needs-helpers"
@@ -308,6 +313,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut compare_runners: Option<String> = None;
     let mut warden_bin: Option<PathBuf> = None;
     let mut warden_mode = WardenMode::Direct;
+    let mut rvisor_platform: Option<String> = None;
     let mut runsc_bin = PathBuf::from("runsc");
     let mut runsc_platform: Option<String> = None;
     let mut jobs = std::thread::available_parallelism()
@@ -342,6 +348,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }
             "--warden-mode" => {
                 warden_mode = WardenMode::parse(next_arg(args, &mut i, "--warden-mode")?)?;
+            }
+            "--rvisor-platform" => {
+                rvisor_platform = Some(next_arg(args, &mut i, "--rvisor-platform")?.to_string());
             }
             "--runsc-bin" => {
                 runsc_bin = PathBuf::from(next_arg(args, &mut i, "--runsc-bin")?);
@@ -399,6 +408,17 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let timeout = Duration::from_secs(timeout_secs.max(1));
 
+    if let Some(p) = &rvisor_platform {
+        let wants_rvisor = match &compare_runners {
+            Some(spec) => parse_runner_list(spec)?.iter().any(|r| r == "rvisor"),
+            None => runner_name == "rvisor",
+        };
+        if !wants_rvisor {
+            return Err("`--rvisor-platform` only applies to the rvisor runner".into());
+        }
+        resolve_rvisor_platform(Some(p))?;
+    }
+
     if let Some(spec) = compare_runners {
         let wanted = parse_runner_list(&spec)?;
         let run_one_col =
@@ -453,6 +473,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                     Ok(RunnerKind::Rvisor {
                         warden_bin: wb,
                         mode: warden_mode,
+                        platform: rvisor_platform.clone(),
                     })
                 },
             ),
@@ -502,6 +523,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             RunnerKind::Rvisor {
                 warden_bin: wb,
                 mode: warden_mode,
+                platform: rvisor_platform,
             }
         }
         "runsc" => RunnerKind::Runsc {
@@ -712,6 +734,54 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
         return Err("conformance regression detected against baseline".into());
     }
     Ok(())
+}
+
+fn cmd_triage(args: &[String]) -> Result<(), String> {
+    let mut cfg = TriageConfig {
+        bins_dir: default_target_dir()
+            .join("conformance-bins")
+            .join(Arch::host()?.as_str()),
+        tier: None,
+        preset: None,
+        category: None,
+        filter: None,
+        jobs: 16,
+        timeout: Duration::from_secs(25),
+        rvisor_json: None,
+        top: 25,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bins-dir" => cfg.bins_dir = PathBuf::from(next_arg(args, &mut i, "--bins-dir")?),
+            "--rvisor-json" => {
+                cfg.rvisor_json = Some(PathBuf::from(next_arg(args, &mut i, "--rvisor-json")?));
+            }
+            "--jobs" | "-j" => cfg.jobs = parse_num(next_arg(args, &mut i, "--jobs")?, "--jobs")?,
+            "--timeout" => {
+                let secs: u64 = parse_num(next_arg(args, &mut i, "--timeout")?, "--timeout")?;
+                cfg.timeout = Duration::from_secs(secs.max(1));
+            }
+            "--top" => cfg.top = parse_num(next_arg(args, &mut i, "--top")?, "--top")?,
+            "--tier" => {
+                let val = next_arg(args, &mut i, "--tier")?;
+                parse_tier_or_preset_flag(val, &mut cfg.tier, &mut cfg.preset)?;
+            }
+            "--preset" => cfg.preset = Some(Preset::parse(next_arg(args, &mut i, "--preset")?)?),
+            "--category" => {
+                cfg.category = Some(Category::parse(next_arg(args, &mut i, "--category")?)?);
+            }
+            "--filter" => cfg.filter = Some(next_arg(args, &mut i, "--filter")?.to_string()),
+            other => return Err(format!("unknown triage option `{other}`")),
+        }
+        i += 1;
+    }
+    write_stdout_ignore_broken_pipe(&run_triage(&cfg)?)
+}
+
+fn parse_num<T: std::str::FromStr>(raw: &str, flag: &str) -> Result<T, String> {
+    raw.parse()
+        .map_err(|_| format!("invalid `{flag}` value `{raw}`"))
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
