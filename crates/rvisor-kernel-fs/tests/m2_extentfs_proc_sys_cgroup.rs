@@ -1002,8 +1002,46 @@ fn extentfs_directory_overlay_whiteouts_rmdir_and_rename() {
     assert_eq!(held_lock_count(), 0);
 }
 
+/// `MemoryImageSource` that opts in to [`ExtentImageSource::direct_reads`].
+struct DirectReads(Arc<dyn ExtentImageSource>);
+
+impl ExtentImageSource for DirectReads {
+    fn lookup_child(&self, parent_id: u64, name: &[u8]) -> Result<Option<u64>, Errno> {
+        self.0.lookup_child(parent_id, name)
+    }
+    fn readdir(&self, dir_id: u64) -> Result<Vec<ImageDirEntry>, Errno> {
+        self.0.readdir(dir_id)
+    }
+    fn inode_info(&self, id: u64) -> Result<Option<ImageInodeInfo>, Errno> {
+        self.0.inode_info(id)
+    }
+    fn read_symlink(&self, id: u64) -> Result<Vec<u8>, Errno> {
+        self.0.read_symlink(id)
+    }
+    fn file_extents(&self, id: u64) -> Result<Vec<ImageExtentDesc>, Errno> {
+        self.0.file_extents(id)
+    }
+    fn read_blob_range(&self, id: ImageBlobId, off: u64, dst: &mut [u8]) -> Result<usize, Errno> {
+        self.0.read_blob_range(id, off, dst)
+    }
+    fn direct_reads(&self) -> bool {
+        true
+    }
+}
+
 #[test]
 fn extentfs_f3_file_content_mmap_coherence_and_truncate_sigbus() {
+    mmap_coherence_and_truncate_sigbus(false);
+}
+
+/// Reads of an unmodified base file bypass the page cache; once a `MAP_SHARED` store, a
+/// `pwrite` or a truncate has touched the file, reads see exactly what the mappings see.
+#[test]
+fn extentfs_direct_reads_mmap_coherence_and_truncate_sigbus() {
+    mmap_coherence_and_truncate_sigbus(true);
+}
+
+fn mmap_coherence_and_truncate_sigbus(direct: bool) {
     let env = TestEnv::new();
     env.vfs
         .mkdir(&env.thread, env.fs_ctx, b"/mm", 0o755)
@@ -1031,7 +1069,10 @@ fn extentfs_f3_file_content_mmap_coherence_and_truncate_sigbus() {
 
     let mut b = MemoryImageBuilder::new();
     b.add_file(1, b"mapped.bin", 0o644, &initial);
-    let image = b.build();
+    let image: Arc<dyn ExtentImageSource> = match direct {
+        true => Arc::new(DirectReads(b.build())),
+        false => b.build(),
+    };
 
     let efs = env
         .vfs
@@ -1073,6 +1114,23 @@ fn extentfs_f3_file_content_mmap_coherence_and_truncate_sigbus() {
         .mmap_file(&env.thread, as_h, 0, 3 * PAGE_U64, rw, MAP_PRIVATE, fc, 0)
         .unwrap();
 
+    let pread_all = || {
+        let mut buf = vec![0u8; 4 * PAGE_SIZE];
+        let n = env
+            .vfs
+            .pread(&env.thread, &env.fds, fd, 0, &mut buf)
+            .unwrap();
+        buf.truncate(n);
+        buf
+    };
+    assert_eq!(pread_all(), initial);
+    let cached = mm.file_content_info(fc).unwrap().cached_pages;
+    assert_eq!(
+        cached == 0,
+        direct,
+        "direct reads leave the page cache alone"
+    );
+
     // 1. Read fault on MAP_SHARED page 0 reads base image lazily with 0 copy-ups.
     mm.handle_fault(as_h, shared_va, Access::READ).unwrap();
     let mut page0 = [0u8; 16];
@@ -1094,6 +1152,9 @@ fn extentfs_f3_file_content_mmap_coherence_and_truncate_sigbus() {
         .pread(&env.thread, &env.fds, fd, PAGE_U64, &mut pread_buf)
         .unwrap();
     assert!(pread_buf.iter().all(|&x| x == 0x55));
+    let mut want = initial.clone();
+    want[PAGE_SIZE..PAGE_SIZE + 16].fill(0x55);
+    assert_eq!(pread_all(), want, "MAP_SHARED store visible to read");
 
     // 4. Vfs::pwrite into page 0 -> triggers extent copy-up while PRESERVING MAP_SHARED's
     //    dirty page 1 AND synchronously invalidating/updating MAP_SHARED page 0!
@@ -1132,6 +1193,8 @@ fn extentfs_f3_file_content_mmap_coherence_and_truncate_sigbus() {
         env.vfs.fstat(&env.thread, &env.fds, fd).unwrap().size,
         PAGE_U64
     );
+    want[..16].fill(0x77);
+    assert_eq!(pread_all(), want[..PAGE_SIZE]);
     assert!(
         platform
             .lookup_page(pspace, shared_va + 2 * PAGE_U64)
