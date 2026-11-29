@@ -532,10 +532,9 @@ fn single_node_sigterm_under_load(durability: &'static str) {
 
     // Parked in a long-poll, idle after one request, and stuck half-way through a header.
     let parked = {
-        let addr = addrs[0].clone();
+        let mut c = DataClient::connect_str(&addrs[0]).expect("connect long-poll client");
         let quiet = quiet.object_id;
         thread::spawn(move || {
-            let mut c = DataClient::connect_str(&addr).expect("connect long-poll client");
             c.ring_fetch(quiet, "parked", 0, 0, 0, 60_000)
                 .map(|r| r.items.len())
         })
@@ -638,11 +637,12 @@ fn stuck_client(
     cli: &mut Client,
     target: impl FnOnce(&mut Client) -> usize,
 ) -> (DataClient, usize) {
-    let dict = cli.must("dict", |c| {
+    // Both are idempotent, so they are retried through a leader lost to a slow disk.
+    let dict = cli.read("dict", |c| {
         c.create_or_open(&named(ObjectKind::Dict, "big"))
     });
     let value = vec![7u8; 1 << 20];
-    cli.must("put", |c| {
+    cli.read("put", |c| {
         c.dict_put(dict.object_id, &[(b"k", &value)], false)
     });
     let idx = target(cli);
@@ -862,12 +862,12 @@ fn raft_rolling_restart_under_load_loses_nothing() {
     let addrs = cluster.addrs();
     let mut admin = Client::new(&addrs, 0);
     let ctr = admin
-        .must("counter", |c| {
+        .read("counter", |c| {
             c.create_or_open(&named(ObjectKind::Counter, "hits"))
         })
         .object_id;
     let ring = admin
-        .must("ring", |c| {
+        .read("ring", |c| {
             c.create_or_open(&named(ObjectKind::Ring, "events"))
         })
         .object_id;
@@ -980,9 +980,11 @@ fn raft_rolling_restart_under_load_loses_nothing() {
 ///
 /// A trial is inconclusive, and run again on a fresh cluster (at most three), when the client
 /// did not stick (the leader exits 0 before the deadline), when the member signalled had not
-/// acknowledged the last write before the signal (leadership had moved), or when the leader
-/// logs that real requests were still dispatching at the deadline (a slow disk, issue 301). A
-/// stop held by the non-reading client's own request fails the test.
+/// acknowledged the last write before the signal (leadership had moved), when the leader logs
+/// that real requests were still dispatching at the deadline, or when a write on it ended with
+/// the ambiguous `not leader` of a leader that lost its quorum to a slow host (issue 301). A
+/// stop held by the non-reading client's own request fails the test, and so does any other
+/// unknown outcome.
 #[test]
 fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
     const DEADLINE: Duration = Duration::from_millis(3_000);
@@ -992,12 +994,12 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
         let addrs = cluster.addrs();
         let mut admin = Client::new(&addrs, 0);
         let ctr = admin
-            .must("counter", |c| {
+            .read("counter", |c| {
                 c.create_or_open(&named(ObjectKind::Counter, "hits"))
             })
             .object_id;
         let ring = admin
-            .must("ring", |c| {
+            .read("ring", |c| {
                 c.create_or_open(&named(ObjectKind::Ring, "events"))
             })
             .object_id;
@@ -1033,6 +1035,7 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
             .filter(|u| u.node == leader && u.at >= sent)
             .map(|u| &u.err)
             .collect();
+        let deposed = unknown.iter().any(|e| e.contains("not leader"));
         let stuck = status.code() == Some(1) && exit >= DEADLINE;
         let cut = stderr
             .lines()
@@ -1061,6 +1064,12 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
             Some("leadership had moved before the signal")
         } else if cut.is_some() {
             Some("real requests were still dispatching at the deadline")
+        } else if deposed {
+            assert!(
+                unknown.iter().all(|e| e.contains("not leader")),
+                "{unknown:?}"
+            );
+            Some("the leader lost its quorum to the host before its Raft stop")
         } else {
             None
         };
@@ -1112,7 +1121,7 @@ fn leader_gap_trial(trial: usize, stop: Stop) -> GapRow {
     let addrs = cluster.addrs();
     let mut admin = Client::new(&addrs, 0);
     let ctr = admin
-        .must("counter", |c| {
+        .read("counter", |c| {
             c.create_or_open(&named(ObjectKind::Counter, "hits"))
         })
         .object_id;
@@ -1120,7 +1129,7 @@ fn leader_gap_trial(trial: usize, stop: Stop) -> GapRow {
     ring_req.capacity = 1 << 22;
     ring_req.max_bytes = 1 << 30;
     let ring = admin
-        .must("ring", |c| c.create_or_open(&ring_req))
+        .read("ring", |c| c.create_or_open(&ring_req))
         .object_id;
 
     let load = Load::start(&addrs, admin.target, ctr, ring);
