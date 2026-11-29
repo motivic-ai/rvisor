@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::path::PathBuf;
 use std::process;
 use std::time::Duration;
 
 use rvisor_bench::{
-    JoinReport, JoinTarget, LoadgenConfig, LoadgenTier, NullWorkerConfig, run_loadgen,
-    run_null_worker,
+    DrainConfig, JoinReport, JoinTarget, LoadgenConfig, LoadgenTier, NullWorkerConfig,
+    RuntimeBenchConfig, run_drain_scoreboard, run_loadgen, run_null_worker, run_runtime_scoreboard,
 };
 
 fn print_usage() {
@@ -14,10 +15,56 @@ fn print_usage() {
         "Usage: rvisor-bench <subcommand> [options]\n\n\
          Subcommands:\n\
          \x20 list                      List available benchmarks and scoreboards\n\
-         \x20 join [--ssh <target>] [--json]\n\
-         \x20                           Run the worker join scoreboard\n\
+         \x20 join [options]            Run the worker join scoreboard (--live, --ssh, --json, --save, --compare)\n\
+         \x20 drain [options]           Run the spot worker drain scoreboard (--sim, --jobs, --notice-ms, --json, --save, --compare)\n\
+         \x20 runtime [options]         Run the 3-column runtime scoreboard (native | runsc | rvisor)\n\
          \x20 null-worker [options]     Run the protocol null worker (package N5)\n\
          \x20 loadgen [options]         Run the control-plane load generator (package N5)"
+    );
+}
+
+fn print_join_usage() {
+    eprintln!(
+        "Usage: rvisor-bench join [options]\n\n\
+         Options:\n\
+         \x20 --local                   Local target (default)\n\
+         \x20 --ssh <target>            Remote SSH target label\n\
+         \x20 --live                    Measure live loopback null-worker spawn -> join -> first admit\n\
+         \x20 --json                    Emit compact JSON report\n\
+         \x20 --save <path>             Save JSON report to path\n\
+         \x20 --compare <path>          Compare against saved JSON baseline"
+    );
+}
+
+fn print_drain_usage() {
+    eprintln!(
+        "Usage: rvisor-bench drain [options]\n\n\
+         Options:\n\
+         \x20 --sim                     Run local NullWorkerState protocol drain simulation\n\
+         \x20 --jobs <n>                Active jobs in --sim mode (default: 100)\n\
+         \x20 --notice-ms <ms>          Spot reclaim notice window in ms (default: 30000)\n\
+         \x20 --grace-ms <ms>           Terminate grace window in ms (default: 5000)\n\
+         \x20 --json                    Emit compact JSON report\n\
+         \x20 --save <path>             Save JSON report to path\n\
+         \x20 --compare <path>          Compare against saved JSON baseline"
+    );
+}
+
+fn print_runtime_usage() {
+    eprintln!(
+        "Usage: rvisor-bench runtime [options]\n\n\
+         Options:\n\
+         \x20 --startup-iters <n>       Start-up latency iterations per runner (default: 10)\n\
+         \x20 --syscall-iters <n>       getpid() loop iterations (default: 200000)\n\
+         \x20 --pagefault-pages <n>     4 KiB anonymous pages touched (default: 1024)\n\
+         \x20 --runsc-bin <path>        Path to runsc binary (auto-detected from PATH)\n\
+         \x20 --runsc-platform <name>   runsc --platform value (default: systrap)\n\
+         \x20 --skip-runsc              Skip runsc column\n\
+         \x20 --warden-bin <path>       Path to rvisor-warden binary (--run <elf>)\n\
+         \x20 --probe-bin <path>        Prebuilt static probe binary\n\
+         \x20 --json                    Emit compact JSON report\n\
+         \x20 --save <path>             Save JSON report to path\n\
+         \x20 --compare <path>          Compare against saved JSON baseline"
     );
 }
 
@@ -81,6 +128,240 @@ fn parse_usize(val: &str, flag: &str) -> usize {
         eprintln!("error: invalid {flag} `{val}`: {e}");
         process::exit(2);
     })
+}
+
+fn cmd_join(args: &[String]) {
+    let mut target = JoinTarget::Local;
+    let mut live = false;
+    let mut json = false;
+    let mut save: Option<PathBuf> = None;
+    let mut compare: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_join_usage();
+                return;
+            }
+            "--json" => json = true,
+            "--live" => live = true,
+            "--local" => target = JoinTarget::Local,
+            "--ssh" => {
+                let host = next_arg(args, &mut i, "--ssh");
+                target = JoinTarget::Ssh(host.to_owned());
+            }
+            "--save" => save = Some(PathBuf::from(next_arg(args, &mut i, "--save"))),
+            "--compare" => compare = Some(PathBuf::from(next_arg(args, &mut i, "--compare"))),
+            other => {
+                eprintln!("error: unknown `join` option: {other}");
+                print_join_usage();
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let report = if live {
+        if !matches!(target, JoinTarget::Local) {
+            eprintln!("error: `join --live` only supports `--local` (cannot combine with `--ssh`)");
+            process::exit(2);
+        }
+        match JoinReport::measure_local_null_worker() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("rvisor-bench join --live error: {e}");
+                process::exit(1);
+            }
+        }
+    } else {
+        JoinReport::unimplemented_skeleton(target)
+    };
+
+    if let Some(ref path) = save
+        && let Err(e) = report.save_json(path)
+    {
+        eprintln!("error saving join report: {e}");
+        process::exit(1);
+    }
+
+    if json {
+        println!("{}", report.format_json());
+    } else {
+        print!("{}", report.format_table());
+    }
+    if let Some(ref path) = compare {
+        match report.compare_baseline_file(path) {
+            Ok(diff) => {
+                if json {
+                    eprint!("\n{diff}");
+                } else {
+                    print!("\n{diff}");
+                }
+            }
+            Err(e) => {
+                eprintln!("error comparing join baseline: {e}");
+                process::exit(1);
+            }
+        }
+    }
+}
+
+fn cmd_drain(args: &[String]) {
+    let mut cfg = DrainConfig::default();
+    let mut json = false;
+    let mut save: Option<PathBuf> = None;
+    let mut compare: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_drain_usage();
+                return;
+            }
+            "--sim" => cfg.sim = true,
+            "--jobs" => cfg.jobs = parse_usize(next_arg(args, &mut i, "--jobs"), "--jobs"),
+            "--notice-ms" => {
+                cfg.notice_window_ms =
+                    parse_u64(next_arg(args, &mut i, "--notice-ms"), "--notice-ms");
+            }
+            "--grace-ms" => {
+                cfg.grace_ms = parse_u32(next_arg(args, &mut i, "--grace-ms"), "--grace-ms");
+            }
+            "--json" => json = true,
+            "--save" => save = Some(PathBuf::from(next_arg(args, &mut i, "--save"))),
+            "--compare" => compare = Some(PathBuf::from(next_arg(args, &mut i, "--compare"))),
+            other => {
+                eprintln!("error: unknown `drain` option: {other}");
+                print_drain_usage();
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let report = match run_drain_scoreboard(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rvisor-bench drain error: {e}");
+            process::exit(2);
+        }
+    };
+
+    if let Some(ref path) = save
+        && let Err(e) = report.save_json(path)
+    {
+        eprintln!("error saving drain report: {e}");
+        process::exit(1);
+    }
+
+    if json {
+        println!("{}", report.format_json());
+    } else {
+        print!("{}", report.format_table());
+    }
+    if let Some(ref path) = compare {
+        match report.compare_baseline_file(path) {
+            Ok(diff) => {
+                if json {
+                    eprint!("\n{diff}");
+                } else {
+                    print!("\n{diff}");
+                }
+            }
+            Err(e) => {
+                eprintln!("error comparing drain baseline: {e}");
+                process::exit(1);
+            }
+        }
+    }
+}
+
+fn cmd_runtime(args: &[String]) {
+    let mut cfg = RuntimeBenchConfig::default();
+    let mut json = false;
+    let mut save: Option<PathBuf> = None;
+    let mut compare: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_runtime_usage();
+                return;
+            }
+            "--startup-iters" => {
+                cfg.startup_iters =
+                    parse_usize(next_arg(args, &mut i, "--startup-iters"), "--startup-iters");
+            }
+            "--syscall-iters" => {
+                cfg.syscall_iters =
+                    parse_usize(next_arg(args, &mut i, "--syscall-iters"), "--syscall-iters");
+            }
+            "--pagefault-pages" => {
+                cfg.pagefault_pages = parse_usize(
+                    next_arg(args, &mut i, "--pagefault-pages"),
+                    "--pagefault-pages",
+                );
+            }
+            "--runsc-bin" => {
+                cfg.runsc_bin = Some(PathBuf::from(next_arg(args, &mut i, "--runsc-bin")));
+            }
+            "--runsc-platform" => {
+                cfg.runsc_platform = next_arg(args, &mut i, "--runsc-platform").to_owned();
+            }
+            "--skip-runsc" => cfg.skip_runsc = true,
+            "--warden-bin" => {
+                cfg.warden_bin = Some(PathBuf::from(next_arg(args, &mut i, "--warden-bin")));
+            }
+            "--probe-bin" => {
+                cfg.probe_bin = Some(PathBuf::from(next_arg(args, &mut i, "--probe-bin")));
+            }
+            "--json" => json = true,
+            "--save" => save = Some(PathBuf::from(next_arg(args, &mut i, "--save"))),
+            "--compare" => compare = Some(PathBuf::from(next_arg(args, &mut i, "--compare"))),
+            other => {
+                eprintln!("error: unknown `runtime` option: {other}");
+                print_runtime_usage();
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let report = match run_runtime_scoreboard(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rvisor-bench runtime error: {e}");
+            process::exit(1);
+        }
+    };
+
+    if let Some(ref path) = save
+        && let Err(e) = report.save_json(path)
+    {
+        eprintln!("error saving runtime report: {e}");
+        process::exit(1);
+    }
+
+    if json {
+        println!("{}", report.format_json());
+    } else {
+        print!("{}", report.format_table());
+    }
+    if let Some(ref path) = compare {
+        match report.compare_baseline_file(path) {
+            Ok(diff) => {
+                if json {
+                    eprint!("\n{diff}");
+                } else {
+                    print!("\n{diff}");
+                }
+            }
+            Err(e) => {
+                eprintln!("error comparing runtime baseline: {e}");
+                process::exit(1);
+            }
+        }
+    }
 }
 
 fn cmd_null_worker(args: &[String]) {
@@ -252,35 +533,16 @@ fn main() {
             println!(
                 "join         Worker join scoreboard (download, shell->accept, shell->interactive)"
             );
+            println!(
+                "drain        Spot worker drain scoreboard (completeness first, speed second)"
+            );
+            println!("runtime      Three-column runtime scoreboard (native | runsc | rvisor)");
             println!("null-worker  Protocol null worker speaking rvisor-protocol (package N5)");
             println!("loadgen      Concurrent control-plane load generator (package N5)");
         }
-        "join" => {
-            let mut target = JoinTarget::Local;
-            let mut json = false;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--json" => json = true,
-                    "--local" => target = JoinTarget::Local,
-                    "--ssh" => {
-                        let host = next_arg(&args, &mut i, "--ssh");
-                        target = JoinTarget::Ssh(host.to_owned());
-                    }
-                    other => {
-                        eprintln!("error: unknown `join` option: {other}");
-                        process::exit(2);
-                    }
-                }
-                i += 1;
-            }
-            let report = JoinReport::unimplemented_skeleton(target);
-            if json {
-                println!("{}", report.format_json());
-            } else {
-                print!("{}", report.format_table());
-            }
-        }
+        "join" => cmd_join(&args),
+        "drain" => cmd_drain(&args),
+        "runtime" => cmd_runtime(&args),
         "null-worker" => cmd_null_worker(&args),
         "loadgen" => cmd_loadgen(&args),
         "-h" | "--help" | "help" => print_usage(),
