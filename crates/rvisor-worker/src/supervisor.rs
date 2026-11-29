@@ -674,10 +674,6 @@ pub struct FreshLaunchSpec {
     /// Spawn item; its `source` and `mode` pick `StartColdBoot` or `StartFromManifest`.
     pub item: SpawnItem,
     pub worker_id: WorkerId,
-    /// Monotonic lease fence deadline recomputed right before sending the start message.
-    pub lease_fence_deadline: Option<Instant>,
-    /// Fallback duration in milliseconds used only when `lease_fence_deadline` is `None`.
-    pub lease_deadline_ms: u64,
     pub warden_protocol_version: u16,
     pub socket_path: PathBuf,
     pub exit_journal_path: PathBuf,
@@ -858,8 +854,8 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     };
     let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
 
-    // Fence check #2: abort before sending the start message and recompute monotonic
-    // remaining lease right at send time so startup delay never inflates warden fence.
+    // Fence check #2: abort before sending the start message, and read the worker's lease
+    // as it stands now: a renewal since admission counts, startup delay never inflates it.
     if spec.control.was_force_fence_killed() {
         fail_startup(
             &shared,
@@ -870,13 +866,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         );
         return;
     }
-    let effective_lease_ms = match spec.lease_fence_deadline {
-        Some(dl) => {
-            let rem = dl.saturating_duration_since(Instant::now());
-            u64::try_from(rem.as_millis()).unwrap_or(u64::MAX)
-        }
-        None => spec.lease_deadline_ms,
-    };
+    let effective_lease_ms = shared.remaining_fenced_lease_ms();
     if effective_lease_ms == 0 {
         fail_startup(
             &shared,

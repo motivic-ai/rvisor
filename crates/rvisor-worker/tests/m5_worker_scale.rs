@@ -87,6 +87,8 @@ impl Drop for ChildGuard {
 
 /// Write a POSIX shell launcher that `exec`s this test binary in M5 fake-warden
 /// mode backed by real `rvisor_warden_control::WardenControlServer`.
+const SLOW_BIND_DELAY: Duration = Duration::from_millis(1_700);
+
 fn write_m5_warden_launcher(dir: &Path, mode: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     let script_path = dir.join(format!("m5-warden-{mode}.sh"));
@@ -132,6 +134,9 @@ fn m5_warden_helper_mode() {
     }
 
     let helper_start = Instant::now();
+    if mode == "slow_bind" {
+        thread::sleep(SLOW_BIND_DELAY);
+    }
     let server = WardenControlServer::bind(&sock_path).expect("bind WardenControlServer");
 
     // Record pid on start so pool zero-leak tests can inspect process survival.
@@ -142,6 +147,10 @@ fn m5_warden_helper_mode() {
         Ok(Some(ControlCommand::StartColdBoot(s))) => s,
         _ => return,
     };
+    // Upper bound on the fence this start carried. Sampling the server's fence here instead
+    // races a `RenewLease` the worker queued while this helper was still starting.
+    let initial_deadline =
+        Instant::now().checked_add(Duration::from_millis(start.lease_deadline_ms));
 
     let job_pid_file = blob_dir.join(format!(
         "job-{}-{}.pid",
@@ -153,7 +162,6 @@ fn m5_warden_helper_mode() {
         thread::sleep(Duration::from_millis(350));
     }
 
-    let initial_deadline = server.lease_fence().and_then(|f| f.deadline());
     server.notify_ready().expect("notify_ready");
 
     let mut logged_renew = false;
@@ -843,12 +851,25 @@ fn v2_telemetry_watermarks_reflect_only_admitted_placements_and_locality() {
 
 #[test]
 fn monotonic_lease_renewal_extends_warden_fence_and_survives_past_initial_lease() {
+    lease_renewal_case(false);
+}
+
+#[test]
+fn spawn_admitted_before_a_lease_renewal_starts_under_the_renewed_lease() {
+    lease_renewal_case(true);
+}
+
+/// `slow_start`: the warden binds its socket only after the fence of the lease the spawn
+/// was admitted under, and the renewal is accepted meanwhile. Otherwise the renewal is
+/// accepted once the warden is `Ready`, so it has to reach a live warden as `RenewLease`.
+fn lease_renewal_case(slow_start: bool) {
     let tmp = TempDir::new("rvisor-m5-lease-renew");
     let blob_dir = tmp.0.join("blobs");
     let journal_dir = tmp.0.join("journal");
     fs::create_dir_all(&blob_dir).unwrap();
     fs::create_dir_all(&journal_dir).unwrap();
-    let warden_bin = write_m5_warden_launcher(&tmp.0, "standard");
+    let mode = if slow_start { "slow_bind" } else { "standard" };
+    let warden_bin = write_m5_warden_launcher(&tmp.0, mode);
 
     let cp = TcpListener::bind("127.0.0.1:0").unwrap();
     let cp_addr = cp.local_addr().unwrap();
@@ -859,8 +880,8 @@ fn monotonic_lease_renewal_extends_warden_fence_and_survives_past_initial_lease(
     let (hdr, msg) = read_frame_raw(&mut conn).unwrap();
     assert!(matches!(msg, WorkerMessage::JoinRequest(_)));
     let join_time = Instant::now();
-    // Short initial lease: 600ms total, 200ms fence margin -> 400ms fenced window,
-    // renewal fires at ~200ms.
+    // Initial lease: 2000ms total, 500ms fence margin -> 1500ms fenced window
+    // (`SLOW_BIND_DELAY` is longer), renewal fires at ~750ms.
     write_msg_ver(
         &mut conn,
         2,
@@ -868,8 +889,8 @@ fn monotonic_lease_renewal_extends_warden_fence_and_survives_past_initial_lease(
             negotiated_protocol_version: 2,
             worker_id: 303,
             lease_term: LeaseTerm(1),
-            lease_duration_ms: 600,
-            fence_margin_ms: 200,
+            lease_duration_ms: 2_000,
+            fence_margin_ms: 500,
             tunnel_key: [0x33; 32],
             telemetry_interval_ms: 5_000,
         }),
@@ -889,32 +910,43 @@ fn monotonic_lease_renewal_extends_warden_fence_and_survives_past_initial_lease(
     );
     let mut got_ready = false;
     let mut renewed = false;
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut renew_request: Option<u64> = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline && (!got_ready || !renewed) {
         let (rhdr, msg) = read_frame_raw(&mut conn).unwrap();
         match msg {
             WorkerMessage::SpawnReadyEvent(ev) => {
-                assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }));
+                assert!(
+                    matches!(ev.outcome, ReadyOutcome::Ready { .. }),
+                    "{:?}",
+                    ev.outcome
+                );
                 got_ready = true;
             }
             WorkerMessage::LeaseRenewRequest(req) => {
                 assert_eq!(req.worker_id, 303);
                 assert_eq!(req.current_lease_term, LeaseTerm(1));
-                write_msg_ver(
-                    &mut conn,
-                    2,
-                    &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
-                        worker_id: 303,
-                        lease_term: LeaseTerm(2),
-                        lease_duration_ms: 30_000,
-                        fence_margin_ms: 5_000,
-                        accepted: true,
-                    }),
-                    rhdr.correlation_id,
-                );
-                renewed = true;
+                renew_request = Some(rhdr.correlation_id);
             }
             _ => {}
+        }
+        if (got_ready || slow_start)
+            && !renewed
+            && let Some(corr) = renew_request
+        {
+            write_msg_ver(
+                &mut conn,
+                2,
+                &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                    worker_id: 303,
+                    lease_term: LeaseTerm(2),
+                    lease_duration_ms: 30_000,
+                    fence_margin_ms: 5_000,
+                    accepted: true,
+                }),
+                corr,
+            );
+            renewed = true;
         }
     }
     assert!(got_ready, "sandbox must reach Ready");
@@ -924,13 +956,14 @@ fn monotonic_lease_renewal_extends_warden_fence_and_survives_past_initial_lease(
     );
 
     // Verify the live warden's real `LeaseFence` was extended via `WardenControlMessage::RenewLease`!
+    // (A slow start already carries the renewed lease in its start message.)
     assert!(
-        wait_for_file(&blob_dir.join("renewed-1-1.txt"), Duration::from_secs(2)),
+        slow_start || wait_for_file(&blob_dir.join("renewed-1-1.txt"), Duration::from_secs(30)),
         "worker must forward WardenControlMessage::RenewLease to live warden on accepted LeaseRenewResponse"
     );
 
-    // Wait strictly past the original 600ms lease duration to confirm the sandbox stayed alive.
-    let remaining = Duration::from_millis(650).saturating_sub(join_time.elapsed());
+    // Wait strictly past the original 2000ms lease duration to confirm the sandbox stayed alive.
+    let remaining = Duration::from_millis(2_050).saturating_sub(join_time.elapsed());
     if !remaining.is_zero() {
         thread::sleep(remaining);
     }
