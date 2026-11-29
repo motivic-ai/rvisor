@@ -506,3 +506,272 @@ class Snapshot:
             source_job_id=source_job_id,
             mode=mode,
         )
+
+
+@dataclass(frozen=True)
+class FrontendSandboxesSummary:
+    """Summary counters from `GET /v1/frontend/sandboxes`."""
+
+    total: int
+    pending: int
+    placed: int
+    running: int
+    exited: int
+    shard_count: int = 1
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FrontendSandboxesSummary:
+        sc = _opt_int(data, "shard_count")
+        return cls(
+            total=_opt_int(data, "total") or 0,
+            pending=_opt_int(data, "pending") or 0,
+            placed=_opt_int(data, "placed") or 0,
+            running=_opt_int(data, "running") or 0,
+            exited=_opt_int(data, "exited") or 0,
+            shard_count=1 if sc is None else sc,
+        )
+
+
+@dataclass(frozen=True)
+class FrontendSandboxItem:
+    """Sandbox display view returned by `/v1/frontend/sandboxes` and `/v1/frontend/sandboxes/<id>`."""
+
+    info: SandboxInfo
+    tenant_id: int | None = None
+    cpu_millis: int | None = None
+    memory_mib: int | None = None
+
+    @property
+    def id(self) -> str:
+        return self.info.job_id
+
+    @property
+    def job_id(self) -> str:
+        return self.info.job_id
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FrontendSandboxItem:
+        return cls(
+            info=SandboxInfo.from_dict(data),
+            tenant_id=_opt_int(data, "tenant_id"),
+            cpu_millis=_opt_int(data, "cpu_millis"),
+            memory_mib=_opt_int(data, "memory_mib"),
+        )
+
+
+@dataclass(frozen=True)
+class FrontendSandboxesResponse:
+    """Response from `GET /v1/frontend/sandboxes`."""
+
+    surface: str
+    sandboxes: tuple[FrontendSandboxItem, ...]
+    summary: FrontendSandboxesSummary
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FrontendSandboxesResponse:
+        raw_items = data.get("sandboxes")
+        if not isinstance(raw_items, list):
+            raise ValueError("frontend sandboxes response missing 'sandboxes' array")
+        raw_summary = data.get("summary")
+        summary = (
+            FrontendSandboxesSummary.from_dict(raw_summary)
+            if isinstance(raw_summary, Mapping)
+            else FrontendSandboxesSummary(0, 0, 0, 0, 0, 1)
+        )
+        return cls(
+            surface=_opt_str(data, "surface") or "frontend_readonly_v1",
+            sandboxes=tuple(FrontendSandboxItem.from_dict(item) for item in raw_items),
+            summary=summary,
+        )
+
+
+@dataclass(frozen=True)
+class FrontendSandboxResponse:
+    """Response from `GET /v1/frontend/sandboxes/<id>`."""
+
+    surface: str
+    sandbox: FrontendSandboxItem
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FrontendSandboxResponse:
+        return cls(
+            surface=_opt_str(data, "surface") or "frontend_readonly_v1",
+            sandbox=FrontendSandboxItem.from_dict(data),
+        )
+
+
+@dataclass(frozen=True)
+class FrontendWorkersSummary:
+    """Summary counters from `GET /v1/frontend/workers`."""
+
+    total: int
+    ready: int
+    draining: int
+    reclaimable: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FrontendWorkersSummary:
+        return cls(
+            total=_opt_int(data, "total") or 0,
+            ready=_opt_int(data, "ready") or 0,
+            draining=_opt_int(data, "draining") or 0,
+            reclaimable=_opt_int(data, "reclaimable") or 0,
+        )
+
+
+@dataclass(frozen=True)
+class FrontendWorkersResponse:
+    """Response from `GET /v1/frontend/workers`."""
+
+    surface: str
+    workers: tuple[WorkerInfo, ...]
+    summary: FrontendWorkersSummary
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FrontendWorkersResponse:
+        raw_items = data.get("workers")
+        if not isinstance(raw_items, list):
+            raise ValueError("frontend workers response missing 'workers' array")
+        raw_summary = data.get("summary")
+        summary = (
+            FrontendWorkersSummary.from_dict(raw_summary)
+            if isinstance(raw_summary, Mapping)
+            else FrontendWorkersSummary(0, 0, 0, 0)
+        )
+        return cls(
+            surface=_opt_str(data, "surface") or "frontend_readonly_v1",
+            workers=tuple(WorkerInfo.from_dict(item) for item in raw_items),
+            summary=summary,
+        )
+
+
+@dataclass(frozen=True)
+class TierQuotaConfig:
+    """Configured limits for one job tier (`on-demand` or `spot`)."""
+
+    max_concurrent_jobs: int
+    max_create_rate_per_sec: int
+    burst: int
+    max_memory_mib: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TierQuotaConfig:
+        return cls(
+            max_concurrent_jobs=_opt_int(data, "max_concurrent_jobs") or 0,
+            max_create_rate_per_sec=_opt_int(data, "max_create_rate_per_sec") or 0,
+            burst=_opt_int(data, "burst") or 0,
+            max_memory_mib=_opt_int(data, "max_memory_mib") or 0,
+        )
+
+
+@dataclass(frozen=True)
+class ShardQuotaUsage:
+    """Active job and memory usage on one shard."""
+
+    active_jobs: int
+    active_memory_mib: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ShardQuotaUsage:
+        return cls(
+            active_jobs=_opt_int(data, "active_jobs") or 0,
+            active_memory_mib=_opt_int(data, "active_memory_mib") or 0,
+        )
+
+
+@dataclass(frozen=True)
+class TierQuotaUsage:
+    """Quota configuration and live active usage for one tier of a tenant."""
+
+    configured: TierQuotaConfig
+    per_shard_max_concurrent_jobs: int
+    per_shard_max_memory_mib: int
+    active_jobs: int
+    active_memory_mib: int
+    per_shard: dict[int, ShardQuotaUsage] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TierQuotaUsage:
+        raw_cfg = data.get("configured")
+        cfg = (
+            TierQuotaConfig.from_dict(raw_cfg)
+            if isinstance(raw_cfg, Mapping)
+            else TierQuotaConfig(0, 0, 0, 0)
+        )
+        per_shard: dict[int, ShardQuotaUsage] = {}
+        raw_shards = data.get("per_shard")
+        if isinstance(raw_shards, Mapping):
+            for k, v in raw_shards.items():
+                if isinstance(v, Mapping):
+                    try:
+                        per_shard[int(k)] = ShardQuotaUsage.from_dict(v)
+                    except (TypeError, ValueError):
+                        pass
+        return cls(
+            configured=cfg,
+            per_shard_max_concurrent_jobs=_opt_int(data, "per_shard_max_concurrent_jobs") or 0,
+            per_shard_max_memory_mib=_opt_int(data, "per_shard_max_memory_mib") or 0,
+            active_jobs=_opt_int(data, "active_jobs") or 0,
+            active_memory_mib=_opt_int(data, "active_memory_mib") or 0,
+            per_shard=per_shard,
+        )
+
+
+@dataclass(frozen=True)
+class TenantQuotaSnapshot:
+    """Snapshot of one tenant's configured and active quotas."""
+
+    tenant_id: int
+    name: str
+    quota_mode: str
+    enabled: bool
+    shard_count: int
+    home_shard: int | None
+    on_demand: TierQuotaUsage
+    spot: TierQuotaUsage
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TenantQuotaSnapshot:
+        tid = _opt_int(data, "tenant_id")
+        if tid is None:
+            raise ValueError("quota snapshot missing 'tenant_id'")
+        raw_od = data.get("on_demand")
+        raw_sp = data.get("spot")
+        enabled_opt = _opt_bool(data, "enabled")
+        sc = _opt_int(data, "shard_count")
+        return cls(
+            tenant_id=tid,
+            name=_opt_str(data, "name") or "default",
+            quota_mode=_opt_str(data, "quota_mode") or "home_shard",
+            enabled=True if enabled_opt is None else enabled_opt,
+            shard_count=1 if sc is None else sc,
+            home_shard=_opt_int(data, "home_shard"),
+            on_demand=(
+                TierQuotaUsage.from_dict(raw_od)
+                if isinstance(raw_od, Mapping)
+                else TierQuotaUsage(TierQuotaConfig(0, 0, 0, 0), 0, 0, 0, 0)
+            ),
+            spot=(
+                TierQuotaUsage.from_dict(raw_sp)
+                if isinstance(raw_sp, Mapping)
+                else TierQuotaUsage(TierQuotaConfig(0, 0, 0, 0), 0, 0, 0, 0)
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class FrontendQuotasResponse:
+    """Response from `GET /v1/frontend/quotas`."""
+
+    surface: str
+    quotas: tuple[TenantQuotaSnapshot, ...]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FrontendQuotasResponse:
+        raw_items = data.get("quotas")
+        if not isinstance(raw_items, list):
+            raise ValueError("frontend quotas response missing 'quotas' array")
+        return cls(
+            surface=_opt_str(data, "surface") or "frontend_readonly_v1",
+            quotas=tuple(TenantQuotaSnapshot.from_dict(item) for item in raw_items),
+        )

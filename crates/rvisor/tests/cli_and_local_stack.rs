@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_sdk::parse_json;
+use rvisor_sdk::{JsonValue, parse_json};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -583,4 +583,127 @@ fn local_up_prints_and_writes_rvisor_data_url_when_data_bin_available() {
     drop(stack.inner_mut().stdin.take());
     let status = stack.inner_mut().wait().expect("wait clean exit");
     assert!(status.success());
+}
+
+#[test]
+fn cli_and_sdk_frontend_readonly_surface() {
+    let server =
+        rvisor::sim::SimServer::start(rvisor::sim::SimConfig::default()).expect("start sim server");
+    let url = server.api_url();
+
+    let create_out = run_cli(
+        &url,
+        None,
+        &[
+            "--json",
+            "create",
+            "--tier",
+            "on-demand",
+            "--cpu-millis",
+            "750",
+            "--memory-mib",
+            "512",
+        ],
+    );
+    assert!(create_out.status.success());
+    let created = parse_json(std::str::from_utf8(&create_out.stdout).unwrap()).unwrap();
+    let job_id_str = created
+        .as_object()
+        .unwrap()
+        .get("job_id")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    let job_id = rvisor_sdk::parse_job_id(&job_id_str).unwrap();
+
+    // SDK client methods
+    let client =
+        rvisor_sdk::Client::new(rvisor_sdk::ClientConfig::new(&url)).expect("create sdk client");
+    let fe_sbs = client.frontend_sandboxes().expect("frontend_sandboxes");
+    assert_eq!(fe_sbs.surface, "frontend_readonly_v1");
+    assert_eq!(fe_sbs.summary.total, 1);
+    assert_eq!(fe_sbs.summary.running, 1);
+    assert_eq!(fe_sbs.sandboxes.len(), 1);
+    assert_eq!(fe_sbs.sandboxes[0].info.job_id, job_id);
+
+    let fe_one = client.frontend_sandbox(job_id).expect("frontend_sandbox");
+    assert_eq!(fe_one.surface, "frontend_readonly_v1");
+    assert_eq!(fe_one.sandbox.tenant_id, Some(1));
+    assert_eq!(fe_one.sandbox.cpu_millis, Some(750));
+    assert_eq!(fe_one.sandbox.memory_mib, Some(512));
+
+    let fe_workers = client.frontend_workers().expect("frontend_workers");
+    assert_eq!(fe_workers.surface, "frontend_readonly_v1");
+    assert_eq!(fe_workers.summary.total, 1);
+    assert_eq!(fe_workers.summary.ready, 1);
+
+    let fe_quotas = client.frontend_quotas(Some(1)).expect("frontend_quotas");
+    assert_eq!(fe_quotas.surface, "frontend_readonly_v1");
+    assert_eq!(fe_quotas.quotas.len(), 1);
+    assert_eq!(fe_quotas.quotas[0].tenant_id, 1);
+    assert_eq!(fe_quotas.quotas[0].on_demand.active_jobs, 1);
+    assert_eq!(fe_quotas.quotas[0].on_demand.active_memory_mib, 512);
+
+    // tenant_id=0 is forbidden on the real server (`DEFAULT_TENANT_ID = 1`), so 404.
+    assert!(matches!(
+        client.frontend_quotas(Some(0)),
+        Err(rvisor_sdk::Error::NotFound { .. })
+    ));
+
+    // CLI commands (`frontend sandboxes|sandbox|workers|quotas` and `quotas` shorthand)
+    let cli_sbs = run_cli(&url, None, &["--json", "frontend", "sandboxes"]);
+    assert!(cli_sbs.status.success());
+    let cli_sbs_json = parse_json(std::str::from_utf8(&cli_sbs.stdout).unwrap()).unwrap();
+    assert_eq!(
+        cli_sbs_json
+            .as_object()
+            .unwrap()
+            .get("surface")
+            .and_then(JsonValue::as_str),
+        Some("frontend_readonly_v1")
+    );
+
+    let cli_one = run_cli(&url, None, &["--json", "frontend", "sandbox", &job_id_str]);
+    assert!(cli_one.status.success());
+
+    let cli_workers = run_cli(&url, None, &["frontend", "workers"]);
+    assert!(cli_workers.status.success());
+    assert!(String::from_utf8_lossy(&cli_workers.stdout).contains("frontend_readonly_v1"));
+
+    let cli_quotas = run_cli(&url, None, &["--json", "quotas", "--tenant-id", "1"]);
+    assert!(cli_quotas.status.success());
+    let cli_quotas_json = parse_json(std::str::from_utf8(&cli_quotas.stdout).unwrap()).unwrap();
+    assert_eq!(
+        cli_quotas_json
+            .as_object()
+            .unwrap()
+            .get("quotas")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(1)
+    );
+
+    // Bare `?tenant_id` without value must return 400 Bad Request (`invalid_request`).
+    let mut bad_q = TcpStream::connect(server.addr()).expect("connect sim");
+    bad_q
+        .write_all(b"GET /v1/frontend/quotas?tenant_id HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("write bad query");
+    let mut bad_raw = String::new();
+    bad_q.read_to_string(&mut bad_raw).expect("read 400");
+    assert!(bad_raw.starts_with("HTTP/1.1 400 "), "response: {bad_raw}");
+
+    // Read-only enforcement: POST /v1/frontend/sandboxes returns 405 with Allow: GET, HEAD.
+    let mut stream = TcpStream::connect(server.addr()).expect("connect sim");
+    stream
+        .write_all(
+            b"POST /v1/frontend/sandboxes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .expect("write POST");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read 405");
+    assert!(raw.starts_with("HTTP/1.1 405 "), "response: {raw}");
+    assert!(
+        raw.to_ascii_lowercase().contains("allow: get, head"),
+        "missing Allow header in: {raw}"
+    );
 }

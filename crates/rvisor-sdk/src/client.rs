@@ -8,9 +8,10 @@ use crate::http::{HttpResponse, HttpTransport, ParsedBaseUrl};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::types::{
     CreateSandboxRequest, ENV_API_KEY, ENV_API_URL, ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL,
-    ExecRequest, ExecResponse, ForkRequest, HealthResponse, SandboxInfo, SnapshotRequest,
-    SnapshotResponse, TerminateOutcome, TerminateResponse, WaitOptions, WorkerInfo, encode_hex,
-    format_job_id, generate_request_id, parse_kv_lines,
+    ExecRequest, ExecResponse, ForkRequest, FrontendQuotasResponse, FrontendSandboxResponse,
+    FrontendSandboxesResponse, FrontendWorkersResponse, HealthResponse, SandboxInfo,
+    SnapshotRequest, SnapshotResponse, TerminateOutcome, TerminateResponse, WaitOptions,
+    WorkerInfo, encode_hex, format_job_id, generate_request_id, parse_kv_lines,
 };
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -410,6 +411,45 @@ impl Client {
             .request("POST", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200, 201])?;
         parse_sandbox_response(&resp)
+    }
+
+    /// `GET /v1/frontend/sandboxes` — read-only JSON display summary of sandboxes (Issue #98 / M5).
+    pub fn frontend_sandboxes(&self) -> Result<FrontendSandboxesResponse> {
+        let path = "/v1/frontend/sandboxes";
+        let resp = self.transport.request("GET", path, &[], None)?;
+        ensure_success(path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        FrontendSandboxesResponse::from_json_value(&val)
+    }
+
+    /// `GET /v1/frontend/sandboxes/<shard>:<sequence>` — read-only JSON display view of one sandbox.
+    pub fn frontend_sandbox(&self, id: JobId) -> Result<FrontendSandboxResponse> {
+        let path = format!("/v1/frontend/sandboxes/{}", format_job_id(id));
+        let resp = self.transport.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        FrontendSandboxResponse::from_json_value(&val)
+    }
+
+    /// `GET /v1/frontend/workers` — read-only JSON display summary of workers.
+    pub fn frontend_workers(&self) -> Result<FrontendWorkersResponse> {
+        let path = "/v1/frontend/workers";
+        let resp = self.transport.request("GET", path, &[], None)?;
+        ensure_success(path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        FrontendWorkersResponse::from_json_value(&val)
+    }
+
+    /// `GET /v1/frontend/quotas[?tenant_id=<id>]` — read-only JSON display of tenant quota usage.
+    pub fn frontend_quotas(&self, tenant_id: Option<u64>) -> Result<FrontendQuotasResponse> {
+        let path = match tenant_id {
+            Some(tid) => format!("/v1/frontend/quotas?tenant_id={tid}"),
+            None => "/v1/frontend/quotas".to_owned(),
+        };
+        let resp = self.transport.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        FrontendQuotasResponse::from_json_value(&val)
     }
 }
 

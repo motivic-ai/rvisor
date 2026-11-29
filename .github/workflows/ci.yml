@@ -63,10 +63,11 @@ jobs:
 
       - name: Verify local stack smoke (sim, strict-g1, and real N1+N2+N3+N5 control plane)
         run: |
-          cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench
+          cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench --bin rvisor-infra-data
           target/debug/rvisor local smoke --mode sim
           target/debug/rvisor local smoke --mode sim --strict-g1
           target/debug/rvisor local smoke --mode real --worker null --strict-g1 --bin-dir target/debug
+          PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,frontend,data,perf --perf-iters 15
 
       - name: Verify arm64 gate fixtures handle SIGTERM and exit 0
         if: matrix.arch == 'arm64'

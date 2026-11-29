@@ -5,18 +5,20 @@ Runs against any live server selected by `RVISOR_API_URL` (local stack or remote
 control plane), or self-tests against an ephemeral loopback simulator (`--self-test`).
 
 Tiers:
-  - `g1`:   Health, create, cold-boot spec/image digests, spot/on-demand tiers, idempotent
-            retry, get, list, workers, terminate + wait (`exit_code == 0`, `exit_count == 1`),
-            404 handling, context manager cleanup, and `rvisor.App()` lifecycle.
-  - `m2`:   `sb.exec(...)` and `sb.exec(..., snapshot=True)` (clean SKIP on HTTP 501 unless `--strict`).
-  - `m3`:   `sb.snapshot(...)`, `rvisor.Sandbox(image=snap)`, `sb.fork()`, and `rvisor.Sandbox.resume(...)`
-            (clean SKIP on HTTP 501 unless `--strict`).
-  - `data`: Binary `RVDT` v1 data primitives (`Ring`, `Queue`, `Dict`, `Counter`, `Lock`, `RLock`,
-            `RWLock`, `Future`, ephemeral vs named lifetimes) via `from rvisor import rvisor`
-            (clean SKIP if neither `RVISOR_DATA_URL` nor a working `rvisor-infra-data` binary is available).
-  - `perf`: Create + terminate latency scoreboard (`p50`/`p95`/`p99`/`req/s`) with `--save`/`--compare`
-            regression tracking, plus optional 3-column (`native | runsc | rvisor`) runtime comparison
-            (`--runtime-bench`) per `AGENTS.md` Benchmarks policy.
+  - `g1`:       Health, create, cold-boot spec/image digests, spot/on-demand tiers, idempotent
+                retry, get, list, workers, terminate + wait (`exit_code == 0`, `exit_count == 1`),
+                404 handling, context manager cleanup, and `rvisor.App()` lifecycle.
+  - `frontend`: Read-only `/v1/frontend/*` JSON display surface (`sandboxes`, `sandbox`,
+                `workers`, `quotas`) and `405 Method Not Allowed` write rejection (Issue #98 / M5).
+  - `m2`:       `sb.exec(...)` and `sb.exec(..., snapshot=True)` (clean SKIP on HTTP 501 unless `--strict`).
+  - `m3`:       `sb.snapshot(...)`, `rvisor.Sandbox(image=snap)`, `sb.fork()`, and `rvisor.Sandbox.resume(...)`
+                (clean SKIP on HTTP 501 unless `--strict`).
+  - `data`:     Binary `RVDT` v1 data primitives (`Ring`, `Queue`, `Dict`, `Counter`, `Lock`, `RLock`,
+                `RWLock`, `Future`, ephemeral vs named lifetimes) via `from rvisor import rvisor`
+                (clean SKIP if neither `RVISOR_DATA_URL` nor a working `rvisor-infra-data` binary is available).
+  - `perf`:     Create + terminate latency scoreboard (`p50`/`p95`/`p99`/`req/s`) with `--save`/`--compare`
+                regression tracking, plus optional 3-column (`native | runsc | rvisor`) runtime comparison
+                (`--runtime-bench`) per `AGENTS.md` Benchmarks policy.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import os
 import platform
 import secrets
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -236,6 +239,87 @@ def run_g1_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
+def run_frontend_tier(*, strict: bool) -> list[CaseResult]:
+    results: list[CaseResult] = []
+
+    def case_sandboxes_and_detail() -> str:
+        with rvisor.Sandbox(
+            tier=rvisor.JobTier.ON_DEMAND,
+            cpu_millis=500,
+            memory_mib=256,
+        ) as sb:
+            listing = rvisor.frontend.sandboxes()
+            if listing.surface != "frontend_readonly_v1":
+                raise AssertionError(f"unexpected surface: {listing.surface!r}")
+            if listing.summary.total < 1 or listing.summary.shard_count < 1:
+                raise AssertionError(f"unexpected summary: {listing.summary!r}")
+            if sb.id not in {item.id for item in listing.sandboxes}:
+                raise AssertionError(f"{sb.id} missing from GET /v1/frontend/sandboxes")
+
+            detail = rvisor.frontend.sandbox(sb.id)
+            if detail.surface != "frontend_readonly_v1":
+                raise AssertionError(f"unexpected detail surface: {detail.surface!r}")
+            if detail.sandbox.id != sb.id:
+                raise AssertionError(f"detail job_id mismatch: {detail.sandbox.id} != {sb.id}")
+            if detail.sandbox.tenant_id != 1:
+                raise AssertionError(f"expected default tenant_id=1, got {detail.sandbox.tenant_id}")
+            if detail.sandbox.cpu_millis != 500:
+                raise AssertionError(f"expected cpu_millis=500, got {detail.sandbox.cpu_millis}")
+            if detail.sandbox.memory_mib != 256:
+                raise AssertionError(f"expected memory_mib=256, got {detail.sandbox.memory_mib}")
+            return (
+                f"surface={listing.surface}, total={listing.summary.total}, "
+                f"shards={listing.summary.shard_count}, detail={detail.sandbox.id}"
+            )
+
+    def case_workers_and_quotas() -> str:
+        w = rvisor.frontend.workers()
+        if w.surface != "frontend_readonly_v1":
+            raise AssertionError(f"unexpected workers surface: {w.surface!r}")
+        if w.summary.total != len(w.workers):
+            raise AssertionError(f"workers summary.total={w.summary.total} != len={len(w.workers)}")
+
+        q = rvisor.frontend.quotas()
+        if q.surface != "frontend_readonly_v1":
+            raise AssertionError(f"unexpected quotas surface: {q.surface!r}")
+        for snap in q.quotas:
+            if snap.shard_count < 1:
+                raise AssertionError(f"invalid shard_count in quota snapshot: {snap}")
+
+        # Unknown tenant filter must return 404 NotFoundError.
+        try:
+            rvisor.frontend.quotas(tenant_id=999_999_999)
+        except rvisor.NotFoundError as exc:
+            if exc.status != 404:
+                raise AssertionError(f"expected 404 for unknown tenant_id, got {exc.status}")
+        else:
+            raise AssertionError("expected NotFoundError for nonexistent tenant_id=999999999")
+
+        mode_note = f", mode={q.quotas[0].quota_mode}" if q.quotas else ""
+        return (
+            f"workers={w.summary.total} (ready={w.summary.ready}), "
+            f"tenants={len(q.quotas)}{mode_note}, unknown_tenant=404"
+        )
+
+    def case_readonly_405_enforced() -> str:
+        with rvisor.connect() as client:
+            try:
+                client._request("POST", "/v1/frontend/sandboxes", json_body={})
+            except rvisor.ApiError as exc:
+                if exc.status != 405:
+                    raise AssertionError(f"expected HTTP 405 on POST /v1/frontend/sandboxes, got {exc.status}: {exc}")
+                return "POST /v1/frontend/sandboxes rejected with HTTP 405"
+        raise AssertionError("expected HTTP 405 on POST /v1/frontend/sandboxes, but request succeeded")
+
+    for name, fn in [
+        ("sandboxes_and_detail", case_sandboxes_and_detail),
+        ("workers_and_quotas", case_workers_and_quotas),
+        ("readonly_405_enforced", case_readonly_405_enforced),
+    ]:
+        results.append(_run_case("frontend", name, fn, strict=strict))
+    return results
+
+
 def run_m2_tier(*, strict: bool) -> list[CaseResult]:
     results: list[CaseResult] = []
 
@@ -307,12 +391,161 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
+def _find_workspace_binary(name: str) -> str | None:
+    target_roots: list[str] = []
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_target:
+        target_roots.append(env_target)
+    target_roots.append(os.path.join(_REPO_ROOT, "target"))
+    for root in target_roots:
+        for profile in ("debug", "release"):
+            candidate = os.path.join(root, profile, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return shutil.which(name)
+
+
 def _find_data_binary() -> str | None:
-    for profile in ("debug", "release"):
-        candidate = os.path.join(_REPO_ROOT, "target", profile, "rvisor-infra-data")
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return shutil.which("rvisor-infra-data")
+    return _find_workspace_binary("rvisor-infra-data")
+
+
+class _ManagedLocalStack:
+    """RAII launcher for `rvisor local up --mode <real|auto|sim>` in E2E runs."""
+
+    def __init__(
+        self,
+        rvisor_bin: str,
+        *,
+        mode: str = "real",
+        worker: str = "null",
+        capacity: int = 256,
+        strict_g1: bool = False,
+        startup_timeout: float = 15.0,
+    ) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="rvisor-e2e-stack-")
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._log_fh: Any = None
+        self._log_path = os.path.join(self._tmpdir.name, "local-stack.log")
+        self.api_url: str | None = None
+        self.data_url: str | None = None
+        try:
+            state_dir = os.path.join(self._tmpdir.name, "state")
+            env_file = os.path.join(self._tmpdir.name, "stack.env")
+            addr_file = os.path.join(self._tmpdir.name, "stack.addr")
+            os.makedirs(state_dir, exist_ok=True)
+            bin_dir = os.path.dirname(os.path.abspath(rvisor_bin))
+            cmd = [
+                rvisor_bin,
+                "local",
+                "up",
+                "--mode",
+                mode,
+                "--worker",
+                worker,
+                "--port",
+                "0",
+                "--state-dir",
+                state_dir,
+                "--bin-dir",
+                bin_dir,
+                "--env-file",
+                env_file,
+                "--addr-file",
+                addr_file,
+                "--capacity",
+                str(capacity),
+                "--startup-timeout-ms",
+                str(int(startup_timeout * 1000)),
+                "--exit-on-stdin-eof",
+            ]
+            if strict_g1:
+                cmd.append("--strict-g1")
+
+            self._log_fh = open(self._log_path, "wb")
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=self._log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=(os.name == "posix"),
+            )
+
+            deadline = time.monotonic() + startup_timeout
+            while time.monotonic() < deadline:
+                if os.path.isfile(env_file):
+                    with open(env_file, "r", encoding="utf-8") as fh:
+                        text = fh.read()
+                    parsed: dict[str, str] = {}
+                    for raw_line in text.splitlines():
+                        line = raw_line.strip()
+                        if "=" in line and not line.startswith("#"):
+                            k, v = line.split("=", 1)
+                            parsed[k.strip()] = v.strip()
+                    if parsed.get("RVISOR_API_URL"):
+                        self.api_url = parsed["RVISOR_API_URL"]
+                        self.data_url = parsed.get("RVISOR_DATA_URL") or None
+                        break
+                if self._proc.poll() is not None:
+                    break
+                time.sleep(0.025)
+
+            if not self.api_url:
+                logs = self._read_logs()
+                rc = self._proc.poll()
+                raise RuntimeError(
+                    f"`rvisor local up --mode {mode} --worker {worker}` failed to start "
+                    f"(rc={rc}):\n{logs}"
+                )
+        except BaseException:
+            self.close()
+            raise
+
+    def _read_logs(self) -> str:
+        try:
+            if self._log_fh is not None:
+                self._log_fh.flush()
+            with open(self._log_path, "r", encoding="utf-8", errors="replace") as fh:
+                return fh.read()[-4000:]
+        except OSError:
+            return ""
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        try:
+            if proc is not None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            if os.name == "posix":
+                                try:
+                                    os.killpg(proc.pid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+                            else:
+                                proc.kill()
+                            try:
+                                proc.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                pass
+        finally:
+            if self._log_fh is not None:
+                try:
+                    self._log_fh.close()
+                except OSError:
+                    pass
+                self._log_fh = None
+            self._tmpdir.cleanup()
 
 
 class _ManagedDataServer:
@@ -940,7 +1173,7 @@ def _format_runtime_table(rc: dict[str, Any]) -> str:
     )
 
 
-_ALL_TIERS = ("g1", "m2", "m3", "data", "perf")
+_ALL_TIERS = ("g1", "frontend", "m2", "m3", "data", "perf")
 
 
 def _parse_tiers(raw: str) -> list[str]:
@@ -966,7 +1199,7 @@ def main(argv: list[str] | None = None) -> int:
         dest="tiers",
         type=_parse_tiers,
         default=list(_ALL_TIERS),
-        help="Milestone tier(s) to execute, comma-separated or 'all' (g1,m2,m3,data,perf; default: all)",
+        help="Milestone tier(s) to execute, comma-separated or 'all' (g1,frontend,m2,m3,data,perf; default: all)",
     )
     parser.add_argument(
         "--strict",
@@ -992,16 +1225,37 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Start an ephemeral loopback mock control plane (and built rvisor-infra-data if present) for self-contained verification",
     )
+    parser.add_argument(
+        "--local-stack",
+        action="store_true",
+        help="Start an ephemeral `rvisor local up` stack (real Rust control-plane binaries) and run the suite against it",
+    )
+    parser.add_argument(
+        "--local-mode",
+        choices=("real", "auto", "sim"),
+        default="real",
+        help="Backend mode passed to `rvisor local up` when `--local-stack` is set (default: real)",
+    )
+    parser.add_argument(
+        "--worker",
+        choices=("null", "warden"),
+        default="null",
+        help="Worker implementation passed to `rvisor local up` when `--local-stack` is set (default: null)",
+    )
     args = parser.parse_args(argv)
+    if args.self_test and args.local_stack:
+        parser.error("--self-test and --local-stack are mutually exclusive")
     tiers: list[str] = args.tiers
-    needs_api = any(t in tiers for t in ("g1", "m2", "m3", "perf"))
+    needs_api = any(t in tiers for t in ("g1", "frontend", "m2", "m3", "perf"))
     needs_data = "data" in tiers
 
     mock_srv = None
     data_srv: _ManagedDataServer | None = None
+    local_stack: _ManagedLocalStack | None = None
     old_url = os.environ.get("RVISOR_API_URL")
     old_key = os.environ.get("RVISOR_API_KEY")
     old_data_url = os.environ.get("RVISOR_DATA_URL")
+    managed_env = args.self_test or args.local_stack
 
     try:
         if args.self_test:
@@ -1022,12 +1276,34 @@ def main(argv: list[str] | None = None) -> int:
                         data_srv = candidate
                         os.environ["RVISOR_DATA_URL"] = candidate.url
             rvisor.reset_default_client()
+        elif args.local_stack:
+            os.environ.pop("RVISOR_API_KEY", None)
+            os.environ.pop("RVISOR_DATA_URL", None)
+            rvisor_bin = _find_workspace_binary("rvisor")
+            if not rvisor_bin:
+                raise RuntimeError(
+                    "could not find `rvisor` binary for --local-stack (run `cargo build -p rvisor` or use `cargo xtask e2e --local-stack`)"
+                )
+            local_stack = _ManagedLocalStack(
+                rvisor_bin,
+                mode=args.local_mode,
+                worker=args.worker,
+                capacity=max(256, args.perf_iters + 64),
+                strict_g1=False,
+            )
+            assert local_stack.api_url is not None
+            os.environ["RVISOR_API_URL"] = local_stack.api_url
+            if local_stack.data_url:
+                os.environ["RVISOR_DATA_URL"] = local_stack.data_url
+            rvisor.reset_default_client()
 
         all_results: list[CaseResult] = []
         scoreboard: dict[str, Any] | None = None
 
         if "g1" in tiers:
             all_results.extend(run_g1_tier(strict=args.strict))
+        if "frontend" in tiers:
+            all_results.extend(run_frontend_tier(strict=args.strict))
         if "m2" in tiers:
             all_results.extend(run_m2_tier(strict=args.strict))
         if "m3" in tiers:
@@ -1064,6 +1340,9 @@ def main(argv: list[str] | None = None) -> int:
                 "machine": platform.machine(),
                 "cpu_count": os.cpu_count(),
                 "self_test": args.self_test,
+                "local_stack": args.local_stack,
+                "local_mode": args.local_mode if args.local_stack else None,
+                "worker": args.worker if args.local_stack else None,
                 "api_url": _safe_api_url(),
                 "data_url": _safe_data_url(),
             },
@@ -1084,9 +1363,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, indent=2))
         else:
             env = report["environment"]
+            mode_tag = (
+                f"local_stack={args.local_mode}/{args.worker}"
+                if args.local_stack
+                else f"self_test={args.self_test}"
+            )
             print(
                 f"=== rvisor e2e ({env['system']} {env['release']} {env['machine']}, "
-                f"Python {env['python']}, self_test={args.self_test}) ==="
+                f"Python {env['python']}, {mode_tag}) ==="
             )
             for r in all_results:
                 tag = r.status.upper()
@@ -1103,11 +1387,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if failed == 0 else 1
     finally:
         rvisor.reset_default_client()
+        if local_stack is not None:
+            local_stack.close()
         if mock_srv is not None:
             mock_srv.close()
         if data_srv is not None:
             data_srv.close()
-        if args.self_test:
+        if managed_env:
             if old_url is None:
                 os.environ.pop("RVISOR_API_URL", None)
             else:
