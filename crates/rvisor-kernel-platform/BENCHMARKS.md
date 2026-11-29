@@ -1,6 +1,6 @@
 # `rvisor-kernel-platform` Benchmarks
 
-Recorded per Issue #51 and root `AGENTS.md` to document reproducible latency/throughput measurements and the implementation decisions they drove for `LinuxHost`, the arm64 Linux `PtracePlatform` (Package R3), the arm64 Linux `SeccompTrapPlatform` (Package K3), the arm64 three-column guest scoreboard and dirty-page scans, and the arm64 and x86-64 vDSOs (Package K5). The x86-64 sections start at "Linux Dirty-Page Scanning".
+Recorded per Issue #51 and root `AGENTS.md` to document reproducible latency/throughput measurements and the implementation decisions they drove for `LinuxHost`, the arm64 Linux `PtracePlatform` (Package R3), the arm64 Linux `SeccompTrapPlatform` (Package K3), the arm64 three-column guest scoreboard (in Docker, and on native arm64 Linux with `runsc`) and dirty-page scans, and the arm64 and x86-64 vDSOs (Package K5). The x86-64 sections start at "Linux Dirty-Page Scanning".
 
 ---
 
@@ -332,7 +332,7 @@ Every run exited 0 and reported `faults=1024` lazy and `faults=0` eager for ever
 3. **Eager anonymous `mmap` beats lazy 4 KiB demand faults on every arm64 backend, with non-overlapping spreads** (`mmap` + touch: spin 1.64 vs 5.69 µs/page, futex 1.24 vs 62.5, ptrace 1.78 vs 105 at the medians). This repeats the x86-64 reading below for `rvisor-kernel-mm`'s anonymous mapping policy on non-KVM platforms; nothing here decides that policy for the kernel swath. The eager cells of the three backends overlap each other, and their gaps are within the clock-trap error above, so they are not ranked.
 4. **The native page-fault cell is THP-backed.** With `enabled = [always]` the 4 MiB mapping faults as two 2 MiB huge pages, which is why it reads 0.07 µs/page. The rvisor rows fault on `memfd` backings (`LinuxHost::alloc_backing`), and `shmem_enabled = [never]`, so they are 4 KiB faults. Native and rvisor page-fault cells are not like for like on this VM; a mapping under 2 MiB would remove the THP effect but also changes the x86-64 numbers, which is the platform-x86 lead's call.
 5. **Absolute numbers move by about a third between sessions on this VM, more than the five-run spread.** An earlier session at `6473f15` (same code except that the rvisor runner then discarded fd 2 without a host write) gave native `getpid` 197.5 ns (196.2–203.3) and spin `getpid` 1,203.8 ns (1,192.3–1,344.5) under `loadavg` 0.74–3.58. This session's medians are 33% and 32% lower, below that session's minima. The orderings behind readings 1 and 3 held in both sessions. Use ratios within one run, not absolute cells across sessions.
-6. **No `runsc` comparison is possible on this host.** The `runsc` and native-hardware arm64 columns wait on a native arm64 Linux host (roadmap step 4).
+6. **No `runsc` comparison is possible on this host.** The `runsc` column and native-hardware arm64 numbers are in the next section, from a different machine; do not compare cells across the two.
 
 <details><summary>Raw output, all five runs (`06e5555`)</summary>
 
@@ -403,6 +403,303 @@ rvisor SeccompTrap (spin_ns=0)       | syscall= 27432.43 ns (27.432 us) | writei
 rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
 rvisor PtracePlatform                | syscall= 79202.62 ns (79.203 us) | writeio= 78934.87 ns | lazy_pf=106.150 us (mmap+pf=106.312 us, faults=1024) | eager_mmap= 1.561 us (mmap+pf= 1.783 us, faults=0)
 ##### rc=0
+```
+
+</details>
+
+---
+
+## Arm64 Three-Column Guest Scoreboard on Native Arm64 Linux with `runsc` (rented VM, not Docker)
+
+The first arm64 run of `runsc_scoreboard` with a `runsc` column. Run by the orchestrator on request (issue #14); the raw output was posted in [this comment](https://github.com/motivic-ai/rvisor/issues/14#issuecomment-7260962621), whose second half (from the `e8d4187` line on) is this bench. The first half of that comment is `cargo xtask bench runtime` on another branch and is not recorded here. Workloads and the clock-trap note are as in the section above.
+
+This is a different machine from the Docker section above. No cell here is comparable with a cell there, and no ratio is taken between the two.
+
+### Environment
+
+- **Machine:** one rented arm64 virtual machine, 4 vCPUs (Arm Neoverse-V1), 16 GiB, network block storage. Not bare metal, not in a container, no `/dev/kvm`; nothing else running, per the comment. The load average was not printed.
+- **OS / kernel:** Ubuntu 24.04, `Linux 7.0.0-1018-aws aarch64`, 4 KiB pages, shell with `Seccomp: 0`, `Seccomp_filters: 0`, unprivileged user.
+- **THP:** `transparent_hugepage/enabled = [madvise]`, `transparent_hugepage/shmem_enabled = [never]` (from the bench header). The guest does not `madvise`, so the native page-fault cell is 4 KiB demand faults here.
+- **`runsc`:** `runsc version release-20261123.2` (`spec: 1.2.1`), from gVisor's package repository for arm64. The bench runs it as `runsc --rootless --network=none --platform=<p> do <guest> <args>` for `<p>` in `systrap`, `kvm`, `ptrace`.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised). The `cargo` and `cc` versions were not printed; the guest built to 3,992 bytes there (4,008 in the Docker image).
+- **Measured commit:** `e8d4187` (branch `platform-arm64-scoreboard`). Its bench and platform code are those of `06e5555`; the commit between them changes only this file.
+- **Session:** the five invocations ran back to back, after ten `cargo xtask bench runtime` invocations in the same session on the same machine. The machine no longer exists.
+
+### Command
+
+```sh
+git checkout origin/platform-arm64-scoreboard && git log --oneline -1
+for i in 1 2 3 4 5; do
+  echo "=== SCOREBOARD RUN $i ==="
+  timeout 900 cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
+done
+```
+
+The loop did not print each invocation's exit status. The comment says the command ran to the end, and each of the five invocations printed every row through `rvisor PtracePlatform`, the last line the bench prints; a failed native or rvisor workload panics before that.
+
+### Five-Run Summary (`e8d4187`, median and min–max)
+
+Native and `runsc` have one page-fault cell (their kernel decides how the mapping is populated). rvisor has two: lazy (one platform `#PF` per page) and eager (the whole backing mapped at `mmap`). All page-fault cells are `mmap` + touch per page.
+
+| Row | `getpid` ns | `writeio` ns | `mmap` + touch µs/page | rvisor eager `mmap` + touch µs/page |
+|---|---:|---:|---:|---:|
+| **native Linux** | **218.32** (217.80–219.91) | **263.23** (262.40–265.27) | **1.358** (1.329–1.465) | — |
+| **`runsc --platform=systrap`** | **3,834.50** (3,694.78–3,949.31) | **4,566.04** (4,451.62–4,771.90) | **2.290** (2.128–2.511) | — |
+| **`runsc --platform=kvm`** | empty: no `/dev/kvm` in this VM (`runsc` exit 128, "error opening /dev/kvm: no such file or directory") | empty | empty | — |
+| **`runsc --platform=ptrace`** | **20,210.82** (19,870.98–20,356.67) | **21,087.37** (20,848.99–21,245.00) | **2.243** (2.016–2.306) | — |
+| **rvisor `SeccompTrapPlatform` (`spin_ns = 50_000`, default)** | **2,353.07** (2,273.07–2,379.46) | **2,672.10** (2,639.59–2,698.98) | lazy **10.525** (10.397–10.656) | **1.854** (1.824–1.958) |
+| **rvisor `SeccompTrapPlatform` (`spin_ns = 0`)** | **9,912.55** (9,819.49–10,050.17) | **10,465.77** (10,221.17–10,567.35) | lazy **26.342** (26.141–26.627) | **2.015** (1.880–2.066) |
+| **rvisor `KvmPlatform`** | empty: no arm64 `KvmPlatform` yet (and no `/dev/kvm` here) | empty | empty | empty |
+| **rvisor `PtracePlatform`** | **30,183.42** (26,320.23–30,473.18) | **29,217.43** (27,165.59–31,739.59) | lazy **48.073** (43.638–63.740) | **1.914** (1.891–1.982) |
+
+Every rvisor row reported `faults=1024` lazy and `faults=0` eager in every run. Start-up, memory per sandbox, snapshot and restore are not timed by this bench; `cargo xtask bench runtime` owns them.
+
+### Decisions and Readings
+
+The rvisor column here is a `Platform` backend plus the bench's 6-syscall runner, whose `getpid` returns a constant; the `runsc` column is a whole Sentry. These cells compare the trap and fault mechanisms. They are not a full-kernel syscall cost; the warden-level comparison is `cargo xtask bench runtime`. Ratios below are of the five-run medians.
+
+1. **Trap round trip: `SeccompTrapPlatform` with the default spin is ahead of `runsc --platform=systrap`.** `getpid` 2,353 vs 3,834 ns (0.61x), `writeio` 2,672 vs 4,566 ns (0.59x). Every rvisor run is below every `runsc` run on both. On arm64 the trap mechanism is not what stands between rvisor and `runsc` on syscall cost.
+2. **Default `spin_ns = 50_000` stands on native hardware.** Spin beats pure futex by 4.2x on `getpid` (2,353 vs 9,913 ns) and 2.5x on lazy faults (10.5 vs 26.3 µs/page); the spreads do not overlap. Without the spin, `SeccompTrapPlatform` is 2.6x behind `runsc --platform=systrap` on `getpid` (9,913 vs 3,834 ns), so reading 1 depends on the spin.
+3. **Lazy 4 KiB faults are where the platform is behind `runsc`.** One platform `#PF` per page costs 10.5 µs/page on the default backend against 2.29 for `runsc --platform=systrap` (4.6x) and 1.36 native (7.8x). Eager `mmap` is 1.85 µs/page, below `runsc --platform=systrap` in every run (0.81x) and 1.37x native. Eager beats lazy on every backend with non-overlapping spreads (5.7x on spin, 13x on futex, 25x on ptrace). This repeats the Docker and x86-64 readings for `rvisor-kernel-mm`'s anonymous mapping policy with a `runsc` column next to them; the policy itself is the kernel swath's and is not decided here. How many of the guest's 1,024 faults reach the Sentry under `runsc` was not measured. The eager cells of the three rvisor backends overlap and are not ranked.
+4. **`PtracePlatform` is 1.5x behind `runsc --platform=ptrace` on `getpid`** (30,183 vs 20,211 ns; the spreads do not overlap) and 21x behind it on lazy faults (48.1 vs 2.24 µs/page). Where the extra time goes was not investigated. `PtracePlatform` is the fallback backend, so nothing is decided from this; it is open.
+5. **`writeio` minus `getpid`** (the host write) at the medians: native 45 ns, rvisor spin 319 ns (292–395 run by run), `runsc --platform=systrap` 732 ns (690–856), rvisor `spin_ns = 0` 553 ns (298–646), `runsc --platform=ptrace` 877 ns (513–1,156). **The `PtracePlatform` row does not resolve it:** its `writeio` is below its `getpid` in four of five runs (−2,969 to +5,419 ns run by run, −966 at the medians), which cannot be a real cost since `writeio` does strictly more work. That row's `getpid` alone spans 26,320–30,473 ns and its lazy fault 43.6–63.7 µs/page, so the difference is inside that row's run-to-run noise and is not a measurement of the write.
+6. **Empty cells.** `runsc --platform=kvm` and rvisor `KvmPlatform` need an arm64 host with `/dev/kvm` (and the arm64 backend, which does not exist yet). They stay empty.
+7. **Limits of this record.** One session on one rented virtual machine: the spreads are within-session, and how far absolute numbers move between sessions or instances of this machine shape was not measured. Exit statuses and load average were not captured (see above).
+
+<details><summary>Raw output, all five runs (`e8d4187`), verbatim from the comment</summary>
+
+```text
+e8d4187 [platform] BENCHMARKS.md: re-record arm64 scoreboard and dirty_pages at 06e5555 after review
+=== SCOREBOARD RUN 1 ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-gpu`
+  --> Cargo.toml:35:1
+   |
+35 | rvisor-warden-gpu = { path = "crates/rvisor-warden-gpu" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-gpu`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+warning: workspace (manifest) generated 3 warnings
+    Finished `bench` profile [optimized] target(s) in 1.04s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/53473434e8eaba67/out/runsc_scoreboard-53473434e8eaba67)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   219.91 ns ( 0.220 us) | writeio=   265.27 ns | page_fault=  1.336 us (mmap+fault=  1.340 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  3944.04 ns ( 3.944 us) | writeio=  4674.78 ns | page_fault=  2.075 us (mmap+fault=  2.128 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 20210.82 ns (20.211 us) | writeio= 21245.00 ns | page_fault=  1.952 us (mmap+fault=  2.016 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2273.07 ns ( 2.273 us) | writeio=  2639.59 ns | lazy_pf= 10.520 us (mmap+pf= 10.533 us, faults=1024) | eager_mmap= 1.932 us (mmap+pf= 1.958 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  9819.49 ns ( 9.819 us) | writeio= 10465.77 ns | lazy_pf= 26.140 us (mmap+pf= 26.182 us, faults=1024) | eager_mmap= 1.832 us (mmap+pf= 1.880 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 30473.18 ns (30.473 us) | writeio= 27508.28 ns | lazy_pf= 47.997 us (mmap+pf= 48.073 us, faults=1024) | eager_mmap= 1.868 us (mmap+pf= 1.982 us, faults=0)
+=== SCOREBOARD RUN 2 ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-gpu`
+  --> Cargo.toml:35:1
+   |
+35 | rvisor-warden-gpu = { path = "crates/rvisor-warden-gpu" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-gpu`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+warning: workspace (manifest) generated 3 warnings
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/53473434e8eaba67/out/runsc_scoreboard-53473434e8eaba67)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   217.80 ns ( 0.218 us) | writeio=   262.55 ns | page_fault=  1.354 us (mmap+fault=  1.358 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  3949.31 ns ( 3.949 us) | writeio=  4771.90 ns | page_fault=  2.115 us (mmap+fault=  2.179 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 20080.31 ns (20.080 us) | writeio= 21236.48 ns | page_fault=  2.185 us (mmap+fault=  2.243 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2362.76 ns ( 2.363 us) | writeio=  2655.14 ns | lazy_pf= 10.453 us (mmap+pf= 10.474 us, faults=1024) | eager_mmap= 1.818 us (mmap+pf= 1.848 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  9976.10 ns ( 9.976 us) | writeio= 10567.35 ns | lazy_pf= 26.308 us (mmap+pf= 26.342 us, faults=1024) | eager_mmap= 1.959 us (mmap+pf= 2.015 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 30134.32 ns (30.134 us) | writeio= 27165.59 ns | lazy_pf= 63.650 us (mmap+pf= 63.740 us, faults=1024) | eager_mmap= 1.800 us (mmap+pf= 1.914 us, faults=0)
+=== SCOREBOARD RUN 3 ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-gpu`
+  --> Cargo.toml:35:1
+   |
+35 | rvisor-warden-gpu = { path = "crates/rvisor-warden-gpu" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-gpu`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+warning: workspace (manifest) generated 3 warnings
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/53473434e8eaba67/out/runsc_scoreboard-53473434e8eaba67)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   218.64 ns ( 0.219 us) | writeio=   263.23 ns | page_fault=  1.399 us (mmap+fault=  1.402 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  3761.68 ns ( 3.762 us) | writeio=  4451.62 ns | page_fault=  2.207 us (mmap+fault=  2.368 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 20356.67 ns (20.357 us) | writeio= 21087.37 ns | page_fault=  2.249 us (mmap+fault=  2.306 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2379.46 ns ( 2.379 us) | writeio=  2672.10 ns | lazy_pf= 10.371 us (mmap+pf= 10.397 us, faults=1024) | eager_mmap= 1.800 us (mmap+pf= 1.824 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  9912.55 ns ( 9.913 us) | writeio= 10221.17 ns | lazy_pf= 26.593 us (mmap+pf= 26.627 us, faults=1024) | eager_mmap= 2.012 us (mmap+pf= 2.065 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 30183.42 ns (30.183 us) | writeio= 29217.43 ns | lazy_pf= 55.291 us (mmap+pf= 55.383 us, faults=1024) | eager_mmap= 1.802 us (mmap+pf= 1.908 us, faults=0)
+=== SCOREBOARD RUN 4 ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-gpu`
+  --> Cargo.toml:35:1
+   |
+35 | rvisor-warden-gpu = { path = "crates/rvisor-warden-gpu" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-gpu`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+warning: workspace (manifest) generated 3 warnings
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/53473434e8eaba67/out/runsc_scoreboard-53473434e8eaba67)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   218.11 ns ( 0.218 us) | writeio=   262.40 ns | page_fault=  1.325 us (mmap+fault=  1.329 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  3694.78 ns ( 3.695 us) | writeio=  4551.16 ns | page_fault=  2.245 us (mmap+fault=  2.290 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 19870.98 ns (19.871 us) | writeio= 20927.97 ns | page_fault=  2.216 us (mmap+fault=  2.285 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2291.61 ns ( 2.292 us) | writeio=  2686.56 ns | lazy_pf= 10.505 us (mmap+pf= 10.525 us, faults=1024) | eager_mmap= 1.922 us (mmap+pf= 1.948 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  9866.37 ns ( 9.866 us) | writeio= 10490.41 ns | lazy_pf= 26.112 us (mmap+pf= 26.141 us, faults=1024) | eager_mmap= 2.014 us (mmap+pf= 2.066 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 26320.23 ns (26.320 us) | writeio= 31739.59 ns | lazy_pf= 44.292 us (mmap+pf= 44.375 us, faults=1024) | eager_mmap= 1.829 us (mmap+pf= 1.929 us, faults=0)
+=== SCOREBOARD RUN 5 ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-gpu`
+  --> Cargo.toml:35:1
+   |
+35 | rvisor-warden-gpu = { path = "crates/rvisor-warden-gpu" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-gpu`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+warning: workspace (manifest) generated 3 warnings
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/53473434e8eaba67/out/runsc_scoreboard-53473434e8eaba67)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   218.32 ns ( 0.218 us) | writeio=   263.28 ns | page_fault=  1.462 us (mmap+fault=  1.465 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  3834.50 ns ( 3.834 us) | writeio=  4566.04 ns | page_fault=  2.204 us (mmap+fault=  2.511 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 20336.00 ns (20.336 us) | writeio= 20848.99 ns | page_fault=  2.168 us (mmap+fault=  2.226 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2353.07 ns ( 2.353 us) | writeio=  2698.98 ns | lazy_pf= 10.631 us (mmap+pf= 10.656 us, faults=1024) | eager_mmap= 1.829 us (mmap+pf= 1.854 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 10050.17 ns (10.050 us) | writeio= 10347.72 ns | lazy_pf= 26.385 us (mmap+pf= 26.419 us, faults=1024) | eager_mmap= 1.941 us (mmap+pf= 1.994 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 30398.86 ns (30.399 us) | writeio= 29985.09 ns | lazy_pf= 43.562 us (mmap+pf= 43.638 us, faults=1024) | eager_mmap= 1.792 us (mmap+pf= 1.891 us, faults=0)
 ```
 
 </details>
