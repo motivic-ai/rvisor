@@ -22,8 +22,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ring::rand::{SecureRandom, SystemRandom};
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 use socket2::SockRef;
 
@@ -31,9 +32,9 @@ use crate::control_stream::{DEFAULT_CONTROL_PREFIX_48, extract_sandbox_from_cont
 use crate::crypto::ReplayWindow;
 use crate::packet::{Ipv4TransportInfo, ParsedPacket, parse_ip_packet};
 use crate::tunnel::{
-    IntraRegionFrameError, MovedPayload, TunnelFlags, TunnelHeader, TunnelMessageType,
-    decode_intra_region_frame, encode_intra_region_frame_into, open_hairpin_frame,
-    peek_hairpin_meta, seal_hairpin_frame,
+    AeadEnvelopePrefix, IntraRegionFrameError, MovedPayload, TunnelFlags, TunnelHeader,
+    TunnelMessageType, decode_intra_region_frame, encode_intra_region_frame_into,
+    open_hairpin_frame, peek_hairpin_meta, seal_hairpin_frame,
 };
 
 /// Authoritative location of a running sandbox.
@@ -356,8 +357,41 @@ struct HeldPacket {
 
 struct PeerState {
     peer: RemoteRegionPeer,
+    tx_salt: u32,
     tx_seq: u64,
     replay_window: ReplayWindow,
+}
+
+impl PeerState {
+    /// A random salt keeps this sender's nonces apart from other senders under the same key,
+    /// and starting `seq` at the wall clock in nanoseconds puts a restarted sender above every
+    /// `seq` its previous run sent, so the receiver's window moves forward instead of rejecting it.
+    fn new(peer: RemoteRegionPeer) -> Self {
+        let mut salt = [0u8; 4];
+        SystemRandom::new()
+            .fill(&mut salt)
+            .expect("system CSPRNG unavailable");
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        Self {
+            peer,
+            tx_salt: u32::from_le_bytes(salt),
+            tx_seq: now_ns,
+            replay_window: ReplayWindow::new(),
+        }
+    }
+
+    fn next_tx_prefix(&mut self) -> AeadEnvelopePrefix {
+        let seq = self.tx_seq;
+        self.tx_seq += 1;
+        AeadEnvelopePrefix {
+            key_id: self.peer.key_id,
+            nonce_salt: self.tx_salt,
+            seq,
+        }
+    }
 }
 
 /// Stateless L3/L4 edge router with monotonic-epoch caching, cold-lookup hold,
@@ -406,16 +440,17 @@ impl EdgeRouter {
         }
     }
 
-    /// Register or update a remote regional peer edge for L10 hairpin relay.
+    /// Register or update a remote regional peer edge for L10 hairpin relay. An update keeps
+    /// the nonce sequence and the replay window, so it neither repeats a nonce nor reopens
+    /// already-seen frames to replay.
     pub fn add_remote_region_peer(&mut self, peer: RemoteRegionPeer) {
-        self.region_peers.insert(
-            peer.region_id,
-            PeerState {
-                peer,
-                tx_seq: 1,
-                replay_window: ReplayWindow::new(),
-            },
-        );
+        match self.region_peers.get_mut(&peer.region_id) {
+            Some(state) => state.peer = peer,
+            None => {
+                self.region_peers
+                    .insert(peer.region_id, PeerState::new(peer));
+            }
+        }
     }
 
     /// Register a remote public IP as belonging to `origin_region_id` for L10 outbound hairpin.
@@ -843,8 +878,7 @@ impl EdgeRouter {
             let Some(peer_state) = self.region_peers.get_mut(&loc.region_id) else {
                 return FastRouteOutcome::Dropped(DropReason::UnknownRemoteRegion);
             };
-            let seq = peer_state.tx_seq;
-            peer_state.tx_seq = peer_state.tx_seq.wrapping_add(1);
+            let prefix = peer_state.next_tx_prefix();
             let hdr = TunnelHeader::data(
                 loc.job_id,
                 loc.network_id,
@@ -854,13 +888,7 @@ impl EdgeRouter {
                 flags.union(TunnelFlags::HAIRPIN_RETURN),
                 0,
             );
-            match seal_hairpin_frame(
-                &hdr,
-                &peer_state.peer.tx_key,
-                peer_state.peer.key_id,
-                seq,
-                raw_packet,
-            ) {
+            match seal_hairpin_frame(&hdr, &peer_state.peer.tx_key, prefix, raw_packet) {
                 Ok(sealed) => {
                     *out_frame = sealed;
                     self.metrics.hairpin_return_sent += 1;
@@ -1208,8 +1236,7 @@ impl EdgeRouter {
                     let Some(peer_state) = self.region_peers.get_mut(&origin_region_id) else {
                         return WorkerControlAction::Dropped(DropReason::UnknownRemoteRegion);
                     };
-                    let seq = peer_state.tx_seq;
-                    peer_state.tx_seq = peer_state.tx_seq.wrapping_add(1);
+                    let prefix = peer_state.next_tx_prefix();
                     let hairpin_hdr = TunnelHeader::data(
                         hdr.job_id,
                         hdr.network_id,
@@ -1221,13 +1248,8 @@ impl EdgeRouter {
                             .union(TunnelFlags::HAIRPIN_OUTBOUND),
                         0,
                     );
-                    match seal_hairpin_frame(
-                        &hairpin_hdr,
-                        &peer_state.peer.tx_key,
-                        peer_state.peer.key_id,
-                        seq,
-                        payload,
-                    ) {
+                    match seal_hairpin_frame(&hairpin_hdr, &peer_state.peer.tx_key, prefix, payload)
+                    {
                         Ok(sealed) => {
                             self.metrics.hairpin_outbound_sent += 1;
                             WorkerControlAction::HairpinToOriginRegion {
@@ -1973,6 +1995,134 @@ impl LocationLookup for InMemoryDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const KEY_1_TO_2: [u8; 32] = [0x11; 32];
+    const KEY_2_TO_1: [u8; 32] = [0x22; 32];
+    const RELAY_DST: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 90);
+
+    fn relay_dir() -> Arc<InMemoryDirectory> {
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        let job_id = JobId::new(7, 707);
+        dir.set_dedicated_ip(IpAddr::V4(RELAY_DST), LookupResult::Found(job_id));
+        dir.set_location(
+            job_id,
+            LookupResult::Found(SandboxLocation {
+                job_id,
+                worker_id: 200,
+                worker_addr: "127.0.0.1:9".parse().unwrap(),
+                epoch: PlacementEpoch(11),
+                network_id: 555,
+                region_id: 2,
+            }),
+        );
+        dir
+    }
+
+    fn relay_peer(local: u16) -> RemoteRegionPeer {
+        let (region_id, tx_key, rx_key) = if local == 1 {
+            (2, KEY_1_TO_2, KEY_2_TO_1)
+        } else {
+            (1, KEY_2_TO_1, KEY_1_TO_2)
+        };
+        RemoteRegionPeer {
+            region_id,
+            peer_edge_addr: "127.0.0.1:9".parse().unwrap(),
+            key_id: 1,
+            tx_key,
+            rx_key,
+        }
+    }
+
+    fn relay_router(local: u16) -> EdgeRouter {
+        let dir = relay_dir();
+        let mut router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: local,
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir,
+        );
+        router.add_remote_region_peer(relay_peer(local));
+        router
+    }
+
+    fn relay_frame(router: &mut EdgeRouter) -> Vec<u8> {
+        let mut pkt = [0u8; 28];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&[203, 0, 113, 1]);
+        pkt[16..20].copy_from_slice(&RELAY_DST.octets());
+        let RouteAction::HairpinToRegion { frame, .. } =
+            router.route_internet_packet(&pkt, Instant::now())
+        else {
+            panic!("expected HairpinToRegion");
+        };
+        frame
+    }
+
+    fn relay_nonce(frame: &[u8]) -> [u8; 12] {
+        peek_hairpin_meta(frame).unwrap().prefix().nonce()
+    }
+
+    fn relayed(rx: &mut EdgeRouter, frame: &[u8]) -> bool {
+        matches!(
+            rx.handle_inter_region_frame(frame, Instant::now()),
+            InterRegionAction::ForwardToWorker { .. }
+        )
+    }
+
+    #[test]
+    fn restarted_edge_sender_is_accepted_and_never_reuses_a_nonce() {
+        let mut rx = relay_router(2);
+        let mut tx = relay_router(1);
+        let old: Vec<Vec<u8>> = (0..3).map(|_| relay_frame(&mut tx)).collect();
+        for f in &old {
+            assert!(relayed(&mut rx, f));
+        }
+        let mut restarted = relay_router(1);
+        let new = relay_frame(&mut restarted);
+        assert!(old.iter().all(|f| relay_nonce(f) != relay_nonce(&new)));
+        assert!(relayed(&mut rx, &new));
+        for f in &old {
+            assert!(!relayed(&mut rx, f));
+        }
+    }
+
+    #[test]
+    fn re_registered_peer_keeps_its_nonce_sequence() {
+        let mut tx = relay_router(1);
+        let first = relay_frame(&mut tx);
+        tx.add_remote_region_peer(relay_peer(1));
+        let second = relay_frame(&mut tx);
+        assert_ne!(relay_nonce(&first), relay_nonce(&second));
+    }
+
+    #[test]
+    fn re_registered_peer_keeps_its_replay_window() {
+        let mut tx = relay_router(1);
+        let mut rx = relay_router(2);
+        let first = relay_frame(&mut tx);
+        assert!(relayed(&mut rx, &first));
+        rx.add_remote_region_peer(relay_peer(2));
+        assert!(!relayed(&mut rx, &first));
+        assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+    }
+
+    #[test]
+    fn edges_sharing_a_region_and_key_never_reuse_a_nonce() {
+        let mut a = relay_router(1);
+        let mut b = relay_router(1);
+        let a: HashSet<[u8; 12]> = (0..100)
+            .map(|_| relay_nonce(&relay_frame(&mut a)))
+            .collect();
+        let b: HashSet<[u8; 12]> = (0..100)
+            .map(|_| relay_nonce(&relay_frame(&mut b)))
+            .collect();
+        assert!(a.is_disjoint(&b));
+    }
 
     #[test]
     fn loopback_wakeup_addr_rewrites_unspecified_to_localhost() {

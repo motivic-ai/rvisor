@@ -406,7 +406,7 @@ impl Switch {
             .validate()
             .map_err(SwitchError::InvalidConfig)?;
         let ttl = config.location_cache_ttl_ms;
-        let nonce_gen = NonceGenerator::new(config.worker_id, config.region_id as u32);
+        let nonce_gen = NonceGenerator::new();
         Ok(Self {
             config,
             transport,

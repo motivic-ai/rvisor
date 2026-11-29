@@ -12,6 +12,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ring::rand::{SecureRandom, SystemRandom};
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 use socket2::SockRef;
 
@@ -483,18 +484,24 @@ pub struct TunnelCrypto {
     pub intra_region_key: Option<[u8; AEAD_KEY_LEN]>,
 }
 
-/// Monotonic per-switch 96-bit nonce generator guaranteeing unique AEAD nonces.
+/// Per-instance 96-bit AEAD nonce source: a random `nonce_salt` and a random starting `seq`
+/// below `2^63`, so a restarted switch or another sender under the same key does not repeat a
+/// nonce: two instances collide only if their salts match and their `seq` ranges overlap.
 pub struct NonceGenerator {
     nonce_salt: u32,
     counter: AtomicU64,
 }
 
 impl NonceGenerator {
-    /// Construct a nonce generator seeded by `worker_id` (and optional salt).
-    pub fn new(worker_id: WorkerId, salt: u32) -> Self {
+    /// Draw a fresh salt and starting `seq` from the system CSPRNG.
+    pub fn new() -> Self {
+        let mut r = [0u8; 12];
+        SystemRandom::new()
+            .fill(&mut r)
+            .expect("system CSPRNG unavailable");
         Self {
-            nonce_salt: (worker_id as u32) ^ salt,
-            counter: AtomicU64::new(1),
+            nonce_salt: u32::from_le_bytes(r[..4].try_into().unwrap()),
+            counter: AtomicU64::new(u64::from_le_bytes(r[4..].try_into().unwrap()) >> 1),
         }
     }
 
@@ -513,6 +520,12 @@ impl NonceGenerator {
     #[inline]
     pub fn next(&self) -> [u8; AEAD_NONCE_LEN] {
         self.next_prefix(0).nonce()
+    }
+}
+
+impl Default for NonceGenerator {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -910,6 +923,27 @@ impl TunnelTransport for UdpTunnelTransport {
 mod tests {
     use super::*;
 
+    fn first_nonces(
+        g: &NonceGenerator,
+        n: usize,
+    ) -> std::collections::HashSet<[u8; AEAD_NONCE_LEN]> {
+        (0..n).map(|_| g.next_prefix(0).nonce()).collect()
+    }
+
+    #[test]
+    fn restarted_switch_never_reuses_a_nonce_under_the_same_key() {
+        let before = first_nonces(&NonceGenerator::new(), 1000);
+        let after = first_nonces(&NonceGenerator::new(), 1000);
+        assert!(before.is_disjoint(&after));
+    }
+
+    #[test]
+    fn switches_sharing_a_key_never_reuse_a_nonce() {
+        let a = first_nonces(&NonceGenerator::new(), 1000);
+        let b = first_nonces(&NonceGenerator::new(), 1000);
+        assert!(a.is_disjoint(&b));
+    }
+
     #[test]
     fn header_version_negotiation_and_n_minus_1_round_trip() {
         assert_eq!(negotiate_tunnel_version(1, 2, 1, 1), Some(1));
@@ -938,7 +972,7 @@ mod tests {
             inter_region_key_id: 3,
             intra_region_key: Some([0x11u8; 32]),
         };
-        let nonce_gen = NonceGenerator::new(7, 99);
+        let nonce_gen = NonceGenerator::new();
         let hdr = TunnelHeader::data(
             JobId::new(2, 55),
             100,
@@ -992,7 +1026,7 @@ mod tests {
             inter_region_key_id: 0,
             intra_region_key: Some([0x11u8; 32]),
         };
-        let nonce_gen = NonceGenerator::new(1, 0);
+        let nonce_gen = NonceGenerator::new();
 
         let moved = MovedPayload {
             new_worker_id: 42,
