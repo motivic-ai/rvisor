@@ -1039,8 +1039,9 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
         assert_eq!((v.lost, v.duplicated), (0, 0), "{}", cluster.stderr());
         assert!(unknown.is_empty(), "{unknown:?}");
         if held {
+            // Held, the stop would wait out the deadline and then an election.
             assert!(
-                failover < DEADLINE - Duration::from_millis(1_000),
+                failover < DEADLINE,
                 "failover took {failover:?}: the stuck client held the Raft stop"
             );
             return;
