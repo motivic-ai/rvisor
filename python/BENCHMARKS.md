@@ -192,63 +192,65 @@ cargo build --release --bin rvisor-infra-api && \
 
 ## Environment
 
-- **Machine:** x86-64 Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2 VM), AMD Ryzen 9 9950X3D (16 cores / 32 threads), ~78 GiB RAM. **Shared host:** ~8 other agents were building and testing concurrently (1-minute load average `32`–`61` on 32 threads during these runs, printed in each run header).
-- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` for the server and the Rust client, CPython `3.12.3`.
-- **Commit:** working tree that became `8f5aa2e` (branch `devex-sdk-rvrp` on `origin/main` `1479fa0`); the only later code change in that commit is an import reordering in `crates/rvisor-sdk/src/client.rs`.
-- **Server:** one `target/release/rvisor-infra-api --listen 127.0.0.1:0 --rpc-listen 127.0.0.1:0 --state-dir <fresh temp dir> --api-key <key>` per run, shared by every arm. No scheduler or worker: `GetSandbox` is a log lookup, `CreateSandbox` (`wait_ready=false`) is a durable append to the state-dir log.
+- **Machine:** x86-64 Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2 VM), AMD Ryzen 9 9950X3D (16 cores / 32 threads), ~78 GiB RAM. **Heavily shared host:** other agents' builds and tests ran throughout. The 1-minute load average was `79`–`138` on 32 threads (printed in each run header).
+- **Toolchain:** CPython `3.12.3`; `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` for the server.
+- **Commit:** `28885fa` on branch `devex-sdk-rvrp` (PR #287, squashed when merged): `origin/main` `d4f58dd` plus that pull request. Server and vendored Python runtime are the `rvisor-rpc` ones after PR #231. A set of numbers taken before #231 stood here earlier and has been replaced.
+- **Server:** one `target/release/rvisor-infra-api --listen 127.0.0.1:0 --rpc-listen 127.0.0.1:0 --state-dir <fresh temp dir> --api-key <key>` per run, shared by both arms. No scheduler or worker: `GetSandbox` is a log lookup, `CreateSandbox` (`wait_ready=false`) is a durable append to the state-dir log.
 
-## Summary (3 runs, min–max, req/s; ratio is per run)
+## Summary (3 runs back to back, min–max, req/s; ratio is per run)
 
-| Workload | `http` | `rvrp` | `rvrp` / `http` per run | p99 `http` / `rvrp` (ms) |
-|---|---:|---:|---|---|
-| 1T `GetSandbox` | 3,813 – 4,364 | 4,049 – 4,541 | 1.19x, 1.02x, 1.03x | 0.35–0.39 / 0.33–0.36 |
-| 16T `GetSandbox` | 3,036 – 3,403 | 3,144 – 3,687 | 1.04x, 1.08x, 1.02x | 12.4–14.9 / 8.4–9.9 |
-| 1T `CreateSandbox` | 295 – 505 | 157 – 645 | 0.53x, 1.28x, 1.02x | 6.6–22.4 / 3.1–42.0 |
-| 16T `CreateSandbox` | 300 – 614 | 275 – 736 | 0.92x, 1.20x, 1.58x | 260–391 / 28–677 |
+| Workload | `http` | `rvrp` | `rvrp` / `http` per run | p50 `http` / `rvrp` (us) | p99 `http` / `rvrp` (ms) |
+|---|---:|---:|---|---|---|
+| 1T `GetSandbox` | 3,449 – 4,970 | 1,890 – 8,653 | 0.86x, 0.38x, 2.51x | 176.8–195.9 / 98.8–99.7 | 0.43–4.12 / 0.27–11.23 |
+| 16T `GetSandbox` | 3,081 – 4,042 | 6,805 – 9,842 | 2.97x, 2.21x, 1.76x | 3225–3668 / 1190–1976 | 15.3–23.5 / 8.2–10.2 |
+| 1T `CreateSandbox` | 61 – 137 | 73 – 140 | 1.20x, 1.35x, 1.02x | 7435–8264 / 7279–7959 | 27.9–221.7 / 20.0–100.4 |
+| 16T `CreateSandbox` | 54 – 150 | 86 – 134 | 1.59x, 0.89x, 1.40x | 80053–187729 / 109160–149086 | 307–1451 / 212–905 |
 
 ## Raw Output
 
 ```text
-=== RUN 1 (load average: 39.68, 54.10, 45.50) ===
+=== RUN 1 (load average: 79.29, 60.33, 34.06) ===
 python=3.12.3 iters=4000 create_iters=400 threads=16 server=rvisor-infra-api (release, state-dir backend, api key)
-1T GetSandbox        | http |     3813 req/s | mean    261.3 us | p50    254.3 us | p95    338.9 us | p99    385.7 us
-1T GetSandbox        | rvrp |     4541 req/s | mean    219.2 us | p50    204.8 us | p95    288.7 us | p99    342.4 us
-16T GetSandbox       | http |     3036 req/s | mean   5084.2 us | p50   4422.0 us | p95  10721.0 us | p99  14853.3 us
-16T GetSandbox       | rvrp |     3144 req/s | mean   5028.7 us | p50   5025.9 us | p95   6005.0 us | p99   9891.5 us
-1T CreateSandbox     | http |      295 req/s | mean   3390.4 us | p50   1724.2 us | p95   4612.4 us | p99  13257.8 us
-1T CreateSandbox     | rvrp |      157 req/s | mean   6356.8 us | p50   2413.0 us | p95  26965.2 us | p99  41963.2 us
-16T CreateSandbox    | http |      300 req/s | mean  34899.5 us | p50  20257.9 us | p95  92716.6 us | p99 279768.6 us
-16T CreateSandbox    | rvrp |      275 req/s | mean  57519.3 us | p50  27687.2 us | p95  81779.0 us | p99 676758.7 us
-=== RUN 2 (load average: 33.22, 51.72, 44.90) ===
+1T GetSandbox        | http |     4889 req/s | mean    203.7 us | p50    184.5 us | p95    295.7 us | p99    496.1 us
+1T GetSandbox        | rvrp |     4222 req/s | mean    235.9 us | p50     99.7 us | p95    339.2 us | p99   4271.1 us
+16T GetSandbox       | http |     3318 req/s | mean   4672.1 us | p50   3428.8 us | p95  12633.4 us | p99  19841.0 us
+16T GetSandbox       | rvrp |     9842 req/s | mean   1576.8 us | p50   1189.9 us | p95   4057.1 us | p99   8408.5 us
+1T CreateSandbox     | http |       61 req/s | mean  16433.6 us | p50   7969.7 us | p95  64009.5 us | p99 221712.4 us
+1T CreateSandbox     | rvrp |       73 req/s | mean  13731.0 us | p50   7930.9 us | p95  49305.1 us | p99 100421.9 us
+16T CreateSandbox    | http |       54 req/s | mean 270017.9 us | p50 187729.4 us | p95 700833.9 us | p99 1110748.2 us
+16T CreateSandbox    | rvrp |       86 req/s | mean 185067.6 us | p50 149086.1 us | p95 329328.9 us | p99 905226.4 us
+=== RUN 2 (load average: 137.91, 77.34, 40.99) ===
 python=3.12.3 iters=4000 create_iters=400 threads=16 server=rvisor-infra-api (release, state-dir backend, api key)
-1T GetSandbox        | http |     4364 req/s | mean    228.3 us | p50    220.5 us | p95    288.2 us | p99    350.5 us
-1T GetSandbox        | rvrp |     4433 req/s | mean    224.6 us | p50    217.2 us | p95    279.3 us | p99    327.9 us
-16T GetSandbox       | http |     3403 req/s | mean   4604.2 us | p50   4087.1 us | p95   9370.0 us | p99  12440.5 us
-16T GetSandbox       | rvrp |     3687 req/s | mean   4279.3 us | p50   4301.1 us | p95   6881.8 us | p99   8351.6 us
-1T CreateSandbox     | http |      505 req/s | mean   1977.5 us | p50   1631.6 us | p95   3722.8 us | p99   6636.7 us
-1T CreateSandbox     | rvrp |      645 req/s | mean   1549.3 us | p50   1427.8 us | p95   2024.2 us | p99   3052.5 us
-16T CreateSandbox    | http |      614 req/s | mean  20000.6 us | p50  11605.2 us | p95  35813.0 us | p99 391299.6 us
-16T CreateSandbox    | rvrp |      736 req/s | mean  21425.4 us | p50  21162.4 us | p95  25370.1 us | p99  27732.2 us
-=== RUN 3 (load average: 32.25, 51.21, 44.77) ===
+1T GetSandbox        | http |     4970 req/s | mean    200.4 us | p50    176.8 us | p95    270.8 us | p99    427.8 us
+1T GetSandbox        | rvrp |     1890 req/s | mean    527.5 us | p50     99.7 us | p95   3003.1 us | p99  11231.7 us
+16T GetSandbox       | http |     3081 req/s | mean   5062.9 us | p50   3668.0 us | p95  13930.0 us | p99  23548.6 us
+16T GetSandbox       | rvrp |     6805 req/s | mean   2264.5 us | p50   1656.6 us | p95   6028.0 us | p99  10176.9 us
+1T CreateSandbox     | http |       83 req/s | mean  12024.1 us | p50   8264.4 us | p95  33880.7 us | p99  81955.2 us
+1T CreateSandbox     | rvrp |      112 req/s | mean   8950.9 us | p50   7958.7 us | p95  20131.7 us | p99  44069.6 us
+16T CreateSandbox    | http |      150 req/s | mean  98650.6 us | p50  80052.5 us | p95 217065.0 us | p99 307492.9 us
+16T CreateSandbox    | rvrp |      134 req/s | mean 118990.8 us | p50 118479.7 us | p95 200857.4 us | p99 212274.3 us
+=== RUN 3 (load average: 135.53, 82.88, 44.01) ===
 python=3.12.3 iters=4000 create_iters=400 threads=16 server=rvisor-infra-api (release, state-dir backend, api key)
-1T GetSandbox        | http |     3941 req/s | mean    252.8 us | p50    247.3 us | p95    319.4 us | p99    378.6 us
-1T GetSandbox        | rvrp |     4049 req/s | mean    245.8 us | p50    243.1 us | p95    307.4 us | p99    358.4 us
-16T GetSandbox       | http |     3289 req/s | mean   4739.3 us | p50   4180.6 us | p95   9696.4 us | p99  12738.6 us
-16T GetSandbox       | rvrp |     3358 req/s | mean   4712.8 us | p50   4673.1 us | p95   5974.7 us | p99   9048.1 us
-1T CreateSandbox     | http |      437 req/s | mean   2287.0 us | p50   1664.3 us | p95   2951.4 us | p99  22380.9 us
-1T CreateSandbox     | rvrp |      445 req/s | mean   2245.6 us | p50   1786.4 us | p95   4538.6 us | p99   8349.8 us
-16T CreateSandbox    | http |      422 req/s | mean  31296.5 us | p50  18660.8 us | p95 135738.7 us | p99 260517.9 us
-16T CreateSandbox    | rvrp |      666 req/s | mean  23670.7 us | p50  22806.8 us | p95  30422.6 us | p99  33205.9 us
+1T GetSandbox        | http |     3449 req/s | mean    289.0 us | p50    195.9 us | p95    340.7 us | p99   4121.8 us
+1T GetSandbox        | rvrp |     8653 req/s | mean    114.8 us | p50     98.8 us | p95    181.6 us | p99    270.5 us
+16T GetSandbox       | http |     4042 req/s | mean   3898.7 us | p50   3225.2 us | p95   9397.1 us | p99  15297.0 us
+16T GetSandbox       | rvrp |     7120 req/s | mean   2207.7 us | p50   1976.4 us | p95   4707.9 us | p99   8151.1 us
+1T CreateSandbox     | http |      137 req/s | mean   7285.8 us | p50   7435.0 us | p95  12556.4 us | p99  27944.3 us
+1T CreateSandbox     | rvrp |      140 req/s | mean   7156.4 us | p50   7279.0 us | p95  12565.5 us | p99  19952.0 us
+16T CreateSandbox    | http |       96 req/s | mean 161113.2 us | p50  95847.5 us | p95 347744.6 us | p99 1451375.5 us
+16T CreateSandbox    | rvrp |      134 req/s | mean 118741.8 us | p50 109160.0 us | p95 201259.0 us | p99 281007.3 us
 ```
 
 ## Decision
 
-- **`RVRP` is the default for the lifecycle calls when `RVISOR_RPC_URL` (or an `rvrp://` URL) is set; this is an interim speed result.** `GetSandbox` over `RVRP` was faster than HTTP in all 3 paired runs at 1 and 16 threads, and its 16-thread p99 was lower every time (`8.4`–`9.9` ms vs `12.4`–`14.9` ms), but the gain (`2`–`19%`) is inside the cross-run spread on this shared host, so the speed question is not settled by these numbers. The default rests on HTTP never winning a paired `GetSandbox` run, on keeping one edge protocol across Rust and Python, and on zero new dependencies (the runtime is pure stdlib).
-- **Python stays on the multiplexed `RvrpClientConn`.** At 16 threads the GIL caps both arms near `3.0`–`3.7k` req/s, so a pooled blocking client (the Rust choice) is not obviously worth a second hand-written client; settling that needs a same-run pooled-vs-mux comparison, still open in `docs/roadmap/devex.md`.
-- **`CreateSandbox` decides nothing:** it is bound by the durable log append, and its spread is far wider than any transport difference.
+- **At 16 threads `GetSandbox` is faster over `RVRP` on this host.** It won all three paired runs (`2.97x`, `2.21x`, `1.76x`) and the ranges do not overlap (`6,805`–`9,842` req/s against `3,081`–`4,042`), with a lower p99 every time. How large the gap is on a quiet machine is not known from this.
+- **At 1 thread nothing is decided.** The per-run ratio was `0.86x`, `0.38x`, `2.51x`. The `RVRP` median was lower in every run (`98.8`–`99.7` us against `176.8`–`195.9` us), but in runs 1 and 2 its tail (p99 `4.3` ms and `11.2` ms) pulled its throughput below HTTP's. Each `RVRP` call wakes the reader thread and then the caller; whether that makes it more exposed to a loaded host than the single-threaded HTTP path was not separated here.
+- **`RVRP` is the default for the lifecycle calls when `RVISOR_RPC_URL` (or an `rvrp://` URL) is set.** It rests on the 16-thread result, on keeping one edge protocol across Rust and Python, and on zero new dependencies (the runtime is pure stdlib). The 1-thread case stays open until it is rerun on a quiet machine.
+- **Python stays on the multiplexed `RvrpClientConn`.** A pooled blocking client (the Rust choice) was not measured; settling that needs a same-run pooled-vs-mux comparison, still open in `docs/roadmap/devex.md`.
+- **`CreateSandbox` decides nothing:** it is bound by the durable log append, and at 16 threads the ratio changed sides between runs.
 
 ## Not Measured Here
 
 - `rvrps://` (TLS 1.3) through the Python SDK (no stdlib way to mint a test certificate; plumbing only).
 - A pooled blocking Python `RVRP` client, `asyncio`, free-threaded CPython.
-- Cross-host network, bare-metal Linux, arm64 hosts.
+- A quiet machine, cross-host network, bare-metal Linux, arm64 hosts.
