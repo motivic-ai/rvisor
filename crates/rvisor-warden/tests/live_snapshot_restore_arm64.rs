@@ -5,8 +5,8 @@
 //!
 //! The guest loads canaries into `x19`, `d8` and its stack, prints `READY`, sleeps
 //! in `nanosleep`, then checks the canaries and prints `VERIFIED_OK`. The test
-//! snapshots it mid-sleep, SIGKILLs it, restores it on the same backend and
-//! expects exit 0 with no leaked frames.
+//! snapshots it mid-sleep, SIGKILLs it, restores it on the same or the other
+//! backend and expects exit 0, a single `READY` and no leaked frames.
 
 use std::fs;
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions};
 
-const CANARY: u64 = 0xCAFE_BEEF;
+const CANARY: u64 = 0xDEAD_BEEF_CAFE_F00D;
 
 struct TempDir(PathBuf);
 
@@ -129,9 +129,10 @@ impl Asm {
             .push(opc | ((shift / 16) << 21) | (u32::from(imm) << 5) | rd);
     }
 
-    fn mov_imm32(&mut self, rd: u32, imm: u64) {
-        self.movz(rd, imm as u16, 0);
-        self.movz(rd, (imm >> 16) as u16, 16);
+    fn mov_imm64(&mut self, rd: u32, imm: u64) {
+        for shift in [0, 16, 32, 48] {
+            self.movz(rd, (imm >> shift) as u16, shift);
+        }
     }
 
     fn svc(&mut self, nr: u16) {
@@ -243,20 +244,21 @@ fn canary_guest_elf(sleep_ms: u64) -> Vec<u8> {
     let fail_fp = a.label();
     let fail_mem = a.label();
 
-    a.mov_imm32(19, CANARY);
+    a.mov_imm64(19, CANARY);
     a.code.push(0x9E67_0268); // fmov d8, x19
     a.code.push(0xD100_43FF); // sub sp, sp, #16
     a.code.push(0xF900_03F3); // str x19, [sp]
     a.write_stdout(b"READY\n");
 
     let mut ts = [0u8; 16];
-    ts[8..16].copy_from_slice(&(sleep_ms * 1_000_000).to_le_bytes());
+    ts[0..8].copy_from_slice(&(sleep_ms / 1000).to_le_bytes());
+    ts[8..16].copy_from_slice(&((sleep_ms % 1000) * 1_000_000).to_le_bytes());
     let ts_off = a.data(&ts);
     a.adr(0, ts_off);
     a.movz(1, 0, 0);
     a.svc(101);
 
-    a.mov_imm32(9, CANARY);
+    a.mov_imm64(9, CANARY);
     a.cmp_bne(19, 9, fail_gpr);
     a.code.push(0x9E66_010A); // fmov x10, d8
     a.cmp_bne(10, 9, fail_fp);
@@ -299,13 +301,13 @@ fn run_guest_to_completion(backend: PlatformBackend) {
     assert!(console.capture.text().contains("VERIFIED_OK\n"));
 }
 
-fn snapshot_kill_restore(backend: PlatformBackend, seq: u64) {
+fn snapshot_kill_restore(launch: PlatformBackend, restore: PlatformBackend, seq: u64) {
     let console = ConsoleGuard::install();
     let dir = TempDir::new("rvisor-arm64-snap");
     let store: Arc<dyn BlobStore> =
         Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("open LocalDirStore"));
 
-    let mut orig = RunningSandbox::launch_on_backend(backend, boot(canary_guest_elf(500)))
+    let mut orig = RunningSandbox::launch_on_backend(launch, boot(canary_guest_elf(1500)))
         .expect("launch canary guest");
     assert!(
         console.capture.wait_for("READY\n", Duration::from_secs(10)),
@@ -327,7 +329,7 @@ fn snapshot_kill_restore(backend: PlatformBackend, seq: u64) {
     assert!(!console.capture.text().contains("VERIFIED_OK"));
 
     let (mut restored, _) = RunningSandbox::restore_on_backend(
-        backend,
+        restore,
         &store,
         &snap.manifest_id,
         RestoreOptions::resume(1),
@@ -342,7 +344,13 @@ fn snapshot_kill_restore(backend: PlatformBackend, seq: u64) {
         "console={:?}",
         console.capture.text()
     );
-    assert!(console.capture.text().contains("VERIFIED_OK\n"));
+    let text = console.capture.text();
+    assert!(text.contains("VERIFIED_OK\n"));
+    assert_eq!(
+        text.matches("READY").count(),
+        1,
+        "restore must resume, not re-run from the entry point; console={text:?}"
+    );
     assert_eq!(comp.live_frames_after_teardown, 0);
 }
 
@@ -354,10 +362,29 @@ fn live_arm64_canary_guest_runs_to_exit_zero() {
 
 #[test]
 fn live_arm64_systrap_snapshot_restore_preserves_regs_fp_and_stack() {
-    snapshot_kill_restore(PlatformBackend::SeccompTrap, 41);
+    snapshot_kill_restore(
+        PlatformBackend::SeccompTrap,
+        PlatformBackend::SeccompTrap,
+        41,
+    );
 }
 
 #[test]
 fn live_arm64_ptrace_snapshot_restore_preserves_regs_fp_and_stack() {
-    snapshot_kill_restore(PlatformBackend::Ptrace, 42);
+    snapshot_kill_restore(PlatformBackend::Ptrace, PlatformBackend::Ptrace, 42);
+}
+
+#[test]
+fn live_arm64_ptrace_snapshot_restores_on_systrap() {
+    snapshot_kill_restore(PlatformBackend::Ptrace, PlatformBackend::SeccompTrap, 43);
+}
+
+#[test]
+fn live_arm64_systrap_snapshot_restores_on_ptrace() {
+    snapshot_kill_restore(PlatformBackend::SeccompTrap, PlatformBackend::Ptrace, 44);
+}
+
+#[test]
+fn live_arm64_ptrace_snapshot_restores_on_auto() {
+    snapshot_kill_restore(PlatformBackend::Ptrace, PlatformBackend::Auto, 45);
 }

@@ -175,40 +175,32 @@ pub struct RunningSandbox {
     live_snapshot: Arc<dyn LiveSnapshotOps>,
 }
 
+const EXPECTED_BACKENDS: &str = "expected one of: auto, systrap, kvm, ptrace";
+
+/// Map an `RVISOR_PLATFORM` value to the backend `PlatformBackend::Auto` resolves to
+/// (empty means unset); hosts without that backend get `UnsupportedPlatform` at launch.
+fn parse_platform_backend(value: &str) -> Result<PlatformBackend, WardenError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "systrap" | "seccomp-trap" => Ok(PlatformBackend::SeccompTrap),
+        "kvm" => Ok(PlatformBackend::Kvm),
+        "ptrace" => Ok(PlatformBackend::Ptrace),
+        other => Err(WardenError::Cli(format!(
+            "unsupported RVISOR_PLATFORM={other:?} ({EXPECTED_BACKENDS})"
+        ))),
+    }
+}
+
 impl RunningSandbox {
     /// Resolve `PlatformBackend::Auto` using `RVISOR_PLATFORM` (ignored when an explicit
     /// `PlatformBackend::{Ptrace, Kvm, SeccompTrap}` variant is passed via the Rust API).
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
     fn resolve_auto_backend() -> Result<PlatformBackend, WardenError> {
-        const EXPECTED: &str = "expected one of: auto, systrap, kvm, ptrace";
-        let selected = match std::env::var("RVISOR_PLATFORM") {
-            Ok(v) => v.trim().to_ascii_lowercase(),
-            Err(std::env::VarError::NotPresent) => String::new(),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(WardenError::Cli(format!(
-                    "RVISOR_PLATFORM must be valid UTF-8 ({EXPECTED})"
-                )));
-            }
-        };
-        match selected.as_str() {
-            "" | "auto" | "systrap" | "seccomp-trap" => Ok(PlatformBackend::SeccompTrap),
-            "kvm" => Ok(PlatformBackend::Kvm),
-            "ptrace" => Ok(PlatformBackend::Ptrace),
-            other => Err(WardenError::Cli(format!(
-                "unsupported RVISOR_PLATFORM={other:?} ({EXPECTED})"
+        match std::env::var("RVISOR_PLATFORM") {
+            Ok(v) => parse_platform_backend(&v),
+            Err(std::env::VarError::NotPresent) => parse_platform_backend(""),
+            Err(std::env::VarError::NotUnicode(_)) => Err(WardenError::Cli(format!(
+                "RVISOR_PLATFORM must be valid UTF-8 ({EXPECTED_BACKENDS})"
             ))),
         }
-    }
-
-    #[cfg(not(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    )))]
-    fn resolve_auto_backend() -> Result<PlatformBackend, WardenError> {
-        Ok(PlatformBackend::Ptrace)
     }
 
     /// Launch a resolved cold-boot ELF binary on the host's default native guest
@@ -1202,5 +1194,26 @@ impl<P: Platform> VcpuCleanupGuard<P> {
 impl<P: Platform> Drop for VcpuCleanupGuard<P> {
     fn drop(&mut self) {
         let _ = self.platform.destroy_vcpu(self.vcpu);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PlatformBackend, parse_platform_backend};
+
+    #[test]
+    fn rvisor_platform_values_map_to_backends() {
+        for (value, want) in [
+            ("", PlatformBackend::SeccompTrap),
+            ("auto", PlatformBackend::SeccompTrap),
+            ("systrap", PlatformBackend::SeccompTrap),
+            (" Seccomp-Trap ", PlatformBackend::SeccompTrap),
+            ("ptrace", PlatformBackend::Ptrace),
+            ("PTRACE", PlatformBackend::Ptrace),
+            ("kvm", PlatformBackend::Kvm),
+        ] {
+            assert_eq!(parse_platform_backend(value).ok(), Some(want), "{value:?}");
+        }
+        assert!(parse_platform_backend("gvisor").is_err());
     }
 }

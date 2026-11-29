@@ -375,11 +375,7 @@ fn run_live_raw_sigaction_trampoline<P: Platform + 'static>(platform: Arc<P>) {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[test]
 fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline_on_seccomp_trap() {
-    let Some(platform) = common::systrap_platform() else {
-        eprintln!("skipping: SeccompTrapPlatform unsupported on this host");
-        return;
-    };
-    run_live_raw_sigaction_trampoline(platform);
+    run_live_raw_sigaction_trampoline(common::systrap_platform());
 }
 
 #[test]

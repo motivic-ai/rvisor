@@ -176,18 +176,14 @@ mod host_impl {
         Arc::clone(&state().platform)
     }
 
-    /// `None` when the host cannot run `SeccompTrapPlatform` (non-4 KiB host pages).
-    pub fn systrap_platform() -> Option<Arc<SeccompTrapPlatform>> {
-        static SYSTRAP: OnceLock<Option<Arc<SeccompTrapPlatform>>> = OnceLock::new();
-        SYSTRAP
-            .get_or_init(|| {
-                match SeccompTrapPlatform::with_registry(Arc::clone(&state().registry)) {
-                    Ok(p) => Some(Arc::new(p)),
-                    Err(PlatformError::Unsupported) => None,
-                    Err(err) => panic!("SeccompTrapPlatform::with_registry failed: {err}"),
-                }
-            })
-            .clone()
+    pub fn systrap_platform() -> Arc<SeccompTrapPlatform> {
+        static SYSTRAP: OnceLock<Arc<SeccompTrapPlatform>> = OnceLock::new();
+        Arc::clone(SYSTRAP.get_or_init(|| {
+            Arc::new(
+                SeccompTrapPlatform::with_registry(Arc::clone(&state().registry))
+                    .expect("SeccompTrapPlatform::with_registry"),
+            )
+        }))
     }
 
     pub fn install_console_sink(sink: TestConsoleSink) -> ConsoleCaptureGuard {

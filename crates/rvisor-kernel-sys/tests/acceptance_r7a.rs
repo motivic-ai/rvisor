@@ -316,11 +316,7 @@ fn r7a_run_loop_executes_arm64_guest_to_exit_group_on_linux() {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[test]
 fn r7a_run_loop_executes_arm64_guest_to_exit_group_on_seccomp_trap() {
-    let Some(platform) = common::systrap_platform() else {
-        eprintln!("skipping: SeccompTrapPlatform unsupported on this host");
-        return;
-    };
-    run_arm64_guest_to_exit_group(TestKernelEnv::with_platform(platform));
+    run_arm64_guest_to_exit_group(TestKernelEnv::with_platform(common::systrap_platform()));
 }
 
 fn run_arm64_guest_to_exit_group<P: Platform>(mut env: TestKernelEnv<P>) {
