@@ -13,11 +13,8 @@ rvisor-protocol = { workspace = true }
 rvisor-sdk = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["termios"] }
+rustix = { workspace = true }
 signal-hook = { workspace = true }
-
-[target.'cfg(unix)'.dev-dependencies]
-rustix = { workspace = true, features = ["termios", "process", "pty"] }
 
 [[bench]]
 name = "shell_echo"
