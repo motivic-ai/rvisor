@@ -1372,6 +1372,7 @@ dependencies = [
 name = "rvisor-worker-switch"
 version = "0.1.0"
 dependencies = [
+ "mio",
  "ring",
  "rvisor-protocol",
  "rvisor-ring",
