@@ -374,6 +374,7 @@ mod tests {
                 stw: StopTheWorldCoordinator::new(),
                 exited: Arc::new(AtomicBool::new(false)),
                 teardown_gate: Arc::new(RwLock::new(true)),
+                commit_gate: Arc::new(RwLock::new(())),
                 lineage: Mutex::new(SnapshotLineage::new()),
                 clock_rebase: ClockRebase::new(),
                 profile_recorder: None,
