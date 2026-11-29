@@ -931,14 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn restarted_switch_never_reuses_a_nonce_under_the_same_key() {
-        let before = first_nonces(&NonceGenerator::new(), 1000);
-        let after = first_nonces(&NonceGenerator::new(), 1000);
-        assert!(before.is_disjoint(&after));
-    }
-
-    #[test]
-    fn switches_sharing_a_key_never_reuse_a_nonce() {
+    fn switch_instances_under_one_key_never_reuse_a_nonce() {
         let a = first_nonces(&NonceGenerator::new(), 1000);
         let b = first_nonces(&NonceGenerator::new(), 1000);
         assert!(a.is_disjoint(&b));

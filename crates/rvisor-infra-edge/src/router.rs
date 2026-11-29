@@ -359,7 +359,48 @@ struct PeerState {
     peer: RemoteRegionPeer,
     tx_salt: u32,
     tx_seq: u64,
-    replay_window: ReplayWindow,
+    rx: RxWindows,
+}
+
+/// Most sender salts (edge instances) one region's receive table tracks before evicting.
+pub const MAX_RX_SALTS_PER_REGION: usize = 64;
+
+/// Receive replay state for one source region: a window per sender salt, so several edges in a
+/// region each keep their own `seq` stream. Evicting the salt with the lowest `seq` raises
+/// `floor` to that salt's highest `seq`, and nothing at or below `floor` is accepted, so frames
+/// an evicted sender already delivered cannot be replayed.
+#[derive(Default)]
+struct RxWindows {
+    by_salt: HashMap<u32, (ReplayWindow, u64)>,
+    floor: u64,
+}
+
+impl RxWindows {
+    fn check(&self, salt: u32, seq: u64) -> bool {
+        seq > self.floor && self.by_salt.get(&salt).is_none_or(|(w, _)| w.check(seq))
+    }
+
+    fn accept(&mut self, salt: u32, seq: u64) -> bool {
+        if seq <= self.floor {
+            return false;
+        }
+        if !self.by_salt.contains_key(&salt) && self.by_salt.len() >= MAX_RX_SALTS_PER_REGION {
+            self.evict_lowest();
+        }
+        let (window, top) = self.by_salt.entry(salt).or_default();
+        if !window.accept(seq) {
+            return false;
+        }
+        *top = (*top).max(seq);
+        true
+    }
+
+    fn evict_lowest(&mut self) {
+        if let Some((&salt, &(_, top))) = self.by_salt.iter().min_by_key(|(_, (_, top))| *top) {
+            self.by_salt.remove(&salt);
+            self.floor = self.floor.max(top);
+        }
+    }
 }
 
 impl PeerState {
@@ -379,7 +420,7 @@ impl PeerState {
             peer,
             tx_salt: u32::from_le_bytes(salt),
             tx_seq: now_ns,
-            replay_window: ReplayWindow::new(),
+            rx: RxWindows::default(),
         }
     }
 
@@ -441,11 +482,16 @@ impl EdgeRouter {
     }
 
     /// Register or update a remote regional peer edge for L10 hairpin relay. An update keeps
-    /// the nonce sequence and the replay window, so it neither repeats a nonce nor reopens
-    /// already-seen frames to replay.
+    /// the nonce sequence, and keeps the receive replay state unless `rx_key` or `key_id`
+    /// changed (frames sealed under the old key no longer authenticate, so resetting is safe).
     pub fn add_remote_region_peer(&mut self, peer: RemoteRegionPeer) {
         match self.region_peers.get_mut(&peer.region_id) {
-            Some(state) => state.peer = peer,
+            Some(state) => {
+                if state.peer.rx_key != peer.rx_key || state.peer.key_id != peer.key_id {
+                    state.rx = RxWindows::default();
+                }
+                state.peer = peer;
+            }
             None => {
                 self.region_peers
                     .insert(peer.region_id, PeerState::new(peer));
@@ -1293,7 +1339,7 @@ impl EdgeRouter {
                 self.metrics.hairpin_auth_failures += 1;
                 return InterRegionAction::Dropped(DropReason::HairpinAuthFailed);
             }
-            if !peer_state.replay_window.check(meta.seq) {
+            if !peer_state.rx.check(meta.nonce_salt, meta.seq) {
                 self.metrics.hairpin_replay_rejects += 1;
                 return InterRegionAction::Dropped(DropReason::HairpinReplayRejected);
             }
@@ -1310,7 +1356,9 @@ impl EdgeRouter {
         if let Some(peer_state) = self
             .region_peers
             .get_mut(&verified_meta.header.src_region_id)
-            && !peer_state.replay_window.accept(verified_meta.seq)
+            && !peer_state
+                .rx
+                .accept(verified_meta.nonce_salt, verified_meta.seq)
         {
             self.metrics.hairpin_replay_rejects += 1;
             return InterRegionAction::Dropped(DropReason::HairpinReplayRejected);
@@ -2109,6 +2157,67 @@ mod tests {
         rx.add_remote_region_peer(relay_peer(2));
         assert!(!relayed(&mut rx, &first));
         assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+    }
+
+    #[test]
+    fn key_rotation_unwedges_a_window_pushed_ahead_by_a_future_frame() {
+        let mut tx = relay_router(1);
+        let mut rx = relay_router(2);
+        let year_ns = 365 * 24 * 3600 * 1_000_000_000u64;
+        let state = tx.region_peers.get_mut(&2).unwrap();
+        state.tx_seq += year_ns;
+        assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+        tx.region_peers.get_mut(&2).unwrap().tx_seq -= year_ns;
+        assert!(!relayed(&mut rx, &relay_frame(&mut tx)));
+
+        let rotate = |mut peer: RemoteRegionPeer| {
+            peer.key_id = 2;
+            peer.tx_key[0] ^= 0xFF;
+            peer.rx_key[0] ^= 0xFF;
+            peer
+        };
+        tx.add_remote_region_peer(rotate(relay_peer(1)));
+        rx.add_remote_region_peer(rotate(relay_peer(2)));
+        assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+    }
+
+    #[test]
+    fn two_edges_in_one_region_both_get_through_and_replays_are_rejected() {
+        let mut older = relay_router(1);
+        let mut newer = relay_router(1);
+        let mut rx = relay_router(2);
+        let mut sent = Vec::new();
+        for _ in 0..200 {
+            for tx in [&mut older, &mut newer] {
+                let f = relay_frame(tx);
+                assert!(relayed(&mut rx, &f));
+                sent.push(f);
+            }
+        }
+        for f in &sent {
+            assert!(!relayed(&mut rx, f));
+        }
+    }
+
+    #[test]
+    fn evicted_sender_salts_cannot_replay_delivered_frames() {
+        let mut rx = relay_router(2);
+        let mut first = relay_router(1);
+        let delivered = relay_frame(&mut first);
+        let held_back = relay_frame(&mut first);
+        assert!(relayed(&mut rx, &delivered));
+        for _ in 0..MAX_RX_SALTS_PER_REGION {
+            assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
+        }
+        assert_eq!(
+            rx.region_peers[&1].rx.by_salt.len(),
+            MAX_RX_SALTS_PER_REGION
+        );
+        assert!(!relayed(&mut rx, &delivered));
+        assert!(relayed(&mut rx, &held_back));
+        assert!(!relayed(&mut rx, &held_back));
+        assert!(!relayed(&mut rx, &delivered));
+        assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
     }
 
     #[test]
