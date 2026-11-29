@@ -152,6 +152,12 @@ pub mod regset {
 pub const USERTRAP_TABLE: AddressRange =
     AddressRange::new(0x0000_0000_0006_0000, 0x0000_0000_0007_0000);
 
+const _: () = {
+    assert!(USERTRAP_TABLE.start >= 0x1_0000);
+    assert!(USERTRAP_TABLE.start >> 16 == 0x06 && (USERTRAP_TABLE.end - 1) >> 16 == 0x06);
+    assert!(USERTRAP_TABLE.end <= X86_64_LAYOUT.low_reserved.end);
+};
+
 /// Rule H2 guest address-space layout for x86-64.
 ///
 /// Mirrors the arm64 guest address-space layout from `0x7_0000` up to

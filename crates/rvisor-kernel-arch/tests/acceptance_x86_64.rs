@@ -71,10 +71,8 @@ fn x86_64_rule_h2_layout_and_canonical_user_va_invariants() {
     assert_eq!(l.low_reserved.start, 0x0);
     assert_eq!(l.low_reserved.end, 0x7_0000);
     assert_eq!(l.user_mappable.start, 0x7_0000);
-    assert!(USERTRAP_TABLE.start >= 0x1_0000);
-    assert!(USERTRAP_TABLE.end <= l.low_reserved.end);
-    assert_eq!(USERTRAP_TABLE.start >> 16, 0x06);
-    assert_eq!((USERTRAP_TABLE.end - 1) >> 16, 0x06);
+    assert_eq!(USERTRAP_TABLE.start, 0x6_0000);
+    assert_eq!(USERTRAP_TABLE.end, 0x7_0000);
     assert_eq!(l.user_mappable.end, 0x7eff_ffff_0000);
     assert_eq!(l.vdso_reserved.start, 0x7eff_ffff_0000);
     assert_eq!(l.vdso_reserved.end, 0x7f00_0000_0000);
