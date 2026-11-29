@@ -3736,6 +3736,157 @@ fn lazy_restore_skips_full_tree_walk_and_invalidates_munmap_remap_and_truncate()
     }
 }
 
+#[test]
+fn lazy_restore_invalidates_brk_shrink() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let brk_start = 0x4000_0000u64;
+    let pages = 8u64;
+
+    let q1 = QuiescenceDomain::new();
+    let ts1 = TableSet::new(Arc::clone(&q1));
+    let tasks1 = TaskTables::new(Arc::clone(&q1)).unwrap();
+    let stw1 = StopTheWorldCoordinator::new();
+    let mm1 = MmManager::new(
+        &ts1,
+        Arc::new(ExtentPool::new()),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg1 = q1.register();
+    let as1 = mm1.create_address_space(&reg1).unwrap();
+    mm1.init_brk(as1, brk_start).unwrap();
+    mm1.brk(&reg1, as1, brk_start + pages * PAGE_SIZE_U64)
+        .unwrap();
+    for p in 0..pages {
+        mm1.copy_out(as1, brk_start + p * PAGE_SIZE_U64, &page_pattern(55, p))
+            .unwrap();
+    }
+    let mut lin1 = SnapshotLineage::new();
+    let cap1 = CaptureInput {
+        tasks: &tasks1,
+        stw: &stw1,
+        quiescence: &q1,
+        clock_rebase: None,
+        mm: Some(&mm1),
+        address_spaces: &[(1, as1)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let s1 = SnapshotEngine::capture_snapshot(
+        &cap1,
+        &store,
+        CaptureOptions::durable_full(JobId::new(1, 61), HostArch::Arm64),
+        &mut lin1,
+        |_| {},
+    )
+    .unwrap();
+    mm1.destroy_address_space(&reg1, as1).unwrap();
+
+    let q2 = QuiescenceDomain::new();
+    let ts2 = TableSet::new(Arc::clone(&q2));
+    let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
+    let stw2 = StopTheWorldCoordinator::new();
+    let mm2 = MmManager::new(
+        &ts2,
+        Arc::new(ExtentPool::new()),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg2 = q2.register();
+    let sr = SchemaRegistry::new();
+    let clk2 = ClockRebase::new();
+    let mut restored = {
+        let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+        let mut r_in = RestoreInput {
+            schema_registry: &sr,
+            clock_rebase: &clk2,
+            tasks: None,
+            mm: Some(&mm2),
+            thread: Some(&reg2),
+            deferred: None,
+            tables: &mut empty_tables,
+            resource_rebuilders: &[],
+            identity_hook: None,
+            clone_hooks: &[],
+        };
+        let mut r_opts = RestoreOptions::resume(1);
+        r_opts.fetch_unit_pages = 1;
+        SnapshotEngine::restore_snapshot(&store, &s1.manifest_id, r_opts, &mut r_in).unwrap()
+    };
+    let as2 = restored.restored_spaces[0].1;
+
+    // Shrink the unfaulted lazy heap to 2 pages, grow it back, and write only page 5.
+    mm2.brk(&reg2, as2, brk_start + 2 * PAGE_SIZE_U64).unwrap();
+    mm2.brk(&reg2, as2, brk_start + pages * PAGE_SIZE_U64)
+        .unwrap();
+    let new_p5 = page_pattern(555, 5);
+    mm2.copy_out(as2, brk_start + 5 * PAGE_SIZE_U64, &new_p5)
+        .unwrap();
+    let mut tmp = [0u8; PAGE_SIZE];
+    mm2.copy_in(as2, brk_start + 3 * PAGE_SIZE_U64, &mut tmp)
+        .unwrap();
+    assert_eq!(tmp, [0u8; PAGE_SIZE], "regrown heap reads zero");
+
+    let cap2 = CaptureInput {
+        tasks: &tasks2,
+        stw: &stw2,
+        quiescence: &q2,
+        clock_rebase: None,
+        mm: Some(&mm2),
+        address_spaces: &[(1, as2)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let mut snaps = Vec::new();
+    for opts in [
+        CaptureOptions::durable_delta(JobId::new(1, 61), HostArch::Arm64),
+        CaptureOptions::durable_full(JobId::new(1, 61), HostArch::Arm64),
+    ] {
+        snaps.push(
+            SnapshotEngine::capture_snapshot(&cap2, &store, opts, &mut restored.lineage, |_| {})
+                .unwrap(),
+        );
+    }
+    let base_page = brk_start / PAGE_SIZE_U64;
+    let as_oid = address_space_object_id(1);
+    for snap in &snaps {
+        let reader = rvisor_warden_snapshot::ExtentTreeReader::new(
+            Arc::clone(&store),
+            snap.manifest.memory_tree_root.unwrap(),
+        );
+        for p in 0..2u64 {
+            assert_eq!(
+                reader.read_page_bytes(as_oid, base_page + p).unwrap(),
+                Some(page_pattern(55, p).to_vec()),
+                "heap page {p} below the shrink point keeps its contents"
+            );
+        }
+        for p in [2u64, 3, 4, 6, 7] {
+            assert!(
+                reader
+                    .read_page_bytes(as_oid, base_page + p)
+                    .unwrap()
+                    .is_none(),
+                "heap page {p} released by brk shrink must not resurrect stale bytes"
+            );
+        }
+        assert_eq!(
+            reader.read_page_bytes(as_oid, base_page + 5).unwrap(),
+            Some(new_p5.to_vec())
+        );
+    }
+
+    mm2.destroy_address_space(&reg2, as2).unwrap();
+    for lfc in restored.lazy_backing_files {
+        mm2.destroy_file_content(&reg2, lfc).unwrap();
+    }
+}
+
 // ===========================================================================
 // Test 14: Items #4 & #5 — ExtentTree hardening (MAX_TREE_DEPTH, cycles,
 //          duplicate children, out-of-range child keys, uneven heights,
