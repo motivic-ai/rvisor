@@ -586,3 +586,96 @@ impl RingVolumePeer {
         self.endpoint.close();
     }
 }
+
+/// [`VolumeTransport`] adapter that frames `RVVM` requests/responses over a worker-authenticated
+/// relay callback (such as `rvisor_worker_pager::PagerClient::volume_relay_call`).
+///
+/// This keeps `rvisor-warden-volume` free of any direct dependency on `rvisor-worker-pager` while
+/// allowing sandboxes to tunnel volume RPCs through their existing pager shared-memory ring
+/// even under deny-all guest network egress policies.
+pub struct RelayVolumeTransport<F> {
+    volume_id: u64,
+    forward: F,
+    next_corr_id: AtomicU64,
+    proto_version: AtomicU16,
+}
+
+impl<F> RelayVolumeTransport<F>
+where
+    F: Fn(u64, u64, &[u8]) -> Result<Vec<u8>, VolumeClientError> + Send + Sync,
+{
+    /// Create a relay-backed [`VolumeTransport`] bound to `volume_id`.
+    ///
+    /// `forward(volume_id, seq, frame_bytes)` sends an encoded `RVVM` request frame through the
+    /// worker pager relay and returns the raw `RVVM` response frame from `rvisor-infra-volume`.
+    pub fn new(volume_id: u64, forward: F) -> Self {
+        Self {
+            volume_id,
+            forward,
+            next_corr_id: AtomicU64::new(1),
+            proto_version: AtomicU16::new(VOLUME_PROTO_VERSION),
+        }
+    }
+
+    /// Perform a `Hello` / `HelloAck` version handshake through the relay.
+    pub fn handshake(&self) -> Result<u16, VolumeClientError> {
+        let corr_id = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
+        let frame = VolumeMessage::Hello {
+            min_version: MIN_VOLUME_PROTO_VERSION,
+            max_version: VOLUME_PROTO_VERSION,
+        }
+        .encode_frame_version(VOLUME_PROTO_VERSION, corr_id)?;
+        let reply_bytes = (self.forward)(self.volume_id, 0, &frame)?;
+        let (hdr, msg) = VolumeMessage::decode_frame(&reply_bytes)?;
+        if hdr.correlation_id != corr_id {
+            return Err(VolumeClientError::UnexpectedResponse(
+                "HelloAck correlation_id mismatch",
+            ));
+        }
+        match msg {
+            VolumeMessage::HelloAck { negotiated_version } => {
+                if !is_supported_volume_version(negotiated_version) {
+                    return Err(VolumeClientError::Wire(
+                        rvisor_protocol::WireError::UnsupportedVersion(negotiated_version),
+                    ));
+                }
+                self.proto_version
+                    .store(negotiated_version, Ordering::Release);
+                Ok(negotiated_version)
+            }
+            VolumeMessage::Response(Err(err)) => Err(VolumeClientError::from_wire_error(err)),
+            _ => Err(VolumeClientError::UnexpectedResponse("HelloAck")),
+        }
+    }
+}
+
+impl<F> VolumeTransport for RelayVolumeTransport<F>
+where
+    F: Fn(u64, u64, &[u8]) -> Result<Vec<u8>, VolumeClientError> + Send + Sync,
+{
+    fn send_request(
+        &self,
+        envelope: VolumeRequestEnvelope,
+    ) -> Result<VolumeResponse, VolumeClientError> {
+        let corr_id = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
+        let seq = envelope.seq;
+        let ver = self.proto_version.load(Ordering::Acquire);
+        let frame = VolumeMessage::Request(envelope).encode_frame_version(ver, corr_id)?;
+        let reply_bytes = (self.forward)(self.volume_id, seq, &frame)?;
+        let (hdr, msg) = VolumeMessage::decode_frame(&reply_bytes)?;
+        if hdr.correlation_id != corr_id {
+            return Err(VolumeClientError::UnexpectedResponse(
+                "Response correlation_id mismatch",
+            ));
+        }
+        match msg {
+            VolumeMessage::Response(Ok(resp)) => Ok(resp),
+            VolumeMessage::Response(Err(err)) => Err(VolumeClientError::from_wire_error(err)),
+            _ => Err(VolumeClientError::UnexpectedResponse("Response")),
+        }
+    }
+
+    fn protocol_version(&self) -> u16 {
+        self.proto_version.load(Ordering::Acquire)
+    }
+}

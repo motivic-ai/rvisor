@@ -196,6 +196,14 @@ impl ImageInode {
         self.kind.mode_type_bits() | (self.mode & MODE_PERM_MASK)
     }
 
+    /// Encode `(rdev_major, rdev_minor)` into the Linux 64-bit `stat::st_rdev` format
+    /// (matching glibc `makedev` / kernel `new_encode_dev`).
+    pub const fn linux_rdev(&self) -> u64 {
+        let maj = self.rdev_major as u64;
+        let min = self.rdev_minor as u64;
+        (min & 0xff) | ((maj & 0xfff) << 8) | ((min & !0xff) << 12) | ((maj & !0xfff) << 32)
+    }
+
     /// If this inode is a directory, return `(dirent_start, dirent_count)`.
     pub const fn dirent_range(&self) -> Option<(u32, u32)> {
         if matches!(self.kind, InodeKind::Directory) {

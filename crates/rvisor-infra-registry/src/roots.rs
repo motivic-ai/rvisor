@@ -1,9 +1,11 @@
 //! External GC root provider traits and in-memory test implementations (`A:F18.1`, `B:F13`).
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
+use std::time::Duration;
 
 use rvisor_blob::BlobId;
+use rvisor_infra_log::{LiveJobRoot, LogClient, SharedShardLog};
 use rvisor_protocol::JobId;
 
 use crate::error::RegistryError;
@@ -229,5 +231,146 @@ impl VolumeRootSource for InMemoryVolumeRootSource {
                 .extend_from_slice(&vol.unflushed_tail_blobs);
         }
         Ok(merged)
+    }
+}
+
+fn collect_live_job_root_blobs(entries: &[LiveJobRoot], out: &mut Vec<BlobId>) {
+    for entry in entries {
+        if let Some(id) = entry.manifest_blob
+            && !id.is_zero()
+        {
+            out.push(id);
+        }
+        if let Some(id) = entry.spec_blob
+            && !id.is_zero()
+        {
+            out.push(id);
+        }
+    }
+}
+
+/// In-process [`LiveRootSource`] backed directly by one or more `rvisor-infra-log`
+/// [`SharedShardLog`] instances (used for colocated stacks and cross-swath tests).
+pub struct ShardLogLiveRootSource {
+    shards: Vec<SharedShardLog>,
+}
+
+impl std::fmt::Debug for ShardLogLiveRootSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardLogLiveRootSource")
+            .field("shard_count", &self.shards.len())
+            .finish()
+    }
+}
+
+impl ShardLogLiveRootSource {
+    /// Wrap a single [`SharedShardLog`].
+    pub fn single(shard: SharedShardLog) -> Self {
+        Self {
+            shards: vec![shard],
+        }
+    }
+
+    /// Wrap multiple [`SharedShardLog`] shards queried together at mark time.
+    pub fn new(shards: Vec<SharedShardLog>) -> Self {
+        Self { shards }
+    }
+}
+
+impl LiveRootSource for ShardLogLiveRootSource {
+    fn live_job_roots(&self) -> Result<Vec<BlobId>, RegistryError> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let entries = shard.live_job_roots();
+            collect_live_job_root_blobs(&entries, &mut out);
+        }
+        Ok(out)
+    }
+}
+
+struct ShardClientSlot {
+    addr: String,
+    client: Mutex<Option<LogClient>>,
+}
+
+/// RPC-backed [`LiveRootSource`] querying one or more remote `rvisor-infra-log` servers
+/// (`ControlMessage::LiveJobRoots`) at GC mark time (`A:F18.1`).
+///
+/// Fails closed with [`RegistryError::RootSource`] if ANY configured log shard is unreachable
+/// or returns an RPC error, ensuring GC deletes zero blobs during partial log outages.
+pub struct LogClientLiveRootSource {
+    shards: Vec<ShardClientSlot>,
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for LogClientLiveRootSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let addrs: Vec<&str> = self.shards.iter().map(|s| s.addr.as_str()).collect();
+        f.debug_struct("LogClientLiveRootSource")
+            .field("addrs", &addrs)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl LogClientLiveRootSource {
+    /// Default per-shard TCP connect/read timeout (5 seconds).
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Create a [`LogClientLiveRootSource`] targeting a single `host:port` log server.
+    pub fn single(addr: impl Into<String>) -> Self {
+        Self::new(vec![addr.into()], Self::DEFAULT_TIMEOUT)
+    }
+
+    /// Create a [`LogClientLiveRootSource`] targeting one or more `host:port` log shards.
+    pub fn new(addrs: Vec<String>, timeout: Duration) -> Self {
+        let shards = addrs
+            .into_iter()
+            .map(|addr| ShardClientSlot {
+                addr,
+                client: Mutex::new(None),
+            })
+            .collect();
+        Self { shards, timeout }
+    }
+
+    fn query_shard(&self, slot: &ShardClientSlot) -> Result<Vec<LiveJobRoot>, RegistryError> {
+        let mut guard = slot.client.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Try reusing an existing connection once; on failure, drop and reconnect once.
+        if let Some(client) = guard.as_mut() {
+            match client.live_job_roots() {
+                Ok(roots) => return Ok(roots),
+                Err(_) => {
+                    *guard = None;
+                }
+            }
+        }
+
+        let mut client = LogClient::connect(&slot.addr, self.timeout).map_err(|err| {
+            RegistryError::RootSource {
+                source: "live_jobs",
+                message: format!("failed to connect to log shard {}: {err}", slot.addr),
+            }
+        })?;
+        let roots = client
+            .live_job_roots()
+            .map_err(|err| RegistryError::RootSource {
+                source: "live_jobs",
+                message: format!("LiveJobRoots RPC failed on log shard {}: {err}", slot.addr),
+            })?;
+        *guard = Some(client);
+        Ok(roots)
+    }
+}
+
+impl LiveRootSource for LogClientLiveRootSource {
+    fn live_job_roots(&self) -> Result<Vec<BlobId>, RegistryError> {
+        let mut out = Vec::new();
+        for slot in &self.shards {
+            let entries = self.query_shard(slot)?;
+            collect_live_job_root_blobs(&entries, &mut out);
+        }
+        Ok(out)
     }
 }

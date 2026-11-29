@@ -250,6 +250,7 @@ dependencies = [
  "flate2",
  "rvisor-blob",
  "rvisor-protocol",
+ "rvisor-worker-pager",
  "tar",
 ]
 
@@ -320,6 +321,9 @@ dependencies = [
  "rvisor-blob",
  "rvisor-infra-log",
  "rvisor-protocol",
+ "rvisor-ring",
+ "rvisor-warden-volume",
+ "rvisor-worker-pager",
 ]
 
 [[package]]
@@ -542,6 +546,7 @@ dependencies = [
  "rvisor-blob",
  "rvisor-protocol",
  "rvisor-ring",
+ "rvisor-warden-volume",
 ]
 
 [[package]]
