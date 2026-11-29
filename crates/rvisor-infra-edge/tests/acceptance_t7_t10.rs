@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Comprehensive acceptance test suite for Packages T7 (`rvisor-infra-edge`),
 //! T10 (Egress Port-Block Allocator & Decision 7 Benchmark), and L10 (Cross-Region Hairpin Relay).
 //!
