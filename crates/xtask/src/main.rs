@@ -7,8 +7,10 @@
 //! - `test <crate> [filter...]`: runs unit tests and acceptance tests (`--include-ignored`)
 //! - `linux-test <crate> [filter...] [--unconfined] [--rebuild]`: runs `<crate>`'s tests on Linux
 //!   (natively on Linux; inside the arm64 Linux dev container on macOS)
-//! - `conform [test]`: runs the conformance harness (`rvisor-conformance`)
+//! - `conform [args...]`: runs the conformance harness (`rvisor-conformance`, release build)
 //! - `bench <name> [args...]`: runs benchmarks and scoreboards (`rvisor-bench`, release build)
+//! - `local-stack [args...]`: runs the one-command local stack (`rvisor local up`)
+//! - `e2e [args...]`: runs the Python SDK unit tests and unified `e2e/run_e2e.py` suite
 //! - `fixtures [--arch arm64|x86_64|all]`: builds the musl-static gate test binaries under `target/fixtures/`
 
 use std::env;
@@ -62,6 +64,8 @@ fn main() {
         "linux-test" => cmd_linux_test(&root, &args[1..]),
         "conform" => cmd_conform(&root, &args[1..]),
         "bench" => cmd_bench(&root, &args[1..]),
+        "local-stack" => cmd_local_stack(&root, &args[1..]),
+        "e2e" => cmd_e2e(&root, &args[1..]),
         "fixtures" => cmd_fixtures(&root, &args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
@@ -86,8 +90,10 @@ fn print_usage() {
          \x20 test <crate> [filter...]               Run <crate>'s tests including acceptance tests\n\
          \x20 linux-test <crate> [filter...] [--unconfined] [--rebuild]\n\
          \x20                                        Run <crate>'s tests on Linux (native or arm64 dev container)\n\
-         \x20 conform [args...]                      Run conformance suite (rvisor-conformance)\n\
+         \x20 conform [args...]                      Run conformance suite in release mode (rvisor-conformance)\n\
          \x20 bench <name> [args...]                 Run benchmark or scoreboard in release mode (e.g. `bench join`)\n\
+         \x20 local-stack [args...]                  Start the one-command local stack (`rvisor local up`)\n\
+         \x20 e2e [args...]                          Run Python SDK unit tests and `e2e/run_e2e.py`\n\
          \x20 fixtures [--arch arm64|x86_64|all]     Build musl-static gate test fixtures"
     );
 }
@@ -288,9 +294,9 @@ fn cmd_linux_test(root: &Path, args: &[String]) -> Result<(), String> {
 fn cmd_conform(root: &Path, args: &[String]) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
-        .args(["run", "-p", "rvisor-conformance", "--"])
+        .args(["run", "--release", "-p", "rvisor-conformance", "--"])
         .args(args);
-    run_checked(&mut cmd, "cargo xtask conform")
+    run_checked(&mut cmd, "cargo xtask conform (--release)")
 }
 
 fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
@@ -302,6 +308,59 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
         .args(["run", "--release", "-p", "rvisor-bench", "--"])
         .args(args);
     run_checked(&mut cmd, "cargo xtask bench (--release)")
+}
+
+fn cmd_local_stack(root: &Path, args: &[String]) -> Result<(), String> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .args(["run", "-p", "rvisor", "--", "local", "up"])
+        .args(args);
+    run_checked(&mut cmd, "cargo xtask local-stack")
+}
+
+fn cmd_e2e(root: &Path, args: &[String]) -> Result<(), String> {
+    let sdk_src = root.join("python").join("src");
+    let pythonpath = match env::var("PYTHONPATH") {
+        Ok(existing) if !existing.is_empty() => format!("{}:{existing}", sdk_src.display()),
+        _ => sdk_src.display().to_string(),
+    };
+
+    // 1. Always verify Python SDK unit tests first.
+    println!("==> Running Python SDK unit tests");
+    run_checked(
+        Command::new("python3")
+            .current_dir(root)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTHONPATH", &pythonpath)
+            .args(["-m", "unittest", "discover", "-s", "python/tests", "-v"]),
+        "python SDK unit tests",
+    )?;
+
+    // 2. Run unified e2e suite (defaulting to `--self-test --tier all` when no server URL or args given).
+    println!("==> Running unified e2e suite (e2e/run_e2e.py)");
+    let mut e2e_cmd = Command::new("python3");
+    e2e_cmd
+        .current_dir(root)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PYTHONPATH", &pythonpath)
+        .arg("e2e/run_e2e.py");
+    if args.is_empty() {
+        let has_env_url = [
+            "RVISOR_API_URL",
+            "RVISOR_GATEWAY_URL",
+            "RVISOR_PLATFORM_GATEWAY_URL",
+        ]
+        .iter()
+        .any(|k| env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+        if has_env_url {
+            e2e_cmd.args(["--tier", "all"]);
+        } else {
+            e2e_cmd.args(["--self-test", "--tier", "all"]);
+        }
+    } else {
+        e2e_cmd.args(args);
+    }
+    run_checked(&mut e2e_cmd, "e2e/run_e2e.py")
 }
 
 struct FixtureDirs {
@@ -771,16 +830,6 @@ fn verify_repo_policies(root: &Path) -> Result<(), String> {
                 let text = fs::read_to_string(&path)
                     .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
                 if !has_forbid_unsafe_attr(&text) {
-                    // Tracked in GitHub issue #55 (network swath) so main stays green while
-                    // every other crate root (including all new tests/*.rs) is strictly enforced.
-                    let rel = path.strip_prefix(root).unwrap_or(&path);
-                    if rel == Path::new("crates/rvisor-infra-edge/tests/acceptance_t7_t10.rs") {
-                        eprintln!(
-                            "warning: {} is missing `#![forbid(unsafe_code)]` (tracked in issue #55)",
-                            rel.display()
-                        );
-                        continue;
-                    }
                     return Err(format!(
                         "repo rule 4 violation: {} must contain `#![forbid(unsafe_code)]`",
                         path.display()

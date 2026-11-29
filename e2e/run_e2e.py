@@ -5,7 +5,7 @@ Runs against any live server selected by `RVISOR_API_URL` (local stack or remote
 control plane), or self-tests against an ephemeral loopback simulator (`--self-test`).
 
 Tiers:
-  - `g1`:   Health, create, cold-boot spec/image digests, spot/general tiers, idempotent
+  - `g1`:   Health, create, cold-boot spec/image digests, spot/on-demand tiers, idempotent
             retry, get, list, workers, terminate + wait (`exit_code == 0`, `exit_count == 1`),
             404 handling, context manager cleanup, and `rvisor.App()` lifecycle.
   - `m2`:   `sb.exec(...)` and `sb.exec(..., snapshot=True)` (clean SKIP on HTTP 501 unless `--strict`).
@@ -123,7 +123,7 @@ def run_g1_tier(*, strict: bool) -> list[CaseResult]:
         req_id = rvisor.generate_request_id()
         sb1 = rvisor.Sandbox.create(
             image=rvisor.Image.ubuntu_slim(),
-            tier=rvisor.JobTier.GENERAL,
+            tier=rvisor.JobTier.ON_DEMAND,
             preemption_outcome=rvisor.PreemptionOutcome.MOVE,
             cpu_millis=500,
             memory_mib=256,

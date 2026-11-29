@@ -1,0 +1,745 @@
+#![forbid(unsafe_code)]
+
+//! Committed release benchmark suite for Packages T2 & T8 (`rvisor-kernel-net`).
+//!
+//! Run in release mode with one command:
+//! ```bash
+//! cargo bench -p rvisor-kernel-net --bench t2_tcp_bench
+//! ```
+//!
+//! Measures:
+//! 1. Single-flow 1500 B & 64 KiB GSO bulk throughput + 64 B RTT (Software & Offloaded).
+//! 2. Multi-core scaling (1, 2, 4, 8, 16, 32 threads at 64, 256, 1,024 flows across 32 shards).
+//! 3. 1k / 10k / 50k established TCP connections snapshot pause (1%, 10%, 100% dirty) & RSS delta.
+//! 4. Egress port-block NAT translation throughput (Mpps / Gbps, Software RFC 1624 & Offloaded).
+//! 5. M8 chained schema upgrades (`V1 -> V2`, `V2 -> V3`, `V3 -> V2` rollback) at 10k / 50k conns.
+
+use std::net::Ipv4Addr;
+use std::process::Command;
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Instant;
+
+use rvisor_kernel_net::abi::{DeferredActions, SandboxEpoch};
+use rvisor_kernel_net::nat::{EgressPortBlock, NatOutcome, NatTable};
+use rvisor_kernel_net::tcp::{
+    ShardSnapshot, TABLE_BYTES_PER_CONN_V1, TcpConfig, TcpEngine, TcpShard,
+};
+use rvisor_kernel_net::wire::ip::IpAddrBytes;
+use rvisor_kernel_net::wire::nic::{ChecksumMode, NIC_FLAG_TX_CSUM, NicFrameMeta, SlabTxSink};
+use rvisor_kernel_net::wire::tcp::{
+    TCP_ACK, TCP_PSH, TcpOptions, TcpTxParams, build_ip_tcp_vec, parse_ip_tcp,
+};
+
+fn current_rss_kib() -> isize {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(num) = rest.split_whitespace().next()
+            && let Ok(val) = num.parse::<isize>()
+        {
+            return val;
+        }
+    }
+    0
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+// ============================================================================
+// 1. Single-Flow 1500 B & 64 KiB GSO Bulk Throughput + 64 B RTT
+// ============================================================================
+
+fn bench_single_flow_bulk(gso: bool, csum: ChecksumMode, total_bytes: usize) -> (f64, usize) {
+    let cfg = TcpConfig {
+        mtu: 1500,
+        gso_enabled: gso,
+        checksum: csum,
+        default_rcvbuf: 256 * 1024,
+        default_sndbuf: 256 * 1024,
+        enable_timestamps: false,
+        enable_delayed_ack: false,
+        enable_rack: false,
+        enable_tlp: false,
+        enable_rcv_autotuning: false,
+        ..TcpConfig::default()
+    };
+
+    let mut tx_shard = TcpShard::with_capacity(0, 64, cfg);
+    let mut rx_shard = TcpShard::with_capacity(1, 64, cfg);
+    let ip_a = IpAddrBytes::v4(10, 0, 0, 1);
+    let ip_b = IpAddrBytes::v4(10, 0, 0, 2);
+
+    let h_tx = tx_shard.insert_established(
+        ip_a,
+        10001,
+        ip_b,
+        20001,
+        1000,
+        5000,
+        SandboxEpoch(1),
+        1_000_000,
+    );
+    let h_rx = rx_shard.insert_established(
+        ip_b,
+        20001,
+        ip_a,
+        10001,
+        5000,
+        1000,
+        SandboxEpoch(1),
+        1_000_000,
+    );
+
+    let chunk = vec![0x5Au8; 64 * 1024];
+    let mut rbuf = vec![0u8; 64 * 1024];
+    let mut sink_a = SlabTxSink::with_capacity(512 * 1024, 512);
+    let mut sink_b = SlabTxSink::with_capacity(128 * 1024, 512);
+    let mut actions = DeferredActions::new();
+
+    let mut sent = 0usize;
+    let mut received = 0usize;
+    let mut frames = 0usize;
+    let mut now_us = 1_000_000u64;
+
+    let t0 = Instant::now();
+    while received < total_bytes {
+        // Fill TX buffer up to socket send-buffer capacity (standard non-blocking bulk stream).
+        while sent < total_bytes {
+            let rem = (total_bytes - sent).min(chunk.len());
+            match tx_shard.send(h_tx, &chunk[..rem], now_us, &mut sink_a) {
+                Ok(n) if n > 0 => sent += n,
+                _ => break,
+            }
+        }
+        tx_shard.flush_pending_tx(now_us, &mut sink_a);
+
+        let batch_mode = sink_a.len() > 1;
+        for i in 0..sink_a.len() {
+            let (_, raw) = sink_a.frame_bytes(i);
+            if let Some(seg) = parse_ip_tcp(raw, csum) {
+                rx_shard.on_segment(&seg, now_us, &mut sink_b, &mut actions, batch_mode);
+                frames += 1;
+            }
+        }
+        sink_a.reset();
+
+        while let Ok(n) = rx_shard.recv(h_rx, &mut rbuf, false, now_us, &mut sink_b) {
+            if n == 0 {
+                break;
+            }
+            received += n;
+        }
+        if batch_mode {
+            rx_shard.flush_pending_tx(now_us, &mut sink_b);
+        }
+        actions.clear();
+
+        for i in 0..sink_b.len() {
+            let (_, raw) = sink_b.frame_bytes(i);
+            if let Some(seg) = parse_ip_tcp(raw, csum) {
+                tx_shard.on_segment(&seg, now_us, &mut sink_a, &mut actions, false);
+            }
+        }
+        sink_b.reset();
+        actions.clear();
+        now_us += 10;
+    }
+
+    let elapsed = t0.elapsed().as_secs_f64();
+    let gbps = (received as f64 * 8.0) / (elapsed * 1e9);
+    (gbps, frames)
+}
+
+fn bench_single_flow_rtt(csum: ChecksumMode, rounds: usize) -> (f64, f64) {
+    let cfg = TcpConfig {
+        mtu: 1500,
+        checksum: csum,
+        enable_timestamps: false,
+        enable_delayed_ack: false,
+        enable_rack: false,
+        enable_tlp: false,
+        enable_rcv_autotuning: false,
+        ..TcpConfig::default()
+    };
+
+    let mut shard_a = TcpShard::with_capacity(0, 64, cfg);
+    let mut shard_b = TcpShard::with_capacity(1, 64, cfg);
+    let ip_a = IpAddrBytes::v4(10, 0, 0, 1);
+    let ip_b = IpAddrBytes::v4(10, 0, 0, 2);
+
+    let ha = shard_a.insert_established(
+        ip_a,
+        10002,
+        ip_b,
+        20002,
+        1000,
+        5000,
+        SandboxEpoch(1),
+        1_000_000,
+    );
+    let hb = shard_b.insert_established(
+        ip_b,
+        20002,
+        ip_a,
+        10002,
+        5000,
+        1000,
+        SandboxEpoch(1),
+        1_000_000,
+    );
+
+    // Enable TCP_NODELAY on both endpoints for 64-byte ping-pong RTT.
+    let mut dummy = SlabTxSink::with_capacity(4096, 16);
+    for (s, h) in [(&mut shard_a, ha), (&mut shard_b, hb)] {
+        let mut o = s.opts_row(h).unwrap();
+        o.opt_flags |= rvisor_kernel_net::tcp::OPT_FLAG_NODELAY;
+        s.set_opts_row(h, o, 1_000_000, &mut dummy).unwrap();
+    }
+
+    let msg = [0x42u8; 64];
+    let mut rbuf = [0u8; 64];
+    let mut sink_a = SlabTxSink::with_capacity(16 * 1024, 16);
+    let mut sink_b = SlabTxSink::with_capacity(16 * 1024, 16);
+    let mut actions = DeferredActions::new();
+    let mut samples_us = Vec::with_capacity(rounds);
+
+    for r in 0..(rounds + 200) {
+        let now_us = 1_000_000 + (r as u64) * 100;
+        let t0 = Instant::now();
+
+        sink_a.reset();
+        shard_a.send(ha, &msg, now_us, &mut sink_a).unwrap();
+
+        sink_b.reset();
+        for i in 0..sink_a.len() {
+            let (_, raw) = sink_a.frame_bytes(i);
+            let seg = parse_ip_tcp(raw, csum).unwrap();
+            shard_b.on_segment(&seg, now_us, &mut sink_b, &mut actions, false);
+        }
+        let n = shard_b
+            .recv(hb, &mut rbuf, false, now_us, &mut sink_b)
+            .unwrap();
+        debug_assert_eq!(n, 64);
+        shard_b.send(hb, &rbuf[..n], now_us, &mut sink_b).unwrap();
+
+        sink_a.reset();
+        for i in 0..sink_b.len() {
+            let (_, raw) = sink_b.frame_bytes(i);
+            let seg = parse_ip_tcp(raw, csum).unwrap();
+            shard_a.on_segment(&seg, now_us, &mut sink_a, &mut actions, false);
+        }
+        let n2 = shard_a
+            .recv(ha, &mut rbuf, false, now_us, &mut sink_a)
+            .unwrap();
+        debug_assert_eq!(n2, 64);
+        actions.clear();
+
+        if r >= 200 {
+            samples_us.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+    }
+
+    samples_us.sort_by(|a, b| a.total_cmp(b));
+    (percentile(&samples_us, 0.50), percentile(&samples_us, 0.99))
+}
+
+// ============================================================================
+// 2. Multi-Core Flow-Hash-Sharded Scaling (1..=32 threads x 64 / 256 / 1024 flows)
+// ============================================================================
+
+fn bench_multicore_scaling(
+    num_shards: usize,
+    num_flows: usize,
+    threads: usize,
+    pkts_per_thread: usize,
+) -> (f64, f64) {
+    let cfg = TcpConfig {
+        checksum: ChecksumMode::Offloaded,
+        enable_timestamps: false,
+        enable_delayed_ack: false,
+        enable_rack: false,
+        enable_tlp: false,
+        enable_rcv_autotuning: false,
+        ..TcpConfig::default()
+    };
+
+    let engine = Arc::new(TcpEngine::new(
+        num_shards,
+        (num_flows / num_shards).max(16) * 2,
+        cfg,
+    ));
+    let local_ip = IpAddrBytes::v4(10, 0, 0, 1);
+    let remote_ip = IpAddrBytes::v4(10, 0, 0, 2);
+
+    // Pre-establish `num_flows` connections distributed across shards, partitioned by thread!
+    let mut per_shard_flows: Vec<Vec<(rvisor_kernel_net::tcp::ConnHandle, u16, u16)>> =
+        vec![Vec::new(); num_shards];
+    for i in 0..num_flows {
+        let lp = 10000 + (i as u16);
+        let rp = 20000 + (i as u16);
+        let h = engine.insert_established(local_ip, lp, remote_ip, rp, 1000, 5000, 1_000_000);
+        per_shard_flows[h.shard as usize].push((h, lp, rp));
+    }
+
+    let ready_barrier = Arc::new(Barrier::new(threads + 1));
+    let start_barrier = Arc::new(Barrier::new(threads + 1));
+    let mut handles = Vec::with_capacity(threads);
+
+    // Assign disjoint shards to threads (RSS receive-side scaling model) when threads <= num_shards.
+    for t in 0..threads {
+        let eng = Arc::clone(&engine);
+        let ready = Arc::clone(&ready_barrier);
+        let start = Arc::clone(&start_barrier);
+        let mut my_shards = Vec::new();
+        for (s_idx, list) in per_shard_flows.iter().enumerate() {
+            if s_idx % threads == t && !list.is_empty() {
+                my_shards.push((s_idx, list.clone()));
+            }
+        }
+        handles.push(thread::spawn(move || {
+            if my_shards.is_empty() {
+                ready.wait();
+                start.wait();
+                return (0usize, 0usize);
+            }
+            let payload_len = 1200usize;
+            let payload = vec![0xABu8; payload_len];
+            let opts = TcpOptions::default();
+            // Pre-build a real wire IPv4+TCP frame per flow (patched seq per packet).
+            let mut frames: Vec<Vec<Vec<u8>>> = my_shards
+                .iter()
+                .map(|(_, list)| {
+                    list.iter()
+                        .map(|&(_, lp, rp)| {
+                            build_ip_tcp_vec(
+                                &TcpTxParams {
+                                    src_ip: &remote_ip,
+                                    dst_ip: &local_ip,
+                                    src_port: rp,
+                                    dst_port: lp,
+                                    seq: 5000,
+                                    ack: 1000,
+                                    flags: TCP_ACK | TCP_PSH,
+                                    window: 65535,
+                                    ipv4_id: 1,
+                                    ttl: 64,
+                                    dscp_ecn: 0,
+                                    options: &opts,
+                                    csum: ChecksumMode::Offloaded,
+                                },
+                                &payload,
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut rbuf = vec![0u8; 4096];
+            let mut sink = SlabTxSink::with_capacity(64 * 1024, 128);
+            let mut actions = DeferredActions::new();
+            let mut seqs: Vec<Vec<u32>> = my_shards
+                .iter()
+                .map(|(_, list)| vec![5000u32; list.len()])
+                .collect();
+
+            ready.wait();
+            start.wait();
+
+            let mut processed = 0usize;
+            let mut recv_bytes = 0usize;
+            let mut round = 0usize;
+            while processed < pkts_per_thread {
+                for (si, (shard_idx, list)) in my_shards.iter().enumerate() {
+                    let mut shard = eng.lock_shard(*shard_idx);
+                    for (fi, &(h, _, _)) in list.iter().enumerate() {
+                        if processed >= pkts_per_thread {
+                            break;
+                        }
+                        sink.reset();
+                        let seq = seqs[si][fi];
+                        seqs[si][fi] = seq.wrapping_add(payload_len as u32);
+                        let raw = &mut frames[si][fi];
+                        raw[24..28].copy_from_slice(&seq.to_be_bytes());
+                        let seg = parse_ip_tcp(raw, ChecksumMode::Offloaded).unwrap();
+                        let now_us = 1_000_000 + (round as u64);
+                        shard.on_segment(&seg, now_us, &mut sink, &mut actions, false);
+                        if let Ok(n) = shard.recv(h, &mut rbuf, false, now_us, &mut sink) {
+                            recv_bytes += n;
+                        }
+                        actions.clear();
+                        processed += 1;
+                    }
+                }
+                round += 1;
+            }
+            (processed, recv_bytes)
+        }));
+    }
+
+    // Wait until every worker is spawned and initialized, then record t0 BEFORE releasing start_barrier!
+    ready_barrier.wait();
+    let t0 = Instant::now();
+    start_barrier.wait();
+
+    let mut total_pkts = 0usize;
+    let mut total_bytes = 0usize;
+    for jh in handles {
+        let (p, b) = jh.join().unwrap();
+        total_pkts += p;
+        total_bytes += b;
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    assert_eq!(total_bytes, total_pkts * 1200);
+    let mpps = (total_pkts as f64) / (elapsed * 1e6);
+    let gbps = (total_pkts as f64 * (1200.0 + 40.0) * 8.0) / (elapsed * 1e9);
+    (mpps, gbps)
+}
+
+// ============================================================================
+// 3. Snapshot Pause & RSS Delta at 1k / 10k / 50k Established Connections
+// ============================================================================
+
+fn bench_snapshot_scale(num_conns: usize, runs: usize) {
+    let rss_before = current_rss_kib();
+    let cfg = TcpConfig {
+        default_rcvbuf: 256 * 1024,
+        default_sndbuf: 256 * 1024,
+        ..TcpConfig::default()
+    };
+    let mut shard = TcpShard::with_capacity(0, num_conns, cfg);
+    let local_ip = IpAddrBytes::v4(10, 0, 0, 1);
+    let remote_ip = IpAddrBytes::v4(10, 0, 0, 2);
+
+    let mut handles = Vec::with_capacity(num_conns);
+    for i in 0..num_conns {
+        let lp = 10000 + (i % 50000) as u16;
+        let rp = 20000 + ((i / 50000) * 1000 + (i % 1000)) as u16;
+        let h = shard.insert_established(
+            local_ip,
+            lp,
+            remote_ip,
+            rp,
+            0x1000 + (i as u32) * 100,
+            0x2000 + (i as u32) * 100,
+            SandboxEpoch(1),
+            1_000_000,
+        );
+        handles.push(h);
+    }
+
+    // Seed 4 KiB buffered payload on 10% of connections to measure CoW extent ref snapshotting too.
+    let mut sink = SlabTxSink::with_capacity(16, 1); // intentionally full so send buffers data cleanly
+    let payload = [0xABu8; 4096];
+    for (i, &h) in handles.iter().enumerate() {
+        if i % 10 == 0 {
+            let _ = shard.send(h, &payload, 1_000_000, &mut sink);
+        }
+    }
+
+    let rss_after = current_rss_kib();
+    let rss_delta_mib = (rss_after - rss_before).max(0) as f64 / 1024.0;
+    let mut snap = ShardSnapshot::default();
+
+    for (label, active_n, stride) in [
+        ("1% dirty (hot col)", (num_conns / 100).max(1), 1usize),
+        ("10% dirty (hot col)", (num_conns / 10).max(1), 1usize),
+        ("1% dirty (scattered)", (num_conns / 100).max(1), 64usize),
+        ("100% dirty (full table)", num_conns, 1usize),
+    ] {
+        let mut times_ms = Vec::with_capacity(runs);
+        let mut last_pages = 0;
+        let mut last_bytes = 0;
+        let mut last_extents = 0;
+        for _ in 0..runs {
+            shard.clear_all_dirty();
+            if active_n == num_conns {
+                shard.mark_all_dirty();
+            } else {
+                shard.touch_hot_rows(active_n, stride);
+            }
+            let t0 = Instant::now();
+            shard.snapshot_dirty(&mut snap);
+            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            last_pages = snap.dirty_pages_total;
+            last_bytes = snap.dirty_bytes_copied;
+            last_extents = snap.extent_refs_snapshotted;
+        }
+        times_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "| {:>6} | {:<23} | {:>7.2} MiB | {:>5} | {:>7.1} KiB | {:>6} | {:>7.3} ms | {:>7.3} ms |",
+            num_conns,
+            label,
+            rss_delta_mib,
+            last_pages,
+            last_bytes as f64 / 1024.0,
+            last_extents,
+            percentile(&times_ms, 0.50),
+            percentile(&times_ms, 0.99),
+        );
+    }
+}
+
+// ============================================================================
+// 4. Egress Port-Block NAT Translation Throughput (Mpps & Gbps)
+// ============================================================================
+
+fn bench_nat_throughput(csum_offload: bool, iters: usize) -> (f64, f64) {
+    let mut nat = NatTable::default();
+    nat.add_egress_block(EgressPortBlock::new(
+        1,
+        Ipv4Addr::new(198, 51, 100, 10),
+        4096,
+        256,
+    ));
+
+    let local = IpAddrBytes::v4(100, 64, 0, 2);
+    let remote = IpAddrBytes::v4(93, 184, 216, 34);
+    let payload = [0x42u8; 1460];
+    let opts = TcpOptions::default();
+    let orig = build_ip_tcp_vec(
+        &TcpTxParams {
+            src_ip: &local,
+            dst_ip: &remote,
+            src_port: 45000,
+            dst_port: 443,
+            seq: 1000,
+            ack: 2000,
+            flags: TCP_ACK,
+            window: 65535,
+            ipv4_id: 1,
+            ttl: 64,
+            dscp_ecn: 0,
+            options: &opts,
+            csum: ChecksumMode::Software,
+        },
+        &payload,
+    );
+
+    let mut frame = orig.clone();
+    let base_flags = if csum_offload { NIC_FLAG_TX_CSUM } else { 0 };
+    let mut meta = NicFrameMeta::new(base_flags, 0, frame.len() as u32);
+    // Warm up mapping.
+    let res = nat.translate_outbound(&mut frame, &mut meta, 1_000);
+    assert!(matches!(res, NatOutcome::Translated { .. }));
+
+    // Prepare paired outbound + inbound packets to benchmark bidirectional steady-state translation!
+    let mut out_pkt = orig;
+    let mut in_pkt = build_ip_tcp_vec(
+        &TcpTxParams {
+            src_ip: &remote,
+            dst_ip: &IpAddrBytes::v4(198, 51, 100, 10),
+            src_port: 443,
+            dst_port: 4096,
+            seq: 2000,
+            ack: 2460,
+            flags: TCP_ACK,
+            window: 65535,
+            ipv4_id: 2,
+            ttl: 64,
+            dscp_ecn: 0,
+            options: &opts,
+            csum: ChecksumMode::Software,
+        },
+        &payload,
+    );
+    let out_save = out_pkt.clone();
+    let in_save = in_pkt.clone();
+    let in_meta = NicFrameMeta::new(0, 0, in_pkt.len() as u32);
+
+    let t0 = Instant::now();
+    for i in 0..iters {
+        // Restore only the 20-byte IP + 20-byte TCP headers (no 1500B payload copy!).
+        out_pkt[..40].copy_from_slice(&out_save[..40]);
+        let r1 = nat.translate_outbound(&mut out_pkt, &mut meta, i as u64);
+        debug_assert!(matches!(r1, NatOutcome::Translated { .. }));
+
+        in_pkt[..40].copy_from_slice(&in_save[..40]);
+        let r2 = nat.translate_inbound(&mut in_pkt, &in_meta, i as u64);
+        debug_assert!(matches!(r2, NatOutcome::Translated { .. }));
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    let total_pkts = (iters * 2) as f64;
+    let mpps = total_pkts / (elapsed * 1e6);
+    let gbps = (total_pkts * (frame.len() as f64) * 8.0) / (elapsed * 1e9);
+    (mpps, gbps)
+}
+
+// ============================================================================
+// 5. M8 Schema Upgrade Timing at 10k / 50k Connections
+// ============================================================================
+
+fn bench_m8_upgrades(num_conns: usize, runs: usize) {
+    let mut v1_v2_us = Vec::with_capacity(runs);
+    let mut v2_v3_ms = Vec::with_capacity(runs);
+    let mut rb_us = Vec::with_capacity(runs);
+
+    let local_ip = IpAddrBytes::v4(10, 0, 0, 1);
+    let remote_ip = IpAddrBytes::v4(10, 0, 0, 2);
+
+    for _ in 0..runs {
+        let mut shard = TcpShard::with_capacity(0, num_conns, TcpConfig::default());
+        for i in 0..num_conns {
+            let lp = 10000 + (i % 50000) as u16;
+            let rp = 20000 + ((i / 50000) * 1000 + (i % 1000)) as u16;
+            shard.insert_established(
+                local_ip,
+                lp,
+                remote_ip,
+                rp,
+                0x1000 + i as u32,
+                0x2000 + i as u32,
+                SandboxEpoch(1),
+                1_000_000,
+            );
+        }
+
+        let t0 = Instant::now();
+        shard.upgrade_v1_to_v2().unwrap();
+        v1_v2_us.push(t0.elapsed().as_secs_f64() * 1e6);
+
+        let t1 = Instant::now();
+        let migrated = shard.upgrade_v2_to_v3().unwrap();
+        debug_assert_eq!(migrated, num_conns);
+        v2_v3_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+
+        let t2 = Instant::now();
+        shard.rollback_v3_to_v2().unwrap();
+        rb_us.push(t2.elapsed().as_secs_f64() * 1e6);
+    }
+
+    v1_v2_us.sort_by(|a, b| a.total_cmp(b));
+    v2_v3_ms.sort_by(|a, b| a.total_cmp(b));
+    rb_us.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "| {:>6} | {:>8.2} us | {:>8.3} ms | {:>8.2} us |",
+        num_conns,
+        percentile(&v1_v2_us, 0.50),
+        percentile(&v2_v3_ms, 0.50),
+        percentile(&rb_us, 0.50),
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "--snapshot-child" {
+        let n: usize = args[2].parse().expect("valid conn count");
+        bench_snapshot_scale(n, 25);
+        return;
+    }
+
+    println!("# rvisor-kernel-net Packages T2 & T8 Release Benchmark");
+    println!(
+        "Plain-data table bytes/conn (V1): {} B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)\n",
+        TABLE_BYTES_PER_CONN_V1
+    );
+
+    println!("## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)");
+    let (bulk_1500_sw, f_1500_sw) =
+        bench_single_flow_bulk(false, ChecksumMode::Software, 64 * 1024 * 1024);
+    let (bulk_1500_off, f_1500_off) =
+        bench_single_flow_bulk(false, ChecksumMode::Offloaded, 64 * 1024 * 1024);
+    let (bulk_gso_sw, f_gso_sw) =
+        bench_single_flow_bulk(true, ChecksumMode::Software, 64 * 1024 * 1024);
+    let (bulk_gso_off, f_gso_off) =
+        bench_single_flow_bulk(true, ChecksumMode::Offloaded, 64 * 1024 * 1024);
+    let (rtt_sw_p50, rtt_sw_p99) = bench_single_flow_rtt(ChecksumMode::Software, 5_000);
+    let (rtt_off_p50, rtt_off_p99) = bench_single_flow_rtt(ChecksumMode::Offloaded, 5_000);
+
+    println!(
+        "| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|");
+    println!(
+        "| Software 64-bit csum | {:>8.2} | {:>10} | {:>8.2} | {:>8} | {:>6.3} | {:>6.3} |",
+        bulk_1500_sw, f_1500_sw, bulk_gso_sw, f_gso_sw, rtt_sw_p50, rtt_sw_p99
+    );
+    println!(
+        "| Offloaded csum | {:>8.2} | {:>10} | {:>8.2} | {:>8} | {:>6.3} | {:>6.3} |\n",
+        bulk_1500_off, f_1500_off, bulk_gso_off, f_gso_off, rtt_off_p50, rtt_off_p99
+    );
+
+    println!("## 2. Multi-Core Scaling (32 Flow-Hash Shards, 1200 B Wire Frame Ingress + Recv)");
+    println!(
+        "| Flows | 1T Mpps (Gbps) | 2T Mpps (Gbps) | 4T Mpps (Gbps) | 8T Mpps (Gbps) | 16T Mpps (Gbps) | 32T Mpps (Gbps) | Peak Scaling |"
+    );
+    println!("|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for flows in [64usize, 256, 1024] {
+        let mut results = Vec::new();
+        for threads in [1usize, 2, 4, 8, 16, 32] {
+            let pkts_per_thread = 200_000usize;
+            results.push(bench_multicore_scaling(32, flows, threads, pkts_per_thread));
+        }
+        let peak = results.iter().map(|r| r.0).fold(0.0f64, f64::max);
+        let scale = peak / results[0].0.max(0.001);
+        println!(
+            "| {:>5} | {:>6.2} ({:>5.1}) | {:>6.2} ({:>5.1}) | {:>6.2} ({:>5.1}) | {:>6.2} ({:>5.1}) | {:>6.2} ({:>5.1}) | {:>6.2} ({:>5.1}) | {:>6.2}x |",
+            flows,
+            results[0].0,
+            results[0].1,
+            results[1].0,
+            results[1].1,
+            results[2].0,
+            results[2].1,
+            results[3].0,
+            results[3].1,
+            results[4].0,
+            results[4].1,
+            results[5].0,
+            results[5].1,
+            scale,
+        );
+    }
+    println!();
+
+    println!(
+        "## 3. Incremental Snapshot Pause & RSS Delta (Isolated Child Process per Scale, 256 KiB Lazy Cap/Dir, 4 KiB on 10% Conns)"
+    );
+    println!(
+        "| Conns | Dirty Regime | RSS Delta | Dirty Pages | Bytes Copied | Extent Refs | p50 Pause | p99 Pause |"
+    );
+    println!("|---:|---|---:|---:|---:|---:|---:|---:|");
+    let exe = std::env::current_exe().expect("current_exe");
+    for n in [1_000usize, 10_000, 50_000] {
+        let out = Command::new(&exe)
+            .arg("--snapshot-child")
+            .arg(n.to_string())
+            .output()
+            .expect("spawn snapshot child");
+        assert!(out.status.success(), "snapshot child failed");
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+    }
+    println!();
+
+    println!(
+        "## 4. Egress Port-Block NAT Translation Throughput (1500 B TCP, Bidirectional Out+In)"
+    );
+    let (nat_sw_mpps, nat_sw_gbps) = bench_nat_throughput(false, 250_000);
+    let (nat_off_mpps, nat_off_gbps) = bench_nat_throughput(true, 250_000);
+    println!("| NAT Mode | Throughput (Mpps) | Line-Rate Equiv (Gbps) |");
+    println!("|---|---:|---:|");
+    println!(
+        "| Software RFC 1624 incremental csum | {:>10.3} | {:>10.2} |",
+        nat_sw_mpps, nat_sw_gbps
+    );
+    println!(
+        "| TX csum offloaded + RX RFC 1624 | {:>10.3} | {:>10.2} |\n",
+        nat_off_mpps, nat_off_gbps
+    );
+
+    println!(
+        "## 5. M8 Chained Schema Upgrade Timing (V1->V2 Additive, V2->V3 Add-Then-Switch, V3->V2 Rollback)"
+    );
+    println!("| Conns | V1 -> V2 (p50) | V2 -> V3 (p50) | Rollback V3 -> V2 (p50) |");
+    println!("|---:|---:|---:|---:|");
+    for n in [10_000usize, 50_000] {
+        bench_m8_upgrades(n, 7);
+    }
+}
