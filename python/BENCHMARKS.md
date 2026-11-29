@@ -1,0 +1,170 @@
+# rvisor Python SDK Transport Benchmark (`python/`)
+
+## What Was Measured
+
+Zero-dependency Python 3.12 stdlib HTTP/1.1 transport alternatives for `python/src/rvisor/transport.py`, including direct measurement of the production `rvisor.transport.HttpTransport` class:
+
+1. **Cold import latency** (15 fresh subprocesses per import): `urllib.request`, `http.client` with eager vs lazy `ssl`, and `from rvisor import rvisor`.
+2. **1-thread loopback `POST /v1/sandboxes` JSON** (2,000 requests after 50 warmup requests) against an ephemeral non-blocking `selectors` server (`127.0.0.1:0`).
+3. **8-thread concurrent loopback `POST /v1/sandboxes` JSON** (8 threads × 500 requests = 4,000 requests).
+
+## How to Reproduce
+
+```bash
+for i in 1 2 3; do
+  echo "=== RUN $i ==="
+  PYTHONPATH=python/src python3 python/benchmarks/transport_bench.py \
+    --include-sdk --count 2000 --threads 8 --per-thread 500 --import-runs 15
+done
+```
+
+## Environment
+
+- **Benchmark source:** `python/benchmarks/transport_bench.py`
+- **Commit measured:** `52e4ecd` (`devex-python-e2e`, based on `origin/main` `1fa5151`)
+- **Runtime:** Python 3.12.3 (CPython, stdlib only, zero external packages)
+- **Kernel & OS:** Linux `6.18.58.1-microsoft-standard-WSL2` x86_64 (Ubuntu 24.04, glibc 2.39, WSL 3.0.5)
+- **Hardware:** 32 logical x86_64 CPUs, 80 GiB RAM (shared machine with concurrent builds/tests)
+
+## Summary (3 Repeated Runs, Min–Max Spread)
+
+### Cold Import Latency (15 runs each, median per run)
+
+| Import | Median Range (ms) | Best Min (ms) |
+|---|---:|---:|
+| `urllib.request` | 16.82 – 18.07 | 16.51 |
+| `http.client + eager ssl` | 12.92 – 13.68 | 12.82 |
+| `http.client + lazy ssl` | 13.11 – 13.66 | 12.75 |
+| `from rvisor import rvisor` | 25.08 – 26.13 | 24.55 |
+
+### 1-Thread Loopback `POST /v1/sandboxes` (2,000 reqs)
+
+| Transport | Throughput Spread (req/s) | p50 Spread (ms) | p99 Spread (ms) | Per-Run Speedup vs `urllib.request` |
+|---|---:|---:|---:|---:|
+| `urllib.request` (new conn) | 2,407 – 2,549 | 0.380 – 0.396 | 0.589 – 0.677 | 1.00× |
+| `http.client` (fresh conn) | 2,431 – 2,672 | 0.362 – 0.397 | 0.601 – 0.677 | 1.01× – 1.07× |
+| `http.client` pool (`LifoQueue` + `TCP_NODELAY`) | 4,518 – 4,804 | 0.208 – 0.216 | 0.359 – 0.388 | 1.81× – 1.98× |
+| `http.client` `list+Lock` (`TCP_NODELAY + select`) | 4,252 – 4,791 | 0.203 – 0.230 | 0.367 – 0.389 | 1.77× – 1.97× |
+| `http.client` `list+Lock` (`TCP_NODELAY`, no pre-probe) | 4,359 – 4,830 | 0.206 – 0.222 | 0.358 – 0.419 | 1.81× – 1.99× |
+| **`rvisor.transport.HttpTransport` (production pooled)** | **3,925 – 4,366** | **0.225 – 0.246** | **0.391 – 0.423** | **1.54× – 1.80×** |
+
+### 8-Thread Concurrent Loopback `POST /v1/sandboxes` (4,000 reqs)
+
+| Transport | Throughput Spread (req/s) | p50 Spread (ms) | p99 Spread (ms) | Per-Run Speedup vs fresh TCP |
+|---|---:|---:|---:|---:|
+| `http.client` (fresh conn) | 1,734 – 1,955 | 4.044 – 4.520 | 5.711 – 6.750 | 1.00× |
+| `http.client` pool (`LifoQueue` + `select`) | 3,125 – 3,216 | 2.144 – 2.211 | 4.793 – 5.057 | 1.61× – 1.85× |
+| `http.client` `list+Lock` (`select`) | 3,163 – 3,270 | 2.138 – 2.191 | 4.781 – 4.841 | 1.62× – 1.82× |
+| `http.client` `list+Lock` (`TCP_NODELAY`, no pre-probe) | 2,985 – 4,297 | 1.680 – 2.365 | 3.667 – 5.802 | 1.53× – 2.36× |
+| **`rvisor.transport.HttpTransport` (production pooled)** | **2,665 – 3,171** | **2.193 – 2.672** | **4.869 – 6.412** | **1.36× – 1.77×** |
+| `http.client` `thread-local` (`TCP_NODELAY`) | 3,751 – 4,251 | 1.683 – 1.815 | 3.661 – 4.490 | 1.92× – 2.45× |
+
+## Raw Output (Commit `52e4ecd`)
+
+```text
+=== RUN 1 ===
+Environment: Python 3.12.3 | Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39 | x86_64 (32 CPUs)
+
+=== Cold Import Latency ===
+Import                               Median (ms)   p95 (ms)   Min (ms)
+urllib.request                             16.82      17.23      16.51
+http.client + eager ssl                    12.92      13.41      12.82
+http.client + lazy ssl                     13.11      14.07      12.75
+from rvisor import rvisor                  25.08      25.77      24.55
+
+=== Loopback POST JSON (1 thread, 2000 reqs) ===
+Transport                                         req/s   p50 (ms)   p95 (ms)   p99 (ms)
+urllib.request (new conn)                        2549.2      0.380      0.507      0.589
+http.client (fresh conn)                         2671.7      0.362      0.494      0.601
+http.client pool (default TCP)                   4723.7      0.208      0.300      0.369
+http.client pool (TCP_NODELAY)                   4611.2      0.213      0.304      0.386
+http.client pool (TCP_NODELAY + select)          4705.7      0.211      0.292      0.352
+http.client list+Lock (TCP_NODELAY + select)     4609.3      0.211      0.302      0.382
+http.client list+Lock (TCP_NODELAY, lazy retry)     4647.9      0.212      0.292      0.382
+rvisor.transport.HttpTransport (pooled)          3924.5      0.246      0.358      0.423
+
+=== Loopback POST JSON (8 threads x 500 reqs) ===
+Transport                                                 req/s   p50 (ms)   p95 (ms)   p99 (ms)
+http.client (fresh conn)                                 1734.4      4.520      5.987      6.750
+http.client pool (LifoQueue + TCP_NODELAY + select)      3215.8      2.144      4.290      4.793
+http.client list+Lock (TCP_NODELAY + select)             3162.7      2.191      4.336      4.817
+http.client list+Lock (TCP_NODELAY, lazy retry)          4098.8      1.750      3.377      3.797
+rvisor.transport.HttpTransport (pooled)                  3062.8      2.275      4.506      5.066
+http.client thread-local (TCP_NODELAY)                   4251.2      1.683      3.227      3.661
+
+=== RUN 2 ===
+Environment: Python 3.12.3 | Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39 | x86_64 (32 CPUs)
+
+=== Cold Import Latency ===
+Import                               Median (ms)   p95 (ms)   Min (ms)
+urllib.request                             18.07      19.54      17.15
+http.client + eager ssl                    13.34      14.76      13.02
+http.client + lazy ssl                     13.21      13.89      12.90
+from rvisor import rvisor                  25.10      26.08      24.87
+
+=== Loopback POST JSON (1 thread, 2000 reqs) ===
+Transport                                         req/s   p50 (ms)   p95 (ms)   p99 (ms)
+urllib.request (new conn)                        2407.1      0.396      0.559      0.677
+http.client (fresh conn)                         2430.7      0.397      0.555      0.677
+http.client pool (default TCP)                   4549.7      0.217      0.292      0.391
+http.client pool (TCP_NODELAY)                   4518.0      0.216      0.318      0.388
+http.client pool (TCP_NODELAY + select)          4444.3      0.220      0.324      0.416
+http.client list+Lock (TCP_NODELAY + select)     4252.0      0.230      0.328      0.389
+http.client list+Lock (TCP_NODELAY, lazy retry)     4358.8      0.222      0.321      0.419
+rvisor.transport.HttpTransport (pooled)          4134.6      0.235      0.336      0.417
+
+=== Loopback POST JSON (8 threads x 500 reqs) ===
+Transport                                                 req/s   p50 (ms)   p95 (ms)   p99 (ms)
+http.client (fresh conn)                                 1927.4      4.086      5.289      5.855
+http.client pool (LifoQueue + TCP_NODELAY + select)      3124.9      2.211      4.420      4.914
+http.client list+Lock (TCP_NODELAY + select)             3270.3      2.138      4.205      4.781
+http.client list+Lock (TCP_NODELAY, lazy retry)          4296.7      1.680      3.206      3.667
+rvisor.transport.HttpTransport (pooled)                  3171.1      2.193      4.380      4.869
+http.client thread-local (TCP_NODELAY)                   4185.1      1.709      3.333      3.774
+
+=== RUN 3 ===
+Environment: Python 3.12.3 | Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39 | x86_64 (32 CPUs)
+
+=== Cold Import Latency ===
+Import                               Median (ms)   p95 (ms)   Min (ms)
+urllib.request                             17.68      18.02      17.18
+http.client + eager ssl                    13.68      14.84      13.37
+http.client + lazy ssl                     13.66      15.25      13.32
+from rvisor import rvisor                  26.13      28.24      25.14
+
+=== Loopback POST JSON (1 thread, 2000 reqs) ===
+Transport                                         req/s   p50 (ms)   p95 (ms)   p99 (ms)
+urllib.request (new conn)                        2426.3      0.396      0.539      0.668
+http.client (fresh conn)                         2592.4      0.371      0.514      0.613
+http.client pool (default TCP)                   4664.0      0.212      0.285      0.340
+http.client pool (TCP_NODELAY)                   4804.4      0.208      0.280      0.359
+http.client pool (TCP_NODELAY + select)          4706.6      0.211      0.289      0.387
+http.client list+Lock (TCP_NODELAY + select)     4791.4      0.203      0.287      0.367
+http.client list+Lock (TCP_NODELAY, lazy retry)     4830.4      0.206      0.269      0.358
+rvisor.transport.HttpTransport (pooled)          4365.5      0.225      0.316      0.391
+
+=== Loopback POST JSON (8 threads x 500 reqs) ===
+Transport                                                 req/s   p50 (ms)   p95 (ms)   p99 (ms)
+http.client (fresh conn)                                 1955.1      4.044      5.144      5.711
+http.client pool (LifoQueue + TCP_NODELAY + select)      3146.0      2.195      4.336      5.057
+http.client list+Lock (TCP_NODELAY + select)             3167.8      2.186      4.380      4.841
+http.client list+Lock (TCP_NODELAY, lazy retry)          2985.2      2.365      4.740      5.802
+rvisor.transport.HttpTransport (pooled)                  2665.1      2.672      5.338      6.412
+http.client thread-local (TCP_NODELAY)                   3751.0      1.815      3.449      4.490
+```
+
+## Decision
+
+Use **bounded LIFO `list + threading.Lock` pooling over stdlib `http.client.HTTPConnection` with `TCP_NODELAY`, lazy `ssl` import, lazy fresh-socket retry on idempotent requests, and `select()` stale-socket pre-check on non-idempotent POSTs** (`python/src/rvisor/transport.py`):
+
+1. **Decided by non-overlapping spreads (keep-alive pooling vs fresh TCP / `urllib.request`):** Production `rvisor.transport.HttpTransport` beats `urllib.request` by **1.54×–1.80×** on 1 thread (`3,925–4,366` vs `2,407–2,549` req/s; p50 `0.225–0.246 ms` vs `0.380–0.396 ms`) and beats fresh TCP by **1.36×–1.77×** on 8 threads (`2,665–3,171` vs `1,734–1,955` req/s; p50 `2.193–2.672 ms` vs `4.044–4.520 ms`), with zero `TIME_WAIT` churn. (The ~10% delta between raw `list+Lock` and production `HttpTransport` is per-call header/method/path validation, response header normalization, and safe retry scaffolding.)
+2. **Chosen for simplicity & safety (spreads overlap on shared host — no throughput win claimed):**
+   - `list+Lock` vs `LifoQueue` and lazy retry vs `select()` pre-probe fall within overlapping shared-host spreads (`2,985–4,297` vs `3,163–3,270` req/s on 8T), and `lazy ssl` vs `eager ssl` import times overlap (`13.11–13.66 ms` vs `12.92–13.68 ms`). We keep `list+Lock` + lazy `ssl` + zero-syscall lazy fresh-socket retry on idempotent endpoints (and `select()` pre-check without retry on non-idempotent POSTs such as `exec`/`snapshot`) because it is simpler, avoids `threading.local` socket leaks across short-lived worker threads, and avoids an `ssl` dependency when targeting local HTTP endpoints.
+   - **CPython `MSG_PEEK` footgun documented:** Calling `sock.recv(1, MSG_PEEK | MSG_DONTWAIT)` on an `http.client` socket with a timeout blocks inside CPython's `internal_select` for the full socket timeout; stale-socket probing must use `select.select(..., 0)`.
+3. **Zero external dependencies:** `from rvisor import rvisor` imports in `25.1–26.1 ms` median with pure Python 3.10+ stdlib.
+
+## Not Measured Here
+
+- Bare-metal Linux (measured on WSL2 Linux 6.18.58 x86_64)
+- arm64 Linux / macOS hosts
+- Remote HTTPS / TLS handshake reuse (where connection pooling wins by a wider margin)

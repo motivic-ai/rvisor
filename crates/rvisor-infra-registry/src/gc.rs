@@ -14,6 +14,15 @@ use crate::roots::{LiveRootSource, VolumeRootSource};
 ///
 /// Enforces the dedupe-vs-GC safety invariant (`A:F12`):
 /// `grace_period_g_ms > freshness_window_f_ms + max_commit_time_ms + clock_slack_ms`.
+///
+/// # Clock and Stall Assumptions
+/// - `clock_slack_ms` bounds the maximum difference between store write timestamps
+///   (`BlobMeta::last_written_unix_ms`, including filesystem `mtime` quantization) and the
+///   collector's [`Clock::now_unix_ms`] captured as `mark_start_ms` before root enumeration.
+/// - `max_commit_time_ms` bounds the maximum stall between an uploader's blob write or
+///   freshness-checked existence lookup (at most `freshness_window_f_ms` old) and durable
+///   publication of the referencing root. An uploader that stalls longer than
+///   `max_commit_time_ms` must revalidate or rewrite before committing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GcConfig {
     /// Maximum age `F` (ms) an existence-cache entry or store `head` result may be trusted
@@ -98,9 +107,11 @@ impl GcConfig {
 pub struct MarkResult {
     /// Timestamp captured BEFORE enumerating any roots or store objects.
     pub mark_start_ms: u64,
-    /// Number of unique root `BlobId`s gathered across registry, live jobs, and live volumes.
+    /// Number of unique committed root `BlobId`s gathered across registry, live jobs, and live
+    /// volumes (excluding pre-upload reservation pins).
     pub root_count: usize,
-    /// All `BlobId`s reachable from roots via `IndexEnvelope` reference lists.
+    /// All `BlobId`s reachable from committed roots via `IndexEnvelope` reference lists, plus
+    /// active pre-upload reservation pins (and transitive refs of already-present reserved indexes).
     pub marked: HashSet<BlobId>,
     /// Missing or unreadable `BlobClass::Index` blobs observed during mark traversal.
     pub dangling_refs: Vec<DanglingRef>,
@@ -192,15 +203,19 @@ impl GarbageCollector {
         // Step 1: record mark_start_ms strictly BEFORE listing roots or store objects.
         let mark_start_ms = self.clock.now_unix_ms();
 
-        // Step 2: gather all roots fail-closed.
-        let mut root_ids = self.registry.collect_roots(mark_start_ms);
+        // Step 2: atomically gather committed registry roots and pre-upload reservation pins
+        // under a single lock acquisition, then gather external live job and volume roots fail-closed.
+        let (mut root_ids, reserved_ids) =
+            self.registry.collect_committed_and_reserved(mark_start_ms);
         let live_job_roots = self.live_roots.live_job_roots()?;
         let volume_roots = self.volume_roots.live_volume_roots()?;
 
         root_ids.extend(live_job_roots);
         root_ids.extend(volume_roots.iter_all());
 
-        // Step 3: envelope-only BFS traversal with cycle/DAG deduplication.
+        // Step 3: envelope-only BFS traversal over committed roots with cycle/DAG deduplication.
+        // Every blob reachable from a committed root is recorded in `parent_of` so sweep reports
+        // any genuinely missing committed reference as a `DanglingRef`.
         let mut marked: HashSet<BlobId> = HashSet::new();
         let mut parent_of: HashMap<BlobId, Option<BlobId>> = HashMap::new();
         let mut queue: VecDeque<(Option<BlobId>, BlobId)> = VecDeque::new();
@@ -265,6 +280,45 @@ impl GarbageCollector {
                 }
                 Err(other) => {
                     // Fail closed on transient store/I/O errors.
+                    return Err(RegistryError::Blob(other));
+                }
+            }
+        }
+
+        // Step 4: pin pre-upload reservations in `marked` (and transitively mark any already-
+        // present reserved index blobs), WITHOUT adding reservation-only blobs to `parent_of` or
+        // `dangling_refs`: a reservation is acquired *before* the uploader checks `store.head`
+        // and uploads a missing blob, so a reserved-only blob not yet in the store is normal.
+        let mut reserved_queue: VecDeque<BlobId> = VecDeque::new();
+        for id in reserved_ids {
+            if marked.insert(id) {
+                reserved_queue.push_back(id);
+            }
+        }
+        while let Some(id) = reserved_queue.pop_front() {
+            if id.tag.class() != BlobClass::Index {
+                continue;
+            }
+            let bytes = if self.config.verify_index_blobs {
+                self.store.get_verified(&id)
+            } else {
+                self.store.get(&id)
+            };
+            match bytes {
+                Ok(raw) => {
+                    if let Ok((_kind, refs)) = IndexEnvelope::parse_refs(&raw) {
+                        for child in refs {
+                            if marked.insert(child) {
+                                reserved_queue.push_back(child);
+                            }
+                        }
+                    }
+                }
+                Err(BlobError::NotFound(_)) => {
+                    // Reserved index blob not yet uploaded; keep pinned without failing mark.
+                }
+                Err(BlobError::BlobIdMismatch { .. }) if self.config.verify_index_blobs => {}
+                Err(other) => {
                     return Err(RegistryError::Blob(other));
                 }
             }

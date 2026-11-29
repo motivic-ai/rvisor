@@ -13,3 +13,7 @@ rvisor-ring = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "nic_ring_bench"
+harness = false

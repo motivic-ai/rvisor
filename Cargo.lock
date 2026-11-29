@@ -277,6 +277,7 @@ version = "0.1.0"
 dependencies = [
  "rvisor-infra-log",
  "rvisor-protocol",
+ "rvisor-worker-switch",
 ]
 
 [[package]]
@@ -367,6 +368,7 @@ dependencies = [
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
  "rvisor-kernel-frames",
+ "rvisor-kernel-platform",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
 ]

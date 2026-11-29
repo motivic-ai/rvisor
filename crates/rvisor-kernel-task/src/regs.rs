@@ -1,0 +1,166 @@
+//! Zero-padding [`Plain`](rvisor_kernel_table::Plain) guest CPU register and
+//! separate FP-state columns for [`Task`](rvisor_kernel_core::kind::Task).
+//!
+//! Per Issue #20, floating-point / SIMD register state (`TaskFpState`) is stored
+//! in its own `PrivateColumn` separate from general-purpose registers
+//! (`TaskGeneralRegs`), keeping the hot general-register column compact and
+//! cleanly supporting multi-kilobyte x86-64 XSAVE state alongside arm64 NEON.
+
+use rvisor_kernel_arch::arm64::{FpState, GeneralRegs, Regs, UserPtRegs};
+use rvisor_kernel_table::define_plain;
+
+define_plain! {
+    /// Zero-padding plain column payload for arm64 general-purpose registers,
+    /// `sp`, `pc`, `pstate`, `tpidr_el0`, and `orig_x0` (288 bytes).
+    #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+    pub struct TaskGeneralRegs {
+        pub x: [u64; 31],
+        pub sp: u64,
+        pub pc: u64,
+        pub pstate: u64,
+        pub tpidr_el0: u64,
+        pub orig_x0: u64,
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<TaskGeneralRegs>() == 288);
+    assert!(<TaskGeneralRegs as rvisor_kernel_table::Plain>::PLAIN_SIZE == 288);
+};
+
+impl TaskGeneralRegs {
+    /// Convert from `rvisor_kernel_arch::arm64::GeneralRegs`.
+    #[inline]
+    pub const fn from_arch(g: GeneralRegs) -> Self {
+        Self {
+            x: g.pt.x,
+            sp: g.pt.sp,
+            pc: g.pt.pc,
+            pstate: g.pt.pstate,
+            tpidr_el0: g.tpidr_el0,
+            orig_x0: g.orig_x0,
+        }
+    }
+
+    /// Convert into `rvisor_kernel_arch::arm64::GeneralRegs`.
+    #[inline]
+    pub const fn to_arch(self) -> GeneralRegs {
+        GeneralRegs {
+            pt: UserPtRegs {
+                x: self.x,
+                sp: self.sp,
+                pc: self.pc,
+                pstate: self.pstate,
+            },
+            tpidr_el0: self.tpidr_el0,
+            orig_x0: self.orig_x0,
+        }
+    }
+
+    /// Snapshot `x0` into `orig_x0` on syscall entry for restart.
+    #[inline]
+    pub fn save_orig_x0(&mut self) {
+        self.orig_x0 = self.x[0];
+    }
+
+    /// Rewind `pc` by one arm64 `svc #0` instruction (4 bytes) and restore `x0`
+    /// from `orig_x0`.
+    #[inline]
+    pub fn prepare_syscall_restart(&mut self) {
+        self.pc = self
+            .pc
+            .wrapping_sub(rvisor_kernel_arch::arm64::SYSCALL_INSN_LEN);
+        self.x[0] = self.orig_x0;
+    }
+}
+
+impl From<GeneralRegs> for TaskGeneralRegs {
+    #[inline]
+    fn from(value: GeneralRegs) -> Self {
+        Self::from_arch(value)
+    }
+}
+
+impl From<TaskGeneralRegs> for GeneralRegs {
+    #[inline]
+    fn from(value: TaskGeneralRegs) -> Self {
+        value.to_arch()
+    }
+}
+
+define_plain! {
+    /// Zero-padding plain column payload for arm64 NEON/FP state (528 bytes),
+    /// stored in its own `PrivateColumn` separate from [`TaskGeneralRegs`].
+    #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+    pub struct TaskFpState {
+        /// 32 × 128-bit SIMD/FP registers (`v0..=v31`) as `[low64, high64]`.
+        pub vregs: [[u64; 2]; 32],
+        /// Floating-point status register (`FPSR`).
+        pub fpsr: u32,
+        /// Floating-point control register (`FPCR`).
+        pub fpcr: u32,
+        /// Explicit zeroed tail matching `rvisor_kernel_arch::arm64::FpState`.
+        pub reserved: [u32; 2],
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<TaskFpState>() == 528);
+    assert!(<TaskFpState as rvisor_kernel_table::Plain>::PLAIN_SIZE == 528);
+};
+
+impl TaskFpState {
+    /// Convert from `rvisor_kernel_arch::arm64::FpState`.
+    #[inline]
+    pub const fn from_arch(fp: FpState) -> Self {
+        Self {
+            vregs: fp.vregs,
+            fpsr: fp.fpsr,
+            fpcr: fp.fpcr,
+            reserved: fp._reserved,
+        }
+    }
+
+    /// Convert into `rvisor_kernel_arch::arm64::FpState`.
+    #[inline]
+    pub const fn to_arch(self) -> FpState {
+        FpState {
+            vregs: self.vregs,
+            fpsr: self.fpsr,
+            fpcr: self.fpcr,
+            _reserved: self.reserved,
+        }
+    }
+}
+
+impl From<FpState> for TaskFpState {
+    #[inline]
+    fn from(value: FpState) -> Self {
+        Self::from_arch(value)
+    }
+}
+
+impl From<TaskFpState> for FpState {
+    #[inline]
+    fn from(value: TaskFpState) -> Self {
+        value.to_arch()
+    }
+}
+
+/// Assemble a combined [`Regs`] from separate general and FP columns.
+#[inline]
+pub const fn combine_regs(general: TaskGeneralRegs, fp: TaskFpState) -> Regs {
+    Regs {
+        general: general.to_arch(),
+        fp: fp.to_arch(),
+    }
+}
+
+/// Split a combined [`Regs`] into separate general and FP column payloads.
+#[inline]
+pub const fn split_regs(regs: Regs) -> (TaskGeneralRegs, TaskFpState) {
+    (
+        TaskGeneralRegs::from_arch(regs.general),
+        TaskFpState::from_arch(regs.fp),
+    )
+}
