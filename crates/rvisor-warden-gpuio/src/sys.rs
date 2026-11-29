@@ -23,12 +23,17 @@ pub fn page_size() -> usize {
     if sz <= 0 { 4096 } else { sz as usize }
 }
 
-/// Creates a `MFD_CLOEXEC` anonymous memory file sized to `len` bytes.
+/// Creates a sealed `MFD_CLOEXEC | MFD_ALLOW_SEALING` anonymous memory file sized to `len` bytes.
+///
+/// Immediately seals the size (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) so no peer sharing
+/// the descriptor can truncate it to trigger `SIGBUS` in the broker.
 pub fn create_memfd(name: &str, len: usize) -> Result<OwnedFd> {
     let cname = CString::new(name)
         .map_err(|_| BrokerError::InvalidArgument("memfd name contains NUL byte".into()))?;
-    // SAFETY: `cname` is a valid NUL-terminated string; `MFD_CLOEXEC` prevents FD leaks on exec.
-    let fd = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC) };
+    // SAFETY: `cname` is a valid NUL-terminated string; `MFD_CLOEXEC | MFD_ALLOW_SEALING`
+    // prevents FD leaks across exec and permits size sealing below.
+    let fd =
+        unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return Err(BrokerError::last_os_error("memfd_create"));
     }
@@ -40,6 +45,12 @@ pub fn create_memfd(name: &str, len: usize) -> Result<OwnedFd> {
     let rc = unsafe { libc::ftruncate(owned.as_raw_fd(), off_len) };
     if rc != 0 {
         return Err(BrokerError::last_os_error("ftruncate(memfd)"));
+    }
+    let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: `owned` is a valid open memfd created with `MFD_ALLOW_SEALING`.
+    let seal_rc = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_ADD_SEALS, seals) };
+    if seal_rc != 0 {
+        return Err(BrokerError::last_os_error("fcntl(F_ADD_SEALS)"));
     }
     Ok(owned)
 }
@@ -146,13 +157,19 @@ pub unsafe fn munmap_region(ptr: *mut u8, len: usize) -> Result<()> {
     Ok(())
 }
 
-/// Opens a validated host path with `O_CLOEXEC` forced on.
+/// Opens a validated canonical host path with `O_CLOEXEC | O_NOFOLLOW` forced on.
 pub fn open_cloexec(path: &str, flags: i32) -> Result<OwnedFd> {
     let cpath = CString::new(path)
         .map_err(|_| BrokerError::PathNotAllowed("path contains interior NUL byte".into()))?;
-    // SAFETY: `cpath` is NUL-terminated; `O_CLOEXEC` is always set; `O_CREAT` is rejected
-    // by the caller so no mode argument is read by the kernel.
-    let fd = unsafe { libc::open(cpath.as_ptr(), flags | libc::O_CLOEXEC, 0) };
+    // SAFETY: `cpath` is NUL-terminated; `O_CLOEXEC | O_NOFOLLOW` closes exec-leak and
+    // leaf symlink-swap TOCTOU windows; `O_CREAT` is rejected by caller so mode is unused.
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0,
+        )
+    };
     if fd < 0 {
         return Err(BrokerError::last_os_error("open"));
     }
@@ -178,17 +195,17 @@ pub unsafe fn raw_ioctl(fd: RawFd, request: u64, arg: *mut libc::c_void) -> Resu
 /// Cross-process Linux `FUTEX_WAIT` (shared futex; no `FUTEX_PRIVATE_FLAG`).
 #[inline]
 pub fn futex_wait(word: &AtomicU32, expected: u32) {
-    // SAFETY: `word` is an aligned `AtomicU32` in shared memory; `FUTEX_WAIT` safely blocks
-    // until woken or `EAGAIN`/`EINTR`.
+    // SAFETY: `word` is an aligned `AtomicU32` in shared memory; every variadic integer
+    // argument is widened to `libc::c_long` for x86-64/AArch64/musl ABI portability.
     unsafe {
         libc::syscall(
             libc::SYS_futex,
             word as *const AtomicU32 as *const u32,
-            libc::FUTEX_WAIT,
-            expected,
+            libc::FUTEX_WAIT as libc::c_long,
+            expected as libc::c_long,
             ptr::null::<libc::timespec>(),
             ptr::null::<u32>(),
-            0u32,
+            0 as libc::c_long,
         );
     }
 }
@@ -196,16 +213,17 @@ pub fn futex_wait(word: &AtomicU32, expected: u32) {
 /// Cross-process Linux `FUTEX_WAKE` (shared futex; no `FUTEX_PRIVATE_FLAG`).
 #[inline]
 pub fn futex_wake(word: &AtomicU32, count: i32) {
-    // SAFETY: `word` is an aligned `AtomicU32` in shared memory.
+    // SAFETY: `word` is an aligned `AtomicU32` in shared memory; every variadic integer
+    // argument is widened to `libc::c_long` for x86-64/AArch64/musl ABI portability.
     unsafe {
         libc::syscall(
             libc::SYS_futex,
             word as *const AtomicU32 as *const u32,
-            libc::FUTEX_WAKE,
-            count,
+            libc::FUTEX_WAKE as libc::c_long,
+            count as libc::c_long,
             ptr::null::<libc::timespec>(),
             ptr::null::<u32>(),
-            0u32,
+            0 as libc::c_long,
         );
     }
 }
@@ -396,7 +414,7 @@ pub fn send_with_fds(sock_fd: RawFd, header: &[u8], payload: &[u8], fds: &[RawFd
         // SAFETY: `msghdr` is a plain C struct; zero-initialization is valid.
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
         msg.msg_iov = iov.as_mut_ptr();
-        msg.msg_iovlen = iov_len;
+        msg.msg_iovlen = iov_len as _;
 
         if fds_pending {
             let data_len = mem::size_of_val(fds);
@@ -405,7 +423,7 @@ pub fn send_with_fds(sock_fd: RawFd, header: &[u8], payload: &[u8], fds: &[RawFd
             assert!(cmsg_space <= 64, "CmsgBuf too small for MAX_SCM_FDS");
             // SAFETY: Accessing `cbuf.buf` inside aligned union.
             msg.msg_control = unsafe { cbuf.buf.as_mut_ptr() }.cast::<libc::c_void>();
-            msg.msg_controllen = cmsg_space;
+            msg.msg_controllen = cmsg_space as _;
 
             // SAFETY: `msg_control` and `msg_controllen` are validly set above.
             let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
@@ -530,13 +548,21 @@ pub fn recv_with_fds(sock_fd: RawFd, dst: &mut [u8], out_fds: &mut Vec<OwnedFd>)
             ));
         }
 
+        if received.len() > MAX_SCM_FDS {
+            // Drop `received` to close every excess FD immediately.
+            let count = received.len();
+            drop(received);
+            return Err(BrokerError::Protocol(format!(
+                "received {count} SCM_RIGHTS fds in one control message (max {MAX_SCM_FDS})"
+            )));
+        }
+
         out_fds.extend(received);
         return Ok(n as usize);
     }
 }
 
 /// Duplicates an existing descriptor with `F_DUPFD_CLOEXEC`.
-#[cfg(test)]
 pub fn dup_cloexec(fd: RawFd) -> Result<OwnedFd> {
     // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open FD with close-on-exec set atomically.
     let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
@@ -561,6 +587,9 @@ pub fn write_all_raw(fd: RawFd, mut data: &[u8]) -> Result<()> {
                 err.raw_os_error().unwrap_or(libc::EIO),
                 "write",
             ));
+        }
+        if n == 0 {
+            return Err(BrokerError::Closed);
         }
         data = &data[n as usize..];
     }

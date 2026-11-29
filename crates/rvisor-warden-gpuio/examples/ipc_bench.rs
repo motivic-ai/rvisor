@@ -180,34 +180,34 @@ unsafe fn read_last_tag(buf: *const u8, len: usize) -> u64 {
 
 #[inline]
 fn futex_wait(addr: &AtomicU32, expected: u32) {
-    // SAFETY: `addr` is a valid aligned `AtomicU32` in shared memory; cross-process `FUTEX_WAIT`
-    // (no `FUTEX_PRIVATE_FLAG`) safely sleeps if `*addr == expected`.
+    // SAFETY: `addr` is a valid aligned `AtomicU32` in shared memory; every variadic integer
+    // argument is widened to `libc::c_long` for x86-64/AArch64/musl ABI portability.
     unsafe {
         libc::syscall(
             libc::SYS_futex,
             addr as *const AtomicU32 as *const u32,
-            libc::FUTEX_WAIT,
-            expected,
+            libc::FUTEX_WAIT as libc::c_long,
+            expected as libc::c_long,
             ptr::null::<libc::timespec>(),
             ptr::null::<u32>(),
-            0u32,
+            0 as libc::c_long,
         );
     }
 }
 
 #[inline]
 fn futex_wake(addr: &AtomicU32, count: i32) {
-    // SAFETY: `addr` is a valid aligned `AtomicU32` in shared memory; cross-process `FUTEX_WAKE`
-    // wakes up to `count` waiting threads.
+    // SAFETY: `addr` is a valid aligned `AtomicU32` in shared memory; every variadic integer
+    // argument is widened to `libc::c_long` for x86-64/AArch64/musl ABI portability.
     unsafe {
         libc::syscall(
             libc::SYS_futex,
             addr as *const AtomicU32 as *const u32,
-            libc::FUTEX_WAKE,
-            count,
+            libc::FUTEX_WAKE as libc::c_long,
+            count as libc::c_long,
             ptr::null::<libc::timespec>(),
             ptr::null::<u32>(),
-            0u32,
+            0 as libc::c_long,
         );
     }
 }
@@ -497,26 +497,32 @@ fn bench_uds_arena(
 }
 
 // ============================================================================
-// Transport 2: Lock-free Vyukov SHM Ring + Linux Futex + Shared Arena
+// Transport 2: Decoupled-Slot Lock-Free Vyukov SHM Ring + Linux Futex + Arena
 // ============================================================================
+
+const SLOT_IDLE: u32 = 0;
+const SLOT_SUBMITTED: u32 = 1;
+const SLOT_DONE: u32 = 2;
 
 const WAIT_NONE: u32 = 0;
 const WAIT_SLEEPING: u32 = 1;
 const WAIT_DONE: u32 = 2;
 
 #[repr(C, align(64))]
+struct QueueCell {
+    seq: AtomicU64,
+    slot_idx: AtomicU32,
+    _pad: [u32; 13],
+}
+
+#[repr(C, align(64))]
 struct RingSlot {
-    /// Vyukov turn counter per slot (initialized to `idx * 3`):
-    /// - `ticket * 3`: free for producer `ticket`
-    /// - `ticket * 3 + 1`: ready for consumer `head == ticket`
-    /// - `ticket * 3 + 2`: completed for producer `ticket`
-    turn: AtomicU64,
-    /// Per-slot futex word used only for completion wait/wake.
+    state: AtomicU32,
     done_futex: AtomicU32,
     len: AtomicU32,
-    offset: AtomicU64,
     status: AtomicU32,
-    _pad: [u32; 9],
+    offset: AtomicU64,
+    _pad: [u32; 10],
 }
 
 #[repr(C, align(64))]
@@ -525,19 +531,43 @@ struct ShmRingHeader {
     submit_seq: AtomicU32,
     server_sleepers: AtomicU32,
     _pad0: [u32; 13],
+    free_bitmap: AtomicU64,
+    _pad_bm: [u64; 7],
     prod_tail: AtomicU64,
     _pad1: [u64; 7],
     cons_head: AtomicU64,
     _pad2: [u64; 7],
+    queue: [QueueCell; RING_CAPACITY],
     slots: [RingSlot; RING_CAPACITY],
 }
 
 fn init_ring(hdr: &ShmRingHeader) {
-    for (i, slot) in hdr.slots.iter().enumerate() {
-        slot.turn.store((i as u64) * 3, Ordering::Relaxed);
+    hdr.free_bitmap.store(u64::MAX, Ordering::Relaxed);
+    for (i, cell) in hdr.queue.iter().enumerate() {
+        cell.seq.store(i as u64, Ordering::Relaxed);
+        cell.slot_idx.store(0, Ordering::Relaxed);
+    }
+    for slot in &hdr.slots {
+        slot.state.store(SLOT_IDLE, Ordering::Relaxed);
         slot.done_futex.store(WAIT_NONE, Ordering::Relaxed);
     }
     std::sync::atomic::fence(Ordering::Release);
+}
+
+fn has_queued_work(hdr: &ShmRingHeader) -> bool {
+    for _ in 0..8 {
+        let pos = hdr.cons_head.load(Ordering::SeqCst);
+        let cell = &hdr.queue[(pos as usize) & RING_MASK];
+        let seq = cell.seq.load(Ordering::SeqCst);
+        let diff = (seq as i64).wrapping_sub(pos.wrapping_add(1) as i64);
+        if diff == 0 {
+            return true;
+        }
+        if diff < 0 {
+            return false;
+        }
+    }
+    false
 }
 
 fn bench_shm_futex(
@@ -564,38 +594,36 @@ fn bench_shm_futex(
                 handles.push(thread::spawn(move || {
                     let hdr = unsafe { &*(r.as_ptr() as *const ShmRingHeader) };
                     loop {
-                        let head = hdr.cons_head.load(Ordering::Acquire);
-                        let tail = hdr.prod_tail.load(Ordering::Acquire);
-                        if head < tail {
+                        let pos = hdr.cons_head.load(Ordering::Relaxed);
+                        let cell = &hdr.queue[(pos as usize) & RING_MASK];
+                        let seq = cell.seq.load(Ordering::Acquire);
+                        let diff = (seq as i64).wrapping_sub(pos.wrapping_add(1) as i64);
+                        if diff == 0 {
                             if hdr
                                 .cons_head
                                 .compare_exchange_weak(
-                                    head,
-                                    head + 1,
-                                    Ordering::AcqRel,
+                                    pos,
+                                    pos.wrapping_add(1),
+                                    Ordering::Relaxed,
                                     Ordering::Relaxed,
                                 )
                                 .is_ok()
                             {
-                                let slot = &hdr.slots[(head as usize) & RING_MASK];
-                                let ready_turn = head * 3 + 1;
-                                let mut wait_spins = 0u32;
-                                while slot.turn.load(Ordering::Acquire) != ready_turn {
-                                    if wait_spins < 64 {
-                                        std::hint::spin_loop();
-                                        wait_spins += 1;
-                                    } else {
-                                        thread::yield_now();
-                                    }
-                                }
+                                let slot_idx = cell.slot_idx.load(Ordering::Relaxed) as usize;
+                                // Immediately release submission cell before running work.
+                                cell.seq.store(
+                                    pos.wrapping_add(RING_CAPACITY as u64),
+                                    Ordering::Release,
+                                );
+                                let slot = &hdr.slots[slot_idx];
                                 let off = slot.offset.load(Ordering::Relaxed);
                                 let len = slot.len.load(Ordering::Relaxed);
                                 let p = unsafe { a.as_ptr().add(off as usize) };
                                 let tag = unsafe { read_first_tag(p) };
                                 unsafe { write_tags(p, len as usize, tag ^ TRANSFORM_XOR) };
                                 slot.status.store(0, Ordering::Relaxed);
-                                slot.turn.store(head * 3 + 2, Ordering::Release);
-                                let prev = slot.done_futex.swap(WAIT_DONE, Ordering::AcqRel);
+                                slot.state.store(SLOT_DONE, Ordering::SeqCst);
+                                let prev = slot.done_futex.swap(WAIT_DONE, Ordering::SeqCst);
                                 if prev == WAIT_SLEEPING {
                                     futex_wake(&slot.done_futex, 1);
                                 }
@@ -603,15 +631,16 @@ fn bench_shm_futex(
                             }
                             continue;
                         }
-                        if hdr.shutdown.load(Ordering::Acquire) != 0 {
+                        if diff > 0 {
+                            std::hint::spin_loop();
+                            continue;
+                        }
+                        if hdr.shutdown.load(Ordering::SeqCst) != 0 {
                             break;
                         }
                         let mut spun = false;
                         for _ in 0..spin_iters {
-                            if hdr.cons_head.load(Ordering::Relaxed)
-                                < hdr.prod_tail.load(Ordering::Acquire)
-                                || hdr.shutdown.load(Ordering::Relaxed) != 0
-                            {
+                            if has_queued_work(hdr) || hdr.shutdown.load(Ordering::SeqCst) != 0 {
                                 spun = true;
                                 break;
                             }
@@ -620,22 +649,18 @@ fn bench_shm_futex(
                         if spun {
                             continue;
                         }
-                        let seq = hdr.submit_seq.load(Ordering::Acquire);
-                        if hdr.cons_head.load(Ordering::Acquire)
-                            < hdr.prod_tail.load(Ordering::Acquire)
-                            || hdr.shutdown.load(Ordering::Acquire) != 0
-                        {
+                        let seq_word = hdr.submit_seq.load(Ordering::SeqCst);
+                        if has_queued_work(hdr) || hdr.shutdown.load(Ordering::SeqCst) != 0 {
                             continue;
                         }
-                        hdr.server_sleepers.fetch_add(1, Ordering::AcqRel);
-                        if hdr.cons_head.load(Ordering::Acquire)
-                            == hdr.prod_tail.load(Ordering::Acquire)
-                            && hdr.shutdown.load(Ordering::Acquire) == 0
-                            && hdr.submit_seq.load(Ordering::Acquire) == seq
+                        hdr.server_sleepers.fetch_add(1, Ordering::SeqCst);
+                        if !has_queued_work(hdr)
+                            && hdr.shutdown.load(Ordering::SeqCst) == 0
+                            && hdr.submit_seq.load(Ordering::SeqCst) == seq_word
                         {
-                            futex_wait(&hdr.submit_seq, seq);
+                            futex_wait(&hdr.submit_seq, seq_word);
                         }
-                        hdr.server_sleepers.fetch_sub(1, Ordering::AcqRel);
+                        hdr.server_sleepers.fetch_sub(1, Ordering::SeqCst);
                     }
                 }));
             }
@@ -660,54 +685,90 @@ fn bench_shm_futex(
                     let ptr = unsafe { a.as_ptr().add(slot_off as usize) };
 
                     let submit_and_wait = |off: u64, len: u32| -> u32 {
-                        let ticket = hdr.prod_tail.fetch_add(1, Ordering::AcqRel);
-                        let slot = &hdr.slots[(ticket as usize) & RING_MASK];
-                        let free_turn = ticket * 3;
-                        let mut free_spins = 0u32;
-                        while slot.turn.load(Ordering::Acquire) != free_turn {
-                            if free_spins < 64 {
-                                std::hint::spin_loop();
-                                free_spins += 1;
-                            } else {
+                        let slot_idx = loop {
+                            let bm = hdr.free_bitmap.load(Ordering::Acquire);
+                            if bm == 0 {
                                 thread::yield_now();
+                                continue;
                             }
-                        }
+                            let idx = bm.trailing_zeros() as usize;
+                            let mask = 1u64 << idx;
+                            if hdr
+                                .free_bitmap
+                                .compare_exchange_weak(
+                                    bm,
+                                    bm & !mask,
+                                    Ordering::AcqRel,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                            {
+                                break idx;
+                            }
+                        };
+                        let slot = &hdr.slots[slot_idx];
+                        let slot_mask = 1u64 << slot_idx;
                         slot.offset.store(off, Ordering::Relaxed);
                         slot.len.store(len, Ordering::Relaxed);
                         slot.done_futex.store(WAIT_NONE, Ordering::Relaxed);
-                        slot.turn.store(ticket * 3 + 1, Ordering::Release);
-                        hdr.submit_seq.fetch_add(1, Ordering::AcqRel);
-                        if hdr.server_sleepers.load(Ordering::Acquire) > 0 {
+                        slot.state.store(SLOT_SUBMITTED, Ordering::Release);
+
+                        loop {
+                            let pos = hdr.prod_tail.load(Ordering::Relaxed);
+                            let cell = &hdr.queue[(pos as usize) & RING_MASK];
+                            let seq = cell.seq.load(Ordering::Acquire);
+                            let diff = (seq as i64).wrapping_sub(pos as i64);
+                            if diff == 0 {
+                                if hdr
+                                    .prod_tail
+                                    .compare_exchange_weak(
+                                        pos,
+                                        pos.wrapping_add(1),
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                                {
+                                    cell.slot_idx.store(slot_idx as u32, Ordering::Relaxed);
+                                    cell.seq.store(pos.wrapping_add(1), Ordering::Release);
+                                    break;
+                                }
+                            } else if diff < 0 {
+                                thread::yield_now();
+                            }
+                        }
+
+                        hdr.submit_seq.fetch_add(1, Ordering::SeqCst);
+                        if hdr.server_sleepers.load(Ordering::SeqCst) > 0 {
                             futex_wake(&hdr.submit_seq, 1);
                         }
 
-                        let done_turn = ticket * 3 + 2;
                         for _ in 0..spin_iters {
-                            if slot.turn.load(Ordering::Acquire) == done_turn {
+                            if slot.state.load(Ordering::Acquire) == SLOT_DONE {
                                 let st = slot.status.load(Ordering::Relaxed);
-                                slot.turn
-                                    .store((ticket + RING_CAPACITY as u64) * 3, Ordering::Release);
+                                slot.state.store(SLOT_IDLE, Ordering::Release);
+                                hdr.free_bitmap.fetch_or(slot_mask, Ordering::Release);
                                 return st;
                             }
                             std::hint::spin_loop();
                         }
                         loop {
-                            if slot.turn.load(Ordering::Acquire) == done_turn {
+                            if slot.state.load(Ordering::Acquire) == SLOT_DONE {
                                 let st = slot.status.load(Ordering::Relaxed);
-                                slot.turn
-                                    .store((ticket + RING_CAPACITY as u64) * 3, Ordering::Release);
+                                slot.state.store(SLOT_IDLE, Ordering::Release);
+                                hdr.free_bitmap.fetch_or(slot_mask, Ordering::Release);
                                 return st;
                             }
-                            if slot.done_futex.load(Ordering::Acquire) == WAIT_NONE {
+                            if slot.done_futex.load(Ordering::SeqCst) == WAIT_NONE {
                                 let _ = slot.done_futex.compare_exchange(
                                     WAIT_NONE,
                                     WAIT_SLEEPING,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
                                 );
                             }
-                            if slot.turn.load(Ordering::Acquire) != done_turn
-                                && slot.done_futex.load(Ordering::Acquire) == WAIT_SLEEPING
+                            if slot.state.load(Ordering::SeqCst) != SLOT_DONE
+                                && slot.done_futex.load(Ordering::SeqCst) == WAIT_SLEEPING
                             {
                                 futex_wait(&slot.done_futex, WAIT_SLEEPING);
                             }
@@ -753,8 +814,8 @@ fn bench_shm_futex(
 
             // Signal server shutdown and wake all workers.
             let hdr = unsafe { &*hdr_ptr };
-            hdr.shutdown.store(1, Ordering::Release);
-            hdr.submit_seq.fetch_add(1, Ordering::AcqRel);
+            hdr.shutdown.store(1, Ordering::SeqCst);
+            hdr.submit_seq.fetch_add(1, Ordering::SeqCst);
             futex_wake(&hdr.submit_seq, i32::MAX);
 
             compute_stats(all_lats, elapsed, payload_size)

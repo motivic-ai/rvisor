@@ -33,7 +33,14 @@ pub struct UdsFrameReader {
     sock_fd: RawFd,
     buf: Vec<u8>,
     pos: usize,
-    fds: VecDeque<OwnedFd>,
+    /// Monotonic byte offset of `buf[pos]` in the stream.
+    stream_pos: u64,
+    /// Monotonic byte offset of `buf[buf.len()]` in the stream.
+    stream_end: u64,
+    /// Received `SCM_RIGHTS` FDs paired with the stream offset (`must_consume_by`) of the
+    /// end of the `recvmsg` chunk that delivered them. Any FD still unconsumed once
+    /// `stream_pos >= must_consume_by` is guaranteed unsolicited and rejected immediately.
+    fds: VecDeque<(u64, OwnedFd)>,
 }
 
 impl UdsFrameReader {
@@ -43,6 +50,8 @@ impl UdsFrameReader {
             sock_fd,
             buf: Vec::with_capacity(4096),
             pos: 0,
+            stream_pos: 0,
+            stream_end: 0,
             fds: VecDeque::new(),
         }
     }
@@ -74,7 +83,18 @@ impl UdsFrameReader {
                 return Err(BrokerError::Closed);
             }
             self.buf.extend_from_slice(&tmp[..n]);
-            self.fds.extend(received_fds.drain(..));
+            self.stream_end = self.stream_end.wrapping_add(n as u64);
+            let deadline = self.stream_end;
+            for fd in received_fds.drain(..) {
+                self.fds.push_back((deadline, fd));
+            }
+            if self.fds.len() > sys::MAX_SCM_FDS {
+                self.fds.clear();
+                return Err(BrokerError::Protocol(format!(
+                    "excess queued SCM_RIGHTS fds (max {})",
+                    sys::MAX_SCM_FDS
+                )));
+            }
         }
         Ok(())
     }
@@ -95,9 +115,11 @@ impl UdsFrameReader {
         self.fill_until(total)?;
         let payload = self.buf[self.pos + FrameHeader::WIRE_LEN..self.pos + total].to_vec();
         self.pos += total;
+        self.stream_pos = self.stream_pos.wrapping_add(total as u64);
         self.compact();
 
         if self.fds.len() < expected_fds {
+            self.fds.clear();
             return Err(BrokerError::Protocol(format!(
                 "frame expected {expected_fds} SCM_RIGHTS fd(s), but only {} arrived",
                 self.fds.len()
@@ -105,7 +127,19 @@ impl UdsFrameReader {
         }
         let mut frame_fds = Vec::with_capacity(expected_fds);
         for _ in 0..expected_fds {
-            frame_fds.push(self.fds.pop_front().unwrap());
+            frame_fds.push(self.fds.pop_front().unwrap().1);
+        }
+        // Reject any FD whose delivering `recvmsg` chunk has been completely consumed.
+        if self
+            .fds
+            .front()
+            .is_some_and(|&(deadline, _)| (self.stream_pos.wrapping_sub(deadline) as i64) >= 0)
+        {
+            let extra = self.fds.len();
+            self.fds.clear();
+            return Err(BrokerError::Protocol(format!(
+                "received {extra} unsolicited SCM_RIGHTS fd(s)"
+            )));
         }
         Ok((header, payload, frame_fds))
     }
@@ -198,5 +232,32 @@ mod tests {
         );
         assert_eq!(sys::fstat_identity(rf3[0].as_raw_fd()).unwrap(), id2);
         assert_eq!(sys::fstat_identity(rf3[1].as_raw_fd()).unwrap(), id3);
+    }
+
+    #[test]
+    fn unsolicited_scm_rights_fd_is_rejected_and_closed() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let extra_fd = sys::create_memfd("unsolicited", 4096).unwrap();
+
+        // Send a header claiming 0 FDs while sneaking an SCM_RIGHTS FD alongside it.
+        let hdr = FrameHeader {
+            version: PROTOCOL_VERSION,
+            msg_type: msg_type::PING,
+            flags: 0,
+            payload_len: 8,
+            correlation_id: 9,
+        };
+        sys::send_with_fds(
+            a.as_raw_fd(),
+            &hdr.encode(),
+            &0u64.to_le_bytes(),
+            &[extra_fd.as_raw_fd()],
+        )
+        .unwrap();
+
+        let mut reader = UdsFrameReader::new(b.as_raw_fd());
+        let err = reader.recv_frame().unwrap_err();
+        assert!(matches!(err, BrokerError::Protocol(_)));
+        assert!(reader.fds.is_empty());
     }
 }

@@ -4,9 +4,10 @@
 
 - **CPU:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, x86-64, 96 MiB L3)
 - **RAM:** 78 GiB available in VM
-- **OS / Kernel:** `Linux 6.6.87.2-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC x86_64` (WSL2 on Windows host)
 - **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`
 - **Command:** `cargo run --release -p rvisor-warden-gpuio --example ipc_bench`
+- **Baseline run (tables below):** `Linux 6.6.87.2-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC x86_64`, commit `71a2e2f` (original coupled-slot Vyukov ring)
+- **Verification run (section below):** `Linux 6.18.58.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC x86_64`, post-merge on branch `gpu-broker` (decoupled-slot Vyukov ring + `SeqCst` Dekker futex + `c_long` syscall casts)
 - **Note on environment:** Measured under WSL2 virtualization. Cross-process kernel wakeup overhead (~25 µs one-way) reflects WSL2 scheduling; bare-metal Linux typically shows lower single-thread wakeup latency, while the relative scaling between UDS serialization and lock-free shared-memory rings holds across kernels.
 
 ## Methodology
@@ -25,7 +26,7 @@ Payload sizes tested: `64 B`, `4 KiB`, `64 KiB`, `1 MiB` (matching the broker's 
 Concurrency levels tested: `1`, `4`, `8`, `16` concurrent client threads.
 Reported `MiB/s` accounts for bidirectional payload visibility (`2 * payload_size`, matching `_IOWR` ioctl semantics).
 
-## Measured Results
+## Measured Results (Baseline: Linux `6.6.87.2-microsoft-standard-WSL2`, commit `71a2e2f`)
 
 ### 64 B Payload
 
@@ -136,4 +137,36 @@ Reported `MiB/s` accounts for bidirectional payload visibility (`2 * payload_siz
 3. **Chosen architecture for `rvisor-warden-gpuio`:**
    - **Data plane (hot-path `Ioctl`):** Per-epoch lock-free Vyukov SHM ring (`memfd`) + cross-process Linux `futex` (short adaptive spin before sleeping) + fixed-address shared `memfd` parameter arena.
    - **Control plane (attach, upgrade, FD passing, low-frequency ops):** Fixed-layout versioned binary frames over `AF_UNIX` `SOCK_STREAM` with `SCM_RIGHTS` (`AttachActive`, `AttachStandby`, `CommitActive`, `Detach`, `GetState`, `Ping`, `OpenDevice`, `CloseFd`, `ImportFd`, `ExportFd`, `MapTransient`, `UnmapTransient`, `ArmPoll`, `TakePollLatch`, plus UDS fallback for `Ioctl`).
-   - **Upgrade isolation bonus:** A `Standby` warden receives only the arena `memfd` upon `AttachStandby` and does **not** receive an ioctl ring until `CommitActive`. On `CommitActive`, the broker atomically revokes the old epoch's ring (rejecting any subsequent submissions from the demoted warden), allocates a fresh ring for the new epoch, and passes it to the newly promoted `Active` warden over `SCM_RIGHTS`.
+   - **Upgrade isolation bonus:** A `Standby` warden receives only the arena `memfd` upon `AttachStandby` and does **not** receive an ioctl ring until `CommitActive`. On `CommitActive`, the broker atomically revokes the old epoch's ring (via process-private `local_revoked` + advisory SHM wake), allocates a fresh size-sealed ring for the new epoch, and passes it to the newly promoted `Active` warden over `SCM_RIGHTS`.
+
+## Linux `6.18.58.1` Verification Run (Decoupled-Slot Ring)
+
+Re-verified after switching `shm_futex` to the decoupled 64-bit bitmap + Vyukov submission ring (eliminating head-of-line blocking under slow ioctls) with `Ordering::SeqCst` Dekker futex synchronization on `Linux 6.18.58.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC x86_64` (`rustc 1.100.0`, `cargo run --release -p rvisor-warden-gpuio --example ipc_bench`):
+
+| Transport | Payload | Conc | p50 (µs) | p95 (µs) | p99 (µs) | Throughput (ops/s) | Effective MiB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `uds_arena_pool` | 64 B | 1 | 98.97 | 153.21 | 246.87 | 9,719 | 1.2 |
+| `shm_futex_pure` | 64 B | 1 | 52.09 | 66.23 | 94.57 | 19,779 | 2.4 |
+| `shm_futex_spin` | 64 B | 1 | 15.36 | 51.20 | 60.01 | 51,942 | 6.3 |
+| `uds_arena_pool` | 64 B | 4 | 185.51 | 311.86 | 392.21 | 20,648 | 2.5 |
+| `shm_futex_pure` | 64 B | 4 | 16.35 | 37.60 | 58.29 | 249,403 | 30.4 |
+| `shm_futex_spin` | 64 B | 4 | 1.09 | 1.70 | 2.07 | 3,017,908 | 368.4 |
+| `uds_arena_pool` | 64 B | 16 | 508.17 | 1,957.74 | 3,052.07 | 22,974 | 2.8 |
+| `shm_futex_pure` | 64 B | 16 | 7.16 | 31.39 | 97.45 | 890,322 | 108.7 |
+| `shm_futex_spin` | 64 B | 16 | 1.47 | 2.82 | 4.11 | 4,363,252 | 532.6 |
+| `uds_arena_pool` | 4 KiB | 8 | 265.56 | 773.18 | 1,146.35 | 24,548 | 191.8 |
+| `shm_futex_pure` | 4 KiB | 8 | 22.43 | 61.27 | 70.79 | 260,000 | 2,031.2 |
+| `shm_futex_spin` | 4 KiB | 8 | 1.60 | 2.87 | 4.13 | 3,793,350 | 29,635.5 |
+| `uds_arena_pool` | 64 KiB | 16 | 499.42 | 1,964.18 | 2,990.09 | 23,157 | 2,894.6 |
+| `shm_futex_pure` | 64 KiB | 16 | 9.00 | 22.74 | 49.51 | 1,043,387 | 130,423.4 |
+| `shm_futex_spin` | 64 KiB | 16 | 2.15 | 4.59 | 7.52 | 3,985,868 | 498,233.5 |
+| `uds_copy_baseline` | 1 MiB | 1 | 535.60 | 699.08 | 791.08 | 1,881 | 3,762.8 |
+| `uds_arena_pool` | 1 MiB | 1 | 105.20 | 138.87 | 179.37 | 9,174 | 18,348.1 |
+| `shm_futex_pure` | 1 MiB | 1 | 56.25 | 78.01 | 108.78 | 17,828 | 35,655.9 |
+| `shm_futex_spin` | 1 MiB | 1 | 15.96 | 58.39 | 81.72 | 47,889 | 95,778.2 |
+| `uds_copy_baseline` | 1 MiB | 16 | 6,710.07 | 7,724.97 | 8,409.75 | 2,364 | 4,728.3 |
+| `uds_arena_pool` | 1 MiB | 16 | 468.75 | 1,842.73 | 2,801.22 | 23,690 | 47,380.3 |
+| `shm_futex_pure` | 1 MiB | 16 | 8.20 | 35.14 | 60.85 | 525,502 | 1,051,003.9 |
+| `shm_futex_spin` | 1 MiB | 16 | 1.27 | 3.26 | 19.34 | 2,553,255 | 5,106,510.6 |
+
+Decoupling submission queue cells from per-request completion slots preserves the full 10x–200x advantage over `uds_arena_pool` (and ~1000x–5000x advantage over `uds_copy_baseline` at 1 MiB under concurrency) while tightening p99 tail latency at C=16 (4.11 µs at 64 B, 7.52 µs at 64 KiB, 19.34 µs at 1 MiB) and removing head-of-line blocking completely.

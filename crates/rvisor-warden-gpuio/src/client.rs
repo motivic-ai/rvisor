@@ -312,7 +312,7 @@ impl BrokerClient {
     pub fn export_fd(&self, fd: BrokerFd) -> Result<OwnedFd> {
         let (resp, mut rfds) = self.call_uds(&Request::ExportFd { fd }, &[])?;
         match resp {
-            Response::Fd(_) => rfds.pop().ok_or_else(|| {
+            Response::FdExported(_) => rfds.pop().ok_or_else(|| {
                 BrokerError::Protocol("ExportFd reply missing SCM_RIGHTS fd".into())
             }),
             other => Err(BrokerError::Protocol(format!(

@@ -1,9 +1,13 @@
 //! Edge-triggered `epoll` poll readiness monitor with persistent latching across upgrades.
 //!
-//! Host device poll readiness (e.g., NVIDIA event FDs) is edge-triggered and would be
+//! Host device poll readiness (e.g., GPU device event FDs) is edge-triggered and would be
 //! lost if an event arrived while an old warden is handing over to a standby warden.
 //! [`PollMonitor`] monitors armed broker FDs continuously on a dedicated `epoll` thread
 //! and latches observed readiness bits until the `Active` warden calls `TakePollLatch`.
+//!
+//! Each registration carries a unique monotonic `u64` generation token stored in
+//! `epoll_event.u64` (`token -> BrokerFd`) so a late `epoll` event from a closed descriptor
+//! can never ABA-latch onto a newly opened descriptor that reused the same OS FD number.
 
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -16,20 +20,23 @@ use crate::protocol::{BrokerFd, PollLatchResult};
 use crate::sys;
 
 /// Reserved `epoll_event.u64` token for the shutdown `eventfd`.
-const WAKEUP_TOKEN: u64 = u64::MAX;
+const WAKEUP_TOKEN: u64 = 0;
 
 /// Supported POSIX `POLL*` bitmask accepted by `ArmPoll`.
 const ALLOWED_POLL_MASK: u32 =
     (libc::POLLIN | libc::POLLPRI | libc::POLLOUT | libc::POLLERR | libc::POLLHUP) as u32;
 
 struct PollEntry {
+    token: u64,
     armed_events: u32,
     latched_events: u32,
     latch_count: u64,
 }
 
 struct PollState {
+    next_token: u64,
     entries: HashMap<BrokerFd, PollEntry>,
+    token_to_fd: HashMap<u64, BrokerFd>,
 }
 
 /// Dedicated `epoll` monitor that latches edge-triggered readiness for armed broker FDs.
@@ -56,7 +63,9 @@ impl PollMonitor {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(PollState {
+            next_token: 1,
             entries: HashMap::new(),
+            token_to_fd: HashMap::new(),
         }));
 
         let ep_raw = epfd.as_raw_fd();
@@ -77,13 +86,15 @@ impl PollMonitor {
                     }
                     let mut guard = state_bg.lock().unwrap_or_else(|e| e.into_inner());
                     for ev in &events[..count] {
-                        if ev.u64 == WAKEUP_TOKEN {
+                        let token = ev.u64;
+                        if token == WAKEUP_TOKEN {
                             continue;
                         }
-                        let bfd = BrokerFd(ev.u64 as u32);
                         let poll_bits = epoll_to_poll_bits(ev.events);
                         if poll_bits != 0
+                            && let Some(&bfd) = guard.token_to_fd.get(&token)
                             && let Some(entry) = guard.entries.get_mut(&bfd)
+                            && entry.token == token
                         {
                             entry.latched_events |= poll_bits;
                             entry.latch_count = entry.latch_count.saturating_add(1);
@@ -112,21 +123,42 @@ impl PollMonitor {
 
         let ep_mask = poll_to_epoll_bits(events) | (libc::EPOLLET as u32);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let already_registered = guard.entries.contains_key(&bfd);
-        let op = if already_registered {
-            libc::EPOLL_CTL_MOD
-        } else {
-            libc::EPOLL_CTL_ADD
-        };
 
-        sys::epoll_ctl(self.epfd.as_raw_fd(), op, raw_fd, ep_mask, bfd.0 as u64)?;
+        if let Some(existing) = guard.entries.get(&bfd) {
+            let token = existing.token;
+            sys::epoll_ctl(
+                self.epfd.as_raw_fd(),
+                libc::EPOLL_CTL_MOD,
+                raw_fd,
+                ep_mask,
+                token,
+            )?;
+            if let Some(entry) = guard.entries.get_mut(&bfd) {
+                entry.armed_events = events;
+            }
+            return Ok(());
+        }
 
-        let entry = guard.entries.entry(bfd).or_insert(PollEntry {
-            armed_events: events,
-            latched_events: 0,
-            latch_count: 0,
-        });
-        entry.armed_events = events;
+        let token = guard.next_token;
+        guard.next_token = guard.next_token.checked_add(1).unwrap_or(1);
+        sys::epoll_ctl(
+            self.epfd.as_raw_fd(),
+            libc::EPOLL_CTL_ADD,
+            raw_fd,
+            ep_mask,
+            token,
+        )?;
+
+        guard.token_to_fd.insert(token, bfd);
+        guard.entries.insert(
+            bfd,
+            PollEntry {
+                token,
+                armed_events: events,
+                latched_events: 0,
+                latch_count: 0,
+            },
+        );
         Ok(())
     }
 
@@ -176,7 +208,8 @@ impl PollMonitor {
     /// Removes `bfd` from `epoll` monitoring before its host FD is closed.
     pub fn remove(&self, bfd: BrokerFd, raw_fd: RawFd) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.entries.remove(&bfd).is_some() {
+        if let Some(entry) = guard.entries.remove(&bfd) {
+            guard.token_to_fd.remove(&entry.token);
             let _ = sys::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_DEL, raw_fd, 0, 0);
         }
     }
@@ -268,5 +301,49 @@ mod tests {
         assert_eq!(again.events, 0);
 
         monitor.remove(bfd, efd.as_raw_fd());
+    }
+
+    #[test]
+    fn generation_token_ignores_stale_removed_fd_token() {
+        let monitor = PollMonitor::start().unwrap();
+        let efd1 = sys::create_eventfd().unwrap();
+        let bfd = BrokerFd(efd1.as_raw_fd() as u32);
+        monitor
+            .arm(bfd, efd1.as_raw_fd(), libc::POLLIN as u32)
+            .unwrap();
+
+        let old_token = monitor
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .get(&bfd)
+            .unwrap()
+            .token;
+        monitor.remove(bfd, efd1.as_raw_fd());
+
+        // Re-arm the same BrokerFd number and verify it gets a strictly distinct token.
+        let efd2 = sys::create_eventfd().unwrap();
+        monitor
+            .arm(bfd, efd2.as_raw_fd(), libc::POLLIN as u32)
+            .unwrap();
+        let new_token = monitor
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .get(&bfd)
+            .unwrap()
+            .token;
+        assert_ne!(old_token, new_token);
+        assert!(
+            !monitor
+                .state
+                .lock()
+                .unwrap()
+                .token_to_fd
+                .contains_key(&old_token)
+        );
+        monitor.remove(bfd, efd2.as_raw_fd());
     }
 }

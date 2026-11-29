@@ -210,7 +210,7 @@ impl BrokerError {
             BrokerErrorCode::AlreadyActive => Self::AlreadyActive,
             BrokerErrorCode::InvalidArgument => Self::InvalidArgument(detail),
             BrokerErrorCode::Busy => Self::Busy,
-            BrokerErrorCode::MappingNotFound => Self::MappingNotFound(errno as u64),
+            BrokerErrorCode::MappingNotFound => Self::MappingNotFound(errno as u32 as u64),
             BrokerErrorCode::ArenaAddressMismatch => Self::ArenaAddressMismatch {
                 expected: 0,
                 detail,
@@ -227,7 +227,7 @@ impl BrokerError {
             Self::Os { errno, .. } => *errno,
             Self::InvalidFd(fd) => *fd as i32,
             Self::ParamTooLarge { len, .. } => *len as i32,
-            Self::MappingNotFound(id) => *id as i32,
+            Self::MappingNotFound(id) => (*id as u32) as i32,
             _ => 0,
         };
         (code, errno, self.to_string())

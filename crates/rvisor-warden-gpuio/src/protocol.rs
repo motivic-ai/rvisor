@@ -321,6 +321,7 @@ pub mod msg_type {
     pub const IOCTL_RESULT: u16 = 108;
     pub const TRANSIENT_MAPPED: u16 = 109;
     pub const POLL_LATCHED: u16 = 110;
+    pub const FD_EXPORTED: u16 = 111;
 }
 
 /// Control-plane requests sent from a warden to the broker.
@@ -392,6 +393,7 @@ pub enum Response {
     },
     State(BrokerStateSnapshot),
     Fd(BrokerFd),
+    FdExported(BrokerFd),
     Ioctl(IoctlResult),
     TransientMapped(TransientMapInfo),
     PollLatched(PollLatchResult),
@@ -508,6 +510,14 @@ impl Request {
 
     /// Decodes a request from its [`FrameHeader`] and payload bytes.
     pub fn decode(header: &FrameHeader, payload: &[u8]) -> Result<Self> {
+        let header_fds = header.expected_fds()?;
+        let required_fds = usize::from(header.msg_type == msg_type::IMPORT_FD);
+        if header_fds != required_fds {
+            return Err(BrokerError::Protocol(format!(
+                "request msg_type {} expects {required_fds} fd(s), header declared {header_fds}",
+                header.msg_type
+            )));
+        }
         let mut cur = Cursor::new(payload);
         let req = match header.msg_type {
             msg_type::ATTACH => {
@@ -678,6 +688,10 @@ impl Response {
                 buf.extend_from_slice(&fd.0.to_le_bytes());
                 msg_type::FD_RESULT
             }
+            Self::FdExported(fd) => {
+                buf.extend_from_slice(&fd.0.to_le_bytes());
+                msg_type::FD_EXPORTED
+            }
             Self::Ioctl(res) => {
                 buf.extend_from_slice(&res.ret.to_le_bytes());
                 msg_type::IOCTL_RESULT
@@ -715,6 +729,7 @@ impl Response {
 
     /// Decodes a response from its [`FrameHeader`] and payload bytes.
     pub fn decode(header: &FrameHeader, payload: &[u8]) -> Result<Self> {
+        let header_fds = header.expected_fds()?;
         let mut cur = Cursor::new(payload);
         let resp = match header.msg_type {
             msg_type::OK => Self::Ok,
@@ -841,6 +856,7 @@ impl Response {
                 })
             }
             msg_type::FD_RESULT => Self::Fd(BrokerFd(cur.get_u32()?)),
+            msg_type::FD_EXPORTED => Self::FdExported(BrokerFd(cur.get_u32()?)),
             msg_type::IOCTL_RESULT => Self::Ioctl(IoctlResult {
                 ret: cur.get_i32()?,
             }),
@@ -870,6 +886,31 @@ impl Response {
             }
         };
         cur.finish()?;
+        let required_fds = match &resp {
+            Self::Attach(r) => {
+                if r.has_ring {
+                    2
+                } else {
+                    1
+                }
+            }
+            Self::Commit(c) => usize::from(c.has_ring),
+            Self::FdExported(_) => 1,
+            Self::Ok
+            | Self::Error { .. }
+            | Self::Pong { .. }
+            | Self::State(_)
+            | Self::Fd(_)
+            | Self::Ioctl(_)
+            | Self::TransientMapped(_)
+            | Self::PollLatched(_) => 0,
+        };
+        if header_fds != required_fds {
+            return Err(BrokerError::Protocol(format!(
+                "response msg_type {} expects {required_fds} fd(s), header declared {header_fds}",
+                header.msg_type
+            )));
+        }
         Ok(resp)
     }
 
@@ -1100,6 +1141,7 @@ mod tests {
                 }],
             }),
             Response::Fd(BrokerFd(17)),
+            Response::FdExported(BrokerFd(18)),
             Response::Ioctl(IoctlResult { ret: 4 }),
             Response::TransientMapped(TransientMapInfo {
                 mapping_id: TransientMappingId(5),
@@ -1113,7 +1155,19 @@ mod tests {
         ];
 
         for (i, resp) in responses.iter().enumerate() {
-            let (hdr, payload) = resp.encode(PROTOCOL_VERSION, i as u64, 0).unwrap();
+            let fd_count = match resp {
+                Response::Attach(r) => {
+                    if r.has_ring {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                Response::Commit(c) => usize::from(c.has_ring),
+                Response::FdExported(_) => 1,
+                _ => 0,
+            };
+            let (hdr, payload) = resp.encode(PROTOCOL_VERSION, i as u64, fd_count).unwrap();
             let decoded_hdr = FrameHeader::decode(&hdr.encode()).unwrap();
             let decoded = Response::decode(&decoded_hdr, &payload).unwrap();
             assert_eq!(&decoded, resp);

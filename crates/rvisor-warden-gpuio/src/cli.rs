@@ -2,7 +2,7 @@
 //! and `rvisor-worker --personality gpuio`.
 
 use std::io::{self, Write};
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 
 use rvisor_protocol::JobId;
@@ -171,9 +171,9 @@ fn parse_u64_flexible(s: &str) -> std::result::Result<u64, String> {
 /// Binds the broker, emits readiness on `ready_fd` (or `stdout`), and runs until
 /// last-detach teardown.
 ///
-/// Designed to serve both the standalone `rvisor-warden-gpuio` binary and the
-/// single-bundle `rvisor-worker --personality gpuio` entry point.
-pub fn run_broker(config: BrokerConfig, ready_fd: Option<RawFd>) -> Result<()> {
+/// Takes an [`OwnedFd`] when `ready_fd` is provided so readiness signaling and closing
+/// require zero `unsafe` code for library callers (such as `rvisor-worker --personality gpuio`).
+pub fn run_broker(config: BrokerConfig, ready_fd: Option<OwnedFd>) -> Result<()> {
     let server = BrokerServer::bind(config)?;
     let ready_line = format!(
         "READY socket={} arena_base={:#x} arena_size={}\n",
@@ -183,13 +183,9 @@ pub fn run_broker(config: BrokerConfig, ready_fd: Option<RawFd>) -> Result<()> {
     );
 
     if let Some(fd) = ready_fd {
-        sys::write_all_raw(fd, ready_line.as_bytes())?;
-        // Close the inherited readiness pipe FD so parent readers observe EOF cleanly.
-        if fd > 2 {
-            // SAFETY: Caller passed ownership of `--ready-fd` for single-shot readiness signaling.
-            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-            drop(owned);
-        }
+        sys::write_all_raw(fd.as_raw_fd(), ready_line.as_bytes())?;
+        // Dropping `fd` cleanly closes the readiness pipe so parent readers observe EOF.
+        drop(fd);
     } else {
         let mut stdout = io::stdout().lock();
         stdout.write_all(ready_line.as_bytes())?;
@@ -218,7 +214,28 @@ where
         }
     };
 
-    match run_broker(opts.config, opts.ready_fd) {
+    let ready_owned = match opts.ready_fd {
+        None => None,
+        Some(fd) if fd <= 2 => match sys::dup_cloexec(fd) {
+            Ok(dup) => Some(dup),
+            Err(err) => {
+                eprintln!("rvisor-warden-gpuio: invalid --ready-fd {fd}: {err}");
+                return 2;
+            }
+        },
+        Some(fd) => {
+            // Verify the inherited FD is actually open before taking ownership in the CLI entrypoint.
+            if let Err(err) = sys::fstat_identity(fd) {
+                eprintln!("rvisor-warden-gpuio: invalid --ready-fd {fd}: {err}");
+                return 2;
+            }
+            // SAFETY: In the CLI process entrypoint, `--ready-fd <fd>` (> 2) transfers sole
+            // ownership of an inherited readiness pipe FD from the parent process.
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    };
+
+    match run_broker(opts.config, ready_owned) {
         Ok(()) => 0,
         Err(err) => {
             eprintln!("rvisor-warden-gpuio: {err}");

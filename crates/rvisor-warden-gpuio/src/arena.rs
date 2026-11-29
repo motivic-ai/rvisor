@@ -1,9 +1,12 @@
 //! Fixed-address `memfd`-backed shared parameter arena with safe concurrent slot allocation.
 //!
-//! Both the broker and every attached warden map the same `memfd` at the exact same
-//! virtual address (`MAP_SHARED | MAP_FIXED_NOREPLACE`), allowing the warden to populate
-//! nested ioctl parameter structures with final broker-space pointer values directly
-//! without any relocation bytecode or driver ABI knowledge in the broker.
+//! Both the broker and every attached warden map the same size-sealed `memfd` at the exact
+//! same virtual address (`MAP_SHARED | MAP_FIXED_NOREPLACE`), allowing the warden to populate
+//! nested ioctl parameter structures with final broker-space pointer values directly without
+//! any relocation bytecode or driver ABI knowledge in the broker.
+//!
+//! All safe public read/write operations go exclusively through [`ArenaLease`], which enforces
+//! disjoint ownership of byte ranges across threads in the same process.
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -47,8 +50,9 @@ fn mapping_registry() -> &'static Mutex<HashMap<MappingKey, ActiveMapping>> {
 /// - Mapping a distinct `memfd` onto an already-occupied VA fails cleanly with
 ///   [`BrokerError::ArenaAddressMismatch`] (`MAP_FIXED_NOREPLACE`).
 /// - Multiple handles in the same process referencing the *identical* `memfd`
-///   (e.g., an in-process standby client alongside an active client in tests)
 ///   safely share the mapping and only call `munmap` when the last handle drops.
+/// - The registry mutex stays held across `munmap` so a concurrent `acquire` on the
+///   same `(base, size)` cannot race with unmapping and hit a spurious `EEXIST`.
 struct FixedMapping {
     key: MappingKey,
     ptr: *mut u8,
@@ -98,8 +102,9 @@ impl Drop for FixedMapping {
                 let ptr = entry.ptr;
                 let size = self.key.size;
                 reg.remove(&self.key);
-                drop(reg);
-                // SAFETY: Refcount reached 0, so no live `SharedArena` references this mapping.
+                // Keep `reg` locked across `munmap_region` so a concurrent `acquire`
+                // on the same fixed address cannot observe a transient `EEXIST`.
+                // SAFETY: Refcount reached 0 under lock, so no live `SharedArena` references it.
                 let _ = unsafe { sys::munmap_region(ptr, size) };
             }
         }
@@ -152,6 +157,35 @@ impl FreeList {
         None
     }
 
+    /// Reserves an exact `[offset, offset + rounded_len)` range if completely free.
+    fn alloc_at(&mut self, offset: usize, len: usize) -> Option<usize> {
+        if len == 0 || !offset.is_multiple_of(ARENA_SLOT_ALIGN) {
+            return None;
+        }
+        let rounded_len = align_up(len, ARENA_SLOT_ALIGN)?;
+        let req_end = offset.checked_add(rounded_len)?;
+
+        for idx in 0..self.free.len() {
+            let (start, avail) = self.free[idx];
+            let end = start + avail;
+            if start <= offset && req_end <= end {
+                let prefix = offset - start;
+                let suffix = end - req_end;
+                self.free.remove(idx);
+                let mut insert_at = idx;
+                if prefix > 0 {
+                    self.free.insert(insert_at, (start, prefix));
+                    insert_at += 1;
+                }
+                if suffix > 0 {
+                    self.free.insert(insert_at, (req_end, suffix));
+                }
+                return Some(rounded_len);
+            }
+        }
+        None
+    }
+
     fn free(&mut self, offset: usize, len: usize) {
         let pos = self.free.partition_point(|&(start, _)| start < offset);
         self.free.insert(pos, (offset, len));
@@ -191,7 +225,7 @@ pub struct SharedArena {
 }
 
 impl SharedArena {
-    /// Creates a new `memfd`-backed shared arena mapped at the exact virtual address `base`.
+    /// Creates a new size-sealed `memfd`-backed shared arena mapped at `base`.
     pub fn create(base: u64, size: usize) -> Result<Self> {
         let page = sys::page_size();
         if size < MIN_ARENA_SIZE || !size.is_multiple_of(page) {
@@ -231,7 +265,7 @@ impl SharedArena {
         })
     }
 
-    /// Borrows the underlying `memfd` for `SCM_RIGHTS` descriptor passing.
+    /// Borrows the underlying sealed `memfd` for `SCM_RIGHTS` descriptor passing.
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
@@ -282,28 +316,32 @@ impl SharedArena {
         Ok(offset as usize)
     }
 
-    /// Writes `src` into `[offset, offset + src.len())` with strict bounds checks.
-    pub fn write_at(&self, offset: usize, src: &[u8]) -> Result<()> {
+    /// Crate-internal byte write used exclusively by [`ArenaLease::write`], which guarantees
+    /// exclusive ownership of `[offset, offset + src.len())` within the calling process.
+    pub(crate) fn write_at(&self, offset: usize, src: &[u8]) -> Result<()> {
         let off = self.validate_range(offset as u64, src.len() as u64)?;
         if src.is_empty() {
             return Ok(());
         }
-        // SAFETY: `off + src.len() <= self.size` is verified above, and `self.mapping.ptr`
-        // points to a live read/write mapping of `self.size` bytes.
+        // SAFETY: `off + src.len() <= self.size` is verified above, `self.mapping.ptr`
+        // points to a live size-sealed `MAP_SHARED` mapping, and `ArenaLease` guarantees
+        // no concurrent intra-process access to this range.
         unsafe {
             ptr::copy_nonoverlapping(src.as_ptr(), self.mapping.ptr.add(off), src.len());
         }
         Ok(())
     }
 
-    /// Reads `[offset, offset + dst.len())` into `dst` with strict bounds checks.
-    pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+    /// Crate-internal byte read used exclusively by [`ArenaLease::read`], which guarantees
+    /// no concurrent intra-process writer to `[offset, offset + dst.len())`.
+    pub(crate) fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
         let off = self.validate_range(offset as u64, dst.len() as u64)?;
         if dst.is_empty() {
             return Ok(());
         }
-        // SAFETY: `off + dst.len() <= self.size` is verified above, and `self.mapping.ptr`
-        // points to a live read/write mapping of `self.size` bytes.
+        // SAFETY: `off + dst.len() <= self.size` is verified above, `self.mapping.ptr`
+        // points to a live size-sealed `MAP_SHARED` mapping, and `ArenaLease` guarantees
+        // no concurrent intra-process mutation of this range.
         unsafe {
             ptr::copy_nonoverlapping(self.mapping.ptr.add(off), dst.as_mut_ptr(), dst.len());
         }
@@ -322,8 +360,41 @@ impl SharedArena {
                 "cannot allocate zero-length arena lease".into(),
             ));
         }
+        if align == 0 || !align.is_power_of_two() {
+            return Err(BrokerError::InvalidArgument(format!(
+                "arena alignment {align} must be a non-zero power of two"
+            )));
+        }
         let mut fl = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
         let Some((offset, reserved_len)) = fl.alloc(len, align) else {
+            return Err(BrokerError::Busy);
+        };
+        Ok(ArenaLease {
+            arena: self,
+            offset,
+            len,
+            reserved_len,
+        })
+    }
+
+    /// Allocates an exclusive lease at an exact [`ARENA_SLOT_ALIGN`]-aligned `offset`.
+    ///
+    /// Useful after a warden upgrade to safely inspect or reuse a known arena region
+    /// through an exclusive [`ArenaLease`] without raw unchecked pointer access.
+    pub fn alloc_at(&self, offset: usize, len: usize) -> Result<ArenaLease<'_>> {
+        if len == 0 {
+            return Err(BrokerError::InvalidArgument(
+                "cannot allocate zero-length arena lease".into(),
+            ));
+        }
+        if !offset.is_multiple_of(ARENA_SLOT_ALIGN) {
+            return Err(BrokerError::InvalidArgument(format!(
+                "arena offset {offset} must be aligned to {ARENA_SLOT_ALIGN} bytes"
+            )));
+        }
+        self.validate_range(offset as u64, len as u64)?;
+        let mut fl = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(reserved_len) = fl.alloc_at(offset, len) else {
             return Err(BrokerError::Busy);
         };
         Ok(ArenaLease {
@@ -376,7 +447,7 @@ impl<'a> ArenaLease<'a> {
     pub fn broker_va_at(&self, rel_offset: usize) -> Result<u64> {
         if rel_offset >= self.len {
             return Err(BrokerError::ArenaOutOfBounds {
-                offset: (self.offset + rel_offset) as u64,
+                offset: self.offset.saturating_add(rel_offset) as u64,
                 len: 1,
                 arena_size: (self.offset + self.len) as u64,
             });
@@ -386,16 +457,17 @@ impl<'a> ArenaLease<'a> {
 
     /// Writes `data` at `rel_offset` within this lease.
     pub fn write(&mut self, rel_offset: usize, data: &[u8]) -> Result<()> {
-        let end = rel_offset
-            .checked_add(data.len())
-            .ok_or(BrokerError::ArenaOutOfBounds {
-                offset: (self.offset + rel_offset) as u64,
-                len: data.len() as u64,
-                arena_size: (self.offset + self.len) as u64,
-            })?;
+        let end =
+            rel_offset
+                .checked_add(data.len())
+                .ok_or_else(|| BrokerError::ArenaOutOfBounds {
+                    offset: self.offset.saturating_add(rel_offset) as u64,
+                    len: data.len() as u64,
+                    arena_size: (self.offset + self.len) as u64,
+                })?;
         if end > self.len {
             return Err(BrokerError::ArenaOutOfBounds {
-                offset: (self.offset + rel_offset) as u64,
+                offset: self.offset.saturating_add(rel_offset) as u64,
                 len: data.len() as u64,
                 arena_size: (self.offset + self.len) as u64,
             });
@@ -405,16 +477,17 @@ impl<'a> ArenaLease<'a> {
 
     /// Reads bytes starting at `rel_offset` within this lease into `dst`.
     pub fn read(&self, rel_offset: usize, dst: &mut [u8]) -> Result<()> {
-        let end = rel_offset
-            .checked_add(dst.len())
-            .ok_or(BrokerError::ArenaOutOfBounds {
-                offset: (self.offset + rel_offset) as u64,
-                len: dst.len() as u64,
-                arena_size: (self.offset + self.len) as u64,
-            })?;
+        let end =
+            rel_offset
+                .checked_add(dst.len())
+                .ok_or_else(|| BrokerError::ArenaOutOfBounds {
+                    offset: self.offset.saturating_add(rel_offset) as u64,
+                    len: dst.len() as u64,
+                    arena_size: (self.offset + self.len) as u64,
+                })?;
         if end > self.len {
             return Err(BrokerError::ArenaOutOfBounds {
-                offset: (self.offset + rel_offset) as u64,
+                offset: self.offset.saturating_add(rel_offset) as u64,
                 len: dst.len() as u64,
                 arena_size: (self.offset + self.len) as u64,
             });
@@ -485,15 +558,13 @@ mod tests {
         drop(lease);
         drop(arena1);
 
-        let mut ptr_bytes = [0u8; 8];
-        arena2.read_at(0, &mut ptr_bytes).unwrap();
-        let got_va = u64::from_le_bytes(ptr_bytes);
+        let lease2 = arena2.alloc_at(0, 128).unwrap();
+        let got_va = lease2.read_u64(0).unwrap();
         assert_eq!(got_va, nested_va);
 
-        // Dereference via `arena2`'s offset calculated from the nested VA.
-        let nested_off = (got_va - arena2.base()) as usize;
+        let nested_rel = (got_va - lease2.broker_va()) as usize;
         let mut data = [0u8; 14];
-        arena2.read_at(nested_off, &mut data).unwrap();
+        lease2.read(nested_rel, &mut data).unwrap();
         assert_eq!(&data, b"nested-payload");
     }
 
@@ -504,6 +575,35 @@ mod tests {
             .err()
             .expect("second distinct memfd at occupied fixed VA must fail");
         assert!(matches!(err, BrokerError::ArenaAddressMismatch { .. }));
+    }
+
+    #[test]
+    fn invalid_align_and_overflow_offsets_return_clean_errors_without_panic() {
+        let base = 0x0000_3130_0000_0000;
+        let arena = SharedArena::create(base, 128 * 1024).unwrap();
+        assert!(matches!(
+            arena.alloc_aligned(64, 3),
+            Err(BrokerError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            arena.alloc_aligned(64, 0),
+            Err(BrokerError::InvalidArgument(_))
+        ));
+
+        let mut lease = arena.alloc_at(4096, 128).unwrap();
+        assert!(matches!(
+            lease.broker_va_at(usize::MAX),
+            Err(BrokerError::ArenaOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            lease.write(usize::MAX, b"abc"),
+            Err(BrokerError::ArenaOutOfBounds { .. })
+        ));
+        let mut buf = [0u8; 4];
+        assert!(matches!(
+            lease.read(usize::MAX, &mut buf),
+            Err(BrokerError::ArenaOutOfBounds { .. })
+        ));
     }
 
     #[test]
