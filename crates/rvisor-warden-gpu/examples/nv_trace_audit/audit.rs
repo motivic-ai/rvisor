@@ -793,7 +793,15 @@ impl Audit<'_> {
         );
     }
 
-    fn poll(&mut self, pid: i32, timeout_ms: i64, ret: i64, nfds: usize, fds: &[(i32, u32, u32)]) {
+    fn poll(
+        &mut self,
+        pid: i32,
+        ppoll: bool,
+        timeout_ms: i64,
+        ret: i64,
+        nfds: usize,
+        fds: &[(i32, u32, u32)],
+    ) {
         let table = self.procs.get(&pid);
         let label = |fd: i32| {
             table
@@ -823,7 +831,8 @@ impl Audit<'_> {
         bump(
             &mut self.polls,
             format!(
-                "poll {}{others} events={events:#x} {wait}: {outcome}",
+                "{} {}{others} events={events:#x} {wait}: {outcome}",
+                if ppoll { "ppoll" } else { "poll" },
                 list(nodes)
             ),
         );
@@ -1150,11 +1159,12 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
             } => a.mmap(pid, *fd, *hint, *len, *prot, *flags, *offset, *errno),
             Event::Munmap => {}
             Event::Poll {
+                ppoll,
                 timeout_ms,
                 ret,
                 nfds,
                 fds,
-            } => a.poll(pid, *timeout_ms, *ret, *nfds, fds),
+            } => a.poll(pid, *ppoll, *timeout_ms, *ret, *nfds, fds),
             Event::EpollCtl { fd, op, events } => {
                 let label = a
                     .procs

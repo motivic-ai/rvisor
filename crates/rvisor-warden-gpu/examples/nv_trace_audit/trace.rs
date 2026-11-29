@@ -58,6 +58,7 @@ pub enum Event {
     },
     Munmap,
     Poll {
+        ppoll: bool,
         timeout_ms: i64,
         ret: i64,
         /// Size of the whole poll set.
@@ -159,7 +160,8 @@ pub fn parse_line(line: &str) -> Option<Record> {
             errno: num(7)? as i32,
         },
         "U" => Event::Munmap,
-        "P" => Event::Poll {
+        "P" | "Q" => Event::Poll {
+            ppoll: kind == "Q",
             timeout_ms: num(0)?,
             ret: num(1)?,
             nfds: num(2)? as usize,

@@ -121,9 +121,8 @@ have "$NVCC" && "$NVCC" --version | tail -n 2
 NVENV=("LD_LIBRARY_PATH=${LIBDIR:+$LIBDIR:}${CUDA_HOME:+$CUDA_HOME/lib64:}${LD_LIBRARY_PATH:-}")
 
 section "build"
-EXAMPLES=(-p rvisor-warden-gpu --example nv_trace_audit)
-[ "$SELF_TEST" = 1 ] && EXAMPLES+=(-p rvisor-warden-gpuio --example nv_trace_selftest)
-run "cargo build nv_trace_audit" 900 \
+EXAMPLES=(-p rvisor-warden-gpu --example nv_trace_audit -p rvisor-warden-gpuio --example nv_trace_selftest)
+run "cargo build nv_trace_audit nv_trace_selftest" 900 \
     cargo build --quiet --release --manifest-path "$ROOT/Cargo.toml" "${EXAMPLES[@]}" || STATUS=1
 AUDIT="$BIN/nv_trace_audit"
 # Without a driver the self-test uses the newest profile in the version tree.
@@ -131,7 +130,7 @@ AUDIT="$BIN/nv_trace_audit"
 echo "driver version for layouts: ${DRIVER:-<none>}"
 run "layout tables" 30 sh -c '"$0" --driver "$1" --shim-tables > "$2"' \
     "$AUDIT" "$DRIVER" "$WORK/nvtrace_tables.h" || STATUS=1
-run "cc nvtrace.c" 60 cc -O2 -Wall -Wextra -fPIC -shared -DNVT_TABLES='"nvtrace_tables.h"' \
+run "cc nvtrace.c" 60 cc -O2 -Wall -Wextra -fPIC -shared -pthread -DNVT_TABLES='"nvtrace_tables.h"' \
     -I"$WORK" -o "$WORK/libnvtrace.so" "$TOOLS/native_gpu_trace/nvtrace.c" -ldl || STATUS=1
 if [ "$HAVE_NV" = 1 ]; then
     for p in cuda_plain cuda_uvm; do
@@ -185,6 +184,64 @@ if [ "$HAVE_NV" = 1 ]; then
     record nvidia-smi-csv 60 "$SMI" --query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu --format=csv
     for p in cuda_plain cuda_uvm; do
         [ -x "$WORK/$p" ] && record "$p" 120 "$WORK/$p"
+    done
+fi
+
+# overhead LABEL CMD...: CMD without the recorder, with statistics only and with the full
+# trace, five interleaved rounds. The value is the program's own ns_per_ioctl when it
+# prints one, else its wall time in microseconds.
+overhead() {
+    local label=$1 i mode t0 t1 out v pre
+    shift
+    local none=() stats=() trace=()
+    for i in 1 2 3 4 5; do
+        for mode in none stats trace; do
+            if [ $((BUDGET_END - $(date +%s))) -lt 60 ]; then
+                echo "overhead $label: stopped (TRACE_BUDGET_S nearly exhausted)"
+                break 2
+            fi
+            pre=("${NVENV[@]}" ${NVTRACE_PATHS:+"NVTRACE_PATHS=$NVTRACE_PATHS"})
+            [ "$mode" = stats ] && pre+=("NVTRACE_STATS=$WORK/ov.stats" "LD_PRELOAD=$WORK/libnvtrace.so")
+            [ "$mode" = trace ] && pre+=("NVTRACE_OUT=$WORK/ov.trace" "LD_PRELOAD=$WORK/libnvtrace.so")
+            rm -f "$WORK"/ov.trace "$WORK"/ov.stats.*
+            t0=$(date +%s%N)
+            out=$(timeout -k 5 120 env "${pre[@]}" "$@" 2>&1) || { echo "overhead $label: $mode run failed"; break 2; }
+            t1=$(date +%s%N)
+            v=$(sed -n 's/.*ns_per_ioctl=\([0-9]*\).*/\1/p' <<< "$out")
+            [ -z "$v" ] && v=$(((t1 - t0) / 1000))
+            eval "$mode+=(\"\$v\")"
+        done
+        echo "overhead $label round $i: none=${none[-1]} stats=${stats[-1]} trace=${trace[-1]}"
+    done
+    for mode in none stats trace; do
+        eval "out=\${$mode[*]-}"
+        # shellcheck disable=SC2086 # one value per word
+        [ -n "$out" ] && echo "overhead $label $mode: $(printf '%s\n' $out | sort -n \
+            | awk '{a[NR]=$1} END {printf "median=%s min=%s max=%s n=%d", a[int((NR+1)/2)], a[1], a[NR], NR}')"
+    done
+    rm -f "$WORK"/ov.trace "$WORK"/ov.stats.*
+}
+
+section "recorder overhead"
+echo "per-call cost: ns per control-shaped ioctl on /dev/null (fails in the kernel at once), 100000 calls"
+NVTRACE_PATHS=/dev/null overhead "loop (ns per ioctl)" "$BIN/nv_trace_selftest" --bench 100000 /dev/null
+if [ -x "$WORK/cuda_plain" ]; then
+    echo "whole program: wall time of cuda_plain in microseconds"
+    overhead "cuda_plain (wall us)" "$WORK/cuda_plain"
+    run "statistics of one cuda_plain run" 120 env "${NVENV[@]}" "NVTRACE_STATS=$WORK/stats" \
+        "LD_PRELOAD=$WORK/libnvtrace.so" "$WORK/cuda_plain"
+    echo "busiest five by total time (of $(grep -c '^K ' "$WORK"/stats.* 2>/dev/null) kinds):"
+    head -n 1 "$WORK"/stats.* 2>/dev/null | sed -E 's/pid=[0-9]+/pid=N/'
+    grep -h '^K ' "$WORK"/stats.* 2>/dev/null | sort -t= -k3 -n -r | head -n 5
+fi
+if [ "$SELF_TEST" = 1 ]; then
+    run "statistics of the stand-in program" 60 env NVTRACE_PATHS=/dev/null:/dev/zero:/dev/full \
+        "NVTRACE_STATS=$WORK/stats" "LD_PRELOAD=$WORK/libnvtrace.so" \
+        "$BIN/nv_trace_selftest" /dev/null /dev/zero /dev/full || STATUS=1
+    cat "$WORK"/stats.* 2>/dev/null | sed -E 's/pid=[0-9]+/pid=N/'
+    for want in '^nvstat 1 pid=[0-9]+ mode=native ioctls=9 ' '^K other 0x2a 0x1f0 count=1 ' \
+        '^K other 0x2b 0xdead00 count=1 ' '^K other 0x30000001 0x0 count=2 total_ns=[0-9]+ p50_ns=[0-9]+ p99_ns=[0-9]+ max_ns=[0-9]+$'; do
+        grep -q -E "$want" "$WORK"/stats.* 2>/dev/null || { echo "self-test: statistics lack: $want"; STATUS=1; }
     done
 fi
 

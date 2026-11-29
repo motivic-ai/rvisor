@@ -50,10 +50,33 @@ fn control(cmd: u32, params: &mut [u8]) -> Vec<u8> {
     .to_bytes()
 }
 
+/// Times `n` control-shaped ioctls on `path`: what one call costs with and without the recorder.
+fn bench(n: &str, path: &str) -> i32 {
+    let (Ok(n), Ok(file)) = (n.parse::<u32>(), File::open(path)) else {
+        eprintln!("nv_trace_selftest: --bench needs a count and a readable path");
+        return 2;
+    };
+    let mut features = [0u8; 4];
+    let request = iowr(c::NV_ESC_RM_CONTROL, Nvos54Parameters::SIZE);
+    let mut block = control(c::NV0000_CTRL_CMD_SYSTEM_GET_FEATURES, &mut features);
+    let start = std::time::Instant::now();
+    for _ in 0..n {
+        ioctl(&file, request, &mut block);
+    }
+    let ns = start.elapsed().as_nanos() / u128::from(n.max(1));
+    println!("nv_trace_selftest: bench n={n} ns_per_ioctl={ns}");
+    0
+}
+
 pub fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, n, path] = &args[..]
+        && flag == "--bench"
+    {
+        return bench(n, path);
+    }
     let [ctl, gpu, uvm] = &args[..] else {
-        eprintln!("usage: nv_trace_selftest CTL_PATH GPU_PATH UVM_PATH");
+        eprintln!("usage: nv_trace_selftest CTL_PATH GPU_PATH UVM_PATH | --bench N PATH");
         return 2;
     };
     let open = |path: &String| OpenOptions::new().read(true).write(true).open(path);

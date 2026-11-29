@@ -1,11 +1,21 @@
 // LD_PRELOAD recorder for what a process asks of the NVIDIA device nodes.
 //
-//   cc -O2 -fPIC -shared -DNVT_TABLES='"nvtrace_tables.h"' -o libnvtrace.so nvtrace.c -ldl
+//   cc -O2 -fPIC -shared -pthread -DNVT_TABLES='"nvtrace_tables.h"' -o libnvtrace.so nvtrace.c -ldl
 //   NVTRACE_OUT=trace.txt LD_PRELOAD=./libnvtrace.so nvidia-smi
+//   NVTRACE_STATS=stats LD_PRELOAD=./libnvtrace.so nvidia-smi     (writes stats.<pid>)
 //
 // One text record per line is appended to $NVTRACE_OUT (never stdout). Recorded paths are
 // the colon-separated prefixes in $NVTRACE_PATHS (default /dev/nvidia). Layout tables come
 // from `nv_trace_audit --shim-tables`; without them only the ioctl's own block is recorded.
+//
+// $NVTRACE_STATS alone records no payload: per distinct ioctl (node, number, and the
+// control command or allocation class asked for) the count and the time around the real
+// call, written to $NVTRACE_STATS.<pid> when the process exits:
+//   nvstat 1 pid=P mode=native ioctls=N ioctl_ns=T samples=KEPT dropped=D
+//   K <ctl|gpu|uvm|other> <nr> <sub> count=N total_ns=T p50_ns=A p99_ns=B max_ns=C
+// Percentiles are exact (nearest rank) over the first $NVTRACE_STATS_SAMPLES calls
+// (default 2^20). Nothing is written by a process that made no such call, on execve, or
+// on a fatal signal.
 //
 // The hooks take no lock and never allocate from the heap: scratch space is an anonymous
 // mapping per record, user memory is read through process_vm_readv (a bad pointer is a
@@ -16,6 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -51,7 +62,6 @@ struct nvt_size {
 static const struct nvt_nested NVT_NESTED[] = {{0, 0, 0, 0, 0, 0, 0, 0, 0}};
 static const struct nvt_size NVT_UVM[] = {{0, 0}};
 static const struct nvt_size NVT_CLASS[] = {{0, 0}};
-#define NVT_EMPTY 1
 #endif
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -81,8 +91,20 @@ static char out_path[1024], paths_buf[1024];
 static const char *prefixes[16];
 static dev_t out_dev;
 static ino_t out_ino;
-static _Atomic unsigned char fdstate[NFD]; // 0 unknown, 1 other, 2 recorded
+// 0 unknown, 1 not recorded, else a recorded node: 2 other, 3 ctl, 4 gpu, 5 uvm
+static _Atomic unsigned char fdstate[NFD];
 static _Atomic uintptr_t map_addr[NMAP];
+
+#define NSLOT 1024
+struct slot {
+    _Atomic uint64_t key, count, total, max;
+};
+static struct slot slots[NSLOT]; // the last one takes what does not fit
+static _Atomic uint64_t *samples;
+static size_t sample_cap;
+static atomic_ulong sample_n;
+static atomic_int stats, stats_pid;
+static char stats_path[1024];
 
 #define rsys(...) real_syscall(__VA_ARGS__)
 
@@ -209,11 +231,128 @@ static size_t safe_copy(void *dst, uintptr_t src, size_t len) {
     return done;
 }
 
-static int matches(const char *path) {
-    for (int i = 0; i < 16 && prefixes[i]; i++)
-        if (!strncmp(path, prefixes[i], strlen(prefixes[i]))) return 1;
-    return 0;
+// fdstate of a path: 1 when not recorded.
+static unsigned char node_of(const char *path) {
+    int hit = 0;
+    for (int i = 0; i < 16 && prefixes[i]; i++) hit |= !strncmp(path, prefixes[i], strlen(prefixes[i]));
+    if (!hit) return 1;
+    size_t n = strlen(path);
+    if (n >= 3 && !strcmp(path + n - 3, "ctl")) return 3;
+    if (n >= 4 && !strcmp(path + n - 4, "-uvm")) return 5;
+    const char *d = path + n;
+    while (d > path && d[-1] >= '0' && d[-1] <= '9') d--;
+    return *d && d - path >= 6 && !strncmp(d - 6, "nvidia", 6) ? 4 : 2;
 }
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+static void stats_reset(void) {
+    for (int i = 0; i < NSLOT; i++) slots[i].key = slots[i].count = slots[i].total = slots[i].max = 0;
+    sample_n = 0;
+    stats_pid = rsys(SYS_getpid);
+}
+
+static void forked_child(void) {
+    if (!stats) return;
+    stats_reset();
+    if (!on) cur_pid = stats_pid;
+}
+
+static void stats_note(uint64_t key, uint64_t dt) {
+    unsigned i = (key * 0x9e3779b97f4a7c15ull >> 40) % (NSLOT - 1), n = 0;
+    for (; n < NSLOT - 1; n++, i = (i + 1) % (NSLOT - 1)) {
+        uint64_t k = slots[i].key;
+        if (k == key || (!k && (atomic_compare_exchange_strong(&slots[i].key, &k, key) || k == key))) break;
+    }
+    struct slot *s = &slots[n < NSLOT - 1 ? i : NSLOT - 1];
+    s->count++;
+    s->total += dt;
+    for (uint64_t m = s->max; dt > m && !atomic_compare_exchange_weak(&s->max, &m, dt);) {}
+    size_t at = atomic_fetch_add(&sample_n, 1);
+    if (at < sample_cap) samples[at] = (uint64_t)(s - slots) << 48 | (dt & 0xffffffffffffull);
+}
+
+static void sift(_Atomic uint64_t *a, size_t i, size_t n) {
+    for (size_t c; (c = 2 * i + 1) < n; i = c) {
+        if (c + 1 < n && a[c] < a[c + 1]) c++;
+        if (a[i] >= a[c]) return;
+        uint64_t t = a[i];
+        a[i] = a[c];
+        a[c] = t;
+    }
+}
+
+static char *put_kv(char *p, const char *k, uint64_t v) {
+    p = put_str(p, k);
+    return put_dec(p, (long)v);
+}
+
+// Writes $NVTRACE_STATS.<pid>. A child that shares our memory (vfork) writes nothing.
+static void stats_flush(void) {
+    static atomic_int done;
+    int e = errno, pid = rsys(SYS_getpid);
+    if (!stats || pid != stats_pid || atomic_exchange(&done, pid) == pid) goto out;
+    uint64_t calls = 0, ns = 0;
+    for (int i = 0; i < NSLOT; i++) calls += slots[i].count, ns += slots[i].total;
+    if (!calls) goto out;
+    char b[1200], *p = put_str(b, stats_path);
+    *p++ = '.';
+    p = put_dec(p, pid);
+    *p = 0;
+    int fd = rsys(SYS_openat, AT_FDCWD, b, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) goto out;
+    size_t all = sample_n, n = all < sample_cap ? all : sample_cap;
+    for (size_t i = n / 2; i-- > 0;) sift(samples, i, n);
+    for (size_t i = n; i-- > 1;) {
+        uint64_t t = samples[0];
+        samples[0] = samples[i];
+        samples[i] = t;
+        sift(samples, 0, i);
+    }
+    p = put_kv(put_str(b, "nvstat 1"), " pid=", pid);
+    p = put_kv(put_str(p, " mode=native"), " ioctls=", calls);
+    p = put_kv(put_kv(put_kv(p, " ioctl_ns=", ns), " samples=", n), " dropped=", all - n);
+    *p++ = '\n';
+    rsys(SYS_write, fd, b, p - b);
+    for (size_t a = 0, i = 0; i < NSLOT; i++) {
+        if (!slots[i].count) continue;
+        while (a < n && samples[a] >> 48 < i) a++;
+        size_t z = a;
+        while (z < n && samples[z] >> 48 == i) z++;
+        uint64_t key = slots[i].key, kept = z - a;
+        static const char *const node[] = {"other", "other", "other", "ctl", "gpu", "uvm"};
+        p = put_str(put_str(b, "K "), i == NSLOT - 1 ? "overflow" : node[key >> 60 < 6 ? key >> 60 : 0]);
+        p = put_hex(put_str(p, " 0x"), key >> 59 & 1 ? key >> 32 & 0xff : key & 0xffffffff);
+        p = put_hex(put_str(p, " 0x"), key >> 59 & 1 ? key & 0xffffffff : 0);
+        p = put_kv(put_kv(p, " count=", slots[i].count), " total_ns=", slots[i].total);
+        if (kept) {
+            size_t h = kept * 50 / 100, t = kept * 99 / 100;
+            p = put_kv(p, " p50_ns=", samples[a + (h < kept ? h : kept - 1)] & 0xffffffffffffull);
+            p = put_kv(p, " p99_ns=", samples[a + (t < kept ? t : kept - 1)] & 0xffffffffffffull);
+        } else {
+            p = put_str(p, " p50_ns=- p99_ns=-");
+        }
+        p = put_kv(p, " max_ns=", slots[i].max);
+        *p++ = '\n';
+        rsys(SYS_write, fd, b, p - b);
+        a = z;
+    }
+    rsys(SYS_close, fd);
+out:
+    errno = e;
+}
+
+__attribute__((destructor)) static void dtor(void) { stats_flush(); }
+
+void _exit(int code) {
+    stats_flush();
+    for (;;) rsys(SYS_exit_group, code);
+}
+void _Exit(int code) __attribute__((alias("_exit")));
 
 static void init(void) {
     int e = errno;
@@ -232,8 +371,7 @@ static void init(void) {
     real_ppoll = dlsym(RTLD_NEXT, "ppoll");
     real_epoll_ctl = dlsym(RTLD_NEXT, "epoll_ctl");
     const char *out = getenv("NVTRACE_OUT"), *paths = getenv("NVTRACE_PATHS");
-    if (!out || !*out || strlen(out) >= sizeof(out_path)) goto done;
-    strcpy(out_path, out);
+    const char *st = getenv("NVTRACE_STATS"), *cap = getenv("NVTRACE_STATS_SAMPLES");
     if (!paths || !*paths || strlen(paths) >= sizeof(paths_buf)) paths = "/dev/nvidia";
     strcpy(paths_buf, paths);
     int n = 0;
@@ -243,9 +381,22 @@ static void init(void) {
         if (*s) prefixes[n++] = s;
         s = c ? c + 1 : 0;
     }
+    cur_pid = rsys(SYS_getpid);
+    if (st && *st && strlen(st) < sizeof(stats_path) - 16) {
+        sample_cap = cap && atol(cap) > 0 ? (size_t)atol(cap) : 1u << 20;
+        void *m = real_mmap(0, sample_cap * 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (m != MAP_FAILED) {
+            samples = m;
+            strcpy(stats_path, st);
+            stats_reset();
+            pthread_atfork(0, 0, forked_child);
+            stats = 1;
+        }
+    }
+    if (!out || !*out || strlen(out) >= sizeof(out_path)) goto done;
+    strcpy(out_path, out);
     open_out();
     if (out_fd < 0) goto done;
-    cur_pid = rsys(SYS_getpid);
     char b[256], *p = head(b, 'X', cur_pid);
     p = put_dec(p, rsys(SYS_getppid));
     p = put_str(p, " nvtrace=1 profile=" NVT_PROFILE);
@@ -261,18 +412,18 @@ __attribute__((constructor)) static void ctor(void) { init(); }
 // Is `fd` one of the recorded device nodes? Unknown descriptors are resolved through
 // /proc and announced with an `A` record.
 static int tracked(int fd) {
-    if (!on || fd < 0) return 0;
+    if (!(on | stats) || fd < 0) return 0;
     unsigned char s = fd < NFD ? fdstate[fd] : 0;
-    if (s) return s == 2;
+    if (s) return s > 1 ? s : 0;
     char link[40], path[512], *p = put_str(link, "/proc/self/fd/");
     p = put_dec(p, fd);
     *p = 0;
     long n = rsys(SYS_readlinkat, AT_FDCWD, link, path, sizeof(path) - 1);
     if (n < 0) return 0;
     path[n] = 0;
-    s = matches(path) ? 2 : 1;
+    s = node_of(path);
     if (fd < NFD) fdstate[fd] = s;
-    if (s == 2) {
+    if (s > 1 && on) {
         char b[700], *q = head(b, 'A', me());
         q = put_dec(q, fd);
         *q++ = ' ';
@@ -280,7 +431,7 @@ static int tracked(int fd) {
         *q++ = '\n';
         emit(b, q - b);
     }
-    return s == 2;
+    return s > 1 ? s : 0;
 }
 
 static void forget(int fd) {
@@ -322,12 +473,38 @@ static int plan(uint32_t nr, uintptr_t addr, uint32_t size, struct region *r, in
     return n;
 }
 
+// What the statistics tell apart: node, ioctl number, and for a control or an allocation
+// the command or class asked for.
+static uint64_t stats_key(unsigned node, unsigned long req, void *arg) {
+    uint32_t nr = req & 0xff, sub = 0;
+    if (!((req >> 30) & 3) || ((req >> 8) & 0xff) != NVT_MAGIC) return (uint64_t)node << 60 | (uint32_t)req;
+#ifdef NVT_CONTROL_CMD_OFF
+    if (nr == NVT_ESC_RM_CONTROL) peek32((uintptr_t)arg, NVT_CONTROL_CMD_OFF, &sub);
+    if (nr == NVT_ESC_RM_ALLOC) peek32((uintptr_t)arg, NVT_ALLOC_CLASS_OFF, &sub);
+#endif
+    return (uint64_t)node << 60 | 1ull << 59 | (uint64_t)nr << 32 | sub;
+}
+
+static long timed_ioctl(int fd, unsigned long req, void *arg, int raw, uint64_t key, int e0) {
+    errno = e0;
+    if (!stats) return raw ? rsys(SYS_ioctl, fd, req, arg) : real_ioctl(fd, req, arg);
+    uint64_t t0 = now_ns();
+    long ret = raw ? rsys(SYS_ioctl, fd, req, arg) : real_ioctl(fd, req, arg);
+    uint64_t dt = now_ns() - t0;
+    int e1 = errno;
+    stats_note(key, dt);
+    errno = e1;
+    return ret;
+}
+
 static long traced_ioctl(int fd, unsigned long req, void *arg, int raw) {
-    int e0 = errno;
-    if (!tracked(fd)) {
+    int e0 = errno, node = tracked(fd);
+    if (!node) {
         errno = e0;
         return raw ? rsys(SYS_ioctl, fd, req, arg) : real_ioctl(fd, req, arg);
     }
+    uint64_t key = stats ? stats_key(node, req, arg) : 0;
+    if (!on) return timed_ioctl(fd, req, arg, raw, key, e0);
     int pid = me();
     struct region r[MAX_REGIONS];
     int n = 1;
@@ -358,8 +535,7 @@ static long traced_ioctl(int fd, unsigned long req, void *arg, int raw) {
     size_t got[MAX_REGIONS], off = 0;
     for (int i = 0; i < n; off += r[i++].len) got[i] = safe_copy(pre + off, r[i].addr, r[i].len);
 
-    errno = e0;
-    long ret = raw ? rsys(SYS_ioctl, fd, req, arg) : real_ioctl(fd, req, arg);
+    long ret = timed_ioctl(fd, req, arg, raw, key, e0);
     int e1 = errno;
 
     p = put_dec(p, fd);
@@ -401,7 +577,7 @@ int ioctl(int fd, unsigned long req, ...) {
 }
 
 static int traced_close(int fd, int raw) {
-    int e0 = errno, was = on && fd >= 0 && fd < NFD && fdstate[fd] == 2;
+    int e0 = errno, was = on && fd >= 0 && fd < NFD && fdstate[fd] > 1;
     forget(fd);
     errno = e0;
     int ret = raw ? rsys(SYS_close, fd) : real_close(fd);
@@ -439,8 +615,9 @@ static int traced_open(int dirfd, const char *path, int flags, mode_t mode) {
     int fd = real_openat(dirfd, path, flags, mode);
     int e1 = errno;
     forget(fd);
-    if (on && path && path[0] == '/' && matches(path) && strlen(path) < 512) {
-        if (fd >= 0 && fd < NFD) fdstate[fd] = 2;
+    unsigned char node = (on | stats) && path && path[0] == '/' && strlen(path) < 512 ? node_of(path) : 1;
+    if (node > 1 && fd >= 0 && fd < NFD) fdstate[fd] = node;
+    if (node > 1 && on) {
         char b[700], *p = head(b, 'O', me());
         p = put_dec(p, fd);
         *p++ = ' ';
@@ -502,8 +679,8 @@ int __openat64_2(int dirfd, const char *path, int flags) {
 static int duped(int old, int new, int was) {
     int e1 = errno;
     forget(new);
-    if (was && new >= 0) {
-        if (new < NFD) fdstate[new] = 2;
+    if (was && new >= 0 && new < NFD) fdstate[new] = was;
+    if (was && new >= 0 && on) {
         char b[160], *p = head(b, 'D', me());
         p = put_dec(p, old);
         *p++ = ' ';
@@ -544,7 +721,7 @@ int fcntl64(int fd, int cmd, ...) __attribute__((alias("fcntl")));
 
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
     init();
-    int e0 = errno, was = !(flags & MAP_ANONYMOUS) && tracked(fd);
+    int e0 = errno, was = on && !(flags & MAP_ANONYMOUS) && tracked(fd);
     errno = e0;
     void *ret = real_mmap(addr, len, prot, flags, fd, off);
     if (!was) return ret;
@@ -605,14 +782,15 @@ int munmap(void *addr, size_t len) {
 
 static int any_tracked(struct pollfd *fds, nfds_t n) {
     int e0 = errno, hit = 0;
-    for (nfds_t i = 0; fds && i < n && i < 256; i++) hit |= tracked(fds[i].fd);
+    for (nfds_t i = 0; on && fds && i < n && i < 256; i++) hit |= tracked(fds[i].fd);
     errno = e0;
     return hit;
 }
 
-static int polled(struct pollfd *fds, nfds_t n, long timeout_ms, int ret) {
+// `type` is P for poll, Q for ppoll.
+static int polled(char type, struct pollfd *fds, nfds_t n, long timeout_ms, int ret) {
     int e1 = errno;
-    char b[1024], *p = head(b, 'P', me());
+    char b[1024], *p = head(b, type, me());
     p = put_dec(p, timeout_ms);
     *p++ = ' ';
     p = put_dec(p, ret);
@@ -636,7 +814,7 @@ static int polled(struct pollfd *fds, nfds_t n, long timeout_ms, int ret) {
 int poll(struct pollfd *fds, nfds_t n, int timeout) {
     init();
     if (!any_tracked(fds, n)) return real_poll(fds, n, timeout);
-    return polled(fds, n, timeout, real_poll(fds, n, timeout));
+    return polled('P', fds, n, timeout, real_poll(fds, n, timeout));
 }
 int __poll_chk(struct pollfd *fds, nfds_t n, int timeout, size_t fdslen) {
     (void)fdslen;
@@ -646,12 +824,12 @@ int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *ts, const sigset_
     init();
     if (!any_tracked(fds, n)) return real_ppoll(fds, n, ts, mask);
     long ms = ts ? ts->tv_sec * 1000L + ts->tv_nsec / 1000000L : -1;
-    return polled(fds, n, ms, real_ppoll(fds, n, ts, mask));
+    return polled('Q', fds, n, ms, real_ppoll(fds, n, ts, mask));
 }
 
 int epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
     init();
-    int e0 = errno, was = tracked(fd);
+    int e0 = errno, was = on && tracked(fd);
     uint32_t events = was && ev ? ev->events : 0;
     errno = e0;
     int ret = real_epoll_ctl(epfd, op, fd, ev);
