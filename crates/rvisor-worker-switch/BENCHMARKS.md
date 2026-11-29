@@ -989,7 +989,8 @@ server on the same machine; the uplink's CPU time per GB, and where the rvisor c
 
 - **Command**: `cargo bench -p rvisor-worker-switch --bench egress_uplink_3col` (one invocation,
   5 trials, the four columns interleaved within each trial). `-- rvisor-only` runs only the last
-  column; `uplink-send-buffer=<bytes>` sets `HostUplinkConfig::send_buffer`.
+  column; `uplink-send-buffer=<bytes>` sets `HostUplinkConfig::stack_send_buffer` (called `send_buffer`
+  at the recorded commit).
 - **Commit**: `a793791` (branch `net-egress-uplink`, after PR 342's event-driven `Switch::run`
   and the PR 411 review fixes). An earlier record at `587eed4`, under the polling switch loop
   and before the review fixes, is in git history.
@@ -1034,7 +1035,7 @@ Columns:
   includes the host-side handshake) is 0.25 ms at the median, below `runsc`'s 0.35 ms in the same
   run and an order of magnitude above native.
 - Upload through the uplink reaches 4.2 Gbit/s, with the gateway thread busy 57-78 % of the
-  transfer: in this direction the uplink's CPU is close to the limit. Download stays at
+  transfer: the uplink is busiest in this direction. Download stays at
   1.06-1.21 Gbit/s with the gateway 8-12 % busy; see "Attribution".
 - Upload against download CPU per GB of the gateway thread: 1395-1583 against 625-798 ms/GB in
   this run, upload higher in every trial. The earlier record's ranges overlapped; this one does
@@ -1055,8 +1056,9 @@ of the latest gateway connection that filled its send buffer, and the guest conn
 `TCP_INFO`. Measured in the full run above and in six back-to-back `-- rvisor-only` invocations
 at the same commit, alternating `uplink-send-buffer=262144` and `=1048576`:
 
-- **Not the switch loop.** Under `Switch::run` its thread is 1-3 % on CPU with 0 % run-queue
-  wait during downloads, and the download did not move from the polling loop's record.
+- **Not the switch loop's CPU or scheduling.** Under `Switch::run` its thread is 1-3 % on CPU
+  with 0-3 % run-queue wait during downloads. Its wake on each guest acknowledgement is on the
+  path named below and was not measured.
 - **Not the gateway's CPU, the NIC ring, or congestion control.** The gateway thread is 7-12 % on
   CPU, `nic_full` stays 0, and the gateway connection's congestion window (about 1000-1330
   segments at 256 KiB) is far above what is in flight.
@@ -1064,10 +1066,11 @@ at the same commit, alternating `uplink-send-buffer=262144` and `=1048576`:
   towards the guest full. In flight is exactly that buffer: 182 segments (263 KB) at 256 KiB. Each turn
   sends what one guest acknowledgement frees: about 560-640 turns and 545-670 guest frames per
   64 MiB, so about 110 KB per acknowledgement, every 0.8 ms.
-- **A bigger window does not help.** With a 1 MiB send buffer, in flight rises to 725 segments
-  (1.05 MB) and only 55-70 % of turns end on a full buffer, but download moves only from 1077-1134 to 1137-1200 Mbit/s (medians of three
-  invocations each). The round trip implied by in flight over goodput grows from about 1.9 ms to
-  about 7 ms. Something after the gateway's send queues, rather than the window binding.
+- **A 4x window helps 2-9 %.** With a 1 MiB send buffer, in flight rises to 725 segments
+  (1.05 MB) and only 55-70 % of turns end on a full buffer. Download medians go from 1077-1134 to
+  1137-1200 Mbit/s over three invocations each; the two sets do not overlap. The round trip
+  implied by in flight over goodput grows from about 1.9 ms to about 7 ms, so something after the
+  gateway's send queues; the window is not what binds.
 - **The guest side receives in small, late batches.** The pump's RX thread wakes 390-780 times
   per 64 MiB at 256 KiB and finds about 2.5-5 frames of 33 KB each time. The guest reader finds nothing in all
   but a few hundred of several hundred thousand polls. The guest's receive window is not the

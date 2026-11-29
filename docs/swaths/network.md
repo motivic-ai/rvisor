@@ -174,15 +174,28 @@ host's own addresses, which only an entry naming exactly that address (`/32`) ad
 `HostUplinkConfig::redirects` maps one dialled address to another (tests use it to reach loopback,
 which a guest cannot dial itself). A SYN carrying FIN or RST is dropped.
 
-Bounds. Flows per sandbox (256) and in total (4096, lowered to half the process's descriptor limit;
-`stats().max_flows` shows the cap in force, so raise `RLIMIT_NOFILE` for the worker). Past three
-quarters of the total, a sandbox holding more than a quarter of an even share is refused new flows.
+Bounds. Flows in total (4096, lowered to half the process's descriptor limit; `stats().max_flows`
+shows the cap in force, so raise `RLIMIT_NOFILE` for the worker), per tenant over all its sandboxes
+on the worker (2048, and never more than half the total), and per sandbox inside that (256). Past
+three quarters of the total, a tenant holding a quarter of an even split among the tenants present
+gets no more, so no tenant, however many sandboxes it runs, can take the budget from another.
 UDP sockets: 64 per sandbox, one per source port; at that cap the idlest is closed for a new port.
 A 30 s connect timeout covering the host connect and the guest's handshake, a 60 s UDP idle timeout,
 4 MiB of frames queued per sandbox towards the gateway thread. Per flow, one 64 KiB chunk each way
-beyond the stacks' buffers (the send buffer towards the sandbox is `HostUplinkConfig::send_buffer`,
-256 KiB; receive up to 1 MiB), and host sockets with fixed 256 KiB `SO_RCVBUF`/`SO_SNDBUF` (no
-kernel autotuning), so a sandbox that stops reading pins a bounded amount of kernel memory. The
+beyond the stacks' buffers (the send buffer towards the sandbox is
+`HostUplinkConfig::stack_send_buffer`, 256 KiB; receive up to 1 MiB), and host sockets with fixed
+`SO_RCVBUF`/`SO_SNDBUF` (`host_recv_buffer`, `host_send_buffer`, 256 KiB each; no setting, 0
+included, turns kernel autotuning back on: values below 4 KiB are raised to 4 KiB). The two costs
+of a fixed size, which is why it is configuration: memory, where the kernel holds up to about twice
+the setting per flow and direction, so at the defaults about 1 MiB per flow and about 4 GiB with
+all 4096 flows stalled both ways, to be weighed against the host's `net.ipv4.tcp_mem` pressure
+threshold (about 3.7 GiB on the development host); and throughput, where a flow's window is
+bounded by the buffer, which by arithmetic, not measured, is about 20-40 Mbit/s per flow at a
+100 ms round trip and 70-130 Mbit/s at 30 ms (autotuning would grow towards `tcp_rmem`'s maximum,
+6 MiB on a stock kernel). On the loopback host leg of the benchmark the round trip is microseconds,
+so none of this shows there. Established TCP flows have no idle bound and host sockets no
+keepalive: a flow whose two ends both go silent holds its slot and two descriptors until the
+sandbox leaves (ordinary NAT behaviour; the per-tenant cap bounds what one tenant can hold). The
 gateway serves sandboxes round-robin, one flow each per turn. `stats().running` is false if the
 gateway thread has stopped (alarm on it). A half-closed flow is closed when the other side resets or
 times out. When a full NIC refuses a frame, the gateway offers it again after 1 ms, backing off to
@@ -208,8 +221,10 @@ let uplink = rvisor_worker_switch::HostSocketUplink::attach(
 
 The worker flags proposed for this (not wired yet; the worker's switch construction is on the
 warden NIC branch): `--egress-uplink host` to attach it, `--egress-uplink-allow <cidr>` (repeatable;
-`IpCidr` parses from a string) to admit a range. A worker without the flag keeps tunnelling to its
-edge.
+`IpCidr` parses from a string) to admit a range, and `--egress-uplink-deny <cidr>`. The allow
+flag's help text must warn that an allow entry skips the range check, so `0.0.0.0/0` admits the
+cloud metadata address and every private network (only loopback, unspecified and the host's own
+addresses stay refused). A worker without the flag keeps tunnelling to its edge.
 
 Running it against the internet by hand (the `egress_fetch` example: guest `NetStack` behind the
 switch and the uplink, `UdpUpstreamResolver` on the host's resolver, policy `allow_domains([name])`):
