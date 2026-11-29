@@ -96,7 +96,7 @@ impl Default for CreateBenchConfig {
             runsc_bin: None,
             runsc_platform: "systrap".to_owned(),
             skip_runsc: false,
-            restores: 20,
+            restores: 100,
             skip_snapshot: false,
             bin_dir: None,
         }
@@ -386,7 +386,7 @@ fn run_plane_snapshot(
                 "request_id={}\nmode=clone\nmanifest_digest={manifest}\nwait_ready=true\n",
                 next_request_id()
             );
-            let sample = plane.post_ready(&body, false)?;
+            let sample = plane.post_ready(&body, false, false)?;
             plane.terminate(&sample.job)?;
             if i >= cfg.warmup {
                 clones.push(sample);
@@ -402,7 +402,7 @@ fn run_plane_snapshot(
                 "request_id={}\nmode=resume\njob_id={job}\nmanifest_digest={manifest}\nwait_ready=true\n",
                 next_request_id()
             );
-            let sample = plane.post_ready(&body, false)?;
+            let sample = plane.post_ready(&body, false, false)?;
             if i >= cfg.warmup {
                 stop.push(stop_ms);
                 resume.push(sample.create_ms);
@@ -571,8 +571,14 @@ impl Plane {
         out
     }
 
-    /// `POST /v1/sandboxes` with `wait_ready=true`; the sandbox must come back running.
-    fn post_ready(&mut self, body: &str, join_grace: bool) -> Result<CreateSample, String> {
+    /// `POST /v1/sandboxes` with `wait_ready=true`; the sandbox must come back running, or,
+    /// for a guest that exits on its own (`exited_ok`), already exited.
+    fn post_ready(
+        &mut self,
+        body: &str,
+        join_grace: bool,
+        exited_ok: bool,
+    ) -> Result<CreateSample, String> {
         let deadline = Instant::now() + STEP_TIMEOUT;
         let (t0, rt0, resp) = loop {
             self.api.check_alive("rvisor-infra-api")?;
@@ -595,8 +601,10 @@ impl Plane {
                 .map(|v| v.trim().to_owned())
         };
         let job = kv("job_id=").ok_or_else(|| format!("no job_id in {resp:?}"))?;
-        if !matches!(kv("state=").as_deref(), Some("running" | "exited")) {
-            return Err(format!("create returned before ready: {}", resp.trim()));
+        let state = kv("state=");
+        if !(state.as_deref() == Some("running") || exited_ok && state.as_deref() == Some("exited"))
+        {
+            return Err(format!("create did not return running: {}", resp.trim()));
         }
         let mut stages_ns = HashMap::new();
         stages_ns.insert("post", rt0);
@@ -611,7 +619,7 @@ impl Plane {
 
     fn create(&mut self, body: &str, join_grace: bool) -> Result<CreateSample, String> {
         while self.output.try_recv().is_ok() {}
-        let mut sample = self.post_ready(body, join_grace)?;
+        let mut sample = self.post_ready(body, join_grace, true)?;
         let job = sample.job.clone();
         let deadline = Instant::now() + STEP_TIMEOUT;
         let output_ns = loop {
@@ -650,7 +658,11 @@ impl Plane {
     /// Cold-boot the parked snapshot guest and wait for its `ready` line.
     fn start_parked(&mut self, body: &str) -> Result<String, String> {
         let job = self
-            .post_ready(&format!("request_id={}\n{body}", next_request_id()), true)?
+            .post_ready(
+                &format!("request_id={}\n{body}", next_request_id()),
+                true,
+                false,
+            )?
             .job;
         loop {
             let (line, _) = self

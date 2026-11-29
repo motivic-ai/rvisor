@@ -83,7 +83,7 @@ fn print_create_usage() {
          \x20 --runsc-bin <path>        Path to runsc binary (auto-detected from PATH)\n\
          \x20 --runsc-platform <name>   runsc --platform value (default: systrap)\n\
          \x20 --skip-runsc              Skip runsc column\n\
-         \x20 --restores <n>            runsc checkpoint+restore cycles per trial beside the clone/resume rows (default: 20)\n\
+         \x20 --restores <n>            runsc checkpoint+restore cycles per trial beside the clone/resume rows (default: 100, the same n as --creates)\n\
          \x20 --skip-snapshot           Skip the clone, stop, resume and runsc checkpoint/restore rows\n\
          \x20 --bin-dir <dir>           Directory with scheduler/api/worker/warden binaries (default: own dir)"
     );
