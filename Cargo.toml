@@ -40,6 +40,7 @@ rvisor-warden-gpuio = { path = "crates/rvisor-warden-gpuio" }
 # Worker tier
 rvisor-worker-pager = { path = "crates/rvisor-worker-pager" }
 rvisor-worker-switch = { path = "crates/rvisor-worker-switch" }
+rvisor-worker-data = { path = "crates/rvisor-worker-data" }
 
 # Infra tier
 rvisor-infra-log = { path = "crates/rvisor-infra-log" }
