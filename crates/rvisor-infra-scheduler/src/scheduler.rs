@@ -20,10 +20,10 @@ use rvisor_infra_log::{
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
     DrainRequest, DrainResponse, ExitReport, FRAME_MAGIC, HostProbe, JobCreateRequest, JobId,
-    JobKind, JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord,
-    ReadyOutcome, RefusalReason, RequestId, ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse,
-    WorkerId, WorkerMessage, negotiate_protocol_version,
+    JobKind, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch,
+    PlacementRecord, ReadyOutcome, RefusalReason, RequestId, ShapeClassId, ShardId,
+    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
+    TerminateRequest, TerminateResponse, WorkerId, WorkerMessage, negotiate_protocol_version,
 };
 
 use crate::log_handle::{ExitAppendResult, LogHandle, PlacementAppendResult, RemoteLogHandle};
@@ -3267,13 +3267,13 @@ pub fn build_spawn_item(
     } else {
         BlobId::ZERO
     };
-    let source = if req.manifest_digest != [0u8; 32] {
-        SpawnSource::Manifest {
+    let source = match req.runtime {
+        JobRuntime::Bare => SpawnSource::Bare { spec: spec_blob },
+        JobRuntime::Rvisor if req.manifest_digest != [0u8; 32] => SpawnSource::Manifest {
             manifest: BlobId::new(req.blob_tag, req.manifest_digest),
             spec: spec_blob,
-        }
-    } else {
-        SpawnSource::ColdBoot { spec: spec_blob }
+        },
+        JobRuntime::Rvisor => SpawnSource::ColdBoot { spec: spec_blob },
     };
     let mode = match req.flags.mode() {
         CreateMode::Create => SpawnMode::Clone,
@@ -3325,6 +3325,7 @@ mod tests {
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             shape_class: 1,
             tenant_id: 42,
             request_id: [0x11; 16],

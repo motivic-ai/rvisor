@@ -87,6 +87,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # External dependencies (devex swath: safe SIGTERM/SIGINT handling for local stack cleanup; 0 proc-macros)
 signal-hook = { version = "0.3", default-features = false }
 
+# External dependencies (control swath: safe kill(2) and PR_SET_PDEATHSIG for the worker's bare runtime; already in the lockfile via wasmtime; 0 proc-macros)
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
+
 # External dependencies (shared RPC transport `rvisor-rpc`, Issue #98: mio event loop + rustls-pki-types; 0 proc-macros)
 mio = { version = "1.0", features = ["net", "os-poll"] }
 rustls-pki-types = { version = "1", features = ["std"] }

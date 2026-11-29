@@ -15,9 +15,9 @@ use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
 use rvisor_infra_log::{JobQueryStatus, JobReadyStatus, JobState};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
-    ExitRecord, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobTier, PlacementEpoch,
-    PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, TerminateRequest,
-    TerminateStatus, WorkerId,
+    ExitRecord, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
+    PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId,
+    TerminateRequest, TerminateStatus, WorkerId,
 };
 
 use crate::backend::{BackendError, LogBackend};
@@ -347,6 +347,7 @@ fn is_authorized(req: &HttpRequest, expected_key: &str) -> bool {
 
 struct ParsedCreate {
     kind: JobKind,
+    runtime: JobRuntime,
     request_id: Option<RequestId>,
     tenant_id: u64,
     explicit_tenant_id: bool,
@@ -369,6 +370,7 @@ impl Default for ParsedCreate {
     fn default() -> Self {
         Self {
             kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
             request_id: None,
             tenant_id: DEFAULT_TENANT_ID,
             explicit_tenant_id: false,
@@ -472,6 +474,23 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
         }
     }
 
+    match out.runtime {
+        JobRuntime::Rvisor => {}
+        JobRuntime::Bare => {
+            if out.mode == CreateMode::Resume || out.manifest_digest != [0u8; 32] {
+                return Err(CreateParseError::InvalidRequest(
+                    "a `bare` job has no snapshot: it cannot be resumed or start from a manifest"
+                        .to_owned(),
+                ));
+            }
+            if out.spec_digest == [0u8; 32] {
+                return Err(CreateParseError::InvalidRequest(
+                    "a `bare` job needs `spec_digest` naming its cold-boot spec".to_owned(),
+                ));
+            }
+        }
+    }
+
     Ok(out)
 }
 
@@ -488,6 +507,12 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             ));
         };
         out.kind = parse_job_kind(s)?;
+    }
+    if let Some(v) = get_non_null(obj, "runtime") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "`runtime` must be a string (`rvisor` or `bare`)".to_owned())?;
+        out.runtime = parse_job_runtime(s)?;
     }
     if let Some(v) = get_non_null(obj, "request_id") {
         let s = v
@@ -599,6 +624,9 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
     let kv = parse_kv_lines(body)?;
     if let Some(s) = kv.get("kind") {
         out.kind = parse_job_kind(s)?;
+    }
+    if let Some(s) = kv.get("runtime") {
+        out.runtime = parse_job_runtime(s)?;
     }
     if let Some(s) = kv.get("request_id") {
         out.request_id = Some(parse_request_id(s)?);
@@ -722,6 +750,19 @@ fn handle_create_sandbox(
         }
     };
 
+    match (parsed.runtime, auth) {
+        (JobRuntime::Rvisor, _) | (JobRuntime::Bare, AuthIdentity::Admin) => {}
+        (JobRuntime::Bare, AuthIdentity::Tenant(_) | AuthIdentity::Unauthenticated) => {
+            return HttpResponse::error(
+                wants_json,
+                403,
+                "Forbidden",
+                "forbidden_runtime",
+                "runtime `bare` runs without isolation and is restricted to the admin API key",
+            );
+        }
+    }
+
     let effective_tenant_id = match auth {
         AuthIdentity::Tenant(auth_tid) => {
             if parsed.explicit_tenant_id && parsed.tenant_id != auth_tid {
@@ -771,6 +812,7 @@ fn handle_create_sandbox(
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: parsed.kind,
+        runtime: parsed.runtime,
         shape_class: parsed.shape_class,
         tenant_id: effective_tenant_id,
         request_id: raw_request_id,
@@ -2093,6 +2135,16 @@ fn parse_job_kind(s: &str) -> Result<JobKind, CreateParseError> {
         other => Err(CreateParseError::InvalidJobKind(format!(
             "invalid job kind `{other}`: expected `sandbox`"
         ))),
+    }
+}
+
+fn parse_job_runtime(s: &str) -> Result<JobRuntime, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "rvisor" => Ok(JobRuntime::Rvisor),
+        "bare" => Ok(JobRuntime::Bare),
+        other => Err(format!(
+            "invalid runtime `{other}`: expected `rvisor` or `bare`"
+        )),
     }
 }
 

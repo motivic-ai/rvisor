@@ -515,6 +515,8 @@ pub struct FreshLaunchSpec {
     pub socket_path: PathBuf,
     pub exit_journal_path: PathBuf,
     pub warden_bin: PathBuf,
+    /// Job directory of a bare job; `warden_bin` is then this binary, run as `--personality bare`.
+    pub bare_job_dir: Option<PathBuf>,
     pub blob_dir: PathBuf,
     pub correlation_id: u64,
     pub reply_writer: Arc<FrameWriter>,
@@ -651,7 +653,11 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         let _ = fs::remove_file(&spec.socket_path);
         let _ = fs::remove_file(&spec.exit_journal_path);
 
-        let mut child = match Command::new(&spec.warden_bin)
+        let mut cmd = Command::new(&spec.warden_bin);
+        if let Some(ref dir) = spec.bare_job_dir {
+            cmd.args(["--personality", "bare", "--job-dir"]).arg(dir);
+        }
+        let mut child = match cmd
             .arg("--control-socket")
             .arg(&spec.socket_path)
             .arg("--blob-dir")
@@ -968,6 +974,9 @@ fn fail_startup(
     }
     let _ = fs::remove_file(&spec.socket_path);
     let _ = fs::remove_file(&spec.exit_journal_path);
+    if let Some(ref dir) = spec.bare_job_dir {
+        let _ = fs::remove_dir_all(dir);
+    }
 
     shared.record_startup_failure(
         spec.item.job_id,

@@ -40,26 +40,36 @@ impl JobKind {
 }
 
 /// What isolates a job on its worker. One byte of the create record.
-///
-/// Only `Rvisor` exists: one sandbox under one warden. The byte is reserved so that other runtimes
-/// (a virtual machine, a plain supervised process) can be added without changing the record's
-/// layout. Until one exists the struct has no field for it: encoding writes `0` and decoding
-/// refuses anything else.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum JobRuntime {
+    /// One sandbox under one warden.
     #[default]
     Rvisor = 0,
+    /// A plain process the worker supervises directly, with no isolation: for the fleet
+    /// operator's own services only. The API admits it for the admin key alone. Its spec blob
+    /// is a cold-boot spec whose image is a data blob holding the executable. It has no
+    /// snapshot, so it never names a manifest and is never resumed.
+    Bare = 1,
 }
 
 impl JobRuntime {
     pub const fn from_u8(value: u8) -> Result<Self, WireError> {
         match value {
             0 => Ok(Self::Rvisor),
+            1 => Ok(Self::Bare),
             _ => Err(WireError::InvalidDiscriminant {
                 field: "create_record.runtime",
                 value: value as u64,
             }),
+        }
+    }
+
+    /// Text form used by the HTTP API, the SDK and the CLI.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rvisor => "rvisor",
+            Self::Bare => "bare",
         }
     }
 }
@@ -251,13 +261,14 @@ impl AffinityHint {
 /// - `116..120`: `policy_id: u32`
 /// - `120..136`: `affinity_hint: [u8; 16]` ([`AffinityHint`])
 /// - `136..146`: `job_id: [u8; 10]` (zero for Create; existing target ID for Resume)
-/// - `146..147`: `runtime: u8` ([`JobRuntime`]; only `0` today, so the struct has no field for it)
+/// - `146..147`: `runtime: u8` ([`JobRuntime`])
 /// - `147..192`: `reserved: [u8; 45]` (must be zero)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct JobCreateRequest {
     pub record_version: u16,
     pub blob_tag: BlobTag,
     pub kind: JobKind,
+    pub runtime: JobRuntime,
     pub shape_class: ShapeClassId,
     pub tenant_id: TenantId,
     pub request_id: RequestId,
@@ -296,6 +307,7 @@ impl JobCreateRequest {
             }
             _ => {}
         }
+        validate_runtime(self.runtime, self.flags.mode(), &self.manifest_digest)?;
 
         let mut buf = [0u8; Self::WIRE_LEN];
         buf[0..2].copy_from_slice(&self.record_version.to_le_bytes());
@@ -313,7 +325,7 @@ impl JobCreateRequest {
         buf[116..120].copy_from_slice(&self.policy_id.to_le_bytes());
         buf[120..136].copy_from_slice(&self.affinity_hint.to_le_bytes());
         buf[136..146].copy_from_slice(&self.job_id.to_le_bytes());
-        buf[146] = JobRuntime::Rvisor as u8;
+        buf[146] = self.runtime as u8;
         // buf[147..192] stays zeroed.
         Ok(buf)
     }
@@ -332,8 +344,7 @@ impl JobCreateRequest {
         }
         let blob_tag = BlobTag(bytes[2]);
         let kind = JobKind::from_u8(bytes[3])?;
-        // Stops compiling when a second runtime exists, which is when the struct needs the field.
-        let JobRuntime::Rvisor = JobRuntime::from_u8(bytes[146])?;
+        let runtime = JobRuntime::from_u8(bytes[146])?;
         if bytes[147..192].iter().any(|&b| b != 0) {
             return Err(WireError::NonZeroReserved("create_record.reserved"));
         }
@@ -359,11 +370,13 @@ impl JobCreateRequest {
             }
             _ => {}
         }
+        validate_runtime(runtime, flags.mode(), &manifest_digest)?;
 
         Ok(Self {
             record_version,
             blob_tag,
             kind,
+            runtime,
             shape_class: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
             tenant_id: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
             request_id: bytes[16..32].try_into().unwrap(),
@@ -377,6 +390,23 @@ impl JobCreateRequest {
             affinity_hint: AffinityHint::from_le_bytes(bytes[120..136].try_into().unwrap()),
             job_id,
         })
+    }
+}
+
+fn validate_runtime(
+    runtime: JobRuntime,
+    mode: CreateMode,
+    manifest_digest: &Digest,
+) -> Result<(), WireError> {
+    match runtime {
+        JobRuntime::Rvisor => Ok(()),
+        JobRuntime::Bare if mode == CreateMode::Resume => Err(WireError::InvalidField(
+            "a bare job has no snapshot and cannot be resumed",
+        )),
+        JobRuntime::Bare if *manifest_digest != [0u8; 32] => Err(WireError::InvalidField(
+            "a bare job starts from a spec blob, never a manifest",
+        )),
+        JobRuntime::Bare => Ok(()),
     }
 }
 

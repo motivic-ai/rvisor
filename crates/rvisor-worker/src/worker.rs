@@ -6,6 +6,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
+use std::env;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -26,6 +27,7 @@ use rvisor_protocol::{
     TerminateResponse, TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
 };
 
+use crate::bare;
 use crate::cli::WorkerConfig;
 use crate::exposure::{
     ExposureConfig, ExposureTracker, LocalSnapshotBackend, SnapshotBackend, SnapshotTask,
@@ -670,6 +672,7 @@ impl WorkerShared {
                 // Remove per-sandbox files ONLY after the worker journal has durably
                 // captured the ExitRecord in `exit_outbox`.
                 let _ = fs::remove_file(socket_path);
+                let _ = fs::remove_dir_all(bare::job_dir(exit_journal_path));
                 let _ = fs::remove_file(exit_journal_path);
             }
             Err(err) => {
@@ -808,12 +811,12 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                 used_cpu_millis = used_cpu_millis.saturating_add(active.limits.cpu_millis);
                 used_memory_mib = used_memory_mib.saturating_add(active.limits.memory_mib);
                 let initial_bytes = u64::from(active.limits.memory_mib).saturating_mul(1024 * 1024);
-                exposure.register_job(
-                    active.job_id,
-                    initial_bytes,
-                    PreemptionOutcome::Move,
-                    Instant::now(),
-                );
+                let outcome = if bare::job_dir(&active.exit_journal_path).is_dir() {
+                    PreemptionOutcome::Terminate
+                } else {
+                    PreemptionOutcome::Move
+                };
+                exposure.register_job(active.job_id, initial_bytes, outcome, Instant::now());
                 let endpoint = active.control_socket_path.to_string_lossy().into_owned();
                 request_index.insert(
                     (active.request_id, active.attempt),
@@ -1004,6 +1007,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         for (sock, ej) in consumed_exit_journals {
             let _ = fs::remove_file(sock);
             if let Some(ej_path) = ej {
+                let _ = fs::remove_dir_all(bare::job_dir(&ej_path));
                 let _ = fs::remove_file(ej_path);
             }
         }
@@ -1738,6 +1742,13 @@ fn admit_fresh_item(
     let leader_term_advanced = leader_term > prev_leader_term;
 
     let initial_exposure_bytes = u64::from(item.limits.memory_mib).saturating_mul(1024 * 1024);
+    let bare = matches!(item.source, SpawnSource::Bare { .. });
+    let bare_bin = if bare { env::current_exe().ok() } else { None };
+    let outcome = if bare {
+        PreemptionOutcome::Terminate
+    } else {
+        PreemptionOutcome::Move
+    };
 
     // Enforce the exact same `<= now_ms` cutoff used by `prune_expired_entries`
     // and `handle_cancel_request`: once a request's deadline has passed, its
@@ -1750,14 +1761,12 @@ fn admit_fresh_item(
         Some(RefusalReason::Draining)
     } else if let Err(reason) = spec_validation {
         Some(reason)
-    } else if !matches!(item.source, SpawnSource::ColdBoot { .. }) {
+    } else if matches!(item.source, SpawnSource::Manifest { .. }) || (bare && bare_bin.is_none()) {
         Some(RefusalReason::UnsupportedBuild)
     } else if state.sandboxes.contains_key(&item.job_id) {
         Some(RefusalReason::InvalidSpec)
     } else if !state.can_fit(item.limits)
-        || !state
-            .exposure
-            .can_admit(initial_exposure_bytes, PreemptionOutcome::Move)
+        || !state.exposure.can_admit(initial_exposure_bytes, outcome)
     {
         Some(RefusalReason::NoCapacity)
     } else {
@@ -1775,11 +1784,16 @@ fn admit_fresh_item(
         return Ok(ItemAdmission::Refuse(reason));
     }
 
-    let SpawnSource::ColdBoot { spec: spec_blob } = item.source else {
-        unreachable!("checked above");
+    let spec_blob = match item.source {
+        SpawnSource::ColdBoot { spec } | SpawnSource::Bare { spec } => spec,
+        SpawnSource::Manifest { .. } => unreachable!("refused above"),
     };
 
-    let prestarted = shared.pool.try_acquire();
+    let prestarted = if bare {
+        None
+    } else {
+        shared.pool.try_acquire()
+    };
     let (socket_path, exit_journal_path) = if let Some(ref pre) = prestarted {
         (
             pre.socket_path().to_path_buf(),
@@ -1835,12 +1849,10 @@ fn admit_fresh_item(
     // Placement is durably admitted and accounted locally: advance per-shard
     // placement watermark and register initial exposure bytes.
     state.watermarks.record_applied(item.job_id);
-    state.exposure.register_job(
-        item.job_id,
-        initial_exposure_bytes,
-        PreemptionOutcome::Move,
-        now,
-    );
+    state
+        .exposure
+        .register_job(item.job_id, initial_exposure_bytes, outcome, now);
+    let bare_job_dir = bare.then(|| bare::job_dir(&exit_journal_path));
 
     Ok(ItemAdmission::Launch(Box::new(FreshLaunchSpec {
         item,
@@ -1851,7 +1863,8 @@ fn admit_fresh_item(
         warden_protocol_version: shared.negotiated_protocol_version,
         socket_path,
         exit_journal_path,
-        warden_bin: shared.warden_bin.clone(),
+        warden_bin: bare_bin.unwrap_or_else(|| shared.warden_bin.clone()),
+        bare_job_dir,
         blob_dir: shared.blob_dir.clone(),
         correlation_id,
         reply_writer: Arc::clone(writer),

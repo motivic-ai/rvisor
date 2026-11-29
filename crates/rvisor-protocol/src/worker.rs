@@ -131,6 +131,9 @@ pub enum SpawnSource {
     Manifest { manifest: BlobId, spec: BlobId },
     /// Cold-boot from a spec index blob (the spec itself names the image blob; used in G1 and template builds).
     ColdBoot { spec: BlobId },
+    /// Run a [`crate::JobRuntime::Bare`] job: the spec index blob is a cold-boot spec whose image
+    /// is a data blob holding the executable, started directly by the worker with no warden.
+    Bare { spec: BlobId },
 }
 
 /// Resource limits for a spawned job.
@@ -598,6 +601,10 @@ impl WorkerMessage {
                             payload.push(1);
                             payload.extend_from_slice(&spec.to_bytes());
                         }
+                        SpawnSource::Bare { spec } => {
+                            payload.push(2);
+                            payload.extend_from_slice(&spec.to_bytes());
+                        }
                     }
                     payload.push(item.mode as u8);
                     put_u32(&mut payload, item.limits.cpu_millis);
@@ -891,6 +898,10 @@ impl WorkerMessage {
                         1 => {
                             let spec = BlobId::from_bytes(cur.get_array::<33>()?);
                             SpawnSource::ColdBoot { spec }
+                        }
+                        2 => {
+                            let spec = BlobId::from_bytes(cur.get_array::<33>()?);
+                            SpawnSource::Bare { spec }
                         }
                         v => {
                             return Err(WireError::InvalidDiscriminant {
