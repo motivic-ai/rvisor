@@ -57,7 +57,7 @@ fn pattern(len: usize) -> Vec<u8> {
 }
 
 /// Write a host rootfs tree (with executable `extra` files, `/etc/link -> greeting`,
-/// `/etc/hard` hardlinked to `/etc/greeting`, `/bin/sh -> busybox` and `/bin/cat -> busybox`) and ingest it
+/// `/etc/hard` hardlinked to `/etc/greeting`, and `/bin/{sh,cat,sleep} -> busybox`) and ingest it
 /// into a fresh `LocalDirStore` with image working dir `working_dir`.
 fn ingest_tree(
     tmp: &TempDir,
@@ -76,6 +76,7 @@ fn ingest_tree(
     fs::hard_link(root.join("etc/greeting"), root.join("etc/hard")).unwrap();
     symlink("busybox", root.join("bin/sh")).unwrap();
     symlink("busybox", root.join("bin/cat")).unwrap();
+    symlink("busybox", root.join("bin/sleep")).unwrap();
     for (path, bytes) in extra {
         fs::write(root.join(path), bytes).unwrap();
         fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o755)).unwrap();
@@ -650,6 +651,30 @@ mod live {
         assert_eq!(done.live_frames_after_teardown, 0);
     }
 
+    /// The guest maps files of the image (`MAP_PRIVATE`, read-only) and reads them through
+    /// the mapping: a small file and all 16 MiB of `/data/big`, with the file closed.
+    #[test]
+    fn guest_mmaps_files_from_rvim_root() {
+        let tmp = TempDir::new("mmap");
+        let (store, source) = image_with_cat(&tmp, "");
+        let argv = ["/bin/busybox", "--mmap", "/etc/greeting", "/data/big"]
+            .map(String::from)
+            .to_vec();
+        let boot = resolve_image_boot(&store, &source.reader().image_id(), argv, &[]).unwrap();
+
+        let console = Console::capture();
+        let mut sandbox = RunningSandbox::launch_native(boot).expect("launch");
+        let done = sandbox
+            .recv_completion_timeout(GUEST_TIMEOUT)
+            .expect("guest finished");
+
+        let out = console.bytes();
+        assert_eq!(done.result.ok(), Some(TaskExit::GroupExited(0)));
+        assert_eq!(out.len(), GREETING.len() + BIG_LEN);
+        assert!(out == [GREETING, &pattern(BIG_LEN)].concat());
+        assert_eq!(done.live_frames_after_teardown, 0);
+    }
+
     /// The static musl busybox from `cargo xtask fixtures`, or `None` (test skipped) when it
     /// has not been built; under `CI` a missing fixture fails (as `m2_busybox_acceptance`).
     fn busybox() -> Option<Vec<u8>> {
@@ -680,19 +705,16 @@ mod live {
         }
     }
 
-    /// Real busybox from the image: `/bin/sh -> busybox` in working dir `/etc`; `sh` forks
-    /// and execs `/bin/cat -> busybox` from the image, which reads a relative path and a
-    /// symlink.
+    /// Real busybox from the image: `/bin/sh -> busybox` in working dir `/etc`; `sh` finds
+    /// `sleep` and `cat` through `PATH`, forks and execs them from the image; `cat` reads a
+    /// relative path and a symlink, and its stderr follows a `2>&1` to the console.
     #[test]
     fn busybox_sh_from_rvim_root() {
         let Some(busybox) = busybox() else { return };
         let tmp = TempDir::new("busybox");
         let (store, source) = ingest_tree(&tmp, &[("bin/busybox", &busybox)], "/etc");
-        // `/bin/cat` by path: a bare `cat` exits 127 until the stat syscalls PATH search
-        // needs are handled.
-        let argv = ["sh", "-c", "sleep 1; /bin/cat greeting /etc/link; echo ok"]
-            .map(String::from)
-            .to_vec();
+        let script = "sleep 1 && cat greeting /etc/link && cat missing 2>&1 || echo ok";
+        let argv = ["sh", "-c", script].map(String::from).to_vec();
         let env = ["PATH=/bin".to_owned()];
         let boot = resolve_image_boot(&store, &source.reader().image_id(), argv, &env).unwrap();
 
@@ -709,7 +731,12 @@ mod live {
             "stdout={out:?}"
         );
         let greeting = String::from_utf8_lossy(GREETING);
-        assert_eq!(out, format!("{greeting}{greeting}ok\n"));
+        assert_eq!(
+            out,
+            format!(
+                "{greeting}{greeting}cat: can't open 'missing': No such file or directory\nok\n"
+            )
+        );
         assert_eq!(done.live_frames_after_teardown, 0);
     }
 
