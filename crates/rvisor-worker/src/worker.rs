@@ -3824,6 +3824,7 @@ mod tests {
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
+            tenant_id: 1,
         };
         let mut guard = shared.state.lock().unwrap();
         let resolved = check_locked_fence_or_existing(

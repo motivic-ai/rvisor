@@ -217,6 +217,7 @@ fn worker_and_warden_messages_roundtrip() {
                         memory_mib: 256,
                     },
                     deadline_unix_ms: 1_900_000_000_000,
+                    tenant_id: 7,
                 },
                 SpawnItem {
                     request_id: [2; 16],
@@ -233,6 +234,7 @@ fn worker_and_warden_messages_roundtrip() {
                         memory_mib: 1024,
                     },
                     deadline_unix_ms: 1_900_000_000_000,
+                    tenant_id: u64::MAX - 1,
                 },
             ],
         }),

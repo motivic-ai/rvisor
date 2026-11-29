@@ -3,7 +3,7 @@
 
 use crate::ids::{
     Attempt, BlobId, Digest, JobId, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, ShardId,
-    WorkerId,
+    TenantId, WorkerId,
 };
 use crate::records::ExitRecord;
 use crate::{
@@ -151,6 +151,8 @@ pub struct SpawnItem {
     pub mode: SpawnMode,
     pub limits: JobLimits,
     pub deadline_unix_ms: u64,
+    /// Tenant that owns the job, from its create record.
+    pub tenant_id: TenantId,
 }
 
 /// Batched spawn push from a shard leader to a worker.
@@ -603,6 +605,7 @@ impl WorkerMessage {
                     put_u32(&mut payload, item.limits.cpu_millis);
                     put_u32(&mut payload, item.limits.memory_mib);
                     put_u64(&mut payload, item.deadline_unix_ms);
+                    put_u64(&mut payload, item.tenant_id);
                 }
                 Self::MSG_SPAWN_BATCH
             }
@@ -914,6 +917,7 @@ impl WorkerMessage {
                         memory_mib: cur.get_u32()?,
                     };
                     let deadline_unix_ms = cur.get_u64()?;
+                    let tenant_id = cur.get_u64()?;
                     items.push(SpawnItem {
                         request_id,
                         job_id,
@@ -923,6 +927,7 @@ impl WorkerMessage {
                         mode,
                         limits,
                         deadline_unix_ms,
+                        tenant_id,
                     });
                 }
                 Self::SpawnBatch(SpawnBatch {

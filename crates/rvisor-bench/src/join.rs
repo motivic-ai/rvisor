@@ -544,6 +544,7 @@ fn run_mock_join_cp(listener: TcpListener, stop: &AtomicBool) -> Result<LiveJoin
                 memory_mib: 128,
             },
             deadline_unix_ms: 0,
+            tenant_id: 1,
         }],
     });
     let spawn_frame = spawn

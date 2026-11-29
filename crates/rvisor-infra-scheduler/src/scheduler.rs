@@ -3302,6 +3302,7 @@ pub fn build_spawn_item(
             memory_mib: req.memory_mib,
         },
         deadline_unix_ms: req.deadline_unix_ms,
+        tenant_id: req.tenant_id,
     })
 }
 
@@ -3376,6 +3377,7 @@ mod tests {
         )
         .expect("JobKind::Sandbox should build SpawnItem");
         assert_eq!(item.job_id, JobId::new(0, 1));
+        assert_eq!(item.tenant_id, sandbox_req.tenant_id);
 
         let build_req = sample_create_request(JobKind::ImageBuild);
         let build_err =
