@@ -539,6 +539,11 @@ impl RunningSandbox {
         let envp_slices: Vec<&[u8]> = boot.envp.iter().map(Vec::as_slice).collect();
         let mut elf_spec = ElfLoadSpec::new(&argv_slices, &envp_slices);
         elf_spec.execfn = Some(&boot.execfn);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let guest = rvisor_kernel_platform::host_cpu_features().guest_view();
+            (elf_spec.hwcap, elf_spec.hwcap2) = (guest.hwcap, guest.hwcap2);
+        }
         if let Some(h) = try_host() {
             let mut random = [0u8; 16];
             if h.fill_random(&mut random).is_ok() {
