@@ -10,5 +10,12 @@ readme.workspace = true
 [dependencies]
 rvisor-kernel-core = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = { workspace = true }
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "spike1"
+harness = false
