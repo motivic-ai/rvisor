@@ -37,9 +37,16 @@ fn main() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("workspace root");
     let wardens: Vec<PathBuf> = match std::env::var("RVISOR_WARDEN_BIN") {
-        Ok(list) => list.split(':').map(|p| root.join(p)).collect(),
+        Ok(list) => list
+            .split(':')
+            .filter(|p| !p.is_empty())
+            .map(|p| root.join(p))
+            .collect(),
         Err(_) => {
             let target =
                 std::env::var_os("CARGO_TARGET_DIR").map_or(root.join("target"), PathBuf::from);

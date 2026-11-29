@@ -397,8 +397,9 @@ git checkout c468eec && cargo build --release -p rvisor-warden && cp target/rele
 git checkout b99f4a85 && cargo build --release -p rvisor-warden && cp target/release/rvisor-warden target/pacbench/rvisor-warden-guestview
 git checkout d25766f7 && RVISOR_WARDEN_BIN=$PWD/target/pacbench/rvisor-warden-main:$PWD/target/pacbench/rvisor-warden-guestview \
   cargo bench -p rvisor-kernel-platform --bench cpu_features
-# trap_cost: keys on = f391615a, keys off = d25766f7; the bench binaries copied out and run alternately
-for i in 1 2 3 4 5; do for b in keys_on keys_off; do target/pacbench/trap_cost_$b; done; done
+git checkout f391615a && cargo bench -p rvisor-kernel-platform --bench trap_cost --no-run 2>&1 | grep -o 'target/[^)]*trap_cost-[0-9a-f]*' | tail -1 | xargs -I{} cp {} target/pacbench/trap_cost_keys_on
+git checkout d25766f7 && cargo bench -p rvisor-kernel-platform --bench trap_cost --no-run 2>&1 | grep -o 'target/[^)]*trap_cost-[0-9a-f]*' | tail -1 | xargs -I{} cp {} target/pacbench/trap_cost_keys_off
+for i in 1 2 3 4 5; do for b in keys_on keys_off; do echo "=== RUN $i $b ==="; target/pacbench/trap_cost_$b; done; done
 ```
 
 The first `cpu_features` attempt used relative paths in `RVISOR_WARDEN_BIN` and failed (`target/pacbench/rvisor-warden-main missing`): cargo runs a bench from its package directory. The bench now resolves relative entries against the workspace root.
@@ -406,7 +407,7 @@ The first `cpu_features` attempt used relative paths in `RVISOR_WARDEN_BIN` and 
 ### What it settles
 
 1. **SVE at a 256-bit vector length, both backends** (`arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload`, 3/3 passed with `RVISOR_REQUIRE_SVE=1`). `SeccompTrapPlatform`: across a fault `z0` 32/32 bytes and `p1` 32/32 kept; after an FP reload `z0` 16/32 (FPSIMD only) and `p1` 0/32. `PtracePlatform`: 16/32 and 0/32 after the fault and after the reload. That is what the test expects and what the design note says, now with Z above 128 bits shown as well as P. Policy unchanged: SVE is not offered.
-2. **What the bits buy, and what hiding SVE costs `memcpy`.** Five interleaved runs, median (min-max):
+2. **What the bits buy, and what hiding SVE costs `memcpy`.** Five interleaved runs, median (min-max); the "with"/"without" columns are from the native process. The guest is built with `-O2 -static` (GCC's default `-moutline-atomics`) and the bench runs in cargo's `bench` profile:
 
 | row | with the bit | without | native selects | warden on main (`AT_HWCAP = 0`) | warden with the guest view |
 |---|---|---|---|---|---|
@@ -415,15 +416,8 @@ The first `cpu_features` attempt used relative paths in `RVISOR_WARDEN_BIN` and 
 | SHA-256, 64 KiB | 0.977 ns/B (0.977-0.988) | 7.680 (7.670-7.684) | `sha256h` | C | `sha256h` |
 | glibc `memcpy`, 64 KiB | 0.014 ns/B native in all five runs | | | 0.016 in all five | 0.016 in all five |
 
-   The guest view gives a stock guest CRC32C 56x and SHA-256 7.9x faster here than today's zero; uncontended LSE atomics gain only 8% on this core (2x on the M3 Pro). Under either warden each routine costs what it costs natively. Natively the guest's auxv shows SVE (`AT_HWCAP=0xcfffffff`) and `memcpy` runs at 0.014 ns/B; under both wardens, which hide SVE, at 0.016 ns/B. So 2 ps/B (14% at 64 KiB) is the most that hiding SVE costs glibc's `memcpy` there. Whether glibc picked an SVE routine natively was not checked, and part of the gap may be the guest's memory backing rather than the routine. Policy unchanged: the gap is small next to what saving SVE state would take.
-3. **Guest pointer-authentication keys off, on an idle machine.** `SeccompTrapPlatform` p50, median (min-max), keys on / keys off:
-
-| | syscall trap | 4 KiB page-fault round trip |
-|---|---|---|
-| `spin_ns = 50us` (default) | 2.33 (2.31-2.42) / 2.46 (2.42-2.53) us | 8.47 (8.36-8.54) / 11.04 (10.96-11.18) us |
-| `spin_ns = 0` | 9.68 (9.65-9.85) / 9.86 (9.80-9.89) us | 23.67 (23.48-23.75) / 25.73 (25.46-25.95) us |
-
-   Keys off cost 0.13 us per syscall trap (+6%) and 2.6 us per page-fault round trip (+30%) at the default spin; the syscall spreads touch only at 2.42 us and the fault spreads do not overlap. On the loaded M3 Pro it was one 41.7 ns tick. `PtracePlatform` moved more between runs than between builds (syscall p50 25.9-37.1 us on, 25.8-35.4 us off). Where the time goes was not measured: Linux rewrites the key-enable bits of `SCTLR_EL1` when it enters and leaves a thread whose setting differs from its own, and in a virtual machine that write may be expensive. Policy unchanged, because keys on would break every restore of a PAC-built guest into another process. The cost is now known, though, and one cheaper variant is worth measuring: keys off only on the stub's vCPU thread, leaving them on in systrap's MM thread 0, which runs no guest code and makes the `mmap` of each fault's `map`.
+   The guest view gives a stock guest CRC32C 56x and SHA-256 7.9x faster here than today's zero; uncontended LSE atomics gain only 8% on this core (2x on the M3 Pro). Under either warden each routine costs what it costs natively. Natively the guest's auxv shows SVE, `CPUID` and PAC (`AT_HWCAP=0xcfffffff`) and `memcpy` prints 0.014 ns/B; under both wardens, which hide them, 0.016 ns/B, in every run. At the bench's three-decimal resolution that is a gap of 1 to 3 ps/B. It bounds what hiding those bits costs glibc's `memcpy` there; whether glibc picked an SVE routine natively was not checked, and part of the gap may be the guest's memory backing rather than the routine. Policy unchanged: the gap is small next to what saving SVE state would take.
+3. **Guest pointer-authentication keys off: not measured by this run.** The two `trap_cost` builds differ by more than the keys. `trap_cost_keys_on` is `f391615a`; `trap_cost_keys_off` is `d25766f7`, the #453 branch after a merge of `main`, so it also carries #322 (concurrent vCPUs and the MM-reply datagram) and everything else merged between the two. The MM rows show it: `SeccompTrapPlatform` (`spin_ns = 50us`) `map` p50 4.76-5.06 us against 7.34-7.60 us, `protect` 0.94-1.05 against 3.07-3.25 us, `unmap` 1.31-1.42 against 3.50-3.62 us. That is about 2.5 us more per MM call, which matches the 2.57 us difference in the page-fault round trip (8.47 against 11.04 us median) and is not what turning keys off would explain. The syscall-trap difference (2.33 against 2.46 us) cannot be split between the keys and the other changes either. The request that named these two commits was wrong; a clean A/B, two builds of one `main` commit that differ only in the two `PR_PAC_SET_ENABLED_KEYS` blocks, is asked for separately. Until then the only measurement of the keys is the M3 Pro's above: about one 41.7 ns tick per trap.
 
 ### Raw output
 
