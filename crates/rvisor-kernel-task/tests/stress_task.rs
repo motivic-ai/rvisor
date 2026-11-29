@@ -22,8 +22,9 @@ use rvisor_kernel_table::{
     DeferredList, GlobalLock, Handle, OwnershipState, Plain, QuiescenceDomain,
 };
 use rvisor_kernel_task::{
-    ClockId, DefaultSignalAction, DeferredAction, SignalDisposition, TaskFpState, TaskGeneralRegs,
-    TaskHandleSet, TaskTables, WAIT_FLAG_EXCLUSIVE, WaitKind, WaitResult, WakeKind,
+    ClockId, DefaultSignalAction, DeferredAction, SignalDisposition, StopTheWorldCoordinator,
+    TaskFpState, TaskGeneralRegs, TaskHandleSet, TaskTables, WAIT_FLAG_EXCLUSIVE, WaitKind,
+    WaitResult, WakeKind,
 };
 
 /// Multi-threaded group signal delivery: when two threads in one thread group
@@ -359,25 +360,33 @@ fn stress_stop_the_world_vs_interruptible_short_and_wait_queues() {
         let _ = p_tasks.wake_task(short_h);
     });
 
-    // Drive 10 full stop-the-world snapshot safe-point rounds!
+    // Drive 10 full two-phase stop-the-world snapshot safe-point rounds!
+    // Phase 1 stops w1 (Interruptible) and w2 (after completing its Short wait)
+    // while `pager` keeps running to complete any in-flight `WaitKind::Short`
+    // wait; Phase 2 then parks `pager` cleanly with zero inversion deadlock.
+    let stw = StopTheWorldCoordinator::new();
     for _ in 0..10 {
         thread::sleep(Duration::from_millis(5));
-        tasks.request_stop_all();
-        assert!(
-            tasks.wait_all_parked(Some(&coord_thread), Duration::from_secs(2)),
-            "all workers (including Short after completion) must park cleanly"
-        );
+        let guard = stw
+            .stop_the_world_with_caller(
+                &tasks,
+                &domain,
+                Some(&coord_thread),
+                Duration::from_secs(2),
+                |_| {},
+            )
+            .expect("all workers (including Short after completion) and pager must park cleanly");
         // Verify both tasks are Parked and claimable during the stop!
         assert_eq!(
             tasks.ownership_state(t_int.task),
             Some(OwnershipState::Parked)
         );
         assert_eq!(tasks.ownership_state(short_h), Some(OwnershipState::Parked));
-        let c1 = tasks.try_claim_task(t_int.task).unwrap();
-        let c2 = tasks.try_claim_task(short_h).unwrap();
+        let c1 = guard.claim_task(t_int.task).unwrap();
+        let c2 = guard.claim_task(short_h).unwrap();
         drop(c1);
         drop(c2);
-        tasks.unpark_all();
+        guard.resume();
     }
 
     stop_all_done.store(true, Ordering::Release);

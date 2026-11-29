@@ -1,5 +1,53 @@
 #![forbid(unsafe_code)]
 
-//! Per-sandbox warden binary.
-//!
-//! Step 0 workspace stub.
+//! Per-sandbox `rvisor-warden` runtime, CLI, cold-boot spec/image resolver,
+//! control-socket lifecycle manager, and direct `--run` execution mode (Package R8).
+
+pub mod cli;
+pub mod control;
+pub mod direct;
+pub mod error;
+pub mod image;
+pub mod runtime;
+
+use crate::cli::{WardenCommand, parse_args, usage_text, version_text, wire_version_text};
+
+/// Entry point invoked by `src/main.rs`. Returns the process exit status code.
+pub fn main_entry() -> i32 {
+    let cmd = match parse_args(std::env::args_os().skip(1)) {
+        Ok(cmd) => cmd,
+        Err(msg) => {
+            eprintln!("rvisor-warden: {msg}\n\n{}", usage_text());
+            return 2;
+        }
+    };
+
+    match cmd {
+        WardenCommand::Help => {
+            print!("{}", usage_text());
+            0
+        }
+        WardenCommand::Version => {
+            println!("{}", version_text());
+            0
+        }
+        WardenCommand::WireVersion => {
+            println!("{}", wire_version_text());
+            0
+        }
+        WardenCommand::ControlSocket(args) => match control::run_control_socket(&args) {
+            Ok(_) => 0,
+            Err(err) => {
+                eprintln!("rvisor-warden: {err}");
+                1
+            }
+        },
+        WardenCommand::DirectRun(args) => match direct::run_direct(&args) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("rvisor-warden: {err}");
+                1
+            }
+        },
+    }
+}

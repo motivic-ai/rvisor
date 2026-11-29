@@ -23,7 +23,7 @@ pub use host::LinuxHost;
 pub use ptrace::PtracePlatform;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use kvm::KvmPlatform;
+pub use kvm::{KvmPageTableStats, KvmPlatform};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use systrap::SeccompTrapPlatform;
 
