@@ -466,7 +466,10 @@ where
 {
     let store = LocalDirStore::open(blob_dir)?;
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
-    launcher(boot, SandboxFsConfig::for_job(req.job_id))
+    // Seam: `ColdBootSpec::tty` (PR 409) goes here; the terminal is pumped to the
+    // warden's stdin/stdout, 24x80 until resized.
+    let tty = false;
+    launcher(boot, SandboxFsConfig::for_job(req.job_id).with_tty(tty))
 }
 
 /// Identity of the started sandbox, stamped on its [`ExitRecord`].

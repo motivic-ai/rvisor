@@ -96,6 +96,14 @@ impl SandboxFsConfig {
             ..Self::default()
         }
     }
+
+    /// With `tty`, guest fds 0/1/2 are a 24x80 terminal, as with `--tty`.
+    pub fn with_tty(self, tty: bool) -> Self {
+        Self {
+            tty: tty.then(TtySize::default),
+            ..self
+        }
+    }
 }
 
 const CONSOLE_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE);

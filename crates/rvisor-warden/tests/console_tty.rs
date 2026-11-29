@@ -470,6 +470,11 @@ fn tty_over_pipes_gives_a_24x80_terminal_and_eof_hangs_up() {
     assert!(sh.run("echo hi", "\n").contains("hi\r\n"), "{}", sh.all());
     assert!(sh.run("stty size", "\n").contains("24 80"), "{}", sh.all());
     assert!(sh.run("tty", "\n").contains("/dev/pts/0"), "{}", sh.all());
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        warden.child.try_wait().unwrap().is_none(),
+        "no hangup before EOF"
+    );
     sh.input = None;
     let status = warden.wait_exit(Duration::from_secs(10));
     assert_eq!(status.code(), Some(128 + 1), "SIGHUP ends the shell");
