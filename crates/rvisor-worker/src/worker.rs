@@ -17,8 +17,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
-    DrainResponse, ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JoinRequest, LeaderTerm,
+    AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus,
+    ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest, ConsoleReadResponse,
+    ConsoleStatus, DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JoinRequest, LeaderTerm,
     LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
     PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId,
     SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
@@ -27,6 +28,7 @@ use rvisor_protocol::{
 };
 
 use crate::cli::WorkerConfig;
+use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
 };
@@ -57,6 +59,9 @@ const EXIT_OUTBOX_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// `TerminateStatus::AlreadyExited` replies (entries still in `exit_outbox`
 /// are never evicted).
 const MAX_EXITED_SANDBOXES: usize = 4096;
+
+/// Output kept in total for exited jobs; the oldest consoles are dropped beyond it.
+const EXITED_CONSOLE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum UTF-8 byte length persisted for a startup-failure message in
 /// `completed_requests`.
@@ -121,6 +126,9 @@ enum RequestOutcome {
 struct ActiveSandboxEntry {
     record: ActiveSandboxRecord,
     control: Arc<SandboxControl>,
+    /// `None` for a warden re-attached after a worker restart: its pipes died with
+    /// the old worker process.
+    console: Option<Arc<Console>>,
 }
 
 type ExitOutboxKey = (JobId, Attempt, PlacementEpoch);
@@ -151,6 +159,9 @@ struct WorkerState {
     request_index: HashMap<(RequestId, Attempt), RequestOutcome>,
     exited_sandboxes: HashMap<JobId, PlacementEpoch>,
     exited_sandbox_order: VecDeque<JobId>,
+    exited_consoles: HashMap<JobId, (PlacementEpoch, Arc<Console>)>,
+    exited_console_order: VecDeque<JobId>,
+    exited_console_bytes: usize,
     exit_outbox: HashMap<ExitOutboxKey, ExitRecord>,
     watermarks: WatermarkTracker,
     exposure: ExposureTracker,
@@ -270,7 +281,68 @@ impl WorkerState {
                 self.exited_sandbox_order.push_back(oldest);
             } else {
                 self.exited_sandboxes.remove(&oldest);
+                self.drop_exited_console(oldest);
             }
+        }
+    }
+
+    /// Keep an exited job's output for as long as the job is remembered, within
+    /// [`EXITED_CONSOLE_BUDGET_BYTES`] across all exited jobs.
+    fn keep_exited_console(&mut self, job_id: JobId, epoch: PlacementEpoch, console: Arc<Console>) {
+        self.drop_exited_console(job_id);
+        self.exited_console_bytes += console.held_bytes();
+        self.exited_consoles.insert(job_id, (epoch, console));
+        self.exited_console_order.push_back(job_id);
+        while self.exited_console_bytes > EXITED_CONSOLE_BUDGET_BYTES
+            && self.exited_consoles.len() > 1
+            && let Some(oldest) = self.exited_console_order.pop_front()
+        {
+            if oldest == job_id {
+                self.exited_console_order.push_back(job_id);
+            } else {
+                self.drop_exited_console(oldest);
+            }
+        }
+        if self.exited_console_order.len() > 2 * MAX_EXITED_SANDBOXES {
+            let kept = &self.exited_consoles;
+            self.exited_console_order.retain(|j| kept.contains_key(j));
+        }
+    }
+
+    fn drop_exited_console(&mut self, job_id: JobId) {
+        if let Some((_, console)) = self.exited_consoles.remove(&job_id) {
+            self.exited_console_bytes -= console.held_bytes();
+        }
+    }
+
+    /// Check the fence a `TerminateRequest` passes, without advancing any term, and find
+    /// the console of `job_id` at `epoch`. Every mismatch is `NotFound`.
+    fn console_for(
+        &self,
+        leader_term: LeaderTerm,
+        lease_term: LeaseTerm,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+    ) -> Result<Arc<Console>, ConsoleStatus> {
+        if self.self_fenced
+            || lease_term != self.lease_term
+            || self.lease_expired(Instant::now())
+            || leader_term < self.highest_leader_term
+        {
+            return Err(ConsoleStatus::NotFound);
+        }
+        if let Some(entry) = self.sandboxes.get(&job_id) {
+            if entry.record.epoch != epoch {
+                return Err(ConsoleStatus::NotFound);
+            }
+            return entry.console.clone().ok_or(ConsoleStatus::NoConsole);
+        }
+        if self.exited_sandboxes.get(&job_id) != Some(&epoch) {
+            return Err(ConsoleStatus::NotFound);
+        }
+        match self.exited_consoles.get(&job_id) {
+            Some((e, console)) if *e == epoch => Ok(Arc::clone(console)),
+            _ => Err(ConsoleStatus::NoConsole),
         }
     }
 
@@ -371,6 +443,7 @@ pub struct WorkerShared {
     blob_dir: PathBuf,
     warden_bin: PathBuf,
     inherit_warden_stdout: bool,
+    consoles: Option<Arc<ConsoleHub>>,
     journal: JournalStore,
     negotiated_protocol_version: u16,
     telemetry_interval_ms: u32,
@@ -396,6 +469,17 @@ pub struct WorkerShared {
 }
 
 impl WorkerShared {
+    /// The console thread, absent when wardens inherit the worker's stdout.
+    pub(crate) fn consoles(&self) -> Option<&Arc<ConsoleHub>> {
+        self.consoles.as_ref()
+    }
+
+    fn finish_console(&self, console: Option<&Arc<Console>>, reason: ExitReason, code: i32) {
+        if let (Some(hub), Some(console)) = (&self.consoles, console) {
+            hub.finish(console, reason, code);
+        }
+    }
+
     /// Access the cross-swath TLS signer and GPU cleanup hooks owned by this worker.
     pub fn hooks(&self) -> &WorkerHooks {
         &self.hooks
@@ -573,10 +657,12 @@ impl WorkerShared {
         code: i32,
         message: String,
     ) {
-        {
+        let console = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut console = None;
             let effective_deadline = if let Some(entry) = state.sandboxes.remove(&job_id) {
                 state.release(entry.record.limits);
+                console = entry.console;
                 entry.record.deadline_unix_ms
             } else {
                 deadline_unix_ms
@@ -603,7 +689,9 @@ impl WorkerShared {
                     "rvisor-worker: failed to persist worker journal on startup failure: {err}"
                 );
             }
-        }
+            console
+        };
+        self.finish_console(console.as_ref(), ExitReason::Failed, code);
         let _ = self.hooks.tls_signer.revoke_job_keys(job_id);
         let _ = self
             .hooks
@@ -628,6 +716,16 @@ impl WorkerShared {
         socket_path: &Path,
         exit_journal_path: &Path,
     ) {
+        // The exit is reported only once the output is drained, so whoever sees the job
+        // exited can read all of it.
+        let console = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .sandboxes
+                .get(&record.job_id)
+                .and_then(|entry| entry.console.clone())
+        };
+        self.finish_console(console.as_ref(), record.reason, record.exit_code);
         crate::stage_trace::emit("exit_recorded", record.job_id);
         let persisted = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -652,6 +750,9 @@ impl WorkerShared {
             state.exposure.unregister_job(record.job_id);
             state.prune_expired_entries(now_ms);
             state.record_exited_sandbox(record.job_id, record.epoch);
+            if let Some(console) = console {
+                state.keep_exited_console(record.job_id, record.epoch, console);
+            }
             state
                 .exit_outbox
                 .insert((record.job_id, record.attempt, record.epoch), record);
@@ -832,6 +933,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                     ActiveSandboxEntry {
                         record: active,
                         control: Arc::clone(&reattached.control),
+                        console: None,
                     },
                 );
                 reattached_wardens.push(reattached);
@@ -997,6 +1099,9 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         request_index,
         exited_sandboxes,
         exited_sandbox_order,
+        exited_consoles: HashMap::new(),
+        exited_console_order: VecDeque::new(),
+        exited_console_bytes: 0,
         exit_outbox,
         watermarks,
         exposure,
@@ -1014,14 +1119,22 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     }
 
     // Start the pre-started idle warden pool strictly OFF the join critical path.
+    let consoles = if config.inherit_warden_stdout {
+        None
+    } else {
+        Some(ConsoleHub::start()?)
+    };
     let pool = if config.warden_pool_size > 0 && !initially_expired {
-        WardenPool::start(WardenPoolConfig {
-            target_size: config.warden_pool_size,
-            warden_bin: warden_bin.clone(),
-            blob_dir: config.blob_dir.clone(),
-            socket_dir: journal.dir().to_path_buf(),
-            inherit_stdout: config.inherit_warden_stdout,
-        })?
+        WardenPool::start_with_consoles(
+            WardenPoolConfig {
+                target_size: config.warden_pool_size,
+                warden_bin: warden_bin.clone(),
+                blob_dir: config.blob_dir.clone(),
+                socket_dir: journal.dir().to_path_buf(),
+                inherit_stdout: config.inherit_warden_stdout,
+            },
+            consoles.clone(),
+        )?
     } else {
         WardenPool::disabled()
     };
@@ -1054,6 +1167,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         blob_dir: config.blob_dir,
         warden_bin,
         inherit_warden_stdout: config.inherit_warden_stdout,
+        consoles,
         journal,
         negotiated_protocol_version,
         telemetry_interval_ms: join_resp.telemetry_interval_ms,
@@ -1261,6 +1375,9 @@ fn signal_shutdown(shared: &WorkerShared, cp_writer: &FrameWriter) {
     shared.lease_cv.notify_all();
     shared.warden_renew_cv.notify_all();
     cp_writer.shutdown();
+    if let Some(hub) = &shared.consoles {
+        hub.shutdown();
+    }
 }
 
 fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protocol_version: u16) {
@@ -1433,6 +1550,13 @@ fn run_connection_loop(
                 if !is_inbound_peer && shared.negotiated_protocol_version >= 2 {
                     handle_lease_renew_response(&shared, hdr.correlation_id, resp);
                 }
+            }
+            WorkerMessage::ConsoleAttachRequest(req) if is_inbound_peer => {
+                handle_console_attach(&shared, &writer, hdr.correlation_id, req, stream);
+                return Ok(());
+            }
+            WorkerMessage::ConsoleReadRequest(req) if is_inbound_peer => {
+                handle_console_read(&shared, &writer, hdr.correlation_id, req);
             }
             WorkerMessage::SnapshotRequest(req) => {
                 if writer.protocol_version() >= 2
@@ -1812,6 +1936,10 @@ fn admit_fresh_item(
         shared.negotiated_protocol_version,
     ));
     let key = (item.request_id, item.attempt);
+    let console = match &prestarted {
+        Some(pre) => pre.console(),
+        None => shared.consoles.as_ref().map(|_| Console::new()),
+    };
 
     let record = ActiveSandboxRecord {
         job_id: item.job_id,
@@ -1834,6 +1962,7 @@ fn admit_fresh_item(
         ActiveSandboxEntry {
             record,
             control: Arc::clone(&control),
+            console: console.clone(),
         },
     );
     state.request_index.insert(key, RequestOutcome::Starting);
@@ -1874,6 +2003,7 @@ fn admit_fresh_item(
         reply_writer: Arc::clone(writer),
         control,
         prestarted,
+        console,
     })))
 }
 
@@ -2022,6 +2152,76 @@ fn handle_terminate_request(
     });
     let _ = writer.send(&resp, correlation_id);
     Ok(())
+}
+
+/// Answer a console attach and, if accepted, give the connection to the console
+/// thread: from then on it carries console frames and this peer thread is done.
+fn handle_console_attach(
+    shared: &WorkerShared,
+    writer: &FrameWriter,
+    correlation_id: u64,
+    req: ConsoleAttachRequest,
+    stream: TcpStream,
+) {
+    let found = {
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.console_for(req.leader_term, req.lease_term, req.job_id, req.epoch)
+    };
+    let reserved = match (found, shared.consoles()) {
+        (Ok(console), Some(hub)) if hub.reserve(&console) => Ok((hub, console)),
+        (Ok(_), Some(_)) => Err(ConsoleStatus::Busy),
+        (Ok(_), None) => Err(ConsoleStatus::NoConsole),
+        (Err(status), _) => Err(status),
+    };
+    let reply = |status| {
+        writer.send(
+            &WorkerMessage::ConsoleAttachResponse(ConsoleAttachResponse {
+                job_id: req.job_id,
+                status,
+            }),
+            correlation_id,
+        )
+    };
+    match reserved {
+        Ok((hub, console)) => {
+            if reply(ConsoleStatus::Ok).is_ok() {
+                hub.attach(&console, stream, req.offset);
+            } else {
+                hub.release(&console);
+            }
+        }
+        Err(status) => {
+            let _ = reply(status);
+        }
+    }
+}
+
+fn handle_console_read(
+    shared: &WorkerShared,
+    writer: &FrameWriter,
+    correlation_id: u64,
+    req: ConsoleReadRequest,
+) {
+    let found = {
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.console_for(req.leader_term, req.lease_term, req.job_id, req.epoch)
+    };
+    let (status, offset, data) = match found {
+        Ok(console) => {
+            let (offset, data) = console.read(req.offset, (req.max_len as usize).min(RING_BYTES));
+            (ConsoleStatus::Ok, offset, data)
+        }
+        Err(status) => (status, 0, Vec::new()),
+    };
+    let _ = writer.send(
+        &WorkerMessage::ConsoleReadResponse(ConsoleReadResponse {
+            job_id: req.job_id,
+            status,
+            offset,
+            data,
+        }),
+        correlation_id,
+    );
 }
 
 fn handle_drain_request(
@@ -3114,6 +3314,9 @@ mod tests {
             request_index: HashMap::new(),
             exited_sandboxes: HashMap::new(),
             exited_sandbox_order: VecDeque::new(),
+            exited_consoles: HashMap::new(),
+            exited_console_order: VecDeque::new(),
+            exited_console_bytes: 0,
             exit_outbox: HashMap::new(),
             watermarks: WatermarkTracker::new(),
             exposure: ExposureTracker::new(ExposureConfig::from_worker_flags(false, 0, None, None)),
@@ -3262,6 +3465,7 @@ mod tests {
             blob_dir,
             warden_bin: PathBuf::from("/nonexistent/warden"),
             inherit_warden_stdout: false,
+            consoles: None,
             journal,
             negotiated_protocol_version: PROTOCOL_VERSION,
             telemetry_interval_ms: 1_000,
@@ -3346,6 +3550,7 @@ mod tests {
                     exit_journal_path: tmp.0.join("s.exit"),
                 },
                 control: Arc::clone(&control),
+                console: None,
             },
         );
         let initial_dirty = 64 * 1024 * 1024;
@@ -3452,6 +3657,7 @@ mod tests {
                     exit_journal_path: tmp.0.join("s.exit"),
                 },
                 control: Arc::clone(&control),
+                console: None,
             },
         );
         let hook = Arc::new(CountingHook(AtomicUsize::new(0)));
@@ -3540,6 +3746,7 @@ mod tests {
                         exit_journal_path: tmp.0.join("s.exit"),
                     },
                     control: Arc::clone(&control),
+                    console: None,
                 },
             );
             st.exposure
@@ -3724,6 +3931,7 @@ mod tests {
                         exit_journal_path: tmp.0.join("s.exit"),
                     },
                     control: Arc::clone(&control),
+                    console: None,
                 },
             );
             st.exposure.register_job(

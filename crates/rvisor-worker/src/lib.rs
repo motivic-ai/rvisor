@@ -16,6 +16,7 @@
 use rvisor_ring as _;
 
 pub mod cli;
+pub mod console;
 pub mod exposure;
 pub mod hooks;
 pub mod imds;

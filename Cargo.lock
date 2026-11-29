@@ -1346,7 +1346,10 @@ dependencies = [
 name = "rvisor-worker"
 version = "0.1.0"
 dependencies = [
+ "mio",
  "rvisor-blob",
+ "rvisor-infra-api",
+ "rvisor-infra-log",
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-control",
@@ -1354,6 +1357,7 @@ dependencies = [
  "rvisor-worker-data",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
+ "socket2",
 ]
 
 [[package]]

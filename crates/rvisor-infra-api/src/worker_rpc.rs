@@ -1,4 +1,5 @@
-//! Direct worker TCP RPC (`RVSP` frames) for `TerminateRequest` delivery.
+//! Direct worker TCP RPC (`RVSP` frames): `TerminateRequest` delivery and the console
+//! attach and read requests.
 //!
 //! On `POST /v1/sandboxes/<shard>:<sequence>/terminate`, `rvisor-infra-api`
 //! resolves the job's current placement and worker endpoint from the request log
@@ -12,7 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rvisor_protocol::{
-    FrameHeader, MAX_FRAME_PAYLOAD_LEN, TerminateRequest, TerminateResponse, WorkerMessage,
+    ConsoleAttachRequest, ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus, FrameHeader,
+    MAX_FRAME_PAYLOAD_LEN, TerminateRequest, TerminateResponse, WorkerMessage,
 };
 
 const INITIAL_FRAME_CAPACITY: usize = 256;
@@ -23,6 +25,9 @@ const READ_CHUNK_SIZE: usize = 4096;
 pub(crate) enum WorkerRpcError {
     Io(io::Error),
     Protocol(String),
+    /// The worker closed the connection before any byte of a reply. A worker that
+    /// predates the request's message tag does exactly this.
+    NoReply,
 }
 
 impl fmt::Display for WorkerRpcError {
@@ -30,6 +35,7 @@ impl fmt::Display for WorkerRpcError {
         match self {
             Self::Io(err) => write!(f, "worker transport error: {err}"),
             Self::Protocol(msg) => write!(f, "worker protocol error: {msg}"),
+            Self::NoReply => f.write_str("worker closed the connection without replying"),
         }
     }
 }
@@ -38,7 +44,7 @@ impl std::error::Error for WorkerRpcError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Protocol(_) => None,
+            Self::Protocol(_) | Self::NoReply => None,
         }
     }
 }
@@ -56,27 +62,7 @@ pub(crate) fn send_terminate_request(
     req: TerminateRequest,
     timeout: Duration,
 ) -> Result<TerminateResponse, WorkerRpcError> {
-    static CORR_ID: AtomicU64 = AtomicU64::new(1);
-    let correlation_id = CORR_ID.fetch_add(1, Ordering::Relaxed).max(1);
-
-    let mut stream = connect_with_timeout(listen_addr, timeout)?;
-    let _ = stream.set_nodelay(true);
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-
-    let frame = WorkerMessage::TerminateRequest(req)
-        .encode_frame(correlation_id)
-        .map_err(|e| WorkerRpcError::Protocol(format!("failed to encode TerminateRequest: {e}")))?;
-    write_all_retry(&mut stream, &frame)?;
-
-    let (hdr, msg) = read_worker_frame(&mut stream)?;
-    if hdr.correlation_id != correlation_id {
-        return Err(WorkerRpcError::Protocol(format!(
-            "correlation_id mismatch: expected {correlation_id}, got {}",
-            hdr.correlation_id
-        )));
-    }
-    match msg {
+    match call(listen_addr, &WorkerMessage::TerminateRequest(req), timeout)?.1 {
         WorkerMessage::TerminateResponse(resp) => {
             if resp.job_id != req.job_id {
                 return Err(WorkerRpcError::Protocol(format!(
@@ -90,6 +76,76 @@ pub(crate) fn send_terminate_request(
             "unexpected worker reply to TerminateRequest: {other:?}"
         ))),
     }
+}
+
+/// Ask the worker at `listen_addr` for a job's console stream. On
+/// [`ConsoleStatus::Ok`] the returned connection carries console frames both ways.
+pub(crate) fn open_console(
+    listen_addr: &str,
+    req: ConsoleAttachRequest,
+    timeout: Duration,
+) -> Result<(ConsoleStatus, TcpStream), WorkerRpcError> {
+    match call(listen_addr, &WorkerMessage::ConsoleAttachRequest(req), timeout)? {
+        (stream, WorkerMessage::ConsoleAttachResponse(resp)) if resp.job_id == req.job_id => {
+            Ok((resp.status, stream))
+        }
+        (_, other) => Err(WorkerRpcError::Protocol(format!(
+            "unexpected worker reply to ConsoleAttachRequest: {other:?}"
+        ))),
+    }
+}
+
+/// Read output the worker at `listen_addr` holds for a job.
+pub(crate) fn read_console(
+    listen_addr: &str,
+    req: ConsoleReadRequest,
+    timeout: Duration,
+) -> Result<ConsoleReadResponse, WorkerRpcError> {
+    match call(listen_addr, &WorkerMessage::ConsoleReadRequest(req), timeout)?.1 {
+        WorkerMessage::ConsoleReadResponse(resp) if resp.job_id == req.job_id => Ok(resp),
+        other => Err(WorkerRpcError::Protocol(format!(
+            "unexpected worker reply to ConsoleReadRequest: {other:?}"
+        ))),
+    }
+}
+
+/// One request and its correlated reply on a fresh connection, which is returned too.
+fn call(
+    listen_addr: &str,
+    msg: &WorkerMessage,
+    timeout: Duration,
+) -> Result<(TcpStream, WorkerMessage), WorkerRpcError> {
+    static CORR_ID: AtomicU64 = AtomicU64::new(1);
+    let correlation_id = CORR_ID.fetch_add(1, Ordering::Relaxed).max(1);
+
+    let mut stream = connect_with_timeout(listen_addr, timeout)?;
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let frame = msg
+        .encode_frame(correlation_id)
+        .map_err(|e| WorkerRpcError::Protocol(format!("failed to encode worker request: {e}")))?;
+    write_all_retry(&mut stream, &frame)?;
+
+    let mut first = [0u8; 1];
+    loop {
+        match stream.peek(&mut first) {
+            Ok(0) => return Err(WorkerRpcError::NoReply),
+            Ok(_) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => return Err(WorkerRpcError::NoReply),
+            Err(e) => return Err(WorkerRpcError::Io(e)),
+        }
+    }
+    let (hdr, reply) = read_worker_frame(&mut stream)?;
+    if hdr.correlation_id != correlation_id {
+        return Err(WorkerRpcError::Protocol(format!(
+            "correlation_id mismatch: expected {correlation_id}, got {}",
+            hdr.correlation_id
+        )));
+    }
+    Ok((stream, reply))
 }
 
 fn connect_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {

@@ -24,6 +24,7 @@ use rvisor_warden_control::{
     WardenStartFromManifest, WardenStatus, WardenTerminate,
 };
 
+use crate::console::{self, Console};
 use crate::journal::{ActiveSandboxRecord, now_unix_ms, read_exit_journal};
 use crate::pool::PrestartedWarden;
 use crate::stage_trace;
@@ -689,6 +690,8 @@ pub struct FreshLaunchSpec {
     pub control: Arc<SandboxControl>,
     /// Optional pre-started idle warden acquired from [`crate::pool::WardenPool`].
     pub prestarted: Option<PrestartedWarden>,
+    /// The job's console, already bound to the pipes of `prestarted` if there is one.
+    pub console: Option<Arc<Console>>,
 }
 
 /// Spawn a dedicated supervisor thread for a newly admitted sandbox.
@@ -826,12 +829,20 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             .arg(&spec.blob_dir)
             .arg("--exit-journal")
             .arg(&spec.exit_journal_path)
-            .stdin(Stdio::null())
-            .stdout(warden_stdout(spec.inherit_warden_stdout))
+            .stdin(console::warden_stdin(shared.consoles()))
+            .stdout(console::warden_stdout(
+                shared.consoles(),
+                spec.inherit_warden_stdout,
+            ))
             .stderr(Stdio::inherit())
             .spawn()
         {
-            Ok(c) => c,
+            Ok(mut c) => {
+                if let (Some(hub), Some(console)) = (shared.consoles(), &spec.console) {
+                    hub.adopt(&mut c, console);
+                }
+                c
+            }
             Err(err) => {
                 fail_startup(
                     &shared,
@@ -1099,14 +1110,6 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         reader,
         spec.control,
     );
-}
-
-pub(crate) fn warden_stdout(inherit: bool) -> Stdio {
-    if inherit {
-        Stdio::inherit()
-    } else {
-        Stdio::null()
-    }
 }
 
 fn connect_warden_socket(
