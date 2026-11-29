@@ -2696,12 +2696,12 @@ def gen_versions_rs(tags: List[str], extracted: Dict[str, Dict[str, Any]]) -> st
             "    }",
             "",
             "    pub(crate) const fn slots(&self) -> &'static [(u32, u16)] {",
-            "        span(&SLOTS, self.base, self.base + self.mask + 1)",
+            "        span(&SLOTS, (self.base, self.base + self.mask + 1))",
             "    }",
             "}",
             "",
             "/// `table[start..end]`, usable in a `const fn`.",
-            "const fn span<T>(table: &'static [T], start: u32, end: u32) -> &'static [T] {",
+            "pub(crate) const fn span<T>(table: &'static [T], (start, end): (u32, u32)) -> &'static [T] {",
             "    table.split_at(end as usize).0.split_at(start as usize).1",
             "}",
             "",
@@ -2886,8 +2886,7 @@ def gen_versions_rs(tags: List[str], extracted: Dict[str, Dict[str, Any]]) -> st
             "uvm": "uvm_specs",
         }[cat]
         lines.append(f"pub const fn {fn_slice}(profile: AbiProfile) -> &'static [{ty_name}] {{")
-        lines.append(f"    let (start, end) = profile_tables(profile).{cat};")
-        lines.append(f"    span(&{prefix}, start, end)")
+        lines.append(f"    span(&{prefix}, profile_tables(profile).{cat})")
         lines.extend(["}", ""])
 
     # Emit #[doc(hidden)] R620 compile-time match dispatchers so `examples/bench_abi_dispatch.rs`

@@ -56,12 +56,12 @@ impl StaticIndex {
     }
 
     pub(crate) const fn slots(&self) -> &'static [(u32, u16)] {
-        span(&SLOTS, self.base, self.base + self.mask + 1)
+        span(&SLOTS, (self.base, self.base + self.mask + 1))
     }
 }
 
 /// `table[start..end]`, usable in a `const fn`.
-const fn span<T>(table: &'static [T], start: u32, end: u32) -> &'static [T] {
+pub(crate) const fn span<T>(table: &'static [T], (start, end): (u32, u32)) -> &'static [T] {
     table.split_at(end as usize).0.split_at(start as usize).1
 }
 
@@ -20575,23 +20575,19 @@ pub(crate) const fn profile_tables(profile: AbiProfile) -> &'static ProfileTable
 }
 
 pub const fn frontend_specs(profile: AbiProfile) -> &'static [IoctlSpec] {
-    let (start, end) = profile_tables(profile).frontend;
-    span(&FRONTEND, start, end)
+    span(&FRONTEND, profile_tables(profile).frontend)
 }
 
 pub const fn rm_alloc_specs(profile: AbiProfile) -> &'static [RmAllocSpec] {
-    let (start, end) = profile_tables(profile).rm_alloc;
-    span(&RM_ALLOC, start, end)
+    span(&RM_ALLOC, profile_tables(profile).rm_alloc)
 }
 
 pub const fn rm_control_specs(profile: AbiProfile) -> &'static [RmControlSpec] {
-    let (start, end) = profile_tables(profile).rm_control;
-    span(&RM_CONTROL, start, end)
+    span(&RM_CONTROL, profile_tables(profile).rm_control)
 }
 
 pub const fn uvm_specs(profile: AbiProfile) -> &'static [UvmIoctlSpec] {
-    let (start, end) = profile_tables(profile).uvm;
-    span(&UVM, start, end)
+    span(&UVM, profile_tables(profile).uvm)
 }
 
 #[doc(hidden)]

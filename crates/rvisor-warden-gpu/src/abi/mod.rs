@@ -279,23 +279,27 @@ impl DriverAbi {
     }
 
     /// Returns all sorted frontend ioctl specs for this driver version.
+    #[inline]
     pub const fn all_frontend_ioctls(&self) -> &'static [IoctlSpec] {
-        versions::frontend_specs(self.profile)
+        versions::span(&versions::FRONTEND, self.tables.frontend)
     }
 
     /// Returns all sorted RM control specs for this driver version.
+    #[inline]
     pub const fn all_rm_controls(&self) -> &'static [RmControlSpec] {
-        versions::rm_control_specs(self.profile)
+        versions::span(&versions::RM_CONTROL, self.tables.rm_control)
     }
 
     /// Returns all sorted RM allocation specs for this driver version.
+    #[inline]
     pub const fn all_rm_allocs(&self) -> &'static [RmAllocSpec] {
-        versions::rm_alloc_specs(self.profile)
+        versions::span(&versions::RM_ALLOC, self.tables.rm_alloc)
     }
 
     /// Returns all sorted UVM ioctl specs for this driver version.
+    #[inline]
     pub const fn all_uvm_ioctls(&self) -> &'static [UvmIoctlSpec] {
-        versions::uvm_specs(self.profile)
+        versions::span(&versions::UVM, self.tables.uvm)
     }
 
     /// Returns the static `.rodata` index table size (bytes) for this profile.
@@ -353,7 +357,7 @@ mod tests {
         (start, end): (u32, u32),
         key_of: impl Fn(&T) -> u32,
     ) {
-        let table = &all[start as usize..end as usize];
+        let table = versions::span(all, (start, end));
         let cap = idx.slots().len();
         assert!(
             cap >= 16 && cap.is_power_of_two(),
