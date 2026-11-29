@@ -398,6 +398,7 @@ fn with_peer_ctx<R>(
         fd_table: None,
         fs_ctx: None,
         net: None,
+        kernel: None,
     };
     let r = f(&mut ctx);
     tasks.drain_deferred_list(&mut deferred, thread, |_| {});
@@ -423,6 +424,7 @@ macro_rules! main_ctx {
             fd_table: None,
             fs_ctx: None,
             net: None,
+            kernel: None,
         }
     };
 }

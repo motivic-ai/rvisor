@@ -330,9 +330,10 @@ impl Env {
             orig_arg0: args[0],
             fp_restored: false,
             vfs: Some(&self.vfs),
-            fd_table: Some(&*self.fds),
+            fd_table: Some(&self.fds),
             fs_ctx: Some(self.fs_ctx),
             net: None,
+            kernel: None,
         };
         let args = SyscallArgs { args };
         match self.arch {
