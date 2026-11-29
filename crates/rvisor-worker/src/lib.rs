@@ -6,12 +6,11 @@
 //! `LeaderTerm`/`LeaseTerm`/`PlacementEpoch` fencing, cancellation tombstones,
 //! termination routing, drain handling, and restart-surviving atomic journal.
 
-// Explicitly link bundled daemon personality crates into the single static worker bundle.
+// Link `rvisor-blob` and `rvisor-ring` into the worker bundle; daemon personality
+// crates (`rvisor-worker-pager`, `rvisor-worker-switch`, `rvisor-warden-gpuio`)
+// are invoked directly from `cli::main_entry`.
 use rvisor_blob as _;
 use rvisor_ring as _;
-use rvisor_warden_gpuio as _;
-use rvisor_worker_pager as _;
-use rvisor_worker_switch as _;
 
 pub mod cli;
 pub mod journal;
