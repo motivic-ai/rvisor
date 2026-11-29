@@ -39,6 +39,8 @@ pub struct WardenPoolConfig {
     pub blob_dir: PathBuf,
     /// Directory where pooled Unix control sockets and exit journals are placed.
     pub socket_dir: PathBuf,
+    /// Forward pooled warden stdout (guest console) to the worker's stdout.
+    pub inherit_stdout: bool,
 }
 
 /// One pre-started idle warden already bound and connected on its control socket.
@@ -154,6 +156,7 @@ impl WardenPool {
                 warden_bin: PathBuf::new(),
                 blob_dir: PathBuf::new(),
                 socket_dir: PathBuf::new(),
+                inherit_stdout: false,
             },
             incarnation_nonce: 0,
             inner: Mutex::new(PoolInner {
@@ -421,7 +424,9 @@ fn launch_idle_warden(shared: &PoolShared) -> io::Result<Option<PrestartedWarden
         .arg("--exit-journal")
         .arg(&exit_journal_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(crate::supervisor::warden_stdout(
+            shared.config.inherit_stdout,
+        ))
         .stderr(Stdio::null())
         .spawn()?;
 
