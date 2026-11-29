@@ -16,9 +16,9 @@ use crate::abi::structs::{
     Nv0000CtrlOsUnixImportObjectFromFdParams, NvIoctlAllocOsEvent, NvIoctlCardInfo,
     NvIoctlFreeOsEvent, NvIoctlNvos02ParametersWithFd, NvIoctlNvos33ParametersWithFd,
     NvIoctlRegisterFd, NvIoctlXfer, Nvos00Parameters, Nvos21Parameters, Nvos32Parameters,
-    Nvos54Parameters, Nvos55Parameters, Nvos64Parameters, UvmGpuMappingAttributes,
-    UvmMapExternalAllocationParams, UvmMmInitializeParams, UvmRegisterChannelParams,
-    UvmRegisterGpuParams, UvmRegisterGpuVaspaceParams,
+    Nvos54Parameters, Nvos55Parameters, Nvos56Parameters, Nvos64Parameters,
+    UvmGpuMappingAttributes, UvmMapExternalAllocationParams, UvmMmInitializeParams,
+    UvmRegisterChannelParams, UvmRegisterGpuParams, UvmRegisterGpuVaspaceParams,
 };
 use crate::abi::{AbiError, ClassId, DriverAbi, HandlerKind, IoctlKind, NvUuid};
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
@@ -144,8 +144,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 let IoctlKind::Custom(kind) = spec.kind else {
                     return None;
                 };
-                // A legacy flat card table (any other length) keeps its path.
-                let card_info = nr == c::NV_ESC_CARD_INFO && len == CARD_INFO_LEN;
+                // Any other card table length is refused, never decoded in the flat layout.
+                let card_info = nr == c::NV_ESC_CARD_INFO;
                 if !card_info
                     && !matches!(
                         kind,
@@ -158,6 +158,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                             | HandlerKind::RmControl
                             | HandlerKind::RmAlloc
                             | HandlerKind::RmFree
+                            | HandlerKind::FrontendNumaInfo
+                            | HandlerKind::RmUpdateDeviceMappingInfo
                     )
                 {
                     return None;
@@ -230,6 +232,24 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                 HandlerKind::RmControl => {
                                     layout(Nvos54Parameters::C_NAME, Nvos54Parameters::SIZE)?;
                                     self.rm_control(abi, fd, request, addr, len, mem, fds)
+                                }
+                                // The host CPU topology is not the guest's; gVisor
+                                // `rmNumaInfo` answers EINVAL too, which callers survive.
+                                HandlerKind::FrontendNumaInfo => Err(invalid(
+                                    "NV_ESC_NUMA_INFO: host NUMA topology is not shown".into(),
+                                )),
+                                // The driver compares the CPU addresses with the mappings it
+                                // recorded and dereferences neither (gVisor forwards it as
+                                // `frontendIoctlSimple[NVOS56_PARAMETERS]`).
+                                HandlerKind::RmUpdateDeviceMappingInfo => {
+                                    layout(Nvos56Parameters::C_NAME, Nvos56Parameters::SIZE)?;
+                                    exact_frontend_len(request, len, Nvos56Parameters::SIZE)?;
+                                    let mut staged = StagedIoctl {
+                                        primary: read_guest(mem, addr, len)?,
+                                        nested: None,
+                                        fd_patch: None,
+                                    };
+                                    self.finish(fd, request, addr, mem, &mut staged, 0)
                                 }
                                 HandlerKind::RmFree => {
                                     layout(Nvos00Parameters::C_NAME, Nvos00Parameters::SIZE)?;
@@ -446,7 +466,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 
     /// Real-layout `NV_ESC_CARD_INFO`. gVisor passes the table through
     /// (`frontendIoctlBytes`); here the guest gets only its assigned GPUs, in slot, minor
-    /// and GPU id renumbered `0..N`, with the driver's PCI and BAR fields for each.
+    /// and GPU id renumbered `0..N`, with the driver's PCI and BAR fields for each and the
+    /// host interrupt line zeroed.
     fn card_info<M: GuestMemory>(
         &self,
         fd: &PassthroughFd,
@@ -481,6 +502,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             let card = NvIoctlCardInfo {
                 gpu_id: gpu.virtual_gpu_id,
                 minor_number: gpu.virtual_index,
+                interrupt_line: 0,
                 dev_name: [0; 10],
                 ..*card
             };
@@ -718,7 +740,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let size = p.params_size as usize;
         let fd_field = match spec.kind {
             IoctlKind::Simple { .. }
-                if !is_untranslated_topology_or_isolation_rm_control(p.cmd)
+                if (!is_untranslated_topology_or_isolation_rm_control(p.cmd)
+                    || self.forwards_like_gvisor(p.cmd))
                     && !is_enumeration_rm_control(p.cmd) =>
             {
                 None
@@ -971,6 +994,17 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         }
         self.write_out(addr, mem, &staged, address)?;
         Ok(ret)
+    }
+
+    /// Simple controls the flat translator refuses that the real-layout path forwards as
+    /// gVisor does: the sharing policy of the calling client's own objects, and the GPU's
+    /// UUID while it is the one the guest sees.
+    fn forwards_like_gvisor(&self, cmd: u32) -> bool {
+        match cmd {
+            c::NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY => true,
+            c::NV2080_CTRL_CMD_GPU_GET_GID_INFO => !self.has_mig_assignment(),
+            _ => false,
+        }
     }
 
     /// A refused control answers `NV_ERR_NOT_SUPPORTED` with return 0, as the driver does

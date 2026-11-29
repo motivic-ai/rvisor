@@ -187,6 +187,96 @@ if [ "$HAVE_NV" = 1 ]; then
     done
 fi
 
+# record_runsc NAME TIMEOUT_S CMD...: CMD under the recorder inside runsc --nvproxy
+# (systrap), in an OCI bundle over the read-only host root. The trace shows what gVisor
+# answered; strace cannot see into the sandbox, so there is no cross-check.
+record_runsc() {
+    local name=$1-runsc secs=$2 rw="$WORK/runsc" arg args="" devs="" mounts="" d id rc
+    shift 2
+    for arg in "$@"; do args+="${args:+, }\"$arg\""; done
+    for d in /dev/nvidiactl /dev/nvidia[0-9]* /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
+        [ -c "$d" ] || continue
+        devs+="${devs:+,}{\"path\":\"$d\",\"type\":\"c\",\"major\":$((16#$(stat -c %t "$d"))),\"minor\":$((16#$(stat -c %T "$d"))),\"fileMode\":438,\"uid\":0,\"gid\":0}"
+    done
+    [ -n "$LIBDIR" ] && mounts=", {\"destination\": \"/nvu\", \"type\": \"bind\", \"source\": \"$TREE\", \"options\": [\"rbind\", \"ro\"]}"
+    cat > "$rw/bundle/config.json" <<EOF
+{
+  "ociVersion": "1.0.0",
+  "process": {
+    "user": {"uid": 0, "gid": 0},
+    "args": [$args],
+    "env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "CUDA_CACHE_DISABLE=1",
+            "LD_LIBRARY_PATH=$RUNSC_LIBS", "NVTRACE_OUT=/trace/$name.trace", "LD_PRELOAD=$WORK/libnvtrace.so"],
+    "cwd": "/"
+  },
+  "root": {"path": "/", "readonly": true},
+  "hostname": "trace",
+  "mounts": [
+    {"destination": "/proc", "type": "proc", "source": "proc"},
+    {"destination": "/dev", "type": "tmpfs", "source": "tmpfs"},
+    {"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"]},
+    {"destination": "/trace", "type": "bind", "source": "$rw/out", "options": ["rbind", "rw"]}$mounts
+  ],
+  "linux": {
+    "namespaces": [{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}],
+    "devices": [$devs]
+  }
+}
+EOF
+    id="rvisor-trace-$$-${name//[^a-z0-9]/-}"
+    # shellcheck disable=SC2086 # $SUDO is empty or "sudo -n"
+    run "record $name" "$secs" sh -c 'out=$0; exec "$@" > "$out" 2>&1' "$TRACE_DIR/$name.out" \
+        $SUDO "$RUNSC" --root "$rw/root" --platform=systrap --network=none --ignore-cgroups \
+        "${RUNSC_FLAGS[@]}" run --bundle "$rw/bundle" "$id"
+    rc=$?
+    $SUDO "$RUNSC" --root "$rw/root" delete -force "$id" >/dev/null 2>&1
+    echo "program output: $(wc -l < "$TRACE_DIR/$name.out") lines (kept in \$TRACE_DIR/$name.out); exit=$rc"
+    grep -m1 -E '^cuda_[a-z]+: ' "$TRACE_DIR/$name.out"
+    $SUDO cat "$rw/out/$name.trace" > "$TRACE_DIR/$name.trace" 2>/dev/null
+    [ -s "$TRACE_DIR/$name.trace" ] || { echo "record $name: no trace written"; return 1; }
+    echo "recorder ioctls: $(grep -c '^I ' "$TRACE_DIR/$name.trace")"
+    echo "raw trace: $(stat -c %s "$TRACE_DIR/$name.trace") bytes, sha256 $(sha256sum "$TRACE_DIR/$name.trace" | cut -d' ' -f1)"
+    LABELS+=("$name")
+}
+
+section "record under runsc --nvproxy"
+RUNSC=${RUNSC:-$(command -v runsc || true)}
+SUDO=""
+[ "$(id -u)" != 0 ] && SUDO="sudo -n"
+if [ "$HAVE_NV" = 0 ]; then
+    echo "runsc --nvproxy traces skipped: no NVIDIA device"
+elif [ -z "$RUNSC" ]; then
+    echo "runsc --nvproxy traces skipped: runsc not found"
+elif [ -n "$SUDO" ] && ! sudo -n true 2>/dev/null; then
+    echo "runsc --nvproxy traces skipped: needs root or passwordless sudo"
+else
+    "$RUNSC" --version 2>&1 | head -n 1
+    RUNSC_FLAGS=(--nvproxy)
+    "$RUNSC" nvproxy list-supported-drivers 2>/dev/null | grep -qx "$LOADED" \
+        || RUNSC_FLAGS+=(--nvproxy-allow-unsupported-driver)
+    echo "runsc flags: --platform=systrap ${RUNSC_FLAGS[*]}"
+    # The sandbox's root has no CAP_DAC_OVERRIDE: what it runs must be world-readable, and
+    # an unpacked userspace is bind-mounted at /nvu with its own SONAME links.
+    chmod 755 "$WORK"
+    mkdir -p "$WORK/runsc/bundle" "$WORK/runsc/root" "$WORK/runsc/out" "$WORK/runsc/nvlib"
+    chmod 777 "$WORK/runsc/out"
+    RUNSC_LIBS=${CUDA_HOME:+$CUDA_HOME/lib64}
+    RSMI=$SMI
+    if [ -n "$LIBDIR" ]; then
+        for f in "$LIBDIR"/*; do ln -sf "/nvu/$(basename "$(readlink "$f")")" "$WORK/runsc/nvlib/$(basename "$f")"; done
+        RUNSC_LIBS="$WORK/runsc/nvlib${RUNSC_LIBS:+:$RUNSC_LIBS}"
+        RSMI=/nvu/nvidia-smi
+    fi
+    record_runsc nvidia-smi 90 "$RSMI"
+    record_runsc nvidia-smi-q 90 "$RSMI" -q
+    record_runsc nvidia-smi-csv 90 "$RSMI" --query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu --format=csv
+    for p in cuda_plain cuda_uvm; do
+        [ -x "$WORK/$p" ] && record_runsc "$p" 120 "$WORK/$p"
+    done
+    $SUDO umount "$WORK/runsc/root/null-netns" 2>/dev/null
+    $SUDO rm -rf "$WORK/runsc"
+fi
+
 # overhead LABEL CMD...: CMD without the recorder, with statistics only and with the full
 # trace, five interleaved rounds. The value is the program's own ns_per_ioctl when it
 # prints one, else its wall time in microseconds.

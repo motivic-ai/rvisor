@@ -325,6 +325,89 @@ const _: () = {
     assert!(core::mem::align_of::<Nvos32ParametersDataUnion>() == 8);
 };
 
+/// Generated from NVIDIA C struct `NV0000_CTRL_GPU_ACTIVE_DEVICE` (verified from `550.54.15`, size=12, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlGpuActiveDevice {
+    pub gpu_id: u32,
+    pub gpu_instance_id: u32,
+    pub compute_instance_id: u32,
+}
+
+impl Default for Nv0000CtrlGpuActiveDevice {
+    fn default() -> Self {
+        Self {
+            gpu_id: 0u32,
+            gpu_instance_id: 0u32,
+            compute_instance_id: 0u32,
+        }
+    }
+}
+
+impl Nv0000CtrlGpuActiveDevice {
+    pub const C_NAME: &'static str = "NV0000_CTRL_GPU_ACTIVE_DEVICE";
+    pub const SIZE: usize = 12;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.gpu_id = read_u32(bytes, 0);
+        out.gpu_instance_id = read_u32(bytes, 4);
+        out.compute_instance_id = read_u32(bytes, 8);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.gpu_id);
+        write_u32(dst, 4, self.gpu_instance_id);
+        write_u32(dst, 8, self.compute_instance_id);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlGpuActiveDevice>() == 12);
+    assert!(core::mem::align_of::<Nv0000CtrlGpuActiveDevice>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuActiveDevice, gpu_id) == 0);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuActiveDevice, gpu_instance_id) == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuActiveDevice, compute_instance_id) == 8);
+};
+
 /// Generated from NVIDIA C struct `NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS` (verified from `550.54.15`, size=4, align=4).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -553,6 +636,88 @@ const _: () = {
     assert!(core::mem::size_of::<Nv0000CtrlGpuDetachIdsParams>() == 128);
     assert!(core::mem::align_of::<Nv0000CtrlGpuDetachIdsParams>() == 4);
     assert!(core::mem::offset_of!(Nv0000CtrlGpuDetachIdsParams, gpu_ids) == 0);
+};
+
+/// Generated from NVIDIA C struct `NV0000_CTRL_GPU_GET_ACTIVE_DEVICE_IDS_PARAMS` (verified from `550.54.15`, size=3076, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlGpuGetActiveDeviceIdsParams {
+    pub num_devices: u32,
+    pub devices: [Nv0000CtrlGpuActiveDevice; 256],
+}
+
+impl Default for Nv0000CtrlGpuGetActiveDeviceIdsParams {
+    fn default() -> Self {
+        Self {
+            num_devices: 0u32,
+            devices: [Nv0000CtrlGpuActiveDevice::default(); 256],
+        }
+    }
+}
+
+impl Nv0000CtrlGpuGetActiveDeviceIdsParams {
+    pub const C_NAME: &'static str = "NV0000_CTRL_GPU_GET_ACTIVE_DEVICE_IDS_PARAMS";
+    pub const SIZE: usize = 3076;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.num_devices = read_u32(bytes, 0);
+        for i1 in 0..256 {
+            out.devices[i1] = Nv0000CtrlGpuActiveDevice::from_bytes(&bytes[4 + i1 * 12..])?;
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.num_devices);
+        for i1 in 0..256 {
+            self.devices[i1].write_bytes(&mut dst[4 + i1 * 12..])?;
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlGpuGetActiveDeviceIdsParams>() == 3076);
+    assert!(core::mem::align_of::<Nv0000CtrlGpuGetActiveDeviceIdsParams>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetActiveDeviceIdsParams, num_devices) == 0);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetActiveDeviceIdsParams, devices) == 4);
 };
 
 /// Generated from NVIDIA C struct `NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS` (verified from `550.54.15`, size=128, align=4).
@@ -2332,6 +2497,394 @@ const _: () = {
     );
 };
 
+/// Generated from NVIDIA C struct `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS` (verified from `550.54.15`, size=1352, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlSystemGetP2pCapsMatrixParams {
+    pub grp_a_count: u32,
+    pub grp_b_count: u32,
+    pub gpu_id_grp_a: [u32; 8],
+    pub gpu_id_grp_b: [u32; 8],
+    pub p2p_caps: [[u32; 8]; 8],
+    pub a2b_optimal_read_ces: [[u32; 8]; 8],
+    pub a2b_optimal_write_ces: [[u32; 8]; 8],
+    pub b2a_optimal_read_ces: [[u32; 8]; 8],
+    pub b2a_optimal_write_ces: [[u32; 8]; 8],
+}
+
+impl Default for Nv0000CtrlSystemGetP2pCapsMatrixParams {
+    fn default() -> Self {
+        Self {
+            grp_a_count: 0u32,
+            grp_b_count: 0u32,
+            gpu_id_grp_a: [0u32; 8],
+            gpu_id_grp_b: [0u32; 8],
+            p2p_caps: [[0u32; 8]; 8],
+            a2b_optimal_read_ces: [[0u32; 8]; 8],
+            a2b_optimal_write_ces: [[0u32; 8]; 8],
+            b2a_optimal_read_ces: [[0u32; 8]; 8],
+            b2a_optimal_write_ces: [[0u32; 8]; 8],
+        }
+    }
+}
+
+impl Nv0000CtrlSystemGetP2pCapsMatrixParams {
+    pub const C_NAME: &'static str = "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS";
+    pub const SIZE: usize = 1352;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.grp_a_count = read_u32(bytes, 0);
+        out.grp_b_count = read_u32(bytes, 4);
+        for i1 in 0..8 {
+            out.gpu_id_grp_a[i1] = read_u32(bytes, 8 + i1 * 4);
+        }
+        for i1 in 0..8 {
+            out.gpu_id_grp_b[i1] = read_u32(bytes, 40 + i1 * 4);
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.p2p_caps[i2][i1] = read_u32(bytes, 72 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.a2b_optimal_read_ces[i2][i1] = read_u32(bytes, 328 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.a2b_optimal_write_ces[i2][i1] = read_u32(bytes, 584 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.b2a_optimal_read_ces[i2][i1] = read_u32(bytes, 840 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.b2a_optimal_write_ces[i2][i1] = read_u32(bytes, 1096 + i2 * 32 + i1 * 4);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.grp_a_count);
+        write_u32(dst, 4, self.grp_b_count);
+        for i1 in 0..8 {
+            write_u32(dst, 8 + i1 * 4, self.gpu_id_grp_a[i1]);
+        }
+        for i1 in 0..8 {
+            write_u32(dst, 40 + i1 * 4, self.gpu_id_grp_b[i1]);
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(dst, 72 + i2 * 32 + i1 * 4, self.p2p_caps[i2][i1]);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    328 + i2 * 32 + i1 * 4,
+                    self.a2b_optimal_read_ces[i2][i1],
+                );
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    584 + i2 * 32 + i1 * 4,
+                    self.a2b_optimal_write_ces[i2][i1],
+                );
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    840 + i2 * 32 + i1 * 4,
+                    self.b2a_optimal_read_ces[i2][i1],
+                );
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    1096 + i2 * 32 + i1 * 4,
+                    self.b2a_optimal_write_ces[i2][i1],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlSystemGetP2pCapsMatrixParams>() == 1352);
+    assert!(core::mem::align_of::<Nv0000CtrlSystemGetP2pCapsMatrixParams>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, grp_a_count) == 0);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, grp_b_count) == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, gpu_id_grp_a) == 8);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, gpu_id_grp_b) == 40);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, p2p_caps) == 72);
+    assert!(
+        core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, a2b_optimal_read_ces) == 328
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv0000CtrlSystemGetP2pCapsMatrixParams,
+            a2b_optimal_write_ces
+        ) == 584
+    );
+    assert!(
+        core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, b2a_optimal_read_ces) == 840
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv0000CtrlSystemGetP2pCapsMatrixParams,
+            b2a_optimal_write_ces
+        ) == 1096
+    );
+};
+
+/// Generated from NVIDIA C struct `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS` (verified from `595.112.13`, size=1352, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlSystemGetP2pCapsMatrixParamsV595 {
+    pub grp_a_count: u32,
+    pub grp_b_count: u32,
+    pub gpu_id_grp_a: [u32; 8],
+    pub gpu_id_grp_b: [u32; 8],
+    pub p2p_caps: [[u32; 8]; 8],
+    pub a2b_optimal_read_ces: [[u32; 8]; 8],
+    pub a2b_optimal_write_ces: [[u32; 8]; 8],
+    pub b2a_optimal_read_ces: [[u32; 8]; 8],
+    pub b2a_optimal_write_ces: [[u32; 8]; 8],
+}
+
+impl Default for Nv0000CtrlSystemGetP2pCapsMatrixParamsV595 {
+    fn default() -> Self {
+        Self {
+            grp_a_count: 0u32,
+            grp_b_count: 0u32,
+            gpu_id_grp_a: [0u32; 8],
+            gpu_id_grp_b: [0u32; 8],
+            p2p_caps: [[0u32; 8]; 8],
+            a2b_optimal_read_ces: [[0u32; 8]; 8],
+            a2b_optimal_write_ces: [[0u32; 8]; 8],
+            b2a_optimal_read_ces: [[0u32; 8]; 8],
+            b2a_optimal_write_ces: [[0u32; 8]; 8],
+        }
+    }
+}
+
+impl Nv0000CtrlSystemGetP2pCapsMatrixParamsV595 {
+    pub const C_NAME: &'static str = "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS";
+    pub const SIZE: usize = 1352;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.grp_a_count = read_u32(bytes, 0);
+        out.grp_b_count = read_u32(bytes, 4);
+        for i1 in 0..8 {
+            out.gpu_id_grp_a[i1] = read_u32(bytes, 8 + i1 * 4);
+        }
+        for i1 in 0..8 {
+            out.gpu_id_grp_b[i1] = read_u32(bytes, 40 + i1 * 4);
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.p2p_caps[i2][i1] = read_u32(bytes, 72 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.a2b_optimal_read_ces[i2][i1] = read_u32(bytes, 328 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.a2b_optimal_write_ces[i2][i1] = read_u32(bytes, 584 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.b2a_optimal_read_ces[i2][i1] = read_u32(bytes, 840 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.b2a_optimal_write_ces[i2][i1] = read_u32(bytes, 1096 + i2 * 32 + i1 * 4);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.grp_a_count);
+        write_u32(dst, 4, self.grp_b_count);
+        for i1 in 0..8 {
+            write_u32(dst, 8 + i1 * 4, self.gpu_id_grp_a[i1]);
+        }
+        for i1 in 0..8 {
+            write_u32(dst, 40 + i1 * 4, self.gpu_id_grp_b[i1]);
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(dst, 72 + i2 * 32 + i1 * 4, self.p2p_caps[i2][i1]);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    328 + i2 * 32 + i1 * 4,
+                    self.a2b_optimal_read_ces[i2][i1],
+                );
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    584 + i2 * 32 + i1 * 4,
+                    self.a2b_optimal_write_ces[i2][i1],
+                );
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    840 + i2 * 32 + i1 * 4,
+                    self.b2a_optimal_read_ces[i2][i1],
+                );
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    1096 + i2 * 32 + i1 * 4,
+                    self.b2a_optimal_write_ces[i2][i1],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlSystemGetP2pCapsMatrixParamsV595>() == 1352);
+    assert!(core::mem::align_of::<Nv0000CtrlSystemGetP2pCapsMatrixParamsV595>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParamsV595, grp_a_count) == 0);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParamsV595, grp_b_count) == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParamsV595, gpu_id_grp_a) == 8);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParamsV595, gpu_id_grp_b) == 40);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParamsV595, p2p_caps) == 72);
+    assert!(
+        core::mem::offset_of!(
+            Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+            a2b_optimal_read_ces
+        ) == 328
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+            a2b_optimal_write_ces
+        ) == 584
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+            b2a_optimal_read_ces
+        ) == 840
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+            b2a_optimal_write_ces
+        ) == 1096
+    );
+};
+
 /// Generated from NVIDIA C struct `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PARAMS` (verified from `550.54.15`, size=176, align=8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2442,6 +2995,181 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsParams, p2p_caps_status) == 144);
     assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsParams, bus_peer_ids) == 160);
     assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsParams, bus_egm_peer_ids) == 168);
+};
+
+/// Generated from NVIDIA C struct `NV0000_SYNC_GPU_BOOST_GROUP_CONFIG` (verified from `550.54.15`, size=140, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000SyncGpuBoostGroupConfig {
+    pub gpu_count: u32,
+    pub gpu_ids: [u32; 32],
+    pub boost_group_id: u32,
+    pub b_bridgeless: u8,
+}
+
+impl Default for Nv0000SyncGpuBoostGroupConfig {
+    fn default() -> Self {
+        Self {
+            gpu_count: 0u32,
+            gpu_ids: [0u32; 32],
+            boost_group_id: 0u32,
+            b_bridgeless: 0u8,
+        }
+    }
+}
+
+impl Nv0000SyncGpuBoostGroupConfig {
+    pub const C_NAME: &'static str = "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG";
+    pub const SIZE: usize = 140;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.gpu_count = read_u32(bytes, 0);
+        for i1 in 0..32 {
+            out.gpu_ids[i1] = read_u32(bytes, 4 + i1 * 4);
+        }
+        out.boost_group_id = read_u32(bytes, 132);
+        out.b_bridgeless = read_u8(bytes, 136);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.gpu_count);
+        for i1 in 0..32 {
+            write_u32(dst, 4 + i1 * 4, self.gpu_ids[i1]);
+        }
+        write_u32(dst, 132, self.boost_group_id);
+        write_u8(dst, 136, self.b_bridgeless);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000SyncGpuBoostGroupConfig>() == 140);
+    assert!(core::mem::align_of::<Nv0000SyncGpuBoostGroupConfig>() == 4);
+    assert!(core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, gpu_count) == 0);
+    assert!(core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, gpu_ids) == 4);
+    assert!(core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, boost_group_id) == 132);
+    assert!(core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, b_bridgeless) == 136);
+};
+
+/// Generated from NVIDIA C struct `NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS` (verified from `550.54.15`, size=2244, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000SyncGpuBoostGroupInfoParams {
+    pub group_count: u32,
+    pub p_boost_groups: [Nv0000SyncGpuBoostGroupConfig; 16],
+}
+
+impl Default for Nv0000SyncGpuBoostGroupInfoParams {
+    fn default() -> Self {
+        Self {
+            group_count: 0u32,
+            p_boost_groups: [Nv0000SyncGpuBoostGroupConfig::default(); 16],
+        }
+    }
+}
+
+impl Nv0000SyncGpuBoostGroupInfoParams {
+    pub const C_NAME: &'static str = "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS";
+    pub const SIZE: usize = 2244;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.group_count = read_u32(bytes, 0);
+        for i1 in 0..16 {
+            out.p_boost_groups[i1] =
+                Nv0000SyncGpuBoostGroupConfig::from_bytes(&bytes[4 + i1 * 140..])?;
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.group_count);
+        for i1 in 0..16 {
+            self.p_boost_groups[i1].write_bytes(&mut dst[4 + i1 * 140..])?;
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000SyncGpuBoostGroupInfoParams>() == 2244);
+    assert!(core::mem::align_of::<Nv0000SyncGpuBoostGroupInfoParams>() == 4);
+    assert!(core::mem::offset_of!(Nv0000SyncGpuBoostGroupInfoParams, group_count) == 0);
+    assert!(core::mem::offset_of!(Nv0000SyncGpuBoostGroupInfoParams, p_boost_groups) == 4);
 };
 
 /// Generated from NVIDIA C struct `NV0005_ALLOC_PARAMETERS` (verified from `550.54.15`, size=24, align=8).
@@ -4149,6 +4877,1725 @@ const _: () = {
     assert!(core::mem::align_of::<Nv2080CtrlBusGetInfoParams>() == 8);
     assert!(core::mem::offset_of!(Nv2080CtrlBusGetInfoParams, bus_info_list_size) == 0);
     assert!(core::mem::offset_of!(Nv2080CtrlBusGetInfoParams, bus_info_list) == 8);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_NVLINK_DEVICE_INFO` (verified from `550.54.15`, size=48, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlNvlinkDeviceInfo {
+    pub device_id_flags: u32,
+    pub domain: u32,
+    pub bus: u16,
+    pub device: u16,
+    pub function: u16,
+    pub pci_device_id: u32,
+    pub device_type: u64,
+    pub device_uuid: [u8; 16],
+}
+
+impl Default for Nv2080CtrlNvlinkDeviceInfo {
+    fn default() -> Self {
+        Self {
+            device_id_flags: 0u32,
+            domain: 0u32,
+            bus: 0u16,
+            device: 0u16,
+            function: 0u16,
+            pci_device_id: 0u32,
+            device_type: 0u64,
+            device_uuid: [0u8; 16],
+        }
+    }
+}
+
+impl Nv2080CtrlNvlinkDeviceInfo {
+    pub const C_NAME: &'static str = "NV2080_CTRL_NVLINK_DEVICE_INFO";
+    pub const SIZE: usize = 48;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.device_id_flags = read_u32(bytes, 0);
+        out.domain = read_u32(bytes, 4);
+        out.bus = read_u16(bytes, 8);
+        out.device = read_u16(bytes, 10);
+        out.function = read_u16(bytes, 12);
+        out.pci_device_id = read_u32(bytes, 16);
+        out.device_type = read_u64(bytes, 24);
+        out.device_uuid.copy_from_slice(&bytes[32..32 + 16]);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.device_id_flags);
+        write_u32(dst, 4, self.domain);
+        write_u16(dst, 8, self.bus);
+        write_u16(dst, 10, self.device);
+        write_u16(dst, 12, self.function);
+        write_u32(dst, 16, self.pci_device_id);
+        write_u64(dst, 24, self.device_type);
+        dst[32..32 + 16].copy_from_slice(&self.device_uuid);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlNvlinkDeviceInfo>() == 48);
+    assert!(core::mem::align_of::<Nv2080CtrlNvlinkDeviceInfo>() == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, device_id_flags) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, domain) == 4);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, bus) == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, device) == 10);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, function) == 12);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, pci_device_id) == 16);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, device_type) == 24);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, device_uuid) == 32);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_NVLINK_LINK_STATUS_INFO` (verified from `550.54.15`, size=184, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlNvlinkLinkStatusInfo {
+    pub caps_tbl: u32,
+    pub phy_type: u8,
+    pub sub_link_width: u8,
+    pub link_state: u32,
+    pub rx_sublink_status: u8,
+    pub tx_sublink_status: u8,
+    pub b_lane_reversal: u8,
+    pub nvlink_version: u8,
+    pub nci_version: u8,
+    pub phy_version: u8,
+    pub nvlink_link_clock_k_hz: u32,
+    pub nvlink_common_clock_speed_k_hz: u32,
+    pub nvlink_ref_clk_speed_k_hz: u32,
+    pub nvlink_common_clock_speed_mhz: u32,
+    pub nvlink_line_rate_mbps: u32,
+    pub nvlink_link_clock_mhz: u32,
+    pub nvlink_ref_clk_type: u8,
+    pub nvlink_link_data_rate_ki_bps: u32,
+    pub nvlink_ref_clk_speed_mhz: u32,
+    pub connected: u8,
+    pub loop_property: u8,
+    pub remote_device_link_number: u8,
+    pub local_device_link_number: u8,
+    pub remote_link_sid: u64,
+    pub local_link_sid: u64,
+    pub lane_rxdet_status_mask: u32,
+    pub remote_device_info: Nv2080CtrlNvlinkDeviceInfo,
+    pub local_device_info: Nv2080CtrlNvlinkDeviceInfo,
+}
+
+impl Default for Nv2080CtrlNvlinkLinkStatusInfo {
+    fn default() -> Self {
+        Self {
+            caps_tbl: 0u32,
+            phy_type: 0u8,
+            sub_link_width: 0u8,
+            link_state: 0u32,
+            rx_sublink_status: 0u8,
+            tx_sublink_status: 0u8,
+            b_lane_reversal: 0u8,
+            nvlink_version: 0u8,
+            nci_version: 0u8,
+            phy_version: 0u8,
+            nvlink_link_clock_k_hz: 0u32,
+            nvlink_common_clock_speed_k_hz: 0u32,
+            nvlink_ref_clk_speed_k_hz: 0u32,
+            nvlink_common_clock_speed_mhz: 0u32,
+            nvlink_line_rate_mbps: 0u32,
+            nvlink_link_clock_mhz: 0u32,
+            nvlink_ref_clk_type: 0u8,
+            nvlink_link_data_rate_ki_bps: 0u32,
+            nvlink_ref_clk_speed_mhz: 0u32,
+            connected: 0u8,
+            loop_property: 0u8,
+            remote_device_link_number: 0u8,
+            local_device_link_number: 0u8,
+            remote_link_sid: 0u64,
+            local_link_sid: 0u64,
+            lane_rxdet_status_mask: 0u32,
+            remote_device_info: Nv2080CtrlNvlinkDeviceInfo::default(),
+            local_device_info: Nv2080CtrlNvlinkDeviceInfo::default(),
+        }
+    }
+}
+
+impl Nv2080CtrlNvlinkLinkStatusInfo {
+    pub const C_NAME: &'static str = "NV2080_CTRL_NVLINK_LINK_STATUS_INFO";
+    pub const SIZE: usize = 184;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.caps_tbl = read_u32(bytes, 0);
+        out.phy_type = read_u8(bytes, 4);
+        out.sub_link_width = read_u8(bytes, 5);
+        out.link_state = read_u32(bytes, 8);
+        out.rx_sublink_status = read_u8(bytes, 12);
+        out.tx_sublink_status = read_u8(bytes, 13);
+        out.b_lane_reversal = read_u8(bytes, 14);
+        out.nvlink_version = read_u8(bytes, 15);
+        out.nci_version = read_u8(bytes, 16);
+        out.phy_version = read_u8(bytes, 17);
+        out.nvlink_link_clock_k_hz = read_u32(bytes, 20);
+        out.nvlink_common_clock_speed_k_hz = read_u32(bytes, 24);
+        out.nvlink_ref_clk_speed_k_hz = read_u32(bytes, 28);
+        out.nvlink_common_clock_speed_mhz = read_u32(bytes, 32);
+        out.nvlink_line_rate_mbps = read_u32(bytes, 36);
+        out.nvlink_link_clock_mhz = read_u32(bytes, 40);
+        out.nvlink_ref_clk_type = read_u8(bytes, 44);
+        out.nvlink_link_data_rate_ki_bps = read_u32(bytes, 48);
+        out.nvlink_ref_clk_speed_mhz = read_u32(bytes, 52);
+        out.connected = read_u8(bytes, 56);
+        out.loop_property = read_u8(bytes, 57);
+        out.remote_device_link_number = read_u8(bytes, 58);
+        out.local_device_link_number = read_u8(bytes, 59);
+        out.remote_link_sid = read_u64(bytes, 64);
+        out.local_link_sid = read_u64(bytes, 72);
+        out.lane_rxdet_status_mask = read_u32(bytes, 80);
+        out.remote_device_info = Nv2080CtrlNvlinkDeviceInfo::from_bytes(&bytes[88..])?;
+        out.local_device_info = Nv2080CtrlNvlinkDeviceInfo::from_bytes(&bytes[136..])?;
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.caps_tbl);
+        write_u8(dst, 4, self.phy_type);
+        write_u8(dst, 5, self.sub_link_width);
+        write_u32(dst, 8, self.link_state);
+        write_u8(dst, 12, self.rx_sublink_status);
+        write_u8(dst, 13, self.tx_sublink_status);
+        write_u8(dst, 14, self.b_lane_reversal);
+        write_u8(dst, 15, self.nvlink_version);
+        write_u8(dst, 16, self.nci_version);
+        write_u8(dst, 17, self.phy_version);
+        write_u32(dst, 20, self.nvlink_link_clock_k_hz);
+        write_u32(dst, 24, self.nvlink_common_clock_speed_k_hz);
+        write_u32(dst, 28, self.nvlink_ref_clk_speed_k_hz);
+        write_u32(dst, 32, self.nvlink_common_clock_speed_mhz);
+        write_u32(dst, 36, self.nvlink_line_rate_mbps);
+        write_u32(dst, 40, self.nvlink_link_clock_mhz);
+        write_u8(dst, 44, self.nvlink_ref_clk_type);
+        write_u32(dst, 48, self.nvlink_link_data_rate_ki_bps);
+        write_u32(dst, 52, self.nvlink_ref_clk_speed_mhz);
+        write_u8(dst, 56, self.connected);
+        write_u8(dst, 57, self.loop_property);
+        write_u8(dst, 58, self.remote_device_link_number);
+        write_u8(dst, 59, self.local_device_link_number);
+        write_u64(dst, 64, self.remote_link_sid);
+        write_u64(dst, 72, self.local_link_sid);
+        write_u32(dst, 80, self.lane_rxdet_status_mask);
+        self.remote_device_info.write_bytes(&mut dst[88..])?;
+        self.local_device_info.write_bytes(&mut dst[136..])?;
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlNvlinkLinkStatusInfo>() == 184);
+    assert!(core::mem::align_of::<Nv2080CtrlNvlinkLinkStatusInfo>() == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, caps_tbl) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, phy_type) == 4);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, sub_link_width) == 5);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, link_state) == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, rx_sublink_status) == 12);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, tx_sublink_status) == 13);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, b_lane_reversal) == 14);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, nvlink_version) == 15);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, nci_version) == 16);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, phy_version) == 17);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, nvlink_link_clock_k_hz) == 20);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfo,
+            nvlink_common_clock_speed_k_hz
+        ) == 24
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, nvlink_ref_clk_speed_k_hz) == 28);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfo,
+            nvlink_common_clock_speed_mhz
+        ) == 32
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, nvlink_line_rate_mbps) == 36);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, nvlink_link_clock_mhz) == 40);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, nvlink_ref_clk_type) == 44);
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, nvlink_link_data_rate_ki_bps) == 48
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, nvlink_ref_clk_speed_mhz) == 52);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, connected) == 56);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, loop_property) == 57);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, remote_device_link_number) == 58);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, local_device_link_number) == 59);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, remote_link_sid) == 64);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, local_link_sid) == 72);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, lane_rxdet_status_mask) == 80);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, remote_device_info) == 88);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, local_device_info) == 136);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS` (verified from `550.54.15`, size=5896, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlCmdNvlinkGetNvlinkStatusParams {
+    pub enabled_link_mask: u32,
+    pub b_sublink_state_inst: u8,
+    pub link_info: [Nv2080CtrlNvlinkLinkStatusInfo; 32],
+}
+
+impl Default for Nv2080CtrlCmdNvlinkGetNvlinkStatusParams {
+    fn default() -> Self {
+        Self {
+            enabled_link_mask: 0u32,
+            b_sublink_state_inst: 0u8,
+            link_info: [Nv2080CtrlNvlinkLinkStatusInfo::default(); 32],
+        }
+    }
+}
+
+impl Nv2080CtrlCmdNvlinkGetNvlinkStatusParams {
+    pub const C_NAME: &'static str = "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS";
+    pub const SIZE: usize = 5896;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.enabled_link_mask = read_u32(bytes, 0);
+        out.b_sublink_state_inst = read_u8(bytes, 4);
+        for i1 in 0..32 {
+            out.link_info[i1] = Nv2080CtrlNvlinkLinkStatusInfo::from_bytes(&bytes[8 + i1 * 184..])?;
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.enabled_link_mask);
+        write_u8(dst, 4, self.b_sublink_state_inst);
+        for i1 in 0..32 {
+            self.link_info[i1].write_bytes(&mut dst[8 + i1 * 184..])?;
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParams>() == 5896);
+    assert!(core::mem::align_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParams>() == 8);
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlCmdNvlinkGetNvlinkStatusParams, enabled_link_mask) == 0
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParams,
+            b_sublink_state_inst
+        ) == 4
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdNvlinkGetNvlinkStatusParams, link_info) == 8);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_NVLINK_DEVICE_INFO` (verified from `570.133.07`, size=56, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlNvlinkDeviceInfoV570 {
+    pub device_id_flags: u32,
+    pub domain: u32,
+    pub bus: u16,
+    pub device: u16,
+    pub function: u16,
+    pub pci_device_id: u32,
+    pub device_type: u64,
+    pub device_uuid: [u8; 16],
+    pub fabric_recovery_status_mask: u32,
+}
+
+impl Default for Nv2080CtrlNvlinkDeviceInfoV570 {
+    fn default() -> Self {
+        Self {
+            device_id_flags: 0u32,
+            domain: 0u32,
+            bus: 0u16,
+            device: 0u16,
+            function: 0u16,
+            pci_device_id: 0u32,
+            device_type: 0u64,
+            device_uuid: [0u8; 16],
+            fabric_recovery_status_mask: 0u32,
+        }
+    }
+}
+
+impl Nv2080CtrlNvlinkDeviceInfoV570 {
+    pub const C_NAME: &'static str = "NV2080_CTRL_NVLINK_DEVICE_INFO";
+    pub const SIZE: usize = 56;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.device_id_flags = read_u32(bytes, 0);
+        out.domain = read_u32(bytes, 4);
+        out.bus = read_u16(bytes, 8);
+        out.device = read_u16(bytes, 10);
+        out.function = read_u16(bytes, 12);
+        out.pci_device_id = read_u32(bytes, 16);
+        out.device_type = read_u64(bytes, 24);
+        out.device_uuid.copy_from_slice(&bytes[32..32 + 16]);
+        out.fabric_recovery_status_mask = read_u32(bytes, 48);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.device_id_flags);
+        write_u32(dst, 4, self.domain);
+        write_u16(dst, 8, self.bus);
+        write_u16(dst, 10, self.device);
+        write_u16(dst, 12, self.function);
+        write_u32(dst, 16, self.pci_device_id);
+        write_u64(dst, 24, self.device_type);
+        dst[32..32 + 16].copy_from_slice(&self.device_uuid);
+        write_u32(dst, 48, self.fabric_recovery_status_mask);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlNvlinkDeviceInfoV570>() == 56);
+    assert!(core::mem::align_of::<Nv2080CtrlNvlinkDeviceInfoV570>() == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, device_id_flags) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, domain) == 4);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, bus) == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, device) == 10);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, function) == 12);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, pci_device_id) == 16);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, device_type) == 24);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, device_uuid) == 32);
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, fabric_recovery_status_mask) == 48
+    );
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_NVLINK_LINK_STATUS_INFO` (verified from `570.133.07`, size=208, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlNvlinkLinkStatusInfoV570 {
+    pub caps_tbl: u32,
+    pub phy_type: u8,
+    pub sub_link_width: u8,
+    pub link_state: u32,
+    pub rx_sublink_status: u8,
+    pub tx_sublink_status: u8,
+    pub b_lane_reversal: u8,
+    pub nvlink_version: u8,
+    pub nci_version: u8,
+    pub phy_version: u8,
+    pub nvlink_link_clock_k_hz: u32,
+    pub nvlink_common_clock_speed_k_hz: u32,
+    pub nvlink_ref_clk_speed_k_hz: u32,
+    pub nvlink_common_clock_speed_mhz: u32,
+    pub nvlink_line_rate_mbps: u32,
+    pub nvlink_link_clock_mhz: u32,
+    pub nvlink_ref_clk_type: u8,
+    pub nvlink_link_data_rate_ki_bps: u32,
+    pub nvlink_ref_clk_speed_mhz: u32,
+    pub connected: u8,
+    pub loop_property: u8,
+    pub remote_device_link_number: u8,
+    pub local_device_link_number: u8,
+    pub remote_link_sid: u64,
+    pub local_link_sid: u64,
+    pub lane_rxdet_status_mask: u32,
+    pub nvlink_min_l1_threshold: u32,
+    pub nvlink_max_l1_threshold: u32,
+    pub nvlink_l1_threshold_units: u32,
+    pub remote_device_info: Nv2080CtrlNvlinkDeviceInfoV570,
+    pub local_device_info: Nv2080CtrlNvlinkDeviceInfoV570,
+}
+
+impl Default for Nv2080CtrlNvlinkLinkStatusInfoV570 {
+    fn default() -> Self {
+        Self {
+            caps_tbl: 0u32,
+            phy_type: 0u8,
+            sub_link_width: 0u8,
+            link_state: 0u32,
+            rx_sublink_status: 0u8,
+            tx_sublink_status: 0u8,
+            b_lane_reversal: 0u8,
+            nvlink_version: 0u8,
+            nci_version: 0u8,
+            phy_version: 0u8,
+            nvlink_link_clock_k_hz: 0u32,
+            nvlink_common_clock_speed_k_hz: 0u32,
+            nvlink_ref_clk_speed_k_hz: 0u32,
+            nvlink_common_clock_speed_mhz: 0u32,
+            nvlink_line_rate_mbps: 0u32,
+            nvlink_link_clock_mhz: 0u32,
+            nvlink_ref_clk_type: 0u8,
+            nvlink_link_data_rate_ki_bps: 0u32,
+            nvlink_ref_clk_speed_mhz: 0u32,
+            connected: 0u8,
+            loop_property: 0u8,
+            remote_device_link_number: 0u8,
+            local_device_link_number: 0u8,
+            remote_link_sid: 0u64,
+            local_link_sid: 0u64,
+            lane_rxdet_status_mask: 0u32,
+            nvlink_min_l1_threshold: 0u32,
+            nvlink_max_l1_threshold: 0u32,
+            nvlink_l1_threshold_units: 0u32,
+            remote_device_info: Nv2080CtrlNvlinkDeviceInfoV570::default(),
+            local_device_info: Nv2080CtrlNvlinkDeviceInfoV570::default(),
+        }
+    }
+}
+
+impl Nv2080CtrlNvlinkLinkStatusInfoV570 {
+    pub const C_NAME: &'static str = "NV2080_CTRL_NVLINK_LINK_STATUS_INFO";
+    pub const SIZE: usize = 208;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.caps_tbl = read_u32(bytes, 0);
+        out.phy_type = read_u8(bytes, 4);
+        out.sub_link_width = read_u8(bytes, 5);
+        out.link_state = read_u32(bytes, 8);
+        out.rx_sublink_status = read_u8(bytes, 12);
+        out.tx_sublink_status = read_u8(bytes, 13);
+        out.b_lane_reversal = read_u8(bytes, 14);
+        out.nvlink_version = read_u8(bytes, 15);
+        out.nci_version = read_u8(bytes, 16);
+        out.phy_version = read_u8(bytes, 17);
+        out.nvlink_link_clock_k_hz = read_u32(bytes, 20);
+        out.nvlink_common_clock_speed_k_hz = read_u32(bytes, 24);
+        out.nvlink_ref_clk_speed_k_hz = read_u32(bytes, 28);
+        out.nvlink_common_clock_speed_mhz = read_u32(bytes, 32);
+        out.nvlink_line_rate_mbps = read_u32(bytes, 36);
+        out.nvlink_link_clock_mhz = read_u32(bytes, 40);
+        out.nvlink_ref_clk_type = read_u8(bytes, 44);
+        out.nvlink_link_data_rate_ki_bps = read_u32(bytes, 48);
+        out.nvlink_ref_clk_speed_mhz = read_u32(bytes, 52);
+        out.connected = read_u8(bytes, 56);
+        out.loop_property = read_u8(bytes, 57);
+        out.remote_device_link_number = read_u8(bytes, 58);
+        out.local_device_link_number = read_u8(bytes, 59);
+        out.remote_link_sid = read_u64(bytes, 64);
+        out.local_link_sid = read_u64(bytes, 72);
+        out.lane_rxdet_status_mask = read_u32(bytes, 80);
+        out.nvlink_min_l1_threshold = read_u32(bytes, 84);
+        out.nvlink_max_l1_threshold = read_u32(bytes, 88);
+        out.nvlink_l1_threshold_units = read_u32(bytes, 92);
+        out.remote_device_info = Nv2080CtrlNvlinkDeviceInfoV570::from_bytes(&bytes[96..])?;
+        out.local_device_info = Nv2080CtrlNvlinkDeviceInfoV570::from_bytes(&bytes[152..])?;
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.caps_tbl);
+        write_u8(dst, 4, self.phy_type);
+        write_u8(dst, 5, self.sub_link_width);
+        write_u32(dst, 8, self.link_state);
+        write_u8(dst, 12, self.rx_sublink_status);
+        write_u8(dst, 13, self.tx_sublink_status);
+        write_u8(dst, 14, self.b_lane_reversal);
+        write_u8(dst, 15, self.nvlink_version);
+        write_u8(dst, 16, self.nci_version);
+        write_u8(dst, 17, self.phy_version);
+        write_u32(dst, 20, self.nvlink_link_clock_k_hz);
+        write_u32(dst, 24, self.nvlink_common_clock_speed_k_hz);
+        write_u32(dst, 28, self.nvlink_ref_clk_speed_k_hz);
+        write_u32(dst, 32, self.nvlink_common_clock_speed_mhz);
+        write_u32(dst, 36, self.nvlink_line_rate_mbps);
+        write_u32(dst, 40, self.nvlink_link_clock_mhz);
+        write_u8(dst, 44, self.nvlink_ref_clk_type);
+        write_u32(dst, 48, self.nvlink_link_data_rate_ki_bps);
+        write_u32(dst, 52, self.nvlink_ref_clk_speed_mhz);
+        write_u8(dst, 56, self.connected);
+        write_u8(dst, 57, self.loop_property);
+        write_u8(dst, 58, self.remote_device_link_number);
+        write_u8(dst, 59, self.local_device_link_number);
+        write_u64(dst, 64, self.remote_link_sid);
+        write_u64(dst, 72, self.local_link_sid);
+        write_u32(dst, 80, self.lane_rxdet_status_mask);
+        write_u32(dst, 84, self.nvlink_min_l1_threshold);
+        write_u32(dst, 88, self.nvlink_max_l1_threshold);
+        write_u32(dst, 92, self.nvlink_l1_threshold_units);
+        self.remote_device_info.write_bytes(&mut dst[96..])?;
+        self.local_device_info.write_bytes(&mut dst[152..])?;
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlNvlinkLinkStatusInfoV570>() == 208);
+    assert!(core::mem::align_of::<Nv2080CtrlNvlinkLinkStatusInfoV570>() == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, caps_tbl) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, phy_type) == 4);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, sub_link_width) == 5);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, link_state) == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, rx_sublink_status) == 12);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, tx_sublink_status) == 13);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, b_lane_reversal) == 14);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, nvlink_version) == 15);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, nci_version) == 16);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, phy_version) == 17);
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, nvlink_link_clock_k_hz) == 20
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfoV570,
+            nvlink_common_clock_speed_k_hz
+        ) == 24
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfoV570,
+            nvlink_ref_clk_speed_k_hz
+        ) == 28
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfoV570,
+            nvlink_common_clock_speed_mhz
+        ) == 32
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, nvlink_line_rate_mbps) == 36);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, nvlink_link_clock_mhz) == 40);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, nvlink_ref_clk_type) == 44);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfoV570,
+            nvlink_link_data_rate_ki_bps
+        ) == 48
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, nvlink_ref_clk_speed_mhz) == 52
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, connected) == 56);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, loop_property) == 57);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfoV570,
+            remote_device_link_number
+        ) == 58
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, local_device_link_number) == 59
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, remote_link_sid) == 64);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, local_link_sid) == 72);
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, lane_rxdet_status_mask) == 80
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, nvlink_min_l1_threshold) == 84
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, nvlink_max_l1_threshold) == 88
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfoV570,
+            nvlink_l1_threshold_units
+        ) == 92
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, remote_device_info) == 96);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, local_device_info) == 152);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS` (verified from `570.133.07`, size=13320, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570 {
+    pub enabled_link_mask: u32,
+    pub b_sublink_state_inst: u8,
+    pub link_info: [Nv2080CtrlNvlinkLinkStatusInfoV570; 64],
+}
+
+impl Default for Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570 {
+    fn default() -> Self {
+        Self {
+            enabled_link_mask: 0u32,
+            b_sublink_state_inst: 0u8,
+            link_info: [Nv2080CtrlNvlinkLinkStatusInfoV570::default(); 64],
+        }
+    }
+}
+
+impl Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570 {
+    pub const C_NAME: &'static str = "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS";
+    pub const SIZE: usize = 13320;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.enabled_link_mask = read_u32(bytes, 0);
+        out.b_sublink_state_inst = read_u8(bytes, 4);
+        for i1 in 0..64 {
+            out.link_info[i1] =
+                Nv2080CtrlNvlinkLinkStatusInfoV570::from_bytes(&bytes[8 + i1 * 208..])?;
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.enabled_link_mask);
+        write_u8(dst, 4, self.b_sublink_state_inst);
+        for i1 in 0..64 {
+            self.link_info[i1].write_bytes(&mut dst[8 + i1 * 208..])?;
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570>() == 13320);
+    assert!(core::mem::align_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570>() == 8);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570,
+            enabled_link_mask
+        ) == 0
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570,
+            b_sublink_state_inst
+        ) == 4
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570, link_info) == 8);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_NVLINK_LINK_MASK` (verified from `580.196.11`, size=16, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlNvlinkLinkMask {
+    pub len_masks: u8,
+    pub masks: [u64; 1],
+}
+
+impl Default for Nv2080CtrlNvlinkLinkMask {
+    fn default() -> Self {
+        Self {
+            len_masks: 0u8,
+            masks: [0u64; 1],
+        }
+    }
+}
+
+impl Nv2080CtrlNvlinkLinkMask {
+    pub const C_NAME: &'static str = "NV2080_CTRL_NVLINK_LINK_MASK";
+    pub const SIZE: usize = 16;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.len_masks = read_u8(bytes, 0);
+        for i1 in 0..1 {
+            out.masks[i1] = read_u64(bytes, 8 + i1 * 8);
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u8(dst, 0, self.len_masks);
+        for i1 in 0..1 {
+            write_u64(dst, 8 + i1 * 8, self.masks[i1]);
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlNvlinkLinkMask>() == 16);
+    assert!(core::mem::align_of::<Nv2080CtrlNvlinkLinkMask>() == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkMask, len_masks) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkMask, masks) == 8);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS` (verified from `580.196.11`, size=13344, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580 {
+    pub enabled_link_mask: u32,
+    pub enabled_links: Nv2080CtrlNvlinkLinkMask,
+    pub b_sublink_state_inst: u8,
+    pub b_nvle_mode_enabled: u8,
+    pub link_info: [Nv2080CtrlNvlinkLinkStatusInfoV570; 64],
+}
+
+impl Default for Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580 {
+    fn default() -> Self {
+        Self {
+            enabled_link_mask: 0u32,
+            enabled_links: Nv2080CtrlNvlinkLinkMask::default(),
+            b_sublink_state_inst: 0u8,
+            b_nvle_mode_enabled: 0u8,
+            link_info: [Nv2080CtrlNvlinkLinkStatusInfoV570::default(); 64],
+        }
+    }
+}
+
+impl Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580 {
+    pub const C_NAME: &'static str = "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS";
+    pub const SIZE: usize = 13344;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.enabled_link_mask = read_u32(bytes, 0);
+        out.enabled_links = Nv2080CtrlNvlinkLinkMask::from_bytes(&bytes[8..])?;
+        out.b_sublink_state_inst = read_u8(bytes, 24);
+        out.b_nvle_mode_enabled = read_u8(bytes, 25);
+        for i1 in 0..64 {
+            out.link_info[i1] =
+                Nv2080CtrlNvlinkLinkStatusInfoV570::from_bytes(&bytes[32 + i1 * 208..])?;
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.enabled_link_mask);
+        self.enabled_links.write_bytes(&mut dst[8..])?;
+        write_u8(dst, 24, self.b_sublink_state_inst);
+        write_u8(dst, 25, self.b_nvle_mode_enabled);
+        for i1 in 0..64 {
+            self.link_info[i1].write_bytes(&mut dst[32 + i1 * 208..])?;
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580>() == 13344);
+    assert!(core::mem::align_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580>() == 8);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580,
+            enabled_link_mask
+        ) == 0
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580, enabled_links) == 8
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580,
+            b_sublink_state_inst
+        ) == 24
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580,
+            b_nvle_mode_enabled
+        ) == 25
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580, link_info) == 32);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_NVLINK_LINK_STATUS_INFO` (verified from `595.112.13`, size=216, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlNvlinkLinkStatusInfoV595 {
+    pub caps_tbl: u32,
+    pub phy_type: u8,
+    pub sub_link_width: u8,
+    pub link_state: u32,
+    pub rx_sublink_status: u8,
+    pub tx_sublink_status: u8,
+    pub b_lane_reversal: u8,
+    pub nvlink_version: u8,
+    pub nci_version: u8,
+    pub phy_version: u8,
+    pub nvlink_link_clock_k_hz: u32,
+    pub nvlink_common_clock_speed_k_hz: u32,
+    pub nvlink_ref_clk_speed_k_hz: u32,
+    pub nvlink_common_clock_speed_mhz: u32,
+    pub nvlink_line_rate_mbps: u32,
+    pub nvlink_link_clock_mhz: u32,
+    pub nvlink_ref_clk_type: u8,
+    pub nvlink_link_data_rate_ki_bps: u32,
+    pub nvlink_ref_clk_speed_mhz: u32,
+    pub connected: u8,
+    pub loop_property: u8,
+    pub remote_device_link_number: u8,
+    pub local_device_link_number: u8,
+    pub remote_link_sid: u64,
+    pub local_link_sid: u64,
+    pub lane_rxdet_status_mask: u32,
+    pub nvlink_min_l1_threshold: u32,
+    pub nvlink_max_l1_threshold: u32,
+    pub nvlink_l1_threshold_units: u32,
+    pub remote_device_info: Nv2080CtrlNvlinkDeviceInfoV570,
+    pub local_device_info: Nv2080CtrlNvlinkDeviceInfoV570,
+    pub nvlpw_idx: u32,
+}
+
+impl Default for Nv2080CtrlNvlinkLinkStatusInfoV595 {
+    fn default() -> Self {
+        Self {
+            caps_tbl: 0u32,
+            phy_type: 0u8,
+            sub_link_width: 0u8,
+            link_state: 0u32,
+            rx_sublink_status: 0u8,
+            tx_sublink_status: 0u8,
+            b_lane_reversal: 0u8,
+            nvlink_version: 0u8,
+            nci_version: 0u8,
+            phy_version: 0u8,
+            nvlink_link_clock_k_hz: 0u32,
+            nvlink_common_clock_speed_k_hz: 0u32,
+            nvlink_ref_clk_speed_k_hz: 0u32,
+            nvlink_common_clock_speed_mhz: 0u32,
+            nvlink_line_rate_mbps: 0u32,
+            nvlink_link_clock_mhz: 0u32,
+            nvlink_ref_clk_type: 0u8,
+            nvlink_link_data_rate_ki_bps: 0u32,
+            nvlink_ref_clk_speed_mhz: 0u32,
+            connected: 0u8,
+            loop_property: 0u8,
+            remote_device_link_number: 0u8,
+            local_device_link_number: 0u8,
+            remote_link_sid: 0u64,
+            local_link_sid: 0u64,
+            lane_rxdet_status_mask: 0u32,
+            nvlink_min_l1_threshold: 0u32,
+            nvlink_max_l1_threshold: 0u32,
+            nvlink_l1_threshold_units: 0u32,
+            remote_device_info: Nv2080CtrlNvlinkDeviceInfoV570::default(),
+            local_device_info: Nv2080CtrlNvlinkDeviceInfoV570::default(),
+            nvlpw_idx: 0u32,
+        }
+    }
+}
+
+impl Nv2080CtrlNvlinkLinkStatusInfoV595 {
+    pub const C_NAME: &'static str = "NV2080_CTRL_NVLINK_LINK_STATUS_INFO";
+    pub const SIZE: usize = 216;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.caps_tbl = read_u32(bytes, 0);
+        out.phy_type = read_u8(bytes, 4);
+        out.sub_link_width = read_u8(bytes, 5);
+        out.link_state = read_u32(bytes, 8);
+        out.rx_sublink_status = read_u8(bytes, 12);
+        out.tx_sublink_status = read_u8(bytes, 13);
+        out.b_lane_reversal = read_u8(bytes, 14);
+        out.nvlink_version = read_u8(bytes, 15);
+        out.nci_version = read_u8(bytes, 16);
+        out.phy_version = read_u8(bytes, 17);
+        out.nvlink_link_clock_k_hz = read_u32(bytes, 20);
+        out.nvlink_common_clock_speed_k_hz = read_u32(bytes, 24);
+        out.nvlink_ref_clk_speed_k_hz = read_u32(bytes, 28);
+        out.nvlink_common_clock_speed_mhz = read_u32(bytes, 32);
+        out.nvlink_line_rate_mbps = read_u32(bytes, 36);
+        out.nvlink_link_clock_mhz = read_u32(bytes, 40);
+        out.nvlink_ref_clk_type = read_u8(bytes, 44);
+        out.nvlink_link_data_rate_ki_bps = read_u32(bytes, 48);
+        out.nvlink_ref_clk_speed_mhz = read_u32(bytes, 52);
+        out.connected = read_u8(bytes, 56);
+        out.loop_property = read_u8(bytes, 57);
+        out.remote_device_link_number = read_u8(bytes, 58);
+        out.local_device_link_number = read_u8(bytes, 59);
+        out.remote_link_sid = read_u64(bytes, 64);
+        out.local_link_sid = read_u64(bytes, 72);
+        out.lane_rxdet_status_mask = read_u32(bytes, 80);
+        out.nvlink_min_l1_threshold = read_u32(bytes, 84);
+        out.nvlink_max_l1_threshold = read_u32(bytes, 88);
+        out.nvlink_l1_threshold_units = read_u32(bytes, 92);
+        out.remote_device_info = Nv2080CtrlNvlinkDeviceInfoV570::from_bytes(&bytes[96..])?;
+        out.local_device_info = Nv2080CtrlNvlinkDeviceInfoV570::from_bytes(&bytes[152..])?;
+        out.nvlpw_idx = read_u32(bytes, 208);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.caps_tbl);
+        write_u8(dst, 4, self.phy_type);
+        write_u8(dst, 5, self.sub_link_width);
+        write_u32(dst, 8, self.link_state);
+        write_u8(dst, 12, self.rx_sublink_status);
+        write_u8(dst, 13, self.tx_sublink_status);
+        write_u8(dst, 14, self.b_lane_reversal);
+        write_u8(dst, 15, self.nvlink_version);
+        write_u8(dst, 16, self.nci_version);
+        write_u8(dst, 17, self.phy_version);
+        write_u32(dst, 20, self.nvlink_link_clock_k_hz);
+        write_u32(dst, 24, self.nvlink_common_clock_speed_k_hz);
+        write_u32(dst, 28, self.nvlink_ref_clk_speed_k_hz);
+        write_u32(dst, 32, self.nvlink_common_clock_speed_mhz);
+        write_u32(dst, 36, self.nvlink_line_rate_mbps);
+        write_u32(dst, 40, self.nvlink_link_clock_mhz);
+        write_u8(dst, 44, self.nvlink_ref_clk_type);
+        write_u32(dst, 48, self.nvlink_link_data_rate_ki_bps);
+        write_u32(dst, 52, self.nvlink_ref_clk_speed_mhz);
+        write_u8(dst, 56, self.connected);
+        write_u8(dst, 57, self.loop_property);
+        write_u8(dst, 58, self.remote_device_link_number);
+        write_u8(dst, 59, self.local_device_link_number);
+        write_u64(dst, 64, self.remote_link_sid);
+        write_u64(dst, 72, self.local_link_sid);
+        write_u32(dst, 80, self.lane_rxdet_status_mask);
+        write_u32(dst, 84, self.nvlink_min_l1_threshold);
+        write_u32(dst, 88, self.nvlink_max_l1_threshold);
+        write_u32(dst, 92, self.nvlink_l1_threshold_units);
+        self.remote_device_info.write_bytes(&mut dst[96..])?;
+        self.local_device_info.write_bytes(&mut dst[152..])?;
+        write_u32(dst, 208, self.nvlpw_idx);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlNvlinkLinkStatusInfoV595>() == 216);
+    assert!(core::mem::align_of::<Nv2080CtrlNvlinkLinkStatusInfoV595>() == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, caps_tbl) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, phy_type) == 4);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, sub_link_width) == 5);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, link_state) == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, rx_sublink_status) == 12);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, tx_sublink_status) == 13);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, b_lane_reversal) == 14);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nvlink_version) == 15);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nci_version) == 16);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, phy_version) == 17);
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nvlink_link_clock_k_hz) == 20
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfoV595,
+            nvlink_common_clock_speed_k_hz
+        ) == 24
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfoV595,
+            nvlink_ref_clk_speed_k_hz
+        ) == 28
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfoV595,
+            nvlink_common_clock_speed_mhz
+        ) == 32
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nvlink_line_rate_mbps) == 36);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nvlink_link_clock_mhz) == 40);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nvlink_ref_clk_type) == 44);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfoV595,
+            nvlink_link_data_rate_ki_bps
+        ) == 48
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nvlink_ref_clk_speed_mhz) == 52
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, connected) == 56);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, loop_property) == 57);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfoV595,
+            remote_device_link_number
+        ) == 58
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, local_device_link_number) == 59
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, remote_link_sid) == 64);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, local_link_sid) == 72);
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, lane_rxdet_status_mask) == 80
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nvlink_min_l1_threshold) == 84
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nvlink_max_l1_threshold) == 88
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlNvlinkLinkStatusInfoV595,
+            nvlink_l1_threshold_units
+        ) == 92
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, remote_device_info) == 96);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, local_device_info) == 152);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nvlpw_idx) == 208);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS` (verified from `595.112.13`, size=13864, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595 {
+    pub enabled_link_mask: u32,
+    pub enabled_links: Nv2080CtrlNvlinkLinkMask,
+    pub b_sublink_state_inst: u8,
+    pub b_nvle_mode_enabled: u8,
+    pub link_info: [Nv2080CtrlNvlinkLinkStatusInfoV595; 64],
+    pub enabled_nvlpw_mask: u64,
+}
+
+impl Default for Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595 {
+    fn default() -> Self {
+        Self {
+            enabled_link_mask: 0u32,
+            enabled_links: Nv2080CtrlNvlinkLinkMask::default(),
+            b_sublink_state_inst: 0u8,
+            b_nvle_mode_enabled: 0u8,
+            link_info: [Nv2080CtrlNvlinkLinkStatusInfoV595::default(); 64],
+            enabled_nvlpw_mask: 0u64,
+        }
+    }
+}
+
+impl Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595 {
+    pub const C_NAME: &'static str = "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS";
+    pub const SIZE: usize = 13864;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.enabled_link_mask = read_u32(bytes, 0);
+        out.enabled_links = Nv2080CtrlNvlinkLinkMask::from_bytes(&bytes[8..])?;
+        out.b_sublink_state_inst = read_u8(bytes, 24);
+        out.b_nvle_mode_enabled = read_u8(bytes, 25);
+        for i1 in 0..64 {
+            out.link_info[i1] =
+                Nv2080CtrlNvlinkLinkStatusInfoV595::from_bytes(&bytes[32 + i1 * 216..])?;
+        }
+        out.enabled_nvlpw_mask = read_u64(bytes, 13856);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.enabled_link_mask);
+        self.enabled_links.write_bytes(&mut dst[8..])?;
+        write_u8(dst, 24, self.b_sublink_state_inst);
+        write_u8(dst, 25, self.b_nvle_mode_enabled);
+        for i1 in 0..64 {
+            self.link_info[i1].write_bytes(&mut dst[32 + i1 * 216..])?;
+        }
+        write_u64(dst, 13856, self.enabled_nvlpw_mask);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595>() == 13864);
+    assert!(core::mem::align_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595>() == 8);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595,
+            enabled_link_mask
+        ) == 0
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595, enabled_links) == 8
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595,
+            b_sublink_state_inst
+        ) == 24
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595,
+            b_nvle_mode_enabled
+        ) == 25
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595, link_info) == 32);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595,
+            enabled_nvlpw_mask
+        ) == 13856
+    );
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_NVLINK_LINK_MASK` (verified from `620.70.10`, size=24, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlNvlinkLinkMaskV620 {
+    pub len_masks: u8,
+    pub masks: [u64; 2],
+}
+
+impl Default for Nv2080CtrlNvlinkLinkMaskV620 {
+    fn default() -> Self {
+        Self {
+            len_masks: 0u8,
+            masks: [0u64; 2],
+        }
+    }
+}
+
+impl Nv2080CtrlNvlinkLinkMaskV620 {
+    pub const C_NAME: &'static str = "NV2080_CTRL_NVLINK_LINK_MASK";
+    pub const SIZE: usize = 24;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.len_masks = read_u8(bytes, 0);
+        for i1 in 0..2 {
+            out.masks[i1] = read_u64(bytes, 8 + i1 * 8);
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u8(dst, 0, self.len_masks);
+        for i1 in 0..2 {
+            write_u64(dst, 8 + i1 * 8, self.masks[i1]);
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlNvlinkLinkMaskV620>() == 24);
+    assert!(core::mem::align_of::<Nv2080CtrlNvlinkLinkMaskV620>() == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkMaskV620, len_masks) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkMaskV620, masks) == 8);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS` (verified from `620.70.10`, size=27704, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620 {
+    pub enabled_link_mask: u32,
+    pub enabled_links: Nv2080CtrlNvlinkLinkMaskV620,
+    pub b_sublink_state_inst: u8,
+    pub b_nvle_mode_enabled: u8,
+    pub b_nvle_selective_encryption_enabled: u8,
+    pub link_info: [Nv2080CtrlNvlinkLinkStatusInfoV595; 128],
+    pub enabled_nvlpw_mask: u64,
+    pub b_nvle_mode_ready: u8,
+}
+
+impl Default for Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620 {
+    fn default() -> Self {
+        Self {
+            enabled_link_mask: 0u32,
+            enabled_links: Nv2080CtrlNvlinkLinkMaskV620::default(),
+            b_sublink_state_inst: 0u8,
+            b_nvle_mode_enabled: 0u8,
+            b_nvle_selective_encryption_enabled: 0u8,
+            link_info: [Nv2080CtrlNvlinkLinkStatusInfoV595::default(); 128],
+            enabled_nvlpw_mask: 0u64,
+            b_nvle_mode_ready: 0u8,
+        }
+    }
+}
+
+impl Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620 {
+    pub const C_NAME: &'static str = "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS";
+    pub const SIZE: usize = 27704;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.enabled_link_mask = read_u32(bytes, 0);
+        out.enabled_links = Nv2080CtrlNvlinkLinkMaskV620::from_bytes(&bytes[8..])?;
+        out.b_sublink_state_inst = read_u8(bytes, 32);
+        out.b_nvle_mode_enabled = read_u8(bytes, 33);
+        out.b_nvle_selective_encryption_enabled = read_u8(bytes, 34);
+        for i1 in 0..128 {
+            out.link_info[i1] =
+                Nv2080CtrlNvlinkLinkStatusInfoV595::from_bytes(&bytes[40 + i1 * 216..])?;
+        }
+        out.enabled_nvlpw_mask = read_u64(bytes, 27688);
+        out.b_nvle_mode_ready = read_u8(bytes, 27696);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.enabled_link_mask);
+        self.enabled_links.write_bytes(&mut dst[8..])?;
+        write_u8(dst, 32, self.b_sublink_state_inst);
+        write_u8(dst, 33, self.b_nvle_mode_enabled);
+        write_u8(dst, 34, self.b_nvle_selective_encryption_enabled);
+        for i1 in 0..128 {
+            self.link_info[i1].write_bytes(&mut dst[40 + i1 * 216..])?;
+        }
+        write_u64(dst, 27688, self.enabled_nvlpw_mask);
+        write_u8(dst, 27696, self.b_nvle_mode_ready);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620>() == 27704);
+    assert!(core::mem::align_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620>() == 8);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+            enabled_link_mask
+        ) == 0
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620, enabled_links) == 8
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+            b_sublink_state_inst
+        ) == 32
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+            b_nvle_mode_enabled
+        ) == 33
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+            b_nvle_selective_encryption_enabled
+        ) == 34
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620, link_info) == 40);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+            enabled_nvlpw_mask
+        ) == 27688
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+            b_nvle_mode_ready
+        ) == 27696
+    );
 };
 
 /// Generated from NVIDIA C struct `NVXXXX_CTRL_XXX_INFO` (verified from `550.54.15`, size=8, align=4).
@@ -15869,6 +18316,37 @@ const _: () = {
 /// Complete layout metadata table for every generated `#[repr(C)]` struct variant.
 pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
+        rust_name: "Nv0000CtrlGpuActiveDevice",
+        c_name: "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000CtrlGpuActiveDevice>(),
+        align: core::mem::align_of::<Nv0000CtrlGpuActiveDevice>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "gpuId",
+                rust_name: "gpu_id",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuActiveDevice, gpu_id),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuInstanceId",
+                rust_name: "gpu_instance_id",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuActiveDevice, gpu_instance_id),
+            },
+            FieldLayoutMeta {
+                c_name: "computeInstanceId",
+                rust_name: "compute_instance_id",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuActiveDevice, compute_instance_id),
+            },
+        ],
+    },
+    StructLayoutMeta {
         rust_name: "Nv0000CtrlGpuAsyncAttachIdParams",
         c_name: "NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS",
         tags: &[
@@ -15931,6 +18409,32 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
             rust_name: "gpu_ids",
             offset: core::mem::offset_of!(Nv0000CtrlGpuDetachIdsParams, gpu_ids),
         }],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0000CtrlGpuGetActiveDeviceIdsParams",
+        c_name: "NV0000_CTRL_GPU_GET_ACTIVE_DEVICE_IDS_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000CtrlGpuGetActiveDeviceIdsParams>(),
+        align: core::mem::align_of::<Nv0000CtrlGpuGetActiveDeviceIdsParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "numDevices",
+                rust_name: "num_devices",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetActiveDeviceIdsParams, num_devices),
+            },
+            FieldLayoutMeta {
+                c_name: "devices",
+                rust_name: "devices",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetActiveDeviceIdsParams, devices),
+            },
+        ],
     },
     StructLayoutMeta {
         rust_name: "Nv0000CtrlGpuGetAttachedIdsParams",
@@ -16690,6 +19194,150 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         ],
     },
     StructLayoutMeta {
+        rust_name: "Nv0000CtrlSystemGetP2pCapsMatrixParams",
+        c_name: "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS",
+        tags: &["550.54.15", "570.133.07", "580.196.11"],
+        size: core::mem::size_of::<Nv0000CtrlSystemGetP2pCapsMatrixParams>(),
+        align: core::mem::align_of::<Nv0000CtrlSystemGetP2pCapsMatrixParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "grpACount",
+                rust_name: "grp_a_count",
+                offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, grp_a_count),
+            },
+            FieldLayoutMeta {
+                c_name: "grpBCount",
+                rust_name: "grp_b_count",
+                offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, grp_b_count),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuIdGrpA",
+                rust_name: "gpu_id_grp_a",
+                offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, gpu_id_grp_a),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuIdGrpB",
+                rust_name: "gpu_id_grp_b",
+                offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, gpu_id_grp_b),
+            },
+            FieldLayoutMeta {
+                c_name: "p2pCaps",
+                rust_name: "p2p_caps",
+                offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, p2p_caps),
+            },
+            FieldLayoutMeta {
+                c_name: "a2bOptimalReadCes",
+                rust_name: "a2b_optimal_read_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParams,
+                    a2b_optimal_read_ces
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "a2bOptimalWriteCes",
+                rust_name: "a2b_optimal_write_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParams,
+                    a2b_optimal_write_ces
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "b2aOptimalReadCes",
+                rust_name: "b2a_optimal_read_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParams,
+                    b2a_optimal_read_ces
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "b2aOptimalWriteCes",
+                rust_name: "b2a_optimal_write_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParams,
+                    b2a_optimal_write_ces
+                ),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0000CtrlSystemGetP2pCapsMatrixParamsV595",
+        c_name: "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS",
+        tags: &["595.112.13", "615.78.08", "620.70.10"],
+        size: core::mem::size_of::<Nv0000CtrlSystemGetP2pCapsMatrixParamsV595>(),
+        align: core::mem::align_of::<Nv0000CtrlSystemGetP2pCapsMatrixParamsV595>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "grpACount",
+                rust_name: "grp_a_count",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    grp_a_count
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "grpBCount",
+                rust_name: "grp_b_count",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    grp_b_count
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuIdGrpA",
+                rust_name: "gpu_id_grp_a",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    gpu_id_grp_a
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuIdGrpB",
+                rust_name: "gpu_id_grp_b",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    gpu_id_grp_b
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "p2pCaps",
+                rust_name: "p2p_caps",
+                offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParamsV595, p2p_caps),
+            },
+            FieldLayoutMeta {
+                c_name: "a2bOptimalReadCes",
+                rust_name: "a2b_optimal_read_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    a2b_optimal_read_ces
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "a2bOptimalWriteCes",
+                rust_name: "a2b_optimal_write_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    a2b_optimal_write_ces
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "b2aOptimalReadCes",
+                rust_name: "b2a_optimal_read_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    b2a_optimal_read_ces
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "b2aOptimalWriteCes",
+                rust_name: "b2a_optimal_write_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    b2a_optimal_write_ces
+                ),
+            },
+        ],
+    },
+    StructLayoutMeta {
         rust_name: "Nv0000CtrlSystemGetP2pCapsParams",
         c_name: "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PARAMS",
         tags: &[
@@ -16748,6 +19396,68 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
                 c_name: "busEgmPeerIds",
                 rust_name: "bus_egm_peer_ids",
                 offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsParams, bus_egm_peer_ids),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0000SyncGpuBoostGroupConfig",
+        c_name: "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000SyncGpuBoostGroupConfig>(),
+        align: core::mem::align_of::<Nv0000SyncGpuBoostGroupConfig>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "gpuCount",
+                rust_name: "gpu_count",
+                offset: core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, gpu_count),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuIds",
+                rust_name: "gpu_ids",
+                offset: core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, gpu_ids),
+            },
+            FieldLayoutMeta {
+                c_name: "boostGroupId",
+                rust_name: "boost_group_id",
+                offset: core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, boost_group_id),
+            },
+            FieldLayoutMeta {
+                c_name: "bBridgeless",
+                rust_name: "b_bridgeless",
+                offset: core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, b_bridgeless),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0000SyncGpuBoostGroupInfoParams",
+        c_name: "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000SyncGpuBoostGroupInfoParams>(),
+        align: core::mem::align_of::<Nv0000SyncGpuBoostGroupInfoParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "groupCount",
+                rust_name: "group_count",
+                offset: core::mem::offset_of!(Nv0000SyncGpuBoostGroupInfoParams, group_count),
+            },
+            FieldLayoutMeta {
+                c_name: "pBoostGroups",
+                rust_name: "p_boost_groups",
+                offset: core::mem::offset_of!(Nv0000SyncGpuBoostGroupInfoParams, p_boost_groups),
             },
         ],
     },
@@ -17368,6 +20078,1027 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
                 c_name: "busInfoList",
                 rust_name: "bus_info_list",
                 offset: core::mem::offset_of!(Nv2080CtrlBusGetInfoParams, bus_info_list),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlNvlinkDeviceInfo",
+        c_name: "NV2080_CTRL_NVLINK_DEVICE_INFO",
+        tags: &["550.54.15"],
+        size: core::mem::size_of::<Nv2080CtrlNvlinkDeviceInfo>(),
+        align: core::mem::align_of::<Nv2080CtrlNvlinkDeviceInfo>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "deviceIdFlags",
+                rust_name: "device_id_flags",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, device_id_flags),
+            },
+            FieldLayoutMeta {
+                c_name: "domain",
+                rust_name: "domain",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, domain),
+            },
+            FieldLayoutMeta {
+                c_name: "bus",
+                rust_name: "bus",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, bus),
+            },
+            FieldLayoutMeta {
+                c_name: "device",
+                rust_name: "device",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, device),
+            },
+            FieldLayoutMeta {
+                c_name: "function",
+                rust_name: "function",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, function),
+            },
+            FieldLayoutMeta {
+                c_name: "pciDeviceId",
+                rust_name: "pci_device_id",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, pci_device_id),
+            },
+            FieldLayoutMeta {
+                c_name: "deviceType",
+                rust_name: "device_type",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, device_type),
+            },
+            FieldLayoutMeta {
+                c_name: "deviceUUID",
+                rust_name: "device_uuid",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfo, device_uuid),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlNvlinkLinkStatusInfo",
+        c_name: "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+        tags: &["550.54.15"],
+        size: core::mem::size_of::<Nv2080CtrlNvlinkLinkStatusInfo>(),
+        align: core::mem::align_of::<Nv2080CtrlNvlinkLinkStatusInfo>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "capsTbl",
+                rust_name: "caps_tbl",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, caps_tbl),
+            },
+            FieldLayoutMeta {
+                c_name: "phyType",
+                rust_name: "phy_type",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, phy_type),
+            },
+            FieldLayoutMeta {
+                c_name: "subLinkWidth",
+                rust_name: "sub_link_width",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, sub_link_width),
+            },
+            FieldLayoutMeta {
+                c_name: "linkState",
+                rust_name: "link_state",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, link_state),
+            },
+            FieldLayoutMeta {
+                c_name: "rxSublinkStatus",
+                rust_name: "rx_sublink_status",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, rx_sublink_status),
+            },
+            FieldLayoutMeta {
+                c_name: "txSublinkStatus",
+                rust_name: "tx_sublink_status",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, tx_sublink_status),
+            },
+            FieldLayoutMeta {
+                c_name: "bLaneReversal",
+                rust_name: "b_lane_reversal",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, b_lane_reversal),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkVersion",
+                rust_name: "nvlink_version",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, nvlink_version),
+            },
+            FieldLayoutMeta {
+                c_name: "nciVersion",
+                rust_name: "nci_version",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, nci_version),
+            },
+            FieldLayoutMeta {
+                c_name: "phyVersion",
+                rust_name: "phy_version",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, phy_version),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkLinkClockKHz",
+                rust_name: "nvlink_link_clock_k_hz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfo,
+                    nvlink_link_clock_k_hz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkCommonClockSpeedKHz",
+                rust_name: "nvlink_common_clock_speed_k_hz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfo,
+                    nvlink_common_clock_speed_k_hz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkRefClkSpeedKHz",
+                rust_name: "nvlink_ref_clk_speed_k_hz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfo,
+                    nvlink_ref_clk_speed_k_hz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkCommonClockSpeedMhz",
+                rust_name: "nvlink_common_clock_speed_mhz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfo,
+                    nvlink_common_clock_speed_mhz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkLineRateMbps",
+                rust_name: "nvlink_line_rate_mbps",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfo,
+                    nvlink_line_rate_mbps
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkLinkClockMhz",
+                rust_name: "nvlink_link_clock_mhz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfo,
+                    nvlink_link_clock_mhz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkRefClkType",
+                rust_name: "nvlink_ref_clk_type",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, nvlink_ref_clk_type),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkLinkDataRateKiBps",
+                rust_name: "nvlink_link_data_rate_ki_bps",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfo,
+                    nvlink_link_data_rate_ki_bps
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkRefClkSpeedMhz",
+                rust_name: "nvlink_ref_clk_speed_mhz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfo,
+                    nvlink_ref_clk_speed_mhz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "connected",
+                rust_name: "connected",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, connected),
+            },
+            FieldLayoutMeta {
+                c_name: "loopProperty",
+                rust_name: "loop_property",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, loop_property),
+            },
+            FieldLayoutMeta {
+                c_name: "remoteDeviceLinkNumber",
+                rust_name: "remote_device_link_number",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfo,
+                    remote_device_link_number
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "localDeviceLinkNumber",
+                rust_name: "local_device_link_number",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfo,
+                    local_device_link_number
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "remoteLinkSid",
+                rust_name: "remote_link_sid",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, remote_link_sid),
+            },
+            FieldLayoutMeta {
+                c_name: "localLinkSid",
+                rust_name: "local_link_sid",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, local_link_sid),
+            },
+            FieldLayoutMeta {
+                c_name: "laneRxdetStatusMask",
+                rust_name: "lane_rxdet_status_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfo,
+                    lane_rxdet_status_mask
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "remoteDeviceInfo",
+                rust_name: "remote_device_info",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, remote_device_info),
+            },
+            FieldLayoutMeta {
+                c_name: "localDeviceInfo",
+                rust_name: "local_device_info",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfo, local_device_info),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlCmdNvlinkGetNvlinkStatusParams",
+        c_name: "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS",
+        tags: &["550.54.15"],
+        size: core::mem::size_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParams>(),
+        align: core::mem::align_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "enabledLinkMask",
+                rust_name: "enabled_link_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParams,
+                    enabled_link_mask
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "bSublinkStateInst",
+                rust_name: "b_sublink_state_inst",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParams,
+                    b_sublink_state_inst
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "linkInfo",
+                rust_name: "link_info",
+                offset: core::mem::offset_of!(Nv2080CtrlCmdNvlinkGetNvlinkStatusParams, link_info),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlNvlinkDeviceInfoV570",
+        c_name: "NV2080_CTRL_NVLINK_DEVICE_INFO",
+        tags: &[
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv2080CtrlNvlinkDeviceInfoV570>(),
+        align: core::mem::align_of::<Nv2080CtrlNvlinkDeviceInfoV570>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "deviceIdFlags",
+                rust_name: "device_id_flags",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, device_id_flags),
+            },
+            FieldLayoutMeta {
+                c_name: "domain",
+                rust_name: "domain",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, domain),
+            },
+            FieldLayoutMeta {
+                c_name: "bus",
+                rust_name: "bus",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, bus),
+            },
+            FieldLayoutMeta {
+                c_name: "device",
+                rust_name: "device",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, device),
+            },
+            FieldLayoutMeta {
+                c_name: "function",
+                rust_name: "function",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, function),
+            },
+            FieldLayoutMeta {
+                c_name: "pciDeviceId",
+                rust_name: "pci_device_id",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, pci_device_id),
+            },
+            FieldLayoutMeta {
+                c_name: "deviceType",
+                rust_name: "device_type",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, device_type),
+            },
+            FieldLayoutMeta {
+                c_name: "deviceUUID",
+                rust_name: "device_uuid",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkDeviceInfoV570, device_uuid),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricRecoveryStatusMask",
+                rust_name: "fabric_recovery_status_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkDeviceInfoV570,
+                    fabric_recovery_status_mask
+                ),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlNvlinkLinkStatusInfoV570",
+        c_name: "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+        tags: &["570.133.07", "580.196.11"],
+        size: core::mem::size_of::<Nv2080CtrlNvlinkLinkStatusInfoV570>(),
+        align: core::mem::align_of::<Nv2080CtrlNvlinkLinkStatusInfoV570>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "capsTbl",
+                rust_name: "caps_tbl",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, caps_tbl),
+            },
+            FieldLayoutMeta {
+                c_name: "phyType",
+                rust_name: "phy_type",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, phy_type),
+            },
+            FieldLayoutMeta {
+                c_name: "subLinkWidth",
+                rust_name: "sub_link_width",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, sub_link_width),
+            },
+            FieldLayoutMeta {
+                c_name: "linkState",
+                rust_name: "link_state",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, link_state),
+            },
+            FieldLayoutMeta {
+                c_name: "rxSublinkStatus",
+                rust_name: "rx_sublink_status",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    rx_sublink_status
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "txSublinkStatus",
+                rust_name: "tx_sublink_status",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    tx_sublink_status
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "bLaneReversal",
+                rust_name: "b_lane_reversal",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, b_lane_reversal),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkVersion",
+                rust_name: "nvlink_version",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, nvlink_version),
+            },
+            FieldLayoutMeta {
+                c_name: "nciVersion",
+                rust_name: "nci_version",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, nci_version),
+            },
+            FieldLayoutMeta {
+                c_name: "phyVersion",
+                rust_name: "phy_version",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, phy_version),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkLinkClockKHz",
+                rust_name: "nvlink_link_clock_k_hz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    nvlink_link_clock_k_hz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkCommonClockSpeedKHz",
+                rust_name: "nvlink_common_clock_speed_k_hz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    nvlink_common_clock_speed_k_hz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkRefClkSpeedKHz",
+                rust_name: "nvlink_ref_clk_speed_k_hz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    nvlink_ref_clk_speed_k_hz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkCommonClockSpeedMhz",
+                rust_name: "nvlink_common_clock_speed_mhz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    nvlink_common_clock_speed_mhz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkLineRateMbps",
+                rust_name: "nvlink_line_rate_mbps",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    nvlink_line_rate_mbps
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkLinkClockMhz",
+                rust_name: "nvlink_link_clock_mhz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    nvlink_link_clock_mhz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkRefClkType",
+                rust_name: "nvlink_ref_clk_type",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    nvlink_ref_clk_type
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkLinkDataRateKiBps",
+                rust_name: "nvlink_link_data_rate_ki_bps",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    nvlink_link_data_rate_ki_bps
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkRefClkSpeedMhz",
+                rust_name: "nvlink_ref_clk_speed_mhz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    nvlink_ref_clk_speed_mhz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "connected",
+                rust_name: "connected",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, connected),
+            },
+            FieldLayoutMeta {
+                c_name: "loopProperty",
+                rust_name: "loop_property",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, loop_property),
+            },
+            FieldLayoutMeta {
+                c_name: "remoteDeviceLinkNumber",
+                rust_name: "remote_device_link_number",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    remote_device_link_number
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "localDeviceLinkNumber",
+                rust_name: "local_device_link_number",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    local_device_link_number
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "remoteLinkSid",
+                rust_name: "remote_link_sid",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, remote_link_sid),
+            },
+            FieldLayoutMeta {
+                c_name: "localLinkSid",
+                rust_name: "local_link_sid",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV570, local_link_sid),
+            },
+            FieldLayoutMeta {
+                c_name: "laneRxdetStatusMask",
+                rust_name: "lane_rxdet_status_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    lane_rxdet_status_mask
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkMinL1Threshold",
+                rust_name: "nvlink_min_l1_threshold",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    nvlink_min_l1_threshold
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkMaxL1Threshold",
+                rust_name: "nvlink_max_l1_threshold",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    nvlink_max_l1_threshold
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkL1ThresholdUnits",
+                rust_name: "nvlink_l1_threshold_units",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    nvlink_l1_threshold_units
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "remoteDeviceInfo",
+                rust_name: "remote_device_info",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    remote_device_info
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "localDeviceInfo",
+                rust_name: "local_device_info",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV570,
+                    local_device_info
+                ),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570",
+        c_name: "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS",
+        tags: &["570.133.07"],
+        size: core::mem::size_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570>(),
+        align: core::mem::align_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "enabledLinkMask",
+                rust_name: "enabled_link_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570,
+                    enabled_link_mask
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "bSublinkStateInst",
+                rust_name: "b_sublink_state_inst",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570,
+                    b_sublink_state_inst
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "linkInfo",
+                rust_name: "link_info",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570,
+                    link_info
+                ),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlNvlinkLinkMask",
+        c_name: "NV2080_CTRL_NVLINK_LINK_MASK",
+        tags: &["580.196.11", "595.112.13", "615.78.08"],
+        size: core::mem::size_of::<Nv2080CtrlNvlinkLinkMask>(),
+        align: core::mem::align_of::<Nv2080CtrlNvlinkLinkMask>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "lenMasks",
+                rust_name: "len_masks",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkMask, len_masks),
+            },
+            FieldLayoutMeta {
+                c_name: "masks",
+                rust_name: "masks",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkMask, masks),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580",
+        c_name: "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS",
+        tags: &["580.196.11"],
+        size: core::mem::size_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580>(),
+        align: core::mem::align_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "enabledLinkMask",
+                rust_name: "enabled_link_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580,
+                    enabled_link_mask
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "enabledLinks",
+                rust_name: "enabled_links",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580,
+                    enabled_links
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "bSublinkStateInst",
+                rust_name: "b_sublink_state_inst",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580,
+                    b_sublink_state_inst
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "bNvleModeEnabled",
+                rust_name: "b_nvle_mode_enabled",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580,
+                    b_nvle_mode_enabled
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "linkInfo",
+                rust_name: "link_info",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580,
+                    link_info
+                ),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlNvlinkLinkStatusInfoV595",
+        c_name: "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+        tags: &["595.112.13", "615.78.08", "620.70.10"],
+        size: core::mem::size_of::<Nv2080CtrlNvlinkLinkStatusInfoV595>(),
+        align: core::mem::align_of::<Nv2080CtrlNvlinkLinkStatusInfoV595>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "capsTbl",
+                rust_name: "caps_tbl",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, caps_tbl),
+            },
+            FieldLayoutMeta {
+                c_name: "phyType",
+                rust_name: "phy_type",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, phy_type),
+            },
+            FieldLayoutMeta {
+                c_name: "subLinkWidth",
+                rust_name: "sub_link_width",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, sub_link_width),
+            },
+            FieldLayoutMeta {
+                c_name: "linkState",
+                rust_name: "link_state",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, link_state),
+            },
+            FieldLayoutMeta {
+                c_name: "rxSublinkStatus",
+                rust_name: "rx_sublink_status",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    rx_sublink_status
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "txSublinkStatus",
+                rust_name: "tx_sublink_status",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    tx_sublink_status
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "bLaneReversal",
+                rust_name: "b_lane_reversal",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, b_lane_reversal),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkVersion",
+                rust_name: "nvlink_version",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nvlink_version),
+            },
+            FieldLayoutMeta {
+                c_name: "nciVersion",
+                rust_name: "nci_version",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nci_version),
+            },
+            FieldLayoutMeta {
+                c_name: "phyVersion",
+                rust_name: "phy_version",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, phy_version),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkLinkClockKHz",
+                rust_name: "nvlink_link_clock_k_hz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    nvlink_link_clock_k_hz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkCommonClockSpeedKHz",
+                rust_name: "nvlink_common_clock_speed_k_hz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    nvlink_common_clock_speed_k_hz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkRefClkSpeedKHz",
+                rust_name: "nvlink_ref_clk_speed_k_hz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    nvlink_ref_clk_speed_k_hz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkCommonClockSpeedMhz",
+                rust_name: "nvlink_common_clock_speed_mhz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    nvlink_common_clock_speed_mhz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkLineRateMbps",
+                rust_name: "nvlink_line_rate_mbps",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    nvlink_line_rate_mbps
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkLinkClockMhz",
+                rust_name: "nvlink_link_clock_mhz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    nvlink_link_clock_mhz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkRefClkType",
+                rust_name: "nvlink_ref_clk_type",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    nvlink_ref_clk_type
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkLinkDataRateKiBps",
+                rust_name: "nvlink_link_data_rate_ki_bps",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    nvlink_link_data_rate_ki_bps
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkRefClkSpeedMhz",
+                rust_name: "nvlink_ref_clk_speed_mhz",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    nvlink_ref_clk_speed_mhz
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "connected",
+                rust_name: "connected",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, connected),
+            },
+            FieldLayoutMeta {
+                c_name: "loopProperty",
+                rust_name: "loop_property",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, loop_property),
+            },
+            FieldLayoutMeta {
+                c_name: "remoteDeviceLinkNumber",
+                rust_name: "remote_device_link_number",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    remote_device_link_number
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "localDeviceLinkNumber",
+                rust_name: "local_device_link_number",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    local_device_link_number
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "remoteLinkSid",
+                rust_name: "remote_link_sid",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, remote_link_sid),
+            },
+            FieldLayoutMeta {
+                c_name: "localLinkSid",
+                rust_name: "local_link_sid",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, local_link_sid),
+            },
+            FieldLayoutMeta {
+                c_name: "laneRxdetStatusMask",
+                rust_name: "lane_rxdet_status_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    lane_rxdet_status_mask
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkMinL1Threshold",
+                rust_name: "nvlink_min_l1_threshold",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    nvlink_min_l1_threshold
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkMaxL1Threshold",
+                rust_name: "nvlink_max_l1_threshold",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    nvlink_max_l1_threshold
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlinkL1ThresholdUnits",
+                rust_name: "nvlink_l1_threshold_units",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    nvlink_l1_threshold_units
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "remoteDeviceInfo",
+                rust_name: "remote_device_info",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    remote_device_info
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "localDeviceInfo",
+                rust_name: "local_device_info",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlNvlinkLinkStatusInfoV595,
+                    local_device_info
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "nvlpwIdx",
+                rust_name: "nvlpw_idx",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkStatusInfoV595, nvlpw_idx),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595",
+        c_name: "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS",
+        tags: &["595.112.13", "615.78.08"],
+        size: core::mem::size_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595>(),
+        align: core::mem::align_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "enabledLinkMask",
+                rust_name: "enabled_link_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595,
+                    enabled_link_mask
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "enabledLinks",
+                rust_name: "enabled_links",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595,
+                    enabled_links
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "bSublinkStateInst",
+                rust_name: "b_sublink_state_inst",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595,
+                    b_sublink_state_inst
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "bNvleModeEnabled",
+                rust_name: "b_nvle_mode_enabled",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595,
+                    b_nvle_mode_enabled
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "linkInfo",
+                rust_name: "link_info",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595,
+                    link_info
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "enabledNvlpwMask",
+                rust_name: "enabled_nvlpw_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595,
+                    enabled_nvlpw_mask
+                ),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlNvlinkLinkMaskV620",
+        c_name: "NV2080_CTRL_NVLINK_LINK_MASK",
+        tags: &["620.70.10"],
+        size: core::mem::size_of::<Nv2080CtrlNvlinkLinkMaskV620>(),
+        align: core::mem::align_of::<Nv2080CtrlNvlinkLinkMaskV620>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "lenMasks",
+                rust_name: "len_masks",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkMaskV620, len_masks),
+            },
+            FieldLayoutMeta {
+                c_name: "masks",
+                rust_name: "masks",
+                offset: core::mem::offset_of!(Nv2080CtrlNvlinkLinkMaskV620, masks),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620",
+        c_name: "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS",
+        tags: &["620.70.10"],
+        size: core::mem::size_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620>(),
+        align: core::mem::align_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "enabledLinkMask",
+                rust_name: "enabled_link_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+                    enabled_link_mask
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "enabledLinks",
+                rust_name: "enabled_links",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+                    enabled_links
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "bSublinkStateInst",
+                rust_name: "b_sublink_state_inst",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+                    b_sublink_state_inst
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "bNvleModeEnabled",
+                rust_name: "b_nvle_mode_enabled",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+                    b_nvle_mode_enabled
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "bNvleSelectiveEncryptionEnabled",
+                rust_name: "b_nvle_selective_encryption_enabled",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+                    b_nvle_selective_encryption_enabled
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "linkInfo",
+                rust_name: "link_info",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+                    link_info
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "enabledNvlpwMask",
+                rust_name: "enabled_nvlpw_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+                    enabled_nvlpw_mask
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "bNvleModeReady",
+                rust_name: "b_nvle_mode_ready",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
+                    b_nvle_mode_ready
+                ),
             },
         ],
     },

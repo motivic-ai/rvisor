@@ -48,6 +48,13 @@ impl Gvisor {
 
     /// `table` is `frontend`, `control`, `alloc`, `alloc_memory`, `vid_heap` or `uvm`.
     pub fn verdict(&self, table: &str, value: u64) -> Verdict<'_> {
+        // frontend.go rmControl forwards these before it looks at the table.
+        if table == "control" && value & 0x8000 != 0 {
+            return Verdict::Allows("legacy GSS control (any cmd & 0x8000)");
+        }
+        if table == "control" && value >> 16 == 0x2081 {
+            return Verdict::Allows("NV2081_BINAPI control (any cmd of class 0x2081)");
+        }
         match self.rows.get(&(table.to_string(), value)) {
             Some((symbol, caps))
                 if caps

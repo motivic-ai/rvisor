@@ -17,7 +17,9 @@ use rvisor_warden_gpu::abi::structs::{
     Nv0000CtrlGpuAttachIdsParams, Nv0000CtrlGpuGetIdInfoParams, Nv0000CtrlGpuGetIdInfoV2Params,
     Nv0000CtrlGpuGetPciInfoParams, Nv0000CtrlGpuGetProbedIdsParamsV580,
     Nv0000CtrlGpuGetUuidFromGpuIdParams, Nv0000CtrlGpuGetUuidInfoParams,
-    Nv0000CtrlSystemGetBuildVersionParams, Nv0080AllocParameters, Nvos54Parameters,
+    Nv0000CtrlSystemGetBuildVersionParams, Nv0080AllocParameters,
+    Nv0080CtrlFifoGetChannellistParams, Nv2080CtrlGrGetInfoParams, Nvos54Parameters,
+    Nvos56Parameters,
 };
 use rvisor_warden_gpu::nvidia::DeniedCall;
 use rvisor_warden_gpu::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
@@ -386,4 +388,260 @@ fn gsp_controls_pass_and_unknown_controls_answer_not_supported() {
             .is_err()
     );
     assert_eq!(rig.dispatched(), before);
+}
+
+#[test]
+fn list_controls_stage_each_array_and_restore_the_guest_pointers() {
+    let rig = Rig::new();
+    let client = rig.client();
+    let info: Vec<u8> = (1u32..=3)
+        .flat_map(|i| [i, 0])
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    rig.put(C, &info);
+    let q = Nv2080CtrlGrGetInfoParams {
+        gr_info_list_size: 3,
+        gr_info_list: NvP64(C),
+        ..Default::default()
+    };
+    let out = rig
+        .control(client, 0x5D, c::NV2080_CTRL_CMD_GR_GET_INFO, &q.to_bytes())
+        .ok();
+    assert_eq!(
+        u64_at(&out, offset_of!(Nv2080CtrlGrGetInfoParams, gr_info_list)),
+        C
+    );
+    let got: Vec<u32> = rig
+        .get(C, 24)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(got, [1, 0x101, 2, 0x102, 3, 0x103]);
+    assert_eq!(rig.driver().stray_pointers.load(Ordering::Relaxed), 0);
+
+    // A zero count reaches the driver with a null list.
+    let empty = Nv2080CtrlGrGetInfoParams {
+        gr_info_list_size: 0,
+        ..q
+    };
+    rig.control(
+        client,
+        0x5D,
+        c::NV2080_CTRL_CMD_GR_GET_INFO,
+        &empty.to_bytes(),
+    )
+    .ok();
+    let seen = driver_params(&rig, Nv2080CtrlGrGetInfoParams::SIZE);
+    assert_eq!(
+        u64_at(&seen, offset_of!(Nv2080CtrlGrGetInfoParams, gr_info_list)),
+        0
+    );
+
+    // Two arrays of one count.
+    rig.put(C, &[7u32, 8].map(u32::to_le_bytes).concat());
+    rig.put(C + 0x100, &[9u32, 10].map(u32::to_le_bytes).concat());
+    let q = Nv0080CtrlFifoGetChannellistParams {
+        num_channels: 2,
+        p_channel_handle_list: NvP64(C),
+        p_channel_list: NvP64(C + 0x100),
+    };
+    rig.control(
+        client,
+        0xD0,
+        c::NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST,
+        &q.to_bytes(),
+    )
+    .ok();
+    assert_eq!(
+        rig.get(C, 8),
+        [0x107u32, 0x108].map(u32::to_le_bytes).concat()
+    );
+    assert_eq!(
+        rig.get(C + 0x100, 8),
+        [0x109u32, 0x10A].map(u32::to_le_bytes).concat()
+    );
+    assert_eq!(rig.driver().stray_pointers.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn share_policy_gid_and_mapping_info_forward_and_numa_info_is_refused() {
+    let rig = Rig::new();
+    let client = rig.client();
+    let abi = rig.proxy.driver_abi().unwrap();
+    for cmd in [
+        c::NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY,
+        c::NV2080_CTRL_CMD_GPU_GET_GID_INFO,
+    ] {
+        let size = abi.rm_control(cmd).unwrap().max_payload as usize;
+        let before = rig.dispatched();
+        rig.control(client, client, cmd, &vec![0; size]).ok();
+        assert_eq!(rig.dispatched(), before + 1, "cmd 0x{cmd:x}");
+    }
+
+    let before = rig.dispatched();
+    let numa = 560;
+    assert!(
+        rig.ioctl(&rig.gpu, real_rm::nv_iowr(c::NV_ESC_NUMA_INFO, numa), numa)
+            .is_err()
+    );
+    assert_eq!(rig.dispatched(), before);
+    assert!(rig.proxy.denied_calls().is_empty());
+
+    let size = Nvos56Parameters::SIZE;
+    rig.put(real_rm::A, &vec![0; size]);
+    assert_eq!(
+        rig.ioctl(
+            &rig.ctl,
+            real_rm::nv_iowr(c::NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO, size),
+            size
+        ),
+        Ok(0)
+    );
+    assert_eq!(rig.dispatched(), before + 1);
+}
+
+#[test]
+fn boost_groups_active_devices_and_p2p_matrix_name_assigned_gpus_only() {
+    use rvisor_warden_gpu::abi::structs::{
+        Nv0000CtrlGpuActiveDevice, Nv0000CtrlGpuGetActiveDeviceIdsParams,
+        Nv0000CtrlSystemGetP2pCapsMatrixParams, Nv0000SyncGpuBoostGroupConfig,
+        Nv0000SyncGpuBoostGroupInfoParams,
+    };
+    type A = Nv0000CtrlGpuGetActiveDeviceIdsParams;
+    type D = Nv0000CtrlGpuActiveDevice;
+    type Bg = Nv0000SyncGpuBoostGroupInfoParams;
+    type G = Nv0000SyncGpuBoostGroupConfig;
+    let rig = Rig::new();
+    let client = rig.client();
+    let vid = rig.virtual_gpu_id();
+    let put =
+        |buf: &mut [u8], off: usize, v: u32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    rig.hook(move |req, buf| {
+        if (req & 0xFF) as u32 != c::NV_ESC_RM_CONTROL {
+            return None;
+        }
+        let cmd = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let n = &mut buf[NESTED..];
+        match cmd {
+            c::NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS => {
+                put(n, offset_of!(A, num_devices), 3);
+                for (i, g) in HOST_GPUS.iter().enumerate() {
+                    put(
+                        n,
+                        offset_of!(A, devices) + i * D::SIZE + offset_of!(D, gpu_id),
+                        g.gpu_id,
+                    );
+                }
+            }
+            c::NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO => {
+                put(n, offset_of!(Bg, group_count), 2);
+                let g0 = offset_of!(Bg, p_boost_groups);
+                let g1 = g0 + G::SIZE;
+                put(n, g0 + offset_of!(G, gpu_count), 1);
+                put(n, g0 + offset_of!(G, gpu_ids), ASSIGNED.gpu_id);
+                put(n, g1 + offset_of!(G, gpu_count), 2);
+                put(n, g1 + offset_of!(G, gpu_ids), HOST_GPUS[0].gpu_id);
+                put(n, g1 + offset_of!(G, gpu_ids) + 4, ASSIGNED.gpu_id);
+            }
+            _ => return None,
+        }
+        Some(0)
+    });
+
+    let out = rig
+        .control(
+            client,
+            client,
+            c::NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS,
+            &vec![0; A::SIZE],
+        )
+        .ok();
+    let out = A::from_bytes(&out).unwrap();
+    assert_eq!(
+        (
+            out.num_devices,
+            out.devices[0].gpu_id,
+            out.devices[1].gpu_id
+        ),
+        (1, vid, 0)
+    );
+
+    let out = rig
+        .control(
+            client,
+            client,
+            c::NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO,
+            &vec![0; Bg::SIZE],
+        )
+        .ok();
+    let out = Bg::from_bytes(&out).unwrap();
+    assert_eq!(out.group_count, 1);
+    assert_eq!(
+        (
+            out.p_boost_groups[0].gpu_count,
+            ids_of(&ids_param(&out.p_boost_groups[0].gpu_ids, 128))
+        ),
+        (1, vec![vid])
+    );
+    assert_eq!(out.p_boost_groups[1].gpu_count, 0);
+
+    type M = Nv0000CtrlSystemGetP2pCapsMatrixParams;
+    let mut q = M {
+        grp_a_count: 1,
+        grp_b_count: 1,
+        ..Default::default()
+    };
+    q.gpu_id_grp_a[0] = vid;
+    q.gpu_id_grp_b[0] = vid;
+    let out = rig
+        .control(
+            client,
+            client,
+            c::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX,
+            &q.to_bytes(),
+        )
+        .ok();
+    let seen = M::from_bytes(&driver_params(&rig, M::SIZE)).unwrap();
+    assert_eq!(
+        (seen.gpu_id_grp_a[0], seen.gpu_id_grp_b[0]),
+        (ASSIGNED.gpu_id, ASSIGNED.gpu_id)
+    );
+    assert_eq!(M::from_bytes(&out).unwrap().gpu_id_grp_a[0], vid);
+    q.gpu_id_grp_b[0] = HOST_GPUS[0].gpu_id;
+    let before = rig.dispatched();
+    let r = rig.control(
+        client,
+        client,
+        c::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX,
+        &q.to_bytes(),
+    );
+    assert_eq!((r.ret, r.out.status), (Ok(0), c::NV_ERR_INVALID_ARGUMENT));
+    assert_eq!(rig.dispatched(), before);
+}
+
+#[test]
+fn nvlink_status_reaches_the_guest_only_without_links() {
+    let rig = Rig::new();
+    let client = rig.client();
+    let cmd = c::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS;
+    let size = rig
+        .proxy
+        .driver_abi()
+        .unwrap()
+        .rm_control(cmd)
+        .unwrap()
+        .max_payload as usize;
+    rig.control(client, 0x5D, cmd, &vec![0; size]).ok();
+    rig.hook(move |req, buf| {
+        ((req & 0xFF) as u32 == c::NV_ESC_RM_CONTROL).then(|| {
+            buf[NESTED..NESTED + 4].copy_from_slice(&1u32.to_le_bytes());
+            buf[NESTED + 100] = 0xEE;
+            0
+        })
+    });
+    let r = rig.control(client, 0x5D, cmd, &vec![0; size]);
+    assert_eq!((r.ret, r.out.status), (Ok(0), c::NV_ERR_NOT_SUPPORTED));
+    assert!(r.params.iter().all(|&b| b == 0));
 }

@@ -17,7 +17,9 @@ use rvisor_warden_gpu::abi::structs::{
     UvmRegisterGpuParams,
 };
 use rvisor_warden_gpu::abi::{ClassId, DriverAbi, IoctlKind};
-use rvisor_warden_gpu::nvidia::{GpuUuid, HostGpuConfig, IoctlCaller, NvidiaProxy};
+use rvisor_warden_gpu::nvidia::{
+    GpuUuid, HostGpuConfig, IoctlCaller, NvidiaProxy, VIRTUAL_GPU_ID_BASE,
+};
 use rvisor_warden_gpu::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
 use rvisor_warden_gpu::passthrough::{
     BrokerFdId, BrokerTransport, CapabilityMask, GuestFd, GuestMemory, PassthroughError,
@@ -498,6 +500,8 @@ struct Audit<'a> {
     proxy: NvidiaProxy<ReplayBroker>,
     mem: ReplayMemory,
     minors: Vec<u32>,
+    /// Host GPU ids as the driver reported them, in its order.
+    host_ids: Vec<u32>,
     procs: BTreeMap<i32, BTreeMap<i32, Fd>>,
     parents: BTreeMap<i32, i32>,
     refs: BTreeMap<GuestFd, usize>,
@@ -634,8 +638,19 @@ impl Audit<'_> {
             _ if is_frontend(request) => ((request >> 16) & 0x3fff) as usize,
             _ => recorded,
         };
-        *self.mem.regions.lock().unwrap() =
+        let mut input: Vec<(u64, Vec<u8>)> =
             regions.iter().map(|r| (r.addr, r.pre.clone())).collect();
+        // The trace names GPUs by host id where a guest would use our virtual ids.
+        if matches!(d.key, Key::Control(cmd) if cmd >> 16 == 0) {
+            for (_, bytes) in input.iter_mut().skip(1 + usize::from(d.xfer)) {
+                for word in bytes.chunks_exact_mut(4) {
+                    if let Some(i) = self.host_ids.iter().position(|&h| h == u32_at(word, 0)) {
+                        word.copy_from_slice(&(VIRTUAL_GPU_ID_BASE + i as u32).to_le_bytes());
+                    }
+                }
+            }
+        }
+        *self.mem.regions.lock().unwrap() = input;
         self.mem.missed.store(false, Ordering::Relaxed);
         *self.proxy.passthrough().broker().reply.lock().unwrap() = Reply {
             xfer: d.xfer,
@@ -678,6 +693,23 @@ impl Audit<'_> {
             Ok(r) => {
                 self.return_mismatch += usize::from(i64::from(r) != ret);
                 let mem = self.mem.regions.lock().unwrap();
+                // A refusal by status: the proxy answered an RM call itself, with an error.
+                let after: Vec<Region> = regions
+                    .iter()
+                    .zip(mem.iter())
+                    .map(|(r, (_, got))| Region {
+                        post: got.clone(),
+                        ..r.clone()
+                    })
+                    .collect();
+                if !reached
+                    && let Some(status) = decode(node, request, &after).status.filter(|s| *s != 0)
+                {
+                    return (
+                        format!("DENIED (status {status:#x}, without the driver)"),
+                        None,
+                    );
+                }
                 let diff: Vec<String> = regions
                     .iter()
                     .zip(mem.iter())
@@ -1038,6 +1070,8 @@ impl Audit<'_> {
 pub struct Row {
     pub call: String,
     pub count: usize,
+    /// Calls the driver (or whatever answered natively) failed, by errno or by status.
+    pub refused: usize,
     pub sizes: String,
     pub params: String,
     pub verdicts: String,
@@ -1051,12 +1085,32 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
     // GPUs the proxy assigns: the minors the trace opened, with the UUIDs it registered.
     let mut minors = BTreeSet::new();
     let mut uuids = Vec::new();
+    let mut host_ids: Vec<u32> = Vec::new();
     let uuid_off = offset_of!(UvmRegisterGpuParams, gpu_uuid);
     for r in &records {
         match &r.event {
             Event::Open { path, errno: 0, .. } | Event::Adopt { path, .. } => {
                 if let Node::Gpu(minor) = resolve(&cfg.aliases, path) {
                     minors.insert(minor);
+                }
+            }
+            Event::Ioctl {
+                request, regions, ..
+            } if is_frontend(*request) => {
+                // The GPU ids the driver reported, in its order: the trace's host ids.
+                let d = decode(&Node::Ctl, *request, regions);
+                let list = [
+                    c::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS,
+                    c::NV0000_CTRL_CMD_GPU_GET_PROBED_IDS,
+                ];
+                if matches!(d.key, Key::Control(cmd) if list.contains(&cmd))
+                    && let Some(nested) = regions.get(1 + usize::from(d.xfer))
+                {
+                    for id in nested.post.chunks_exact(4).map(|b| u32_at(b, 0)) {
+                        if id != 0 && id != u32::MAX && !host_ids.contains(&id) {
+                            host_ids.push(id);
+                        }
+                    }
                 }
             }
             Event::Ioctl {
@@ -1082,7 +1136,7 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
         .enumerate()
         .map(|(i, &minor)| HostGpuConfig {
             host_minor: minor,
-            host_gpu_id: 0x100 * (i as u32 + 1),
+            host_gpu_id: host_ids.get(i).copied().unwrap_or(0x100 * (i as u32 + 1)),
             pci_domain: 0,
             pci_bus: 0,
             pci_slot: 0,
@@ -1109,6 +1163,7 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
         ),
         mem: ReplayMemory::default(),
         minors,
+        host_ids,
         procs: BTreeMap::new(),
         parents: BTreeMap::new(),
         refs: BTreeMap::new(),
@@ -1230,6 +1285,7 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
             Row {
                 call: a.describe(key),
                 count: s.count,
+                refused: s.native_errno + s.native_status,
                 sizes: list(&s.sizes),
                 params: list(&s.nested_sizes),
                 verdicts: counts(&s.verdicts),
@@ -1263,7 +1319,7 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
             let _ = writeln!(
                 o,
                 "gVisor column: {}; (a) denied here, gVisor allows; (b) denied by both; \
-                 (c) denied by both and in neither table; the proxy refuses with EINVAL",
+                 (c) denied by both and in neither table",
                 g.source
             );
         }
@@ -1273,10 +1329,10 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
     }
     let _ = writeln!(
         o,
-        "| # | call | n: {} | block B | params B | proxy | gVisor |",
-        labels.join(" / ")
+        "| # | call | n: {l} | refused natively: {l} | block B | params B | proxy | gVisor |",
+        l = labels.join(" / ")
     );
-    let _ = writeln!(o, "|---|---|---|---|---|---|---|");
+    let _ = writeln!(o, "|---|---|---|---|---|---|---|---|");
     let (mut denied, mut split, mut looser) = (0, [0; 3], 0);
     for (i, call) in order.iter().enumerate() {
         let hits: Vec<Option<&Row>> = traces
@@ -1294,10 +1350,13 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
             }
             parts.join(sep)
         };
-        let n: Vec<String> = hits
-            .iter()
-            .map(|h| h.map_or("-".into(), |r| r.count.to_string()))
-            .collect();
+        let per_trace = |f: fn(&Row) -> usize| {
+            let v: Vec<String> = hits
+                .iter()
+                .map(|h| h.map_or("-".into(), |r| f(r).to_string()))
+                .collect();
+            v.join(" / ")
+        };
         // Verdict counts differ per trace; the table keeps the verdict and drops the count.
         let mut verdicts: Vec<&str> = Vec::new();
         for r in hits.iter().flatten() {
@@ -1349,9 +1408,10 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
         };
         let _ = writeln!(
             o,
-            "| {} | {call} | {} | {} | {} | {} | {gv} |",
+            "| {} | {call} | {} | {} | {} | {} | {} | {gv} |",
             i + 1,
-            n.join(" / "),
+            per_trace(|r| r.count),
+            per_trace(|r| r.refused),
             merge(|r| &r.sizes, ","),
             merge(|r| &r.params, ","),
             verdicts.join("; ")
