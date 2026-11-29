@@ -1130,6 +1130,8 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     uvm_initialized_with_sharing: AtomicBool,
     /// UVM fds whose sharing mode exists only because the proxy forced it.
     uvm_sharing_added: Mutex<BTreeSet<GuestFd>>,
+    /// Frontend fds with an mmap context and its length (gVisor `mmapLength`).
+    mmap_contexts: Mutex<BTreeMap<GuestFd, u64>>,
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -1223,7 +1225,20 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             gate: SnapshotGate::new(),
             uvm_initialized_with_sharing: AtomicBool::new(false),
             uvm_sharing_added: Mutex::new(BTreeSet::new()),
+            mmap_contexts: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Length of the mmap context a successful `NV_ESC_RM_MAP_MEMORY` (or
+    /// `NV_ESC_RM_ALLOC_MEMORY` of mapped system memory) created on frontend fd `fd`.
+    pub fn mmap_length(&self, fd: GuestFd) -> Option<u64> {
+        let contexts = self.mmap_contexts.lock().unwrap_or_else(|e| e.into_inner());
+        contexts.get(&fd).copied()
+    }
+
+    /// The mmap-context slot of `fd`; a context already there makes the fd unusable for another.
+    pub(crate) fn mmap_contexts(&self) -> std::sync::MutexGuard<'_, BTreeMap<GuestFd, u64>> {
+        self.mmap_contexts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Return the resolved generated [`DriverAbi`] if this proxy was configured
@@ -1523,6 +1538,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&guest_fd);
+        self.mmap_contexts().remove(&guest_fd);
         Ok(closed)
     }
 
