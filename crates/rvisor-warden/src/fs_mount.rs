@@ -449,10 +449,11 @@ impl SandboxFs {
         let _ = self.vfs.mkdir(thread, self.fs_ctx, dir, 0o755);
     }
 
-    /// Publish the init process under `/proc/<tgid>/{comm,cmdline,exe,fd}`.
-    pub fn register_init_process(&self, tgid: u32, boot: Option<&ResolvedColdBoot>) {
+    /// Publish the init process under `/proc/<tgid>/{comm,cmdline,exe,fd,auxv}`.
+    pub fn register_init_process(&self, tgid: u32, boot: Option<&ResolvedColdBoot>, auxv: Vec<u8>) {
         let mut info = ProcProcessInfo {
             fd_table: Some(Arc::clone(&self.fd_table)),
+            auxv,
             ..ProcProcessInfo::default()
         };
         if let Some(boot) = boot {

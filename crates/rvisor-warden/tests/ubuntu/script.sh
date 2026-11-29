@@ -82,6 +82,11 @@ echo "== proc maps"
 grep -q 'libc.so.6' /proc/self/maps && echo "maps libc"
 grep -q '\[stack\]' /proc/self/maps && echo "maps stack"
 awk '$2 ~ /^r-xp/ && $6 ~ /\/awk$|\/mawk$/ { print "maps text" }' /proc/self/maps | head -1
+echo "== proc auxv"
+od -An -tx8 -w16 -v /proc/1/auxv | grep -c ' 0000000000000006 0000000000001000$'
+od -An -tx8 -w16 -v /proc/1/auxv | tail -1
+echo "== proc self auxv"
+od -An -tx8 -w16 -v /proc/self/auxv | tail -1
 echo "== cpuinfo"
 grep -q '^processor' /proc/cpuinfo && echo "cpuinfo processor"
 grep -m1 -o '^flags' /proc/cpuinfo

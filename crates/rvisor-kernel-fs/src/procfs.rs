@@ -74,7 +74,8 @@ const PID_FILE_LIMITS: u16 = 8;
 const PID_FILE_MOUNTS: u16 = 9;
 const PID_FILE_CGROUP: u16 = 10;
 const PID_FILE_OOM_SCORE_ADJ: u16 = 11;
-const PID_FILE_KIND_COUNT: usize = 12;
+const PID_FILE_AUXV: u16 = 12;
+const PID_FILE_KIND_COUNT: usize = 13;
 
 #[inline]
 const fn encode_pid_dir(pid: u32) -> u64 {
@@ -474,6 +475,9 @@ pub struct ProcProcessInfo {
     pub sig_caught: u64,
     /// Process start time in clock ticks (field 22 of `/proc/<pid>/stat`).
     pub starttime_ticks: u64,
+    /// `/proc/<pid>/auxv`: the `Elf64_auxv_t` pairs the process was started with,
+    /// `AT_NULL` included.
+    pub auxv: Vec<u8>,
 }
 
 impl Default for ProcProcessInfo {
@@ -497,6 +501,7 @@ impl Default for ProcProcessInfo {
             sig_ignored: 0,
             sig_caught: 0,
             starttime_ticks: 0,
+            auxv: Vec::new(),
         }
     }
 }
@@ -1290,6 +1295,7 @@ impl AttrOps for PidAttrNode {
     fn mode(&self) -> u32 {
         match self.kind {
             PID_FILE_COMM | PID_FILE_OOM_SCORE_ADJ => 0o644,
+            PID_FILE_AUXV => 0o400,
             _ => 0o444,
         }
     }
@@ -1328,6 +1334,13 @@ impl AttrOps for PidAttrNode {
                 Ok(())
             }
             PID_FILE_MAPS => self.ctx.format_pid_maps(pid, out),
+            PID_FILE_AUXV => {
+                if !self.ctx.is_pid_live(pid) {
+                    return Err(Errno::ESRCH);
+                }
+                out.extend_from_slice(&self.ctx.proc_info(pid).auxv);
+                Ok(())
+            }
             PID_FILE_LIMITS => self.ctx.format_pid_limits(pid, out),
             PID_FILE_MOUNTS => {
                 self.ctx.format_mounts(thread, out);
@@ -1419,6 +1432,7 @@ const PID_ATTR_KINDS: &[u16] = &[
     PID_FILE_MOUNTS,
     PID_FILE_CGROUP,
     PID_FILE_OOM_SCORE_ADJ,
+    PID_FILE_AUXV,
 ];
 
 const PID_DIR_ENTRIES: &[(&[u8], u16, u8)] = &[
@@ -1433,6 +1447,7 @@ const PID_DIR_ENTRIES: &[(&[u8], u16, u8)] = &[
     (b"mounts", PID_FILE_MOUNTS, DT_REG),
     (b"cgroup", PID_FILE_CGROUP, DT_REG),
     (b"oom_score_adj", PID_FILE_OOM_SCORE_ADJ, DT_REG),
+    (b"auxv", PID_FILE_AUXV, DT_REG),
 ];
 
 impl FsBacking for ProcFsBacking {
@@ -1588,6 +1603,7 @@ impl FsBacking for ProcFsBacking {
                         }
                         let perms = match kind {
                             PID_FILE_COMM | PID_FILE_OOM_SCORE_ADJ => 0o644,
+                            PID_FILE_AUXV => 0o400,
                             _ => 0o444,
                         };
                         BackingEntry {

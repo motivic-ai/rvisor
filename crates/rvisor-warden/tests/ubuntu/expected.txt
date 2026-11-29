@@ -167,6 +167,11 @@ Gid: 0 0 0 0
 maps libc
 maps stack
 maps text
+== proc auxv
+1
+ 0000000000000000 0000000000000000
+== proc self auxv
+ 0000000000000000 0000000000000000
 == cpuinfo
 cpuinfo processor
 flags

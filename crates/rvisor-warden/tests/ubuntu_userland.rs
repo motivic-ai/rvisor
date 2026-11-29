@@ -45,6 +45,10 @@ const KNOWN_GAPS: &[(&str, &str)] = &[
         "/proc/<pid>/status Name is not set for forked and exec'd processes",
     ),
     ("proc maps", "/proc/<pid>/maps lists no mappings"),
+    (
+        "proc self auxv",
+        "/proc/<pid>/auxv is recorded for init only, not on fork or exec",
+    ),
 ];
 
 fn docker_usable() -> bool {

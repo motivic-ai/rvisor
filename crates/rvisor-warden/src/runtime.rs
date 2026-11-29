@@ -619,7 +619,7 @@ impl RunningSandbox {
 
         loaded.install_into_task(&tasks, &mut owner);
         tasks.set_comm_from_exec_path(owner.handle(), &boot.execfn);
-        fs.register_init_process(tgid, Some(&boot));
+        fs.register_init_process(tgid, Some(&boot), loaded.auxv_bytes());
 
         Self::spawn_runner(
             platform,
@@ -802,7 +802,7 @@ impl RunningSandbox {
             preload_report: restored.preload_report,
         };
         let as_raw_id = as_oid & OBJECT_ID_RAW_MASK;
-        fs.register_init_process(tgid, None);
+        fs.register_init_process(tgid, None, Vec::new());
 
         let sandbox = Self::spawn_runner(
             platform,

@@ -287,6 +287,19 @@ pub struct LoadedElf {
 }
 
 impl LoadedElf {
+    /// The auxiliary vector placed on the initial stack, `AT_NULL` included, as
+    /// `/proc/<pid>/auxv` serves it.
+    pub fn auxv_bytes(&self) -> Vec<u8> {
+        let null = AuxvEntry::new(0, 0);
+        self.stack_image
+            .auxv
+            .iter()
+            .chain([&null])
+            .flat_map(|e| [e.key.to_le_bytes(), e.val.to_le_bytes()])
+            .flatten()
+            .collect()
+    }
+
     /// Install the loaded image's initial general registers and architectural
     /// default FP/SIMD state into `owner`.
     pub fn install_into_task(&self, tasks: &TaskTables, owner: &mut PrivateOwner<Task>) {
