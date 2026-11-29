@@ -362,3 +362,133 @@ ok
 ### Decided
 
 - The per-job charge stays on the warm path as it is. At this host's resolution it costs nothing measurable and adds no syscall, so a cheaper mechanism is not needed.
+
+### Re-run after the review fixes (fast path opens the cache file under the state lock)
+
+The fast path now does its `open` and a non-blocking `flock(LOCK_SH)` while it holds the state lock, so the descriptor it hands out is the file it just charged. It falls back to the blocking lock only after releasing the state lock. The syscalls are the same as before; only their place moved. The charge is now rounded up to whole fetch units plus 8 KiB. Same command and procedure as above: six interleaved pairs, one worktree, one target directory.
+
+- **base:** `ebf36dd3` (`origin/main` at the time of the run)
+- **head:** `8f7f997c` (the branch at that time; the merge from `ebf36dd3` touches neither this crate nor `rvisor-ring`)
+- **Machine and toolchain:** as above. The 1-minute load average was 111–152 on 32 threads, which is worse than in the first run.
+
+| run | warm cache-hit p50 / mean (µs) | cold 256 KiB `Eager` p50 (µs) |
+|---|---:|---:|
+| base 1 | 22.04 / 35.60 | 410.63 |
+| base 2 | 29.94 / 80.86 | 436.96 |
+| base 3 | 24.58 / 59.64 | 543.69 |
+| base 4 | 22.22 / 28.24 | 405.19 |
+| base 5 | 22.35 / 43.56 | 582.86 |
+| base 6 | 21.89 / 53.55 | 519.58 |
+| head 1 | 23.09 / 40.48 | 425.90 |
+| head 2 | 23.58 / 27.64 | 398.59 |
+| head 3 | 23.01 / 37.93 | 544.67 |
+| head 4 | 21.37 / 40.25 | 434.65 |
+| head 5 | 22.63 / 135.44 | 624.39 |
+| head 6 | 24.26 / 84.76 | 572.08 |
+
+Warm p50: base 21.89–29.94 (median 22.3), head 21.37–24.26 (median 23.1). The 0.8 µs gap between the medians is smaller than either side's spread (8.1 µs and 2.9 µs), so nothing is decided. The means move by tens of µs between runs and say nothing.
+
+`strace -f -c` was run three times per side. `flock` (1387), `openat`, `sendmsg` / `recvmsg` (2768), `pwrite64` (384), `rename` (389) and `close` (3626) match exactly on every run. `poll`, `read` and `write` are the ring's eventfd wake-ups; they vary by up to 160 between runs of the same commit (base `poll`: 2589 / 2724 / 2749; head: 2742 / 2755 / 2742), and `futex` varies the same way.
+
+Raw output (section 1 of each run):
+
+```text
+### base-1
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |    1451.60 |     410.63 |    5208.46 |   29167.00 |       0.17
+  WarmCacheHit |      35.60 |      22.04 |      43.80 |      90.41 |        n/a
+  Lazy         |     674.76 |     367.68 |    2761.90 |    5581.87 |       0.36
+  SkipTrusted  |     581.21 |     304.21 |    1257.04 |    5878.82 |       0.42
+ok
+### base-2
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |     942.24 |     436.96 |    3906.59 |    7272.73 |       0.26
+  WarmCacheHit |      80.86 |      29.94 |      63.08 |    2247.93 |        n/a
+  Lazy         |     795.20 |     438.43 |    3488.91 |    4650.84 |       0.31
+  SkipTrusted  |    3259.29 |     680.37 |   15575.62 |   48882.10 |       0.07
+ok
+### base-3
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |     644.20 |     543.69 |    1132.27 |    2502.25 |       0.38
+  WarmCacheHit |      59.64 |      24.58 |      51.05 |      88.91 |        n/a
+  Lazy         |    5552.53 |     617.81 |    5986.12 |   57016.85 |       0.04
+  SkipTrusted  |     667.53 |     279.91 |    2667.89 |    5833.65 |       0.37
+ok
+### base-4
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |     592.06 |     405.19 |    1271.88 |    5014.32 |       0.41
+  WarmCacheHit |      28.24 |      22.22 |      38.16 |      67.14 |        n/a
+  Lazy         |     674.45 |     373.61 |    1162.87 |    6059.40 |       0.36
+  SkipTrusted  |    1354.97 |     332.74 |    5664.86 |   12778.10 |       0.18
+ok
+### base-5
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |    1261.41 |     582.86 |    5056.49 |    9286.50 |       0.19
+  WarmCacheHit |      43.56 |      22.35 |      43.40 |     113.92 |        n/a
+  Lazy         |    1035.93 |     420.30 |    5143.07 |    6444.68 |       0.24
+  SkipTrusted  |     759.12 |     334.59 |    4275.63 |    5370.73 |       0.32
+ok
+### base-6
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |    1403.87 |     519.58 |    6460.21 |   11874.11 |       0.17
+  WarmCacheHit |      53.55 |      21.89 |      42.05 |     496.08 |        n/a
+  Lazy         |    1487.36 |     438.85 |    7256.62 |   17867.30 |       0.16
+  SkipTrusted  |    1515.82 |     352.84 |    8149.83 |   12644.65 |       0.16
+ok
+### head-1
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |     472.52 |     425.90 |     841.42 |    1134.19 |       0.52
+  WarmCacheHit |      40.48 |      23.09 |     141.31 |     193.85 |        n/a
+  Lazy         |     660.16 |     505.69 |    1372.54 |    2967.28 |       0.37
+  SkipTrusted  |     516.03 |     409.95 |    1091.39 |    2108.78 |       0.47
+ok
+### head-2
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |     484.70 |     398.59 |     830.31 |    1995.19 |       0.50
+  WarmCacheHit |      27.64 |      23.58 |      52.88 |      90.95 |        n/a
+  Lazy         |     431.73 |     320.07 |     875.86 |    2846.05 |       0.57
+  SkipTrusted  |    1558.72 |     317.18 |    1126.56 |   30724.62 |       0.16
+ok
+### head-3
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |    1374.98 |     544.67 |    4626.30 |    8103.70 |       0.18
+  WarmCacheHit |      37.93 |      23.01 |      42.61 |      65.62 |        n/a
+  Lazy         |    1241.56 |     537.66 |    5310.71 |    7405.13 |       0.20
+  SkipTrusted  |     507.06 |     309.96 |    1788.08 |    4683.32 |       0.48
+ok
+### head-4
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |     937.69 |     434.65 |    3679.43 |    7848.79 |       0.26
+  WarmCacheHit |      40.25 |      21.37 |      42.29 |     100.97 |        n/a
+  Lazy         |    1144.05 |     407.86 |    4889.16 |   13922.14 |       0.21
+  SkipTrusted  |    1008.37 |     327.64 |    4229.96 |   12148.88 |       0.24
+ok
+### head-5
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |    4174.47 |     624.39 |   21250.19 |   35608.36 |       0.06
+  WarmCacheHit |     135.44 |      22.63 |      87.33 |    3412.52 |        n/a
+  Lazy         |    3343.31 |     530.32 |   17643.17 |   31819.63 |       0.07
+  SkipTrusted  |     919.37 |     358.21 |    4452.73 |    6435.74 |       0.27
+ok
+### head-6
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |    2696.02 |     572.08 |   10932.46 |   23032.43 |       0.09
+  WarmCacheHit |      84.76 |      24.26 |      56.73 |    2375.33 |        n/a
+  Lazy         |    2444.39 |     806.29 |    9140.90 |   15154.27 |       0.10
+  SkipTrusted  |    2321.23 |     332.51 |   11708.74 |   19107.71 |       0.11
+ok
+```
+
+Decided: opening under the state lock stays. It adds no syscall and nothing measurable to the warm path at this host's resolution. This bench is single-threaded, so it does not show how much longer the lock is held under contention; that has not been measured.
