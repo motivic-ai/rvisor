@@ -3276,18 +3276,25 @@ fn bench_4_ring_and_queue_vs_nats() {
     }
 }
 
-/// The `k`-th of the `n!` orders of `0..n`: consecutive `k` vary both which index runs first and
-/// which directly precedes which.
+/// Server order for row/trial `k`: rotate by `k % n`, reversing direction on alternate blocks of
+/// `n`. Any `n` consecutive `k` put each server first once; for `n = 3`, 6 consecutive `k` run all
+/// 6 orders, so each server also directly precedes each other one equally often.
 fn nth_order(n: usize, k: usize) -> Vec<usize> {
-    let mut left: Vec<usize> = (0..n).collect();
-    let mut k = k % (1..=n).product::<usize>();
-    let mut order = Vec::with_capacity(n);
-    while !left.is_empty() {
-        let f: usize = (1..left.len()).product();
-        order.push(left.remove(k / f));
-        k %= f;
+    let step = if (k / n) % 2 == 0 { 1 } else { n - 1 };
+    (0..n).map(|i| (k + step * i) % n).collect()
+}
+
+#[test]
+fn bench_order_balances_first_place_over_3_trials_and_every_order_over_6() {
+    for start in 0..12 {
+        let mut firsts: Vec<usize> = (start..start + 3).map(|k| nth_order(3, k)[0]).collect();
+        firsts.sort_unstable();
+        assert_eq!(firsts, [0, 1, 2], "trials {start}..{}", start + 3);
+        let mut orders: Vec<Vec<usize>> = (start..start + 6).map(|k| nth_order(3, k)).collect();
+        orders.sort();
+        orders.dedup();
+        assert_eq!(orders.len(), 6, "trials {start}..{}", start + 6);
     }
-    order
 }
 
 // ============================================================================

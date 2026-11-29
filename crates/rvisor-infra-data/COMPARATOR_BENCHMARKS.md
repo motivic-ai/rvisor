@@ -2314,7 +2314,7 @@ The issue 255 columns are copied from the section above: an earlier run the same
 | DictPut 64 B, 1c, P=1, `fdatasync` | 6,832–7,208 ops/s | SET 6,963–7,074 | 135.0–143.2; 138.1–140.0 | overlap (rvisor/Valkey 0.97–1.04): gap closed | 6,279–6,460 | 6,737–6,985 | Valkey ahead by 4–11%, disjoint |
 | CounterAdd 1c, P=1, `fdatasync` | 7,174–7,462 ops/s | INCRBY 6,940–7,275 | 131.1–135.3; 134.3–143.1 | overlap (0.99–1.08): gap closed | 6,210–6,524 | 6,984–7,192 | Valkey ahead by 7–16%, disjoint |
 | Lock 1c, `fdatasync` | 3,242–3,327 cyc/s | 3,038–3,186 | 292.0–303.4; 308.3–323.8 | rvisor ahead by 2–10%, disjoint | 2,781–2,973 | 3,056–3,152 | Valkey ahead by 3–13%, disjoint |
-| DictPut 64 B, 16c, P=1 | 47,522–50,232 ops/s | 49,654–51,786 | 294.5–318.8; 284.6–290.2 | overlap (0.92–1.01) here; Valkey ahead by 3–8%, disjoint, in `[5]` (next rows) | 50,807–54,094 | 49,997–50,713 | rvisor ahead by 0–8%, barely disjoint |
+| DictPut 64 B, 16c, P=1 | 47,522–50,232 ops/s | 49,654–51,786 | 294.5–318.8; 284.6–290.2 | overlap (0.92–1.01) here; Valkey ahead by 3–8%, disjoint, in `[5]` (the `[5]` rows below) | 50,807–54,094 | 49,997–50,713 | rvisor ahead by 0–8%, barely disjoint |
 | CounterAdd 16c, P=1 | 52,157–54,248 ops/s | 54,805–55,072 | 277.2–280.9; 259.9–265.6 | Valkey ahead by 1–6%, disjoint | 56,913–62,003 | 52,657–54,601 | rvisor ahead by 4–18% |
 | CounterAdd 16c, P=16 | 507,511–544,417 ops/s | 401,701–413,043 | 360.0–384.9; 534.6–540.3 | rvisor ahead by 1.23–1.36x | 561,112–630,218 | 419,915–450,745 | rvisor ahead by 1.24–1.50x |
 | Lock 16c | 20,053–22,930 cyc/s | 16,400–17,476 | 638.1–700.0; 859.8–918.5 | rvisor ahead by 1.15–1.40x | 22,762–25,014 | 16,745–16,861 | rvisor ahead by 1.35–1.49x |
