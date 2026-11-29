@@ -287,3 +287,113 @@ bench node 3 done
 - The 3-process shape works by the documented command. All 12 trials ran, every failover trial had `duplicates=0 losses=0 quorum_match=true`, and the nodes exited 0 on their own. Separately, with SIGKILL on a driver-only process mid-run, all 3 nodes exited 1 and removed their trial dirs.
 - Nothing is decided from these numbers. The host was loaded (load average around 60), and trial-to-trial spread within each mode is wider than any gap between the modes.
 - Not measured here: real network RTT, real NVMe `fdatasync`, or CPUs on separate machines. That is the rented run requested in issue 267.
+
+---
+
+## Multi-Host Run: 3 Rented x86-64 Machines, Local NVMe (issue 267)
+
+Run by the orchestrator on rented machines (issue 267). These are the first control-swath replication numbers across separate machines and on real NVMe.
+
+### Environment & Metadata
+
+- **Commit:** `d40b9f3ca5df6aeb99b7b3625a1e512bed5f0272` (`d40b9f3`, branch `control-raft-multihost`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`. **Build profile:** `--release`.
+- **Machines:** three rented x86-64 virtual machines, each with 4 vCPUs (Intel Xeon Platinum 8375C @ 2.90 GHz, 2 cores x 2 threads), 16 GiB RAM and a 220.7 GiB local NVMe SSD (instance storage, not a network volume). The NVMe disk was freshly formatted `ext4` and mounted `rw,noatime`; the checkout, `target/` and `RVISOR_DATA_DIR` were all on it. Ubuntu 24.04.5, Linux 7.0. Nothing else ran on them.
+- **Network:** one zone, one private subnet, no placement group. The driver's ping RTT to the other two nodes was p50 141.7-200.5 us; node 1's RTT line is loopback, because the driver ran on node 1.
+- **Shape:** each machine served one node. Node 1 also drove the run (the original request; the corrected request moves the driver to a 4th machine). Afterwards, node 1 ran the in-process `bench_raft` and `bench_log` with `TMPDIR` on the NVMe disk.
+- **Exit status:** multi-host driver 0, in-process 0, `bench_log` 0. Nodes 2 and 3 printed `bench node N ready` and `bench node N done` and exited 0.
+
+### Summary (3 trials each, same session)
+
+The two columns use different resources. Multi-host spreads one replica of each shard over 3 machines (12 vCPU and 3 disks in total). In-process puts all 3 replicas, the driver and every WAL on node 1 alone (4 vCPU, 1 disk). So this table shows what separate machines buy; it does not compare two implementations.
+
+| Scenario | Multi-host, 3 machines (min-max, median) | In-process, node 1 only (min-max, median) |
+|---|---:|---:|
+| 1-shard `wal-fdatasync`, `B=1024`, `c=8` | **886,376-894,159** creates/s (med 888,556; p50 8.49-8.71 ms, p99 42.93-44.70 ms) | 274,426-513,018 creates/s (med 280,366; p50 9.67-32.13 ms, p99 37.18-39.76 ms) |
+| 16-shard `mem`, `B=1024`, `c=8` | **3,522,380-3,817,122** creates/s (med 3,633,020) | 807,041-1,021,151 creates/s (med 956,359) |
+| 16-shard `wal-write`, `B=1024`, `c=8` | **2,890,392-2,948,254** creates/s (med 2,921,496) | 742,746-792,493 creates/s (med 786,934) |
+| 3-node leader-kill failover (`wal-fdatasync`) | 156.13-211.08 ms (med 172.75), 0 dup / 0 loss, `quorum_match=true` | 134.37-173.40 ms (med 152.86), 0 dup / 0 loss, `quorum_match=true` |
+| `bench_log` WAL group commit `B=1` (single node, node 1 NVMe) | - | 9,096 ops/s, **109.9 us per `fdatasync`** |
+
+### Observations
+
+1. **Real network and NVMe are not the bottleneck at `B=1024`.** One shard replicated over three machines sustained 886k-894k durable creates/s, with p50 8.5-8.7 ms and 331-340 leader `fdatasync`s per 1.5 s trial. The trials were tight (under 1% spread).
+2. **On 4 vCPU, the in-process run is CPU-bound.** Its 48 replicas, plus the driver, share 4 vCPUs. The 16-shard trials therefore reach 0.74M-1.02M creates/s on one machine, against 2.89M-3.82M across three. The earlier 16-shard numbers from the 32-thread development host (1.2M-2.6M) do not transfer to small machines.
+3. **Failover:** the multi-host range (156-211 ms) and the in-process range (134-173 ms) overlap, so no difference is claimed. Both sit inside the 120-240 ms election timeout. The multi-host `failover_ms` also carries the few-RTT status-poll bias noted above. In all 6 trials, `duplicates=0 losses=0 quorum_match=true`.
+4. **Local NVMe `fdatasync` costs about 110 us** (`bench_log`, `B=1`), and the WAL scales to 1.49M ops/s at `B=1024`. These are single-node numbers from one run on one machine.
+5. **Decided:** nothing among alternatives; no mechanism changed. These numbers replace the "not measured" entries for cross-machine replication and NVMe `fdatasync` on x86-64.
+6. **Not measured:** arm64, bare metal, the driver on a separate machine (the corrected request in issue 267), cross-zone RTT, and the membership join benchmark.
+
+### Raw Output: multi-host driver (node 1)
+
+Program output, verbatim. Before this point, node 1's log has the hardware probe (`lscpu`, `lsblk`, `findmnt`) and the `cargo` build and manifest-warning lines; those are summarised above rather than copied.
+
+```text
+bench node 1 ready
+waiting for bench node 2
+waiting for bench node 3
+=== rvisor-infra-log M5 C1 Production ReplicatedShardLog Benchmarks ===
+mode=multi-host nodes=3
+[node=1] RTT pings=1000 p50_us=20.1 p99_us=30.2 max_us=38.5
+[node=2] RTT pings=1000 p50_us=200.5 p99_us=224.4 max_us=250.3
+[node=3] RTT pings=1000 p50_us=141.7 p99_us=169.0 max_us=347.9
+--- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.505 batches=1306 creates=1337344 creates_per_s=888556 batches_per_s=867.7 mb_per_s=170.6 p50_us=8491.4 p95_us=9706.3 p99_us=44697.3 max_us=81796.7 leader_syncs=340
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.509 batches=1306 creates=1337344 creates_per_s=886376 batches_per_s=865.6 mb_per_s=170.2 p50_us=8707.5 p95_us=9530.1 p99_us=42929.9 max_us=82255.1 leader_syncs=331
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.508 batches=1317 creates=1348608 creates_per_s=894159 batches_per_s=873.2 mb_per_s=171.7 p50_us=8712.7 p95_us=10007.3 p99_us=43425.4 max_us=45248.1 leader_syncs=337
+--- 16-shard (48 nodes) mem batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.607 batches=5527 creates=5659648 creates_per_s=3522380 batches_per_s=3439.8 mb_per_s=676.3 p50_us=31364.5 p95_us=77010.8 p99_us=106201.6 max_us=180668.2 leader_syncs=0
+[trial=2] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.614 batches=5727 creates=5864448 creates_per_s=3633020 batches_per_s=3547.9 mb_per_s=697.5 p50_us=30587.5 p95_us=68161.1 p99_us=96740.4 max_us=147572.4 leader_syncs=0
+[trial=3] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.564 batches=5831 creates=5970944 creates_per_s=3817122 batches_per_s=3727.7 mb_per_s=732.9 p50_us=30211.3 p95_us=66943.0 p99_us=109828.7 max_us=176285.6 leader_syncs=0
+--- 16-shard (48 nodes) wal-write batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.629 batches=4691 creates=4803584 creates_per_s=2948254 batches_per_s=2879.2 mb_per_s=566.1 p50_us=38420.9 p95_us=88212.4 p99_us=132769.2 max_us=217351.1 leader_syncs=0
+[trial=2] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.656 batches=4725 creates=4838400 creates_per_s=2921496 batches_per_s=2853.0 mb_per_s=560.9 p50_us=36727.2 p95_us=94831.8 p99_us=133063.6 max_us=221039.1 leader_syncs=0
+[trial=3] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.651 batches=4661 creates=4772864 creates_per_s=2890392 batches_per_s=2822.6 mb_per_s=555.0 p50_us=37109.3 p95_us=87915.7 p99_us=116560.8 max_us=157708.6 leader_syncs=0
+--- 3-node leader-kill failover wal-fdatasync (3 trials) ---
+[trial=1] FAILOVER dur=wal-fdatasync killed=3 new_leader=1 old_term=1 new_term=2 failover_ms=156.13 max_retry_ms=159.09 acked=99488 retries=254 duplicates=0 losses=0 quorum_match=true
+[trial=2] FAILOVER dur=wal-fdatasync killed=2 new_leader=1 old_term=1 new_term=2 failover_ms=211.08 max_retry_ms=211.89 acked=100032 retries=340 duplicates=0 losses=0 quorum_match=true
+[trial=3] FAILOVER dur=wal-fdatasync killed=1 new_leader=3 old_term=1 new_term=2 failover_ms=172.75 max_retry_ms=173.72 acked=100352 retries=280 duplicates=0 losses=0 quorum_match=true
+```
+
+### Raw Output: in-process `bench_raft` on node 1, same session
+
+```text
+=== rvisor-infra-log M5 C1 Production ReplicatedShardLog Benchmarks ===
+--- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.531 batches=767 creates=785408 creates_per_s=513018 batches_per_s=501.0 mb_per_s=98.5 p50_us=9669.9 p95_us=32739.4 p99_us=37182.9 max_us=48282.3 leader_syncs=214
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.527 batches=418 creates=428032 creates_per_s=280366 batches_per_s=273.8 mb_per_s=53.8 p50_us=32127.7 p95_us=33417.0 p99_us=38631.0 max_us=42369.5 leader_syncs=114
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.522 batches=408 creates=417792 creates_per_s=274426 batches_per_s=268.0 mb_per_s=52.7 p50_us=32118.5 p95_us=33016.8 p99_us=39764.1 max_us=40443.3 leader_syncs=109
+--- 16-shard (48 nodes) mem batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.709 batches=1347 creates=1379328 creates_per_s=807041 batches_per_s=788.1 mb_per_s=155.0 p50_us=75560.1 p95_us=248445.3 p99_us=384655.3 max_us=422046.5 leader_syncs=0
+[trial=2] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.580 batches=1476 creates=1511424 creates_per_s=956359 batches_per_s=933.9 mb_per_s=183.6 p50_us=69497.7 p95_us=209728.4 p99_us=407196.5 max_us=515019.0 leader_syncs=0
+[trial=3] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.590 batches=1586 creates=1624064 creates_per_s=1021151 batches_per_s=997.2 mb_per_s=196.1 p50_us=69938.6 p95_us=188063.9 p99_us=275352.7 max_us=343682.4 leader_syncs=0
+--- 16-shard (48 nodes) wal-write batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.566 batches=1212 creates=1241088 creates_per_s=792493 batches_per_s=773.9 mb_per_s=152.2 p50_us=84359.0 p95_us=223799.6 p99_us=354018.8 max_us=458734.6 leader_syncs=0
+[trial=2] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.675 batches=1287 creates=1317888 creates_per_s=786934 batches_per_s=768.5 mb_per_s=151.1 p50_us=98642.3 p95_us=254527.8 p99_us=421196.9 max_us=483509.1 leader_syncs=0
+[trial=3] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.649 batches=1196 creates=1224704 creates_per_s=742746 batches_per_s=725.3 mb_per_s=142.6 p50_us=103597.0 p95_us=284892.4 p99_us=392376.7 max_us=487058.6 leader_syncs=0
+--- 3-node leader-kill failover wal-fdatasync (3 trials) ---
+[trial=1] FAILOVER dur=wal-fdatasync killed=1 new_leader=2 old_term=1 new_term=2 failover_ms=173.40 max_retry_ms=174.48 acked=184640 retries=336 duplicates=0 losses=0 quorum_match=true
+[trial=2] FAILOVER dur=wal-fdatasync killed=3 new_leader=2 old_term=1 new_term=2 failover_ms=152.86 max_retry_ms=154.24 acked=183616 retries=296 duplicates=0 losses=0 quorum_match=true
+[trial=3] FAILOVER dur=wal-fdatasync killed=3 new_leader=1 old_term=1 new_term=2 failover_ms=134.37 max_retry_ms=134.97 acked=173856 retries=260 duplicates=0 losses=0 quorum_match=true
+```
+
+### Raw Output: `bench_log` on node 1, same session
+
+```text
+=== rvisor-infra-log release benchmarks ===
+in-memory create:                 3163533 ops/s  ( 316.1 ns/op, N=200000)
+in-memory create dedup hit:      25949986 ops/s  (  38.5 ns/op, N=500000)
+in-memory full lifecycle (3x):    8408746 rec/s  ( 118.9 ns/rec,    2802915 jobs/s, N=100000)
+WAL buffered (no fsync):          2185093 ops/s  ( 457.6 ns/op, N=200000)
+WAL group-commit (B=   1):           9096 ops/s  (  109.9 us/sync, N=200)
+WAL group-commit (B=  16):         112440 ops/s  (  142.3 us/sync, N=3200)
+WAL group-commit (B=  64):         344198 ops/s  (  185.9 us/sync, N=12800)
+WAL group-commit (B= 256):         914044 ops/s  (  280.1 us/sync, N=51200)
+WAL group-commit (B=1024):        1492038 ops/s  (  686.3 us/sync, N=102400)
+WAL group-commit (B=4096):        1653639 ops/s  ( 2477.0 us/sync, N=204800)
+lookup (N=  1000): ShardLog(Fast+compact)=  4.3 ns  |  std::RandomState=  9.3 ns  |  Fast+fat_entry=  3.2 ns
+lookup (N= 10000): ShardLog(Fast+compact)=  2.9 ns  |  std::RandomState= 10.5 ns  |  Fast+fat_entry=  4.8 ns
+lookup (N=100000): ShardLog(Fast+compact)=  6.7 ns  |  std::RandomState= 19.4 ns  |  Fast+fat_entry= 11.2 ns
+RPC AppendCreate encode+decode:   4274095 ops/s  ( 234.0 ns/op, N=500000)
+RPC CreateReply encode+decode:    6831364 ops/s  ( 146.4 ns/op, N=500000)
+```
