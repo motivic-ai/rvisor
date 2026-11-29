@@ -15,9 +15,6 @@ pub mod service_router;
 pub mod sni_proxy;
 pub mod tunnel;
 
-// Reserve the workspace dependency for upcoming replicated-log integration without manifest warnings.
-use rvisor_infra_log as _;
-
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
