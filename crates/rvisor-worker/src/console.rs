@@ -198,7 +198,11 @@ impl ConsoleHub {
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return;
         };
-        let (stdin, stdout) = (Sender::from(stdin), Receiver::from(stdout));
+        self.bind(console, Sender::from(stdin), Receiver::from(stdout));
+    }
+
+    /// Hand a job's stdin write end and stdout read end to the console thread.
+    pub fn bind(&self, console: &Arc<Console>, stdin: Sender, stdout: Receiver) {
         if stdin.set_nonblocking(true).is_err() || stdout.set_nonblocking(true).is_err() {
             return;
         }

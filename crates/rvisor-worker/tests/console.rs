@@ -145,12 +145,13 @@ fn guest(mode: &str, bulk: usize, done: mpsc::Sender<i32>) {
             let _ = out.write_all(b"ready\n");
         }
         "linger" => {
-            Command::new("sleep")
+            let mut sleeper = Command::new("sleep")
                 .arg("3")
                 .stdin(Stdio::null())
                 .stdout(out.try_clone().unwrap())
                 .spawn()
                 .unwrap();
+            thread::spawn(move || sleeper.wait());
             let _ = out.write_all(b"spawned\n");
             let _ = done.send(0);
         }
@@ -590,7 +591,7 @@ impl Stream {
         }
     }
 
-    fn to_end(&mut self) -> Seen {
+    fn drain_all(&mut self) -> Seen {
         let mut seen = Seen::default();
         while self.read_into(&mut seen) {}
         seen
@@ -636,12 +637,12 @@ fn replay_echo_eof_and_exit_after_the_last_byte() {
 
     c.send(CONSOLE_STDIN_EOF, &[]);
     c.send(CONSOLE_STDIN, b"after eof is dropped");
-    let rest = c.to_end();
+    let rest = c.drain_all();
     seen.output.extend_from_slice(&rest.output);
     assert_eq!(seen.output, b"hello$ abc\nxbye\n");
     assert_eq!(rest.exit, Some((ExitReason::Exited, 7)));
     assert_eq!(rest.after_exit, 0);
-    assert_eq!(second.to_end().exit, Some((ExitReason::Exited, 7)));
+    assert_eq!(second.drain_all().exit, Some((ExitReason::Exited, 7)));
 
     let rec = w.wait_exit(job);
     assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 7));
@@ -659,7 +660,7 @@ fn replay_echo_eof_and_exit_after_the_last_byte() {
         w.read_output(job, 1000, LEASE, EPOCH),
         (ConsoleStatus::Ok, all.len() as u64, Vec::new())
     );
-    let late = w.attach(job, 0).to_end();
+    let late = w.attach(job, 0).drain_all();
     assert_eq!(
         (late.starts, late.output, late.exit),
         (vec![0], all, Some((ExitReason::Exited, 7)))
@@ -696,7 +697,7 @@ fn attach_never_advances_the_leader_term() {
         matches!(reply, WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered),
         "{reply:?}"
     );
-    assert_eq!(c.to_end().exit, Some((ExitReason::Killed, -9)));
+    assert_eq!(c.drain_all().exit, Some((ExitReason::Killed, -9)));
     w.wait_exit(job);
 }
 
@@ -708,7 +709,7 @@ fn attach_behind_the_ring_starts_at_the_oldest_byte_kept() {
     w.spawn(job);
     w.wait_exit(job);
     let first = (bulk - MIB) as u64;
-    let seen = w.attach(job, 5).to_end();
+    let seen = w.attach(job, 5).drain_all();
     assert_eq!(seen.starts, [first]);
     assert!(seen.output == pattern(first as usize, MIB), "ring content");
     assert_eq!(seen.exit, Some((ExitReason::Exited, 3)));
@@ -739,7 +740,7 @@ fn a_client_that_stops_reading_blocks_neither_the_guest_nor_the_worker() {
         "guest was held up by a client that does not read"
     );
 
-    let seen = stalled.to_end();
+    let seen = stalled.drain_all();
     assert_eq!(seen.exit, Some((ExitReason::Exited, 3)));
     assert!(
         seen.starts.len() >= 2,
@@ -793,7 +794,7 @@ fn stdin_to_a_guest_that_does_not_read_is_bounded() {
     assert!(
         matches!(reply, WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered)
     );
-    assert_eq!(other.to_end().exit, Some((ExitReason::Killed, -9)));
+    assert_eq!(other.drain_all().exit, Some((ExitReason::Killed, -9)));
     w.wait_exit(job);
 }
 
@@ -804,7 +805,7 @@ fn exit_is_not_held_by_a_descendant_that_keeps_stdout_open() {
     w.spawn(job);
     let mut c = w.attach(job, 0);
     let t0 = Instant::now();
-    let seen = c.to_end();
+    let seen = c.drain_all();
     assert_eq!(seen.output, b"spawned\n");
     assert_eq!(seen.exit, Some((ExitReason::Exited, 0)));
     assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
@@ -828,7 +829,7 @@ fn prestarted_wardens_carry_their_console_to_the_job() {
         c.until_output(&mut seen, b"hello$ ");
         c.send(CONSOLE_STDIN, format!("job {seq}\n").as_bytes());
         c.send(CONSOLE_STDIN_EOF, &[]);
-        let rest = c.to_end();
+        let rest = c.drain_all();
         seen.output.extend_from_slice(&rest.output);
         assert_eq!(seen.output, format!("hello$ job {seq}\nbye\n").as_bytes());
         assert_eq!(rest.exit, Some((ExitReason::Exited, 7)));
@@ -914,7 +915,7 @@ fn no_descriptor_leak_over_spawn_attach_exit_cycles() {
         w.spawn(job);
         let mut c = w.attach(job, 0);
         c.send(CONSOLE_STDIN_EOF, &[]);
-        assert_eq!(c.to_end().exit, Some((ExitReason::Exited, 7)));
+        assert_eq!(c.drain_all().exit, Some((ExitReason::Exited, 7)));
         w.wait_exit(job);
     };
     cycle(&mut w, 1);
@@ -1123,7 +1124,7 @@ fn api_attach_and_output_through_the_real_worker() {
     assert_eq!(unknown.status, 404);
 
     c.send(CONSOLE_STDIN_EOF, &[]);
-    let rest = c.to_end();
+    let rest = c.drain_all();
     assert_eq!(rest.output, b"bye\n");
     assert_eq!(rest.exit, Some((ExitReason::Exited, 7)));
     assert_eq!(rest.after_exit, 0);
@@ -1136,7 +1137,7 @@ fn api_attach_and_output_through_the_real_worker() {
     assert_eq!(all.header("x-rvisor-output-next"), Some("17"));
     let replay = api_attach(api, job, "", &stack.k1, &[])
         .expect("attach after exit")
-        .to_end();
+        .drain_all();
     assert_eq!(replay.output, b"hello$ early\nbye\n");
     assert_eq!(replay.exit, Some((ExitReason::Exited, 7)));
 }
