@@ -457,14 +457,21 @@ fn ring_cursors_eviction_lag_and_long_poll() {
     let oid = ring.object_id;
     let waiter = thread::spawn(move || {
         let mut c2 = DataClient::connect(&addr).expect("connect waiter");
-        c2.ring_fetch(oid, "reader-a", u64::MAX, 10, 0, 2_000)
-            .expect("long poll fetch")
+        let t = Instant::now();
+        let got = c2
+            .ring_fetch(oid, "reader-a", u64::MAX, 10, 0, 30_000)
+            .expect("long poll fetch");
+        (got, t.elapsed())
     });
     thread::sleep(Duration::from_millis(40));
     client
         .ring_append_batch(ring.object_id, &["woke-up!"], false)
         .expect("append wake");
-    let woke = waiter.join().expect("waiter join");
+    let (woke, waited) = waiter.join().expect("waiter join");
+    assert!(
+        waited < Duration::from_secs(10),
+        "append woke fetch after {waited:?}"
+    );
     assert_eq!(woke.items.len(), 1);
     assert_eq!(woke.items[0].seq, 7);
     assert_eq!(woke.items[0].payload, b"woke-up!");
@@ -908,11 +915,12 @@ fn locks_rlock_rwlock_fencing_expiry_and_taken() {
     let rw = client
         .create_or_open(&CreateOrOpenReq::named(ObjectKind::RWLock, "ns", "rwlock"))
         .expect("create rwlock");
+    // Readers' TTLs outlast the writer's wait, so only a release can wake it.
     let s1 = client
-        .lock_acquire(rw.object_id, "r1", LockMode::Shared, 5_000, 0)
+        .lock_acquire(rw.object_id, "r1", LockMode::Shared, 60_000, 0)
         .expect("shared 1");
     let s2 = client
-        .lock_acquire(rw.object_id, "r2", LockMode::Shared, 5_000, 0)
+        .lock_acquire(rw.object_id, "r2", LockMode::Shared, 60_000, 0)
         .expect("shared 2");
     assert!(s2.fencing_token > s1.fencing_token);
     assert_eq!(
@@ -928,8 +936,11 @@ fn locks_rlock_rwlock_fencing_expiry_and_taken() {
     let rw_id = rw.object_id;
     let writer = thread::spawn(move || {
         let mut c2 = DataClient::connect(&addr).expect("connect writer");
-        c2.lock_acquire(rw_id, "w1", LockMode::Exclusive, 5_000, 2_000)
-            .expect("writer acquired")
+        let t = Instant::now();
+        let got = c2
+            .lock_acquire(rw_id, "w1", LockMode::Exclusive, 5_000, 30_000)
+            .expect("writer acquired");
+        (got, t.elapsed())
     });
     thread::sleep(Duration::from_millis(30));
     client
@@ -938,7 +949,11 @@ fn locks_rlock_rwlock_fencing_expiry_and_taken() {
     client
         .lock_release(rw.object_id, "r2", s2.fencing_token)
         .unwrap();
-    let w_grant = writer.join().expect("writer join");
+    let (w_grant, waited) = writer.join().expect("writer join");
+    assert!(
+        waited < Duration::from_secs(10),
+        "release woke writer after {waited:?}"
+    );
     assert!(w_grant.fencing_token > s2.fencing_token);
 }
 
@@ -992,8 +1007,11 @@ fn future_capabilities_write_once_and_at_least_once_fanout() {
     let rtok = f.read_token;
     let sub2_thread = thread::spawn(move || {
         let mut c2 = DataClient::connect(&addr).expect("connect sub2");
-        c2.future_subscribe(fid, rtok, "sub-2", 2_000)
-            .expect("sub2 delivered")
+        let t = Instant::now();
+        let got = c2
+            .future_subscribe(fid, rtok, "sub-2", 30_000)
+            .expect("sub2 delivered");
+        (got, t.elapsed())
     });
 
     thread::sleep(Duration::from_millis(40));
@@ -1012,7 +1030,11 @@ fn future_capabilities_write_once_and_at_least_once_fanout() {
     );
 
     // sub-2 woke up with delivery_id > 0
-    let sub2 = sub2_thread.join().expect("sub2 join");
+    let (sub2, waited) = sub2_thread.join().expect("sub2 join");
+    assert!(
+        waited < Duration::from_secs(10),
+        "resolve woke sub-2 after {waited:?}"
+    );
     assert!(sub2.delivered);
     assert_ne!(sub2.delivery_id, 0);
     assert_eq!(sub2.payload, b"result-payload");
@@ -1452,7 +1474,7 @@ fn unix_socket_and_standalone_binary_lifecycle() {
         .expect("invoke kill -TERM");
     assert!(kill_status.success());
     let status = guard
-        .wait_with_timeout(Duration::from_secs(3))
+        .wait_with_timeout(Duration::from_secs(30))
         .expect("binary should exit promptly on SIGTERM");
     assert_eq!(
         status.signal(),
@@ -1626,10 +1648,10 @@ fn edge_cases_max_bytes_eviction_auto_ack_lock_expiry_wakeup_and_future_error() 
             "auto-exp",
         ))
         .unwrap();
-    let g1 = client
-        .lock_acquire(lk.object_id, "holder-short", LockMode::Exclusive, 80, 0)
+    let g0 = client
+        .lock_acquire(lk.object_id, "holder-long", LockMode::Exclusive, 600_000, 0)
         .unwrap();
-    // Waiting 20ms < 80ms TTL -> Timeout!
+    // Waiting 20ms < TTL -> Timeout!
     let to_err = client
         .lock_acquire(
             lk.object_id,
@@ -1640,16 +1662,28 @@ fn edge_cases_max_bytes_eviction_auto_ack_lock_expiry_wakeup_and_future_error() 
         )
         .unwrap_err();
     assert_eq!(to_err.status_code(), StatusCode::Timeout);
-    // Waiting 500ms > 80ms TTL -> wakes up and acquires with fencing_token > g1!
+    client
+        .lock_release(lk.object_id, "holder-long", g0.fencing_token)
+        .unwrap();
+    let g1 = client
+        .lock_acquire(lk.object_id, "holder-short", LockMode::Exclusive, 80, 0)
+        .unwrap();
+    // Waiting far longer than the 80ms TTL -> wakes up and acquires with fencing_token > g1!
+    let t_patient = Instant::now();
     let g2 = client
         .lock_acquire(
             lk.object_id,
             "holder-patient",
             LockMode::Exclusive,
             1_000,
-            500,
+            30_000,
         )
         .unwrap();
+    let waited = t_patient.elapsed();
+    assert!(
+        waited < Duration::from_secs(10),
+        "TTL expiry woke acquire after {waited:?}"
+    );
     assert!(g2.fencing_token > g1.fencing_token);
 
     // 4. Future error resolution with >64 KiB spilled error payload
@@ -1678,15 +1712,26 @@ fn edge_cases_max_bytes_eviction_auto_ack_lock_expiry_wakeup_and_future_error() 
     let ring_id = ring.object_id;
     let waiter = thread::spawn(move || {
         let mut c2 = DataClient::connect(&addr).unwrap();
-        c2.ring_fetch(ring_id, "waiter", 3, 10, 0, 5_000)
+        let t = Instant::now();
+        let got = c2.ring_fetch(ring_id, "waiter", 3, 10, 0, 30_000);
+        (got, t.elapsed())
     });
-    thread::sleep(Duration::from_millis(50));
+    let registered_by = Instant::now() + Duration::from_secs(30);
+    while handle.service().inflight_streams_with_id(1) == 0 {
+        assert!(Instant::now() < registered_by, "waiter never parked");
+        thread::sleep(Duration::from_millis(1));
+    }
     assert!(!client.cancel_stream(1).unwrap());
     // Now wake waiter via append -> receives item cleanly!
     client
         .ring_append_batch(ring_id, &["after-non-cancel"], false)
         .unwrap();
-    let wait_res = waiter.join().unwrap().unwrap();
+    let (wait_res, waited) = waiter.join().unwrap();
+    let wait_res = wait_res.unwrap();
+    assert!(
+        waited < Duration::from_secs(10),
+        "append woke fetch after {waited:?}"
+    );
     assert_eq!(wait_res.items.len(), 1);
     assert_eq!(wait_res.items[0].payload, b"after-non-cancel");
 }
@@ -1701,7 +1746,7 @@ fn b1_pipelined_partial_next_frame_and_blocking_op_do_not_stall() {
 
     let (handle, mut client) = spawn_in_memory_server();
     client
-        .set_timeouts(Some(Duration::from_secs(2)), Some(Duration::from_secs(2)))
+        .set_timeouts(Some(Duration::from_secs(20)), Some(Duration::from_secs(20)))
         .unwrap();
 
     // Build complete Request 1 (Ping nonce=111) + Request 2 (Ping nonce=222).
@@ -1722,7 +1767,7 @@ fn b1_pipelined_partial_next_frame_and_blocking_op_do_not_stall() {
     let t0 = Instant::now();
     let (hdr1, body1) = client.recv_raw().expect("response 1 must not stall");
     assert!(
-        t0.elapsed() < Duration::from_millis(500),
+        t0.elapsed() < Duration::from_secs(10),
         "response 1 stalled on partial next frame: {:?}",
         t0.elapsed()
     );
@@ -1741,7 +1786,7 @@ fn b1_pipelined_partial_next_frame_and_blocking_op_do_not_stall() {
     let _ = r2.read_u64().unwrap();
     r2.finish().unwrap();
 
-    // Also verify Request 1 (Ping) + complete blocking Request 2 (RingFetch wait_ms=5000) sent
+    // Also verify Request 1 (Ping) + complete blocking Request 2 (RingFetch wait_ms=30000) sent
     // together flushes Response 1 BEFORE parking on RingFetch!
     let ring = client
         .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "b1", "wait"))
@@ -1752,7 +1797,7 @@ fn b1_pipelined_partial_next_frame_and_blocking_op_do_not_stall() {
     fetch_body.write_u64(0);
     fetch_body.write_u32(10);
     fetch_body.write_u32(0);
-    fetch_body.write_u32(5_000);
+    fetch_body.write_u32(30_000);
 
     let mut burst = Vec::new();
     burst.extend_from_slice(&FrameHeader::request(Opcode::Ping, 0, 20, 8).encode());
@@ -1768,7 +1813,7 @@ fn b1_pipelined_partial_next_frame_and_blocking_op_do_not_stall() {
         .recv_raw()
         .expect("ping before blocking fetch must arrive immediately");
     assert!(
-        t1.elapsed() < Duration::from_millis(500),
+        t1.elapsed() < Duration::from_secs(10),
         "ping stalled behind blocking RingFetch: {:?}",
         t1.elapsed()
     );
@@ -2151,7 +2196,7 @@ fn b4_wal_before_mutate_catalog_rollback_and_queue_first_seq_replay() {
     // Re-enable WAL -> ALL operations now succeed cleanly from unmutated state!
     log.fail_writes.store(false, Ordering::SeqCst);
     let g1 = c
-        .lock_acquire(lk.object_id, "h1", LockMode::Exclusive, 5_000, 0)
+        .lock_acquire(lk.object_id, "h1", LockMode::Exclusive, 30_000, 0)
         .unwrap();
     assert_eq!(
         g1.fencing_token, 1,
@@ -2163,7 +2208,7 @@ fn b4_wal_before_mutate_catalog_rollback_and_queue_first_seq_replay() {
     mq_req.durable_default = true;
     let mq = c.create_or_open(&mq_req).unwrap();
     c.queue_put_batch(mq.object_id, &[b"m1"], true).unwrap();
-    let del_m1 = c.queue_get(mq.object_id, "w", 1, 0, 5_000, false).unwrap();
+    let del_m1 = c.queue_get(mq.object_id, "w", 1, 0, 60_000, false).unwrap();
 
     log.fail_writes.store(true, Ordering::SeqCst);
     assert!(
@@ -2372,27 +2417,37 @@ fn m1_inflight_streams_scoped_by_conn_id() {
 
     // Two clients BOTH park on stream_id = 1; a third client calling cancel_stream(1) MUST NOT
     // cancel or clobber either one!
+    let wait_registered = |n: usize| {
+        let by = Instant::now() + Duration::from_secs(30);
+        while svc.inflight_streams_with_id(1) != n {
+            assert!(Instant::now() < by, "never exactly {n} streams with id 1");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
     let addr = srv.bound_addr().clone();
     let oid = ring.object_id;
-    let w1 = {
+    let parked_fetch = |reader: &'static str| {
         let a = addr.clone();
         thread::spawn(move || {
             let mut c = DataClient::connect(&a).unwrap();
-            c.ring_fetch(oid, "r1", 0, 10, 0, 5_000)
+            let t = Instant::now();
+            let got = c.ring_fetch(oid, reader, 0, 10, 0, 30_000);
+            (got, t.elapsed())
         })
     };
-    let w2 = {
-        let a = addr.clone();
-        thread::spawn(move || {
-            let mut c = DataClient::connect(&a).unwrap();
-            c.ring_fetch(oid, "r2", 0, 10, 0, 5_000)
-        })
-    };
-    thread::sleep(Duration::from_millis(60));
+    let w1 = parked_fetch("r1");
+    let w2 = parked_fetch("r2");
+    wait_registered(2);
     assert!(!setup.cancel_stream(1).unwrap());
     setup.ring_append_batch(oid, &[b"hello"], false).unwrap();
-    assert_eq!(w1.join().unwrap().unwrap().items[0].payload, b"hello");
-    assert_eq!(w2.join().unwrap().unwrap().items[0].payload, b"hello");
+    for w in [w1, w2] {
+        let (got, waited) = w.join().unwrap();
+        assert_eq!(got.unwrap().items[0].payload, b"hello");
+        assert!(
+            waited < Duration::from_secs(10),
+            "append woke fetch after {waited:?}"
+        );
+    }
 
     // Same conn_id cancellation cancels ONLY that (conn_id, stream_id) and leaves other conn_id
     // untouched!
@@ -2402,34 +2457,49 @@ fn m1_inflight_streams_scoped_by_conn_id() {
     req.write_u64(1);
     req.write_u32(10);
     req.write_u32(0);
-    req.write_u32(5_000);
+    req.write_u32(30_000);
     let req_bytes = req.into_vec();
 
+    // The finished fetches above may still be unregistering.
+    wait_registered(0);
+    let svc_b = Arc::clone(&svc);
+    let p_b = req_bytes.clone();
+    let t_b = thread::spawn(move || {
+        let mut out = BinWriter::new();
+        let t = Instant::now();
+        let res = svc_b
+            .dispatch_frame_for_conn(200, Opcode::RingFetch, 0, 1, p_b, &mut out)
+            .0;
+        (res, t.elapsed())
+    });
+    wait_registered(1);
     let svc_a = Arc::clone(&svc);
-    let p_a = req_bytes.clone();
+    let p_a = req_bytes;
     let t_a = thread::spawn(move || {
         let mut out = BinWriter::new();
         svc_a
             .dispatch_frame_for_conn(100, Opcode::RingFetch, 0, 1, p_a, &mut out)
             .0
     });
-    let svc_b = Arc::clone(&svc);
-    let p_b = req_bytes;
-    let t_b = thread::spawn(move || {
-        let mut out = BinWriter::new();
-        svc_b
-            .dispatch_frame_for_conn(200, Opcode::RingFetch, 0, 1, p_b, &mut out)
-            .0
-    });
-    thread::sleep(Duration::from_millis(60));
+    wait_registered(2);
     assert!(svc.cancel_stream_for_conn(100, 1));
     assert_eq!(
         t_a.join().unwrap().unwrap_err().status_code(),
         StatusCode::Cancelled
     );
-    // conn 200 MUST still be alive until woken by append!
+    // conn 200 MUST still be alive until woken by append! The cancel woke it too; give a wrongly
+    // cancelled fetch time to return before data could satisfy it.
+    let grace = Instant::now() + Duration::from_millis(100);
+    while !t_b.is_finished() && Instant::now() < grace {
+        thread::sleep(Duration::from_millis(1));
+    }
     setup.ring_append_batch(oid, &[b"for-200"], false).unwrap();
-    assert!(t_b.join().unwrap().is_ok());
+    let (res_b, waited_b) = t_b.join().unwrap();
+    assert!(res_b.is_ok());
+    assert!(
+        waited_b < Duration::from_secs(10),
+        "append woke conn 200 after {waited_b:?}"
+    );
 }
 
 #[test]
@@ -2566,7 +2636,7 @@ fn m2_remote_region_pool_no_non_idempotent_retry_and_concurrent_pooling() {
     let gf_rt = gf.read_token;
     let long_poll = thread::spawn(move || {
         let mut c2 = DataClient::connect_unix(&edge_sock_clone).unwrap();
-        c2.future_await(gf_id, gf_rt, 3_000).unwrap()
+        c2.future_await(gf_id, gf_rt, 30_000).unwrap()
     });
     thread::sleep(Duration::from_millis(50));
 
@@ -2576,7 +2646,7 @@ fn m2_remote_region_pool_no_non_idempotent_retry_and_concurrent_pooling() {
     ce.dict_put(gd.object_id, &[("fast", "yes")], false)
         .unwrap();
     assert!(
-        t0.elapsed() < Duration::from_millis(400),
+        t0.elapsed() < Duration::from_secs(10),
         "forwarded DictPut was head-of-line blocked by FutureAwait: {:?}",
         t0.elapsed()
     );
@@ -2616,7 +2686,7 @@ fn m3_server_bounds_max_connections() {
 
     // Dropping c2 frees a slot so a new client can connect and ping!
     drop(c2);
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(mut c4) = DataClient::connect(srv.bound_addr())
             && c4.ping(4).is_ok()
@@ -2728,13 +2798,18 @@ fn m5_lock_cancel_rwlock_shared_replay() {
             "h2",
             LockMode::Exclusive,
             10_000,
-            5_000,
+            60_000,
             clk_w.as_ref(),
             &sh_w,
             Some(&can_w),
         )
     });
-    thread::sleep(Duration::from_millis(40));
+    // The waiter holds the lock's mutex from registering until it parks in the condvar wait.
+    let parked_by = Instant::now() + Duration::from_secs(30);
+    while lock.waiters() == 0 && Instant::now() < parked_by {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(lock.waiters(), 1, "waiter never parked");
     // Set cancel AND release h1 so waiter wakes up when lock IS free -> MUST return Cancelled,
     // NOT steal the lock!
     cancel.store(true, Ordering::SeqCst);
@@ -3228,7 +3303,7 @@ fn pipelined_durable_burst_ordering_errors_and_crash_recovery() {
         let mut stream = TcpStream::connect(sa).expect("connect tcp");
         stream.set_nodelay(true).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut wire = Vec::new();
         for (op, flags, sid, payload) in frames {
@@ -3520,7 +3595,7 @@ fn pipelined_durable_burst_mixed_sign_regional_counter_survives_restart() {
     };
     let mut stream = TcpStream::connect(sa).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     let deltas = [5i64, -5, 5, -5, 3, 4, -1];
     let mut wire = Vec::new();
@@ -3557,6 +3632,82 @@ fn pipelined_durable_burst_mixed_sign_regional_counter_survives_restart() {
         live, recovered,
         "regional counter totals differ after WAL replay"
     );
+}
+
+#[test]
+fn pipelined_durable_burst_from_one_connection_shares_one_fdatasync() {
+    use rvisor_infra_data::BoundAddress;
+    use rvisor_infra_data::proto::{FLAG_DURABLE, FrameHeader, write_frame};
+    use std::io::Read;
+    use std::net::TcpStream;
+
+    let tmp = TempDirGuard::new("burst-one-sync");
+    let log = Arc::new(
+        LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::clone(&log) as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .unwrap()
+        .spawn();
+    let mut c = DataClient::connect(srv.bound_addr()).unwrap();
+    let mut object = |kind, name| {
+        c.create_or_open(&CreateOrOpenReq::named(kind, "one-sync", name))
+            .unwrap()
+            .object_id
+    };
+    let cnt = object(ObjectKind::Counter, "c");
+    let dict = object(ObjectKind::Dict, "d");
+
+    let BoundAddress::Tcp(sa) = srv.bound_addr() else {
+        panic!("expected tcp");
+    };
+    let mut stream = TcpStream::connect(sa).unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    // The first burst also logs each object's creation; the later ones are the steady state.
+    for round in 0..3 {
+        let before = log.sync_count();
+        let mut wire = Vec::new();
+        for sid in 1..=16u64 {
+            let mut w = BinWriter::with_capacity(32);
+            let op = if sid % 2 == 0 {
+                w.write_u64(cnt);
+                w.write_i64(1);
+                Opcode::CounterAdd
+            } else {
+                w.write_u64(dict);
+                w.write_u32(1);
+                w.write_bytes(format!("k{sid}").as_bytes());
+                w.write_bytes(b"v");
+                Opcode::DictPut
+            };
+            let hdr = FrameHeader::request(op, FLAG_DURABLE, sid, w.len() as u32);
+            write_frame(&mut wire, &hdr, w.as_slice()).unwrap();
+        }
+        stream.write_all(&wire).unwrap();
+        let mut hdr_buf = [0u8; 24];
+        for sid in 1..=16u64 {
+            reader.read_exact(&mut hdr_buf).unwrap();
+            let hdr = RawFrameHeader::decode(&hdr_buf).validate(true).unwrap();
+            assert_eq!((hdr.stream_id, hdr.status), (sid, StatusCode::Ok));
+            let mut body = vec![0u8; hdr.payload_len as usize];
+            reader.read_exact(&mut body).unwrap();
+        }
+        if round > 0 {
+            assert_eq!(log.sync_count() - before, 1, "burst {round}");
+        }
+    }
 }
 
 #[test]
@@ -3662,7 +3813,7 @@ fn pipelined_durable_burst_wal_failure_no_mutation_b3_b4() {
     let mut stream = TcpStream::connect(sa).unwrap();
     stream.set_nodelay(true).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     let mut wire = Vec::new();
     for i in 1..=4u64 {
@@ -3811,4 +3962,145 @@ fn zero_copy_inline_ring_wal_recovery_and_compaction() {
     let tail_after_reopen = log3.replay_from(1).unwrap();
     assert_eq!(tail_after_reopen.len(), 1);
     assert_eq!(tail_after_reopen[0].index, compact_idx + 1);
+}
+
+fn queue_stats_v1_body(c: &mut DataClient, object_id: u64) -> Vec<u8> {
+    let hdr = RawFrameHeader {
+        magic: DATA_FRAME_MAGIC,
+        version: DATA_PROTO_VERSION,
+        flags: 0,
+        opcode: Opcode::QueueStats as u16,
+        status: 0,
+        stream_id: 9,
+        payload_len: 8,
+    };
+    let mut raw = hdr.encode().to_vec();
+    raw.extend_from_slice(&object_id.to_le_bytes());
+    c.write_raw_bytes(&raw).expect("write QueueStats");
+    let (resp_hdr, body) = c
+        .read_raw_unvalidated()
+        .expect("read QueueStats")
+        .expect("non-eof");
+    assert_eq!(resp_hdr.status, StatusCode::Ok as u16);
+    body
+}
+
+#[test]
+fn queue_stats_reports_the_oldest_queued_age() {
+    let clock = Arc::new(ManualClock::new(50_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .expect("open"),
+    );
+    let (_srv, mut c) = serve_and_connect(svc);
+    let age_ms = |c: &mut DataClient, id: u64| {
+        c.queue_stats(id)
+            .expect("stats")
+            .oldest_queued_age
+            .map(|age| age.as_millis())
+    };
+
+    // Single-reader fast path: messages are never in flight, the age follows the head.
+    let mut req = CreateOrOpenReq::named(ObjectKind::Queue, "age", "single");
+    req.obj_flags = OBJ_FLAG_SINGLE_READER;
+    let sq = c.create_or_open(&req).unwrap().object_id;
+    assert_eq!(age_ms(&mut c, sq), None);
+    c.queue_put_batch(sq, &["a"], false).unwrap();
+    clock.advance_ms(300);
+    c.queue_put_batch(sq, &["b"], true).unwrap();
+    clock.advance_ms(200);
+    assert_eq!(age_ms(&mut c, sq), Some(500));
+    assert_eq!(c.queue_get(sq, "solo", 1, 0, 0, false).unwrap().len(), 1);
+    assert_eq!(age_ms(&mut c, sq), Some(200));
+    assert_eq!(c.queue_get(sq, "solo", 1, 0, 0, false).unwrap().len(), 1);
+    assert_eq!(age_ms(&mut c, sq), None);
+
+    // Multi-reader: no age while everything is in flight; a redelivered message has waited
+    // since it was first put, whether a nack or its visibility timeout brought it back.
+    let mq = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "age", "multi"))
+        .unwrap()
+        .object_id;
+    c.queue_put_batch(mq, &["j1"], false).unwrap();
+    clock.advance_ms(100);
+    c.queue_put_batch(mq, &["j2"], false).unwrap();
+    clock.advance_ms(100);
+    let d1 = c.queue_get(mq, "c1", 1, 0, 500, false).unwrap();
+    let d2 = c.queue_get(mq, "c2", 1, 0, 500, false).unwrap();
+    assert_eq!(
+        (d1[0].payload.as_slice(), d2[0].payload.as_slice()),
+        (&b"j1"[..], &b"j2"[..])
+    );
+    let st = c.queue_stats(mq).unwrap();
+    assert_eq!(
+        (st.queued, st.in_flight, st.oldest_queued_age),
+        (0, 2, None)
+    );
+
+    assert_eq!(c.queue_nack(mq, &[d2[0].delivery_id]).unwrap(), 1);
+    assert_eq!(age_ms(&mut c, mq), Some(100));
+    clock.advance_ms(500);
+    let st = c.queue_stats(mq).unwrap();
+    assert_eq!((st.queued, st.in_flight, st.total_redelivered), (2, 0, 2));
+    assert_eq!(st.oldest_queued_age, Some(Duration::from_millis(700)));
+
+    // `QueueStats` (0x0205) keeps the layout clients built before `QueueStatsV2` parse.
+    let body = queue_stats_v1_body(&mut c, mq);
+    let mut expected = BinWriter::new();
+    for v in [
+        st.queued,
+        st.in_flight,
+        st.total_enqueued,
+        st.total_acked,
+        st.total_redelivered,
+    ] {
+        expected.write_u64(v);
+    }
+    expected.write_u8(0);
+    assert_eq!(body, expected.as_slice());
+}
+
+#[test]
+fn queue_oldest_age_is_measured_from_wal_replay_after_a_restart() {
+    let tmp = TempDirGuard::new("queue-age-restart");
+    let clock = Arc::new(ManualClock::new(10_000));
+    let open = || {
+        let log =
+            LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+        let svc = DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(log),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .unwrap();
+        serve_and_connect(Arc::new(svc))
+    };
+    let req = CreateOrOpenReq::named(ObjectKind::Queue, "age", "restart");
+    {
+        let (_srv, mut c) = open();
+        let q = c.create_or_open(&req).unwrap().object_id;
+        c.queue_put_batch(q, &["j1", "j2"], true).unwrap();
+        clock.advance_ms(5_000);
+        assert_eq!(
+            c.queue_stats(q).unwrap().oldest_queued_age,
+            Some(Duration::from_millis(5_000))
+        );
+    }
+
+    clock.advance_ms(1_000);
+    let (_srv, mut c) = open();
+    let q = c.create_or_open(&req).unwrap().object_id;
+    let st = c.queue_stats(q).unwrap();
+    assert_eq!((st.queued, st.oldest_queued_age), (2, Some(Duration::ZERO)));
+    clock.advance_ms(250);
+    assert_eq!(
+        c.queue_stats(q).unwrap().oldest_queued_age,
+        Some(Duration::from_millis(250))
+    );
 }

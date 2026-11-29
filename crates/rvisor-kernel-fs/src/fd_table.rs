@@ -14,7 +14,7 @@
 //! - **Sparse high-FD support:** tracks `active_chunks: BTreeSet<u32>` so `close_on_exec`
 //!   and `clone_table` (`fork`) touch only populated chunks even after `dup2(3, 1_000_000)`.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -61,8 +61,11 @@ struct FdTableMeta {
     active_chunks: BTreeMap<u32, u16>,
 }
 
+static NEXT_FD_TABLE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Shareable (`Arc<FdTable>` for `CLONE_FILES`) process file descriptor table.
 pub struct FdTable {
+    id: u64,
     slots: SparseRadixArray<AtomicFdSlot>,
     lock: GlobalLock,
     meta: Mutex<FdTableMeta>,
@@ -73,6 +76,7 @@ impl FdTable {
     pub fn new(nofile_limit: u32) -> Arc<Self> {
         let limit = nofile_limit.clamp(1, MAX_FD_LIMIT);
         Arc::new(Self {
+            id: NEXT_FD_TABLE_ID.fetch_add(1, Ordering::Relaxed),
             slots: SparseRadixArray::new(FD_CHUNK_SHIFT),
             lock: GlobalLock::new(LockLevel::FdTable),
             meta: Mutex::new(FdTableMeta {
@@ -87,6 +91,11 @@ impl FdTable {
     /// Create a new empty [`FdTable`] with [`DEFAULT_NOFILE_LIMIT`].
     pub fn with_default_limit() -> Arc<Self> {
         Self::new(DEFAULT_NOFILE_LIMIT)
+    }
+
+    /// Sandbox-unique id; owns this table's POSIX record locks (Linux `files_struct`).
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Current `RLIMIT_NOFILE` ceiling.

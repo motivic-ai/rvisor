@@ -8,7 +8,8 @@
 //!
 //! Covers all required dimensions:
 //! - Start-up latency (`startup_ms`)
-//! - Syscall cost (`getpid` tight loop, `syscall_ns`)
+//! - Syscall cost (`getpid` tight loop, `syscall_ns`; and through a libc-shaped
+//!   `mov $nr, %eax; syscall` site that syscall-patching runtimes rewrite, `syscall_libc_ns`)
 //! - Page-fault cost (`mmap` anonymous + touch 4 KiB pages, `page_fault_us`)
 //! - Memory per sandbox (`VmRSS` KiB inside guest + host-side sandbox footprint note)
 //! - Snapshot and restore (`snapshot_ms`, `restore_ms` — empty/N/A for native, explicit reason when unavailable)
@@ -136,6 +137,13 @@ static inline int64_t raw_syscall6(
     return ret;
 }
 
+/* `getpid` at a site shaped like the glibc/musl wrappers' `mov $nr, %eax; syscall`. */
+static inline int64_t getpid_libc_site(void) {
+    int64_t ret;
+    __asm__ volatile("mov $39, %%eax\n\tsyscall" : "=a"(ret) : : "rcx", "r11", "memory");
+    return ret;
+}
+
 #elif defined(__linux__) && defined(__aarch64__)
 #define SYS_OPENAT        56L
 #define SYS_CLOSE         57L
@@ -218,6 +226,10 @@ static inline int64_t raw_syscall6(
         : "memory"
     );
     return x0;
+}
+
+static inline int64_t getpid_libc_site(void) {
+    return raw_syscall0(SYS_GETPID);
 }
 
 #else
@@ -591,15 +603,27 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
-    if (str_eq(argv[1], "syscall")) {
+    int libc_site = str_eq(argv[1], "syscall-libc");
+    if (str_eq(argv[1], "syscall") || libc_site) {
         uint64_t iters = (argc >= 3) ? parse_u64(argv[2], 200000ULL) : 200000ULL;
         uint64_t sink = 0;
-        for (uint64_t i = 0; i < 500ULL; i++) {
-            sink += (uint64_t)raw_syscall0(SYS_GETPID);
-        }
-        uint64_t t0 = mono_ns();
-        for (uint64_t i = 0; i < iters; i++) {
-            sink += (uint64_t)raw_syscall0(SYS_GETPID);
+        uint64_t t0 = 0;
+        if (libc_site) {
+            for (uint64_t i = 0; i < 500ULL; i++) {
+                sink += (uint64_t)getpid_libc_site();
+            }
+            t0 = mono_ns();
+            for (uint64_t i = 0; i < iters; i++) {
+                sink += (uint64_t)getpid_libc_site();
+            }
+        } else {
+            for (uint64_t i = 0; i < 500ULL; i++) {
+                sink += (uint64_t)raw_syscall0(SYS_GETPID);
+            }
+            t0 = mono_ns();
+            for (uint64_t i = 0; i < iters; i++) {
+                sink += (uint64_t)raw_syscall0(SYS_GETPID);
+            }
         }
         uint64_t dt = mono_ns() - t0;
         if (sink == 0xffffffffffffffffULL) return 99;
@@ -808,13 +832,14 @@ int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "noop") == 0) {
         return 0;
     }
-    if (strcmp(argv[1], "syscall") == 0) {
+    int libc_site = strcmp(argv[1], "syscall-libc") == 0;
+    if (strcmp(argv[1], "syscall") == 0 || libc_site) {
         long iters = (argc >= 3) ? strtol(argv[2], NULL, 10) : 200000;
         if (iters < 1) iters = 1;
         volatile long sink = 0;
         uint64_t t0 = now_ns();
         for (long i = 0; i < iters; i++) {
-            sink += syscall(SYS_getpid);
+            sink += libc_site ? getpid() : syscall(SYS_getpid);
         }
         uint64_t dt = now_ns() - t0;
         (void)sink;
@@ -1001,6 +1026,8 @@ pub struct RuntimeColumn {
     pub platform: Option<String>,
     pub startup_ms: MetricCell,
     pub syscall_ns: MetricCell,
+    /// `getpid` through a `mov $nr, %eax; syscall` site, the shape libc wrappers emit.
+    pub syscall_libc_ns: MetricCell,
     pub page_fault_us: MetricCell,
     pub memory_kib: MetricCell,
     pub snapshot_ms: MetricCell,
@@ -1023,6 +1050,7 @@ impl RuntimeColumn {
             platform,
             startup_ms: MetricCell::empty(r.clone()),
             syscall_ns: MetricCell::empty(r.clone()),
+            syscall_libc_ns: MetricCell::empty(r.clone()),
             page_fault_us: MetricCell::empty(r.clone()),
             memory_kib: MetricCell::empty(r.clone()),
             snapshot_ms: MetricCell::empty(r.clone()),
@@ -1050,10 +1078,11 @@ impl RuntimeColumn {
             None => "null".to_owned(),
         };
         format!(
-            "{{\"name\":\"{}\",\"release\":{rel},\"platform\":{plat},\"startup_ms\":{},\"syscall_ns\":{},\"page_fault_us\":{},\"memory_kib\":{},\"snapshot_ms\":{},\"restore_ms\":{},\"tcp_rtt_us\":{},\"tcp_bulk_mbps\":{}}}",
+            "{{\"name\":\"{}\",\"release\":{rel},\"platform\":{plat},\"startup_ms\":{},\"syscall_ns\":{},\"syscall_libc_ns\":{},\"page_fault_us\":{},\"memory_kib\":{},\"snapshot_ms\":{},\"restore_ms\":{},\"tcp_rtt_us\":{},\"tcp_bulk_mbps\":{}}}",
             self.name,
             self.startup_ms.json_value(),
             self.syscall_ns.json_value(),
+            self.syscall_libc_ns.json_value(),
             self.page_fault_us.json_value(),
             self.memory_kib.json_value(),
             self.snapshot_ms.json_value(),
@@ -1111,9 +1140,12 @@ impl RuntimeBenchReport {
             rule.push_str("---|");
         }
         out.push_str(&format!("{header}\n{rule}\n"));
-        let rows: [(&str, CellOf); 8] = [
+        let rows: [(&str, CellOf); 9] = [
             ("Start-up (p50)", |c| &c.startup_ms),
             ("Syscall (`getpid`)", |c| &c.syscall_ns),
+            ("Syscall (`getpid`, libc-shaped site)", |c| {
+                &c.syscall_libc_ns
+            }),
             ("Page fault (4 KiB anon)", |c| &c.page_fault_us),
             ("Memory per sandbox (host PSS)", |c| &c.memory_kib),
             ("Snapshot", |c| &c.snapshot_ms),
@@ -1188,6 +1220,7 @@ impl RuntimeBenchReport {
             for (field, current_cell, unit) in [
                 ("startup_ms", &col.startup_ms, "ms"),
                 ("syscall_ns", &col.syscall_ns, "ns"),
+                ("syscall_libc_ns", &col.syscall_libc_ns, "ns"),
                 ("page_fault_us", &col.page_fault_us, "us"),
                 ("memory_kib", &col.memory_kib, "KiB"),
                 ("snapshot_ms", &col.snapshot_ms, "ms"),
@@ -1541,7 +1574,10 @@ pub(crate) fn probe_runsc_version(runsc_bin: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn run_cmd_capture(mut cmd: Command, timeout: Duration) -> Result<(String, Duration), String> {
+pub(crate) fn run_cmd_capture(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<(String, Duration), String> {
     use std::io::Read;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1883,25 +1919,28 @@ where
         MetricCell::measured(p50, "ms", Some(format!("min={min:.2}, max={max:.2}")))
     };
 
-    let (syscall_ns, page_fault_us, memory_kib) = if !has_full_probe {
+    let (syscall_ns, syscall_libc_ns, page_fault_us, memory_kib) = if !has_full_probe {
         let reason = "requires static C compiler (`gcc`/`cc`) to build micro-probe";
         (
+            MetricCell::empty(reason),
             MetricCell::empty(reason),
             MetricCell::empty(reason),
             MetricCell::empty(reason),
         )
     } else {
         let iters_s = cfg.syscall_iters.to_string();
-        let syscall_cell = match run_cmd_capture(
-            make_cmd(bin_path, &["syscall", &iters_s]),
-            Duration::from_secs(30),
-        ) {
-            Ok((out, _)) => match parse_kv_f64(&out, "syscall_ns=") {
-                Some(v) => MetricCell::measured(v, "ns/call", None),
-                None => MetricCell::empty(format!("unexpected probe output: {}", out.trim())),
-            },
-            Err(e) => MetricCell::empty(e),
-        };
+        let [syscall_cell, syscall_libc_cell] = ["syscall", "syscall-libc"].map(|mode| {
+            match run_cmd_capture(
+                make_cmd(bin_path, &[mode, &iters_s]),
+                Duration::from_secs(30),
+            ) {
+                Ok((out, _)) => match parse_kv_f64(&out, "syscall_ns=") {
+                    Some(v) => MetricCell::measured(v, "ns/call", None),
+                    None => MetricCell::empty(format!("unexpected probe output: {}", out.trim())),
+                },
+                Err(e) => MetricCell::empty(e),
+            }
+        });
 
         let pages_s = cfg.pagefault_pages.to_string();
         let pf_cell = match run_cmd_capture(
@@ -1933,7 +1972,7 @@ where
             }
         };
 
-        (syscall_cell, pf_cell, mem_cell)
+        (syscall_cell, syscall_libc_cell, pf_cell, mem_cell)
     };
 
     let (snapshot_ms, restore_ms) = if name == "native" {
@@ -1961,6 +2000,7 @@ where
         platform,
         startup_ms,
         syscall_ns,
+        syscall_libc_ns,
         page_fault_us,
         memory_kib,
         snapshot_ms,

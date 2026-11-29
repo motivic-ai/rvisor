@@ -4,6 +4,7 @@
 //! status codes `0..=20`, payload cap `16 MiB`, unknown-flag rejection, trailing-byte rejection).
 
 use std::io::{self, ErrorKind, Read, Write};
+use std::time::Duration;
 
 use crate::error::{DataError, StatusCode};
 
@@ -171,6 +172,7 @@ pub enum Opcode {
     QueueAck = 0x0203,
     QueueNack = 0x0204,
     QueueStats = 0x0205,
+    QueueStatsV2 = 0x0206,
 
     // Dict (0x03xx)
     DictGet = 0x0301,
@@ -228,6 +230,7 @@ impl Opcode {
             0x0203 => Some(Self::QueueAck),
             0x0204 => Some(Self::QueueNack),
             0x0205 => Some(Self::QueueStats),
+            0x0206 => Some(Self::QueueStatsV2),
 
             0x0301 => Some(Self::DictGet),
             0x0302 => Some(Self::DictPut),
@@ -635,6 +638,17 @@ impl BinWriter {
         }
     }
 
+    #[inline]
+    pub fn write_opt_u64(&mut self, v: Option<u64>) {
+        match v {
+            None => self.write_u8(0),
+            Some(x) => {
+                self.write_u8(1);
+                self.write_u64(x);
+            }
+        }
+    }
+
     /// Patch a previously written `u32` at byte offset `pos`.
     #[inline]
     pub fn patch_u32(&mut self, pos: usize, v: u32) {
@@ -785,6 +799,17 @@ impl<'a> BinReader<'a> {
             1 => Ok(Some(self.read_i64()?)),
             other => Err(DataError::InvalidFrame(format!(
                 "invalid opt_i64 tag {other}"
+            ))),
+        }
+    }
+
+    #[inline]
+    pub fn read_opt_u64(&mut self) -> Result<Option<u64>, DataError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_u64()?)),
+            other => Err(DataError::InvalidFrame(format!(
+                "invalid opt_u64 tag {other}"
             ))),
         }
     }
@@ -1225,6 +1250,9 @@ pub struct QueueStatsResp {
     pub total_acked: u64,
     pub total_redelivered: u64,
     pub single_reader: bool,
+    /// How long the oldest queued message has waited; `None` when nothing is queued. Carried by
+    /// `QueueStatsV2` only.
+    pub oldest_queued_age: Option<Duration>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

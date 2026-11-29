@@ -64,3 +64,7 @@ harness = false
 [[bench]]
 name = "edge_tunnel_rx"
 harness = false
+
+[[bench]]
+name = "service_auth_bench"
+harness = false
