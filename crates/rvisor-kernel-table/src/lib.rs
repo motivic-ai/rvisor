@@ -65,7 +65,7 @@ pub use persist::{
     TableBaseLayout, TableDirtySnapshot, TableSchemaDescriptor, TableSchemaUpgrade,
     TableSnapshotInfo, inspect_snapshot, parse_base_layout, parse_base_layout_header_only,
 };
-pub use plain::{AtomicRow, CachePadded, Plain};
+pub use plain::{AtomicRow, CachePadded, DirectMapSafe, Plain};
 pub use quiescence::{
     MAX_REGISTERED_THREADS, OfflineGuard, OnlinePin, QuiescenceDomain, RegisteredThread,
 };

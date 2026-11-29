@@ -28,18 +28,19 @@ use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_core::{HostError, HostRegion, ObjectKind, host};
 
+use crate::column::TableSnapshotCtx;
 use crate::handle::Handle;
 use crate::persist::{
     BaseChunkPlacement, ChunkFreeState, ColumnDescriptor, ColumnDirtyPages, ColumnKind, ColumnSpec,
     ColumnUpgradePlan, DeltaChunkInput, DeltaChunkMode, DirtyPageSlice, FullChunkInput,
     ParsedDelta, PersistError, SNAPSHOT_PAGE_SIZE, SourceChunkCol, SourceRowView, TableBaseLayout,
-    TableDirtySnapshot, TableSchemaDescriptor, TableSchemaUpgrade, TableSnapshotInfo, align_up,
-    encode_delta_image, encode_full_image, is_all_zero, parse_base_layout, parse_delta,
-    query_region_dirty_pages,
+    TableDirtySnapshot, TableSchemaDescriptor, TableSchemaUpgrade, TableSnapshotInfo,
+    checked_align_up, encode_delta_image, encode_full_image, is_all_zero, parse_base_layout,
+    parse_delta, query_region_dirty_pages,
 };
 use crate::plain::CachePadded;
 use crate::quiescence::{OnlinePin, QuiescenceDomain, RegisteredThread};
-use crate::storage::{ChunkedArray, MAX_CHUNKS};
+use crate::storage::{ChunkedArray, MAX_CHUNKS, RegionGuard};
 
 /// Maximum live (odd) generation a slot may ever hold (`0xFFFF_FFFD`).
 pub const MAX_LIVE_GEN: u32 = u32::MAX - 2;
@@ -200,12 +201,17 @@ pub(crate) trait ColumnChunkOps: Send + Sync {
     /// Serialize an entire present chunk `chunk_idx` into `dst`
     /// (`dst.len() == self.chunk_byte_len()`) with deterministic zero padding.
     /// No-op for non-persisted columns (`LockColumn`).
-    fn dump_chunk_bytes(&self, chunk_idx: usize, dst: &mut [u8]);
+    fn dump_chunk_bytes(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<(), PersistError>;
 
     /// Serialize one 4 KiB page `[page_offset..page_offset + dst.len())` of
     /// present chunk `chunk_idx` with deterministic zero padding.
     /// No-op for non-persisted columns (`LockColumn`).
-    fn dump_chunk_page_bytes(&self, chunk_idx: usize, page_offset: usize, dst: &mut [u8]);
+    fn dump_chunk_page_bytes(
+        &self,
+        chunk_idx: usize,
+        page_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<(), PersistError>;
 
     /// Query dirty 4 KiB pages for present chunk `chunk_idx` via
     /// `host().dirty_pages(...)`. Always returns empty for `LockColumn`.
@@ -401,7 +407,8 @@ pub struct Table<K: ObjectKind> {
     chunk_mask: u32,
     initial_generation: u32,
     release_empty_chunks: bool,
-    headers: ChunkedArray<Header>,
+    headers: Arc<ChunkedArray<Header>>,
+    snap_ctx: Arc<TableSnapshotCtx>,
     /// Lock-free snapshot of registered columns for hot-path `alloc_draft`.
     columns_snapshot: AtomicPtr<ColumnSnapshot>,
     state: Mutex<TableAllocState>,
@@ -464,6 +471,12 @@ impl<K: ObjectKind> Table<K> {
             mags.push(CachePadded::new(Mutex::new(ThreadMag::new())));
         }
         let initial_cols = Box::into_raw(Box::new(ColumnSnapshot(Vec::new().into_boxed_slice())));
+        let headers = Arc::new(ChunkedArray::new(config.chunk_shift));
+        let snap_ctx = Arc::new(TableSnapshotCtx::new(
+            Arc::clone(&quiescence),
+            Arc::clone(&headers),
+            config.chunk_shift,
+        ));
         Self {
             table_set_id,
             table_id: TableId::next(),
@@ -474,7 +487,8 @@ impl<K: ObjectKind> Table<K> {
             chunk_mask: chunk_len - 1,
             initial_generation: config.initial_generation,
             release_empty_chunks: config.release_empty_chunks,
-            headers: ChunkedArray::new(config.chunk_shift),
+            headers,
+            snap_ctx,
             columns_snapshot: AtomicPtr::new(initial_cols),
             state: Mutex::new(TableAllocState {
                 chunks: Vec::new(),
@@ -527,6 +541,11 @@ impl<K: ObjectKind> Table<K> {
     }
 
     #[inline]
+    pub(crate) fn snapshot_ctx(&self) -> Arc<TableSnapshotCtx> {
+        Arc::clone(&self.snap_ctx)
+    }
+
+    #[inline]
     pub(crate) fn split_index(&self, index: u32) -> (usize, usize) {
         let idx = index as usize;
         (idx >> self.chunk_shift, idx & (self.chunk_mask as usize))
@@ -547,6 +566,10 @@ impl<K: ObjectKind> Table<K> {
         C: ColumnChunkOps + 'static,
         F: FnOnce(ColumnDescriptor) -> Arc<C>,
     {
+        assert!(
+            elem_size <= elem_stride,
+            "column elem_size ({elem_size}) exceeds elem_stride ({elem_stride})"
+        );
         let mut st = self.state.lock().unwrap();
         let persisted = kind.is_persisted();
         let auto_id = if persisted {
@@ -1082,6 +1105,7 @@ impl<K: ObjectKind> Table<K> {
     /// Query dirty 4 KiB pages on the built-in `Header` column across all
     /// present chunks via `host().dirty_pages(...)`.
     pub fn header_dirty_pages_for_snapshot(&self) -> Result<Vec<DirtyPageSlice>, PersistError> {
+        let _qpin = self.quiescence.pin_for_snapshot();
         let present = self.headers.present_chunk_indices();
         let mut out = Vec::new();
         for chunk_idx in present {
@@ -1097,7 +1121,16 @@ impl<K: ObjectKind> Table<K> {
     /// bitmaps.
     ///
     /// [`LockColumn`](crate::LockColumn)s are never queried or included.
+    ///
+    /// # Soundness
+    /// `host().dirty_pages(...)` only passes region IDs / `(region.base, region.len)`
+    /// metadata to the host without forming `&T` over `UnsafeCell<T>` in Rust.
+    /// Clean regions (`dirty_count == 0`) are never read in Rust; dirty pages
+    /// acquire non-blocking shared read locks / ownership claims and return
+    /// `Err(PersistError::Busy(_))` or `Err(PersistError::NotQuiesced)` if a
+    /// concurrent writer is active.
     pub fn dirty_pages_for_snapshot(&self) -> Result<TableDirtySnapshot, PersistError> {
+        let _qpin = self.quiescence.pin_for_snapshot();
         let st = self.state.lock().unwrap();
         let schema = self.schema_descriptor_locked(&st);
         let (chunk_directory, chunk_free_state, _retired_total) =
@@ -1148,7 +1181,15 @@ impl<K: ObjectKind> Table<K> {
     /// a `page_size`-aligned offset so clones can restore lazily via
     /// [`Self::restore_mapped_base`] (`Host::map_readonly_private`).
     /// [`LockColumn`](crate::LockColumn)s are never written.
+    ///
+    /// This method is 100% sound to call via `&self` from `#![forbid(unsafe_code)]`
+    /// crates even if concurrent writers are active: guarded columns acquire
+    /// non-blocking shared read locks (returning [`PersistError::Busy`] if
+    /// write-locked) and private columns atomically claim `Parked` rows
+    /// (returning [`PersistError::NotQuiesced`] if any live row is `Running` or
+    /// `Claimed`).
     pub fn dump_full(&self) -> Result<Vec<u8>, PersistError> {
+        let _qpin = self.quiescence.pin_for_snapshot();
         let st = self.state.lock().unwrap();
         let schema = self.schema_descriptor_locked(&st);
         let (chunk_directory, chunk_free_state, retired_total) =
@@ -1173,7 +1214,7 @@ impl<K: ObjectKind> Table<K> {
             let mut column_bytes = Vec::with_capacity(persisted_cols.len());
             for col in &persisted_cols {
                 let mut col_buf = vec![0u8; col.chunk_byte_len()];
-                col.dump_chunk_bytes(chunk_idx, &mut col_buf);
+                col.dump_chunk_bytes(chunk_idx, &mut col_buf)?;
                 column_bytes.push(col_buf);
             }
             chunks.push(FullChunkInput {
@@ -1214,6 +1255,7 @@ impl<K: ObjectKind> Table<K> {
         &self,
         parent_digest: Option<u64>,
     ) -> Result<Vec<u8>, PersistError> {
+        let _qpin = self.quiescence.pin_for_snapshot();
         let st = self.state.lock().unwrap();
         let schema = self.schema_descriptor_locked(&st);
         let (chunk_directory, chunk_free_state, retired_total) =
@@ -1260,7 +1302,7 @@ impl<K: ObjectKind> Table<K> {
                     let mut pages = Vec::new();
                     for page_off in (0..c_len).step_by(SNAPSHOT_PAGE_SIZE) {
                         let mut buf = vec![0u8; SNAPSHOT_PAGE_SIZE];
-                        col.dump_chunk_page_bytes(chunk_idx, page_off, &mut buf);
+                        col.dump_chunk_page_bytes(chunk_idx, page_off, &mut buf)?;
                         if !is_all_zero(&buf) {
                             pages.push(DirtyPageSlice {
                                 chunk_idx,
@@ -1318,16 +1360,18 @@ impl<K: ObjectKind> Table<K> {
     /// Restore a full binary snapshot into this freshly constructed (empty)
     /// table using fresh anonymous `Host::alloc_region` chunks.
     ///
-    /// Requires exact schema match (persisted columns only; lock columns are
-    /// never part of schema and always start freshly unlocked).
-    pub fn restore_full(&self, full_bytes: &[u8]) -> Result<TableSnapshotInfo, PersistError> {
+    /// Requires `&mut self` (exclusive ownership of an empty table) and exact
+    /// schema match (persisted columns only; lock columns are never part of
+    /// schema and always start freshly unlocked). Any error or panic rolls back
+    /// all partially attached chunks cleanly.
+    pub fn restore_full(&mut self, full_bytes: &[u8]) -> Result<TableSnapshotInfo, PersistError> {
         self.restore_full_with_deltas(full_bytes, &[])
     }
 
     /// Restore a full binary snapshot followed by zero or more incremental
     /// dirty-page delta layers into fresh anonymous `Host::alloc_region` chunks.
     pub fn restore_full_with_deltas(
-        &self,
+        &mut self,
         full_bytes: &[u8],
         deltas: &[&[u8]],
     ) -> Result<TableSnapshotInfo, PersistError> {
@@ -1344,7 +1388,7 @@ impl<K: ObjectKind> Table<K> {
     /// using `upgrade` to migrate an older schema version into this table's
     /// schema.
     pub fn restore_full_with_upgrade(
-        &self,
+        &mut self,
         full_bytes: &[u8],
         deltas: &[&[u8]],
         upgrade: &dyn TableSchemaUpgrade,
@@ -1364,10 +1408,11 @@ impl<K: ObjectKind> Table<K> {
     ///
     /// Untouched base chunks share clean pages across clones with 0 private
     /// bytes; [`LockColumn`](crate::LockColumn)s always receive fresh unlocked
-    /// anonymous chunks; per-chunk free lists are rebuilt read-only from
-    /// `Header` generation parity.
+    /// anonymous chunks; clean base `Header` chunks reconstruct per-chunk free
+    /// lists directly from validated `chunk_free_state` metadata without
+    /// faulting `Header` pages.
     pub fn restore_mapped_base(
-        &self,
+        &mut self,
         source_id: u64,
         base_layout: &TableBaseLayout,
         deltas: &[&[u8]],
@@ -1385,7 +1430,7 @@ impl<K: ObjectKind> Table<K> {
     /// unchanged [`ColumnUpgradePlan::DirectFromSource`] columns via
     /// `Host::map_readonly_private`.
     pub fn restore_mapped_base_with_upgrade(
-        &self,
+        &mut self,
         source_id: u64,
         base_layout: &TableBaseLayout,
         deltas: &[&[u8]],
@@ -1446,6 +1491,7 @@ impl<K: ObjectKind> Table<K> {
         };
         query_region_dirty_pages(region, chunk_idx, |page_off, dst| {
             self.dump_header_page_bytes(chunk_idx, page_off, dst);
+            Ok(())
         })
     }
 
@@ -1601,20 +1647,51 @@ impl<K: ObjectKind> Table<K> {
         (dir, free_states, retired_total)
     }
 
+    fn is_freshly_empty_exclusive(&mut self) -> bool {
+        if self.headers.present_chunk_count() > 0 || self.headers.allocated_bytes() > 0 {
+            return false;
+        }
+        {
+            let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+            if !st.chunks.is_empty()
+                || !st.pending_releases.is_empty()
+                || st.restored_live_base != 0
+                || st.retired_total != 0
+                || st.columns.iter().any(|c| c.allocated_bytes() > 0)
+            {
+                return false;
+            }
+        }
+        for mag_cell in &mut self.mags {
+            let mag = mag_cell.get_mut().unwrap_or_else(|e| e.into_inner());
+            if !mag.free.is_empty() || !mag.limbo.is_empty() || mag.live_delta != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
     fn restore_internal(
-        &self,
+        &mut self,
         source: RestoreSource<'_>,
         base_layout: &TableBaseLayout,
         deltas: &[&[u8]],
         upgrade: Option<&dyn TableSchemaUpgrade>,
     ) -> Result<TableSnapshotInfo, PersistError> {
-        let mut st = self.state.lock().unwrap();
-        if !st.chunks.is_empty() || self.headers.present_chunk_count() > 0 {
+        if !self.is_freshly_empty_exclusive() {
             return Err(PersistError::TargetTableNotEmpty);
         }
 
-        let target_schema = self.schema_descriptor_locked(&st);
+        let target_schema = self.schema_descriptor();
         let source_schema = &base_layout.info.schema;
+
+        // 0. Validate `initial_generation` matches the target table.
+        if base_layout.info.initial_generation != self.initial_generation {
+            return Err(PersistError::InitialGenerationMismatch {
+                expected: self.initial_generation,
+                found: base_layout.info.initial_generation,
+            });
+        }
 
         // 1. Validate schema & construct per-target-column upgrade plans.
         let plans = match upgrade {
@@ -1680,14 +1757,20 @@ impl<K: ObjectKind> Table<K> {
             }
         };
 
-        // 2. Parse & validate all delta layers and parent digest lineage.
+        // 2. Parse & validate all delta layers and strictly linear parent-digest lineage.
         let mut parsed_deltas: Vec<ParsedDelta<'_>> = Vec::with_capacity(deltas.len());
         let mut prev_digest = base_layout.info.image_digest;
         for delta_bytes in deltas {
             let parsed = parse_delta(delta_bytes)?;
             source_schema.validate_exact_match(&parsed.info.schema)?;
+            if parsed.info.initial_generation != self.initial_generation {
+                return Err(PersistError::InitialGenerationMismatch {
+                    expected: self.initial_generation,
+                    found: parsed.info.initial_generation,
+                });
+            }
             let pd = parsed.info.parent_digest;
-            if pd != 0 && pd != prev_digest && pd != base_layout.info.image_digest {
+            if pd != 0 && pd != prev_digest {
                 return Err(PersistError::ParentDigestMismatch {
                     expected: prev_digest,
                     found: pd,
@@ -1754,38 +1837,37 @@ impl<K: ObjectKind> Table<K> {
             }
         }
 
-        // 4. Restore chunks into `self` with clean rollback on any error.
-        let res = self.apply_restore_locked(
-            &mut st,
+        // 4. Restore chunks into `self` under an RAII rollback guard so BOTH
+        //    `Err(...)` AND panics (e.g. inside `transform_row` or `read_plain`)
+        //    cleanly detach & release all partially attached chunks and overflow
+        //    radix nodes without poisoning `self.state`.
+        let mut rollback = RestoreRollbackGuard::new(self);
+        rollback.table_mut().apply_restore_exclusive(
             source,
             base_layout,
             &parsed_deltas,
             &plans,
             &chunk_last_replace,
             upgrade,
-        );
-        if let Err(err) = res {
-            self.rollback_restore_locked(&mut st);
-            return Err(err);
-        }
+        )?;
 
         // 5. Reset all per-thread magazines so free state starts 100% consistent
         //    with rebuilt per-chunk free lists and zero stale magazine entries.
-        for mag_cell in &self.mags {
-            let mut mag = mag_cell.lock().unwrap();
+        for mag_cell in &mut rollback.table_mut().mags {
+            let mag = mag_cell.get_mut().unwrap_or_else(|e| e.into_inner());
             mag.free.clear();
             mag.limbo.clear();
             mag.frees_since_drain = 0;
             mag.live_delta = 0;
         }
+        rollback.commit();
 
         Ok(final_info.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_restore_locked(
-        &self,
-        st: &mut TableAllocState,
+    fn apply_restore_exclusive(
+        &mut self,
         source: RestoreSource<'_>,
         base_layout: &TableBaseLayout,
         parsed_deltas: &[ParsedDelta<'_>],
@@ -1804,18 +1886,22 @@ impl<K: ObjectKind> Table<K> {
             .iter()
             .any(|p| matches!(p, ColumnUpgradePlan::TransformRow));
 
-        let persisted_cols: Vec<Arc<dyn ColumnChunkOps>> = st
-            .columns
-            .iter()
-            .filter(|c| c.descriptor().persisted)
-            .cloned()
-            .collect();
-        let lock_cols: Vec<Arc<dyn ColumnChunkOps>> = st
-            .columns
-            .iter()
-            .filter(|c| !c.descriptor().persisted)
-            .cloned()
-            .collect();
+        let (persisted_cols, lock_cols) = {
+            let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+            let persisted: Vec<Arc<dyn ColumnChunkOps>> = st
+                .columns
+                .iter()
+                .filter(|c| c.descriptor().persisted)
+                .cloned()
+                .collect();
+            let locks: Vec<Arc<dyn ColumnChunkOps>> = st
+                .columns
+                .iter()
+                .filter(|c| !c.descriptor().persisted)
+                .cloned()
+                .collect();
+            (persisted, locks)
+        };
 
         let mut total_live: i64 = 0;
         let mut total_retired: usize = 0;
@@ -1823,6 +1909,7 @@ impl<K: ObjectKind> Table<K> {
         for (chunk_idx, final_entry) in final_dir.iter().enumerate() {
             match final_entry.state {
                 ChunkState::Absent => {
+                    let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
                     st.chunks.push(ChunkDirEntry {
                         state: ChunkState::Absent,
                         gen_floor: final_entry.gen_floor,
@@ -1836,6 +1923,7 @@ impl<K: ObjectKind> Table<K> {
                 }
                 ChunkState::Retired => {
                     total_retired += final_entry.retired_count as usize;
+                    let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
                     st.chunks.push(ChunkDirEntry {
                         state: ChunkState::Retired,
                         gen_floor: final_entry.gen_floor,
@@ -1853,7 +1941,22 @@ impl<K: ObjectKind> Table<K> {
                     ));
                 }
                 ChunkState::Present => {
-                    // Always initialize lock columns freshly unlocked (never persisted!).
+                    let base_row_u64 = (chunk_idx as u64)
+                        .checked_shl(self.chunk_shift)
+                        .ok_or(PersistError::CorruptImage("chunk_idx row index overflow"))?;
+                    let max_row_u64 = base_row_u64
+                        .checked_add((self.chunk_len - 1) as u64)
+                        .ok_or(PersistError::CorruptImage("chunk_idx row index overflow"))?;
+                    let base_row = u32::try_from(base_row_u64).map_err(|_| {
+                        PersistError::CorruptImage("chunk_idx exceeds u32 row space")
+                    })?;
+                    if u32::try_from(max_row_u64).is_err() {
+                        return Err(PersistError::CorruptImage(
+                            "chunk_idx exceeds u32 row space",
+                        ));
+                    }
+
+                    // 1. Always initialize lock columns freshly unlocked (never persisted!).
                     for lc in &lock_cols {
                         lc.ensure_chunk(chunk_idx)?;
                     }
@@ -1871,23 +1974,13 @@ impl<K: ObjectKind> Table<K> {
 
                     let mut chunk_dirty_hint = last_replace.is_some();
 
-                    // Restore Header chunk.
-                    let hdr_touched = self.restore_header_chunk(
-                        chunk_idx,
-                        source,
-                        placement,
-                        parsed_deltas,
-                        last_replace,
-                        host_ps,
-                    )?;
-                    if hdr_touched {
-                        chunk_dirty_hint = true;
-                    }
-
-                    // If any target column uses TransformRow, materialize effective
-                    // source column byte buffers for this chunk once.
-                    let source_col_bufs: Option<Vec<Vec<u8>>> = if needs_transform {
-                        Some(self.materialize_source_columns_for_chunk(
+                    // 2. If any target column uses `TransformRow`, materialize
+                    //    effective source Header bytes & source column buffers
+                    //    BEFORE attaching the live `Header` chunk, and validate
+                    //    every header word (`g != u32::MAX`, `g >= gen_floor`,
+                    //    and parity counts) BEFORE invoking `hook.transform_row`.
+                    let (source_hdr_gens, source_col_bufs) = if needs_transform {
+                        let hdr_buf = self.materialize_source_header_for_chunk(
                             chunk_idx,
                             source,
                             base_layout,
@@ -1895,12 +1988,58 @@ impl<K: ObjectKind> Table<K> {
                             parsed_deltas,
                             last_replace,
                             host_ps,
-                        )?)
+                        )?;
+                        let mut gens = Vec::with_capacity(self.chunk_len as usize);
+                        let mut src_live = 0u32;
+                        let mut src_retired = 0u32;
+                        for slot in 0..self.chunk_len as usize {
+                            let off = slot * 4;
+                            let g = u32::from_le_bytes([
+                                hdr_buf[off],
+                                hdr_buf[off + 1],
+                                hdr_buf[off + 2],
+                                hdr_buf[off + 3],
+                            ]);
+                            if g == u32::MAX {
+                                return Err(PersistError::CorruptImage(
+                                    "source Header contains forbidden generation u32::MAX",
+                                ));
+                            }
+                            if g < final_entry.gen_floor {
+                                return Err(PersistError::CorruptImage(
+                                    "source Header generation below chunk gen_floor",
+                                ));
+                            }
+                            if (g & 1) == 1 {
+                                src_live += 1;
+                            } else if g >= RETIRED_GEN {
+                                src_retired += 1;
+                            }
+                            gens.push(g);
+                        }
+                        if src_live != final_entry.live_count
+                            || src_retired != final_entry.retired_count
+                        {
+                            return Err(PersistError::CorruptImage(
+                                "source Header parity counts do not match ChunkDirectory metadata",
+                            ));
+                        }
+                        let bufs = self.materialize_source_columns_for_chunk(
+                            chunk_idx,
+                            source,
+                            base_layout,
+                            placement,
+                            parsed_deltas,
+                            last_replace,
+                            host_ps,
+                        )?;
+                        (Some(gens), Some(bufs))
                     } else {
-                        None
+                        (None, None)
                     };
 
-                    // Restore every persisted target column.
+                    // 3. Restore EVERY persisted target column BEFORE publishing
+                    //    the live `Header` chunk.
                     for (dst_idx, dst_col) in persisted_cols.iter().enumerate() {
                         match plans[dst_idx] {
                             ColumnUpgradePlan::ZeroDefault => {
@@ -1928,31 +2067,29 @@ impl<K: ObjectKind> Table<K> {
                                 let bufs = source_col_bufs
                                     .as_ref()
                                     .expect("source buffers materialized for TransformRow");
+                                let hdr_gens = source_hdr_gens.as_ref().expect(
+                                    "source header generations materialized for TransformRow",
+                                );
                                 dst_col.ensure_chunk(chunk_idx)?;
                                 chunk_dirty_hint = true;
 
-                                let src_cols_view: Vec<SourceChunkCol<'_>> = source_schema
-                                    .columns
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, desc)| SourceChunkCol {
+                                let mut src_cols_view =
+                                    Vec::with_capacity(source_schema.columns.len());
+                                for (i, desc) in source_schema.columns.iter().enumerate() {
+                                    let bytes = bufs.get(i).ok_or(PersistError::CorruptImage(
+                                        "missing materialized source column buffer",
+                                    ))?;
+                                    src_cols_view.push(SourceChunkCol {
                                         elem_size: desc.elem_size as usize,
                                         elem_stride: desc.elem_stride as usize,
-                                        bytes: &bufs[i],
-                                    })
-                                    .collect();
+                                        bytes: bytes.as_slice(),
+                                    });
+                                }
 
-                                let hdr_base = self.headers.chunk_ptr(chunk_idx);
-                                debug_assert!(!hdr_base.is_null());
-                                let base_row = (chunk_idx as u32) << self.chunk_shift;
                                 let dst_desc = dst_col.descriptor();
                                 let mut row_dst = vec![0u8; dst_desc.elem_size as usize];
 
-                                for slot in 0..self.chunk_len as usize {
-                                    // SAFETY: Header chunk was restored above.
-                                    let g = unsafe {
-                                        (*hdr_base.add(slot)).generation.load(Ordering::Acquire)
-                                    };
+                                for (slot, &g) in hdr_gens.iter().enumerate() {
                                     if (g & 1) == 1 {
                                         row_dst.fill(0);
                                         let row_view = SourceRowView::new(
@@ -1977,46 +2114,108 @@ impl<K: ObjectKind> Table<K> {
                         }
                     }
 
-                    // Rebuild free list deterministically from Header generation
-                    // parity using READ-ONLY loads (zero dirty writes to clean
-                    // `MAP_PRIVATE` base Header pages!).
-                    let hdr_base = self.headers.chunk_ptr(chunk_idx);
-                    debug_assert!(!hdr_base.is_null());
-                    let base_row = (chunk_idx as u32) << self.chunk_shift;
-                    let mut live_count = 0u32;
-                    let mut retired_count = 0u32;
-                    let mut free_list = Vec::new();
-                    for offset in (0..self.chunk_len).rev() {
-                        // SAFETY: Header chunk is present and initialized.
-                        let g = unsafe {
-                            (*hdr_base.add(offset as usize))
-                                .generation
-                                .load(Ordering::Acquire)
-                        };
-                        if g == u32::MAX {
-                            return Err(PersistError::CorruptImage(
-                                "restored Header contains forbidden generation u32::MAX",
-                            ));
-                        }
-                        if (g & 1) == 1 {
-                            live_count += 1;
-                        } else if g >= RETIRED_GEN {
-                            retired_count += 1;
-                        } else {
-                            free_list.push(base_row + offset);
-                        }
+                    // 4. Publish live `Header` chunk LAST for this chunk (after
+                    //    all lock & data columns are attached, overlaid, and
+                    //    transformed!).
+                    let hdr_touched = self.restore_header_chunk(
+                        chunk_idx,
+                        source,
+                        placement,
+                        parsed_deltas,
+                        last_replace,
+                        host_ps,
+                    )?;
+                    if hdr_touched {
+                        chunk_dirty_hint = true;
                     }
 
-                    if live_count != final_entry.live_count
-                        || retired_count != final_entry.retired_count
+                    // 5. Reconstruct per-chunk free list:
+                    //    - For clean `MappedBase` chunks (no ReplaceZeroed, no
+                    //      delta header overlays, no TransformRow), reconstruct
+                    //      directly from validated `final_info.chunk_free_state`
+                    //      WITHOUT touching any `Header` page (keeping `Header`
+                    //      pages genuinely unfaulted for lazy pager restore!).
+                    //    - Otherwise, scan and validate every `Header` word
+                    //      (`g != u32::MAX`, `g >= gen_floor`, parity counts,
+                    //      and consistency with `chunk_free_state`).
+                    let free_state = final_info
+                        .chunk_free_state
+                        .binary_search_by_key(&chunk_idx, |fs| fs.chunk_idx)
+                        .ok()
+                        .map(|pos| &final_info.chunk_free_state[pos])
+                        .ok_or(PersistError::CorruptImage(
+                            "missing chunk_free_state entry for Present chunk",
+                        ))?;
+
+                    let (live_count, retired_count, free_list) = if matches!(
+                        source,
+                        RestoreSource::MappedBase { .. }
+                    ) && last_replace.is_none()
+                        && !hdr_touched
+                        && !needs_transform
                     {
-                        return Err(PersistError::CorruptImage(
-                            "restored Header parity counts do not match ChunkDirectory metadata",
-                        ));
-                    }
+                        let mut fl = Vec::with_capacity(free_state.free_count as usize);
+                        for word_idx in (0..free_state.free_bitmap.len()).rev() {
+                            let mut w = free_state.free_bitmap[word_idx];
+                            while w != 0 {
+                                let bit = 63 - w.leading_zeros() as usize;
+                                let offset = word_idx * 64 + bit;
+                                fl.push(base_row + offset as u32);
+                                w &= !(1u64 << bit);
+                            }
+                        }
+                        (free_state.live_count, free_state.retired_count, fl)
+                    } else {
+                        let hdr_base = self.headers.chunk_ptr(chunk_idx);
+                        debug_assert!(!hdr_base.is_null());
+                        let mut live_count = 0u32;
+                        let mut retired_count = 0u32;
+                        let mut fl = Vec::new();
+                        for offset in (0..self.chunk_len).rev() {
+                            // SAFETY: Header chunk is present and initialized.
+                            let g = unsafe {
+                                (*hdr_base.add(offset as usize))
+                                    .generation
+                                    .load(Ordering::Acquire)
+                            };
+                            if g == u32::MAX {
+                                return Err(PersistError::CorruptImage(
+                                    "restored Header contains forbidden generation u32::MAX",
+                                ));
+                            }
+                            if g < final_entry.gen_floor {
+                                return Err(PersistError::CorruptImage(
+                                    "restored Header generation below chunk gen_floor",
+                                ));
+                            }
+                            if (g & 1) == 1 {
+                                live_count += 1;
+                            } else if g >= RETIRED_GEN {
+                                retired_count += 1;
+                            } else {
+                                if !free_state.is_free(offset as usize) {
+                                    return Err(PersistError::CorruptImage(
+                                        "restored Header free slot missing from chunk_free_state bitmap",
+                                    ));
+                                }
+                                fl.push(base_row + offset);
+                            }
+                        }
+
+                        if live_count != final_entry.live_count
+                            || retired_count != final_entry.retired_count
+                            || fl.len() != free_state.free_count as usize
+                        {
+                            return Err(PersistError::CorruptImage(
+                                "restored Header parity counts do not match ChunkDirectory/free metadata",
+                            ));
+                        }
+                        (live_count, retired_count, fl)
+                    };
 
                     total_live += live_count as i64;
                     total_retired += retired_count as usize;
+                    let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
                     st.chunks.push(ChunkDirEntry {
                         state: ChunkState::Present,
                         gen_floor: final_entry.gen_floor,
@@ -2031,6 +2230,7 @@ impl<K: ObjectKind> Table<K> {
             }
         }
 
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         st.restored_live_base = total_live;
         st.retired_total = total_retired;
         st.last_snapshot_digest = final_info.image_digest;
@@ -2047,6 +2247,9 @@ impl<K: ObjectKind> Table<K> {
         host_ps: usize,
     ) -> Result<bool, PersistError> {
         let mut touched = false;
+        let min_hdr_bytes = (self.chunk_len as usize)
+            .checked_mul(4)
+            .ok_or(PersistError::CorruptImage("header chunk byte overflow"))?;
         let delta_start = match last_replace {
             Some(k_last) => {
                 self.headers.ensure_chunk_with(chunk_idx, |hdr_ptr, _| {
@@ -2067,15 +2270,19 @@ impl<K: ObjectKind> Table<K> {
                 let p = placement.expect("base placement required when last_replace is None");
                 match source {
                     RestoreSource::FullBytes(full_bytes) => {
-                        let start = p.header_offset as usize;
-                        let end = start + p.header_len as usize;
+                        let start = usize::try_from(p.header_offset).map_err(|_| {
+                            PersistError::CorruptImage("header offset exceeds usize")
+                        })?;
+                        let end = start.checked_add(p.header_len as usize).ok_or(
+                            PersistError::CorruptImage("header chunk byte range overflow"),
+                        )?;
                         let hdr_slice =
                             full_bytes
                                 .get(start..end)
                                 .ok_or(PersistError::CorruptImage(
                                     "header chunk bytes out of bounds",
                                 ))?;
-                        if hdr_slice.len() < (self.chunk_len as usize) * 4 {
+                        if hdr_slice.len() < min_hdr_bytes {
                             return Err(PersistError::CorruptImage(
                                 "header chunk bytes shorter than chunk_len * 4",
                             ));
@@ -2158,11 +2365,20 @@ impl<K: ObjectKind> Table<K> {
             }
             None => {
                 let p = placement.expect("base placement required when last_replace is None");
-                let (src_off, src_len) = p.column_offsets[source_col_idx];
+                let &(src_off, src_len) =
+                    p.column_offsets
+                        .get(source_col_idx)
+                        .ok_or(PersistError::CorruptImage(
+                            "source_col_idx out of bounds in base placement",
+                        ))?;
                 match source {
                     RestoreSource::FullBytes(full_bytes) => {
-                        let start = src_off as usize;
-                        let end = start + src_len as usize;
+                        let start = usize::try_from(src_off).map_err(|_| {
+                            PersistError::CorruptImage("column offset exceeds usize")
+                        })?;
+                        let end = start.checked_add(src_len as usize).ok_or(
+                            PersistError::CorruptImage("column chunk byte range overflow"),
+                        )?;
                         let col_slice =
                             full_bytes
                                 .get(start..end)
@@ -2219,6 +2435,106 @@ impl<K: ObjectKind> Table<K> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn materialize_source_header_for_chunk(
+        &self,
+        chunk_idx: usize,
+        source: RestoreSource<'_>,
+        base_layout: &TableBaseLayout,
+        placement: Option<&BaseChunkPlacement>,
+        parsed_deltas: &[ParsedDelta<'_>],
+        last_replace: Option<usize>,
+        host_ps: usize,
+    ) -> Result<Vec<u8>, PersistError> {
+        let base_ps = base_layout.info.page_size as usize;
+        let min_hdr_bytes = (self.chunk_len as usize)
+            .checked_mul(4)
+            .ok_or(PersistError::CorruptImage("source header size overflow"))?;
+
+        let (mut hdr_buf, delta_start) = match last_replace {
+            Some(k_last) => {
+                let len = checked_align_up(min_hdr_bytes.max(base_ps), base_ps).ok_or(
+                    PersistError::CorruptImage("source header alignment overflow"),
+                )?;
+                (vec![0u8; len], k_last)
+            }
+            None => {
+                let p = placement.expect("base placement required when last_replace is None");
+                let hdr_len = p.header_len as usize;
+                if hdr_len < min_hdr_bytes {
+                    return Err(PersistError::CorruptImage(
+                        "source header chunk shorter than chunk_len * 4",
+                    ));
+                }
+                let buf = match source {
+                    RestoreSource::FullBytes(full_bytes) => {
+                        let start = usize::try_from(p.header_offset).map_err(|_| {
+                            PersistError::CorruptImage("source header offset exceeds usize")
+                        })?;
+                        let end = start
+                            .checked_add(hdr_len)
+                            .ok_or(PersistError::CorruptImage(
+                                "source header byte range overflow",
+                            ))?;
+                        let slice =
+                            full_bytes
+                                .get(start..end)
+                                .ok_or(PersistError::CorruptImage(
+                                    "source header bytes out of bounds",
+                                ))?;
+                        slice.to_vec()
+                    }
+                    RestoreSource::MappedBase { source_id } => {
+                        let aligned_len = checked_align_up(hdr_len, host_ps).ok_or(
+                            PersistError::CorruptImage("source header length alignment overflow"),
+                        )?;
+                        if !p.header_offset.is_multiple_of(host_ps as u64)
+                            || !hdr_len.is_multiple_of(host_ps)
+                        {
+                            return Err(PersistError::IncompatibleBaseAlignment {
+                                host_page_size: host_ps,
+                                offset: p.header_offset,
+                                stored_len: p.header_len,
+                                expected_len: aligned_len,
+                            });
+                        }
+                        let tmp =
+                            host().map_readonly_private(source_id, p.header_offset, hdr_len)?;
+                        let tmp_guard = RegionGuard::new(tmp);
+                        let reg = tmp_guard.region();
+                        if reg.base == 0 || reg.len < hdr_len {
+                            return Err(PersistError::Host(HostError::InvalidArgument));
+                        }
+                        // SAFETY: `reg.base` is non-null and `reg.len >= hdr_len`
+                        // bytes from `Host::map_readonly_private`; `tmp_guard`
+                        // guarantees `release_region` even on panic.
+                        unsafe {
+                            core::slice::from_raw_parts(reg.base as *const u8, hdr_len).to_vec()
+                        }
+                    }
+                };
+                (buf, 0)
+            }
+        };
+
+        for delta in &parsed_deltas[delta_start..] {
+            if let Some(cd) = delta.chunk_delta(chunk_idx) {
+                for page in &cd.header_pages {
+                    let end = page.page_offset.checked_add(page.bytes.len()).ok_or(
+                        PersistError::CorruptImage("source header delta overlay offset overflow"),
+                    )?;
+                    if end > hdr_buf.len() {
+                        return Err(PersistError::CorruptImage(
+                            "source header delta overlay exceeds header chunk length",
+                        ));
+                    }
+                    hdr_buf[page.page_offset..end].copy_from_slice(page.bytes);
+                }
+            }
+        }
+        Ok(hdr_buf)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn materialize_source_columns_for_chunk(
         &self,
         chunk_idx: usize,
@@ -2237,20 +2553,34 @@ impl<K: ObjectKind> Table<K> {
             Some(k_last) => {
                 let mut v = Vec::with_capacity(source_schema.columns.len());
                 for desc in &source_schema.columns {
-                    let raw = chunk_len * (desc.elem_stride as usize);
-                    let len = align_up(raw.max(base_ps), base_ps);
+                    let raw = chunk_len.checked_mul(desc.elem_stride as usize).ok_or(
+                        PersistError::CorruptImage("source column byte size overflow"),
+                    )?;
+                    let len = checked_align_up(raw.max(base_ps), base_ps).ok_or(
+                        PersistError::CorruptImage("source column alignment overflow"),
+                    )?;
                     v.push(vec![0u8; len]);
                 }
                 (v, k_last)
             }
             None => {
                 let p = placement.expect("base placement required when last_replace is None");
+                if p.column_offsets.len() != source_schema.columns.len() {
+                    return Err(PersistError::CorruptImage(
+                        "base chunk placement column count does not match source schema",
+                    ));
+                }
                 let mut v = Vec::with_capacity(source_schema.columns.len());
                 for &(src_off, src_len) in &p.column_offsets {
+                    let src_len_usize = src_len as usize;
                     match source {
                         RestoreSource::FullBytes(full_bytes) => {
-                            let start = src_off as usize;
-                            let end = start + src_len as usize;
+                            let start = usize::try_from(src_off).map_err(|_| {
+                                PersistError::CorruptImage("source column offset exceeds usize")
+                            })?;
+                            let end = start.checked_add(src_len_usize).ok_or(
+                                PersistError::CorruptImage("source column byte range overflow"),
+                            )?;
                             let slice =
                                 full_bytes
                                     .get(start..end)
@@ -2260,28 +2590,34 @@ impl<K: ObjectKind> Table<K> {
                             v.push(slice.to_vec());
                         }
                         RestoreSource::MappedBase { source_id } => {
+                            let expected_len = checked_align_up(src_len_usize, host_ps).ok_or(
+                                PersistError::CorruptImage("source column alignment overflow"),
+                            )?;
                             if !src_off.is_multiple_of(host_ps as u64)
-                                || !(src_len as usize).is_multiple_of(host_ps)
+                                || !src_len_usize.is_multiple_of(host_ps)
                             {
                                 return Err(PersistError::IncompatibleBaseAlignment {
                                     host_page_size: host_ps,
                                     offset: src_off,
                                     stored_len: src_len,
-                                    expected_len: align_up(src_len as usize, host_ps),
+                                    expected_len,
                                 });
                             }
-                            let tmp = host().map_readonly_private(
-                                source_id,
-                                src_off,
-                                src_len as usize,
-                            )?;
-                            // SAFETY: `tmp` holds `src_len` readable bytes from
-                            // `Host::map_readonly_private` until released below.
+                            let tmp =
+                                host().map_readonly_private(source_id, src_off, src_len_usize)?;
+                            let tmp_guard = RegionGuard::new(tmp);
+                            let reg = tmp_guard.region();
+                            if reg.base == 0 || reg.len < src_len_usize {
+                                return Err(PersistError::Host(HostError::InvalidArgument));
+                            }
+                            // SAFETY: `reg.base` is non-null and `reg.len >= src_len_usize`
+                            // readable bytes from `Host::map_readonly_private`;
+                            // `tmp_guard` guarantees `release_region` even on panic.
                             let copy = unsafe {
-                                core::slice::from_raw_parts(tmp.base as *const u8, src_len as usize)
+                                core::slice::from_raw_parts(reg.base as *const u8, src_len_usize)
                                     .to_vec()
                             };
-                            let _ = host().release_region(tmp.id);
+                            drop(tmp_guard);
                             v.push(copy);
                         }
                     }
@@ -2293,7 +2629,11 @@ impl<K: ObjectKind> Table<K> {
         for delta in &parsed_deltas[delta_start..] {
             if let Some(cd) = delta.chunk_delta(chunk_idx) {
                 for col_d in &cd.col_deltas {
-                    let buf = &mut bufs[col_d.col_idx];
+                    let buf = bufs
+                        .get_mut(col_d.col_idx)
+                        .ok_or(PersistError::CorruptImage(
+                            "source delta col_idx out of bounds",
+                        ))?;
                     for page in &col_d.pages {
                         let end = page.page_offset.checked_add(page.bytes.len()).ok_or(
                             PersistError::CorruptImage("source delta overlay offset overflow"),
@@ -2311,18 +2651,28 @@ impl<K: ObjectKind> Table<K> {
         Ok(bufs)
     }
 
-    fn rollback_restore_locked(&self, st: &mut TableAllocState) {
+    fn rollback_restore_exclusive(&mut self) {
         self.headers.clear_all_chunks_for_rollback();
-        for col in &st.columns {
-            col.clear_all_chunks_for_rollback();
+        {
+            let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+            for col in &st.columns {
+                col.clear_all_chunks_for_rollback();
+            }
+            st.chunks.clear();
+            st.chunk_free.clear();
+            st.chunk_in_flight.clear();
+            st.chunk_allocated_since_baseline.clear();
+            st.restored_live_base = 0;
+            st.retired_total = 0;
+            st.last_snapshot_digest = 0;
         }
-        st.chunks.clear();
-        st.chunk_free.clear();
-        st.chunk_in_flight.clear();
-        st.chunk_allocated_since_baseline.clear();
-        st.restored_live_base = 0;
-        st.retired_total = 0;
-        st.last_snapshot_digest = 0;
+        for mag_cell in &mut self.mags {
+            let mag = mag_cell.get_mut().unwrap_or_else(|e| e.into_inner());
+            mag.free.clear();
+            mag.limbo.clear();
+            mag.frees_since_drain = 0;
+            mag.live_delta = 0;
+        }
     }
 
     /// Validate that `handle` is live in `self` (used internally by lock guards)
@@ -2668,6 +3018,45 @@ enum RestoreSource<'a> {
     MappedBase { source_id: u64 },
 }
 
+/// RAII rollback guard for [`Table::restore_internal`].
+///
+/// Guarantees that any early error return OR unwinding panic (e.g. inside
+/// `TableSchemaUpgrade::transform_row` or a custom `Plain::read_plain`) cleanly
+/// detaches and releases all partially attached chunks and overflow radix nodes,
+/// leaving `Table<K>` empty and unpoisoned.
+struct RestoreRollbackGuard<'a, K: ObjectKind> {
+    table: &'a mut Table<K>,
+    committed: bool,
+}
+
+impl<'a, K: ObjectKind> RestoreRollbackGuard<'a, K> {
+    #[inline]
+    fn new(table: &'a mut Table<K>) -> Self {
+        Self {
+            table,
+            committed: false,
+        }
+    }
+
+    #[inline]
+    fn table_mut(&mut self) -> &mut Table<K> {
+        self.table
+    }
+
+    #[inline]
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl<K: ObjectKind> Drop for RestoreRollbackGuard<'_, K> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.table.rollback_restore_exclusive();
+        }
+    }
+}
+
 impl<K: ObjectKind> Drop for Table<K> {
     fn drop(&mut self) {
         let cur_snap = self
@@ -2680,7 +3069,7 @@ impl<K: ObjectKind> Drop for Table<K> {
                 drop(Box::from_raw(cur_snap));
             }
         }
-        let st = self.state.get_mut().unwrap();
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         for ptr in st.retired_column_snapshots.drain(..) {
             // SAFETY: Each pointer was created via `Box::into_raw` and `Table`
             // is being exclusively dropped.

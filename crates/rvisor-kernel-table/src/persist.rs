@@ -24,7 +24,7 @@
 //!   bytes can never leak across `MADV_DONTNEED` / chunk reuse).
 
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rvisor_kernel_core::{HostError, HostRegion, host};
 
@@ -95,6 +95,15 @@ pub enum PersistError {
     /// because its in-memory layout has internal padding or incompatible
     /// endianness (`direct_map_compatible == false`).
     ColumnNotDirectMappable { column_name: String },
+    /// Snapshot `initial_generation` does not match the target `Table<K>`.
+    InitialGenerationMismatch { expected: u32, found: u32 },
+    /// A column's protecting lock was held exclusively by a writer during a
+    /// safe `&self` snapshot read (`dump_full`, `dump_dirty_delta*`, or
+    /// `dirty_pages_for_snapshot`).
+    Busy(&'static str),
+    /// A live row of a `PrivateColumn` was still `Running` or `Claimed` (not
+    /// parked at a stop-the-world safe point) during a snapshot read.
+    NotQuiesced,
 }
 
 impl From<HostError> for PersistError {
@@ -158,6 +167,15 @@ impl fmt::Display for PersistError {
             Self::ColumnNotDirectMappable { column_name } => write!(
                 f,
                 "column `{column_name}` is not direct-mappable via Host::map_readonly_private"
+            ),
+            Self::InitialGenerationMismatch { expected, found } => write!(
+                f,
+                "table initial_generation mismatch (target={expected}, snapshot={found})"
+            ),
+            Self::Busy(reason) => write!(f, "table busy during snapshot read: {reason}"),
+            Self::NotQuiesced => write!(
+                f,
+                "table private column row is not parked/quiesced during snapshot read"
             ),
         }
     }
@@ -671,14 +689,32 @@ fn parse_base_layout_inner(bytes: &[u8]) -> Result<TableBaseLayout, PersistError
     if info.image_kind != SnapshotImageKind::Full {
         return Err(PersistError::UnsupportedImageKind(info.image_kind as u8));
     }
-    let page_size = info.page_size as u64;
-    let present_count = r.read_u32()? as usize;
-    if present_count > info.chunk_directory.len() {
+    let meta_len = info.metadata_len as usize;
+    if meta_len < SNAPSHOT_PREAMBLE_LEN || meta_len > bytes.len() {
         return Err(PersistError::CorruptImage(
-            "present_chunk_count exceeds chunk_directory length",
+            "full snapshot metadata_len out of bounds",
         ));
     }
+    let page_size = info.page_size as u64;
+    let data_start = checked_align_up(meta_len, info.page_size as usize).ok_or(
+        PersistError::CorruptImage("metadata_len alignment overflow"),
+    )? as u64;
+    let chunk_len = info.schema.chunk_len() as u64;
+    let min_hdr_bytes = chunk_len
+        .checked_mul(4)
+        .ok_or(PersistError::CorruptImage("header chunk size overflow"))?;
+
     let col_count = info.schema.columns.len();
+    let record_bytes = col_count
+        .checked_mul(12)
+        .and_then(|v| v.checked_add(16))
+        .ok_or(PersistError::CorruptImage("placement record size overflow"))?;
+    let present_count = r.read_u32()? as usize;
+    if present_count > info.chunk_directory.len() || present_count > r.remaining() / record_bytes {
+        return Err(PersistError::CorruptImage(
+            "present_chunk_count exceeds chunk_directory or remaining bytes",
+        ));
+    }
     let mut chunks = Vec::with_capacity(present_count);
     let mut prev_idx: Option<usize> = None;
     for _ in 0..present_count {
@@ -702,24 +738,31 @@ fn parse_base_layout_inner(bytes: &[u8]) -> Result<TableBaseLayout, PersistError
         }
         let header_offset = r.read_u64()?;
         let header_len = r.read_u32()?;
-        if !header_offset.is_multiple_of(page_size)
+        if header_offset < data_start
+            || !header_offset.is_multiple_of(page_size)
             || header_len == 0
+            || (header_len as u64) < min_hdr_bytes
             || !(header_len as u64).is_multiple_of(page_size)
         {
             return Err(PersistError::CorruptImage(
-                "unaligned header chunk placement in base image",
+                "invalid, overlapping, undersized, or unaligned header chunk placement in base image",
             ));
         }
         let mut column_offsets = Vec::with_capacity(col_count);
-        for _ in 0..col_count {
+        for col_desc in &info.schema.columns {
             let col_off = r.read_u64()?;
             let col_len = r.read_u32()?;
-            if !col_off.is_multiple_of(page_size)
+            let min_col_bytes = chunk_len
+                .checked_mul(col_desc.elem_stride as u64)
+                .ok_or(PersistError::CorruptImage("column chunk size overflow"))?;
+            if col_off < data_start
+                || !col_off.is_multiple_of(page_size)
                 || col_len == 0
+                || (col_len as u64) < min_col_bytes
                 || !(col_len as u64).is_multiple_of(page_size)
             {
                 return Err(PersistError::CorruptImage(
-                    "unaligned column chunk placement in base image",
+                    "invalid, overlapping, undersized, or unaligned column chunk placement in base image",
                 ));
             }
             column_offsets.push((col_off, col_len));
@@ -731,7 +774,7 @@ fn parse_base_layout_inner(bytes: &[u8]) -> Result<TableBaseLayout, PersistError
             column_offsets,
         });
     }
-    if r.pos != info.metadata_len as usize {
+    if r.pos != meta_len {
         return Err(PersistError::CorruptImage(
             "full snapshot metadata_len does not match decoded metadata end",
         ));
@@ -1024,10 +1067,16 @@ pub(crate) fn parse_delta<'a>(bytes: &'a [u8]) -> Result<ParsedDelta<'a>, Persis
         ));
     }
     let col_count = info.schema.columns.len();
+    const MIN_CHUNK_RECORD_BYTES: usize = 4 + 1 + 4 + 4;
+    const DELTA_PAGE_ENTRY_BYTES: usize = 8 + SNAPSHOT_PAGE_SIZE;
+    const MIN_COL_DELTA_BYTES: usize = 4 + 4;
+
     let chunk_record_count = r.read_u32()? as usize;
-    if chunk_record_count > info.chunk_directory.len() {
+    if chunk_record_count > info.chunk_directory.len()
+        || chunk_record_count > r.remaining() / MIN_CHUNK_RECORD_BYTES
+    {
         return Err(PersistError::CorruptImage(
-            "delta chunk_record_count exceeds chunk_directory length",
+            "delta chunk_record_count exceeds chunk_directory or remaining bytes",
         ));
     }
 
@@ -1055,6 +1104,11 @@ pub(crate) fn parse_delta<'a>(bytes: &'a [u8]) -> Result<ParsedDelta<'a>, Persis
         let mode = DeltaChunkMode::from_u8(r.read_u8()?)?;
 
         let hdr_page_count = r.read_u32()? as usize;
+        if hdr_page_count > r.remaining() / DELTA_PAGE_ENTRY_BYTES {
+            return Err(PersistError::CorruptImage(
+                "delta hdr_page_count exceeds remaining bytes",
+            ));
+        }
         let mut header_pages = Vec::with_capacity(hdr_page_count);
         for _ in 0..hdr_page_count {
             let page_offset = r.read_u32()? as usize;
@@ -1072,9 +1126,9 @@ pub(crate) fn parse_delta<'a>(bytes: &'a [u8]) -> Result<ParsedDelta<'a>, Persis
         }
 
         let col_delta_count = r.read_u32()? as usize;
-        if col_delta_count > col_count {
+        if col_delta_count > col_count || col_delta_count > r.remaining() / MIN_COL_DELTA_BYTES {
             return Err(PersistError::CorruptImage(
-                "delta col_delta_count exceeds schema column count",
+                "delta col_delta_count exceeds schema column count or remaining bytes",
             ));
         }
         let mut col_deltas = Vec::with_capacity(col_delta_count);
@@ -1095,6 +1149,11 @@ pub(crate) fn parse_delta<'a>(bytes: &'a [u8]) -> Result<ParsedDelta<'a>, Persis
             }
             prev_col = Some(col_idx);
             let page_count = r.read_u32()? as usize;
+            if page_count > r.remaining() / DELTA_PAGE_ENTRY_BYTES {
+                return Err(PersistError::CorruptImage(
+                    "delta page_count exceeds remaining bytes",
+                ));
+            }
             let mut pages = Vec::with_capacity(page_count);
             for _ in 0..page_count {
                 let page_offset = r.read_u32()? as usize;
@@ -1139,12 +1198,19 @@ pub(crate) fn parse_delta<'a>(bytes: &'a [u8]) -> Result<ParsedDelta<'a>, Persis
 /// `rvisor_kernel_core::host().dirty_pages(...)` and serialize only the dirty
 /// pages via `dump_page(page_offset, dst_4k)`.
 ///
-/// Untouched regions (`dirty_count == 0`) return immediately without reading
-/// any page of the region, preserving lazy CoW sharing.
+/// # Soundness
+/// `host().dirty_pages(...)` only passes `(region.id, 0, page_count, &mut bitmap)`
+/// to the host implementation (which inspects OS page-table metadata on
+/// `(region.base, region.len)` without ever forming `&T` over `UnsafeCell<T>`
+/// in Rust). Untouched regions (`dirty_count == 0`) return immediately without
+/// reading any page of the region, preserving lazy CoW sharing. For any dirty
+/// page, `dump_page` performs synchronized snapshot reads (acquiring required
+/// non-blocking read locks / ownership claims and returning `Err(PersistError::Busy)`
+/// or `Err(PersistError::NotQuiesced)` if a concurrent writer holds the slot).
 pub(crate) fn query_region_dirty_pages(
     region: HostRegion,
     chunk_idx: usize,
-    mut dump_page: impl FnMut(usize, &mut [u8]),
+    mut dump_page: impl FnMut(usize, &mut [u8]) -> Result<(), PersistError>,
 ) -> Result<Vec<DirtyPageSlice>, PersistError> {
     if !region.len.is_multiple_of(SNAPSHOT_PAGE_SIZE) {
         return Err(PersistError::Host(HostError::InvalidArgument));
@@ -1169,7 +1235,7 @@ pub(crate) fn query_region_dirty_pages(
             }
             let page_offset = page_idx * SNAPSHOT_PAGE_SIZE;
             let mut bytes = vec![0u8; SNAPSHOT_PAGE_SIZE];
-            dump_page(page_offset, &mut bytes);
+            dump_page(page_offset, &mut bytes)?;
             out.push(DirtyPageSlice {
                 chunk_idx,
                 page_offset,
@@ -1222,8 +1288,19 @@ pub(crate) fn encode_full_image(
 
     // Precompute exact placement table size so data_start is known in one pass.
     let col_count = schema.columns.len();
-    let placement_table_len = 4 + chunks.len() * (4 + 12 + col_count * 12);
-    let metadata_end = out.len() + placement_table_len;
+    let per_chunk_placement = col_count
+        .checked_mul(12)
+        .and_then(|v| v.checked_add(16))
+        .expect("placement table row overflow");
+    let placement_table_len = chunks
+        .len()
+        .checked_mul(per_chunk_placement)
+        .and_then(|v| v.checked_add(4))
+        .expect("placement table length overflow");
+    let metadata_end = out
+        .len()
+        .checked_add(placement_table_len)
+        .expect("snapshot metadata length overflow");
     let data_start = align_up(metadata_end, ps);
 
     // Write placement table.
@@ -1235,12 +1312,16 @@ pub(crate) fn encode_full_image(
         out.extend_from_slice(&(chunk.chunk_idx as u32).to_le_bytes());
         out.extend_from_slice(&cursor.to_le_bytes());
         out.extend_from_slice(&(chunk.header_bytes.len() as u32).to_le_bytes());
-        cursor += chunk.header_bytes.len() as u64;
+        cursor = cursor
+            .checked_add(chunk.header_bytes.len() as u64)
+            .expect("snapshot image offset overflow");
         for col_buf in &chunk.column_bytes {
             debug_assert!(col_buf.len().is_multiple_of(ps));
             out.extend_from_slice(&cursor.to_le_bytes());
             out.extend_from_slice(&(col_buf.len() as u32).to_le_bytes());
-            cursor += col_buf.len() as u64;
+            cursor = cursor
+                .checked_add(col_buf.len() as u64)
+                .expect("snapshot image offset overflow");
         }
     }
     debug_assert_eq!(out.len(), metadata_end);
@@ -1495,7 +1576,7 @@ fn decode_snapshot_info(r: &mut Reader<'_>) -> Result<TableSnapshotInfo, Persist
     }
     let retired_total = r.read_u64()?;
     let chunk_directory = decode_chunk_directory(r)?;
-    let chunk_free_state = decode_chunk_free_state(r, schema.chunk_len(), chunk_directory.len())?;
+    let chunk_free_state = decode_chunk_free_state(r, schema.chunk_len(), &chunk_directory)?;
 
     Ok(TableSnapshotInfo {
         image_kind,
@@ -1528,16 +1609,36 @@ fn decode_schema(r: &mut Reader<'_>) -> Result<TableSchemaDescriptor, PersistErr
     {
         return Err(PersistError::CorruptImage("invalid header descriptor"));
     }
+    const MIN_COL_DESC_BYTES: usize = 4 + 2 + 1 + 4 + 4 + 4 + 1 + 1;
     let col_count = r.read_u32()? as usize;
-    if col_count > 4096 {
-        return Err(PersistError::CorruptImage("excessive column count"));
+    if col_count > 4096 || col_count > r.remaining() / MIN_COL_DESC_BYTES {
+        return Err(PersistError::CorruptImage(
+            "excessive or truncated schema column count",
+        ));
     }
     let mut columns = Vec::with_capacity(col_count);
+    let mut seen_names = HashSet::with_capacity(col_count);
+    let mut seen_ids = HashSet::with_capacity(col_count);
     for _ in 0..col_count {
         let col = decode_column_descriptor(r)?;
         if !col.persisted || col.kind.is_lock() || col.kind == ColumnKind::Header {
             return Err(PersistError::CorruptImage(
                 "non-persisted or invalid column kind inside persisted schema list",
+            ));
+        }
+        if col.name == "__header" || col.column_id == 0 {
+            return Err(PersistError::CorruptImage(
+                "reserved column name or column_id in persisted schema list",
+            ));
+        }
+        if !seen_names.insert(col.name.clone()) {
+            return Err(PersistError::CorruptImage(
+                "duplicate column name in snapshot schema",
+            ));
+        }
+        if !seen_ids.insert(col.column_id) {
+            return Err(PersistError::CorruptImage(
+                "duplicate column_id in snapshot schema",
             ));
         }
         columns.push(col);
@@ -1589,10 +1690,11 @@ fn decode_column_descriptor(r: &mut Reader<'_>) -> Result<ColumnDescriptor, Pers
 }
 
 fn decode_chunk_directory(r: &mut Reader<'_>) -> Result<Vec<ChunkDirEntry>, PersistError> {
+    const DIR_ENTRY_BYTES: usize = 1 + 1 + 4 + 4 + 4;
     let len = r.read_u32()? as usize;
-    if len > MAX_CHUNKS {
+    if len > MAX_CHUNKS || len > r.remaining() / DIR_ENTRY_BYTES {
         return Err(PersistError::CorruptImage(
-            "chunk directory exceeds MAX_CHUNKS",
+            "chunk directory exceeds MAX_CHUNKS or remaining bytes",
         ));
     }
     let mut dir = Vec::with_capacity(len);
@@ -1627,26 +1729,64 @@ fn decode_chunk_directory(r: &mut Reader<'_>) -> Result<Vec<ChunkDirEntry>, Pers
 fn decode_chunk_free_state(
     r: &mut Reader<'_>,
     chunk_len: usize,
-    dir_len: usize,
+    chunk_directory: &[ChunkDirEntry],
 ) -> Result<Vec<ChunkFreeState>, PersistError> {
+    let expected_words = chunk_len.div_ceil(64);
+    let entry_bytes = expected_words
+        .checked_mul(8)
+        .and_then(|v| v.checked_add(20))
+        .ok_or(PersistError::CorruptImage(
+            "chunk_free_state entry size overflow",
+        ))?;
     let count = r.read_u32()? as usize;
-    if count > dir_len {
+    if count > chunk_directory.len() || count > r.remaining() / entry_bytes {
         return Err(PersistError::CorruptImage(
-            "chunk_free_state count exceeds directory length",
+            "chunk_free_state count exceeds directory length or remaining bytes",
         ));
     }
-    let expected_words = chunk_len.div_ceil(64);
+    let tail_bits = chunk_len % 64;
+    let last_word_mask = if tail_bits == 0 {
+        u64::MAX
+    } else {
+        (1u64 << tail_bits) - 1
+    };
+
     let mut states = Vec::with_capacity(count);
+    let mut prev_chunk_idx: Option<usize> = None;
     for _ in 0..count {
         let chunk_idx = r.read_u32()? as usize;
-        if chunk_idx >= dir_len {
+        if let Some(prev) = prev_chunk_idx
+            && chunk_idx <= prev
+        {
             return Err(PersistError::CorruptImage(
+                "chunk_free_state entries are not strictly ascending",
+            ));
+        }
+        prev_chunk_idx = Some(chunk_idx);
+        let dir_entry = chunk_directory
+            .get(chunk_idx)
+            .ok_or(PersistError::CorruptImage(
                 "chunk_free_state chunk_idx out of bounds",
+            ))?;
+        if dir_entry.state != ChunkState::Present {
+            return Err(PersistError::CorruptImage(
+                "chunk_free_state references non-Present chunk",
             ));
         }
         let live_count = r.read_u32()?;
         let retired_count = r.read_u32()?;
         let free_count = r.read_u32()?;
+        if live_count != dir_entry.live_count || retired_count != dir_entry.retired_count {
+            return Err(PersistError::CorruptImage(
+                "chunk_free_state counts do not match ChunkDirectory",
+            ));
+        }
+        let total = (live_count as u64) + (retired_count as u64) + (free_count as u64);
+        if total != chunk_len as u64 {
+            return Err(PersistError::CorruptImage(
+                "chunk_free_state live + retired + free != chunk_len",
+            ));
+        }
         let word_count = r.read_u32()? as usize;
         if word_count != expected_words {
             return Err(PersistError::CorruptImage(
@@ -1654,8 +1794,21 @@ fn decode_chunk_free_state(
             ));
         }
         let mut free_bitmap = Vec::with_capacity(word_count);
-        for _ in 0..word_count {
-            free_bitmap.push(r.read_u64()?);
+        let mut popcount = 0u64;
+        for w_idx in 0..word_count {
+            let word = r.read_u64()?;
+            if w_idx + 1 == word_count && (word & !last_word_mask) != 0 {
+                return Err(PersistError::CorruptImage(
+                    "chunk_free_state bitmap has out-of-range bits set",
+                ));
+            }
+            popcount += word.count_ones() as u64;
+            free_bitmap.push(word);
+        }
+        if popcount != free_count as u64 {
+            return Err(PersistError::CorruptImage(
+                "chunk_free_state bitmap popcount does not match free_count",
+            ));
         }
         states.push(ChunkFreeState {
             chunk_idx,
@@ -1665,6 +1818,15 @@ fn decode_chunk_free_state(
             free_bitmap,
         });
     }
+    let dir_present = chunk_directory
+        .iter()
+        .filter(|e| e.state == ChunkState::Present)
+        .count();
+    if states.len() != dir_present {
+        return Err(PersistError::CorruptImage(
+            "chunk_free_state count does not match Present chunks in ChunkDirectory",
+        ));
+    }
     Ok(states)
 }
 
@@ -1673,9 +1835,16 @@ fn decode_chunk_free_state(
 // ===========================================================================
 
 #[inline]
+pub(crate) fn checked_align_up(len: usize, align: usize) -> Option<usize> {
+    if align == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    len.checked_add(align - 1).map(|v| v & !(align - 1))
+}
+
+#[inline]
 pub(crate) fn align_up(len: usize, align: usize) -> usize {
-    debug_assert!(align.is_power_of_two());
-    (len + align - 1) & !(align - 1)
+    checked_align_up(len, align).expect("align_up overflow or non-power-of-two alignment")
 }
 
 fn fnv1a_64_image(bytes: &[u8]) -> u64 {

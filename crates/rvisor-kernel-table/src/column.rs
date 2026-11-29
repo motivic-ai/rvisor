@@ -29,41 +29,282 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use rvisor_kernel_core::{HostError, HostRegion, LockLevel, ObjectKind};
 
 use crate::handle::{AtomicHandle, Handle};
 use crate::lock::{
-    HeldLockToken, LockAcquirePolicy, LockDomainId, LockOrderError, OwnerMismatchError,
-    ReadLockToken, RowLock, WriteLockToken,
+    HeldLockToken, LockAcquirePolicy, LockDomainAccess, LockDomainId, LockOrderError,
+    OwnerMismatchError, ReadLockToken, RowLock, ShardedLeafLocks, SnapshotLockAttempt,
+    SnapshotRowReadGuard, SnapshotRowWriteGuard, WriteLockToken, register_lock_domain,
+    resolve_lock_domain, sealed_lock, unregister_lock_domain,
 };
 use crate::persist::{
     ColumnDescriptor, ColumnKind, ColumnSpec, DirtyPageSlice, PersistError,
     query_region_dirty_pages,
 };
-use crate::plain::{AtomicRow, CachePadded, Plain};
-use crate::quiescence::OnlinePin;
+use crate::plain::{
+    AtomicRow, CachePadded, Plain, is_atomic_direct_map_compatible, is_plain_direct_map_compatible,
+};
+use crate::quiescence::{OnlinePin, QuiescenceDomain, SnapshotEpochPin};
 use crate::storage::ChunkedArray;
-use crate::table::{ColumnChunkOps, DraftSlot, LiveSlot, Table, TableId};
+use crate::table::{ColumnChunkOps, DraftSlot, Header, LiveSlot, Table, TableId};
 
-fn validate_ownership_slice(
-    bytes: &[u8],
-    byte_offset: usize,
-    total_data: usize,
-) -> Result<(), PersistError> {
-    let valid_end = total_data.saturating_sub(byte_offset).min(bytes.len());
-    let words = valid_end / 4;
-    for i in 0..words {
-        let off = i * 4;
-        let v = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-        if v > 3 {
-            return Err(PersistError::CorruptImage(
-                "invalid OwnershipState value in snapshot",
-            ));
+// ===========================================================================
+// Shared table snapshot synchronization context (for sound `&self` dumps)
+// ===========================================================================
+
+pub(crate) trait OwnerColumnSnapshotAccess: Send + Sync {
+    /// Load raw packed `AtomicHandle<C>` (`0 == Handle::INVALID`; otherwise
+    /// `raw as u32` is the owning container's row index).
+    fn owner_raw(&self, chunk_idx: usize, slot_in_chunk: usize) -> Option<u64>;
+
+    /// Non-blocking exclusive lock on `attach_locks[shard(row_index)]`,
+    /// preventing concurrent `OwnerColumn::attach` while dumping an `INVALID`-
+    /// owned slot.
+    fn try_lock_attach_exclusive(&self, row_index: u32) -> Option<SnapshotRowWriteGuard<'_>>;
+}
+
+struct OwnerColumnSnapshotBinding<C: ObjectKind> {
+    owners: Arc<AtomicStorage<AtomicHandle<C>>>,
+    attach_locks: Arc<ShardedLeafLocks>,
+}
+
+impl<C: ObjectKind> OwnerColumnSnapshotAccess for OwnerColumnSnapshotBinding<C> {
+    #[inline]
+    fn owner_raw(&self, chunk_idx: usize, slot_in_chunk: usize) -> Option<u64> {
+        let ptr = self
+            .owners
+            .chunks
+            .slot_ptr_split(chunk_idx, slot_in_chunk)?;
+        // SAFETY: Caller holds `SnapshotEpochPin` preventing chunk unmap;
+        // every slot in a present `AtomicStorage` chunk is initialized.
+        Some(unsafe { (*ptr).as_raw().load(Ordering::Acquire) })
+    }
+
+    #[inline]
+    fn try_lock_attach_exclusive(&self, row_index: u32) -> Option<SnapshotRowWriteGuard<'_>> {
+        self.attach_locks.try_write_shard(row_index)
+    }
+}
+
+pub(crate) enum PrivateSlotSnapshotGuard<'a> {
+    /// Atomically claimed `Parked -> Claimed`; restores `Parked` (`Release`) on drop.
+    Claimed(&'a OwnershipWord),
+    /// Confirmed `Unbound` while holding exclusive leaf lock blocking `bind_owner`.
+    UnboundLocked(#[allow(dead_code)] SnapshotRowWriteGuard<'a>),
+    /// Ownership chunk not present (no live owner can exist).
+    NoSlot,
+}
+
+impl Drop for PrivateSlotSnapshotGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Self::Claimed(word) = self {
+            let prev = word
+                .state
+                .swap(OwnershipState::Parked as u32, Ordering::Release);
+            debug_assert_eq!(prev, OwnershipState::Claimed as u32);
         }
     }
-    Ok(())
+}
+
+pub(crate) struct OwnershipColumnAccess {
+    words: Arc<AtomicStorage<OwnershipWord>>,
+    bind_locks: Arc<ShardedLeafLocks>,
+}
+
+impl OwnershipColumnAccess {
+    fn try_acquire_private_slot(
+        &self,
+        chunk_idx: usize,
+        slot_in_chunk: usize,
+        row_index: u32,
+    ) -> Result<PrivateSlotSnapshotGuard<'_>, PersistError> {
+        let Some(ptr) = self.words.chunks.slot_ptr_split(chunk_idx, slot_in_chunk) else {
+            return Ok(PrivateSlotSnapshotGuard::NoSlot);
+        };
+        // SAFETY: Caller holds `SnapshotEpochPin` preventing chunk unmap;
+        // every slot in a present `AtomicStorage` chunk is initialized.
+        let word = unsafe { &*ptr };
+        let st = word.state.load(Ordering::Acquire);
+        match st {
+            x if x == OwnershipState::Unbound as u32 => {
+                let guard = self
+                    .bind_locks
+                    .try_write_shard(row_index)
+                    .ok_or(PersistError::NotQuiesced)?;
+                if word.state.load(Ordering::Acquire) == OwnershipState::Unbound as u32 {
+                    Ok(PrivateSlotSnapshotGuard::UnboundLocked(guard))
+                } else {
+                    Err(PersistError::NotQuiesced)
+                }
+            }
+            x if x == OwnershipState::Parked as u32 => {
+                word.state
+                    .compare_exchange(
+                        OwnershipState::Parked as u32,
+                        OwnershipState::Claimed as u32,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .map_err(|_| PersistError::NotQuiesced)?;
+                Ok(PrivateSlotSnapshotGuard::Claimed(word))
+            }
+            _ => Err(PersistError::NotQuiesced),
+        }
+    }
+}
+
+/// Shared snapshot synchronization context owned by [`Table<K>`] and referenced
+/// by its attached columns so safe `&self` snapshot reads (`dump_full`,
+/// `dump_dirty_delta*`, `dirty_pages_for_snapshot`) can verify liveness and
+/// acquire non-blocking read protection without aliasing concurrent writers.
+pub(crate) struct TableSnapshotCtx {
+    pub(crate) quiescence: Arc<QuiescenceDomain>,
+    pub(crate) headers: Arc<ChunkedArray<Header>>,
+    pub(crate) chunk_shift: u32,
+    owner_cols: Mutex<Vec<(LockDomainId, Arc<dyn OwnerColumnSnapshotAccess>)>>,
+    ownership_cols: Mutex<Vec<Arc<OwnershipColumnAccess>>>,
+}
+
+impl TableSnapshotCtx {
+    pub(crate) fn new(
+        quiescence: Arc<QuiescenceDomain>,
+        headers: Arc<ChunkedArray<Header>>,
+        chunk_shift: u32,
+    ) -> Self {
+        Self {
+            quiescence,
+            headers,
+            chunk_shift,
+            owner_cols: Mutex::new(Vec::new()),
+            ownership_cols: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn register_owner_col(
+        &self,
+        container_lock_domain: LockDomainId,
+        access: Arc<dyn OwnerColumnSnapshotAccess>,
+    ) {
+        self.owner_cols
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((container_lock_domain, access));
+    }
+
+    pub(crate) fn register_ownership_col(&self, access: Arc<OwnershipColumnAccess>) {
+        self.ownership_cols
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(access);
+    }
+
+    fn owner_cols_for(
+        &self,
+        container_lock_domain: LockDomainId,
+    ) -> Vec<Arc<dyn OwnerColumnSnapshotAccess>> {
+        self.owner_cols
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(dom, _)| *dom == container_lock_domain)
+            .map(|(_, acc)| Arc::clone(acc))
+            .collect()
+    }
+
+    fn ownership_cols(&self) -> Vec<Arc<OwnershipColumnAccess>> {
+        self.ownership_cols
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+#[derive(Copy, Clone)]
+enum PlainDumpPolicy {
+    Frozen,
+    Guarded {
+        lock_domain: LockDomainId,
+    },
+    ContainerGuarded {
+        container_lock_domain: LockDomainId,
+    },
+    DualGuarded {
+        lock_a: LockDomainId,
+        lock_b: LockDomainId,
+    },
+    Private,
+}
+
+enum ActiveDumpSync<'a> {
+    Frozen,
+    AlreadyLocked,
+    NoLock,
+    PerRow(&'a dyn LockDomainAccess),
+    Dual {
+        a: &'a dyn LockDomainAccess,
+        b: &'a dyn LockDomainAccess,
+    },
+    Container {
+        container_lock: &'a dyn LockDomainAccess,
+        owner_cols: &'a [Arc<dyn OwnerColumnSnapshotAccess>],
+    },
+    Private {
+        ownership_cols: &'a [Arc<OwnershipColumnAccess>],
+    },
+}
+
+enum ContainerSlotGuard<'a> {
+    Owned(#[allow(dead_code)] SnapshotRowReadGuard<'a>),
+    Unowned(#[allow(dead_code)] SnapshotRowWriteGuard<'a>),
+    NoSlot,
+}
+
+fn acquire_container_slot_guard<'a>(
+    container_lock: &'a dyn LockDomainAccess,
+    owner_col: &'a dyn OwnerColumnSnapshotAccess,
+    chunk_idx: usize,
+    slot: usize,
+    row_index: u32,
+) -> Result<ContainerSlotGuard<'a>, PersistError> {
+    for _ in 0..2 {
+        let attach_guard =
+            owner_col
+                .try_lock_attach_exclusive(row_index)
+                .ok_or(PersistError::Busy(
+                    "container ownership transition in progress during snapshot",
+                ))?;
+        let raw = owner_col.owner_raw(chunk_idx, slot).unwrap_or(0);
+        if raw == 0 {
+            return Ok(ContainerSlotGuard::Unowned(attach_guard));
+        }
+        drop(attach_guard);
+
+        let container_idx = raw as u32;
+        match container_lock.try_read_row(container_idx) {
+            SnapshotLockAttempt::Busy => {
+                return Err(PersistError::Busy(
+                    "container lock write-locked during snapshot",
+                ));
+            }
+            SnapshotLockAttempt::Locked(cg) => {
+                if owner_col.owner_raw(chunk_idx, slot) == Some(raw) {
+                    return Ok(ContainerSlotGuard::Owned(cg));
+                }
+            }
+            SnapshotLockAttempt::NoSlot => {
+                if owner_col.owner_raw(chunk_idx, slot) == Some(raw) {
+                    return Ok(ContainerSlotGuard::NoSlot);
+                }
+            }
+        }
+    }
+    Err(PersistError::Busy(
+        "container owner concurrently changing during snapshot",
+    ))
 }
 
 // ===========================================================================
@@ -73,10 +314,12 @@ fn validate_ownership_slice(
 struct AtomicStorage<A: AtomicRow> {
     descriptor: ColumnDescriptor,
     chunks: ChunkedArray<A>,
+    snap_ctx: Arc<TableSnapshotCtx>,
 }
 
 impl<A: AtomicRow> AtomicStorage<A> {
     fn dirty_pages_all_chunks(&self) -> Result<Vec<DirtyPageSlice>, PersistError> {
+        let _qpin = self.snap_ctx.quiescence.pin_for_snapshot();
         let mut out = Vec::new();
         for chunk_idx in self.chunks.present_chunk_indices() {
             let mut pages = self.dirty_pages_in_chunk(chunk_idx)?;
@@ -124,43 +367,52 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
         self.chunks.allocated_bytes()
     }
 
-    fn dump_chunk_bytes(&self, chunk_idx: usize, dst: &mut [u8]) {
+    fn dump_chunk_bytes(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<(), PersistError> {
         dst.fill(0);
         let stride = core::mem::size_of::<A>();
         let plain = A::PLAIN_SIZE;
         if stride == 0 || plain == 0 {
-            return;
+            return Ok(());
         }
+        let _qpin = self.snap_ctx.quiescence.pin_for_snapshot();
         let base = self.chunks.chunk_ptr(chunk_idx);
         if base.is_null() {
-            return;
+            return Ok(());
         }
         let chunk_len = self.chunks.chunk_len();
         for slot in 0..chunk_len {
             let off = slot * stride;
-            // SAFETY: Present chunk holds `chunk_len` initialized `A`s;
-            // `snapshot_bytes` reads strictly through `&A` atomics.
+            // SAFETY: `_qpin` prevents chunk unmap; present chunk holds
+            // `chunk_len` initialized `A`s; `snapshot_bytes` reads strictly
+            // through `&A` atomics (`Ordering::Acquire`).
             unsafe {
                 (*base.add(slot)).snapshot_bytes(&mut dst[off..off + plain]);
             }
         }
+        Ok(())
     }
 
-    fn dump_chunk_page_bytes(&self, chunk_idx: usize, page_offset: usize, dst: &mut [u8]) {
+    fn dump_chunk_page_bytes(
+        &self,
+        chunk_idx: usize,
+        page_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<(), PersistError> {
         dst.fill(0);
         let stride = core::mem::size_of::<A>();
         let plain = A::PLAIN_SIZE;
         if stride == 0 || plain == 0 {
-            return;
+            return Ok(());
         }
+        let _qpin = self.snap_ctx.quiescence.pin_for_snapshot();
         let base = self.chunks.chunk_ptr(chunk_idx);
         if base.is_null() {
-            return;
+            return Ok(());
         }
         let chunk_len = self.chunks.chunk_len();
         let total_data = chunk_len * stride;
         if page_offset >= total_data {
-            return;
+            return Ok(());
         }
         let page_end = page_offset + dst.len();
         let first_slot = page_offset / stride;
@@ -173,7 +425,7 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
             for slot in first_slot..last_slot {
                 let rel = slot * stride - page_offset;
                 // SAFETY: Complete slot inside `[page_offset..page_end)`; read
-                // strictly via `&A` atomics.
+                // strictly via `&A` atomics under `_qpin`.
                 unsafe {
                     (*base.add(slot)).snapshot_bytes(&mut dst[rel..rel + plain]);
                 }
@@ -194,6 +446,7 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
                     .copy_from_slice(&slot_buf[ov_start - s_start..ov_end - s_start]);
             }
         }
+        Ok(())
     }
 
     fn dirty_pages_in_chunk(&self, chunk_idx: usize) -> Result<Vec<DirtyPageSlice>, PersistError> {
@@ -201,7 +454,7 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
             return Ok(Vec::new());
         };
         query_region_dirty_pages(region, chunk_idx, |page_off, dst| {
-            self.dump_chunk_page_bytes(chunk_idx, page_off, dst);
+            self.dump_chunk_page_bytes(chunk_idx, page_off, dst)
         })
     }
 
@@ -217,11 +470,14 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
                 "atomic column chunk shorter than expected",
             ));
         }
-        if self.descriptor.kind == ColumnKind::Ownership {
-            validate_ownership_slice(src, 0, required)?;
+        if stride > 0 && plain > 0 {
+            for slot in 0..chunk_len {
+                let off = slot * stride;
+                A::validate_bytes(&src[off..off + plain])?;
+            }
         }
         self.chunks.ensure_chunk_with(chunk_idx, |slot_ptr, slot| {
-            // SAFETY: Fresh unshared region slot.
+            // SAFETY: Fresh unshared region slot; validated above.
             unsafe {
                 ptr::write(slot_ptr, A::new_zeroed());
                 if stride > 0 && plain > 0 {
@@ -276,9 +532,6 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
         if page_offset >= total_data {
             return Ok(());
         }
-        if self.descriptor.kind == ColumnKind::Ownership {
-            validate_ownership_slice(page_bytes, page_offset, total_data)?;
-        }
         let base = self.chunks.chunk_ptr(chunk_idx);
         debug_assert!(!base.is_null());
         let first_slot = page_offset / stride;
@@ -290,16 +543,23 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
         {
             for slot in first_slot..last_slot {
                 let rel = slot * stride - page_offset;
+                A::validate_bytes(&page_bytes[rel..rel + plain])?;
+            }
+            for slot in first_slot..last_slot {
+                let rel = slot * stride - page_offset;
                 // SAFETY: Complete slot inside `[page_offset..page_end)`;
-                // restored through `&A` atomics during exclusive restore.
+                // validated above and restored through `&A` atomics during
+                // exclusive `&mut self` restore.
                 unsafe {
                     (*base.add(slot)).restore_bytes(&page_bytes[rel..rel + plain]);
                 }
             }
-        } else if A::DIRECT_MAP_COMPATIBLE {
+        } else if is_atomic_direct_map_compatible::<A>() {
             // Write strictly within `[page_offset..page_end)` so adjacent clean
             // `MAP_PRIVATE` pages are never dirtied on straddling slots.
-            // SAFETY: Exclusive pre-publication restore; bounds checked above.
+            // SAFETY: Exclusive pre-publication `&mut self` restore; `A` is
+            // sealed `direct_map_compatible` (every bit pattern valid, no
+            // sanitization invariants); bounds checked above.
             unsafe {
                 let dst = (region.base as *mut u8).add(page_offset);
                 ptr::copy_nonoverlapping(page_bytes.as_ptr(), dst, page_bytes.len());
@@ -320,7 +580,8 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
                 }
                 slot_buf[ov_start - s_start..ov_end - s_start]
                     .copy_from_slice(&page_bytes[ov_start - page_offset..ov_end - page_offset]);
-                // SAFETY: Present chunk slot; write merged slot via atomics.
+                A::validate_bytes(&slot_buf[..plain])?;
+                // SAFETY: Present chunk slot; write validated merged slot via atomics.
                 unsafe {
                     (*base.add(slot)).restore_bytes(&slot_buf[..plain]);
                 }
@@ -340,11 +601,9 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
                 "upgraded atomic slot byte width mismatch",
             ));
         }
-        if self.descriptor.kind == ColumnKind::Ownership {
-            validate_ownership_slice(src, 0, 4)?;
-        }
+        A::validate_bytes(src)?;
         if let Some(ptr) = self.chunks.slot_ptr_split(chunk_idx, slot_in_chunk) {
-            // SAFETY: Present chunk slot; restored through `&A` atomics.
+            // SAFETY: Present chunk slot; validated above and restored via `&A` atomics.
             unsafe {
                 (*ptr).restore_bytes(src);
             }
@@ -472,22 +731,260 @@ impl<K: ObjectKind, A: AtomicRow> AtomicColumn<K, A> {
 struct PlainStorage<T: Plain> {
     descriptor: ColumnDescriptor,
     chunks: ChunkedArray<UnsafeCell<T>>,
+    policy: PlainDumpPolicy,
+    snap_ctx: Arc<TableSnapshotCtx>,
 }
 
 // SAFETY: Access to `UnsafeCell<T>` inside `PlainStorage` is mediated by
 // column-specific synchronization (locks, ownership words, or frozen
-// publication + quiescence).
+// publication + quiescence), including during safe `&self` snapshot reads.
 unsafe impl<T: Plain + Send> Send for PlainStorage<T> {}
 unsafe impl<T: Plain + Sync> Sync for PlainStorage<T> {}
 
 impl<T: Plain> PlainStorage<T> {
     fn dirty_pages_all_chunks(&self) -> Result<Vec<DirtyPageSlice>, PersistError> {
+        let _qpin = self.snap_ctx.quiescence.pin_for_snapshot();
         let mut out = Vec::new();
         for chunk_idx in self.chunks.present_chunk_indices() {
             let mut pages = self.dirty_pages_in_chunk(chunk_idx)?;
             out.append(&mut pages);
         }
         Ok(out)
+    }
+
+    /// Pin quiescence and prepare column-level synchronization once per chunk
+    /// or page dump so every live slot read is 100% sound against concurrent
+    /// writers.
+    fn with_prepared_dump_sync<R>(
+        &self,
+        f: impl FnOnce(&ActiveDumpSync<'_>) -> Result<R, PersistError>,
+    ) -> Result<R, PersistError> {
+        let _qpin = self.snap_ctx.quiescence.pin_for_snapshot();
+        match self.policy {
+            PlainDumpPolicy::Frozen => f(&ActiveDumpSync::Frozen),
+            PlainDumpPolicy::Guarded { lock_domain } => {
+                let Some(lock) = resolve_lock_domain(lock_domain) else {
+                    return f(&ActiveDumpSync::NoLock);
+                };
+                let _lpin = lock.pin_quiescence();
+                if let Some(res) = lock.try_read_global() {
+                    let _g = res
+                        .map_err(|()| PersistError::Busy("column write-locked during snapshot"))?;
+                    f(&ActiveDumpSync::AlreadyLocked)
+                } else {
+                    f(&ActiveDumpSync::PerRow(lock.as_ref()))
+                }
+            }
+            PlainDumpPolicy::ContainerGuarded {
+                container_lock_domain,
+            } => {
+                let owner_cols = self.snap_ctx.owner_cols_for(container_lock_domain);
+                let Some(c_lock) = resolve_lock_domain(container_lock_domain) else {
+                    return f(&ActiveDumpSync::NoLock);
+                };
+                if owner_cols.is_empty() {
+                    return f(&ActiveDumpSync::NoLock);
+                }
+                let _lpin = c_lock.pin_quiescence();
+                f(&ActiveDumpSync::Container {
+                    container_lock: c_lock.as_ref(),
+                    owner_cols: &owner_cols,
+                })
+            }
+            PlainDumpPolicy::DualGuarded { lock_a, lock_b } => {
+                let Some(a) = resolve_lock_domain(lock_a) else {
+                    // Writing requires BOTH lock_a and lock_b; if either lock
+                    // domain was dropped, no concurrent writer can exist.
+                    return f(&ActiveDumpSync::NoLock);
+                };
+                let Some(b) = resolve_lock_domain(lock_b) else {
+                    return f(&ActiveDumpSync::NoLock);
+                };
+                let _apin = a.pin_quiescence();
+                let _bpin = b.pin_quiescence();
+
+                if let Some(res_a) = a.try_read_global() {
+                    if let Ok(_ga) = res_a {
+                        return f(&ActiveDumpSync::AlreadyLocked);
+                    }
+                    // `lock_a` (GlobalLock) is write-locked; fall back to `lock_b`!
+                    if let Some(res_b) = b.try_read_global() {
+                        let _gb = res_b.map_err(|()| {
+                            PersistError::Busy("dual-guarded column write-locked during snapshot")
+                        })?;
+                        return f(&ActiveDumpSync::AlreadyLocked);
+                    }
+                    return f(&ActiveDumpSync::PerRow(b.as_ref()));
+                }
+                if let Some(res_b) = b.try_read_global() {
+                    if let Ok(_gb) = res_b {
+                        return f(&ActiveDumpSync::AlreadyLocked);
+                    }
+                    // `lock_b` (GlobalLock) is write-locked; fall back to `lock_a`!
+                    return f(&ActiveDumpSync::PerRow(a.as_ref()));
+                }
+                f(&ActiveDumpSync::Dual {
+                    a: a.as_ref(),
+                    b: b.as_ref(),
+                })
+            }
+            PlainDumpPolicy::Private => {
+                let ownership_cols = self.snap_ctx.ownership_cols();
+                if ownership_cols.is_empty() {
+                    f(&ActiveDumpSync::NoLock)
+                } else {
+                    f(&ActiveDumpSync::Private {
+                        ownership_cols: &ownership_cols,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Soundly serialize slot `(chunk_idx, slot)` into `dst` (`dst.len() == T::PLAIN_SIZE`).
+    ///
+    /// Caller MUST hold `SnapshotEpochPin` (via `with_prepared_dump_sync`).
+    /// Non-live slots (even `Header` generation) are emitted as deterministic
+    /// zeros without ever dereferencing `UnsafeCell<T>`, eliminating any race
+    /// with concurrent `alloc_draft` / `DraftSlot` initializers.
+    #[inline]
+    fn dump_slot_synchronized(
+        &self,
+        base: *mut UnsafeCell<T>,
+        chunk_idx: usize,
+        slot: usize,
+        dst: &mut [u8],
+        sync: &ActiveDumpSync<'_>,
+    ) -> Result<(), PersistError> {
+        let Some(hdr_ptr) = self.snap_ctx.headers.slot_ptr_split(chunk_idx, slot) else {
+            return Ok(());
+        };
+        // SAFETY: `SnapshotEpochPin` prevents chunk unmap; `hdr_ptr` points to
+        // an initialized `Header`.
+        let g = unsafe { (*hdr_ptr).generation.load(Ordering::Acquire) };
+        if (g & 1) == 0 {
+            // Non-live slot (free / DraftSlot / limbo / retired): emit zeros
+            // without dereferencing `UnsafeCell<T>`.
+            return Ok(());
+        }
+
+        let row_index = ((chunk_idx as u32) << self.snap_ctx.chunk_shift) + (slot as u32);
+        match sync {
+            ActiveDumpSync::Frozen | ActiveDumpSync::AlreadyLocked | ActiveDumpSync::NoLock => {
+                // SAFETY:
+                // - `Frozen`: initialized before `Release` publication of odd
+                //   header generation `g`, immutable while live, and
+                //   `SnapshotEpochPin` prevents reuse/unmap.
+                // - `AlreadyLocked`: shared read guard on `GlobalLock` held.
+                // - `NoLock`: protecting lock was dropped (no writer possible).
+                unsafe {
+                    (*(*base.add(slot)).get()).write_plain(dst);
+                }
+                Ok(())
+            }
+            ActiveDumpSync::PerRow(lock) => {
+                let _guard = match lock.try_read_row(row_index) {
+                    SnapshotLockAttempt::Locked(g) => Some(g),
+                    SnapshotLockAttempt::NoSlot => None,
+                    SnapshotLockAttempt::Busy => {
+                        return Err(PersistError::Busy("column write-locked during snapshot"));
+                    }
+                };
+                // SAFETY: Shared read lock held on `row_index` (or lock chunk
+                // absent so no write guard exists) and `SnapshotEpochPin`
+                // prevents slot reuse/unmap.
+                unsafe {
+                    (*(*base.add(slot)).get()).write_plain(dst);
+                }
+                Ok(())
+            }
+            ActiveDumpSync::Dual { a, b } => {
+                let _guard = match a.try_read_row(row_index) {
+                    SnapshotLockAttempt::Locked(ga) => Some(ga),
+                    SnapshotLockAttempt::NoSlot => None,
+                    SnapshotLockAttempt::Busy => match b.try_read_row(row_index) {
+                        SnapshotLockAttempt::Locked(gb) => Some(gb),
+                        SnapshotLockAttempt::NoSlot => None,
+                        SnapshotLockAttempt::Busy => {
+                            return Err(PersistError::Busy(
+                                "dual-guarded column write-locked during snapshot",
+                            ));
+                        }
+                    },
+                };
+                // SAFETY: Writing `DualGuardedColumn` requires BOTH locks;
+                // holding either `a` or `b` shared rules out any concurrent
+                // writer, and `SnapshotEpochPin` prevents slot reuse/unmap.
+                unsafe {
+                    (*(*base.add(slot)).get()).write_plain(dst);
+                }
+                Ok(())
+            }
+            ActiveDumpSync::Container {
+                container_lock,
+                owner_cols,
+            } => {
+                if owner_cols.len() == 1 {
+                    let _g = acquire_container_slot_guard(
+                        *container_lock,
+                        owner_cols[0].as_ref(),
+                        chunk_idx,
+                        slot,
+                        row_index,
+                    )?;
+                    // SAFETY: Either the owning container's row lock is held
+                    // shared (with verified stable owner) or row is `INVALID`
+                    // with `attach` blocked exclusively on this shard.
+                    unsafe {
+                        (*(*base.add(slot)).get()).write_plain(dst);
+                    }
+                    Ok(())
+                } else {
+                    let mut guards = Vec::with_capacity(owner_cols.len());
+                    for oc in *owner_cols {
+                        guards.push(acquire_container_slot_guard(
+                            *container_lock,
+                            oc.as_ref(),
+                            chunk_idx,
+                            slot,
+                            row_index,
+                        )?);
+                    }
+                    // SAFETY: All matching `OwnerColumn`s are guarded against
+                    // concurrent container writes or attaches.
+                    unsafe {
+                        (*(*base.add(slot)).get()).write_plain(dst);
+                    }
+                    drop(guards);
+                    Ok(())
+                }
+            }
+            ActiveDumpSync::Private { ownership_cols } => {
+                if ownership_cols.len() == 1 {
+                    let _g =
+                        ownership_cols[0].try_acquire_private_slot(chunk_idx, slot, row_index)?;
+                    // SAFETY: Slot was atomically claimed `Parked -> Claimed`
+                    // (or verified `Unbound` with `bind_owner` blocked), ruling
+                    // out any concurrent `PrivateOwner` / `ClaimedPrivateGuard`.
+                    unsafe {
+                        (*(*base.add(slot)).get()).write_plain(dst);
+                    }
+                    Ok(())
+                } else {
+                    let mut guards = Vec::with_capacity(ownership_cols.len());
+                    for oc in *ownership_cols {
+                        guards.push(oc.try_acquire_private_slot(chunk_idx, slot, row_index)?);
+                    }
+                    // SAFETY: All `OwnershipColumn`s on this table have
+                    // claimed/blocked private ownership for this slot.
+                    unsafe {
+                        (*(*base.add(slot)).get()).write_plain(dst);
+                    }
+                    drop(guards);
+                    Ok(())
+                }
+            }
+        }
     }
 }
 
@@ -529,75 +1026,94 @@ impl<T: Plain> ColumnChunkOps for PlainStorage<T> {
         self.chunks.allocated_bytes()
     }
 
-    fn dump_chunk_bytes(&self, chunk_idx: usize, dst: &mut [u8]) {
+    fn dump_chunk_bytes(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<(), PersistError> {
         dst.fill(0);
         let stride = core::mem::size_of::<T>();
         let plain = T::PLAIN_SIZE;
         if stride == 0 || plain == 0 {
-            return;
+            return Ok(());
         }
-        let base = self.chunks.chunk_ptr(chunk_idx);
-        if base.is_null() {
-            return;
-        }
-        let chunk_len = self.chunks.chunk_len();
-        for slot in 0..chunk_len {
-            let off = slot * stride;
-            // SAFETY: Snapshot safe point (stop-the-world); no concurrent
-            // writer holds a mutable borrow on this column.
-            unsafe {
-                (*(*base.add(slot)).get()).write_plain(&mut dst[off..off + plain]);
+        self.with_prepared_dump_sync(|sync| {
+            let base = self.chunks.chunk_ptr(chunk_idx);
+            if base.is_null() {
+                return Ok(());
             }
-        }
+            let chunk_len = self.chunks.chunk_len();
+            for slot in 0..chunk_len {
+                let off = slot * stride;
+                self.dump_slot_synchronized(
+                    base,
+                    chunk_idx,
+                    slot,
+                    &mut dst[off..off + plain],
+                    sync,
+                )?;
+            }
+            Ok(())
+        })
     }
 
-    fn dump_chunk_page_bytes(&self, chunk_idx: usize, page_offset: usize, dst: &mut [u8]) {
+    fn dump_chunk_page_bytes(
+        &self,
+        chunk_idx: usize,
+        page_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<(), PersistError> {
         dst.fill(0);
         let stride = core::mem::size_of::<T>();
         let plain = T::PLAIN_SIZE;
         if stride == 0 || plain == 0 {
-            return;
+            return Ok(());
         }
-        let base = self.chunks.chunk_ptr(chunk_idx);
-        if base.is_null() {
-            return;
-        }
-        let chunk_len = self.chunks.chunk_len();
-        let total_data = chunk_len * stride;
-        if page_offset >= total_data {
-            return;
-        }
-        let page_end = page_offset + dst.len();
-        let first_slot = page_offset / stride;
-        let last_slot = page_end.div_ceil(stride).min(chunk_len);
+        self.with_prepared_dump_sync(|sync| {
+            let base = self.chunks.chunk_ptr(chunk_idx);
+            if base.is_null() {
+                return Ok(());
+            }
+            let chunk_len = self.chunks.chunk_len();
+            let total_data = chunk_len * stride;
+            if page_offset >= total_data {
+                return Ok(());
+            }
+            let page_end = page_offset + dst.len();
+            let first_slot = page_offset / stride;
+            let last_slot = page_end.div_ceil(stride).min(chunk_len);
 
-        if stride <= dst.len()
-            && page_offset.is_multiple_of(stride)
-            && dst.len().is_multiple_of(stride)
-        {
-            for slot in first_slot..last_slot {
-                let rel = slot * stride - page_offset;
-                // SAFETY: Snapshot safe point; complete slot inside page.
-                unsafe {
-                    (*(*base.add(slot)).get()).write_plain(&mut dst[rel..rel + plain]);
+            if stride <= dst.len()
+                && page_offset.is_multiple_of(stride)
+                && dst.len().is_multiple_of(stride)
+            {
+                for slot in first_slot..last_slot {
+                    let rel = slot * stride - page_offset;
+                    self.dump_slot_synchronized(
+                        base,
+                        chunk_idx,
+                        slot,
+                        &mut dst[rel..rel + plain],
+                        sync,
+                    )?;
+                }
+            } else {
+                let mut slot_buf = vec![0u8; stride];
+                for slot in first_slot..last_slot {
+                    slot_buf.fill(0);
+                    self.dump_slot_synchronized(
+                        base,
+                        chunk_idx,
+                        slot,
+                        &mut slot_buf[..plain],
+                        sync,
+                    )?;
+                    let s_start = slot * stride;
+                    let s_end = s_start + stride;
+                    let ov_start = s_start.max(page_offset);
+                    let ov_end = s_end.min(page_end);
+                    dst[ov_start - page_offset..ov_end - page_offset]
+                        .copy_from_slice(&slot_buf[ov_start - s_start..ov_end - s_start]);
                 }
             }
-        } else {
-            let mut slot_buf = vec![0u8; stride];
-            for slot in first_slot..last_slot {
-                slot_buf.fill(0);
-                // SAFETY: Snapshot safe point; read slot cleanly via `write_plain`.
-                unsafe {
-                    (*(*base.add(slot)).get()).write_plain(&mut slot_buf[..plain]);
-                }
-                let s_start = slot * stride;
-                let s_end = s_start + stride;
-                let ov_start = s_start.max(page_offset);
-                let ov_end = s_end.min(page_end);
-                dst[ov_start - page_offset..ov_end - page_offset]
-                    .copy_from_slice(&slot_buf[ov_start - s_start..ov_end - s_start]);
-            }
-        }
+            Ok(())
+        })
     }
 
     fn dirty_pages_in_chunk(&self, chunk_idx: usize) -> Result<Vec<DirtyPageSlice>, PersistError> {
@@ -605,7 +1121,7 @@ impl<T: Plain> ColumnChunkOps for PlainStorage<T> {
             return Ok(Vec::new());
         };
         query_region_dirty_pages(region, chunk_idx, |page_off, dst| {
-            self.dump_chunk_page_bytes(chunk_idx, page_off, dst);
+            self.dump_chunk_page_bytes(chunk_idx, page_off, dst)
         })
     }
 
@@ -691,15 +1207,18 @@ impl<T: Plain> ColumnChunkOps for PlainStorage<T> {
             for slot in first_slot..last_slot {
                 let rel = slot * stride - page_offset;
                 let val = T::read_plain(&page_bytes[rel..rel + plain]);
-                // SAFETY: Exclusive pre-publication restore; complete slot in page.
+                // SAFETY: Exclusive pre-publication `&mut self` restore;
+                // complete slot in page.
                 unsafe {
                     ptr::write((*base.add(slot)).get(), val);
                 }
             }
-        } else if T::DIRECT_MAP_COMPATIBLE {
+        } else if is_plain_direct_map_compatible::<T>() {
             // Write strictly within `[page_offset..page_end)` so adjacent clean
             // `MAP_PRIVATE` pages are never dirtied on straddling slots.
-            // SAFETY: Exclusive pre-publication restore; bounds checked above.
+            // SAFETY: Exclusive pre-publication `&mut self` restore; `T` is
+            // sealed `direct_map_compatible` (every bit pattern valid); bounds
+            // checked above.
             unsafe {
                 let dst = (region.base as *mut u8).add(page_offset);
                 ptr::copy_nonoverlapping(page_bytes.as_ptr(), dst, page_bytes.len());
@@ -713,7 +1232,7 @@ impl<T: Plain> ColumnChunkOps for PlainStorage<T> {
                 let ov_end = s_end.min(page_end);
                 slot_buf.fill(0);
                 if ov_start > s_start || ov_end < s_end {
-                    // SAFETY: Exclusive pre-publication restore.
+                    // SAFETY: Exclusive pre-publication `&mut self` restore.
                     unsafe {
                         (*(*base.add(slot)).get()).write_plain(&mut slot_buf[..plain]);
                     }
@@ -721,7 +1240,7 @@ impl<T: Plain> ColumnChunkOps for PlainStorage<T> {
                 slot_buf[ov_start - s_start..ov_end - s_start]
                     .copy_from_slice(&page_bytes[ov_start - page_offset..ov_end - page_offset]);
                 let val = T::read_plain(&slot_buf[..plain]);
-                // SAFETY: Exclusive pre-publication restore.
+                // SAFETY: Exclusive pre-publication `&mut self` restore.
                 unsafe {
                     ptr::write((*base.add(slot)).get(), val);
                 }
@@ -743,7 +1262,7 @@ impl<T: Plain> ColumnChunkOps for PlainStorage<T> {
         }
         if let Some(ptr) = self.chunks.slot_ptr_split(chunk_idx, slot_in_chunk) {
             let val = T::read_plain(src);
-            // SAFETY: Exclusive pre-publication restore.
+            // SAFETY: Exclusive pre-publication `&mut self` restore.
             unsafe {
                 ptr::write((*ptr).get(), val);
             }
@@ -762,7 +1281,35 @@ impl<T: Plain> ColumnChunkOps for PlainStorage<T> {
 
 struct DenseLockStorage {
     descriptor: ColumnDescriptor,
+    domain: LockDomainId,
+    quiescence: Arc<QuiescenceDomain>,
     chunks: ChunkedArray<RowLock>,
+}
+
+impl LockDomainAccess for DenseLockStorage {
+    #[inline]
+    fn pin_quiescence(&self) -> Option<SnapshotEpochPin<'_>> {
+        Some(self.quiescence.pin_for_snapshot())
+    }
+
+    #[inline]
+    fn try_read_row(&self, row_index: u32) -> SnapshotLockAttempt<'_> {
+        let Some(ptr) = self.chunks.slot_ptr(row_index) else {
+            return SnapshotLockAttempt::NoSlot;
+        };
+        // SAFETY: Caller pinned `self.quiescence` preventing chunk unmap;
+        // every slot in a present `DenseLockStorage` chunk is an initialized `RowLock`.
+        match unsafe { (*ptr).try_read_guard() } {
+            Some(g) => SnapshotLockAttempt::Locked(g),
+            None => SnapshotLockAttempt::Busy,
+        }
+    }
+}
+
+impl Drop for DenseLockStorage {
+    fn drop(&mut self) {
+        unregister_lock_domain(self.domain);
+    }
 }
 
 impl ColumnChunkOps for DenseLockStorage {
@@ -802,9 +1349,18 @@ impl ColumnChunkOps for DenseLockStorage {
         self.chunks.allocated_bytes()
     }
 
-    fn dump_chunk_bytes(&self, _chunk_idx: usize, _dst: &mut [u8]) {}
+    fn dump_chunk_bytes(&self, _chunk_idx: usize, _dst: &mut [u8]) -> Result<(), PersistError> {
+        Ok(())
+    }
 
-    fn dump_chunk_page_bytes(&self, _chunk_idx: usize, _page_offset: usize, _dst: &mut [u8]) {}
+    fn dump_chunk_page_bytes(
+        &self,
+        _chunk_idx: usize,
+        _page_offset: usize,
+        _dst: &mut [u8],
+    ) -> Result<(), PersistError> {
+        Ok(())
+    }
 
     fn dirty_pages_in_chunk(&self, _chunk_idx: usize) -> Result<Vec<DirtyPageSlice>, PersistError> {
         Ok(Vec::new())
@@ -849,7 +1405,36 @@ impl ColumnChunkOps for DenseLockStorage {
 
 struct PaddedLockStorage {
     descriptor: ColumnDescriptor,
+    domain: LockDomainId,
+    quiescence: Arc<QuiescenceDomain>,
     chunks: ChunkedArray<CachePadded<RowLock>>,
+}
+
+impl LockDomainAccess for PaddedLockStorage {
+    #[inline]
+    fn pin_quiescence(&self) -> Option<SnapshotEpochPin<'_>> {
+        Some(self.quiescence.pin_for_snapshot())
+    }
+
+    #[inline]
+    fn try_read_row(&self, row_index: u32) -> SnapshotLockAttempt<'_> {
+        let Some(ptr) = self.chunks.slot_ptr(row_index) else {
+            return SnapshotLockAttempt::NoSlot;
+        };
+        // SAFETY: Caller pinned `self.quiescence` preventing chunk unmap;
+        // every slot in a present `PaddedLockStorage` chunk is an initialized
+        // `CachePadded<RowLock>`.
+        match unsafe { (*ptr).value.try_read_guard() } {
+            Some(g) => SnapshotLockAttempt::Locked(g),
+            None => SnapshotLockAttempt::Busy,
+        }
+    }
+}
+
+impl Drop for PaddedLockStorage {
+    fn drop(&mut self) {
+        unregister_lock_domain(self.domain);
+    }
 }
 
 impl ColumnChunkOps for PaddedLockStorage {
@@ -889,9 +1474,18 @@ impl ColumnChunkOps for PaddedLockStorage {
         self.chunks.allocated_bytes()
     }
 
-    fn dump_chunk_bytes(&self, _chunk_idx: usize, _dst: &mut [u8]) {}
+    fn dump_chunk_bytes(&self, _chunk_idx: usize, _dst: &mut [u8]) -> Result<(), PersistError> {
+        Ok(())
+    }
 
-    fn dump_chunk_page_bytes(&self, _chunk_idx: usize, _page_offset: usize, _dst: &mut [u8]) {}
+    fn dump_chunk_page_bytes(
+        &self,
+        _chunk_idx: usize,
+        _page_offset: usize,
+        _dst: &mut [u8],
+    ) -> Result<(), PersistError> {
+        Ok(())
+    }
 
     fn dirty_pages_in_chunk(&self, _chunk_idx: usize) -> Result<Vec<DirtyPageSlice>, PersistError> {
         Ok(Vec::new())
@@ -1228,6 +1822,8 @@ impl<K: ObjectKind> RowReadGuard<'_, K> {
     }
 }
 
+impl<K: ObjectKind> sealed_lock::Sealed for RowReadGuard<'_, K> {}
+
 impl<K: ObjectKind> ReadLockToken for RowReadGuard<'_, K> {
     #[inline]
     fn lock_domain(&self) -> LockDomainId {
@@ -1349,6 +1945,8 @@ impl<'a, K: ObjectKind> RowWriteGuard<'a, K> {
         }
     }
 }
+
+impl<K: ObjectKind> sealed_lock::Sealed for RowWriteGuard<'_, K> {}
 
 impl<K: ObjectKind> ReadLockToken for RowWriteGuard<'_, K> {
     #[inline]
@@ -1520,6 +2118,7 @@ pub struct OwnerColumn<K: ObjectKind, C: ObjectKind> {
     table_id: TableId,
     container_lock_domain: LockDomainId,
     owners: AtomicColumn<K, AtomicHandle<C>>,
+    attach_locks: Arc<ShardedLeafLocks>,
 }
 
 impl<K: ObjectKind, C: ObjectKind> OwnerColumn<K, C> {
@@ -1553,6 +2152,7 @@ impl<K: ObjectKind, C: ObjectKind> OwnerColumn<K, C> {
             .owners
             .get_guarded(table, row)
             .expect("OwnerColumn::attach called on stale row handle");
+        let _attach_guard = self.attach_locks.read_shard(row.index);
         match cell.compare_exchange(
             Handle::INVALID,
             container_guard.handle(),
@@ -1970,6 +2570,9 @@ impl OwnershipWord {
 
 impl AtomicRow for OwnershipWord {
     const PLAIN_SIZE: usize = 4;
+    // Never direct-mappable: every restored word MUST be validated `<= 3` so a
+    // corrupt snapshot cannot trigger a panic in `OwnershipState::from_u32`.
+    const DIRECT_MAP_COMPATIBLE: bool = false;
 
     #[inline]
     fn new_zeroed() -> Self {
@@ -1984,13 +2587,27 @@ impl AtomicRow for OwnershipWord {
 
     #[inline]
     fn snapshot_bytes(&self, dst: &mut [u8]) {
-        self.state.load(Ordering::Relaxed).write_plain(dst);
+        self.state.load(Ordering::Acquire).write_plain(dst);
+    }
+
+    #[inline]
+    fn validate_bytes(src: &[u8]) -> Result<(), PersistError> {
+        let v = u32::read_plain(src);
+        if v > 3 {
+            return Err(PersistError::CorruptImage(
+                "invalid OwnershipState value in snapshot",
+            ));
+        }
+        Ok(())
     }
 
     #[inline]
     fn restore_bytes(&self, src: &[u8]) {
         let v = u32::read_plain(src);
-        let _ = OwnershipState::from_u32(v);
+        debug_assert!(
+            v <= 3,
+            "OwnershipWord::validate_bytes must run before restore"
+        );
         self.state.store(v, Ordering::Relaxed);
     }
 }
@@ -2000,6 +2617,7 @@ impl AtomicRow for OwnershipWord {
 pub struct OwnershipColumn<K: ObjectKind> {
     table_id: TableId,
     words: AtomicColumn<K, OwnershipWord>,
+    bind_locks: Arc<ShardedLeafLocks>,
 }
 
 impl<K: ObjectKind> OwnershipColumn<K> {
@@ -2013,6 +2631,7 @@ impl<K: ObjectKind> OwnershipColumn<K> {
         debug_assert_eq!(self.table_id, table.table_id());
         let (chunk_idx, slot_in_chunk) = table.verify_handle_live(handle)?;
         let word = self.words.get_guarded(table, handle)?;
+        let _bind_guard = self.bind_locks.read_shard(handle.index);
         word.state
             .compare_exchange(
                 OwnershipState::Unbound as u32,
@@ -2501,16 +3120,18 @@ impl<K: ObjectKind> Table<K> {
         kind: ColumnKind,
     ) -> Result<AtomicColumn<K, A>, HostError> {
         let shift = self.chunk_shift();
+        let snap_ctx = self.snapshot_ctx();
         let (_, storage) = self.register_column_with(
             spec,
             kind,
             A::PLAIN_SIZE,
             core::mem::size_of::<A>(),
-            A::DIRECT_MAP_COMPATIBLE,
+            is_atomic_direct_map_compatible::<A>(),
             |descriptor| {
                 Arc::new(AtomicStorage {
                     descriptor,
                     chunks: ChunkedArray::new(shift),
+                    snap_ctx,
                 })
             },
         )?;
@@ -2525,18 +3146,22 @@ impl<K: ObjectKind> Table<K> {
         &self,
         spec: Option<ColumnSpec>,
         kind: ColumnKind,
+        policy: PlainDumpPolicy,
     ) -> Result<Arc<PlainStorage<T>>, HostError> {
         let shift = self.chunk_shift();
+        let snap_ctx = self.snapshot_ctx();
         let (_, storage) = self.register_column_with(
             spec,
             kind,
             T::PLAIN_SIZE,
             core::mem::size_of::<T>(),
-            T::DIRECT_MAP_COMPATIBLE,
+            is_plain_direct_map_compatible::<T>(),
             |descriptor| {
                 Arc::new(PlainStorage {
                     descriptor,
                     chunks: ChunkedArray::new(shift),
+                    policy,
+                    snap_ctx,
                 })
             },
         )?;
@@ -2577,6 +3202,8 @@ impl<K: ObjectKind> Table<K> {
         level: LockLevel,
     ) -> Result<LockColumn<K>, HostError> {
         let shift = self.chunk_shift();
+        let domain = LockDomainId::next();
+        let quiescence = Arc::clone(self.quiescence());
         let (_, storage) = self.register_column_with(
             spec,
             ColumnKind::LockDense,
@@ -2586,14 +3213,19 @@ impl<K: ObjectKind> Table<K> {
             |descriptor| {
                 Arc::new(DenseLockStorage {
                     descriptor,
+                    domain,
+                    quiescence,
                     chunks: ChunkedArray::new(shift),
                 })
             },
         )?;
+        let weak: Weak<dyn LockDomainAccess> =
+            Arc::downgrade(&storage) as Weak<dyn LockDomainAccess>;
+        register_lock_domain(domain, weak);
         Ok(LockColumn {
             table_id: self.table_id(),
             level,
-            domain: LockDomainId::next(),
+            domain,
             storage: LockStorageInner::Dense(storage),
             _kind: PhantomData,
         })
@@ -2621,6 +3253,8 @@ impl<K: ObjectKind> Table<K> {
         level: LockLevel,
     ) -> Result<LockColumn<K>, HostError> {
         let shift = self.chunk_shift();
+        let domain = LockDomainId::next();
+        let quiescence = Arc::clone(self.quiescence());
         let (_, storage) = self.register_column_with(
             spec,
             ColumnKind::LockPadded,
@@ -2630,14 +3264,19 @@ impl<K: ObjectKind> Table<K> {
             |descriptor| {
                 Arc::new(PaddedLockStorage {
                     descriptor,
+                    domain,
+                    quiescence,
                     chunks: ChunkedArray::new(shift),
                 })
             },
         )?;
+        let weak: Weak<dyn LockDomainAccess> =
+            Arc::downgrade(&storage) as Weak<dyn LockDomainAccess>;
+        register_lock_domain(domain, weak);
         Ok(LockColumn {
             table_id: self.table_id(),
             level,
-            domain: LockDomainId::next(),
+            domain,
             storage: LockStorageInner::Padded(storage),
             _kind: PhantomData,
         })
@@ -2650,7 +3289,11 @@ impl<K: ObjectKind> Table<K> {
         &self,
         lock_domain: LockDomainId,
     ) -> Result<GuardedColumn<K, T>, HostError> {
-        let storage = self.add_plain_storage::<T>(None, ColumnKind::Guarded)?;
+        let storage = self.add_plain_storage::<T>(
+            None,
+            ColumnKind::Guarded,
+            PlainDumpPolicy::Guarded { lock_domain },
+        )?;
         Ok(GuardedColumn {
             table_id: self.table_id(),
             lock_domain,
@@ -2665,12 +3308,37 @@ impl<K: ObjectKind> Table<K> {
         spec: impl Into<ColumnSpec>,
         lock_domain: LockDomainId,
     ) -> Result<GuardedColumn<K, T>, HostError> {
-        let storage = self.add_plain_storage::<T>(Some(spec.into()), ColumnKind::Guarded)?;
+        let storage = self.add_plain_storage::<T>(
+            Some(spec.into()),
+            ColumnKind::Guarded,
+            PlainDumpPolicy::Guarded { lock_domain },
+        )?;
         Ok(GuardedColumn {
             table_id: self.table_id(),
             lock_domain,
             storage,
             _kind: PhantomData,
+        })
+    }
+
+    fn add_owner_column_inner<C: ObjectKind>(
+        &self,
+        spec: Option<ColumnSpec>,
+        container_lock: &LockColumn<C>,
+    ) -> Result<OwnerColumn<K, C>, HostError> {
+        let owners = self.add_atomic_column_inner::<AtomicHandle<C>>(spec, ColumnKind::Owner)?;
+        let attach_locks = Arc::new(ShardedLeafLocks::new());
+        let binding = Arc::new(OwnerColumnSnapshotBinding {
+            owners: Arc::clone(&owners.storage),
+            attach_locks: Arc::clone(&attach_locks),
+        });
+        self.snapshot_ctx()
+            .register_owner_col(container_lock.domain(), binding);
+        Ok(OwnerColumn {
+            table_id: self.table_id(),
+            container_lock_domain: container_lock.domain(),
+            owners,
+            attach_locks,
         })
     }
 
@@ -2680,12 +3348,7 @@ impl<K: ObjectKind> Table<K> {
         &self,
         container_lock: &LockColumn<C>,
     ) -> Result<OwnerColumn<K, C>, HostError> {
-        let owners = self.add_atomic_column_inner::<AtomicHandle<C>>(None, ColumnKind::Owner)?;
-        Ok(OwnerColumn {
-            table_id: self.table_id(),
-            container_lock_domain: container_lock.domain(),
-            owners,
-        })
+        self.add_owner_column_inner(None, container_lock)
     }
 
     /// Attach a named [`OwnerColumn<K, C>`] with explicit schema metadata.
@@ -2694,13 +3357,7 @@ impl<K: ObjectKind> Table<K> {
         spec: impl Into<ColumnSpec>,
         container_lock: &LockColumn<C>,
     ) -> Result<OwnerColumn<K, C>, HostError> {
-        let owners =
-            self.add_atomic_column_inner::<AtomicHandle<C>>(Some(spec.into()), ColumnKind::Owner)?;
-        Ok(OwnerColumn {
-            table_id: self.table_id(),
-            container_lock_domain: container_lock.domain(),
-            owners,
-        })
+        self.add_owner_column_inner(Some(spec.into()), container_lock)
     }
 
     /// Attach a [`ContainerGuardedColumn<C, K, T>`] guarded by the lock of the
@@ -2709,7 +3366,13 @@ impl<K: ObjectKind> Table<K> {
         &self,
         container_lock: &LockColumn<C>,
     ) -> Result<ContainerGuardedColumn<C, K, T>, HostError> {
-        let storage = self.add_plain_storage::<T>(None, ColumnKind::ContainerGuarded)?;
+        let storage = self.add_plain_storage::<T>(
+            None,
+            ColumnKind::ContainerGuarded,
+            PlainDumpPolicy::ContainerGuarded {
+                container_lock_domain: container_lock.domain(),
+            },
+        )?;
         Ok(ContainerGuardedColumn {
             table_id: self.table_id(),
             container_lock_domain: container_lock.domain(),
@@ -2725,8 +3388,13 @@ impl<K: ObjectKind> Table<K> {
         spec: impl Into<ColumnSpec>,
         container_lock: &LockColumn<C>,
     ) -> Result<ContainerGuardedColumn<C, K, T>, HostError> {
-        let storage =
-            self.add_plain_storage::<T>(Some(spec.into()), ColumnKind::ContainerGuarded)?;
+        let storage = self.add_plain_storage::<T>(
+            Some(spec.into()),
+            ColumnKind::ContainerGuarded,
+            PlainDumpPolicy::ContainerGuarded {
+                container_lock_domain: container_lock.domain(),
+            },
+        )?;
         Ok(ContainerGuardedColumn {
             table_id: self.table_id(),
             container_lock_domain: container_lock.domain(),
@@ -2746,7 +3414,11 @@ impl<K: ObjectKind> Table<K> {
             lock_a, lock_b,
             "DualGuardedColumn requires two distinct lock domains"
         );
-        let storage = self.add_plain_storage::<T>(None, ColumnKind::DualGuarded)?;
+        let storage = self.add_plain_storage::<T>(
+            None,
+            ColumnKind::DualGuarded,
+            PlainDumpPolicy::DualGuarded { lock_a, lock_b },
+        )?;
         Ok(DualGuardedColumn {
             table_id: self.table_id(),
             lock_a,
@@ -2767,7 +3439,11 @@ impl<K: ObjectKind> Table<K> {
             lock_a, lock_b,
             "DualGuardedColumn requires two distinct lock domains"
         );
-        let storage = self.add_plain_storage::<T>(Some(spec.into()), ColumnKind::DualGuarded)?;
+        let storage = self.add_plain_storage::<T>(
+            Some(spec.into()),
+            ColumnKind::DualGuarded,
+            PlainDumpPolicy::DualGuarded { lock_a, lock_b },
+        )?;
         Ok(DualGuardedColumn {
             table_id: self.table_id(),
             lock_a,
@@ -2777,14 +3453,28 @@ impl<K: ObjectKind> Table<K> {
         })
     }
 
-    /// Attach an [`OwnershipColumn<K>`] (`Running` / `Parked` / `Claimed`) to
-    /// mediate [`PrivateColumn`] access for rows of this table.
-    pub fn add_ownership_column(&self) -> Result<OwnershipColumn<K>, HostError> {
-        let words = self.add_atomic_column_inner::<OwnershipWord>(None, ColumnKind::Ownership)?;
+    fn add_ownership_column_inner(
+        &self,
+        spec: Option<ColumnSpec>,
+    ) -> Result<OwnershipColumn<K>, HostError> {
+        let words = self.add_atomic_column_inner::<OwnershipWord>(spec, ColumnKind::Ownership)?;
+        let bind_locks = Arc::new(ShardedLeafLocks::new());
+        let access = Arc::new(OwnershipColumnAccess {
+            words: Arc::clone(&words.storage),
+            bind_locks: Arc::clone(&bind_locks),
+        });
+        self.snapshot_ctx().register_ownership_col(access);
         Ok(OwnershipColumn {
             table_id: self.table_id(),
             words,
+            bind_locks,
         })
+    }
+
+    /// Attach an [`OwnershipColumn<K>`] (`Running` / `Parked` / `Claimed`) to
+    /// mediate [`PrivateColumn`] access for rows of this table.
+    pub fn add_ownership_column(&self) -> Result<OwnershipColumn<K>, HostError> {
+        self.add_ownership_column_inner(None)
     }
 
     /// Attach a named [`OwnershipColumn<K>`] with explicit schema metadata.
@@ -2792,17 +3482,13 @@ impl<K: ObjectKind> Table<K> {
         &self,
         spec: impl Into<ColumnSpec>,
     ) -> Result<OwnershipColumn<K>, HostError> {
-        let words = self
-            .add_atomic_column_inner::<OwnershipWord>(Some(spec.into()), ColumnKind::Ownership)?;
-        Ok(OwnershipColumn {
-            table_id: self.table_id(),
-            words,
-        })
+        self.add_ownership_column_inner(Some(spec.into()))
     }
 
     /// Attach a task-private [`PrivateColumn<K, T>`] to this table.
     pub fn add_private_column<T: Plain>(&self) -> Result<PrivateColumn<K, T>, HostError> {
-        let storage = self.add_plain_storage::<T>(None, ColumnKind::Private)?;
+        let storage =
+            self.add_plain_storage::<T>(None, ColumnKind::Private, PlainDumpPolicy::Private)?;
         Ok(PrivateColumn {
             table_id: self.table_id(),
             storage,
@@ -2815,7 +3501,11 @@ impl<K: ObjectKind> Table<K> {
         &self,
         spec: impl Into<ColumnSpec>,
     ) -> Result<PrivateColumn<K, T>, HostError> {
-        let storage = self.add_plain_storage::<T>(Some(spec.into()), ColumnKind::Private)?;
+        let storage = self.add_plain_storage::<T>(
+            Some(spec.into()),
+            ColumnKind::Private,
+            PlainDumpPolicy::Private,
+        )?;
         Ok(PrivateColumn {
             table_id: self.table_id(),
             storage,
@@ -2825,7 +3515,8 @@ impl<K: ObjectKind> Table<K> {
 
     /// Attach an immutable-after-publish [`FrozenColumn<K, T>`] to this table.
     pub fn add_frozen_column<T: Plain>(&self) -> Result<FrozenColumn<K, T>, HostError> {
-        let storage = self.add_plain_storage::<T>(None, ColumnKind::Frozen)?;
+        let storage =
+            self.add_plain_storage::<T>(None, ColumnKind::Frozen, PlainDumpPolicy::Frozen)?;
         Ok(FrozenColumn {
             table_id: self.table_id(),
             storage,
@@ -2838,7 +3529,11 @@ impl<K: ObjectKind> Table<K> {
         &self,
         spec: impl Into<ColumnSpec>,
     ) -> Result<FrozenColumn<K, T>, HostError> {
-        let storage = self.add_plain_storage::<T>(Some(spec.into()), ColumnKind::Frozen)?;
+        let storage = self.add_plain_storage::<T>(
+            Some(spec.into()),
+            ColumnKind::Frozen,
+            PlainDumpPolicy::Frozen,
+        )?;
         Ok(FrozenColumn {
             table_id: self.table_id(),
             storage,

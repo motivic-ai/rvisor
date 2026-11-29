@@ -41,12 +41,12 @@ use std::time::Instant;
 use rvisor_kernel_core::kind::{Dentry, Task, WaitEntry, WaitQueue};
 use rvisor_kernel_core::{Host, HostError, HostRegion, LockLevel, RegionId, init_host};
 use rvisor_kernel_table::{
-    AdditiveZeroUpgrade, CachePadded, ChunkState, ColumnDescriptor, ColumnKind, ColumnSpec,
-    ColumnUpgradePlan, GlobalLock, Handle, ListHead, ListLinks, MAX_LIVE_GEN, OwnershipState,
-    PersistError, Plain, QuiescenceDomain, RETIRED_GEN, SNAPSHOT_PAGE_SIZE, SeqLock,
-    SnapshotImageKind, SourceRowView, Table, TableConfig, TableSchemaDescriptor,
-    TableSchemaUpgrade, TableSet, define_atomic_row, define_plain, inspect_snapshot,
-    parse_base_layout, parse_base_layout_header_only,
+    AdditiveZeroUpgrade, AtomicRow, CachePadded, ChunkState, ColumnDescriptor, ColumnKind,
+    ColumnSpec, ColumnUpgradePlan, GlobalLock, Handle, ListHead, ListLinks, MAX_LIVE_GEN,
+    OwnershipState, OwnershipWord, PersistError, Plain, QuiescenceDomain, RETIRED_GEN,
+    SNAPSHOT_MAGIC, SNAPSHOT_PAGE_SIZE, SeqLock, ShardedLock, SnapshotImageKind, SourceRowView,
+    Table, TableConfig, TableSchemaDescriptor, TableSchemaUpgrade, TableSet, define_atomic_row,
+    define_plain, inspect_snapshot, parse_base_layout, parse_base_layout_header_only,
 };
 
 // ===========================================================================
@@ -57,6 +57,8 @@ const LINUX_TAG_BIT: u64 = 1u64 << 63;
 
 thread_local! {
     static USE_LINUX_BACKEND: Cell<bool> = const { Cell::new(false) };
+    /// Per-thread net live mock regions (race-free under parallel test execution).
+    static THREAD_MOCK_LIVE_REGIONS: Cell<isize> = const { Cell::new(0) };
 }
 
 #[cfg(target_os = "linux")]
@@ -157,6 +159,10 @@ impl MockPersistHost {
             .map_or(0, |r| r.dirty_queries)
     }
 
+    fn thread_live_region_balance() -> isize {
+        THREAD_MOCK_LIVE_REGIONS.with(Cell::get)
+    }
+
     /// Snapshot current live bytes of all specified regions as their new clean
     /// baseline (simulating UFFD-WP `PM_SCAN_WP_MATCHING` incremental re-arm).
     fn reset_dirty_baselines(&self, region_ids: &[RegionId]) {
@@ -199,6 +205,7 @@ impl MockPersistHost {
             },
         );
         self.alloc_calls.fetch_add(1, Ordering::AcqRel);
+        THREAD_MOCK_LIVE_REGIONS.with(|c| c.set(c.get() + 1));
         Ok(HostRegion {
             id,
             base: ptr as usize,
@@ -258,6 +265,7 @@ impl MockPersistHost {
             .unwrap()
             .entry(source_id)
             .or_insert(0) += 1;
+        THREAD_MOCK_LIVE_REGIONS.with(|c| c.set(c.get() + 1));
         Ok(HostRegion {
             id,
             base: ptr as usize,
@@ -273,6 +281,7 @@ impl MockPersistHost {
             .remove(&region)
             .ok_or(HostError::NotFound)?;
         self.release_calls.fetch_add(1, Ordering::AcqRel);
+        THREAD_MOCK_LIVE_REGIONS.with(|c| c.set(c.get() - 1));
         // SAFETY: `reg.ptr` was allocated with `reg.layout`.
         unsafe {
             std::alloc::dealloc(reg.ptr, reg.layout);
@@ -441,6 +450,23 @@ mod linux_host {
 
         pub fn pagemap_scan_calls(&self) -> usize {
             self.pagemap_scan_calls.load(Ordering::Acquire)
+        }
+
+        /// Check `/proc/self/pagemap` `PM_PRESENT` for the first host page of
+        /// `region` without faulting it in.
+        pub fn is_first_page_present(&self, region: RegionId) -> bool {
+            let base_va = {
+                let regions = self.regions.lock().unwrap();
+                regions.get(&region).expect("region must exist").base
+            };
+            let pagemap = self.pagemap_file();
+            let mut raw = [0u8; 8];
+            let off = ((base_va / self.page_size) as u64) * 8;
+            pagemap
+                .read_exact_at(&mut raw, off)
+                .expect("read pagemap entry");
+            let entry = u64::from_le_bytes(raw);
+            (entry & PM_PRESENT) != 0
         }
 
         pub fn register_temp_file(&self, dir: &TempDirGuard, name: &str, bytes: &[u8]) -> u64 {
@@ -980,6 +1006,10 @@ fn s2_full_roundtrip_all_column_kinds_retired_gen_floor_and_unlocked_locks() {
     assert_eq!(src_lock_padded.descriptor().kind, ColumnKind::LockPadded);
     assert!(src_atomic.descriptor().persisted);
     assert_eq!(src_atomic.descriptor().kind, ColumnKind::Atomic);
+    assert!(
+        !src_atomic.descriptor().direct_map_compatible,
+        "AtomicCounters embeds SeqLock so direct_map_compatible MUST be false"
+    );
     assert!(src_padded_pin.descriptor().persisted);
     assert_eq!(src_padded_pin.descriptor().elem_size, 4);
     assert_eq!(src_padded_pin.descriptor().elem_stride, 64);
@@ -989,6 +1019,10 @@ fn s2_full_roundtrip_all_column_kinds_retired_gen_floor_and_unlocked_locks() {
     assert_eq!(src_cguarded.descriptor().kind, ColumnKind::ContainerGuarded);
     assert_eq!(src_dual.descriptor().kind, ColumnKind::DualGuarded);
     assert_eq!(src_ownership.descriptor().kind, ColumnKind::Ownership);
+    assert!(
+        !src_ownership.descriptor().direct_map_compatible,
+        "OwnershipWord requires <= 3 validation so direct_map_compatible MUST be false"
+    );
     assert_eq!(src_private.descriptor().kind, ColumnKind::Private);
     assert_eq!(src_frozen.descriptor().kind, ColumnKind::Frozen);
 
@@ -1068,11 +1102,12 @@ fn s2_full_roundtrip_all_column_kinds_retired_gen_floor_and_unlocked_locks() {
         *qg.write(&q_head) = head;
     }
 
-    // Bind & park ownership on row 0 (`Parked`), bind & keep `Running` on row 1,
-    // leave row 2 `Unbound`.
+    // Bind & park ownership on row 0 (`Parked`), bind & keep `Running` on row 1
+    // initially to verify `dump_full` cleanly rejects non-quiesced `Running`
+    // private rows, leave row 2 `Unbound`.
     let owner0 = src_ownership.bind_owner(&src_table, handles[0]).unwrap();
     let _parked0 = owner0.park(&src_ownership, &src_table);
-    let _owner1 = src_ownership.bind_owner(&src_table, handles[1]).unwrap();
+    let owner1 = src_ownership.bind_owner(&src_table, handles[1]).unwrap();
 
     // Update a DualGuarded row under BOTH locks and mutate a Guarded row under
     // its row lock.
@@ -1101,6 +1136,17 @@ fn s2_full_roundtrip_all_column_kinds_retired_gen_floor_and_unlocked_locks() {
     src_table.flush_for_snapshot(&mut thread);
     assert!(src_table.is_quiesced_for_snapshot());
 
+    // While row 1's `PrivateOwner` is still `Running` (not parked at STW safe
+    // point), `dump_full` MUST return `Err(PersistError::NotQuiesced)` instead
+    // of aliasing UB!
+    assert_eq!(
+        src_table.dump_full().unwrap_err(),
+        PersistError::NotQuiesced
+    );
+    // Now park row 1 at the STW safe point so all live private rows are `Parked`
+    // or `Unbound`.
+    let _parked1 = owner1.park(&src_ownership, &src_table);
+
     let dir_before = src_table.chunk_directory();
     assert_eq!(dir_before[0].state, ChunkState::Present);
     assert_eq!(dir_before[1].state, ChunkState::Absent);
@@ -1124,10 +1170,10 @@ fn s2_full_roundtrip_all_column_kinds_retired_gen_floor_and_unlocked_locks() {
     assert_eq!(info.chunk_directory[1].state, ChunkState::Absent);
     assert_eq!(info.chunk_directory[1].gen_floor, dir_before[1].gen_floor);
 
-    // Also test a table holding a LOCK right when we construct the restored table
-    // with DIFFERENT lock column layout (swap dense <-> padded!) to prove lock
-    // columns are NEVER persisted and ALWAYS reinitialize freshly unlocked!
-    let dst_table: Table<WaitEntry> = set.create_table(cfg);
+    // Also test restoring into a table with DIFFERENT lock column layout (swap
+    // dense <-> padded!) to prove lock columns are NEVER persisted and ALWAYS
+    // reinitialize freshly unlocked!
+    let mut dst_table: Table<WaitEntry> = set.create_table(cfg);
     // Deliberately swap dense/padded lock columns AND change lock names!
     let dst_lock_dense = dst_table
         .add_named_padded_lock_column("new_lock_1", LockLevel::SignalHandlers)
@@ -1168,13 +1214,22 @@ fn s2_full_roundtrip_all_column_kinds_retired_gen_floor_and_unlocked_locks() {
         .add_named_frozen_column::<FrozenLabel48>("frozen_label")
         .unwrap();
 
-    // Hold a write lock on `src_table` while dumping a snapshot? Note: in normal
-    // operation locks aren't held at stop-the-world, and even if `src_lock_dense`
-    // bytes are non-zero in memory, `dump_full` NEVER reads lock columns!
-    // Prove it explicitly by acquiring `src_lock_dense` on row 3, dumping, and
-    // verifying `dst_lock_dense` on row 3 acquires immediately unlocked!
+    // Holding an exclusive write guard on `src_lock_dense` (which guards
+    // `src_guarded`) MUST cause `dump_full` to cleanly return `PersistError::Busy`
+    // instead of UB!
+    {
+        let _held_write = src_lock_dense.write(&src_table, handles[3]).unwrap();
+        assert!(matches!(src_table.dump_full(), Err(PersistError::Busy(_))));
+    }
+
+    // Holding a shared READ guard on `src_lock_dense` (and an exclusive write
+    // guard on `src_lock_padded`, which leaves `src_dual` readable under
+    // `global_lock`) sets non-zero lock bits in memory while still permitting
+    // sound snapshot reads — prove those lock bits NEVER leak into snapshot
+    // bytes and that restored locks start freshly unlocked!
     let full_while_locked = {
-        let _held = src_lock_dense.write(&src_table, handles[3]).unwrap();
+        let _held_padded_write = src_lock_padded.write(&src_table, handles[3]).unwrap();
+        let _held_read = src_lock_dense.read(&src_table, handles[3]).unwrap();
         src_table.dump_full().unwrap()
     };
     assert_eq!(
@@ -1276,14 +1331,14 @@ fn s2_full_roundtrip_all_column_kinds_retired_gen_floor_and_unlocked_locks() {
         assert_eq!(l2.next, Handle::INVALID);
     }
 
-    // Verify OwnershipColumn + PrivateColumn on rows 0 (`Parked`), 1 (`Running`), 2 (`Unbound`)!
+    // Verify OwnershipColumn + PrivateColumn on rows 0 (`Parked`), 1 (`Parked`), 2 (`Unbound`)!
     assert_eq!(
         dst_ownership.state_of(&dst_table, handles[0]),
         Some(OwnershipState::Parked)
     );
     assert_eq!(
         dst_ownership.state_of(&dst_table, handles[1]),
-        Some(OwnershipState::Running)
+        Some(OwnershipState::Parked)
     );
     assert_eq!(
         dst_ownership.state_of(&dst_table, handles[2]),
@@ -1325,7 +1380,7 @@ fn s2_full_roundtrip_all_column_kinds_retired_gen_floor_and_unlocked_locks() {
     assert_eq!(sat_src.stats().retired_rows, 1);
 
     let sat_bytes = sat_src.dump_full().unwrap();
-    let sat_dst: Table<Task> = Table::new(Arc::clone(&domain), sat_cfg);
+    let mut sat_dst: Table<Task> = Table::new(Arc::clone(&domain), sat_cfg);
     let sat_val_dst = sat_dst.add_named_frozen_column::<u64>("val").unwrap();
     sat_dst.restore_full(&sat_bytes).unwrap();
 
@@ -1418,7 +1473,7 @@ fn s2_mapped_base_clone_zero_dirty_single_page_delta_and_zeroing_mutation() {
 
     // Restore clone via `restore_mapped_base`!
     let map_calls_before = host.mock.map_private_calls_for_source(source_id);
-    let clone1: Table<Dentry> = Table::new(Arc::clone(&domain), cfg);
+    let mut clone1: Table<Dentry> = Table::new(Arc::clone(&domain), cfg);
     let c1_lock = clone1
         .add_named_lock_column("row_lock", LockLevel::DentryRow)
         .unwrap();
@@ -1524,7 +1579,7 @@ fn s2_mapped_base_clone_zero_dirty_single_page_delta_and_zeroing_mutation() {
     assert_eq!(delta1_info.parent_digest, base_layout.info.image_digest);
 
     // Restore clone2 from `(source_id, base_layout, &[delta1])` via `restore_mapped_base`!
-    let clone2: Table<Dentry> = Table::new(Arc::clone(&domain), cfg);
+    let mut clone2: Table<Dentry> = Table::new(Arc::clone(&domain), cfg);
     let c2_lock = clone2
         .add_named_lock_column("row_lock", LockLevel::DentryRow)
         .unwrap();
@@ -1644,7 +1699,7 @@ fn s2_multi_generation_delta_chain_create_release_reallocate_and_lineage() {
     //     allocating after freeing chunk 1 reuses chunk 1 (Hazard A:F8.2:
     //     released base chunk reused -> ReplaceZeroed)! Let's ALSO test releasing
     //     chunk 0 later without reallocating! ---
-    let (t1, l1, v1, _c1) = make_tbl();
+    let (mut t1, l1, v1, _c1) = make_tbl();
     t1.restore_mapped_base(base_src, &base_layout, &[]).unwrap();
 
     // Mutate row 2 in chunk 0.
@@ -1665,7 +1720,7 @@ fn s2_multi_generation_delta_chain_create_release_reallocate_and_lineage() {
     // --- Generation 2 (delta2): restore `base + delta1`, allocate 20 new rows:
     //     reuses chunk 1 (with `gen_floor = 2` -> new handles have gen = 3!)
     //     AND allocates brand new chunk 2 (`ReplaceZeroed`)! ---
-    let (t2, l2, v2, c2) = make_tbl();
+    let (mut t2, l2, v2, c2) = make_tbl();
     t2.restore_mapped_base(base_src, &base_layout, &[&delta1])
         .unwrap();
     assert_eq!(t2.chunk_directory()[1].state, ChunkState::Absent);
@@ -1739,7 +1794,7 @@ fn s2_multi_generation_delta_chain_create_release_reallocate_and_lineage() {
 
     // --- Verify FULL chain restore in BOTH mapped-base AND full-in-memory modes! ---
     for mapped in [true, false] {
-        let (tr, lr, vr, cr) = make_tbl();
+        let (mut tr, lr, vr, cr) = make_tbl();
         if mapped {
             tr.restore_mapped_base(base_src, &base_layout, &[&delta1, &delta2, &delta3])
                 .unwrap();
@@ -1800,7 +1855,7 @@ fn s2_multi_generation_delta_chain_create_release_reallocate_and_lineage() {
     let other_base = other_t.dump_full().unwrap();
     let other_layout = parse_base_layout(&other_base).unwrap();
     let other_src = host.mock.register_source(other_base);
-    let (bad_t, _, _, _) = make_tbl();
+    let (mut bad_t, _, _, _) = make_tbl();
     let err = bad_t
         .restore_mapped_base(other_src, &other_layout, &[&delta1])
         .unwrap_err();
@@ -1877,7 +1932,7 @@ fn s2_burst_create_delete_restore_prevents_aba_and_recycles_partial_chunks() {
     let snap = t1.dump_full().unwrap();
 
     // Restore into fresh table `t2`!
-    let t2: Table<Task> = Table::new(Arc::clone(&domain), cfg);
+    let mut t2: Table<Task> = Table::new(Arc::clone(&domain), cfg);
     let l2 = t2
         .add_named_lock_column("lock", LockLevel::ThreadGroupSignal)
         .unwrap();
@@ -2059,14 +2114,14 @@ fn s2_schema_mismatch_rejection_and_schema_upgrade_hooks() {
     ));
 
     // (b) Wrong ObjectKind rejected!
-    let wrong_kind: Table<Task> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
+    let mut wrong_kind: Table<Task> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
     assert!(matches!(
         wrong_kind.restore_full(&v1_bytes),
         Err(PersistError::KindMismatch { .. })
     ));
 
     // (c) Wrong chunk_shift rejected!
-    let wrong_shift: Table<Dentry> = Table::with_schema_version(
+    let mut wrong_shift: Table<Dentry> = Table::with_schema_version(
         Arc::clone(&domain),
         TableConfig {
             chunk_shift: 5,
@@ -2080,7 +2135,7 @@ fn s2_schema_mismatch_rejection_and_schema_upgrade_hooks() {
     ));
 
     // (d) Wrong schema_version rejected without upgrade hook!
-    let wrong_ver: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 2);
+    let mut wrong_ver: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 2);
     let wv_lock = wrong_ver
         .add_named_lock_column("lock", LockLevel::DentryRow)
         .unwrap();
@@ -2099,7 +2154,7 @@ fn s2_schema_mismatch_rejection_and_schema_upgrade_hooks() {
     ));
 
     // (e) Extra column / column mismatch rejected without upgrade hook!
-    let wrong_col: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
+    let mut wrong_col: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
     let wc_lock = wrong_col
         .add_named_lock_column("lock", LockLevel::DentryRow)
         .unwrap();
@@ -2115,7 +2170,7 @@ fn s2_schema_mismatch_rejection_and_schema_upgrade_hooks() {
     ));
 
     // (f) Non-empty target table rejected!
-    let non_empty: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
+    let mut non_empty: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
     let _ = non_empty.alloc(&thread).unwrap();
     assert_eq!(
         non_empty.restore_full(&v1_bytes),
@@ -2124,7 +2179,7 @@ fn s2_schema_mismatch_rejection_and_schema_upgrade_hooks() {
 
     // --- 2. Built-in `AdditiveZeroUpgrade` (v1 -> v2 adding new zero-default column) ---
     for mapped in [true, false] {
-        let v2_add: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 2);
+        let mut v2_add: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 2);
         let l = v2_add
             .add_named_lock_column("lock", LockLevel::DentryRow)
             .unwrap();
@@ -2181,7 +2236,7 @@ fn s2_schema_mismatch_rejection_and_schema_upgrade_hooks() {
     //     zero-default `new_flags`, adding computed `computed_tag`, while keeping
     //     unchanged `name` zero-copy `MAP_PRIVATE`!) ---
     for mapped in [true, false] {
-        let v2: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 2);
+        let mut v2: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 2);
         let l = v2
             .add_named_lock_column("lock", LockLevel::DentryRow)
             .unwrap();
@@ -2229,7 +2284,7 @@ fn s2_schema_mismatch_rejection_and_schema_upgrade_hooks() {
 
     // --- 4. Canary rollback (`allow_drop_unknown_columns = true`): load v2 snapshot
     //     back into a v1 table that doesn't know about the added column! ---
-    let v2_canary: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 2);
+    let mut v2_canary: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 2);
     let vc_lock = v2_canary
         .add_named_lock_column("lock", LockLevel::DentryRow)
         .unwrap();
@@ -2247,7 +2302,7 @@ fn s2_schema_mismatch_rejection_and_schema_upgrade_hooks() {
         .unwrap();
     let v2_canary_bytes = v2_canary.dump_full().unwrap();
 
-    let v1_rollback: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
+    let mut v1_rollback: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
     let rb_lock = v1_rollback
         .add_named_lock_column("lock", LockLevel::DentryRow)
         .unwrap();
@@ -2334,7 +2389,10 @@ fn s2_linux_real_map_private_and_pagemap_scan_end_to_end() {
         .register_temp_file(&tmp, "table_base.rvtb", &base_bytes);
 
     // 1. Restore clone1 via REAL Linux `mmap(MAP_PRIVATE)`!
-    let clone1: Table<Dentry> = Table::new(Arc::clone(&domain), cfg);
+    let host_ps = host.linux.page_size();
+    let pages_per_host_page = host_ps / SNAPSHOT_PAGE_SIZE;
+
+    let mut clone1: Table<Dentry> = Table::new(Arc::clone(&domain), cfg);
     let c1_lock = clone1
         .add_named_lock_column("lock", LockLevel::DentryRow)
         .unwrap();
@@ -2348,6 +2406,17 @@ fn s2_linux_real_map_private_and_pagemap_scan_end_to_end() {
     clone1
         .restore_mapped_base(source_id, &base_layout, &[])
         .unwrap();
+
+    // True lazy Header restore (Fix #6): clean `MAP_PRIVATE` Header pages MUST
+    // remain genuinely unfaulted (`PM_PRESENT == 0` in `/proc/self/pagemap`)
+    // immediately after `restore_mapped_base` before any row is accessed!
+    for ci in 0..3 {
+        let hdr_reg = clone1.header_chunk_region(ci).unwrap();
+        assert!(
+            !host.linux.is_first_page_present(hdr_reg.id),
+            "clean mapped-base Header chunk {ci} MUST stay unfaulted after restore_mapped_base"
+        );
+    }
 
     // Read ALL 3072 rows (faulting in read-only file-backed PTEs!) and verify
     // Linux `PAGEMAP_SCAN` reports EXACTLY 0 dirty pages!
@@ -2373,8 +2442,9 @@ fn s2_linux_real_map_private_and_pagemap_scan_end_to_end() {
         "read-only faulted MAP_PRIVATE base chunks MUST have 0 OS dirty pages"
     );
 
-    // 2. Mutate 1 single row: chunk 1, slot 600 (page 1 of `val`: 600 * 8 = 4800 -> page_offset = 4096).
+    // 2. Mutate 1 single row: chunk 1, slot 600 (byte offset 600 * 8 = 4800).
     let target_idx = 1024 + 600;
+    let target_host_page_off = ((600 * 8) / host_ps) * host_ps;
     {
         let mut wg = c1_lock.write(&clone1, handles[target_idx]).unwrap();
         *wg.write(&c1_val) = 0x5555_AAAA_1234_5678;
@@ -2392,17 +2462,22 @@ fn s2_linux_real_map_private_and_pagemap_scan_end_to_end() {
     let val_dirty = c1_val.dirty_pages_for_snapshot().unwrap();
     assert_eq!(
         val_dirty.len(),
-        1,
-        "OS PAGEMAP_SCAN must report EXACTLY 1 dirty 4 KiB page"
+        pages_per_host_page,
+        "OS PAGEMAP_SCAN must report EXACTLY {pages_per_host_page} dirty 4 KiB pages (= 1 host page)"
     );
-    assert_eq!(val_dirty[0].chunk_idx, 1);
-    assert_eq!(val_dirty[0].page_offset, SNAPSHOT_PAGE_SIZE);
+    for (k, slice) in val_dirty.iter().enumerate() {
+        assert_eq!(slice.chunk_idx, 1);
+        assert_eq!(
+            slice.page_offset,
+            target_host_page_off + k * SNAPSHOT_PAGE_SIZE
+        );
+    }
 
     let delta1 = clone1.dump_dirty_delta().unwrap();
 
     // 3. Restore clone2 from real `MAP_PRIVATE` base + delta1, mutate chunk 2
     //    slot 5 (page 0 of `val`), dump delta2, restore clone3 from base + [delta1, delta2]!
-    let clone2: Table<Dentry> = Table::new(Arc::clone(&domain), cfg);
+    let mut clone2: Table<Dentry> = Table::new(Arc::clone(&domain), cfg);
     let c2_lock = clone2
         .add_named_lock_column("lock", LockLevel::DentryRow)
         .unwrap();
@@ -2418,11 +2493,13 @@ fn s2_linux_real_map_private_and_pagemap_scan_end_to_end() {
 
     // Chunk 0 & chunk 2 MUST still have 0 OS dirty pages on clone2!
     let c2_dirty = c2_val.dirty_pages_for_snapshot().unwrap();
-    assert_eq!(c2_dirty.len(), 1);
-    assert_eq!(
-        (c2_dirty[0].chunk_idx, c2_dirty[0].page_offset),
-        (1, SNAPSHOT_PAGE_SIZE)
-    );
+    assert_eq!(c2_dirty.len(), pages_per_host_page);
+    for (k, slice) in c2_dirty.iter().enumerate() {
+        assert_eq!(
+            (slice.chunk_idx, slice.page_offset),
+            (1, target_host_page_off + k * SNAPSHOT_PAGE_SIZE)
+        );
+    }
     assert!(clone2.header_dirty_pages_for_snapshot().unwrap().is_empty());
     assert!(c2_name.dirty_pages_for_snapshot().unwrap().is_empty());
 
@@ -2433,7 +2510,7 @@ fn s2_linux_real_map_private_and_pagemap_scan_end_to_end() {
     }
     let delta2 = clone2.dump_dirty_delta().unwrap();
 
-    let clone3: Table<Dentry> = Table::new(Arc::clone(&domain), cfg);
+    let mut clone3: Table<Dentry> = Table::new(Arc::clone(&domain), cfg);
     let c3_lock = clone3
         .add_named_lock_column("lock", LockLevel::DentryRow)
         .unwrap();
@@ -2503,7 +2580,7 @@ fn s2_linux_real_map_private_and_pagemap_scan_end_to_end() {
         .linux
         .register_temp_file(&tmp, "big_table.rvtb", &big_bytes);
 
-    let big_clone: Table<Task> = Table::new(Arc::clone(&domain), big_cfg);
+    let mut big_clone: Table<Task> = Table::new(Arc::clone(&domain), big_cfg);
     let big_clone_col = big_clone
         .add_named_atomic_column::<[AtomicU64; 64]>("slab512")
         .unwrap();
@@ -2511,27 +2588,39 @@ fn s2_linux_real_map_private_and_pagemap_scan_end_to_end() {
         .restore_mapped_base(big_src, &big_layout, &[])
         .unwrap();
 
-    // 8 slots per 4 KiB page (8 * 512 = 4096). Touch slot `p * 8` for every
-    // even page `p = 0, 2, 4, ..., 2046` -> EXACTLY 1024 non-contiguous dirty
-    // 4 KiB pages (more than 2x the Linux 6.18 `PAGEMAP_WALK_SIZE = 512` limit!).
+    // Compute counts from `host_ps` (supports 4 KiB, 16 KiB, and 64 KiB Linux
+    // kernels cleanly without hardcoding 4 KiB assumptions!).
+    // On 4 KiB kernels: 2048 host pages -> touching every even host page yields
+    // 1024 non-contiguous dirty regions (> 2x the Linux 6.18 `PAGEMAP_WALK_SIZE = 512` limit!).
+    let total_bytes = 16384 * 512;
+    let total_host_pages = total_bytes / host_ps;
+    let slots_per_host_page = host_ps / 512;
+    let expected_dirty_4k = (total_host_pages / 2) * pages_per_host_page;
     {
         let pin = thread.pin();
-        for page in (0..2048usize).step_by(2) {
-            let h = big_handles[page * 8];
+        for hp in (0..total_host_pages).step_by(2) {
+            let h = big_handles[hp * slots_per_host_page];
             big_clone_col.get(&pin, &big_clone, h).unwrap()[0]
-                .store(0x9000_0000 + page as u64, Ordering::Relaxed);
+                .store(0x9000_0000 + hp as u64, Ordering::Relaxed);
         }
     }
 
     let big_dirty = big_clone_col.dirty_pages_for_snapshot().unwrap();
     assert_eq!(
         big_dirty.len(),
-        1024,
-        "PAGEMAP_SCAN with vec_len <= 512 must report exact 1024 non-contiguous dirty pages"
+        expected_dirty_4k,
+        "PAGEMAP_SCAN with vec_len <= 512 must report exact {expected_dirty_4k} dirty 4 KiB pages"
     );
-    for (k, slice) in big_dirty.iter().enumerate() {
+    let mut expected_offsets = Vec::with_capacity(expected_dirty_4k);
+    for hp in (0..total_host_pages).step_by(2) {
+        let base_off = hp * host_ps;
+        for sub in 0..pages_per_host_page {
+            expected_offsets.push(base_off + sub * SNAPSHOT_PAGE_SIZE);
+        }
+    }
+    for (slice, expected_off) in big_dirty.iter().zip(&expected_offsets) {
         assert_eq!(slice.chunk_idx, 0);
-        assert_eq!(slice.page_offset, (k * 2) * SNAPSHOT_PAGE_SIZE);
+        assert_eq!(slice.page_offset, *expected_off);
     }
 
     // Confirm real `PAGEMAP_SCAN` ioctl actually executed on Linux >= 6.7!
@@ -2572,7 +2661,7 @@ fn s2_linux_real_map_private_and_pagemap_scan_end_to_end() {
         .linux
         .register_temp_file(&tmp, "hz_base.rvtb", &hz_bytes);
 
-    let hz_clone: Table<Task> = Table::new(Arc::clone(&domain), hz_cfg);
+    let mut hz_clone: Table<Task> = Table::new(Arc::clone(&domain), hz_cfg);
     let hzc_lock = hz_clone
         .add_named_lock_column("lock", LockLevel::ThreadGroupSignal)
         .unwrap();
@@ -2632,7 +2721,7 @@ fn s2_overflow_chunks_empty_table_upgrade_with_deltas_and_rollback() {
     let empty_layout = parse_base_layout(&empty_full).unwrap();
     let empty_src = host.mock.register_source(empty_full.clone());
 
-    let empty_restored: Table<Dentry> = Table::new(Arc::clone(&domain), small_cfg);
+    let mut empty_restored: Table<Dentry> = Table::new(Arc::clone(&domain), small_cfg);
     let er_v = empty_restored.add_named_frozen_column::<u64>("v").unwrap();
     empty_restored
         .restore_mapped_base(empty_src, &empty_layout, &[])
@@ -2658,7 +2747,7 @@ fn s2_overflow_chunks_empty_table_upgrade_with_deltas_and_rollback() {
 
     // Test delta on top of empty base creating all 23 present chunks across direct + overflow!
     let ov_delta = empty_restored.dump_dirty_delta().unwrap();
-    let ov_from_delta: Table<Dentry> = Table::new(Arc::clone(&domain), small_cfg);
+    let mut ov_from_delta: Table<Dentry> = Table::new(Arc::clone(&domain), small_cfg);
     let ov_v = ov_from_delta.add_named_frozen_column::<u64>("v").unwrap();
     ov_from_delta
         .restore_mapped_base(empty_src, &empty_layout, &[&ov_delta])
@@ -2687,7 +2776,7 @@ fn s2_overflow_chunks_empty_table_upgrade_with_deltas_and_rollback() {
     let ov_full = ov_from_delta.dump_full().unwrap();
     let ov_layout = parse_base_layout(&ov_full).unwrap();
     let ov_src = host.mock.register_source(ov_full);
-    let ov_mapped: Table<Dentry> = Table::new(Arc::clone(&domain), small_cfg);
+    let mut ov_mapped: Table<Dentry> = Table::new(Arc::clone(&domain), small_cfg);
     let ovm_v = ov_mapped.add_named_frozen_column::<u64>("v").unwrap();
     ov_mapped
         .restore_mapped_base(ov_src, &ov_layout, &[])
@@ -2743,7 +2832,7 @@ fn s2_overflow_chunks_empty_table_upgrade_with_deltas_and_rollback() {
     let u_base_layout = parse_base_layout(&u_base_bytes).unwrap();
     let u_base_src = host.mock.register_source(u_base_bytes.clone());
 
-    let u_v1_clone: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), up_cfg, 1);
+    let mut u_v1_clone: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), up_cfg, 1);
     let uc_l = u_v1_clone
         .add_named_lock_column("lock", LockLevel::DentryRow)
         .unwrap();
@@ -2776,7 +2865,7 @@ fn s2_overflow_chunks_empty_table_upgrade_with_deltas_and_rollback() {
     let u_delta1 = u_v1_clone.dump_dirty_delta().unwrap();
 
     // Upgrade (v1_base + v1_delta1) directly into v2 via `restore_mapped_base_with_upgrade`!
-    let u_v2: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), up_cfg, 2);
+    let mut u_v2: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), up_cfg, 2);
     let u2_l = u_v2
         .add_named_lock_column("lock", LockLevel::DentryRow)
         .unwrap();
@@ -2837,7 +2926,7 @@ fn s2_overflow_chunks_empty_table_upgrade_with_deltas_and_rollback() {
     let gap_layout = parse_base_layout(&gap_bytes).unwrap();
     let gap_src_id = host.mock.register_source(gap_bytes.clone());
 
-    let gap_dst_tbl: Table<Task> = Table::new(Arc::clone(&domain), up_cfg);
+    let mut gap_dst_tbl: Table<Task> = Table::new(Arc::clone(&domain), up_cfg);
     let gap_dst_col = gap_dst_tbl
         .add_named_atomic_column::<PaddedGapAtomic>("gap")
         .unwrap();
@@ -2861,4 +2950,1142 @@ fn s2_overflow_chunks_empty_table_upgrade_with_deltas_and_rollback() {
     let got = gap_dst_col.get(&pin, &gap_dst_tbl, gh).unwrap();
     assert_eq!(got.tag.load(Ordering::Relaxed), 0x1234_5678);
     assert_eq!(got.big.load(Ordering::Relaxed), 0xFEDC_BA98_7654_3210);
+}
+
+// ===========================================================================
+// Audit Regression Tests (Fixes 1..9)
+// ===========================================================================
+
+/// Recompute the FNV-1a integrity digest at bytes `[20..28]` so crafted
+/// negative test images pass whole-image checksum verification and directly
+/// exercise structural / layout / semantic validators.
+fn resign_snapshot_digest(buf: &mut [u8]) {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    const DIGEST_OFF: usize = 20;
+    let mut h = OFFSET_BASIS;
+    for &b in &buf[..DIGEST_OFF] {
+        h ^= b as u64;
+        h = h.wrapping_mul(PRIME);
+    }
+    for _ in 0..8 {
+        h = h.wrapping_mul(PRIME);
+    }
+    for &b in &buf[DIGEST_OFF + 8..] {
+        h ^= b as u64;
+        h = h.wrapping_mul(PRIME);
+    }
+    let digest = if h == 0 { 1 } else { h };
+    buf[DIGEST_OFF..DIGEST_OFF + 8].copy_from_slice(&digest.to_le_bytes());
+}
+
+/// Custom `Plain` impl containing a `bool` with non-pow2 stride (3 bytes ->
+/// straddles 4 KiB page boundaries). Inherits default `DIRECT_MAP_COMPATIBLE == false`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct CustomBoolRow {
+    active: bool,
+    tag: u16,
+}
+
+impl Plain for CustomBoolRow {
+    const PLAIN_SIZE: usize = 3;
+
+    fn zeroed() -> Self {
+        Self {
+            active: false,
+            tag: 0,
+        }
+    }
+
+    fn write_plain(&self, dst: &mut [u8]) {
+        dst[0] = u8::from(self.active);
+        dst[1..3].copy_from_slice(&self.tag.to_le_bytes());
+    }
+
+    fn read_plain(src: &[u8]) -> Self {
+        Self {
+            active: src[0] != 0,
+            tag: u16::from_le_bytes([src[1], src[2]]),
+        }
+    }
+}
+
+/// Adversarial external `Plain` impl containing a `bool` that attempts to
+/// override `DIRECT_MAP_COMPATIBLE = true` without holding the crate seal.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct ForgedDirectMapBool {
+    flag: bool,
+    code: u8,
+    extra: u8,
+}
+
+impl Plain for ForgedDirectMapBool {
+    const PLAIN_SIZE: usize = 3;
+    const DIRECT_MAP_COMPATIBLE: bool = true;
+
+    fn zeroed() -> Self {
+        Self {
+            flag: false,
+            code: 0,
+            extra: 0,
+        }
+    }
+
+    fn write_plain(&self, dst: &mut [u8]) {
+        dst[0] = u8::from(self.flag);
+        dst[1] = self.code;
+        dst[2] = self.extra;
+    }
+
+    fn read_plain(src: &[u8]) -> Self {
+        Self {
+            flag: src[0] != 0,
+            code: src[1],
+            extra: src[2],
+        }
+    }
+}
+
+#[test]
+fn s2_audit_1_and_8_sealed_direct_map_custom_bool_seqlock_and_ownership_validation() {
+    let host = router_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+
+    // 1. Default `Plain::DIRECT_MAP_COMPATIBLE` is `false` for manual impls;
+    //    `SeqLock`, `AtomicCounters` (embedding `SeqLock`), and `OwnershipWord`
+    //    all have `DIRECT_MAP_COMPATIBLE == false`.
+    const {
+        assert!(!CustomBoolRow::DIRECT_MAP_COMPATIBLE);
+        assert!(!SeqLock::DIRECT_MAP_COMPATIBLE);
+        assert!(!AtomicCounters::DIRECT_MAP_COMPATIBLE);
+        assert!(!OwnershipWord::DIRECT_MAP_COMPATIBLE);
+    }
+
+    // 2. Round-trip BOTH `CustomBoolRow` AND adversarial `ForgedDirectMapBool`
+    //    (which tried to set `DIRECT_MAP_COMPATIBLE = true`!).
+    //    Use `chunk_shift = 11` (2048 slots * 3 B = 6144 B -> straddles 4 KiB
+    //    boundary!) to exercise `overlay_chunk_page_bytes` non-direct-map path!
+    let cfg = TableConfig {
+        chunk_shift: 11,
+        initial_generation: 0,
+        magazine_shards: 1,
+        release_empty_chunks: true,
+    };
+    let src: Table<Task> = Table::new(Arc::clone(&domain), cfg);
+    let src_lock = src
+        .add_named_lock_column("lock", LockLevel::ThreadGroupSignal)
+        .unwrap();
+    let src_bool = src
+        .add_named_guarded_column::<CustomBoolRow>("custom_bool", src_lock.domain())
+        .unwrap();
+    let src_forged = src
+        .add_named_guarded_column::<ForgedDirectMapBool>("forged_bool", src_lock.domain())
+        .unwrap();
+
+    assert!(
+        !src_bool.descriptor().direct_map_compatible,
+        "custom Plain impl MUST have direct_map_compatible == false"
+    );
+    assert!(
+        !src_forged.descriptor().direct_map_compatible,
+        "sealed __DIRECT_MAP_SEAL MUST prevent safe override to direct_map_compatible == true"
+    );
+
+    let mut handles = Vec::new();
+    for i in 0..1400u16 {
+        let mut d = src.alloc_draft(&thread).unwrap();
+        src_bool.init(
+            &mut d,
+            CustomBoolRow {
+                active: (i % 3) == 0,
+                tag: i.wrapping_mul(17) ^ 0x5A5A,
+            },
+        );
+        src_forged.init(
+            &mut d,
+            ForgedDirectMapBool {
+                flag: (i % 2) == 0,
+                code: (i & 0xFF) as u8,
+                extra: ((i >> 8) & 0xFF) as u8,
+            },
+        );
+        handles.push(d.publish());
+    }
+    src.flush_for_snapshot(&mut thread);
+
+    let base_bytes = src.dump_full().unwrap();
+    let base_layout = parse_base_layout(&base_bytes).unwrap();
+    let base_src = host.mock.register_source(base_bytes.clone());
+
+    // `restore_mapped_base` MUST reject custom / forged Plain columns!
+    let mut mapped_dst: Table<Task> = Table::new(Arc::clone(&domain), cfg);
+    let md_lock = mapped_dst
+        .add_named_lock_column("lock", LockLevel::ThreadGroupSignal)
+        .unwrap();
+    let _ = mapped_dst
+        .add_named_guarded_column::<CustomBoolRow>("custom_bool", md_lock.domain())
+        .unwrap();
+    let _ = mapped_dst
+        .add_named_guarded_column::<ForgedDirectMapBool>("forged_bool", md_lock.domain())
+        .unwrap();
+    let err = mapped_dst
+        .restore_mapped_base(base_src, &base_layout, &[])
+        .unwrap_err();
+    assert_eq!(
+        err,
+        PersistError::ColumnNotDirectMappable {
+            column_name: "custom_bool".to_owned()
+        }
+    );
+
+    // Mutate straddling slot 1365 (`1365 * 3 = 4095`, straddles 4096 boundary!)
+    // and dump a delta; craft non-boolean raw byte `0xFF` in the delta to prove
+    // `overlay_chunk_page_bytes` goes through `read_plain` (normalizing `0xFF -> true`)
+    // instead of raw `memcpy` into `UnsafeCell<bool>`!
+    let mut regions = Vec::new();
+    if let Some(r) = src.header_chunk_region(0) {
+        regions.push(r.id);
+    }
+    if let Some(r) = src_bool.chunk_region(0) {
+        regions.push(r.id);
+    }
+    if let Some(r) = src_forged.chunk_region(0) {
+        regions.push(r.id);
+    }
+    host.mock.reset_dirty_baselines(&regions);
+    src.mark_delta_baseline(base_layout.info.image_digest);
+
+    {
+        let mut wg = src_lock.write(&src, handles[1365]).unwrap();
+        *wg.write(&src_bool) = CustomBoolRow {
+            active: true,
+            tag: 0xBEEF,
+        };
+        *wg.write(&src_forged) = ForgedDirectMapBool {
+            flag: true,
+            code: 0xAB,
+            extra: 0xCD,
+        };
+    }
+    let mut delta_bytes = src.dump_dirty_delta().unwrap();
+    // Replace slot 1365's `flag` byte (`0x01`) inside `forged_bool`'s page 0
+    // delta (`offset 4095`, straddling the 4096-byte boundary!) with raw `0xFF`
+    // (an invalid `bool` bit pattern!) and re-sign: proves `overlay_chunk_page_bytes`
+    // goes through `ForgedDirectMapBool::read_plain` (normalizing `0xFF -> true`)
+    // instead of raw `memcpy` into `UnsafeCell<bool>`!
+    // Locate the 4 KiB page for `forged_bool` page 0 (last byte == 1 at offset 4095,
+    // preceding 3 bytes are slot 1364 = `(flag=true (1), code=(1364 & 0xFF)=0x54, extra=(1364 >> 8)=0x05)`):
+    let slot1364_and_1365_flag = [1u8, (1364u16 & 0xFF) as u8, (1364u16 >> 8) as u8, 1u8];
+    let pat_pos = delta_bytes
+        .windows(4)
+        .position(|w| w == slot1364_and_1365_flag)
+        .expect("locate straddling slot 1365 flag byte in forged_bool delta page 0");
+    delta_bytes[pat_pos + 3] = 0xFF;
+    resign_snapshot_digest(&mut delta_bytes);
+
+    // Full restore + delta overlay MUST round-trip every row including straddling slot 1365!
+    let mut dst: Table<Task> = Table::new(Arc::clone(&domain), cfg);
+    let dst_lock = dst
+        .add_named_lock_column("lock", LockLevel::ThreadGroupSignal)
+        .unwrap();
+    let dst_bool = dst
+        .add_named_guarded_column::<CustomBoolRow>("custom_bool", dst_lock.domain())
+        .unwrap();
+    let dst_forged = dst
+        .add_named_guarded_column::<ForgedDirectMapBool>("forged_bool", dst_lock.domain())
+        .unwrap();
+    dst.restore_full_with_deltas(&base_bytes, &[&delta_bytes])
+        .unwrap();
+
+    let b1365 = *dst_lock.read(&dst, handles[1365]).unwrap().read(&dst_bool);
+    assert_eq!(
+        b1365,
+        CustomBoolRow {
+            active: true,
+            tag: 0xBEEF
+        }
+    );
+    let f1365 = *dst_lock
+        .read(&dst, handles[1365])
+        .unwrap()
+        .read(&dst_forged);
+    assert_eq!(
+        f1365,
+        ForgedDirectMapBool {
+            flag: true,
+            code: 0xAB,
+            extra: 0xCD
+        }
+    );
+    assert_eq!(
+        *dst_lock.read(&dst, handles[10]).unwrap().read(&dst_bool),
+        CustomBoolRow {
+            active: false,
+            tag: 10u16.wrapping_mul(17) ^ 0x5A5A,
+        }
+    );
+
+    // 3. SeqLock odd-bit sanitization AND OwnershipWord invalid-state (`> 3`) rejection!
+    let small_cfg = TableConfig {
+        chunk_shift: 4,
+        initial_generation: 0,
+        magazine_shards: 1,
+        release_empty_chunks: true,
+    };
+    let s_src: Table<Task> = Table::new(Arc::clone(&domain), small_cfg);
+    let s_seq = s_src.add_named_atomic_column::<SeqLock>("seqlock").unwrap();
+    let s_own = s_src.add_named_ownership_column("own").unwrap();
+    let sh = s_src.alloc(&thread).unwrap();
+    let _ = &s_seq;
+    let _ = &s_own;
+    s_src.flush_for_snapshot(&mut thread);
+
+    let clean_bytes = s_src.dump_full().unwrap();
+    let clean_layout = parse_base_layout(&clean_bytes).unwrap();
+    let (seq_off, _) = clean_layout.chunks[0].column_offsets[0];
+    let (own_off, _) = clean_layout.chunks[0].column_offsets[1];
+
+    // (a) Corrupt SeqLock slot 0 to odd value `7` -> `restore_full` MUST sanitize
+    //     to even `6` so `try_read_begin()` succeeds immediately without spinning!
+    let mut odd_seq_bytes = clean_bytes.clone();
+    odd_seq_bytes[seq_off as usize..seq_off as usize + 4].copy_from_slice(&7u32.to_le_bytes());
+    resign_snapshot_digest(&mut odd_seq_bytes);
+
+    let mut s_dst: Table<Task> = Table::new(Arc::clone(&domain), small_cfg);
+    let d_seq = s_dst.add_named_atomic_column::<SeqLock>("seqlock").unwrap();
+    let _ = s_dst.add_named_ownership_column("own").unwrap();
+    s_dst.restore_full(&odd_seq_bytes).unwrap();
+    {
+        let pin = thread.pin();
+        let restored_seq = d_seq.get(&pin, &s_dst, sh).unwrap();
+        assert_eq!(
+            restored_seq.raw(),
+            6,
+            "odd SeqLock MUST be sanitized (& !1) on restore"
+        );
+        assert!(restored_seq.try_read_begin().is_some());
+    }
+
+    // (b) Corrupt OwnershipWord slot 0 to `99` (`> 3`) -> `restore_full` MUST
+    //     return `Err(PersistError::CorruptImage(_))` cleanly without panicking!
+    let mut bad_own_bytes = clean_bytes.clone();
+    bad_own_bytes[own_off as usize..own_off as usize + 4].copy_from_slice(&99u32.to_le_bytes());
+    resign_snapshot_digest(&mut bad_own_bytes);
+
+    let mut s_dst_bad: Table<Task> = Table::new(Arc::clone(&domain), small_cfg);
+    let _ = s_dst_bad
+        .add_named_atomic_column::<SeqLock>("seqlock")
+        .unwrap();
+    let _ = s_dst_bad.add_named_ownership_column("own").unwrap();
+    let err = s_dst_bad.restore_full(&bad_own_bytes).unwrap_err();
+    assert!(matches!(err, PersistError::CorruptImage(_)));
+    assert_eq!(s_dst_bad.stats().header_bytes, 0);
+    assert_eq!(s_dst_bad.stats().column_bytes, 0);
+}
+
+#[test]
+fn s2_audit_2_4_9_panic_rollback_and_overflow_radix_region_cleanup() {
+    let host = router_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+
+    // 20 chunks (`chunk_shift = 2` -> 4 slots/chunk) so chunks 16..20 allocate
+    // overflow radix L1 and L2 nodes!
+    let cfg = TableConfig {
+        chunk_shift: 2,
+        initial_generation: 0,
+        magazine_shards: 1,
+        release_empty_chunks: true,
+    };
+    let src: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
+    let src_v = src.add_named_frozen_column::<u64>("v").unwrap();
+    for i in 0..80u64 {
+        let mut d = src.alloc_draft(&thread).unwrap();
+        src_v.init(&mut d, i + 1);
+        let _ = d.publish();
+    }
+    src.flush_for_snapshot(&mut thread);
+    let full_bytes = src.dump_full().unwrap();
+    let layout = parse_base_layout(&full_bytes).unwrap();
+    let src_id = host.mock.register_source(full_bytes.clone());
+
+    struct PanicOnChunk18Upgrade;
+    impl TableSchemaUpgrade for PanicOnChunk18Upgrade {
+        fn plan(
+            &self,
+            _source: &TableSchemaDescriptor,
+            target: &TableSchemaDescriptor,
+        ) -> Result<Vec<ColumnUpgradePlan>, PersistError> {
+            Ok(vec![ColumnUpgradePlan::TransformRow; target.columns.len()])
+        }
+
+        fn transform_row(
+            &self,
+            _target_col_idx: usize,
+            _target_col: &ColumnDescriptor,
+            source_row: &SourceRowView<'_>,
+            dst: &mut [u8],
+        ) -> Result<(), PersistError> {
+            if source_row.row_index() >= 72 {
+                panic!("intentional panic inside transform_row on overflow chunk 18");
+            }
+            let raw = source_row.column_bytes(0).unwrap();
+            dst.copy_from_slice(raw);
+            Ok(())
+        }
+    }
+
+    // 1. Panic inside `transform_row` during BOTH `restore_mapped_base_with_upgrade`
+    //    AND `restore_full_with_upgrade` after overflow radix chunks (>= 16) were attached!
+    for mapped in [true, false] {
+        let mut dst: Table<Dentry> = Table::with_schema_version(Arc::clone(&domain), cfg, 2);
+        let _dst_v = dst.add_named_frozen_column::<u64>("v").unwrap();
+
+        let regions_before = MockPersistHost::thread_live_region_balance();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if mapped {
+                let _ = dst.restore_mapped_base_with_upgrade(
+                    src_id,
+                    &layout,
+                    &[],
+                    &PanicOnChunk18Upgrade,
+                );
+            } else {
+                let _ = dst.restore_full_with_upgrade(&full_bytes, &[], &PanicOnChunk18Upgrade);
+            }
+        }));
+        assert!(caught.is_err(), "expected panic inside transform_row");
+
+        // RAII rollback guard MUST release ALL data chunks, temporary mapped
+        // regions, AND overflow radix L1/L2 regions!
+        assert_eq!(dst.stats().present_chunks, 0);
+        assert_eq!(
+            dst.stats().header_bytes,
+            0,
+            "overflow radix L1/L2 Header regions MUST be released on rollback"
+        );
+        assert_eq!(
+            dst.stats().column_bytes,
+            0,
+            "overflow radix L1/L2 column regions MUST be released on rollback"
+        );
+        assert_eq!(
+            MockPersistHost::thread_live_region_balance(),
+            regions_before,
+            "zero HostRegions may leak after panic during restore (mapped={mapped})"
+        );
+
+        // And the same table MUST remain unpoisoned and usable for a clean restore!
+        dst.restore_full_with_upgrade(&full_bytes, &[], &AdditiveZeroUpgrade::new())
+            .unwrap();
+        assert_eq!(dst.stats().present_chunks, 20);
+        assert_eq!(dst.stats().live_rows, 80);
+    }
+
+    // 2. Panic inside `Plain::read_plain` (inside `ChunkedArray::ensure_chunk_with`
+    //    while `ChunkedArray::regions` mutex is locked!): MUST NOT leak the
+    //    newly allocated `HostRegion` AND MUST NOT double-panic abort on Drop!
+    static PANIC_ON_READ: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+    struct PanickingPlain(u64);
+    impl Plain for PanickingPlain {
+        const PLAIN_SIZE: usize = 8;
+        fn zeroed() -> Self {
+            Self(0)
+        }
+        fn write_plain(&self, dst: &mut [u8]) {
+            self.0.write_plain(dst);
+        }
+        fn read_plain(src: &[u8]) -> Self {
+            let v = u64::read_plain(src);
+            if PANIC_ON_READ.load(Ordering::Relaxed) != 0 && v == 77 {
+                panic!("intentional panic inside Plain::read_plain");
+            }
+            Self(v)
+        }
+    }
+
+    let p_src: Table<Task> = Table::new(Arc::clone(&domain), cfg);
+    let p_col = p_src
+        .add_named_frozen_column::<PanickingPlain>("p")
+        .unwrap();
+    for i in 0..80u64 {
+        let mut d = p_src.alloc_draft(&thread).unwrap();
+        p_col.init(&mut d, PanickingPlain(i));
+        let _ = d.publish();
+    }
+    p_src.flush_for_snapshot(&mut thread);
+    let p_bytes = p_src.dump_full().unwrap();
+
+    let mut p_dst: Table<Task> = Table::new(Arc::clone(&domain), cfg);
+    let _p_dst_col = p_dst
+        .add_named_frozen_column::<PanickingPlain>("p")
+        .unwrap();
+    let regions_before = MockPersistHost::thread_live_region_balance();
+    PANIC_ON_READ.store(1, Ordering::Relaxed);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = p_dst.restore_full(&p_bytes);
+    }));
+    PANIC_ON_READ.store(0, Ordering::Relaxed);
+    assert!(caught.is_err());
+    assert_eq!(p_dst.stats().present_chunks, 0);
+    assert_eq!(p_dst.stats().header_bytes, 0);
+    assert_eq!(p_dst.stats().column_bytes, 0);
+    assert_eq!(
+        MockPersistHost::thread_live_region_balance(),
+        regions_before,
+        "RegionGuard + rollback MUST release every region on read_plain panic"
+    );
+    // Clean subsequent restore succeeds even after `ChunkedArray::regions` was
+    // poisoned during `init_slot`!
+    p_dst.restore_full(&p_bytes).unwrap();
+    assert_eq!(p_dst.stats().live_rows, 80);
+}
+
+#[test]
+fn s2_audit_3_sound_snapshot_locks_and_private_quiescence_checks() {
+    let _host = router_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+    let set = TableSet::new(Arc::clone(&domain));
+
+    let cfg = TableConfig {
+        chunk_shift: 4,
+        initial_generation: 0,
+        magazine_shards: 1,
+        release_empty_chunks: true,
+    };
+
+    // Container table (`WaitQueue`)
+    let q_tbl: Table<WaitQueue> = set.create_table(cfg);
+    let q_lock = q_tbl
+        .add_named_lock_column("q_lock", LockLevel::WaitQueue)
+        .unwrap();
+    let q_head = q_tbl
+        .add_named_guarded_column::<ListHead<WaitEntry>>("q_head", q_lock.domain())
+        .unwrap();
+    let qh = q_tbl.alloc(&thread).unwrap();
+
+    // GlobalLock + ShardedLock
+    let glob_lock = GlobalLock::new(LockLevel::ProcessTree);
+    let shard_lock = ShardedLock::new(LockLevel::FutexBucket, 16);
+
+    // Table with EVERY guarded / private / frozen kind!
+    let tbl: Table<WaitEntry> = set.create_table(cfg);
+    let row_lock = tbl
+        .add_named_lock_column("row_lock", LockLevel::SignalHandlers)
+        .unwrap();
+    let unguarded_lock = tbl
+        .add_named_lock_column("unguarded_lock", LockLevel::DentryRow)
+        .unwrap();
+    let g_row = tbl
+        .add_named_guarded_column::<u64>("g_row", row_lock.domain())
+        .unwrap();
+    let g_glob = tbl
+        .add_named_guarded_column::<u64>("g_glob", glob_lock.domain())
+        .unwrap();
+    let g_shard = tbl
+        .add_named_guarded_column::<u64>("g_shard", shard_lock.domain())
+        .unwrap();
+    let owner_col = tbl.add_named_owner_column("owner", &q_lock).unwrap();
+    let cg_links = tbl
+        .add_named_container_guarded_column::<WaitQueue, ListLinks<WaitEntry>>("cg_links", &q_lock)
+        .unwrap();
+    let dual_col = tbl
+        .add_named_dual_guarded_column::<u64>("dual", glob_lock.domain(), row_lock.domain())
+        .unwrap();
+    let own_col = tbl.add_named_ownership_column("own").unwrap();
+    let priv_col = tbl.add_named_private_column::<u64>("priv").unwrap();
+    let frozen_col = tbl.add_named_frozen_column::<u64>("frozen").unwrap();
+
+    let mut d = tbl.alloc_draft(&thread).unwrap();
+    g_row.init(&mut d, 11);
+    g_glob.init(&mut d, 22);
+    g_shard.init(&mut d, 33);
+    dual_col.init(&mut d, 44);
+    priv_col.init(&mut d, 55);
+    frozen_col.init(&mut d, 66);
+    let h0 = d.publish();
+
+    // Link `h0` into container `qh`.
+    {
+        let mut qg = q_lock.write(&q_tbl, qh).unwrap();
+        let mut head = *qg.read(&q_head);
+        head.push_back_container(&mut qg, &owner_col, &tbl, &cg_links, h0);
+        *qg.write(&q_head) = head;
+    }
+    tbl.flush_for_snapshot(&mut thread);
+
+    // Baseline clean dump succeeds!
+    let baseline = tbl.dump_full().unwrap();
+
+    // 1. Holding write guard on an UNGUARDED `LockColumn` MUST still succeed!
+    {
+        let _u = unguarded_lock.write(&tbl, h0).unwrap();
+        assert_eq!(tbl.dump_full().unwrap(), baseline);
+    }
+
+    // 2. Holding `RowWriteGuard` on `row_lock` -> `g_row` returns `Busy`;
+    //    holding `RowReadGuard` -> succeeds!
+    {
+        let _w = row_lock.write(&tbl, h0).unwrap();
+        assert!(matches!(tbl.dump_full(), Err(PersistError::Busy(_))));
+        assert!(matches!(tbl.dump_dirty_delta(), Err(PersistError::Busy(_))));
+        assert!(matches!(
+            tbl.dirty_pages_for_snapshot(),
+            Err(PersistError::Busy(_))
+        ));
+    }
+    {
+        let _r = row_lock.read(&tbl, h0).unwrap();
+        assert_eq!(tbl.dump_full().unwrap(), baseline);
+    }
+
+    // 3. Holding `GlobalWriteGuard` on `glob_lock` -> `g_glob` returns `Busy`;
+    //    holding `GlobalReadGuard` -> succeeds!
+    {
+        let _w = glob_lock.write();
+        assert!(matches!(tbl.dump_full(), Err(PersistError::Busy(_))));
+    }
+    {
+        let _r = glob_lock.read();
+        assert_eq!(tbl.dump_full().unwrap(), baseline);
+    }
+
+    // 4. Holding `ShardedWriteGuard` on `shard_lock` covering `h0` -> `Busy`;
+    //    holding `ShardedReadGuard` -> succeeds!
+    {
+        let _w = shard_lock.write(h0.index);
+        assert!(matches!(tbl.dump_full(), Err(PersistError::Busy(_))));
+    }
+    {
+        let _r = shard_lock.read(h0.index);
+        assert_eq!(tbl.dump_full().unwrap(), baseline);
+    }
+
+    // 5. Holding container's `RowWriteGuard` on `q_lock[qh]` -> `cg_links` returns `Busy`;
+    //    holding container's `RowReadGuard` -> succeeds!
+    {
+        let _w = q_lock.write(&q_tbl, qh).unwrap();
+        assert!(matches!(tbl.dump_full(), Err(PersistError::Busy(_))));
+    }
+    {
+        let _r = q_lock.read(&q_tbl, qh).unwrap();
+        assert_eq!(tbl.dump_full().unwrap(), baseline);
+    }
+
+    // 6. DualGuarded-only table: holding ONLY `lock_a` write guard succeeds
+    //    (reads via `lock_b`), while holding BOTH `lock_a` AND `lock_b` write
+    //    guards returns `Busy`!
+    {
+        let dt: Table<Task> = set.create_table(cfg);
+        let dl_a = GlobalLock::new(LockLevel::ProcessTree);
+        let dl_b = dt
+            .add_named_lock_column("dl_b", LockLevel::ThreadGroupSignal)
+            .unwrap();
+        let dcol = dt
+            .add_named_dual_guarded_column::<u64>("dcol", dl_a.domain(), dl_b.domain())
+            .unwrap();
+        let mut dd = dt.alloc_draft(&thread).unwrap();
+        dcol.init(&mut dd, 999);
+        let dh = dd.publish();
+        dt.flush_for_snapshot(&mut thread);
+
+        let d_base = dt.dump_full().unwrap();
+        {
+            let _wa = dl_a.write();
+            assert_eq!(
+                dt.dump_full().unwrap(),
+                d_base,
+                "holding only lock_a on DualGuardedColumn still permits reading under lock_b"
+            );
+            let _wb = dl_b.write(&dt, dh).unwrap();
+            assert!(
+                matches!(dt.dump_full(), Err(PersistError::Busy(_))),
+                "holding BOTH lock_a and lock_b on DualGuardedColumn MUST return Busy"
+            );
+        }
+    }
+
+    // 7. `PrivateColumn` + `OwnershipColumn`:
+    //    - `Running` -> `Err(PersistError::NotQuiesced)`
+    //    - `Parked` -> succeeds (temporarily claims `Parked -> Claimed -> Parked`)
+    //    - `Claimed` -> `Err(PersistError::NotQuiesced)`
+    let owner = own_col.bind_owner(&tbl, h0).unwrap();
+    assert_eq!(tbl.dump_full().unwrap_err(), PersistError::NotQuiesced);
+    assert_eq!(
+        tbl.dirty_pages_for_snapshot().unwrap_err(),
+        PersistError::NotQuiesced
+    );
+    let parked = owner.park(&own_col, &tbl);
+    assert!(tbl.dump_full().is_ok());
+    assert_eq!(own_col.state_of(&tbl, h0), Some(OwnershipState::Parked));
+    {
+        let _claim = own_col.try_claim(&tbl, h0).unwrap();
+        assert_eq!(tbl.dump_full().unwrap_err(), PersistError::NotQuiesced);
+    }
+    let resumed = parked.resume(&own_col, &tbl);
+    resumed.unbind(&own_col, &tbl);
+
+    // 8. Active unpublished `DraftSlot` (holding `&mut T` via `FrozenColumn::init_mut`)
+    //    concurrent with `dump_full`: even-generation slot is skipped cleanly -> ZERO UB!
+    {
+        let mut draft = tbl.alloc_draft(&thread).unwrap();
+        let f_mut = frozen_col.init_mut(&mut draft);
+        *f_mut = 0x1234_5678;
+        assert!(tbl.dump_full().is_ok());
+        assert_eq!(*f_mut, 0x1234_5678);
+    }
+}
+
+#[test]
+fn s2_audit_5_strictly_linear_delta_parent_digest_lineage() {
+    let host = router_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+
+    let cfg = TableConfig {
+        chunk_shift: 4,
+        initial_generation: 0,
+        magazine_shards: 1,
+        release_empty_chunks: true,
+    };
+    let make_tbl = || {
+        let t: Table<Task> = Table::new(Arc::clone(&domain), cfg);
+        let l = t
+            .add_named_lock_column("lock", LockLevel::ThreadGroupSignal)
+            .unwrap();
+        let v = t.add_named_guarded_column::<u64>("v", l.domain()).unwrap();
+        (t, l, v)
+    };
+
+    let (base_t, _, base_v) = make_tbl();
+    let mut d0 = base_t.alloc_draft(&thread).unwrap();
+    base_v.init(&mut d0, 100);
+    let h0 = d0.publish();
+    let mut d1 = base_t.alloc_draft(&thread).unwrap();
+    base_v.init(&mut d1, 200);
+    let h1 = d1.publish();
+    base_t.flush_for_snapshot(&mut thread);
+
+    let base_bytes = base_t.dump_full().unwrap();
+    let base_layout = parse_base_layout(&base_bytes).unwrap();
+    let base_src = host.mock.register_source(base_bytes.clone());
+
+    // Branch TWO sibling deltas directly from the SAME `base`!
+    let (mut clone_a, la, va) = make_tbl();
+    clone_a
+        .restore_mapped_base(base_src, &base_layout, &[])
+        .unwrap();
+    *la.write(&clone_a, h0).unwrap().write(&va) = 101;
+    let delta_a = clone_a.dump_dirty_delta().unwrap();
+
+    let (mut clone_b, lb, vb) = make_tbl();
+    clone_b
+        .restore_mapped_base(base_src, &base_layout, &[])
+        .unwrap();
+    *lb.write(&clone_b, h1).unwrap().write(&vb) = 202;
+    let delta_b = clone_b.dump_dirty_delta().unwrap();
+
+    let da_digest = inspect_snapshot(&delta_a).unwrap().image_digest;
+    assert_eq!(
+        inspect_snapshot(&delta_a).unwrap().parent_digest,
+        base_layout.info.image_digest
+    );
+    assert_eq!(
+        inspect_snapshot(&delta_b).unwrap().parent_digest,
+        base_layout.info.image_digest
+    );
+
+    // Passing sibling deltas `[delta_a, delta_b]` MUST be rejected (Hazard A:F8.2)!
+    let (mut dst_full, _, _) = make_tbl();
+    assert_eq!(
+        dst_full
+            .restore_full_with_deltas(&base_bytes, &[&delta_a, &delta_b])
+            .unwrap_err(),
+        PersistError::ParentDigestMismatch {
+            expected: da_digest,
+            found: base_layout.info.image_digest,
+        }
+    );
+
+    let (mut dst_mapped, _, _) = make_tbl();
+    assert_eq!(
+        dst_mapped
+            .restore_mapped_base(base_src, &base_layout, &[&delta_a, &delta_b])
+            .unwrap_err(),
+        PersistError::ParentDigestMismatch {
+            expected: da_digest,
+            found: base_layout.info.image_digest,
+        }
+    );
+}
+
+#[test]
+fn s2_audit_6_lazy_header_chunk_free_state_reconstruction_and_corruption_rejection() {
+    let host = router_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+
+    let cfg = TableConfig {
+        chunk_shift: 4, // 16 slots/chunk (1 bitmap word with only low 16 bits valid!)
+        initial_generation: 0,
+        magazine_shards: 1,
+        release_empty_chunks: true,
+    };
+    let src: Table<Task> = Table::new(Arc::clone(&domain), cfg);
+    let src_v = src.add_named_frozen_column::<u64>("v").unwrap();
+    let mut handles = Vec::new();
+    for i in 0..16u64 {
+        let mut d = src.alloc_draft(&thread).unwrap();
+        src_v.init(&mut d, 1000 + i);
+        handles.push(d.publish());
+    }
+    // Free scattered slots 1, 4, 7, 13 -> `chunk_free_state` bitmap has bits 1, 4, 7, 13 set!
+    for idx in [1usize, 4, 7, 13] {
+        assert!(src.free(&thread, handles[idx]));
+    }
+    src.flush_for_snapshot(&mut thread);
+    let base_bytes = src.dump_full().unwrap();
+    let base_layout = parse_base_layout(&base_bytes).unwrap();
+    let base_src = host.mock.register_source(base_bytes.clone());
+
+    assert_eq!(base_layout.info.chunk_free_state.len(), 1);
+    assert_eq!(base_layout.info.chunk_free_state[0].free_count, 4);
+    assert_eq!(
+        base_layout.info.chunk_free_state[0].free_bitmap,
+        vec![(1u64 << 1) | (1u64 << 4) | (1u64 << 7) | (1u64 << 13)]
+    );
+
+    // 1. Clean `restore_mapped_base` reconstructs `chunk_free[0]` directly from
+    //    `chunk_free_state` -> allocating 4 slots MUST yield exact indices 1, 4, 7, 13
+    //    in ascending order with `generation == 3`!
+    let mut dst: Table<Task> = Table::new(Arc::clone(&domain), cfg);
+    let dst_v = dst.add_named_frozen_column::<u64>("v").unwrap();
+    dst.restore_mapped_base(base_src, &base_layout, &[])
+        .unwrap();
+    assert_eq!(dst.stats().live_rows, 12);
+    assert!(dst.header_dirty_pages_for_snapshot().unwrap().is_empty());
+
+    let mut allocated = Vec::new();
+    for _ in 0..4 {
+        let h = dst.alloc(&thread).unwrap();
+        allocated.push(h.index);
+        assert_eq!(h.generation, 3);
+        assert_eq!(*dst_v.get(&thread.pin(), &dst, h).unwrap(), 0);
+    }
+    assert_eq!(allocated, vec![1, 4, 7, 13]);
+
+    // 2. Corrupt `chunk_free_state` bitmap (locate the exact bitmap word inside
+    //    `base_bytes` metadata) and verify BOTH popcount mismatch AND out-of-range
+    //    high-bit corruption are cleanly rejected!
+    let orig_word = ((1u64 << 1) | (1u64 << 4) | (1u64 << 7) | (1u64 << 13)).to_le_bytes();
+    let meta_len = base_layout.info.metadata_len as usize;
+    let word_pos = base_bytes[..meta_len]
+        .windows(8)
+        .position(|w| w == orig_word)
+        .expect("locate free_bitmap word in metadata");
+
+    // (a) Popcount mismatch (set extra in-range bit 0 -> popcount 5 != free_count 4):
+    let mut bad_popcount = base_bytes.clone();
+    let w_bad =
+        ((1u64 << 0) | (1u64 << 1) | (1u64 << 4) | (1u64 << 7) | (1u64 << 13)).to_le_bytes();
+    bad_popcount[word_pos..word_pos + 8].copy_from_slice(&w_bad);
+    resign_snapshot_digest(&mut bad_popcount);
+    assert!(matches!(
+        parse_base_layout(&bad_popcount),
+        Err(PersistError::CorruptImage(_))
+    ));
+
+    // (b) Out-of-range bit set (move bit 13 -> bit 20, keeping popcount == 4!):
+    let mut bad_oob_bit = base_bytes.clone();
+    let w_oob = ((1u64 << 1) | (1u64 << 4) | (1u64 << 7) | (1u64 << 20)).to_le_bytes();
+    bad_oob_bit[word_pos..word_pos + 8].copy_from_slice(&w_oob);
+    resign_snapshot_digest(&mut bad_oob_bit);
+    assert!(matches!(
+        parse_base_layout(&bad_oob_bit),
+        Err(PersistError::CorruptImage(_))
+    ));
+
+    // (c) `free_count` mismatch (`free_count = 3` -> `12 + 0 + 3 != 16`):
+    //     Layout right before `free_bitmap[0]` is `free_count: u32` then `word_count: u32`.
+    let mut bad_count = base_bytes.clone();
+    bad_count[word_pos - 8..word_pos - 4].copy_from_slice(&3u32.to_le_bytes());
+    resign_snapshot_digest(&mut bad_count);
+    assert!(matches!(
+        parse_base_layout(&bad_count),
+        Err(PersistError::CorruptImage(_))
+    ));
+}
+
+#[test]
+fn s2_audit_7_and_8_oom_bomb_initial_gen_dup_schema_placement_and_pre_transform_checks() {
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+
+    let cfg = TableConfig {
+        chunk_shift: 4,
+        initial_generation: 0,
+        magazine_shards: 1,
+        release_empty_chunks: true,
+    };
+    let src: Table<Task> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
+    let src_a = src.add_named_frozen_column::<u64>("col_a").unwrap();
+    let src_b = src.add_named_frozen_column::<u64>("col_b").unwrap();
+    let mut d = src.alloc_draft(&thread).unwrap();
+    src_a.init(&mut d, 111);
+    src_b.init(&mut d, 222);
+    let _ = d.publish();
+    src.flush_for_snapshot(&mut thread);
+
+    let full_bytes = src.dump_full().unwrap();
+    let base_layout = parse_base_layout(&full_bytes).unwrap();
+    let delta_bytes = src.dump_dirty_delta().unwrap();
+
+    // 1. OOM bomb in `parse_delta`: craft `hdr_page_count = u32::MAX` AND
+    //    `col_delta.page_count = u32::MAX` in tiny delta buffers -> MUST fail
+    //    instantaneously with `CorruptImage` without attempting multi-GiB alloc!
+    {
+        let delta_info = inspect_snapshot(&delta_bytes).unwrap();
+        let meta_end = delta_info.metadata_len as usize;
+
+        // (a) `hdr_page_count = u32::MAX`:
+        let mut oom_hdr = delta_bytes[..meta_end].to_vec();
+        oom_hdr.extend_from_slice(&1u32.to_le_bytes()); // chunk_record_count = 1
+        oom_hdr.extend_from_slice(&0u32.to_le_bytes()); // chunk_idx = 0
+        oom_hdr.push(0u8); // DeltaChunkMode::OverlayExisting
+        oom_hdr.extend_from_slice(&u32::MAX.to_le_bytes()); // hdr_page_count = u32::MAX!
+        oom_hdr.extend_from_slice(&0u32.to_le_bytes()); // col_delta_count = 0
+        resign_snapshot_digest(&mut oom_hdr);
+
+        let mut dst: Table<Task> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
+        let _ = dst.add_named_frozen_column::<u64>("col_a").unwrap();
+        let _ = dst.add_named_frozen_column::<u64>("col_b").unwrap();
+        assert!(matches!(
+            dst.restore_full_with_deltas(&full_bytes, &[&oom_hdr]),
+            Err(PersistError::CorruptImage(_))
+        ));
+
+        // (b) `col_delta.page_count = u32::MAX`:
+        let mut oom_col = delta_bytes[..meta_end].to_vec();
+        oom_col.extend_from_slice(&1u32.to_le_bytes()); // chunk_record_count = 1
+        oom_col.extend_from_slice(&0u32.to_le_bytes()); // chunk_idx = 0
+        oom_col.push(0u8); // OverlayExisting
+        oom_col.extend_from_slice(&0u32.to_le_bytes()); // hdr_page_count = 0
+        oom_col.extend_from_slice(&1u32.to_le_bytes()); // col_delta_count = 1
+        oom_col.extend_from_slice(&0u32.to_le_bytes()); // col_idx = 0
+        oom_col.extend_from_slice(&u32::MAX.to_le_bytes()); // page_count = u32::MAX!
+        resign_snapshot_digest(&mut oom_col);
+
+        assert!(matches!(
+            dst.restore_full_with_deltas(&full_bytes, &[&oom_col]),
+            Err(PersistError::CorruptImage(_))
+        ));
+    }
+
+    // 2. `initial_generation` mismatch on restore MUST return `InitialGenerationMismatch`!
+    {
+        let mut dst_gen2: Table<Task> = Table::with_schema_version(
+            Arc::clone(&domain),
+            TableConfig {
+                initial_generation: 2,
+                ..cfg
+            },
+            1,
+        );
+        let _ = dst_gen2.add_named_frozen_column::<u64>("col_a").unwrap();
+        let _ = dst_gen2.add_named_frozen_column::<u64>("col_b").unwrap();
+        assert_eq!(
+            dst_gen2.restore_full(&full_bytes).unwrap_err(),
+            PersistError::InitialGenerationMismatch {
+                expected: 2,
+                found: 0
+            }
+        );
+    }
+
+    // 3. `decode_schema` MUST reject duplicate column names AND duplicate `column_id`s!
+    {
+        // Duplicate name: replace `"col_b"` with `"col_a"` in metadata!
+        let mut dup_name = full_bytes.clone();
+        let pos_b = dup_name
+            .windows(5)
+            .position(|w| w == b"col_b")
+            .expect("find col_b");
+        dup_name[pos_b..pos_b + 5].copy_from_slice(b"col_a");
+        resign_snapshot_digest(&mut dup_name);
+        assert!(matches!(
+            inspect_snapshot(&dup_name),
+            Err(PersistError::CorruptImage(_))
+        ));
+
+        // Duplicate `column_id`: `col_b` descriptor starts 6 bytes before `"col_b"`
+        // (`column_id: u32` = 2, then `name_len: u16` = 5, then `b"col_b"`).
+        let mut dup_id = full_bytes.clone();
+        assert_eq!(
+            u32::from_le_bytes(dup_id[pos_b - 6..pos_b - 2].try_into().unwrap()),
+            2
+        );
+        dup_id[pos_b - 6..pos_b - 2].copy_from_slice(&1u32.to_le_bytes());
+        resign_snapshot_digest(&mut dup_id);
+        assert!(matches!(
+            inspect_snapshot(&dup_id),
+            Err(PersistError::CorruptImage(_))
+        ));
+    }
+
+    // 4. `parse_base_layout_inner` MUST reject placements overlapping metadata
+    //    (`header_offset < align_up(metadata_len, page_size)` or `col_off < data_start`)
+    //    AND undersized `col_len < chunk_len * elem_stride`!
+    {
+        let meta_len = base_layout.info.metadata_len as usize;
+        // Placement table sits right at the end of metadata:
+        // `present_count (4) + chunk_idx (4) + header_off (8) + header_len (4)
+        //  + col0_off (8) + col0_len (4) + col1_off (8) + col1_len (4)` = 44 bytes.
+        let p0_start = meta_len - (4 + 8 + 4 + 2 * (8 + 4));
+        let hdr_off_pos = p0_start + 4;
+        let col0_off_pos = hdr_off_pos + 12;
+
+        // (a) `header_offset = 0` (< data_start = 4096):
+        let mut bad_hdr_off = full_bytes.clone();
+        bad_hdr_off[hdr_off_pos..hdr_off_pos + 8].copy_from_slice(&0u64.to_le_bytes());
+        resign_snapshot_digest(&mut bad_hdr_off);
+        assert!(matches!(
+            parse_base_layout(&bad_hdr_off),
+            Err(PersistError::CorruptImage(_))
+        ));
+
+        // (b) `col_off = 0` (< data_start = 4096):
+        let mut bad_col_off = full_bytes.clone();
+        bad_col_off[col0_off_pos..col0_off_pos + 8].copy_from_slice(&0u64.to_le_bytes());
+        resign_snapshot_digest(&mut bad_col_off);
+        assert!(matches!(
+            parse_base_layout(&bad_col_off),
+            Err(PersistError::CorruptImage(_))
+        ));
+
+        // (c) `col_len < chunk_len * elem_stride`: use a 1024-slot * 8 B = 8 KiB column
+        //     and shrink stored `col_len` from 8192 -> 4096 (still page-aligned,
+        //     but `< chunk_len * elem_stride`!):
+        let big_cfg = TableConfig {
+            chunk_shift: 10,
+            initial_generation: 0,
+            magazine_shards: 1,
+            release_empty_chunks: true,
+        };
+        let b_src: Table<Task> = Table::new(Arc::clone(&domain), big_cfg);
+        let _ = b_src.add_named_frozen_column::<u64>("big_u64").unwrap();
+        let _ = b_src.alloc(&thread).unwrap();
+        b_src.flush_for_snapshot(&mut thread);
+        let b_bytes = b_src.dump_full().unwrap();
+        let b_layout = parse_base_layout(&b_bytes).unwrap();
+        assert_eq!(b_layout.chunks[0].column_offsets[0].1, 8192);
+        let b_meta_len = b_layout.info.metadata_len as usize;
+        let b_col_len_pos = b_meta_len - 4;
+        assert_eq!(
+            u32::from_le_bytes(
+                b_bytes[b_col_len_pos..b_col_len_pos + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            8192
+        );
+        let mut bad_col_len = b_bytes.clone();
+        bad_col_len[b_col_len_pos..b_col_len_pos + 4].copy_from_slice(&4096u32.to_le_bytes());
+        resign_snapshot_digest(&mut bad_col_len);
+        assert!(matches!(
+            parse_base_layout(&bad_col_len),
+            Err(PersistError::CorruptImage(_))
+        ));
+    }
+
+    // 5. Validate `g != u32::MAX` AND `g >= gen_floor` BEFORE calling `hook.transform_row`!
+    {
+        struct CountingTransformHook {
+            calls: Arc<AtomicUsize>,
+        }
+        impl TableSchemaUpgrade for CountingTransformHook {
+            fn plan(
+                &self,
+                _source: &TableSchemaDescriptor,
+                target: &TableSchemaDescriptor,
+            ) -> Result<Vec<ColumnUpgradePlan>, PersistError> {
+                Ok(vec![ColumnUpgradePlan::TransformRow; target.columns.len()])
+            }
+
+            fn transform_row(
+                &self,
+                _target_col_idx: usize,
+                _target_col: &ColumnDescriptor,
+                source_row: &SourceRowView<'_>,
+                dst: &mut [u8],
+            ) -> Result<(), PersistError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                dst.copy_from_slice(source_row.column_bytes(0).unwrap());
+                Ok(())
+            }
+        }
+
+        // Build a table whose chunk 0 has `gen_floor == 2` (by allocating, freeing,
+        // flushing, and reallocating chunk 0!).
+        let gf_src: Table<Task> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
+        let _ = gf_src.add_named_frozen_column::<u64>("col_a").unwrap();
+        let h_old = gf_src.alloc(&thread).unwrap();
+        assert!(gf_src.free(&thread, h_old));
+        gf_src.flush_for_snapshot(&mut thread);
+        assert_eq!(gf_src.chunk_directory()[0].gen_floor, 2);
+        let h_new = gf_src.alloc(&thread).unwrap();
+        assert_eq!(h_new.generation, 3);
+        gf_src.flush_for_snapshot(&mut thread);
+        let gf_bytes = gf_src.dump_full().unwrap();
+        let gf_layout = parse_base_layout(&gf_bytes).unwrap();
+        let hdr_off = gf_layout.chunks[0].header_offset as usize;
+
+        // (a) Corrupt slot 0 generation to `u32::MAX`:
+        let mut max_gen_bytes = gf_bytes.clone();
+        max_gen_bytes[hdr_off..hdr_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        resign_snapshot_digest(&mut max_gen_bytes);
+
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let hook_a = CountingTransformHook {
+            calls: Arc::clone(&calls_a),
+        };
+        let mut dst_a: Table<Task> = Table::with_schema_version(Arc::clone(&domain), cfg, 2);
+        let _ = dst_a.add_named_frozen_column::<u64>("col_a").unwrap();
+        assert!(matches!(
+            dst_a.restore_full_with_upgrade(&max_gen_bytes, &[], &hook_a),
+            Err(PersistError::CorruptImage(_))
+        ));
+        assert_eq!(
+            calls_a.load(Ordering::Relaxed),
+            0,
+            "transform_row MUST NOT run when Header contains u32::MAX"
+        );
+
+        // (b) Corrupt slot 1 (free slot with gen 2) to `0 < gen_floor (2)`:
+        let mut low_gen_bytes = gf_bytes.clone();
+        low_gen_bytes[hdr_off + 4..hdr_off + 8].copy_from_slice(&0u32.to_le_bytes());
+        resign_snapshot_digest(&mut low_gen_bytes);
+
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let hook_b = CountingTransformHook {
+            calls: Arc::clone(&calls_b),
+        };
+        let mut dst_b: Table<Task> = Table::with_schema_version(Arc::clone(&domain), cfg, 2);
+        let _ = dst_b.add_named_frozen_column::<u64>("col_a").unwrap();
+        assert!(matches!(
+            dst_b.restore_full_with_upgrade(&low_gen_bytes, &[], &hook_b),
+            Err(PersistError::CorruptImage(_))
+        ));
+        assert_eq!(
+            calls_b.load(Ordering::Relaxed),
+            0,
+            "transform_row MUST NOT run when Header generation < gen_floor"
+        );
+    }
+
+    // Ensure `SNAPSHOT_MAGIC` constant sanity check.
+    assert_eq!(&full_bytes[..8], &SNAPSHOT_MAGIC);
 }
