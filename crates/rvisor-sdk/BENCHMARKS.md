@@ -67,7 +67,7 @@ Speedups (keep-alive vs fresh-tcp): 1T health=2.12x, 1T create=1.89x, 4T health=
 
 Keep **HTTP/1.1 keep-alive connection pooling as the default** (`ClientConfig::keep_alive = true`, bounded to 16 idle `BufReader<TcpStream>` entries with `TCP_NODELAY`, single-buffer request writes, and automatic one-shot reconnect when an idle socket is closed by the server):
 
-1. **Performance:** Even at the conservative lower end of the shared-host spread, keep-alive is **1.89x–2.17x faster** (and up to **5.5x–8.5x** when host CPU scheduling aligns) than fresh TCP connections, with half the median latency and zero `TIME_WAIT` churn.
+1. **Performance:** Even at the conservative lower end of the shared-host spread, keep-alive is **1.89x–2.11x faster** (and up to **5.5x–8.5x** when host CPU scheduling aligns) than fresh TCP connections, with half the median latency and zero `TIME_WAIT` churn.
 2. **Simplicity:** ~45 lines of `#![forbid(unsafe_code)]` standard-library Rust with zero external crates; `ClientConfig::with_keep_alive(false)` remains available for short-lived servers or A/B re-measurement.
 
 ## Not Measured Here

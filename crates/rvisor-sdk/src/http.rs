@@ -11,8 +11,10 @@ const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 128;
 const MAX_TOTAL_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INTERIM_RESPONSES: usize = 8;
 const MAX_POOL_SIZE: usize = 16;
 const READ_BUF_CAPACITY: usize = 8 * 1024;
+const MAX_INITIAL_BODY_ALLOC: usize = 64 * 1024;
 
 /// Parsed `http://` base URL.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -396,6 +398,42 @@ fn is_stale_socket_err(err: &io::Error) -> bool {
     )
 }
 
+fn map_line_io_err(err: io::Error) -> Error {
+    if err.kind() == io::ErrorKind::InvalidData {
+        Error::Protocol(err.to_string())
+    } else {
+        Error::Transport(err)
+    }
+}
+
+fn read_exact_incremental<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    len: usize,
+    truncated_label: &str,
+) -> Result<()> {
+    out.reserve(len.min(MAX_INITIAL_BODY_ALLOC));
+    let mut remaining = len;
+    let mut scratch = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        match reader.read(&mut scratch[..to_read]) {
+            Ok(0) => {
+                return Err(Error::Protocol(format!(
+                    "truncated {truncated_label} (expected {len} bytes, {remaining} remaining)"
+                )));
+            }
+            Ok(n) => {
+                out.extend_from_slice(&scratch[..n]);
+                remaining -= n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::Transport(e)),
+        }
+    }
+    Ok(())
+}
+
 fn read_http_response<R: BufRead>(
     reader: &mut R,
     method: &str,
@@ -403,6 +441,7 @@ fn read_http_response<R: BufRead>(
 ) -> std::result::Result<(HttpResponse, bool), ExchangeError> {
     let mut line = Vec::with_capacity(128);
     let mut first_read = true;
+    let mut interim_count = 0usize;
 
     let (http_minor, status, headers) = loop {
         line.clear();
@@ -412,7 +451,7 @@ fn read_http_response<R: BufRead>(
                 if first_read && reused && is_stale_socket_err(&err) {
                     return Err(ExchangeError::RetryableStale);
                 }
-                return Err(ExchangeError::Fatal(Error::Transport(err)));
+                return Err(ExchangeError::Fatal(map_line_io_err(err)));
             }
         };
         if n == 0 {
@@ -434,7 +473,7 @@ fn read_http_response<R: BufRead>(
         loop {
             line.clear();
             let hn = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES)
-                .map_err(|e| ExchangeError::Fatal(Error::Transport(e)))?;
+                .map_err(|e| ExchangeError::Fatal(map_line_io_err(e)))?;
             if hn == 0 {
                 return Err(ExchangeError::Fatal(Error::Protocol(
                     "unexpected EOF while reading HTTP response headers".into(),
@@ -459,8 +498,14 @@ fn read_http_response<R: BufRead>(
             headers.push((name, value));
         }
 
-        // Skip interim 1xx responses (e.g. 100 Continue).
+        // Skip interim 1xx responses (e.g. 100 Continue) with a hard upper bound.
         if (100..200).contains(&status) && status != 101 {
+            interim_count += 1;
+            if interim_count > MAX_INTERIM_RESPONSES {
+                return Err(ExchangeError::Fatal(Error::Protocol(format!(
+                    "too many interim 1xx HTTP responses (limit {MAX_INTERIM_RESPONSES})"
+                ))));
+            }
             continue;
         }
         break (minor, status, headers);
@@ -474,13 +519,18 @@ fn read_http_response<R: BufRead>(
 
     for (name, value) in &headers {
         if name.eq_ignore_ascii_case("transfer-encoding") {
+            if has_transfer_encoding {
+                return Err(ExchangeError::Fatal(Error::Protocol(
+                    "duplicate Transfer-Encoding headers are not permitted".into(),
+                )));
+            }
             has_transfer_encoding = true;
-            let last_coding = value
+            let codings: Vec<&str> = value
                 .split(',')
                 .map(str::trim)
-                .rfind(|s| !s.is_empty())
-                .unwrap_or("");
-            if last_coding.eq_ignore_ascii_case("chunked") {
+                .filter(|s| !s.is_empty())
+                .collect();
+            if codings.len() == 1 && codings[0].eq_ignore_ascii_case("chunked") {
                 is_chunked = true;
             } else {
                 return Err(ExchangeError::Fatal(Error::Protocol(format!(
@@ -488,7 +538,13 @@ fn read_http_response<R: BufRead>(
                 ))));
             }
         } else if name.eq_ignore_ascii_case("content-length") {
-            let parsed = value.trim().parse::<usize>().map_err(|_| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ExchangeError::Fatal(Error::Protocol(format!(
+                    "invalid Content-Length header `{value}`"
+                ))));
+            }
+            let parsed = trimmed.parse::<usize>().map_err(|_| {
                 ExchangeError::Fatal(Error::Protocol(format!(
                     "invalid Content-Length header `{value}`"
                 )))
@@ -518,12 +574,17 @@ fn read_http_response<R: BufRead>(
         conn_keep_alive && !conn_close
     };
 
-    // Never reuse a connection where both Transfer-Encoding and Content-Length appeared.
-    if has_transfer_encoding && content_length.is_some() {
+    // Never reuse a connection where both Transfer-Encoding and Content-Length appeared,
+    // or where protocol switching (101) occurred.
+    if (has_transfer_encoding && content_length.is_some()) || status == 101 {
         can_reuse = false;
     }
 
-    let body = if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
+    let body = if method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&status)
+        || status == 204
+        || status == 304
+    {
         Vec::new()
     } else if is_chunked {
         read_chunked_body(reader, MAX_RESPONSE_BODY_BYTES).map_err(ExchangeError::Fatal)?
@@ -533,16 +594,9 @@ fn read_http_response<R: BufRead>(
                 "HTTP response body length {len} exceeds maximum {MAX_RESPONSE_BODY_BYTES}"
             ))));
         }
-        let mut body = vec![0u8; len];
-        reader.read_exact(&mut body).map_err(|e| {
-            ExchangeError::Fatal(if e.kind() == io::ErrorKind::UnexpectedEof {
-                Error::Protocol(format!(
-                    "truncated HTTP response body (expected {len} bytes): {e}"
-                ))
-            } else {
-                Error::Transport(e)
-            })
-        })?;
+        let mut body = Vec::new();
+        read_exact_incremental(reader, &mut body, len, "HTTP response body")
+            .map_err(ExchangeError::Fatal)?;
         body
     } else {
         // Close-delimited body: read until EOF and mark non-reusable.
@@ -620,7 +674,8 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
     let mut line = Vec::with_capacity(64);
     loop {
         line.clear();
-        let n = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES)?;
+        let n =
+            read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES).map_err(map_line_io_err)?;
         if n == 0 {
             return Err(Error::Protocol(
                 "unexpected EOF while reading HTTP chunk size".into(),
@@ -632,8 +687,10 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
             .split_once(';')
             .map_or(size_line, |(h, _)| h)
             .trim();
-        if hex_part.is_empty() {
-            return Err(Error::Protocol("empty HTTP chunk size".into()));
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Protocol(format!(
+                "invalid HTTP chunk size `{hex_part}`"
+            )));
         }
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| Error::Protocol(format!("invalid HTTP chunk size `{hex_part}`")))?;
@@ -643,7 +700,8 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
             let mut trailer_lines = 0usize;
             loop {
                 line.clear();
-                let tn = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES)?;
+                let tn = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES)
+                    .map_err(map_line_io_err)?;
                 if tn == 0 {
                     return Err(Error::Protocol(
                         "unexpected EOF while reading chunked trailer terminator".into(),
@@ -670,15 +728,7 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
             )));
         }
 
-        let start = body.len();
-        body.resize(new_len, 0);
-        reader.read_exact(&mut body[start..new_len]).map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
-                Error::Protocol(format!("truncated HTTP chunk payload: {e}"))
-            } else {
-                Error::Transport(e)
-            }
-        })?;
+        read_exact_incremental(reader, &mut body, chunk_len, "HTTP chunk payload")?;
 
         // Expect terminating CRLF (or LF) after chunk data.
         let mut crlf = [0u8; 2];

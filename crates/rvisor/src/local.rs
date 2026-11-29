@@ -11,7 +11,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -105,6 +105,7 @@ impl EffectiveBackend {
 pub struct LocalUpOptions {
     pub mode: LocalMode,
     pub worker: WorkerKind,
+    pub bind_host: IpAddr,
     pub port: u16,
     pub state_dir: Option<PathBuf>,
     pub env_file: Option<PathBuf>,
@@ -122,6 +123,7 @@ impl Default for LocalUpOptions {
         Self {
             mode: LocalMode::Auto,
             worker: WorkerKind::Warden,
+            bind_host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
             state_dir: None,
             env_file: None,
@@ -327,6 +329,8 @@ pub fn build_macos_docker_spec(
         "real".to_owned(),
         "--worker".to_owned(),
         worker_flag.to_owned(),
+        "--bind-host".to_owned(),
+        "0.0.0.0".to_owned(),
         "--port".to_owned(),
         actual_port.to_string(),
     ];
@@ -512,6 +516,7 @@ impl LocalStack {
     /// Explicitly shut down simulator/children early (also called automatically on Drop).
     pub fn stop(&mut self) {
         self.children.clear();
+        self._docker_cid = None;
         if let Some(mut sim) = self.sim.take() {
             sim.shutdown();
         }
@@ -523,14 +528,19 @@ impl LocalStack {
         owned_temp_dir: Option<TempDirGuard>,
     ) -> Result<Self, String> {
         let sim = SimServer::start(SimConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], opts.port)),
+            bind_addr: SocketAddr::new(opts.bind_host, opts.port),
             strict_g1: opts.strict_g1,
             api_key: opts.api_key.clone(),
             state_dir: Some(state_dir.clone()),
         })
-        .map_err(|e| format!("failed to start simulator on port {}: {e}", opts.port))?;
+        .map_err(|e| {
+            format!(
+                "failed to start simulator on {}: {e}",
+                SocketAddr::new(opts.bind_host, opts.port)
+            )
+        })?;
 
-        let api_addr = sim.addr();
+        let api_addr = client_addr_for_bind(sim.addr());
         let api_url = sim.api_url();
         Ok(Self {
             api_addr,
@@ -619,18 +629,19 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
         let internal_addr_file = state_dir.join("local-stack.addr");
         let mut cmd = Command::new(&local_stack_bin);
         cmd.arg("--listen")
-            .arg(format!("127.0.0.1:{}", opts.port))
+            .arg(SocketAddr::new(opts.bind_host, opts.port).to_string())
             .arg("--state-dir")
             .arg(state_dir)
             .arg("--addr-file")
             .arg(&internal_addr_file);
         let mut child = ChildGuard::spawn(&mut cmd, "rvisor-local-stack")?;
-        let api_addr = wait_for_addr_or_stdout(
+        let bound_addr = wait_for_addr_or_stdout(
             &internal_addr_file,
             &mut child,
             "rvisor-local-stack",
             opts.startup_timeout,
         )?;
+        let api_addr = client_addr_for_bind(bound_addr);
         wait_for_health(
             api_addr,
             &mut [&mut child],
@@ -703,7 +714,7 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
     let mut api_cmd = Command::new(&api_bin);
     api_cmd
         .arg("--listen")
-        .arg(format!("127.0.0.1:{}", opts.port))
+        .arg(SocketAddr::new(opts.bind_host, opts.port).to_string())
         .arg("--scheduler")
         .arg(sched_addr.to_string())
         .arg("--state-dir")
@@ -711,12 +722,13 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
         .arg("--addr-file")
         .arg(&api_addr_file);
     let mut api_child = ChildGuard::spawn(&mut api_cmd, "rvisor-infra-api")?;
-    let api_addr = wait_for_addr_or_stdout(
+    let bound_api_addr = wait_for_addr_or_stdout(
         &api_addr_file,
         &mut api_child,
         "rvisor-infra-api",
         opts.startup_timeout,
     )?;
+    let api_addr = client_addr_for_bind(bound_api_addr);
 
     let mut worker_child = match worker_bins {
         WorkerBins::Warden {
@@ -947,6 +959,17 @@ fn find_workspace_root() -> Option<PathBuf> {
     None
 }
 
+fn client_addr_for_bind(addr: SocketAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
+        match addr.ip() {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port()),
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port()),
+        }
+    } else {
+        addr
+    }
+}
+
 fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -963,8 +986,13 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp_path, content)
         .map_err(|e| format!("failed to write `{}`: {e}", tmp_path.display()))?;
-    fs::rename(&tmp_path, path)
-        .map_err(|e| format!("failed to atomically move `{}`: {e}", path.display()))?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically move `{}`: {e}",
+            path.display()
+        ));
+    }
     Ok(())
 }
 
@@ -1186,4 +1214,61 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
         m2_m3_status,
         elapsed_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_docker_spec_publishes_loopback_and_binds_container_any_addr() {
+        let ws = Path::new("/tmp/fake-ws");
+        let cid = Path::new("/tmp/fake-ws/docker.cid");
+        let spec = build_macos_docker_spec(ws, 18080, cid, WorkerKind::Warden).unwrap();
+        assert_eq!(spec.program, "docker");
+        assert_eq!(spec.api_addr, SocketAddr::from(([127, 0, 0, 1], 18080)));
+        // Host publish stays strictly loopback-bound.
+        let p_idx = spec
+            .args
+            .iter()
+            .position(|a| a == "-p")
+            .expect("-p publish flag");
+        assert_eq!(spec.args[p_idx + 1], "127.0.0.1:18080:18080");
+        // Container-side listener binds 0.0.0.0 so Docker bridge traffic reaches it.
+        let bh_idx = spec
+            .args
+            .iter()
+            .position(|a| a == "--bind-host")
+            .expect("--bind-host inside container");
+        assert_eq!(spec.args[bh_idx + 1], "0.0.0.0");
+    }
+
+    #[test]
+    fn parse_addr_hint_accepts_bare_listening_and_env_formats() {
+        assert_eq!(
+            parse_addr_hint("127.0.0.1:42100\n"),
+            Some(SocketAddr::from(([127, 0, 0, 1], 42100)))
+        );
+        assert_eq!(
+            parse_addr_hint("booting...\nlistening=0.0.0.0:9001\n"),
+            Some(SocketAddr::from(([0, 0, 0, 0], 9001)))
+        );
+        assert_eq!(
+            parse_addr_hint("RVISOR_API_URL=http://127.0.0.1:7777/\n"),
+            Some(SocketAddr::from(([127, 0, 0, 1], 7777)))
+        );
+        assert_eq!(parse_addr_hint("no address here"), None);
+    }
+
+    #[test]
+    fn client_addr_normalizes_unspecified_ips_to_loopback() {
+        assert_eq!(
+            client_addr_for_bind(SocketAddr::from(([0, 0, 0, 0], 8080))),
+            SocketAddr::from(([127, 0, 0, 1], 8080))
+        );
+        assert_eq!(
+            client_addr_for_bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8080)),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080)
+        );
+    }
 }

@@ -547,13 +547,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16> {
-        if self.pos + 4 > self.bytes.len() {
+        let Some(hex_bytes) = self.bytes.get(self.pos..self.pos + 4) else {
             return Err(Error::Protocol("truncated \\uXXXX escape in JSON".into()));
+        };
+        let mut val: u16 = 0;
+        for &b in hex_bytes {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => {
+                    return Err(Error::Protocol(format!(
+                        "invalid hex in \\u escape at byte {}",
+                        self.pos
+                    )));
+                }
+            };
+            val = (val << 4) | digit;
         }
-        let slice = &self.input[self.pos..self.pos + 4];
-        let val = u16::from_str_radix(slice, 16).map_err(|_| {
-            Error::Protocol(format!("invalid hex in \\u escape at byte {}", self.pos))
-        })?;
         self.pos += 4;
         Ok(val)
     }

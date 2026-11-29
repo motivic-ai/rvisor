@@ -862,7 +862,8 @@ impl WorkerInfo {
             .and_then(JsonValue::as_u64)
             .and_then(|v| u32::try_from(v).ok());
         let active_sandboxes = obj
-            .get("active_sandboxes")
+            .get("active_jobs")
+            .or_else(|| obj.get("active_sandboxes"))
             .and_then(JsonValue::as_u64)
             .and_then(|v| u32::try_from(v).ok());
         let capacity = obj

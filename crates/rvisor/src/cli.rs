@@ -1,6 +1,7 @@
 //! Command-line interface for `rvisor`.
 
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -228,7 +229,8 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
                 req.mode = parse_create_mode(&raw).map_err(CliExit::from_sdk)?;
             }
             "--job-id" | "--sandbox-id" => {
-                let raw = next_value(args, &mut i, "--sandbox-id")?;
+                let flag = args[i].clone();
+                let raw = next_value(args, &mut i, &flag)?;
                 req.job_id = Some(parse_job_id(&raw).map_err(CliExit::from_sdk)?);
             }
             "--image" => {
@@ -321,7 +323,7 @@ fn cmd_ls(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     } else {
         println!(
             "{:<14} {:<12} {:<10} {:<10} {:<10}",
-            "SANDBOX_ID", "STATE", "WORKER", "TIER", "EXIT_CODE"
+            "JOB_ID", "STATE", "WORKER", "TIER", "EXIT_CODE"
         );
         for sb in &list {
             let worker = sb
@@ -545,7 +547,11 @@ fn cmd_exec(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         if let Some(ref snap) = resp.snapshot_id {
             eprintln!("snapshot_id={snap}");
         }
-        Ok(resp.exit_code.clamp(0, 255))
+        if resp.exit_code < 0 {
+            Ok(EXIT_ERROR)
+        } else {
+            Ok(resp.exit_code.min(255))
+        }
     }
 }
 
@@ -735,6 +741,12 @@ fn parse_local_opts(
             "--worker" => {
                 let raw = next_value(args, &mut i, "--worker")?;
                 opts.worker = WorkerKind::parse(&raw).map_err(CliExit::usage)?;
+            }
+            "--bind-host" => {
+                let raw = next_value(args, &mut i, "--bind-host")?;
+                opts.bind_host = raw
+                    .parse::<IpAddr>()
+                    .map_err(|_| CliExit::usage(format!("invalid --bind-host IP `{raw}`")))?;
             }
             "--port" => {
                 let raw = next_value(args, &mut i, "--port")?;
@@ -929,7 +941,7 @@ fn print_subcommand_help(cmd: &str) {
              Options:\n\
              \x20 --request-id <32-HEX>                   Explicit idempotency request ID\n\
              \x20 --mode <create|resume>                  Create new or resume existing sandbox (default: create)\n\
-             \x20 --sandbox-id <SHARD:SEQ>                Target sandbox ID when --mode resume\n\
+             \x20 --job-id <SHARD:SEQ>                    Target job ID when --mode resume (alias: --sandbox-id)\n\
              \x20 --image <REF>                           Image reference\n\
              \x20 --image-digest <64-HEX>                 Content digest of image\n\
              \x20 --spec-digest <64-HEX>                  Content digest of spec\n\
@@ -970,6 +982,7 @@ fn print_subcommand_help(cmd: &str) {
              Options:\n\
              \x20 --mode <auto|real|sim>       Stack backend (default: auto; real when binaries are ready)\n\
              \x20 --worker <warden|null>       Worker type for real mode (default: warden)\n\
+             \x20 --bind-host <IP>             API bind address (default: 127.0.0.1)\n\
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
              \x20 --env-file <PATH>            Write RVISOR_API_URL=... atomically to PATH\n\
              \x20 --addr-file <PATH>           Write <host:port> atomically to PATH\n\

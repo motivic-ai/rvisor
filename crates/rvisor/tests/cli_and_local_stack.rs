@@ -7,7 +7,8 @@
 //! and RAII `ChildGuard` reaping every spawned subprocess by PID.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -390,5 +391,115 @@ fn strict_g1_returns_exit_code_4_for_exec_snapshot_fork() {
 
     drop(stack.inner_mut().stdin.take());
     let status = stack.inner_mut().wait().expect("wait strict-g1 exit");
+    assert!(status.success());
+}
+
+#[test]
+fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
+    let tmp = TempDir::new("head-and-cli");
+    let addr_file = tmp.path().join("api.addr");
+
+    let mut stack = ChildGuard::new(
+        Command::new(rvisor_bin())
+            .args([
+                "local",
+                "up",
+                "--mode",
+                "sim",
+                "--port",
+                "0",
+                "--addr-file",
+                addr_file.to_str().unwrap(),
+                "--exit-on-stdin-eof",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sim local up"),
+    );
+
+    let addr = wait_for_nonempty_file(&addr_file, Duration::from_secs(5));
+    let url = format!("http://{addr}");
+
+    // 1. HEAD /healthz followed by GET /healthz on the SAME keep-alive TCP connection
+    //    must not leave body bytes behind to corrupt the second response.
+    {
+        let mut stream = TcpStream::connect(&addr).expect("connect to sim");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .write_all(
+                b"HEAD /healthz HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n\
+                  GET /healthz HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        // First response has headers only (empty body), immediately followed by second HTTP/1.1 200 OK.
+        let parts: Vec<&str> = raw.split("\r\n\r\n").collect();
+        assert!(
+            parts.len() >= 3,
+            "expected two HTTP responses on keep-alive connection, got: {raw:?}"
+        );
+        assert!(parts[0].starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            parts[1].starts_with("HTTP/1.1 200 OK"),
+            "HEAD leaked body bytes before second response: {:?}",
+            parts[1]
+        );
+        assert_eq!(parts[2], r#"{"status":"ok"}"#);
+    }
+
+    // 2. CLI create + resume via canonical --job-id flag, plus JOB_ID table header in `ls`.
+    let created = run_cli(&url, None, &["--json", "create"]);
+    assert!(created.status.success());
+    let job_id = parse_json(&String::from_utf8_lossy(&created.stdout))
+        .unwrap()
+        .as_object()
+        .and_then(|o| o.get("job_id"))
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_owned();
+
+    let ls_text = run_cli(&url, None, &["ls"]);
+    assert!(ls_text.status.success());
+    let ls_stdout = String::from_utf8_lossy(&ls_text.stdout);
+    assert!(
+        ls_stdout.contains("JOB_ID"),
+        "expected JOB_ID header in `rvisor ls`, got:\n{ls_stdout}"
+    );
+
+    let resumed = run_cli(
+        &url,
+        None,
+        &["--json", "create", "--mode", "resume", "--job-id", &job_id],
+    );
+    assert!(
+        resumed.status.success(),
+        "resume failed: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let resumed_id = parse_json(&String::from_utf8_lossy(&resumed.stdout))
+        .unwrap()
+        .as_object()
+        .and_then(|o| o.get("job_id"))
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_owned();
+    assert_eq!(resumed_id, job_id);
+
+    // 3. CLI usage error returns exit code 2 (and preserves --job-id flag name in error).
+    let missing_val = run_cli(&url, None, &["create", "--job-id"]);
+    assert_eq!(missing_val.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&missing_val.stderr).contains("--job-id"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing_val.stderr)
+    );
+
+    drop(stack.inner_mut().stdin.take());
+    let status = stack.inner_mut().wait().expect("wait exit");
     assert!(status.success());
 }

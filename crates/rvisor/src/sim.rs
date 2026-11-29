@@ -9,12 +9,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_sdk::{
     Attempt, CreateMode, ExitReason, JobId, JobTier, JsonObject, JsonValue, PlacementEpoch,
@@ -27,6 +27,8 @@ const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 128;
 const MAX_TOTAL_HEADER_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INITIAL_BODY_ALLOC: usize = 64 * 1024;
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration for the in-process Issue #4 simulator server.
 #[derive(Clone, Debug)]
@@ -117,7 +119,7 @@ impl SimServer {
     }
 
     pub fn api_url(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("http://{}", connect_addr_for_bind(self.addr))
     }
 
     pub fn strict_g1(&self) -> bool {
@@ -126,11 +128,22 @@ impl SimServer {
 
     pub fn shutdown(&mut self) {
         if !self.shutdown.swap(true, Ordering::SeqCst) {
-            let _ = TcpStream::connect(self.addr);
+            let _ = TcpStream::connect(connect_addr_for_bind(self.addr));
         }
         if let Some(h) = self.accept_handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+fn connect_addr_for_bind(addr: SocketAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
+        match addr.ip() {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port()),
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port()),
+        }
+    } else {
+        addr
     }
 }
 
@@ -325,14 +338,15 @@ fn handle_connection(stream: TcpStream, state: &Arc<Mutex<SimState>>, shutdown: 
             Ok(Some(req)) => req,
             Ok(None) => break,
             Err(resp) => {
-                let _ = write_http_response(reader.get_mut(), &resp, true);
+                let _ = write_http_response(reader.get_mut(), &resp, true, false);
                 break;
             }
         };
 
         let close = req.wants_close();
+        let omit_body = req.method.eq_ignore_ascii_case("HEAD");
         let resp = dispatch_request(&req, state);
-        if write_http_response(reader.get_mut(), &resp, close).is_err() {
+        if write_http_response(reader.get_mut(), &resp, close, omit_body).is_err() {
             break;
         }
         if close {
@@ -341,9 +355,15 @@ fn handle_connection(stream: TcpStream, state: &Arc<Mutex<SimState>>, shutdown: 
     }
 }
 
-fn write_http_response(stream: &mut TcpStream, resp: &RawResponse, close: bool) -> io::Result<()> {
+fn write_http_response(
+    stream: &mut TcpStream,
+    resp: &RawResponse,
+    close: bool,
+    omit_body: bool,
+) -> io::Result<()> {
     let conn = if close { "close" } else { "keep-alive" };
-    let mut buf = Vec::with_capacity(160 + resp.body.len());
+    let body_cap = if omit_body { 0 } else { resp.body.len() };
+    let mut buf = Vec::with_capacity(160 + body_cap);
     let _ = write!(
         buf,
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {conn}\r\nX-Rvisor-Mode: sim\r\n\r\n",
@@ -352,8 +372,139 @@ fn write_http_response(stream: &mut TcpStream, resp: &RawResponse, close: bool) 
         resp.content_type,
         resp.body.len()
     );
-    buf.extend_from_slice(resp.body.as_bytes());
+    if !omit_body {
+        buf.extend_from_slice(resp.body.as_bytes());
+    }
     stream.write_all(&buf)
+}
+
+fn read_line_with_deadline<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_len: usize,
+    shutdown: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "server shutting down",
+            ));
+        }
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "request read timed out",
+                    ));
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP line exceeded maximum allowed length",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return Ok(total + take);
+        }
+        let take = buf.len();
+        if total + take > max_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP line exceeded maximum allowed length",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(take);
+        total += take;
+    }
+}
+
+fn read_exact_incremental_with_deadline<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    len: usize,
+    shutdown: &AtomicBool,
+    deadline: Instant,
+) -> Result<(), RawResponse> {
+    out.reserve(len.min(MAX_INITIAL_BODY_ALLOC));
+    let mut remaining = len;
+    let mut scratch = [0u8; 8192];
+    while remaining > 0 {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(RawResponse::error(
+                true,
+                503,
+                "Service Unavailable",
+                "shutting_down",
+                "server shutting down",
+            ));
+        }
+        let to_read = remaining.min(scratch.len());
+        match reader.read(&mut scratch[..to_read]) {
+            Ok(0) => {
+                return Err(RawResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "bad_request",
+                    "truncated request body",
+                ));
+            }
+            Ok(n) => {
+                out.extend_from_slice(&scratch[..n]);
+                remaining -= n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(RawResponse::error(
+                        true,
+                        408,
+                        "Request Timeout",
+                        "request_timeout",
+                        "timed out reading request body",
+                    ));
+                }
+                continue;
+            }
+            Err(_) => {
+                return Err(RawResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "bad_request",
+                    "I/O error reading request body",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_http_request<R: BufRead>(
@@ -381,6 +532,7 @@ fn read_http_request<R: BufRead>(
         }
     }
 
+    let deadline = Instant::now() + REQUEST_READ_TIMEOUT;
     let req_line = std::str::from_utf8(trim_crlf(&line)).map_err(|_| {
         RawResponse::error(
             true,
@@ -435,19 +587,32 @@ fn read_http_request<R: BufRead>(
     let mut headers = Vec::new();
     let mut total_bytes = line.len();
     let mut content_length: Option<usize> = None;
+    let mut has_transfer_encoding = false;
     let mut is_chunked = false;
 
     loop {
         line.clear();
-        let n = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES).map_err(|_| {
-            RawResponse::error(
-                true,
-                400,
-                "Bad Request",
-                "bad_request",
-                "header line too long or I/O error",
-            )
-        })?;
+        let n =
+            read_line_with_deadline(reader, &mut line, MAX_HEADER_LINE_BYTES, shutdown, deadline)
+                .map_err(|e| {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    RawResponse::error(
+                        true,
+                        408,
+                        "Request Timeout",
+                        "request_timeout",
+                        "timed out reading request headers",
+                    )
+                } else {
+                    RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "bad_request",
+                        "header line too long or I/O error",
+                    )
+                }
+            })?;
         if n == 0 {
             return Ok(None);
         }
@@ -483,6 +648,15 @@ fn read_http_request<R: BufRead>(
         let name = name.trim().to_owned();
         let val = val.trim().to_owned();
         if name.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(RawResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "bad_request",
+                    "invalid Content-Length",
+                ));
+            }
             let parsed = val.parse::<usize>().map_err(|_| {
                 RawResponse::error(
                     true,
@@ -504,16 +678,49 @@ fn read_http_request<R: BufRead>(
                 ));
             }
             content_length = Some(parsed);
-        } else if name.eq_ignore_ascii_case("transfer-encoding")
-            && val.to_ascii_lowercase().contains("chunked")
-        {
-            is_chunked = true;
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if has_transfer_encoding {
+                return Err(RawResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "bad_request",
+                    "duplicate Transfer-Encoding headers",
+                ));
+            }
+            has_transfer_encoding = true;
+            let codings: Vec<&str> = val
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if codings.len() == 1 && codings[0].eq_ignore_ascii_case("chunked") {
+                is_chunked = true;
+            } else {
+                return Err(RawResponse::error(
+                    true,
+                    501,
+                    "Not Implemented",
+                    "unsupported_transfer_encoding",
+                    "unsupported Transfer-Encoding",
+                ));
+            }
         }
         headers.push((name, val));
     }
 
+    if has_transfer_encoding && content_length.is_some() {
+        return Err(RawResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "bad_request",
+            "both Transfer-Encoding and Content-Length headers present",
+        ));
+    }
+
     let body = if is_chunked {
-        read_chunked_request_body(reader)?
+        read_chunked_request_body(reader, shutdown, deadline)?
     } else if let Some(len) = content_length {
         if len > MAX_REQUEST_BODY_BYTES {
             return Err(RawResponse::error(
@@ -524,17 +731,9 @@ fn read_http_request<R: BufRead>(
                 "request body too large",
             ));
         }
-        let mut buf = vec![0u8; len];
+        let mut buf = Vec::new();
         if len > 0 {
-            reader.read_exact(&mut buf).map_err(|_| {
-                RawResponse::error(
-                    true,
-                    400,
-                    "Bad Request",
-                    "bad_request",
-                    "truncated request body",
-                )
-            })?;
+            read_exact_incremental_with_deadline(reader, &mut buf, len, shutdown, deadline)?;
         }
         buf
     } else {
@@ -551,14 +750,20 @@ fn read_http_request<R: BufRead>(
     }))
 }
 
-fn read_chunked_request_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, RawResponse> {
+fn read_chunked_request_body<R: BufRead>(
+    reader: &mut R,
+    shutdown: &AtomicBool,
+    deadline: Instant,
+) -> Result<Vec<u8>, RawResponse> {
     let mut body = Vec::new();
     let mut line = Vec::with_capacity(64);
     loop {
         line.clear();
-        let n = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES).map_err(|_| {
-            RawResponse::error(true, 400, "Bad Request", "bad_request", "bad chunk header")
-        })?;
+        let n =
+            read_line_with_deadline(reader, &mut line, MAX_HEADER_LINE_BYTES, shutdown, deadline)
+                .map_err(|_| {
+                RawResponse::error(true, 400, "Bad Request", "bad_request", "bad chunk header")
+            })?;
         if n == 0 {
             return Err(RawResponse::error(
                 true,
@@ -578,24 +783,53 @@ fn read_chunked_request_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, RawR
             )
         })?;
         let hex_part = s.split_once(';').map_or(s, |(h, _)| h).trim();
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RawResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "bad_request",
+                "invalid chunk hex",
+            ));
+        }
         let len = usize::from_str_radix(hex_part, 16).map_err(|_| {
             RawResponse::error(true, 400, "Bad Request", "bad_request", "invalid chunk hex")
         })?;
         if len == 0 {
+            let mut trailer_lines = 0usize;
             loop {
                 line.clear();
-                let tn =
-                    read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES).map_err(|_| {
-                        RawResponse::error(
-                            true,
-                            400,
-                            "Bad Request",
-                            "bad_request",
-                            "bad chunk trailer",
-                        )
-                    })?;
-                if tn == 0 || trim_crlf(&line).is_empty() {
+                let tn = read_line_with_deadline(
+                    reader,
+                    &mut line,
+                    MAX_HEADER_LINE_BYTES,
+                    shutdown,
+                    deadline,
+                )
+                .map_err(|_| {
+                    RawResponse::error(true, 400, "Bad Request", "bad_request", "bad chunk trailer")
+                })?;
+                if tn == 0 {
+                    return Err(RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "bad_request",
+                        "truncated chunked trailer terminator",
+                    ));
+                }
+                if trim_crlf(&line).is_empty() {
                     break;
+                }
+                trailer_lines += 1;
+                if trailer_lines > MAX_HEADER_COUNT {
+                    return Err(RawResponse::error(
+                        true,
+                        431,
+                        "Request Header Fields Too Large",
+                        "too_many_trailers",
+                        "too many chunked trailers",
+                    ));
                 }
             }
             break;
@@ -618,13 +852,27 @@ fn read_chunked_request_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, RawR
                 "chunked body too large",
             ));
         }
-        let start = body.len();
-        body.resize(new_len, 0);
-        reader.read_exact(&mut body[start..new_len]).map_err(|_| {
-            RawResponse::error(true, 400, "Bad Request", "bad_request", "truncated chunk")
-        })?;
+        read_exact_incremental_with_deadline(reader, &mut body, len, shutdown, deadline)?;
         line.clear();
-        let _ = read_line_limited(reader, &mut line, 16);
+        let tn =
+            read_line_with_deadline(reader, &mut line, 16, shutdown, deadline).map_err(|_| {
+                RawResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "bad_request",
+                    "missing CRLF after chunk payload",
+                )
+            })?;
+        if tn == 0 || !trim_crlf(&line).is_empty() {
+            return Err(RawResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "bad_request",
+                "malformed CRLF after chunk payload",
+            ));
+        }
     }
     Ok(body)
 }
@@ -1423,7 +1671,7 @@ fn handle_fork(
     let mut tier = src_tier;
     let mut outcome = src_outcome;
 
-    if !body_str.is_empty() && body_str.starts_with('{') {
+    if !body_str.is_empty() {
         let val = match parse_json(body_str) {
             Ok(v) => v,
             Err(e) => {
@@ -1436,6 +1684,15 @@ fn handle_fork(
                 );
             }
         };
+        if !matches!(val, JsonValue::Object(_)) {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "fork request body must be a JSON object",
+            );
+        }
         if let Some(s) = val.get("request_id").and_then(JsonValue::as_str) {
             match parse_request_id(s) {
                 Ok(parsed) => req_id = Some(encode_hex(&parsed)),
@@ -1482,8 +1739,20 @@ fn handle_fork(
 
     if let Some(hdr) = req.header("idempotency-key") {
         let trimmed = hdr.trim().to_ascii_lowercase();
-        if !trimmed.is_empty() && req_id.is_none() {
-            req_id = Some(trimmed);
+        if !trimmed.is_empty() {
+            if let Some(ref body_id) = req_id {
+                if *body_id != trimmed {
+                    return RawResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "conflicting `request_id` body field and `Idempotency-Key` header",
+                    );
+                }
+            } else {
+                req_id = Some(trimmed);
+            }
         }
     }
 

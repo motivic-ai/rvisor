@@ -622,3 +622,89 @@ fn concurrent_client_threads_share_keep_alive_pool() {
         server.accepted_connections()
     );
 }
+
+#[test]
+fn rejects_unsupported_transfer_encodings_leading_plus_and_excessive_1xx() {
+    let server = MockServer::start(
+        false,
+        Arc::new(|req, _| match req.target.as_str() {
+            "/healthz" => {
+                // Non-final gzip transfer coding must be rejected.
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                    .to_vec()
+            }
+            "/v1/sandboxes" => {
+                // Duplicate Transfer-Encoding headers must be rejected.
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                    .to_vec()
+            }
+            "/v1/workers" => {
+                // Leading '+' in Content-Length must be rejected.
+                b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\nConnection: close\r\n\r\n[]".to_vec()
+            }
+            "/v1/sandboxes/0:1" => {
+                // Leading '+' in chunk length must be rejected.
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n+2\r\n{}\r\n0\r\n\r\n"
+                    .to_vec()
+            }
+            _ => {
+                // Excessive interim 100 Continue responses (> 8) must fail cleanly.
+                let mut raw = Vec::new();
+                for _ in 0..10 {
+                    raw.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+                }
+                raw.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                raw
+            }
+        }),
+    );
+
+    let client = Client::connect(server.url()).unwrap();
+    assert!(matches!(client.health(), Err(Error::Protocol(_))));
+    assert!(matches!(client.list_sandboxes(), Err(Error::Protocol(_))));
+    assert!(matches!(client.list_workers(), Err(Error::Protocol(_))));
+    assert!(matches!(
+        client.get_sandbox(JobId::new(0, 1)),
+        Err(Error::Protocol(_))
+    ));
+    assert!(matches!(
+        client.get_sandbox(JobId::new(0, 2)),
+        Err(Error::Protocol(_))
+    ));
+}
+
+#[test]
+fn handles_204_101_and_te_plus_cl_non_reuse() {
+    let server = MockServer::start(
+        true,
+        Arc::new(|req, _| match req.target.as_str() {
+            "/healthz" => {
+                // Both Transfer-Encoding: chunked and Content-Length: response must decode
+                // chunked AND force non-reuse (next call opens a fresh TCP connection).
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 999\r\nContent-Type: application/json\r\nConnection: keep-alive\r\n\r\nf\r\n{\"status\":\"ok\"}\r\n0\r\n\r\n"
+                    .to_vec()
+            }
+            "/v1/sandboxes/0:204" => {
+                // 204 No Content must not hang waiting for Content-Length body.
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+                    .to_vec()
+            }
+            _ => {
+                // 101 Switching Protocols must return immediately without reading until EOF.
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                    .to_vec()
+            }
+        }),
+    );
+
+    let client = Client::connect(server.url()).unwrap();
+    assert!(client.health().unwrap().is_ok());
+    assert!(client.health().unwrap().is_ok());
+    assert_eq!(server.accepted_connections(), 2);
+
+    // 204 and 101 complete promptly (no read timeout) and return Api/Protocol errors as expected.
+    let err204 = client.get_sandbox(JobId::new(0, 204)).unwrap_err();
+    assert!(!matches!(err204, Error::Transport(_)));
+    let err101 = client.get_sandbox(JobId::new(0, 101)).unwrap_err();
+    assert_eq!(err101.status_code(), Some(101));
+}
