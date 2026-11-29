@@ -1355,6 +1355,7 @@ pub mod syscall {
     pub const SYS_GETRLIMIT: u64 = 97;
     pub const SYS_GETRUSAGE: u64 = 98;
     pub const SYS_SYSINFO: u64 = 99;
+    pub const SYS_TIMES: u64 = 100;
     pub const SYS_GETUID: u64 = 102;
     pub const SYS_GETGID: u64 = 104;
     pub const SYS_SETUID: u64 = 105;
@@ -1365,6 +1366,12 @@ pub mod syscall {
     pub const SYS_GETPPID: u64 = 110;
     pub const SYS_GETPGRP: u64 = 111;
     pub const SYS_SETSID: u64 = 112;
+    pub const SYS_GETGROUPS: u64 = 115;
+    pub const SYS_SETGROUPS: u64 = 116;
+    pub const SYS_SETRESUID: u64 = 117;
+    pub const SYS_GETRESUID: u64 = 118;
+    pub const SYS_SETRESGID: u64 = 119;
+    pub const SYS_GETRESGID: u64 = 120;
     pub const SYS_GETPGID: u64 = 121;
     pub const SYS_GETSID: u64 = 124;
     pub const SYS_RT_SIGPENDING: u64 = 127;
@@ -1426,9 +1433,11 @@ pub mod syscall {
     pub const SYS_PREADV: u64 = 295;
     pub const SYS_PWRITEV: u64 = 296;
     pub const SYS_PRLIMIT64: u64 = 302;
+    pub const SYS_GETCPU: u64 = 309;
     pub const SYS_RENAMEAT2: u64 = 316;
     pub const SYS_GETRANDOM: u64 = 318;
     pub const SYS_MEMFD_CREATE: u64 = 319;
+    pub const SYS_MEMBARRIER: u64 = 324;
     pub const SYS_STATX: u64 = 332;
     pub const SYS_RSEQ: u64 = 334;
     pub const SYS_CLONE3: u64 = 435;

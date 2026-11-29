@@ -259,6 +259,15 @@ pub trait GuestFutexMemory {
         let hi = self.load_u32_nonfaulting(hi_addr)? as u64;
         Ok(lo | (hi << 32))
     }
+
+    /// Called by `futex_wait*` after the waiter is queued and every lock is
+    /// dropped, just before blocking. Returning `false` (the word's backing may
+    /// have changed since it was resolved outside the bucket lock) unqueues the
+    /// waiter and returns [`FutexError::WouldFault`] so the caller re-resolves
+    /// and retries, closing the lost-wakeup window.
+    fn still_current(&self) -> bool {
+        true
+    }
 }
 
 /// Error or retry outcome returned by [`FutexTable`] operations.
@@ -609,6 +618,15 @@ impl FutexTable {
             h
         };
         // `LockLevel::FutexBucket` is now dropped before blocking!
+
+        if !mem.still_current() {
+            let (was_woken, _) = self.unqueue_waiter(waiter_handle, thread);
+            return if was_woken {
+                Ok(())
+            } else {
+                Err(FutexError::WouldFault(uaddr))
+            };
+        }
 
         // Persist armed absolute deadline in RestartRecord BEFORE blocking.
         if let Some(dl) = deadline {

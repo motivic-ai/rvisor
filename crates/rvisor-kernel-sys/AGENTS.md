@@ -136,3 +136,13 @@ cargo xtask test rvisor-kernel-sys acceptance_r7d
 
 - **`nanosleep` must use `R4`'s interruptible wait:** Never call `std::thread::sleep` directly; `nanosleep` must wake on pending signals (writing remaining time to `rem` if non-null) and unwind cleanly on stop-the-world requests with its absolute deadline saved in the armed clock.
 - **Timespec validation:** Reject negative `tv_sec` or `tv_nsec` outside `0..1_000_000_000` with `-EINVAL`, and copy out through `rvisor-kernel-mm` so dirty pages are tracked.
+
+---
+
+## M2 Task, Signal, Identity and System-Query Syscalls (`tests/m2_task_syscalls.rs`)
+
+- **Futex value checks never walk the active map under `FutexBucket`:** `futex.rs` resolves the word to its backing extent outside all locks (`GuestMm::resolve_guest_word`), loads it through the extent under the bucket lock, and `GuestFutexMemory::still_current` re-resolves it after queueing so a CoW break or remap in between retries instead of losing a wake-up.
+- **Restart records belong to a call site:** blocking calls (`futex`, `clock_nanosleep`, `rt_sigsuspend`, `rt_sigtimedwait`) reuse a saved deadline or decoded argument only when `restart_record_matches(rec, nr, post_syscall_pc)`, and put back an outer syscall's record (a call made from a signal handler) when they finish.
+- **`rt_sigsuspend`/`pause` return `ERESTARTNOHAND` with the old mask parked in `saved_sigmask`;** delivery writes it into the frame, so it comes back only through `rt_sigreturn`. `rt_sigtimedwait` instead swaps the mask itself and restores it before returning (Linux `real_blocked`).
+- **Fixed root identity:** `set*id` accept only `0` or `-1`; anything else is `EPERM` so privilege-dropping code fails loudly.
+- **Not done yet:** `alarm`/`setitimer`/`getitimer` (need an asynchronous timer that can kick a running vCPU), parent-death signal delivery (stored only), CPU-time accounting (`getrusage`/`times` report zero), futexes shared between address spaces, `FUTEX_WAKE_OP` and PI futexes.

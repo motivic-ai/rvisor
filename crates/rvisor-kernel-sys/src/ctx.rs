@@ -14,7 +14,7 @@ use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
 use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Platform};
 use rvisor_kernel_fs::{EpollEvent, FdTable, Vfs};
-use rvisor_kernel_mm::{FaultError, FaultResolution, MmError, MmManager};
+use rvisor_kernel_mm::{FaultError, FaultResolution, MmError, MmManager, ResolvedGuestWord};
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread};
@@ -102,6 +102,22 @@ pub trait GuestMm: Send + Sync {
         addr: u64,
         access: Access,
     ) -> Result<FaultResolution, FaultError>;
+
+    /// Resolve the guest `u32` at `uaddr` to its resident backing (`None` if not
+    /// resident) for a futex value check. Call with no kernel lock held.
+    /// The default (no extent-backed memory) fails futex value checks with `EINVAL`.
+    fn resolve_guest_word(
+        &self,
+        _as_handle: Handle<AddressSpace>,
+        _uaddr: u64,
+    ) -> Result<Option<ResolvedGuestWord>, MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Non-faulting load of a resolved word, safe under `LockLevel::FutexBucket`.
+    fn load_resolved_u32(&self, _word: &ResolvedGuestWord) -> Option<u32> {
+        None
+    }
 }
 
 impl<P: Platform> GuestMm for MmManager<P> {
@@ -204,6 +220,20 @@ impl<P: Platform> GuestMm for MmManager<P> {
         access: Access,
     ) -> Result<FaultResolution, FaultError> {
         MmManager::handle_fault(self, as_handle, addr, access)
+    }
+
+    #[inline]
+    fn resolve_guest_word(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        uaddr: u64,
+    ) -> Result<Option<ResolvedGuestWord>, MmError> {
+        MmManager::resolve_guest_word(self, as_handle, uaddr)
+    }
+
+    #[inline]
+    fn load_resolved_u32(&self, word: &ResolvedGuestWord) -> Option<u32> {
+        MmManager::load_resolved_u32(self, word)
     }
 }
 

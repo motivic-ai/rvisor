@@ -1,0 +1,349 @@
+//! `futex(2)` — `WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`/`REQUEUE`/`CMP_REQUEUE`
+//! over `rvisor-kernel-task`'s sharded futex table.
+//!
+//! - Every futex is keyed by `(address space, uaddr)`. `FUTEX_PRIVATE_FLAG` is
+//!   accepted; futexes in memory shared between address spaces are not yet
+//!   matched across them.
+//! - The value check loads the word through its pre-resolved backing extent
+//!   under the bucket lock (no ordered lock below `FutexBucket` is taken), then
+//!   re-resolves it before blocking so a remap or CoW break in between retries
+//!   instead of losing a wake-up.
+//! - `FUTEX_WAIT` timeouts are relative `CLOCK_MONOTONIC` (`FUTEX_CLOCK_REALTIME`
+//!   is accepted and ignored, as in gVisor) and restart through
+//!   `ERESTART_RESTARTBLOCK` with the absolute deadline kept in the
+//!   `RestartRecord`. `FUTEX_WAIT_BITSET` timeouts are absolute and, like untimed
+//!   waits, restart through `ERESTARTSYS`. Stop-the-world restarts reuse the
+//!   armed deadline.
+//! - `FUTEX_WAKE_OP` and the PI operations return `ENOSYS`.
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_FUTEX as SYS_FUTEX_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_FUTEX as SYS_FUTEX_X86_64;
+use rvisor_kernel_core::kind::AddressSpace;
+use rvisor_kernel_mm::ResolvedGuestWord;
+use rvisor_kernel_table::Handle;
+use rvisor_kernel_task::{
+    ClockId, Deadline, FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK,
+    FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
+    FUTEX_WAKE_BITSET, FutexError, FutexKey, FutexMemError, GuestFutexMemory, timespec_to_nanos,
+};
+
+use crate::signal::restart_record_matches;
+use crate::{GuestMm, RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome};
+
+pub const SYSCALL_NAME: &str = "futex";
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_FUTEX_ARM64 as usize);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_FUTEX_X86_64 as usize);
+
+/// Bound on fault-in / re-resolve rounds before reporting `EAGAIN` (a spurious
+/// wake-up the caller re-checks).
+const MAX_RESOLVE_ROUNDS: usize = 64;
+
+pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
+    let uaddr = args.args[0];
+    let op = args.args[1] as u32;
+    let val = args.args[2] as u32;
+    let timeout_or_val2 = args.args[3];
+    let uaddr2 = args.args[4];
+    let val3 = args.args[5] as u32;
+
+    let cmd = op & FUTEX_CMD_MASK;
+    if (op & FUTEX_CLOCK_REALTIME) != 0 && !matches!(cmd, FUTEX_WAIT | FUTEX_WAIT_BITSET) {
+        return Errno::ENOSYS.into();
+    }
+    let realtime = (op & FUTEX_CLOCK_REALTIME) != 0;
+
+    match cmd {
+        FUTEX_WAIT => wait(
+            ctx,
+            uaddr,
+            val,
+            FUTEX_BITSET_MATCH_ANY,
+            timeout_or_val2,
+            None,
+        ),
+        FUTEX_WAIT_BITSET => {
+            let clock = if realtime {
+                ClockId::Realtime
+            } else {
+                ClockId::Monotonic
+            };
+            wait(ctx, uaddr, val, val3, timeout_or_val2, Some(clock))
+        }
+        FUTEX_WAKE => wake(ctx, uaddr, val, FUTEX_BITSET_MATCH_ANY),
+        FUTEX_WAKE_BITSET => wake(ctx, uaddr, val, val3),
+        FUTEX_REQUEUE => requeue(ctx, uaddr, uaddr2, val, timeout_or_val2 as u32, None),
+        FUTEX_CMP_REQUEUE => requeue(
+            ctx,
+            uaddr,
+            uaddr2,
+            val,
+            timeout_or_val2 as u32,
+            Some(val3),
+        ),
+        _ => Errno::ENOSYS.into(),
+    }
+}
+
+/// Guest word pre-resolved outside all locks and read under `FutexBucket`.
+struct ResolvedFutexWord<'a> {
+    mm: &'a dyn GuestMm,
+    address_space: Handle<AddressSpace>,
+    uaddr: u64,
+    word: ResolvedGuestWord,
+}
+
+impl GuestFutexMemory for ResolvedFutexWord<'_> {
+    fn load_u32_nonfaulting(&self, uaddr: u64) -> Result<u32, FutexMemError> {
+        if uaddr != self.uaddr {
+            return Err(FutexMemError::WouldFault);
+        }
+        self.mm
+            .load_resolved_u32(&self.word)
+            .ok_or(FutexMemError::WouldFault)
+    }
+
+    fn cmpxchg_u32_nonfaulting(
+        &self,
+        _uaddr: u64,
+        _expected: u32,
+        _desired: u32,
+    ) -> Result<Result<u32, u32>, FutexMemError> {
+        Err(FutexMemError::Fault)
+    }
+
+    fn still_current(&self) -> bool {
+        matches!(
+            self.mm.resolve_guest_word(self.address_space, self.uaddr),
+            Ok(Some(w)) if w == self.word
+        )
+    }
+}
+
+fn private_key(ctx: &SyscallCtx<'_>, uaddr: u64) -> FutexKey {
+    FutexKey::Private {
+        address_space: ctx.address_space,
+        uaddr,
+    }
+}
+
+/// Fault `uaddr` in (outside all locks) and resolve it to its backing word.
+fn resolve<'a>(ctx: &SyscallCtx<'a>, uaddr: u64) -> Result<ResolvedFutexWord<'a>, Errno> {
+    for _ in 0..MAX_RESOLVE_ROUNDS {
+        match ctx.mm.resolve_guest_word(ctx.address_space, uaddr) {
+            Ok(Some(word)) => {
+                return Ok(ResolvedFutexWord {
+                    mm: ctx.mm,
+                    address_space: ctx.address_space,
+                    uaddr,
+                    word,
+                });
+            }
+            Ok(None) => {
+                let mut buf = [0u8; 4];
+                ctx.copy_in(uaddr, &mut buf)?;
+            }
+            Err(err) => return Err(err.to_errno()),
+        }
+    }
+    Err(Errno::EAGAIN)
+}
+
+fn wait(
+    ctx: &mut SyscallCtx<'_>,
+    uaddr: u64,
+    val: u32,
+    bitset: u32,
+    timeout_ptr: u64,
+    absolute_clock: Option<ClockId>,
+) -> SyscallOutcome {
+    if (uaddr & 3) != 0 || bitset == 0 {
+        return Errno::EINVAL.into();
+    }
+    let nr = ctx.syscall_nr;
+    let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
+    let rec = *ctx.tasks.restart_record(ctx.owner);
+    let matches = restart_record_matches(&rec, nr, current_pc);
+    let outer = (rec.is_active() && !matches).then_some(rec);
+
+    let deadline = match (matches.then(|| rec.deadline()).flatten(), timeout_ptr) {
+        (Some(saved), _) => Some(saved),
+        (None, 0) => None,
+        (None, ptr) => {
+            let ts = match ctx.read_timespec(ptr) {
+                Ok(ts) => ts,
+                Err(err) => return err.into(),
+            };
+            let res = match absolute_clock {
+                Some(clock) => clock.absolute_timespec(ts),
+                None => timespec_to_nanos(ts).map(|ns| ClockId::Monotonic.deadline_after(ns)),
+            };
+            match res {
+                Ok(dl) => Some(dl),
+                Err(err) => return err.into(),
+            }
+        }
+    };
+
+    // Own the restart record for this call site so the futex table persists the
+    // deadline here rather than on an interrupted outer syscall's record.
+    arm_record(ctx, current_pc, deadline, rvisor_kernel_task::RestartKind::RestartBlock);
+
+    let key = private_key(ctx, uaddr);
+    let mut rounds = 0;
+    let res = loop {
+        let mem = match resolve(ctx, uaddr) {
+            Ok(mem) => mem,
+            Err(err) => break Err(FutexError::Errno(err)),
+        };
+        let r = ctx.tasks.futex_table().futex_wait_bitset_at(
+            ctx.tasks,
+            ctx.owner,
+            key,
+            uaddr,
+            val,
+            bitset,
+            deadline,
+            &mem,
+            ctx.thread,
+        );
+        match r {
+            Err(FutexError::WouldFault(_)) if rounds < MAX_RESOLVE_ROUNDS => rounds += 1,
+            Err(FutexError::WouldFault(_)) => break Err(FutexError::Errno(Errno::EAGAIN)),
+            other => break other,
+        }
+    };
+
+    match res {
+        Ok(()) => finish(ctx, outer, SyscallOutcome::Return(0)),
+        Err(FutexError::Errno(Errno::EINTR)) => match (deadline, absolute_clock) {
+            (Some(dl), None) => {
+                arm_record(
+                    ctx,
+                    current_pc,
+                    Some(dl),
+                    rvisor_kernel_task::RestartKind::RestartBlock,
+                );
+                ctx.tasks
+                    .restart_record_mut(ctx.owner)
+                    .set_bypass_seccomp(true);
+                SyscallOutcome::Restart(RestartKind::RestartBlock)
+            }
+            _ => {
+                ctx.tasks.restart_record_mut(ctx.owner).clear();
+                SyscallOutcome::Restart(RestartKind::Sys)
+            }
+        },
+        Err(FutexError::InterruptedForStop) => {
+            let rec = ctx.tasks.restart_record_mut(ctx.owner);
+            rec.syscall_nr = nr;
+            rec.pinned_aux = current_pc;
+            if let Some(dl) = deadline {
+                rec.set_deadline(dl);
+            }
+            SyscallOutcome::Restart(RestartKind::StopTheWorld)
+        }
+        Err(err) => finish(ctx, outer, err.to_errno().into()),
+    }
+}
+
+fn arm_record(
+    ctx: &mut SyscallCtx<'_>,
+    current_pc: u64,
+    deadline: Option<Deadline>,
+    kind: rvisor_kernel_task::RestartKind,
+) {
+    let nr = ctx.syscall_nr;
+    let rec = ctx.tasks.restart_record_mut(ctx.owner);
+    rec.clear();
+    if let Some(dl) = deadline {
+        rec.arm(nr, kind, 0);
+        rec.pinned_aux = current_pc;
+        rec.set_deadline(dl);
+    }
+}
+
+/// Completed wait: drop this call's record and put back any outer one.
+fn finish(
+    ctx: &mut SyscallCtx<'_>,
+    outer: Option<rvisor_kernel_task::RestartRecord>,
+    outcome: SyscallOutcome,
+) -> SyscallOutcome {
+    let rec = ctx.tasks.restart_record_mut(ctx.owner);
+    match outer {
+        Some(o) => *rec = o,
+        None => rec.clear(),
+    }
+    outcome
+}
+
+fn wake(ctx: &mut SyscallCtx<'_>, uaddr: u64, val: u32, bitset: u32) -> SyscallOutcome {
+    if (uaddr & 3) != 0 || bitset == 0 {
+        return Errno::EINVAL.into();
+    }
+    // Linux wakes one waiter even when `val <= 0`.
+    let n = if (val as i32) <= 0 { 1 } else { val };
+    match ctx
+        .tasks
+        .futex_table()
+        .futex_wake_bitset(ctx.tasks, private_key(ctx, uaddr), n, bitset)
+    {
+        Ok(woken) => SyscallOutcome::Return(u64::from(woken)),
+        Err(err) => err.to_errno().into(),
+    }
+}
+
+/// `FUTEX_REQUEUE` / `FUTEX_CMP_REQUEUE`: both return woken + requeued, as on Linux.
+fn requeue(
+    ctx: &mut SyscallCtx<'_>,
+    uaddr: u64,
+    uaddr2: u64,
+    nr_wake: u32,
+    nr_requeue: u32,
+    expected: Option<u32>,
+) -> SyscallOutcome {
+    if (nr_wake as i32) < 0 || (nr_requeue as i32) < 0 || (uaddr & 3) != 0 || (uaddr2 & 3) != 0 {
+        return Errno::EINVAL.into();
+    }
+    let key1 = private_key(ctx, uaddr);
+    let key2 = private_key(ctx, uaddr2);
+    let futex = ctx.tasks.futex_table();
+
+    let Some(expected) = expected else {
+        return match futex.futex_requeue_detailed(
+            ctx.tasks,
+            key1,
+            uaddr,
+            key2,
+            nr_wake,
+            nr_requeue,
+            None,
+            None::<&ResolvedFutexWord<'_>>,
+        ) {
+            Ok(r) => SyscallOutcome::Return(u64::from(r.total())),
+            Err(err) => err.to_errno().into(),
+        };
+    };
+
+    for _ in 0..MAX_RESOLVE_ROUNDS {
+        let mem = match resolve(ctx, uaddr) {
+            Ok(mem) => mem,
+            Err(err) => return err.into(),
+        };
+        match futex.futex_requeue_detailed(
+            ctx.tasks,
+            key1,
+            uaddr,
+            key2,
+            nr_wake,
+            nr_requeue,
+            Some(expected),
+            Some(&mem),
+        ) {
+            Ok(r) => return SyscallOutcome::Return(u64::from(r.total())),
+            Err(FutexError::WouldFault(_)) => continue,
+            Err(err) => return err.to_errno().into(),
+        }
+    }
+    Errno::EAGAIN.into()
+}
