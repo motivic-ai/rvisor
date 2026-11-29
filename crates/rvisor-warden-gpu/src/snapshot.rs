@@ -503,6 +503,9 @@ pub trait SandboxProcessControl {
     /// Drain any device-mapping faults observed during checkpoint or restore so
     /// the orchestrator can park guest threads or trip the restore-thread watchdog.
     fn drain_device_mapping_faults(&mut self) -> Vec<DeviceMappingFault>;
+
+    /// Enqueue a device-mapping fault observed during checkpoint or restore.
+    fn report_device_mapping_fault(&mut self, fault: DeviceMappingFault);
 }
 
 /// Zero-copy GPU memory sink for R615+ / CUDA 13.4+ custom-storage checkpoints.
@@ -541,22 +544,22 @@ pub trait CudaCheckpointDriver {
     fn get_restore_thread_id(&self, tgid: u32) -> Result<Option<u32>, CudaDriverError>;
 
     /// Checkpoint GPU state of `tgid` into either guest RAM or `custom_sink`.
-    fn checkpoint_process(
+    fn checkpoint_process<'s>(
         &mut self,
         tgid: u32,
         mode: CheckpointStorageMode,
         process_ctrl: &mut dyn SandboxProcessControl,
-        custom_sink: Option<&mut dyn CustomStorageSink>,
+        custom_sink: Option<&mut (dyn CustomStorageSink + 's)>,
     ) -> Result<CheckpointArtifact, CudaDriverError>;
 
     /// Restore GPU state of `tgid` applying UUID `remapping`.
-    fn restore_process(
+    fn restore_process<'s>(
         &mut self,
         tgid: u32,
         artifact: &CheckpointArtifact,
         remapping: &DeviceRemapping,
         process_ctrl: &mut dyn SandboxProcessControl,
-        custom_sink: Option<&dyn CustomStorageSink>,
+        custom_sink: Option<&(dyn CustomStorageSink + 's)>,
     ) -> Result<(), CudaDriverError>;
 }
 
@@ -604,14 +607,14 @@ impl GpuSnapshotOrchestrator {
     /// Execute Steps 1–6 to produce a complete [`GpuSnapshotImage`] while the
     /// sandbox is stopped at Step 6, ready for [`Self::resume_source`] (live
     /// snapshot) or termination (stop snapshot).
-    pub fn take_snapshot<B: BrokerTransport>(
+    pub fn take_snapshot<'s, B: BrokerTransport>(
         &self,
         proxy: &NvidiaProxy<B>,
         pinned: &PinnedExtentTracker,
         backing: &dyn ExtentMemoryOps,
         process_ctrl: &mut dyn SandboxProcessControl,
         driver: &mut dyn CudaCheckpointDriver,
-        mut custom_sink: Option<&mut dyn CustomStorageSink>,
+        mut custom_sink: Option<&mut (dyn CustomStorageSink + 's)>,
     ) -> Result<GpuSnapshotImage, SnapshotError> {
         if self.config.storage_mode == CheckpointStorageMode::CustomStorage
             && custom_sink.is_none()
@@ -854,13 +857,13 @@ impl GpuSnapshotOrchestrator {
     /// Restores GPU state onto the same GPUs (identity UUID mapping), unlocks
     /// CUDA processes (freeing checkpoint host RAM), drops headroom to 0,
     /// unparks faulted threads, opens the proxy gate, and resumes all tasks.
-    pub fn resume_source<B: BrokerTransport>(
+    pub fn resume_source<'s, B: BrokerTransport>(
         &self,
         image: &GpuSnapshotImage,
         proxy: &NvidiaProxy<B>,
         process_ctrl: &mut dyn SandboxProcessControl,
         driver: &mut dyn CudaCheckpointDriver,
-        custom_sink: Option<&dyn CustomStorageSink>,
+        custom_sink: Option<&(dyn CustomStorageSink + 's)>,
     ) -> Result<RestoreReport, SnapshotError> {
         let remapping = DeviceRemapping::identity(&image.hardware.gpu_uuids);
         self.finish_restore(image, proxy, process_ctrl, driver, custom_sink, remapping, false)
@@ -872,13 +875,13 @@ impl GpuSnapshotOrchestrator {
     /// `old_uuid -> new_uuid` remapping, inherits table-persisted memory
     /// headroom & parked tasks BEFORE restoring, restores CUDA state, unlocks,
     /// drops headroom, unparks faulted threads, opens the gate, and resumes!
-    pub fn restore_from_snapshot<B: BrokerTransport>(
+    pub fn restore_from_snapshot<'s, B: BrokerTransport>(
         &self,
         image: &GpuSnapshotImage,
         target_proxy: &NvidiaProxy<B>,
         target_process_ctrl: &mut dyn SandboxProcessControl,
         target_driver: &mut dyn CudaCheckpointDriver,
-        custom_sink: Option<&dyn CustomStorageSink>,
+        custom_sink: Option<&(dyn CustomStorageSink + 's)>,
     ) -> Result<RestoreReport, SnapshotError> {
         // Strict hardware + PCI ID + driver version check + UUID remapping.
         let remapping = DeviceRemapping::compute(&image.hardware, target_proxy.assigned_gpus())?;
@@ -918,14 +921,14 @@ impl GpuSnapshotOrchestrator {
     }
 
     /// Convenience helper running a complete live snapshot + source resume (Demo 4).
-    pub fn live_snapshot_and_resume<B: BrokerTransport>(
+    pub fn live_snapshot_and_resume<'s, B: BrokerTransport>(
         &self,
         proxy: &NvidiaProxy<B>,
         pinned: &PinnedExtentTracker,
         backing: &dyn ExtentMemoryOps,
         process_ctrl: &mut dyn SandboxProcessControl,
         driver: &mut dyn CudaCheckpointDriver,
-        mut custom_sink: Option<&mut dyn CustomStorageSink>,
+        mut custom_sink: Option<&mut (dyn CustomStorageSink + 's)>,
     ) -> Result<(GpuSnapshotImage, RestoreReport), SnapshotError> {
         let image = self.take_snapshot(
             proxy,
@@ -935,19 +938,20 @@ impl GpuSnapshotOrchestrator {
             driver,
             custom_sink.as_deref_mut(),
         )?;
-        let sink_ro = custom_sink.as_deref();
+        let sink_ro: Option<&(dyn CustomStorageSink + 's)> =
+            custom_sink.as_deref().map(|s| s as &(dyn CustomStorageSink + 's));
         let report = self.resume_source(&image, proxy, process_ctrl, driver, sink_ro)?;
         Ok((image, report))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_restore<B: BrokerTransport>(
+    fn finish_restore<'s, B: BrokerTransport>(
         &self,
         image: &GpuSnapshotImage,
         proxy: &NvidiaProxy<B>,
         process_ctrl: &mut dyn SandboxProcessControl,
         driver: &mut dyn CudaCheckpointDriver,
-        custom_sink: Option<&dyn CustomStorageSink>,
+        custom_sink: Option<&(dyn CustomStorageSink + 's)>,
         remapping: DeviceRemapping,
         is_clone_or_restore: bool,
     ) -> Result<RestoreReport, SnapshotError> {
@@ -993,6 +997,9 @@ impl GpuSnapshotOrchestrator {
 
             // Watchdog after restore call.
             if let Err(err) = handle_device_faults_with_watchdog(process_ctrl, &restore_tids) {
+                if is_clone_or_restore {
+                    process_ctrl.free_guest_anonymous_ram(image.state.guest_ram_checkpoint_bytes);
+                }
                 process_ctrl.set_memory_headroom(0);
                 let _ = process_ctrl.unpark_all_tasks();
                 proxy.open_gate();
@@ -1574,6 +1581,7 @@ pub struct MockSandboxProcessControl {
     base_limit_bytes: u64,
     headroom_bytes: u64,
     usage_bytes: u64,
+    checkpoint_resident_bytes: u64,
     spill_window_bytes: Option<u64>,
     spilled_bytes: u64,
     parked_tasks: BTreeSet<u32>,
@@ -1592,6 +1600,7 @@ impl MockSandboxProcessControl {
             base_limit_bytes,
             headroom_bytes: 0,
             usage_bytes: initial_usage_bytes,
+            checkpoint_resident_bytes: 0,
             spill_window_bytes: None,
             spilled_bytes: 0,
             parked_tasks: BTreeSet::new(),
@@ -1679,8 +1688,12 @@ impl SandboxProcessControl for MockSandboxProcessControl {
     fn allocate_guest_anonymous_ram(&mut self, bytes: u64) -> Result<(), SnapshotError> {
         let effective_limit = self.base_limit_bytes.saturating_add(self.headroom_bytes);
         let (resident_charge, spill_charge) = match self.spill_window_bytes {
-            Some(window) if bytes > window => (window, bytes - window),
-            _ => (bytes, 0),
+            Some(window) => {
+                let remaining_window = window.saturating_sub(self.checkpoint_resident_bytes);
+                let resident = bytes.min(remaining_window);
+                (resident, bytes.saturating_sub(resident))
+            }
+            None => (bytes, 0),
         };
         let available = effective_limit.saturating_sub(self.usage_bytes);
         if resident_charge > available {
@@ -1690,6 +1703,9 @@ impl SandboxProcessControl for MockSandboxProcessControl {
             });
         }
         self.usage_bytes = self.usage_bytes.saturating_add(resident_charge);
+        self.checkpoint_resident_bytes = self
+            .checkpoint_resident_bytes
+            .saturating_add(resident_charge);
         self.spilled_bytes = self.spilled_bytes.saturating_add(spill_charge);
         Ok(())
     }
@@ -1697,7 +1713,12 @@ impl SandboxProcessControl for MockSandboxProcessControl {
     fn free_guest_anonymous_ram(&mut self, bytes: u64) {
         let spill_freed = bytes.min(self.spilled_bytes);
         self.spilled_bytes = self.spilled_bytes.saturating_sub(spill_freed);
-        let resident_freed = bytes.saturating_sub(spill_freed);
+        let resident_freed = bytes
+            .saturating_sub(spill_freed)
+            .min(self.checkpoint_resident_bytes);
+        self.checkpoint_resident_bytes = self
+            .checkpoint_resident_bytes
+            .saturating_sub(resident_freed);
         self.usage_bytes = self.usage_bytes.saturating_sub(resident_freed);
     }
 
@@ -1717,6 +1738,10 @@ impl SandboxProcessControl for MockSandboxProcessControl {
 
     fn drain_device_mapping_faults(&mut self) -> Vec<DeviceMappingFault> {
         std::mem::take(&mut self.pending_faults)
+    }
+
+    fn report_device_mapping_fault(&mut self, fault: DeviceMappingFault) {
+        self.pending_faults.push(fault);
     }
 }
 
@@ -1858,36 +1883,21 @@ impl CudaCheckpointDriver for MockCudaCheckpointDriver {
             .and_then(|p| p.restore_thread_tid))
     }
 
-    fn checkpoint_process(
+    fn checkpoint_process<'s>(
         &mut self,
         tgid: u32,
         mode: CheckpointStorageMode,
         process_ctrl: &mut dyn SandboxProcessControl,
-        custom_sink: Option<&mut dyn CustomStorageSink>,
+        custom_sink: Option<&mut (dyn CustomStorageSink + 's)>,
     ) -> Result<CheckpointArtifact, CudaDriverError> {
         self.checkpoint_call_count += 1;
         self.checkpoint_sequence.push(tgid);
 
-        if let Some(fault) = self.inject_fault_during_checkpoint.take()
+        if let Some(fault) = self.inject_fault_during_checkpoint
             && fault.tgid == tgid
         {
-            // Simulate a fault occurring during checkpoint by parking or returning it
-            // via a special helper — wait: inject onto process_ctrl!
-            // Since SandboxProcessControl doesn't expose inject directly, test harness
-            // injects faults on process_ctrl; if set here on driver, fail if matching
-            // restore thread or park otherwise.
-            if self
-                .processes
-                .get(&tgid)
-                .and_then(|p| p.restore_thread_tid)
-                == Some(fault.tid)
-            {
-                return Err(CudaDriverError::OperationFailed {
-                    tgid,
-                    reason: format!("restore thread {} faulted at 0x{:x}", fault.tid, fault.fault_addr),
-                });
-            }
-            process_ctrl.park_faulted_task(fault.tid, fault.fault_addr);
+            self.inject_fault_during_checkpoint = None;
+            process_ctrl.report_device_mapping_fault(fault);
         }
 
         let proc_entry = self.processes.get_mut(&tgid).ok_or_else(|| {
@@ -1958,23 +1968,21 @@ impl CudaCheckpointDriver for MockCudaCheckpointDriver {
         }
     }
 
-    fn restore_process(
+    fn restore_process<'s>(
         &mut self,
         tgid: u32,
         artifact: &CheckpointArtifact,
         remapping: &DeviceRemapping,
-        _process_ctrl: &mut dyn SandboxProcessControl,
-        custom_sink: Option<&dyn CustomStorageSink>,
+        process_ctrl: &mut dyn SandboxProcessControl,
+        custom_sink: Option<&(dyn CustomStorageSink + 's)>,
     ) -> Result<(), CudaDriverError> {
         self.restore_call_count += 1;
 
-        if let Some(fault) = self.inject_fault_during_restore.take()
+        if let Some(fault) = self.inject_fault_during_restore
             && fault.tgid == tgid
         {
-            return Err(CudaDriverError::OperationFailed {
-                tgid,
-                reason: format!("restore fault on tid {}", fault.tid),
-            });
+            self.inject_fault_during_restore = None;
+            process_ctrl.report_device_mapping_fault(fault);
         }
 
         if artifact.opaque_driver_bytes.len() < 16 {

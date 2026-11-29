@@ -7,7 +7,7 @@
 //!   verified for the current host boot proves the card/slice was scrubbed and
 //!   never assigned since.
 //! - State transitions:
-//!   `Dirty -> Scrubbing -> HealthChecking -> Clean -> Assigned(SandboxId) -> Dirty`
+//!   `Dirty -> Scrubbing -> HealthChecking -> Clean -> Assigned(JobId) -> Dirty`
 //!   (on exit, kill, or crash).
 //! - Persisted clean marks are removed **before** transitioning to `Assigned`,
 //!   so a worker restart or crash mid-workload always re-discovers the GPU as
@@ -24,7 +24,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rvisor_protocol::SandboxId;
+use rvisor_protocol::JobId;
 
 use crate::nvidia::GpuUuid;
 
@@ -80,11 +80,11 @@ pub enum DirtyReason {
     /// Worker started without a verified persisted clean mark for this boot.
     ColdStartNoCleanMark,
     /// Previous sandbox exited normally.
-    SandboxExited(SandboxId),
+    SandboxExited(JobId),
     /// Previous sandbox was forcefully killed mid-computation.
-    SandboxKilled(SandboxId),
+    SandboxKilled(JobId),
     /// Previous sandbox or warden crashed.
-    SandboxCrashed(SandboxId),
+    SandboxCrashed(JobId),
     /// Previous scrub attempt failed with a transient error and must be retried.
     ScrubTransientFailure(String),
     /// Card was explicitly released from quarantine for a full re-scrub.
@@ -103,10 +103,7 @@ pub enum GpuLeaseState {
     /// Verified clean and persisted; ready for assignment to the next tenant.
     Clean { generation: u64 },
     /// Actively leased to a running sandbox.
-    Assigned {
-        sandbox_id: SandboxId,
-        generation: u64,
-    },
+    Assigned { job_id: JobId, generation: u64 },
     /// Quarantined after a failed health check or hardware scrub fault.
     Faulted { reason: String },
 }
@@ -216,10 +213,10 @@ pub enum ScrubManagerError {
         from: GpuLeaseState,
         attempted: &'static str,
     },
-    SandboxMismatch {
+    JobMismatch {
         slot: GpuSlotKey,
-        expected: SandboxId,
-        actual: SandboxId,
+        expected: JobId,
+        actual: JobId,
     },
     Store(CleanMarkStoreError),
 }
@@ -240,7 +237,7 @@ impl fmt::Display for ScrubManagerError {
                 "invalid GPU lease transition `{attempted}` from {:?} on {:?}",
                 from, slot
             ),
-            Self::SandboxMismatch {
+            Self::JobMismatch {
                 slot,
                 expected,
                 actual,
@@ -507,16 +504,12 @@ impl<S: CleanMarkStore> GpuScrubManager<S> {
             .collect()
     }
 
-    /// Assign a `Clean` slot to `sandbox_id`.
+    /// Assign a `Clean` slot to `job_id`.
     ///
     /// Refuses `Dirty`, `Scrubbing`, `HealthChecking`, `Assigned`, and `Faulted`
     /// slots. Durably removes the persisted clean mark BEFORE transitioning to
     /// [`GpuLeaseState::Assigned`] so a crash mid-run starts `Dirty` on restart.
-    pub fn assign(
-        &mut self,
-        slot: &GpuSlotKey,
-        sandbox_id: SandboxId,
-    ) -> Result<u64, ScrubManagerError> {
+    pub fn assign(&mut self, slot: &GpuSlotKey, job_id: JobId) -> Result<u64, ScrubManagerError> {
         let current = self
             .slots
             .get(slot)
@@ -534,13 +527,8 @@ impl<S: CleanMarkStore> GpuScrubManager<S> {
 
         // Critical durability order: invalidate clean mark BEFORE leasing to tenant!
         self.store.remove_clean_mark(slot)?;
-        self.slots.insert(
-            *slot,
-            GpuLeaseState::Assigned {
-                sandbox_id,
-                generation,
-            },
-        );
+        self.slots
+            .insert(*slot, GpuLeaseState::Assigned { job_id, generation });
         Ok(generation)
     }
 
@@ -548,33 +536,33 @@ impl<S: CleanMarkStore> GpuScrubManager<S> {
     pub fn release_on_exit(
         &mut self,
         slot: &GpuSlotKey,
-        sandbox_id: SandboxId,
+        job_id: JobId,
     ) -> Result<(), ScrubManagerError> {
-        self.release_assigned(slot, sandbox_id, DirtyReason::SandboxExited(sandbox_id))
+        self.release_assigned(slot, job_id, DirtyReason::SandboxExited(job_id))
     }
 
     /// Release an assigned slot when its sandbox is killed mid-computation (`Assigned -> Dirty`).
     pub fn release_on_kill(
         &mut self,
         slot: &GpuSlotKey,
-        sandbox_id: SandboxId,
+        job_id: JobId,
     ) -> Result<(), ScrubManagerError> {
-        self.release_assigned(slot, sandbox_id, DirtyReason::SandboxKilled(sandbox_id))
+        self.release_assigned(slot, job_id, DirtyReason::SandboxKilled(job_id))
     }
 
     /// Release an assigned slot when its sandbox or warden crashes (`Assigned -> Dirty`).
     pub fn release_on_crash(
         &mut self,
         slot: &GpuSlotKey,
-        sandbox_id: SandboxId,
+        job_id: JobId,
     ) -> Result<(), ScrubManagerError> {
-        self.release_assigned(slot, sandbox_id, DirtyReason::SandboxCrashed(sandbox_id))
+        self.release_assigned(slot, job_id, DirtyReason::SandboxCrashed(job_id))
     }
 
     fn release_assigned(
         &mut self,
         slot: &GpuSlotKey,
-        sandbox_id: SandboxId,
+        job_id: JobId,
         reason: DirtyReason,
     ) -> Result<(), ScrubManagerError> {
         let current = self
@@ -582,14 +570,12 @@ impl<S: CleanMarkStore> GpuScrubManager<S> {
             .get(slot)
             .ok_or(ScrubManagerError::UnknownSlot(*slot))?;
         match *current {
-            GpuLeaseState::Assigned {
-                sandbox_id: owner, ..
-            } => {
-                if owner != sandbox_id {
-                    return Err(ScrubManagerError::SandboxMismatch {
+            GpuLeaseState::Assigned { job_id: owner, .. } => {
+                if owner != job_id {
+                    return Err(ScrubManagerError::JobMismatch {
                         slot: *slot,
                         expected: owner,
-                        actual: sandbox_id,
+                        actual: job_id,
                     });
                 }
             }
@@ -800,7 +786,7 @@ mod tests {
 
         // Cannot assign Dirty GPU.
         assert!(matches!(
-            mgr.assign(&slot, SandboxId::new(1, 1)),
+            mgr.assign(&slot, JobId::new(1, 1)),
             Err(ScrubManagerError::NotAssignable { .. })
         ));
 
@@ -812,8 +798,8 @@ mod tests {
         assert!(st.is_clean());
 
         // Assign -> Kill -> Dirty.
-        mgr.assign(&slot, SandboxId::new(1, 1)).unwrap();
-        mgr.release_on_kill(&slot, SandboxId::new(1, 1)).unwrap();
+        mgr.assign(&slot, JobId::new(1, 1)).unwrap();
+        mgr.release_on_kill(&slot, JobId::new(1, 1)).unwrap();
         assert!(mgr.state(&slot).unwrap().is_dirty());
 
         // Failed health check quarantines the card.
@@ -825,7 +811,7 @@ mod tests {
             .unwrap();
         assert!(st.is_faulted());
         assert!(matches!(
-            mgr.assign(&slot, SandboxId::new(1, 2)),
+            mgr.assign(&slot, JobId::new(1, 2)),
             Err(ScrubManagerError::NotAssignable { .. })
         ));
     }
