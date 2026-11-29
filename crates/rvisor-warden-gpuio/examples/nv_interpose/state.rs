@@ -186,7 +186,7 @@ static PID: AtomicI32 = AtomicI32::new(0);
 pub struct State {
     proxy: NvidiaProxy<GpuioBrokerTransport>,
     abi: DriverAbi,
-    _broker: Child,
+    broker: Child,
 }
 
 pub fn get() -> Option<&'static State> {
@@ -222,7 +222,7 @@ fn ensure() -> Result<&'static State, c_int> {
         unsafe {
             PID.store(libc::getpid(), Relaxed);
             libc::pthread_atfork(None, None, Some(forked_child));
-            libc::atexit(stats::write);
+            libc::atexit(at_exit);
         }
     });
     let t0 = Instant::now();
@@ -238,6 +238,21 @@ fn ensure() -> Result<&'static State, c_int> {
             log(format_args!("start failed: {err}"));
             FAILED.store(true, Relaxed);
             Err(libc::ENODEV)
+        }
+    }
+}
+
+/// Writes the statistics, then ends the broker and waits for it: its descriptors are the
+/// process's device files, and their release (the driver's teardown) belongs to this
+/// process's lifetime as it does natively.
+extern "C" fn at_exit() {
+    stats::write();
+    if let Some(st) = get() {
+        let pid = st.broker.id() as libc::pid_t;
+        // SAFETY: plain system calls on this process's own child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
         }
     }
 }
@@ -391,7 +406,7 @@ impl State {
         Ok(Self {
             proxy,
             abi,
-            _broker: child,
+            broker: child,
         })
     }
 

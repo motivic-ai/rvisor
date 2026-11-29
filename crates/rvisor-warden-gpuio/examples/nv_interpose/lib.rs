@@ -14,7 +14,8 @@
 //! It measures and debugs; it isolates nothing. The process can reach the driver with a raw
 //! syscall or a statically linked libc (an `ioctl` or `mmap` that slips past gets `EBADF`
 //! from the placeholder, and `strace -y` shows it on the node's path). After `fork` the child's inherited device descriptors are dead and
-//! its next open starts a broker of its own. The broker connection takes descriptor numbers
+//! its next open starts a broker of its own; at exit the process ends its broker and waits
+//! for it, so the driver's teardown counts in its run time. The broker connection takes descriptor numbers
 //! the process would otherwise get. Not async-signal-safe.
 //!
 //! Environment: `RVISOR_NV_BROKER` (broker binary, default `rvisor-warden-gpuio` on `PATH`),
