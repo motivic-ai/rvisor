@@ -479,7 +479,11 @@ fn self_test_static(f: &mut usize) {
         issuer_mapped: true,
         issuer_sees_second: None,
     };
-    expect(f, "a refused second-process mmap is a failure", refused.verdict().is_err());
+    expect(
+        f,
+        "a refused second-process mmap is a failure",
+        refused.verdict().is_err(),
+    );
     let st = hop::stats((1..=100).map(|v| v * 1000).collect());
     expect(
         f,
