@@ -1044,7 +1044,7 @@ impl UnixTable {
                     Ok(())
                 })();
                 if let Err(e) = res {
-                    self.rollback_inflight_increments(&incremented_rights);
+                    self.rollback_inflight_increments(&incremented_rights, deferred);
                     return Err(e);
                 }
                 incremented_rights.push(r_ep);
@@ -1132,21 +1132,16 @@ impl UnixTable {
                 Ok(n)
             }
             Err(e) => {
-                self.rollback_inflight_increments(&incremented_rights);
+                self.rollback_inflight_increments(&incremented_rights, deferred);
                 Err(e)
             }
         }
     }
 
-    fn rollback_inflight_increments(&self, ids: &[EndpointId]) {
+    fn rollback_inflight_increments(&self, ids: &[EndpointId], deferred: &mut DeferredActions) {
         for &id in ids {
-            if let Ok(arc) = self.slot_arc(id.index) {
-                let mut guard = arc.lock().expect("slot lock poisoned");
-                if guard.generation == id.generation
-                    && let Some(ep) = &mut guard.endpoint
-                {
-                    ep.refs.inflight_refs = ep.refs.inflight_refs.saturating_sub(1);
-                }
+            if let Some(item) = self.dec_inflight_and_maybe_extract(id) {
+                self.finish_teardown_cascade(item, deferred);
             }
         }
     }
