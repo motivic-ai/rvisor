@@ -44,7 +44,28 @@ What the spreads settle (gap wider than spread, all three runs):
 - On x86-64, systrap is the fastest warden platform for syscalls (`1.9–2.4 us` vs `9.7–13.6 us` nested KVM and `15–23 us` ptrace), which supports the warden's `auto` -> SeccompTrap default on this host. Not settled for bare-metal KVM (not available, issue 229).
 - Page faults under `rvisor` are 5–80x slower than under `runsc` on every platform: the clearest gap in the table, reported to the kernel and platform swaths.
 
-Not settled: snapshot (`runsc` and `rvisor` ranges overlap), `getpid` against `runsc` (no overlap, but `runsc`'s own spread is 3x). A quiet-machine rerun is requested in issue 272.
+Not settled: snapshot (`runsc` and `rvisor` ranges overlap), `getpid` against `runsc` (no overlap, but `runsc`'s own spread is 3x). The quiet-machine rerun is §0a.
+
+### 0a. Quiet Rented x86-64 Machine, Same Command (`07a05b5`, 3 Runs, Issue 272)
+
+Run by the orchestrator, unattended, on one rented x86-64 VM: 8 vCPUs (Intel Xeon Platinum 8488C, 4 cores x 2 threads), 32 GiB, network block storage, Ubuntu 24.04, Linux 7.0, nothing else running, unprivileged user, `rustc 1.100.0`, `runsc release-20261123.2` (gVisor package repository), no `/dev/kvm` (so the `kvm` column is empty: `platform operation unsupported`). Command as in §0 with `--rvisor-platforms systrap,ptrace,kvm`, at commit `07a05b55bfd58bc1c59b4a1c85ac2e797cde5bb4`.
+
+| Metric | `native` | `runsc` systrap | `rvisor` systrap | `rvisor` ptrace |
+|---|---|---|---|---|
+| Start-up (p50) | `0.09 ms` | `18.77–27.29 ms` | `2.60–2.64 ms` | `2.46–2.48 ms` |
+| Syscall (`getpid`) | `85–86 ns` | `3,378–3,502 ns` | `1,744–1,808 ns` | `10,787–11,105 ns` |
+| Page fault (4 KiB anon) | `0.96–1.24 us` | `1.49–1.65 us` | `9.97–10.42 us` | `35.97–137.22 us` |
+| Host PSS | `16–24 KiB` | `47,184–47,592 KiB` | `4,797–4,882 KiB` | `4,770–4,834 KiB` |
+| Snapshot (4 MiB dirty) | n/a | `10.88–52.75 ms` | `7.59–7.80 ms` (stw `1.41–1.48 ms`) | `15.12–17.66 ms` (stw `8.3–8.7 ms`) |
+| Restore | n/a | `20.74–30.19 ms` (background) | `1.45–1.66 ms` (lazy) | `1.50–1.61 ms` (lazy) |
+
+Settled on this machine (no overlap across the three runs, spreads far narrower than on the shared host):
+
+- `rvisor` systrap against `runsc` systrap: start-up 7–10x faster, `getpid` 1.9–2.0x faster, host PSS 9.7–9.9x lower, snapshot 1.4–7x faster, lazy restore 12–21x faster.
+- Page faults are 6–7x slower than `runsc` (`~10.2 us` vs `~1.55 us`), the one row where `rvisor` loses (issue 277).
+- Systrap is the x86-64 default for a reason: ptrace starts 0.1–0.2 ms sooner but its syscalls are 6x and its faults 3.5–14x slower.
+
+Not measured: KVM (no `/dev/kvm` on the rented VM; nested KVM only on the shared host, §0).
 
 ### 1. Three-Column Runtime Scoreboard — Freestanding Probe + `runsc` OCI Checkpoint/Restore (`35910e6`, 3 Back-to-Back Runs, Issue #140)
 
@@ -177,10 +198,51 @@ Drives `NullWorkerState` directly in-process across 100 spot jobs (34 `Move`, 33
 
 ## Not Measured Here
 
-- **Bare-metal KVM and a quiet x86-64 host:** the `rvisor` kvm column above is nested KVM under WSL2, and every run here shares the host with other builds. Quiet 8-vCPU rerun requested (issue 272); bare metal is not available (issue 229).
+- **Bare-metal KVM:** the `rvisor` kvm column in §0 is nested KVM under WSL2; the quiet rented VM in §0a has no `/dev/kvm`; bare metal is not available (issue 229).
 - **KVM platform (`runsc --platform=kvm`):** This WSL2 host exposes `/dev/kvm` only via nested virtualisation, which yields unrealistic KVM exit timings.
 - **Live control-plane join (`membership_commit`, `scheduler_push`) and live M5 spot drain:** Measured here against an in-process mock / `NullWorkerState`; live N1+N2+N3+N4 join and M5 C6 drain will be recorded once those daemons are wired end-to-end.
 - **Native arm64 timings on this host:** This machine is x86-64; native arm64 runtime + live `rvisor-warden` numbers run directly on GitHub Actions `ubuntu-24.04-arm` CI.
+
+## Verbatim Raw Output — Quiet Rented x86-64 Machine (Commit `07a05b5`, Issue 272)
+
+```text
+### run 1
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (8 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=ptrace) | rvisor (RVISOR_PLATFORM=kvm) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.09 ms (min=0.09, max=0.14) | 27.29 ms (min=24.06, max=52.71) | 2.64 ms (min=2.50, max=2.83) | 2.46 ms (min=2.37, max=2.49) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Syscall (`getpid`) | 86.12 ns/call | 3377.65 ns/call | 1743.92 ns/call | 10786.88 ns/call | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Page fault (4 KiB anon) | 1.24 us/4KiB (mmap+fault=1.24 us/4KiB) | 1.65 us/4KiB (mmap+fault=1.70 us/4KiB) | 10.35 us/4KiB (mmap+fault=10.37 us/4KiB) | 118.03 us/4KiB (mmap+fault=118.08 us/4KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 47250.00 KiB (procs=8, anon=11124 KiB, rss=65492 KiB, guest_rss=600 KiB) | 4882.00 KiB (procs=2, anon=1636 KiB, rss=6624 KiB) | 4834.00 KiB (procs=2, anon=1636 KiB, rss=6572 KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Snapshot | (no meaning for native host process) | 52.75 ms (min=39.78, max=208.64, pages=1024, ckpt=4159 KiB, unshare -Urm) | 7.69 ms (min=7.39, max=8.01, pages=1024, stw=1.46 ms, data=4112 KiB) | 15.12 ms (min=14.43, max=17.69, pages=1024, stw=8.54 ms, data=4112 KiB) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+| Restore | (no meaning for native host process) | 30.19 ms (min=28.34, max=34.89, background=true, unshare -Urm) | 1.66 ms (min=1.60, max=1.89, lazy) | 1.55 ms (min=1.46, max=1.64, lazy) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+### run 2
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (8 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=ptrace) | rvisor (RVISOR_PLATFORM=kvm) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.09 ms (min=0.08, max=0.14) | 19.89 ms (min=19.53, max=20.64) | 2.60 ms (min=2.50, max=2.77) | 2.48 ms (min=2.36, max=2.58) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Syscall (`getpid`) | 86.46 ns/call | 3431.36 ns/call | 1807.62 ns/call | 10977.94 ns/call | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Page fault (4 KiB anon) | 1.18 us/4KiB (mmap+fault=1.18 us/4KiB) | 1.52 us/4KiB (mmap+fault=1.56 us/4KiB) | 10.42 us/4KiB (mmap+fault=10.44 us/4KiB) | 137.22 us/4KiB (mmap+fault=137.26 us/4KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=16 KiB, rss=24 KiB, guest_rss=20 KiB) | 47184.00 KiB (procs=8, anon=11504 KiB, rss=65420 KiB, guest_rss=228 KiB) | 4797.00 KiB (procs=2, anon=1636 KiB, rss=6536 KiB) | 4770.00 KiB (procs=2, anon=1636 KiB, rss=6508 KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Snapshot | (no meaning for native host process) | 11.29 ms (min=10.96, max=12.35, pages=1024, ckpt=4159 KiB, unshare -Urm) | 7.59 ms (min=7.31, max=8.05, pages=1024, stw=1.48 ms, data=4112 KiB) | 17.36 ms (min=15.17, max=17.51, pages=1024, stw=8.67 ms, data=4112 KiB) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+| Restore | (no meaning for native host process) | 20.99 ms (min=20.64, max=22.02, background=true, unshare -Urm) | 1.56 ms (min=1.54, max=1.60, lazy) | 1.50 ms (min=1.35, max=1.56, lazy) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+### run 3
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (8 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=ptrace) | rvisor (RVISOR_PLATFORM=kvm) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.09 ms (min=0.08, max=0.26) | 18.77 ms (min=18.14, max=19.81) | 2.60 ms (min=2.49, max=2.77) | 2.48 ms (min=2.26, max=2.57) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Syscall (`getpid`) | 85.39 ns/call | 3502.33 ns/call | 1796.46 ns/call | 11104.78 ns/call | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Page fault (4 KiB anon) | 0.96 us/4KiB (mmap+fault=0.96 us/4KiB) | 1.49 us/4KiB (mmap+fault=1.53 us/4KiB) | 9.97 us/4KiB (mmap+fault=9.99 us/4KiB) | 35.97 us/4KiB (mmap+fault=36.02 us/4KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=8 KiB, rss=16 KiB, guest_rss=12 KiB) | 47592.00 KiB (procs=8, anon=11464 KiB, rss=65964 KiB, guest_rss=1496 KiB) | 4866.00 KiB (procs=2, anon=1636 KiB, rss=6608 KiB) | 4786.00 KiB (procs=2, anon=1636 KiB, rss=6524 KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Snapshot | (no meaning for native host process) | 10.88 ms (min=10.68, max=11.03, pages=1024, ckpt=4159 KiB, unshare -Urm) | 7.80 ms (min=7.48, max=7.98, pages=1024, stw=1.41 ms, data=4112 KiB) | 17.66 ms (min=14.81, max=18.43, pages=1024, stw=8.28 ms, data=4112 KiB) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+| Restore | (no meaning for native host process) | 20.74 ms (min=20.70, max=21.16, background=true, unshare -Urm) | 1.45 ms (min=1.40, max=1.78, lazy) | 1.61 ms (min=1.45, max=1.74, lazy) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+```
 
 ## Verbatim Raw Output — First x86-64 `rvisor` Column, Platform Matrix (Commit `f5133cf`)
 

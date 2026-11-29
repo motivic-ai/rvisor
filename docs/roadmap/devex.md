@@ -43,10 +43,10 @@ Snapshot at `origin/main` `12ef452` (2026-11-29). Swath owns: `crates/rvisor`, `
 
 Ordered to get a real x86-64 guest workload running and measured 3-column (`native | runsc | rvisor`) soonest, then down `design-notes/milestones.md` in decreasing detail.
 
-1. **x86-64 6-row 3-column runtime scoreboard** — **Done in PR #251** except the quiet-machine rerun
-   - All six `rvisor` rows measured on x86-64 for systrap, kvm (nested) and ptrace in one invocation (`--rvisor-platforms`), 3 runs recorded in `crates/rvisor-bench/BENCHMARKS.md` §0; CI requires all six rows on both arches (arm64 snapshot rows first verified by this PR's CI run).
-   - Left: issue 272 (one quiet 8-vCPU x86-64 rented run of the same command). Commit its raw output to §0 when posted.
-   - Done when: `cargo build --release --bin rvisor-warden && cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --warden-bin target/release/rvisor-warden --rvisor-platforms systrap,kvm,ptrace` exits 0 with every `rvisor` row measured (verified here at `f5133cf`).
+1. **x86-64 6-row 3-column runtime scoreboard** — **Done in PR #251**
+   - All six `rvisor` rows measured on x86-64 for systrap, kvm (nested) and ptrace in one invocation (`--rvisor-platforms`): shared-host 3 runs in `crates/rvisor-bench/BENCHMARKS.md` §0, quiet rented 8-vCPU 3 runs in §0a (issue 272). CI requires all six rows on both arches (arm64 snapshot rows first verified by this PR's CI run).
+   - Left: a KVM column on a machine with `/dev/kvm` (only nested KVM can be rented, issue 229). Page faults are the losing row (issue 277, kernel/platform-x86).
+   - Check: `cargo build --release --bin rvisor-warden && cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --warden-bin target/release/rvisor-warden --rvisor-platforms systrap,kvm,ptrace` exits 0 with every `rvisor` row measured.
 
 2. **Populate x86-64 `rvisor` column in `rvisor-conformance` (kernel work queue)** — **Size: small**
    - **Goal:** Run the 3-column (`native | runsc | rvisor`) gVisor syscall conformance harness against live x86-64 `rvisor-warden` (`g1-adjacent`, `vfs-proc`, and full 263-bin sweep) and commit baselines.
