@@ -89,11 +89,14 @@ where
         arg: *mut libc::c_void,
         arena_len: u32,
     ) -> Result<i32> {
+        let errno = |errno| BrokerError::from_errno(errno, "ioctl");
+        if arena_len == 0 {
+            return (self.0)(raw_fd, request, &mut []).map_err(errno);
+        }
         let mut block = vec![0u8; arena_len as usize];
         // SAFETY: the trait contract gives `arena_len` valid bytes at `arg` when non-zero.
         unsafe { ptr::copy_nonoverlapping(arg.cast::<u8>(), block.as_mut_ptr(), block.len()) };
-        let ret = (self.0)(raw_fd, request, &mut block)
-            .map_err(|errno| BrokerError::from_errno(errno, "ioctl"))?;
+        let ret = (self.0)(raw_fd, request, &mut block).map_err(errno)?;
         // SAFETY: as above.
         unsafe { ptr::copy_nonoverlapping(block.as_ptr(), arg.cast::<u8>(), block.len()) };
         Ok(ret)

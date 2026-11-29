@@ -6,7 +6,8 @@
 //! - `--gpu-broker <socket>`: the `rvisor-warden-gpuio` broker started for this sandbox.
 //! - `--nvidia-driver <version>`: driver version of an ABI profile (`abi`), e.g. `580.196.11`.
 //! - `--nvidia-gpu <spec>`, repeatable, in guest order (`nvidia0`, `nvidia1`, ...):
-//!   `minor=<host minor>,id=<RM gpu id>,uuid=GPU-<uuid>[,pci=<dddd:bb:ss.f>][,pci-id=<vvvv:dddd>][,vram=<bytes>][,model=<name>]`.
+//!   `minor=<host minor>,id=<RM gpu id>,uuid=GPU-<uuid>,pci=<dddd:bb:ss.f>[,pci-id=<vvvv:dddd>][,vram=<bytes>][,model=<name>]`;
+//!   at start the driver's card table must list each (minor, id, pci, and pci-id when given).
 //! - `--nvidia-dev-dir <dir>`: where the broker finds the host nodes (default `/dev`).
 //! - `--dxg-adapter <high:low>`, repeatable: a WSL2 `/dev/dxg` adapter LUID, hex.
 
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 use crate::abi::{DriverAbi, DriverVersion};
 use crate::dxg::WinLuid;
 use crate::inventory::parse_gpu_uuid;
-use crate::nvidia::HostGpuConfig;
+use crate::nvidia::{HostGpuConfig, NV_MAX_DEVICES};
 
 /// The GPU flags `rvisor-warden` accepts.
 pub const GPU_FLAGS: [&str; 5] = [
@@ -47,6 +48,7 @@ pub struct SandboxGpus {
 pub enum SandboxDevices {
     Nvidia {
         driver: String,
+        /// Without a trailing slash, so `/` is empty and paths are `{dev_dir}/<node>`.
         dev_dir: String,
         gpus: Vec<HostGpuConfig>,
     },
@@ -58,6 +60,9 @@ pub enum SandboxDevices {
 impl GpuFlags {
     /// Record `flag value`; `flag` must be one of [`GPU_FLAGS`].
     pub fn set(&mut self, flag: &str, value: String) -> Result<(), String> {
+        if value.is_empty() {
+            return Err(format!("`{flag}` needs a value"));
+        }
         let slot = match flag {
             "--gpu-broker" => &mut self.broker,
             "--nvidia-driver" => &mut self.nvidia_driver,
@@ -98,13 +103,21 @@ impl GpuFlags {
             (true, false) => {
                 nvidia_devices(self.nvidia_driver, self.nvidia_dev_dir, &self.nvidia_gpus)?
             }
-            (false, true) => SandboxDevices::Dxg {
-                adapters: self
+            (false, true) => {
+                let adapters: Vec<WinLuid> = self
                     .dxg_adapters
                     .iter()
                     .map(|s| parse_luid(s))
-                    .collect::<Result<_, _>>()?,
-            },
+                    .collect::<Result<_, _>>()?;
+                if let Some(i) = (1..adapters.len()).find(|&i| adapters[..i].contains(&adapters[i]))
+                {
+                    return Err(format!(
+                        "`--dxg-adapter {}` given twice",
+                        self.dxg_adapters[i]
+                    ));
+                }
+                SandboxDevices::Dxg { adapters }
+            }
         };
         Ok(Some(SandboxGpus {
             broker: PathBuf::from(broker),
@@ -124,6 +137,9 @@ fn nvidia_devices(
     if specs.is_empty() {
         return Err("`--nvidia-driver` needs at least one `--nvidia-gpu`".into());
     }
+    if specs.len() > NV_MAX_DEVICES {
+        return Err(format!("at most {NV_MAX_DEVICES} `--nvidia-gpu` flags"));
+    }
     let dev_dir = dev_dir.unwrap_or_else(|| "/dev".into());
     if !dev_dir.starts_with('/') {
         return Err("`--nvidia-dev-dir` must be absolute".into());
@@ -133,11 +149,16 @@ fn nvidia_devices(
         .map(|s| parse_nvidia_gpu(s, &driver).map_err(|e| format!("`--nvidia-gpu {s}`: {e}")))
         .collect::<Result<_, _>>()?;
     for (i, gpu) in gpus.iter().enumerate() {
-        if gpus[..i].iter().any(|g| g.host_minor == gpu.host_minor) {
-            return Err(format!(
-                "`--nvidia-gpu`: minor {} given twice",
-                gpu.host_minor
-            ));
+        let twice = |what: &str| Err(format!("`--nvidia-gpu`: {what} given twice"));
+        let earlier = &gpus[..i];
+        if earlier.iter().any(|g| g.host_minor == gpu.host_minor) {
+            return twice(&format!("minor {}", gpu.host_minor));
+        }
+        if earlier.iter().any(|g| g.host_gpu_id == gpu.host_gpu_id) {
+            return twice(&format!("id {:#x}", gpu.host_gpu_id));
+        }
+        if earlier.iter().any(|g| g.uuid == gpu.uuid) {
+            return twice("a uuid");
         }
     }
     Ok(SandboxDevices::Nvidia {
@@ -163,22 +184,20 @@ fn parse_nvidia_gpu(spec: &str, driver: &str) -> Result<HostGpuConfig, String> {
         total_vram_bytes: 0,
         mig_slice: None,
     };
-    let (mut id, mut uuid) = (false, false);
+    let mut seen: Vec<&str> = Vec::new();
     for field in spec.split(',') {
         let (key, val) = field
             .split_once('=')
             .ok_or_else(|| format!("`{field}` is not key=value"))?;
+        if seen.contains(&key) {
+            return Err(format!("key `{key}` given twice"));
+        }
+        seen.push(key);
         let bad = || format!("bad {key} `{val}`");
         match key {
             "minor" => gpu.host_minor = val.parse().map_err(|_| bad())?,
-            "id" => {
-                gpu.host_gpu_id = parse_u32(val).ok_or_else(bad)?;
-                id = true;
-            }
-            "uuid" => {
-                gpu.uuid = parse_gpu_uuid(val).ok_or_else(bad)?;
-                uuid = true;
-            }
+            "id" => gpu.host_gpu_id = parse_u32(val).ok_or_else(bad)?,
+            "uuid" => gpu.uuid = parse_gpu_uuid(val).ok_or_else(bad)?,
             "pci" => {
                 (gpu.pci_domain, gpu.pci_bus, gpu.pci_slot, gpu.pci_function) =
                     parse_pci(val).ok_or_else(bad)?;
@@ -187,14 +206,18 @@ fn parse_nvidia_gpu(spec: &str, driver: &str) -> Result<HostGpuConfig, String> {
                 let (v, d) = val.split_once(':').ok_or_else(bad)?;
                 gpu.pci_vendor_id = u16::from_str_radix(v, 16).map_err(|_| bad())?;
                 gpu.pci_device_id = u16::from_str_radix(d, 16).map_err(|_| bad())?;
+                if gpu.pci_device_id == 0 {
+                    return Err(bad());
+                }
             }
             "vram" => gpu.total_vram_bytes = val.parse().map_err(|_| bad())?,
             "model" => gpu.model_name = val.to_owned(),
             _ => return Err(format!("unknown key `{key}`")),
         }
     }
-    if gpu.host_minor >= 255 || !id || !uuid {
-        return Err("needs minor=<0..254>, id=<gpu id> and uuid=GPU-<uuid>".into());
+    let required = ["minor", "id", "uuid", "pci"];
+    if gpu.host_minor >= 255 || !required.iter().all(|k| seen.contains(k)) {
+        return Err("needs minor=<0..254>, id=<gpu id>, uuid=GPU-<uuid> and pci=<address>".into());
     }
     Ok(gpu)
 }
@@ -235,13 +258,76 @@ mod install {
     use rvisor_kernel_table::RegisteredThread;
 
     use super::{SandboxDevices, SandboxGpus};
+    use crate::abi::structs::NvIoctlCardInfo;
     use crate::broker_transport::GpuioBrokerTransport;
     use crate::chardev::{install_dxg_device, install_nvidia_devices};
     use crate::dxg::{DXG_DEVICE_PATH, DxgProxy, probe_host_adapters};
-    use crate::nvidia::NvidiaProxy;
+    use crate::nvidia::{HostGpuConfig, NV_MAX_DEVICES, NvidiaProxy};
     use crate::passthrough::{BrokerTransport, CapabilityMask, PassthroughFd};
 
     const O_RDWR: u32 = 2;
+    const CARD_INFO_LEN: usize = NV_MAX_DEVICES * NvIoctlCardInfo::SIZE;
+    const NV_ESC_CARD_INFO_IOWR: u64 =
+        (3 << 30) | ((CARD_INFO_LEN as u64) << 16) | (0x46 << 8) | 0xC8;
+
+    /// Every flag must describe a card the driver lists: same minor, RM id, PCI address
+    /// and, when given, PCI ids.
+    fn check_card_table(
+        transport: &GpuioBrokerTransport,
+        dev_dir: &str,
+        gpus: &[HostGpuConfig],
+    ) -> Result<(), String> {
+        let ctl = format!("{dev_dir}/nvidiactl");
+        let fd = transport
+            .open_device(&ctl, O_RDWR)
+            .map_err(|e| format!("does not open {ctl}: {e}"))?;
+        let mut table = vec![0u8; CARD_INFO_LEN];
+        let ret = transport.ioctl(fd, NV_ESC_CARD_INFO_IOWR, 0, &mut table);
+        let _ = transport.close_fd(fd);
+        match ret {
+            Ok(0) => {}
+            Ok(r) => return Err(format!("NV_ESC_CARD_INFO returned {r}")),
+            Err(e) => return Err(format!("NV_ESC_CARD_INFO failed: {e}")),
+        }
+        let cards: Vec<NvIoctlCardInfo> = table
+            .as_chunks::<{ NvIoctlCardInfo::SIZE }>()
+            .0
+            .iter()
+            .filter_map(|c| NvIoctlCardInfo::from_bytes(c).ok())
+            .filter(|c| c.valid != 0)
+            .collect();
+        for gpu in gpus {
+            let listed = cards.iter().any(|c| {
+                let p = &c.pci_info;
+                c.minor_number == gpu.host_minor
+                    && c.gpu_id == gpu.host_gpu_id
+                    && (p.domain, p.bus, p.slot, p.function)
+                        == (gpu.pci_domain, gpu.pci_bus, gpu.pci_slot, gpu.pci_function)
+                    && (gpu.pci_device_id == 0
+                        || (p.vendor_id, p.device_id) == (gpu.pci_vendor_id, gpu.pci_device_id))
+            });
+            if !listed {
+                return Err(format!(
+                    "the driver lists no card with minor {}, id {:#x}, pci {:04x}:{:02x}:{:02x}.{:x}{}",
+                    gpu.host_minor,
+                    gpu.host_gpu_id,
+                    gpu.pci_domain,
+                    gpu.pci_bus,
+                    gpu.pci_slot,
+                    gpu.pci_function,
+                    if gpu.pci_device_id == 0 {
+                        String::new()
+                    } else {
+                        format!(
+                            ", pci-id {:04x}:{:04x}",
+                            gpu.pci_vendor_id, gpu.pci_device_id
+                        )
+                    }
+                ));
+            }
+        }
+        Ok(())
+    }
 
     impl SandboxGpus {
         /// Attach to the broker as the active warden, check that it opens every assigned
@@ -262,6 +348,8 @@ mod install {
                     dev_dir,
                     gpus,
                 } => {
+                    check_card_table(&transport, dev_dir, gpus)
+                        .map_err(|e| format!("GPU broker {broker}: {e}"))?;
                     let proxy = NvidiaProxy::with_driver_version_str(
                         transport,
                         gpus.clone(),
@@ -396,45 +484,99 @@ mod tests {
 
     #[test]
     fn inconsistent_gpu_flags_are_refused() {
-        let gpu = format!("minor=0,id=1,uuid={UUID}");
-        let cases: &[&[(&str, &str)]] = &[
-            &[("--nvidia-gpu", &gpu)],
-            &[("--gpu-broker", "/b")],
-            &[("--gpu-broker", "/b"), ("--nvidia-gpu", &gpu)],
-            &[
+        let gpu = |minor: u32, id: u32, uuid_tail: u8| {
+            format!(
+                "minor={minor},id={id},uuid={}{uuid_tail:02x},pci=0000:01:00.0",
+                &UUID[..UUID.len() - 2]
+            )
+        };
+        let (g0, g1) = (gpu(0, 1, 0x10), gpu(1, 2, 0x11));
+        let nv = |extra: &[(&str, &str)]| {
+            let mut v = vec![("--gpu-broker", "/b"), ("--nvidia-driver", "580.196.11")];
+            v.extend_from_slice(extra);
+            flags(&v)
+        };
+        assert!(
+            nv(&[("--nvidia-gpu", &g0), ("--nvidia-gpu", &g1)])
+                .unwrap()
+                .is_some()
+        );
+
+        let refused = |got: Result<Option<SandboxGpus>, String>, want: &str| {
+            let err = got.expect_err(want);
+            assert!(err.contains(want), "{err:?} does not say {want:?}");
+        };
+        refused(flags(&[("--nvidia-gpu", &g0)]), "need `--gpu-broker");
+        refused(flags(&[("--gpu-broker", "/b")]), "needs `--nvidia-gpu` or");
+        refused(
+            flags(&[("--gpu-broker", "/b"), ("--nvidia-gpu", &g0)]),
+            "needs `--nvidia-driver",
+        );
+        refused(
+            flags(&[
                 ("--gpu-broker", "/b"),
                 ("--nvidia-driver", "1.2.3"),
-                ("--nvidia-gpu", &gpu),
-            ],
-            &[("--gpu-broker", "/b"), ("--nvidia-driver", "580.196.11")],
-            &[
+                ("--nvidia-gpu", &g0),
+            ]),
+            "--nvidia-driver",
+        );
+        refused(nv(&[]), "at least one");
+        refused(
+            nv(&[("--nvidia-gpu", &g0), ("--nvidia-gpu", &g0)]),
+            "minor 0 given twice",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &g0), ("--nvidia-gpu", &gpu(1, 1, 0x11))]),
+            "id 0x1 given twice",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &g0), ("--nvidia-gpu", &gpu(1, 2, 0x10))]),
+            "a uuid given twice",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},minor=7"))]),
+            "key `minor` given twice",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &format!("minor=0,id=1,uuid={UUID}"))]),
+            "needs minor=",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},pci-id=10de:0"))]),
+            "bad pci-id",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},bogus=1"))]),
+            "unknown key",
+        );
+        let many: Vec<String> = (0..33).map(|i| gpu(i, i + 1, i as u8)).collect();
+        let many: Vec<(&str, &str)> = many.iter().map(|g| ("--nvidia-gpu", g.as_str())).collect();
+        refused(nv(&many), "at most 32");
+        assert!(nv(&many[..32]).unwrap().is_some());
+        refused(
+            nv(&[("--nvidia-gpu", &g0), ("--dxg-adapter", "0:1")]),
+            "not both",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &g0), ("--nvidia-dev-dir", "dev")]),
+            "absolute",
+        );
+        refused(
+            flags(&[("--gpu-broker", "/b"), ("--dxg-adapter", "zz")]),
+            "expected <high>:<low>",
+        );
+        refused(
+            flags(&[
                 ("--gpu-broker", "/b"),
-                ("--nvidia-driver", "580.196.11"),
-                ("--nvidia-gpu", &gpu),
-                ("--nvidia-gpu", &gpu),
-            ],
-            &[
-                ("--gpu-broker", "/b"),
-                ("--nvidia-driver", "580.196.11"),
-                ("--nvidia-gpu", "minor=0,id=1"),
-            ],
-            &[
-                ("--gpu-broker", "/b"),
-                ("--nvidia-driver", "580.196.11"),
-                ("--nvidia-gpu", &gpu),
                 ("--dxg-adapter", "0:1"),
-            ],
-            &[
-                ("--gpu-broker", "/b"),
-                ("--nvidia-driver", "580.196.11"),
-                ("--nvidia-gpu", &gpu),
-                ("--nvidia-dev-dir", "dev"),
-            ],
-            &[("--gpu-broker", "/b"), ("--dxg-adapter", "zz")],
-            &[("--gpu-broker", "/b"), ("--gpu-broker", "/c")],
-        ];
-        for case in cases {
-            assert!(flags(case).is_err(), "accepted {case:?}");
-        }
+                ("--dxg-adapter", "0:01"),
+            ]),
+            "given twice",
+        );
+        refused(
+            flags(&[("--gpu-broker", "/b"), ("--gpu-broker", "/c")]),
+            "duplicate flag",
+        );
+        refused(flags(&[("--gpu-broker", "")]), "needs a value");
     }
 }

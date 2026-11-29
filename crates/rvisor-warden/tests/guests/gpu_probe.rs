@@ -1,7 +1,7 @@
 //! musl-static x86-64 guest for `gpu_chardev.rs`. `argv[1]`: `nvidia` reads the
-//! `NV_ESC_CARD_INFO` table in the driver's layout and opens the GPU nodes, `dxg`
-//! queries the one visible `/dev/dxg` adapter, `none` lists `/dev`. Prints `key=value`
-//! lines; exit codes 10+ pinpoint a failing step.
+//! `NV_ESC_CARD_INFO` table in the driver's layout and opens the GPU nodes (`nvidia-hold`
+//! then sleeps 30 s), `dxg` queries the one visible `/dev/dxg` adapter, `none` lists
+//! `/dev`. Prints `start`, then `key=value` lines; exit codes 10+ pinpoint a failing step.
 
 #![no_main]
 
@@ -163,8 +163,13 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
     } else {
         b""
     };
+    println!("start");
     let result = match mode {
         b"nvidia" => nvidia(),
+        b"nvidia-hold" => nvidia().map(|()| {
+            println!("held");
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }),
         b"dxg" => dxg(),
         b"none" => none(),
         _ => Err(2),

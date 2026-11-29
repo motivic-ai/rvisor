@@ -22,9 +22,11 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
-    Attempt, BlobId, FrameHeader, JobId, PlacementEpoch, SpawnMode, WardenControlMessage,
-    WardenStartFromManifest, WardenTerminate,
+    Attempt, BlobId, ExitReason, FrameHeader, JobId, PlacementEpoch, SnapshotMode, SnapshotParts,
+    SpawnMode, WardenControlMessage, WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest,
+    WardenTerminate,
 };
 use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
 use rvisor_warden_gpu::dxg::{DXG_DEVICE_PATH, probe_host_adapters};
@@ -181,17 +183,19 @@ impl Broker {
     }
 }
 
+/// Built once per test process into `CARGO_TARGET_TMPDIR`, which cargo keeps under `target/`.
 fn guest_elf() -> &'static Path {
-    static ELF: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-    &ELF.get_or_init(|| {
-        let tmp = TempDir::new("rvisor-warden-gpu-probe-build");
-        let out = tmp.0.join("gpu_probe");
+    static ELF: OnceLock<PathBuf> = OnceLock::new();
+    ELF.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let out = dir.join("gpu_probe");
+        let partial = dir.join(format!("gpu_probe.{}", std::process::id()));
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guests/gpu_probe.rs");
         let child = Command::new("rustc")
             .args(["--edition=2024", "--target", "x86_64-unknown-linux-musl"])
             .args(["-C", "linker=rust-lld", "-C", "target-feature=+crt-static"])
             .args(["-C", "relocation-model=static", "-O", "-o"])
-            .arg(&out)
+            .arg(&partial)
             .arg(&src)
             .stdin(Stdio::null())
             .spawn()
@@ -201,9 +205,9 @@ fn guest_elf() -> &'static Path {
             status.success(),
             "rustc failed building the probe: {status}"
         );
-        (tmp, out)
+        fs::rename(&partial, &out).expect("install the probe");
+        out
     })
-    .1
 }
 
 /// Run the probe in `mode` under `rvisor-warden --run` with `gpu_args`.
@@ -295,50 +299,66 @@ fn nvidia_card_info_reaches_a_standin_broker_through_the_warden() {
     );
 }
 
-#[test]
-fn gpu_start_fails_cleanly_when_the_broker_cannot_serve_the_gpu_set() {
-    let tmp = TempDir::new("rvisor-warden-gpu-refuse");
-    let dev = standin_dev(&tmp);
-    let dev_dir = dev.to_str().unwrap();
-
-    let broker = Broker::spawn("standin", tmp.0.join("gpuio.sock"), &dev);
-    let gpu = nvidia_gpu(7);
-    let socket = broker.socket.to_str().unwrap();
-    let flags = [
+fn nvidia_flags<'a>(socket: &'a str, gpu: &'a str, dev: &'a str) -> [&'a str; 8] {
+    [
         "--gpu-broker",
         socket,
         "--nvidia-driver",
         DRIVER,
         "--nvidia-gpu",
-        &gpu,
+        gpu,
         "--nvidia-dev-dir",
-        dev_dir,
-    ];
-    let (status, out, err) = run_warden(&flags, "nvidia");
+        dev,
+    ]
+}
+
+fn assert_start_refused(status: ExitStatus, out: &str, err: &str, want: &str) {
     assert_eq!(status.code(), Some(1), "stdout:\n{out}\nstderr:\n{err}");
     assert!(
-        err.contains("GPU setup failed") && err.contains("nvidia7"),
-        "{err}"
+        err.contains("GPU setup failed") && err.contains(want),
+        "want {want:?} in:\n{err}"
     );
-    assert!(out.is_empty(), "the guest must not start: {out}");
-    assert!(broker.wait_exit().success());
+    assert!(
+        !out.lines().any(|l| l == "start"),
+        "the guest must not start: {out}"
+    );
+}
 
+#[test]
+fn gpu_start_fails_cleanly_when_the_broker_cannot_serve_the_gpu_set() {
+    let cases = [
+        ("minor=5,id=0x500,uuid={UUID},pci=0000:05:00.0", "nvidia5"),
+        (
+            "minor=3,id=0x500,uuid={UUID},pci=0000:03:00.0",
+            "lists no card with minor 3, id 0x500",
+        ),
+        (
+            "minor=3,id=0x300,uuid={UUID},pci=0000:04:00.0",
+            "lists no card with minor 3",
+        ),
+        (
+            "minor=3,id=0x300,uuid={UUID},pci=0000:03:00.0,pci-id=10de:1111",
+            "pci-id 10de:1111",
+        ),
+    ];
+    for (spec, want) in cases {
+        let tmp = TempDir::new("rvisor-warden-gpu-refuse");
+        let dev = standin_dev(&tmp);
+        fs::remove_file(dev.join("nvidia5")).unwrap();
+        let broker = Broker::spawn("standin", tmp.0.join("gpuio.sock"), &dev);
+        let gpu = spec.replace("{UUID}", UUID);
+        let flags = nvidia_flags(broker.socket.to_str().unwrap(), &gpu, dev.to_str().unwrap());
+        let (status, out, err) = run_warden(&flags, "nvidia");
+        assert_start_refused(status, &out, &err, want);
+        assert!(broker.wait_exit().success());
+    }
+
+    let tmp = TempDir::new("rvisor-warden-gpu-refuse");
     let absent = tmp.0.join("absent.sock");
     let gpu = nvidia_gpu(3);
-    let flags = [
-        "--gpu-broker",
-        absent.to_str().unwrap(),
-        "--nvidia-driver",
-        DRIVER,
-        "--nvidia-gpu",
-        &gpu,
-        "--nvidia-dev-dir",
-        dev_dir,
-    ];
+    let flags = nvidia_flags(absent.to_str().unwrap(), &gpu, "/dev");
     let (status, out, err) = run_warden(&flags, "nvidia");
-    assert_eq!(status.code(), Some(1), "stdout:\n{out}\nstderr:\n{err}");
-    assert!(err.contains("cannot attach to GPU broker"), "{err}");
-    assert!(out.is_empty(), "the guest must not start: {out}");
+    assert_start_refused(status, &out, &err, "cannot attach to GPU broker");
 }
 
 #[test]
@@ -419,9 +439,7 @@ fn dxg_query_adapter_info_reaches_the_live_device_through_the_warden() {
         &["--gpu-broker", socket, "--dxg-adapter", "7fff:7fff"],
         "dxg",
     );
-    assert_eq!(status.code(), Some(1), "stdout:\n{out}\nstderr:\n{err}");
-    assert!(err.contains("is not on this host"), "{err}");
-    assert!(out.is_empty(), "the guest must not start: {out}");
+    assert_start_refused(status, &out, &err, "is not on this host");
     assert!(broker.wait_exit().success());
 }
 
@@ -441,11 +459,12 @@ fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
         .1
 }
 
-#[test]
-fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
-    let tmp = TempDir::new("rvisor-warden-gpu-manifest");
+/// `rvisor-warden --control-socket` in `tmp` with `gpu_args`; guest stdout lines on the channel.
+fn control_warden(
+    tmp: &TempDir,
+    gpu_args: &[&str],
+) -> (ChildGuard, UnixStream, mpsc::Receiver<String>) {
     let sock = tmp.0.join("w.sock");
-    let broker = tmp.0.join("absent.sock");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
     cmd.arg("--control-socket")
         .arg(&sock)
@@ -453,15 +472,21 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
         .arg(tmp.0.join("blobs"))
         .arg("--exit-journal")
         .arg(tmp.0.join("exit.journal"))
-        .arg("--gpu-broker")
-        .arg(&broker)
-        .args(["--dxg-adapter", "0:1"])
+        .args(gpu_args)
+        .env_remove("RVISOR_PLATFORM")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut guard = ChildGuard(Some(cmd.spawn().expect("spawn warden")));
+    let stdout = guard.0.as_mut().unwrap().stdout.take().unwrap();
+    let (tx, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut conn = loop {
+    let conn = loop {
         match UnixStream::connect(&sock) {
             Ok(s) => break s,
             Err(e) => {
@@ -471,6 +496,102 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
         }
     };
     conn.set_read_timeout(Some(TIMEOUT)).unwrap();
+    (guard, conn, lines)
+}
+
+/// Guest stdout lines up to and including `want`.
+fn lines_until(lines: &mpsc::Receiver<String>, want: &str) -> Vec<String> {
+    let mut seen = Vec::new();
+    loop {
+        match lines.recv_timeout(TIMEOUT) {
+            Ok(line) => {
+                let done = line == want;
+                seen.push(line);
+                if done {
+                    return seen;
+                }
+            }
+            Err(e) => panic!("guest never printed `{want}` ({e}); got {seen:?}"),
+        }
+    }
+}
+
+#[test]
+fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
+    let tmp = TempDir::new("rvisor-warden-gpu-control");
+    let dev = standin_dev(&tmp);
+    let broker = Broker::spawn("standin", tmp.0.join("gpuio.sock"), &dev);
+    let store = LocalDirStore::open(tmp.0.join("blobs")).unwrap();
+    let (image, _) = store.put_data(&fs::read(guest_elf()).unwrap()).unwrap();
+    let (spec_blob, _) = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image,
+            argv: vec!["/gpu_probe".into(), "nvidia-hold".into()],
+            env: vec![],
+        })
+        .unwrap();
+    let gpu = nvidia_gpu(3);
+    let flags = nvidia_flags(broker.socket.to_str().unwrap(), &gpu, dev.to_str().unwrap());
+    let (mut guard, mut conn, lines) = control_warden(&tmp, &flags);
+
+    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        job_id: JobId::new(4, 2),
+        worker_id: 1,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        spec_blob,
+        lease_deadline_ms: 60_000,
+    });
+    conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
+    assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+    let out = lines_until(&lines, "held");
+    assert!(
+        out.iter()
+            .any(|l| l.starts_with("card0 valid=1 ") && l.contains("gpu_id=0x10000")),
+        "the cold-booted guest must see its GPU: {out:?}"
+    );
+
+    let snapshot = WardenControlMessage::Snapshot(WardenSnapshot {
+        epoch: PlacementEpoch(1),
+        mode: SnapshotMode::Fork,
+        parts: SnapshotParts::FS_AND_MEMORY,
+    });
+    conn.write_all(&snapshot.encode_frame(2).unwrap()).unwrap();
+    match read_frame(&mut conn) {
+        WardenControlMessage::Error { message, .. } => assert!(
+            message.contains("snapshots of sandboxes with GPUs are not supported yet"),
+            "{message}"
+        ),
+        other => panic!("the snapshot must be refused, got {other:?}"),
+    }
+
+    let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+    conn.write_all(&kill.encode_frame(3).unwrap()).unwrap();
+    let exit = loop {
+        if let WardenControlMessage::Exited(rec) = read_frame(&mut conn) {
+            break rec.reason;
+        }
+    };
+    assert_eq!(exit, ExitReason::Killed);
+    drop(conn);
+    assert!(guard.wait_timeout(Duration::from_secs(10)).success());
+    assert!(
+        broker.wait_exit().success(),
+        "the warden must detach when it ends"
+    );
+}
+
+#[test]
+fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
+    let tmp = TempDir::new("rvisor-warden-gpu-manifest");
+    let broker = tmp.0.join("absent.sock");
+    let flags = [
+        "--gpu-broker",
+        broker.to_str().unwrap(),
+        "--dxg-adapter",
+        "0:1",
+    ];
+    let (mut guard, mut conn, _lines) = control_warden(&tmp, &flags);
     for mode in [SpawnMode::Resume, SpawnMode::Clone] {
         let start = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
             job_id: JobId::new(1, 2),
