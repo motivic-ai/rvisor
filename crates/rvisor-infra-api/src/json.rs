@@ -103,6 +103,13 @@ impl JsonValue {
         }
     }
 
+    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
     /// Serialize this value into a compact UTF-8 JSON string.
     pub(crate) fn to_json_string(&self) -> String {
         let mut out = String::new();

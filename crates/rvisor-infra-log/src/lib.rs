@@ -5,6 +5,7 @@
 
 mod error;
 mod log;
+pub mod raft;
 pub mod rpc;
 pub mod server;
 mod util;

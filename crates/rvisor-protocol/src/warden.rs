@@ -61,6 +61,13 @@ pub enum WardenControlMessage {
         code: i32,
         message: String,
     },
+    /// Added in wire protocol v2: extend the warden's monotonic lease fence by
+    /// `lease_deadline_ms` from receipt (never shortening an existing longer deadline).
+    RenewLease {
+        lease_deadline_ms: u64,
+    },
+    /// Added in wire protocol v2: warden acknowledgement of [`Self::RenewLease`].
+    RenewLeaseAck,
 }
 
 impl WardenControlMessage {
@@ -73,6 +80,8 @@ impl WardenControlMessage {
     const MSG_EXITED: u16 = 106;
     const MSG_ERROR: u16 = 107;
     const MSG_HELLO_ACK: u16 = 108;
+    const MSG_RENEW_LEASE: u16 = 109;
+    const MSG_RENEW_LEASE_ACK: u16 = 110;
 
     /// Encode this message at [`PROTOCOL_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
@@ -131,6 +140,19 @@ impl WardenControlMessage {
                 payload.extend_from_slice(&code.to_le_bytes());
                 put_str(&mut payload, message)?;
                 Self::MSG_ERROR
+            }
+            Self::RenewLease { lease_deadline_ms } => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                put_u64(&mut payload, *lease_deadline_ms);
+                Self::MSG_RENEW_LEASE
+            }
+            Self::RenewLeaseAck => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                Self::MSG_RENEW_LEASE_ACK
             }
         };
 
@@ -217,6 +239,20 @@ impl WardenControlMessage {
                 code: i32::from_le_bytes(cur.get_array::<4>()?),
                 message: cur.get_str("warden_error.message")?,
             },
+            Self::MSG_RENEW_LEASE => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                Self::RenewLease {
+                    lease_deadline_ms: cur.get_u64()?,
+                }
+            }
+            Self::MSG_RENEW_LEASE_ACK => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                Self::RenewLeaseAck
+            }
             v => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "warden_control.msg_type",

@@ -82,6 +82,19 @@ impl LeaseFence {
         self.remaining_at(Instant::now())
     }
 
+    /// Monotonically extend this fence to at least `received_at + lease_deadline_ms`.
+    ///
+    /// Never shortens an already longer deadline (protects against delayed renewals).
+    pub fn extend_monotonic_at(&self, received_at: Instant, lease_deadline_ms: u64) -> Self {
+        let candidate = Self::from_instant_and_ms(received_at, lease_deadline_ms);
+        match (self.deadline, candidate.deadline) {
+            (None, _) => *self,
+            (Some(_), None) => candidate,
+            (Some(cur), Some(new)) if new > cur => candidate,
+            (Some(_), Some(_)) => *self,
+        }
+    }
+
     /// Time remaining until the fence expires as of `now` (`Duration::ZERO` if expired).
     pub fn remaining_at(&self, now: Instant) -> Duration {
         match self.deadline {

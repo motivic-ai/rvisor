@@ -379,3 +379,37 @@ pub fn validate_component_name(name: &[u8]) -> Result<(), Errno> {
     }
     Ok(())
 }
+
+/// Encode Linux device major/minor numbers into `st_rdev` (`gnu_dev_makedev` / `new_encode_dev`).
+#[inline]
+pub const fn makedev(major: u32, minor: u32) -> u64 {
+    let maj = major as u64;
+    let min = minor as u64;
+    ((maj & 0xffff_f000) << 32)
+        | ((maj & 0x0000_0fff) << 8)
+        | ((min & 0xffff_ff00) << 12)
+        | (min & 0x0000_00ff)
+}
+
+/// Extract Linux major device number from `st_rdev`.
+#[inline]
+pub const fn major(dev: u64) -> u32 {
+    (((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0x0000_0fff)) as u32
+}
+
+/// Extract Linux minor device number from `st_rdev`.
+#[inline]
+pub const fn minor(dev: u64) -> u32 {
+    (((dev >> 12) & 0xffff_ff00) | (dev & 0x0000_00ff)) as u32
+}
+
+/// Timestamp update specification for `utimensat` / `futimens`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum UtimeSpec {
+    /// Leave timestamp unchanged (`UTIME_OMIT`).
+    Omit,
+    /// Set timestamp to current realtime clock (`UTIME_NOW`).
+    Now,
+    /// Set timestamp to an explicit nanoseconds-since-epoch value.
+    Set(u64),
+}

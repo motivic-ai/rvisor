@@ -29,10 +29,15 @@ pub use systrap::SeccompTrapPlatform;
 
 pub use vdso::arm64::{
     ARM64_VDSO_PAGE, ARM64_VDSO_SONAME, ARM64_VDSO_VERSION, ARM64_VVAR_PAGE, InstalledArm64Vdso,
-    VdsoInstallError, build_arm64_vdso_image, install_arm64_vdso,
+    build_arm64_vdso_image, install_arm64_vdso,
+};
+pub use vdso::x86_64::{
+    InstalledX86_64Vdso, X86_64_VDSO_PAGE, X86_64_VDSO_SONAME, X86_64_VDSO_VERSION,
+    X86_64_VVAR_PAGE, build_x86_64_vdso_image, install_x86_64_vdso,
 };
 pub use vdso::{
-    VDSO_PAGE_SIZE, VvarData, VvarError, VvarPage, VvarUpdater, compute_mult_shift, elf_sysv_hash,
-    lookup_vdso_soname, lookup_vdso_symbol, read_vvar_consistent, ticks_to_nanos,
-    ticks_to_nanos_ceil, try_read_vvar_consistent, vdso_page_for_layout, vvar_page_for_layout,
+    VDSO_PAGE_SIZE, VdsoInstallError, VvarData, VvarError, VvarPage, VvarUpdater,
+    compute_mult_shift, elf_sysv_hash, lookup_vdso_soname, lookup_vdso_symbol,
+    read_vvar_consistent, ticks_to_nanos, ticks_to_nanos_ceil, try_read_vvar_consistent,
+    vdso_page_for_layout, vvar_page_for_layout,
 };
