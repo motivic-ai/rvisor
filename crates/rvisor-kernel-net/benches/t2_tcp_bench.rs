@@ -845,24 +845,35 @@ fn bench_netstack_rtt(rounds: usize) -> (f64, f64) {
 }
 
 fn run_netstack_section() {
+    const REPS: usize = 7;
     println!(
-        "## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS)"
+        "## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, {REPS} reps: median [min-max])"
     );
-    println!("| Case | Goodput (Gbps) |");
+    println!("| Case | Result |");
     println!("|---|---:|");
     let cases: [(&str, usize, usize, usize); 3] = [
-        ("1 flow, 1 thread (send + pump)", 1, 0, 64 << 20),
-        ("1 flow, sender thread + NIC thread", 1, 1, 64 << 20),
-        ("8 flows, 8 sender threads + NIC thread", 8, 8, 16 << 20),
+        ("1 flow, 1 thread (send + pump), Gbps", 1, 0, 256 << 20),
+        ("1 flow, sender thread + NIC thread, Gbps", 1, 1, 256 << 20),
+        (
+            "8 flows, 8 sender threads + NIC thread, Gbps",
+            8,
+            8,
+            32 << 20,
+        ),
     ];
+    let med = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        format!("{:.2} [{:.2}-{:.2}]", v[v.len() / 2], v[0], v[v.len() - 1])
+    };
     for (label, flows, senders, bytes) in cases {
-        println!(
-            "| {label} | {:>8.2} |",
-            bench_netstack_bulk(flows, senders, bytes)
-        );
+        let v = (0..REPS)
+            .map(|_| bench_netstack_bulk(flows, senders, bytes))
+            .collect();
+        println!("| {label} | {} |", med(v));
     }
-    let (p50, p99) = bench_netstack_rtt(20_000);
-    println!("| 64 B round trip p50 / p99 (us) | {p50:.3} / {p99:.3} |\n");
+    let (p50, p99): (Vec<f64>, Vec<f64>) = (0..REPS).map(|_| bench_netstack_rtt(20_000)).unzip();
+    println!("| 64 B round trip p50, us | {} |", med(p50));
+    println!("| 64 B round trip p99, us | {} |\n", med(p99));
 }
 
 fn main() {
