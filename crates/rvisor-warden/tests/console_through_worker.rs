@@ -250,6 +250,7 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
                     memory_mib: 64,
                 },
                 deadline_unix_ms: 4_000_000_000_000,
+                tenant_id: 0,
             }],
         }),
         7,

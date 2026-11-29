@@ -231,6 +231,29 @@ pub fn ingest_docker_save<S: BlobStore + ?Sized>(
     tree.finalize(store, config, layers_applied, opts)
 }
 
+/// The kind of archive `head` (the start of a file) holds, if it is one `ADD` would unpack:
+/// a tar, a gzip-compressed tar, or a bzip2 / xz / zstd stream.
+pub(crate) fn sniff_archive(head: &[u8]) -> Option<&'static str> {
+    let is_tar = |b: &[u8]| b.get(257..262) == Some(b"ustar".as_slice());
+    if head.starts_with(&[0x1f, 0x8b]) {
+        let mut block = [0u8; 512];
+        let tar = GzDecoder::new(head).read_exact(&mut block).is_ok() && is_tar(&block);
+        return tar.then_some("gzip-compressed tar");
+    }
+    if is_tar(head) {
+        return Some("tar");
+    }
+    let compressed: [(&[u8], &str); 3] = [
+        (b"BZh", "bzip2"),
+        (&[0xfd, b'7', b'z', b'X', b'Z', 0], "xz"),
+        (&[0x28, 0xb5, 0x2f, 0xfd], "zstd"),
+    ];
+    compressed
+        .iter()
+        .find(|(magic, _)| head.starts_with(magic))
+        .map(|(_, name)| *name)
+}
+
 /// Ingest an OCI Image Layout tarball (raw `.tar` or gzip-compressed `.tar.gz`) into `store`.
 pub fn ingest_oci_tar<S: BlobStore + ?Sized>(
     store: &S,

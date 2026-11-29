@@ -937,6 +937,7 @@ dependencies = [
 name = "rvisor"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "rvisor-blob",
  "rvisor-protocol",
  "rvisor-sdk",
@@ -1142,6 +1143,7 @@ dependencies = [
  "rvisor-kernel-core",
  "rvisor-kernel-frames",
  "rvisor-kernel-mm",
+ "rvisor-kernel-platform",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
 ]
@@ -1253,7 +1255,9 @@ dependencies = [
 name = "rvisor-sdk"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rvisor-protocol",
+ "rvisor-rpc",
 ]
 
 [[package]]

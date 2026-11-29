@@ -795,6 +795,14 @@ impl WorkerShared {
         self.outbox_cv.notify_all();
     }
 
+    pub(crate) fn remaining_fenced_lease_ms(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.self_fenced {
+            return 0;
+        }
+        state.remaining_fenced_lease_ms(Instant::now())
+    }
+
     fn next_correlation_id(&self) -> u64 {
         self.next_corr_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -1971,8 +1979,6 @@ fn admit_fresh_item(
         shared.sandbox_paths(item.job_id, item.attempt, item.epoch)
     };
     let now = Instant::now();
-    let lease_fence_deadline = state.fenced_lease_deadline();
-    let lease_deadline_ms = state.remaining_fenced_lease_ms(now);
     // v3 changed no warden message, and a fresh warden has agreed to nothing yet.
     let warden_protocol_version = shared
         .negotiated_protocol_version
@@ -2037,8 +2043,6 @@ fn admit_fresh_item(
     Ok(ItemAdmission::Launch(Box::new(FreshLaunchSpec {
         item,
         worker_id: state.worker_id,
-        lease_fence_deadline,
-        lease_deadline_ms,
         warden_protocol_version,
         socket_path,
         exit_journal_path,
@@ -4105,6 +4109,7 @@ mod tests {
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
+            tenant_id: 0,
         };
         let mut guard = shared.state.lock().unwrap();
         let resolved = check_locked_fence_or_existing(
