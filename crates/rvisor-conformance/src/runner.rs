@@ -108,7 +108,7 @@ impl RunnerKind {
             Self::Native => Some("host".into()),
             Self::Rvisor { mode, .. } => Some(mode.as_str().into()),
             Self::Runsc { platform, .. } => {
-                Some(platform.clone().unwrap_or_else(|| "default".into()))
+                Some(platform.clone().unwrap_or_else(|| "systrap".into()))
             }
         }
     }
@@ -735,12 +735,15 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
     }
     args.extend(cfg.extra_args.iter().cloned());
 
+    let abs_binary = fs::canonicalize(&bin.path).unwrap_or_else(|_| bin.path.clone());
+    let abs_bins_dir = fs::canonicalize(&cfg.bins_dir).unwrap_or_else(|_| cfg.bins_dir.clone());
+
     let exec_outcome = match &cfg.runner {
         RunnerKind::Native => run_native(
-            &bin.path,
+            &abs_binary,
             &args,
             &test_tmpdir,
-            &cfg.bins_dir,
+            &abs_bins_dir,
             &stdout_path,
             &stderr_path,
             cfg.timeout,
@@ -748,40 +751,46 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
         RunnerKind::Rvisor {
             warden_bin,
             mode: WardenMode::Direct,
-        } => run_rvisor_direct(
-            warden_bin,
-            &bin.path,
-            &args,
-            &test_tmpdir,
-            &cfg.bins_dir,
-            &stdout_path,
-            &stderr_path,
-            cfg.timeout,
-        ),
+        } => {
+            let abs_warden = fs::canonicalize(warden_bin).unwrap_or_else(|_| warden_bin.clone());
+            run_rvisor_direct(
+                &abs_warden,
+                &abs_binary,
+                &args,
+                &test_tmpdir,
+                &abs_bins_dir,
+                &stdout_path,
+                &stderr_path,
+                cfg.timeout,
+            )
+        }
         RunnerKind::Rvisor {
             warden_bin,
             mode: WardenMode::ControlSocket,
-        } => run_rvisor_control_socket(
-            warden_bin,
-            &bin.path,
-            &bin.name,
-            &args,
-            &test_tmpdir,
-            tmp.path(),
-            &stdout_path,
-            &stderr_path,
-            cfg.timeout,
-        ),
+        } => {
+            let abs_warden = fs::canonicalize(warden_bin).unwrap_or_else(|_| warden_bin.clone());
+            run_rvisor_control_socket(
+                &abs_warden,
+                &abs_binary,
+                &bin.name,
+                &args,
+                &test_tmpdir,
+                tmp.path(),
+                &stdout_path,
+                &stderr_path,
+                cfg.timeout,
+            )
+        }
         RunnerKind::Runsc {
             runsc_bin,
             platform,
         } => run_runsc(
             runsc_bin,
             platform.as_deref(),
-            &bin.path,
+            &abs_binary,
             &args,
             &test_tmpdir,
-            &cfg.bins_dir,
+            &abs_bins_dir,
             tmp.path(),
             &stdout_path,
             &stderr_path,
@@ -887,12 +896,18 @@ fn run_runsc(
     let runsc_root = work_dir.join("runsc-root");
     fs::create_dir_all(&runsc_root).map_err(|e| format!("create runsc root: {e}"))?;
 
+    let effective_platform = platform.unwrap_or("systrap");
     let mut cmd = Command::new(runsc_bin);
-    cmd.arg("--root").arg(&runsc_root).arg("--network=none");
-    if let Some(plat) = platform {
-        cmd.arg(format!("--platform={plat}"));
-    }
-    cmd.arg("do")
+    cmd.arg("--root")
+        .arg(&runsc_root)
+        .arg("--rootless")
+        .arg("--ignore-cgroups")
+        .arg("--network=none")
+        .arg(format!("--platform={effective_platform}"))
+        .arg("do")
+        .arg("-quiet")
+        .arg("-cwd")
+        .arg(test_tmpdir)
         .arg("--")
         .arg(binary)
         .args(args)
@@ -900,6 +915,7 @@ fn run_runsc(
         .env("TEST_TMPDIR", test_tmpdir)
         .env("TMPDIR", test_tmpdir)
         .env("RVISOR_RUNFILES_DIR", bins_dir)
+        .env("TEST_SRCDIR", bins_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
