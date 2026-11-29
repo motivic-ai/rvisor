@@ -131,3 +131,78 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; fini
 - **Remote WAN object-store cold start:** Workload 3 measures local materialized blob cold vs. warm host page cache; WAN S3 fetch latency is tracked separately in `rvisor-worker-pager` and `rvisor-blob`.
 - **`runsc --directfs=false` (gofer/lisafs) & `--platform=kvm`:** Primary table uses gVisor's default `--directfs=true` and `--platform=systrap` (nested KVM in WSL2 yields unrealistic exit timings).
 - **`arm64` Linux hardware:** Host is `x86_64`; native `arm64` storage timings require an `arm64` Linux machine.
+
+---
+
+# `rvisor-image` Overlay Commit (`ImageOverlay`) & Step-Cached `ImageBuildExecutor` Benchmarks
+
+Crate-level storage micro-benchmark comparing:
+1. **Zero-copy extent-level overlay splicing (`apply_overlay_to_image` + `OverlayFileData::ExtentPatches`)** vs **full-file rewrite (`OverlayFileData::Bytes`)** vs **metadata-only copy-up (`chmod` + `chown`)** on a 100 MiB multi-extent file + 200 small files in `LocalDirStore` (`blob_cap = 8 MiB`).
+2. **Multi-stage `ImageBuildExecutor`** cold builds (with `FamilyArenaStore` isolation + live-closure copy-out + O(1) prefix purge) vs warm 100% cache-hit rebuilds vs partial-invalidation rebuilds.
+
+## Command
+
+```sh
+cargo test --release -p rvisor-image --test overlay_executor_bench -- --ignored --nocapture
+```
+
+Benchmark source: [`tests/overlay_executor_bench.rs`](tests/overlay_executor_bench.rs).
+
+## Environment & Metadata
+
+- **Measured commit:** `3a6fb161426f67b8dc6ce6fa3205f20052a26bf4` (`storage-image-overlay-executor`)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`optimized`) profile
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D` (16 cores / 32 threads), ~78 GiB RAM, shared host
+- **OS / Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+
+## Summary Table (3 Back-to-Back Trials)
+
+| Benchmark | Median `[min .. max]` | Key Counters |
+|---|---|---|
+| Overlay 4 KiB extent splice (100 MiB file + 200 files) | `0.254 ms` `[0.252 .. 0.277]` | `4,096 B` written (`1` blob), `214` base extents reused |
+| Overlay full 100 MiB rewrite baseline (same 4 KiB edit) | `108.027 ms` `[107.756 .. 125.198]` | `104,857,600 B` written (`13` blobs); **424.6× slower**, **25,600× more bytes** |
+| Overlay metadata-only `chmod`+`chown` (100 files) | `0.244 ms` `[0.211 .. 0.259]` | `0 B` written (`0` data blobs) |
+| `ImageBuildExecutor` cold multi-stage (`FamilyArenaStore` + copy-out) | `17.231 ms` `[13.714 .. 31.116]` | `family=17,842,823 B`, `copied_out=2 blobs / 1,049,375 B` (**17.0× less copied**) |
+| `FamilyArenaStore` O(1) dead build family purge | `0.924 ms` `[0.800 .. 1.144]` | `17,842,823 B` reclaimed, `0 B` metadata read |
+| `ImageBuildExecutor` cold multi-stage (shared store, 9 steps) | `19.309 ms` `[17.772 .. 34.702]` | `0` hits / `9` misses (`1` `RUN`) |
+| `ImageBuildExecutor` warm 100% cache-hit rebuild (9 steps) | `0.590 ms` `[0.586 .. 0.662]` | `9` hits / `0` misses (`0` `RUN`s); **32.7× faster than cold** |
+| `ImageBuildExecutor` partial invalidation (1 downstream file changed) | `0.761 ms` `[0.608 .. 0.779]` | `5` hits / `4` misses (`0` `RUN`s); **25.4× faster than cold** |
+
+## What Was Decided
+
+- **Extent-level splicing (`OverlayFileData::ExtentPatches`) + `Vec::splice` O(log N) range lookup:** Keeps sub-millisecond (`0.254 ms`) commit latency on a 100 MiB multi-extent file with exact `4,096 B` written (`424.6×` faster and `25,600×` less data written than full-file copy-up), and `0.244 ms` / `0 B` written for 100-file metadata-only `chmod`+`chown`.
+- **Per-build `FamilyArenaStore` isolation + live-closure copy-out:** Keeps dead multi-stage builder outputs (`16 MiB` intermediate objects + intermediate `RVIM` step indexes) out of the global shared store, copying out only the surviving `1 MiB` binary + final `RVIM` index (`2` blobs, `1,049,375 B`) and purging `17.8 MiB` of dead step state in `0.924 ms` with `0 B` GC mark traversal.
+- **Step-level `BuildIndex` caching:** Warm rebuilds complete in `0.590 ms` (`32.7×` faster than cold with `0` `StepRunner` invocations), and single-file downstream changes complete in `0.761 ms` (`25.4×` faster than cold) without re-running upstream `builder` stages.
+
+## Verbatim Raw Output (Commit `3a6fb161426f67b8dc6ce6fa3205f20052a26bf4`)
+
+```text
+running 1 test
+=== rvisor-image Overlay Commit & Build Executor Benchmark ===
+host: linux/x86_64 (32 logical CPUs) | profile: release | trials: 3
+
+--- Raw Per-Trial Measurements ---
+  [trial 1/3] overlay(splice_4k=0.254ms, rewrite_100m=125.198ms, meta_100=0.259ms) | build(cold_fam=31.116ms, purge_o1=1.144ms, cold_shared=34.702ms, warm_hit=0.662ms, partial=0.779ms)
+  [trial 2/3] overlay(splice_4k=0.252ms, rewrite_100m=108.027ms, meta_100=0.211ms) | build(cold_fam=13.714ms, purge_o1=0.800ms, cold_shared=17.772ms, warm_hit=0.586ms, partial=0.608ms)
+  [trial 3/3] overlay(splice_4k=0.277ms, rewrite_100m=107.756ms, meta_100=0.244ms) | build(cold_fam=17.231ms, purge_o1=0.924ms, cold_shared=19.309ms, warm_hit=0.590ms, partial=0.761ms)
+
+--- Summary Table (median [min .. max] across 3 trials) ---
+| Benchmark | Median [min .. max] | Key Counters |
+|---|---|---|
+| Overlay 4 KiB extent splice (100 MiB file + 200 files) | 0.254 ms [0.252 .. 0.277] | 4096 B written (1 blob), 214 base extents reused |
+| Overlay full 100 MiB rewrite baseline (same 4 KiB edit) | 108.027 ms [107.756 .. 125.198] | 104857600 B written (13 blobs); 424.6x slower, 25600x more bytes |
+| Overlay metadata-only chmod+chown (100 files) | 0.244 ms [0.211 .. 0.259] | 0 B written (0 data blobs) |
+| BuildExecutor cold multi-stage (FamilyArenaStore + copy-out) | 17.231 ms [13.714 .. 31.116] | family=17842823 B, copied_out=2 blobs / 1049375 B |
+| FamilyArenaStore O(1) dead build family purge | 0.924 ms [0.800 .. 1.144] | 17842823 B reclaimed, 0 B metadata read |
+| BuildExecutor cold multi-stage (shared store, 9 steps) | 19.309 ms [17.772 .. 34.702] | 0 hits / 9 misses (1 RUN) |
+| BuildExecutor warm 100% cache-hit rebuild (9 steps) | 0.590 ms [0.586 .. 0.662] | 9 hits / 0 misses (0 RUNs); 32.7x faster than cold |
+| BuildExecutor partial invalidation (1 downstream file changed) | 0.761 ms [0.608 .. 0.779] | 5 hits / 4 misses (0 RUNs); 25.4x faster than cold |
+test bench_overlay_commit_and_build_executor ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s
+```
+
+## Not Measured in This Benchmark
+
+- **Live warden `RUN` execution & remote S3/WAN object store latency:** `BenchBuildRunner` exercises the storage/overlay/cache-key/copy-out/purge paths deterministically in-process against `LocalDirStore` and `FamilyArenaStore`; end-to-end guest `RUN` execution latency (once `rvisor-worker` wires a live warden `StepRunner`) and remote S3 copy-out/purge latency are not measured here.
+- **Bare-metal NVMe & `arm64` Linux hardware:** Measured on `x86_64` under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`).

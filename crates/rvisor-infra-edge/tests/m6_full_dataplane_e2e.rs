@@ -43,7 +43,9 @@ use rvisor_infra_edge::port_blocks::{
     AllocatorPortBlockLookup, PoolConfig, PoolId, PortBlockAllocator,
 };
 use rvisor_infra_edge::router::{
-    EdgeRouter, EdgeRouterConfig, EdgeUdpNode, InMemoryDirectory, LookupResult, SandboxLocation,
+    DEFAULT_UDP_SOCKET_BUF_BYTES as EDGE_DEFAULT_UDP_SOCKET_BUF_BYTES, EdgeRouter,
+    EdgeRouterConfig, EdgeUdpNode, InMemoryDirectory, LookupResult, SandboxLocation,
+    configure_udp_socket_buffers as configure_edge_udp_socket_buffers,
 };
 use rvisor_infra_edge::sni_proxy::{
     InMemorySniDirectory, SniProxyConfig, SniProxyServer, SniTarget,
@@ -265,6 +267,8 @@ struct InternetPeerNode {
     now_us: u64,
     rx_packets: u64,
     tx_packets: u64,
+    rx_bytes: u64,
+    tx_bytes: u64,
 }
 
 impl InternetPeerNode {
@@ -277,6 +281,11 @@ impl InternetPeerNode {
         udp_sock
             .set_nonblocking(true)
             .expect("internet peer udp nonblocking");
+        let _ = configure_edge_udp_socket_buffers(
+            &udp_sock,
+            EDGE_DEFAULT_UDP_SOCKET_BUF_BYTES,
+            EDGE_DEFAULT_UDP_SOCKET_BUF_BYTES,
+        );
         let ident = SandboxNetworkIdentity::new(
             SandboxId::new(99, 1),
             DEFAULT_PRIVATE_PREFIX,
@@ -292,6 +301,8 @@ impl InternetPeerNode {
             now_us: 1_000_000,
             rx_packets: 0,
             tx_packets: 0,
+            rx_bytes: 0,
+            tx_bytes: 0,
         }
     }
 
@@ -299,9 +310,10 @@ impl InternetPeerNode {
         let mut work = 0usize;
         let mut rx_bufs = Vec::new();
         let mut tmp = [0u8; 65_536];
-        for _ in 0..64 {
+        for _ in 0..256 {
             match self.udp_sock.recv_from(&mut tmp) {
                 Ok((n, _)) => {
+                    self.rx_bytes += n as u64;
                     rx_bufs.push(tmp[..n].to_vec());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -324,6 +336,7 @@ impl InternetPeerNode {
             self.udp_sock
                 .send_to(&frame.bytes, self.edge_internet_addr)
                 .expect("internet peer send_to edge");
+            self.tx_bytes += frame.bytes.len() as u64;
             self.tx_packets += 1;
             work += 1;
         }
@@ -3820,4 +3833,380 @@ fn m6_demo_7_cross_tenant_isolation_and_control_prefix_separation() {
     assert_eq!(echoed, b"echo hello-control\n");
     assert!(ctrl_router.metrics().sessions_opened >= 1);
     assert!(ctrl_router.metrics().auth_failures >= 1);
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_udp_rcvbuf_errors() -> Option<u64> {
+    let snmp = std::fs::read_to_string("/proc/net/snmp").ok()?;
+    let mut lines = snmp.lines();
+    while let Some(header) = lines.next() {
+        if let Some(hdr_rest) = header.strip_prefix("Udp:") {
+            let values = lines.next()?.strip_prefix("Udp:")?;
+            let col_idx = hdr_rest
+                .split_whitespace()
+                .position(|name| name == "RcvbufErrors")?;
+            return values.split_whitespace().nth(col_idx)?.parse().ok();
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Regression Test: 4 MiB Full-Duplex TCP Burst with Default Autotuned TcpConfig
+// (4 MiB SO_RCVBUF / SO_SNDBUF on UdpTunnelTransport & EdgeUdpNode prevents
+//  Linux 212 KiB default UDP RcvbufErrors and TCP retransmission storms)
+// ============================================================================
+
+#[test]
+fn m6_regression_4mib_full_duplex_tcp_burst_zero_udp_drops_and_retransmits() {
+    const BURST_BYTES: usize = 4 * 1024 * 1024;
+    let intra_key = Some([0x7Au8; 32]);
+    let region_id = 1u16;
+    let shared_ip = Ipv4Addr::new(198, 51, 100, 44);
+    let peer_ip = Ipv4Addr::new(203, 0, 113, 88);
+    let tenant_id = 44u64;
+    let network_id = 440u64;
+    let job_a = JobId::new(1, 8001);
+
+    // Confirm we exercise unmodified TcpConfig::default() (256 KiB -> 4 MiB autotuning).
+    let default_tcp = TcpConfig::default();
+    assert!(default_tcp.enable_rcv_autotuning);
+    assert_eq!(default_tcp.default_rcvbuf, 256 * 1024);
+    assert_eq!(default_tcp.max_rcvbuf, 4 * 1024 * 1024);
+
+    // 1. Allocate T10 egress port block and spawn EdgeUdpNode + Switch (RVTN v2 HMAC-SHA256).
+    let pool_cfg = PoolConfig::default();
+    let allocator = Arc::new(RwLock::new(PortBlockAllocator::new(pool_cfg).unwrap()));
+    let grant = {
+        let mut alloc = allocator.write().unwrap();
+        alloc
+            .register_address(PoolId::Shared, shared_ip, region_id)
+            .unwrap();
+        alloc.allocate_block(PoolId::Shared, job_a, 1_000).unwrap()
+    };
+    let nat_block = EgressPortBlock::from_placement_u64(
+        grant.to_placement_u64(),
+        region_id,
+        pool_cfg.port_start,
+    );
+
+    let internet_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let internet_udp_addr = internet_udp.local_addr().unwrap();
+
+    let edge_dir = Arc::new(InMemoryDirectory::new(1024, 64));
+    let mut shared_ips = HashSet::new();
+    shared_ips.insert(shared_ip);
+    let edge_router = EdgeRouter::new(
+        EdgeRouterConfig {
+            local_region_id: region_id,
+            shared_egress_ips: shared_ips,
+            intra_region_key: intra_key,
+            ..EdgeRouterConfig::default()
+        },
+        edge_dir.clone(),
+        Arc::new(AllocatorPortBlockLookup(Arc::clone(&allocator))),
+        edge_dir.clone(),
+    );
+    let mut edge = EdgeUdpNode::spawn(
+        edge_router,
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        Some(internet_udp_addr),
+    )
+    .expect("spawn EdgeUdpNode");
+    let (edge_eff_rcv, edge_eff_snd) = edge.effective_socket_buffer_sizes();
+    assert!(edge_eff_rcv > 0 && edge_eff_snd > 0);
+
+    let mut internet_peer = InternetPeerNode::new(
+        peer_ip,
+        internet_udp,
+        edge.internet_addr(),
+        TcpConfig::default(),
+    );
+
+    let cluster = TestCluster::new(intra_key);
+    let sw_transport = Arc::new(
+        UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).expect("bind switch udp"),
+    );
+    let (sw_eff_rcv, sw_eff_snd) = sw_transport.effective_socket_buffer_sizes();
+    assert!(sw_eff_rcv > 0 && sw_eff_snd > 0);
+    let mut sw_cfg = SwitchConfig::new(
+        1,
+        region_id,
+        cluster.inter_region_key,
+        cluster.policy_token_key,
+    );
+    sw_cfg.tunnel_crypto.intra_region_key = intra_key;
+    sw_cfg.edge_addrs.insert(region_id, edge.tunnel_addr());
+    sw_cfg.default_edge_addr = Some(edge.tunnel_addr());
+    sw_cfg.authenticated_edges.insert(edge.tunnel_addr());
+    let sw1 = Switch::new(
+        sw_cfg,
+        sw_transport,
+        Arc::clone(&cluster.locations) as Arc<dyn LocationLookup>,
+        Arc::clone(&cluster.aliases) as Arc<dyn AliasDirectory>,
+        Arc::clone(&cluster.upstream) as Arc<dyn UpstreamResolver>,
+        Arc::clone(&cluster.clock) as Arc<dyn MonotonicClock>,
+        None,
+    )
+    .expect("spawn switch");
+
+    let sw_egress_block = EgressBlock {
+        region_id,
+        public_ipv4: shared_ip,
+        port_base: grant.first_port(),
+        port_len: grant.port_count,
+    };
+    let (_v6, port_a, mut node_a) = cluster.attach_sandbox(
+        &sw1,
+        job_a,
+        tenant_id,
+        network_id,
+        PlacementEpoch(1),
+        vec![sw_egress_block],
+        vec![],
+        EgressPolicy::allow_cidrs([IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24)]),
+        TcpConfig::default(),
+    );
+    node_a.stack.add_egress_block(nat_block);
+
+    edge_dir.set_location(
+        job_a,
+        LookupResult::Found(SandboxLocation {
+            job_id: job_a,
+            worker_id: 1,
+            worker_addr: sw1.local_tunnel_addr(),
+            epoch: PlacementEpoch(1),
+            network_id,
+            region_id,
+        }),
+    );
+
+    // 2. Establish real TCP connection (Sandbox A -> NAT -> SharedMemNicPort -> Switch -> Edge -> Peer).
+    let peer_listen = internet_peer.stack.tcp_socket(AF_INET).unwrap();
+    internet_peer
+        .stack
+        .tcp_bind(peer_listen, NetSocketAddr::new(IpAddrBytes::UNSPEC_V4, 443))
+        .unwrap();
+    internet_peer.stack.tcp_listen(peer_listen, 16).unwrap();
+
+    let cli_sock = node_a.stack.tcp_socket(AF_INET).unwrap();
+    node_a
+        .stack
+        .tcp_connect(
+            cli_sock,
+            NetSocketAddr::new(IpAddrBytes::from_v4(peer_ip), 443),
+            node_a.now_us,
+        )
+        .unwrap();
+
+    let mut peer_accepted = None;
+    pump_until(
+        &mut [&mut node_a],
+        &[&sw1],
+        Some(&mut internet_peer),
+        Duration::from_secs(5),
+        |nodes, peer| {
+            let p = peer.unwrap();
+            if peer_accepted.is_none()
+                && let Ok((s, _)) = p.stack.tcp_accept(peer_listen)
+            {
+                peer_accepted = Some(s);
+            }
+            nodes[0].stack.tcp_state(cli_sock) == Some(TcpState::Established)
+                && peer_accepted.is_some()
+        },
+    );
+    let peer_sock = peer_accepted.unwrap();
+
+    // 3. Build two distinct deterministic 4 MiB payloads for full-duplex burst verification.
+    let payload_a_to_peer: Vec<u8> = (0..BURST_BYTES)
+        .map(|i| ((i.wrapping_mul(131).wrapping_add(17)) ^ (i >> 8)) as u8)
+        .collect();
+    let payload_peer_to_a: Vec<u8> = (0..BURST_BYTES)
+        .map(|i| ((i.wrapping_mul(251).wrapping_add(93)) ^ (i >> 7)) as u8)
+        .collect();
+
+    let mut recv_at_peer = Vec::with_capacity(BURST_BYTES);
+    let mut recv_at_a = Vec::with_capacity(BURST_BYTES);
+    let mut sent_from_a = 0usize;
+    let mut sent_from_peer = 0usize;
+
+    let peer_rx_bytes_before = internet_peer.rx_bytes;
+    let peer_tx_bytes_before = internet_peer.tx_bytes;
+    #[cfg(target_os = "linux")]
+    let snmp_rcvbuf_err_before = read_linux_udp_rcvbuf_errors();
+
+    // Drive virtual clocks using real wall-clock elapsed microseconds so TCP receive-buffer
+    // autotuning triggers naturally (~10 ms windows) while real loopback flight times (~100 us)
+    // never spuriously trip the 200 ms RTO timer.
+    let base_us = node_a.now_us.max(internet_peer.now_us);
+    let burst_start = Instant::now();
+    let deadline = burst_start + Duration::from_secs(30);
+    let mut last_timer_poll_us = base_us;
+
+    while recv_at_peer.len() < BURST_BYTES || recv_at_a.len() < BURST_BYTES {
+        let now_us = base_us + burst_start.elapsed().as_micros() as u64;
+        node_a.now_us = now_us;
+        internet_peer.now_us = now_us;
+
+        // Feed both directions aggressively to exercise full-duplex autotuned bursts.
+        while sent_from_a < BURST_BYTES {
+            let chunk_end = (sent_from_a + 65_536).min(BURST_BYTES);
+            match node_a.stack.tcp_send(
+                cli_sock,
+                &payload_a_to_peer[sent_from_a..chunk_end],
+                now_us,
+            ) {
+                Ok((n, _)) if n > 0 => sent_from_a += n,
+                Ok(_) => break,
+                Err(e) if e.0 == LINUX_EAGAIN => break,
+                Err(e) => panic!("node_a tcp_send failed: {e:?}"),
+            }
+        }
+        while sent_from_peer < BURST_BYTES {
+            let chunk_end = (sent_from_peer + 65_536).min(BURST_BYTES);
+            match internet_peer.stack.tcp_send(
+                peer_sock,
+                &payload_peer_to_a[sent_from_peer..chunk_end],
+                now_us,
+            ) {
+                Ok((n, _)) if n > 0 => sent_from_peer += n,
+                Ok(_) => break,
+                Err(e) if e.0 == LINUX_EAGAIN => break,
+                Err(e) => panic!("internet_peer tcp_send failed: {e:?}"),
+            }
+        }
+
+        let mut work = 0usize;
+        work += node_a.pump_tx();
+        work += sw1.poll_once();
+        // Drain the SharedMemNicPort RX ring completely so it stays empty ahead of the next switch RX batch.
+        loop {
+            let n = node_a.pump_rx(64);
+            work += n;
+            if n == 0 {
+                break;
+            }
+        }
+        work += internet_peer.pump();
+        work += sw1.poll_once();
+        loop {
+            let n = node_a.pump_rx(64);
+            work += n;
+            if n == 0 {
+                break;
+            }
+        }
+        work += node_a.pump_tx();
+
+        let _ = tcp_drain_nonblocking(
+            &internet_peer.stack,
+            peer_sock,
+            internet_peer.now_us,
+            &mut recv_at_peer,
+        );
+        let _ = tcp_drain_nonblocking(&node_a.stack, cli_sock, node_a.now_us, &mut recv_at_a);
+
+        if now_us.saturating_sub(last_timer_poll_us) >= 1_000 {
+            let _ = node_a.stack.poll_timers(now_us);
+            let _ = internet_peer.stack.poll_timers(now_us);
+            last_timer_poll_us = now_us;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "4 MiB full-duplex TCP burst timed out: a->peer {}/{}, peer->a {}/{}",
+            recv_at_peer.len(),
+            BURST_BYTES,
+            recv_at_a.len(),
+            BURST_BYTES,
+        );
+
+        if work == 0 {
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    let elapsed = burst_start.elapsed();
+    let final_now_us = base_us + elapsed.as_micros() as u64;
+    let a_info = node_a
+        .stack
+        .tcp_engine()
+        .tcp_info(cli_sock, final_now_us)
+        .expect("node_a tcp_info");
+    let peer_info = internet_peer
+        .stack
+        .tcp_engine()
+        .tcp_info(peer_sock, final_now_us)
+        .expect("peer tcp_info");
+
+    let wire_rx_bytes = internet_peer.rx_bytes - peer_rx_bytes_before;
+    let wire_tx_bytes = internet_peer.tx_bytes - peer_tx_bytes_before;
+    let total_wire_bytes = wire_rx_bytes + wire_tx_bytes;
+    let total_app_bytes = (BURST_BYTES * 2) as u64;
+    // Expected IPv4 (20 B) + TCP w/ TS (32 B) = 52 B per ~1,448 B MSS (~3.6% protocol headers)
+    // plus pure ACKs; assert total wire bytes stay far below the old 20x (40.9 MB) storm.
+    let expected_header_budget = total_app_bytes + (total_app_bytes / 10);
+
+    #[cfg(target_os = "linux")]
+    {
+        let snmp_rcvbuf_err_after = read_linux_udp_rcvbuf_errors();
+        let snmp_delta = match (snmp_rcvbuf_err_before, snmp_rcvbuf_err_after) {
+            (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+            _ => None,
+        };
+        eprintln!(
+            "[4 MiB full-duplex burst] elapsed={elapsed:?} sw_buf=({sw_eff_rcv},{sw_eff_snd}) \
+             edge_buf=({edge_eff_rcv},{edge_eff_snd}) a_retrans={} peer_retrans={} \
+             a_cwnd={} peer_cwnd={} a_rcv_space={} peer_rcv_space={} \
+             wire_bytes={} app_bytes={} shm_rx_drops={} snmp_udp_rcvbuf_errors_delta={:?}",
+            a_info.tcpi_total_retrans,
+            peer_info.tcpi_total_retrans,
+            a_info.tcpi_snd_cwnd,
+            peer_info.tcpi_snd_cwnd,
+            a_info.tcpi_rcv_space,
+            peer_info.tcpi_rcv_space,
+            total_wire_bytes,
+            total_app_bytes,
+            port_a.stats().rx_dropped_frames,
+            snmp_delta,
+        );
+    }
+
+    // 100% byte-for-byte integrity across all 4 MiB in both directions.
+    assert_eq!(recv_at_peer.len(), BURST_BYTES);
+    assert_eq!(recv_at_a.len(), BURST_BYTES);
+    assert!(
+        recv_at_peer == payload_a_to_peer,
+        "4 MiB sandbox->peer payload mismatch"
+    );
+    assert!(
+        recv_at_a == payload_peer_to_a,
+        "4 MiB peer->sandbox payload mismatch"
+    );
+
+    // Rock-solid deterministic zero-drop / zero-retransmit invariants.
+    assert_eq!(
+        port_a.stats().rx_dropped_frames,
+        0,
+        "expected 0 SharedMemNicPort RX ring drops"
+    );
+    assert_eq!(
+        a_info.tcpi_total_retrans, 0,
+        "expected 0 TCP retransmissions on sandbox NetStack (got {}, rto={})",
+        a_info.tcpi_total_retrans, a_info.tcpi_retransmits
+    );
+    assert_eq!(
+        peer_info.tcpi_total_retrans, 0,
+        "expected 0 TCP retransmissions on peer NetStack (got {}, rto={})",
+        peer_info.tcpi_total_retrans, peer_info.tcpi_retransmits
+    );
+    assert!(
+        total_wire_bytes <= expected_header_budget,
+        "unexpected wire-byte inflation: wire={total_wire_bytes} vs budget={expected_header_budget} (app={total_app_bytes})"
+    );
+
+    edge.shutdown();
 }
