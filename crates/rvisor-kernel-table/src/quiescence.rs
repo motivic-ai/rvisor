@@ -14,9 +14,11 @@
 //!   quiescent point strictly after the retirement epoch (`safe_epoch >= retire_epoch`).
 //!   Offline and parked threads do **not** block quiescence.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::plain::CachePadded;
 
 /// Maximum number of concurrently registered threads per [`QuiescenceDomain`].
 pub const MAX_REGISTERED_THREADS: usize = 256;
@@ -51,13 +53,18 @@ impl ThreadSlot {
 /// Shared quiescence / epoch-reclamation coordinator for a kernel or table set.
 pub struct QuiescenceDomain {
     /// Monotonically increasing 64-bit global epoch (starts at 1; never wraps).
-    global_epoch: AtomicU64,
+    /// Isolated on its own cache line so readers never false-share with `safe_epoch`
+    /// or `coord`.
+    global_epoch: CachePadded<AtomicU64>,
     /// Highest epoch for which all online threads have passed a quiescent point
     /// strictly after it. Any retirement with `retire_epoch <= safe_epoch` is
     /// safe to reclaim.
-    safe_epoch: AtomicU64,
+    safe_epoch: CachePadded<AtomicU64>,
     /// Global stop-the-world / park request broadcast flag (fast check).
-    global_park_requested: AtomicBool,
+    global_park_requested: CachePadded<AtomicBool>,
+    /// High-water mark of allocated thread slot indices (`<= MAX_REGISTERED_THREADS`)
+    /// so epoch scans only inspect slots that have actually been used.
+    high_water_slots: AtomicUsize,
     /// Fixed table of cache-line-isolated thread slots.
     slots: Box<[ThreadSlot]>,
     /// Serializes slot allocation, epoch advance scans, and park notifications.
@@ -79,9 +86,10 @@ impl QuiescenceDomain {
             slots.push(ThreadSlot::new());
         }
         Arc::new(Self {
-            global_epoch: AtomicU64::new(1),
-            safe_epoch: AtomicU64::new(0),
-            global_park_requested: AtomicBool::new(false),
+            global_epoch: CachePadded::new(AtomicU64::new(1)),
+            safe_epoch: CachePadded::new(AtomicU64::new(0)),
+            global_park_requested: CachePadded::new(AtomicBool::new(false)),
+            high_water_slots: AtomicUsize::new(0),
             slots: slots.into_boxed_slice(),
             coord: Mutex::new(CoordState {
                 registered_count: 0,
@@ -112,6 +120,10 @@ impl QuiescenceDomain {
         let e = self.global_epoch.load(Ordering::Relaxed);
         slot.epoch_and_online.store((e << 1) | 1, Ordering::Relaxed);
         slot.active.store(true, Ordering::Release);
+        let needed = slot_id + 1;
+        if needed > self.high_water_slots.load(Ordering::Relaxed) {
+            self.high_water_slots.store(needed, Ordering::Release);
+        }
         guard.registered_count += 1;
         drop(guard);
 
@@ -142,6 +154,14 @@ impl QuiescenceDomain {
     #[inline]
     pub fn capture_retire_epoch(&self) -> u64 {
         fence(Ordering::SeqCst);
+        self.global_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Return the current global epoch assuming the caller just executed a
+    /// `SeqCst` atomic operation (e.g., `Table::free`'s `SeqCst` CAS) that
+    /// already orders the unlinking write before this load.
+    #[inline]
+    pub(crate) fn current_epoch_after_seqcst(&self) -> u64 {
         self.global_epoch.load(Ordering::Relaxed)
     }
 
@@ -215,8 +235,9 @@ impl QuiescenceDomain {
     fn scan_min_online(&self, current_global: u64) -> (u64, bool) {
         let mut min_epoch = current_global;
         let mut any_online = false;
+        let bound = self.high_water_slots.load(Ordering::Acquire);
 
-        for slot in &self.slots {
+        for slot in &self.slots[..bound] {
             if !slot.active.load(Ordering::Acquire) {
                 continue;
             }

@@ -174,6 +174,7 @@ impl ThreadLockTracker {
             .any(|e| e.level == level && e.domain == domain && e.key == key)
     }
 
+    #[inline]
     fn push(
         &mut self,
         level: LockLevel,
@@ -181,7 +182,10 @@ impl ThreadLockTracker {
         key: u32,
         policy: LockAcquirePolicy,
     ) -> Result<u64, LockOrderError> {
-        if self.enabled
+        if !self.enabled {
+            return Ok(0);
+        }
+        if self.len > 0
             && let Some(max) = self.max_held()
             && !level.may_acquire_after(max.level)
         {
@@ -249,12 +253,21 @@ impl ThreadLockTracker {
         Ok(token_id)
     }
 
+    #[inline]
     fn remove(&mut self, token_id: u64) {
         if token_id == 0 {
             return;
         }
-        // Scan backwards — LIFO release is O(1); out-of-order release shifts at
-        // most a handful of entries.
+        // Fast path: LIFO release of the top entry (handles >99% of drops in O(1)).
+        if self.len > 0
+            && let Some(top) = self.entries[self.len - 1]
+            && top.token_id == token_id
+        {
+            self.len -= 1;
+            self.entries[self.len] = None;
+            return;
+        }
+        // Out-of-order release (e.g., dropping outer lock while keeping inner lock).
         for i in (0..self.len).rev() {
             if let Some(entry) = self.entries[i]
                 && entry.token_id == token_id

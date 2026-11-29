@@ -370,7 +370,8 @@ impl<K: ObjectKind> LockColumn<K> {
         handle: Handle<K>,
     ) -> Result<Option<RowReadGuard<'a, K>>, LockOrderError> {
         debug_assert_eq!(self.table_id, table.table_id());
-        let Some((chunk_idx, slot_in_chunk)) = table.verify_handle_live(handle) else {
+        let Some((chunk_idx, slot_in_chunk, hdr_ptr)) = table.verify_handle_live_with_hdr(handle)
+        else {
             return Ok(None);
         };
         let token = HeldLockToken::acquire(
@@ -383,9 +384,10 @@ impl<K: ObjectKind> LockColumn<K> {
             return Ok(None);
         };
         // SAFETY: Lock chunk is present and initialized. Re-validate handle
-        // liveness immediately after acquiring the lock.
+        // liveness immediately after acquiring the lock using `hdr_ptr`.
         unsafe { (*lock_ptr).read_raw() };
-        if table.verify_handle_live(handle).is_none() {
+        // SAFETY: `hdr_ptr` belongs to the chunk validated above; re-check generation.
+        if unsafe { (*hdr_ptr).generation.load(Ordering::Acquire) } != handle.generation {
             // SAFETY: We just acquired read lock on `lock_ptr`.
             unsafe { (*lock_ptr).unlock_read_raw() };
             return Ok(None);
@@ -471,7 +473,8 @@ impl<K: ObjectKind> LockColumn<K> {
         policy: LockAcquirePolicy,
     ) -> Result<Option<RowWriteGuard<'a, K>>, LockOrderError> {
         debug_assert_eq!(self.table_id, table.table_id());
-        let Some((chunk_idx, slot_in_chunk)) = table.verify_handle_live(handle) else {
+        let Some((chunk_idx, slot_in_chunk, hdr_ptr)) = table.verify_handle_live_with_hdr(handle)
+        else {
             return Ok(None);
         };
         let token = HeldLockToken::acquire(self.level, self.domain, handle.index, policy)?;
@@ -479,9 +482,10 @@ impl<K: ObjectKind> LockColumn<K> {
             return Ok(None);
         };
         // SAFETY: Lock chunk is present and initialized; re-validate liveness
-        // after lock acquisition.
+        // after lock acquisition using `hdr_ptr`.
         unsafe { (*lock_ptr).write_raw() };
-        if table.verify_handle_live(handle).is_none() {
+        // SAFETY: `hdr_ptr` belongs to the chunk validated above; re-check generation.
+        if unsafe { (*hdr_ptr).generation.load(Ordering::Acquire) } != handle.generation {
             // SAFETY: We just acquired exclusive write lock on `lock_ptr`.
             unsafe { (*lock_ptr).unlock_write_raw() };
             return Ok(None);

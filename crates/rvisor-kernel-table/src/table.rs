@@ -184,8 +184,8 @@ pub(crate) trait ColumnChunkOps: Send + Sync {
     fn allocated_bytes(&self) -> usize;
 }
 
-const MAG_BATCH: usize = 32;
-const MAG_CAP: usize = 64;
+const MAG_BATCH: usize = 64;
+const MAG_CAP: usize = 256;
 const LIMBO_DRAIN_THRESHOLD: usize = 64;
 
 struct ThreadMag {
@@ -194,6 +194,10 @@ struct ThreadMag {
     free: Vec<u32>,
     /// Freed `(slot_index, retire_epoch)` waiting for `safe_epoch >= retire_epoch`.
     limbo: Vec<(u32, u64)>,
+    /// Number of frees accumulated since the last limbo drain attempt,
+    /// preventing O(N^2) drain storms when another thread temporarily holds an
+    /// older epoch.
+    frees_since_drain: usize,
     /// Signed local delta of published minus freed live rows (summed across
     /// magazines on `stats()`).
     live_delta: i64,
@@ -204,6 +208,7 @@ impl ThreadMag {
         Self {
             free: Vec::new(),
             limbo: Vec::new(),
+            frees_since_drain: 0,
             live_delta: 0,
         }
     }
@@ -562,9 +567,10 @@ impl<K: ObjectKind> Table<K> {
             return false;
         }
 
-        // Capture retirement epoch AFTER the SeqCst header bump so every online
-        // thread that could have observed the old odd generation is at <= retire_epoch.
-        let retire_epoch = self.quiescence.capture_retire_epoch();
+        // Capture retirement epoch AFTER the SeqCst header CAS (which already
+        // provides the full SeqCst barrier ordering the even-header store
+        // before loading `global_epoch`).
+        let retire_epoch = self.quiescence.current_epoch_after_seqcst();
 
         let mag_idx = thread.slot_id() & self.mag_mask;
         let mut should_drain = false;
@@ -572,14 +578,22 @@ impl<K: ObjectKind> Table<K> {
             let mut mag = self.mags[mag_idx].lock().unwrap();
             mag.live_delta -= 1;
             mag.limbo.push((handle.index, retire_epoch));
-            if mag.limbo.len() >= LIMBO_DRAIN_THRESHOLD {
+            mag.frees_since_drain += 1;
+            if mag.frees_since_drain >= LIMBO_DRAIN_THRESHOLD {
+                mag.frees_since_drain = 0;
                 should_drain = true;
             }
         }
 
         if should_drain {
-            let _ = self.quiescence.try_advance();
-            self.drain_magazine_limbo(mag_idx, false);
+            // Drain items already below `safe_epoch` first without touching
+            // the global quiescence coordinator; only try advancing if unreclaimed
+            // items remain in limbo.
+            let remaining = self.drain_magazine_limbo(mag_idx, false);
+            if remaining >= LIMBO_DRAIN_THRESHOLD {
+                let _ = self.quiescence.try_advance();
+                let _ = self.drain_magazine_limbo(mag_idx, false);
+            }
         }
 
         true
@@ -625,7 +639,7 @@ impl<K: ObjectKind> Table<K> {
     pub fn poll_reclaim(&self) {
         let _ = self.quiescence.try_advance();
         for mag_idx in 0..self.mags.len() {
-            self.drain_magazine_limbo(mag_idx, false);
+            let _ = self.drain_magazine_limbo(mag_idx, false);
         }
         self.reap_pending_chunk_releases();
     }
@@ -636,7 +650,7 @@ impl<K: ObjectKind> Table<K> {
     pub fn flush_for_snapshot(&self, thread: &mut RegisteredThread) {
         let _ = thread.quiesce_and_advance();
         for mag_idx in 0..self.mags.len() {
-            self.drain_magazine_limbo(mag_idx, true);
+            let _ = self.drain_magazine_limbo(mag_idx, true);
         }
         // Advancing quiescence once more allows any chunk detached during this
         // flush to be immediately released if no other online threads block it.
@@ -773,9 +787,14 @@ impl<K: ObjectKind> Table<K> {
         Ok(region)
     }
 
-    /// Validate that `handle` is live in `self` (used internally by lock guards).
+    /// Validate that `handle` is live in `self` (used internally by lock guards)
+    /// and return `(chunk_idx, slot_in_chunk, header_ptr)` so lock guards can
+    /// re-validate generation after locking without repeating the chunk lookup.
     #[inline]
-    pub(crate) fn verify_handle_live(&self, handle: Handle<K>) -> Option<(usize, usize)> {
+    pub(crate) fn verify_handle_live_with_hdr(
+        &self,
+        handle: Handle<K>,
+    ) -> Option<(usize, usize, *const Header)> {
         if !handle.is_valid() {
             return None;
         }
@@ -784,10 +803,17 @@ impl<K: ObjectKind> Table<K> {
         // SAFETY: Present chunk header is initialized; atomic Acquire load.
         let cur_gen = unsafe { (*hdr_ptr).generation.load(Ordering::Acquire) };
         if cur_gen == handle.generation {
-            Some((chunk_idx, slot_in_chunk))
+            Some((chunk_idx, slot_in_chunk, hdr_ptr as *const Header))
         } else {
             None
         }
+    }
+
+    /// Validate that `handle` is live in `self` (used internally by lock guards).
+    #[inline]
+    pub(crate) fn verify_handle_live(&self, handle: Handle<K>) -> Option<(usize, usize)> {
+        self.verify_handle_live_with_hdr(handle)
+            .map(|(c, s, _)| (c, s))
     }
 
     // -----------------------------------------------------------------------
@@ -806,10 +832,19 @@ impl<K: ObjectKind> Table<K> {
             }
         }
 
-        // Try draining ready limbo items in this magazine first.
-        let _ = self.quiescence.try_advance();
-        self.drain_magazine_limbo(mag_idx, false);
+        // Try draining ready limbo items in this magazine first (checking
+        // current `safe_epoch` before touching the global coordinator).
+        let remaining = self.drain_magazine_limbo(mag_idx, false);
         {
+            let mut mag = self.mags[mag_idx].lock().unwrap();
+            if let Some(idx) = mag.free.pop() {
+                mag.live_delta += 1;
+                return Ok((idx, mag_idx));
+            }
+        }
+        if remaining > 0 {
+            let _ = self.quiescence.try_advance();
+            let _ = self.drain_magazine_limbo(mag_idx, false);
             let mut mag = self.mags[mag_idx].lock().unwrap();
             if let Some(idx) = mag.free.pop() {
                 mag.live_delta += 1;
@@ -925,12 +960,12 @@ impl<K: ObjectKind> Table<K> {
         Ok(chunk_idx)
     }
 
-    fn drain_magazine_limbo(&self, mag_idx: usize, flush_all_free: bool) {
+    fn drain_magazine_limbo(&self, mag_idx: usize, flush_all_free: bool) -> usize {
         let safe = self.quiescence.safe_epoch();
         let mut to_return_global: Vec<u32> = Vec::new();
         let mut newly_retired_chunks: Vec<usize> = Vec::new();
 
-        {
+        let remaining_limbo = {
             let mut mag = self.mags[mag_idx].lock().unwrap();
             let mut i = 0;
             while i < mag.limbo.len() {
@@ -964,10 +999,11 @@ impl<K: ObjectKind> Table<K> {
             if flush_all_free {
                 to_return_global.append(&mut mag.free);
             }
-        }
+            mag.limbo.len()
+        };
 
         if newly_retired_chunks.is_empty() && to_return_global.is_empty() {
-            return;
+            return remaining_limbo;
         }
 
         let mut st = self.state.lock().unwrap();
@@ -1002,6 +1038,7 @@ impl<K: ObjectKind> Table<K> {
         }
 
         self.reap_pending_chunk_releases_locked(&mut st);
+        remaining_limbo
     }
 
     fn try_detach_empty_chunk_locked(&self, st: &mut TableAllocState, chunk_idx: usize) {
