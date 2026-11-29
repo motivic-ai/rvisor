@@ -269,6 +269,17 @@ impl ClassSignals {
         cpu.max(mem)
     }
 
+    /// Queue `count` replicas of `cpu_millis` / `memory_mib` each as pending demand.
+    pub fn add_pending_replicas(&mut self, count: u32, cpu_millis: u32, memory_mib: u32) {
+        self.queue_depth = self.queue_depth.saturating_add(count);
+        self.pending_cpu_millis = self
+            .pending_cpu_millis
+            .saturating_add(u64::from(count) * u64::from(cpu_millis));
+        self.pending_memory_mib = self
+            .pending_memory_mib
+            .saturating_add(u64::from(count) * u64::from(memory_mib));
+    }
+
     /// Total effective supply counting healthy active workers plus already-launched pending instances.
     pub fn effective_workers(&self) -> u32 {
         self.active_workers.saturating_add(self.pending_launches)

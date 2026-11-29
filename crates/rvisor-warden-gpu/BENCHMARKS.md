@@ -361,3 +361,82 @@ gpuio broker (pipe)        |     3 |   215.98 |   319.14 |   418.79 |    229.65
 
 p50 spread across rounds: mock 98.98..123.58 us, gpuio broker 215.66..218.63 us
 ```
+
+---
+
+## Pending: native NVIDIA confirmation probe
+
+Nothing in this section has run on an NVIDIA Linux host yet; no number below comes from one.
+The probe is committed so one short rental answers the questions the GPU design rests on.
+
+### What it answers
+
+One command, `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh`, builds and runs every
+step with a timeout and prints one raw report. Steps are independent: each prints its exit
+status, `errno`, NV status or `CUresult`, and a failing or hanging step never stops the next.
+The Rust probes run as separate processes (`native_gpu_probe --only env|q2|q3-sysmem|
+q3-vidmem|q4-flags0|q4-mps`), each under its own timeout, so a hang or a fault in one
+loses only that one.
+
+| Report section | Question | Code |
+|---|---|---|
+| `q1` | `cudaMallocManaged` + kernel launch natively and under `runsc --nvproxy` on `systrap`, `ptrace`, `kvm` (if `/dev/kvm`): exit status and wall time, 3 runs each (timed without runsc debug logging; after a failure the platform's remaining runs are skipped and one `--debug` rerun prints a log excerpt) | `tools/native_gpu_probe/cuda_uvm.cu`; `runsc` gets an OCI bundle over the read-only host root with the `/dev/nvidia*` nodes listed as devices |
+| `q2` | p50/p95/p99 of a real RM control (`NV0000_CTRL_CMD_SYSTEM_GET_FEATURES`, 4 B, and `..._GET_BUILD_VERSION_V2`) issued directly vs. through the `rvisor-warden-gpuio` broker (SHM ring and UDS), same run, 3 rounds x 2,000 calls, plus `FIONREAD` on a pipe as the transport-only baseline | `rvisor-warden-gpuio` example `native_gpu_probe` |
+| `q3` | `NV_ESC_RM_MAP_MEMORY` on a 2 MiB `NV01_MEMORY_SYSTEM` (mapping fd `/dev/nvidiactl`) and `NV01_MEMORY_LOCAL_USER` (mapping fd `/dev/nvidia#`) object, then `mmap` in the issuing process and in a second process that got the fd over `SCM_RIGHTS`; bytes written on each side checked on the other. Run with the ioctls issued in-process and through the broker (`map_transient` in the broker, `export_fd` to the mapper; as the broker's own mapping is not readable from the probe, a third process maps the same fd and checks the second's bytes). A failed mmap or bytes that do not cross make the `RESULT` line an error | same example |
+| `q4` | `UVM_INITIALIZE` (flags `0` and `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE`) and `UVM_MM_INITIALIZE` in the issuer, `mmap(addr == offset)` of the UVM fd in a second process, `UVM_VALIDATE_VA_RANGE` from both sides; in-process and through the broker | same example |
+| `q5` | `cuda-checkpoint --toggle` and `--action lock/checkpoint/restore/unlock` timings on a child holding 1 GiB; driver API (`cuCheckpointProcessLock/Checkpoint/Restore/Unlock`, `GetRestoreThreadId`) result codes and timings at 256 MiB and 2 GiB; refusal with managed memory present; `cuCheckpointOperationComplete` presence (dlsym); Custom Storage checkpoint+restore with and without the target frozen (`SIGSTOP`) during the copies, each copy under a 30 s watchdog | `tools/native_gpu_probe/ckpt.c` |
+| `q6` | kernel, CPU, driver (`/proc/driver/nvidia/version`), GPU model, MIG mode, `nvidia-smi -q` head (serial, UUID, PDI, board id and PCI bus/device/domain lines redacted; the probe prints PCI vendor/device ids, never the bus address), toolkit, `runsc` and its supported drivers, the ABI profile selected | script + example |
+
+The example selects struct layouts from `rvisor-warden-gpu::abi` by the running driver
+version: an exact version-tree match; else the newest profile of the same driver branch
+("same-branch fallback"); else, for R570 and newer, the nearest older profile
+("unqualified, nearest-lower fallback": every layout and control size the probe uses is
+identical from 570.133.07 through 620.70.10); else it fails closed with the reason and
+skips the RM/UVM probes. `--abi-profile <tree version>` overrides the choice.
+The RM sequences follow what gVisor's nvproxy forwards and tinygrad's NV backend issues.
+The Custom Storage test is compiled only against CUDA 13.4+ headers; with older headers the
+script rebuilds without it and the report says so.
+
+### Rental request
+
+- **Shape:** 1x x86-64 Linux host with 1x NVIDIA GPU (Turing or newer) on the native
+  driver: bare metal, or a VM with full GPU passthrough (not vGPU, not WSL). MIG off. Bare
+  metal preferred so `/dev/kvm` exists for the `runsc --platform=kvm` row. 8+ GiB host RAM
+  above the GPU's VRAM size is plenty.
+- **Driver:** NVIDIA open kernel module (`/proc/driver/nvidia/version` says "Open Kernel
+  Module"), `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm` present. Preferred
+  `615.78.08` (an exact qualified profile here, on `runsc`'s supported list, and R615 has
+  Custom Storage); acceptable: any R570-or-newer driver on `runsc nvproxy
+  list-supported-drivers` (for example `580.105.08` or `590.48.01`; below R615 the Custom
+  Storage rows report "absent").
+- **Install:** CUDA toolkit matching the driver (`nvcc`, `cuda.h`; 13.4+ for Custom
+  Storage), `cuda-checkpoint` on `PATH` (NVIDIA/cuda-checkpoint `bin/x86_64_Linux`), a
+  recent gVisor `runsc` release on `PATH`, `rustup` (the repo pins the toolchain), `gcc`,
+  `git`; root or passwordless `sudo` (only `runsc` needs it). Docker and
+  nvidia-container-toolkit are not needed.
+- **Command, from a clean checkout:**
+  `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh 2>&1 | tee native_gpu_probe.txt`
+- **Duration:** expected about 10 minutes for the script (release build of the gpuio
+  examples, the probes, 9 `runsc` runs, the checkpoint steps, `ipc_bench`); this is an
+  estimate, not measured on such a host. Worst case is bounded: `PROBE_BUDGET_S` (default
+  1800 s) caps the whole run, each step's timeout is cut to what is left, and steps past it
+  are reported as skipped, so the script ends within about 30 minutes plus a 10 s kill grace.
+  The steps run most-important first (environment, Rust probes q2-q4, q1, q5, `ipc_bench`).
+  With installs, ask for a 45-minute rental.
+
+Commit `native_gpu_probe.txt` here as raw output with the commit it ran at, after checking
+it for anything host-identifying.
+
+### Verified without a GPU
+
+Here (x86-64, WSL2 Linux 6.18, no `/dev/nvidia*`):
+`crates/rvisor-warden-gpu/tools/native_gpu_probe.sh --self-test` exits `0`. It runs the
+example's `--self-test` (argument parsing, ABI version policy, ioctl encodings, latency
+statistics, the broker hop against a pipe, the issuer ioctl path with a nested pointer via
+`SIOCGIFCONF`, `SCM_RIGHTS` + `mmap` of a `memfd` in-process and through the broker), the
+no-GPU path ("no NVIDIA device nodes", exit `0`), `cuda_uvm` natively over `/dev/dxg`,
+`ckpt` (where `cuCheckpointProcessLock` returns `801`), and a `runsc` bundle smoke run of
+a copy of `true` placed in the script's work directory on `systrap`, `ptrace` and `kvm`
+without `--nvproxy` (this fails with `permission denied` if the work directory is not
+world-readable, which is how the q1 runs would fail). None of that exercises
+`/dev/nvidia*`, so the RM, UVM, `runsc --nvproxy` and checkpoint rows remain unverified.

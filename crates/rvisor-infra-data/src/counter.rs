@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::RwLock;
 
 use crate::error::DataError;
-use crate::proto::{Consistency, CounterCasResp, CounterDeltaSlot};
+use crate::proto::{BinReader, BinWriter, Consistency, CounterCasResp, CounterDeltaSlot};
 
 /// Result of validating a `CounterCas` precondition without mutating the counter.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -380,5 +380,36 @@ impl CounterObject {
             }
         }
         g.current_value()
+    }
+
+    /// Encode canonical binary state for Raft snapshotting.
+    pub fn encode_snapshot(&self, w: &mut BinWriter) {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        w.write_i64(g.global_value);
+        w.write_u32(g.slots.len() as u32);
+        for (&region_id, &(pos, neg)) in &g.slots {
+            w.write_u32(region_id);
+            w.write_u64(pos);
+            w.write_u64(neg);
+        }
+    }
+
+    /// Restore counter state from a snapshot produced by [`Self::encode_snapshot`].
+    pub fn restore_snapshot(&self, r: &mut BinReader<'_>) -> Result<(), DataError> {
+        let global_value = r.read_i64()?;
+        let count = r.read_checked_count(20)?;
+        let mut slots = BTreeMap::new();
+        for _ in 0..count {
+            let region_id = r.read_u32()?;
+            let pos = r.read_u64()?;
+            let neg = r.read_u64()?;
+            slots.insert(region_id, (pos, neg));
+        }
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        g.global_value = global_value;
+        g.slots = slots;
+        g.dirty_gen = 0;
+        g.synced_gen = 0;
+        Ok(())
     }
 }
