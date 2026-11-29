@@ -678,68 +678,39 @@ fn compile_workload(
     fs::write(&src_path, STORAGE_WORKLOAD_C)
         .map_err(|e| format!("failed to write C workload source: {e}"))?;
 
+    let mut candidates: Vec<(&str, bool)> = ["musl-gcc", "gcc", "cc", "clang"]
+        .into_iter()
+        .map(|cc| (cc, true))
+        .collect();
+    if allow_dynamic_fallback {
+        candidates.extend(["gcc", "cc", "clang"].into_iter().map(|cc| (cc, false)));
+    }
+
     let mut errors = Vec::new();
-    for cc in ["musl-gcc", "gcc", "cc", "clang"] {
-        let output = Command::new(cc)
-            .args(["-O2", "-static", "-Wall", "-Wextra", "-o"])
-            .arg(&out_bin)
-            .arg(&src_path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output();
-        match output {
-            Ok(out) if out.status.success() && out_bin.is_file() => {
+    for (cc, is_static) in candidates {
+        let kind = if is_static {
+            "-static"
+        } else {
+            "dynamic fallback"
+        };
+        let mut cmd = Command::new(cc);
+        cmd.args(["-O2", "-Wall", "-Wextra"]);
+        if is_static {
+            cmd.arg("-static");
+        }
+        cmd.arg("-o").arg(&out_bin).arg(&src_path);
+        match run_cmd_capture(cmd, Duration::from_secs(120)) {
+            Ok(_) if out_bin.is_file() => {
                 let canon = fs::canonicalize(&out_bin).unwrap_or(out_bin);
                 let size_bytes = fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
                 return Ok(CompiledWorkload {
                     bin_path: canon,
-                    compiler: format!("{cc} (-static)"),
+                    compiler: format!("{cc} ({kind})"),
                     size_bytes,
                 });
             }
-            Ok(out) => {
-                errors.push(format!(
-                    "{cc} (-static): rc={:?} stderr={}",
-                    out.status.code(),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-            Err(e) => {
-                errors.push(format!("{cc} (-static): {e}"));
-            }
-        }
-    }
-
-    if allow_dynamic_fallback {
-        for cc in ["gcc", "cc", "clang"] {
-            let output = Command::new(cc)
-                .args(["-O2", "-Wall", "-Wextra", "-o"])
-                .arg(&out_bin)
-                .arg(&src_path)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output();
-            match output {
-                Ok(out) if out.status.success() && out_bin.is_file() => {
-                    let canon = fs::canonicalize(&out_bin).unwrap_or(out_bin);
-                    let size_bytes = fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
-                    return Ok(CompiledWorkload {
-                        bin_path: canon,
-                        compiler: format!("{cc} (dynamic fallback)"),
-                        size_bytes,
-                    });
-                }
-                Ok(out) => {
-                    errors.push(format!(
-                        "{cc} (dynamic): rc={:?} stderr={}",
-                        out.status.code(),
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                }
-                Err(e) => {
-                    errors.push(format!("{cc} (dynamic): {e}"));
-                }
-            }
+            Ok(_) => errors.push(format!("{cc} ({kind}): no output binary")),
+            Err(e) => errors.push(format!("{cc} ({kind}): {e}")),
         }
     }
 
@@ -1606,13 +1577,9 @@ fn resolve_runsc_bin() -> Option<PathBuf> {
 }
 
 fn probe_runsc_version(runsc_bin: &Path) -> Option<String> {
-    let out = Command::new(runsc_bin)
-        .arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let mut cmd = Command::new(runsc_bin);
+    cmd.arg("--version");
+    let (text, _) = run_cmd_capture(cmd, Duration::from_secs(30)).ok()?;
     let first = text.lines().next()?.trim();
     if first.is_empty() {
         return None;
@@ -2085,8 +2052,10 @@ fn bench_storage_runsc_3col() {
         let runsc = runsc_col.values(spec.key);
         let rvisor = rvisor_col.values(spec.key);
         let mut rvisor_text = fmt_cell(&rvisor, spec);
-        if rvisor.is_ok() {
+        let mut rvisor_ratio = fmt_ratio(&rvisor, &runsc, spec);
+        if rvisor.is_ok() && !spec.rvisor_note.is_empty() {
             rvisor_text.push_str(spec.rvisor_note);
+            rvisor_ratio = "not the same work".to_owned();
         }
         println!(
             "| {} | {} | {} | {} | {} | {} |",
@@ -2095,7 +2064,7 @@ fn bench_storage_runsc_3col() {
             fmt_cell(&runsc, spec),
             rvisor_text,
             fmt_ratio(&runsc, &native, spec),
-            fmt_ratio(&rvisor, &runsc, spec),
+            rvisor_ratio,
         );
     }
 }
