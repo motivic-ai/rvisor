@@ -25,6 +25,8 @@
 //!   (with bounded `RLIMIT_NOFILE` fallback). After boot the warden installs the MM
 //!   reply memfd as `STUB_REPLY_FD (4)`; backing fds the MM thread keeps for later maps
 //!   live at `FD_CACHE_BASE..+FD_CACHE_SLOTS` (16..80), at warden-chosen numbers.
+//!   A device descriptor (`MapSource::Device`) never enters that cache: it comes with its
+//!   `CMD_MMAP`, is mapped at exactly `DeviceRange::offset` and is closed again.
 //! - The shared PIC stub code `memfd` is populated via `sys::write_all` (never
 //!   mapped `MAP_SHARED | PROT_WRITE`, so `i_mmap_writable == 0` permanently
 //!   even under concurrent `fork`/`clone`) and sealed with

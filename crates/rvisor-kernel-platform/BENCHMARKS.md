@@ -3447,6 +3447,71 @@ Decisions:
 3. **Not decided here:** a real driver's `mmap` handler (none on this host); bare-metal numbers; pinned runs.
 4. **Reopen if** a real CUDA workload makes device `map` calls often enough for 4 to 10 µs each to show.
 
+## arm64 rows: `PtracePlatform` and `SeccompTrapPlatform` (`532f7dc`, branch `arm64-systrap-device`)
+
+Added when arm64 systrap gained `MapSource::Device`. The bench now builds on arm64 too: only its raw syscall shim is per architecture. arm64 systrap handles descriptors as x86-64 does. An extent's descriptor is installed in the stub's fd cache by its first map (#485). A device descriptor goes with every map: the warden's `sendmsg`, then in the stub `recvmsg`, `mmap` and `close`. The completion is the `pwrite64` reply byte in both cases.
+
+- **Machine:** Apple M3 Pro (arm64), 11 cores, 18 GiB, macOS 25.1.0; Docker `rvisor-dev:arm64`, Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, default Docker seccomp profile. Another agent's container (one) ran throughout; the VM load average was 0.8 to 1.3.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile, default `SeccompTrapConfig` (50 µs spin).
+- **Command:** `cargo bench -p rvisor-kernel-platform --bench device_map`, five back-to-back invocations in one container, all exit 0, not pinned.
+
+`map` p50 µs, every run:
+
+| Backend | Size | Source | run 1 | 2 | 3 | 4 | 5 | median |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| systrap | 4 KiB | extents | 1.08 | 1.04 | 1.08 | 1.08 | 1.04 | 1.08 |
+| systrap | 4 KiB | device | 2.33 | 2.33 | 2.38 | 2.42 | 2.33 | 2.33 |
+| systrap | 2 MiB | extents | 1.08 | 1.04 | 1.08 | 1.08 | 1.08 | 1.08 |
+| systrap | 2 MiB | device | 2.38 | 2.33 | 2.38 | 2.38 | 2.38 | 2.38 |
+| systrap | 256 MiB | extents | 1.08 | 1.08 | 1.04 | 1.04 | 1.04 | 1.04 |
+| systrap | 256 MiB | device | 2.38 | 2.33 | 2.38 | 2.38 | 2.33 | 2.38 |
+| ptrace | 4 KiB | extents | 53.33 | 53.29 | 44.12 | 52.83 | 48.67 | 52.83 |
+| ptrace | 4 KiB | device | 53.38 | 53.38 | 44.46 | 52.83 | 48.58 | 52.83 |
+
+`unmap` p50 is 0.83–0.88 µs on systrap for both sources, and 42.7–53.2 µs on ptrace. `register_device` cost 222–298 ns and `unregister_device` 192–528 ns.
+
+The hand-off model's helper process blocks in `recvmsg` and does not spin, so its 12–37 µs round trips measure wake-up latency on this VM, not descriptor passing. Passed versus held differed by 0.4 to 3.7 µs at the same size, with held always the faster.
+
+Decisions:
+
+1. **Measured: on arm64 systrap, passing the device descriptor with each map costs 1.25 to 1.34 µs more than a cached extent map** (2.33–2.42 against 1.04–1.08 µs, all 15 pairs, a tight spread). ptrace shows no gap.
+2. **Kept, as on x86-64: a device descriptor stays out of the fd cache and goes with each map** (#485 already routed device sources to the uncached path). The x86-64 reasons apply unchanged: a cached device descriptor would stay open in the stub after the warden unregisters it, and leaving it out means no `device_id` can alias a `RegionId`. 1.3 µs is small next to how rarely a process maps a device.
+
+Raw output, run 2 of 5 (cargo warnings removed):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      53.29 |      94.96 |        52.67 |        93.67
+4 KiB    | device                         |      53.38 |      94.62 |        52.67 |        93.46
+2 MiB    | extents                        |      50.38 |      67.29 |        50.88 |        65.88
+2 MiB    | device                         |      50.04 |      67.29 |        50.96 |        66.62
+256 MiB  | extents                        |      51.17 |      63.54 |        51.04 |        61.58
+256 MiB  | device                         |      51.29 |      62.96 |        51.29 |        62.88
+
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       1.04 |       1.67 |         0.88 |         1.17
+4 KiB    | device                         |       2.33 |       6.12 |         0.83 |         1.17
+2 MiB    | extents                        |       1.04 |       1.62 |         0.88 |         1.17
+2 MiB    | device                         |       2.33 |       4.12 |         0.83 |         1.62
+256 MiB  | extents                        |       1.08 |       1.71 |         0.88 |         1.12
+256 MiB  | device                         |       2.33 |       3.29 |         0.83 |         1.12
+
+=== BackingRegistry device registration (n=10240) ===
+register_device: 223.3 ns/op | unregister_device (closes the descriptor): 527.6 ns/op
+
+=== Descriptor hand-off model: one seqpacket round trip to a helper process (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | passed with each map           |      19.38 |      26.17 |        14.54 |        24.92
+4 KiB    | held by the mapping process    |      19.00 |      26.33 |        17.92 |        25.17
+2 MiB    | passed with each map           |      19.71 |      27.04 |        14.25 |        24.67
+2 MiB    | held by the mapping process    |      19.17 |      26.46 |        16.58 |        24.33
+256 MiB  | passed with each map           |      14.62 |      26.21 |        12.00 |        24.12
+256 MiB  | held by the mapping process    |      12.29 |      25.33 |        11.88 |        23.04
+install one held descriptor in one process (replacing the last): p50 18.92 us | p99 25.92 us
+```
+
 ---
 
 # Second nested host: Intel Xeon 6975P-C virtual machine, Linux 7.0 (`5d0fd5f`, issue 261)
