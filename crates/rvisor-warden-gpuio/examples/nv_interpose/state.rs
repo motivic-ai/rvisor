@@ -13,7 +13,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
 
-use rvisor_kernel_core::ExtentRun;
 use rvisor_warden_gpu::abi::constants as c;
 use rvisor_warden_gpu::abi::structs::{
     NvIoctlCardInfo, Nvos21Parameters, Nvos54Parameters, Nvos64Parameters,
@@ -26,8 +25,10 @@ use rvisor_warden_gpu::nvidia::{
     NvidiaProxy,
 };
 use rvisor_warden_gpu::passthrough::{
-    BrokerTransport, CapabilityMask, GuestFd, GuestMemory, PassthroughError, VirtualDeviceKind,
+    BrokerTransport, CapabilityMask, GuestFd, GuestMemory, GuestPin, PassthroughError,
+    VirtualDeviceKind,
 };
+use rvisor_warden_gpu::pinned::AddressSpaceId;
 
 use crate::{ARMED, FDS, FLAGS, GUEST_MASK, PASS, entry, guest, real_close, real_openat, stats};
 
@@ -533,9 +534,11 @@ impl State {
     }
 
     /// What a handler pinning `[addr, addr + len)` gets from guest memory.
-    pub fn back(&self, addr: u64, len: u64, write: bool) -> Result<ExtentRun, c_int> {
+    pub fn back(&self, addr: u64, len: u64, write: bool) -> Result<GuestPin, c_int> {
         let memory = SelfMemory(Some(self.proxy.passthrough().broker()));
-        memory.backing(addr, len, write).map_err(|e| errno_of(&e))
+        memory
+            .pin_backing(addr, len, write)
+            .map_err(|e| errno_of(&e))
     }
 
     /// `D <frontend|control|alloc|uvm> <number> count=N` per call the proxy refused.
@@ -547,6 +550,7 @@ impl State {
                 DeniedCall::Control(nr) => ("control", nr),
                 DeniedCall::Alloc(nr) => ("alloc", nr),
                 DeniedCall::Uvm(nr) => ("uvm", nr),
+                DeniedCall::Other => ("other", 0),
             };
             out += &format!("D {kind} {nr:#x} count={n}\n");
         }
@@ -762,11 +766,14 @@ impl GuestMemory for SelfMemory<'_> {
         copy(addr, data.as_ptr().cast_mut(), data.len(), true)
     }
 
-    fn backing(&self, addr: u64, len: u64, write: bool) -> Result<ExtentRun, PassthroughError> {
+    /// The stand-in region outlives every pin on it (it stays for the process's life), so
+    /// releasing a pin has nothing to undo.
+    fn pin_backing(&self, addr: u64, len: u64, write: bool) -> Result<GuestPin, PassthroughError> {
         let broker = self.0.ok_or_else(|| {
             PassthroughError::InvalidArgument("no broker for region backing".into())
         })?;
-        crate::standin::backing(broker, addr, len, write)
+        let extent = crate::standin::backing(broker, addr, len, write)?;
+        Ok(GuestPin::new(extent, AddressSpaceId(0), || {}))
     }
 }
 
