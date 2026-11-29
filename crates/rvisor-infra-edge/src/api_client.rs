@@ -1,0 +1,3051 @@
+//! HTTP/1.1 client for `rvisor-infra-edge` <-> `rvisor-infra-api` ingress integration (Issue #105).
+//!
+//! Pure-Rust, `#![forbid(unsafe_code)]`, zero external workspace dependencies.
+//!
+//! Provides:
+//! 1. [`ApiIngressDirectory`]: TTL-cached [`IngressDirectory`] + [`AcmeChallengeLookup`] client
+//!    for `GET /v1/ingress/lookup?host=<sni>`, `GET /v1/ingress/acme/{host}/{token}`, and
+//!    `GET /v1/internal/aliases?network_id=<u64>&alias=<name>`, with monotonic `directory_version`
+//!    tracking, negative fail-closed caching, and in-place live [`ServicePool`] reconciliation
+//!    that preserves active [`crate::proxy_tier::InFlightLease`] counters.
+//! 2. [`ApiReplicaWakeup`]: [`ReplicaWakeup`] client calling `POST /v1/internal/ingress/wakeup`,
+//!    invalidating and refreshing the paired [`ApiIngressDirectory`] so held TLS ClientHellos
+//!    replay seamlessly onto newly ready replicas.
+//! 3. [`AsyncRemoteSignerPool`] & [`HttpRemoteSignBackend`]: dedicated bounded worker-thread
+//!    remote signing pool enforcing RFC 8446 §4.4.3 98-byte server `CertificateVerify` prefix
+//!    validation before queueing, per-tenant token-bucket rate limiting (Hazard B:F4.3),
+//!    non-blocking reactor submission (`SignTicket::try_recv` / `recv_timeout`), and clean RAII
+//!    shutdown — fixing the `-35%` single-thread sync-sign reactor stall measured in Issue #101.
+//! 4. [`HttpCertFetchClient`]: internal certificate fetch client for
+//!    `POST /v1/internal/ingress/certs/fetch` with private key material redacted in [`fmt::Debug`].
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt::{self, Write as _};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rvisor_protocol::{JobId, TenantId};
+
+use crate::proxy_tier::{
+    AcmeChallengeLookup, BalancingPolicy, ExposureMode, HashKeySource, IngressDirectory,
+    IngressResolveError, ReplicaHealth, ReplicaWakeup, ResolvedService, ScaleFromZeroCoordinator,
+    ServicePool, WakeupError, is_valid_acme_token, normalize_hostname,
+};
+
+/// Maximum HTTP response header section size accepted from the API server (64 KiB).
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+
+/// Maximum HTTP response body size accepted from the API server (4 MiB).
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+// ===========================================================================
+// 1. Client Configuration & Error Types
+// ===========================================================================
+
+/// Configuration for talking to `rvisor-infra-api` over HTTP/1.1.
+///
+/// Secrets (`bearer_token`, `signer_token`) are redacted in [`fmt::Debug`].
+#[derive(Clone)]
+pub struct ApiClientConfig {
+    pub base_addr: SocketAddr,
+    pub bearer_token: Option<String>,
+    pub signer_token: Option<String>,
+    pub connect_timeout: Duration,
+    pub io_timeout: Duration,
+}
+
+impl ApiClientConfig {
+    /// Construct a default configuration pointing at `base_addr`.
+    pub fn new(base_addr: SocketAddr) -> Self {
+        Self {
+            base_addr,
+            bearer_token: None,
+            signer_token: None,
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(5),
+        }
+    }
+
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.bearer_token = Some(token.into());
+        self
+    }
+
+    pub fn with_signer_token(mut self, token: impl Into<String>) -> Self {
+        self.signer_token = Some(token.into());
+        self
+    }
+
+    pub fn with_timeouts(mut self, connect_timeout: Duration, io_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.io_timeout = io_timeout;
+        self
+    }
+}
+
+impl fmt::Debug for ApiClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiClientConfig")
+            .field("base_addr", &self.base_addr)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "signer_token",
+                &self.signer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("connect_timeout", &self.connect_timeout)
+            .field("io_timeout", &self.io_timeout)
+            .finish()
+    }
+}
+
+/// Errors returned by HTTP API client operations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ApiClientError {
+    /// Local input failed validation (e.g., invalid hostname, token, or header injection).
+    InvalidInput(String),
+    /// TCP connection, timeout, or socket I/O error.
+    Io(String),
+    /// Server returned a malformed HTTP, JSON, or base64 payload.
+    InvalidResponse(String),
+    /// Server returned a non-success HTTP status code (carrying parsed `error` and
+    /// `directory_version` when present in the JSON body).
+    ApiError {
+        status: u16,
+        code: String,
+        directory_version: Option<u64>,
+    },
+}
+
+impl fmt::Display for ApiClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid api client input: {msg}"),
+            Self::Io(msg) => write!(f, "api client io error: {msg}"),
+            Self::InvalidResponse(msg) => write!(f, "invalid api response: {msg}"),
+            Self::ApiError {
+                status,
+                code,
+                directory_version,
+            } => match directory_version {
+                Some(ver) => write!(
+                    f,
+                    "api error status={status} code={code} directory_version={ver}"
+                ),
+                None => write!(f, "api error status={status} code={code}"),
+            },
+        }
+    }
+}
+
+impl std::error::Error for ApiClientError {}
+
+// ===========================================================================
+// 2. Wire Contract Types (`rvisor-infra-api` routes_m5.rs)
+// ===========================================================================
+
+/// Domain classification returned by `GET /v1/ingress/lookup`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ApiDomainKind {
+    PlatformWildcard,
+    Custom,
+}
+
+/// Ownership state returned by `GET /v1/ingress/lookup`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ApiOwnershipState {
+    PlatformWildcard,
+    Verified,
+    PendingOwnership,
+    Revoked,
+}
+
+/// TLS handling mode for a single-job ingress target.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ApiTlsMode {
+    Terminate,
+    Passthrough,
+}
+
+/// Replica health/drain state returned inside a `replica_pool` lookup target.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ApiReplicaState {
+    Healthy,
+    Draining,
+    Unhealthy,
+}
+
+/// One replica descriptor inside [`ApiReplicaPoolTarget`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApiReplicaEntry {
+    pub job_id: JobId,
+    pub endpoint: SocketAddr,
+    pub state: ApiReplicaState,
+    pub reported_load_score: Option<u32>,
+}
+
+/// Target payload when `"target": { "kind": "single_job", ... }`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApiSingleJobTarget {
+    pub job_id: JobId,
+    pub network_id: u64,
+    pub port: u16,
+    pub tls_mode: ApiTlsMode,
+    /// Optional direct backend `SocketAddr` when supplied by the API or test fixture.
+    pub endpoint: Option<SocketAddr>,
+}
+
+/// Target payload when `"target": { "kind": "replica_pool", ... }`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApiReplicaPoolTarget {
+    pub service_id: String,
+    pub tenant_id: TenantId,
+    pub network_id: u64,
+    pub balancing_policy: BalancingPolicy,
+    pub scale_from_zero: bool,
+    pub drain_timeout_ms: u64,
+    pub replicas: Vec<ApiReplicaEntry>,
+}
+
+/// Target variant returned by `GET /v1/ingress/lookup`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ApiIngressTarget {
+    SingleJob(ApiSingleJobTarget),
+    ReplicaPool(ApiReplicaPoolTarget),
+}
+
+/// Parsed `200 OK` response from `GET /v1/ingress/lookup?host=<normalized_sni>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApiIngressLookup {
+    pub routable: bool,
+    pub hostname: String,
+    pub directory_version: u64,
+    pub tenant_id: TenantId,
+    pub domain_kind: ApiDomainKind,
+    pub exposure_mode: ExposureMode,
+    pub cert_id: Option<u64>,
+    pub cert_tenant_id: Option<TenantId>,
+    pub ownership_state: ApiOwnershipState,
+    pub target: ApiIngressTarget,
+}
+
+// ===========================================================================
+// 3. `ApiIngressDirectory`: TTL-Cached Ingress Directory + ACME + Aliases
+// ===========================================================================
+
+/// Configuration for [`ApiIngressDirectory`].
+#[derive(Clone, Debug)]
+pub struct ApiIngressDirectoryConfig {
+    pub client: ApiClientConfig,
+    /// TTL for positive lookup cache entries (default: 5 seconds).
+    pub positive_ttl: Duration,
+    /// TTL for negative / fail-closed (`400`/`403`/`404`) cache entries (default: 2 seconds).
+    pub negative_ttl: Duration,
+    /// Fallback `max_staleness_ms` for `LeastLoadedReported` when omitted on the wire (default: 30s).
+    pub default_reported_load_max_staleness_ms: u64,
+    /// Fallback `drain_timeout_ms` when omitted on the wire (default: 30s).
+    pub default_drain_timeout_ms: u64,
+}
+
+impl ApiIngressDirectoryConfig {
+    pub fn new(client: ApiClientConfig) -> Self {
+        Self {
+            client,
+            positive_ttl: Duration::from_secs(5),
+            negative_ttl: Duration::from_secs(2),
+            default_reported_load_max_staleness_ms: 30_000,
+            default_drain_timeout_ms: 30_000,
+        }
+    }
+
+    pub fn with_ttls(mut self, positive_ttl: Duration, negative_ttl: Duration) -> Self {
+        self.positive_ttl = positive_ttl;
+        self.negative_ttl = negative_ttl;
+        self
+    }
+}
+
+enum CachedLookupEntry {
+    Positive {
+        resolved: ResolvedService,
+        raw: Box<ApiIngressLookup>,
+        directory_version: u64,
+        expires_at: Instant,
+    },
+    Negative {
+        error: IngressResolveError,
+        directory_version: Option<u64>,
+        expires_at: Instant,
+    },
+}
+
+struct DirectoryCacheState {
+    by_host: HashMap<String, CachedLookupEntry>,
+    /// Persistent live pools keyed by `service_id` so refreshes reconcile in-place
+    /// without resetting active `InFlightLease` counters.
+    pools_by_service: HashMap<String, Arc<ServicePool>>,
+    /// Reverse index `service_id -> known normalized hostnames` for targeted invalidation.
+    hostnames_by_service: HashMap<String, HashSet<String>>,
+    /// Highest observed `directory_version` across lookup, error, ACME, and wakeup calls.
+    directory_version: u64,
+}
+
+/// HTTP-backed [`IngressDirectory`] and [`AcmeChallengeLookup`] talking to `rvisor-infra-api`.
+pub struct ApiIngressDirectory {
+    config: ApiIngressDirectoryConfig,
+    client: HttpApiClient,
+    state: RwLock<DirectoryCacheState>,
+}
+
+impl ApiIngressDirectory {
+    pub fn new(config: ApiIngressDirectoryConfig) -> Self {
+        let client = HttpApiClient::new(config.client.clone());
+        Self {
+            config,
+            client,
+            state: RwLock::new(DirectoryCacheState {
+                by_host: HashMap::new(),
+                pools_by_service: HashMap::new(),
+                hostnames_by_service: HashMap::new(),
+                directory_version: 0,
+            }),
+        }
+    }
+
+    /// Return the latest observed `directory_version` from `rvisor-infra-api`.
+    pub fn directory_version(&self) -> u64 {
+        self.state.read().unwrap().directory_version
+    }
+
+    /// Record an externally observed `directory_version` (e.g., from a wakeup or watch event).
+    pub fn observe_directory_version(&self, version: u64) {
+        let mut st = self.state.write().unwrap();
+        if version > st.directory_version {
+            st.directory_version = version;
+        }
+    }
+
+    /// Return the number of currently cached hostname entries (positive + negative).
+    pub fn cache_len(&self) -> usize {
+        self.state.read().unwrap().by_host.len()
+    }
+
+    /// Return a non-expired cached [`ApiIngressLookup`] for `hostname`, if present.
+    pub fn cached_lookup(&self, hostname: &str) -> Option<ApiIngressLookup> {
+        let key = normalize_cache_key(hostname)?;
+        let now = Instant::now();
+        let st = self.state.read().unwrap();
+        match st.by_host.get(&key) {
+            Some(CachedLookupEntry::Positive {
+                raw, expires_at, ..
+            }) if now < *expires_at => Some((**raw).clone()),
+            _ => None,
+        }
+    }
+
+    /// Invalidate a single hostname from the lookup cache.
+    ///
+    /// Live [`ServicePool`] instances are preserved so the next refresh reconciles them in-place.
+    pub fn invalidate_hostname(&self, host: &str) {
+        let Some(key) = normalize_cache_key(host) else {
+            return;
+        };
+        self.state.write().unwrap().by_host.remove(&key);
+    }
+
+    /// Invalidate all cached hostnames mapped to `service_id`, returning those hostnames.
+    ///
+    /// Live [`ServicePool`] instances are preserved so subsequent refreshes reconcile in-place.
+    pub fn invalidate_service(&self, service_id: &str) -> Vec<String> {
+        let mut st = self.state.write().unwrap();
+        let hosts: Vec<String> = st
+            .hostnames_by_service
+            .get(service_id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        for host in &hosts {
+            st.by_host.remove(host);
+        }
+        hosts
+    }
+
+    /// Invalidate all cached entries whose recorded `directory_version` is strictly older
+    /// than `min_version`, advancing the tracked `directory_version` as well.
+    pub fn invalidate_if_stale(&self, min_version: u64) {
+        let mut st = self.state.write().unwrap();
+        if min_version > st.directory_version {
+            st.directory_version = min_version;
+        }
+        st.by_host.retain(|_, entry| match entry {
+            CachedLookupEntry::Positive {
+                directory_version, ..
+            } => *directory_version >= min_version,
+            CachedLookupEntry::Negative {
+                directory_version, ..
+            } => directory_version.is_some_and(|v| v >= min_version),
+        });
+    }
+
+    /// Invalidate every cached hostname entry while preserving live [`ServicePool`] instances.
+    pub fn invalidate_all(&self) {
+        self.state.write().unwrap().by_host.clear();
+    }
+
+    /// Query `GET /v1/ingress/lookup?host=<normalized_sni>` directly without consulting the cache.
+    ///
+    /// Updates the tracked `directory_version` on both `200 OK` and deterministic `4xx` responses.
+    pub fn lookup_raw(&self, hostname: &str) -> Result<ApiIngressLookup, ApiClientError> {
+        let key = normalize_cache_key(hostname)
+            .ok_or_else(|| ApiClientError::InvalidInput("empty hostname".into()))?;
+        let path = format!("/v1/ingress/lookup?host={}", percent_encode_query(&key));
+        let resp = self.client.request(
+            "GET",
+            &path,
+            None,
+            self.config.client.bearer_token.as_deref(),
+            self.config.client.io_timeout,
+        )?;
+
+        if resp.status == 200 {
+            let lookup = parse_ingress_lookup(
+                &resp.body,
+                self.config.default_reported_load_max_staleness_ms,
+                self.config.default_drain_timeout_ms,
+            )?;
+            self.observe_directory_version(lookup.directory_version);
+            return Ok(lookup);
+        }
+
+        let (code, dir_ver) = parse_error_envelope(&resp.body);
+        if let Some(ver) = dir_ver {
+            self.observe_directory_version(ver);
+        }
+        Err(ApiClientError::ApiError {
+            status: resp.status,
+            code,
+            directory_version: dir_ver,
+        })
+    }
+
+    /// Query `GET /v1/ingress/acme/{host}/{token}` for an active ACME HTTP-01 challenge response.
+    ///
+    /// Returns `Ok(Some(key_authorization))` on `200 OK` and `Ok(None)` on `404 Not Found`.
+    pub fn lookup_acme_http01(
+        &self,
+        host: &str,
+        token: &str,
+    ) -> Result<Option<String>, ApiClientError> {
+        let normalized_host = normalize_hostname(host)
+            .map_err(|_| ApiClientError::InvalidInput(format!("invalid acme host `{host}`")))?;
+        if !is_valid_acme_token(token) {
+            return Err(ApiClientError::InvalidInput(format!(
+                "invalid acme token `{token}`"
+            )));
+        }
+
+        let path = format!("/v1/ingress/acme/{normalized_host}/{token}");
+        let resp = self.client.request(
+            "GET",
+            &path,
+            None,
+            self.config.client.bearer_token.as_deref(),
+            self.config.client.io_timeout,
+        )?;
+
+        if resp.status == 404 {
+            let (_, dir_ver) = parse_error_envelope(&resp.body);
+            if let Some(ver) = dir_ver {
+                self.observe_directory_version(ver);
+            }
+            return Ok(None);
+        }
+
+        if resp.status != 200 {
+            let (code, dir_ver) = parse_error_envelope(&resp.body);
+            if let Some(ver) = dir_ver {
+                self.observe_directory_version(ver);
+            }
+            return Err(ApiClientError::ApiError {
+                status: resp.status,
+                code,
+                directory_version: dir_ver,
+            });
+        }
+
+        let val = json::parse_bytes(&resp.body)?;
+        let obj = val.as_object().ok_or_else(|| {
+            ApiClientError::InvalidResponse("acme response is not a JSON object".into())
+        })?;
+        if let Some(ver) = obj
+            .get("directory_version")
+            .and_then(json::JsonValue::as_u64)
+        {
+            self.observe_directory_version(ver);
+        }
+        let key_auth = required_str(obj, "key_authorization")?;
+        if key_auth.is_empty() {
+            return Err(ApiClientError::InvalidResponse(
+                "acme `key_authorization` is empty".into(),
+            ));
+        }
+        Ok(Some(key_auth.to_owned()))
+    }
+
+    /// Query `GET /v1/internal/aliases?network_id=<u64>&alias=<name>` to resolve a private
+    /// network service alias to its [`JobId`].
+    ///
+    /// Returns `Ok(Some(job_id))` on `200 OK` and `Ok(None)` on `404 Not Found`.
+    pub fn lookup_network_alias(
+        &self,
+        network_id: u64,
+        alias: &str,
+    ) -> Result<Option<JobId>, ApiClientError> {
+        let trimmed = alias.trim();
+        if trimmed.is_empty() {
+            return Err(ApiClientError::InvalidInput("empty network alias".into()));
+        }
+        let path = format!(
+            "/v1/internal/aliases?network_id={network_id}&alias={}",
+            percent_encode_query(trimmed)
+        );
+        let resp = self.client.request(
+            "GET",
+            &path,
+            None,
+            self.config.client.bearer_token.as_deref(),
+            self.config.client.io_timeout,
+        )?;
+
+        if resp.status == 404 {
+            return Ok(None);
+        }
+        if resp.status != 200 {
+            let (code, dir_ver) = parse_error_envelope(&resp.body);
+            return Err(ApiClientError::ApiError {
+                status: resp.status,
+                code,
+                directory_version: dir_ver,
+            });
+        }
+
+        let val = json::parse_bytes(&resp.body)?;
+        let obj = val.as_object().ok_or_else(|| {
+            ApiClientError::InvalidResponse("alias response is not a JSON object".into())
+        })?;
+        let job_id_str = required_str(obj, "job_id")?;
+        let job_id = parse_job_id(job_id_str)?;
+        Ok(Some(job_id))
+    }
+
+    /// Reconcile a fresh [`ApiIngressLookup`] into the cache and live [`ServicePool`] map.
+    fn apply_lookup_to_cache(
+        &self,
+        cache_key: &str,
+        lookup: ApiIngressLookup,
+    ) -> Result<ResolvedService, IngressResolveError> {
+        let now = Instant::now();
+
+        // Fail-closed checks even on HTTP 200 if server marks routable=false or custom domain unverified.
+        if !lookup.routable {
+            let err = match lookup.ownership_state {
+                ApiOwnershipState::PendingOwnership => IngressResolveError::CustomDomainUnverified,
+                ApiOwnershipState::Revoked => IngressResolveError::CustomDomainRevoked,
+                _ => IngressResolveError::NotFound,
+            };
+            self.store_negative_cache(cache_key, err.clone(), Some(lookup.directory_version), now);
+            return Err(err);
+        }
+        if lookup.domain_kind == ApiDomainKind::Custom
+            && lookup.ownership_state != ApiOwnershipState::Verified
+        {
+            let err = match lookup.ownership_state {
+                ApiOwnershipState::Revoked => IngressResolveError::CustomDomainRevoked,
+                _ => IngressResolveError::CustomDomainUnverified,
+            };
+            self.store_negative_cache(cache_key, err.clone(), Some(lookup.directory_version), now);
+            return Err(err);
+        }
+
+        let now_ms = current_unix_ms();
+        let mut st = self.state.write().unwrap();
+        if lookup.directory_version > st.directory_version {
+            st.directory_version = lookup.directory_version;
+        }
+
+        let resolved = match &lookup.target {
+            ApiIngressTarget::ReplicaPool(target) => {
+                let pool = match st.pools_by_service.get(&target.service_id) {
+                    Some(existing) => {
+                        let pool = Arc::clone(existing);
+                        pool.set_policy(target.balancing_policy.clone());
+                        pool.set_scale_from_zero(target.scale_from_zero);
+                        pool
+                    }
+                    None => {
+                        let pool = Arc::new(ServicePool::new(
+                            target.service_id.clone(),
+                            target.tenant_id,
+                            target.network_id,
+                            target.balancing_policy.clone(),
+                            target.scale_from_zero,
+                        ));
+                        st.pools_by_service
+                            .insert(target.service_id.clone(), Arc::clone(&pool));
+                        pool
+                    }
+                };
+
+                reconcile_replica_pool(&pool, target, now_ms);
+
+                st.hostnames_by_service
+                    .entry(target.service_id.clone())
+                    .or_default()
+                    .insert(cache_key.to_owned());
+
+                ResolvedService {
+                    service_id: target.service_id.clone(),
+                    tenant_id: target.tenant_id,
+                    network_id: target.network_id,
+                    exposure: lookup.exposure_mode,
+                    matched_hostname: lookup.hostname.clone(),
+                    is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
+                    pool,
+                }
+            }
+            ApiIngressTarget::SingleJob(target) => {
+                let service_id = format!("job:{}:{}", target.job_id.shard, target.job_id.sequence);
+                let pool = match st.pools_by_service.get(&service_id) {
+                    Some(existing) => Arc::clone(existing),
+                    None => {
+                        let pool = Arc::new(ServicePool::new(
+                            service_id.clone(),
+                            lookup.tenant_id,
+                            target.network_id,
+                            BalancingPolicy::RoundRobin,
+                            false,
+                        ));
+                        st.pools_by_service
+                            .insert(service_id.clone(), Arc::clone(&pool));
+                        pool
+                    }
+                };
+
+                reconcile_single_job_pool(&pool, target);
+
+                st.hostnames_by_service
+                    .entry(service_id.clone())
+                    .or_default()
+                    .insert(cache_key.to_owned());
+
+                ResolvedService {
+                    service_id,
+                    tenant_id: lookup.tenant_id,
+                    network_id: target.network_id,
+                    exposure: lookup.exposure_mode,
+                    matched_hostname: lookup.hostname.clone(),
+                    is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
+                    pool,
+                }
+            }
+        };
+
+        let expires_at = now + self.config.positive_ttl;
+        st.by_host.insert(
+            cache_key.to_owned(),
+            CachedLookupEntry::Positive {
+                resolved: resolved.clone(),
+                directory_version: lookup.directory_version,
+                raw: Box::new(lookup),
+                expires_at,
+            },
+        );
+        Ok(resolved)
+    }
+
+    fn store_negative_cache(
+        &self,
+        cache_key: &str,
+        error: IngressResolveError,
+        directory_version: Option<u64>,
+        now: Instant,
+    ) {
+        let mut st = self.state.write().unwrap();
+        if let Some(ver) = directory_version
+            && ver > st.directory_version
+        {
+            st.directory_version = ver;
+        }
+        st.by_host.insert(
+            cache_key.to_owned(),
+            CachedLookupEntry::Negative {
+                error,
+                directory_version,
+                expires_at: now + self.config.negative_ttl,
+            },
+        );
+    }
+}
+
+impl IngressDirectory for ApiIngressDirectory {
+    fn resolve_hostname(&self, hostname: &str) -> Result<ResolvedService, IngressResolveError> {
+        let Some(key) = normalize_cache_key(hostname) else {
+            return Err(IngressResolveError::NotFound);
+        };
+
+        // 1. Fast path: serve fresh positive or negative cache hit without network I/O.
+        {
+            let now = Instant::now();
+            let st = self.state.read().unwrap();
+            if let Some(entry) = st.by_host.get(&key) {
+                match entry {
+                    CachedLookupEntry::Positive {
+                        resolved,
+                        expires_at,
+                        ..
+                    } if now < *expires_at => return Ok(resolved.clone()),
+                    CachedLookupEntry::Negative {
+                        error, expires_at, ..
+                    } if now < *expires_at => return Err(error.clone()),
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Cache miss / expired: query API outside any cache lock.
+        match self.lookup_raw(&key) {
+            Ok(lookup) => self.apply_lookup_to_cache(&key, lookup),
+            Err(ApiClientError::ApiError {
+                status,
+                code,
+                directory_version,
+            }) if matches!(status, 400 | 403 | 404) => {
+                let mapped = map_lookup_error(status, &code);
+                self.store_negative_cache(&key, mapped.clone(), directory_version, Instant::now());
+                Err(mapped)
+            }
+            Err(_) => {
+                // Fail closed on transient 5xx / transport errors without polluting negative cache.
+                Err(IngressResolveError::NotFound)
+            }
+        }
+    }
+
+    fn get_service_pool(&self, service_id: &str) -> Option<Arc<ServicePool>> {
+        self.state
+            .read()
+            .unwrap()
+            .pools_by_service
+            .get(service_id)
+            .cloned()
+    }
+}
+
+impl AcmeChallengeLookup for ApiIngressDirectory {
+    fn lookup_challenge(&self, host: Option<&str>, token: &str) -> Option<String> {
+        let host = host?;
+        self.lookup_acme_http01(host, token).ok().flatten()
+    }
+}
+
+/// Reconcile a live [`ServicePool`] against a fresh [`ApiReplicaPoolTarget`] snapshot:
+/// - removes replicas that disappeared from the API response,
+/// - adds/activates healthy replicas,
+/// - marks draining replicas via [`ServicePool::begin_replica_drain`] (or inserts newly-draining
+///   replicas atomically without an active window),
+/// - marks unhealthy replicas ineligible without discarding active leases,
+/// - updates guest-reported load scores,
+/// - preserves existing `Arc<ReplicaRuntime>` and active `InFlightLease` counters!
+fn reconcile_replica_pool(pool: &ServicePool, target: &ApiReplicaPoolTarget, now_ms: u64) {
+    let drain_timeout = Duration::from_millis(target.drain_timeout_ms);
+    let mut desired_ids: HashSet<JobId> = HashSet::with_capacity(target.replicas.len());
+    for rep in &target.replicas {
+        desired_ids.insert(rep.job_id);
+    }
+
+    // Track which replicas already exist in the pool before reconciliation.
+    let existing_snapshot = pool.replica_snapshot();
+    let mut existing_ids: HashSet<JobId> = HashSet::with_capacity(existing_snapshot.len());
+    for (existing_id, _, _) in existing_snapshot {
+        if !desired_ids.contains(&existing_id) {
+            pool.remove_replica(existing_id);
+        } else {
+            existing_ids.insert(existing_id);
+        }
+    }
+
+    for rep in &target.replicas {
+        match rep.state {
+            ApiReplicaState::Healthy => {
+                pool.upsert_replica_state(rep.job_id, rep.endpoint, true, None);
+            }
+            ApiReplicaState::Draining => {
+                if existing_ids.contains(&rep.job_id) {
+                    // Existing replica transitioning to draining: keep its live ReplicaRuntime
+                    // (and any active InFlightLease) and mark it draining via begin_replica_drain.
+                    pool.upsert_replica_state(rep.job_id, rep.endpoint, true, Some(drain_timeout));
+                    pool.begin_replica_drain(rep.job_id, drain_timeout);
+                } else {
+                    // Newly observed replica already in draining state: insert directly as draining
+                    // so no concurrent request can ever select it during a race window.
+                    pool.upsert_replica_state(rep.job_id, rep.endpoint, true, Some(drain_timeout));
+                }
+            }
+            ApiReplicaState::Unhealthy => {
+                if existing_ids.contains(&rep.job_id) {
+                    pool.upsert_replica_state(rep.job_id, rep.endpoint, false, None);
+                    pool.set_replica_health(rep.job_id, ReplicaHealth::Unhealthy);
+                } else {
+                    pool.upsert_replica_state(rep.job_id, rep.endpoint, false, None);
+                }
+            }
+        }
+
+        if let Some(score) = rep.reported_load_score {
+            pool.update_reported_load(rep.job_id, score, now_ms);
+        }
+    }
+}
+
+fn reconcile_single_job_pool(pool: &ServicePool, target: &ApiSingleJobTarget) {
+    for (existing_id, _, _) in pool.replica_snapshot() {
+        if existing_id != target.job_id || target.endpoint.is_none() {
+            pool.remove_replica(existing_id);
+        }
+    }
+    if let Some(endpoint) = target.endpoint {
+        pool.add_replica(target.job_id, endpoint);
+    }
+}
+
+fn map_lookup_error(status: u16, code: &str) -> IngressResolveError {
+    match (status, code) {
+        (403, "reserved_domain") => IngressResolveError::ReservedPlatformDomain,
+        (403, "domain_not_verified") => IngressResolveError::CustomDomainUnverified,
+        (403, "domain_revoked") => IngressResolveError::CustomDomainRevoked,
+        (403, _) => IngressResolveError::CustomDomainUnverified,
+        _ => IngressResolveError::NotFound,
+    }
+}
+
+// ===========================================================================
+// 4. `ApiReplicaWakeup`: Scale-From-Zero Wakeup Client
+// ===========================================================================
+
+/// Parsed `200 OK` response from `POST /v1/internal/ingress/wakeup`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WakeupResponse {
+    pub ready: bool,
+    pub endpoint: SocketAddr,
+    pub job_id: JobId,
+    pub directory_version: u64,
+}
+
+/// [`ReplicaWakeup`] implementation invoking `POST /v1/internal/ingress/wakeup` and
+/// invalidating/refreshing the paired [`ApiIngressDirectory`] so held TLS ClientHellos
+/// replay seamlessly to the newly ready replica.
+pub struct ApiReplicaWakeup {
+    config: ApiClientConfig,
+    client: HttpApiClient,
+    directory: Arc<ApiIngressDirectory>,
+    timeout: Duration,
+    coordinator: Mutex<Option<Arc<ScaleFromZeroCoordinator>>>,
+}
+
+impl ApiReplicaWakeup {
+    pub fn new(
+        config: ApiClientConfig,
+        directory: Arc<ApiIngressDirectory>,
+        timeout: Duration,
+    ) -> Self {
+        let client = HttpApiClient::new(config.clone());
+        Self {
+            config,
+            client,
+            directory,
+            timeout,
+            coordinator: Mutex::new(None),
+        }
+    }
+
+    /// Optionally attach a [`ScaleFromZeroCoordinator`] to receive immediate wakeup notifications.
+    pub fn attach_coordinator(&self, coordinator: Arc<ScaleFromZeroCoordinator>) {
+        *self.coordinator.lock().unwrap() = Some(coordinator);
+    }
+
+    /// Call `POST /v1/internal/ingress/wakeup` for `service_id` and parse the raw response.
+    pub fn wakeup_service(&self, service_id: &str) -> Result<WakeupResponse, ApiClientError> {
+        if service_id.trim().is_empty() {
+            return Err(ApiClientError::InvalidInput("empty service_id".into()));
+        }
+        let timeout_ms = self.timeout.as_millis().min(u128::from(u64::MAX)) as u64;
+        let mut obj = BTreeMap::new();
+        obj.insert(
+            "service_id".to_owned(),
+            json::JsonValue::String(service_id.to_owned()),
+        );
+        obj.insert(
+            "timeout_ms".to_owned(),
+            json::JsonValue::Number(json::JsonNumber::Uint(timeout_ms)),
+        );
+        let body = json::JsonValue::Object(obj).to_json_string();
+        let io_timeout = self
+            .config
+            .io_timeout
+            .max(self.timeout.saturating_add(Duration::from_secs(1)));
+
+        let resp = self.client.request(
+            "POST",
+            "/v1/internal/ingress/wakeup",
+            Some(body.as_bytes()),
+            self.config.bearer_token.as_deref(),
+            io_timeout,
+        )?;
+
+        if resp.status != 200 {
+            let (code, dir_ver) = parse_error_envelope(&resp.body);
+            if let Some(ver) = dir_ver {
+                self.directory.observe_directory_version(ver);
+            }
+            return Err(ApiClientError::ApiError {
+                status: resp.status,
+                code,
+                directory_version: dir_ver,
+            });
+        }
+
+        let val = json::parse_bytes(&resp.body)?;
+        let map = val.as_object().ok_or_else(|| {
+            ApiClientError::InvalidResponse("wakeup response is not a JSON object".into())
+        })?;
+        let ready = required_bool(map, "ready")?;
+        let endpoint_str = required_str(map, "endpoint")?;
+        let endpoint: SocketAddr = endpoint_str.parse().map_err(|e| {
+            ApiClientError::InvalidResponse(format!(
+                "invalid wakeup endpoint `{endpoint_str}`: {e}"
+            ))
+        })?;
+        let job_id = parse_job_id(required_str(map, "job_id")?)?;
+        let directory_version = required_u64(map, "directory_version")?;
+
+        if !ready {
+            return Err(ApiClientError::ApiError {
+                status: 200,
+                code: "wakeup_not_ready".to_owned(),
+                directory_version: Some(directory_version),
+            });
+        }
+
+        Ok(WakeupResponse {
+            ready,
+            endpoint,
+            job_id,
+            directory_version,
+        })
+    }
+}
+
+impl ReplicaWakeup for ApiReplicaWakeup {
+    fn ensure_replica(&self, service_id: &str) -> Result<(), WakeupError> {
+        let resp = self
+            .wakeup_service(service_id)
+            .map_err(|e| WakeupError(e.to_string()))?;
+
+        // 1. Advance observed directory_version and invalidate cached hostname(s) for this service.
+        self.directory
+            .observe_directory_version(resp.directory_version);
+        let invalidated_hosts = self.directory.invalidate_service(service_id);
+
+        // 2. Refresh invalidated hostnames from the API so the directory cache and live
+        //    ServicePool reconcile cleanly to the new directory_version.
+        for host in &invalidated_hosts {
+            let _ = self.directory.resolve_hostname(host);
+        }
+
+        // 3. Guarantee the newly ready replica is active on the live ServicePool even if
+        //    the lookup endpoint lagged slightly behind the wakeup response or no hostname
+        //    was previously cached.
+        if let Some(pool) = self.directory.get_service_pool(service_id)
+            && pool.eligible_replica_count() == 0
+        {
+            pool.add_replica(resp.job_id, resp.endpoint);
+        }
+
+        if let Some(coord) = self.coordinator.lock().unwrap().as_ref() {
+            coord.notify_replica_ready(service_id);
+        }
+
+        Ok(())
+    }
+}
+
+// ===========================================================================
+// 5. Dedicated-Pool Async Remote Signer (RFC 8446 §4.4.3 + Hazard B:F4.3)
+// ===========================================================================
+
+/// 64 space bytes (`0x20`) leading every TLS 1.3 `CertificateVerify` signing input (RFC 8446 §4.4.3).
+pub const TLS13_CERT_VERIFY_SPACES: [u8; 64] = [0x20; 64];
+
+/// Context string + NUL separator for TLS 1.3 server `CertificateVerify` (34 bytes).
+pub const TLS13_SERVER_CERT_VERIFY_CONTEXT: &[u8; 34] = b"TLS 1.3, server CertificateVerify\0";
+
+/// Total RFC 8446 §4.4.3 fixed prefix length (`64 + 34 = 98` bytes).
+pub const TLS13_SERVER_CERT_VERIFY_PREFIX_LEN: usize = 98;
+
+/// Expected total signing input length for SHA-256 transcript hashes (`98 + 32 = 130` bytes).
+pub const TLS13_SERVER_CERT_VERIFY_SHA256_LEN: usize = 130;
+
+/// Expected total signing input length for SHA-384 transcript hashes (`98 + 48 = 146` bytes).
+pub const TLS13_SERVER_CERT_VERIFY_SHA384_LEN: usize = 146;
+
+/// Supported remote TLS 1.3 `CertificateVerify` signature schemes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum RemoteSignScheme {
+    EcdsaP256Sha256,
+    Ed25519,
+}
+
+impl RemoteSignScheme {
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::EcdsaP256Sha256 => "ecdsa_p256_sha256",
+            Self::Ed25519 => "ed25519",
+        }
+    }
+}
+
+/// Request submitted to [`AsyncRemoteSignerPool::submit`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignRequest {
+    pub hostname: String,
+    pub tenant_id: TenantId,
+    pub cert_id: u64,
+    pub scheme: RemoteSignScheme,
+    /// Full RFC 8446 §4.4.3 signing input: 98-byte server context prefix + 32/48-byte transcript hash.
+    pub payload: Vec<u8>,
+}
+
+/// Errors returned by [`AsyncRemoteSignerPool`], [`SignTicket`], and [`RemoteSignBackend`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SignPoolError {
+    /// Payload violated RFC 8446 §4.4.3 98-byte server `CertificateVerify` prefix or length rules.
+    InvalidTls13ContextPrefix { reason: String },
+    /// Per-tenant token-bucket rate limit exceeded (Hazard B:F4.3).
+    RateLimited { tenant_id: TenantId },
+    /// Dedicated signer work queue is full (bounded backpressure).
+    QueueFull { max_queue_depth: usize },
+    /// Signer pool has been shut down.
+    PoolShutdown,
+    /// Caller's `recv_timeout` elapsed before signature completed.
+    Timeout,
+    /// Remote signing backend returned an error or invalid response.
+    BackendFailed(String),
+}
+
+impl fmt::Display for SignPoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTls13ContextPrefix { reason } => {
+                write!(
+                    f,
+                    "invalid RFC 8446 server CertificateVerify payload: {reason}"
+                )
+            }
+            Self::RateLimited { tenant_id } => {
+                write!(
+                    f,
+                    "remote signer rate limit exceeded for tenant {tenant_id}"
+                )
+            }
+            Self::QueueFull { max_queue_depth } => {
+                write!(
+                    f,
+                    "remote signer queue full (max_queue_depth={max_queue_depth})"
+                )
+            }
+            Self::PoolShutdown => write!(f, "remote signer pool shut down"),
+            Self::Timeout => write!(f, "remote signer ticket timed out"),
+            Self::BackendFailed(msg) => write!(f, "remote signer backend failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SignPoolError {}
+
+/// Strictly validate that `payload` is a compliant RFC 8446 §4.4.3 TLS 1.3 server
+/// `CertificateVerify` signing input:
+/// - Total length MUST be `130` (SHA-256 transcript hash) or `146` (SHA-384 transcript hash),
+/// - Bytes `0..64` MUST all be `0x20`,
+/// - Bytes `64..98` MUST equal `b"TLS 1.3, server CertificateVerify\0"`.
+pub fn validate_tls13_server_cert_verify_payload(payload: &[u8]) -> Result<(), SignPoolError> {
+    if payload.len() != TLS13_SERVER_CERT_VERIFY_SHA256_LEN
+        && payload.len() != TLS13_SERVER_CERT_VERIFY_SHA384_LEN
+    {
+        return Err(SignPoolError::InvalidTls13ContextPrefix {
+            reason: format!(
+                "expected length 130 (SHA-256) or 146 (SHA-384), got {}",
+                payload.len()
+            ),
+        });
+    }
+    if payload[..64] != TLS13_CERT_VERIFY_SPACES
+        || &payload[64..TLS13_SERVER_CERT_VERIFY_PREFIX_LEN] != TLS13_SERVER_CERT_VERIFY_CONTEXT
+    {
+        return Err(SignPoolError::InvalidTls13ContextPrefix {
+            reason: "missing RFC 8446 §4.4.3 98-byte server CertificateVerify context prefix"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Construct a compliant RFC 8446 §4.4.3 TLS 1.3 server `CertificateVerify` signing payload
+/// from a 32-byte (SHA-256) or 48-byte (SHA-384) handshake transcript hash.
+pub fn build_tls13_server_cert_verify_payload(
+    transcript_hash: &[u8],
+) -> Result<Vec<u8>, SignPoolError> {
+    if transcript_hash.len() != 32 && transcript_hash.len() != 48 {
+        return Err(SignPoolError::InvalidTls13ContextPrefix {
+            reason: format!(
+                "transcript hash must be 32 or 48 bytes, got {}",
+                transcript_hash.len()
+            ),
+        });
+    }
+    let mut out = Vec::with_capacity(TLS13_SERVER_CERT_VERIFY_PREFIX_LEN + transcript_hash.len());
+    out.extend_from_slice(&TLS13_CERT_VERIFY_SPACES);
+    out.extend_from_slice(TLS13_SERVER_CERT_VERIFY_CONTEXT);
+    out.extend_from_slice(transcript_hash);
+    Ok(out)
+}
+
+/// Pluggable remote signing backend invoked on [`AsyncRemoteSignerPool`] worker threads.
+pub trait RemoteSignBackend: Send + Sync {
+    fn sign(&self, request: &SignRequest) -> Result<Vec<u8>, SignPoolError>;
+}
+
+/// HTTP/1.1 [`RemoteSignBackend`] calling `POST /v1/internal/ingress/sign`.
+pub struct HttpRemoteSignBackend {
+    config: ApiClientConfig,
+    client: HttpApiClient,
+}
+
+impl HttpRemoteSignBackend {
+    pub fn new(config: ApiClientConfig) -> Self {
+        let client = HttpApiClient::new(config.clone());
+        Self { config, client }
+    }
+}
+
+impl RemoteSignBackend for HttpRemoteSignBackend {
+    fn sign(&self, request: &SignRequest) -> Result<Vec<u8>, SignPoolError> {
+        // Defense-in-depth: never transmit a non-RFC-8446 signing payload over the wire.
+        validate_tls13_server_cert_verify_payload(&request.payload)?;
+
+        let normalized_host = normalize_cache_key(&request.hostname)
+            .ok_or_else(|| SignPoolError::BackendFailed("empty hostname in SignRequest".into()))?;
+        let mut obj = BTreeMap::new();
+        obj.insert(
+            "hostname".to_owned(),
+            json::JsonValue::String(normalized_host),
+        );
+        obj.insert(
+            "tenant_id".to_owned(),
+            json::JsonValue::Number(json::JsonNumber::Uint(request.tenant_id)),
+        );
+        obj.insert(
+            "cert_id".to_owned(),
+            json::JsonValue::Number(json::JsonNumber::Uint(request.cert_id)),
+        );
+        obj.insert(
+            "scheme".to_owned(),
+            json::JsonValue::String(request.scheme.as_wire_str().to_owned()),
+        );
+        obj.insert(
+            "payload_b64".to_owned(),
+            json::JsonValue::String(base64_encode(&request.payload)),
+        );
+        let body = json::JsonValue::Object(obj).to_json_string();
+        let token = self
+            .config
+            .signer_token
+            .as_deref()
+            .or(self.config.bearer_token.as_deref());
+
+        let resp = self
+            .client
+            .request(
+                "POST",
+                "/v1/internal/ingress/sign",
+                Some(body.as_bytes()),
+                token,
+                self.config.io_timeout,
+            )
+            .map_err(|e| SignPoolError::BackendFailed(e.to_string()))?;
+
+        if resp.status != 200 {
+            let (code, _) = parse_error_envelope(&resp.body);
+            return Err(SignPoolError::BackendFailed(format!(
+                "HTTP {} ({code})",
+                resp.status
+            )));
+        }
+
+        let val = json::parse_bytes(&resp.body)
+            .map_err(|e| SignPoolError::BackendFailed(e.to_string()))?;
+        let map = val.as_object().ok_or_else(|| {
+            SignPoolError::BackendFailed("sign response is not a JSON object".into())
+        })?;
+        let sig_b64 = required_str(map, "signature_b64")
+            .map_err(|e| SignPoolError::BackendFailed(e.to_string()))?;
+        let sig = base64_decode(sig_b64)
+            .map_err(|e| SignPoolError::BackendFailed(format!("invalid signature_b64: {e}")))?;
+        if sig.is_empty() {
+            return Err(SignPoolError::BackendFailed(
+                "signer returned empty signature".into(),
+            ));
+        }
+        Ok(sig)
+    }
+}
+
+/// Configuration for [`AsyncRemoteSignerPool`].
+#[derive(Clone, Debug)]
+pub struct AsyncRemoteSignerConfig {
+    /// Dedicated worker thread count (clamped `>= 1`; default: 4).
+    pub worker_threads: usize,
+    /// Bounded pending queue capacity (clamped `>= 1`; default: 256).
+    pub max_queue_depth: usize,
+    /// Per-tenant sustained signing rate in requests/sec (`0.0` disables rate limiting; default: 100.0).
+    pub per_tenant_rate_per_sec: f64,
+    /// Per-tenant burst tokens allowed when `per_tenant_rate_per_sec > 0.0` (clamped `>= 1`; default: 20).
+    pub per_tenant_burst: u32,
+}
+
+impl Default for AsyncRemoteSignerConfig {
+    fn default() -> Self {
+        Self {
+            worker_threads: 4,
+            max_queue_depth: 256,
+            per_tenant_rate_per_sec: 100.0,
+            per_tenant_burst: 20,
+        }
+    }
+}
+
+/// Snapshot of [`AsyncRemoteSignerPool`] operational counters.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct SignPoolStats {
+    pub submitted: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub rejected_prefix: u64,
+    pub rejected_rate_limited: u64,
+    pub rejected_queue_full: u64,
+    pub in_flight: usize,
+    pub queued: usize,
+}
+
+struct TicketInner {
+    state: Mutex<Option<Result<Vec<u8>, SignPoolError>>>,
+    cv: Condvar,
+}
+
+impl TicketInner {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, res: Result<Vec<u8>, SignPoolError>) {
+        let mut guard = self.state.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(res);
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// Non-blocking completion handle returned immediately by [`AsyncRemoteSignerPool::submit`].
+pub struct SignTicket {
+    inner: Arc<TicketInner>,
+}
+
+impl SignTicket {
+    /// Return `true` if the signing operation has finished (successfully or with an error).
+    pub fn is_ready(&self) -> bool {
+        self.inner.state.lock().unwrap().is_some()
+    }
+
+    /// Non-blocking poll for completion.
+    ///
+    /// Returns `None` while the signing request is still queued or running on a worker thread,
+    /// and `Some(result)` once completed (consuming the result).
+    pub fn try_recv(&self) -> Option<Result<Vec<u8>, SignPoolError>> {
+        self.inner.state.lock().unwrap().take()
+    }
+
+    /// Wait up to `timeout` for completion without busy-spinning.
+    ///
+    /// Returns [`SignPoolError::Timeout`] if still pending when `timeout` expires (the ticket
+    /// remains valid and can be polled again).
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Vec<u8>, SignPoolError> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.inner.state.lock().unwrap();
+        loop {
+            if let Some(res) = guard.take() {
+                return res;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(SignPoolError::Timeout);
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            let (next, _) = self.inner.cv.wait_timeout(guard, wait_for).unwrap();
+            guard = next;
+        }
+    }
+
+    /// Block until the signing operation completes or the pool shuts down.
+    pub fn recv(&self) -> Result<Vec<u8>, SignPoolError> {
+        let mut guard = self.inner.state.lock().unwrap();
+        loop {
+            if let Some(res) = guard.take() {
+                return res;
+            }
+            guard = self.inner.cv.wait(guard).unwrap();
+        }
+    }
+}
+
+struct TenantBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+struct SignJob {
+    request: SignRequest,
+    ticket: Arc<TicketInner>,
+}
+
+struct PoolSharedState {
+    queue: VecDeque<SignJob>,
+    buckets: HashMap<TenantId, TenantBucket>,
+    shutdown: bool,
+    stats: SignPoolStats,
+}
+
+struct PoolCore {
+    max_queue_depth: usize,
+    per_tenant_rate_per_sec: f64,
+    per_tenant_burst: f64,
+    state: Mutex<PoolSharedState>,
+    cv: Condvar,
+}
+
+/// Dedicated bounded worker-thread remote signing pool that keeps proxy reactor threads
+/// strictly non-blocking during TLS 1.3 `CertificateVerify` remote signing RPCs.
+pub struct AsyncRemoteSignerPool {
+    core: Arc<PoolCore>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl AsyncRemoteSignerPool {
+    /// Start an [`AsyncRemoteSignerPool`] backed by `backend`.
+    pub fn start(
+        config: AsyncRemoteSignerConfig,
+        backend: Arc<dyn RemoteSignBackend>,
+    ) -> io::Result<Self> {
+        let worker_count = config.worker_threads.max(1);
+        let max_queue_depth = config.max_queue_depth.max(1);
+        let rate =
+            if config.per_tenant_rate_per_sec.is_finite() && config.per_tenant_rate_per_sec > 0.0 {
+                config.per_tenant_rate_per_sec
+            } else {
+                0.0
+            };
+        let burst = f64::from(config.per_tenant_burst.max(1));
+
+        let core = Arc::new(PoolCore {
+            max_queue_depth,
+            per_tenant_rate_per_sec: rate,
+            per_tenant_burst: burst,
+            state: Mutex::new(PoolSharedState {
+                queue: VecDeque::with_capacity(max_queue_depth.min(1024)),
+                buckets: HashMap::new(),
+                shutdown: false,
+                stats: SignPoolStats::default(),
+            }),
+            cv: Condvar::new(),
+        });
+
+        let mut workers = Vec::with_capacity(worker_count);
+        for idx in 0..worker_count {
+            let core_bg = Arc::clone(&core);
+            let backend_bg = Arc::clone(&backend);
+            match thread::Builder::new()
+                .name(format!("rvisor-remote-signer-{idx}"))
+                .spawn(move || signer_worker_loop(&core_bg, backend_bg.as_ref()))
+            {
+                Ok(h) => workers.push(h),
+                Err(e) => {
+                    // Clean up already-spawned workers before returning error.
+                    {
+                        let mut st = core.state.lock().unwrap();
+                        st.shutdown = true;
+                        core.cv.notify_all();
+                    }
+                    for h in workers {
+                        let _ = h.join();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        Ok(Self { core, workers })
+    }
+
+    /// Non-blocking submission of a TLS 1.3 `CertificateVerify` signing request.
+    ///
+    /// Enforces in order:
+    /// 1. Strict RFC 8446 §4.4.3 98-byte server `CertificateVerify` prefix + length (`130` or `146`).
+    /// 2. Per-tenant token-bucket rate limit (Hazard B:F4.3).
+    /// 3. Bounded queue depth (`max_queue_depth`).
+    pub fn submit(&self, request: SignRequest) -> Result<SignTicket, SignPoolError> {
+        if let Err(err) = validate_tls13_server_cert_verify_payload(&request.payload) {
+            self.core.state.lock().unwrap().stats.rejected_prefix += 1;
+            return Err(err);
+        }
+
+        let now = Instant::now();
+        let mut st = self.core.state.lock().unwrap();
+        if st.shutdown {
+            return Err(SignPoolError::PoolShutdown);
+        }
+
+        // 1. Check per-tenant token bucket without consuming a token yet so QueueFull never
+        //    burns a tenant's rate-limit budget.
+        if self.core.per_tenant_rate_per_sec > 0.0 {
+            let bucket = st
+                .buckets
+                .entry(request.tenant_id)
+                .or_insert_with(|| TenantBucket {
+                    tokens: self.core.per_tenant_burst,
+                    last_refill: now,
+                });
+            let elapsed = now
+                .saturating_duration_since(bucket.last_refill)
+                .as_secs_f64();
+            bucket.tokens = (bucket.tokens + elapsed * self.core.per_tenant_rate_per_sec)
+                .min(self.core.per_tenant_burst);
+            bucket.last_refill = now;
+            if bucket.tokens < 1.0 {
+                st.stats.rejected_rate_limited += 1;
+                return Err(SignPoolError::RateLimited {
+                    tenant_id: request.tenant_id,
+                });
+            }
+        }
+
+        // 2. Enforce bounded queue depth.
+        if st.queue.len() >= self.core.max_queue_depth {
+            st.stats.rejected_queue_full += 1;
+            return Err(SignPoolError::QueueFull {
+                max_queue_depth: self.core.max_queue_depth,
+            });
+        }
+
+        // 3. Deduct token and enqueue job.
+        if self.core.per_tenant_rate_per_sec > 0.0
+            && let Some(bucket) = st.buckets.get_mut(&request.tenant_id)
+        {
+            bucket.tokens = (bucket.tokens - 1.0).max(0.0);
+        }
+
+        let ticket_inner = Arc::new(TicketInner::new());
+        st.queue.push_back(SignJob {
+            request,
+            ticket: Arc::clone(&ticket_inner),
+        });
+        st.stats.submitted += 1;
+        st.stats.queued = st.queue.len();
+        self.core.cv.notify_one();
+
+        Ok(SignTicket {
+            inner: ticket_inner,
+        })
+    }
+
+    /// Snapshot current pool statistics.
+    pub fn stats(&self) -> SignPoolStats {
+        self.core.state.lock().unwrap().stats
+    }
+
+    /// Gracefully shut down the worker pool, failing any unstarted queued tickets with
+    /// [`SignPoolError::PoolShutdown`] and joining every worker thread.
+    pub fn shutdown(&mut self) {
+        let abandoned: Vec<SignJob> = {
+            let mut st = self.core.state.lock().unwrap();
+            st.shutdown = true;
+            let drained: Vec<SignJob> = st.queue.drain(..).collect();
+            st.stats.queued = 0;
+            self.core.cv.notify_all();
+            drained
+        };
+        for job in abandoned {
+            job.ticket.complete(Err(SignPoolError::PoolShutdown));
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for AsyncRemoteSignerPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn signer_worker_loop(core: &PoolCore, backend: &dyn RemoteSignBackend) {
+    loop {
+        let job = {
+            let mut st = core.state.lock().unwrap();
+            loop {
+                if let Some(job) = st.queue.pop_front() {
+                    st.stats.queued = st.queue.len();
+                    st.stats.in_flight += 1;
+                    break job;
+                }
+                if st.shutdown {
+                    return;
+                }
+                st = core.cv.wait(st).unwrap();
+            }
+        };
+
+        let result = backend.sign(&job.request);
+        {
+            let mut st = core.state.lock().unwrap();
+            st.stats.in_flight = st.stats.in_flight.saturating_sub(1);
+            match &result {
+                Ok(_) => st.stats.completed += 1,
+                Err(_) => st.stats.failed += 1,
+            }
+        }
+        job.ticket.complete(result);
+    }
+}
+
+// ===========================================================================
+// 6. `HttpCertFetchClient`: Internal Certificate Material Fetch
+// ===========================================================================
+
+/// Certificate chain + private key returned by `POST /v1/internal/ingress/certs/fetch`.
+///
+/// The private key bytes are strictly redacted in [`fmt::Debug`].
+#[derive(Clone, Eq, PartialEq)]
+pub struct FetchedCertMaterial {
+    pub hostname: String,
+    pub tenant_id: TenantId,
+    pub cert_id: u64,
+    pub cert_chain_pem: String,
+    private_key_bytes: Vec<u8>,
+}
+
+impl FetchedCertMaterial {
+    /// Access the raw decoded private key bytes (e.g., PKCS#8 DER).
+    pub fn private_key_bytes(&self) -> &[u8] {
+        &self.private_key_bytes
+    }
+
+    /// Consume and return the raw decoded private key bytes.
+    pub fn into_private_key_bytes(self) -> Vec<u8> {
+        self.private_key_bytes
+    }
+}
+
+impl fmt::Debug for FetchedCertMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchedCertMaterial")
+            .field("hostname", &self.hostname)
+            .field("tenant_id", &self.tenant_id)
+            .field("cert_id", &self.cert_id)
+            .field("cert_chain_pem_len", &self.cert_chain_pem.len())
+            .field(
+                "private_key",
+                &format!("[REDACTED; {} bytes]", self.private_key_bytes.len()),
+            )
+            .finish()
+    }
+}
+
+/// HTTP/1.1 client for `POST /v1/internal/ingress/certs/fetch`.
+pub struct HttpCertFetchClient {
+    config: ApiClientConfig,
+    client: HttpApiClient,
+}
+
+impl HttpCertFetchClient {
+    pub fn new(config: ApiClientConfig) -> Self {
+        let client = HttpApiClient::new(config.clone());
+        Self { config, client }
+    }
+
+    /// Fetch certificate chain PEM and private key material for `(hostname, tenant_id, cert_id)`.
+    pub fn fetch_cert(
+        &self,
+        hostname: &str,
+        tenant_id: TenantId,
+        cert_id: u64,
+    ) -> Result<FetchedCertMaterial, ApiClientError> {
+        let normalized_host = normalize_cache_key(hostname)
+            .ok_or_else(|| ApiClientError::InvalidInput("empty hostname".into()))?;
+        let mut obj = BTreeMap::new();
+        obj.insert(
+            "hostname".to_owned(),
+            json::JsonValue::String(normalized_host.clone()),
+        );
+        obj.insert(
+            "tenant_id".to_owned(),
+            json::JsonValue::Number(json::JsonNumber::Uint(tenant_id)),
+        );
+        obj.insert(
+            "cert_id".to_owned(),
+            json::JsonValue::Number(json::JsonNumber::Uint(cert_id)),
+        );
+        let body = json::JsonValue::Object(obj).to_json_string();
+        let token = self
+            .config
+            .signer_token
+            .as_deref()
+            .or(self.config.bearer_token.as_deref());
+
+        let resp = self.client.request(
+            "POST",
+            "/v1/internal/ingress/certs/fetch",
+            Some(body.as_bytes()),
+            token,
+            self.config.io_timeout,
+        )?;
+
+        if resp.status != 200 {
+            let (code, dir_ver) = parse_error_envelope(&resp.body);
+            return Err(ApiClientError::ApiError {
+                status: resp.status,
+                code,
+                directory_version: dir_ver,
+            });
+        }
+
+        let val = json::parse_bytes(&resp.body)?;
+        let map = val.as_object().ok_or_else(|| {
+            ApiClientError::InvalidResponse("cert fetch response is not a JSON object".into())
+        })?;
+        let cert_chain_pem = required_str(map, "cert_chain_pem")?.to_owned();
+        if cert_chain_pem.is_empty() {
+            return Err(ApiClientError::InvalidResponse(
+                "cert fetch `cert_chain_pem` is empty".into(),
+            ));
+        }
+        let priv_b64 = required_str(map, "private_key_b64")?;
+        let private_key_bytes = base64_decode(priv_b64)?;
+        if private_key_bytes.is_empty() {
+            return Err(ApiClientError::InvalidResponse(
+                "cert fetch `private_key_b64` decoded empty".into(),
+            ));
+        }
+
+        Ok(FetchedCertMaterial {
+            hostname: normalized_host,
+            tenant_id,
+            cert_id,
+            cert_chain_pem,
+            private_key_bytes,
+        })
+    }
+}
+
+// ===========================================================================
+// 7. Wire JSON Parsers & Helpers
+// ===========================================================================
+
+fn normalize_cache_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn parse_error_envelope(body: &[u8]) -> (String, Option<u64>) {
+    if let Ok(val) = json::parse_bytes(body)
+        && let Some(obj) = val.as_object()
+    {
+        let code = obj
+            .get("error")
+            .and_then(json::JsonValue::as_str)
+            .unwrap_or("unknown_error")
+            .to_owned();
+        let dir_ver = obj
+            .get("directory_version")
+            .and_then(json::JsonValue::as_u64);
+        return (code, dir_ver);
+    }
+    ("unknown_error".to_owned(), None)
+}
+
+fn parse_ingress_lookup(
+    body: &[u8],
+    default_staleness_ms: u64,
+    default_drain_timeout_ms: u64,
+) -> Result<ApiIngressLookup, ApiClientError> {
+    let val = json::parse_bytes(body)?;
+    let obj = val.as_object().ok_or_else(|| {
+        ApiClientError::InvalidResponse("ingress lookup response is not a JSON object".into())
+    })?;
+
+    let routable = required_bool(obj, "routable")?;
+    let hostname = required_str(obj, "hostname")?.to_ascii_lowercase();
+    let directory_version = required_u64(obj, "directory_version")?;
+    let tenant_id = required_u64(obj, "tenant_id")?;
+
+    let domain_kind = match required_str(obj, "domain_kind")? {
+        "platform_wildcard" => ApiDomainKind::PlatformWildcard,
+        "custom" => ApiDomainKind::Custom,
+        other => {
+            return Err(ApiClientError::InvalidResponse(format!(
+                "unknown domain_kind `{other}`"
+            )));
+        }
+    };
+
+    let exposure_mode = match required_str(obj, "exposure_mode")? {
+        "shared_proxy" => ExposureMode::SharedProxy,
+        "public_ipv6" => ExposureMode::PublicIpv6,
+        "dedicated_url" => ExposureMode::DedicatedUrl,
+        other => {
+            return Err(ApiClientError::InvalidResponse(format!(
+                "unknown exposure_mode `{other}`"
+            )));
+        }
+    };
+
+    let cert_id = optional_u64(obj, "cert_id")?;
+    let cert_tenant_id = optional_u64(obj, "cert_tenant_id")?;
+
+    let ownership_state = match required_str(obj, "ownership_state")? {
+        "platform_wildcard" => ApiOwnershipState::PlatformWildcard,
+        "verified" => ApiOwnershipState::Verified,
+        "pending_ownership" | "pending" | "unverified" => ApiOwnershipState::PendingOwnership,
+        "revoked" => ApiOwnershipState::Revoked,
+        other => {
+            return Err(ApiClientError::InvalidResponse(format!(
+                "unknown ownership_state `{other}`"
+            )));
+        }
+    };
+
+    let target_obj = obj
+        .get("target")
+        .and_then(json::JsonValue::as_object)
+        .ok_or_else(|| {
+            ApiClientError::InvalidResponse("missing or non-object `target` field".into())
+        })?;
+
+    let target = match required_str(target_obj, "kind")? {
+        "single_job" => {
+            let job_id = parse_job_id(required_str(target_obj, "job_id")?)?;
+            let network_id = required_u64(target_obj, "network_id")?;
+            let port_u64 = required_u64(target_obj, "port")?;
+            let port = u16::try_from(port_u64).map_err(|_| {
+                ApiClientError::InvalidResponse(format!("single_job port out of range: {port_u64}"))
+            })?;
+            let tls_mode = match required_str(target_obj, "tls_mode")? {
+                "terminate" => ApiTlsMode::Terminate,
+                "passthrough" => ApiTlsMode::Passthrough,
+                other => {
+                    return Err(ApiClientError::InvalidResponse(format!(
+                        "unknown tls_mode `{other}`"
+                    )));
+                }
+            };
+            let endpoint = match optional_str(target_obj, "endpoint")? {
+                Some(ep) => Some(ep.parse::<SocketAddr>().map_err(|e| {
+                    ApiClientError::InvalidResponse(format!(
+                        "invalid single_job endpoint `{ep}`: {e}"
+                    ))
+                })?),
+                None => None,
+            };
+            ApiIngressTarget::SingleJob(ApiSingleJobTarget {
+                job_id,
+                network_id,
+                port,
+                tls_mode,
+                endpoint,
+            })
+        }
+        "replica_pool" => {
+            let service_id = required_str(target_obj, "service_id")?.to_owned();
+            let pool_tenant_id = optional_u64(target_obj, "tenant_id")?.unwrap_or(tenant_id);
+            let network_id = required_u64(target_obj, "network_id")?;
+            let balancing_policy = parse_balancing_policy(
+                target_obj.get("balancing_policy").ok_or_else(|| {
+                    ApiClientError::InvalidResponse("missing `balancing_policy` field".into())
+                })?,
+                default_staleness_ms,
+            )?;
+            let scale_from_zero = optional_bool(target_obj, "scale_from_zero")?.unwrap_or(false);
+            let drain_timeout_ms =
+                optional_u64(target_obj, "drain_timeout_ms")?.unwrap_or(default_drain_timeout_ms);
+
+            let replicas_arr = target_obj
+                .get("replicas")
+                .and_then(json::JsonValue::as_array)
+                .ok_or_else(|| {
+                    ApiClientError::InvalidResponse("missing or non-array `replicas` field".into())
+                })?;
+            let mut replicas = Vec::with_capacity(replicas_arr.len());
+            for item in replicas_arr {
+                let r_obj = item.as_object().ok_or_else(|| {
+                    ApiClientError::InvalidResponse("replica entry is not a JSON object".into())
+                })?;
+                let job_id = parse_job_id(required_str(r_obj, "job_id")?)?;
+                let endpoint_str = required_str(r_obj, "endpoint")?;
+                let endpoint = endpoint_str.parse::<SocketAddr>().map_err(|e| {
+                    ApiClientError::InvalidResponse(format!(
+                        "invalid replica endpoint `{endpoint_str}`: {e}"
+                    ))
+                })?;
+                let state = match required_str(r_obj, "state")? {
+                    "healthy" => ApiReplicaState::Healthy,
+                    "draining" => ApiReplicaState::Draining,
+                    "unhealthy" => ApiReplicaState::Unhealthy,
+                    other => {
+                        return Err(ApiClientError::InvalidResponse(format!(
+                            "unknown replica state `{other}`"
+                        )));
+                    }
+                };
+                let reported_load_score = match optional_u64(r_obj, "reported_load_score")? {
+                    Some(v) => Some(u32::try_from(v).map_err(|_| {
+                        ApiClientError::InvalidResponse(format!(
+                            "reported_load_score out of u32 range: {v}"
+                        ))
+                    })?),
+                    None => None,
+                };
+                replicas.push(ApiReplicaEntry {
+                    job_id,
+                    endpoint,
+                    state,
+                    reported_load_score,
+                });
+            }
+
+            ApiIngressTarget::ReplicaPool(ApiReplicaPoolTarget {
+                service_id,
+                tenant_id: pool_tenant_id,
+                network_id,
+                balancing_policy,
+                scale_from_zero,
+                drain_timeout_ms,
+                replicas,
+            })
+        }
+        other => {
+            return Err(ApiClientError::InvalidResponse(format!(
+                "unknown target kind `{other}`"
+            )));
+        }
+    };
+
+    Ok(ApiIngressLookup {
+        routable,
+        hostname,
+        directory_version,
+        tenant_id,
+        domain_kind,
+        exposure_mode,
+        cert_id,
+        cert_tenant_id,
+        ownership_state,
+        target,
+    })
+}
+
+fn parse_balancing_policy(
+    val: &json::JsonValue,
+    default_staleness_ms: u64,
+) -> Result<BalancingPolicy, ApiClientError> {
+    if let Some(shorthand) = val.as_str() {
+        return match shorthand {
+            "round_robin" => Ok(BalancingPolicy::RoundRobin),
+            "least_in_flight" => Ok(BalancingPolicy::LeastInFlight),
+            "bounded_consistent_hash" => Ok(BalancingPolicy::BoundedConsistentHash {
+                key_source: HashKeySource::ClientAddr,
+                load_bound_pct: 125,
+            }),
+            "least_loaded_reported" => Ok(BalancingPolicy::LeastLoadedReported {
+                max_staleness_ms: default_staleness_ms,
+            }),
+            other => Err(ApiClientError::InvalidResponse(format!(
+                "unknown balancing_policy `{other}`"
+            ))),
+        };
+    }
+
+    let obj = val.as_object().ok_or_else(|| {
+        ApiClientError::InvalidResponse("`balancing_policy` must be an object or string".into())
+    })?;
+    match required_str(obj, "kind")? {
+        "round_robin" => Ok(BalancingPolicy::RoundRobin),
+        "least_in_flight" => Ok(BalancingPolicy::LeastInFlight),
+        "bounded_consistent_hash" => {
+            let key_source = match optional_str(obj, "key")? {
+                None | Some("client_addr") => HashKeySource::ClientAddr,
+                Some("header") => {
+                    let name = optional_str(obj, "header_name")?
+                        .or(optional_str(obj, "key_name")?)
+                        .or(optional_str(obj, "name")?)
+                        .unwrap_or("x-routing-key");
+                    HashKeySource::Header(name.to_owned())
+                }
+                Some("cookie") => {
+                    let name = optional_str(obj, "cookie_name")?
+                        .or(optional_str(obj, "key_name")?)
+                        .or(optional_str(obj, "name")?)
+                        .unwrap_or("rvisor_affinity");
+                    HashKeySource::Cookie(name.to_owned())
+                }
+                Some(raw) if raw.starts_with("header:") => {
+                    HashKeySource::Header(raw["header:".len()..].to_owned())
+                }
+                Some(raw) if raw.starts_with("cookie:") => {
+                    HashKeySource::Cookie(raw["cookie:".len()..].to_owned())
+                }
+                Some(other) => {
+                    return Err(ApiClientError::InvalidResponse(format!(
+                        "unknown bounded_consistent_hash key `{other}`"
+                    )));
+                }
+            };
+            let load_bound_raw = optional_u64(obj, "load_bound")?
+                .or(optional_u64(obj, "load_bound_pct")?)
+                .unwrap_or(125);
+            let load_bound_pct = u32::try_from(load_bound_raw)
+                .map_err(|_| {
+                    ApiClientError::InvalidResponse(format!(
+                        "load_bound out of u32 range: {load_bound_raw}"
+                    ))
+                })?
+                .max(100);
+            Ok(BalancingPolicy::BoundedConsistentHash {
+                key_source,
+                load_bound_pct,
+            })
+        }
+        "least_loaded_reported" => {
+            let max_staleness_ms =
+                optional_u64(obj, "max_staleness_ms")?.unwrap_or(default_staleness_ms);
+            Ok(BalancingPolicy::LeastLoadedReported { max_staleness_ms })
+        }
+        other => Err(ApiClientError::InvalidResponse(format!(
+            "unknown balancing_policy.kind `{other}`"
+        ))),
+    }
+}
+
+/// Parse `"<shard>:<sequence>"` into [`JobId`].
+pub fn parse_job_id(raw: &str) -> Result<JobId, ApiClientError> {
+    let Some((shard_str, seq_str)) = raw.split_once(':') else {
+        return Err(ApiClientError::InvalidResponse(format!(
+            "invalid job_id `{raw}` (expected `<shard>:<sequence>`)"
+        )));
+    };
+    if seq_str.contains(':') {
+        return Err(ApiClientError::InvalidResponse(format!(
+            "invalid job_id `{raw}` (unexpected extra `:`)"
+        )));
+    }
+    let shard: u16 = shard_str
+        .parse()
+        .map_err(|_| ApiClientError::InvalidResponse(format!("invalid job_id shard `{raw}`")))?;
+    let sequence: u64 = seq_str
+        .parse()
+        .map_err(|_| ApiClientError::InvalidResponse(format!("invalid job_id sequence `{raw}`")))?;
+    Ok(JobId::new(shard, sequence))
+}
+
+fn required_str<'a>(
+    obj: &'a BTreeMap<String, json::JsonValue>,
+    key: &str,
+) -> Result<&'a str, ApiClientError> {
+    obj.get(key)
+        .and_then(json::JsonValue::as_str)
+        .ok_or_else(|| ApiClientError::InvalidResponse(format!("missing string field `{key}`")))
+}
+
+fn optional_str<'a>(
+    obj: &'a BTreeMap<String, json::JsonValue>,
+    key: &str,
+) -> Result<Option<&'a str>, ApiClientError> {
+    match obj.get(key) {
+        None | Some(json::JsonValue::Null) => Ok(None),
+        Some(json::JsonValue::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(ApiClientError::InvalidResponse(format!(
+            "field `{key}` must be a string or null"
+        ))),
+    }
+}
+
+fn required_bool(
+    obj: &BTreeMap<String, json::JsonValue>,
+    key: &str,
+) -> Result<bool, ApiClientError> {
+    obj.get(key)
+        .and_then(json::JsonValue::as_bool)
+        .ok_or_else(|| ApiClientError::InvalidResponse(format!("missing bool field `{key}`")))
+}
+
+fn optional_bool(
+    obj: &BTreeMap<String, json::JsonValue>,
+    key: &str,
+) -> Result<Option<bool>, ApiClientError> {
+    match obj.get(key) {
+        None | Some(json::JsonValue::Null) => Ok(None),
+        Some(json::JsonValue::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(ApiClientError::InvalidResponse(format!(
+            "field `{key}` must be a bool or null"
+        ))),
+    }
+}
+
+fn required_u64(obj: &BTreeMap<String, json::JsonValue>, key: &str) -> Result<u64, ApiClientError> {
+    obj.get(key)
+        .and_then(json::JsonValue::as_u64)
+        .ok_or_else(|| ApiClientError::InvalidResponse(format!("missing u64 field `{key}`")))
+}
+
+fn optional_u64(
+    obj: &BTreeMap<String, json::JsonValue>,
+    key: &str,
+) -> Result<Option<u64>, ApiClientError> {
+    match obj.get(key) {
+        None | Some(json::JsonValue::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            ApiClientError::InvalidResponse(format!("field `{key}` must be a u64 or null"))
+        }),
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+// ===========================================================================
+// 8. Pure-Std HTTP/1.1 Transport
+// ===========================================================================
+
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+struct HttpApiClient {
+    config: ApiClientConfig,
+}
+
+impl HttpApiClient {
+    fn new(config: ApiClientConfig) -> Self {
+        Self { config }
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&[u8]>,
+        auth_token: Option<&str>,
+        io_timeout: Duration,
+    ) -> Result<HttpResponse, ApiClientError> {
+        if path_and_query
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(ApiClientError::InvalidInput(
+                "request path contains CR/LF/NUL".into(),
+            ));
+        }
+        if let Some(tok) = auth_token
+            && tok.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(ApiClientError::InvalidInput(
+                "authorization token contains CR/LF/NUL".into(),
+            ));
+        }
+
+        let mut stream =
+            TcpStream::connect_timeout(&self.config.base_addr, self.config.connect_timeout)
+                .map_err(|e| {
+                    ApiClientError::Io(format!("connect {}: {e}", self.config.base_addr))
+                })?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(io_timeout))
+            .map_err(|e| ApiClientError::Io(format!("set_read_timeout: {e}")))?;
+        stream
+            .set_write_timeout(Some(io_timeout))
+            .map_err(|e| ApiClientError::Io(format!("set_write_timeout: {e}")))?;
+
+        let mut req_head = String::with_capacity(256);
+        let _ = write!(
+            req_head,
+            "{method} {path_and_query} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
+            self.config.base_addr
+        );
+        if let Some(tok) = auth_token {
+            let _ = write!(req_head, "Authorization: Bearer {tok}\r\n");
+        }
+        if let Some(b) = body {
+            let _ = write!(
+                req_head,
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                b.len()
+            );
+        }
+        req_head.push_str("\r\n");
+
+        stream
+            .write_all(req_head.as_bytes())
+            .map_err(|e| ApiClientError::Io(format!("write request headers: {e}")))?;
+        if let Some(b) = body {
+            stream
+                .write_all(b)
+                .map_err(|e| ApiClientError::Io(format!("write request body: {e}")))?;
+        }
+        stream
+            .flush()
+            .map_err(|e| ApiClientError::Io(format!("flush request: {e}")))?;
+
+        read_http_response(&mut stream)
+    }
+}
+
+fn read_http_response(stream: &mut TcpStream) -> Result<HttpResponse, ApiClientError> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+
+    // 1. Read until `\r\n\r\n` header terminator.
+    let header_end = loop {
+        if let Some(pos) = find_crlfcrlf(&raw) {
+            break pos;
+        }
+        if raw.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err(ApiClientError::InvalidResponse(
+                "HTTP response headers exceed limit".into(),
+            ));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                return Err(ApiClientError::InvalidResponse(
+                    "unexpected EOF while reading HTTP response headers".into(),
+                ));
+            }
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ApiClientError::Io(format!("read response headers: {e}"))),
+        }
+    };
+
+    let header_text = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| ApiClientError::InvalidResponse("non-UTF-8 HTTP response headers".into()))?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| ApiClientError::InvalidResponse("missing HTTP status line".into()))?;
+    let status = parse_http_status_line(status_line)?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(ApiClientError::InvalidResponse(format!(
+                "malformed HTTP response header line `{line}`"
+            )));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed = value.parse::<usize>().map_err(|_| {
+                ApiClientError::InvalidResponse(format!("invalid Content-Length `{value}`"))
+            })?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(ApiClientError::InvalidResponse(
+                    "conflicting Content-Length headers".into(),
+                ));
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value
+                .split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+        {
+            is_chunked = true;
+        }
+    }
+
+    let mut tail = raw[header_end + 4..].to_vec();
+
+    let body = if is_chunked {
+        decode_chunked_body(stream, &mut tail)?
+    } else if let Some(expected) = content_length {
+        if expected > MAX_HTTP_BODY_BYTES {
+            return Err(ApiClientError::InvalidResponse(format!(
+                "response Content-Length {expected} exceeds max {MAX_HTTP_BODY_BYTES}"
+            )));
+        }
+        if tail.len() > expected {
+            tail.truncate(expected);
+        } else {
+            tail.reserve(expected - tail.len());
+            while tail.len() < expected {
+                let remaining = expected - tail.len();
+                let to_read = remaining.min(chunk.len());
+                match stream.read(&mut chunk[..to_read]) {
+                    Ok(0) => {
+                        return Err(ApiClientError::InvalidResponse(format!(
+                            "unexpected EOF reading body (got {} of {expected} bytes)",
+                            tail.len()
+                        )));
+                    }
+                    Ok(n) => tail.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(ApiClientError::Io(format!("read response body: {e}"))),
+                }
+            }
+        }
+        tail
+    } else {
+        // Read to EOF (safe because we always send `Connection: close`).
+        loop {
+            if tail.len() > MAX_HTTP_BODY_BYTES {
+                return Err(ApiClientError::InvalidResponse(
+                    "response body exceeded maximum size".into(),
+                ));
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tail.len() + n > MAX_HTTP_BODY_BYTES {
+                        return Err(ApiClientError::InvalidResponse(
+                            "response body exceeded maximum size".into(),
+                        ));
+                    }
+                    tail.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(ApiClientError::Io(format!("read response body: {e}"))),
+            }
+        }
+        tail
+    };
+
+    Ok(HttpResponse { status, body })
+}
+
+fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_http_status_line(line: &str) -> Result<u16, ApiClientError> {
+    let mut parts = line.split_whitespace();
+    let version = parts
+        .next()
+        .ok_or_else(|| ApiClientError::InvalidResponse("empty HTTP status line".into()))?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(ApiClientError::InvalidResponse(format!(
+            "unsupported HTTP version `{version}`"
+        )));
+    }
+    let code_str = parts
+        .next()
+        .ok_or_else(|| ApiClientError::InvalidResponse("missing HTTP status code".into()))?;
+    let code: u16 = code_str.parse().map_err(|_| {
+        ApiClientError::InvalidResponse(format!("invalid HTTP status code `{code_str}`"))
+    })?;
+    if !(100..=599).contains(&code) {
+        return Err(ApiClientError::InvalidResponse(format!(
+            "HTTP status code out of range: {code}"
+        )));
+    }
+    Ok(code)
+}
+
+fn decode_chunked_body(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, ApiClientError> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut tmp = [0u8; 4096];
+
+    let mut fill_until = |stream: &mut TcpStream,
+                          buf: &mut Vec<u8>,
+                          cursor: usize,
+                          needed_end: usize|
+     -> Result<(), ApiClientError> {
+        while buf.len() < needed_end {
+            match stream.read(&mut tmp) {
+                Ok(0) => {
+                    return Err(ApiClientError::InvalidResponse(
+                        "unexpected EOF in chunked HTTP body".into(),
+                    ));
+                }
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.len().saturating_sub(cursor) > MAX_HTTP_BODY_BYTES + 64 * 1024 {
+                        return Err(ApiClientError::InvalidResponse(
+                            "chunked response exceeded limit".into(),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(ApiClientError::Io(format!("read chunked body: {e}"))),
+            }
+        }
+        Ok(())
+    };
+
+    loop {
+        // Find `\r\n` ending chunk size line.
+        let line_end = loop {
+            if let Some(rel) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
+                break cursor + rel;
+            }
+            fill_until(stream, buf, cursor, buf.len() + 1)?;
+        };
+        let size_line = std::str::from_utf8(&buf[cursor..line_end])
+            .map_err(|_| ApiClientError::InvalidResponse("non-UTF-8 chunk size line".into()))?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
+            ApiClientError::InvalidResponse(format!("invalid chunk size `{hex_part}`"))
+        })?;
+        cursor = line_end + 2;
+
+        if chunk_len == 0 {
+            // Consume optional trailers ending with `\r\n`.
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+            return Err(ApiClientError::InvalidResponse(
+                "decoded chunked body exceeds max size".into(),
+            ));
+        }
+
+        let chunk_end = cursor + chunk_len;
+        fill_until(stream, buf, cursor, chunk_end + 2)?;
+        if &buf[chunk_end..chunk_end + 2] != b"\r\n" {
+            return Err(ApiClientError::InvalidResponse(
+                "missing CRLF after chunk payload".into(),
+            ));
+        }
+        out.extend_from_slice(&buf[cursor..chunk_end]);
+        cursor = chunk_end + 2;
+
+        // Compact already-consumed prefix periodically.
+        if cursor > 8192 {
+            buf.drain(..cursor);
+            cursor = 0;
+        }
+    }
+
+    Ok(out)
+}
+
+fn percent_encode_query(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+// ===========================================================================
+// 9. Strict Pure-Std RFC 4648 Base64 Codec
+// ===========================================================================
+
+const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encode `input` into standard RFC 4648 padded Base64.
+pub fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(B64_ENC[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(B64_ENC[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ENC[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ENC[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Strictly decode standard RFC 4648 padded Base64.
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, ApiClientError> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err(ApiClientError::InvalidResponse(
+            "base64 length is not a multiple of 4".into(),
+        ));
+    }
+
+    let decode_val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
+            b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let num_chunks = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == num_chunks;
+        let v0 = decode_val(chunk[0])
+            .ok_or_else(|| ApiClientError::InvalidResponse("invalid base64 character".into()))?;
+        let v1 = decode_val(chunk[1])
+            .ok_or_else(|| ApiClientError::InvalidResponse("invalid base64 character".into()))?;
+
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') if is_last => {
+                if (v1 & 0x0f) != 0 {
+                    return Err(ApiClientError::InvalidResponse(
+                        "non-canonical base64 padding bits".into(),
+                    ));
+                }
+                out.push(((v0 << 2) | (v1 >> 4)) as u8);
+            }
+            (c2, b'=') if is_last => {
+                let v2 = decode_val(c2).ok_or_else(|| {
+                    ApiClientError::InvalidResponse("invalid base64 character".into())
+                })?;
+                if (v2 & 0x03) != 0 {
+                    return Err(ApiClientError::InvalidResponse(
+                        "non-canonical base64 padding bits".into(),
+                    ));
+                }
+                out.push(((v0 << 2) | (v1 >> 4)) as u8);
+                out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+            }
+            (c2, c3) => {
+                let v2 = decode_val(c2).ok_or_else(|| {
+                    ApiClientError::InvalidResponse("invalid base64 character".into())
+                })?;
+                let v3 = decode_val(c3).ok_or_else(|| {
+                    ApiClientError::InvalidResponse("invalid base64 character".into())
+                })?;
+                out.push(((v0 << 2) | (v1 >> 4)) as u8);
+                out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+                out.push((((v2 & 0x03) << 6) | v3) as u8);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+// ===========================================================================
+// 10. Strict Pure-Std RFC 8259 JSON Parser & Serializer
+// ===========================================================================
+
+mod json {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    use super::ApiClientError;
+
+    const MAX_DEPTH: usize = 64;
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) enum JsonNumber {
+        Uint(u64),
+        Int(i64),
+        Float(f64),
+    }
+
+    impl JsonNumber {
+        pub(super) fn as_u64(&self) -> Option<u64> {
+            match *self {
+                Self::Uint(v) => Some(v),
+                Self::Int(v) => u64::try_from(v).ok(),
+                Self::Float(_) => None,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) enum JsonValue {
+        Null,
+        Bool(bool),
+        Number(JsonNumber),
+        String(String),
+        Array(Vec<JsonValue>),
+        Object(BTreeMap<String, JsonValue>),
+    }
+
+    impl JsonValue {
+        pub(super) fn as_bool(&self) -> Option<bool> {
+            match *self {
+                Self::Bool(b) => Some(b),
+                _ => None,
+            }
+        }
+
+        pub(super) fn as_u64(&self) -> Option<u64> {
+            match self {
+                Self::Number(n) => n.as_u64(),
+                _ => None,
+            }
+        }
+
+        pub(super) fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::String(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+
+        pub(super) fn as_array(&self) -> Option<&[JsonValue]> {
+            match self {
+                Self::Array(arr) => Some(arr.as_slice()),
+                _ => None,
+            }
+        }
+
+        pub(super) fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+            match self {
+                Self::Object(obj) => Some(obj),
+                _ => None,
+            }
+        }
+
+        pub(super) fn to_json_string(&self) -> String {
+            let mut out = String::new();
+            write_value(self, &mut out);
+            out
+        }
+    }
+
+    pub(super) fn parse_bytes(bytes: &[u8]) -> Result<JsonValue, ApiClientError> {
+        let text = std::str::from_utf8(bytes).map_err(|_| {
+            ApiClientError::InvalidResponse("JSON payload is not valid UTF-8".into())
+        })?;
+        let mut parser = Parser {
+            bytes: text.as_bytes(),
+            pos: 0,
+        };
+        parser.skip_ws();
+        let val = parser.parse_value(0)?;
+        parser.skip_ws();
+        if parser.pos != parser.bytes.len() {
+            return Err(ApiClientError::InvalidResponse(format!(
+                "trailing bytes after JSON value at byte {}",
+                parser.pos
+            )));
+        }
+        Ok(val)
+    }
+
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn err(&self, msg: impl Into<String>) -> ApiClientError {
+            ApiClientError::InvalidResponse(format!(
+                "JSON error at byte {}: {}",
+                self.pos,
+                msg.into()
+            ))
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn skip_ws(&mut self) {
+            while let Some(b) = self.peek() {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn parse_value(&mut self, depth: usize) -> Result<JsonValue, ApiClientError> {
+            if depth > MAX_DEPTH {
+                return Err(self.err("JSON nesting depth exceeded"));
+            }
+            self.skip_ws();
+            let Some(b) = self.peek() else {
+                return Err(self.err("unexpected end of JSON input"));
+            };
+            match b {
+                b'n' => {
+                    self.expect_bytes(b"null")?;
+                    Ok(JsonValue::Null)
+                }
+                b't' => {
+                    self.expect_bytes(b"true")?;
+                    Ok(JsonValue::Bool(true))
+                }
+                b'f' => {
+                    self.expect_bytes(b"false")?;
+                    Ok(JsonValue::Bool(false))
+                }
+                b'"' => self.parse_string().map(JsonValue::String),
+                b'[' => self.parse_array(depth + 1),
+                b'{' => self.parse_object(depth + 1),
+                b'-' | b'0'..=b'9' => self.parse_number().map(JsonValue::Number),
+                _ => Err(self.err(format!("unexpected byte 0x{b:02x}"))),
+            }
+        }
+
+        fn expect_bytes(&mut self, expected: &[u8]) -> Result<(), ApiClientError> {
+            if self.bytes.get(self.pos..self.pos + expected.len()) == Some(expected) {
+                self.pos += expected.len();
+                Ok(())
+            } else {
+                Err(self.err("unexpected literal token"))
+            }
+        }
+
+        fn parse_array(&mut self, depth: usize) -> Result<JsonValue, ApiClientError> {
+            self.pos += 1; // '['
+            self.skip_ws();
+            let mut items = Vec::new();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(JsonValue::Array(items));
+            }
+            loop {
+                items.push(self.parse_value(depth)?);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(JsonValue::Array(items));
+                    }
+                    _ => return Err(self.err("expected `,` or `]` in array")),
+                }
+            }
+        }
+
+        fn parse_object(&mut self, depth: usize) -> Result<JsonValue, ApiClientError> {
+            self.pos += 1; // '{'
+            self.skip_ws();
+            let mut map = BTreeMap::new();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(JsonValue::Object(map));
+            }
+            loop {
+                self.skip_ws();
+                if self.peek() != Some(b'"') {
+                    return Err(self.err("expected string key in object"));
+                }
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(self.err("expected `:` after object key"));
+                }
+                self.pos += 1;
+                let value = self.parse_value(depth)?;
+                map.insert(key, value);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(JsonValue::Object(map));
+                    }
+                    _ => return Err(self.err("expected `,` or `}` in object")),
+                }
+            }
+        }
+
+        fn parse_string(&mut self) -> Result<String, ApiClientError> {
+            self.pos += 1; // opening '"'
+            let mut out = String::new();
+            while let Some(b) = self.peek() {
+                match b {
+                    b'"' => {
+                        self.pos += 1;
+                        return Ok(out);
+                    }
+                    b'\\' => {
+                        self.pos += 1;
+                        let Some(esc) = self.peek() else {
+                            return Err(self.err("unterminated string escape"));
+                        };
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000C}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let code_unit = self.parse_hex4()?;
+                                if (0xD800..=0xDBFF).contains(&code_unit) {
+                                    // High surrogate must be followed by \uXXXX low surrogate.
+                                    self.expect_bytes(b"\\u")?;
+                                    let low = self.parse_hex4()?;
+                                    if !(0xDC00..=0xDFFF).contains(&low) {
+                                        return Err(self.err("invalid UTF-16 low surrogate"));
+                                    }
+                                    let scalar = 0x10000
+                                        + ((u32::from(code_unit - 0xD800)) << 10)
+                                        + u32::from(low - 0xDC00);
+                                    let ch = char::from_u32(scalar)
+                                        .ok_or_else(|| self.err("invalid Unicode scalar"))?;
+                                    out.push(ch);
+                                } else if (0xDC00..=0xDFFF).contains(&code_unit) {
+                                    return Err(self.err("unpaired UTF-16 low surrogate"));
+                                } else {
+                                    let ch = char::from_u32(u32::from(code_unit))
+                                        .ok_or_else(|| self.err("invalid Unicode scalar"))?;
+                                    out.push(ch);
+                                }
+                            }
+                            _ => return Err(self.err("invalid escape sequence in JSON string")),
+                        }
+                    }
+                    0x00..=0x1F => {
+                        return Err(self.err("unescaped control character in JSON string"));
+                    }
+                    _ => {
+                        // Copy valid UTF-8 chunk directly up to next quote, backslash, or control char.
+                        let start = self.pos;
+                        while let Some(c) = self.peek() {
+                            if c == b'"' || c == b'\\' || c < 0x20 {
+                                break;
+                            }
+                            self.pos += 1;
+                        }
+                        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                            .map_err(|_| self.err("invalid UTF-8 slice in JSON string"))?;
+                        out.push_str(s);
+                    }
+                }
+            }
+            Err(self.err("unterminated JSON string"))
+        }
+
+        fn parse_hex4(&mut self) -> Result<u16, ApiClientError> {
+            let slice = self
+                .bytes
+                .get(self.pos..self.pos + 4)
+                .ok_or_else(|| self.err("truncated \\uXXXX escape"))?;
+            let hex =
+                std::str::from_utf8(slice).map_err(|_| self.err("non-ASCII \\uXXXX escape"))?;
+            let v = u16::from_str_radix(hex, 16)
+                .map_err(|_| self.err("invalid hex in \\uXXXX escape"))?;
+            self.pos += 4;
+            Ok(v)
+        }
+
+        fn parse_number(&mut self) -> Result<JsonNumber, ApiClientError> {
+            let start = self.pos;
+            let negative = if self.peek() == Some(b'-') {
+                self.pos += 1;
+                true
+            } else {
+                false
+            };
+
+            match self.peek() {
+                Some(b'0') => {
+                    self.pos += 1;
+                    if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                        return Err(self.err("leading zeros not allowed in JSON numbers"));
+                    }
+                }
+                Some(b'1'..=b'9') => {
+                    self.pos += 1;
+                    while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return Err(self.err("invalid JSON number")),
+            }
+
+            let mut is_float = false;
+            if self.peek() == Some(b'.') {
+                is_float = true;
+                self.pos += 1;
+                if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return Err(self.err("missing fractional digits in JSON number"));
+                }
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                is_float = true;
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return Err(self.err("missing exponent digits in JSON number"));
+                }
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+
+            let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| self.err("invalid UTF-8 in number"))?;
+            if is_float {
+                let f: f64 = raw.parse().map_err(|_| self.err("invalid float"))?;
+                if !f.is_finite() {
+                    return Err(self.err("non-finite JSON float"));
+                }
+                Ok(JsonNumber::Float(f))
+            } else if negative {
+                let i: i64 = raw.parse().map_err(|_| self.err("i64 overflow"))?;
+                Ok(JsonNumber::Int(i))
+            } else {
+                let u: u64 = raw.parse().map_err(|_| self.err("u64 overflow"))?;
+                Ok(JsonNumber::Uint(u))
+            }
+        }
+    }
+
+    fn write_value(val: &JsonValue, out: &mut String) {
+        match val {
+            JsonValue::Null => out.push_str("null"),
+            JsonValue::Bool(true) => out.push_str("true"),
+            JsonValue::Bool(false) => out.push_str("false"),
+            JsonValue::Number(JsonNumber::Uint(u)) => {
+                let _ = write!(out, "{u}");
+            }
+            JsonValue::Number(JsonNumber::Int(i)) => {
+                let _ = write!(out, "{i}");
+            }
+            JsonValue::Number(JsonNumber::Float(f)) => {
+                let _ = write!(out, "{f}");
+            }
+            JsonValue::String(s) => write_escaped_str(s, out),
+            JsonValue::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_value(item, out);
+                }
+                out.push(']');
+            }
+            JsonValue::Object(map) => {
+                out.push('{');
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_escaped_str(k, out);
+                    out.push(':');
+                    write_value(v, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    fn write_escaped_str(s: &str, out: &mut String) {
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\u{0008}' => out.push_str("\\b"),
+                '\u{000C}' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_rfc4648_vectors_and_strict_rejection() {
+        let vectors: &[(&[u8], &str)] = &[
+            (b"", ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ];
+        for &(raw, enc) in vectors {
+            assert_eq!(base64_encode(raw), enc);
+            assert_eq!(base64_decode(enc).unwrap(), raw);
+        }
+
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let encoded = base64_encode(&all_bytes);
+        assert_eq!(base64_decode(&encoded).unwrap(), all_bytes);
+
+        // Strict rejections: unpadded, invalid character, non-canonical trailing bits.
+        assert!(base64_decode("Zm8").is_err());
+        assert!(base64_decode("Zm9$").is_err());
+        assert!(base64_decode("Zh==").is_err()); // non-zero low 4 bits before ==
+    }
+
+    #[test]
+    fn json_roundtrip_and_strict_validation() {
+        let raw = br#"{"u":18446744073709551615,"neg":-42,"ok":true,"nil":null,"arr":[1,"a\nb\u0041\ud83d\ude00"]}"#;
+        let val = json::parse_bytes(raw).unwrap();
+        let obj = val.as_object().unwrap();
+        assert_eq!(obj.get("u").unwrap().as_u64(), Some(u64::MAX));
+        assert_eq!(obj.get("ok").unwrap().as_bool(), Some(true));
+        let arr = obj.get("arr").unwrap().as_array().unwrap();
+        assert_eq!(arr[1].as_str(), Some("a\nbA\u{1F600}"));
+
+        // Trailing garbage, leading zeros, and unescaped controls must fail.
+        assert!(json::parse_bytes(br#"{"a":1} extra"#).is_err());
+        assert!(json::parse_bytes(br#"{"a":01}"#).is_err());
+        assert!(json::parse_bytes(b"\"raw\nnewline\"").is_err());
+    }
+
+    #[test]
+    fn rfc8446_server_cert_verify_prefix_validation() {
+        let sha256_payload = build_tls13_server_cert_verify_payload(&[0xaa; 32]).unwrap();
+        assert_eq!(sha256_payload.len(), 130);
+        assert!(validate_tls13_server_cert_verify_payload(&sha256_payload).is_ok());
+
+        let sha384_payload = build_tls13_server_cert_verify_payload(&[0xbb; 48]).unwrap();
+        assert_eq!(sha384_payload.len(), 146);
+        assert!(validate_tls13_server_cert_verify_payload(&sha384_payload).is_ok());
+
+        // Reject wrong length.
+        assert!(build_tls13_server_cert_verify_payload(&[0xaa; 16]).is_err());
+        assert!(validate_tls13_server_cert_verify_payload(&sha256_payload[..129]).is_err());
+
+        // Reject mutated space prefix.
+        let mut bad_space = sha256_payload.clone();
+        bad_space[63] = b'!';
+        assert!(validate_tls13_server_cert_verify_payload(&bad_space).is_err());
+
+        // Reject client context string instead of server context string.
+        let mut client_ctx = Vec::with_capacity(130);
+        client_ctx.extend_from_slice(&[0x20; 64]);
+        client_ctx.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");
+        client_ctx.extend_from_slice(&[0xcc; 32]);
+        assert!(validate_tls13_server_cert_verify_payload(&client_ctx).is_err());
+
+        // Reject missing NUL separator byte.
+        let mut bad_nul = sha256_payload.clone();
+        bad_nul[97] = b' ';
+        assert!(validate_tls13_server_cert_verify_payload(&bad_nul).is_err());
+    }
+
+    #[test]
+    fn job_id_parsing_and_debug_redaction() {
+        assert_eq!(parse_job_id("1:42").unwrap(), JobId::new(1, 42));
+        assert_eq!(parse_job_id("65535:0").unwrap(), JobId::new(65535, 0));
+        assert!(parse_job_id("1").is_err());
+        assert!(parse_job_id("1:2:3").is_err());
+        assert!(parse_job_id("70000:1").is_err());
+
+        let cfg = ApiClientConfig::new("127.0.0.1:8080".parse().unwrap())
+            .with_bearer_token("super-secret-bearer")
+            .with_signer_token("super-secret-signer");
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-bearer"));
+        assert!(!dbg.contains("super-secret-signer"));
+        assert!(dbg.contains("REDACTED"));
+
+        let cert = FetchedCertMaterial {
+            hostname: "app.example.com".into(),
+            tenant_id: 7,
+            cert_id: 3,
+            cert_chain_pem: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----".into(),
+            private_key_bytes: b"TOP_SECRET_PRIVATE_KEY_DER_BYTES".to_vec(),
+        };
+        let cert_dbg = format!("{cert:?}");
+        assert!(!cert_dbg.contains("TOP_SECRET_PRIVATE_KEY"));
+        assert!(cert_dbg.contains("REDACTED"));
+    }
+}

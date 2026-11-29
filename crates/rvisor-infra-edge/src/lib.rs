@@ -4,6 +4,7 @@
 //! egress port-block allocator (T10), shared-IPv4 port-443 SNI TCP proxy tier (T7b),
 //! and resumable exec/PTY control stream router (T7c).
 
+pub mod api_client;
 pub mod control_stream;
 pub mod crypto;
 pub mod packet;
