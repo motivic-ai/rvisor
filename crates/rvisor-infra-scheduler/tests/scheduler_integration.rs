@@ -26,7 +26,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::{JobState, LogClient, LogServer, ShardLog, SharedShardLog};
 use rvisor_infra_scheduler::{
-    CancelPlacementOutcome, MAX_SPAWN_BATCH_ITEMS, SchedulerConfig, SchedulerServer,
+    BatchPlacementRequest, CancelPlacementOutcome, LogMode, MAX_SPAWN_BATCH_ITEMS, RefusalKind,
+    SchedulerConfig, SchedulerServer, UnsupportedJobKind, build_spawn_item,
 };
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelResponse, CancelStatus,
@@ -1670,4 +1671,195 @@ fn cli_binary_standalone_log_mode_and_custom_lease_flags() {
         .output()
         .expect("run overflow cli");
     assert!(!overflow.status.success());
+}
+
+#[test]
+fn refuses_image_build_job_kind_by_name_without_spawning_or_blocking_sandboxes() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+
+    let (mut w_stream, w_join) = join_worker(
+        sched.local_addr(),
+        "guard-worker-1",
+        default_probe(HostArch::X86_64, false),
+    );
+    wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+
+    let now = now_unix_ms();
+
+    // 1. Directly append a JobKind::ImageBuild create record followed by a normal JobKind::Sandbox.
+    let mut build_req = make_create([0xF1; 16], JobTier::OnDemand, now + 60_000);
+    build_req.kind = JobKind::ImageBuild;
+    let build_job = shared_log
+        .append_create(None, build_req, now)
+        .expect("append ImageBuild create")
+        .job_id;
+
+    let sandbox_req = make_create([0xF2; 16], JobTier::OnDemand, now + 60_000);
+    let sandbox_job = shared_log
+        .append_create(None, sandbox_req, now)
+        .expect("append Sandbox create")
+        .job_id;
+
+    // 2. The JobKind::Sandbox job must be placed and pushed without being blocked by ImageBuild.
+    let sandbox_item = match read_frame(&mut w_stream) {
+        WorkerMessage::SpawnBatch(batch) => {
+            assert_eq!(batch.lease_term, w_join.lease_term);
+            assert_eq!(
+                batch.items.len(),
+                1,
+                "SpawnBatch must contain ONLY the Sandbox item, never ImageBuild"
+            );
+            assert_eq!(batch.items[0].job_id, sandbox_job);
+            batch.items[0]
+        }
+        other => panic!("expected SpawnBatch for sandbox_job, got {other:?}"),
+    };
+
+    // Admit and mark the Sandbox job Ready -> Running.
+    send_frame(
+        &mut w_stream,
+        &WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
+            request_id: sandbox_item.request_id,
+            job_id: sandbox_item.job_id,
+            attempt: sandbox_item.attempt,
+            decision: AdmitDecision::Admitted,
+        }),
+        10,
+    );
+    send_frame(
+        &mut w_stream,
+        &WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+            request_id: sandbox_item.request_id,
+            job_id: sandbox_item.job_id,
+            attempt: sandbox_item.attempt,
+            epoch: sandbox_item.epoch,
+            outcome: ReadyOutcome::Ready {
+                control_endpoint: "unix:///tmp/sandbox-after-build.sock".into(),
+            },
+        }),
+        11,
+    );
+    let ready = shared_log.wait_ready(sandbox_job, 3_000);
+    assert!(ready.ready);
+    assert_eq!(ready.state, JobState::Running);
+
+    // 3. Verify the ImageBuild job was NEVER sent in any SpawnBatch, has NO PlacementRecord,
+    //    leaves zero reservations, incremented unsupported_kind_refusals == 1, and names ImageBuild.
+    assert!(
+        try_read_frame(&mut w_stream, Duration::from_millis(120)).is_none(),
+        "ImageBuild job must NEVER be sent in a SpawnBatch"
+    );
+    assert!(
+        shared_log.placement(build_job).is_none(),
+        "ImageBuild job must NEVER receive a PlacementRecord in ShardLog"
+    );
+    assert_eq!(sched.unsupported_kind_refusals(), 1);
+    let refusal = sched
+        .refused_job_reason(build_job)
+        .expect("ImageBuild job must be recorded as refused");
+    assert_eq!(
+        refusal,
+        RefusalKind::UnsupportedJobKind(JobKind::ImageBuild)
+    );
+    assert!(
+        refusal.to_string().contains("ImageBuild"),
+        "refusal reason must name ImageBuild, got: {refusal}"
+    );
+    assert!(sched.refused_job_reason(sandbox_job).is_none());
+
+    // Worker capacity must reflect ONLY the single Sandbox job (1000m CPU, 512 MiB RAM).
+    let workers = sched.workers();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].active_jobs, 1);
+    assert_eq!(workers[0].free_cpu_millis, 3000);
+    assert_eq!(workers[0].free_memory_mib, 8192 - 512);
+
+    // Direct place_batch and build_spawn_item must also fail closed for JobKind::ImageBuild.
+    let batch_res = sched.place_batch(&[BatchPlacementRequest::new(build_job, build_req)]);
+    assert_eq!(batch_res.decisions.len(), 1);
+    assert_eq!(batch_res.decisions[0].worker_id, None);
+    let spawn_err = build_spawn_item(build_job, &build_req, Attempt(1), PlacementEpoch(1))
+        .expect_err("build_spawn_item must refuse JobKind::ImageBuild");
+    assert_eq!(spawn_err, UnsupportedJobKind::new(JobKind::ImageBuild));
+    assert!(spawn_err.to_string().contains("ImageBuild"));
+
+    // Exit the Sandbox job and confirm zero reservations remain on the worker.
+    send_frame(
+        &mut w_stream,
+        &WorkerMessage::ExitReport(ExitReport {
+            lease_term: w_join.lease_term,
+            record: ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: sandbox_item.job_id,
+                reason: ExitReason::Exited,
+                worker_id: w_join.worker_id,
+                epoch: sandbox_item.epoch,
+                attempt: sandbox_item.attempt,
+                exit_code: 0,
+                exited_at_unix_ms: now + 100,
+            },
+        }),
+        12,
+    );
+    assert_eq!(
+        read_frame(&mut w_stream),
+        WorkerMessage::ExitAck {
+            job_id: sandbox_item.job_id,
+            attempt: sandbox_item.attempt,
+            epoch: sandbox_item.epoch,
+        }
+    );
+    assert_eq!(sched.total_reservations(), 0);
+    let workers_after = sched.workers();
+    assert_eq!(workers_after[0].active_jobs, 0);
+    assert_eq!(workers_after[0].free_cpu_millis, 4000);
+    assert_eq!(workers_after[0].free_memory_mib, 8192);
+
+    // 4. Startup recovery / replay check: pre-populate a ShardLog with ImageBuild + Sandbox
+    //    BEFORE starting a fresh SchedulerServer and confirm replay applies the same refusal.
+    let pre_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(5)));
+    let mut replay_build_req = make_create([0xF3; 16], JobTier::OnDemand, now + 60_000);
+    replay_build_req.kind = JobKind::ImageBuild;
+    let replay_build_job = pre_log
+        .append_create(None, replay_build_req, now)
+        .expect("pre-populate ImageBuild")
+        .job_id;
+    let replay_sandbox_job = pre_log
+        .append_create(
+            None,
+            make_create([0xF4; 16], JobTier::OnDemand, now + 60_000),
+            now,
+        )
+        .expect("pre-populate Sandbox")
+        .job_id;
+
+    let mut replay_cfg = SchedulerConfig::embedded_in_memory("127.0.0.1:0");
+    replay_cfg.log_mode = LogMode::EmbeddedShared(pre_log.clone());
+    let replay_sched = SchedulerServer::start(replay_cfg).expect("start replay scheduler");
+    let (mut rw_stream, _rw_join) = join_worker(
+        replay_sched.local_addr(),
+        "replay-worker-1",
+        default_probe(HostArch::X86_64, false),
+    );
+    wait_for_worker_count(&replay_sched, 1, Duration::from_secs(1));
+
+    match read_frame(&mut rw_stream) {
+        WorkerMessage::SpawnBatch(batch) => {
+            assert_eq!(batch.items.len(), 1);
+            assert_eq!(batch.items[0].job_id, replay_sandbox_job);
+        }
+        other => panic!("expected SpawnBatch for replay_sandbox_job, got {other:?}"),
+    }
+    assert!(
+        try_read_frame(&mut rw_stream, Duration::from_millis(120)).is_none(),
+        "replayed ImageBuild job must NEVER be dispatched"
+    );
+    assert!(pre_log.placement(replay_build_job).is_none());
+    assert_eq!(replay_sched.unsupported_kind_refusals(), 1);
+    assert_eq!(
+        replay_sched.refused_job_reason(replay_build_job),
+        Some(RefusalKind::UnsupportedJobKind(JobKind::ImageBuild))
+    );
 }
