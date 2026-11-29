@@ -985,7 +985,7 @@ fn fmt_size(sz: usize) -> String {
     }
 }
 
-fn main() {
+pub(crate) fn run() {
     let arena = Arc::new(ShmRegion::new("gpuio_bench_arena", ARENA_SIZE).unwrap());
 
     println!(

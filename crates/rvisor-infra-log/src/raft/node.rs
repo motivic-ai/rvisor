@@ -25,7 +25,10 @@ use crate::raft::core::{
 };
 use crate::raft::transport::{PartitionControl, TcpTransport};
 use crate::raft::wal::{RaftWal, WalDurability, WalWriter};
-use crate::raft::wire::{ClusterConfig, ConfChange, EntryKind, NodeId, RaftRpc};
+use crate::raft::wire::{
+    ClusterConfig, ConfChange, EntryKind, MAX_APPEND_ENTRIES_BYTES, MAX_PROPOSAL_BYTES, NodeId,
+    RaftRpc,
+};
 
 const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -33,6 +36,13 @@ const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(5);
 pub trait StateMachine: Send + 'static {
     /// Apply one committed normal log entry at `(index, term)` and return opaque response bytes.
     fn apply(&mut self, index: u64, term: LeaderTerm, payload: &[u8]) -> Vec<u8>;
+
+    /// Invoked when a newly elected leader's commit barrier (`EntryKind::Noop`) commits in `term`.
+    ///
+    /// Default is a no-op; stateful machines that track monotonic leader terms or
+    /// abort stale in-flight intents on leader takeover (such as `ShardStateMachine`)
+    /// override this hook.
+    fn on_leader_noop(&mut self, _term: LeaderTerm) {}
 
     /// Serialize the full state machine into a snapshot byte vector.
     fn encode_snapshot(&self) -> Result<Vec<u8>, String>;
@@ -76,6 +86,14 @@ pub trait ReplicatedLog: Send + Sync {
     fn replay_from(&self, from_index: u64) -> Result<Vec<CommittedEntry>, RaftError>;
     fn leader_term(&self) -> LeaderTerm;
     fn last_index(&self) -> u64;
+    /// Compact the local Raft log into a durable snapshot covering at least `up_to_index`.
+    ///
+    /// For stateful [`StateMachine`] implementations (where `encode_snapshot()` returns
+    /// non-empty bytes), the snapshot reflects the state machine at the node's exact
+    /// `applied_index`, so compaction compacts through `applied_index` (which may advance
+    /// beyond `up_to_index`) rather than mislabeling a snapshot with an earlier index.
+    /// Stateless state machines (returning empty snapshot bytes, such as
+    /// [`NoopStateMachine`]) compact up to `min(up_to_index, applied_index, persisted_index)`.
     fn compact_up_to(&self, up_to_index: u64) -> Result<(), RaftError>;
     fn add_learner(&self, node_id: NodeId, addr: SocketAddr) -> Result<u64, RaftError>;
     fn promote_learner(&self, node_id: NodeId) -> Result<u64, RaftError>;
@@ -235,6 +253,10 @@ impl<S: StateMachine> RaftNode<S> {
         if config.node_id == 0 {
             return Err(RaftError::InvalidConfig("node_id must be >= 1".into()));
         }
+        config
+            .initial_config
+            .validate()
+            .map_err(|e| RaftError::InvalidConfig(e.to_string()))?;
 
         let BoundRaftNode {
             addr,
@@ -256,9 +278,7 @@ impl<S: StateMachine> RaftNode<S> {
                 )
             })?;
             let (wal, recovered) = RaftWal::open_and_recover(dir, config.durability)?;
-            if let Some(ref snap) = recovered.snapshot
-                && !snap.data.is_empty()
-            {
+            if let Some(ref snap) = recovered.snapshot {
                 state_machine
                     .restore_snapshot(&snap.data)
                     .map_err(RaftError::Snapshot)?;
@@ -319,6 +339,8 @@ impl<S: StateMachine> RaftNode<S> {
             conf_waiters: HashMap::new(),
             read_waiters: HashMap::new(),
             compact_waiters: Vec::new(),
+            deferred_compacts: Vec::new(),
+            fatal_error: None,
             role_bits: Arc::clone(&role_bits),
             leader_id: Arc::clone(&leader_id),
             current_term: Arc::clone(&current_term),
@@ -706,6 +728,11 @@ struct CompactWaiter {
     reply: mpsc::SyncSender<Result<(), RaftError>>,
 }
 
+struct DeferredCompact {
+    up_to_index: u64,
+    reply: mpsc::SyncSender<Result<(), RaftError>>,
+}
+
 struct QueuedPropose {
     payloads: Vec<Vec<u8>>,
     expected_term: Option<LeaderTerm>,
@@ -725,6 +752,8 @@ struct RaftActor<S: StateMachine> {
     conf_waiters: HashMap<u64, ConfWaiter>,
     read_waiters: HashMap<u64, mpsc::SyncSender<Result<u64, RaftError>>>,
     compact_waiters: Vec<CompactWaiter>,
+    deferred_compacts: Vec<DeferredCompact>,
+    fatal_error: Option<RaftError>,
 
     role_bits: Arc<AtomicU64>,
     leader_id: Arc<AtomicU64>,
@@ -743,8 +772,12 @@ impl<S: StateMachine> RaftActor<S> {
     }
 
     fn publish_status(&self) {
-        self.role_bits
-            .store(role_to_u64(self.core.role()), Ordering::Release);
+        let role = if self.stopped.load(Ordering::Acquire) {
+            Role::Follower
+        } else {
+            self.core.role()
+        };
+        self.role_bits.store(role_to_u64(role), Ordering::Release);
         self.leader_id
             .store(self.core.leader_id().unwrap_or(0), Ordering::Release);
         self.current_term
@@ -771,7 +804,7 @@ impl<S: StateMachine> RaftActor<S> {
         let mut shutdown = false;
         let mut hard_kill = false;
 
-        while !shutdown && !hard_kill {
+        while !shutdown && !hard_kill && self.fatal_error.is_none() {
             let now = self.now_ms();
             let deadline = self.core.next_deadline_ms();
             let wait = Duration::from_millis(deadline.saturating_sub(now));
@@ -831,11 +864,16 @@ impl<S: StateMachine> RaftActor<S> {
                     Ok(ack) => {
                         self.core.on_persisted(ack, now, &mut effects);
                         self.resolve_compact_waiters(ack.persist_id, Ok(()));
+                        self.try_run_deferred_compacts(&mut effects);
                     }
                     Err(err) => {
-                        self.fail_all_compact_waiters(err);
+                        self.fatal_error = Some(err);
+                        break;
                     }
                 }
+            }
+            if self.fatal_error.is_some() {
+                break;
             }
 
             // 2. Process inbound Raft RPCs.
@@ -843,18 +881,30 @@ impl<S: StateMachine> RaftActor<S> {
                 self.core.handle_rpc(rpc, now, &mut effects);
             }
             self.drain_effects(now, &mut effects);
+            if self.fatal_error.is_some() {
+                break;
+            }
 
-            // 3. Coalesce all pending client proposals into ONE RaftCore batch & ONE WAL group-commit!
+            // 3. Coalesce all pending client proposals into bounded RaftCore batches & WAL group-commits.
             if !queued_proposes.is_empty() {
                 let batch = std::mem::take(&mut queued_proposes);
                 self.handle_coalesced_proposals(batch, now, &mut effects);
                 self.drain_effects(now, &mut effects);
+                if self.fatal_error.is_some() {
+                    break;
+                }
             }
 
             // 4. Process other commands (ReadIndex, ConfChange, Compact, Replay, Queries).
             for cmd in other_cmds.drain(..) {
                 self.handle_other_cmd(cmd, now, &mut effects);
                 self.drain_effects(now, &mut effects);
+                if self.fatal_error.is_some() {
+                    break;
+                }
+            }
+            if self.fatal_error.is_some() {
+                break;
             }
 
             // 5. Advance timers.
@@ -864,9 +914,19 @@ impl<S: StateMachine> RaftActor<S> {
             self.publish_status();
         }
 
-        // Teardown.
-        self.fail_all_waiters(RaftError::NodeStopped);
-        if hard_kill {
+        // Teardown: fail any still-pending waiters (including queued proposals/cmds drained
+        // on the final loop iteration when halting on a fatal WAL/snapshot error).
+        let fatal = self.fatal_error.take();
+        let exit_err = fatal.clone().unwrap_or(RaftError::NodeStopped);
+        for p in queued_proposes.drain(..) {
+            let _ = p.reply.send(Err(exit_err.clone()));
+        }
+        for cmd in other_cmds.drain(..) {
+            fail_unprocessed_cmd(cmd, exit_err.clone());
+        }
+        self.fail_all_waiters(exit_err);
+
+        if hard_kill || fatal.is_some() {
             if let Some(mut w) = self.wal_writer.take() {
                 w.abort_immediate();
             }
@@ -898,6 +958,7 @@ impl<S: StateMachine> RaftActor<S> {
         let cur_term = self.core.current_term();
         let mut flat_payloads = Vec::new();
         let mut accepted: Vec<(usize, BatchReplyTx)> = Vec::with_capacity(proposals.len());
+        let mut chunk_bytes = 0usize;
 
         for p in proposals {
             if let Some(exp) = p.expected_term
@@ -914,14 +975,50 @@ impl<S: StateMachine> RaftActor<S> {
                 let _ = p.reply.send(Ok(Vec::new()));
                 continue;
             }
+            if let Some(bad) = p.payloads.iter().find(|pl| pl.len() > MAX_PROPOSAL_BYTES) {
+                let _ = p.reply.send(Err(RaftError::Wire(format!(
+                    "proposal payload {} bytes exceeds MAX_PROPOSAL_BYTES ({MAX_PROPOSAL_BYTES})",
+                    bad.len()
+                ))));
+                continue;
+            }
+            let req_bytes: usize = p
+                .payloads
+                .iter()
+                .map(|pl| 22usize.saturating_add(pl.len()))
+                .fold(0usize, usize::saturating_add);
+            if !flat_payloads.is_empty()
+                && chunk_bytes.saturating_add(req_bytes) > MAX_APPEND_ENTRIES_BYTES
+            {
+                let payloads_chunk = std::mem::take(&mut flat_payloads);
+                let accepted_chunk = std::mem::take(&mut accepted);
+                chunk_bytes = 0;
+                self.submit_coalesced_chunk(
+                    cur_term,
+                    payloads_chunk,
+                    accepted_chunk,
+                    now_ms,
+                    effects,
+                );
+            }
+            chunk_bytes = chunk_bytes.saturating_add(req_bytes);
             flat_payloads.extend(p.payloads);
             accepted.push((count, p.reply));
         }
 
-        if flat_payloads.is_empty() {
-            return;
+        if !flat_payloads.is_empty() {
+            self.submit_coalesced_chunk(cur_term, flat_payloads, accepted, now_ms, effects);
         }
+    }
 
+    fn submit_coalesced_chunk(
+        &mut self,
+        cur_term: LeaderTerm,
+        flat_payloads: Vec<Vec<u8>>,
+        accepted: Vec<(usize, BatchReplyTx)>,
+        now_ms: u64,
+        effects: &mut Vec<RaftEffect>,
+    ) {
         match self
             .core
             .propose_batch(flat_payloads, Some(cur_term), now_ms, effects)
@@ -969,67 +1066,7 @@ impl<S: StateMachine> RaftActor<S> {
                 let _ = reply.send(Ok(entries));
             }
             NodeCmd::CompactUpTo { up_to_index, reply } => {
-                let applied = self.core.applied_index();
-                let persisted = self.core.persisted_index();
-                let max_safe = applied.min(persisted);
-                if up_to_index <= self.core.snapshot_index()
-                    || max_safe <= self.core.snapshot_index()
-                {
-                    let _ = reply.send(Ok(()));
-                    return;
-                }
-                let snap_bytes = match self.sm.encode_snapshot() {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = reply.send(Err(RaftError::Snapshot(e)));
-                        return;
-                    }
-                };
-                // For stateful state machines (`!snap_bytes.is_empty()`), the encoded snapshot
-                // represents the state machine at exact `applied`, so compact up to `applied`
-                // (never mislabeling a snapshot at `applied` with an earlier index).
-                let target = if snap_bytes.is_empty() {
-                    up_to_index.min(max_safe)
-                } else {
-                    if applied > persisted {
-                        let _ = reply.send(Err(RaftError::Snapshot(
-                            "cannot compact before applied entries are durable on WAL".into(),
-                        )));
-                        return;
-                    }
-                    applied
-                };
-
-                let prev_effects_len = effects.len();
-                match self.core.compact(target, snap_bytes, effects) {
-                    Ok(false) => {
-                        let _ = reply.send(Ok(()));
-                    }
-                    Ok(true) => {
-                        // Find the emitted snapshot `persist_id` so we reply only once durable!
-                        let snap_persist_id =
-                            effects[prev_effects_len..]
-                                .iter()
-                                .rev()
-                                .find_map(|eff| match eff {
-                                    RaftEffect::Persist(req) if req.snapshot.is_some() => {
-                                        Some(req.persist_id)
-                                    }
-                                    _ => None,
-                                });
-                        if let Some(pid) = snap_persist_id {
-                            self.compact_waiters.push(CompactWaiter {
-                                persist_id: pid,
-                                reply,
-                            });
-                        } else {
-                            let _ = reply.send(Ok(()));
-                        }
-                    }
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                    }
-                }
+                self.execute_or_defer_compact(up_to_index, reply, effects);
             }
             NodeCmd::ConfChange { change, reply } => {
                 match self.core.propose_conf_change(change, now_ms, effects) {
@@ -1059,30 +1096,168 @@ impl<S: StateMachine> RaftActor<S> {
         }
     }
 
+    fn execute_or_defer_compact(
+        &mut self,
+        up_to_index: u64,
+        reply: mpsc::SyncSender<Result<(), RaftError>>,
+        effects: &mut Vec<RaftEffect>,
+    ) {
+        let applied = self.core.applied_index();
+        let persisted = self.core.persisted_index();
+        if up_to_index <= self.core.snapshot_index() {
+            let _ = reply.send(Ok(()));
+            return;
+        }
+        // Under async WAL durability (Fdatasync/WriteOnly), a leader can commit and
+        // apply entries via two followers slightly before its own local WAL sync
+        // completes (`applied > persisted`). Defer compaction until `on_persisted`
+        // catches up rather than spuriously failing!
+        if applied > persisted {
+            if self.wal_writer.is_some() {
+                self.deferred_compacts
+                    .push(DeferredCompact { up_to_index, reply });
+                return;
+            }
+            let _ = reply.send(Err(RaftError::Snapshot(format!(
+                "cannot compact before applied entries are durable (applied={applied}, persisted={persisted})"
+            ))));
+            return;
+        }
+        let max_safe = applied.min(persisted);
+        if max_safe <= self.core.snapshot_index() {
+            let _ = reply.send(Ok(()));
+            return;
+        }
+        let snap_bytes = match self.sm.encode_snapshot() {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = reply.send(Err(RaftError::Snapshot(e)));
+                return;
+            }
+        };
+        // For stateful state machines (`!snap_bytes.is_empty()`), the encoded snapshot
+        // represents the state machine at exact `applied`, so compact up to `applied`
+        // (never mislabeling a snapshot at `applied` with an earlier index).
+        let target = if snap_bytes.is_empty() {
+            up_to_index.min(max_safe)
+        } else {
+            applied
+        };
+
+        let prev_effects_len = effects.len();
+        match self.core.compact(target, snap_bytes, effects) {
+            Ok(false) => {
+                let _ = reply.send(Ok(()));
+            }
+            Ok(true) => {
+                // Find the emitted snapshot `persist_id` so we reply only once durable!
+                let snap_persist_id =
+                    effects[prev_effects_len..]
+                        .iter()
+                        .rev()
+                        .find_map(|eff| match eff {
+                            RaftEffect::Persist(req) if req.snapshot.is_some() => {
+                                Some(req.persist_id)
+                            }
+                            _ => None,
+                        });
+                if let Some(pid) = snap_persist_id {
+                    self.compact_waiters.push(CompactWaiter {
+                        persist_id: pid,
+                        reply,
+                    });
+                } else {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+            Err(err) => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+
+    fn try_run_deferred_compacts(&mut self, effects: &mut Vec<RaftEffect>) {
+        if self.deferred_compacts.is_empty()
+            || self.core.applied_index() > self.core.persisted_index()
+        {
+            return;
+        }
+        let pending = std::mem::take(&mut self.deferred_compacts);
+        for req in pending {
+            self.execute_or_defer_compact(req.up_to_index, req.reply, effects);
+        }
+    }
+
+    fn send_rpc_or_halt(&mut self, to: NodeId, rpc: &RaftRpc) -> bool {
+        match rpc.encode_frame() {
+            Ok(frame) => {
+                self.transport.send_frame(to, frame);
+                true
+            }
+            Err(err) => {
+                self.fatal_error = Some(RaftError::Wire(err.to_string()));
+                false
+            }
+        }
+    }
+
+    fn broadcast_rpc_or_halt(&mut self, targets: &[NodeId], rpc: &RaftRpc) -> bool {
+        match rpc.encode_frame() {
+            Ok(frame) => {
+                let shared = Arc::new(frame);
+                for &pid in targets {
+                    self.transport.send_shared_frame(pid, Arc::clone(&shared));
+                }
+                true
+            }
+            Err(err) => {
+                self.fatal_error = Some(RaftError::Wire(err.to_string()));
+                false
+            }
+        }
+    }
+
+    fn unregister_removed_peers(&mut self, committed_cfg: &ClusterConfig) {
+        let my_id = self.core.id();
+        let current_cfg = self.core.config();
+        let registered = self.transport.registered_peer_ids();
+        for pid in registered {
+            if pid != my_id
+                && !committed_cfg.is_voter(pid)
+                && !committed_cfg.is_learner(pid)
+                && !current_cfg.is_voter(pid)
+                && !current_cfg.is_learner(pid)
+            {
+                self.transport.unregister_peer(pid);
+            }
+        }
+    }
+
     fn drain_effects(&mut self, now_ms: u64, effects: &mut Vec<RaftEffect>) {
         let mut next_round = Vec::new();
-        while !effects.is_empty() {
+        while !effects.is_empty() && self.fatal_error.is_none() {
             let current = std::mem::take(effects);
             for eff in current {
                 match eff {
                     RaftEffect::SendRpc { to, rpc } => {
-                        if let Ok(frame) = rpc.encode_frame() {
-                            self.transport.send_frame(to, frame);
+                        if !self.send_rpc_or_halt(to, &rpc) {
+                            effects.clear();
+                            return;
                         }
                     }
                     RaftEffect::BroadcastRpc { targets, rpc } => {
-                        if let Ok(frame) = rpc.encode_frame() {
-                            let shared = Arc::new(frame);
-                            for pid in targets {
-                                self.transport.send_shared_frame(pid, Arc::clone(&shared));
-                            }
+                        if !self.broadcast_rpc_or_halt(&targets, &rpc) {
+                            effects.clear();
+                            return;
                         }
                     }
                     RaftEffect::Persist(req) => {
                         let pid = req.persist_id;
                         if let Some(writer) = &self.wal_writer {
                             if let Err(err) = writer.enqueue(req) {
-                                self.fail_all_compact_waiters(err);
+                                self.fatal_error = Some(err);
+                                effects.clear();
+                                return;
                             }
                         } else {
                             // InMemory durability: acknowledge immediately and flush any
@@ -1094,20 +1269,19 @@ impl<S: StateMachine> RaftActor<S> {
                                 &mut immediate,
                             );
                             self.resolve_compact_waiters(pid, Ok(()));
+                            self.try_run_deferred_compacts(&mut next_round);
                             for imm in immediate {
                                 match imm {
                                     RaftEffect::SendRpc { to, rpc } => {
-                                        if let Ok(frame) = rpc.encode_frame() {
-                                            self.transport.send_frame(to, frame);
+                                        if !self.send_rpc_or_halt(to, &rpc) {
+                                            effects.clear();
+                                            return;
                                         }
                                     }
                                     RaftEffect::BroadcastRpc { targets, rpc } => {
-                                        if let Ok(frame) = rpc.encode_frame() {
-                                            let shared = Arc::new(frame);
-                                            for peer in targets {
-                                                self.transport
-                                                    .send_shared_frame(peer, Arc::clone(&shared));
-                                            }
+                                        if !self.broadcast_rpc_or_halt(&targets, &rpc) {
+                                            effects.clear();
+                                            return;
                                         }
                                     }
                                     other => next_round.push(other),
@@ -1116,15 +1290,24 @@ impl<S: StateMachine> RaftActor<S> {
                         }
                     }
                     RaftEffect::InstallLocalSnapshot(snap) => {
-                        if !snap.data.is_empty() {
-                            let _ = self.sm.restore_snapshot(&snap.data);
+                        // Validate and restore the state machine BEFORE processing the
+                        // subsequent `Persist(snap)` effect so corrupt or wrong-shard
+                        // snapshots are NEVER persisted and NEVER ACKed with `success: true`.
+                        if let Err(e) = self.sm.restore_snapshot(&snap.data) {
+                            self.fatal_error = Some(RaftError::Snapshot(e));
+                            effects.clear();
+                            return;
                         }
+                        self.unregister_removed_peers(&snap.config);
                         self.fail_waiters_up_to(snap.last_included_index);
                     }
                     RaftEffect::ApplyCommitted {
                         up_to_index,
                         entries,
                     } => {
+                        let mut ready_batch_replies = Vec::new();
+                        let mut ready_conf_replies = Vec::new();
+
                         for entry in entries {
                             match entry.kind {
                                 EntryKind::Normal => {
@@ -1148,34 +1331,57 @@ impl<S: StateMachine> RaftActor<S> {
                                                     .iter_mut()
                                                     .filter_map(Option::take)
                                                     .collect();
-                                                let _ = tx.send(Ok(out));
+                                                ready_batch_replies.push((tx, Ok(out)));
                                             }
                                         } else if let Some(tx) = guard.reply.take() {
-                                            let _ = tx.send(Err(RaftError::NotLeader {
-                                                leader_hint: self.core.leader_id(),
-                                                current_term: self.core.current_term(),
-                                            }));
+                                            ready_batch_replies.push((
+                                                tx,
+                                                Err(RaftError::NotLeader {
+                                                    leader_hint: self.core.leader_id(),
+                                                    current_term: self.core.current_term(),
+                                                }),
+                                            ));
                                         }
                                     }
                                 }
-                                EntryKind::Noop => {}
+                                EntryKind::Noop => {
+                                    self.sm.on_leader_noop(entry.term);
+                                }
                                 EntryKind::ConfChange => {
+                                    if let Ok(committed_cfg) = ClusterConfig::decode(&entry.payload)
+                                    {
+                                        self.unregister_removed_peers(&committed_cfg);
+                                    }
                                     if let Some(w) = self.conf_waiters.remove(&entry.index) {
                                         if w.term == entry.term {
-                                            let _ = w.reply.send(Ok(entry.index));
+                                            ready_conf_replies.push((w.reply, Ok(entry.index)));
                                         } else {
-                                            let _ = w.reply.send(Err(RaftError::NotLeader {
-                                                leader_hint: self.core.leader_id(),
-                                                current_term: self.core.current_term(),
-                                            }));
+                                            ready_conf_replies.push((
+                                                w.reply,
+                                                Err(RaftError::NotLeader {
+                                                    leader_hint: self.core.leader_id(),
+                                                    current_term: self.core.current_term(),
+                                                }),
+                                            ));
                                         }
                                     }
                                 }
                             }
                         }
                         self.core.on_applied(up_to_index, &mut next_round);
+                        // Publish updated commit/applied/term atomics BEFORE waking any
+                        // client waiter so `last_index()` / `applied_index()` are immediately
+                        // consistent upon `propose()` / `conf_change()` return.
+                        self.publish_status();
+                        for (tx, res) in ready_batch_replies {
+                            let _ = tx.send(res);
+                        }
+                        for (tx, res) in ready_conf_replies {
+                            let _ = tx.send(res);
+                        }
                     }
                     RaftEffect::CompleteReadIndex { req_id, result } => {
+                        self.publish_status();
                         if let Some(tx) = self.read_waiters.remove(&req_id) {
                             let _ = tx.send(result);
                         }
@@ -1205,6 +1411,10 @@ impl<S: StateMachine> RaftActor<S> {
     }
 
     fn resolve_compact_waiters(&mut self, persist_id: u64, res: Result<(), RaftError>) {
+        if self.compact_waiters.is_empty() {
+            return;
+        }
+        self.publish_status();
         let mut remaining = Vec::new();
         for w in self.compact_waiters.drain(..) {
             if w.persist_id <= persist_id {
@@ -1219,6 +1429,9 @@ impl<S: StateMachine> RaftActor<S> {
     fn fail_all_compact_waiters(&mut self, err: RaftError) {
         for w in self.compact_waiters.drain(..) {
             let _ = w.reply.send(Err(err.clone()));
+        }
+        for d in self.deferred_compacts.drain(..) {
+            let _ = d.reply.send(Err(err.clone()));
         }
     }
 
@@ -1272,6 +1485,33 @@ impl<S: StateMachine> RaftActor<S> {
             let _ = tx.send(Err(err.clone()));
         }
         self.fail_all_compact_waiters(err);
+    }
+}
+
+fn fail_unprocessed_cmd<S: StateMachine>(cmd: NodeCmd<S>, err: RaftError) {
+    match cmd {
+        NodeCmd::ProposeBatch { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        NodeCmd::ReadIndex { reply } => {
+            let _ = reply.send(Err(err));
+        }
+        NodeCmd::ReplayFrom { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        NodeCmd::CompactUpTo { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        NodeCmd::ConfChange { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        NodeCmd::CheckLearnerCaughtUp { reply, .. } => {
+            let _ = reply.send(false);
+        }
+        NodeCmd::QueryState { .. }
+        | NodeCmd::GetMembership { .. }
+        | NodeCmd::Shutdown
+        | NodeCmd::Kill => {}
     }
 }
 

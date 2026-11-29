@@ -18,11 +18,16 @@ use rvisor_protocol::{
     PlacementRecord, RECORD_VERSION, ShardId, WorkerId,
 };
 
+use crate::error::LogError;
 use crate::log::{CompactionStats, ExitOutcome, JobEntry, LiveJobRoot, PlacementOutcome, ShardLog};
 use crate::raft::core::RaftError;
 use crate::raft::node::{BoundRaftNode, RaftConfig, RaftNode, ReplicatedLog, StateMachine};
 use crate::raft::wire::NodeId;
-use crate::util::FastBuildHasher;
+use crate::util::{FastBuildHasher, crc32_ieee};
+
+const SHARD_SM_SNAP_MAGIC: [u8; 4] = *b"RVSM";
+const SHARD_SM_SNAP_VERSION: u16 = 1;
+const SHARD_SM_SNAP_HEADER_LEN: usize = 16;
 
 const CMD_CREATE_BATCH: u8 = 1;
 const CMD_PLACEMENT: u8 = 2;
@@ -276,14 +281,138 @@ impl StateMachine for ShardStateMachine {
         }
     }
 
+    fn on_leader_noop(&mut self, term: LeaderTerm) {
+        self.sync_leader_term(term);
+    }
+
     fn encode_snapshot(&self) -> Result<Vec<u8>, String> {
-        self.log.encode_snapshot().map_err(|e| e.to_string())
+        let log_bytes = self.log.encode_snapshot().map_err(|e| e.to_string())?;
+        let log_len = u32::try_from(log_bytes.len())
+            .map_err(|_| "shard log snapshot exceeds u32::MAX".to_string())?;
+        let mut ports: Vec<(u64, u16)> = self
+            .control_ports
+            .iter()
+            .map(|(&seq, &port)| (seq, port))
+            .collect();
+        ports.sort_unstable_by_key(|&(seq, _)| seq);
+        let cp_count = u32::try_from(ports.len())
+            .map_err(|_| "control_ports count exceeds u32::MAX".to_string())?;
+
+        let payload_len = 4usize
+            .checked_add(log_bytes.len())
+            .and_then(|n| n.checked_add(4))
+            .and_then(|n| ports.len().checked_mul(10).and_then(|p| n.checked_add(p)))
+            .ok_or_else(|| "shard state machine snapshot size overflow".to_string())?;
+
+        let mut out = Vec::with_capacity(SHARD_SM_SNAP_HEADER_LEN + payload_len);
+        out.resize(SHARD_SM_SNAP_HEADER_LEN, 0);
+        out.extend_from_slice(&log_len.to_le_bytes());
+        out.extend_from_slice(&log_bytes);
+        out.extend_from_slice(&cp_count.to_le_bytes());
+        for (seq, port) in ports {
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.extend_from_slice(&port.to_le_bytes());
+        }
+
+        let crc = crc32_ieee(&out[SHARD_SM_SNAP_HEADER_LEN..]);
+        out[0..4].copy_from_slice(&SHARD_SM_SNAP_MAGIC);
+        out[4..6].copy_from_slice(&SHARD_SM_SNAP_VERSION.to_le_bytes());
+        // out[6..8] reserved zero
+        out[8..12].copy_from_slice(&crc.to_le_bytes());
+        // out[12..16] reserved zero
+        Ok(out)
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let restored = ShardLog::from_snapshot(bytes).map_err(|e| e.to_string())?;
+        if bytes.len() < SHARD_SM_SNAP_HEADER_LEN + 8 {
+            return Err(format!(
+                "truncated shard state machine snapshot: {} bytes",
+                bytes.len()
+            ));
+        }
+        if bytes[0..4] != SHARD_SM_SNAP_MAGIC {
+            return Err(format!(
+                "invalid shard state machine snapshot magic: {:?}",
+                &bytes[0..4]
+            ));
+        }
+        let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
+        if version != SHARD_SM_SNAP_VERSION {
+            return Err(format!(
+                "unsupported shard state machine snapshot version: {version}"
+            ));
+        }
+        if bytes[6..8] != [0, 0] || bytes[12..16] != [0, 0, 0, 0] {
+            return Err("non-zero reserved bytes in shard state machine snapshot header".into());
+        }
+        let expected_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let payload = &bytes[SHARD_SM_SNAP_HEADER_LEN..];
+        let actual_crc = crc32_ieee(payload);
+        if actual_crc != expected_crc {
+            return Err(format!(
+                "shard state machine snapshot CRC mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            ));
+        }
+
+        let log_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let log_end = 4usize
+            .checked_add(log_len)
+            .ok_or_else(|| "shard snapshot log_len overflow".to_string())?;
+        if log_end + 4 > payload.len() {
+            return Err("shard state machine snapshot log payload truncated".into());
+        }
+
+        let restored = ShardLog::from_snapshot(&payload[4..log_end]).map_err(|e| e.to_string())?;
+        if restored.shard_id() != self.log.shard_id() {
+            return Err(format!(
+                "shard snapshot shard_id mismatch: expected {}, got {}",
+                self.log.shard_id(),
+                restored.shard_id()
+            ));
+        }
+
+        let cp_count =
+            u32::from_le_bytes(payload[log_end..log_end + 4].try_into().unwrap()) as usize;
+        let cp_start = log_end + 4;
+        let cp_bytes_len = cp_count
+            .checked_mul(10)
+            .ok_or_else(|| "shard snapshot control_ports count overflow".to_string())?;
+        let cp_end = cp_start
+            .checked_add(cp_bytes_len)
+            .ok_or_else(|| "shard snapshot control_ports offset overflow".to_string())?;
+        if cp_end != payload.len() {
+            return Err(format!(
+                "shard state machine snapshot control_ports length mismatch: expected {cp_end}, got {}",
+                payload.len()
+            ));
+        }
+
+        let mut restored_ports =
+            HashMap::with_capacity_and_hasher(cp_count, FastBuildHasher::new());
+        let mut prev_seq: Option<u64> = None;
+        let (chunks, _) = payload[cp_start..cp_end].as_chunks::<10>();
+        for chunk in chunks {
+            let seq = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            let port = u16::from_le_bytes(chunk[8..10].try_into().unwrap());
+            if let Some(prev) = prev_seq
+                && seq <= prev
+            {
+                return Err(format!(
+                    "shard snapshot control_ports not strictly sorted/unique at seq {seq}"
+                ));
+            }
+            prev_seq = Some(seq);
+            let jid = JobId::new(restored.shard_id(), seq);
+            if restored.job(jid).is_none() {
+                return Err(format!(
+                    "shard snapshot control_port references unknown job {jid:?}"
+                ));
+            }
+            restored_ports.insert(seq, port);
+        }
+
         self.log = restored;
-        self.control_ports.clear();
+        self.control_ports = restored_ports;
         self.last_applied_raft_index = 0;
         Ok(())
     }
@@ -297,11 +426,18 @@ impl ShardStateMachine {
         let now_unix_ms = u64::from_le_bytes(body[0..8].try_into().unwrap());
         let count = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
         let records_buf = &body[12..];
-        if records_buf.len() != count * JobCreateRequest::WIRE_LEN {
+        let Some(expected_len) = count.checked_mul(JobCreateRequest::WIRE_LEN) else {
+            return encode_err_reply("create batch count overflow");
+        };
+        if records_buf.len() != expected_len {
             return encode_err_reply("create batch payload length mismatch");
         }
 
-        let mut out = Vec::with_capacity(17 + count * 11);
+        let reply_cap = count
+            .checked_mul(11)
+            .and_then(|n| 17usize.checked_add(n))
+            .unwrap_or(17);
+        let mut out = Vec::with_capacity(reply_cap);
         out.push(REPLY_OK);
         out.extend_from_slice(&0u32.to_le_bytes()); // created_count placeholder
         out.extend_from_slice(&0u32.to_le_bytes()); // deduped_count placeholder
@@ -429,17 +565,25 @@ impl ShardStateMachine {
         let egress_block = u64::from_le_bytes(body[30..38].try_into().unwrap());
         let control_port = u16::from_le_bytes(body[38..40].try_into().unwrap());
 
-        let network_id = self
-            .log
-            .open_move_intent(job_id)
-            .map_or(0, |intent| intent.network_id);
+        if job_id.shard != self.log.shard_id() {
+            return encode_err_reply(
+                &LogError::WrongShard {
+                    expected: self.log.shard_id(),
+                    got: job_id.shard,
+                }
+                .to_string(),
+            );
+        }
+        let Some(intent) = self.log.open_move_intent(job_id) else {
+            return encode_err_reply(&LogError::NoOpenMoveIntent(job_id).to_string());
+        };
         let committed = PlacementRecord {
             record_version: RECORD_VERSION,
             kind: PlacementKind::Assigned,
             job_id,
             worker_id: target_worker_id,
             epoch,
-            network_id,
+            network_id: intent.network_id,
             egress_block,
             attempt,
         };
@@ -733,11 +877,22 @@ impl ReplicatedShardLog {
             .wait_learner_caught_up(learner_id, target_index, timeout)
     }
 
+    /// Look up the replicated control port recorded on `MoveCommit` for `job_id` locally.
+    pub fn control_port(&self, job_id: JobId) -> Result<Option<u16>, RaftError> {
+        self.node.query_state(move |sm| sm.control_port(job_id))
+    }
+
+    /// Linearizable lookup of the replicated control port recorded on `MoveCommit` for `job_id`.
+    pub fn read_control_port(&self, job_id: JobId) -> Result<Option<u16>, RaftError> {
+        self.node
+            .linearizable_query(move |sm| sm.control_port(job_id))
+    }
+
     /// Materialize a local consistent [`ShardLog`] snapshot of this replica's applied state.
     pub fn snapshot_state(&self) -> Result<ShardLog, RaftError> {
         let bytes = self
             .node
-            .query_state(|sm| sm.encode_snapshot())?
+            .query_state(|sm| sm.shard_log().encode_snapshot().map_err(|e| e.to_string()))?
             .map_err(RaftError::Snapshot)?;
         ShardLog::from_snapshot(&bytes).map_err(|e| RaftError::Snapshot(e.to_string()))
     }
@@ -936,4 +1091,153 @@ fn decode_compact_reply(resp: &[u8]) -> Result<CompactionStats, RaftError> {
         job_count: u64::from_le_bytes(body[16..24].try_into().unwrap()) as usize,
         snapshot_log_index: u64::from_le_bytes(body[24..32].try_into().unwrap()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_protocol::{
+        AffinityHint, BlobTag, CreateFlags, CreateMode, JobKind, JobTier, PreemptionOutcome,
+    };
+
+    fn make_req(shard: ShardId, seq: u64) -> JobCreateRequest {
+        let mut request_id = [0u8; 16];
+        request_id[0..2].copy_from_slice(&shard.to_le_bytes());
+        request_id[2..10].copy_from_slice(&seq.to_le_bytes());
+        JobCreateRequest {
+            record_version: RECORD_VERSION,
+            blob_tag: BlobTag(0),
+            kind: JobKind::Sandbox,
+            shape_class: 1,
+            tenant_id: 1,
+            request_id,
+            manifest_digest: [0u8; 32],
+            spec_digest: [0u8; 32],
+            cpu_millis: 1000,
+            memory_mib: 512,
+            deadline_unix_ms: 1_000_000,
+            flags: CreateFlags::new(
+                CreateMode::Create,
+                JobTier::OnDemand,
+                PreemptionOutcome::Move,
+                false,
+            ),
+            policy_id: 1,
+            affinity_hint: AffinityHint::default(),
+            job_id: JobId::ZERO,
+        }
+    }
+
+    #[test]
+    fn shard_sm_preserves_control_ports_rejects_wrong_shard_and_validates_move_commit() {
+        let mut sm = ShardStateMachine::new(7);
+        let create_cmd = ShardCommand::CreateBatch {
+            now_unix_ms: 1000,
+            requests: vec![make_req(7, 1)],
+        }
+        .encode()
+        .unwrap();
+        let resp = sm.apply(1, LeaderTerm(1), &create_cmd);
+        let outcome = decode_create_batch_reply(1, LeaderTerm(1), &resp).unwrap();
+        assert_eq!(outcome.created_count, 1);
+
+        let job = JobId::new(7, 1);
+        let place_cmd = ShardCommand::Placement(PlacementRecord::assigned(
+            job,
+            10,
+            Attempt(1),
+            PlacementEpoch(1),
+            42,
+            100,
+        ))
+        .encode()
+        .unwrap();
+        decode_placement_reply(&sm.apply(2, LeaderTerm(1), &place_cmd)).unwrap();
+
+        // MoveCommit without an open MoveIntent MUST fail with NoOpenMoveIntent.
+        let bad_commit = ShardCommand::MoveCommit {
+            job_id: job,
+            target_worker_id: 20,
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(2),
+            egress_block: 200,
+            control_port: 9090,
+        }
+        .encode()
+        .unwrap();
+        let err = decode_placement_reply(&sm.apply(3, LeaderTerm(1), &bad_commit))
+            .expect_err("move_commit without open intent must fail");
+        assert!(
+            matches!(err, RaftError::StateMachine(ref s) if s.contains("no open move intent")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(sm.control_port(job), None);
+
+        // Open MoveIntent -> leader takeover Noop in term 2 MUST abort open MoveIntent!
+        let begin_cmd = ShardCommand::MoveBegin {
+            job_id: job,
+            source_worker_id: 10,
+            target_worker_id: 20,
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(2),
+        }
+        .encode()
+        .unwrap();
+        decode_placement_reply(&sm.apply(4, LeaderTerm(1), &begin_cmd)).unwrap();
+        assert!(sm.shard_log().open_move_intent(job).is_some());
+
+        sm.on_leader_noop(LeaderTerm(2));
+        assert_eq!(sm.shard_log().leader_term(), LeaderTerm(2));
+        assert!(
+            sm.shard_log().open_move_intent(job).is_none(),
+            "on_leader_noop must abort stale open MoveIntent on leader takeover"
+        );
+
+        // Now begin & commit move cleanly in term 2 -> control_port must survive snapshot!
+        let begin2 = ShardCommand::MoveBegin {
+            job_id: job,
+            source_worker_id: 10,
+            target_worker_id: 30,
+            attempt: Attempt(3),
+            epoch: PlacementEpoch(3),
+        }
+        .encode()
+        .unwrap();
+        decode_placement_reply(&sm.apply(5, LeaderTerm(2), &begin2)).unwrap();
+
+        let commit2 = ShardCommand::MoveCommit {
+            job_id: job,
+            target_worker_id: 30,
+            attempt: Attempt(3),
+            epoch: PlacementEpoch(3),
+            egress_block: 300,
+            control_port: 8443,
+        }
+        .encode()
+        .unwrap();
+        decode_placement_reply(&sm.apply(6, LeaderTerm(2), &commit2)).unwrap();
+        assert_eq!(sm.control_port(job), Some(8443));
+
+        let snap = sm.encode_snapshot().expect("encode snap");
+
+        // Restoring into same shard preserves control_ports.
+        let mut sm_same = ShardStateMachine::new(7);
+        sm_same.restore_snapshot(&snap).expect("restore same shard");
+        assert_eq!(sm_same.control_port(job), Some(8443));
+        assert_eq!(sm_same.shard_log().placement(job).unwrap().worker_id, 30);
+
+        // Restoring into a DIFFERENT shard MUST fail with shard_id mismatch.
+        let mut sm_other = ShardStateMachine::new(9);
+        let mismatch = sm_other
+            .restore_snapshot(&snap)
+            .expect_err("must reject wrong shard_id");
+        assert!(mismatch.contains("shard_id mismatch"), "got: {mismatch}");
+
+        // Overflowing create batch count must return error without panicking.
+        let mut bad_create = vec![CMD_CREATE_BATCH];
+        bad_create.extend_from_slice(&1000u64.to_le_bytes());
+        bad_create.extend_from_slice(&u32::MAX.to_le_bytes());
+        let resp = sm.apply(7, LeaderTerm(2), &bad_create);
+        assert!(decode_create_batch_reply(7, LeaderTerm(2), &resp).is_err());
+    }
 }

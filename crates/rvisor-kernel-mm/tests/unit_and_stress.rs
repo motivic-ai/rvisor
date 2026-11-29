@@ -50,6 +50,9 @@ fn generic_x86_64_layout_and_custom_trampoline_offset() {
         cpu_feature_masking: false,
         native_dirty_tracking: false,
         precise_fault_access: true,
+        device_mapping: false,
+        vcpu_thread_movable: true,
+        fp_state: rvisor_kernel_arch::x86_64::DEFAULT_FP_LAYOUT,
     };
 
     let pool = Arc::new(ExtentPool::new());
@@ -237,7 +240,7 @@ fn mprotect_cow_never_grants_write_on_shared_extent_and_prot_none_unmaps_cleanly
     )
     .unwrap();
     assert_eq!(mm.installed_prot(as_h, base).unwrap(), Some(Prot::READ));
-    assert_eq!(pspace.lookup_page(base).unwrap().prot, Prot::READ);
+    assert_eq!(platform.lookup_page(pspace, base).unwrap().prot, Prot::READ);
 
     // Subsequent Access::UNKNOWN fault infers write, breaks CoW, and upgrades to RW!
     let r2 = mm.handle_fault(as_h, base, Access::UNKNOWN).unwrap();
@@ -256,7 +259,7 @@ fn mprotect_cow_never_grants_write_on_shared_extent_and_prot_none_unmaps_cleanly
     mm.mprotect_abi(&thread, as_h, base, PAGE_U64, PROT_NONE)
         .unwrap();
     assert_eq!(mm.installed_prot(as_h, base).unwrap(), Some(Prot::NONE));
-    assert_eq!(pspace.lookup_page(base).unwrap().prot, Prot::NONE);
+    assert_eq!(platform.lookup_page(pspace, base).unwrap().prot, Prot::NONE);
     assert_eq!(
         mm.handle_fault(as_h, base, Access::UNKNOWN),
         Err(FaultError::access_error(base))
@@ -280,7 +283,7 @@ fn mprotect_cow_never_grants_write_on_shared_extent_and_prot_none_unmaps_cleanly
             .any(|e| e.kind == PlatformOpKind::Unmap && e.range.start == base),
         "munmap on PROT_NONE installed page MUST invoke Platform::unmap"
     );
-    assert_eq!(pspace.lookup_page(base), None);
+    assert_eq!(platform.lookup_page(pspace, base), None);
 
     // 3. mprotect across an unmapped hole returns NotMapped atomically without mutating page 1.
     assert_eq!(
@@ -868,16 +871,16 @@ fn zero_leaked_host_regions_after_drop_and_teardown() {
         // Fork and intentionally leave as2 un-destroyed to verify MmManager::drop cleans it up!
         let as2 = mm.fork_cow(&thread, as1).unwrap();
         let pspace2 = mm.platform_space(as2).unwrap();
-        let mut vcpu = platform
+        let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(0),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .unwrap();
-        vcpu.push_op(GuestOp::WriteU64(va, 0x2222));
+        platform.push_op(vcpu, GuestOp::WriteU64(va, 0x2222));
         let mut regs = Regs::default();
         assert_eq!(
-            platform.run(&mut vcpu, &pspace2, &mut regs).unwrap(),
+            platform.run(vcpu, pspace2, &mut regs).unwrap(),
             Exit::Fault {
                 addr: va,
                 access: Access::UNKNOWN
@@ -886,7 +889,7 @@ fn zero_leaked_host_regions_after_drop_and_teardown() {
         mm.handle_fault(as2, va, Access::UNKNOWN).unwrap();
         mm.handle_fault(as2, va, Access::UNKNOWN).unwrap();
         assert_eq!(
-            platform.run(&mut vcpu, &pspace2, &mut regs).unwrap(),
+            platform.run(vcpu, pspace2, &mut regs).unwrap(),
             Exit::Syscall
         );
 
@@ -937,7 +940,7 @@ fn cow_break_on_prot_none_installed_shared_page_unmaps_stale_backing() {
     mm.copy_out(as_h, va, &0xAAAA_BBBB_CCCC_DDDDu64.to_le_bytes())
         .unwrap();
     assert_eq!(mm.installed_prot(as_h, va).unwrap(), None);
-    assert!(pspace.lookup_page(va).is_none());
+    assert!(platform.lookup_page(pspace, va).is_none());
 
     // Original shared extent is untouched; remapping READ|WRITE and reading returns the new bytes!
     assert_eq!(

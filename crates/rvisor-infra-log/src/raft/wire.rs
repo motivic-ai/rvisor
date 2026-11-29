@@ -25,6 +25,23 @@ pub const RAFT_WIRE_VERSION: u16 = 1;
 /// Maximum permitted Raft frame payload length (32 MiB).
 pub const MAX_RAFT_FRAME_PAYLOAD: u32 = 32 * 1024 * 1024;
 
+/// Maximum permitted byte length for a single proposed log entry payload (16 MiB).
+///
+/// Leaves ample headroom below [`MAX_RAFT_FRAME_PAYLOAD`] for RPC headers and framing.
+pub const MAX_PROPOSAL_BYTES: usize = (MAX_RAFT_FRAME_PAYLOAD as usize) / 2;
+
+/// Soft payload byte budget for batching entries into a single `AppendEntries` RPC (4 MiB).
+///
+/// Always allows at least one entry (up to [`MAX_PROPOSAL_BYTES`]) so a large
+/// single entry still replicates cleanly without exceeding [`MAX_RAFT_FRAME_PAYLOAD`].
+pub const MAX_APPEND_ENTRIES_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum permitted state-machine snapshot payload length (31.75 MiB).
+///
+/// Reserves 256 KiB below [`MAX_RAFT_FRAME_PAYLOAD`] for the `InstallSnapshot`
+/// RPC header and serialized [`ClusterConfig`].
+pub const MAX_SNAPSHOT_BYTES: usize = (MAX_RAFT_FRAME_PAYLOAD as usize) - 256 * 1024;
+
 /// Fixed 12-byte Raft frame header length:
 /// `magic[4] + version[2] + msg_type[2] + payload_len[4]`.
 pub const RAFT_FRAME_HEADER_LEN: usize = 12;
@@ -135,22 +152,73 @@ pub struct ClusterConfig {
 }
 
 impl ClusterConfig {
-    /// Construct a fresh voter-only configuration from `(node_id, addr)` pairs.
+    /// Construct a validated voter-only configuration from `(node_id, addr)` pairs.
+    ///
+    /// # Panics
+    /// Panics if `nodes` is empty, contains `node_id == 0`, or contains duplicate `node_id`s.
+    /// Use [`Self::try_voters_only`] for untrusted or fallible inputs.
     pub fn voters_only(nodes: Vec<(NodeId, SocketAddr)>) -> Self {
+        Self::try_voters_only(nodes).expect("invalid ClusterConfig::voters_only input")
+    }
+
+    /// Fallibly construct a validated voter-only configuration from `(node_id, addr)` pairs.
+    pub fn try_voters_only(nodes: Vec<(NodeId, SocketAddr)>) -> Result<Self, WireError> {
         let mut voters = Vec::with_capacity(nodes.len());
         let mut addrs = Vec::with_capacity(nodes.len());
         for (id, addr) in nodes {
-            if !voters.contains(&id) {
-                voters.push(id);
+            if id == 0 {
+                return Err(WireError::InvalidField("cluster_config.zero_node_id"));
             }
-            addrs.retain(|&(existing, _)| existing != id);
+            if voters.contains(&id) {
+                return Err(WireError::InvalidField("cluster_config.duplicate_voter"));
+            }
+            voters.push(id);
             addrs.push((id, addr));
         }
-        Self {
+        let cfg = Self {
             voters,
             learners: Vec::new(),
             addrs,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate structural invariants of this membership configuration:
+    /// - `voters` is non-empty
+    /// - every voter, learner, and address entry has `node_id != 0`
+    /// - no duplicate voter IDs, no duplicate learner IDs, and no voter/learner overlap
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.voters.is_empty() {
+            return Err(WireError::InvalidField("cluster_config.voters_empty"));
         }
+        for (i, &id) in self.voters.iter().enumerate() {
+            if id == 0 {
+                return Err(WireError::InvalidField("cluster_config.zero_node_id"));
+            }
+            if self.voters[..i].contains(&id) {
+                return Err(WireError::InvalidField("cluster_config.duplicate_voter"));
+            }
+        }
+        for (i, &id) in self.learners.iter().enumerate() {
+            if id == 0 {
+                return Err(WireError::InvalidField("cluster_config.zero_node_id"));
+            }
+            if self.learners[..i].contains(&id) {
+                return Err(WireError::InvalidField("cluster_config.duplicate_learner"));
+            }
+            if self.voters.contains(&id) {
+                return Err(WireError::InvalidField(
+                    "cluster_config.voter_learner_overlap",
+                ));
+            }
+        }
+        for &(id, _) in &self.addrs {
+            if id == 0 {
+                return Err(WireError::InvalidField("cluster_config.zero_node_id"));
+            }
+        }
+        Ok(())
     }
 
     /// Quorum size required for election and commit in the current voting set.
@@ -225,6 +293,7 @@ impl ClusterConfig {
                     return Err("cannot remove the last remaining voter".into());
                 }
                 next.voters.retain(|&x| x != node_id);
+                next.addrs.retain(|&(nid, _)| nid != node_id);
             }
         }
         Ok(next)
@@ -320,11 +389,13 @@ impl ClusterConfig {
             let port = cur.read_u16()?;
             addrs.push((id, SocketAddr::new(ip, port)));
         }
-        Ok(Self {
+        let cfg = Self {
             voters,
             learners,
             addrs,
-        })
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 }
 
@@ -1060,5 +1131,70 @@ mod tests {
             entries,
         };
         assert_eq!(fast, std_msg.encode_frame().unwrap());
+    }
+
+    #[test]
+    fn cluster_config_validation_rejects_invalid_inputs_and_remove_prunes_addrs() {
+        let addr1: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:9002".parse().unwrap();
+
+        assert!(ClusterConfig::try_voters_only(vec![]).is_err());
+        assert!(ClusterConfig::try_voters_only(vec![(0, addr1)]).is_err());
+        assert!(ClusterConfig::try_voters_only(vec![(1, addr1), (1, addr2)]).is_err());
+
+        // Wire decode must reject empty voters, zero IDs, duplicate voters/learners, and overlap.
+        let invalid_cfgs = [
+            ClusterConfig {
+                voters: vec![],
+                learners: vec![],
+                addrs: vec![],
+            },
+            ClusterConfig {
+                voters: vec![0, 1],
+                learners: vec![],
+                addrs: vec![(1, addr1)],
+            },
+            ClusterConfig {
+                voters: vec![1, 1],
+                learners: vec![],
+                addrs: vec![(1, addr1)],
+            },
+            ClusterConfig {
+                voters: vec![1],
+                learners: vec![0],
+                addrs: vec![(1, addr1)],
+            },
+            ClusterConfig {
+                voters: vec![1],
+                learners: vec![2, 2],
+                addrs: vec![(1, addr1), (2, addr2)],
+            },
+            ClusterConfig {
+                voters: vec![1],
+                learners: vec![1],
+                addrs: vec![(1, addr1)],
+            },
+            ClusterConfig {
+                voters: vec![1],
+                learners: vec![],
+                addrs: vec![(0, addr1)],
+            },
+        ];
+        for bad in invalid_cfgs {
+            let encoded = bad.encode();
+            assert!(
+                ClusterConfig::decode(&encoded).is_err(),
+                "must reject invalid ClusterConfig: {bad:?}"
+            );
+        }
+
+        // RemoveVoter must prune the removed voter from both voters and addrs.
+        let cfg = ClusterConfig::voters_only(vec![(1, addr1), (2, addr2)]);
+        let after = cfg
+            .apply_change(&ConfChange::RemoveVoter { node_id: 2 })
+            .expect("remove voter 2");
+        assert_eq!(after.voters, vec![1]);
+        assert!(after.addr_of(2).is_none());
+        assert_eq!(after.addr_of(1), Some(addr1));
     }
 }

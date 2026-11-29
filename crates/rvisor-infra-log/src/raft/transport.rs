@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -22,13 +22,74 @@ const PEER_OUTBOUND_QUEUE_CAP: usize = 256;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_COALESCED_FRAMES: usize = 16;
+const COALESCED_INIT_CAP: usize = 256 * 1024;
+/// Reclaim oversized coalescing buffers (e.g. after large `InstallSnapshot` frames)
+/// without thrashing allocations during normal batched `AppendEntries` bursts.
+const COALESCED_SHRINK_THRESHOLD: usize = 8 * 1024 * 1024;
+
+type ActiveStreamMap = Arc<Mutex<HashMap<u64, TcpStream>>>;
+
+/// RAII guard that keeps a cloned handle of an active [`TcpStream`] registered
+/// in [`ActiveStreamMap`] for immediate shutdown/partition teardown, and removes
+/// the entry on drop so closed sockets never leak file descriptors.
+struct ActiveStreamGuard {
+    id: u64,
+    streams: ActiveStreamMap,
+}
+
+impl ActiveStreamGuard {
+    fn register(
+        stream: &TcpStream,
+        streams: &ActiveStreamMap,
+        next_id: &AtomicU64,
+    ) -> Option<Self> {
+        let cloned = stream.try_clone().ok()?;
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = streams.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(id, cloned);
+        Some(Self {
+            id,
+            streams: Arc::clone(streams),
+        })
+    }
+
+    fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.id);
+    }
+}
+
+fn reap_finished_readers(readers: &Mutex<Vec<JoinHandle<()>>>) {
+    let mut finished = Vec::new();
+    {
+        let mut guard = readers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < guard.len() {
+            if guard[i].is_finished() {
+                finished.push(guard.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    for h in finished {
+        let _ = h.join();
+    }
+}
 
 /// Handle to a Raft node's TCP transport layer.
 pub struct TcpTransport {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     partitioned: Arc<AtomicBool>,
-    active_streams: Arc<Mutex<Vec<TcpStream>>>,
+    active_streams: ActiveStreamMap,
+    next_stream_id: Arc<AtomicU64>,
     peers: HashMap<NodeId, PeerSender>,
     accept_thread: Option<JoinHandle<()>>,
     reader_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -36,6 +97,8 @@ pub struct TcpTransport {
 
 struct PeerSender {
     addr: SocketAddr,
+    peer_stop: Arc<AtomicBool>,
+    current_stream_id: Arc<AtomicU64>,
     tx: Option<mpsc::SyncSender<Arc<Vec<u8>>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -51,17 +114,20 @@ impl TcpTransport {
         let local_addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let partitioned = Arc::new(AtomicBool::new(false));
-        let active_streams: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let next_stream_id = Arc::new(AtomicU64::new(1));
         let reader_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
         let callback = Arc::new(on_msg);
 
         let stop_bg = Arc::clone(&stop);
         let part_bg = Arc::clone(&partitioned);
         let streams_bg = Arc::clone(&active_streams);
+        let next_id_bg = Arc::clone(&next_stream_id);
         let readers_bg = Arc::clone(&reader_threads);
 
         let accept_thread = thread::spawn(move || {
             for incoming in listener.incoming() {
+                reap_finished_readers(&readers_bg);
                 if stop_bg.load(Ordering::Acquire) {
                     break;
                 }
@@ -76,14 +142,17 @@ impl TcpTransport {
                     continue;
                 }
                 let _ = stream.set_nodelay(true);
-                if let Ok(cloned) = stream.try_clone() {
-                    let mut guard = streams_bg.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.push(cloned);
+                let stream_guard = ActiveStreamGuard::register(&stream, &streams_bg, &next_id_bg);
+                if stop_bg.load(Ordering::Acquire) || part_bg.load(Ordering::Acquire) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    drop(stream_guard);
+                    continue;
                 }
                 let cb = Arc::clone(&callback);
                 let stop_r = Arc::clone(&stop_bg);
                 let part_r = Arc::clone(&part_bg);
                 let h = thread::spawn(move || {
+                    let _guard = stream_guard;
                     read_loop(stream, cb, stop_r, part_r);
                 });
                 let mut guard = readers_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -96,6 +165,7 @@ impl TcpTransport {
             stop,
             partitioned,
             active_streams,
+            next_stream_id,
             peers: HashMap::new(),
             accept_thread: Some(accept_thread),
             reader_threads,
@@ -106,7 +176,7 @@ impl TcpTransport {
         self.local_addr
     }
 
-    /// Return a shared handle to the partition flag + active socket list so the
+    /// Return a shared handle to the partition flag + active socket map so the
     /// owning `RaftNode` can simulate network isolation without blocking the actor.
     pub fn partition_handle(&self) -> PartitionControl {
         PartitionControl {
@@ -115,34 +185,74 @@ impl TcpTransport {
         }
     }
 
+    /// Return the currently registered peer IDs.
+    pub fn registered_peer_ids(&self) -> Vec<NodeId> {
+        self.peers.keys().copied().collect()
+    }
+
     /// Ensure an outbound writer thread exists for `(peer_id, addr)`.
     pub fn register_peer(&mut self, peer_id: NodeId, addr: SocketAddr) {
+        reap_finished_readers(&self.reader_threads);
         if let Some(existing) = self.peers.get(&peer_id)
             && existing.addr == addr
         {
             return;
         }
-        if let Some(mut old) = self.peers.remove(&peer_id) {
-            old.tx.take();
-            if let Some(h) = old.thread.take() {
-                let _ = h.join();
-            }
-        }
+        self.unregister_peer(peer_id);
+
         let (tx, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(PEER_OUTBOUND_QUEUE_CAP);
         let stop = Arc::clone(&self.stop);
+        let peer_stop = Arc::new(AtomicBool::new(false));
+        let peer_stop_bg = Arc::clone(&peer_stop);
+        let current_stream_id = Arc::new(AtomicU64::new(0));
+        let current_stream_id_bg = Arc::clone(&current_stream_id);
         let partitioned = Arc::clone(&self.partitioned);
         let streams = Arc::clone(&self.active_streams);
+        let next_stream_id = Arc::clone(&self.next_stream_id);
         let handle = thread::spawn(move || {
-            write_loop(addr, rx, stop, partitioned, streams);
+            write_loop(
+                addr,
+                rx,
+                stop,
+                peer_stop_bg,
+                partitioned,
+                streams,
+                next_stream_id,
+                current_stream_id_bg,
+            );
         });
         self.peers.insert(
             peer_id,
             PeerSender {
                 addr,
+                peer_stop,
+                current_stream_id,
                 tx: Some(tx),
                 thread: Some(handle),
             },
         );
+    }
+
+    /// Stop and remove the outbound writer thread and socket for `peer_id`.
+    pub fn unregister_peer(&mut self, peer_id: NodeId) {
+        reap_finished_readers(&self.reader_threads);
+        if let Some(mut old) = self.peers.remove(&peer_id) {
+            old.peer_stop.store(true, Ordering::Release);
+            old.tx.take();
+            let sid = old.current_stream_id.load(Ordering::Acquire);
+            if sid != 0 {
+                let mut guard = self
+                    .active_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(s) = guard.remove(&sid) {
+                    let _ = s.shutdown(Shutdown::Both);
+                }
+            }
+            if let Some(h) = old.thread.take() {
+                let _ = h.join();
+            }
+        }
     }
 
     /// Enqueue an encoded frame to `peer_id` without ever blocking the caller.
@@ -169,6 +279,7 @@ impl TcpTransport {
         // Close all outbound channel senders first so writer threads unblock on `recv()`.
         let mut peer_handles = Vec::with_capacity(self.peers.len());
         for (_, mut peer) in self.peers.drain() {
+            peer.peer_stop.store(true, Ordering::Release);
             peer.tx.take();
             if let Some(h) = peer.thread.take() {
                 peer_handles.push(h);
@@ -181,7 +292,7 @@ impl TcpTransport {
                 .active_streams
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for s in guard.drain(..) {
+            for (_, s) in guard.drain() {
                 let _ = s.shutdown(Shutdown::Both);
             }
         }
@@ -219,7 +330,7 @@ impl Drop for TcpTransport {
 #[derive(Clone)]
 pub struct PartitionControl {
     partitioned: Arc<AtomicBool>,
-    active_streams: Arc<Mutex<Vec<TcpStream>>>,
+    active_streams: ActiveStreamMap,
 }
 
 impl PartitionControl {
@@ -230,7 +341,7 @@ impl PartitionControl {
                 .active_streams
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for s in guard.drain(..) {
+            for (_, s) in guard.drain() {
                 let _ = s.shutdown(Shutdown::Both);
             }
         }
@@ -276,26 +387,32 @@ fn read_loop<F>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_loop(
     addr: SocketAddr,
     rx: mpsc::Receiver<Arc<Vec<u8>>>,
     stop: Arc<AtomicBool>,
+    peer_stop: Arc<AtomicBool>,
     partitioned: Arc<AtomicBool>,
-    active_streams: Arc<Mutex<Vec<TcpStream>>>,
+    active_streams: ActiveStreamMap,
+    next_stream_id: Arc<AtomicU64>,
+    current_stream_id: Arc<AtomicU64>,
 ) {
-    let mut stream: Option<TcpStream> = None;
-    let mut coalesced = Vec::with_capacity(256 * 1024);
+    let mut stream: Option<(TcpStream, Option<ActiveStreamGuard>)> = None;
+    let mut coalesced = Vec::with_capacity(COALESCED_INIT_CAP);
 
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && !peer_stop.load(Ordering::Acquire) {
         let Ok(first) = rx.recv() else {
             break;
         };
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || peer_stop.load(Ordering::Acquire) {
             break;
         }
         if partitioned.load(Ordering::Acquire) {
-            if let Some(s) = stream.take() {
+            if let Some((s, guard)) = stream.take() {
+                current_stream_id.store(0, Ordering::Release);
                 let _ = s.shutdown(Shutdown::Both);
+                drop(guard);
             }
             // Drain queued frames while partitioned so reconnect starts fresh.
             while rx.try_recv().is_ok() {}
@@ -310,40 +427,144 @@ fn write_loop(
             }
         }
 
-        if stream.is_none() {
-            if let Ok(s) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-                let _ = s.set_nodelay(true);
-                let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
-                if let Ok(cloned) = s.try_clone() {
-                    let mut guard = active_streams.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.push(cloned);
+        let mut attempted_connect = false;
+        loop {
+            if stream.is_none() {
+                if attempted_connect
+                    || stop.load(Ordering::Acquire)
+                    || peer_stop.load(Ordering::Acquire)
+                    || partitioned.load(Ordering::Acquire)
+                {
+                    break;
                 }
-                stream = Some(s);
-            } else {
-                // Peer unreachable or still binding; drop this frame without stalling.
-                continue;
+                attempted_connect = true;
+                if let Ok(s) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                    let _ = s.set_nodelay(true);
+                    let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
+                    let guard = ActiveStreamGuard::register(&s, &active_streams, &next_stream_id);
+                    let sid = guard.as_ref().map_or(0, ActiveStreamGuard::id);
+                    current_stream_id.store(sid, Ordering::Release);
+                    if stop.load(Ordering::Acquire)
+                        || peer_stop.load(Ordering::Acquire)
+                        || partitioned.load(Ordering::Acquire)
+                    {
+                        current_stream_id.store(0, Ordering::Release);
+                        let _ = s.shutdown(Shutdown::Both);
+                        drop(guard);
+                        break;
+                    }
+                    stream = Some((s, guard));
+                } else {
+                    // Peer unreachable or still binding; drop this frame without stalling.
+                    break;
+                }
             }
-        }
 
-        if let Some(s) = stream.as_mut() {
-            let write_res = if extra.is_empty() {
-                s.write_all(&first)
-            } else {
-                coalesced.clear();
-                coalesced.extend_from_slice(&first);
-                for f in &extra {
-                    coalesced.extend_from_slice(f);
+            if let Some((s, _)) = stream.as_mut() {
+                let write_res = if extra.is_empty() {
+                    s.write_all(&first)
+                } else {
+                    coalesced.clear();
+                    coalesced.extend_from_slice(&first);
+                    for f in &extra {
+                        coalesced.extend_from_slice(f);
+                    }
+                    let res = s.write_all(&coalesced);
+                    if coalesced.capacity() > COALESCED_SHRINK_THRESHOLD {
+                        coalesced = Vec::with_capacity(COALESCED_INIT_CAP);
+                    }
+                    res
+                };
+                if write_res.is_ok() {
+                    break;
                 }
-                s.write_all(&coalesced)
-            };
-            if write_res.is_err() {
-                let _ = s.shutdown(Shutdown::Both);
-                stream = None;
+                if let Some((s, guard)) = stream.take() {
+                    current_stream_id.store(0, Ordering::Release);
+                    let _ = s.shutdown(Shutdown::Both);
+                    drop(guard);
+                }
+                // Retry once on a fresh socket if the previous cached connection was stale/broken.
+            } else {
+                break;
             }
         }
     }
 
-    if let Some(s) = stream.take() {
+    if let Some((s, guard)) = stream.take() {
+        current_stream_id.store(0, Ordering::Release);
         let _ = s.shutdown(Shutdown::Both);
+        drop(guard);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_protocol::LeaderTerm;
+
+    #[test]
+    fn transport_cleans_active_streams_and_reaps_readers_on_reconnect_and_unregister() {
+        let (rx_tx, rx_rx) = mpsc::channel::<RaftRpc>();
+        let mut server = TcpTransport::bind("127.0.0.1:0".parse().unwrap(), move |rpc| {
+            rx_tx.send(rpc).is_ok()
+        })
+        .expect("bind server");
+        let server_addr = server.local_addr();
+
+        let mut client =
+            TcpTransport::bind("127.0.0.1:0".parse().unwrap(), |_| true).expect("bind client");
+        client.register_peer(2, server_addr);
+
+        let rpc = RaftRpc::RequestVote {
+            term: LeaderTerm(1),
+            candidate_id: 1,
+            last_log_index: 0,
+            last_log_term: LeaderTerm(0),
+        };
+        let frame = rpc.encode_frame().expect("encode");
+
+        // Send, partition/reconnect several times, then unregister peer 2.
+        for _ in 0..4 {
+            client.send_frame(2, frame.clone());
+            let got = rx_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("server receives rpc");
+            assert_eq!(got, rpc);
+
+            let part = client.partition_handle();
+            part.set_partitioned(true);
+            client.send_frame(2, frame.clone());
+            thread::sleep(Duration::from_millis(20));
+            part.set_partitioned(false);
+        }
+
+        // Unregistering peer 2 must drop its writer stream from active_streams.
+        client.unregister_peer(2);
+        assert!(client.registered_peer_ids().is_empty());
+        {
+            let guard = client.active_streams.lock().unwrap();
+            assert!(
+                guard.is_empty(),
+                "client active_streams must be empty after unregister, got {}",
+                guard.len()
+            );
+        }
+
+        // Wait briefly for server reader threads to observe EOF and exit, then trigger reap.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            reap_finished_readers(&server.reader_threads);
+            let streams_empty = server.active_streams.lock().unwrap().is_empty();
+            let readers_empty = server.reader_threads.lock().unwrap().is_empty();
+            if streams_empty && readers_empty {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(server.active_streams.lock().unwrap().is_empty());
+        assert!(server.reader_threads.lock().unwrap().is_empty());
+
+        client.shutdown();
+        server.shutdown();
     }
 }

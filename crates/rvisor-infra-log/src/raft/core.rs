@@ -11,7 +11,10 @@ use std::fmt;
 
 use rvisor_protocol::LeaderTerm;
 
-use crate::raft::wire::{ClusterConfig, ConfChange, EntryKind, LogEntry, NodeId, RaftRpc};
+use crate::raft::wire::{
+    ClusterConfig, ConfChange, EntryKind, LogEntry, MAX_APPEND_ENTRIES_BYTES, MAX_PROPOSAL_BYTES,
+    MAX_SNAPSHOT_BYTES, NodeId, RaftRpc,
+};
 
 /// Default heartbeat interval in milliseconds.
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 30;
@@ -223,7 +226,8 @@ struct PeerProgress {
 #[derive(Clone, Debug)]
 struct InFlightPersist {
     persist_id: u64,
-    term: LeaderTerm,
+    /// `HardState` persisted by this request, if any.
+    hard_state: Option<HardState>,
     /// Highest log index covered by this persist if no subsequent truncation invalidated it.
     max_log_index: u64,
     /// Whether this persist still corresponds to the current log prefix (not truncated away).
@@ -257,7 +261,7 @@ pub struct RaftCore {
 
     // Durable persistence tracking (updated ONLY on `on_persisted`).
     next_persist_id: u64,
-    persisted_term: LeaderTerm,
+    persisted_hard_state: HardState,
     persisted_index: u64,
     in_flight_persists: VecDeque<InFlightPersist>,
 
@@ -319,13 +323,19 @@ impl RaftCore {
         }
 
         let last_recovered_idx = snapshot_index + log.len() as u64;
-        let recovered_term = recovered.hard_state.term;
+        let mut recovered_hs = recovered.hard_state;
+        if recovered_hs.term < snapshot_term {
+            recovered_hs = HardState {
+                term: snapshot_term,
+                voted_for: None,
+            };
+        }
 
         let mut core = Self {
             cfg,
             role: Role::Follower,
-            current_term: recovered_term,
-            voted_for: recovered.hard_state.voted_for,
+            current_term: recovered_hs.term,
+            voted_for: recovered_hs.voted_for,
             leader_id: None,
             snapshot_index,
             snapshot_term,
@@ -333,7 +343,7 @@ impl RaftCore {
             snapshot_data,
             log,
             next_persist_id: 1,
-            persisted_term: recovered_term,
+            persisted_hard_state: recovered_hs,
             persisted_index: last_recovered_idx,
             in_flight_persists: VecDeque::new(),
             commit_index: snapshot_index,
@@ -568,6 +578,14 @@ impl RaftCore {
         if payloads.is_empty() {
             return Ok(Vec::new());
         }
+        for payload in &payloads {
+            if payload.len() > MAX_PROPOSAL_BYTES {
+                return Err(RaftError::Wire(format!(
+                    "proposal payload {} bytes exceeds MAX_PROPOSAL_BYTES ({MAX_PROPOSAL_BYTES})",
+                    payload.len()
+                )));
+            }
+        }
 
         let first_new_index = self.last_log_index() + 1;
         let term = self.current_term;
@@ -619,8 +637,12 @@ impl RaftCore {
                 current_term: self.current_term,
             });
         }
-        // Raft §6: at most one uncommitted membership change in flight at a time.
-        if self.last_config_index > self.commit_index {
+        // Raft §6: a leader must have committed an entry in its current term
+        // (its election Noop barrier) before proposing any single-server
+        // membership change, and at most one uncommitted ConfChange may be in
+        // flight at a time.
+        if self.commit_index < self.leader_noop_index || self.last_config_index > self.commit_index
+        {
             return Err(RaftError::ConfChangeInProgress);
         }
 
@@ -629,6 +651,12 @@ impl RaftCore {
             .apply_change(&change)
             .map_err(RaftError::InvalidConfig)?;
         let cfg_bytes = next_cfg.encode();
+        if cfg_bytes.len() > MAX_PROPOSAL_BYTES {
+            return Err(RaftError::Wire(format!(
+                "encoded ConfChange {} bytes exceeds MAX_PROPOSAL_BYTES ({MAX_PROPOSAL_BYTES})",
+                cfg_bytes.len()
+            )));
+        }
         let idx = self.last_log_index() + 1;
         let term = self.current_term;
         let entry = LogEntry {
@@ -708,8 +736,8 @@ impl RaftCore {
                 break;
             }
             let item = self.in_flight_persists.pop_front().unwrap();
-            if item.term > self.persisted_term {
-                self.persisted_term = item.term;
+            if let Some(hs) = item.hard_state {
+                self.persisted_hard_state = hs;
             }
             if item.log_valid && item.max_log_index > self.persisted_index {
                 self.persisted_index = item.max_log_index.min(self.last_log_index());
@@ -726,7 +754,7 @@ impl RaftCore {
 
         // Single-voter candidate wins election once its HardState is durable.
         if self.role == Role::Candidate
-            && self.persisted_term >= self.current_term
+            && self.is_hard_state_durable()
             && self.votes_granted.len() >= self.config.quorum_size()
         {
             self.become_leader(now_ms, effects);
@@ -749,19 +777,31 @@ impl RaftCore {
     /// Compact the log prefix up through `compact_index`, persisting `snapshot_data`
     /// atomically and retaining any log suffix `> compact_index`.
     ///
-    /// Requires `compact_index <= self.applied_index` and `compact_index <= self.persisted_index`.
+    /// Returns `Ok(false)` if `compact_index <= self.snapshot_index`, and returns
+    /// `Err(RaftError::Snapshot(_))` if `compact_index > self.applied_index`,
+    /// `compact_index > self.persisted_index`, or `snapshot_data.len() > MAX_SNAPSHOT_BYTES`.
     pub fn compact(
         &mut self,
         compact_index: u64,
         snapshot_data: Vec<u8>,
         effects: &mut Vec<RaftEffect>,
     ) -> Result<bool, RaftError> {
-        let target = compact_index
-            .min(self.applied_index)
-            .min(self.persisted_index);
-        if target <= self.snapshot_index {
+        if snapshot_data.len() > MAX_SNAPSHOT_BYTES {
+            return Err(RaftError::Snapshot(format!(
+                "snapshot payload {} bytes exceeds MAX_SNAPSHOT_BYTES ({MAX_SNAPSHOT_BYTES})",
+                snapshot_data.len()
+            )));
+        }
+        if compact_index <= self.snapshot_index {
             return Ok(false);
         }
+        if compact_index > self.applied_index || compact_index > self.persisted_index {
+            return Err(RaftError::Snapshot(format!(
+                "cannot compact to index {compact_index}: applied_index={}, persisted_index={}",
+                self.applied_index, self.persisted_index
+            )));
+        }
+        let target = compact_index;
         let Some(new_snap_term) = self.term_at(target) else {
             return Err(RaftError::Snapshot(format!(
                 "cannot compact to index {target}: term unavailable (snapshot_index={})",
@@ -988,19 +1028,23 @@ impl RaftCore {
         now_ms: u64,
         effects: &mut Vec<RaftEffect>,
     ) {
-        // Raft §4.2.3: ignore disruptive RequestVotes arriving while we have heard
-        // from a valid leader within `election_timeout_min_ms` (applies both with
-        // and without PreVote so removed or reconnecting servers cannot disrupt
-        // a healthy cluster).
-        if self.is_leader_lease_active(now_ms) {
-            effects.push(RaftEffect::SendRpc {
-                to: candidate_id,
-                rpc: RaftRpc::RequestVoteResp {
-                    term: self.current_term,
-                    from: self.cfg.id,
-                    vote_granted: false,
-                },
-            });
+        // Raft §4.2.3: when CheckQuorum is enabled, ignore disruptive RequestVotes
+        // arriving while we have heard from a valid leader within `election_timeout_min_ms`
+        // so removed or reconnecting servers cannot disrupt a healthy cluster.
+        if self.cfg.check_quorum && self.is_leader_lease_active(now_ms) {
+            let resp = RaftRpc::RequestVoteResp {
+                term: self.current_term,
+                from: self.cfg.id,
+                vote_granted: false,
+            };
+            if !self.is_hard_state_durable() {
+                self.attach_deferred_rpc(self.current_term, candidate_id, resp, effects);
+            } else {
+                effects.push(RaftEffect::SendRpc {
+                    to: candidate_id,
+                    rpc: resp,
+                });
+            }
             return;
         }
 
@@ -1036,10 +1080,7 @@ impl RaftCore {
             let cur_term = self.current_term;
             let persisted = self.persisted_index;
             self.enqueue_persist(
-                Some(HardState {
-                    term: cur_term,
-                    voted_for: self.voted_for,
-                }),
+                Some(self.current_hard_state()),
                 None,
                 Vec::new(),
                 None,
@@ -1048,8 +1089,9 @@ impl RaftCore {
                 vec![(cur_term, candidate_id, resp)],
                 effects,
             );
-        } else if can_vote && self.persisted_term < self.current_term {
-            // An earlier persist for this term/vote is still in flight; gate reply on it.
+        } else if !self.is_hard_state_durable() {
+            // An earlier persist for `current_term` or `voted_for` is still in flight;
+            // defer BOTH granted and denied RequestVoteResp until HardState is durable.
             self.attach_deferred_rpc(self.current_term, candidate_id, resp, effects);
         } else {
             effects.push(RaftEffect::SendRpc {
@@ -1077,8 +1119,7 @@ impl RaftCore {
             && self.config.is_voter(from)
         {
             self.votes_granted.insert(from);
-            if self.votes_granted.len() >= self.config.quorum_size()
-                && self.persisted_term >= self.current_term
+            if self.votes_granted.len() >= self.config.quorum_size() && self.is_hard_state_durable()
             {
                 self.become_leader(now_ms, effects);
             }
@@ -1099,18 +1140,23 @@ impl RaftCore {
         effects: &mut Vec<RaftEffect>,
     ) {
         if term < self.current_term {
-            effects.push(RaftEffect::SendRpc {
-                to: leader_id,
-                rpc: RaftRpc::AppendEntriesResp {
-                    term: self.current_term,
-                    from: self.cfg.id,
-                    success: false,
-                    match_index: 0,
-                    conflict_term: LeaderTerm(0),
-                    conflict_index: 0,
-                    read_ctx,
-                },
-            });
+            let resp = RaftRpc::AppendEntriesResp {
+                term: self.current_term,
+                from: self.cfg.id,
+                success: false,
+                match_index: 0,
+                conflict_term: LeaderTerm(0),
+                conflict_index: 0,
+                read_ctx,
+            };
+            if !self.is_hard_state_durable() {
+                self.attach_deferred_rpc(self.current_term, leader_id, resp, effects);
+            } else {
+                effects.push(RaftEffect::SendRpc {
+                    to: leader_id,
+                    rpc: resp,
+                });
+            }
             return;
         }
 
@@ -1293,8 +1339,8 @@ impl RaftCore {
                 vec![(cur_term, leader_id, resp)],
                 effects,
             );
-        } else if ack_match > self.persisted_index || self.persisted_term < self.current_term {
-            // Entries or term are already queued to WAL; wait for that persist before ACKing!
+        } else if ack_match > self.persisted_index || !self.is_hard_state_durable() {
+            // Entries or HardState are already queued to WAL; wait for that persist before ACKing!
             self.attach_deferred_rpc(self.current_term, leader_id, resp, effects);
         } else {
             // Everything <= ack_match is already durable (e.g. heartbeat / ReadIndex).
@@ -1410,15 +1456,20 @@ impl RaftCore {
         effects: &mut Vec<RaftEffect>,
     ) {
         if term < self.current_term {
-            effects.push(RaftEffect::SendRpc {
-                to: leader_id,
-                rpc: RaftRpc::InstallSnapshotResp {
-                    term: self.current_term,
-                    from: self.cfg.id,
-                    success: false,
-                    match_index: self.persisted_index,
-                },
-            });
+            let resp = RaftRpc::InstallSnapshotResp {
+                term: self.current_term,
+                from: self.cfg.id,
+                success: false,
+                match_index: self.persisted_index,
+            };
+            if !self.is_hard_state_durable() {
+                self.attach_deferred_rpc(self.current_term, leader_id, resp, effects);
+            } else {
+                effects.push(RaftEffect::SendRpc {
+                    to: leader_id,
+                    rpc: resp,
+                });
+            }
             return;
         }
 
@@ -1471,7 +1522,7 @@ impl RaftCore {
                     vec![(cur_term, leader_id, resp)],
                     effects,
                 );
-            } else if ack_match > self.persisted_index || self.persisted_term < self.current_term {
+            } else if ack_match > self.persisted_index || !self.is_hard_state_durable() {
                 self.attach_deferred_rpc(self.current_term, leader_id, resp, effects);
             } else {
                 effects.push(RaftEffect::SendRpc {
@@ -1801,36 +1852,63 @@ impl RaftCore {
         }
 
         if !fast_targets.is_empty() {
-            let prev_log_index = first_new_index - 1;
-            let prev_log_term = self.term_at(prev_log_index).unwrap_or(LeaderTerm(0));
-            let start_off = (first_new_index - self.snapshot_index - 1) as usize;
-            let entries: Vec<LogEntry> = self.log.iter().skip(start_off).cloned().collect();
-            let rpc = RaftRpc::AppendEntries {
-                term: self.current_term,
-                leader_id: self.cfg.id,
-                prev_log_index,
-                prev_log_term,
-                leader_commit: self.commit_index,
-                read_ctx: self.read_ctx_seq,
-                entries,
-            };
-            for &pid in &fast_targets {
-                if let Some(p) = self.peers.get_mut(&pid) {
-                    p.next_index = last_idx + 1;
-                    p.inflight_rpcs += 1;
-                    p.last_send_ms = now_ms;
+            // Chunk the new range into wire-safe `AppendEntries` RPCs bounded by
+            // `MAX_APPEND_ENTRIES_BYTES` (always at least 1 entry) so frames can
+            // never exceed `MAX_RAFT_FRAME_PAYLOAD`.
+            let mut chunk_start = first_new_index;
+            let mut chunks_sent = 0usize;
+            let min_remaining_window = fast_targets
+                .iter()
+                .map(|pid| MAX_INFLIGHT_RPCS.saturating_sub(self.peers[pid].inflight_rpcs))
+                .min()
+                .unwrap_or(0);
+
+            while chunk_start <= last_idx && chunks_sent < min_remaining_window {
+                let prev_log_index = chunk_start - 1;
+                let prev_log_term = self.term_at(prev_log_index).unwrap_or(LeaderTerm(0));
+                let start_off = (chunk_start - self.snapshot_index - 1) as usize;
+                let mut entries = Vec::new();
+                let mut chunk_bytes = 0usize;
+                for entry in self.log.iter().skip(start_off) {
+                    let entry_wire_len = 22usize.saturating_add(entry.payload.len());
+                    if !entries.is_empty()
+                        && chunk_bytes.saturating_add(entry_wire_len) > MAX_APPEND_ENTRIES_BYTES
+                    {
+                        break;
+                    }
+                    chunk_bytes = chunk_bytes.saturating_add(entry_wire_len);
+                    entries.push(entry.clone());
                 }
-            }
-            if fast_targets.len() == 1 {
-                effects.push(RaftEffect::SendRpc {
-                    to: fast_targets[0],
-                    rpc,
-                });
-            } else {
-                effects.push(RaftEffect::BroadcastRpc {
-                    targets: fast_targets,
-                    rpc,
-                });
+                let sent_last = entries.last().map_or(prev_log_index, |e| e.index);
+                let rpc = RaftRpc::AppendEntries {
+                    term: self.current_term,
+                    leader_id: self.cfg.id,
+                    prev_log_index,
+                    prev_log_term,
+                    leader_commit: self.commit_index,
+                    read_ctx: self.read_ctx_seq,
+                    entries,
+                };
+                for &pid in &fast_targets {
+                    if let Some(p) = self.peers.get_mut(&pid) {
+                        p.next_index = sent_last + 1;
+                        p.inflight_rpcs = p.inflight_rpcs.saturating_add(1);
+                        p.last_send_ms = now_ms;
+                    }
+                }
+                if fast_targets.len() == 1 {
+                    effects.push(RaftEffect::SendRpc {
+                        to: fast_targets[0],
+                        rpc,
+                    });
+                } else {
+                    effects.push(RaftEffect::BroadcastRpc {
+                        targets: fast_targets.clone(),
+                        rpc,
+                    });
+                }
+                chunk_start = sent_last + 1;
+                chunks_sent += 1;
             }
         }
 
@@ -1893,6 +1971,7 @@ impl RaftCore {
             },
         });
         if let Some(p) = self.peers.get_mut(&pid) {
+            p.inflight_rpcs = p.inflight_rpcs.saturating_add(1);
             p.last_send_ms = now_ms;
         }
     }
@@ -1949,12 +2028,19 @@ impl RaftCore {
         };
         let entries: Vec<LogEntry> = if next_idx <= last_idx {
             let start_off = (next_idx - self.snapshot_index - 1) as usize;
-            self.log
-                .iter()
-                .skip(start_off)
-                .take(max_entries)
-                .cloned()
-                .collect()
+            let mut out = Vec::new();
+            let mut chunk_bytes = 0usize;
+            for entry in self.log.iter().skip(start_off).take(max_entries) {
+                let entry_wire_len = 22usize.saturating_add(entry.payload.len());
+                if !out.is_empty()
+                    && chunk_bytes.saturating_add(entry_wire_len) > MAX_APPEND_ENTRIES_BYTES
+                {
+                    break;
+                }
+                chunk_bytes = chunk_bytes.saturating_add(entry_wire_len);
+                out.push(entry.clone());
+            }
+            out
         } else {
             Vec::new()
         };
@@ -2134,6 +2220,19 @@ impl RaftCore {
         self.last_config_index = last_idx;
     }
 
+    #[inline]
+    fn current_hard_state(&self) -> HardState {
+        HardState {
+            term: self.current_term,
+            voted_for: self.voted_for,
+        }
+    }
+
+    #[inline]
+    fn is_hard_state_durable(&self) -> bool {
+        self.persisted_hard_state == self.current_hard_state()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn enqueue_persist(
         &mut self,
@@ -2151,7 +2250,7 @@ impl RaftCore {
 
         self.in_flight_persists.push_back(InFlightPersist {
             persist_id,
-            term: self.current_term,
+            hard_state,
             max_log_index,
             log_valid: true,
             deferred_rpcs,
@@ -2192,10 +2291,7 @@ impl RaftCore {
             let cur_term = self.current_term;
             let persisted = self.persisted_index;
             self.enqueue_persist(
-                Some(HardState {
-                    term: cur_term,
-                    voted_for: self.voted_for,
-                }),
+                Some(self.current_hard_state()),
                 None,
                 Vec::new(),
                 None,
@@ -2204,7 +2300,7 @@ impl RaftCore {
                 vec![(cur_term, leader_id, resp)],
                 effects,
             );
-        } else if self.persisted_term < self.current_term {
+        } else if !self.is_hard_state_durable() {
             self.attach_deferred_rpc(self.current_term, leader_id, resp, effects);
         } else {
             effects.push(RaftEffect::SendRpc {
