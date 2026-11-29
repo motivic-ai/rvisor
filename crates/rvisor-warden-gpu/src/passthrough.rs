@@ -274,6 +274,115 @@ pub trait PollNotifier: Send {
     fn wait(&mut self) -> bool;
 }
 
+/// Maps a descriptor number a guest embedded in an ioctl struct to the passthrough
+/// descriptor it names in the calling task's descriptor table.
+pub trait GuestFdTable {
+    fn resolve(&self, guest_fd: i32) -> Option<GuestFd>;
+}
+
+impl<F: Fn(i32) -> Option<GuestFd>> GuestFdTable for F {
+    fn resolve(&self, guest_fd: i32) -> Option<GuestFd> {
+        self(guest_fd)
+    }
+}
+
+/// [`GuestFdTable`] for callers whose guest descriptor numbers are the [`GuestFd`]s themselves.
+pub fn identity_fd_table(guest_fd: i32) -> Option<GuestFd> {
+    u32::try_from(guest_fd).ok().map(GuestFd)
+}
+
+/// A broker descriptor the broker writes as a 4-byte `int` at `offset` of a [`StagedIoctl`]
+/// block, on its private copy only.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FdPatch {
+    pub offset: usize,
+    pub fd: BrokerFdId,
+}
+
+/// Offset of the nested struct in a staged `[primary | nested]` block.
+pub const fn staged_nested_offset(primary_len: usize) -> usize {
+    primary_len.next_multiple_of(64)
+}
+
+/// Ioctl parameters staged as one block: `primary`, then (at
+/// [`staged_nested_offset`]) the optional nested struct its 8-byte pointer field
+/// references.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StagedIoctl {
+    pub primary: Vec<u8>,
+    /// `(pointer field offset in primary, nested bytes)`.
+    pub nested: Option<(usize, Vec<u8>)>,
+    /// Block offset (primary or nested) of a broker descriptor written by the broker.
+    pub fd_patch: Option<FdPatch>,
+}
+
+impl StagedIoctl {
+    /// Total staged block length.
+    pub fn block_len(&self) -> usize {
+        match &self.nested {
+            Some((_, n)) => staged_nested_offset(self.primary.len()) + n.len(),
+            None => self.primary.len(),
+        }
+    }
+
+    /// Checks field ranges and returns `(pointer range, fd range)` inside the block.
+    pub fn ranges(&self) -> Result<StagedRanges, PassthroughError> {
+        let invalid =
+            |what: &str| PassthroughError::InvalidArgument(format!("staged ioctl {what}"));
+        if self.primary.is_empty() {
+            return Err(invalid("needs a non-empty primary struct"));
+        }
+        let ptr = match &self.nested {
+            Some((off, _)) if off % 8 == 0 && off + 8 <= self.primary.len() => Some(*off..off + 8),
+            Some(_) => return Err(invalid("pointer field outside primary")),
+            None => None,
+        };
+        let fd = match self.fd_patch {
+            Some(p) if p.offset % 4 == 0 && p.offset + 4 <= self.block_len() => {
+                Some(p.offset..p.offset + 4)
+            }
+            Some(_) => return Err(invalid("descriptor field outside block")),
+            None => None,
+        };
+        if let (Some(p), Some(f)) = (&ptr, &fd)
+            && p.start < f.end
+            && f.start < p.end
+        {
+            return Err(invalid("descriptor overlaps pointer field"));
+        }
+        Ok(StagedRanges { ptr, fd })
+    }
+
+    /// Splits a staged block back into `primary` and `nested`.
+    pub fn read_back(&mut self, block: &[u8]) {
+        let p = self.primary.len();
+        self.primary.copy_from_slice(&block[..p]);
+        if let Some((_, nested)) = &mut self.nested {
+            let off = staged_nested_offset(p);
+            let n = nested.len();
+            nested.copy_from_slice(&block[off..off + n]);
+        }
+    }
+
+    /// Lays `primary` and `nested` out as one block (pointer and descriptor fields untouched).
+    pub fn to_block(&self) -> Vec<u8> {
+        let mut block = vec![0u8; self.block_len()];
+        block[..self.primary.len()].copy_from_slice(&self.primary);
+        if let Some((_, nested)) = &self.nested {
+            let off = staged_nested_offset(self.primary.len());
+            block[off..off + nested.len()].copy_from_slice(nested);
+        }
+        block
+    }
+}
+
+/// Validated byte ranges of a [`StagedIoctl`]'s pointer and descriptor fields.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedRanges {
+    pub ptr: Option<std::ops::Range<usize>>,
+    pub fd: Option<std::ops::Range<usize>>,
+}
+
 /// Safe abstraction over the per-sandbox device broker (`rvisor-warden-gpuio` or mock).
 ///
 /// The broker knows no driver ABI: it holds host device descriptors, maps the
@@ -408,6 +517,43 @@ pub trait BrokerTransport: Send + Sync {
                     &combined[nested_rel_offset..nested_rel_offset + nested.len()],
                 );
             }
+        }
+        Ok(ret)
+    }
+
+    /// Issue an ioctl on a [`StagedIoctl`] block: the nested pointer field holds the
+    /// nested struct's broker VA and the descriptor field holds `fd_patch.fd`, both
+    /// only in what the driver sees. When `ret >= 0`, `staged` receives the driver's
+    /// output with both fields restored to the caller's original bytes.
+    ///
+    /// The default emulates the broker in-process for mocks.
+    fn ioctl_staged(
+        &self,
+        fd: BrokerFdId,
+        request: u64,
+        staged: &mut StagedIoctl,
+    ) -> Result<i32, PassthroughError> {
+        let ranges = staged.ranges()?;
+        let cap = MAX_IOCTL_PARAM_BYTES.min(self.arena_capacity());
+        let len = staged.block_len();
+        if len > cap {
+            return Err(PassthroughError::ParamTooLarge { len, max: cap });
+        }
+        let orig = staged.to_block();
+        let mut block = orig.clone();
+        if let Some(r) = &ranges.ptr {
+            let va = self.arena_base() + staged_nested_offset(staged.primary.len()) as u64;
+            block[r.clone()].copy_from_slice(&va.to_le_bytes());
+        }
+        if let (Some(r), Some(p)) = (&ranges.fd, staged.fd_patch) {
+            block[r.clone()].copy_from_slice(&p.fd.0.to_le_bytes());
+        }
+        let ret = self.ioctl(fd, request, 0, &mut block)?;
+        if ret >= 0 {
+            for r in [ranges.ptr, ranges.fd].into_iter().flatten() {
+                block[r.clone()].copy_from_slice(&orig[r]);
+            }
+            staged.read_back(&block);
         }
         Ok(ret)
     }
@@ -998,6 +1144,25 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
         }
 
         Ok(ioctl_ret)
+    }
+
+    /// Dispatch an already copied-in and translated [`StagedIoctl`] on `fd`'s broker
+    /// descriptor (tracked for quiesced freeze and lease fence like [`Self::dispatch_ioctl`]).
+    pub fn dispatch_staged(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        staged: &mut StagedIoctl,
+    ) -> Result<i32, PassthroughError> {
+        self.ensure_active("ioctl")?;
+        let cap = self.max_param_bytes.min(self.broker.arena_capacity());
+        let len = staged.block_len();
+        if len > cap {
+            return Err(PassthroughError::ParamTooLarge { len, max: cap });
+        }
+        let _in_flight_guard = self.in_flight.enter()?;
+        self.dispatched_ioctls.fetch_add(1, Ordering::Relaxed);
+        self.broker.ioctl_staged(fd.broker_fd, request, staged)
     }
 }
 

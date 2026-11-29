@@ -12,6 +12,7 @@
 //!   new one, a connection's pipe hits EOF when it ends, `N - 1` peers get none
 //! - Full two-phase live warden upgrade (`AttachStandby` -> `CommitActive` -> `Detach`)
 //! - Crash teardown (with no standby -> broker closes FDs & exits 0; with standby -> survives)
+//! - Struct-embedded descriptor/pointer patches applied only to a broker-private block copy
 //!
 //! Test isolation: every test creates a unique temp directory keyed by PID + atomic counter,
 //! allocates a unique fixed arena base VA slot, and tracks every child process in an RAII guard.
@@ -1633,13 +1634,7 @@ fn sealed_memfds_reject_ftruncate_and_hostile_shm_revoked_clear_cannot_revive_ri
 
     // Baseline: 1 valid ioctl executes while Warden A is Active.
     let res = old_ring
-        .submit_and_wait(IoctlJobRequest {
-            fd: null_fd,
-            request: 7,
-            arena_offset: 0,
-            arena_len: 0,
-            flags: 0,
-        })
+        .submit_and_wait(IoctlJobRequest::plain(null_fd, 7, 0, 0))
         .unwrap();
     assert_eq!(res.ret, 7);
     assert_eq!(exec.fast_count.load(Ordering::SeqCst), 1);
@@ -1659,13 +1654,7 @@ fn sealed_memfds_reject_ftruncate_and_hostile_shm_revoked_clear_cannot_revive_ri
     let old_ring = Arc::new(old_ring);
     let hostile_ring = Arc::clone(&old_ring);
     let _hostile_thread = thread::spawn(move || {
-        let _ = hostile_ring.submit_and_wait(IoctlJobRequest {
-            fd: null_fd,
-            request: 666,
-            arena_offset: 0,
-            arena_len: 0,
-            flags: 0,
-        });
+        let _ = hostile_ring.submit_and_wait(IoctlJobRequest::plain(null_fd, 666, 0, 0));
     });
 
     thread::sleep(Duration::from_millis(50));
@@ -1838,4 +1827,199 @@ fn raw_recv_frame_with_fds(sock_fd: RawFd) -> (Vec<u8>, Vec<OwnedFd>) {
         }
     }
     (out, fds)
+}
+
+const REQ_FD_AT_8: u64 = 201;
+const REQ_NESTED: u64 = 202;
+const REQ_SLOW_FD: u64 = 203;
+
+/// Executor that records what the "driver" sees through patched ioctls.
+#[derive(Default)]
+struct PatchProbeExecutor {
+    calls: AtomicUsize,
+    seen: Mutex<Vec<(i64, i64)>>,
+    entered: std::sync::atomic::AtomicBool,
+    gate: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl IoctlExecutor for PatchProbeExecutor {
+    unsafe fn execute(
+        &self,
+        _raw_fd: RawFd,
+        request: u64,
+        arg: *mut libc::c_void,
+        _arena_len: u32,
+    ) -> rvisor_warden_gpuio::Result<i32> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let p = arg.cast::<u8>();
+        // SAFETY: every probe request stages at least 128 bytes (or 16 + a nested block).
+        unsafe {
+            match request {
+                REQ_FD_AT_8 => {
+                    let fd = p.add(8).cast::<i32>().read_unaligned();
+                    self.seen.lock().unwrap().push((i64::from(fd), 0));
+                    p.cast::<u32>().write_unaligned(0xC0FFEE);
+                }
+                REQ_NESTED => {
+                    let nested = p.add(16).cast::<u64>().read_unaligned() as *mut u8;
+                    let fd = nested.add(16).cast::<i32>().read_unaligned();
+                    let rel = nested as i64 - p as i64;
+                    self.seen.lock().unwrap().push((i64::from(fd), rel));
+                    nested.cast::<u32>().write_unaligned(0xBEEF);
+                }
+                REQ_SLOW_FD => {
+                    let before = p.add(8).cast::<i32>().read_unaligned();
+                    self.entered.store(true, Ordering::SeqCst);
+                    let (lock, cv) = &self.gate;
+                    let mut open = lock.lock().unwrap();
+                    while !*open {
+                        open = cv.wait(open).unwrap();
+                    }
+                    let after = p.add(8).cast::<i32>().read_unaligned();
+                    self.seen
+                        .lock()
+                        .unwrap()
+                        .push((i64::from(before), i64::from(after)));
+                }
+                _ => {}
+            }
+        }
+        Ok(0)
+    }
+}
+
+#[test]
+fn struct_embedded_fd_patches_reach_driver_only_through_private_copy() {
+    use rvisor_warden_gpuio::{IoctlPatch, MAX_IOCTL_PATCHES};
+
+    let dir = TempDir::new("fd-patches");
+    let sock = dir.join("broker.sock");
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = next_test_arena_base();
+    cfg.arena_size = 2 * 1024 * 1024;
+    cfg.workers = 2;
+    let exec = Arc::new(PatchProbeExecutor::default());
+    let server = BrokerServer::bind_with_executor(cfg, Arc::clone(&exec) as Arc<dyn IoctlExecutor>)
+        .expect("bind broker");
+    let server_thread = thread::spawn(move || server.run().expect("broker run"));
+
+    let client = Arc::new(BrokerClient::connect(&sock).unwrap());
+    let dev = client.open_device("/dev/null", libc::O_RDWR).unwrap();
+    let ctl = client.open_device("/dev/zero", libc::O_RDWR).unwrap();
+    let fd_at_8 = [IoctlPatch::fd(8, ctl).unwrap(), IoctlPatch::NONE];
+
+    // Top-level fd over the ring and over UDS: the driver sees the broker fd, the
+    // shared block keeps the warden's placeholder, and driver output is copied back.
+    let mut lease = client.arena().alloc(128).unwrap();
+    for via_uds in [false, true] {
+        lease.write(0, &[0u8; 128]).unwrap();
+        lease.write(8, &(-1i32).to_le_bytes()).unwrap();
+        let (off, len) = (lease.offset() as u64, 128);
+        let res = if via_uds {
+            client.ioctl_patched_via_uds(dev, REQ_FD_AT_8, off, len, fd_at_8)
+        } else {
+            client.ioctl_patched(dev, REQ_FD_AT_8, off, len, fd_at_8)
+        };
+        assert_eq!(res.unwrap().ret, 0);
+        assert_eq!(exec.seen.lock().unwrap().pop(), Some((i64::from(ctl.0), 0)));
+        assert_eq!(lease.read_i32(8).unwrap(), -1);
+        assert_eq!(lease.read_u32(0).unwrap(), 0xC0FFEE);
+    }
+
+    // Rejected before the driver: unknown fd, misaligned, out of block, overlapping.
+    let calls = exec.calls.load(Ordering::SeqCst);
+    let (off, len) = (lease.offset() as u64, 128u32);
+    let bad: [[IoctlPatch; MAX_IOCTL_PATCHES]; 4] = [
+        [
+            IoctlPatch::fd(8, rvisor_warden_gpuio::BrokerFd(9999)).unwrap(),
+            IoctlPatch::NONE,
+        ],
+        [IoctlPatch::fd(6, ctl).unwrap(), IoctlPatch::NONE],
+        [IoctlPatch::fd(128, ctl).unwrap(), IoctlPatch::NONE],
+        [
+            IoctlPatch::fd(16, ctl).unwrap(),
+            IoctlPatch::ptr(16).unwrap(),
+        ],
+    ];
+    for patches in bad {
+        assert!(
+            client
+                .ioctl_patched(dev, REQ_FD_AT_8, off, len, patches)
+                .is_err()
+        );
+    }
+    assert!(matches!(
+        client.ioctl_patched(dev, REQ_FD_AT_8, off, len, bad[0]),
+        Err(BrokerError::InvalidFd(9999))
+    ));
+    assert_eq!(exec.calls.load(Ordering::SeqCst), calls);
+
+    // Nested struct: the pointer is relocated into the private copy, the fd inside the
+    // nested struct is patched there, and both are restored in the shared block.
+    let nested_va = lease.broker_va_at(64).unwrap();
+    lease.write(0, &[0u8; 128]).unwrap();
+    lease.write_u64(16, nested_va).unwrap();
+    lease.write(80, &(-1i32).to_le_bytes()).unwrap();
+    let nested = [
+        IoctlPatch::ptr(16).unwrap(),
+        IoctlPatch::fd(80, ctl).unwrap(),
+    ];
+    client
+        .ioctl_patched(dev, REQ_NESTED, off, len, nested)
+        .unwrap();
+    assert_eq!(
+        exec.seen.lock().unwrap().pop(),
+        Some((i64::from(ctl.0), 64))
+    );
+    assert_eq!(lease.read_u64(16).unwrap(), nested_va);
+    assert_eq!(lease.read_i32(80).unwrap(), -1);
+    assert_eq!(lease.read_u32(64).unwrap(), 0xBEEF);
+
+    // A pointer leaving the block is refused.
+    lease.write_u64(16, nested_va + 4096).unwrap();
+    assert!(matches!(
+        client.ioctl_patched(dev, REQ_NESTED, off, len, nested),
+        Err(BrokerError::InvalidArgument(_))
+    ));
+
+    // Rewriting the shared block mid-call cannot change what the driver sees.
+    lease.write(8, &(-1i32).to_le_bytes()).unwrap();
+    let c = Arc::clone(&client);
+    let slow = thread::spawn(move || c.ioctl_patched(dev, REQ_SLOW_FD, off, len, fd_at_8));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !exec.entered.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "slow ioctl never entered");
+        thread::sleep(Duration::from_millis(1));
+    }
+    lease.write(8, &12345i32.to_le_bytes()).unwrap();
+    {
+        let (lock, cv) = &exec.gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert_eq!(slow.join().unwrap().unwrap().ret, 0);
+    let fd = i64::from(ctl.0);
+    assert_eq!(exec.seen.lock().unwrap().pop(), Some((fd, fd)));
+    drop(lease);
+    Arc::try_unwrap(client).ok().unwrap().detach().unwrap();
+    server_thread.join().unwrap();
+}
+
+/// Patches arrived in protocol 3 and `N - 1` is now 3, so a client from before patches
+/// cannot attach at all (the codec still refuses to encode patches below 3, see `protocol`).
+#[test]
+fn pre_patches_client_is_refused_at_attach() {
+    use rvisor_warden_gpuio::PATCHES_PROTOCOL_VERSION;
+
+    let dir = TempDir::new("fd-patches-v2");
+    let mut broker = BrokerChild::spawn(&dir, next_test_arena_base(), 2 * 1024 * 1024, 1, &[]);
+    let old = PATCHES_PROTOCOL_VERSION - 1;
+    assert!(old < MIN_SUPPORTED_PROTOCOL_VERSION);
+    assert!(matches!(
+        BrokerClient::connect_with_versions(broker.socket_path(), AttachRole::Active, old, old),
+        Err(BrokerError::UnsupportedVersion { .. })
+    ));
+    let client = BrokerClient::connect(broker.socket_path()).unwrap();
+    client.detach().unwrap();
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
 }

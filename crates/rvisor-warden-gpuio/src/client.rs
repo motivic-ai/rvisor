@@ -13,7 +13,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use crate::arena::{ArenaLease, SharedArena};
 use crate::error::{BrokerError, Result};
 use crate::protocol::{
-    AttachRole, BrokerFd, BrokerStateSnapshot, IoctlResult, MIN_SUPPORTED_PROTOCOL_VERSION,
+    AttachRole, BrokerFd, BrokerStateSnapshot, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlResult,
+    MAX_IOCTL_PATCHES, MIN_SUPPORTED_PROTOCOL_VERSION, PATCHES_PROTOCOL_VERSION,
     POLL_NOTIFIER_MIN_VERSION, PROTOCOL_VERSION, PollLatchResult, Request, Response,
     TransientMapInfo, TransientMappingId, WardenRole,
 };
@@ -244,15 +245,65 @@ impl BrokerClient {
         arena_len: u32,
     ) -> Result<IoctlResult> {
         if let Some(ring) = self.ring.get() {
-            return ring.submit_and_wait(IoctlJobRequest {
+            return ring.submit_and_wait(IoctlJobRequest::plain(
                 fd,
                 request,
                 arena_offset,
                 arena_len,
-                flags: 0,
-            });
+            ));
         }
         self.ioctl_via_uds(fd, request, arena_offset, arena_len)
+    }
+
+    /// Like [`Self::ioctl`], but the broker runs the ioctl on a private copy of the block with
+    /// `patches` applied (broker descriptors and self-referencing pointers). Needs a broker
+    /// that negotiated [`PATCHES_PROTOCOL_VERSION`].
+    pub fn ioctl_patched(
+        &self,
+        fd: BrokerFd,
+        request: u64,
+        arena_offset: u64,
+        arena_len: u32,
+        patches: [IoctlPatch; MAX_IOCTL_PATCHES],
+    ) -> Result<IoctlResult> {
+        let req = self.patched_request(fd, request, arena_offset, arena_len, patches)?;
+        if let Some(ring) = self.ring.get() {
+            return ring.submit_and_wait(req);
+        }
+        self.uds_ioctl(req)
+    }
+
+    /// [`Self::ioctl_patched`] forced over the UDS control channel.
+    pub fn ioctl_patched_via_uds(
+        &self,
+        fd: BrokerFd,
+        request: u64,
+        arena_offset: u64,
+        arena_len: u32,
+        patches: [IoctlPatch; MAX_IOCTL_PATCHES],
+    ) -> Result<IoctlResult> {
+        self.uds_ioctl(self.patched_request(fd, request, arena_offset, arena_len, patches)?)
+    }
+
+    fn patched_request(
+        &self,
+        fd: BrokerFd,
+        request: u64,
+        arena_offset: u64,
+        arena_len: u32,
+        patches: [IoctlPatch; MAX_IOCTL_PATCHES],
+    ) -> Result<IoctlJobRequest> {
+        if self.protocol_version < PATCHES_PROTOCOL_VERSION {
+            return Err(BrokerError::InvalidArgument(format!(
+                "broker negotiated protocol {}; ioctl patches need {PATCHES_PROTOCOL_VERSION}",
+                self.protocol_version
+            )));
+        }
+        Ok(IoctlJobRequest {
+            flags: IOCTL_FLAG_PATCHED,
+            patches,
+            ..IoctlJobRequest::plain(fd, request, arena_offset, arena_len)
+        })
     }
 
     /// Issues an ioctl referencing the exact offset and length of `lease`.
@@ -278,13 +329,18 @@ impl BrokerClient {
         arena_offset: u64,
         arena_len: u32,
     ) -> Result<IoctlResult> {
+        self.uds_ioctl(IoctlJobRequest::plain(fd, request, arena_offset, arena_len))
+    }
+
+    fn uds_ioctl(&self, req: IoctlJobRequest) -> Result<IoctlResult> {
         let (resp, _) = self.call_uds(
             &Request::Ioctl {
-                fd,
-                request,
-                arena_offset,
-                arena_len,
-                flags: 0,
+                fd: req.fd,
+                request: req.request,
+                arena_offset: req.arena_offset,
+                arena_len: req.arena_len,
+                flags: req.flags,
+                patches: req.patches,
             },
             &[],
         )?;

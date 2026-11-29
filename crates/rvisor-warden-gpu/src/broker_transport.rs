@@ -16,12 +16,12 @@ use std::sync::{Mutex, RwLock};
 use rvisor_kernel_core::{ExtentRun, Prot, RegionId};
 use rvisor_warden_gpuio::{
     ARENA_SLOT_ALIGN, ArenaLease, BrokerClient, BrokerError, BrokerFd, BrokerStateSnapshot,
-    TransientMappingId, WardenRole,
+    IoctlPatch, MAX_IOCTL_PATCHES, TransientMappingId, WardenRole,
 };
 
 use crate::passthrough::{
     BrokerFdId, BrokerTransport, MAX_IOCTL_PARAM_BYTES, PassthroughError, PollNotifier,
-    TransientMapId, TransientMapping,
+    StagedIoctl, TransientMapId, TransientMapping, staged_nested_offset,
 };
 
 /// Read end of the broker's `PollNotifier` pipe: a byte per latch, EOF when the connection ends.
@@ -597,6 +597,64 @@ impl BrokerTransport for GpuioBrokerTransport {
         nested: &mut [u8],
     ) -> Result<i32, PassthroughError> {
         Self::ioctl_with_nested_arena(self, fd, request, primary, ptr_field_offset, nested)
+    }
+
+    /// Stages the block in one lease with `-1` in the descriptor field; the broker writes
+    /// the real descriptor (and relocates the nested pointer) on its private copy only.
+    fn ioctl_staged(
+        &self,
+        fd: BrokerFdId,
+        request: u64,
+        staged: &mut StagedIoctl,
+    ) -> Result<i32, PassthroughError> {
+        let ranges = staged.ranges()?;
+        let len = staged.block_len();
+        let cap = self.effective_ioctl_cap();
+        let len_u32 = u32::try_from(len)
+            .ok()
+            .filter(|_| len <= cap)
+            .ok_or(PassthroughError::ParamTooLarge { len, max: cap })?;
+        let err = |op, e| map_broker_error(op, e, self.arena_capacity());
+        let orig = staged.to_block();
+        let mut block = orig.clone();
+        let mut lease = self.alloc_arena_lease(len)?;
+        if let Some(r) = &ranges.ptr {
+            let va = lease
+                .broker_va_at(staged_nested_offset(staged.primary.len()))
+                .map_err(|e| err("ioctl_staged_va", e))?;
+            block[r.clone()].copy_from_slice(&va.to_le_bytes());
+        }
+        if let Some(r) = &ranges.fd {
+            block[r.clone()].copy_from_slice(&(-1i32).to_le_bytes());
+        }
+        lease
+            .write(0, &block)
+            .map_err(|e| err("ioctl_staged_write", e))?;
+        let (bfd, off) = (BrokerFd(fd.0), lease.offset() as u64);
+        let res = match staged.fd_patch {
+            None => self.client.ioctl(bfd, request, off, len_u32),
+            Some(p) => {
+                let mut patches = [IoctlPatch::NONE; MAX_IOCTL_PATCHES];
+                patches[0] = IoctlPatch::fd(p.offset, BrokerFd(p.fd.0))
+                    .map_err(|e| err("ioctl_patch", e))?;
+                if let Some(r) = &ranges.ptr {
+                    patches[1] = IoctlPatch::ptr(r.start).map_err(|e| err("ioctl_patch", e))?;
+                }
+                self.client
+                    .ioctl_patched(bfd, request, off, len_u32, patches)
+            }
+        }
+        .map_err(|e| err("ioctl", e))?;
+        if res.ret >= 0 {
+            lease
+                .read(0, &mut block)
+                .map_err(|e| err("ioctl_staged_read", e))?;
+            for r in [ranges.ptr, ranges.fd].into_iter().flatten() {
+                block[r.clone()].copy_from_slice(&orig[r]);
+            }
+            staged.read_back(&block);
+        }
+        Ok(res.ret)
     }
 }
 

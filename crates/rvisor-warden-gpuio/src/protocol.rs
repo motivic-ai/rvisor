@@ -12,13 +12,100 @@ use crate::error::{BrokerError, BrokerErrorCode, Result};
 pub const BROKER_MAGIC: [u8; 4] = *b"RVGI";
 
 /// Current broker wire protocol version (`N`).
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Minimum supported broker wire protocol version (`N - 1`).
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 2;
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 3;
 
 /// First protocol version with `PollNotifier` (an `N - 1` peer never gets readiness notifications).
-pub const POLL_NOTIFIER_MIN_VERSION: u16 = 3;
+pub const POLL_NOTIFIER_MIN_VERSION: u16 = 4;
+
+/// First protocol version whose `Ioctl` requests carry [`IoctlPatch`]es.
+pub const PATCHES_PROTOCOL_VERSION: u16 = 3;
+
+/// `Ioctl` flag: apply the request's [`IoctlPatch`]es to a broker-private copy of the block.
+pub const IOCTL_FLAG_PATCHED: u32 = 1 << 0;
+
+/// Number of [`IoctlPatch`] entries carried by every `Ioctl` request (ring slot and UDS).
+pub const MAX_IOCTL_PATCHES: usize = 2;
+
+/// Largest block offset an [`IoctlPatch`] can encode.
+pub const MAX_PATCH_OFFSET: usize = (1 << 28) - 1;
+
+const PATCH_KIND_SHIFT: u32 = 28;
+const PATCH_KIND_FD: u32 = 1;
+const PATCH_KIND_PTR: u32 = 2;
+
+/// One struct-embedded value the broker writes into its private copy of an ioctl block.
+///
+/// Stored in wire form (two little-endian `u32` words) so ring slots and UDS frames copy it
+/// verbatim; [`IoctlPatch::kind`] validates it at the single point of use in the broker.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct IoctlPatch {
+    pub word0: u32,
+    pub word1: u32,
+}
+
+/// Decoded [`IoctlPatch`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum IoctlPatchKind {
+    None,
+    /// Write broker descriptor `fd` as a 4-byte `int` at `offset`.
+    Fd {
+        offset: usize,
+        fd: BrokerFd,
+    },
+    /// The 8-byte pointer at `offset` points into this same block; relocate it into the copy.
+    Ptr {
+        offset: usize,
+    },
+}
+
+impl IoctlPatch {
+    pub const NONE: Self = Self { word0: 0, word1: 0 };
+
+    /// Patch writing broker descriptor `fd` at block offset `offset`.
+    pub fn fd(offset: usize, fd: BrokerFd) -> Result<Self> {
+        Ok(Self {
+            word0: (PATCH_KIND_FD << PATCH_KIND_SHIFT) | patch_offset(offset)?,
+            word1: fd.0,
+        })
+    }
+
+    /// Patch relocating the self-referencing pointer at block offset `offset`.
+    pub fn ptr(offset: usize) -> Result<Self> {
+        Ok(Self {
+            word0: (PATCH_KIND_PTR << PATCH_KIND_SHIFT) | patch_offset(offset)?,
+            word1: 0,
+        })
+    }
+
+    /// Validates and decodes the wire form.
+    pub fn kind(self) -> Result<IoctlPatchKind> {
+        let offset = (self.word0 & MAX_PATCH_OFFSET as u32) as usize;
+        match (self.word0 >> PATCH_KIND_SHIFT, self.word1) {
+            (0, 0) if offset == 0 => Ok(IoctlPatchKind::None),
+            (PATCH_KIND_FD, fd) => Ok(IoctlPatchKind::Fd {
+                offset,
+                fd: BrokerFd(fd),
+            }),
+            (PATCH_KIND_PTR, 0) => Ok(IoctlPatchKind::Ptr { offset }),
+            _ => Err(BrokerError::InvalidArgument(format!(
+                "malformed ioctl patch {:#x}:{:#x}",
+                self.word0, self.word1
+            ))),
+        }
+    }
+}
+
+fn patch_offset(offset: usize) -> Result<u32> {
+    if offset > MAX_PATCH_OFFSET {
+        return Err(BrokerError::InvalidArgument(format!(
+            "ioctl patch offset {offset} exceeds {MAX_PATCH_OFFSET}"
+        )));
+    }
+    Ok(offset as u32)
+}
 
 /// Default fixed virtual address for the shared parameter arena (48 TiB, safe
 /// in 48-bit Linux user VA space on both x86-64 and arm64).
@@ -356,6 +443,8 @@ pub enum Request {
         arena_offset: u64,
         arena_len: u32,
         flags: u32,
+        /// Encoded only from [`PATCHES_PROTOCOL_VERSION`]; must be `NONE` below it.
+        patches: [IoctlPatch; MAX_IOCTL_PATCHES],
     },
     ImportFd {
         flags: u32,
@@ -457,12 +546,23 @@ impl Request {
                 arena_offset,
                 arena_len,
                 flags: ioctl_flags,
+                patches,
             } => {
                 buf.extend_from_slice(&fd.0.to_le_bytes());
                 buf.extend_from_slice(&ioctl_flags.to_le_bytes());
                 buf.extend_from_slice(&request.to_le_bytes());
                 buf.extend_from_slice(&arena_offset.to_le_bytes());
                 buf.extend_from_slice(&arena_len.to_le_bytes());
+                if version >= PATCHES_PROTOCOL_VERSION {
+                    for p in patches {
+                        buf.extend_from_slice(&p.word0.to_le_bytes());
+                        buf.extend_from_slice(&p.word1.to_le_bytes());
+                    }
+                } else if patches.iter().any(|p| *p != IoctlPatch::NONE) {
+                    return Err(BrokerError::InvalidArgument(format!(
+                        "ioctl patches need protocol version {PATCHES_PROTOCOL_VERSION}"
+                    )));
+                }
                 msg_type::IOCTL
             }
             Self::ImportFd { flags: imp_flags } => {
@@ -570,12 +670,20 @@ impl Request {
                 let request = cur.get_u64()?;
                 let arena_offset = cur.get_u64()?;
                 let arena_len = cur.get_u32()?;
+                let mut patches = [IoctlPatch::NONE; MAX_IOCTL_PATCHES];
+                if header.version >= PATCHES_PROTOCOL_VERSION {
+                    for p in &mut patches {
+                        p.word0 = cur.get_u32()?;
+                        p.word1 = cur.get_u32()?;
+                    }
+                }
                 Self::Ioctl {
                     fd,
                     request,
                     arena_offset,
                     arena_len,
                     flags,
+                    patches,
                 }
             }
             msg_type::IMPORT_FD => Self::ImportFd {
@@ -1041,13 +1149,13 @@ mod tests {
 
     #[test]
     fn version_negotiation_supports_n_and_n_minus_1() {
-        assert_eq!(negotiate_version(2, 3), Some(3));
-        assert_eq!(negotiate_version(2, 2), Some(2));
+        assert_eq!(negotiate_version(3, 4), Some(4));
         assert_eq!(negotiate_version(3, 3), Some(3));
-        assert_eq!(negotiate_version(1, 5), Some(3));
-        assert_eq!(negotiate_version(1, 1), None);
-        assert_eq!(negotiate_version(4, 5), None);
-        assert_eq!(negotiate_version(3, 2), None);
+        assert_eq!(negotiate_version(4, 4), Some(4));
+        assert_eq!(negotiate_version(1, 9), Some(4));
+        assert_eq!(negotiate_version(2, 2), None);
+        assert_eq!(negotiate_version(5, 6), None);
+        assert_eq!(negotiate_version(4, 3), None);
         assert!(is_supported_version(PROTOCOL_VERSION));
         assert!(is_supported_version(MIN_SUPPORTED_PROTOCOL_VERSION));
         assert!(!is_supported_version(0));
@@ -1059,13 +1167,13 @@ mod tests {
         let requests = vec![
             Request::Attach {
                 role: AttachRole::Active,
-                min_version: 2,
-                max_version: 3,
+                min_version: 3,
+                max_version: 4,
             },
             Request::Attach {
                 role: AttachRole::Standby,
-                min_version: 2,
-                max_version: 2,
+                min_version: 3,
+                max_version: 3,
             },
             Request::CommitActive,
             Request::Detach,
@@ -1082,6 +1190,18 @@ mod tests {
                 arena_offset: 4096,
                 arena_len: 128,
                 flags: 0,
+                patches: [IoctlPatch::NONE; MAX_IOCTL_PATCHES],
+            },
+            Request::Ioctl {
+                fd: BrokerFd(9),
+                request: 0x541B,
+                arena_offset: 4096,
+                arena_len: 128,
+                flags: IOCTL_FLAG_PATCHED,
+                patches: [
+                    IoctlPatch::ptr(16).unwrap(),
+                    IoctlPatch::fd(80, BrokerFd(9)).unwrap(),
+                ],
             },
             Request::ImportFd { flags: 0 },
             Request::ExportFd { fd: BrokerFd(11) },
@@ -1119,7 +1239,7 @@ mod tests {
                 detail: "inappropriate ioctl".into(),
             },
             Response::Attach(AttachReply {
-                negotiated_version: 3,
+                negotiated_version: 4,
                 epoch: 1,
                 role: WardenRole::Active,
                 arena_base: DEFAULT_ARENA_BASE,
@@ -1136,7 +1256,7 @@ mod tests {
                 epoch: 2,
             },
             Response::State(BrokerStateSnapshot {
-                protocol_version: 3,
+                protocol_version: 4,
                 job_id: JobId::new(1, 42),
                 epoch: 3,
                 arena_base: DEFAULT_ARENA_BASE,
@@ -1188,6 +1308,63 @@ mod tests {
             let decoded = Response::decode(&decoded_hdr, &payload).unwrap();
             assert_eq!(&decoded, resp);
         }
+    }
+
+    #[test]
+    fn ioctl_patches_roundtrip_reject_malformed_and_need_v3() {
+        let fd = IoctlPatch::fd(0, BrokerFd(7)).unwrap();
+        assert_eq!(
+            fd.kind().unwrap(),
+            IoctlPatchKind::Fd {
+                offset: 0,
+                fd: BrokerFd(7)
+            }
+        );
+        assert_eq!(
+            IoctlPatch::ptr(24).unwrap().kind().unwrap(),
+            IoctlPatchKind::Ptr { offset: 24 }
+        );
+        assert_eq!(IoctlPatch::NONE.kind().unwrap(), IoctlPatchKind::None);
+        assert!(IoctlPatch::fd(MAX_PATCH_OFFSET + 1, BrokerFd(1)).is_err());
+        for bad in [
+            IoctlPatch { word0: 4, word1: 0 },
+            IoctlPatch { word0: 0, word1: 4 },
+            IoctlPatch {
+                word0: 3 << 28,
+                word1: 0,
+            },
+            IoctlPatch {
+                word0: 2 << 28,
+                word1: 1,
+            },
+        ] {
+            assert!(bad.kind().is_err(), "{bad:?}");
+        }
+
+        let req = Request::Ioctl {
+            fd: BrokerFd(3),
+            request: 1,
+            arena_offset: 0,
+            arena_len: 64,
+            flags: IOCTL_FLAG_PATCHED,
+            patches: [fd, IoctlPatch::NONE],
+        };
+        assert!(matches!(
+            req.encode(PATCHES_PROTOCOL_VERSION - 1, 1),
+            Err(BrokerError::InvalidArgument(_))
+        ));
+        let (hdr, payload) = Request::Ioctl {
+            fd: BrokerFd(3),
+            request: 1,
+            arena_offset: 0,
+            arena_len: 64,
+            flags: 0,
+            patches: [IoctlPatch::NONE; MAX_IOCTL_PATCHES],
+        }
+        .encode(PATCHES_PROTOCOL_VERSION - 1, 1)
+        .unwrap();
+        assert_eq!(payload.len(), 28);
+        assert!(Request::decode(&hdr, &payload).is_ok());
     }
 
     #[test]

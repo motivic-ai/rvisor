@@ -1,5 +1,5 @@
 //! Core [`DataService`] engine tying together catalog, sessions, all 7 data primitives,
-//! `rvisor-blob` spilling, group-commit WAL replay, regional quorum replication, and cross-region
+//! `rvisor-blob` spilling, group-commit WAL replay, Raft regional replication, and cross-region
 //! CRDT sync / global home-region forwarding.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -29,7 +29,7 @@ use crate::proto::{
 };
 use crate::queue::QueueObject;
 use crate::raft_log::{DataRaftStateMachine, RaftDataLog};
-use crate::replication::{QuorumReplicator, RemoteRegionPool};
+use crate::replication::RemoteRegionPool;
 use crate::ring::{MAX_LONG_POLL_WAIT_MS, RingObject};
 use crate::util::{
     Clock, FastBuildHasher, SystemClock, crc32c, generate_capability_token, generate_server_id,
@@ -67,8 +67,6 @@ pub struct DataServiceConfig {
     pub region_id: u32,
     pub server_id: u64,
     pub blob_spill_threshold: usize,
-    pub quorum_timeout: Duration,
-    pub peers: Vec<String>,
     pub remote_regions: HashMap<String, String>,
 }
 
@@ -79,8 +77,6 @@ impl Default for DataServiceConfig {
             region_id: 1,
             server_id: generate_server_id(),
             blob_spill_threshold: DEFAULT_BLOB_SPILL_THRESHOLD,
-            quorum_timeout: Duration::from_secs(3),
-            peers: Vec::new(),
             remote_regions: HashMap::new(),
         }
     }
@@ -404,9 +400,8 @@ pub struct DataService {
     clock: Arc<dyn Clock>,
     catalog: RwLock<CatalogState>,
     sessions: Mutex<SessionTable>,
-    replicator: Option<QuorumReplicator>,
     remote_regions: RemoteRegionPool,
-    /// Follower-side applied log index for `ReplicateLogBatch` and snapshot recovery.
+    /// Highest log index applied to this service (snapshot recovery and Raft takeover sync).
     applied_index: Mutex<u64>,
     /// Highest Raft leader term for which this `DataService` has linearized and synced
     /// state from `self.log` (`0` when not yet synced as leader or when using local WAL).
@@ -430,11 +425,6 @@ impl DataService {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, DataError> {
         let spiller = BlobSpiller::new(blob_store, cfg.blob_spill_threshold);
-        let replicator = if cfg.peers.is_empty() || log.is_replicated() {
-            None
-        } else {
-            Some(QuorumReplicator::start(cfg.peers.clone(), Arc::clone(&log)))
-        };
         let remote_regions = RemoteRegionPool::new(cfg.remote_regions.clone());
 
         let svc = Self {
@@ -448,7 +438,6 @@ impl DataService {
                 by_name: HashMap::with_hasher(FastBuildHasher::new()),
             }),
             sessions: Mutex::new(SessionTable::new()),
-            replicator,
             remote_regions,
             applied_index: Mutex::new(0),
             synced_leader_term: AtomicU64::new(0),
@@ -482,15 +471,13 @@ impl DataService {
 
     /// Construct a [`DataService`] bound directly onto a [`RaftDataLog`].
     ///
-    /// Legacy `QuorumReplicator` (`cfg.peers`) is disabled automatically because `RaftDataLog`
-    /// handles Multi-Raft quorum consensus and `InstallSnapshot` transfer natively.
+    /// `RaftDataLog` handles quorum consensus and `InstallSnapshot` transfer natively.
     pub fn with_raft_log<L: ReplicatedLog + ?Sized + 'static>(
-        mut cfg: DataServiceConfig,
+        cfg: DataServiceConfig,
         raft_log: Arc<RaftDataLog<L>>,
         blob_store: Arc<dyn BlobStore>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, DataError> {
-        cfg.peers.clear();
         Self::open(cfg, raft_log, blob_store, clock)
     }
 
@@ -652,7 +639,11 @@ impl DataService {
     /// Returns `true` if dispatching `(opcode, flags, req_payload)` may block or perform slow
     /// disk/network I/O (so the server MUST flush any buffered pipelined responses beforehand).
     pub fn may_block_or_slow_op(&self, opcode: Opcode, flags: u16, req_payload: &[u8]) -> bool {
-        if (flags & FLAG_DURABLE) != 0 {
+        if (flags & FLAG_DURABLE) != 0
+            || (self.log.is_replicated()
+                && (is_replicated_mutating_opcode(opcode)
+                    || is_replicated_read_opcode(opcode) && (flags & FLAG_STALE_OK) == 0))
+        {
             return true;
         }
         match opcode {
@@ -669,8 +660,7 @@ impl DataService {
             | Opcode::CreateOrOpenObject
             | Opcode::DeleteObject
             | Opcode::SyncDictDelta
-            | Opcode::SyncCounterDelta
-            | Opcode::ReplicateLogBatch => return true,
+            | Opcode::SyncCounterDelta => return true,
             _ => {}
         }
         // Check Global remote-region forwarding or durable-default object writes ONLY when those
@@ -719,9 +709,6 @@ impl DataService {
     /// Signal graceful shutdown and wake all blocked long-poll waiters.
     pub fn signal_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        if let Some(ref repl) = self.replicator {
-            repl.shutdown();
-        }
         let entries: Vec<Arc<ObjectEntry>> = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             cat.by_id.values().cloned().collect()
@@ -909,14 +896,11 @@ impl DataService {
     }
 
     fn inline_wal_values(&self) -> bool {
-        self.replicator.is_some() || self.log.is_replicated()
+        self.log.is_replicated()
     }
 
     fn commit_wal_bytes(&self, wal_payload: &[u8]) -> Result<u64, DataError> {
         let idx = self.log.append(wal_payload)?;
-        if let Some(ref repl) = self.replicator {
-            repl.replicate_and_wait(idx, self.cfg.quorum_timeout)?;
-        }
         if self.log.is_replicated() {
             let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
             if idx > *applied {
@@ -928,7 +912,7 @@ impl DataService {
 
     /// Execute an unconditional durable mutation with strict WAL-before-mutate AND strict
     /// WAL-index apply order, coalescing `fdatasync` across concurrent threads on the same object
-    /// when running single-node local WAL group commit (`self.replicator.is_none()` and not Raft).
+    /// when running single-node local WAL group commit (not Raft).
     fn commit_ordered_durable<R: Send + 'static>(
         &self,
         entry: &ObjectEntry,
@@ -945,7 +929,7 @@ impl DataService {
         wal_payload: &[u8],
         apply_fn: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, DataError> {
-        if self.replicator.is_some() || self.log.is_replicated() {
+        if self.log.is_replicated() {
             let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
             entry.pending_applies.wait_empty();
             self.ensure_object_logged(entry)?;
@@ -1174,7 +1158,8 @@ impl DataService {
             );
         }
 
-        let durable_flag = (flags & FLAG_DURABLE) != 0;
+        // In Raft mode every mutation is proposed; a leader-local write would be lost on failover.
+        let durable_flag = (flags & FLAG_DURABLE) != 0 || self.log.is_replicated();
         let stale_ok = (flags & FLAG_STALE_OK) != 0;
 
         if self.log.is_replicated() {
@@ -1188,7 +1173,15 @@ impl DataService {
                 }
             } else if is_replicated_read_opcode(opcode) {
                 if self.log.is_leader() {
-                    if let Err(err) = self.ensure_leader_synced() {
+                    // ReadIndex: a deposed leader still believes it leads until check_quorum fires.
+                    let synced = self.ensure_leader_synced().and_then(|()| {
+                        if stale_ok {
+                            Ok(())
+                        } else {
+                            self.log.linearize_barrier().map(drop)
+                        }
+                    });
+                    if let Err(err) = synced {
                         return (Err(err), req_payload);
                     }
                 } else if stale_ok {
@@ -1271,7 +1264,6 @@ impl DataService {
 
             Opcode::SyncDictDelta => self.handle_sync_dict_delta(&req_payload, out),
             Opcode::SyncCounterDelta => self.handle_sync_counter_delta(&req_payload, out),
-            Opcode::ReplicateLogBatch => self.handle_replicate_log_batch(&req_payload, out),
 
             Opcode::RingAppend | Opcode::QueuePut => unreachable!(),
         };
@@ -1291,8 +1283,7 @@ impl DataService {
         flags: u16,
         payload: &[u8],
     ) -> bool {
-        if self.replicator.is_some()
-            || self.log.is_replicated()
+        if self.log.is_replicated()
             || self.shutdown.load(Ordering::Relaxed)
             || (flags & FLAG_CANCEL) != 0
         {
@@ -3647,10 +3638,7 @@ impl DataService {
             w.write_u8(WAL_CMD_COUNTER_ADD);
             w.write_u64(object_id);
             w.write_i64(delta);
-            if self.replicator.is_none()
-                && !self.log.is_replicated()
-                && counter.is_safe_to_pipeline_add(delta)
-            {
+            if !self.log.is_replicated() && counter.is_safe_to_pipeline_add(delta) {
                 let entry_clone = Arc::clone(&entry);
                 self.commit_ordered_durable(&entry, w.as_slice(), move || {
                     let PrimitiveBody::Counter(ref c) = entry_clone.body else {
@@ -4386,89 +4374,6 @@ impl DataService {
             counter.merge_delta(&slots)
         };
         out.write_i64(merged_value);
-        Ok(())
-    }
-
-    fn handle_replicate_log_batch(
-        &self,
-        payload: &[u8],
-        out: &mut BinWriter,
-    ) -> Result<(), DataError> {
-        let mut r = BinReader::new(payload);
-        let leader_term = r.read_u64()?;
-        let prev_log_index = r.read_u64()?;
-        let commit_index = r.read_u64()?;
-        let entry_count = r.read_checked_count(20)?;
-        let mut entries = Vec::with_capacity(entry_count);
-        for _ in 0..entry_count {
-            let index = r.read_u64()?;
-            let term = r.read_u64()?;
-            let data = r.read_bytes_vec()?;
-            entries.push((index, term, data));
-        }
-        r.finish()?;
-
-        // Validate contiguous entry indices: entries[0].index == prev_log_index + 1 and each
-        // subsequent entry has index == prev + 1.
-        if !entries.is_empty() {
-            let mut expected = prev_log_index.checked_add(1).ok_or_else(|| {
-                DataError::InvalidArgument("prev_log_index overflow in ReplicateLogBatch".into())
-            })?;
-            for &(idx, _, _) in &entries {
-                if idx != expected {
-                    return Err(DataError::InvalidArgument(format!(
-                        "non-contiguous ReplicateLogBatch entry index {idx}, expected {expected}"
-                    )));
-                }
-                expected = expected.checked_add(1).ok_or_else(|| {
-                    DataError::InvalidArgument("entry index overflow in ReplicateLogBatch".into())
-                })?;
-            }
-        }
-
-        let local_term = self.log.leader_term().0;
-        let local_last = self.log.last_index();
-        if leader_term < local_term {
-            out.write_u8(0);
-            out.write_u64(local_last);
-            out.write_u64(local_term);
-            return Ok(());
-        }
-        if leader_term > local_term {
-            self.log.advance_leader_term(LeaderTerm(leader_term))?;
-        }
-        if prev_log_index > local_last {
-            out.write_u8(0);
-            out.write_u64(local_last);
-            out.write_u64(self.log.leader_term().0);
-            return Ok(());
-        }
-
-        // Persist ALL replicated entries into local WAL first, then apply committed entries
-        // strictly in ascending index order so previously persisted uncommitted entries are
-        // never skipped or applied out of order.
-        let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
-        let mut new_last = local_last;
-        for (idx, term, data) in entries {
-            if idx > new_last {
-                new_last = self.log.append_replicated(idx, LeaderTerm(term), &data)?;
-            }
-        }
-        let apply_target = commit_index.min(new_last);
-        if apply_target > *applied_guard {
-            let pending = self.log.replay_from(*applied_guard + 1)?;
-            for e in pending {
-                if e.index > apply_target {
-                    break;
-                }
-                self.apply_wal_command(&e.payload)?;
-                *applied_guard = e.index;
-            }
-        }
-
-        out.write_u8(1);
-        out.write_u64(new_last);
-        out.write_u64(self.log.leader_term().0);
         Ok(())
     }
 
