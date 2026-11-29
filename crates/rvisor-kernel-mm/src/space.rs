@@ -2465,7 +2465,7 @@ impl<P: Platform> MmManager<P> {
 
                     let mut scan_va = cur_va;
                     let mut any_shared = false;
-                    let mut need_shared_file_fault: Option<u64> = None;
+                    let mut need_fault: Option<u64> = None;
                     while scan_va < target_end {
                         let Some(run) = active.find(scan_va) else {
                             break;
@@ -2478,8 +2478,7 @@ impl<P: Platform> MmManager<P> {
                             && !run.installed_prot.is_some_and(|p| p.write())
                         {
                             if scan_va == cur_va {
-                                need_shared_file_fault =
-                                    Some(align_down(scan_va, self.layout.page_size));
+                                need_fault = Some(align_down(scan_va, self.layout.page_size));
                             }
                             break;
                         }
@@ -2493,16 +2492,26 @@ impl<P: Platform> MmManager<P> {
                             .slice
                             .subrange(rel_start_page, page_count)
                             .map_err(MmError::from)?;
-                        if run.flags.is_private()
+                        let needs_cow = run.flags.is_private()
                             && ((run.file_content.is_valid() && !run.is_cow_private)
-                                || self.pool.is_shared(target_slice))
+                                || self.pool.is_shared(target_slice));
+                        // An unshared executable page the platform maps without write (an
+                        // ended fork or a snapshot write-protected it) may be shown to the
+                        // guest from a platform-private copy: fault so `protect` restores it.
+                        if !needs_cow
+                            && run.vma_prot.exec()
+                            && run.installed_prot.is_some_and(|p| !p.write())
                         {
-                            any_shared = true;
+                            if scan_va == cur_va {
+                                need_fault = Some(align_down(scan_va, self.layout.page_size));
+                            }
+                            break;
                         }
+                        any_shared |= needs_cow;
                         scan_va = sub_end;
                     }
 
-                    if let Some(fault_va) = need_shared_file_fault {
+                    if let Some(fault_va) = need_fault {
                         outcome = Step::NeedFault(fault_va);
                         break;
                     }
@@ -3124,9 +3133,10 @@ impl<P: Platform> MmManager<P> {
                         copied: copied_so_far + local_written,
                     });
                 }
-                if run.file_content.is_valid()
-                    && run.flags.is_shared()
-                    && !run.installed_prot.is_some_and(|p| p.write())
+                let write_protected = !run.installed_prot.is_some_and(|p| p.write());
+                if write_protected
+                    && ((run.file_content.is_valid() && run.flags.is_shared())
+                        || (run.installed_prot.is_some() && run.vma_prot.exec()))
                 {
                     break;
                 }
