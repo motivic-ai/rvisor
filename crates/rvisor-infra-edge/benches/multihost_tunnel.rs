@@ -9,7 +9,7 @@
 //! ```
 //! Two hosts (start in either order; see `BENCHMARKS.md`):
 //! ```sh
-//! RVISOR_NET_ROLE=switch RVISOR_LISTEN=<own ip>:<port> cargo bench -p rvisor-infra-edge --bench multihost_tunnel
+//! RVISOR_NET_ROLE=switch RVISOR_LISTEN=0.0.0.0:<port> cargo bench -p rvisor-infra-edge --bench multihost_tunnel
 //! RVISOR_NET_ROLE=edge RVISOR_NET_PEER_ADDR=<switch ip>:<port> cargo bench -p rvisor-infra-edge --bench multihost_tunnel
 //! ```
 //! The switch host runs the worker `Switch` (busy-polled) and a guest that echoes every frame
