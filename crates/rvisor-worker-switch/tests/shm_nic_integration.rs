@@ -1928,6 +1928,55 @@ fn shm_nic_pump_timer_wheel_wakeup_and_immediate_shutdown() {
     pump.shutdown();
 }
 
+#[test]
+fn shm_nic_pump_earlier_timer_wakes_tx_parked_on_later_deadline() {
+    let cfg = default_shm_nic_ring_config().with_spin_iters(0);
+    let (port, warden) = SharedMemNicPort::pair_with_ring_config(cfg).expect("pair");
+    let driver = Arc::new(TimerWheelPumpDriver::new());
+    let mut pump = WardenShmNicPump::spawn(
+        warden,
+        Arc::clone(&driver) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .expect("spawn");
+    driver.schedule(Instant::now() + Duration::from_secs(5), b"late".to_vec());
+    pump.wake_tx();
+    thread::sleep(Duration::from_millis(30));
+    let armed = Instant::now();
+    driver.schedule(armed + Duration::from_millis(10), b"early".to_vec());
+    pump.wake_tx();
+    let frame = port
+        .recv_blocking(Some(Duration::from_secs(2)))
+        .expect("early timer frame");
+    assert_eq!(frame.payload.as_slice(), b"early");
+    assert!(
+        armed.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        armed.elapsed()
+    );
+    pump.shutdown();
+}
+
+#[test]
+fn shm_nic_pump_pause_on_open_idle_ring_is_prompt_with_default_poll_timeout() {
+    let cfg = default_shm_nic_ring_config().with_spin_iters(0);
+    let (port, warden) = SharedMemNicPort::pair_with_ring_config(cfg).expect("pair");
+    let driver = Arc::new(TimerWheelPumpDriver::new());
+    let mut pump = WardenShmNicPump::spawn(
+        warden,
+        Arc::clone(&driver) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .expect("spawn");
+    thread::sleep(Duration::from_millis(30));
+    let t = Instant::now();
+    let _ = pump.pause_for_snapshot();
+    let paused = t.elapsed();
+    assert!(paused < Duration::from_millis(300), "pause took {paused:?}");
+    drop(port);
+    pump.shutdown();
+}
+
 /// Snapshot test driver that records delivered frame IDs, pauses deterministically at a target
 /// count so in-flight RX frames remain queued in shared memory, and supports outbound TX flushing.
 struct SnapshotPumpDriver {

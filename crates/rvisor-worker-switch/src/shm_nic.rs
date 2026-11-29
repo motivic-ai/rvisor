@@ -35,7 +35,7 @@
 use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1844,6 +1844,15 @@ const EMPTY_SLICE: &[u8] = &[];
 /// Decouples [`WardenShmNicPump`] from `rvisor-kernel-net` so `rvisor-worker-switch` stays free
 /// of kernel-tier dependencies while `rvisor-warden` can wire `rvisor-kernel-net::NetSubsystem`
 /// directly onto shared-memory `rvisor-ring` virtual NICs.
+///
+/// # Threading
+///
+/// Methods run on the pump's RX thread, its TX/timer thread, and (with
+/// [`WardenNicPumpConfig::inline_tx`]) synchronously inside every [`WardenShmNicPump::tx_waker`]
+/// call. That includes re-entrant calls: a waker invoked from inside `process_rx_batch` or
+/// `poll_timers` runs `drain_tx_batch` and `next_timer_wait` on that thread before returning.
+/// `drain_tx_batch` never runs concurrently with itself, but may run concurrently with
+/// `process_rx_batch` and `poll_timers`; `next_timer_wait` may run concurrently with anything.
 pub trait WardenNicDriver: Send + Sync {
     /// Deliver a batch of decoded RX frames from the host switch into the guest network stack.
     fn process_rx_batch(&self, frames: &[(NicFrameMeta, &[u8])]);
@@ -1864,6 +1873,11 @@ pub trait WardenNicDriver: Send + Sync {
 
     /// Return the remaining duration until the next armed timer expires, or `None` when no timers
     /// are pending so the TX/timer thread parks indefinitely with zero idle CPU burn.
+    ///
+    /// A timer armed on some thread must be visible to this call on any thread once that thread
+    /// has then invoked the TX waker: arm first, then wake. Any atomic ordering or a lock is
+    /// enough (the pump fences on both sides), but a timer armed after the waker returns, or on a
+    /// thread that never wakes, may not be seen until the TX thread's current deadline.
     fn next_timer_wait(&self) -> Option<Duration>;
 }
 
@@ -2017,9 +2031,9 @@ impl PumpShared {
 
     /// `true` when the driver's next timer is due before the parked TX thread would wake.
     ///
-    /// Race-free with the TX thread publishing its deadline as long as the driver reads and arms
-    /// timers under a lock: a deadline computed before a timer was armed is either observed here
-    /// (and found later than the timer) or not yet published, which reads as `u64::MAX`.
+    /// Pairs with the fence after the TX thread clears `tx_deadline_ns`: either this load sees
+    /// the clear (and wakes), or the TX thread's next `next_timer_wait` sees the timer armed
+    /// before this call.
     fn timer_due_before_tx_wakes(&self, driver: &dyn WardenNicDriver) -> bool {
         let Some(wait) = driver.next_timer_wait() else {
             return false;
@@ -2027,6 +2041,7 @@ impl PumpShared {
         let due = self
             .nanos_since_epoch(Instant::now())
             .saturating_add(wait.as_nanos() as u64);
+        fence(Ordering::SeqCst);
         due < self.tx_deadline_ns.load(Ordering::SeqCst)
     }
 }
@@ -2161,8 +2176,11 @@ impl WardenShmNicPump {
     /// `rvisor-kernel-net::NetSubsystem::set_tx_waker(...)`.
     ///
     /// With [`WardenNicPumpConfig::inline_tx`] the closure pushes queued frames into the ring on
-    /// the calling thread. It holds the driver weakly, so a driver that owns the waker's
-    /// installer (`NetSubsystem`) forms no reference cycle.
+    /// the calling thread: it calls [`WardenNicDriver::drain_tx_batch`] and
+    /// [`WardenNicDriver::next_timer_wait`] before returning, so it must be invoked with none of
+    /// the driver's locks held (see the trait's threading notes). It never blocks on the ring.
+    /// It holds the driver weakly, so a driver that owns the waker's installer (`NetSubsystem`)
+    /// forms no reference cycle.
     pub fn tx_waker(&self) -> Arc<dyn Fn() + Send + Sync> {
         let shared = Arc::clone(&self.shared);
         let driver = Arc::downgrade(&self.driver);
@@ -2654,6 +2672,7 @@ fn run_tx_loop(
                 }
             };
             shared.tx_deadline_ns.store(u64::MAX, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
             reason
         };
 
