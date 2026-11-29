@@ -81,6 +81,8 @@ struct TcpFlow {
     host: TcpStream,
     /// The admitted address the host socket was asked to connect to.
     target: SocketAddr,
+    /// When the flow is reset if it is not open yet.
+    connect_deadline: Instant,
     token: Token,
     phase: Phase,
     syn: Option<NicFrame>,
@@ -492,6 +494,7 @@ impl Gateway {
             TcpFlow {
                 host,
                 target,
+                connect_deadline: deadline,
                 token,
                 phase: Phase::Connecting,
                 syn: Some(syn),
@@ -805,7 +808,7 @@ impl Gateway {
                 .sandboxes
                 .get(&job)
                 .and_then(|sb| sb.tcp.get(&key))
-                .is_some_and(|flow| flow.phase != Phase::Open);
+                .is_some_and(|flow| flow.phase != Phase::Open && flow.connect_deadline <= now);
             if pending {
                 self.close_tcp(job, key, true, true);
             }
