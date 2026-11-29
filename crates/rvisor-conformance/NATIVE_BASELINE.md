@@ -4,7 +4,7 @@ This document records the verified x86-64 static ELF build and conformance pass-
 
 The `rvisor` column is intentionally empty because the `rvisor-warden` runtime is not yet merged on `main`. Per repository rules, empty cells state their reason and are never filled from another host.
 
-The first measured x86-64 `rvisor` column (commit `31ff097`) and the kernel work queue derived from its failures are in [`BENCHMARKS.md`](BENCHMARKS.md).
+This is a historical baseline. Its subtest totals use the old counting rule (native from GoogleTest JSON, the other columns from every stdout line), and four binaries in it were linked with no test cases and counted as passes. The current three columns, counted per case, are in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Environment & Provenance
 
