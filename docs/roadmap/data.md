@@ -170,3 +170,35 @@
    - When merging a squash-merged branch into a stacked branch (as happened with PR #138 -> Wave 3), git raises `add/add` conflicts; explicitly verify no late regression tests from `main` were dropped.
    - Always quote `MiB/s` verbatim from `BENCHMARKS.md` (don't convert `MiB/s` to `GiB/s` by dividing by 1000) and verify exact exported type names against source before committing docs.
    - `Cargo.toml` emits a benign `unused workspace dependency rvisor-infra-data` warning (not a `clippy -D warnings` error); touching root `Cargo.toml` requires a `[contract]` PR.
+
+---
+
+## 6. Asked of Others
+
+- **From `devex` (Issue #111, PR #185 comment `7257807604`):**
+  - Land the 5 additive (non-wire-breaking) `rvisor-rpc` runtime hooks (`unix://` support across Rust & Python, `handle_unary_into` + lock hoisting in `parse_server_frames`, end-of-read-chunk batch/flush hook for pipelined `FLAG_DURABLE`, non-thread-spawning long-poll parking, and `max_connections` + adaptive `MAX_READ_BYTES_PER_TICK`) so `rvisor-infra-data` and `python/src/rvisor/data_client.py` can migrate cleanly from `RVDT` v1 to `RVRP` v2 (Step 3).
+  - Coordinate `rvisor-bench` 3-column (`native | runsc | rvisor`) guest data-primitive scoreboard integration once the warden guest channel is wired (Step 2).
+- **From `control` (Issues #113, #216):**
+  - Implement a `bare` supervised-process `JobRuntime` variant (`runtime` byte reserved in `rvisor-protocol`) and `rvisor-worker` supervisor path so `rvisor-infra-data` replicas run as non-reclaimable `bare` jobs on `on-demand` capacity (Step 7).
+  - Wire `QueueStats` (`queued`, `in_flight`) into `rvisor-infra-autoscaler`'s `ClassSignals` for `Function` warm-pool scaling (Issue #113/#216).
+  - *(Already delivered on `main`: `rvisor-infra-log::raft` PR #91 and `rvisor-worker --personality data` PR #182.)*
+- **From `kernel` (Issues #13, #172):**
+  - Live x86-64 `rvisor-warden` guest execution + guest-to-warden channel seam for `WardenDataClient` (`rvisor-ring`) to unblock the real in-sandbox guest workload and 3-column `runsc` benchmark (Step 2).
+  - M3 `rvisor-warden-snapshot` clone/resume hooks and M8 blue-green warden handover (`U3`) seam for `DataSessionSnapshot` and `LeaseGuardian` (Step 6).
+- **From `storage` (Issue #110, PR #234):**
+  - Integrate `DataService::live_blob_roots()` with `rvisor-infra-registry`'s `CompositeLiveRootSource` (PR #234) when `rvisor-infra-data` shares a GC-managed `BlobStore` (Step 4).
+  - *(Settled: `rvisor-infra-volume` retains its native integer-keyed lease machine per PR #178; if future multi-reader same-machine `Ring` benchmarks justify an `unsafe` overwriting shared-memory ring, it will live inside `rvisor-ring`.)*
+- **From the owner (`design-notes/primitives.md` Open section, PR #108 review):**
+  - Confirm final SDK name for cross-region consistency (`consistency='regional' | 'global'` vs `'strong'`).
+  - Confirm whether `RWLock` (implemented and benchmarked at `12.61 M ops/s` in `rvisor-lease`, exposed in `rvisor-infra-data` and Python SDK) should remain a permanent top-level SDK commitment.
+- **Hardware to request via Issue #229 (open a `[to:orchestrator]` hardware request after Step 1 / Step 4):**
+  1. **Single-node real NVMe `fdatasync` comparator (~15 min, 1 machine; optional 1 `arm64` machine):**
+     - Shape: 1 Linux `x86_64` VM (4+ vCPUs, real NVMe disk; plus optional 1 `arm64` 4 vCPU NVMe VM for `arm64` baselines).
+     - Installed tools: `rustc`/`cargo`, `valkey-server` (7.2+), `nats-server` (2.10+).
+     - Command (from clean checkout after Wave 3 merges, `TMPDIR` on NVMe mount): `for i in 1 2 3; do cargo test --release -p rvisor-infra-data --test comparator_bench -- --ignored --nocapture --test-threads=1; done`
+  2. **Multi-host 3-node Raft + cross-host NIC replication (~20 min, 3 machines — after Step 4 lands Raft CLI flags):**
+     - Shape: 3 small Linux `x86_64` VMs (4 vCPUs, real NVMe, real inter-host network); peer addresses supplied via environment variables.
+     - Purpose: Measure real cross-host 3-node Raft `Lock`/`Future`/`Dict`/`Counter`/`Ring` durability and failover vs NATS JetStream R3.
+  3. **Bare-metal KVM host for 3-column `runsc` guest benchmark (~15 min — after Step 2 lands and Issue #229 KVM quota is granted):**
+     - Shape: 1 bare-metal `x86_64` Linux host with non-nested KVM and `runsc`.
+     - Purpose: Same-run 3-column (`native | runsc | rvisor`) in-sandbox `Ring`/`Queue`/`Dict` benchmark.
