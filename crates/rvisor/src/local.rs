@@ -962,6 +962,8 @@ fn start_real_components(
         .arg(&api_addr_file);
     if let Some(ref key) = opts.api_key {
         api_cmd.arg("--api-key").arg(key);
+    } else if !opts.bind_host.is_loopback() {
+        api_cmd.arg("--allow-unauthenticated");
     }
     let mut api_child = ChildGuard::spawn(&mut api_cmd, "rvisor-infra-api")?;
     let bound_api_addr = wait_for_addr_or_stdout(
