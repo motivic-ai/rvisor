@@ -1016,8 +1016,10 @@ name = "rvisor-infra-data"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-infra-log",
  "rvisor-lease",
  "rvisor-protocol",
+ "rvisor-rpc",
 ]
 
 [[package]]
@@ -1296,6 +1298,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rvisor-protocol",
+ "rvisor-warden-gpu",
 ]
 
 [[package]]
@@ -1372,6 +1375,8 @@ dependencies = [
 name = "rvisor-worker-switch"
 version = "0.1.0"
 dependencies = [
+ "mio",
+ "ring",
  "rvisor-protocol",
  "rvisor-ring",
  "socket2",
