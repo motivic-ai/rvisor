@@ -23,7 +23,9 @@ use rvisor_protocol::{
 use crate::backend::{BackendError, LogBackend};
 use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
 use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
+use crate::internal_ingress::{self, IngressRemoteSigner, IngressWakeupHandler, SignRateLimiter};
 use crate::json::{JsonObject, JsonValue, parse_json};
+use crate::membership_bridge::{MembershipApiBridge, MembershipApiError, MembershipWorkerView};
 use crate::routes_m5;
 use crate::tenancy::{
     AuthIdentity, QuotaDenial, TenantRegistry, constant_time_eq, fill_random_bytes,
@@ -57,7 +59,7 @@ impl AdminKeyHash {
         Ok(Self { salt, hash })
     }
 
-    fn verify(&self, candidate: &str) -> bool {
+    pub(crate) fn verify(&self, candidate: &str) -> bool {
         let computed = salted_key_hash(&self.salt, candidate.as_bytes());
         constant_time_eq(&computed, &self.hash)
     }
@@ -67,10 +69,15 @@ impl AdminKeyHash {
 pub(crate) struct ApiState {
     pub(crate) backend: LogBackend,
     pub(crate) admin_key: Option<AdminKeyHash>,
+    pub(crate) ingress_signer_key: Option<AdminKeyHash>,
     pub(crate) tenants: TenantRegistry,
     pub(crate) aliases: TenantAliasDirectory,
     pub(crate) ingress: IngressDirectory,
     pub(crate) certs: CertificateKeySource,
+    pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
+    pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
+    pub(crate) ingress_sign_limiter: SignRateLimiter,
+    pub(crate) membership: Option<MembershipApiBridge>,
     pub(crate) worker_rpc_timeout: Duration,
     pub(crate) terminate_wait_timeout: Duration,
     pub(crate) default_wait_timeout_ms: u64,
@@ -80,7 +87,8 @@ pub(crate) struct ApiState {
 /// Dispatch one parsed HTTP request to its v1 route handler.
 pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpResponse {
     let is_frontend = req.path == "/v1/frontend" || req.path.starts_with("/v1/frontend/");
-    let wants_json = is_frontend || req.wants_json();
+    let is_internal = req.path == "/v1/internal" || req.path.starts_with("/v1/internal/");
+    let wants_json = is_frontend || is_internal || req.wants_json();
 
     if req.path == "/healthz" {
         if req.method != "GET" && req.method != "HEAD" {
@@ -101,10 +109,18 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         };
     }
 
+    if internal_ingress::is_internal_signer_path(&req.path) {
+        return internal_ingress::dispatch_internal_signer(req, state);
+    }
+
     let auth = match authenticate_request(req, state, wants_json) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
+
+    if is_internal {
+        return internal_ingress::dispatch_internal_admin(req, auth, state);
+    }
 
     if is_frontend {
         return routes_m5::dispatch_frontend(req, auth, state);
@@ -228,7 +244,7 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
     HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route")
 }
 
-fn extract_bearer_token(req: &HttpRequest) -> Option<&str> {
+pub(crate) fn extract_bearer_token(req: &HttpRequest) -> Option<&str> {
     let mut auth_headers = req.headers_named("authorization");
     let raw = auth_headers.next()?;
     if auth_headers.next().is_some() {
@@ -255,6 +271,18 @@ fn authenticate_request(
     let has_admin = state.admin_key.is_some();
     let has_tenants = state.tenants.has_tenants();
     if !has_admin && !has_tenants {
+        if let Some(ref signer_key) = state.ingress_signer_key
+            && let Some(token) = extract_bearer_token(req)
+            && signer_key.verify(token)
+        {
+            return Err(HttpResponse::error(
+                wants_json,
+                403,
+                "Forbidden",
+                "forbidden",
+                "ingress signer token is restricted to internal cert fetch and signing endpoints",
+            ));
+        }
         return Ok(AuthIdentity::Unauthenticated);
     }
 
@@ -292,6 +320,18 @@ fn authenticate_request(
             ));
         }
         return Ok(AuthIdentity::Tenant(tenant_id));
+    }
+
+    if let Some(ref signer_key) = state.ingress_signer_key
+        && signer_key.verify(token)
+    {
+        return Err(HttpResponse::error(
+            wants_json,
+            403,
+            "Forbidden",
+            "forbidden",
+            "ingress signer token is restricted to internal cert fetch and signing endpoints",
+        ));
     }
 
     Err(unauthorized())
@@ -1105,6 +1145,40 @@ fn handle_list_sandboxes(auth: AuthIdentity, state: &ApiState, wants_json: bool)
 }
 
 fn handle_list_workers(state: &ApiState, wants_json: bool) -> HttpResponse {
+    if let Some(ref membership) = state.membership {
+        let workers = match membership.list_membership_workers() {
+            Ok(w) => w,
+            Err(err) => return membership_unavailable_response(&err, wants_json),
+        };
+        if wants_json {
+            let items: Vec<JsonValue> = workers.iter().map(membership_worker_to_json).collect();
+            let mut obj = JsonObject::new();
+            obj.insert("workers".into(), JsonValue::Array(items));
+            return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
+        }
+        let mut out = String::new();
+        for w in &workers {
+            let w_state = if w.draining { "draining" } else { "ready" };
+            let _ = writeln!(
+                out,
+                "worker_id={} state={} endpoint={} arch={} active_sandboxes={} lease_term={} identity={} region_id={} az_id={} vpc_id={} cpus={} mem_mb={}",
+                w.worker_id,
+                w_state,
+                w.listen_addr,
+                host_arch_str(w.arch),
+                w.active_jobs,
+                w.lease_term.0,
+                w.identity,
+                w.region_id,
+                w.az_id,
+                w.vpc_id,
+                w.cpus,
+                w.mem_mb
+            );
+        }
+        return HttpResponse::text(200, "OK", out);
+    }
+
     let workers = match state.backend.list_workers() {
         Ok(w) => w,
         Err(err) => return backend_unavailable_response(&err, wants_json),
@@ -1364,6 +1438,16 @@ fn deliver_terminate_to_worker(
                 .ok()?
                 .into_iter()
                 .find(|w| w.worker_id == placement.worker_id)
+        })
+        .or_else(|| {
+            state
+                .membership
+                .as_ref()?
+                .list_membership_workers()
+                .ok()?
+                .into_iter()
+                .find(|w| w.worker_id == placement.worker_id)
+                .map(|w| w.to_worker_summary())
         });
 
     let Some(worker) = worker else {
@@ -1470,6 +1554,19 @@ pub(crate) fn backend_unavailable_response(err: &BackendError, wants_json: bool)
         "Service Unavailable",
         "log_unavailable",
         &err.message,
+    )
+}
+
+pub(crate) fn membership_unavailable_response(
+    err: &MembershipApiError,
+    wants_json: bool,
+) -> HttpResponse {
+    HttpResponse::error(
+        wants_json,
+        503,
+        "Service Unavailable",
+        "membership_unavailable",
+        &err.to_string(),
     )
 }
 
@@ -1676,6 +1773,48 @@ pub(crate) fn job_summary_to_json(job: &JobSummary) -> JsonValue {
         exit_obj.insert("exited_at_unix_ms".into(), JsonValue::from(0u64));
         exit_obj.insert("exit_count".into(), JsonValue::from(1u64));
         obj.insert("exit".into(), JsonValue::Object(exit_obj));
+    }
+    JsonValue::Object(obj)
+}
+
+pub(crate) fn membership_worker_to_json(w: &MembershipWorkerView) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("worker_id".into(), JsonValue::from(w.worker_id));
+    obj.insert(
+        "state".into(),
+        JsonValue::from(if w.draining { "draining" } else { "ready" }),
+    );
+    if !w.listen_addr.is_empty() {
+        obj.insert("endpoint".into(), JsonValue::from(w.listen_addr.as_str()));
+    }
+    obj.insert("arch".into(), JsonValue::from(host_arch_str(w.arch)));
+    obj.insert("lease_term".into(), JsonValue::from(w.lease_term.0));
+    obj.insert("draining".into(), JsonValue::from(w.draining));
+    obj.insert("reclaimable".into(), JsonValue::from(w.reclaimable));
+    obj.insert("region_id".into(), JsonValue::from(w.region_id.as_str()));
+    obj.insert("az_id".into(), JsonValue::from(w.az_id.as_str()));
+    obj.insert("vpc_id".into(), JsonValue::from(w.vpc_id.as_str()));
+    obj.insert("cpus".into(), JsonValue::from(w.cpus));
+    obj.insert("mem_mb".into(), JsonValue::from(w.mem_mb));
+    obj.insert(
+        "cpu_millis_total".into(),
+        JsonValue::from(w.total_cpu_millis),
+    );
+    obj.insert(
+        "cpu_millis_available".into(),
+        JsonValue::from(w.free_cpu_millis),
+    );
+    obj.insert(
+        "memory_mib_total".into(),
+        JsonValue::from(w.total_memory_mib),
+    );
+    obj.insert(
+        "memory_mib_available".into(),
+        JsonValue::from(w.free_memory_mib),
+    );
+    obj.insert("active_sandboxes".into(), JsonValue::from(w.active_jobs));
+    if !w.identity.is_empty() {
+        obj.insert("identity".into(), JsonValue::from(w.identity.as_str()));
     }
     JsonValue::Object(obj)
 }

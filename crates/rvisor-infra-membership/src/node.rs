@@ -300,7 +300,33 @@ impl MembershipNode {
         &self,
         worker_id: WorkerId,
     ) -> Result<WorkerRecord, MembershipError> {
-        let payload = MembershipCommand::MarkCloudTerminated { worker_id }.encode()?;
+        self.mark_cloud_terminated_inner(worker_id, None)
+    }
+
+    /// Atomically fence fast-path cloud-confirmed termination on exact
+    /// `expected_lease_term` inside the Raft state machine.
+    ///
+    /// Rejects stale lower terms (for example, after a concurrent rejoin bumped
+    /// `lease_term`) and bogus higher terms with [`MembershipError::StaleLeaseTerm`]
+    /// without mutating state or emitting `WorkerDeparted`.
+    pub fn mark_cloud_terminated_fenced(
+        &self,
+        worker_id: WorkerId,
+        expected_lease_term: LeaseTerm,
+    ) -> Result<WorkerRecord, MembershipError> {
+        self.mark_cloud_terminated_inner(worker_id, Some(expected_lease_term))
+    }
+
+    fn mark_cloud_terminated_inner(
+        &self,
+        worker_id: WorkerId,
+        expected_lease_term: Option<LeaseTerm>,
+    ) -> Result<WorkerRecord, MembershipError> {
+        let payload = MembershipCommand::MarkCloudTerminated {
+            worker_id,
+            expected_lease_term,
+        }
+        .encode()?;
         let receipt = self.node.propose(payload)?;
         decode_worker_record_reply(&receipt.response)
     }

@@ -17,7 +17,9 @@
 mod backend;
 pub mod directory;
 mod http;
+pub mod internal_ingress;
 mod json;
+pub mod membership_bridge;
 pub mod router;
 mod routes;
 mod routes_m5;
@@ -37,9 +39,23 @@ pub use directory::{
     AcmeHttp01Challenge, AliasBinding, BalancingPolicy, CertificateKeySource, CertificateMaterial,
     CertificateMetadata, CustomDomainRecord, DEFAULT_APPS_DOMAIN, DirectoryError, DomainKind,
     DomainOwnership, ExposureMode, IngressDirectory, IngressLookupOutcome, IngressLookupRecord,
-    IngressRouteRecord, IngressTarget, IngressTlsMode, PLATFORM_WILDCARD_CERT_ID,
-    PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, ReplicaEndpoint, ReplicaState,
-    TenantAliasDirectory,
+    IngressRouteRecord, IngressServiceLookup, IngressTarget, IngressTlsMode,
+    PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, ReplicaEndpoint,
+    ReplicaState, TenantAliasDirectory,
+};
+pub use internal_ingress::{
+    DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_WAKEUP_TIMEOUT_MS,
+    DefaultIngressWakeupHandler, IngressRemoteSigner, IngressSignError, IngressSignRateLimit,
+    IngressSignRequest, IngressSignScheme, IngressWakeupError, IngressWakeupHandler,
+    IngressWakeupRequest, IngressWakeupResult, MAX_SIGN_RATE_LIMITER_BUCKETS,
+    MAX_WAKEUP_TIMEOUT_MS, TLS13_CERT_VERIFY_SPACES, TLS13_SERVER_CERT_VERIFY_CONTEXT,
+    TLS13_SERVER_CERT_VERIFY_PREFIX_LEN, TLS13_SERVER_CERT_VERIFY_SHA256_LEN,
+    TLS13_SERVER_CERT_VERIFY_SHA384_LEN, build_tls13_server_cert_verify_payload,
+    validate_tls13_server_cert_verify_payload,
+};
+pub use membership_bridge::{
+    MembershipApiBridge, MembershipApiBridgeConfig, MembershipApiError, MembershipWorkerView,
+    ShardEndpointConfig,
 };
 pub use router::{
     BatchMetrics, DEFAULT_BATCH_WINDOW, DEFAULT_LEADER_RETRY_BACKOFF, DEFAULT_MAX_BATCH_SIZE,
@@ -52,6 +68,7 @@ pub use tenancy::{
 };
 
 use backend::LogBackend;
+use internal_ingress::SignRateLimiter;
 use routes::{AdminKeyHash, ApiState, DEFAULT_WAIT_TIMEOUT_MS, dispatch_request};
 
 /// Default maximum number of concurrently handled HTTP/1.1 client connections.
@@ -65,7 +82,7 @@ const DEFAULT_TERMINATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration for [`ApiServer`].
 ///
-/// `Debug` redacts `api_key` so bearer secrets never leak into logs or diagnostics.
+/// `Debug` redacts `api_key` and `ingress_signer_token` so bearer secrets never leak into logs or diagnostics.
 #[derive(Clone)]
 pub struct ApiConfig {
     /// Local TCP address to bind (supports ephemeral port `127.0.0.1:0`).
@@ -75,6 +92,10 @@ pub struct ApiConfig {
     /// Optional legacy/admin API key required as `Authorization: Bearer <key>` on `/v1/*`.
     /// `/healthz` is always unauthenticated.
     pub api_key: Option<String>,
+    /// Optional dedicated bearer token authorizing internal ingress certificate fetch
+    /// (`POST /v1/internal/ingress/certs/fetch`) and remote signing
+    /// (`POST /v1/internal/ingress/sign`). Never grants admin access to other `/v1/*` routes.
+    pub ingress_signer_token: Option<String>,
     /// Multi-tenant registry (API keys, token-bucket rate limiters, per-tier quotas).
     pub tenants: TenantRegistry,
     /// Per-tenant sandbox alias directory (`(tenant_id, alias) -> JobId`).
@@ -83,6 +104,14 @@ pub struct ApiConfig {
     pub ingress: IngressDirectory,
     /// Certificate & private key source keyed by `(tenant_id, cert_id)` (Issue #105).
     pub certs: CertificateKeySource,
+    /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
+    pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
+    /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
+    pub ingress_remote_signer: Option<Arc<dyn IngressRemoteSigner>>,
+    /// Per-tenant token-bucket rate limit enforced on `POST /v1/internal/ingress/sign`.
+    pub ingress_sign_rate_limit: IngressSignRateLimit,
+    /// Optional live C0 membership bridge for replicated worker listing and shard discovery.
+    pub membership: Option<MembershipApiBridge>,
     /// Hard cap on concurrently serviced HTTP client connections.
     pub max_connections: usize,
     /// Overall per-request read deadline covering headers + body (prevents slowloris stalls).
@@ -103,10 +132,24 @@ impl fmt::Debug for ApiConfig {
             .field("listen_addr", &self.listen_addr)
             .field("backend", &self.backend)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "ingress_signer_token",
+                &self.ingress_signer_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("tenants", &self.tenants)
             .field("aliases", &self.aliases)
             .field("ingress", &self.ingress)
             .field("certs", &self.certs)
+            .field(
+                "ingress_wakeup_handler",
+                &self.ingress_wakeup_handler.as_ref().map(|_| "<custom>"),
+            )
+            .field(
+                "ingress_remote_signer",
+                &self.ingress_remote_signer.as_ref().map(|_| "<custom>"),
+            )
+            .field("ingress_sign_rate_limit", &self.ingress_sign_rate_limit)
+            .field("membership", &self.membership)
             .field("max_connections", &self.max_connections)
             .field("request_read_timeout", &self.request_read_timeout)
             .field("log_rpc_timeout", &self.log_rpc_timeout)
@@ -124,10 +167,15 @@ impl ApiConfig {
             listen_addr,
             backend,
             api_key: None,
+            ingress_signer_token: None,
             tenants: TenantRegistry::new(),
             aliases: TenantAliasDirectory::new(),
             ingress: IngressDirectory::default(),
             certs: CertificateKeySource::new(),
+            ingress_wakeup_handler: None,
+            ingress_remote_signer: None,
+            ingress_sign_rate_limit: IngressSignRateLimit::default(),
+            membership: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             request_read_timeout: http::DEFAULT_REQUEST_READ_TIMEOUT,
             log_rpc_timeout: DEFAULT_LOG_RPC_TIMEOUT,
@@ -140,6 +188,13 @@ impl ApiConfig {
     /// Configure an optional legacy/admin Bearer API key (empty or whitespace-only keys are treated as unset).
     pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
         self.api_key = normalize_api_key(api_key);
+        self
+    }
+
+    /// Configure an optional dedicated Bearer token for internal ingress certificate fetch
+    /// and remote TLS signing (empty or whitespace-only tokens are treated as unset).
+    pub fn with_ingress_signer_token(mut self, token: Option<String>) -> Self {
+        self.ingress_signer_token = normalize_api_key(token);
         self
     }
 
@@ -164,6 +219,30 @@ impl ApiConfig {
     /// Supply a pre-populated [`CertificateKeySource`].
     pub fn with_certs(mut self, certs: CertificateKeySource) -> Self {
         self.certs = certs;
+        self
+    }
+
+    /// Attach a custom [`IngressWakeupHandler`] for `POST /v1/internal/ingress/wakeup`.
+    pub fn with_ingress_wakeup_handler(mut self, handler: Arc<dyn IngressWakeupHandler>) -> Self {
+        self.ingress_wakeup_handler = Some(handler);
+        self
+    }
+
+    /// Attach a custom [`IngressRemoteSigner`] for `POST /v1/internal/ingress/sign`.
+    pub fn with_ingress_remote_signer(mut self, signer: Arc<dyn IngressRemoteSigner>) -> Self {
+        self.ingress_remote_signer = Some(signer);
+        self
+    }
+
+    /// Override the per-tenant token-bucket rate limit enforced on `POST /v1/internal/ingress/sign`.
+    pub fn with_ingress_sign_rate_limit(mut self, rate_limit: IngressSignRateLimit) -> Self {
+        self.ingress_sign_rate_limit = rate_limit;
+        self
+    }
+
+    /// Attach a live [`MembershipApiBridge`] so worker listing endpoints serve live C0 state.
+    pub fn with_membership(mut self, membership: MembershipApiBridge) -> Self {
+        self.membership = Some(membership);
         self
     }
 
@@ -254,14 +333,23 @@ impl ApiServer {
             .map(|k| AdminKeyHash::from_plaintext(&k))
             .transpose()
             .map_err(io::Error::other)?;
+        let ingress_signer_key = normalize_api_key(config.ingress_signer_token)
+            .map(|k| AdminKeyHash::from_plaintext(&k))
+            .transpose()
+            .map_err(io::Error::other)?;
 
         let state = Arc::new(ApiState {
             backend,
             admin_key,
+            ingress_signer_key,
             tenants: config.tenants,
             aliases: config.aliases,
             ingress: config.ingress,
             certs: config.certs,
+            ingress_wakeup_handler: config.ingress_wakeup_handler,
+            ingress_remote_signer: config.ingress_remote_signer,
+            ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
+            membership: config.membership,
             worker_rpc_timeout: config.worker_rpc_timeout,
             terminate_wait_timeout: config.terminate_wait_timeout,
             default_wait_timeout_ms: config.default_wait_timeout_ms,
