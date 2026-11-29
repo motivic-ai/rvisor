@@ -45,10 +45,8 @@ fn deny(class: u32) -> PassthroughError {
 struct AllocHeader {
     root: u32,
     parent: u32,
-    new: u32,
     class: u32,
     params: u64,
-    params_size: u32,
     rights: u64,
     new_off: usize,
     params_off: usize,
@@ -63,10 +61,8 @@ impl AllocHeader {
             Ok(Self {
                 root: p.h_root.0,
                 parent: p.h_object_parent.0,
-                new: p.h_object_new.0,
                 class: p.h_class,
                 params: p.p_alloc_parms.0,
-                params_size: p.params_size,
                 rights: p.p_rights_requested.0,
                 new_off: offset_of!(Nvos64Parameters, h_object_new),
                 params_off: offset_of!(Nvos64Parameters, p_alloc_parms),
@@ -78,10 +74,8 @@ impl AllocHeader {
             Ok(Self {
                 root: p.h_root.0,
                 parent: p.h_object_parent.0,
-                new: p.h_object_new.0,
                 class: p.h_class,
                 params: p.p_alloc_parms.0,
-                params_size: p.params_size,
                 rights: 0,
                 new_off: offset_of!(Nvos21Parameters, h_object_new),
                 params_off: offset_of!(Nvos21Parameters, p_alloc_parms),
@@ -221,13 +215,23 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         } else {
             (h.class, None)
         };
+        // The driver sizes the parameters by class and ignores `paramsSize`
+        // (`rmapiParamsCopyInit`; gVisor `rmAllocSimpleParams`), so it is not checked.
         let spec = abi
-            .check_rm_alloc(ClassId::new(class), caps, h.params_size)
+            .check_rm_alloc(ClassId::new(class), caps, 0)
             .map_err(|e| map_abi_error(u64::from(class), e))?;
         match spec.kind {
-            IoctlKind::Custom(HandlerKind::RmAllocEventOsEvent) => {
-                self.rm_alloc_event_os_event(fd, request, addr, mem, fds, primary, &h, spec, event_params)
-            }
+            IoctlKind::Custom(HandlerKind::RmAllocEventOsEvent) => self.rm_alloc_event_os_event(
+                fd,
+                request,
+                addr,
+                mem,
+                fds,
+                primary,
+                &h,
+                spec,
+                event_params,
+            ),
             _ if event_params.is_some() => Err(deny(class)),
             IoctlKind::Simple { .. }
             | IoctlKind::Custom(
@@ -265,12 +269,6 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             ))
         })?;
         let size = spec.max_payload as usize;
-        if h.params_size != 0 && h.params_size as usize != size {
-            return Err(invalid(format!(
-                "{}: paramsSize {} must be {size}",
-                spec.name, h.params_size
-            )));
-        }
         let mut params = if h.params != 0 && size != 0 {
             Some(read_guest(mem, h.params, size)?)
         } else {
@@ -420,10 +418,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         {
             return Err(invalid(format!("{}: ABI table layout drift", spec.name)));
         }
-        if h.rights != 0 || h.params == 0 || (h.params_size != 0 && h.params_size as usize != SIZE)
-        {
+        if h.rights != 0 || h.params == 0 {
             return Err(invalid(
-                "NV01_EVENT_OS_EVENT needs exact pAllocParms and no pRightsRequested".into(),
+                "NV01_EVENT_OS_EVENT needs pAllocParms and no pRightsRequested".into(),
             ));
         }
         let nested = match nested {

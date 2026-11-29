@@ -13,12 +13,12 @@ use core::mem::{offset_of, size_of};
 use crate::abi::constants as c;
 use crate::abi::structs::{
     Nv0000CtrlOsUnixExportObjectToFdParams, Nv0000CtrlOsUnixGetExportObjectInfoParams,
-    Nv0000CtrlOsUnixImportObjectFromFdParams, Nv0005AllocParameters, NvIoctlAllocOsEvent,
-    NvIoctlCardInfo, NvIoctlFreeOsEvent, NvIoctlNvos02ParametersWithFd,
-    NvIoctlNvos33ParametersWithFd, NvIoctlRegisterFd, NvIoctlXfer, Nvos21Parameters,
-    Nvos32Parameters, Nvos54Parameters, Nvos55Parameters, Nvos64Parameters,
-    UvmGpuMappingAttributes, UvmMapExternalAllocationParams, UvmMmInitializeParams,
-    UvmRegisterChannelParams, UvmRegisterGpuParams, UvmRegisterGpuVaspaceParams,
+    Nv0000CtrlOsUnixImportObjectFromFdParams, NvIoctlAllocOsEvent, NvIoctlCardInfo,
+    NvIoctlFreeOsEvent, NvIoctlNvos02ParametersWithFd, NvIoctlNvos33ParametersWithFd,
+    NvIoctlRegisterFd, NvIoctlXfer, Nvos00Parameters, Nvos21Parameters, Nvos32Parameters,
+    Nvos54Parameters, Nvos55Parameters, Nvos64Parameters, UvmGpuMappingAttributes,
+    UvmMapExternalAllocationParams, UvmMmInitializeParams, UvmRegisterChannelParams,
+    UvmRegisterGpuParams, UvmRegisterGpuVaspaceParams,
 };
 use crate::abi::{AbiError, ClassId, DriverAbi, HandlerKind, IoctlKind, NvUuid};
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
@@ -34,11 +34,11 @@ use super::{
     extract_frontend_nr, is_untranslated_topology_or_isolation_rm_control, map_abi_error,
 };
 
-type Result<T> = std::result::Result<T, PassthroughError>;
+pub(super) type Result<T> = std::result::Result<T, PassthroughError>;
 
 /// Descriptor class a struct-embedded guest fd must name.
 #[derive(Copy, Clone, Debug)]
-enum FdClass {
+pub(super) enum FdClass {
     /// `/dev/nvidiactl` only.
     Ctl,
     /// `/dev/nvidiactl` or `/dev/nvidia<N>`.
@@ -50,11 +50,11 @@ enum FdClass {
 /// `nv_ioctl_card_info_t[NV_MAX_DEVICES]`, the block `NV_ESC_CARD_INFO` carries.
 const CARD_INFO_LEN: usize = NV_MAX_DEVICES * NvIoctlCardInfo::SIZE;
 
-fn invalid(msg: String) -> PassthroughError {
+pub(super) fn invalid(msg: String) -> PassthroughError {
     PassthroughError::ValidationFailed(msg)
 }
 
-fn abi_err(e: AbiError) -> PassthroughError {
+pub(super) fn abi_err(e: AbiError) -> PassthroughError {
     PassthroughError::ValidationFailed(e.to_string())
 }
 
@@ -64,7 +64,7 @@ fn nv_iowr(nr: u32, size: u32) -> u64 {
 }
 
 /// Requires `param_len` (and `_IOC_SIZE` when encoded) to be exactly `size`.
-fn exact_frontend_len(request: u64, param_len: usize, size: usize) -> Result<()> {
+pub(super) fn exact_frontend_len(request: u64, param_len: usize, size: usize) -> Result<()> {
     let ioc_ok = request <= 0xFF || ((request >> 16) & 0x3FFF) as usize == size;
     if param_len != size || !ioc_ok {
         return Err(invalid(format!(
@@ -76,7 +76,7 @@ fn exact_frontend_len(request: u64, param_len: usize, size: usize) -> Result<()>
 
 /// Fails closed unless the active ABI table describes this command with exactly `c_name`
 /// of `size` bytes (guards against per-version layout drift).
-fn check_layout(
+pub(super) fn check_layout(
     name: &str,
     struct_name: Option<&str>,
     max: u32,
@@ -92,14 +92,14 @@ fn check_layout(
 }
 
 /// Little-endian `u64` at `off`; the low 4 bytes for a 32-bit field.
-fn read_u64(buf: &[u8], off: usize) -> u64 {
+pub(super) fn read_u64(buf: &[u8], off: usize) -> u64 {
     let mut b = [0u8; 8];
     let n = buf.len().saturating_sub(off).min(8);
     b[..n].copy_from_slice(&buf[off..off + n]);
     u64::from_le_bytes(b)
 }
 
-fn read_guest<M: GuestMemory>(mem: &M, addr: u64, len: usize) -> Result<Vec<u8>> {
+pub(super) fn read_guest<M: GuestMemory>(mem: &M, addr: u64, len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     mem.read_bytes(addr, &mut buf)?;
     Ok(buf)
@@ -151,6 +151,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                             | HandlerKind::RmVidHeapControl
                             | HandlerKind::RmControl
                             | HandlerKind::RmAlloc
+                            | HandlerKind::RmFree
                     )
                 {
                     return None;
@@ -223,6 +224,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                 HandlerKind::RmControl => {
                                     layout(Nvos54Parameters::C_NAME, Nvos54Parameters::SIZE)?;
                                     self.rm_control(abi, fd, request, addr, len, mem, fds)
+                                }
+                                HandlerKind::RmFree => {
+                                    layout(Nvos00Parameters::C_NAME, Nvos00Parameters::SIZE)?;
+                                    self.rm_free(fd, request, addr, len, mem)
                                 }
                                 _ => self.rm_alloc(abi, fd, request, addr, len, mem, fds),
                             }
@@ -340,7 +345,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         Ok((nv_iowr(x.cmd, x.size), x.ptr.0, x.size as usize))
     }
 
-    fn embedded_fd(&self, fds: &dyn GuestFdTable, raw: i32, class: FdClass) -> Result<BrokerFdId> {
+    pub(super) fn embedded_fd(
+        &self,
+        fds: &dyn GuestFdTable,
+        raw: i32,
+        class: FdClass,
+    ) -> Result<BrokerFdId> {
         self.embedded_entry(fds, raw, class).map(|e| e.broker_fd)
     }
 
@@ -385,7 +395,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         })
     }
 
-    fn require_client(&self, client: u32) -> Result<()> {
+    pub(super) fn require_client(&self, client: u32) -> Result<()> {
         let c = RmClientHandle(client);
         self.with_object_tree(|t| t.get(c, RmObjectHandle(client)).map(|_| ()))
             .ok_or_else(|| invalid(format!("unknown RM client 0x{client:x}")))
@@ -762,115 +772,6 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             fd_patch,
         };
         self.finish(fd, request, addr, mem, &mut staged, p.params.0)
-    }
-
-    /// Real-layout `NV_ESC_RM_ALLOC` (`NVOS21` / `NVOS64`) for `NV01_EVENT_OS_EVENT`.
-    /// gVisor `frontend.go` `rmAlloc`, `rmAllocEventOSEvent`. Other real-layout classes
-    /// fail closed here until their handlers are ported.
-    #[allow(clippy::too_many_arguments)]
-    fn rm_alloc<M: GuestMemory>(
-        &self,
-        abi: DriverAbi,
-        fd: &PassthroughFd,
-        request: u64,
-        addr: u64,
-        len: usize,
-        mem: &M,
-        fds: &dyn GuestFdTable,
-    ) -> Result<i32> {
-        let os64 = len == Nvos64Parameters::SIZE;
-        exact_frontend_len(request, len, len)?;
-        let primary = read_guest(mem, addr, len)?;
-        let (root, parent, new, class, alloc_parms, rights) = if os64 {
-            let p = Nvos64Parameters::from_bytes(&primary).map_err(abi_err)?;
-            let h = (p.h_root.0, p.h_object_parent.0, p.h_object_new.0);
-            (
-                h.0,
-                h.1,
-                h.2,
-                p.h_class,
-                p.p_alloc_parms.0,
-                p.p_rights_requested.0,
-            )
-        } else {
-            let p = Nvos21Parameters::from_bytes(&primary).map_err(abi_err)?;
-            (
-                p.h_root.0,
-                p.h_object_parent.0,
-                p.h_object_new.0,
-                p.h_class,
-                p.p_alloc_parms.0,
-                0,
-            )
-        };
-        let caps = capability_mask_to_driver_caps(fd.capabilities);
-        let spec = abi
-            .check_rm_alloc(ClassId::new(class), caps, 0)
-            .map_err(|e| map_abi_error(u64::from(class), e))?;
-        if ClassId::new(class) != c::NV01_EVENT_OS_EVENT
-            || spec.kind != IoctlKind::Custom(HandlerKind::RmAllocEventOsEvent)
-        {
-            return Err(PassthroughError::IoctlDenied {
-                request: u64::from(class),
-                required: crate::passthrough::CapabilityMask::NONE,
-            });
-        }
-        check_layout(
-            spec.name,
-            spec.struct_name,
-            spec.max_payload,
-            Nv0005AllocParameters::C_NAME,
-            Nv0005AllocParameters::SIZE,
-        )?;
-        if rights != 0 || alloc_parms == 0 {
-            return Err(invalid(
-                "NV01_EVENT_OS_EVENT needs pAllocParms and no pRightsRequested".into(),
-            ));
-        }
-        let nested = read_guest(mem, alloc_parms, Nv0005AllocParameters::SIZE)?;
-        let n = Nv0005AllocParameters::from_bytes(&nested).map_err(abi_err)?;
-        // `data` carries the event fd as a pointer-sized integer.
-        let raw =
-            i32::try_from(n.data.0).map_err(|_| invalid(format!("event fd {:#x}", n.data.0)))?;
-        let event = self.embedded_fd(fds, raw, FdClass::Frontend)?;
-        self.precheck_new_object(root, parent, new)?;
-        let ptr_off = if os64 {
-            offset_of!(Nvos64Parameters, p_alloc_parms)
-        } else {
-            offset_of!(Nvos21Parameters, p_alloc_parms)
-        };
-        let mut staged = StagedIoctl {
-            fd_patch: Some(FdPatch {
-                offset: staged_nested_offset(primary.len())
-                    + offset_of!(Nv0005AllocParameters, data),
-                fd: event,
-            }),
-            primary,
-            nested: Some((ptr_off, nested)),
-        };
-        let ret = self.passthrough.dispatch_staged(fd, request, &mut staged)?;
-        if ret < 0 {
-            return Ok(ret);
-        }
-        let status = if os64 {
-            Nvos64Parameters::from_bytes(&staged.primary)
-                .map_err(abi_err)?
-                .status
-        } else {
-            Nvos21Parameters::from_bytes(&staged.primary)
-                .map_err(abi_err)?
-                .status
-        };
-        if status == 0 {
-            self.track_object(
-                root,
-                parent,
-                new,
-                RmObjectKind::EventOsDescriptor { broker_fd: event },
-            )?;
-        }
-        self.write_out(addr, mem, &staged, alloc_parms)?;
-        Ok(ret)
     }
 
     /// `UVM_REGISTER_GPU`, `UVM_REGISTER_GPU_VASPACE`, `UVM_REGISTER_CHANNEL`,

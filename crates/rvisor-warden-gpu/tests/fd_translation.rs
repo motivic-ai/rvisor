@@ -607,7 +607,7 @@ fn rm_alloc_os_event_translates_nested_event_fd_and_other_real_classes_fail_clos
 
     let before = rig.dispatched();
     // pRightsRequested, a non-frontend event fd, and real-layout classes without a
-    // ported handler (here NV01_DEVICE_0 over NVOS64) never reach the driver.
+    // ported handler (here NV_MEMORY_MULTICAST_FABRIC over NVOS64) never reach the driver.
     let rights = Nvos64Parameters {
         h_root: NvHandle(CLIENT),
         h_object_parent: NvHandle(DEVICE),
@@ -636,11 +636,11 @@ fn rm_alloc_os_event_translates_nested_event_fd_and_other_real_classes_fail_clos
         rig.ioctl(&rig.ctl, nv_iowr(c::NV_ESC_RM_ALLOC, 48), 48)
             .is_err()
     );
-    let device = Nvos64Parameters {
-        h_class: c::NV01_DEVICE_0.raw(),
+    let unported = Nvos64Parameters {
+        h_class: c::NV_MEMORY_MULTICAST_FABRIC.raw(),
         ..plain
     };
-    rig.put(A, &device.to_bytes());
+    rig.put(A, &unported.to_bytes());
     assert!(matches!(
         rig.ioctl(&rig.ctl, nv_iowr(c::NV_ESC_RM_ALLOC, 48), 48),
         Err(PassthroughError::IoctlDenied { .. })
