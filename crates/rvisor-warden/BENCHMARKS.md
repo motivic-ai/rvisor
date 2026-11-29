@@ -74,3 +74,85 @@ kvm_details:    full_data=16789504 B full_idx=1652 B delta_data=69632 B delta_id
 2. **Contiguous `WarmPageCache` batching (`0097767` -> `7896fd3`):** Initial measurement at `0097767` showed single-page `WarmPageCache` hits (`alloc_extent(1)`) regressing against 64-page cold fetch-unit batches (`Ptrace` `772.39 ms` vs `507.73 ms`; `KVM` `104.30 ms` vs `115.81 ms`). Coalescing consecutive warm-cached pages up to `fetch_unit_pages` (64 pages = 256 KiB) cut warm 16 MiB restore verify time to **`472.90 ms`** on `Ptrace` (**`1.63x` speedup**) and **`90.34 ms`** on `KVM` (**`1.34x` faster than cold lazy `120.63 ms`**, with **`4,097` warm cache hits and `0` cold demand reads**).
 3. **Live KVM snapshot/restore latency:** Sub-millisecond STW pause (`0.97 ms` Full, `0.84 ms` Delta), `11.02 ms` total 16 MiB Full snapshot, `2.27 ms` total 64 KiB Delta snapshot (`4,082` clean pages reused), `3.02 ms` lazy restore to guest `RESUMED`, `3.19 ms` live `Clone` to `RESUMED`, and `24.73 ms` in-process KVM cold start vs `35.38 ms` `runsc` (`systrap`).
 4. **Not verified on this host:** Root-privileged `runsc checkpoint` / `runsc restore` (blocked unprivileged because `runsc release-20261123.2` rejects `--rootless` with `create`), bare-metal non-nested KVM (WSL2 KVM is nested), and bare-metal `arm64`.
+
+---
+
+## Guest `clock_gettime(CLOCK_MONOTONIC)` through the vDSO (`vdso_clock`)
+
+Guest-side cost per call of a static musl arm64 guest (`fixtures/vdso_clock.rs`) reading `CLOCK_MONOTONIC`: natively on the container kernel vs under in-process `rvisor-warden` (`RunningSandbox::launch_native`, default arm64 backend `PtracePlatform` at this commit), each through musl's `clock_gettime` (which resolves `__kernel_clock_gettime@LINUX_2.6.39` from `AT_SYSINFO_EHDR`) and as a raw `svc #0`. Timing is the guest's own (`clock_gettime` around the loop), so it is what guest code pays.
+
+- **Command:** `cargo bench -p rvisor-warden --bench vdso_clock` (run twice back to back; each invocation runs 5 interleaved trials)
+- **Commit:** `5c20421`
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (optimised); fixture built by the bench's loader (`rustc -O`, `aarch64-unknown-linux-musl`, `+crt-static`)
+- **Machine:** Apple M3 Pro (arm64, 11 cores, 18 GiB) running Docker Desktop `rvisor-dev:arm64`: `Linux 6.12.54-linuxkit aarch64`, 11 vCPUs, 7.7 GiB RAM, `CNTFRQ_EL0 = 24 MHz`, default Docker seccomp. Shared VM: another agent's `cargo test` container was running during both invocations.
+- **Exit status:** `0` both invocations
+- **Not measured:** gVisor `runsc` column (no `runsc` in this VM; arm64 hardware request tracked on issue #14 / #229); `SeccompTrapPlatform` as the warden backend (not the arm64 default at this commit, see PR #269).
+
+### Raw Output
+
+```text
+##### invocation 1
+vdso_clock: 5 trials; vDSO 2000000 calls, syscall 200000 native / 20000 warden
+trial 1: native Linux, musl vDSO             22.97 ns/call  (run-loop syscall exits: 0)
+trial 1: native Linux, raw syscall          237.85 ns/call  (run-loop syscall exits: 0)
+trial 1: rvisor-warden, musl vDSO            26.34 ns/call  (run-loop syscall exits: 3)
+trial 1: rvisor-warden, raw syscall      110940.91 ns/call  (run-loop syscall exits: 20003)
+trial 2: native Linux, musl vDSO             23.04 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, raw syscall          236.55 ns/call  (run-loop syscall exits: 0)
+trial 2: rvisor-warden, musl vDSO            26.47 ns/call  (run-loop syscall exits: 3)
+trial 2: rvisor-warden, raw syscall      112026.43 ns/call  (run-loop syscall exits: 20003)
+trial 3: native Linux, musl vDSO             23.03 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, raw syscall          237.97 ns/call  (run-loop syscall exits: 0)
+trial 3: rvisor-warden, musl vDSO            26.48 ns/call  (run-loop syscall exits: 3)
+trial 3: rvisor-warden, raw syscall      115371.28 ns/call  (run-loop syscall exits: 20003)
+trial 4: native Linux, musl vDSO             24.36 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, raw syscall          241.72 ns/call  (run-loop syscall exits: 0)
+trial 4: rvisor-warden, musl vDSO            27.31 ns/call  (run-loop syscall exits: 3)
+trial 4: rvisor-warden, raw syscall      117676.24 ns/call  (run-loop syscall exits: 20003)
+trial 5: native Linux, musl vDSO             23.07 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, raw syscall          237.33 ns/call  (run-loop syscall exits: 0)
+trial 5: rvisor-warden, musl vDSO            26.51 ns/call  (run-loop syscall exits: 3)
+trial 5: rvisor-warden, raw syscall      113642.65 ns/call  (run-loop syscall exits: 20003)
+
+| case | median ns/call | min | max |
+|---|---|---|---|
+| native Linux, musl vDSO | 23.04 | 22.97 | 24.36 |
+| native Linux, raw syscall | 237.85 | 236.55 | 241.72 |
+| rvisor-warden, musl vDSO | 26.48 | 26.34 | 27.31 |
+| rvisor-warden, raw syscall | 113642.65 | 110940.91 | 117676.24 |
+##### invocation 2
+vdso_clock: 5 trials; vDSO 2000000 calls, syscall 200000 native / 20000 warden
+trial 1: native Linux, musl vDSO             22.99 ns/call  (run-loop syscall exits: 0)
+trial 1: native Linux, raw syscall          238.12 ns/call  (run-loop syscall exits: 0)
+trial 1: rvisor-warden, musl vDSO            26.39 ns/call  (run-loop syscall exits: 3)
+trial 1: rvisor-warden, raw syscall      110399.17 ns/call  (run-loop syscall exits: 20003)
+trial 2: native Linux, musl vDSO             23.08 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, raw syscall          235.50 ns/call  (run-loop syscall exits: 0)
+trial 2: rvisor-warden, musl vDSO            26.49 ns/call  (run-loop syscall exits: 3)
+trial 2: rvisor-warden, raw syscall      110445.82 ns/call  (run-loop syscall exits: 20003)
+trial 3: native Linux, musl vDSO             23.21 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, raw syscall          236.68 ns/call  (run-loop syscall exits: 0)
+trial 3: rvisor-warden, musl vDSO            26.84 ns/call  (run-loop syscall exits: 3)
+trial 3: rvisor-warden, raw syscall      111909.48 ns/call  (run-loop syscall exits: 20003)
+trial 4: native Linux, musl vDSO             22.95 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, raw syscall          236.68 ns/call  (run-loop syscall exits: 0)
+trial 4: rvisor-warden, musl vDSO            26.52 ns/call  (run-loop syscall exits: 3)
+trial 4: rvisor-warden, raw syscall      108104.31 ns/call  (run-loop syscall exits: 20003)
+trial 5: native Linux, musl vDSO             24.83 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, raw syscall          254.88 ns/call  (run-loop syscall exits: 0)
+trial 5: rvisor-warden, musl vDSO            26.76 ns/call  (run-loop syscall exits: 3)
+trial 5: rvisor-warden, raw syscall       99463.80 ns/call  (run-loop syscall exits: 20003)
+
+| case | median ns/call | min | max |
+|---|---|---|---|
+| native Linux, musl vDSO | 23.08 | 22.95 | 24.83 |
+| native Linux, raw syscall | 236.68 | 235.50 | 254.88 |
+| rvisor-warden, musl vDSO | 26.52 | 26.39 | 26.84 |
+| rvisor-warden, raw syscall | 110399.17 | 99463.80 | 111909.48 |
+```
+
+### Findings
+
+- Under the warden a musl `clock_gettime(CLOCK_MONOTONIC)` costs **26.48 / 26.52 ns** (medians of the two invocations; all 10 trials 26.34–27.31 ns), against **23.04 / 23.08 ns** for the host kernel's own vDSO on the same machine (+3.4 ns, in line with the +3.6 ns that `rvisor-kernel-platform/BENCHMARKS_VDSO.md` measured for the same vDSO outside the warden), and **~110 µs** when the same read traps through `PtracePlatform` (medians 113,642.65 / 110,399.17 ns; spread 99.5–117.7 µs): about **4,200x** less per call. The spread on each vDSO row is far smaller than the gap between rows.
+- Run-loop syscall exits stay at **3** (musl start-up and exit) whatever the vDSO call count; the raw-syscall rows add exactly one exit per call. `tests/vdso_arm64.rs` asserts the same thing (0 extra exits for 10,000 calls).
+- Decision: guests get the vDSO by default on Linux arm64 (`rvisor-warden/src/vdso.rs`).
