@@ -443,7 +443,8 @@ impl LocalStack {
 
         // Start `rvisor-infra-data` natively in real, sim, and auto modes when available.
         if stack.backend != EffectiveBackend::RealMacosDocker
-            && let Some((data_addr, data_child)) = try_start_data_service(opts, &stack.state_dir)
+            && let Some((data_addr, data_child)) =
+                try_start_data_service(opts, &stack.state_dir, shutdown)?
         {
             stack.data_addr = Some(data_addr);
             stack.data_url = Some(data_addr.to_string());
@@ -887,12 +888,13 @@ enum WorkerBins {
 fn try_start_data_service(
     opts: &LocalUpOptions,
     state_dir: &Path,
-) -> Option<(SocketAddr, ChildGuard)> {
+    shutdown: Option<&AtomicBool>,
+) -> Result<Option<(SocketAddr, ChildGuard)>, String> {
     let Some(data_bin) = find_binary("rvisor-infra-data", opts.bin_dir.as_deref()) else {
         eprintln!(
             "[rvisor local] `rvisor-infra-data` binary not found; continuing without data service."
         );
-        return None;
+        return Ok(None);
     };
 
     let data_state = state_dir.join("data-state");
@@ -901,7 +903,7 @@ fn try_start_data_service(
             "[rvisor local] failed to create `{}` ({e}); continuing without data service.",
             data_state.display()
         );
-        return None;
+        return Ok(None);
     }
     let data_addr_file = state_dir.join("data.addr");
 
@@ -919,7 +921,7 @@ fn try_start_data_service(
             eprintln!(
                 "[rvisor local] failed to spawn `rvisor-infra-data` ({reason}); continuing without data service."
             );
-            return None;
+            return Ok(None);
         }
     };
 
@@ -928,13 +930,17 @@ fn try_start_data_service(
         &mut child,
         "rvisor-infra-data",
         opts.startup_timeout,
+        shutdown,
     ) {
-        Ok(bound_addr) => Some((client_addr_for_bind(bound_addr), child)),
+        Ok(bound_addr) => Ok(Some((client_addr_for_bind(bound_addr), child))),
         Err(reason) => {
+            if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+                return Err(reason);
+            }
             eprintln!(
                 "[rvisor local] `rvisor-infra-data` not ready ({reason}); continuing without data service."
             );
-            None
+            Ok(None)
         }
     }
 }
