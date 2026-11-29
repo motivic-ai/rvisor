@@ -1338,7 +1338,14 @@ so a writer and a reader waiting on each other could wait for ever. `tests/loopb
 `main` at 399,632 of 32 MiB, with writer and reader in one thread and no timers. With a send
 buffer larger than 256 KiB (branch `net-sndbuf-autotune`), a guest hung in `guest_tcp_3col`
 (`KvmPlatform` loopback, 5 of 5 invocations). It now drains until the queue is empty, with a
-65,536-frame bound against a frame storm.
+65,536-frame bound against a frame storm. One call's work is bounded by one connection's
+window: once the receive buffer fills, the window closes and the ping-pong stops. In the PR #507
+review's probe (64 MiB over `lo`, single-threaded, no timers), the most frames in one call were
+271 at defaults and 20,700 at 16 MiB buffers with `TCP_MAXSEG` 88; the bound was never hit.
+What the bound does stop is a storm: an out-of-window segment, including a bare ACK, is answered
+with an ACK and no rate limit (`tcp/shard.rs`, the `!acceptable` branch), so two endpoints with
+desynchronised state could ACK each other until the bound ends the call. That missing rate limit
+is an older issue, open in the network roadmap.
 
 - **Command**: `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` (Workload 1, in-sandbox
   loopback, rvisor rows), each invocation under `timeout 1200`. Binaries built back to back on
@@ -1354,9 +1361,11 @@ buffer larger than 256 KiB (branch `net-sndbuf-autotune`), a guest hung in `gues
 | rvisor `KvmPlatform` | 102.41 [68.54-124.96] | 106.93 [97.88-115.38] | 1686.3 [372.9-2592.2] | 2568.4 [2214.2-2754.6] |
 | rvisor `PtracePlatform` | 118.21 [92.28-293.98] | 111.93 [101.37-298.97] | 1094.2 [818.3-1424.6] | 2196.7 [1168.2-2491.2] |
 
-**What this decides**: no regression on the loopback path. The round-trip medians do not move.
-Bulk medians are higher after in all three rows, but the spreads overlap in every row, so no
-gain is claimed. Kept for the stall it removes.
+**What this decides**: nothing about speed. The round-trip medians do not move. Three
+SeccompTrap trials after the fix had p50 of 0.56-0.80 ms against a before maximum of 31.76 us;
+those trials also had low bulk, consistent with host load, and this run does not decide whether
+they are noise. Bulk medians are higher after in all three rows, but the spreads overlap in every
+row, so no gain is claimed. Kept for the stall it removes.
 
 <details>
 <summary>Raw output: Workload 1 rvisor trial lines of the 10 invocations</summary>
