@@ -1297,7 +1297,6 @@ timeout 1800 cargo test --release -p rvisor-infra-registry --test real_s3_gc_ben
 - **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, WSL2 Linux 6.18, Docker 29.7.2. The host was shared and heavily overloaded: load average 80–130 on 32 threads for the whole time, disk 93% full.
 - **rustfs:** `rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`, plain HTTP. AWS env unset, so the AWS column is empty.
 - **Decided from it:** only that the request counts, the cleanup and the zero-leftover check are unchanged by round 3. **The wall times of this round decide nothing**: they are roughly 2–10× the round 2 figures and move up to 6× between the three runs (rustfs populate 2.9 s, 12.0 s, 2.0 s; rustfs cleanup of the same 1,906 objects 33.2 s, 25.9 s, 18.2 s), which is the load on the host and not the code. `RVISOR_S3_BENCH_OBJECTS=100000` and dimensions 1–5 were not re-run at this commit.
-- **Later commits on PR #354 were not re-run.** They change no measured code: `bench_0` now checks the AWS variables before any column starts, the rest is documentation, and the merges of `main` bring `rvisor-protocol` job-record changes that no S3 or GC path here uses.
 
 #### Raw output, run 1 of 3
 
@@ -1432,4 +1431,155 @@ AWS S3: empty, not run: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, RV
 ok
 
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 102.86s
+```
+
+### Round 4: head of PR #354 after merging `main` (`40d13d5`)
+
+What changed since round 3: `bench_0` checks the AWS variables before any column starts (a bucket variable set without the rest panics), and the merges of `main` bring #234 (registry families), which reworks the mark phase of `GarbageCollector` and `StagingGarbageCollector` into a shared `trace_roots`. That is measured code, so `bench_0` was run again: three back-to-back invocations gave the same per-API counts as rounds 2 and 3 (5,363 MockS3, 5,366 rustfs) and left nothing behind.
+
+```sh
+git checkout 40d13d5
+# three times, back to back; AWS_* and RVISOR_S3_* variables unset
+timeout 1800 cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench bench_0 -- --ignored --nocapture --test-threads=1
+# exit 0 each time: finished in 189.82s, 102.49s, 148.88s
+```
+
+- **Toolchain / Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, WSL2 Linux 6.18, Docker 29.7.2. The host was shared and overloaded: load average 80–178 on 32 threads during the runs, disk 92–93% full.
+- **rustfs:** `rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`, plain HTTP. AWS env unset, so the AWS column is empty.
+- **Decided from it:** only that the request counts, the cleanup and the zero-leftover check are unchanged by #234 and the env check. The wall times decide nothing: rustfs populate took 14.2 s, 2.4 s and 5.4 s across the three runs, which is the host load. `RVISOR_S3_BENCH_OBJECTS=100000` and dimensions 1–5 were not re-run at this commit. **The AWS column has still not been run.**
+
+#### Raw output, run 1 of 3
+
+```text
+test bench_0_three_columns_mock_rustfs_aws ... 
+=== THREE COLUMNS: MockS3 | rustfs (local) | AWS S3 (release, RVISOR_S3_BENCH_OBJECTS=1000, GC 100 live + 100 dead x 64 KiB, 3 runs, run prefix rvisor-bench/28f6c02435ffee88/, rustfs image rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c) ===
+--- MockS3 ---
+  [MockS3] populate: PUT 1000 x 64 B, 32 thr: 736.6 ms 1000 req | PutObject=1000
+  [MockS3] churn: 100 overwrites + 100 deletes: 392.4 ms 400 req | PutObject=100 HeadObject=100 DeleteObject=200
+  [MockS3] ListObjectsV2 full scan x3: 43.8 ms [43.7-60.2] 3 req, 900 keys | ListObjectsV2=3
+  [MockS3] ListObjectVersions full scan x3: 16.2 ms [6.5-24.3] 3 req, 1000 ver + 0 dm | ListObjectVersions=3
+  [MockS3] ver GC setup: PUT 100+100 x 64 KiB + index: 154.1 ms [151.8-186.3] 603 req | PutObject=603
+  [MockS3] ver current GC sweep x3: 361.5 ms [349.1-381.8] 309 req | GetObject=3 DeleteObject=300 ListObjectVersions=6
+  [MockS3] unv GC setup: PUT 100+100 x 64 KiB + index: 211.6 ms [175.9-244.0] 603 req | PutObject=603
+  [MockS3] unv staging P1 condemn x3: 1567.0 ms [1321.8-1582.5] 1215 req | CopyObject=300 GetObject=3 HeadObject=300 DeleteObject=600 ListObjectsV2=12
+  [MockS3] unv staging P2 purge x3: 1386.2 ms [1383.7-2013.6] 1215 req | GetObject=3 HeadObject=600 DeleteObject=600 ListObjectsV2=12
+  [MockS3] cleanup: list + DeleteObjects: 52.4 ms 8 req, 1606 obj | DeleteObjects=3 ListObjectVersions=5
+  [MockS3] verify: list run prefix: 19.9 ms 4 req | ListObjectsV2=2 ListObjectVersions=2
+  [MockS3] leftover under run prefix: ver 0/0/0, unv 0/0/0 (keys/versions/markers)
+--- rustfs (local) ---
+  [rustfs (local)] populate: PUT 1000 x 64 B, 32 thr: 14156.8 ms 1000 req | PutObject=1000
+  [rustfs (local)] churn: 100 overwrites + 100 deletes: 4663.7 ms 400 req | PutObject=100 HeadObject=100 DeleteObject=200
+  [rustfs (local)] ListObjectsV2 full scan x3: 53.4 ms [51.4-123.7] 3 req, 900 keys | ListObjectsV2=3
+  [rustfs (local)] ListObjectVersions full scan x3: 74.0 ms [71.1-87.3] 6 req, 1100 ver + 100 dm | ListObjectVersions=6
+  [rustfs (local)] ver GC setup: PUT 100+100 x 64 KiB + index: 1813.2 ms [1644.2-2279.4] 603 req | PutObject=603
+  [rustfs (local)] ver current GC sweep x3: 14267.8 ms [10861.8-20112.7] 309 req | GetObject=3 DeleteObject=300 ListObjectVersions=6
+  [rustfs (local)] unv GC setup: PUT 100+100 x 64 KiB + index: 1212.1 ms [1155.6-1683.5] 603 req | PutObject=603
+  [rustfs (local)] unv staging P1 condemn x3: 17276.6 ms [8402.0-21686.6] 1215 req | CopyObject=300 GetObject=3 HeadObject=300 DeleteObject=600 ListObjectsV2=12
+  [rustfs (local)] unv staging P2 purge x3: 7649.1 ms [6954.2-14085.1] 1215 req | GetObject=3 HeadObject=600 DeleteObject=600 ListObjectsV2=12
+  [rustfs (local)] cleanup: list + DeleteObjects: 14506.9 ms 8 req, 1906 obj | DeleteObjects=3 ListObjectVersions=5
+  [rustfs (local)] verify: list run prefix: 7.0 ms 4 req | ListObjectsV2=2 ListObjectVersions=2
+  [rustfs (local)] leftover under run prefix: ver 0/0/0, unv 0/0/0 (keys/versions/markers)
+
+phase (wall: median [min-max], requests)       | MockS3                                       | rustfs (local)                               | AWS S3                                      
+populate: PUT 1000 x 64 B, 32 thr              | 736.6 ms 1000 req                            | 14156.8 ms 1000 req                          | -                                           
+churn: 100 overwrites + 100 deletes            | 392.4 ms 400 req                             | 4663.7 ms 400 req                            | -                                           
+ListObjectsV2 full scan x3                     | 43.8 ms [43.7-60.2] 3 req, 900 keys          | 53.4 ms [51.4-123.7] 3 req, 900 keys         | -                                           
+ListObjectVersions full scan x3                | 16.2 ms [6.5-24.3] 3 req, 1000 ver + 0 dm    | 74.0 ms [71.1-87.3] 6 req, 1100 ver + 100 dm | -                                           
+ver GC setup: PUT 100+100 x 64 KiB + index     | 154.1 ms [151.8-186.3] 603 req               | 1813.2 ms [1644.2-2279.4] 603 req            | -                                           
+ver current GC sweep x3                        | 361.5 ms [349.1-381.8] 309 req               | 14267.8 ms [10861.8-20112.7] 309 req         | -                                           
+unv GC setup: PUT 100+100 x 64 KiB + index     | 211.6 ms [175.9-244.0] 603 req               | 1212.1 ms [1155.6-1683.5] 603 req            | -                                           
+unv staging P1 condemn x3                      | 1567.0 ms [1321.8-1582.5] 1215 req           | 17276.6 ms [8402.0-21686.6] 1215 req         | -                                           
+unv staging P2 purge x3                        | 1386.2 ms [1383.7-2013.6] 1215 req           | 7649.1 ms [6954.2-14085.1] 1215 req          | -                                           
+cleanup: list + DeleteObjects                  | 52.4 ms 8 req, 1606 obj                      | 14506.9 ms 8 req, 1906 obj                   | -                                           
+verify: list run prefix                        | 19.9 ms 4 req                                | 7.0 ms 4 req                                 | -                                           
+requests by API, whole column:
+  PutObject                                    | 2306                                         | 2306                                         | -                                           
+  CopyObject                                   | 300                                          | 300                                          | -                                           
+  GetObject                                    | 9                                            | 9                                            | -                                           
+  HeadObject                                   | 1000                                         | 1000                                         | -                                           
+  DeleteObject                                 | 1700                                         | 1700                                         | -                                           
+  DeleteObjects                                | 3                                            | 3                                            | -                                           
+  ListObjectsV2                                | 29                                           | 29                                           | -                                           
+  ListObjectVersions                           | 16                                           | 19                                           | -                                           
+  PutBucketLifecycle                           | 0                                            | 0                                            | -                                           
+  GetBucketLifecycle                           | 0                                            | 0                                            | -                                           
+  PutBucketVersioning                          | 0                                            | 0                                            | -                                           
+  CreateBucket                                 | 0                                            | 0                                            | -                                           
+  TOTAL                                        | 5363                                         | 5366                                         | -                                           
+leftover under run prefix after cleanup        | ver 0/0/0, unv 0/0/0 (keys/versions/markers) | ver 0/0/0, unv 0/0/0 (keys/versions/markers) | -                                           
+AWS S3: empty, not run: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, RVISOR_S3_BUCKET_VERSIONED, RVISOR_S3_BUCKET_UNVERSIONED unset
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 189.82s
+```
+
+#### Raw output, summary tables of runs 2 and 3
+
+```text
+phase (wall: median [min-max], requests)       | MockS3                                       | rustfs (local)                               | AWS S3                                      
+populate: PUT 1000 x 64 B, 32 thr              | 281.8 ms 1000 req                            | 2363.9 ms 1000 req                           | -                                           
+churn: 100 overwrites + 100 deletes            | 122.8 ms 400 req                             | 1638.7 ms 400 req                            | -                                           
+ListObjectsV2 full scan x3                     | 7.3 ms [7.3-8.2] 3 req, 900 keys             | 43.3 ms [41.9-63.8] 3 req, 900 keys          | -                                           
+ListObjectVersions full scan x3                | 5.7 ms [4.7-14.3] 3 req, 1000 ver + 0 dm     | 60.3 ms [54.9-61.2] 6 req, 1100 ver + 100 dm | -                                           
+ver GC setup: PUT 100+100 x 64 KiB + index     | 73.9 ms [54.7-75.6] 603 req                  | 986.8 ms [945.7-1455.5] 603 req              | -                                           
+ver current GC sweep x3                        | 220.1 ms [215.4-230.0] 309 req               | 6686.2 ms [6164.6-8077.2] 309 req            | -                                           
+unv GC setup: PUT 100+100 x 64 KiB + index     | 44.9 ms [43.3-52.7] 603 req                  | 926.1 ms [746.0-1209.5] 603 req              | -                                           
+unv staging P1 condemn x3                      | 651.3 ms [198.7-699.3] 1215 req              | 7795.4 ms [6997.6-9430.6] 1215 req           | -                                           
+unv staging P2 purge x3                        | 263.5 ms [153.2-771.3] 1215 req              | 5209.1 ms [4688.3-8172.4] 1215 req           | -                                           
+cleanup: list + DeleteObjects                  | 20.0 ms 8 req, 1606 obj                      | 16707.4 ms 8 req, 1906 obj                   | -                                           
+verify: list run prefix                        | 1.4 ms 4 req                                 | 10.2 ms 4 req                                | -                                           
+requests by API, whole column:
+  PutObject                                    | 2306                                         | 2306                                         | -                                           
+  CopyObject                                   | 300                                          | 300                                          | -                                           
+  GetObject                                    | 9                                            | 9                                            | -                                           
+  HeadObject                                   | 1000                                         | 1000                                         | -                                           
+  DeleteObject                                 | 1700                                         | 1700                                         | -                                           
+  DeleteObjects                                | 3                                            | 3                                            | -                                           
+  ListObjectsV2                                | 29                                           | 29                                           | -                                           
+  ListObjectVersions                           | 16                                           | 19                                           | -                                           
+  PutBucketLifecycle                           | 0                                            | 0                                            | -                                           
+  GetBucketLifecycle                           | 0                                            | 0                                            | -                                           
+  PutBucketVersioning                          | 0                                            | 0                                            | -                                           
+  CreateBucket                                 | 0                                            | 0                                            | -                                           
+  TOTAL                                        | 5363                                         | 5366                                         | -                                           
+leftover under run prefix after cleanup        | ver 0/0/0, unv 0/0/0 (keys/versions/markers) | ver 0/0/0, unv 0/0/0 (keys/versions/markers) | -                                           
+AWS S3: empty, not run: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, RVISOR_S3_BUCKET_VERSIONED, RVISOR_S3_BUCKET_UNVERSIONED unset
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 102.49s
+```
+
+```text
+phase (wall: median [min-max], requests)       | MockS3                                       | rustfs (local)                               | AWS S3                                      
+populate: PUT 1000 x 64 B, 32 thr              | 373.3 ms 1000 req                            | 5353.2 ms 1000 req                           | -                                           
+churn: 100 overwrites + 100 deletes            | 170.5 ms 400 req                             | 2665.6 ms 400 req                            | -                                           
+ListObjectsV2 full scan x3                     | 9.7 ms [9.2-12.0] 3 req, 900 keys            | 52.3 ms [37.8-59.4] 3 req, 900 keys          | -                                           
+ListObjectVersions full scan x3                | 10.2 ms [6.3-14.5] 3 req, 1000 ver + 0 dm    | 55.6 ms [55.0-58.3] 6 req, 1100 ver + 100 dm | -                                           
+ver GC setup: PUT 100+100 x 64 KiB + index     | 84.1 ms [73.5-104.3] 603 req                 | 3354.9 ms [1844.0-3505.4] 603 req            | -                                           
+ver current GC sweep x3                        | 257.3 ms [229.6-291.2] 309 req               | 12381.2 ms [9839.1-13224.7] 309 req          | -                                           
+unv GC setup: PUT 100+100 x 64 KiB + index     | 76.0 ms [64.0-98.5] 603 req                  | 1514.1 ms [1373.1-1693.7] 603 req            | -                                           
+unv staging P1 condemn x3                      | 1116.1 ms [758.5-1300.0] 1215 req            | 13203.7 ms [13057.0-14456.1] 1215 req        | -                                           
+unv staging P2 purge x3                        | 1161.6 ms [1045.6-1178.1] 1215 req           | 8006.4 ms [6578.5-9896.4] 1215 req           | -                                           
+cleanup: list + DeleteObjects                  | 45.6 ms 8 req, 1606 obj                      | 14771.4 ms 8 req, 1906 obj                   | -                                           
+verify: list run prefix                        | 9.4 ms 4 req                                 | 16.8 ms 4 req                                | -                                           
+requests by API, whole column:
+  PutObject                                    | 2306                                         | 2306                                         | -                                           
+  CopyObject                                   | 300                                          | 300                                          | -                                           
+  GetObject                                    | 9                                            | 9                                            | -                                           
+  HeadObject                                   | 1000                                         | 1000                                         | -                                           
+  DeleteObject                                 | 1700                                         | 1700                                         | -                                           
+  DeleteObjects                                | 3                                            | 3                                            | -                                           
+  ListObjectsV2                                | 29                                           | 29                                           | -                                           
+  ListObjectVersions                           | 16                                           | 19                                           | -                                           
+  PutBucketLifecycle                           | 0                                            | 0                                            | -                                           
+  GetBucketLifecycle                           | 0                                            | 0                                            | -                                           
+  PutBucketVersioning                          | 0                                            | 0                                            | -                                           
+  CreateBucket                                 | 0                                            | 0                                            | -                                           
+  TOTAL                                        | 5363                                         | 5366                                         | -                                           
+leftover under run prefix after cleanup        | ver 0/0/0, unv 0/0/0 (keys/versions/markers) | ver 0/0/0, unv 0/0/0 (keys/versions/markers) | -                                           
+AWS S3: empty, not run: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, RVISOR_S3_BUCKET_VERSIONED, RVISOR_S3_BUCKET_UNVERSIONED unset
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 148.88s
 ```
