@@ -263,3 +263,123 @@ Topology: loopback TCP HTTP/1.1 keep-alive + RVRP binary ApiServer + remote LogS
 - **Durable `SyncMode::Always` (`fdatasync`) and 3-node Raft quorum shard commit latency:** Arms 1 and 5 back each remote `LogServer` shard with `SyncMode::Buffered` WAL files on a virtualized WSL2 `ext4` disk to isolate `rvisor-infra-api` front-door cost from virtualized `fdatasync` jitter (see `crates/rvisor-infra-log/BENCHMARKS.md` and `crates/rvisor-infra-membership/BENCHMARKS.md`).
 - **Real cryptographic ECDSA P-256 / Ed25519 signing latency or external KMS/HSM RTT:** Arm 4b uses a fast in-memory mock `IngressRemoteSigner`.
 - **High-fan-in concurrency (`c >= 64`), multi-process `ApiServer` scaling, and bare-metal Linux / native `arm64` hardware:** All trials ran on a single 16-core / 32-thread `x86_64` WSL2 VM.
+
+---
+
+## Service-Auth Verify Path and In-Process `ring` Signer (issues #210, #105)
+
+```sh
+cargo bench -p rvisor-infra-api --bench service_auth
+```
+
+Source: [`benches/service_auth.rs`](benches/service_auth.rs). Each line is the median of 5 rounds of mean ns/op (rounds min..max in brackets); 3 back-to-back invocations below.
+
+- **Commit:** run at `a23e368` (branch `control-service-auth` before its rebase onto `main`); the same bench is `76621df8dc932e55546c497c398a1b3b2e209941` after the rebase, with `rvisor-infra-api` and its dependency crates byte-identical (only `Cargo.lock` entries of unrelated kernel crates differ)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `ring 0.17.14`; `bench` profile
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18.58.1; shared with other agents' builds
+- **Setup:** 1,001 tokens in the `ServiceTokenStore` (1,000 workspace fillers over 50 tenants + the hot service token); directory of `R` routes, `R - 1` single-job fillers plus the one `ReplicaPool` route of the service.
+
+| Case | Trial 1 | Trial 2 | Trial 3 |
+|---|---:|---:|---:|
+| `ServiceTokenStore::verify` hit | 182.7 ns | 185.0 ns | 216.9 ns |
+| `ServiceTokenStore::verify` wrong secret | 185.9 ns | 158.9 ns | 168.0 ns |
+| `ServiceAuthSnapshot::verify` hit (router-local) | 139.2 ns | 141.6 ns | 154.5 ns |
+| `IngressDirectory::service_auth`, 1,000 routes | 1,113.7 ns | 1,806.2 ns | 1,243.8 ns |
+| `authorize_service_request` hit, 1,000 routes | 1,314.2 ns | 1,537.6 ns | 1,434.5 ns |
+| `IngressDirectory::service_auth`, 10,000 routes | 22,543.1 ns | 30,101.6 ns | 26,109.9 ns |
+| `authorize_service_request` hit, 10,000 routes | 29,091.6 ns | 31,504.5 ns | 24,978.9 ns |
+| `RingIngressRemoteSigner::sign` P-256 (parse + sign) | 20,868.3 ns | 22,689.1 ns | 19,954.6 ns |
+| pre-parsed key, P-256 sign | 12,413.6 ns | 14,192.0 ns | 12,156.3 ns |
+| `RingIngressRemoteSigner::sign` P-384 (parse + sign) | 550,840.2 ns | 595,761.3 ns | 614,351.1 ns |
+| pre-parsed key, P-384 sign | 306,116.4 ns | 277,671.9 ns | 367,413.2 ns |
+| `RingIngressRemoteSigner::sign` Ed25519 (parse + sign) | 30,886.5 ns | 29,958.4 ns | 44,580.1 ns |
+| pre-parsed key, Ed25519 sign | 14,460.2 ns | 16,564.2 ns | 28,834.0 ns |
+
+Raw output:
+
+```text
+### Trial 1
+== verify path (1,001 tokens in the store)
+ServiceTokenStore::verify hit                                   182.7 ns/op  (rounds 180.7..184.7)
+ServiceTokenStore::verify wrong secret                          185.9 ns/op  (rounds 184.4..186.8)
+ServiceAuthSnapshot::verify hit (router-local)                  139.2 ns/op  (rounds 137.8..140.0)
+IngressDirectory::service_auth, 1000 routes                    1113.7 ns/op  (rounds 1113.4..1134.9)
+authorize_service_request hit, 1000 routes                     1314.2 ns/op  (rounds 1297.6..1321.0)
+IngressDirectory::service_auth, 10000 routes                  22543.1 ns/op  (rounds 22036.0..23481.7)
+authorize_service_request hit, 10000 routes                   29091.6 ns/op  (rounds 26328.2..29719.2)
+== ring signer (TLS 1.3 CertificateVerify, 130-byte input)
+RingIngressRemoteSigner::sign ecdsa_p256_sha256 (parse+sign)    20868.3 ns/op  (rounds 18412.8..21398.6)
+  pre-parsed key sign ecdsa_p256_sha256                       12413.6 ns/op  (rounds 11927.5..13470.0)
+RingIngressRemoteSigner::sign ecdsa_p384_sha384 (parse+sign)   550840.2 ns/op  (rounds 484213.7..674777.2)
+  pre-parsed key sign ecdsa_p384_sha384                      306116.4 ns/op  (rounds 249564.5..339934.1)
+RingIngressRemoteSigner::sign ed25519 (parse+sign)            30886.5 ns/op  (rounds 28199.9..31785.7)
+  pre-parsed key sign ed25519                                 14460.2 ns/op  (rounds 14071.2..16138.6)
+### Trial 2
+== verify path (1,001 tokens in the store)
+ServiceTokenStore::verify hit                                   185.0 ns/op  (rounds 184.4..220.0)
+ServiceTokenStore::verify wrong secret                          158.9 ns/op  (rounds 153.5..169.6)
+ServiceAuthSnapshot::verify hit (router-local)                  141.6 ns/op  (rounds 140.5..146.3)
+IngressDirectory::service_auth, 1000 routes                    1806.2 ns/op  (rounds 1266.2..1935.5)
+authorize_service_request hit, 1000 routes                     1537.6 ns/op  (rounds 1415.4..2130.5)
+IngressDirectory::service_auth, 10000 routes                  30101.6 ns/op  (rounds 27408.2..42217.4)
+authorize_service_request hit, 10000 routes                   31504.5 ns/op  (rounds 30221.1..58583.0)
+== ring signer (TLS 1.3 CertificateVerify, 130-byte input)
+RingIngressRemoteSigner::sign ecdsa_p256_sha256 (parse+sign)    22689.1 ns/op  (rounds 22234.6..27612.1)
+  pre-parsed key sign ecdsa_p256_sha256                       14192.0 ns/op  (rounds 13229.8..17337.1)
+RingIngressRemoteSigner::sign ecdsa_p384_sha384 (parse+sign)   595761.3 ns/op  (rounds 506352.7..669767.6)
+  pre-parsed key sign ecdsa_p384_sha384                      277671.9 ns/op  (rounds 245261.4..286220.7)
+RingIngressRemoteSigner::sign ed25519 (parse+sign)            29958.4 ns/op  (rounds 28399.2..32261.1)
+  pre-parsed key sign ed25519                                 16564.2 ns/op  (rounds 16335.6..17719.2)
+### Trial 3
+== verify path (1,001 tokens in the store)
+ServiceTokenStore::verify hit                                   216.9 ns/op  (rounds 197.1..233.0)
+ServiceTokenStore::verify wrong secret                          168.0 ns/op  (rounds 161.6..177.2)
+ServiceAuthSnapshot::verify hit (router-local)                  154.5 ns/op  (rounds 150.3..156.2)
+IngressDirectory::service_auth, 1000 routes                    1243.8 ns/op  (rounds 1148.1..1429.3)
+authorize_service_request hit, 1000 routes                     1434.5 ns/op  (rounds 1370.5..1824.6)
+IngressDirectory::service_auth, 10000 routes                  26109.9 ns/op  (rounds 23565.4..28132.7)
+authorize_service_request hit, 10000 routes                   24978.9 ns/op  (rounds 23995.5..28049.3)
+== ring signer (TLS 1.3 CertificateVerify, 130-byte input)
+RingIngressRemoteSigner::sign ecdsa_p256_sha256 (parse+sign)    19954.6 ns/op  (rounds 18995.3..20580.8)
+  pre-parsed key sign ecdsa_p256_sha256                       12156.3 ns/op  (rounds 11189.7..12452.0)
+RingIngressRemoteSigner::sign ecdsa_p384_sha384 (parse+sign)   614351.1 ns/op  (rounds 491436.3..1027324.0)
+  pre-parsed key sign ecdsa_p384_sha384                      367413.2 ns/op  (rounds 347458.4..443818.7)
+RingIngressRemoteSigner::sign ed25519 (parse+sign)            44580.1 ns/op  (rounds 39543.1..46929.7)
+  pre-parsed key sign ed25519                                 28834.0 ns/op  (rounds 22235.4..33575.4)
+```
+
+What was decided from it:
+
+- **The router checks tokens from a pulled snapshot, not a call per request.** The token check itself is 139–217 ns; finding the service's owner and mode is a scan over the directory's routes, 1.1–1.8 µs at 1,000 routes and 22.5–31.5 µs at 10,000. `GET /v1/internal/ingress/service-auth` pays that scan once per snapshot (refetched when `token_version` or `directory_version` moves); `POST .../service-auth/verify` pays it per call and is there for callers with no local check.
+- **Superseded after review (PR #271):** the scan is gone. `IngressDirectory` now keeps a `service_id -> hosts` index, so `service_auth` reads only that service's routes. The reason was the reviewer's amplification finding: routers poll the snapshot within `max_age_ms` (5 s), so each poll has to be cheap. The index has **not been re-measured** (the shared disk was nearly full, so no `--release` build was made). The two `service_auth` / `authorize_service_request` rows above describe the scan, not the index; re-run the command above to replace them.
+- **The signer parses the PKCS#8 key on every call (interim, simplicity).** Parsing costs 6–8 µs on P-256 and 13–16 µs on Ed25519 in trials 1–2 (trial 3 ran under host load; P-384 is about 2x its sign), which is above the spread. A parsed-key cache keyed by `(tenant_id, cert_id)` and the key bytes would buy that back. It was not built: the sign endpoint is rate-limited per tenant (100/s default) and sits behind an HTTP round trip. Reopen if signing shows in API CPU profiles under handshake load.
+- Not measured: the HTTP round trip of either internal endpoint, contention with concurrent writers on the directory lock, and anything beyond one host.
+## Arm 6: accept loop, 5 ms poll vs blocking accept (fresh connection per create)
+
+**Command:** `cargo bench -p rvisor-infra-api --bench api_perf -- arm6` (one `POST /v1/sandboxes` per fresh TCP connection, 1 shard, buffered WAL, c=1, n=2,000 after 200 warm-up).
+**Build:** `bench` profile, `rustc 1.100.0 (0ef1bc386 2026-11-09)`. "poll" is the same bench binary built with `src/lib.rs` from `origin/main` at `2a9273a` (non-blocking listener, 5 ms sleep on `WouldBlock`); "blocking" is commit `9449b86` (blocking `accept`, shutdown wakes it with one loopback connect). Both binaries built back to back and run alternately in one session. To rebuild "poll": `git checkout 2a9273a -- crates/rvisor-infra-api/src/lib.rs` on this branch, then the same command.
+**Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, load average 43–54 during the runs (other swaths' builds), which widens the tails.
+
+| trial | poll p50 | poll p99 | blocking p50 | blocking p99 |
+|---|---|---|---|---|
+| 1 | 5125.6 µs | 11209.7 µs | 745.5 µs | 7116.3 µs |
+| 2 | 5159.3 µs | 12486.3 µs | 700.4 µs | 4360.3 µs |
+| 3 | 5144.8 µs | 17572.0 µs | 742.4 µs | 1816.1 µs |
+| 4 | 5183.2 µs | 21914.2 µs | 761.3 µs | 12191.1 µs |
+
+Raw output (verbatim):
+
+```
+trial 1 poll: fresh-conn c=1 n=2000: p50 5125.6 us, p95 7886.5 us, p99 11209.7 us, mean 5336.7 us
+trial 1 blocking: fresh-conn c=1 n=2000: p50 745.5 us, p95 4300.1 us, p99 7116.3 us, mean 1451.9 us
+trial 2 poll: fresh-conn c=1 n=2000: p50 5159.3 us, p95 9105.1 us, p99 12486.3 us, mean 5582.5 us
+trial 2 blocking: fresh-conn c=1 n=2000: p50 700.4 us, p95 2015.3 us, p99 4360.3 us, mean 884.0 us
+trial 3 poll: fresh-conn c=1 n=2000: p50 5144.8 us, p95 9177.3 us, p99 17572.0 us, mean 5693.5 us
+trial 3 blocking: fresh-conn c=1 n=2000: p50 742.4 us, p95 993.6 us, p99 1816.1 us, mean 783.9 us
+trial 4 poll: fresh-conn c=1 n=2000: p50 5183.2 us, p95 11999.0 us, p99 21914.2 us, mean 6195.2 us
+trial 4 blocking: fresh-conn c=1 n=2000: p50 761.3 us, p95 5095.3 us, p99 12191.1 us, mean 1739.0 us
+```
+
+(The first attempt at trial 3 was cut short by the host disk filling; trials 3 and 4 above were rerun after space was freed.)
+
+**Decision:** blocking accept. The poll put a 0–5 ms wait in front of every new connection; this client reconnects in lockstep with the loop, so it lands just after the loop went to sleep and pays nearly the full 5 ms; clients arriving independently would pay about 2.5 ms on average. Only the p50 is settled (p99 and mean spreads are wide on this shared host) (p50 5.1 ms vs 0.70–0.76 ms blocking, spread far smaller than the gap). Keep-alive arms 1 and 5 are unaffected by this change. **Reopen if:** the API moves to an event loop that multiplexes the listener with other sources.

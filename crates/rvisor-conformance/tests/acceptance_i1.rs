@@ -19,8 +19,7 @@
 //!    log exactly once (`exit_count=1`) with zero lingering worker child
 //!    processes or temporary Unix sockets.
 //!
-//! Runs live on `aarch64` and `x86_64` Linux (default `SeccompTrapPlatform`,
-//! `RVISOR_PLATFORM` selects another) in default `cargo test --workspace` and via
+//! Runs live on `aarch64` and `x86_64` Linux (default `SeccompTrapPlatform`) in default `cargo test --workspace` and via
 //! `cargo xtask linux-test rvisor-conformance acceptance_i1`.
 
 use std::collections::BTreeSet;

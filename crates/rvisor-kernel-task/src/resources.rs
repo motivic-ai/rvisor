@@ -1,0 +1,249 @@
+//! Per-task identity (`comm`, `pdeathsig`) and per-thread-group resource state
+//! (`rlimit`s, dumpable flag) backing `prctl(2)`, `prlimit64(2)` and friends.
+//!
+//! `comm` and `pdeathsig` live in a lock-free atomic column so other tasks
+//! (`/proc/<pid>/comm`, parent-death delivery) can read them without owning the
+//! task's private row. Resource limits and the dumpable flag are process-wide
+//! and live under the thread group's `LockLevel::ThreadGroupSignal` lock; a new
+//! process inherits its parent's copy.
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::kind::{Task, ThreadGroup};
+use rvisor_kernel_table::{Handle, define_atomic_row, define_plain};
+
+use crate::tables::TaskTables;
+
+pub const RLIMIT_CPU: u32 = 0;
+pub const RLIMIT_FSIZE: u32 = 1;
+pub const RLIMIT_DATA: u32 = 2;
+pub const RLIMIT_STACK: u32 = 3;
+pub const RLIMIT_CORE: u32 = 4;
+pub const RLIMIT_RSS: u32 = 5;
+pub const RLIMIT_NPROC: u32 = 6;
+pub const RLIMIT_NOFILE: u32 = 7;
+pub const RLIMIT_MEMLOCK: u32 = 8;
+pub const RLIMIT_AS: u32 = 9;
+pub const RLIMIT_LOCKS: u32 = 10;
+pub const RLIMIT_SIGPENDING: u32 = 11;
+pub const RLIMIT_MSGQUEUE: u32 = 12;
+pub const RLIMIT_NICE: u32 = 13;
+pub const RLIMIT_RTPRIO: u32 = 14;
+pub const RLIMIT_RTTIME: u32 = 15;
+pub const RLIM_NLIMITS: usize = 16;
+pub const RLIM_INFINITY: u64 = u64::MAX;
+
+/// Linux `fs.nr_open` default: the ceiling for `RLIMIT_NOFILE`.
+pub const NR_OPEN_MAX: u64 = 1 << 20;
+
+/// `SUID_DUMP_USER`, the initial `PR_GET_DUMPABLE` value.
+pub const SUID_DUMP_USER: u32 = 1;
+
+/// Length of a task's `comm` including its terminating NUL (`TASK_COMM_LEN`).
+pub const TASK_COMM_LEN: usize = 16;
+
+define_plain! {
+    /// Linux `struct rlimit` (16 bytes).
+    #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+    pub struct RLimit {
+        pub cur: u64,
+        pub max: u64,
+    }
+}
+
+define_plain! {
+    /// Process-wide resource state guarded by `LockLevel::ThreadGroupSignal` (264 bytes).
+    #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+    pub struct GroupResources {
+        pub limits: [RLimit; RLIM_NLIMITS],
+        pub dumpable: u32,
+        pub _pad: u32,
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<GroupResources>() == 264);
+};
+
+impl GroupResources {
+    /// Linux `INIT_RLIMITS` (`include/asm-generic/resource.h`), matching gVisor's defaults.
+    pub const fn linux_default() -> Self {
+        const INF: RLimit = RLimit {
+            cur: RLIM_INFINITY,
+            max: RLIM_INFINITY,
+        };
+        const fn lim(cur: u64, max: u64) -> RLimit {
+            RLimit { cur, max }
+        }
+        let nproc = (crate::futex::FUTEX_TID_MASK / 2) as u64;
+        Self {
+            limits: [
+                INF,                                 // CPU
+                INF,                                 // FSIZE
+                INF,                                 // DATA
+                lim(8 * 1024 * 1024, RLIM_INFINITY), // STACK
+                lim(0, RLIM_INFINITY),               // CORE
+                INF,                                 // RSS
+                lim(nproc, nproc),                   // NPROC
+                lim(1024, 4096),                     // NOFILE
+                lim(64 * 1024, 64 * 1024),           // MEMLOCK
+                INF,                                 // AS
+                INF,                                 // LOCKS
+                lim(0, 0),                           // SIGPENDING
+                lim(819_200, 819_200),               // MSGQUEUE
+                lim(0, 0),                           // NICE
+                lim(0, 0),                           // RTPRIO
+                INF,                                 // RTTIME
+            ],
+            dumpable: SUID_DUMP_USER,
+            _pad: 0,
+        }
+    }
+}
+
+define_atomic_row! {
+    /// Cross-task readable per-task identity (24 bytes).
+    #[derive(Debug)]
+    pub struct TaskIdentity {
+        pub comm_lo: AtomicU64,
+        pub comm_hi: AtomicU64,
+        pub pdeathsig: AtomicU32,
+        pub _pad: AtomicU32,
+    }
+}
+
+impl TaskTables {
+    /// Read `resource`'s limit for thread group `tg` (`getrlimit` / `prlimit64`).
+    pub fn rlimit(&self, tg: Handle<ThreadGroup>, resource: u32) -> Result<RLimit, Errno> {
+        let idx = resource_index(resource)?;
+        let guard = self
+            .tg_signal_lock
+            .read(&self.thread_groups, tg)
+            .ok_or(Errno::ESRCH)?;
+        Ok(guard.read(&self.tg_resources).limits[idx])
+    }
+
+    /// Replace `resource`'s limit for `tg`, returning the previous value.
+    ///
+    /// The sandbox runs with a fixed root identity (`CAP_SYS_RESOURCE`), so raising
+    /// the hard limit is allowed; `cur > max` is `EINVAL` and an `RLIMIT_NOFILE`
+    /// above `fs.nr_open` is `EPERM`, as on Linux.
+    pub fn set_rlimit(
+        &self,
+        tg: Handle<ThreadGroup>,
+        resource: u32,
+        new: RLimit,
+    ) -> Result<RLimit, Errno> {
+        let idx = resource_index(resource)?;
+        if new.cur > new.max {
+            return Err(Errno::EINVAL);
+        }
+        if resource == RLIMIT_NOFILE && new.max > NR_OPEN_MAX {
+            return Err(Errno::EPERM);
+        }
+        let mut guard = self
+            .tg_signal_lock
+            .write(&self.thread_groups, tg)
+            .ok_or(Errno::ESRCH)?;
+        let res = guard.write(&self.tg_resources);
+        let old = res.limits[idx];
+        res.limits[idx] = new;
+        Ok(old)
+    }
+
+    /// `PR_GET_DUMPABLE` for `tg`.
+    pub fn dumpable(&self, tg: Handle<ThreadGroup>) -> Result<u32, Errno> {
+        let guard = self
+            .tg_signal_lock
+            .read(&self.thread_groups, tg)
+            .ok_or(Errno::ESRCH)?;
+        Ok(guard.read(&self.tg_resources).dumpable)
+    }
+
+    /// `PR_SET_DUMPABLE` for `tg` (`0` or `1`; anything else is `EINVAL`).
+    pub fn set_dumpable(&self, tg: Handle<ThreadGroup>, value: u32) -> Result<(), Errno> {
+        if value > SUID_DUMP_USER {
+            return Err(Errno::EINVAL);
+        }
+        let mut guard = self
+            .tg_signal_lock
+            .write(&self.thread_groups, tg)
+            .ok_or(Errno::ESRCH)?;
+        guard.write(&self.tg_resources).dumpable = value;
+        Ok(())
+    }
+
+    /// Snapshot `tg`'s resource state (used to seed a forked child).
+    pub(crate) fn group_resources(&self, tg: Handle<ThreadGroup>) -> Option<GroupResources> {
+        let guard = self.tg_signal_lock.read(&self.thread_groups, tg)?;
+        Some(*guard.read(&self.tg_resources))
+    }
+
+    /// Task `comm` as a NUL-padded 16-byte buffer (`PR_GET_NAME`).
+    pub fn comm(&self, task: Handle<Task>) -> [u8; TASK_COMM_LEN] {
+        let mut out = [0u8; TASK_COMM_LEN];
+        if let Some(id) = self.task_identity.get_guarded(&self.tasks, task) {
+            out[..8].copy_from_slice(&id.comm_lo.load(Ordering::Acquire).to_le_bytes());
+            out[8..].copy_from_slice(&id.comm_hi.load(Ordering::Acquire).to_le_bytes());
+        }
+        out
+    }
+
+    /// Set task `comm` (`PR_SET_NAME`), truncating to 15 bytes plus NUL.
+    pub fn set_comm(&self, task: Handle<Task>, name: &[u8]) {
+        let mut buf = [0u8; TASK_COMM_LEN];
+        let len = name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name.len())
+            .min(TASK_COMM_LEN - 1);
+        buf[..len].copy_from_slice(&name[..len]);
+        if let Some(id) = self.task_identity.get_guarded(&self.tasks, task) {
+            id.comm_lo.store(
+                u64::from_le_bytes(buf[..8].try_into().unwrap()),
+                Ordering::Release,
+            );
+            id.comm_hi.store(
+                u64::from_le_bytes(buf[8..].try_into().unwrap()),
+                Ordering::Release,
+            );
+        }
+    }
+
+    /// Set `comm` to the basename of an executed path, as `execve` does.
+    pub fn set_comm_from_exec_path(&self, task: Handle<Task>, path: &[u8]) {
+        let base = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+        self.set_comm(task, base);
+    }
+
+    /// Parent-death signal of `task` (`PR_GET_PDEATHSIG`), `0` if none.
+    pub fn pdeathsig(&self, task: Handle<Task>) -> i32 {
+        self.task_identity
+            .get_guarded(&self.tasks, task)
+            .map_or(0, |id| id.pdeathsig.load(Ordering::Acquire) as i32)
+    }
+
+    /// Set the parent-death signal of `task` (`PR_SET_PDEATHSIG`; `0` clears).
+    pub fn set_pdeathsig(&self, task: Handle<Task>, signo: i32) -> Result<(), Errno> {
+        if signo != 0 && !crate::signal::is_valid_signal(signo) {
+            return Err(Errno::EINVAL);
+        }
+        let id = self
+            .task_identity
+            .get_guarded(&self.tasks, task)
+            .ok_or(Errno::ESRCH)?;
+        id.pdeathsig.store(signo as u32, Ordering::Release);
+        Ok(())
+    }
+}
+
+#[inline]
+fn resource_index(resource: u32) -> Result<usize, Errno> {
+    let idx = resource as usize;
+    if idx < RLIM_NLIMITS {
+        Ok(idx)
+    } else {
+        Err(Errno::EINVAL)
+    }
+}
