@@ -1,14 +1,17 @@
 // Static musl x86-64 guest for `gpu_chardev` and `bench_gpu_chardev`, built on demand
-// with `rustc`. `argv[1]` is `test` or `bench`; nonzero exit codes pinpoint the failing step.
+// with `rustc`. `argv[1]` is `nvidia`, `dxg`, or `bench`; nonzero exit codes pinpoint the failing step.
 #![no_main]
 
 use std::ffi::{c_int, c_void};
 
 const O_RDWR: c_int = 2;
 const ENOENT: c_int = 2;
+const EPERM: c_int = 1;
 const ENXIO: c_int = 6;
 const EINVAL: c_int = 22;
+const ENOSYS: c_int = 38;
 const EOPNOTSUPP: c_int = 95;
+const EPOLL_CTL_ADD: c_int = 1;
 const POLLIN: i16 = 1;
 const PROT_RW: c_int = 3;
 const MAP_PRIVATE: c_int = 0x02;
@@ -45,6 +48,21 @@ struct PollFd {
     fd: c_int,
     events: i16,
     revents: i16,
+}
+
+#[repr(C, packed)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+/// `epoll_ctl(EPOLL_CTL_ADD, fd)` must fail with `EPERM` (no epoll wakeups for these files yet).
+fn epoll_add_is_eperm(fd: c_int) -> bool {
+    let epfd = unsafe { epoll_create1(0) };
+    let mut ev = EpollEvent { events: POLLIN as u32, data: 0 };
+    let denied = epfd >= 0 && expect_errno(unsafe { epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut ev) }, EPERM).is_ok();
+    unsafe { close(epfd) };
+    denied
 }
 
 #[repr(C)]
@@ -92,6 +110,8 @@ unsafe extern "C" {
     -> *mut c_void;
     fn clock_gettime(clk: c_int, ts: *mut Timespec) -> c_int;
     fn getppid() -> c_int;
+    fn epoll_create1(flags: c_int) -> c_int;
+    fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut EpollEvent) -> c_int;
     fn __errno_location() -> *mut c_int;
 }
 
@@ -184,9 +204,11 @@ fn nvidia_steps() -> Result<(), c_int> {
     if unsafe { read(ctl, byte.as_mut_ptr().cast(), 1) } != -1 || errno() != EINVAL {
         return Err(24);
     }
+    // File-backed mmap is ENOSYS in the kernel today; expect ENODEV once #281 lands.
     let mapped = unsafe { mmap(std::ptr::null_mut(), 4096, PROT_RW, MAP_PRIVATE, gpu0, 0) };
-    if mapped as isize != -1 {
-        return Err(25);
+    expect_errno(mapped as isize as c_int, ENOSYS).map_err(|()| 25)?;
+    if !epoll_add_is_eperm(ctl) {
+        return Err(26);
     }
 
     // TOCTOU: the host flips this page between the virtual GPU ID and an unassigned
@@ -271,10 +293,6 @@ fn query_adapter_type(dxg: c_int, handle: u32, out: &mut u32) -> c_int {
 fn dxg_steps() -> Result<(), c_int> {
     let dxg = open_dev(b"/dev/dxg\0");
     if dxg < 0 {
-        if errno() == ENOENT {
-            say("DXG absent\n");
-            return Ok(());
-        }
         return Err(40);
     }
     let adapter = dxg_enum_first(dxg)?;
@@ -288,6 +306,9 @@ fn dxg_steps() -> Result<(), c_int> {
     let mut alloc = [0u8; 0x48];
     expect_errno(ioctl_ptr(dxg, LX_DXCREATEALLOCATION, alloc.as_mut_ptr()), EOPNOTSUPP)
         .map_err(|()| 45)?;
+    if !epoll_add_is_eperm(dxg) {
+        return Err(47);
+    }
     say(&format!(
         "DXG luid={:08x}:{:08x} type={adapter_type:#x}\n",
         adapter.luid_high, adapter.luid_low
@@ -366,7 +387,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
         std::str::from_utf8(arg(i)).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
     };
     let result = match arg(1) {
-        b"test" => nvidia_steps().and_then(|()| dxg_steps()),
+        b"nvidia" => nvidia_steps(),
+        b"dxg" => dxg_steps(),
         b"bench" => bench_steps(parse(2, 2000), parse(3, 3)),
         _ => Err(2),
     };

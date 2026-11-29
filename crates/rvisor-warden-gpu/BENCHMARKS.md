@@ -153,14 +153,15 @@ Direct `/dev/dxg` `LX_DXQUERYADAPTERINFO` p50 in the comparator run: 66.66 us
 
 ### Decision
 
-Nothing is decided by these numbers: on this host the spread between rounds and
-invocations (tens of microseconds, up to 2x) is wider than the guest-path minus
-host-proxy gap (-20 to +56 us across invocations). What holds in every round: a
-guest syscall trap on `PtracePlatform` costs 12-15 us (batch mean), and the guest
-ioctl path stays within the same 100-220 us band as the host-side proxy and the
-raw broker ring, dominated by the WSL2 `/dev/dxg` VMBus call and the cross-process
-broker hop. WSL2 nested-virtualisation timings are not representative of bare metal;
-re-run on a quiet native Linux host before using these as a budget.
+No budget is set from these numbers. The measured gap between the guest path and
+the host proxy (batch-mean medians) was -19.77 us, +4.36 us and +56.28 us in the
+three invocations. In invocation 3 the guest path was slower than the host proxy
+and the round spreads did not overlap (host 68.92..78.87 us, guest 114.49..151.23 us).
+In invocations 1 and 2 the spreads overlapped. Across invocations the host-proxy
+number itself moved by about 2x (73.01 to 144.28 us), which is wider than any of
+these gaps. The guest syscall trap on `PtracePlatform` cost 12-15 us (batch mean)
+in every round. WSL2 nested-virtualisation timings are not representative of bare
+metal; re-run on a quiet native Linux host before using these as a budget.
 
 ### Raw output (`d65a6a6`)
 

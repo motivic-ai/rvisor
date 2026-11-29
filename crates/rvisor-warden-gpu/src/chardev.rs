@@ -6,6 +6,13 @@
 //! ([`FileOps::ioctl_with_memory`]), and the last close of the open file
 //! description releases the broker descriptor ([`FileOps::release`]).
 //! Guest-visible device numbers are virtual (`nvidia0..N`, fixed majors).
+//!
+//! Not yet supported: blocking `poll`/`select` and `epoll` on NVIDIA files. The broker
+//! only latches readiness for `TakePollLatch` and never notifies the warden, so there is
+//! nothing to wake a waiter: a blocking `poll` sleeps until its timeout (forever for
+//! `-1`) even after the broker latched an event, and `epoll_ctl(ADD)` fails with `EPERM`
+//! (Linux accepts it). `/dev/dxg`
+//! has no `.poll` in `dxgkrnl`, so its `EPERM` matches Linux.
 
 use std::sync::{Arc, Mutex};
 

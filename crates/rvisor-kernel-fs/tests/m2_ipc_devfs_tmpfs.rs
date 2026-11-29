@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGUSR1, SIGWINCH, SigInfo};
 use rvisor_kernel_core::kind::{FsContext, Task};
-use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
+use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, enter_scoped_host, init_host};
 use rvisor_kernel_fs::{
     AttrTree, CreateInodeSpec, DEFAULT_PIPE_CAPACITY, ECHO, ECHONL, EFD_CLOEXEC, EFD_NONBLOCK,
     EFD_SEMAPHORE, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLERR, EPOLLET,
@@ -3777,6 +3777,7 @@ fn audit_6_minor_select_hup_write_isig_same_len_and_epoll_poll_readiness() {
 struct SeamDevOps {
     opens: AtomicUsize,
     releases: Mutex<Vec<(u64, u64)>>,
+    aborts: Mutex<Vec<(u64, u64)>>,
 }
 
 const SEAM_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE + 7);
@@ -3823,11 +3824,85 @@ impl FileOps for SeamDevOps {
         Ok(ctx.backend_aux)
     }
 
+    fn abort_open(&self, _thread: &RegisteredThread, backend_id: u64, backend_aux: u64) {
+        self.aborts.lock().unwrap().push((backend_id, backend_aux));
+    }
+
     fn release(&self, ctx: &FileOpContext<'_>) {
         self.releases
             .lock()
             .unwrap()
             .push((ctx.backend_id, ctx.backend_aux));
+    }
+}
+
+/// Thread-scoped host that fails every region allocation, so the first
+/// `FileDescription` row (lazily backed) cannot be allocated.
+struct NoAllocHost;
+
+impl Host for NoAllocHost {
+    fn page_size(&self) -> usize {
+        test_host().page_size()
+    }
+
+    fn alloc_region(&self, _len: usize) -> Result<HostRegion, HostError> {
+        Err(HostError::OutOfMemory)
+    }
+
+    fn alloc_backing(&self, _len: usize) -> Result<HostRegion, HostError> {
+        Err(HostError::OutOfMemory)
+    }
+
+    fn map_readonly_private(
+        &self,
+        source_id: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<HostRegion, HostError> {
+        test_host().map_readonly_private(source_id, offset, len)
+    }
+
+    fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+        test_host().release_region(region)
+    }
+
+    fn discard_pages(
+        &self,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
+    ) -> Result<(), HostError> {
+        test_host().discard_pages(region, page_offset, page_count)
+    }
+
+    fn dirty_pages(
+        &self,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
+        bitmap_out: &mut [u64],
+    ) -> Result<usize, HostError> {
+        test_host().dirty_pages(region, page_offset, page_count, bitmap_out)
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        test_host().fill_random(buf)
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        test_host().monotonic_nanos()
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        test_host().boottime_nanos()
+    }
+
+    fn realtime_nanos(&self) -> u64 {
+        test_host().realtime_nanos()
+    }
+
+    fn write_console(&self, bytes: &[u8]) {
+        test_host().write_console(bytes)
     }
 }
 
@@ -3867,6 +3942,7 @@ fn devfs_custom_char_dev_open_hook_guest_memory_ioctl_and_release() {
     let ops = Arc::new(SeamDevOps {
         opens: AtomicUsize::new(0),
         releases: Mutex::new(Vec::new()),
+        aborts: Mutex::new(Vec::new()),
     });
     env.vfs
         .register_file_ops(SEAM_KIND, Arc::clone(&ops) as Arc<dyn FileOps>);
@@ -3889,10 +3965,19 @@ fn devfs_custom_char_dev_open_hook_guest_memory_ioctl_and_release() {
         bytes: Mutex::new(vec![0u8; 64]),
     };
 
+    // A file description that cannot be allocated undoes the hook's open.
+    {
+        static NO_ALLOC: NoAllocHost = NoAllocHost;
+        let _scoped = enter_scoped_host(&NO_ALLOC);
+        assert!(open(b"/dev/seam", OpenFlags::RDWR).is_err());
+    }
+    assert_eq!(*ops.aborts.lock().unwrap(), vec![(100, SEAM_NODE_OK)]);
+    assert!(ops.releases.lock().unwrap().is_empty());
+
     // Each open gets its own per-open backend id; the inode tag lands in backend_aux.
     let fd_a = open(b"/dev/seam", OpenFlags::RDWR).unwrap();
     let fd_b = open(b"/dev/seam", OpenFlags::RDWR).unwrap();
-    assert_eq!(ops.opens.load(Ordering::Acquire), 2);
+    assert_eq!(ops.opens.load(Ordering::Acquire), 3);
 
     mem.copy_out(0x1008, &0xF0u64.to_le_bytes()).unwrap();
     let ret = env
@@ -3902,7 +3987,7 @@ fn devfs_custom_char_dev_open_hook_guest_memory_ioctl_and_release() {
     assert_eq!(ret, SEAM_NODE_OK);
     let mut word = [0u8; 8];
     mem.copy_in(0x1008, &mut word).unwrap();
-    assert_eq!(u64::from_le_bytes(word), 0xF0 ^ 101);
+    assert_eq!(u64::from_le_bytes(word), 0xF0 ^ 102);
     assert_eq!(
         env.vfs
             .ioctl_with_memory(&env.thread, &env.fds, fd_b, SEAM_IOCTL, 0x9000, &mem),
@@ -3915,7 +4000,7 @@ fn devfs_custom_char_dev_open_hook_guest_memory_ioctl_and_release() {
         Err(Errno::ENXIO)
     );
     let path_fd = open(b"/dev/seam", OpenFlags::PATH).unwrap();
-    assert_eq!(ops.opens.load(Ordering::Acquire), 2);
+    assert_eq!(ops.opens.load(Ordering::Acquire), 3);
     assert_eq!(
         env.vfs
             .ioctl_with_memory(&env.thread, &env.fds, path_fd, SEAM_IOCTL, 0x1008, &mem),
@@ -3935,6 +4020,6 @@ fn devfs_custom_char_dev_open_hook_guest_memory_ioctl_and_release() {
     }
     let mut released = ops.releases.lock().unwrap().clone();
     released.sort_unstable();
-    assert_eq!(released, vec![(100, SEAM_NODE_OK), (101, SEAM_NODE_OK)]);
+    assert_eq!(released, vec![(101, SEAM_NODE_OK), (102, SEAM_NODE_OK)]);
     env.vfs.close(&env.thread, &env.fds, path_fd).unwrap();
 }

@@ -5,7 +5,8 @@
 //! `PtracePlatform` opens `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm`, and
 //! `/dev/dxg`, and its `open`/`ioctl`/`poll`/`close` reach `NvidiaProxy` (mock driver
 //! behind `MockNvidiaBroker`; no NVIDIA driver on this host) and `DxgProxy` over a real
-//! `rvisor-warden-gpuio` broker child (live `/dev/dxg`, skipped when absent).
+//! `rvisor-warden-gpuio` broker child (live `/dev/dxg`; skipped with a `SKIP` line on
+//! stdout when absent, a failure under `RVISOR_REQUIRE_DXG=1`).
 
 #[path = "support/sandbox.rs"]
 mod sandbox;
@@ -29,7 +30,9 @@ use rvisor_warden_gpu::dxg::{DXG_DEVICE_PATH, DxgProxy};
 use rvisor_warden_gpu::nvidia::{GpuUuid, HostGpuConfig, MockNvidiaBroker, NvidiaProxy};
 use rvisor_warden_gpu::passthrough::CapabilityMask;
 
-use sandbox::{BrokerChild, PASS_MARKER, SideView, TempDir, broker_args, compile_guest, run_guest};
+use sandbox::{
+    BrokerChild, GuestRun, PASS_MARKER, SideView, TempDir, broker_args, compile_guest, run_guest,
+};
 
 // Must match `support/gpu_guest.rs`.
 const HOST_GPU_IDS: [u32; 2] = [0x0000_0A00, 0x0000_0B00];
@@ -206,8 +209,20 @@ fn flip_attach_ids(view: SideView<'_>) {
     }
 }
 
+fn assert_guest_passed(run: &GuestRun) {
+    eprintln!("guest stdout:\n{}", run.stdout);
+    assert!(!run.timed_out, "guest timed out; stdout: {}", run.stdout);
+    assert_eq!(
+        run.exit,
+        TaskExit::GroupExited(0),
+        "nonzero exit pinpoints the failing guest step; stdout: {}",
+        run.stdout
+    );
+    assert!(run.stdout.contains(PASS_MARKER), "stdout: {}", run.stdout);
+}
+
 #[test]
-fn live_guest_nvidia_mock_and_dxg_through_chardev_seam() {
+fn live_guest_nvidia_mock_through_chardev_seam() {
     let elf = compile_guest();
     let nvidia = mock_nvidia_proxy();
 
@@ -229,40 +244,14 @@ fn live_guest_nvidia_mock_and_dxg_through_chardev_seam() {
             })
         }));
 
-    let live_dxg = Path::new(DXG_DEVICE_PATH).exists();
-    let dir = TempDir::new("rvisor-gpu-chardev");
-    let mut broker = live_dxg.then(|| spawn_broker(&dir));
-    let dxg = broker.as_ref().map(|b| {
-        let transport = GpuioBrokerTransport::attach_active(&b.socket_path).unwrap();
-        let (luid, _) = sandbox::pick_dxg_luid(&transport);
-        (Arc::new(DxgProxy::new(transport, vec![luid])), luid)
-    });
-    if !live_dxg {
-        eprintln!("/dev/dxg absent: running the NVIDIA mock half only");
-    }
-
     let run = run_guest(
         &elf,
-        &[b"/bin/gpu_guest", b"test"],
+        &[b"/bin/gpu_guest", b"nvidia"],
         GUEST_TIMEOUT,
-        |vfs, thread, dev| {
-            install_nvidia_devices(vfs, thread, dev, Arc::clone(&nvidia)).unwrap();
-            if let Some((proxy, _)) = &dxg {
-                install_dxg_device(vfs, thread, dev, Arc::clone(proxy)).unwrap();
-            }
-        },
+        |vfs, thread, dev| install_nvidia_devices(vfs, thread, dev, Arc::clone(&nvidia)).unwrap(),
         flip_attach_ids,
     );
-
-    eprintln!("guest stdout:\n{}", run.stdout);
-    assert!(!run.timed_out, "guest timed out; stdout: {}", run.stdout);
-    assert_eq!(
-        run.exit,
-        TaskExit::GroupExited(0),
-        "nonzero exit pinpoints the failing guest step; stdout: {}",
-        run.stdout
-    );
-    assert!(run.stdout.contains(PASS_MARKER), "stdout: {}", run.stdout);
+    assert_guest_passed(&run);
 
     let toctou = run
         .stdout
@@ -281,27 +270,47 @@ fn live_guest_nvidia_mock_and_dxg_through_chardev_seam() {
         accepted > 0 && rejected > 0,
         "host mutator never raced the guest: {toctou}"
     );
-    let broker_mock = nvidia.passthrough().broker();
-    assert_eq!(broker_mock.audit_violations(), 0);
+    let broker = nvidia.passthrough().broker();
+    assert_eq!(broker.audit_violations(), 0);
     assert_eq!(attach_calls.load(Ordering::Relaxed), accepted);
-    assert_eq!(
-        broker_mock.open_fd_count(),
-        0,
-        "guest close leaked broker fds"
-    );
+    assert_eq!(broker.open_fd_count(), 0, "guest close leaked broker fds");
+}
 
-    if let Some((proxy, luid)) = dxg {
-        let want = format!("DXG luid={:08x}:{:08x}", luid.b, luid.a);
-        assert!(run.stdout.contains(&want), "stdout: {}", run.stdout);
-        assert_eq!(
-            proxy.broker_fd(),
-            None,
-            "last guest close must close /dev/dxg"
+/// Skips (visibly, on stdout) without `/dev/dxg`; `RVISOR_REQUIRE_DXG=1` turns the skip into a failure.
+#[test]
+fn live_guest_dxg_through_chardev_seam() {
+    if !Path::new(DXG_DEVICE_PATH).exists() {
+        assert!(
+            std::env::var_os("RVISOR_REQUIRE_DXG").is_none_or(|v| v != "1"),
+            "RVISOR_REQUIRE_DXG=1 but {DXG_DEVICE_PATH} is absent"
         );
-        let proxy = Arc::into_inner(proxy).expect("sole DxgProxy owner");
-        proxy.into_broker().detach().unwrap();
-        assert!(broker.as_mut().unwrap().wait_exit().success());
-    } else {
-        assert!(run.stdout.contains("DXG absent"), "stdout: {}", run.stdout);
+        println!("SKIP live_guest_dxg_through_chardev_seam: {DXG_DEVICE_PATH} absent");
+        return;
     }
+    let elf = compile_guest();
+    let dir = TempDir::new("rvisor-gpu-chardev");
+    let mut broker = spawn_broker(&dir);
+    let transport = GpuioBrokerTransport::attach_active(&broker.socket_path).unwrap();
+    let (luid, _) = sandbox::pick_dxg_luid(&transport);
+    let proxy = Arc::new(DxgProxy::new(transport, vec![luid]));
+
+    let run = run_guest(
+        &elf,
+        &[b"/bin/gpu_guest", b"dxg"],
+        GUEST_TIMEOUT,
+        |vfs, thread, dev| install_dxg_device(vfs, thread, dev, Arc::clone(&proxy)).unwrap(),
+        |_| {},
+    );
+    assert_guest_passed(&run);
+
+    let want = format!("DXG luid={:08x}:{:08x}", luid.b, luid.a);
+    assert!(run.stdout.contains(&want), "stdout: {}", run.stdout);
+    assert_eq!(
+        proxy.broker_fd(),
+        None,
+        "last guest close must close /dev/dxg"
+    );
+    let proxy = Arc::into_inner(proxy).expect("sole DxgProxy owner");
+    proxy.into_broker().detach().unwrap();
+    assert!(broker.wait_exit().success());
 }
