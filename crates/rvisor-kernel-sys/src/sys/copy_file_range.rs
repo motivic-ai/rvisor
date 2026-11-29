@@ -27,12 +27,6 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let thread = &*ctx.thread;
     let in_info = tri!(file_info(vfs, thread, fd_table, in_fd));
     let out_info = tri!(file_info(vfs, thread, fd_table, out_fd));
-    if !in_info.flags.is_readable()
-        || !out_info.flags.is_writable()
-        || out_info.flags.contains(OpenFlags::APPEND)
-    {
-        return Errno::EBADF.into();
-    }
     if in_info.kind == FileKind::DIRECTORY || out_info.kind == FileKind::DIRECTORY {
         return Errno::EISDIR.into();
     }
@@ -40,6 +34,12 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         |k: FileKind| matches!(k, FileKind::REGULAR | FileKind::EXTENT_FILE | FileKind::MEMFD);
     if !regular(in_info.kind) || !regular(out_info.kind) {
         return Errno::EINVAL.into();
+    }
+    if !in_info.flags.is_readable()
+        || !out_info.flags.is_writable()
+        || out_info.flags.contains(OpenFlags::APPEND)
+    {
+        return Errno::EBADF.into();
     }
     let start = |fd: u32, ptr: u64| -> Result<u64, Errno> {
         if ptr == 0 {
@@ -51,6 +51,9 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     };
     let mut in_pos = tri!(start(in_fd, in_off_ptr));
     let mut out_pos = tri!(start(out_fd, out_off_ptr));
+    // Linux `generic_copy_file_checks`: shorten to the input's EOF, then refuse overlap.
+    let in_size = tri!(vfs.fstat(thread, fd_table, in_fd)).size;
+    let count = count.min(usize::try_from(in_size.saturating_sub(in_pos)).unwrap_or(usize::MAX));
     let id = |m: &rvisor_kernel_fs::FileDescMeta| (m.mount, m.inode, m.backend_id);
     let same_file = id(&in_info.meta) == id(&out_info.meta);
     if same_file
