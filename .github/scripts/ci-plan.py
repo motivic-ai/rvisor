@@ -30,7 +30,7 @@ NOTHING = ("docs/", "LICENSE", ".gitignore")
 EVERYTHING = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", ".github/", "docker/", "fixtures/", "crates/xtask/")
 PYTHON = ("python/", "e2e/")
 RUNS = {
-    "rvisor": {"rvisor-bench", "rvisor-infra-api", "rvisor-infra-scheduler"},
+    "rvisor": {"rvisor-bench", "rvisor-infra-api", "rvisor-infra-data", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
     "rvisor-conformance": {"rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
     "rvisor-infra-autoscaler": {"rvisor-infra-api"},
     "rvisor-infra-edge": {"rvisor-infra-api"},
