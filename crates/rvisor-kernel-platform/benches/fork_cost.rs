@@ -10,7 +10,10 @@
 //!
 //! Part 2, end to end: `benches/guests/fork_guest.c` (fork, child exits, parent waits,
 //! N times, self-timed) as the same static binary on native Linux, under `runsc` and
-//! under `rvisor-warden` on each backend, interleaved over several rounds. With
+//! under `rvisor-warden` on each backend, interleaved over several rounds. Each row gives
+//! wall time per fork and CPU time per fork (user + system of the whole process tree, minus
+//! a 0-fork run of the same command, so start-up cancels; 10 ms tick resolution), which a
+//! busy host inflates far less than wall time. With
 //! `FORK_COST_SHELL=<static shell>` a row for a 300-subshell loop in that shell is added.
 //!
 //! `cargo build --release -p rvisor-warden && cargo bench -p rvisor-kernel-platform --bench fork_cost`
@@ -423,31 +426,62 @@ mod bench {
         )
     }
 
-    /// One measurement per column per round, columns interleaved within a round.
-    fn rounds(
+    /// One measurement per column per round, columns interleaved within a round; `measure`
+    /// returns one value per entry of `metrics`.
+    fn rounds<const N: usize>(
         title: &str,
+        metrics: [&str; N],
         cols: &[Column],
         rounds: usize,
-        measure: impl Fn(&Column) -> Result<f64, String>,
+        measure: impl Fn(&Column) -> Result<[f64; N], String>,
     ) {
         println!("--- {title} ---");
-        let mut values: Vec<Vec<f64>> = cols.iter().map(|_| Vec::new()).collect();
+        let mut values: Vec<[Vec<f64>; N]> = cols
+            .iter()
+            .map(|_| std::array::from_fn(|_| Vec::new()))
+            .collect();
         let mut errors: Vec<Option<String>> = cols.iter().map(|_| None).collect();
         for _ in 0..rounds {
             for (i, col) in cols.iter().enumerate() {
                 match measure(col) {
-                    Ok(v) => values[i].push(v),
+                    Ok(v) => {
+                        for (m, x) in v.into_iter().enumerate() {
+                            values[i][m].push(x);
+                        }
+                    }
                     Err(e) => errors[i] = Some(e),
                 }
             }
         }
-        for ((col, v), err) in cols.iter().zip(&mut values).zip(errors) {
-            let note = err
-                .map(|e| format!(" | last error: {e}"))
-                .unwrap_or_default();
-            println!("{:<26} | {}{note}", col.label, summary(v));
+        for (m, metric) in metrics.iter().enumerate() {
+            for ((col, v), err) in cols.iter().zip(&mut values).zip(&errors) {
+                let note = err
+                    .as_ref()
+                    .map(|e| format!(" | last error: {e}"))
+                    .unwrap_or_default();
+                println!(
+                    "{:<26} | {metric:<12} | {}{note}",
+                    col.label,
+                    summary(&mut v[m])
+                );
+            }
         }
     }
+
+    /// CPU time (user + system, in clock ticks) of this process's reaped children.
+    fn children_cpu_ticks() -> u64 {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let rest = stat.rsplit_once(')').map(|(_, r)| r).unwrap_or_default();
+        // Fields 16 and 17 (`cutime`, `cstime`); `rest` starts at field 3.
+        rest.split_whitespace()
+            .skip(13)
+            .take(2)
+            .filter_map(|t| t.parse::<u64>().ok())
+            .sum()
+    }
+
+    /// Linux `USER_HZ` (`sysconf(_SC_CLK_TCK)`), 100 on x86-64.
+    const TICK_US: f64 = 10_000.0;
 
     fn end_to_end() {
         let n_rounds = env_usize("FORK_COST_ROUNDS", 5);
@@ -474,18 +508,26 @@ mod bench {
         }
         let cols = columns(warden.as_deref(), runsc.as_ref().map(|r| r.0.as_path()));
 
+        let n_forks: f64 = forks.parse().expect("FORK_COST_FORKS");
         for (dirty, touch) in [("0", "0"), ("64", "4"), ("1024", "16")] {
             rounds(
                 &format!(
                     "fork_guest: parent has {dirty} dirty private pages, child writes {touch}"
                 ),
+                ["wall us/fork", "cpu us/fork"],
                 &cols,
                 n_rounds,
                 |col| {
+                    // CPU per fork is the whole tree's CPU time minus that of a 0-fork run.
+                    let t0 = children_cpu_ticks();
+                    run_bounded(&mut (col.make)(&[guest, "0", dirty, touch]))?;
+                    let t1 = children_cpu_ticks();
                     let (out, _) = run_bounded(&mut (col.make)(&[guest, &forks, dirty, touch]))?;
-                    kv_u64(&out, "ns_per_fork")
-                        .map(|ns| ns as f64 / 1e3)
-                        .ok_or_else(|| format!("unexpected output {out:?}"))
+                    let t2 = children_cpu_ticks();
+                    let wall = kv_u64(&out, "ns_per_fork")
+                        .ok_or_else(|| format!("unexpected output {out:?}"))?;
+                    let cpu = (t2 - t1).saturating_sub(t1 - t0) as f64 * TICK_US / n_forks;
+                    Ok([wall as f64 / 1e3, cpu])
                 },
             );
         }
@@ -496,17 +538,19 @@ mod bench {
             let wall_ms = |script: &'static str| {
                 move |col: &Column| {
                     run_bounded(&mut (col.make)(&[shell, "-c", script]))
-                        .map(|(_, wall)| wall.as_secs_f64() * 1e3)
+                        .map(|(_, wall)| [wall.as_secs_f64() * 1e3])
                 }
             };
             rounds(
                 "shell start-up: `:` (ms wall, whole run)",
+                ["wall ms"],
                 &cols,
                 n_rounds,
                 wall_ms(":"),
             );
             rounds(
                 "shell: 300 subshells `(:)` (ms wall, whole run)",
+                ["wall ms"],
                 &cols,
                 n_rounds,
                 wall_ms("i=0; while [ $i -lt 300 ]; do (:); i=$((i+1)); done"),
