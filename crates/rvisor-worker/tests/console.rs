@@ -481,6 +481,7 @@ impl Worker {
             job_id,
             epoch: EPOCH,
             offset,
+            auth: [0; 32],
         }));
         match reply {
             WorkerMessage::ConsoleAttachResponse(r) if r.status == ConsoleStatus::Ok => {
@@ -510,6 +511,7 @@ impl Worker {
                 epoch,
                 offset,
                 max_len: 4 * MIB as u32,
+                auth: [0; 32],
             }))
             .1
         {
@@ -713,6 +715,7 @@ fn a_worker_on_a_version_2_session_closes_console_requests_without_a_reply() {
             job_id: JobId::new(1, 1),
             epoch: EPOCH,
             offset: 0,
+            auth: [0; 32],
         }),
         WorkerMessage::ConsoleReadRequest(ConsoleReadRequest {
             leader_term: LEADER,
@@ -721,6 +724,7 @@ fn a_worker_on_a_version_2_session_closes_console_requests_without_a_reply() {
             epoch: EPOCH,
             offset: 0,
             max_len: 1,
+            auth: [0; 32],
         }),
     ] {
         let mut s = TcpStream::connect(w.listen).unwrap();
@@ -1007,7 +1011,18 @@ struct ApiStack {
 }
 
 fn api_stack(w: &Worker) -> ApiStack {
-    let log = SharedShardLog::new(ShardLog::in_memory(0, LEADER));
+    api_stack_with_key(w, None)
+}
+
+fn api_stack_with_key(w: &Worker, peer_key: Option<&[u8]>) -> ApiStack {
+    api_stack_on(
+        w,
+        SharedShardLog::new(ShardLog::in_memory(0, LEADER)),
+        peer_key,
+    )
+}
+
+fn api_stack_on(w: &Worker, log: SharedShardLog, peer_key: Option<&[u8]>) -> ApiStack {
     log.register_worker(WorkerSummary {
         worker_id: WORKER_ID,
         identity: "w".into(),
@@ -1035,7 +1050,8 @@ fn api_stack(w: &Worker) -> ApiStack {
             "127.0.0.1:0".parse().unwrap(),
             ApiBackend::EmbeddedLog(log.clone()),
         )
-        .with_tenants(tenants),
+        .with_tenants(tenants)
+        .with_peer_key(peer_key.map(<[u8]>::to_vec)),
     )
     .unwrap();
     ApiStack { api, log, k1, k2 }
@@ -1239,4 +1255,216 @@ fn api_kill_on_close_terminates_through_the_real_worker() {
         matches!(reply, WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered)
     );
     w.wait_exit(kept);
+}
+
+// ---------------------------------------------------------------------------
+// Peer authentication, a client that vanishes mid-paste, a busy worker.
+// ---------------------------------------------------------------------------
+
+const PEER_KEY: &[u8] = b"console-test-peer-key";
+
+fn signed(key: &[u8], mut msg: WorkerMessage) -> WorkerMessage {
+    let input = msg.peer_auth_input().unwrap();
+    let tag = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), &input);
+    assert!(msg.set_peer_auth(tag.as_ref().try_into().unwrap()));
+    msg
+}
+
+fn attach_msg(job_id: JobId, lease: LeaseTerm, epoch: PlacementEpoch) -> WorkerMessage {
+    WorkerMessage::ConsoleAttachRequest(ConsoleAttachRequest {
+        leader_term: LeaderTerm(u64::MAX),
+        lease_term: lease,
+        job_id,
+        epoch,
+        offset: 0,
+        auth: [0; 32],
+    })
+}
+
+fn status_of(reply: &WorkerMessage) -> ConsoleStatus {
+    match reply {
+        WorkerMessage::ConsoleAttachResponse(r) => r.status,
+        WorkerMessage::ConsoleReadResponse(r) => r.status,
+        other => panic!("expected a console reply, got {other:?}"),
+    }
+}
+
+fn keyed_setup(prefix: &str, mode: &str) -> (TempDir, TcpListener, Worker) {
+    let tmp = TempDir::new(prefix);
+    let key_file = tmp.0.join("peer.key");
+    fs::write(&key_file, [PEER_KEY, b"\n"].concat()).unwrap();
+    let warden = launcher(&tmp.0, mode, 0);
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let w = start_worker(
+        &tmp,
+        &cp,
+        &warden,
+        &["--peer-key-file", key_file.to_str().unwrap()],
+    );
+    (tmp, cp, w)
+}
+
+#[test]
+fn guessing_counters_without_the_peer_key_gets_nothing() {
+    let (_tmp, _cp, mut w) = keyed_setup("rvisor-console-probe", "echo");
+    let job = JobId::new(1, 3);
+    for seq in 1..=3 {
+        w.spawn(JobId::new(1, seq));
+    }
+    let mut tries = 0;
+    for lease in 1..=8 {
+        for epoch in 0..=3 {
+            for seq in 0..=4 {
+                let id = JobId::new(1, seq);
+                let read = WorkerMessage::ConsoleReadRequest(ConsoleReadRequest {
+                    leader_term: LeaderTerm(u64::MAX),
+                    lease_term: LeaseTerm(lease),
+                    job_id: id,
+                    epoch: PlacementEpoch(epoch),
+                    offset: 0,
+                    max_len: 1 << 20,
+                    auth: [0; 32],
+                });
+                for msg in [
+                    attach_msg(id, LeaseTerm(lease), PlacementEpoch(epoch)),
+                    read,
+                ] {
+                    let (_, reply) = w.rpc(msg);
+                    assert_eq!(status_of(&reply), ConsoleStatus::NotFound);
+                    if let WorkerMessage::ConsoleReadResponse(r) = reply {
+                        assert!(r.data.is_empty());
+                    }
+                    tries += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(tries, 320);
+
+    let (_, reply) = w.rpc(signed(b"wrong-key", attach_msg(job, LEASE, EPOCH)));
+    assert_eq!(status_of(&reply), ConsoleStatus::NotFound);
+    let good = signed(PEER_KEY, attach_msg(job, LEASE, EPOCH));
+    let mut replayed = good.clone();
+    if let WorkerMessage::ConsoleAttachRequest(m) = &mut replayed {
+        m.job_id = JobId::new(1, 2);
+    }
+    let (_, reply) = w.rpc(replayed);
+    assert_eq!(
+        status_of(&reply),
+        ConsoleStatus::NotFound,
+        "a MAC verifies only its own request"
+    );
+
+    let (s, reply) = w.rpc(good);
+    assert_eq!(status_of(&reply), ConsoleStatus::Ok);
+    let mut c = Stream { s, buf: Vec::new() };
+    let mut seen = Seen::default();
+    c.until_output(&mut seen, b"hello$ ");
+    c.send(CONSOLE_STDIN_EOF, &[]);
+    assert_eq!(c.drain_all().exit, Some((ExitReason::Exited, 7)));
+    w.wait_exit(job);
+}
+
+#[test]
+fn api_with_the_peer_key_reaches_a_keyed_worker_and_a_wrong_key_does_not() {
+    let (_tmp, _cp, mut w) = keyed_setup("rvisor-console-keyed-api", "echo");
+    let stack = api_stack_with_key(&w, Some(PEER_KEY));
+    let api = stack.api.local_addr();
+    let job = api_create(&stack, &mut w, &stack.k1);
+    let mut c = api_attach(api, job, "", &stack.k1, &[]).expect("101 with the right key");
+    let mut seen = Seen::default();
+    c.until_output(&mut seen, b"hello$ ");
+    let out = http(
+        api,
+        "GET",
+        &format!("/v1/sandboxes/0:{}/output", job.sequence),
+        &stack.k1,
+    );
+    assert_eq!((out.status, out.body.as_slice()), (200, &b"hello$ "[..]));
+
+    for key in [None, Some(&b"not-the-worker-key"[..])] {
+        let other = api_stack_on(&w, stack.log.clone(), key);
+        let r = http(
+            other.api.local_addr(),
+            "GET",
+            &format!("/v1/sandboxes/0:{}/output", job.sequence),
+            &other.k1,
+        );
+        assert_eq!(
+            r.status,
+            409,
+            "{key:?}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert_eq!(
+            api_attach(other.api.local_addr(), job, "", &other.k1, &[]).err(),
+            Some(409),
+            "{key:?}"
+        );
+    }
+    c.send(CONSOLE_STDIN_EOF, &[]);
+    assert_eq!(c.drain_all().exit, Some((ExitReason::Exited, 7)));
+    w.wait_exit(job);
+}
+
+#[test]
+fn kill_on_close_when_the_client_vanishes_mid_paste() {
+    let (_tmp, _cp, mut w) = setup("rvisor-console-paste", "noread", 0, &[]);
+    let stack = api_stack(&w);
+    let api = stack.api.local_addr();
+    let job = api_create(&stack, &mut w, &stack.k1);
+    let mut c = api_attach(api, job, "?kill_on_close=1", &stack.k1, &[]).expect("101");
+    let mut seen = Seen::default();
+    c.until_output(&mut seen, b"ready\n");
+    c.s.set_write_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut frame = Vec::new();
+    put_console_frame(&mut frame, CONSOLE_STDIN, &[b'y'; 65536]);
+    let mut sent = 0usize;
+    while sent < 256 * MIB && c.s.write_all(&frame).is_ok() {
+        sent += frame.len();
+    }
+    drop(c);
+
+    let mut cp2 = w.cp.try_clone().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        while let Some((_, msg)) = read_msg(&mut cp2) {
+            if let WorkerMessage::ExitReport(rep) = msg
+                && rep.record.job_id == job
+            {
+                let _ = tx.send(rep.record.reason);
+                return;
+            }
+        }
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(8)).ok(),
+        Some(ExitReason::Killed)
+    );
+}
+
+#[test]
+fn a_busy_worker_is_not_reported_as_too_old() {
+    let (_tmp, _cp, mut w) = setup("rvisor-console-busy", "noread", 0, &[]);
+    let stack = api_stack(&w);
+    let api = stack.api.local_addr();
+    let job = api_create(&stack, &mut w, &stack.k1);
+    let path = format!("/v1/sandboxes/0:{}/output", job.sequence);
+    assert_eq!(http(api, "GET", &path, &stack.k1).status, 200);
+
+    let idle: Vec<TcpStream> = (0..32)
+        .map(|_| TcpStream::connect(w.listen).unwrap())
+        .collect();
+    thread::sleep(Duration::from_millis(200));
+    let busy = http(api, "GET", &path, &stack.k1);
+    assert_eq!(busy.status, 503, "{}", String::from_utf8_lossy(&busy.body));
+    assert_eq!(api_attach(api, job, "", &stack.k1, &[]).err(), Some(503));
+    drop(idle);
+
+    let deadline = Instant::now() + WAIT;
+    while http(api, "GET", &path, &stack.k1).status != 200 {
+        assert!(Instant::now() < deadline, "worker never served again");
+        thread::sleep(Duration::from_millis(100));
+    }
 }

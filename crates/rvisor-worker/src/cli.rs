@@ -88,6 +88,7 @@ impl Personality {
                    --initial-drain-rate-bps <n>  Initial EWMA drain-rate seed in bytes/sec\n\
                    --pass-interval-ms <ms>       Optional background pass snapshot interval (0 = disabled)\n\
                    --inherit-warden-stdout       Forward guest console output to the worker's stdout\n\
+                   --peer-key-file <path>        Key shared with the API that authenticates console requests\n\
                    -h, --help                    Print this help message and exit\n"
             }
             Self::Pager => {
@@ -165,6 +166,10 @@ pub struct WorkerConfig {
     pub pass_interval_ms: u64,
     /// Forward warden (guest console) stdout to the worker's stdout instead of discarding it.
     pub inherit_warden_stdout: bool,
+    /// File holding the key shared with the API that signs console requests to `--listen`
+    /// (`rvisor_protocol::peer_auth`). Without one, console requests are served to loopback
+    /// peers only.
+    pub peer_key_file: Option<PathBuf>,
     /// Optional admission-time spec validator invoked before reserving capacity
     /// or spawning a warden. When `None`, `worker::run` installs a read-only
     /// `ReadOnlyLocalDirSpecValidator` backed by `blob_dir` to refuse
@@ -197,6 +202,7 @@ impl fmt::Debug for WorkerConfig {
             .field("initial_drain_rate_bps", &self.initial_drain_rate_bps)
             .field("pass_interval_ms", &self.pass_interval_ms)
             .field("inherit_warden_stdout", &self.inherit_warden_stdout)
+            .field("peer_key_file", &self.peer_key_file)
             .field(
                 "spec_validator",
                 &self.spec_validator.as_ref().map(|_| CustomHookDebug),
@@ -233,6 +239,7 @@ impl PartialEq for WorkerConfig {
             && self.initial_drain_rate_bps == other.initial_drain_rate_bps
             && self.pass_interval_ms == other.pass_interval_ms
             && self.inherit_warden_stdout == other.inherit_warden_stdout
+            && self.peer_key_file == other.peer_key_file
             && opt_arc_ptr_eq(&self.spec_validator, &other.spec_validator)
             && opt_arc_ptr_eq(
                 &self.snapshot_committed_hook,
@@ -370,6 +377,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut initial_drain_rate_bps: Option<u64> = None;
     let mut pass_interval_ms: u64 = 0;
     let mut inherit_warden_stdout = false;
+    let mut peer_key_file: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -415,6 +423,9 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                     .map_err(|e| format!("invalid --reclaim-notice-ms value `{raw}`: {e}"))?;
             }
             "--addr-file" => addr_file = Some(PathBuf::from(next_val("--addr-file")?)),
+            "--peer-key-file" => {
+                peer_key_file = Some(PathBuf::from(next_val("--peer-key-file")?));
+            }
             "--region-id" => {
                 let raw = next_val("--region-id")?;
                 region_id = raw
@@ -503,6 +514,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         initial_drain_rate_bps,
         pass_interval_ms,
         inherit_warden_stdout,
+        peer_key_file,
         spec_validator: None,
         snapshot_committed_hook: None,
     })
@@ -677,6 +689,7 @@ mod tests {
                 initial_drain_rate_bps: None,
                 pass_interval_ms: 0,
                 inherit_warden_stdout: false,
+                peer_key_file: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
             })
@@ -739,6 +752,7 @@ mod tests {
                 initial_drain_rate_bps: Some(52_428_800),
                 pass_interval_ms: 10_000,
                 inherit_warden_stdout: false,
+                peer_key_file: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
             })

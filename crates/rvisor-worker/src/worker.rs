@@ -44,6 +44,7 @@ use crate::journal::{
     ActiveSandboxRecord, CompletedOutcome, CompletedRequestRecord, JournalData, JournalStore,
     TombstoneRecord, now_unix_ms,
 };
+use crate::peer_auth::{PeerKey, peer_authorized};
 use crate::pool::{WardenPool, WardenPoolConfig};
 use crate::probe::{ProbeOptions, default_identity, probe_host};
 use crate::supervisor::{
@@ -447,6 +448,7 @@ pub struct WorkerShared {
     warden_bin: PathBuf,
     inherit_warden_stdout: bool,
     consoles: Option<Arc<ConsoleHub>>,
+    peer_key: Option<PeerKey>,
     journal: JournalStore,
     negotiated_protocol_version: u16,
     telemetry_interval_ms: u32,
@@ -475,6 +477,12 @@ impl WorkerShared {
     /// The console thread, absent when wardens inherit the worker's stdout.
     pub(crate) fn consoles(&self) -> Option<&Arc<ConsoleHub>> {
         self.consoles.as_ref()
+    }
+
+    fn console_peer_authorized(&self, stream: &TcpStream, msg: &WorkerMessage) -> bool {
+        stream
+            .peer_addr()
+            .is_ok_and(|peer| peer_authorized(self.peer_key.as_ref(), peer.ip(), msg))
     }
 
     fn finish_console(&self, console: Option<&Arc<Console>>, reason: ExitReason, code: i32) {
@@ -832,6 +840,11 @@ impl WorkerShared {
 /// Run the `rvisor-worker` daemon until the control-plane connection closes.
 pub fn run(config: WorkerConfig) -> io::Result<()> {
     let total_start = Instant::now();
+    let peer_key = config
+        .peer_key_file
+        .as_deref()
+        .map(PeerKey::read)
+        .transpose()?;
     fs::create_dir_all(&config.blob_dir)?;
     let journal = JournalStore::open(config.journal_dir.clone())?;
     let loaded = journal.load()?;
@@ -1002,6 +1015,11 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     let listener = bind_tcp_fast(&config.listen)?;
     listener.set_nonblocking(true)?;
     let bound_addr = listener.local_addr()?;
+    if peer_key.is_none() && !bound_addr.ip().is_loopback() {
+        eprintln!(
+            "rvisor-worker: no --peer-key-file: console requests on --listen {bound_addr} are served to loopback peers only"
+        );
+    }
     if let Some(ref addr_file) = config.addr_file {
         write_addr_file_atomic(addr_file, bound_addr)?;
     }
@@ -1179,6 +1197,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         warden_bin,
         inherit_warden_stdout: config.inherit_warden_stdout,
         consoles,
+        peer_key,
         journal,
         negotiated_protocol_version,
         telemetry_interval_ms: join_resp.telemetry_interval_ms,
@@ -1409,6 +1428,7 @@ fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protoc
                 reap_finished_peers(&mut peers);
                 if peers.len() >= MAX_INBOUND_PEERS {
                     // Enforce bounded concurrency by dropping excess connections cleanly.
+                    let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
                     drop(stream);
                     continue;
                 }
@@ -1522,8 +1542,9 @@ fn run_connection_loop(
         };
 
         let (hdr, msg) = frame;
-        // An inbound `--listen` peer is unauthenticated: it may only deliver a direct
-        // `TerminateRequest` (the API's path). Everything else arrives on the outbound
+        // An inbound `--listen` peer may deliver only what the API sends there: a direct
+        // `TerminateRequest` (fenced by terms, not authenticated: issue #419) and the console
+        // requests (authenticated by `peer_auth`). Everything else arrives on the outbound
         // control-plane session the worker opened itself.
         if is_inbound_peer
             && !matches!(
@@ -1580,17 +1601,22 @@ fn run_connection_loop(
                 }
             }
             WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_)
-                if !is_inbound_peer
-                    || shared.negotiated_protocol_version < CONSOLE_PROTOCOL_VERSION =>
+                if !is_inbound_peer => {}
+            WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_)
+                if shared.negotiated_protocol_version < CONSOLE_PROTOCOL_VERSION =>
             {
                 return Ok(());
             }
             WorkerMessage::ConsoleAttachRequest(req) => {
-                handle_console_attach(&shared, hdr.correlation_id, req, stream);
+                let authorized = shared
+                    .console_peer_authorized(&stream, &WorkerMessage::ConsoleAttachRequest(req));
+                handle_console_attach(&shared, hdr.correlation_id, req, authorized, stream);
                 return Ok(());
             }
             WorkerMessage::ConsoleReadRequest(req) => {
-                handle_console_read(&shared, hdr.correlation_id, req, &stream);
+                let authorized = shared
+                    .console_peer_authorized(&stream, &WorkerMessage::ConsoleReadRequest(req));
+                handle_console_read(&shared, hdr.correlation_id, req, authorized, &stream);
             }
             WorkerMessage::SnapshotRequest(req) => {
                 if writer.protocol_version() >= 2
@@ -2215,9 +2241,12 @@ fn handle_console_attach(
     shared: &WorkerShared,
     correlation_id: u64,
     req: ConsoleAttachRequest,
+    authorized: bool,
     stream: TcpStream,
 ) {
-    let found = {
+    let found = if !authorized {
+        Err(ConsoleStatus::NotFound)
+    } else {
         let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.console_for(req.leader_term, req.lease_term, req.job_id, req.epoch)
     };
@@ -2255,9 +2284,12 @@ fn handle_console_read(
     shared: &WorkerShared,
     correlation_id: u64,
     req: ConsoleReadRequest,
+    authorized: bool,
     stream: &TcpStream,
 ) {
-    let found = {
+    let found = if !authorized {
+        Err(ConsoleStatus::NotFound)
+    } else {
         let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.console_for(req.leader_term, req.lease_term, req.job_id, req.epoch)
     };
@@ -3539,6 +3571,7 @@ mod tests {
             warden_bin: PathBuf::from("/nonexistent/warden"),
             inherit_warden_stdout: false,
             consoles: None,
+            peer_key: None,
             journal,
             negotiated_protocol_version: PROTOCOL_VERSION,
             telemetry_interval_ms: 1_000,

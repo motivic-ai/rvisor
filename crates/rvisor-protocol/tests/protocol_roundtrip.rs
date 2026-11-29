@@ -1308,6 +1308,7 @@ fn console_messages_and_frames_roundtrip() {
             job_id,
             epoch: PlacementEpoch(2),
             offset: u64::MAX - 1,
+            auth: [0xA5; 32],
         }),
         WorkerMessage::ConsoleAttachResponse(ConsoleAttachResponse {
             job_id,
@@ -1320,6 +1321,7 @@ fn console_messages_and_frames_roundtrip() {
             epoch: PlacementEpoch(2),
             offset: 5,
             max_len: 1 << 20,
+            auth: [7; 32],
         }),
         WorkerMessage::ConsoleReadResponse(ConsoleReadResponse {
             job_id,
@@ -1399,4 +1401,72 @@ fn console_messages_and_frames_roundtrip() {
     assert!(parse_console_exit(&exit[..4]).is_err());
     assert!(parse_console_exit(&[5, 0, 0, 0, 0]).is_err());
     assert_eq!(CONSOLE_EXIT, 18);
+}
+
+#[test]
+fn peer_auth_input_and_mac_test_vector() {
+    use rvisor_protocol::peer_auth::{PEER_AUTH_DOMAIN, parse_peer_key};
+    use rvisor_protocol::{ConsoleAttachRequest, ConsoleReadRequest};
+
+    let mut attach = WorkerMessage::ConsoleAttachRequest(ConsoleAttachRequest {
+        leader_term: LeaderTerm(4),
+        lease_term: LeaseTerm(9),
+        job_id: JobId::new(3, 77),
+        epoch: PlacementEpoch(2),
+        offset: 5,
+        auth: [0xEE; 32],
+    });
+    let input = attach.peer_auth_input().unwrap();
+    assert_eq!(
+        hex(&input),
+        "727669736f722e706565722e763113000400000000000000090000000000000003004d000000000000000200\
+         00000000000005000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    );
+    assert!(input.starts_with(PEER_AUTH_DOMAIN));
+    let key = parse_peer_key("  test-peer-key\n").unwrap();
+    let tag = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key), &input);
+    assert_eq!(
+        hex(tag.as_ref()),
+        "252315a408f7d246dcf0ae6d779b1784dcc45fe1025b40009ab2c921e7b96eb9"
+    );
+    assert!(attach.set_peer_auth(tag.as_ref().try_into().unwrap()));
+    assert_eq!(
+        attach.peer_auth_input().unwrap(),
+        input,
+        "auth is not covered"
+    );
+    let frame = attach.encode_frame_with_version(3, 1).unwrap();
+    assert_eq!(&frame[frame.len() - 32..], tag.as_ref());
+
+    let mut other_job = attach.clone();
+    if let WorkerMessage::ConsoleAttachRequest(m) = &mut other_job {
+        m.job_id = JobId::new(3, 78);
+    }
+    assert_ne!(other_job.peer_auth_input(), Some(input.clone()));
+    let read = WorkerMessage::ConsoleReadRequest(ConsoleReadRequest {
+        leader_term: LeaderTerm(4),
+        lease_term: LeaseTerm(9),
+        job_id: JobId::new(3, 77),
+        epoch: PlacementEpoch(2),
+        offset: 5,
+        max_len: 0,
+        auth: [0; 32],
+    });
+    assert_ne!(read.peer_auth_input().unwrap()[..16], input[..16]);
+    assert!(
+        WorkerMessage::DrainRequest(rvisor_protocol::DrainRequest {
+            lease_term: LeaseTerm(1),
+            deadline_ms: 1,
+        })
+        .peer_auth_input()
+        .is_none()
+    );
+
+    assert_eq!(parse_peer_key(""), None);
+    assert_eq!(parse_peer_key("two words"), None);
+    assert_eq!(parse_peer_key("a\tb"), None);
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

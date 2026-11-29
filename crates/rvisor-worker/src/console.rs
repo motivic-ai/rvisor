@@ -46,6 +46,10 @@ const DRAIN_SLACK: Duration = Duration::from_millis(100);
 const LINGER_BOUND: Duration = Duration::from_secs(5);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// A stream that carried nothing for this long gets an empty `Output` frame, so a relay in
+/// front of a client that went away writes to it, is reset, and ends the stream even while
+/// it is held up writing stdin the guest does not read.
+const HEARTBEAT: Duration = Duration::from_secs(2);
 
 const WAKER: Token = Token(3);
 
@@ -305,6 +309,7 @@ struct Session {
     exit_sent: bool,
     lingering: bool,
     stalled: bool,
+    quiet: bool,
 }
 
 enum Io {
@@ -324,6 +329,7 @@ struct EventLoop {
     hot_sessions: Vec<usize>,
     draining: Vec<(Instant, usize)>,
     lingering: VecDeque<(Instant, usize)>,
+    next_heartbeat: Instant,
     scratch: Vec<u8>,
 }
 
@@ -352,6 +358,7 @@ impl EventLoop {
             hot_sessions: Vec::new(),
             draining: Vec::new(),
             lingering: VecDeque::new(),
+            next_heartbeat: Instant::now() + HEARTBEAT,
             scratch: vec![0u8; SCRATCH_BYTES],
         }
     }
@@ -363,10 +370,13 @@ impl EventLoop {
                 Some(Duration::ZERO)
             } else {
                 let now = Instant::now();
+                let heartbeat = (!self.sessions.is_empty()).then_some(self.next_heartbeat);
                 self.draining
                     .iter()
                     .chain(self.lingering.front())
-                    .map(|(at, _)| at.saturating_duration_since(now))
+                    .map(|(at, _)| *at)
+                    .chain(heartbeat)
+                    .map(|at| at.saturating_duration_since(now))
                     .min()
             };
             if let Err(err) = self.poll.poll(&mut events, timeout)
@@ -403,6 +413,9 @@ impl EventLoop {
                 }
             }
             self.expire_drains();
+            if Instant::now() >= self.next_heartbeat {
+                self.heartbeat();
+            }
         }
     }
 
@@ -471,6 +484,7 @@ impl EventLoop {
                             exit_sent: false,
                             lingering: false,
                             stalled: false,
+                            quiet: false,
                         },
                     );
                     self.pump(id);
@@ -665,7 +679,10 @@ impl EventLoop {
             if session.out_pos < session.out.len() {
                 match session.stream.write(&session.out[session.out_pos..]) {
                     Ok(0) => break false,
-                    Ok(n) => session.out_pos += n,
+                    Ok(n) => {
+                        session.out_pos += n;
+                        session.quiet = false;
+                    }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => break true,
                     Err(err) if err.kind() == ErrorKind::Interrupted => {}
                     Err(_) => break false,
@@ -681,6 +698,25 @@ impl EventLoop {
             let _ = session.stream.shutdown(Shutdown::Write);
             self.lingering
                 .push_back((Instant::now() + LINGER_BOUND, id));
+        }
+    }
+
+    fn heartbeat(&mut self) {
+        self.next_heartbeat = Instant::now() + HEARTBEAT;
+        let quiet: Vec<usize> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.quiet && !s.exit_sent && s.out_pos == s.out.len())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in quiet {
+            if let Some(session) = self.sessions.get_mut(&id) {
+                put_console_frame(&mut session.out, CONSOLE_OUTPUT, &[]);
+            }
+            self.pump(id);
+        }
+        for session in self.sessions.values_mut() {
+            session.quiet = true;
         }
     }
 

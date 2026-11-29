@@ -191,6 +191,7 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
         spec_validator: None,
         snapshot_committed_hook: None,
         inherit_warden_stdout: false,
+        peer_key_file: None,
     };
     let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
 
@@ -276,6 +277,7 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
             job_id: job,
             epoch: EPOCH,
             offset: 0,
+            auth: [0; 32],
         }),
         9,
     );
@@ -337,6 +339,7 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
             epoch: EPOCH,
             offset: 0,
             max_len: 1 << 20,
+            auth: [0; 32],
         }),
         10,
     );

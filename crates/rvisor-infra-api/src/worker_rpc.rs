@@ -12,6 +12,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use ring::hmac;
 use rvisor_protocol::{
     CONSOLE_PROTOCOL_VERSION, ConsoleAttachRequest, ConsoleReadRequest, ConsoleReadResponse,
     ConsoleStatus, DEFAULT_FRAME_VERSION, FrameHeader, MAX_FRAME_PAYLOAD_LEN, TerminateRequest,
@@ -20,15 +21,19 @@ use rvisor_protocol::{
 
 const INITIAL_FRAME_CAPACITY: usize = 256;
 const READ_CHUNK_SIZE: usize = 4096;
+const NO_REPLY_RETRY: Duration = Duration::from_millis(50);
 
 /// Error returned while delivering a direct RPC frame to a worker.
 #[derive(Debug)]
 pub(crate) enum WorkerRpcError {
     Io(io::Error),
     Protocol(String),
-    /// The worker closed the connection before any byte of a reply. A worker that
-    /// predates the request's message tag does exactly this.
+    /// The worker closed the connection cleanly before any byte of a reply, on two tries in a
+    /// row. A worker that predates the request's message tag does exactly this.
     NoReply,
+    /// The worker reset the connection before any byte of a reply: it is busy (its inbound
+    /// listener is full) or going away. Worth a retry.
+    Refused,
 }
 
 impl fmt::Display for WorkerRpcError {
@@ -37,6 +42,7 @@ impl fmt::Display for WorkerRpcError {
             Self::Io(err) => write!(f, "worker transport error: {err}"),
             Self::Protocol(msg) => write!(f, "worker protocol error: {msg}"),
             Self::NoReply => f.write_str("worker closed the connection without replying"),
+            Self::Refused => f.write_str("worker reset the connection without replying"),
         }
     }
 }
@@ -45,7 +51,7 @@ impl std::error::Error for WorkerRpcError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Protocol(_) | Self::NoReply => None,
+            Self::Protocol(_) | Self::NoReply | Self::Refused => None,
         }
     }
 }
@@ -63,7 +69,14 @@ pub(crate) fn send_terminate_request(
     req: TerminateRequest,
     timeout: Duration,
 ) -> Result<TerminateResponse, WorkerRpcError> {
-    match call(listen_addr, &WorkerMessage::TerminateRequest(req), timeout)?.1 {
+    match call(
+        listen_addr,
+        WorkerMessage::TerminateRequest(req),
+        timeout,
+        None,
+    )?
+    .1
+    {
         WorkerMessage::TerminateResponse(resp) => {
             if resp.job_id != req.job_id {
                 return Err(WorkerRpcError::Protocol(format!(
@@ -85,11 +98,13 @@ pub(crate) fn open_console(
     listen_addr: &str,
     req: ConsoleAttachRequest,
     timeout: Duration,
+    key: Option<&hmac::Key>,
 ) -> Result<(ConsoleStatus, TcpStream), WorkerRpcError> {
-    match call(
+    match call_console(
         listen_addr,
-        &WorkerMessage::ConsoleAttachRequest(req),
+        WorkerMessage::ConsoleAttachRequest(req),
         timeout,
+        key,
     )? {
         (stream, WorkerMessage::ConsoleAttachResponse(resp)) if resp.job_id == req.job_id => {
             Ok((resp.status, stream))
@@ -105,11 +120,13 @@ pub(crate) fn read_console(
     listen_addr: &str,
     req: ConsoleReadRequest,
     timeout: Duration,
+    key: Option<&hmac::Key>,
 ) -> Result<ConsoleReadResponse, WorkerRpcError> {
-    match call(
+    match call_console(
         listen_addr,
-        &WorkerMessage::ConsoleReadRequest(req),
+        WorkerMessage::ConsoleReadRequest(req),
         timeout,
+        key,
     )?
     .1
     {
@@ -120,12 +137,44 @@ pub(crate) fn read_console(
     }
 }
 
+/// [`call`], tried a second time after a clean close without a reply, so that only a worker
+/// that closes twice counts as not speaking the request.
+fn call_console(
+    listen_addr: &str,
+    msg: WorkerMessage,
+    timeout: Duration,
+    key: Option<&hmac::Key>,
+) -> Result<(TcpStream, WorkerMessage), WorkerRpcError> {
+    match call(listen_addr, msg.clone(), timeout, key) {
+        Err(WorkerRpcError::NoReply) => {
+            std::thread::sleep(NO_REPLY_RETRY);
+            call(listen_addr, msg, timeout, key)
+        }
+        other => other,
+    }
+}
+
+/// Fill a request's peer MAC (`rvisor_protocol::peer_auth`) with `key`; without a key it
+/// stays zeros.
+fn sign(msg: &mut WorkerMessage, key: Option<&hmac::Key>) {
+    if let Some(key) = key
+        && let Some(input) = msg.peer_auth_input()
+    {
+        let tag = hmac::sign(key, &input);
+        if let Ok(tag) = tag.as_ref().try_into() {
+            msg.set_peer_auth(tag);
+        }
+    }
+}
+
 /// One request and its correlated reply on a fresh connection, which is returned too.
 fn call(
     listen_addr: &str,
-    msg: &WorkerMessage,
+    mut msg: WorkerMessage,
     timeout: Duration,
+    key: Option<&hmac::Key>,
 ) -> Result<(TcpStream, WorkerMessage), WorkerRpcError> {
+    sign(&mut msg, key);
     static CORR_ID: AtomicU64 = AtomicU64::new(1);
     let correlation_id = CORR_ID.fetch_add(1, Ordering::Relaxed).max(1);
 
@@ -143,7 +192,13 @@ fn call(
     let frame = msg
         .encode_frame_with_version(version, correlation_id)
         .map_err(|e| WorkerRpcError::Protocol(format!("failed to encode worker request: {e}")))?;
-    write_all_retry(&mut stream, &frame)?;
+    if let Err(err) = write_all_retry(&mut stream, &frame) {
+        return Err(if is_reset(&err) {
+            WorkerRpcError::Refused
+        } else {
+            WorkerRpcError::Io(err)
+        });
+    }
 
     let mut first = [0u8; 1];
     loop {
@@ -151,9 +206,7 @@ fn call(
             Ok(0) => return Err(WorkerRpcError::NoReply),
             Ok(_) => break,
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == ErrorKind::ConnectionReset => {
-                return Err(WorkerRpcError::NoReply);
-            }
+            Err(e) if is_reset(&e) => return Err(WorkerRpcError::Refused),
             Err(e) => return Err(WorkerRpcError::Io(e)),
         }
     }
@@ -165,6 +218,13 @@ fn call(
         )));
     }
     Ok((stream, reply))
+}
+
+fn is_reset(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted
+    )
 }
 
 fn connect_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {

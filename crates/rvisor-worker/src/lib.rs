@@ -22,6 +22,7 @@ pub mod exposure;
 pub mod hooks;
 pub mod imds;
 pub mod journal;
+pub mod peer_auth;
 pub mod pool;
 pub mod probe;
 pub mod stage_trace;

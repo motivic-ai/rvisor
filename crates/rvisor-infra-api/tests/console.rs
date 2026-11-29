@@ -436,6 +436,7 @@ fn attach_upgrades_and_relays_bytes_unchanged_both_ways() {
             job_id,
             epoch: EPOCH,
             offset: 77,
+            auth: [0; 32],
         }]
     );
 }

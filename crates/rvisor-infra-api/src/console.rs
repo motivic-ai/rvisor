@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::console::CONSOLE_UPGRADE_PROTOCOL;
+use rvisor_protocol::peer_auth::PEER_AUTH_LEN;
 use rvisor_protocol::{
     ConsoleAttachRequest, ConsoleReadRequest, ConsoleStatus, JobId, LeaderTerm, LeaseTerm,
     PlacementEpoch,
@@ -204,7 +205,14 @@ fn rpc_error(err: &WorkerRpcError, wants_json: bool) -> HttpResponse {
             501,
             "Not Implemented",
             "not_implemented",
-            "hosting worker predates the console protocol",
+            "the hosting worker, or its control plane, predates the console protocol",
+        ),
+        WorkerRpcError::Refused => error(
+            wants_json,
+            503,
+            "Service Unavailable",
+            "worker_unavailable",
+            "the hosting worker refused the connection (busy or restarting); retry",
         ),
         other => error(
             wants_json,
@@ -257,8 +265,14 @@ pub(crate) fn handle_output(
         epoch: target.epoch,
         offset,
         max_len: OUTPUT_MAX_LEN,
+        auth: [0; PEER_AUTH_LEN],
     };
-    match read_console(&target.listen_addr, read, state.worker_rpc_timeout) {
+    match read_console(
+        &target.listen_addr,
+        read,
+        state.worker_rpc_timeout,
+        state.peer_key.as_ref(),
+    ) {
         Ok(resp) => {
             if let Some(err) = status_error(resp.status, wants_json) {
                 return err;
@@ -331,8 +345,14 @@ pub(crate) fn handle_attach(
         job_id,
         epoch: target.epoch,
         offset,
+        auth: [0; PEER_AUTH_LEN],
     };
-    match open_console(&target.listen_addr, attach, state.worker_rpc_timeout) {
+    match open_console(
+        &target.listen_addr,
+        attach,
+        state.worker_rpc_timeout,
+        state.peer_key.as_ref(),
+    ) {
         Ok((status, worker)) => {
             if let Some(err) = status_error(status, wants_json) {
                 return err;
@@ -439,7 +459,7 @@ fn copy_both_ways(client: &TcpStream, worker: &TcpStream, buffered: &[u8], stop:
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => {}
                         Err(e) if timed_out(&e) => {
-                            if give_up() {
+                            if give_up() || client_w.take_error().is_ok_and(|e| e.is_some()) {
                                 break;
                             }
                         }

@@ -144,6 +144,9 @@ pub struct ApiConfig {
     pub terminate_wait_timeout: Duration,
     /// Default wait timeout (ms) for `POST /v1/sandboxes?wait=true` when caller omits `wait_timeout_ms`.
     pub default_wait_timeout_ms: u64,
+    /// Key shared with workers (`--peer-key-file`) that signs console requests to their
+    /// `--listen` port; without one they are sent unsigned, which only a loopback worker serves.
+    pub peer_key: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -182,6 +185,7 @@ impl fmt::Debug for ApiConfig {
             .field("worker_rpc_timeout", &self.worker_rpc_timeout)
             .field("terminate_wait_timeout", &self.terminate_wait_timeout)
             .field("default_wait_timeout_ms", &self.default_wait_timeout_ms)
+            .field("peer_key", &self.peer_key.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -211,7 +215,14 @@ impl ApiConfig {
             worker_rpc_timeout: DEFAULT_WORKER_RPC_TIMEOUT,
             terminate_wait_timeout: DEFAULT_TERMINATE_WAIT_TIMEOUT,
             default_wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
+            peer_key: None,
         }
+    }
+
+    /// Set the key shared with workers that signs console requests.
+    pub fn with_peer_key(mut self, key: Option<Vec<u8>>) -> Self {
+        self.peer_key = key;
+        self
     }
 
     /// Configure an optional legacy/admin Bearer API key (empty or whitespace-only keys are treated as unset).
@@ -436,6 +447,10 @@ impl ApiServer {
             default_wait_timeout_ms: config.default_wait_timeout_ms,
             stop: Arc::clone(&stop),
             attaches: console::AttachSlots::new((max_connections / 2).max(1)),
+            peer_key: config
+                .peer_key
+                .as_deref()
+                .map(|k| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, k)),
         });
 
         let rpc_server = if let Some(rpc_addr) = config.rpc_listen_addr {

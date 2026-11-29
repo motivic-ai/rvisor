@@ -88,6 +88,8 @@ pub(crate) struct ApiState {
     pub(crate) default_wait_timeout_ms: u64,
     pub(crate) stop: std::sync::Arc<AtomicBool>,
     pub(crate) attaches: console::AttachSlots,
+    /// Key shared with workers that signs console requests (`rvisor_protocol::peer_auth`).
+    pub(crate) peer_key: Option<ring::hmac::Key>,
 }
 
 /// Dispatch one parsed HTTP request to its v1 route handler.

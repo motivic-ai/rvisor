@@ -5,6 +5,7 @@ use crate::ids::{
     Attempt, BlobId, Digest, JobId, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, ShardId,
     TenantId, WorkerId,
 };
+use crate::peer_auth::{PEER_AUTH_LEN, PeerAuth};
 use crate::records::ExitRecord;
 use crate::{
     CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN,
@@ -513,13 +514,19 @@ pub enum ConsoleStatus {
 /// On the wire from [`CONSOLE_PROTOCOL_VERSION`], like the other three console messages:
 /// they are encoded and decoded only in a frame of that version or above.
 ///
+/// Authentication: `auth` is the [`crate::peer_auth`] MAC under the key the API and the worker
+/// share (`--peer-key-file`). A worker with a key answers a bad MAC as it answers an unknown job;
+/// one without a key serves console requests only to loopback peers.
+///
 /// Rollout: the API sends these on a fresh connection to the worker's `--listen` port, in a
-/// version-3 frame. A worker built before version 3 rejects the frame header, and one built at
-/// version 3 without the console fails to decode tag 19; both close that connection without a
-/// reply, and their control-plane session (a different connection) is untouched. A worker with
-/// the console whose control-plane session negotiated less than version 3 also closes without a
-/// reply. The API answers `501` to an end of stream before any reply byte. Nothing needs to
-/// upgrade first: an older worker means no console, never a hang.
+/// version-3 frame. A worker built at version 3 without the console fails to decode tag 19 and
+/// closes that connection after reading the whole request, without a reply; so does a worker
+/// with the console whose control-plane session negotiated less than version 3. Either way its
+/// control-plane session (a different connection) is untouched. The API takes an end of stream
+/// before any reply byte, twice in a row, as "not supported" (`501`). A worker that is busy
+/// resets the connection instead (`503`, retryable), and a worker built before version 3 rejects
+/// the frame header before reading the payload, which also resets it. Nothing needs to upgrade
+/// first: an older worker means no console, never a hang.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ConsoleAttachRequest {
     pub leader_term: LeaderTerm,
@@ -528,6 +535,8 @@ pub struct ConsoleAttachRequest {
     pub epoch: PlacementEpoch,
     /// First output byte wanted; the stream starts later if the worker dropped it.
     pub offset: u64,
+    /// [`crate::peer_auth`] MAC over this request; zeros when the sender has no peer key.
+    pub auth: PeerAuth,
 }
 
 /// Worker response to [`ConsoleAttachRequest`].
@@ -547,6 +556,8 @@ pub struct ConsoleReadRequest {
     pub epoch: PlacementEpoch,
     pub offset: u64,
     pub max_len: u32,
+    /// As [`ConsoleAttachRequest::auth`].
+    pub auth: PeerAuth,
 }
 
 /// Worker response to [`ConsoleReadRequest`]: `data` starts at `offset`, which is
@@ -589,7 +600,7 @@ pub enum WorkerMessage {
     SnapshotRequest(SnapshotRequest),
     /// Added in wire protocol v2.
     SnapshotResponse(SnapshotResponse),
-    /// Added after wire protocol v2 (see [`ConsoleAttachRequest`] for the rollout rule).
+    /// Added in wire protocol v3 (see [`ConsoleAttachRequest`] for the rollout rule).
     ConsoleAttachRequest(ConsoleAttachRequest),
     ConsoleAttachResponse(ConsoleAttachResponse),
     ConsoleReadRequest(ConsoleReadRequest),
@@ -883,6 +894,7 @@ impl WorkerMessage {
                 payload.extend_from_slice(&m.job_id.to_le_bytes());
                 put_u64(&mut payload, m.epoch.0);
                 put_u64(&mut payload, m.offset);
+                payload.extend_from_slice(&m.auth);
                 Self::MSG_CONSOLE_ATTACH_REQ
             }
             Self::ConsoleAttachResponse(m) => {
@@ -897,6 +909,7 @@ impl WorkerMessage {
                 put_u64(&mut payload, m.epoch.0);
                 put_u64(&mut payload, m.offset);
                 put_u32(&mut payload, m.max_len);
+                payload.extend_from_slice(&m.auth);
                 Self::MSG_CONSOLE_READ_REQ
             }
             Self::ConsoleReadResponse(m) => {
@@ -1365,6 +1378,7 @@ impl WorkerMessage {
                     job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
                     epoch: PlacementEpoch(cur.get_u64()?),
                     offset: cur.get_u64()?,
+                    auth: cur.get_array::<PEER_AUTH_LEN>()?,
                 })
             }
             Self::MSG_CONSOLE_ATTACH_RESP if version >= CONSOLE_PROTOCOL_VERSION => {
@@ -1381,6 +1395,7 @@ impl WorkerMessage {
                     epoch: PlacementEpoch(cur.get_u64()?),
                     offset: cur.get_u64()?,
                     max_len: cur.get_u32()?,
+                    auth: cur.get_array::<PEER_AUTH_LEN>()?,
                 })
             }
             Self::MSG_CONSOLE_READ_RESP if version >= CONSOLE_PROTOCOL_VERSION => {
