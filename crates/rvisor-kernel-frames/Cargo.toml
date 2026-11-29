@@ -1,0 +1,15 @@
+[package]
+name = "rvisor-kernel-frames"
+description = "Memory extents, range reference counts, extent copy, and non-faulting guest memory primitives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-kernel-core = { workspace = true }
+rvisor-kernel-table = { workspace = true }
+
+[lints]
+workspace = true

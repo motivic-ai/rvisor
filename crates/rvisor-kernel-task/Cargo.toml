@@ -1,0 +1,17 @@
+[package]
+name = "rvisor-kernel-task"
+description = "Tasks, signal queues, clocks, credentials, wait table, and wait interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-kernel-abi = { workspace = true }
+rvisor-kernel-arch = { workspace = true }
+rvisor-kernel-core = { workspace = true }
+rvisor-kernel-table = { workspace = true }
+
+[lints]
+workspace = true

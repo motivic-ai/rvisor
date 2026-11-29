@@ -1,0 +1,14 @@
+[package]
+name = "rvisor-kernel-abi"
+description = "Linux ABI structs and errno definitions for rvisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+
+
+[lints]
+workspace = true

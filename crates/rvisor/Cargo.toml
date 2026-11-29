@@ -8,3 +8,8 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+rvisor-protocol = { workspace = true }
+rvisor-sdk = { workspace = true }
+
+[lints]
+workspace = true

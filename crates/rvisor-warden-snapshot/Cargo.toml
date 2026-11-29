@@ -1,0 +1,18 @@
+[package]
+name = "rvisor-warden-snapshot"
+description = "Snapshot manifests, passes, restore, clone, and schema upgrade steps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-protocol = { workspace = true }
+rvisor-blob = { workspace = true }
+rvisor-kernel-core = { workspace = true }
+rvisor-kernel-table = { workspace = true }
+rvisor-kernel-frames = { workspace = true }
+
+[lints]
+workspace = true

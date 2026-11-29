@@ -1,0 +1,15 @@
+[package]
+name = "rvisor-worker-switch"
+description = "Per-machine virtual switch, tunneling, egress rules, and name resolution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-protocol = { workspace = true }
+rvisor-ring = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,524 @@
+//! Fixed-layout, versioned log records: create/resume, placement, and exit.
+
+use crate::ids::{
+    Attempt, BlobTag, Digest, PlacementEpoch, PolicyId, RequestId, SandboxId, ShapeClassId,
+    TenantId, WorkerId,
+};
+use crate::{RECORD_VERSION, WireError, is_supported_version};
+
+/// Whether a [`SandboxCreateRequest`] creates a fresh sandbox or resumes an existing one.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum CreateMode {
+    /// Allocate a fresh [`SandboxId`] in the target shard.
+    #[default]
+    Create = 0,
+    /// Resume the existing [`SandboxId`] named in the record (routed to `sandbox_id.shard`).
+    Resume = 1,
+}
+
+/// Scheduling and reclaimability tier of a sandbox.
+///
+/// Stored as a full byte inside [`CreateFlags`] so additional tiers can be added later.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum JobTier {
+    /// Runs only on non-reclaimable workers. Never rolled back or preempted for capacity.
+    #[default]
+    General = 0,
+    /// May run on any worker (reclaimable preferred) with the chosen [`PreemptionOutcome`].
+    Spot = 1,
+}
+
+/// Behaviour requested by a [`JobTier::Spot`] sandbox on reclaim or preemption.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum PreemptionOutcome {
+    /// Move elsewhere; fall back to stop or last pass if capacity/time runs out.
+    #[default]
+    Move = 0,
+    /// Snapshot and stop; resume later when requested or capacity returns.
+    Stop = 1,
+    /// Terminate at the deadline with no steady-state pass overhead.
+    Terminate = 2,
+}
+
+/// Bit-packed 32-bit flags field carried in [`SandboxCreateRequest`].
+///
+/// Bit layout:
+/// - bit `0`: mode (`0` = [`CreateMode::Create`], `1` = [`CreateMode::Resume`])
+/// - bit `1`: region pin (`1` = pinned to affinity region)
+/// - bits `2..=7`: reserved (must be `0`)
+/// - bits `8..=15`: [`JobTier`] (1-byte field)
+/// - bits `16..=19`: [`PreemptionOutcome`] (4-bit field)
+/// - bits `20..=31`: reserved (must be `0`)
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(transparent)]
+pub struct CreateFlags(pub u32);
+
+impl CreateFlags {
+    const MODE_BIT: u32 = 1 << 0;
+    const REGION_PIN_BIT: u32 = 1 << 1;
+    const TIER_SHIFT: u32 = 8;
+    const TIER_MASK: u32 = 0xFF << Self::TIER_SHIFT;
+    const OUTCOME_SHIFT: u32 = 16;
+    const OUTCOME_MASK: u32 = 0x0F << Self::OUTCOME_SHIFT;
+    const RESERVED_MASK: u32 =
+        !(Self::MODE_BIT | Self::REGION_PIN_BIT | Self::TIER_MASK | Self::OUTCOME_MASK);
+
+    /// Construct validated flags from typed fields.
+    pub const fn new(
+        mode: CreateMode,
+        tier: JobTier,
+        outcome: PreemptionOutcome,
+        region_pinned: bool,
+    ) -> Self {
+        let mut raw = 0u32;
+        if matches!(mode, CreateMode::Resume) {
+            raw |= Self::MODE_BIT;
+        }
+        if region_pinned {
+            raw |= Self::REGION_PIN_BIT;
+        }
+        raw |= (tier as u32) << Self::TIER_SHIFT;
+        raw |= (outcome as u32) << Self::OUTCOME_SHIFT;
+        Self(raw)
+    }
+
+    /// Return the raw 32-bit value.
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Return the create-or-resume mode.
+    pub const fn mode(self) -> CreateMode {
+        if self.0 & Self::MODE_BIT != 0 {
+            CreateMode::Resume
+        } else {
+            CreateMode::Create
+        }
+    }
+
+    /// Return whether the request is pinned to its affinity region.
+    pub const fn region_pinned(self) -> bool {
+        self.0 & Self::REGION_PIN_BIT != 0
+    }
+
+    /// Decode the [`JobTier`].
+    pub const fn tier(self) -> Result<JobTier, WireError> {
+        match ((self.0 & Self::TIER_MASK) >> Self::TIER_SHIFT) as u8 {
+            0 => Ok(JobTier::General),
+            1 => Ok(JobTier::Spot),
+            v => Err(WireError::InvalidDiscriminant {
+                field: "create_flags.tier",
+                value: v as u64,
+            }),
+        }
+    }
+
+    /// Decode the [`PreemptionOutcome`].
+    pub const fn preemption_outcome(self) -> Result<PreemptionOutcome, WireError> {
+        match ((self.0 & Self::OUTCOME_MASK) >> Self::OUTCOME_SHIFT) as u8 {
+            0 => Ok(PreemptionOutcome::Move),
+            1 => Ok(PreemptionOutcome::Stop),
+            2 => Ok(PreemptionOutcome::Terminate),
+            v => Err(WireError::InvalidDiscriminant {
+                field: "create_flags.preemption_outcome",
+                value: v as u64,
+            }),
+        }
+    }
+
+    /// Validate that no reserved bits are set and all enum fields are recognized.
+    pub const fn validate(self) -> Result<(), WireError> {
+        if self.0 & Self::RESERVED_MASK != 0 {
+            return Err(WireError::NonZeroReserved("create_flags"));
+        }
+        if let Err(e) = self.tier() {
+            return Err(e);
+        }
+        if let Err(e) = self.preemption_outcome() {
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// 16-byte placement locality hint (remembered worker, AZ, region, or volume locality).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct AffinityHint {
+    pub worker_id: WorkerId,
+    pub az_id: u32,
+    pub region_id: u16,
+    pub flags: u16,
+}
+
+impl AffinityHint {
+    pub const WIRE_LEN: usize = 16;
+
+    pub fn to_le_bytes(self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..8].copy_from_slice(&self.worker_id.to_le_bytes());
+        out[8..12].copy_from_slice(&self.az_id.to_le_bytes());
+        out[12..14].copy_from_slice(&self.region_id.to_le_bytes());
+        out[14..16].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    pub fn from_le_bytes(b: [u8; Self::WIRE_LEN]) -> Self {
+        Self {
+            worker_id: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            az_id: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            region_id: u16::from_le_bytes(b[12..14].try_into().unwrap()),
+            flags: u16::from_le_bytes(b[14..16].try_into().unwrap()),
+        }
+    }
+}
+
+/// Fixed 192-byte (3 cache-line) request-log record for creating or resuming a sandbox.
+///
+/// Wire layout (little-endian, naturally aligned, zero implicit padding):
+/// - `0..2`: `record_version: u16`
+/// - `2..3`: `blob_tag: u8` (hash algorithm and class; both digests name index blobs)
+/// - `3..4`: reserved zero byte
+/// - `4..8`: `shape_class: u32`
+/// - `8..16`: `tenant_id: u64`
+/// - `16..32`: `request_id: [u8; 16]`
+/// - `32..64`: `manifest_digest: [u8; 32]` (zero for cold-boot creates with a spec blob)
+/// - `64..96`: `spec_digest: [u8; 32]` (zero if none)
+/// - `96..100`: `cpu_millis: u32`
+/// - `100..104`: `memory_mib: u32`
+/// - `104..112`: `deadline_unix_ms: u64`
+/// - `112..116`: `flags: u32` ([`CreateFlags`])
+/// - `116..120`: `policy_id: u32`
+/// - `120..136`: `affinity_hint: [u8; 16]` ([`AffinityHint`])
+/// - `136..146`: `sandbox_id: [u8; 10]` (zero for Create; existing target ID for Resume)
+/// - `146..192`: `reserved: [u8; 46]` (must be zero)
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SandboxCreateRequest {
+    pub record_version: u16,
+    pub blob_tag: BlobTag,
+    pub shape_class: ShapeClassId,
+    pub tenant_id: TenantId,
+    pub request_id: RequestId,
+    pub manifest_digest: Digest,
+    pub spec_digest: Digest,
+    pub cpu_millis: u32,
+    pub memory_mib: u32,
+    pub deadline_unix_ms: u64,
+    pub flags: CreateFlags,
+    pub policy_id: PolicyId,
+    pub affinity_hint: AffinityHint,
+    pub sandbox_id: SandboxId,
+}
+
+impl SandboxCreateRequest {
+    /// Fixed wire size: 192 bytes (three 64-byte cache lines).
+    pub const WIRE_LEN: usize = 192;
+
+    /// Encode this record into a fixed 192-byte little-endian array.
+    pub fn encode(&self) -> Result<[u8; Self::WIRE_LEN], WireError> {
+        if !is_supported_version(self.record_version) {
+            return Err(WireError::UnsupportedVersion(self.record_version));
+        }
+        self.flags.validate()?;
+        match self.flags.mode() {
+            CreateMode::Create if !self.sandbox_id.is_zero() => {
+                return Err(WireError::InvalidField(
+                    "sandbox_id must be zero for CreateMode::Create",
+                ));
+            }
+            CreateMode::Resume if self.sandbox_id.is_zero() => {
+                return Err(WireError::InvalidField(
+                    "sandbox_id must be non-zero for CreateMode::Resume",
+                ));
+            }
+            _ => {}
+        }
+
+        let mut buf = [0u8; Self::WIRE_LEN];
+        buf[0..2].copy_from_slice(&self.record_version.to_le_bytes());
+        buf[2] = self.blob_tag.0;
+        buf[3] = 0;
+        buf[4..8].copy_from_slice(&self.shape_class.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.tenant_id.to_le_bytes());
+        buf[16..32].copy_from_slice(&self.request_id);
+        buf[32..64].copy_from_slice(&self.manifest_digest);
+        buf[64..96].copy_from_slice(&self.spec_digest);
+        buf[96..100].copy_from_slice(&self.cpu_millis.to_le_bytes());
+        buf[100..104].copy_from_slice(&self.memory_mib.to_le_bytes());
+        buf[104..112].copy_from_slice(&self.deadline_unix_ms.to_le_bytes());
+        buf[112..116].copy_from_slice(&self.flags.0.to_le_bytes());
+        buf[116..120].copy_from_slice(&self.policy_id.to_le_bytes());
+        buf[120..136].copy_from_slice(&self.affinity_hint.to_le_bytes());
+        buf[136..146].copy_from_slice(&self.sandbox_id.to_le_bytes());
+        // buf[146..192] stays zeroed.
+        Ok(buf)
+    }
+
+    /// Decode a fixed 192-byte record from `bytes`.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.len() < Self::WIRE_LEN {
+            return Err(WireError::BufferTooShort {
+                expected: Self::WIRE_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let record_version = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
+        if !is_supported_version(record_version) {
+            return Err(WireError::UnsupportedVersion(record_version));
+        }
+        if bytes[3] != 0 {
+            return Err(WireError::NonZeroReserved("create_record.pad0"));
+        }
+        if bytes[146..192].iter().any(|&b| b != 0) {
+            return Err(WireError::NonZeroReserved("create_record.reserved"));
+        }
+
+        let flags = CreateFlags(u32::from_le_bytes(bytes[112..116].try_into().unwrap()));
+        flags.validate()?;
+
+        let sandbox_id = SandboxId::from_le_bytes(bytes[136..146].try_into().unwrap());
+        match flags.mode() {
+            CreateMode::Create if !sandbox_id.is_zero() => {
+                return Err(WireError::InvalidField(
+                    "sandbox_id must be zero for CreateMode::Create",
+                ));
+            }
+            CreateMode::Resume if sandbox_id.is_zero() => {
+                return Err(WireError::InvalidField(
+                    "sandbox_id must be non-zero for CreateMode::Resume",
+                ));
+            }
+            _ => {}
+        }
+
+        Ok(Self {
+            record_version,
+            blob_tag: BlobTag(bytes[2]),
+            shape_class: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            tenant_id: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            request_id: bytes[16..32].try_into().unwrap(),
+            manifest_digest: bytes[32..64].try_into().unwrap(),
+            spec_digest: bytes[64..96].try_into().unwrap(),
+            cpu_millis: u32::from_le_bytes(bytes[96..100].try_into().unwrap()),
+            memory_mib: u32::from_le_bytes(bytes[100..104].try_into().unwrap()),
+            deadline_unix_ms: u64::from_le_bytes(bytes[104..112].try_into().unwrap()),
+            flags,
+            policy_id: u32::from_le_bytes(bytes[116..120].try_into().unwrap()),
+            affinity_hint: AffinityHint::from_le_bytes(bytes[120..136].try_into().unwrap()),
+            sandbox_id,
+        })
+    }
+}
+
+/// Kind of a [`PlacementRecord`] committed to the shard log.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum PlacementKind {
+    /// Authoritative placement of a sandbox onto a worker.
+    #[default]
+    Assigned = 0,
+    /// Two-phase live-move intent reserving the next placement epoch on the target worker.
+    MoveIntent = 1,
+    /// Abort of an open [`PlacementKind::MoveIntent`]; source placement stays authoritative.
+    MoveAborted = 2,
+}
+
+/// Fixed 64-byte (1 cache-line) placement record committed before pushing `spawn`.
+///
+/// Maps `sandbox_id -> (worker_id, attempt, epoch, network_id, egress_block)` and
+/// routes `terminate`, `snapshot`, and edge lookups.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct PlacementRecord {
+    pub record_version: u16,
+    pub kind: PlacementKind,
+    pub sandbox_id: SandboxId,
+    pub worker_id: WorkerId,
+    pub epoch: PlacementEpoch,
+    pub network_id: u64,
+    pub egress_block: u64,
+    pub attempt: Attempt,
+}
+
+impl PlacementRecord {
+    /// Fixed wire size: 64 bytes (one cache line).
+    pub const WIRE_LEN: usize = 64;
+
+    /// Construct a new `Assigned` placement record at the current record version.
+    pub const fn assigned(
+        sandbox_id: SandboxId,
+        worker_id: WorkerId,
+        attempt: Attempt,
+        epoch: PlacementEpoch,
+        network_id: u64,
+        egress_block: u64,
+    ) -> Self {
+        Self {
+            record_version: RECORD_VERSION,
+            kind: PlacementKind::Assigned,
+            sandbox_id,
+            worker_id,
+            epoch,
+            network_id,
+            egress_block,
+            attempt,
+        }
+    }
+
+    pub fn encode(&self) -> Result<[u8; Self::WIRE_LEN], WireError> {
+        if !is_supported_version(self.record_version) {
+            return Err(WireError::UnsupportedVersion(self.record_version));
+        }
+        let mut buf = [0u8; Self::WIRE_LEN];
+        buf[0..2].copy_from_slice(&self.record_version.to_le_bytes());
+        buf[2..4].copy_from_slice(&self.sandbox_id.shard.to_le_bytes());
+        buf[4] = self.kind as u8;
+        // buf[5..8] reserved zero
+        buf[8..16].copy_from_slice(&self.sandbox_id.sequence.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.worker_id.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.epoch.0.to_le_bytes());
+        buf[32..40].copy_from_slice(&self.network_id.to_le_bytes());
+        buf[40..48].copy_from_slice(&self.egress_block.to_le_bytes());
+        buf[48..52].copy_from_slice(&self.attempt.0.to_le_bytes());
+        // buf[52..64] reserved zero
+        Ok(buf)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.len() < Self::WIRE_LEN {
+            return Err(WireError::BufferTooShort {
+                expected: Self::WIRE_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let record_version = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
+        if !is_supported_version(record_version) {
+            return Err(WireError::UnsupportedVersion(record_version));
+        }
+        if bytes[5..8].iter().any(|&b| b != 0) || bytes[52..64].iter().any(|&b| b != 0) {
+            return Err(WireError::NonZeroReserved("placement_record.reserved"));
+        }
+        let kind = match bytes[4] {
+            0 => PlacementKind::Assigned,
+            1 => PlacementKind::MoveIntent,
+            2 => PlacementKind::MoveAborted,
+            v => {
+                return Err(WireError::InvalidDiscriminant {
+                    field: "placement_record.kind",
+                    value: v as u64,
+                });
+            }
+        };
+        let shard = u16::from_le_bytes(bytes[2..4].try_into().unwrap());
+        let sequence = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        Ok(Self {
+            record_version,
+            kind,
+            sandbox_id: SandboxId::new(shard, sequence),
+            worker_id: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            epoch: PlacementEpoch(u64::from_le_bytes(bytes[24..32].try_into().unwrap())),
+            network_id: u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
+            egress_block: u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
+            attempt: Attempt(u32::from_le_bytes(bytes[48..52].try_into().unwrap())),
+        })
+    }
+}
+
+/// Reason a sandbox instance ended on a worker.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum ExitReason {
+    /// Guest exited normally (`exit_code` holds the exit status).
+    #[default]
+    Exited = 0,
+    /// Guest terminated by an uncaught signal (`exit_code` holds the signal number).
+    Signaled = 1,
+    /// Warden stopped because the sandbox moved to another worker (not a terminal exit).
+    Moved = 2,
+    /// Killed by host/worker fence or grace-period expiration.
+    Killed = 3,
+    /// Failed during startup or runtime error.
+    Failed = 4,
+}
+
+/// Fixed 64-byte (1 cache-line) exit record committed to the shard log.
+///
+/// Deduplicated in the shard log by [`SandboxId`] and accepted only when
+/// `(worker_id, attempt, epoch)` matches the sandbox's current placement.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ExitRecord {
+    pub record_version: u16,
+    pub sandbox_id: SandboxId,
+    pub reason: ExitReason,
+    pub worker_id: WorkerId,
+    pub epoch: PlacementEpoch,
+    pub attempt: Attempt,
+    pub exit_code: i32,
+    pub exited_at_unix_ms: u64,
+}
+
+impl ExitRecord {
+    /// Fixed wire size: 64 bytes (one cache line).
+    pub const WIRE_LEN: usize = 64;
+
+    pub fn encode(&self) -> Result<[u8; Self::WIRE_LEN], WireError> {
+        if !is_supported_version(self.record_version) {
+            return Err(WireError::UnsupportedVersion(self.record_version));
+        }
+        let mut buf = [0u8; Self::WIRE_LEN];
+        buf[0..2].copy_from_slice(&self.record_version.to_le_bytes());
+        buf[2..4].copy_from_slice(&self.sandbox_id.shard.to_le_bytes());
+        buf[4] = self.reason as u8;
+        // buf[5..8] reserved zero
+        buf[8..16].copy_from_slice(&self.sandbox_id.sequence.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.worker_id.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.epoch.0.to_le_bytes());
+        buf[32..36].copy_from_slice(&self.attempt.0.to_le_bytes());
+        buf[36..40].copy_from_slice(&self.exit_code.to_le_bytes());
+        buf[40..48].copy_from_slice(&self.exited_at_unix_ms.to_le_bytes());
+        // buf[48..64] reserved zero
+        Ok(buf)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.len() < Self::WIRE_LEN {
+            return Err(WireError::BufferTooShort {
+                expected: Self::WIRE_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let record_version = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
+        if !is_supported_version(record_version) {
+            return Err(WireError::UnsupportedVersion(record_version));
+        }
+        if bytes[5..8].iter().any(|&b| b != 0) || bytes[48..64].iter().any(|&b| b != 0) {
+            return Err(WireError::NonZeroReserved("exit_record.reserved"));
+        }
+        let reason = match bytes[4] {
+            0 => ExitReason::Exited,
+            1 => ExitReason::Signaled,
+            2 => ExitReason::Moved,
+            3 => ExitReason::Killed,
+            4 => ExitReason::Failed,
+            v => {
+                return Err(WireError::InvalidDiscriminant {
+                    field: "exit_record.reason",
+                    value: v as u64,
+                });
+            }
+        };
+        let shard = u16::from_le_bytes(bytes[2..4].try_into().unwrap());
+        let sequence = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        Ok(Self {
+            record_version,
+            sandbox_id: SandboxId::new(shard, sequence),
+            reason,
+            worker_id: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            epoch: PlacementEpoch(u64::from_le_bytes(bytes[24..32].try_into().unwrap())),
+            attempt: Attempt(u32::from_le_bytes(bytes[32..36].try_into().unwrap())),
+            exit_code: i32::from_le_bytes(bytes[36..40].try_into().unwrap()),
+            exited_at_unix_ms: u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
+        })
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "rvisor-kernel-fs"
+description = "VFS, attribute-file framework, extent filesystem, tmpfs, procfs, sysfs, devfs, and pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-kernel-abi = { workspace = true }
+rvisor-kernel-core = { workspace = true }
+rvisor-kernel-table = { workspace = true }
+rvisor-kernel-task = { workspace = true }
+rvisor-kernel-mm = { workspace = true }
+
+[lints]
+workspace = true
