@@ -31,7 +31,7 @@ use rvisor_warden_snapshot::{
 };
 
 use crate::error::WardenError;
-use crate::fs_mount::{SandboxFs, SandboxFsConfig, WeakMmHost};
+use crate::fs_mount::{FsSnapshotGuard, SandboxFs, SandboxFsConfig, WeakMmHost};
 use crate::image::ResolvedColdBoot;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
@@ -214,6 +214,7 @@ pub struct RunningSandbox {
     runner_thread: Option<JoinHandle<()>>,
     completed: bool,
     live_snapshot: Arc<dyn LiveSnapshotOps>,
+    fs_guard: FsSnapshotGuard,
 }
 
 impl RunningSandbox {
@@ -590,6 +591,7 @@ impl RunningSandbox {
         };
 
         loaded.install_into_task(&tasks, &mut owner);
+        tasks.set_comm_from_exec_path(owner.handle(), &boot.execfn);
         fs.register_init_process(tgid, Some(&boot));
 
         Self::spawn_runner(
@@ -693,7 +695,11 @@ impl RunningSandbox {
             }
         };
 
-        let Some(task_state) = restored.manifest.live_tasks.first().cloned() else {
+        let task_state = match restored.manifest.live_tasks.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        };
+        let Some(task_state) = task_state else {
             let _ = mm.destroy_address_space(&setup_thread, as_handle);
             destroy_file_contents(
                 mm.as_ref(),
@@ -703,7 +709,8 @@ impl RunningSandbox {
             );
             drop(mm);
             return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                "snapshot manifest contains no captured live task contexts".into(),
+                "snapshot manifest must hold exactly one live task (multi-task restore is M3 work)"
+                    .into(),
             )));
         };
 
@@ -831,6 +838,7 @@ impl RunningSandbox {
         }
 
         let (init_files, init_fs_ctx) = fs.init_task_files(&setup_thread);
+        let fs_guard = fs.snapshot_guard();
 
         // Release the setup thread's quiescence registration before spawning the runner
         // so the setup thread never pins reclamation epochs or STW safe points.
@@ -902,6 +910,11 @@ impl RunningSandbox {
                         lazy_backing_files,
                         restored_files,
                     } = spawn_guard.take();
+                    let unwind = RunnerUnwindGuard {
+                        kernel: Arc::clone(&kernel),
+                        spawner: Arc::clone(&spawner),
+                        quiescence: Arc::clone(&runner_quiescence),
+                    };
                     let mut thread = runner_quiescence.register();
                     let vcpu = match runner_platform.new_vcpu(&VcpuConfig {
                         id: vcpu_id,
@@ -952,7 +965,7 @@ impl RunningSandbox {
                     let run_res = run_guest_task(&kernel, init, vcpu, &mut thread);
                     drop(vcpu_guard);
                     // Init's death SIGKILLs every other task; wait for them all.
-                    thread.while_offline(|| spawner.join_all());
+                    join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
 
                     let result = run_res.map(|exit| kernel.init_exit().unwrap_or(exit));
                     let stats = result.is_ok().then(|| kernel.stats());
@@ -969,6 +982,7 @@ impl RunningSandbox {
                         &restored_files,
                         &thread,
                     );
+                    drop(unwind);
                     drop(kernel);
                     drop(spawner);
 
@@ -976,7 +990,9 @@ impl RunningSandbox {
                     // Drop `MmManager` explicitly before sampling `pool.live_frames()` so the
                     // shared trampoline extent is released as well. Because `teardown_gate` is
                     // now closed and `LiveSnapshotState` only holds a `Weak<MmManager>`, the
-                    // runner holds the sole strong reference here. `commit_gate` waits out an
+                    // runner holds the sole strong reference here unless `join_tasks` gave up
+                    // on leaked task threads (their `Kernel` keeps `mm` alive and the leak
+                    // shows in `live_frames_after_teardown`). `commit_gate` waits out an
                     // in-flight Phase 2 commit still holding frozen extent refs.
                     drop(mm);
                     let live_frames_after_teardown = thread.while_offline(|| {
@@ -1041,6 +1057,7 @@ impl RunningSandbox {
             runner_thread: Some(runner_thread),
             completed: false,
             live_snapshot,
+            fs_guard,
         })
     }
 
@@ -1056,6 +1073,7 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError> {
+        self.fs_guard.check()?;
         self.live_snapshot.snapshot_live(store, options)
     }
 
@@ -1291,6 +1309,64 @@ impl<P: Platform + 'static> Drop for PreSpawnCleanupGuard<P> {
             state.fs.teardown(&thread);
             drop(state.mm);
             drop(thread);
+        }
+    }
+}
+
+/// How long tasks may outlive init (after its `SIGKILL` to them) before the
+/// warden kills them again, and then gives up on them.
+const TASK_EXIT_GRACE: Duration = Duration::from_secs(10);
+
+/// Wait for every non-init task thread. While init's thread group lives this
+/// waits indefinitely; once init is gone, stragglers (for example a task a racing
+/// `clone` published after `kill_all`) are killed again and then reported.
+fn join_tasks<P: Platform + 'static>(
+    kernel: &Kernel,
+    spawner: &WardenSpawner<P>,
+    init_failed: bool,
+    thread: &mut RegisteredThread,
+) {
+    let mut deadline: Option<std::time::Instant> = None;
+    let mut killed_again = false;
+    loop {
+        let left = thread.while_offline(|| spawner.join_all(Duration::from_millis(500)));
+        if left == 0 {
+            return;
+        }
+        if !init_failed && kernel.init_exit().is_none() {
+            continue;
+        }
+        let now = std::time::Instant::now();
+        let d = *deadline.get_or_insert(now + TASK_EXIT_GRACE);
+        if now < d {
+            continue;
+        }
+        if !killed_again {
+            kernel.kill_all(thread);
+            killed_again = true;
+            deadline = Some(now + TASK_EXIT_GRACE);
+            continue;
+        }
+        eprintln!("rvisor-warden: {left} guest task thread(s) did not exit after SIGKILL");
+        return;
+    }
+}
+
+/// If the init runner unwinds, kill and reap every other task so no detached
+/// host thread keeps running guest code.
+struct RunnerUnwindGuard<P: Platform + 'static> {
+    kernel: Arc<Kernel>,
+    spawner: Arc<WardenSpawner<P>>,
+    quiescence: Arc<QuiescenceDomain>,
+}
+
+impl<P: Platform + 'static> Drop for RunnerUnwindGuard<P> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let t = self.quiescence.register();
+            self.kernel.kill_all(&t);
+            drop(t);
+            let _ = self.spawner.join_all(TASK_EXIT_GRACE);
         }
     }
 }

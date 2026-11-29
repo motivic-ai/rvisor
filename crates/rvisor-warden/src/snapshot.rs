@@ -20,8 +20,8 @@ use rvisor_kernel_task::{ClockOffsets, ClockRebase, StopTheWorldCoordinator, Tas
 use rvisor_protocol::JobId;
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, BlobProfileRecorder, CaptureInput, CaptureOptions,
-    CommittedSnapshot, PreloadReport, SnapshotEngine, SnapshotExtentBacking, SnapshotLineage,
-    SnapshotManifest,
+    CommittedSnapshot, PreloadReport, SnapshotEngine, SnapshotError, SnapshotExtentBacking,
+    SnapshotLineage, SnapshotManifest, SnapshotParts,
 };
 use rvisor_worker_pager::{PagerClient, PagerClientBlobStore};
 
@@ -106,6 +106,12 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
         store: &Arc<dyn BlobStore>,
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError> {
+        options.parts.validate()?;
+        if !options.parts.contains(SnapshotParts::MEMORY) {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidParts(
+                "live sandbox snapshots require SnapshotParts::MEMORY (FS_ONLY is unsupported)",
+            )));
+        }
         let mut lineage_guard = self.lineage.lock().unwrap_or_else(|e| e.into_inner());
 
         // Phase 1 (STW): acquire read gate, upgrade Weak<MmManager>, pause guest,
@@ -123,6 +129,9 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                 return Err(WardenError::SandboxExited);
             };
             let commit = self.commit_gate.read().unwrap_or_else(|e| e.into_inner());
+            if self.tasks.alive_tasks().len() > 1 {
+                return Err(multi_task_unsupported());
+            }
             let as_handle = {
                 let thread = self.quiescence.register();
                 self.tasks
@@ -148,6 +157,9 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                 })?;
             if frozen.live_tasks_count() == 0 {
                 return Err(WardenError::SandboxExited);
+            }
+            if frozen.live_tasks_count() > 1 {
+                return Err(multi_task_unsupported());
             }
             (frozen, commit)
         };
@@ -186,5 +198,239 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+}
+
+/// Capture freezes one address space and restore resumes one task, so a
+/// sandbox with several tasks would be described wrongly (multi-process
+/// snapshot is M3 work).
+pub(crate) fn multi_task_unsupported() -> WardenError {
+    WardenError::Snapshot(SnapshotError::InvalidArgument(
+        "live snapshot of a sandbox with more than one task is not supported yet".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicU8, AtomicU64};
+    use std::collections::HashMap;
+
+    use rvisor_blob::MemoryStore;
+    use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64};
+    use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs};
+    use rvisor_kernel_core::{
+        DirtyFrames, Exit, GuestRange, Host, HostError, HostRegion, MapSource, PlatformCaps,
+        PlatformError, Prot, RegionId, SpaceId, VcpuConfig, VcpuId, with_scoped_host,
+    };
+    use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
+    use rvisor_kernel_mm::MmConfig;
+    use rvisor_kernel_table::TableSet;
+    use rvisor_protocol::HostArch;
+    use rvisor_warden_snapshot::SnapshotMode;
+
+    use super::*;
+
+    #[repr(C, align(4096))]
+    struct WardenTestPage([AtomicU8; PAGE_SIZE]);
+
+    struct WardenUnitHost {
+        next_id: AtomicU64,
+        regions: Mutex<HashMap<RegionId, Arc<Vec<WardenTestPage>>>>,
+    }
+
+    impl Host for WardenUnitHost {
+        fn page_size(&self) -> usize {
+            PAGE_SIZE
+        }
+        fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+            let count = len.div_ceil(PAGE_SIZE);
+            let mut pages = Vec::with_capacity(count);
+            for _ in 0..count {
+                pages.push(WardenTestPage([const { AtomicU8::new(0) }; PAGE_SIZE]));
+            }
+            let arc = Arc::new(pages);
+            let base = arc.as_ptr().expose_provenance();
+            let id = RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
+            self.regions.lock().unwrap().insert(id, arc);
+            Ok(HostRegion {
+                id,
+                base,
+                len: count * PAGE_SIZE,
+            })
+        }
+        fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+            self.alloc_region(len)
+        }
+        fn map_readonly_private(&self, _: u64, _: u64, _: usize) -> Result<HostRegion, HostError> {
+            Err(HostError::Unsupported)
+        }
+        fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+            self.regions.lock().unwrap().remove(&region);
+            Ok(())
+        }
+        fn discard_pages(&self, _: RegionId, _: usize, _: usize) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn dirty_pages(
+            &self,
+            _: RegionId,
+            _: usize,
+            _: usize,
+            bitmap_out: &mut [u64],
+        ) -> Result<usize, HostError> {
+            bitmap_out.fill(0);
+            Ok(0)
+        }
+        fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+            buf.fill(0);
+            Ok(())
+        }
+        fn monotonic_nanos(&self) -> u64 {
+            1000
+        }
+        fn boottime_nanos(&self) -> u64 {
+            1000
+        }
+        fn realtime_nanos(&self) -> u64 {
+            1000
+        }
+        fn write_console(&self, _: &[u8]) {}
+    }
+
+    struct DummyPlatform;
+    impl Platform for DummyPlatform {
+        fn caps(&self) -> PlatformCaps {
+            PlatformCaps {
+                arch: ArchKind::Arm64,
+                cpu_feature_masking: false,
+                native_dirty_tracking: false,
+                precise_fault_access: true,
+                device_mapping: false,
+                vcpu_thread_movable: true,
+                fp_state: Arm64::DEFAULT_FP_LAYOUT,
+            }
+        }
+        fn layout(&self) -> AddressSpaceLayout {
+            ARM64_LAYOUT
+        }
+        fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
+            Ok(SpaceId(1))
+        }
+        fn destroy_address_space(&self, _: SpaceId) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<VcpuId, PlatformError> {
+            Ok(cfg.id)
+        }
+        fn destroy_vcpu(&self, _: VcpuId) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn map(
+            &self,
+            _: SpaceId,
+            _: GuestRange,
+            _: MapSource,
+            _: Prot,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn protect(&self, _: SpaceId, _: GuestRange, _: Prot) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn unmap(&self, _: SpaceId, _: GuestRange) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn run(&self, _: VcpuId, _: SpaceId, _: &mut Regs) -> Result<Exit, PlatformError> {
+            Ok(Exit::Syscall)
+        }
+        fn get_fp_state(&self, _: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
+            out.fill(0);
+            Ok(())
+        }
+        fn set_fp_state(&self, _: VcpuId, _: &[u8]) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn kick(&self, _: VcpuId) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn set_dirty_tracking(&self, _: bool) -> Result<(), PlatformError> {
+            Err(PlatformError::Unsupported)
+        }
+        fn take_dirty(&self) -> Option<DirtyFrames> {
+            None
+        }
+    }
+
+    #[test]
+    fn snapshot_live_rejects_fs_only_with_snapshot_error() {
+        static HOST: std::sync::OnceLock<WardenUnitHost> = std::sync::OnceLock::new();
+        let host = HOST.get_or_init(|| WardenUnitHost {
+            next_id: AtomicU64::new(1),
+            regions: Mutex::new(HashMap::new()),
+        });
+        with_scoped_host(host, || {
+            let q = QuiescenceDomain::new();
+            let ts = TableSet::new(Arc::clone(&q));
+            let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
+            let plat = Arc::new(DummyPlatform);
+            let mm = Arc::new(
+                MmManager::new(
+                    &ts,
+                    Arc::new(ExtentPool::new()),
+                    Arc::clone(&plat),
+                    MmConfig::default(),
+                )
+                .unwrap(),
+            );
+            let reg = q.register();
+            let as_h = mm.create_address_space(&reg).unwrap();
+
+            let state = LiveSnapshotState {
+                tasks,
+                quiescence: Arc::clone(&q),
+                mm: Arc::downgrade(&mm),
+                as_handle: as_h,
+                as_raw_id: 1,
+                init_task: Handle::INVALID,
+                vcpus: rvisor_kernel_sys::VcpuRegistry::new(plat),
+                stw: StopTheWorldCoordinator::new(),
+                exited: Arc::new(AtomicBool::new(false)),
+                teardown_gate: Arc::new(RwLock::new(true)),
+                commit_gate: Arc::new(RwLock::new(())),
+                lineage: Mutex::new(SnapshotLineage::new()),
+                clock_rebase: ClockRebase::new(),
+                profile_recorder: None,
+                backings: Vec::new(),
+            };
+
+            let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+            let err = state
+                .snapshot_live(
+                    &store,
+                    CaptureOptions::filesystem_only(
+                        JobId::new(1, 1),
+                        HostArch::Arm64,
+                        SnapshotMode::Delta,
+                    ),
+                )
+                .expect_err("FS_ONLY must be rejected by snapshot_live");
+            assert!(
+                matches!(err, WardenError::Snapshot(SnapshotError::InvalidParts(_))),
+                "expected SnapshotError::InvalidParts, got {err:?}"
+            );
+
+            // Unknown parts bits also rejected cleanly before STW.
+            let mut bad_parts = CaptureOptions::durable_delta(JobId::new(1, 1), HostArch::Arm64);
+            bad_parts.parts = SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | (1 << 12));
+            let err2 = state
+                .snapshot_live(&store, bad_parts)
+                .expect_err("unknown parts bits must be rejected");
+            assert!(matches!(
+                err2,
+                WardenError::Snapshot(SnapshotError::InvalidParts(_))
+            ));
+
+            mm.destroy_address_space(&reg, as_h).unwrap();
+        });
     }
 }

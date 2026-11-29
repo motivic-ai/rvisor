@@ -2,7 +2,8 @@
 //! `/proc`, `/sys`, `/sys/fs/cgroup`, `/run/rvisor` and stdio with raw
 //! `openat`/`read`/`write`/`close`, printing `key=value` lines on stdout.
 //! Exit codes: 0 ok, 10+n for step n failing. Args: `noroot` skips the root-file
-//! checks, `overlay` writes into the root, `stdin` echoes fd 0 until EOF.
+//! checks, `overlay` writes into the root, `stdin` echoes fd 0 until EOF, `hold`
+//! sleeps 30 s after the `/tmp` write.
 
 #![no_main]
 
@@ -14,6 +15,7 @@ mod nr {
     pub const WRITE: i64 = 1;
     pub const CLOSE: i64 = 3;
     pub const OPENAT: i64 = 257;
+    pub const NANOSLEEP: i64 = 35;
 }
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -21,6 +23,7 @@ mod nr {
     pub const WRITE: i64 = 64;
     pub const CLOSE: i64 = 57;
     pub const OPENAT: i64 = 56;
+    pub const NANOSLEEP: i64 = 101;
 }
 
 const AT_FDCWD: i64 = -100;
@@ -115,6 +118,14 @@ fn run(args: &[&[u8]]) -> c_int {
     match read_path("/tmp/probe.txt") {
         Some(v) if report("tmp", &v) => {}
         _ => return 21,
+    }
+
+    if args.contains(&b"hold".as_slice()) {
+        let ts = [30i64, 0];
+        if !write_all(1, b"held\n") {
+            return 60;
+        }
+        sys(nr::NANOSLEEP, ts.as_ptr() as i64, 0, 0, 0);
     }
 
     if args.contains(&b"overlay".as_slice()) {

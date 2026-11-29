@@ -1,4 +1,7 @@
 //! `waitid(2)` — wait for a child process and report it as a `siginfo_t`.
+//!
+//! `WEXITED` is required: zombies are always reportable through
+//! `TaskTables::wait_for_child`, so a stopped/continued-only wait would reap them.
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIGCHLD, SIGCONT};
@@ -26,7 +29,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let [idtype, id, infop, options, rusage_ptr, _] = args.args;
     let options = options as u32;
     if options & !(WNOHANG | WEXITED | WSTOPPED | WCONTINUED | WNOWAIT | WAITID_FLAGS) != 0
-        || options & (WEXITED | WSTOPPED | WCONTINUED) == 0
+        || options & WEXITED == 0
     {
         return Errno::EINVAL.into();
     }

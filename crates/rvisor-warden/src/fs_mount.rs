@@ -16,15 +16,16 @@ use rvisor_kernel_core::kind::{FileContent, FsContext, WaitQueue};
 use rvisor_kernel_core::{Platform, host};
 use rvisor_kernel_fs::{
     CgroupConfig, CreateInodeSpec, DevFs, DevPtsFs, EpollRegistry, ExtentFs, ExtentFsConfig,
-    ExtentImageSource, FdTable, FileContentHost, FileKind, FileOpContext, FileOps, MountFlags,
-    OpenFlags, PollEvents, ProcFsConfig, ProcProcessInfo, ProcProcessRegistry, S_IFCHR, Stat,
-    SysFsConfig, TmpFs, TmpFsConfig, Vfs, makedev,
+    ExtentFsStats, ExtentImageSource, FdTable, FileContentHost, FileKind, FileOpContext, FileOps,
+    MountFlags, OpenFlags, PollEvents, ProcFsConfig, ProcProcessInfo, ProcProcessRegistry, S_IFCHR,
+    Stat, SysFsConfig, TmpFs, TmpFsConfig, Vfs, makedev,
 };
 use rvisor_kernel_mm::{FileBacking, MmManager};
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
 use rvisor_warden_guestfs::{GuestFs, GuestFsConfig};
+use rvisor_warden_snapshot::SnapshotError;
 
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
@@ -93,13 +94,14 @@ const STDERR: u64 = 2;
 const MOUNTPOINTS: [&[u8]; 6] = [b"/dev", b"/proc", b"/sys", b"/tmp", b"/run", b"/run/rvisor"];
 
 /// A sandbox's assembled VFS, FD table and root `FsContext`, handed to the run loop
-/// through [`Self::services`].
+/// through `KernelConfig.vfs` and the init task's [`Self::init_task_files`].
 pub struct SandboxFs {
     vfs: Arc<Vfs>,
     fd_table: Arc<FdTable>,
     fs_ctx: Handle<FsContext>,
     stdin_queue: Handle<WaitQueue>,
-    extent_root: Option<ExtentFs>,
+    extent_root: Option<Arc<ExtentFs>>,
+    tmpfs: Vec<Arc<TmpFs>>,
     processes: Arc<ProcProcessRegistry>,
     guestfs: Arc<GuestFs>,
     live: bool,
@@ -117,7 +119,7 @@ impl SandboxFs {
         let vfs = Vfs::with_tasks(Arc::clone(tasks))?;
         let quiescence = Arc::clone(vfs.quiescence());
 
-        let extent_root = match &config.root {
+        let (extent_root, tmpfs_root) = match &config.root {
             RootSource::Image(image) => {
                 let efs = ExtentFs::new(
                     Arc::clone(&quiescence),
@@ -130,7 +132,7 @@ impl SandboxFs {
                 .map_err(fs_err("mount ExtentFs root"))?;
                 vfs.mount_root(thread, efs.filesystem(), MountFlags::EMPTY)
                     .map_err(fs_err("mount ExtentFs root"))?;
-                Some(efs)
+                (Some(Arc::new(efs)), None)
             }
             RootSource::Empty | RootSource::HostDir(_) => {
                 let root = TmpFs::new(
@@ -145,7 +147,7 @@ impl SandboxFs {
                 .map_err(fs_err("create tmpfs root"))?;
                 vfs.mount_root(thread, root.filesystem(), MountFlags::EMPTY)
                     .map_err(fs_err("mount tmpfs root"))?;
-                None
+                (None, Some(Arc::new(root)))
             }
         };
 
@@ -168,6 +170,7 @@ impl SandboxFs {
             fs_ctx,
             stdin_queue,
             extent_root,
+            tmpfs: tmpfs_root.into_iter().collect(),
             processes,
             guestfs,
             live: true,
@@ -215,24 +218,36 @@ impl SandboxFs {
             MountFlags::EMPTY,
         )
         .map_err(fs_err("mount /dev/pts"))?;
-        vfs.mount_tmpfs(thread, ctx, b"/dev/shm", TmpFsConfig::default())
+        let shm = vfs
+            .mount_tmpfs(thread, ctx, b"/dev/shm", TmpFsConfig::default())
             .map_err(fs_err("mount /dev/shm"))?;
 
-        vfs.mount_procfs(
-            thread,
-            ctx,
-            b"/proc",
-            ProcFsConfig {
-                process_provider: Some(Arc::clone(&self.processes) as _),
-                ..ProcFsConfig::default()
-            },
-        )
-        .map_err(fs_err("mount /proc"))?;
+        let procfs = vfs
+            .mount_procfs(
+                thread,
+                ctx,
+                b"/proc",
+                ProcFsConfig {
+                    process_provider: Some(Arc::clone(&self.processes) as _),
+                    ..ProcFsConfig::default()
+                },
+            )
+            .map_err(fs_err("mount /proc"))?;
+        // Mountpoints for the network's `/proc/net` and `/proc/sys/net`; ProcFs refuses mkdir.
+        let proc = procfs.filesystem();
+        let dir = CreateInodeSpec::directory(0o555);
+        let (sys, _) = proc
+            .create_entry(thread, proc.root_dentry(), b"sys", &dir, false)
+            .map_err(fs_err("create /proc/sys"))?;
+        proc.create_entry(thread, proc.root_dentry(), b"net", &dir, false)
+            .and_then(|_| proc.create_entry(thread, sys, b"net", &dir, false))
+            .map_err(fs_err("create /proc/net"))?;
         vfs.mount_sysfs(thread, ctx, b"/sys", SysFsConfig::default())
             .map_err(fs_err("mount /sys"))?;
         vfs.mount_cgroupfs(thread, ctx, b"/sys/fs/cgroup", CgroupConfig::default())
             .map_err(fs_err("mount /sys/fs/cgroup"))?;
-        vfs.mount_tmpfs(thread, ctx, b"/tmp", TmpFsConfig::default())
+        let tmp = vfs
+            .mount_tmpfs(thread, ctx, b"/tmp", TmpFsConfig::default())
             .map_err(fs_err("mount /tmp"))?;
         vfs.mount_at(
             thread,
@@ -242,6 +257,7 @@ impl SandboxFs {
             MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
         )
         .map_err(fs_err("mount /run/rvisor"))?;
+        self.tmpfs.extend([Arc::new(shm), Arc::new(tmp)]);
         Ok(())
     }
 
@@ -455,6 +471,37 @@ impl SandboxFs {
         &self.vfs
     }
 
+    pub fn fd_table(&self) -> &Arc<FdTable> {
+        &self.fd_table
+    }
+
+    pub fn fs_ctx(&self) -> Handle<FsContext> {
+        self.fs_ctx
+    }
+
+    /// Baseline of the guest-visible file state as of now (call once the boot
+    /// image is in place); see [`FsSnapshotGuard::check`].
+    pub fn snapshot_guard(&self) -> FsSnapshotGuard {
+        let tmpfs = self
+            .tmpfs
+            .iter()
+            .map(|t| {
+                let s = t.stats();
+                (Arc::clone(t), (s.used_bytes, s.used_inodes))
+            })
+            .collect();
+        let extent = self.extent_root.as_ref().map(|e| {
+            let s = e.stats();
+            (Arc::clone(e), extent_writes(&s))
+        });
+        FsSnapshotGuard {
+            base_fds: self.fd_table.open_count(),
+            fds: Arc::clone(&self.fd_table),
+            tmpfs,
+            extent,
+        }
+    }
+
     pub fn guestfs(&self) -> &Arc<GuestFs> {
         &self.guestfs
     }
@@ -494,6 +541,53 @@ impl Drop for SandboxFs {
             self.release(&thread);
         }
     }
+}
+
+/// Snapshots capture memory and registers, not the VFS, so a live snapshot is
+/// refused once the guest holds more fds than it booted with or has changed a
+/// tmpfs (`/`, `/tmp`, `/dev/shm`) or the `ExtentFs` overlay. Not caught: a tmpfs
+/// overwrite that keeps its size, and new files in an `ExtentFs` overlay.
+#[derive(Clone)]
+pub struct FsSnapshotGuard {
+    fds: Arc<FdTable>,
+    base_fds: usize,
+    tmpfs: Vec<(Arc<TmpFs>, (u64, u64))>,
+    extent: Option<(Arc<ExtentFs>, u64)>,
+}
+
+impl FsSnapshotGuard {
+    pub fn check(&self) -> Result<(), WardenError> {
+        let refuse = |why: String| {
+            Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
+                format!(
+                    "live snapshot refused: {why}; snapshots do not capture files, fds or sockets yet"
+                ),
+            )))
+        };
+        let open = self.fds.open_count();
+        if open > self.base_fds {
+            return refuse(format!(
+                "guest has {open} open fds (booted with {})",
+                self.base_fds
+            ));
+        }
+        for (t, base) in &self.tmpfs {
+            let s = t.stats();
+            if (s.used_bytes, s.used_inodes) != *base {
+                return refuse("guest changed a tmpfs".into());
+            }
+        }
+        if let Some((e, base)) = &self.extent
+            && extent_writes(&e.stats()) != *base
+        {
+            return refuse("guest wrote to the image root".into());
+        }
+        Ok(())
+    }
+}
+
+fn extent_writes(s: &ExtentFsStats) -> u64 {
+    s.metadata_copyups + s.data_extents_copied_up + s.whiteouts_created
 }
 
 fn fs_error(context: String, errno: Errno) -> WardenError {

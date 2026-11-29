@@ -149,7 +149,9 @@ impl BlobProfile {
                 // Deduplicate individual pages while keeping contiguous sub-runs intact.
                 let mut run_start: Option<u32> = None;
                 for rel in 0..ext.page_count {
-                    let abs_page = ext.page_start + (rel as u64);
+                    let abs_page = ext.page_start.checked_add(rel as u64).ok_or_else(|| {
+                        SnapshotError::InvalidProfile("extent page index overflow".into())
+                    })?;
                     let fresh = seen_pages.insert((ext.object_id, abs_page));
                     if fresh {
                         if run_start.is_none() {
@@ -166,7 +168,7 @@ impl BlobProfile {
                             rel - rs,
                             &mut remaining,
                             &mut out,
-                        );
+                        )?;
                         if remaining == 0 {
                             break;
                         }
@@ -185,7 +187,7 @@ impl BlobProfile {
                         ext.page_count - rs,
                         &mut remaining,
                         &mut out,
-                    );
+                    )?;
                 }
             }
         }
@@ -224,14 +226,18 @@ impl BlobProfile {
 
             let mut cur: Option<CoalescedBlobRead> = None;
             for seg in segs {
-                let seg_end = seg.blob_offset.saturating_add(seg.len);
+                let seg_end = (seg.blob_offset as u64) + (seg.len as u64);
                 if let Some(ref mut batch) = cur {
-                    let batch_end = batch.blob_offset.saturating_add(batch.len);
+                    let batch_start = batch.blob_offset as u64;
+                    let batch_end = batch_start + (batch.len as u64);
                     let new_end = batch_end.max(seg_end);
-                    let gap = seg.blob_offset.saturating_sub(batch_end);
-                    let merged_len = new_end.saturating_sub(batch.blob_offset);
-                    if gap <= max_gap_bytes && merged_len <= max_read_bytes {
-                        batch.len = merged_len;
+                    let gap = (seg.blob_offset as u64).saturating_sub(batch_end);
+                    let merged_len = new_end.saturating_sub(batch_start);
+                    if gap <= (max_gap_bytes as u64)
+                        && merged_len <= (max_read_bytes as u64)
+                        && let Ok(merged_u32) = u32::try_from(merged_len)
+                    {
+                        batch.len = merged_u32;
                         batch.segments.push(seg);
                         continue;
                     }
@@ -397,29 +403,53 @@ fn emit_subrun(
     rel_count: u32,
     remaining_bytes: &mut usize,
     out: &mut Vec<ResolvedProfileRange>,
-) {
+) -> Result<(), SnapshotError> {
     if rel_count == 0 || *remaining_bytes == 0 {
-        return;
+        return Ok(());
     }
-    let max_pages_by_budget = (*remaining_bytes / PAGE_SIZE).max(1) as u32;
+    let budget_pages = (*remaining_bytes / PAGE_SIZE).max(1);
+    let max_pages_by_budget = u32::try_from(budget_pages).unwrap_or(u32::MAX);
     let take_pages = rel_count.min(max_pages_by_budget);
-    let byte_skip = (rel_start as u64) * PAGE_SIZE_U64;
-    let max_bytes = (take_pages as u64) * PAGE_SIZE_U64;
+    let byte_skip = (rel_start as u64)
+        .checked_mul(PAGE_SIZE_U64)
+        .ok_or_else(|| SnapshotError::InvalidProfile("profile subrun byte skip overflow".into()))?;
+    let max_bytes = (take_pages as u64)
+        .checked_mul(PAGE_SIZE_U64)
+        .ok_or_else(|| SnapshotError::InvalidProfile("profile subrun byte len overflow".into()))?;
     let avail = (ext_len as u64).saturating_sub(byte_skip).min(max_bytes);
     if avail == 0 {
-        return;
+        return Ok(());
     }
-    let seg_len = avail as u32;
-    let seg_off = ext_blob_offset.saturating_add(byte_skip as u32);
+    let seg_len = u32::try_from(avail)
+        .map_err(|_| SnapshotError::InvalidProfile("profile subrun length exceeds u32".into()))?;
+    let seg_off_u64 = (ext_blob_offset as u64)
+        .checked_add(byte_skip)
+        .ok_or_else(|| {
+            SnapshotError::InvalidProfile("profile subrun blob_offset overflow".into())
+        })?;
+    let seg_off = u32::try_from(seg_off_u64).map_err(|_| {
+        SnapshotError::InvalidProfile("profile subrun blob_offset exceeds u32".into())
+    })?;
+    if seg_off.checked_add(seg_len).is_none() {
+        return Err(SnapshotError::InvalidProfile(
+            "profile subrun blob_offset + len overflows u32".into(),
+        ));
+    }
+    let page_start = ext_page_start
+        .checked_add(rel_start as u64)
+        .ok_or_else(|| {
+            SnapshotError::InvalidProfile("profile subrun page_start overflow".into())
+        })?;
     *remaining_bytes = remaining_bytes.saturating_sub(seg_len as usize);
     out.push(ResolvedProfileRange {
         object_id,
-        page_start: ext_page_start + (rel_start as u64),
+        page_start,
         page_count: take_pages,
         blob_id,
         blob_offset: seg_off,
         len: seg_len,
     });
+    Ok(())
 }
 
 #[derive(Default)]
