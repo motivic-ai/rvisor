@@ -34,7 +34,6 @@ pub use proto::{
     MIN_WORKER_DATA_PROTO_VERSION, QueueDelivery, RVDR_HEADER_LEN, RingEntry, SeekTarget,
     WORKER_DATA_MAGIC, WORKER_DATA_PROTO_VERSION, is_supported_proto_version,
 };
-pub use rvisor_infra_data::DATA_FRAME_MAGIC;
 pub use rvisor_lease::FencingToken;
 pub use rvisor_ring::RingConfig;
 pub use snapshot::{
