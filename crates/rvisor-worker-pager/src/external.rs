@@ -1,5 +1,4 @@
-//! Worker-authorized external bucket mount resolution and strictly tenant-isolated caching
-//! (`A:F13`, `B:F17`).
+//! Worker-authorized external bucket mount resolution and strictly tenant-isolated caching.
 //!
 //! External bucket objects are addressed by guessable `(bucket, key)` names rather than
 //! unguessable content hashes. The pager enforces:
@@ -331,7 +330,7 @@ type ExtCacheKey = (TenantId, String);
 type ExtInflightKey = (TenantId, String, u32);
 type ExtInflightMap = Mutex<HashMap<ExtInflightKey, Arc<ExtInflight>>>;
 
-/// Strictly tenant-isolated sparse file cache for external bucket mounts (`A:F13`).
+/// Strictly tenant-isolated sparse file cache for external bucket mounts.
 pub struct ExternalCache {
     ext_dir: PathBuf,
     fetch_unit_bytes: usize,
@@ -421,7 +420,7 @@ impl ExternalCache {
         offset: u64,
         len: u64,
     ) -> Result<ResolvedExternalRange, PagerError> {
-        // Step 1: Strictly authorize grant ownership against worker registration (`A:F13`).
+        // Step 1: Strictly authorize grant ownership against worker registration.
         let grant = reg.find_grant(grant_id).ok_or_else(|| {
             PagerError::Unauthorized(format!(
                 "sandbox {:?} (tenant {}) is not authorized for external grant {grant_id}",

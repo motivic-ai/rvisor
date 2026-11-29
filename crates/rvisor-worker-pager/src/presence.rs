@@ -1,4 +1,4 @@
-//! Restart-surviving fetch-unit presence bitmaps and host boot-ID marker (`A:F10.4`).
+//! Restart-surviving fetch-unit presence bitmaps and host boot-ID marker.
 //!
 //! Each cached blob maintains a compact binary presence record at
 //! `<cache_dir>/presence/<class>-<64-hex>.pres`, updated atomically via temp-file + `rename(2)`

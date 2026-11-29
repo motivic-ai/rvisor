@@ -778,7 +778,7 @@ fn tamper_detection_eager_and_lazy_verification() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. PutMemfd private-copy anti-TOCTOU & freshness window F (A:F12, A:F12.4)
+// 6. PutMemfd private-copy anti-TOCTOU & freshness window F
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -806,7 +806,7 @@ fn put_memfd_private_copy_concurrent_mutation_and_freshness_window_f() {
     daemon.attach_session(job, s_ep).unwrap();
     let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
 
-    // --- Part A: Concurrent mutation race (`A:F12.4`) ---
+    // --- Part A: Concurrent mutation race ---
     let memfd = MemfdRegion::create("dirty-extent", 128 * 1024).unwrap();
     let writer_fd = memfd.try_clone_fd().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -848,7 +848,7 @@ fn put_memfd_private_copy_concurrent_mutation_and_freshness_window_f() {
         .unwrap_err();
     assert!(matches!(err, PagerError::InvalidRequest(_)));
 
-    // --- Part B: Freshness window F (`A:F12`) ---
+    // --- Part B: Freshness window F ---
     store.reset_counters();
     let uploads_before = daemon.upload_stats().uploads;
     let cache_hits_before = daemon.upload_stats().dedup_cache_hits;
@@ -1016,7 +1016,7 @@ fn edge_cases_empty_blob_multi_unit_bounds_and_unregistered_rejection() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. External bucket authorization, tenant isolation, & overwrite detection (A:F13)
+// 7. External bucket authorization, tenant isolation, & overwrite detection
 // ---------------------------------------------------------------------------
 
 #[test]

@@ -2,7 +2,7 @@
 //!
 //! Live-migration source sandboxes expose frozen memory extents as memfds under a `transfer_key`,
 //! and target sandboxes pull ranges directly into their own destination memfds without caching
-//! bytes on disk or in the shared blob cache (`contracts.md` section 4).
+//! bytes on disk or in the shared blob cache.
 //!
 //! Every `PeerPull` enforces tenant isolation and streams through a bounded private copy buffer
 //! via `pread(2)` / `pwrite(2)` so neither side can cause `SIGBUS` or cross-tenant reads.

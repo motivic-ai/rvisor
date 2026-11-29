@@ -1,5 +1,5 @@
 //! Sparse host blob cache, trustless range verification, in-flight fetch deduplication,
-//! pin-aware LRU eviction, and restart recovery (`A:F10`, `A:F11`, `B:F8`).
+//! pin-aware LRU eviction, and restart recovery.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;

@@ -1,13 +1,13 @@
-//! Private-copy memfd upload path and freshness-safe existence cache (M4 P5, `A:F12`, `A:F12.4`).
+//! Private-copy memfd upload path and freshness-safe existence cache.
 //!
 //! Wardens may keep uploaded memfds mapped writable or concurrently truncate them. To prevent
-//! both TOCTOU mutation between hashing and uploading (`A:F12.4`) and `SIGBUS` / data-race UB,
+//! both TOCTOU mutation between hashing and uploading and `SIGBUS` / data-race UB,
 //! [`PagerUploader::put_memfd_fd`] copies bytes into a process-private `Vec<u8>` via kernel
 //! `pread(2)` (`rvisor_ring::MemfdRegion::read_at_private`) BEFORE computing the [`BlobId`] and
 //! [`LeafManifest`] and uploading.
 //!
-//! To prevent deduplicating against a blob that garbage collection has already condemned
-//! (`A:F12`), [`ExistenceCache`] obeys freshness window `F`: uploads are skipped ONLY when the
+//! To prevent deduplicating against a blob that garbage collection has already condemned,
+//! [`ExistenceCache`] obeys freshness window `F`: uploads are skipped ONLY when the
 //! cached or `head()`-reported `last_written_unix_ms` satisfies
 //! `now_ms - last_written_unix_ms < freshness_window_f_ms`. Stale entries are re-uploaded
 //! idempotently via `store.put(...)`, refreshing their timestamp and version before returning.
@@ -46,7 +46,7 @@ pub fn system_now_unix_ms() -> u64 {
 /// Configuration for [`PagerUploader`].
 #[derive(Clone)]
 pub struct UploadConfig {
-    /// Freshness window `F` in milliseconds (`contracts.md` section 3, `A:F12`).
+    /// Freshness window `F` in milliseconds for safe deduplication against concurrent GC.
     /// A value of `0` disables dedupe skipping and forces every upload to write through.
     pub freshness_window_f_ms: u64,
     /// Verification leaf size used when hashing uploaded blobs (default [`DEFAULT_LEAF_SIZE`]).
@@ -95,7 +95,7 @@ pub const fn is_within_freshness_window(
         && now_ms.saturating_sub(last_written_unix_ms) < freshness_window_f_ms
 }
 
-/// Bounded in-memory existence cache enforcing freshness window `F` (`A:F12`).
+/// Bounded in-memory existence cache enforcing freshness window `F`.
 #[derive(Debug)]
 pub struct ExistenceCache {
     entries: RwLock<HashMap<BlobId, BlobMeta>>,
@@ -243,7 +243,7 @@ impl PagerUploader {
             PagerError::InvalidRequest(format!("upload offset {offset} exceeds usize"))
         })?;
 
-        // Step 1: Take a kernel-copied, process-private snapshot FIRST (`A:F12.4`).
+        // Step 1: Take a kernel-copied, process-private snapshot BEFORE hashing or uploading.
         // The warden can never mutate `private_bytes` between hashing and uploading, and
         // concurrent `ftruncate` yields a clean `RingError::Truncated` instead of `SIGBUS`.
         let region = MemfdRegion::from_fd(fd)?;
