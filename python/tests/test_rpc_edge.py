@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import queue
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -256,7 +257,13 @@ class LiveApiTest(unittest.TestCase):
     def test_reconnects_after_the_api_restarts_on_the_same_port(self) -> None:
         tmp = tempfile.mkdtemp(prefix=f"rvisor-py-rpc-restart-{os.getpid()}-")
         self.addCleanup(shutil.rmtree, tmp, True)
-        proc, _, url = _start_api(os.path.join(tmp, "a"))
+        # A bound, non-listening socket keeps the port out of the ephemeral pool across the restart.
+        hold = socket.socket()
+        self.addCleanup(hold.close)
+        hold.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        hold.bind(("127.0.0.1", 0))
+        rpc_listen = "%s:%d" % hold.getsockname()
+        proc, _, url = _start_api(os.path.join(tmp, "a"), rpc_listen)
         self.addCleanup(_stop, proc)
         streamer, pinger = Client(url, api_key=_ADMIN), Client(url, api_key=_ADMIN)
         for c in (streamer, pinger):
@@ -266,7 +273,7 @@ class LiveApiTest(unittest.TestCase):
         self.assertGreater(pinger.ping(), 0.0)
 
         _stop(proc)
-        proc, _, _ = _start_api(os.path.join(tmp, "b"), url.removeprefix("rvrp://"))
+        proc, _, _ = _start_api(os.path.join(tmp, "b"), rpc_listen)
         self.addCleanup(_stop, proc)
         fresh = Client(url, api_key=_ADMIN)
         self.addCleanup(fresh.close)

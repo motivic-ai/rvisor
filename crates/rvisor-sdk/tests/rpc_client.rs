@@ -238,7 +238,13 @@ fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
 
 #[test]
 fn reconnects_after_the_api_restarts_on_the_same_port() {
-    let Some(api) = start_api(None, "127.0.0.1:0") else {
+    // A bound, non-listening socket keeps the port out of the ephemeral pool across the restart.
+    let hold = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    hold.set_reuse_address(true).unwrap();
+    hold.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let rpc_listen = hold.local_addr().unwrap().as_socket().unwrap().to_string();
+    let Some(api) = start_api(None, &rpc_listen) else {
         return;
     };
     let client =
@@ -259,7 +265,6 @@ fn reconnects_after_the_api_restarts_on_the_same_port() {
     client.ping().unwrap();
     assert_eq!(exec(first.job_id).unwrap(), 1);
 
-    let rpc_listen = api.rpc.clone();
     drop(api);
     let Some(_api) = start_api(None, &rpc_listen) else {
         return;

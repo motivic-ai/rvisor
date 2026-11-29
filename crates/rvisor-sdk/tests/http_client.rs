@@ -71,6 +71,9 @@ impl MockServer {
                         r.lock().unwrap().push(cap.clone());
                         let raw_resp = h(&cap, conn_idx * 1000 + req_idx_on_conn);
                         req_idx_on_conn += 1;
+                        if raw_resp.is_empty() {
+                            break;
+                        }
                         let resp_closes = raw_resp.starts_with(b"HTTP/1.0 ")
                             || raw_resp
                                 .windows(b"Connection: close".len())
@@ -502,6 +505,32 @@ fn recovers_transparently_when_server_closes_idle_keep_alive_socket() {
     thread::sleep(Duration::from_millis(20));
     assert!(client.health().unwrap().is_ok());
     assert_eq!(server.accepted_connections(), 2);
+}
+
+#[test]
+fn non_idempotent_request_is_not_replayed_when_a_reused_socket_drops() {
+    let execs = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&execs);
+    let server = MockServer::start(
+        true,
+        Arc::new(move |req, _| {
+            if !req.target.ends_with("/exec") {
+                return http_json("200 OK", r#"{"status":"ok"}"#, true);
+            }
+            if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                return Vec::new();
+            }
+            http_json("200 OK", r#"{"exit_code":0,"stdout":"","stderr":""}"#, true)
+        }),
+    );
+
+    let client = Client::connect(server.url()).unwrap();
+    let exec = || client.exec_sandbox(JobId::new(0, 1), &ExecRequest::new(["true"]));
+    assert!(client.health().unwrap().is_ok());
+    assert_eq!(exec().unwrap().exit_code, 0);
+    assert!(exec().unwrap_err().is_transport());
+    assert_eq!(execs.load(Ordering::SeqCst), 2);
+    assert_eq!(server.accepted_connections(), 1);
 }
 
 #[test]
