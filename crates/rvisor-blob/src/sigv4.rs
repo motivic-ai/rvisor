@@ -84,7 +84,10 @@ pub struct SigV4Request<'a> {
 }
 
 /// Result of AWS SigV4 signing containing headers to send and intermediate artifacts.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// [`fmt::Debug`] redacts `authorization` and `x_amz_security_token`, and `canonical_request`
+/// when it carries a session token.
+#[derive(Clone, Eq, PartialEq)]
 pub struct SignedHeaders {
     /// Full `Authorization` header value (`AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=...`).
     pub authorization: String,
@@ -102,6 +105,28 @@ pub struct SignedHeaders {
     pub canonical_request: String,
     /// String-to-sign fed into the final HMAC-SHA256.
     pub string_to_sign: String,
+}
+
+impl fmt::Debug for SignedHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let canonical_request: &dyn fmt::Debug = match self.x_amz_security_token {
+            Some(_) => &"[REDACTED]",
+            None => &self.canonical_request,
+        };
+        f.debug_struct("SignedHeaders")
+            .field("authorization", &"[REDACTED]")
+            .field("x_amz_date", &self.x_amz_date)
+            .field("x_amz_content_sha256", &self.x_amz_content_sha256)
+            .field(
+                "x_amz_security_token",
+                &self.x_amz_security_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("signed_header_names", &self.signed_header_names)
+            .field("signature", &self.signature)
+            .field("canonical_request", canonical_request)
+            .field("string_to_sign", &self.string_to_sign)
+            .finish()
+    }
 }
 
 /// Parsed fields from an incoming `Authorization: AWS4-HMAC-SHA256 ...` header.

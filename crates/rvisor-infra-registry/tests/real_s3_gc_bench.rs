@@ -2366,6 +2366,42 @@ fn scrub_registry(e: RegistryError) -> String {
     }
 }
 
+#[test]
+fn scrubbed_errors_carry_no_account_details() {
+    let canary = "LeakCanary";
+    let errors = [
+        BlobError::HttpStatus {
+            status: 403,
+            message: format!("Forbidden (SignatureDoesNotMatch) {canary}"),
+        },
+        BlobError::HttpStatus {
+            status: 301,
+            message: format!("{canary}.s3.amazonaws.com (PermanentRedirect <{canary}>)"),
+        },
+        BlobError::Io(std::io::Error::other(format!("no host {canary}"))),
+        BlobError::InvalidConfig(canary.into()),
+        BlobError::InvalidFormat(canary.into()),
+        BlobError::Unauthorized(canary.into()),
+        BlobError::DurabilityNotMet(canary.into()),
+        BlobError::ExternalNotFound {
+            bucket: canary.into(),
+            key: canary.into(),
+        },
+        BlobError::VersionMismatch {
+            id: synthetic_blob_id(0),
+            expected: canary.into(),
+            actual: Some(canary.into()),
+        },
+    ];
+    assert_eq!(scrub(&errors[0]), "HTTP 403 SignatureDoesNotMatch");
+    assert_eq!(scrub(&errors[1]), "HTTP 301 PermanentRedirect");
+    for e in errors {
+        assert!(!scrub(&e).contains(canary), "{}", scrub(&e));
+        let text = scrub_registry(RegistryError::Blob(e));
+        assert!(!text.contains(canary), "{text}");
+    }
+}
+
 fn bench_scale() -> usize {
     match std::env::var(SCALE_ENV) {
         Ok(v) => v
@@ -2472,16 +2508,29 @@ impl Drop for PurgeGuard {
             return;
         }
         for store in &self.stores {
-            match store.purge_prefix("") {
-                Ok(n) => eprintln!("  [cleanup guard] purged {n} objects under {}", self.prefix),
-                Err(e) => eprintln!(
-                    "  [cleanup guard] purge under {} FAILED: {}",
-                    self.prefix,
-                    scrub(&e)
+            match purge_retrying(store) {
+                Ok(n) => println!("  [cleanup guard] purged {n} objects under {}", self.prefix),
+                Err(e) => println!(
+                    "  [cleanup guard] purge under {} FAILED: {e}; purge it by hand (BENCHMARKS.md)",
+                    self.prefix
                 ),
             }
         }
     }
+}
+
+/// A purge is idempotent, so one transient S3 error must not leave a paid-for prefix behind.
+/// The count is that of the pass that finished.
+fn purge_retrying(store: &S3Store) -> Result<u64, String> {
+    let mut last = String::new();
+    for attempt in 0..4 {
+        thread::sleep(Duration::from_secs(5 * attempt));
+        match store.purge_prefix("") {
+            Ok(n) => return Ok(n),
+            Err(e) => last = scrub(&e),
+        }
+    }
+    Err(last)
 }
 
 struct ColumnReport {
@@ -2736,27 +2785,32 @@ fn bench_0_three_columns_mock_rustfs_aws() {
     let mock = MockS3Server::start().expect("start MockS3Server");
     mock.create_bucket("tc-ver", true);
     mock.create_bucket("tc-unv", false);
-    let rustfs = docker_available().then(|| RustFsContainer::start_http("three-col"));
+    // A rustfs that fails to start leaves its column empty; it must not cost the AWS column.
+    let rustfs = if docker_available() {
+        std::panic::catch_unwind(|| {
+            let c = RustFsContainer::start_http("three-col");
+            let t = Target::local(c.endpoint(), "tc-ver", "tc-unv");
+            for versioned in [true, false] {
+                let s = t.store(versioned, "setup").expect("rustfs setup store");
+                setup_bucket(&s, versioned);
+            }
+            (c, t)
+        })
+        .map_err(|_| "not run: rustfs container did not start (see panic above)".to_owned())
+    } else {
+        Err("not run: docker unavailable".into())
+    };
+    let (rustfs, rustfs_target) = match rustfs {
+        Ok((c, t)) => (Some(c), Ok(t)),
+        Err(reason) => (None, Err(reason)),
+    };
 
     let targets: [(&str, Result<Target, String>); 3] = [
         (
             "MockS3",
             Ok(Target::local(&mock.endpoint(), "tc-ver", "tc-unv")),
         ),
-        (
-            "rustfs (local)",
-            match &rustfs {
-                Some(c) => {
-                    let t = Target::local(c.endpoint(), "tc-ver", "tc-unv");
-                    for versioned in [true, false] {
-                        let s = t.store(versioned, "setup").expect("rustfs setup store");
-                        setup_bucket(&s, versioned);
-                    }
-                    Ok(t)
-                }
-                None => Err("not run: docker unavailable".into()),
-            },
-        ),
+        ("rustfs (local)", rustfs_target),
         ("AWS S3", Target::aws()),
     ];
 
@@ -2867,7 +2921,10 @@ fn bench_0_three_columns_mock_rustfs_aws() {
 #[test]
 #[ignore = "manual: RVISOR_S3_BENCH_PURGE_PREFIX=rvisor-bench/<hex> + AWS env, run with --ignored"]
 fn purge_aws_run_prefix() {
-    let prefix = std::env::var("RVISOR_S3_BENCH_PURGE_PREFIX").unwrap_or_default();
+    let Ok(prefix) = std::env::var("RVISOR_S3_BENCH_PURGE_PREFIX") else {
+        println!("[SKIP purge_aws_run_prefix] RVISOR_S3_BENCH_PURGE_PREFIX unset");
+        return;
+    };
     let prefix = prefix.trim().trim_end_matches('/');
     let hex = prefix.strip_prefix("rvisor-bench/").unwrap_or("");
     assert!(
@@ -2877,9 +2934,7 @@ fn purge_aws_run_prefix() {
     let t = Target::aws().unwrap_or_else(|reason| panic!("{reason}"));
     for versioned in [true, false] {
         let store = t.store(versioned, prefix).unwrap_or_else(|e| panic!("{e}"));
-        let purged = store
-            .purge_prefix("")
-            .unwrap_or_else(|e| panic!("purge failed: {}", scrub(&e)));
+        let purged = purge_retrying(&store).unwrap_or_else(|e| panic!("purge failed: {e}"));
         let left = store
             .list_versions_paginated(&format!("{prefix}/"), None, |_, _| Ok(()))
             .unwrap_or_else(|e| panic!("verify failed: {}", scrub(&e)));

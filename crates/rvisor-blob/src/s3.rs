@@ -15,6 +15,7 @@ use rvisor_protocol::{BlobClass, BlobId};
 
 use crate::DEFAULT_LEAF_SIZE;
 use crate::error::BlobError;
+use crate::external::validate_key_within_prefix;
 use crate::frame::{FRAMED_MAGIC, decode_framed_header};
 use crate::hash::LeafManifest;
 use crate::key::{format_key, hex_encode, parse_key};
@@ -32,7 +33,9 @@ pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Outgoing HTTP/1.1 request passed to an [`HttpTransport`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// [`fmt::Debug`] redacts the `Authorization` and `x-amz-security-token` header values.
+#[derive(Clone, Eq, PartialEq)]
 pub struct HttpRequest {
     /// URI scheme (`"http"` or `"https"`).
     pub scheme: String,
@@ -48,6 +51,29 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     /// Request body bytes.
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let secret = k.eq_ignore_ascii_case("authorization")
+                    || k.eq_ignore_ascii_case("x-amz-security-token");
+                (k.as_str(), if secret { "[REDACTED]" } else { v.as_str() })
+            })
+            .collect();
+        f.debug_struct("HttpRequest")
+            .field("scheme", &self.scheme)
+            .field("method", &self.method)
+            .field("url_host", &self.url_host)
+            .field("host_header", &self.host_header)
+            .field("target", &self.target)
+            .field("headers", &headers)
+            .field("body", &self.body)
+            .finish()
+    }
 }
 
 /// Incoming HTTP/1.1 response returned by an [`HttpTransport`].
@@ -1580,14 +1606,21 @@ impl S3Store {
 
     /// Batch-delete `(key, version_id)` objects with `DeleteObjects` (`POST /?delete`, quiet
     /// mode, `Content-MD5`), at most 1000 per request. Keys are relative to the store prefix,
-    /// as in [`BlobStore::put`]. A `Some(version_id)` removes that exact version (or delete
-    /// marker) permanently. Fails if S3 reports any per-key error.
+    /// as in [`BlobStore::put`]; a key with an empty, `.` or `..` segment is refused before
+    /// anything is sent. A `Some(version_id)` removes that exact version (or delete marker)
+    /// permanently. Fails if S3 reports any per-key error.
     pub fn delete_objects(&self, objects: &[(String, Option<String>)]) -> Result<(), BlobError> {
-        let full: Vec<_> = objects
+        let full = objects
             .iter()
-            .map(|(k, v)| (format!("{}{k}", self.normalized_prefix), v.clone()))
-            .collect();
+            .map(|(k, v)| Ok((self.scoped_key(k)?, v.clone())))
+            .collect::<Result<Vec<_>, BlobError>>()?;
         self.delete_full_keys(&full)
+    }
+
+    fn scoped_key(&self, relative: &str) -> Result<String, BlobError> {
+        let full = format!("{}{relative}", self.normalized_prefix);
+        validate_key_within_prefix(&self.normalized_prefix, &full)?;
+        Ok(full)
     }
 
     fn delete_full_keys(&self, objects: &[(String, Option<String>)]) -> Result<(), BlobError> {
@@ -1635,17 +1668,21 @@ impl S3Store {
     }
 
     /// Permanently delete every object version and delete marker under `prefix`, which is
-    /// relative to the store prefix (`""` purges the whole store prefix). Lists via
+    /// relative to the store prefix (`""` purges the whole store prefix). A store without a
+    /// prefix is refused, so a purge can never reach outside a configured prefix. Lists via
     /// `ListObjectVersions` even on an unversioned bucket (versions there are `null`), so a
     /// bucket that turns out to be versioned is still emptied. Lists one page of up to 1000,
     /// `DeleteObjects` it, repeats until empty; returns how many entries were deleted.
     pub fn purge_prefix(&self, prefix: &str) -> Result<u64, BlobError> {
-        let full_prefix = format!("{}{prefix}", self.normalized_prefix);
-        if full_prefix.trim_matches('/').is_empty() {
+        if self.normalized_prefix.is_empty() {
             return Err(BlobError::InvalidConfig(
-                "purge_prefix refuses to purge a whole bucket".into(),
+                "purge_prefix needs a store with a key prefix".into(),
             ));
         }
+        if !prefix.is_empty() {
+            self.scoped_key(prefix.strip_suffix('/').unwrap_or(prefix))?;
+        }
+        let full_prefix = format!("{}{prefix}", self.normalized_prefix);
         let mut purged = 0u64;
         let mut previous_first: Option<(String, Option<String>)> = None;
         loop {
@@ -1659,6 +1696,11 @@ impl S3Store {
                 ));
             }
             previous_first = Some(first.clone());
+            if batch.iter().any(|(key, _)| !key.starts_with(&full_prefix)) {
+                return Err(BlobError::InvalidFormat(
+                    "purge_prefix: listing returned a key outside the prefix".into(),
+                ));
+            }
             self.delete_full_keys(&batch)?;
             purged += batch.len() as u64;
         }
