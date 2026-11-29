@@ -29,8 +29,8 @@ pub use elf::{
     load_static_elf64_for_arch,
 };
 pub use runloop::{
-    NoopHooks, RunLoopError, RunLoopHooks, RunLoopOutcome, RunLoopStats, TaskControl, TaskExit,
-    run_task_loop, run_task_loop_with_hooks,
+    NoopHooks, RunLoopError, RunLoopHooks, RunLoopOutcome, RunLoopServices, RunLoopStats,
+    TaskControl, TaskExit, run_task_loop, run_task_loop_with_hooks, run_task_loop_with_services,
 };
 pub use signal::{
     SignalDeliveryResult, arm_syscall_restart_for_arch, deliver_pending_signals,
@@ -175,6 +175,8 @@ impl core::fmt::Debug for SyscallSpec {
 
 /// Build-time generated syscall module list and multi-arch dispatch tables.
 pub mod sys {
+    pub(crate) mod _sock;
+
     include!(concat!(env!("OUT_DIR"), "/sys_generated.rs"));
 }
 

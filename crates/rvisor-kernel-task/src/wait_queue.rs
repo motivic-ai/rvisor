@@ -327,6 +327,34 @@ impl WaitTable {
         self.sandbox_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    /// Atomically advance `sandbox_epoch` in O(1) to strictly exceed both the
+    /// current epoch and `min_epoch` (`max(cur, min_epoch) + 1`).
+    ///
+    /// Returns `None` if either `cur` or `min_epoch` is `u64::MAX`.
+    pub fn advance_sandbox_epoch_past(&self, min_epoch: u64) -> Option<u64> {
+        let mut cur = self.sandbox_epoch.load(Ordering::Acquire);
+        loop {
+            let next = cur.max(min_epoch).checked_add(1)?;
+            match self.sandbox_epoch.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(next),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Monotonically raise `sandbox_epoch` to at least `epoch` (used on Resume
+    /// restore so subsequent snapshots preserve the restored sandbox's epoch).
+    #[inline]
+    pub fn sync_sandbox_epoch(&self, epoch: u64) -> u64 {
+        let prev = self.sandbox_epoch.fetch_max(epoch, Ordering::AcqRel);
+        prev.max(epoch)
+    }
+
     /// Allocate and publish a fresh [`WaitQueue`] stamped with the current
     /// `sandbox_epoch`.
     pub fn create_queue(&self, thread: &RegisteredThread) -> Result<Handle<WaitQueue>, HostError> {

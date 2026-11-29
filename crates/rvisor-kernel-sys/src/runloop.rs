@@ -28,9 +28,11 @@ use rvisor_kernel_abi::signal::{
 use rvisor_kernel_arch::arm64::{Arm64, FpState as Arm64FpState, Regs as Arm64Regs};
 use rvisor_kernel_arch::x86_64::{FpState as X86_64FpState, Regs as X86_64Regs, X86_64};
 use rvisor_kernel_arch::{Arch, ArchKind, Regs as PlatformRegs, SignalFrameLayout};
-use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
+use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Exit, Platform, PlatformError, SpaceId, VcpuId};
+use rvisor_kernel_fs::{FdTable, Vfs};
 use rvisor_kernel_mm::FaultError;
+use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::{DeferredAction, SignalDisposition, TaskTables, WaitKind, WaitResult};
 
@@ -364,9 +366,48 @@ pub fn run_task_loop(
     )
 }
 
+/// Optional kernel services attached to [`SyscallCtx`] by [`run_task_loop_with_services`].
+#[derive(Copy, Clone, Default)]
+pub struct RunLoopServices<'a> {
+    pub vfs: Option<&'a Vfs>,
+    pub fd_table: Option<&'a FdTable>,
+    pub fs_ctx: Option<Handle<FsContext>>,
+    pub net: Option<&'a Arc<NetSubsystem>>,
+}
+
 /// Drive a guest task through [`Platform::run`] with observability [`RunLoopHooks`].
 #[allow(clippy::too_many_arguments)]
 pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
+    platform: &dyn Platform,
+    mm: &dyn GuestMm,
+    tasks: &TaskTables,
+    vcpu: VcpuId,
+    space: SpaceId,
+    owner: PrivateOwner<Task>,
+    thread_group: Handle<ThreadGroup>,
+    address_space: Handle<AddressSpace>,
+    thread: &mut RegisteredThread,
+    hooks: &mut H,
+) -> Result<RunLoopOutcome, RunLoopError> {
+    run_task_loop_with_services(
+        platform,
+        mm,
+        tasks,
+        vcpu,
+        space,
+        owner,
+        thread_group,
+        address_space,
+        thread,
+        hooks,
+        RunLoopServices::default(),
+    )
+}
+
+/// Drive a guest task through [`Platform::run`] with observability [`RunLoopHooks`]
+/// and optional VFS / FD table / networking [`RunLoopServices`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_task_loop_with_services<H: RunLoopHooks>(
     platform: &dyn Platform,
     mm: &dyn GuestMm,
     tasks: &TaskTables,
@@ -377,6 +418,7 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
     address_space: Handle<AddressSpace>,
     thread: &mut RegisteredThread,
     hooks: &mut H,
+    services: RunLoopServices<'_>,
 ) -> Result<RunLoopOutcome, RunLoopError> {
     let guest_arch = platform.caps().arch;
     let insn_len = syscall_insn_len(guest_arch);
@@ -582,6 +624,10 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
                         syscall_nr: nr,
                         orig_arg0,
                         fp_restored: false,
+                        vfs: services.vfs,
+                        fd_table: services.fd_table,
+                        fs_ctx: services.fs_ctx,
+                        net: services.net,
                     };
                     let outcome = match guest_arch {
                         ArchKind::Arm64 => dispatch_syscall_arm64(nr_usize, &mut ctx, &args),

@@ -1,15 +1,18 @@
 //! Guest sandbox runtime: process-wide `Host` initialization, native `Platform`
-//! instantiation, static ELF64 loading, `run_task_loop` execution, and guaranteed
-//! leak-free teardown.
+//! instantiation (`PtracePlatform`, `KvmPlatform`, `SeccompTrapPlatform`), static
+//! ELF64 loading, live STW snapshot & lazy restore, `run_task_loop` execution,
+//! and guaranteed leak-free teardown.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rvisor_blob::{BlobId, BlobStore};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::SigInfo;
+use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host, try_host};
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_mm::{MmConfig, MmManager};
@@ -18,15 +21,45 @@ use rvisor_kernel_sys::{
     ElfLoadSpec, RunLoopError, RunLoopStats, TaskControl, TaskExit, load_static_elf64,
     run_task_loop,
 };
-use rvisor_kernel_table::{DeferredList, QuiescenceDomain};
-use rvisor_kernel_task::{SpawnedTask, TaskHandleSet, TaskTables};
+use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
+use rvisor_kernel_task::{
+    ClockRebase, SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables,
+};
+use rvisor_warden_snapshot::{
+    BackingStatsSnapshot, BlobProfile, CaptureOptions, CommittedSnapshot, RestoreInput,
+    RestoreOptions, SchemaRegistry, SnapshotEngine, SnapshotError, SnapshotLineage,
+};
 
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
+use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
+
+/// Default 2 MiB (512 x 4 KiB pages) slab size for `ExtentPool` anonymous backing
+/// regions so large multi-megabyte guest working sets avoid per-page `memfd` FD
+/// exhaustion (`EMFILE`) and stay well within KVM memslot limits.
+const WARDEN_EXTENT_SLAB_PAGES: u32 = 512;
+
+/// Mask stripping the 4-bit extent-tree object namespace prefix to recover a raw object ID.
+const OBJECT_ID_RAW_MASK: u64 = (1u64 << 60) - 1;
+
+/// Selectable native guest execution [`Platform`] backend.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum PlatformBackend {
+    /// Host default backend (`SeccompTrapPlatform` on Linux `x86_64`, `PtracePlatform`
+    /// on Linux `aarch64`), overridable via `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`.
+    #[default]
+    Auto,
+    /// Linux `ptrace`-based userspace interception (`linux/aarch64` and `linux/x86_64`).
+    Ptrace,
+    /// Linux `/dev/kvm` hardware-virtualized guest execution (`linux/x86_64`).
+    Kvm,
+    /// Linux seccomp-BPF SIGSYS trap backend (`linux/x86_64`).
+    SeccompTrap,
+}
 
 /// Outcome produced once the guest task loop finishes AND full kernel/stub
-/// teardown (`vcpu`, `Task`, `ThreadGroup`, `AddressSpace`, `MmManager`,
-/// `ExtentPool`) has completed.
+/// teardown (`vcpu`, `Task`, `ThreadGroup`, `AddressSpace`, lazy backing
+/// `FileContent`s, `MmManager`, `ExtentPool`) has completed.
 #[derive(Debug)]
 pub struct SandboxCompletion {
     /// Guest terminal exit reason or unrecoverable run-loop error.
@@ -46,7 +79,6 @@ fn next_vcpu_id() -> VcpuId {
     VcpuId(if raw == 0 { 1 } else { raw })
 }
 
-/// Default console sink forwarding guest `write(1/2, ...)` bytes immediately to
 /// Console sink forwarding guest console writes (`fd 1` and `fd 2`, since the
 /// Gate G1 `Host::write_console` boundary does not carry an fd) directly to
 /// the warden's `stdout` (flushing after each write so readiness markers like
@@ -59,6 +91,27 @@ fn stdout_console_sink() -> ConsoleSink {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn host_instance() -> &'static rvisor_kernel_platform::LinuxHost {
+    use rvisor_kernel_platform::LinuxHost;
+
+    static LINUX_HOST: OnceLock<LinuxHost> = OnceLock::new();
+    LINUX_HOST.get_or_init(|| {
+        LinuxHost::with_registry(BackingRegistry::global()).with_console_sink(stdout_console_sink())
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_instance() -> &'static rvisor_kernel_platform::PortableHost {
+    use rvisor_kernel_platform::PortableHost;
+
+    static PORTABLE_HOST: OnceLock<PortableHost> = OnceLock::new();
+    PORTABLE_HOST.get_or_init(|| {
+        PortableHost::with_registry(BackingRegistry::global())
+            .with_console_sink(stdout_console_sink())
+    })
+}
+
 /// Ensure the process-wide [`rvisor_kernel_core::Host`] singleton is installed
 /// and return the shared [`BackingRegistry::global`] wired to it.
 ///
@@ -68,31 +121,18 @@ fn stdout_console_sink() -> ConsoleSink {
 ///
 /// Idempotent across repeated calls in the same process.
 pub fn ensure_host_initialized() -> Arc<BackingRegistry> {
-    #[cfg(target_os = "linux")]
-    {
-        use rvisor_kernel_platform::LinuxHost;
+    let host = host_instance();
+    let _ = init_host(host);
+    BackingRegistry::global()
+}
 
-        static LINUX_HOST: OnceLock<LinuxHost> = OnceLock::new();
-        let host = LINUX_HOST.get_or_init(|| {
-            LinuxHost::with_registry(BackingRegistry::global())
-                .with_console_sink(stdout_console_sink())
-        });
-        let _ = init_host(host);
-        BackingRegistry::global()
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        use rvisor_kernel_platform::PortableHost;
-
-        static PORTABLE_HOST: OnceLock<PortableHost> = OnceLock::new();
-        let host = PORTABLE_HOST.get_or_init(|| {
-            PortableHost::with_registry(BackingRegistry::global())
-                .with_console_sink(stdout_console_sink())
-        });
-        let _ = init_host(host);
-        BackingRegistry::global()
-    }
+/// Replace the guest console sink on the process-wide warden [`Host`].
+///
+/// Passing `None` restores the default stdout-flushing console sink.
+pub fn set_console_sink(sink: Option<ConsoleSink>) {
+    let _ = ensure_host_initialized();
+    let effective = sink.unwrap_or_else(stdout_console_sink);
+    host_instance().set_console_sink(Some(effective));
 }
 
 /// Return monotonic nanoseconds from the installed [`Host`] singleton (falling back
@@ -122,90 +162,60 @@ pub fn now_unix_ms() -> u64 {
 
 /// Handle to a live guest sandbox running `run_task_loop` on a dedicated OS thread.
 ///
-/// Guarantees clean kernel + platform stub teardown on normal exit, signal exit,
-/// termination, lease fence expiry, or unexpected drop.
+/// Supports live stop-the-world snapshots ([`Self::snapshot_live`]), lazy restore
+/// ([`Self::restore_native`], [`Self::restore_on_backend`], [`Self::restore_with_platform`]),
+/// and guaranteed leak-free kernel + platform stub teardown on normal exit, signal
+/// exit, termination, lease fence expiry, or unexpected drop.
 pub struct RunningSandbox {
     quiescence: Arc<QuiescenceDomain>,
     control: TaskControl,
     done_rx: Option<mpsc::Receiver<SandboxCompletion>>,
     runner_thread: Option<JoinHandle<()>>,
     completed: bool,
+    live_snapshot: Arc<dyn LiveSnapshotOps>,
 }
 
 impl RunningSandbox {
-    /// Launch a resolved cold-boot ELF binary on the host's native guest [`Platform`]
-    /// backend:
-    /// - Linux `x86_64`: defaults to `SeccompTrapPlatform`, overridable via
-    ///   `RVISOR_PLATFORM=systrap|kvm|ptrace`.
-    /// - Linux `aarch64`: `PtracePlatform` (or `RVISOR_PLATFORM=ptrace`).
-    ///
-    /// Returns [`WardenError::UnsupportedPlatform`] on host OS/architectures without
-    /// a supported native guest execution backend.
-    pub fn launch_native(boot: ResolvedColdBoot) -> Result<Self, WardenError> {
-        let registry = ensure_host_initialized();
-        Self::launch_native_with_registry(registry, boot)
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    fn launch_native_with_registry(
-        registry: Arc<BackingRegistry>,
-        boot: ResolvedColdBoot,
-    ) -> Result<Self, WardenError> {
-        use rvisor_kernel_platform::PtracePlatform;
-
+    /// Resolve `PlatformBackend::Auto` using `RVISOR_PLATFORM` (ignored when an explicit
+    /// `PlatformBackend::{Ptrace, Kvm, SeccompTrap}` variant is passed via the Rust API).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn resolve_auto_backend() -> Result<PlatformBackend, WardenError> {
         let selected = match std::env::var("RVISOR_PLATFORM") {
             Ok(v) => v.trim().to_ascii_lowercase(),
             Err(std::env::VarError::NotPresent) => String::new(),
             Err(std::env::VarError::NotUnicode(_)) => {
                 return Err(WardenError::Cli(
-                    "RVISOR_PLATFORM must be valid UTF-8 on linux/aarch64 (expected `ptrace`)"
+                    "RVISOR_PLATFORM must be valid UTF-8 on linux/x86_64 (expected one of: auto, systrap, kvm, ptrace)"
                         .into(),
                 ));
             }
         };
         match selected.as_str() {
-            "" | "ptrace" => {
-                let platform = Arc::new(PtracePlatform::with_registry(registry)?);
-                Self::launch_with_platform(platform, boot)
-            }
+            "" | "auto" | "systrap" | "seccomp-trap" => Ok(PlatformBackend::SeccompTrap),
+            "kvm" => Ok(PlatformBackend::Kvm),
+            "ptrace" => Ok(PlatformBackend::Ptrace),
             other => Err(WardenError::Cli(format!(
-                "unsupported RVISOR_PLATFORM={other:?} on linux/aarch64 (expected `ptrace`)"
+                "unsupported RVISOR_PLATFORM={other:?} on linux/x86_64 (expected one of: auto, systrap, kvm, ptrace)"
             ))),
         }
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn launch_native_with_registry(
-        registry: Arc<BackingRegistry>,
-        boot: ResolvedColdBoot,
-    ) -> Result<Self, WardenError> {
-        use rvisor_kernel_platform::{KvmPlatform, PtracePlatform, SeccompTrapPlatform};
-
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn resolve_auto_backend() -> Result<PlatformBackend, WardenError> {
         let selected = match std::env::var("RVISOR_PLATFORM") {
             Ok(v) => v.trim().to_ascii_lowercase(),
             Err(std::env::VarError::NotPresent) => String::new(),
             Err(std::env::VarError::NotUnicode(_)) => {
                 return Err(WardenError::Cli(
-                    "RVISOR_PLATFORM must be valid UTF-8 on linux/x86_64 (expected one of: systrap, kvm, ptrace)"
+                    "RVISOR_PLATFORM must be valid UTF-8 on linux/aarch64 (expected one of: auto, ptrace)"
                         .into(),
                 ));
             }
         };
         match selected.as_str() {
-            "" | "systrap" | "seccomp-trap" => {
-                let platform = Arc::new(SeccompTrapPlatform::with_registry(registry)?);
-                Self::launch_with_platform(platform, boot)
-            }
-            "kvm" => {
-                let platform = Arc::new(KvmPlatform::with_registry(registry)?);
-                Self::launch_with_platform(platform, boot)
-            }
-            "ptrace" => {
-                let platform = Arc::new(PtracePlatform::with_registry(registry)?);
-                Self::launch_with_platform(platform, boot)
-            }
+            "" | "auto" | "ptrace" => Ok(PlatformBackend::Ptrace),
             other => Err(WardenError::Cli(format!(
-                "unsupported RVISOR_PLATFORM={other:?} on linux/x86_64 (expected one of: systrap, kvm, ptrace)"
+                "unsupported RVISOR_PLATFORM={other:?} on linux/aarch64 (expected one of: auto, ptrace)"
             ))),
         }
     }
@@ -214,14 +224,240 @@ impl RunningSandbox {
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "x86_64")
     )))]
-    fn launch_native_with_registry(
+    fn resolve_auto_backend() -> Result<PlatformBackend, WardenError> {
+        Ok(PlatformBackend::Ptrace)
+    }
+
+    /// Launch a resolved cold-boot ELF binary on the host's default native guest
+    /// [`Platform`] backend (`SeccompTrapPlatform` on Linux `x86_64`, `PtracePlatform`
+    /// on Linux `aarch64`), honoring `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`.
+    ///
+    /// Returns [`WardenError::UnsupportedPlatform`] on host OS/architectures without
+    /// a supported native guest execution backend.
+    pub fn launch_native(boot: ResolvedColdBoot) -> Result<Self, WardenError> {
+        Self::launch_on_backend(PlatformBackend::Auto, boot)
+    }
+
+    /// Launch a resolved cold-boot ELF binary on the explicitly chosen [`PlatformBackend`].
+    ///
+    /// Explicit variants (`Ptrace`, `Kvm`, `SeccompTrap`) ignore `RVISOR_PLATFORM`;
+    /// only `PlatformBackend::Auto` consults it.
+    pub fn launch_on_backend(
+        backend: PlatformBackend,
+        boot: ResolvedColdBoot,
+    ) -> Result<Self, WardenError> {
+        let registry = ensure_host_initialized();
+        let resolved = match backend {
+            PlatformBackend::Auto => Self::resolve_auto_backend()?,
+            explicit => explicit,
+        };
+        match resolved {
+            PlatformBackend::Auto | PlatformBackend::Ptrace => {
+                Self::launch_ptrace_with_registry(registry, boot)
+            }
+            PlatformBackend::Kvm => Self::launch_kvm_with_registry(registry, boot),
+            PlatformBackend::SeccompTrap => Self::launch_systrap_with_registry(registry, boot),
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    fn launch_ptrace_with_registry(
+        registry: Arc<BackingRegistry>,
+        boot: ResolvedColdBoot,
+    ) -> Result<Self, WardenError> {
+        use rvisor_kernel_platform::PtracePlatform;
+
+        let platform = Arc::new(PtracePlatform::with_registry(registry)?);
+        Self::launch_with_platform(platform, boot)
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    fn launch_ptrace_with_registry(
         _registry: Arc<BackingRegistry>,
         _boot: ResolvedColdBoot,
     ) -> Result<Self, WardenError> {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
-            detail: "Gate G1 native ELF execution currently requires linux/aarch64 or linux/x86_64",
+            detail: "native PtracePlatform execution requires linux/aarch64 or linux/x86_64",
+        })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn launch_kvm_with_registry(
+        registry: Arc<BackingRegistry>,
+        boot: ResolvedColdBoot,
+    ) -> Result<Self, WardenError> {
+        use rvisor_kernel_platform::KvmPlatform;
+
+        let platform = Arc::new(KvmPlatform::with_registry(registry)?);
+        Self::launch_with_platform(platform, boot)
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    fn launch_kvm_with_registry(
+        _registry: Arc<BackingRegistry>,
+        _boot: ResolvedColdBoot,
+    ) -> Result<Self, WardenError> {
+        Err(WardenError::UnsupportedPlatform {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            detail: "native KvmPlatform execution currently requires linux/x86_64",
+        })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn launch_systrap_with_registry(
+        registry: Arc<BackingRegistry>,
+        boot: ResolvedColdBoot,
+    ) -> Result<Self, WardenError> {
+        use rvisor_kernel_platform::SeccompTrapPlatform;
+
+        let platform = Arc::new(SeccompTrapPlatform::with_registry(registry)?);
+        Self::launch_with_platform(platform, boot)
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    fn launch_systrap_with_registry(
+        _registry: Arc<BackingRegistry>,
+        _boot: ResolvedColdBoot,
+    ) -> Result<Self, WardenError> {
+        Err(WardenError::UnsupportedPlatform {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            detail: "native SeccompTrapPlatform execution currently requires linux/x86_64",
+        })
+    }
+
+    /// Restore a live sandbox lazily from `manifest_id` in `store` on the host's
+    /// default native [`Platform`] backend (`SeccompTrapPlatform` on Linux `x86_64`,
+    /// `PtracePlatform` on Linux `aarch64`), honoring `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`.
+    pub fn restore_native(
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        options: RestoreOptions,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        Self::restore_on_backend(PlatformBackend::Auto, store, manifest_id, options)
+    }
+
+    /// Restore a live sandbox lazily from `manifest_id` in `store` on the chosen [`PlatformBackend`].
+    ///
+    /// Explicit variants (`Ptrace`, `Kvm`, `SeccompTrap`) ignore `RVISOR_PLATFORM`;
+    /// only `PlatformBackend::Auto` consults it.
+    pub fn restore_on_backend(
+        backend: PlatformBackend,
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        options: RestoreOptions,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        let registry = ensure_host_initialized();
+        let resolved = match backend {
+            PlatformBackend::Auto => Self::resolve_auto_backend()?,
+            explicit => explicit,
+        };
+        match resolved {
+            PlatformBackend::Auto | PlatformBackend::Ptrace => {
+                Self::restore_ptrace_with_registry(registry, store, manifest_id, options)
+            }
+            PlatformBackend::Kvm => {
+                Self::restore_kvm_with_registry(registry, store, manifest_id, options)
+            }
+            PlatformBackend::SeccompTrap => {
+                Self::restore_systrap_with_registry(registry, store, manifest_id, options)
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    fn restore_ptrace_with_registry(
+        registry: Arc<BackingRegistry>,
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        options: RestoreOptions,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        use rvisor_kernel_platform::PtracePlatform;
+
+        let platform = Arc::new(PtracePlatform::with_registry(registry)?);
+        Self::restore_with_platform(platform, store, manifest_id, options)
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    fn restore_ptrace_with_registry(
+        _registry: Arc<BackingRegistry>,
+        _store: &Arc<dyn BlobStore>,
+        _manifest_id: &BlobId,
+        _options: RestoreOptions,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        Err(WardenError::UnsupportedPlatform {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            detail: "native PtracePlatform restore requires linux/aarch64 or linux/x86_64",
+        })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn restore_kvm_with_registry(
+        registry: Arc<BackingRegistry>,
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        options: RestoreOptions,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        use rvisor_kernel_platform::KvmPlatform;
+
+        let platform = Arc::new(KvmPlatform::with_registry(registry)?);
+        Self::restore_with_platform(platform, store, manifest_id, options)
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    fn restore_kvm_with_registry(
+        _registry: Arc<BackingRegistry>,
+        _store: &Arc<dyn BlobStore>,
+        _manifest_id: &BlobId,
+        _options: RestoreOptions,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        Err(WardenError::UnsupportedPlatform {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            detail: "native KvmPlatform restore currently requires linux/x86_64",
+        })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn restore_systrap_with_registry(
+        registry: Arc<BackingRegistry>,
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        options: RestoreOptions,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        use rvisor_kernel_platform::SeccompTrapPlatform;
+
+        let platform = Arc::new(SeccompTrapPlatform::with_registry(registry)?);
+        Self::restore_with_platform(platform, store, manifest_id, options)
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    fn restore_systrap_with_registry(
+        _registry: Arc<BackingRegistry>,
+        _store: &Arc<dyn BlobStore>,
+        _manifest_id: &BlobId,
+        _options: RestoreOptions,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        Err(WardenError::UnsupportedPlatform {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            detail: "native SeccompTrapPlatform restore currently requires linux/x86_64",
         })
     }
 
@@ -238,14 +474,14 @@ impl RunningSandbox {
         let _ = ensure_host_initialized();
 
         let quiescence = QuiescenceDomain::new();
-        let pool = Arc::new(ExtentPool::new());
+        let pool = Arc::new(ExtentPool::with_min_slab_pages(WARDEN_EXTENT_SLAB_PAGES));
         let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence))?);
-        let mm = MmManager::new(
+        let mm = Arc::new(MmManager::new(
             tasks.table_set(),
             Arc::clone(&pool),
             Arc::clone(&platform),
             MmConfig::default(),
-        )?;
+        )?);
 
         let setup_thread = quiescence.register();
         let as_handle = mm.create_address_space(&setup_thread)?;
@@ -282,36 +518,242 @@ impl RunningSandbox {
             }
         }
 
-        let loaded =
-            match load_static_elf64(&mm, &setup_thread, as_handle, &boot.elf_bytes, &elf_spec) {
-                Ok(loaded) => loaded,
-                Err(err) => {
-                    teardown_task_and_mm(
-                        &tasks,
-                        &mm,
-                        Some(owner),
-                        0,
-                        thread_group,
-                        as_handle,
-                        &setup_thread,
-                    );
-                    drop(mm);
-                    return Err(WardenError::Elf(err));
-                }
-            };
+        let loaded = match load_static_elf64(
+            mm.as_ref(),
+            &setup_thread,
+            as_handle,
+            &boot.elf_bytes,
+            &elf_spec,
+        ) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                teardown_task_and_mm(
+                    &tasks,
+                    mm.as_ref(),
+                    Some(owner),
+                    0,
+                    thread_group,
+                    as_handle,
+                    &[],
+                    &[],
+                    &setup_thread,
+                );
+                drop(mm);
+                return Err(WardenError::Elf(err));
+            }
+        };
 
         loaded.install_into_task(&tasks, &mut owner);
 
+        Self::spawn_runner(
+            platform,
+            quiescence,
+            pool,
+            tasks,
+            mm,
+            setup_thread,
+            as_handle,
+            1,
+            thread_group,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            SnapshotLineage::default(),
+            ClockRebase::new(),
+            None,
+            Vec::new(),
+        )
+    }
+
+    /// Lazily restore a sandbox from `manifest_id` in `store` (e.g. `LocalDirStore`,
+    /// `FamilyArenaStore`, or `PagerClientBlobStore` over `rvisor-ring`) onto `platform`
+    /// and immediately resume its live guest task in `run_task_loop`.
+    ///
+    /// Guest pages remain demand-paged through `SnapshotExtentBacking` (or preloaded
+    /// via `BlobProfile` warm cache) and every lazy backing `FileContent` is destroyed
+    /// on teardown so `live_frames_after_teardown == 0`.
+    pub fn restore_with_platform<P: Platform + 'static>(
+        platform: Arc<P>,
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        options: RestoreOptions,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        let _ = ensure_host_initialized();
+
+        let quiescence = QuiescenceDomain::new();
+        let pool = Arc::new(ExtentPool::with_min_slab_pages(WARDEN_EXTENT_SLAB_PAGES));
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence))?);
+        let mm = Arc::new(MmManager::new(
+            tasks.table_set(),
+            Arc::clone(&pool),
+            Arc::clone(&platform),
+            MmConfig::default(),
+        )?);
+        let clock_rebase = ClockRebase::new();
+        let schema_registry = SchemaRegistry::new();
+
+        let setup_thread = quiescence.register();
+        let mut restore_deferred = DeferredList::new();
+        let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+        let mut restore_input = RestoreInput {
+            schema_registry: &schema_registry,
+            clock_rebase: &clock_rebase,
+            tasks: Some(&tasks),
+            mm: Some(mm.as_ref()),
+            thread: Some(&setup_thread),
+            deferred: Some(&mut restore_deferred),
+            tables: &mut empty_tables,
+            resource_rebuilders: &[],
+            identity_hook: None,
+            clone_hooks: &[],
+        };
+
+        let restored =
+            SnapshotEngine::restore_snapshot(store, manifest_id, options, &mut restore_input)?;
+        tasks.drain_deferred_list(&mut restore_deferred, &setup_thread, |_| {});
+
+        let Some(&(as_oid, as_handle)) = restored.restored_spaces.first() else {
+            destroy_file_contents(
+                mm.as_ref(),
+                &restored.lazy_backing_files,
+                &restored.restored_files,
+                &setup_thread,
+            );
+            drop(mm);
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "snapshot manifest contains no restored address spaces".into(),
+            )));
+        };
+
+        let Some(task_state) = restored.manifest.live_tasks.first().cloned() else {
+            let _ = mm.destroy_address_space(&setup_thread, as_handle);
+            destroy_file_contents(
+                mm.as_ref(),
+                &restored.lazy_backing_files,
+                &restored.restored_files,
+                &setup_thread,
+            );
+            drop(mm);
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "snapshot manifest contains no captured live task contexts".into(),
+            )));
+        };
+
+        let SpawnedTask {
+            task: _,
+            thread_group,
+            mut owner,
+            tid: _,
+            tgid: _,
+        } = match tasks.spawn_init_process(
+            &setup_thread,
+            TaskHandleSet {
+                address_space: as_handle,
+                ..TaskHandleSet::default()
+            },
+        ) {
+            Ok(spawned) => spawned,
+            Err(err) => {
+                let _ = mm.destroy_address_space(&setup_thread, as_handle);
+                destroy_file_contents(
+                    mm.as_ref(),
+                    &restored.lazy_backing_files,
+                    &restored.restored_files,
+                    &setup_thread,
+                );
+                drop(mm);
+                return Err(WardenError::Host(err));
+            }
+        };
+
+        // Install the exact captured GPRs, FP/FXSAVE state, RestartRecord, and
+        // signal/TLS private fields onto the restored live task before first entry.
+        *tasks.general_regs_mut(&mut owner) = task_state.general_regs;
+        *tasks.fp_state_mut(&mut owner) = task_state.fp_state;
+        *tasks.restart_record_mut(&mut owner) = task_state.restart_record;
+        {
+            let dst = tasks.private_state_mut(&mut owner);
+            dst.clear_child_tid = task_state.private_state.clear_child_tid;
+            dst.set_child_tid = task_state.private_state.set_child_tid;
+            dst.robust_list_head = task_state.private_state.robust_list_head;
+            dst.robust_list_len = task_state.private_state.robust_list_len;
+            dst.sigaltstack_sp = task_state.private_state.sigaltstack_sp;
+            dst.sigaltstack_size = task_state.private_state.sigaltstack_size;
+            dst.saved_sigmask = task_state.private_state.saved_sigmask;
+            dst.sigaltstack_flags = task_state.private_state.sigaltstack_flags;
+            dst.has_saved_sigmask = task_state.private_state.has_saved_sigmask;
+        }
+        // Keep `task_private.blocked_mask` and `task_atomics.blocked_mask` in sync
+        // and strip uncatchable `SIGKILL`/`SIGSTOP` bits.
+        tasks.set_blocked_mask(
+            &mut owner,
+            rvisor_kernel_abi::signal::SigSet(task_state.private_state.blocked_mask),
+        );
+
+        let info = LiveRestoreInfo {
+            manifest_id: restored.manifest_id,
+            manifest: restored.manifest,
+            effective_job_id: restored.effective_job_id,
+            sandbox_epoch: restored.sandbox_epoch,
+            clock_offsets: restored.clock_offsets,
+            reseeded_rng_seed: restored.reseeded_rng_seed,
+            preload_report: restored.preload_report,
+        };
+        let as_raw_id = as_oid & OBJECT_ID_RAW_MASK;
+
+        let sandbox = Self::spawn_runner(
+            platform,
+            quiescence,
+            pool,
+            tasks,
+            mm,
+            setup_thread,
+            as_handle,
+            as_raw_id,
+            thread_group,
+            owner,
+            restored.lazy_backing_files,
+            restored.restored_files,
+            restored.lineage,
+            clock_rebase,
+            restored.profile_recorder,
+            restored.backings,
+        )?;
+
+        Ok((sandbox, info))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_runner<P: Platform + 'static>(
+        platform: Arc<P>,
+        quiescence: Arc<QuiescenceDomain>,
+        pool: Arc<ExtentPool>,
+        tasks: Arc<TaskTables>,
+        mm: Arc<MmManager<P>>,
+        setup_thread: RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        as_raw_id: u64,
+        thread_group: Handle<ThreadGroup>,
+        owner: PrivateOwner<Task>,
+        lazy_backing_files: Vec<Handle<FileContent>>,
+        restored_files: Vec<(u64, Handle<FileContent>)>,
+        lineage: SnapshotLineage,
+        clock_rebase: ClockRebase,
+        profile_recorder: Option<Arc<rvisor_warden_snapshot::BlobProfileRecorder>>,
+        backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
+    ) -> Result<Self, WardenError> {
         let pspace = match mm.platform_space(as_handle) {
             Ok(ps) => ps,
             Err(err) => {
                 teardown_task_and_mm(
                     &tasks,
-                    &mm,
+                    mm.as_ref(),
                     Some(owner),
                     0,
                     thread_group,
                     as_handle,
+                    &lazy_backing_files,
+                    &restored_files,
                     &setup_thread,
                 );
                 drop(mm);
@@ -320,79 +762,98 @@ impl RunningSandbox {
         };
 
         // Release the setup thread's quiescence registration before spawning the runner
-        // so the setup thread never pins reclamation epochs.
+        // so the setup thread never pins reclamation epochs or STW safe points.
         drop(setup_thread);
 
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<TaskControl, WardenError>>(1);
+        let vcpu_id = next_vcpu_id();
+        let exited = Arc::new(AtomicBool::new(false));
+        let teardown_gate = Arc::new(RwLock::new(true));
+        let (vcpu_init_tx, vcpu_init_rx) = mpsc::sync_channel::<
+            Result<(VcpuId, TaskControl), rvisor_kernel_core::PlatformError>,
+        >(1);
         let (done_tx, done_rx) = mpsc::channel();
 
+        let runner_platform = Arc::clone(&platform);
         let runner_quiescence = Arc::clone(&quiescence);
+        let runner_tasks = Arc::clone(&tasks);
+        let runner_exited = Arc::clone(&exited);
+        let runner_gate = Arc::clone(&teardown_gate);
+        let runner_mm_weak = Arc::downgrade(&mm);
+
+        // RAII guard ensuring that if `thread::Builder::spawn` fails before the closure
+        // executes, all kernel objects (Task, ThreadGroup, AddressSpace, lazy FileContents,
+        // and MmManager) are cleanly torn down on drop.
+        let mut spawn_guard = PreSpawnCleanupGuard {
+            inner: Some(PreSpawnState {
+                quiescence: Arc::clone(&quiescence),
+                tasks: Arc::clone(&tasks),
+                mm,
+                owner,
+                thread_group,
+                as_handle,
+                lazy_backing_files,
+                restored_files,
+            }),
+        };
+
+        // `PtracePlatform` pins each `VcpuId` to the OS thread that called `new_vcpu`
+        // (`caps().vcpu_thread_movable == false`), so create, run, and destroy the
+        // vCPU all on the dedicated `warden-vcpu-0` runner thread.
         let runner_thread =
             match thread::Builder::new()
                 .name("warden-vcpu-0".into())
                 .spawn(move || {
+                    let PreSpawnState {
+                        quiescence: _,
+                        tasks: _,
+                        mm,
+                        owner,
+                        thread_group,
+                        as_handle,
+                        lazy_backing_files,
+                        restored_files,
+                    } = spawn_guard.take();
                     let mut thread = runner_quiescence.register();
-                    // Create and destroy the vCPU on the exact OS thread that executes
-                    // `run_task_loop`, satisfying platforms with `vcpu_thread_movable == false`
-                    // (such as x86-64 `PtracePlatform`) as well as movable platforms.
-                    let vcpu_id = next_vcpu_id();
-                    let vcpu = match platform.new_vcpu(&VcpuConfig {
+                    let vcpu = match runner_platform.new_vcpu(&VcpuConfig {
                         id: vcpu_id,
                         cpu_features: Default::default(),
                     }) {
                         Ok(v) => v,
                         Err(err) => {
+                            runner_exited.store(true, Ordering::Release);
                             teardown_task_and_mm(
-                                &tasks,
-                                &mm,
+                                &runner_tasks,
+                                mm.as_ref(),
                                 Some(owner),
                                 0,
                                 thread_group,
                                 as_handle,
+                                &lazy_backing_files,
+                                &restored_files,
                                 &thread,
                             );
                             drop(mm);
-                            drop(tasks);
+                            drop(runner_tasks);
                             drop(thread);
                             drop(pool);
-                            drop(platform);
-                            let _ = init_tx.send(Err(WardenError::Platform(err)));
+                            drop(runner_platform);
+                            let _ = vcpu_init_tx.send(Err(err));
                             return;
                         }
                     };
 
-                    let control = TaskControl::new(
-                        Arc::clone(&platform) as Arc<dyn Platform>,
-                        Arc::clone(&tasks),
+                    let runner_control = TaskControl::new(
+                        Arc::clone(&runner_platform) as Arc<dyn Platform>,
+                        Arc::clone(&runner_tasks),
                         thread_group,
                         vcpu,
                     );
-                    let runner_control = control.clone();
-                    let vcpu_guard = VcpuCleanupGuard::new(Arc::clone(&platform), vcpu);
-                    if init_tx.send(Ok(control)).is_err() {
-                        drop(vcpu_guard);
-                        teardown_task_and_mm(
-                            &tasks,
-                            &mm,
-                            Some(owner),
-                            0,
-                            thread_group,
-                            as_handle,
-                            &thread,
-                        );
-                        drop(runner_control);
-                        drop(mm);
-                        drop(tasks);
-                        drop(thread);
-                        drop(pool);
-                        drop(platform);
-                        return;
-                    }
-
+                    let _ = vcpu_init_tx.send(Ok((vcpu, runner_control.clone())));
+                    let vcpu_guard = VcpuCleanupGuard::new(Arc::clone(&runner_platform), vcpu);
                     let run_res = run_task_loop(
-                        platform.as_ref(),
-                        &mm,
-                        &tasks,
+                        runner_platform.as_ref(),
+                        mm.as_ref(),
+                        &runner_tasks,
                         vcpu,
                         pspace,
                         owner,
@@ -405,25 +866,34 @@ impl RunningSandbox {
                     let (result, stats) = match run_res {
                         Ok(outcome) => {
                             runner_control.notify_exited(outcome.exit);
-                            teardown_task_and_mm(
-                                &tasks,
-                                &mm,
-                                Some(outcome.owner),
+                            runner_tasks.exit_task(
+                                outcome.owner,
                                 outcome.exit.code_or_signal(),
+                                &thread,
+                            );
+                            runner_exited.store(true, Ordering::Release);
+                            close_teardown_gate(&runner_gate, &mut thread);
+                            teardown_mm_and_files(
+                                &runner_tasks,
+                                mm.as_ref(),
                                 thread_group,
                                 as_handle,
+                                &lazy_backing_files,
+                                &restored_files,
                                 &thread,
                             );
                             (Ok(outcome.exit), Some(outcome.stats))
                         }
                         Err(err) => {
-                            teardown_task_and_mm(
-                                &tasks,
-                                &mm,
-                                None,
-                                -1,
+                            runner_exited.store(true, Ordering::Release);
+                            close_teardown_gate(&runner_gate, &mut thread);
+                            teardown_mm_and_files(
+                                &runner_tasks,
+                                mm.as_ref(),
                                 thread_group,
                                 as_handle,
+                                &lazy_backing_files,
+                                &restored_files,
                                 &thread,
                             );
                             (Err(err), None)
@@ -431,13 +901,15 @@ impl RunningSandbox {
                     };
 
                     // Drop `MmManager` explicitly before sampling `pool.live_frames()` so the
-                    // shared trampoline extent is released as well.
+                    // shared trampoline extent is released as well. Because `teardown_gate` is
+                    // now closed and `LiveSnapshotState` only holds a `Weak<MmManager>`, the
+                    // runner holds the sole strong reference here.
                     drop(mm);
                     let live_frames_after_teardown = pool.live_frames();
-                    drop(tasks);
+                    drop(runner_tasks);
                     drop(thread);
                     drop(pool);
-                    drop(platform);
+                    drop(runner_platform);
 
                     let _ = done_tx.send(SandboxCompletion {
                         result,
@@ -447,33 +919,86 @@ impl RunningSandbox {
                 }) {
                 Ok(handle) => handle,
                 Err(err) => {
-                    // Runner thread failed to spawn: note `platform`/`mm`/`tasks`/`owner` were
-                    // moved into the closure and dropped by `spawn` failure; no leaked threads.
                     return Err(WardenError::ThreadSpawn(err));
                 }
             };
 
-        let control = match init_rx.recv() {
-            Ok(Ok(ctrl)) => ctrl,
+        let (vcpu, control) = match vcpu_init_rx.recv() {
+            Ok(Ok(pair)) => pair,
             Ok(Err(err)) => {
                 let _ = runner_thread.join();
-                return Err(err);
+                return Err(WardenError::Platform(err));
             }
             Err(_) => {
                 let _ = runner_thread.join();
                 return Err(WardenError::Internal(
-                    "warden-vcpu-0 terminated during vCPU initialization".into(),
+                    "warden runner thread terminated before creating vCPU".into(),
                 ));
             }
         };
 
+        let live_snapshot: Arc<dyn LiveSnapshotOps> = Arc::new(LiveSnapshotState {
+            platform,
+            tasks,
+            quiescence: Arc::clone(&quiescence),
+            mm: runner_mm_weak,
+            as_handle,
+            as_raw_id,
+            vcpu,
+            stw: StopTheWorldCoordinator::new(),
+            exited,
+            teardown_gate,
+            lineage: Mutex::new(lineage),
+            clock_rebase,
+            profile_recorder,
+            backings,
+        });
         Ok(Self {
             quiescence,
             control,
             done_rx: Some(done_rx),
             runner_thread: Some(runner_thread),
             completed: false,
+            live_snapshot,
         })
+    }
+
+    /// Take a live stop-the-world snapshot (`Full` or `Delta`) of this running sandbox
+    /// and commit it into `store` (e.g. `LocalDirStore`, `FamilyArenaStore`, or
+    /// `PagerClientBlobStore`).
+    ///
+    /// The guest pauses briefly during STW to capture GPRs, FP/FXSAVE state, restart
+    /// record, and write-protected extent holds, then resumes immediately while extent
+    /// hashing, false-dirt filtering, tree updates, and blob uploads run outside STW.
+    pub fn snapshot_live(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+    ) -> Result<CommittedSnapshot, WardenError> {
+        self.live_snapshot.snapshot_live(store, options)
+    }
+
+    /// Aggregate lazy demand-paging / warm-cache statistics across every restored
+    /// `SnapshotExtentBacking` attached to this sandbox (zeroes for cold boots).
+    pub fn backing_stats(&self) -> BackingStatsSnapshot {
+        self.live_snapshot.backing_stats()
+    }
+
+    /// Finalize and return the [`BlobProfile`] recorded during this restored sandbox's
+    /// execution (returns `None` unless `RestoreOptions::record_profile_key` was set).
+    pub fn finish_blob_profile(&self) -> Option<BlobProfile> {
+        self.live_snapshot.finish_blob_profile()
+    }
+
+    /// Current `TaskTables::sandbox_epoch()` of this sandbox.
+    pub fn sandbox_epoch(&self) -> u64 {
+        self.live_snapshot.sandbox_epoch()
+    }
+
+    /// Snapshot lineage currently tracked by this sandbox (family ID, last manifest,
+    /// last extent-tree root, and clean-page baseline).
+    pub fn lineage(&self) -> SnapshotLineage {
+        self.live_snapshot.lineage()
     }
 
     /// Queue a signal to the guest thread group and kick the running vCPU.
@@ -560,22 +1085,112 @@ impl Drop for RunningSandbox {
     }
 }
 
+/// Transition `teardown_gate` to `false` while marked offline for quiescence so
+/// an in-progress STW snapshot completes immediately without deadlock and releases
+/// its strong `Arc<MmManager>` before teardown destroys `AddressSpace` and `mm`.
+fn close_teardown_gate(gate: &RwLock<bool>, thread: &mut RegisteredThread) {
+    thread.while_offline(|| {
+        let mut w = gate.write().unwrap_or_else(|e| e.into_inner());
+        *w = false;
+    });
+}
+
+fn destroy_file_contents<P: Platform>(
+    mm: &MmManager<P>,
+    lazy_backing_files: &[Handle<FileContent>],
+    restored_files: &[(u64, Handle<FileContent>)],
+    thread: &RegisteredThread,
+) {
+    for &fc in lazy_backing_files {
+        let _ = mm.destroy_file_content(thread, fc);
+    }
+    for &(_, fc) in restored_files {
+        let _ = mm.destroy_file_content(thread, fc);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn teardown_task_and_mm<P: Platform>(
     tasks: &TaskTables,
     mm: &MmManager<P>,
-    owner: Option<rvisor_kernel_table::PrivateOwner<rvisor_kernel_core::kind::Task>>,
+    owner: Option<PrivateOwner<Task>>,
     exit_code: i32,
-    thread_group: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::ThreadGroup>,
-    as_handle: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::AddressSpace>,
-    thread: &rvisor_kernel_table::RegisteredThread,
+    thread_group: Handle<ThreadGroup>,
+    as_handle: Handle<AddressSpace>,
+    lazy_backing_files: &[Handle<FileContent>],
+    restored_files: &[(u64, Handle<FileContent>)],
+    thread: &RegisteredThread,
 ) {
     if let Some(owner) = owner {
         tasks.exit_task(owner, exit_code, thread);
     }
+    teardown_mm_and_files(
+        tasks,
+        mm,
+        thread_group,
+        as_handle,
+        lazy_backing_files,
+        restored_files,
+        thread,
+    );
+}
+
+fn teardown_mm_and_files<P: Platform>(
+    tasks: &TaskTables,
+    mm: &MmManager<P>,
+    thread_group: Handle<ThreadGroup>,
+    as_handle: Handle<AddressSpace>,
+    lazy_backing_files: &[Handle<FileContent>],
+    restored_files: &[(u64, Handle<FileContent>)],
+    thread: &RegisteredThread,
+) {
     let mut deferred = DeferredList::new();
     let _ = tasks.reap_thread_group(thread_group, thread, &mut deferred);
     tasks.drain_deferred_list(&mut deferred, thread, |_| {});
     let _ = mm.destroy_address_space(thread, as_handle);
+    destroy_file_contents(mm, lazy_backing_files, restored_files, thread);
+}
+
+struct PreSpawnState<P: Platform> {
+    quiescence: Arc<QuiescenceDomain>,
+    tasks: Arc<TaskTables>,
+    mm: Arc<MmManager<P>>,
+    owner: PrivateOwner<Task>,
+    thread_group: Handle<ThreadGroup>,
+    as_handle: Handle<AddressSpace>,
+    lazy_backing_files: Vec<Handle<FileContent>>,
+    restored_files: Vec<(u64, Handle<FileContent>)>,
+}
+
+struct PreSpawnCleanupGuard<P: Platform> {
+    inner: Option<PreSpawnState<P>>,
+}
+
+impl<P: Platform> PreSpawnCleanupGuard<P> {
+    fn take(&mut self) -> PreSpawnState<P> {
+        self.inner.take().expect("PreSpawnCleanupGuard armed")
+    }
+}
+
+impl<P: Platform> Drop for PreSpawnCleanupGuard<P> {
+    fn drop(&mut self) {
+        if let Some(state) = self.inner.take() {
+            let thread = state.quiescence.register();
+            teardown_task_and_mm(
+                &state.tasks,
+                state.mm.as_ref(),
+                Some(state.owner),
+                -1,
+                state.thread_group,
+                state.as_handle,
+                &state.lazy_backing_files,
+                &state.restored_files,
+                &thread,
+            );
+            drop(state.mm);
+            drop(thread);
+        }
+    }
 }
 
 struct VcpuCleanupGuard<P: Platform> {
