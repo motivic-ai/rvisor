@@ -5,8 +5,9 @@
 //!
 //! A raw guest loop stores one byte per page over a fresh anonymous `mmap`; every
 //! `Exit::Fault` goes to `handle_fault`. Rows report touch µs/page, the share of it
-//! spent inside `handle_fault`, traps per run, and (sparse pass, systrap only) the
-//! host memory committed for 64 touched pages spread over 16 MiB.
+//! spent inside `handle_fault`, traps per run, and (sparse pass) the host memory
+//! committed for 64 touched pages spread over 16 MiB, before and after one Full
+//! snapshot capture (`SnapshotEngine::capture_snapshot` into a `MemoryStore`).
 //!
 //! Run with:
 //! `cargo bench -p rvisor-kernel-mm --bench fault_path`
@@ -14,10 +15,13 @@
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live {
+    use std::collections::HashMap;
     use std::fs;
+    use std::os::unix::fs::MetadataExt;
     use std::sync::Arc;
     use std::time::Instant;
 
+    use rvisor_blob::{BlobStore, MemoryStore};
     use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE};
     use rvisor_kernel_arch::Arch;
     use rvisor_kernel_arch::x86_64::X86_64;
@@ -30,6 +34,9 @@ mod live {
         BackingRegistry, KvmPlatform, LinuxHost, PtracePlatform, SeccompTrapPlatform,
     };
     use rvisor_kernel_table::{QuiescenceDomain, TableSet};
+    use rvisor_kernel_task::{StopTheWorldCoordinator, TaskTables};
+    use rvisor_protocol::{HostArch, JobId};
+    use rvisor_warden_snapshot::{CaptureInput, CaptureOptions, SnapshotEngine, SnapshotLineage};
 
     const PAGE: u64 = PAGE_SIZE as u64;
     const CODE_VA: u64 = 0x0000_0000_4000_0000;
@@ -55,6 +62,17 @@ mod live {
         stub_rss_kib: Option<u64>,
         warden_shmem_kib: i64,
         live_frames: usize,
+        capture: Option<CaptureSample>,
+    }
+
+    struct CaptureSample {
+        capture_us: u64,
+        scanned: u64,
+        zero_folded: u64,
+        zero_discarded: u64,
+        memfd_before_kib: u64,
+        memfd_after_kib: u64,
+        shmem_delta_kib: i64,
     }
 
     fn proc_kib(path: &str, key: &str) -> Option<u64> {
@@ -63,11 +81,75 @@ mod live {
         line[key.len()..].split_whitespace().next()?.parse().ok()
     }
 
+    /// Host memory committed (`st_blocks`) across this process's memfds, one count per inode.
+    fn memfd_committed_kib() -> u64 {
+        let mut inodes = HashMap::new();
+        for entry in fs::read_dir("/proc/self/fd")
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            let is_memfd =
+                fs::read_link(&path).is_ok_and(|t| t.to_string_lossy().starts_with("/memfd:"));
+            if let Some(m) = is_memfd.then(|| fs::metadata(&path).ok()).flatten() {
+                inodes.insert((m.dev(), m.ino()), m.blocks() / 2);
+            }
+        }
+        inodes.values().sum()
+    }
+
+    fn capture_full<P: Platform>(
+        mm: &MmManager<P>,
+        as_h: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::AddressSpace>,
+        discard_zero_pages: bool,
+    ) -> Result<CaptureSample, String> {
+        let tasks = TaskTables::new(Arc::clone(mm.quiescence())).map_err(|e| format!("{e:?}"))?;
+        let stw = StopTheWorldCoordinator::new();
+        let input = CaptureInput {
+            tasks: &tasks,
+            stw: &stw,
+            quiescence: mm.quiescence(),
+            clock_rebase: None,
+            mm: Some(mm),
+            address_spaces: &[(1, as_h)],
+            file_contents: &[],
+            tables: &[],
+            secrets_provider: None,
+        };
+        let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+        let mut options = CaptureOptions::durable_full(JobId::new(1, 1), HostArch::X86_64);
+        options.discard_zero_pages = discard_zero_pages;
+        let memfd_before_kib = memfd_committed_kib();
+        let shmem_before = proc_kib("/proc/self/status", "RssShmem:").unwrap_or(0) as i64;
+        let t = Instant::now();
+        let snap = SnapshotEngine::capture_snapshot(
+            &input,
+            &store,
+            options,
+            &mut SnapshotLineage::new(),
+            |_| {},
+        )
+        .map_err(|e| format!("capture: {e:?}"))?;
+        let capture_us = t.elapsed().as_micros() as u64;
+        let shmem_after = proc_kib("/proc/self/status", "RssShmem:").unwrap_or(0) as i64;
+        Ok(CaptureSample {
+            capture_us,
+            scanned: snap.stats.dirty_pages_scanned,
+            zero_folded: snap.stats.zero_pages_folded,
+            zero_discarded: snap.stats.zero_pages_discarded,
+            memfd_before_kib,
+            memfd_after_kib: memfd_committed_kib(),
+            shmem_delta_kib: shmem_after - shmem_before,
+        })
+    }
+
     fn run_once<P: Platform>(
         platform: &Arc<P>,
         (fault_around, fault_around_max): (u32, u32),
         pages: u64,
         stride_pages: u64,
+        capture_discarding: Option<bool>,
         stub_pid: &dyn Fn(&P, rvisor_kernel_core::SpaceId) -> Option<i32>,
     ) -> Result<Sample, String> {
         let pool = Arc::new(ExtentPool::with_min_slab_pages(SLAB_PAGES));
@@ -145,6 +227,9 @@ mod live {
             let shmem_after = proc_kib("/proc/self/status", "RssShmem:").unwrap_or(0) as i64;
             let _ = platform.destroy_vcpu(vcpu);
             run_res?;
+            let capture = capture_discarding
+                .map(|discard| capture_full(&mm, as_h, discard))
+                .transpose()?;
             Ok(Sample {
                 touch_ns,
                 mmap_ns,
@@ -153,6 +238,7 @@ mod live {
                 stub_rss_kib,
                 warden_shmem_kib: shmem_after - shmem_before,
                 live_frames: pool.live_frames(),
+                capture,
             })
         })();
         let _ = mm.destroy_address_space(&thread, as_h);
@@ -173,10 +259,10 @@ mod live {
     ) {
         // Interleave windows within each repetition so drift hits every row alike.
         let mut dense: Vec<Vec<Sample>> = windows.iter().map(|_| Vec::new()).collect();
-        let _ = run_once(platform, (1, 1), 64, 1, stub_pid);
+        let _ = run_once(platform, (1, 1), 64, 1, None, stub_pid);
         for _ in 0..reps {
             for (i, &w) in windows.iter().enumerate() {
-                match run_once(platform, w, DENSE_PAGES, 1, stub_pid) {
+                match run_once(platform, w, DENSE_PAGES, 1, None, stub_pid) {
                     Ok(s) => dense[i].push(s),
                     Err(e) => {
                         println!("{name:<11} fault_around={:>4}/{:<4} FAILED: {e}", w.0, w.1);
@@ -211,24 +297,53 @@ mod live {
                 s[0].faults,
             );
         }
-        for &w in windows {
-            match run_once(platform, w, SPARSE_PAGES, SPARSE_STRIDE, stub_pid) {
-                Ok(s) => println!(
-                    "{name:<11} fault_around={:>4}/{:<4} sparse {} touched / {SPARSE_PAGES} pages: faults={} backed_frames={} stub_rss={} KiB warden_rss_shmem_delta={} KiB",
-                    w.0,
-                    w.1,
-                    SPARSE_PAGES / SPARSE_STRIDE,
-                    s.faults,
-                    s.live_frames,
-                    s.stub_rss_kib
-                        .map_or_else(|| "n/a".to_owned(), |k| k.to_string()),
-                    s.warden_shmem_kib,
-                ),
-                Err(e) => println!(
-                    "{name:<11} fault_around={:>4}/{:<4} sparse FAILED: {e}",
-                    w.0, w.1
-                ),
+        for discard in [false, true] {
+            for &w in windows {
+                match run_once(
+                    platform,
+                    w,
+                    SPARSE_PAGES,
+                    SPARSE_STRIDE,
+                    Some(discard),
+                    stub_pid,
+                ) {
+                    Ok(s) => print_sparse(name, w, discard, &s),
+                    Err(e) => println!(
+                        "{name:<11} fault_around={:>4}/{:<4} sparse FAILED: {e}",
+                        w.0, w.1
+                    ),
+                }
             }
+        }
+    }
+
+    fn print_sparse(name: &str, w: (u32, u32), discard: bool, s: &Sample) {
+        if !discard {
+            println!(
+                "{name:<11} fault_around={:>4}/{:<4} sparse {} touched / {SPARSE_PAGES} pages: faults={} backed_frames={} stub_rss={} KiB warden_rss_shmem_delta={} KiB",
+                w.0,
+                w.1,
+                SPARSE_PAGES / SPARSE_STRIDE,
+                s.faults,
+                s.live_frames,
+                s.stub_rss_kib
+                    .map_or_else(|| "n/a".to_owned(), |k| k.to_string()),
+                s.warden_shmem_kib,
+            );
+        }
+        if let Some(c) = &s.capture {
+            println!(
+                "{name:<11} fault_around={:>4}/{:<4} sparse Full capture discard_zero_pages={discard:<5}: {:>6} us dirty_pages_scanned={} zero_pages_folded={} zero_pages_discarded={} memfd_committed={} -> {} KiB warden_rss_shmem_delta={} KiB",
+                w.0,
+                w.1,
+                c.capture_us,
+                c.scanned,
+                c.zero_folded,
+                c.zero_discarded,
+                c.memfd_before_kib,
+                c.memfd_after_kib,
+                c.shmem_delta_kib,
+            );
         }
     }
 
