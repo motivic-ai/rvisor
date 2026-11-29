@@ -1171,6 +1171,7 @@ fn card_info_real_layout_lists_only_assigned_gpus_renumbered() {
     let visible = NvIoctlCardInfo {
         gpu_id: rig.proxy.assigned_gpus()[0].virtual_gpu_id,
         minor_number: 0,
+        interrupt_line: 0,
         dev_name: [0; 10],
         ..host_card(3)
     };
@@ -1184,7 +1185,21 @@ fn card_info_real_layout_lists_only_assigned_gpus_renumbered() {
     rig.respond(|_, _| -5);
     assert_eq!(call(), (Ok(-5), vec![0xAB; len]));
 
+    // Any other length, the legacy flat 1024 B table included, is refused before the driver.
     let before = rig.dispatched();
-    assert!(rig.ioctl(&rig.ctl, req, len - 8).is_err());
+    let raw = u64::from(c::NV_ESC_CARD_INFO);
+    for (r, n) in [
+        (nv_iowr(c::NV_ESC_CARD_INFO, 1024), 1024),
+        (nv_iowr(c::NV_ESC_CARD_INFO, len - 8), len - 8),
+        (nv_iowr(c::NV_ESC_CARD_INFO, len + 72), len + 72),
+        (raw, 1024),
+    ] {
+        rig.put(A, &vec![0xAB; n]);
+        assert!(matches!(
+            rig.ioctl(&rig.ctl, r, n),
+            Err(PassthroughError::ValidationFailed(_) | PassthroughError::ParamTooLarge { .. })
+        ));
+        assert_eq!(rig.get(A, n), vec![0xAB; n]);
+    }
     assert_eq!(rig.dispatched(), before);
 }

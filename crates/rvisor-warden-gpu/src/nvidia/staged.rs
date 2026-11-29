@@ -144,8 +144,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 let IoctlKind::Custom(kind) = spec.kind else {
                     return None;
                 };
-                // A legacy flat card table (any other length) keeps its path.
-                let card_info = nr == c::NV_ESC_CARD_INFO && len == CARD_INFO_LEN;
+                // Any other card table length is refused, never decoded in the flat layout.
+                let card_info = nr == c::NV_ESC_CARD_INFO;
                 if !card_info
                     && !matches!(
                         kind,
@@ -446,7 +446,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 
     /// Real-layout `NV_ESC_CARD_INFO`. gVisor passes the table through
     /// (`frontendIoctlBytes`); here the guest gets only its assigned GPUs, in slot, minor
-    /// and GPU id renumbered `0..N`, with the driver's PCI and BAR fields for each.
+    /// and GPU id renumbered `0..N`, with the driver's PCI and BAR fields for each and the
+    /// host interrupt line zeroed.
     fn card_info<M: GuestMemory>(
         &self,
         fd: &PassthroughFd,
@@ -481,6 +482,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             let card = NvIoctlCardInfo {
                 gpu_id: gpu.virtual_gpu_id,
                 minor_number: gpu.virtual_index,
+                interrupt_line: 0,
                 dev_name: [0; 10],
                 ..*card
             };
