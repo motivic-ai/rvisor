@@ -331,6 +331,24 @@ fn gtest_json_and_stdout_parsers_handle_pass_fail_skip_crash_and_timeout() {
     let timed_out = parse_gtest_stdout("[ RUN      ] HangTest.Forever\n", true, Some(9));
     assert_eq!(timed_out.timed_out, 1);
     assert_eq!(timed_out.subtests[0].status, SubtestStatus::TimedOut);
+
+    // GoogleTest 1.18 end-of-run `[  SKIPPED ] N tests, listed below:` summary must not double-count.
+    let skipped_summary_stdout = "\
+[==========] Running 2 tests from 1 test suite.
+[ RUN      ] CapTest.One
+[  SKIPPED ] CapTest.One (0 ms)
+[ RUN      ] CapTest.Two
+[  SKIPPED ] CapTest.Two (0 ms)
+[==========] 2 tests from 1 test suite ran. (0 ms total)
+[  PASSED  ] 0 tests.
+[  SKIPPED ] 2 tests, listed below:
+[  SKIPPED ] CapTest.One
+[  SKIPPED ] CapTest.Two
+";
+    let skipped_parsed = parse_gtest_stdout(skipped_summary_stdout, false, None);
+    assert_eq!(skipped_parsed.total(), 2);
+    assert_eq!(skipped_parsed.skipped, 2);
+    assert_eq!(skipped_parsed.passed, 0);
 }
 
 #[test]

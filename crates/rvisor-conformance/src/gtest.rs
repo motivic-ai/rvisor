@@ -248,20 +248,31 @@ pub fn parse_gtest_stdout(stdout: &str, timed_out: bool, signal: Option<i32>) ->
                 message: None,
             });
         } else if let Some(rest) = line.strip_prefix("[  SKIPPED ] ") {
-            let (name, ms) = split_name_and_ms(rest);
-            current_running = None;
-            let msg = if failure_buf.is_empty() {
-                None
-            } else {
-                Some(truncate_msg(&failure_buf.join("\n"), 256))
-            };
-            failure_buf.clear();
-            subtests.push(SubtestResult {
-                full_name: name,
-                status: SubtestStatus::Skipped,
-                duration_ms: ms,
-                message: msg,
-            });
+            // Skip GoogleTest summary lines like "[  SKIPPED ] 6 tests, listed below:"
+            // and trailing listed names that already appeared when the test finished.
+            let trimmed = rest.trim();
+            if trimmed.contains(" test,")
+                || trimmed.contains(" tests,")
+                || trimmed.ends_with("listed below:")
+            {
+                continue;
+            }
+            let (name, ms) = split_name_and_ms(trimmed);
+            if current_running.as_deref() == Some(name.as_str()) || rest.contains(" ms)") {
+                current_running = None;
+                let msg = if failure_buf.is_empty() {
+                    None
+                } else {
+                    Some(truncate_msg(&failure_buf.join("\n"), 256))
+                };
+                failure_buf.clear();
+                subtests.push(SubtestResult {
+                    full_name: name,
+                    status: SubtestStatus::Skipped,
+                    duration_ms: ms,
+                    message: msg,
+                });
+            }
         } else if let Some(rest) = line.strip_prefix("[  FAILED  ] ") {
             // Skip GoogleTest summary lines like "[  FAILED  ] 1 test, listed below:"
             // and trailing listed names that already appeared when the test finished.
