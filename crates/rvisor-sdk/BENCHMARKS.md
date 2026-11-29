@@ -75,3 +75,94 @@ Keep **HTTP/1.1 keep-alive connection pooling as the default** (`ClientConfig::k
 - Bare-metal Linux (this run executed under WSL2 Linux 6.18.58 x86_64)
 - arm64 Linux / macOS hosts
 - Cross-host network latency or TLS handshakes (where keep-alive advantage is larger)
+
+
+---
+
+# HTTP/1.1 vs `RVRP` v2 for the sandbox lifecycle calls (Step 4)
+
+## Goal
+
+Pick the default transport for `Client::{create,get,list,terminate}_sandbox` once `rvisor-infra-api --rpc-listen` serves `RVRP` v2, and pick the `RVRP` client shape: a pool of blocking `SyncClientConn` sockets vs one multiplexed `ClientConn` (background `mio` I/O thread).
+
+## Command
+
+```sh
+cargo build --release --bin rvisor-infra-api && \
+  for i in 1 2 3; do cargo run --release -p rvisor-sdk --example bench_rpc; done
+```
+
+`crates/rvisor-sdk/examples/bench_rpc.rs` starts the release `rvisor-infra-api` next to it and runs, back-to-back in one process against that one server, `20,000` `GetSandbox` calls and `800` `CreateSandbox` calls per arm at 1 and 16 threads (after a 50-call warm-up per thread so every pooled connection already exists):
+
+- `http`: `Client` with only the `http://` URL (keep-alive pool).
+- `rvrp`: `Client` with the `rvrp://` URL — the SDK default (pool of up to 16 `SyncClientConn`).
+- `rvrp-mux`: the generated `EdgeServiceClient` over one raw `ClientConn` (the shape the SDK uses for `rvrps://`, `PING`, `StreamExec`), `GetSandbox` only.
+
+## Environment
+
+- **Machine:** x86-64 Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2 VM), AMD Ryzen 9 9950X3D (16 cores / 32 threads), ~78 GiB RAM. **Heavily shared host:** other agents' builds and tests ran throughout. The 1-minute load average was `90`–`111` on 32 threads (printed in each run header), about three runnable tasks per hardware thread.
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` for the server and the client.
+- **Commit:** `28885fa` on branch `devex-sdk-rvrp` (PR #287, squashed when merged): `origin/main` `d4f58dd` plus that pull request. The server is the `rvisor-rpc` runtime after PR #231. A set of numbers taken before #231 stood here earlier and has been replaced, since that server is no longer on `main`.
+- **Server:** one `target/release/rvisor-infra-api --listen 127.0.0.1:0 --rpc-listen 127.0.0.1:0 --state-dir <fresh temp dir> --api-key <key>` per run, shared by every arm. No scheduler or worker: `GetSandbox` is a log lookup, `CreateSandbox` (`wait_ready=false`) is a durable append to the state-dir log.
+
+## Results (3 runs back to back, min–max, req/s; ratio is per run, same server, same process)
+
+| Workload | `http` | `rvrp` (SDK default) | `rvrp-mux` | `rvrp` / `http` per run | `rvrp-mux` / `rvrp` per run | p50 `http` / `rvrp` (us) |
+|---|---:|---:|---:|---|---|---|
+| 1T `GetSandbox` | 6,676 – 12,443 | 5,699 – 20,421 | 6,109 – 9,267 | 0.85x, 1.64x, 1.16x | 1.38x, 0.45x, 0.66x | 44.4–126.9 / 29.1–104.5 |
+| 16T `GetSandbox` | 17,058 – 107,985 | 42,433 – 117,522 | 8,566 – 20,525 | 2.49x, 2.33x, 1.09x | 0.20x, 0.28x, 0.11x | 143.9–329.7 / 133.3–165.3 |
+| 1T `CreateSandbox` | 83 – 323 | 35 – 264 | – | 0.42x, 1.40x, 0.82x | – | 2238–4942 / 3161–7158 |
+| 16T `CreateSandbox` | 100 – 363 | 119 – 432 | – | 1.25x, 1.19x, 0.73x | – | 21119–86918 / 17440–82781 |
+
+### Raw output
+
+```text
+=== RUN 1 (load average: 90.22, 36.53, 21.96) ===
+iters=20000 threads=16 server=rvisor-infra-api (state-dir backend, api key)
+1T GetSandbox          | http      |      6676 req/s | mean   149.6 us | p50    44.4 us | p95   109.6 us | p99  4720.4 us
+1T GetSandbox          | rvrp      |      5699 req/s | mean   175.2 us | p50    29.1 us | p95    84.4 us | p99  4396.1 us
+1T GetSandbox          | rvrp-mux  |      7861 req/s | mean   127.0 us | p50    42.5 us | p95    96.2 us | p99  3321.0 us
+16T GetSandbox         | http      |     17058 req/s | mean   768.4 us | p50   279.7 us | p95  3667.1 us | p99 10575.4 us
+16T GetSandbox         | rvrp      |     42433 req/s | mean   349.7 us | p50   165.3 us | p95   767.8 us | p99  4940.7 us
+16T GetSandbox         | rvrp-mux  |      8566 req/s | mean  1742.4 us | p50   320.8 us | p95  8219.0 us | p99 19988.6 us
+1T CreateSandbox       | http      |        83 req/s | mean 11994.6 us | p50  4941.5 us | p95 35050.6 us | p99 152960.4 us
+1T CreateSandbox       | rvrp      |        35 req/s | mean 28658.2 us | p50  7157.6 us | p95 121283.5 us | p99 318352.6 us
+16T CreateSandbox      | http      |       100 req/s | mean 151463.5 us | p50 65991.2 us | p95 751026.6 us | p99 2010111.1 us
+16T CreateSandbox      | rvrp      |       125 req/s | mean 121222.6 us | p50 69269.1 us | p95 510622.2 us | p99 801295.7 us
+=== RUN 2 (load average: 111.04, 57.88, 30.85) ===
+iters=20000 threads=16 server=rvisor-infra-api (state-dir backend, api key)
+1T GetSandbox          | http      |     12443 req/s | mean    80.2 us | p50    46.9 us | p95   126.0 us | p99   359.0 us
+1T GetSandbox          | rvrp      |     20421 req/s | mean    48.8 us | p50    30.2 us | p95    54.0 us | p99   102.5 us
+1T GetSandbox          | rvrp-mux  |      9267 req/s | mean   107.8 us | p50    47.5 us | p95   107.2 us | p99  1560.1 us
+16T GetSandbox         | http      |     31572 req/s | mean   479.8 us | p50   329.7 us | p95   989.4 us | p99  4715.8 us
+16T GetSandbox         | rvrp      |     73707 req/s | mean   190.4 us | p50   136.2 us | p95   356.3 us | p99  1362.7 us
+16T GetSandbox         | rvrp-mux  |     20525 req/s | mean   766.8 us | p50   368.8 us | p95  3392.0 us | p99  7114.7 us
+1T CreateSandbox       | http      |        95 req/s | mean 10533.4 us | p50  3514.7 us | p95 24042.6 us | p99 61650.6 us
+1T CreateSandbox       | rvrp      |       133 req/s | mean  7510.0 us | p50  4142.0 us | p95 14690.7 us | p99 83923.5 us
+16T CreateSandbox      | http      |       363 req/s | mean 35133.8 us | p50 21118.8 us | p95 69938.8 us | p99 364016.3 us
+16T CreateSandbox      | rvrp      |       432 req/s | mean 28036.0 us | p50 17439.7 us | p95 41008.3 us | p99 381273.4 us
+=== RUN 3 (load average: 90.69, 58.80, 32.16) ===
+iters=20000 threads=16 server=rvisor-infra-api (state-dir backend, api key)
+1T GetSandbox          | http      |      7937 req/s | mean   125.8 us | p50   126.9 us | p95   172.4 us | p99   221.6 us
+1T GetSandbox          | rvrp      |      9202 req/s | mean   108.6 us | p50   104.5 us | p95   144.3 us | p99   180.0 us
+1T GetSandbox          | rvrp-mux  |      6109 req/s | mean   163.6 us | p50   153.8 us | p95   215.6 us | p99   262.1 us
+16T GetSandbox         | http      |    107985 req/s | mean   146.9 us | p50   143.9 us | p95   185.7 us | p99   230.4 us
+16T GetSandbox         | rvrp      |    117522 req/s | mean   134.6 us | p50   133.3 us | p95   162.4 us | p99   203.8 us
+16T GetSandbox         | rvrp-mux  |     13145 req/s | mean  1191.1 us | p50   272.3 us | p95  4827.5 us | p99  8613.5 us
+1T CreateSandbox       | http      |       323 req/s | mean  3095.7 us | p50  2237.6 us | p95  7517.5 us | p99  9684.3 us
+1T CreateSandbox       | rvrp      |       264 req/s | mean  3783.3 us | p50  3161.1 us | p95  8130.2 us | p99 11442.1 us
+16T CreateSandbox      | http      |       163 req/s | mean 92449.8 us | p50 86918.2 us | p95 188021.0 us | p99 246000.0 us
+16T CreateSandbox      | rvrp      |       119 req/s | mean 127506.9 us | p50 82781.0 us | p95 398060.3 us | p99 582471.2 us
+```
+
+## Decision
+
+1. **HTTP/1.1 vs `RVRP`: nothing is decided about speed.** At 16 threads `RVRP` won all three paired `GetSandbox` runs (`2.49x`, `2.33x`, `1.09x`), but each arm moved more between runs than the arms differ within a run (`http` `17,058`–`107,985`, `rvrp` `42,433`–`117,522`), and the ranges overlap. At 1 thread run 1 went to HTTP (`0.85x`). `RVRP` stays the default for the lifecycle calls whenever an RPC URL is configured, as an interim choice: it rests on the roadmap's choice of one binary edge protocol for Rust and Python, and these numbers do not show it to be slower. HTTP/1.1 stays for every other endpoint and for servers without `RVRP`. A run on a quiet machine settles the speed question.
+2. **At 16 threads, plaintext unary calls are faster over the pool of blocking `SyncClientConn` than over one multiplexed `ClientConn`.** `rvrp-mux` reached `0.11x`–`0.28x` of `rvrp` in the three runs and the ranges do not overlap (`8,566`–`20,525` against `42,433`–`117,522`), so the SDK keeps the pool. At 1 thread nothing is decided (`1.38x`, `0.45x`, `0.66x`). `ClientConn` is used where the sync client cannot serve: TLS (`SyncClientConn` is plaintext-only), `PING`, and `StreamExec`.
+3. **`CreateSandbox` decides nothing about the transport.** Its cost is the durable state-dir log append (p50 `2.2`–`7.2` ms at 1T under this load), and the ratio changed sides between runs at both thread counts.
+
+## Not Measured Here
+
+- `rvrps://` (TLS 1.3) latency through the SDK; TLS correctness is covered by `tests/rpc_client.rs`, not benchmarked.
+- `ListSandboxes`, `TerminateSandbox` (needs a placed sandbox; the server here has no scheduler or worker).
+- A quiet machine, cross-host network, bare-metal Linux, arm64 hosts.
