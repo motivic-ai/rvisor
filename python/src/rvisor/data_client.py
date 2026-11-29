@@ -200,6 +200,7 @@ class Opcode(IntEnum):
     QUEUE_ACK = 0x0203
     QUEUE_NACK = 0x0204
     QUEUE_STATS = 0x0205
+    QUEUE_STATS_V2 = 0x0206
     # Dict (0x03xx)
     DICT_GET = 0x0301
     DICT_PUT = 0x0302
@@ -294,6 +295,13 @@ class BufWriter:
             self._buf += b"\x01"
             self._buf += _I64.pack(int(value))
 
+    def write_opt_u64(self, value: int | None) -> None:
+        if value is None:
+            self._buf += b"\x00"
+        else:
+            self._buf += b"\x01"
+            self.write_u64(value)
+
     def to_bytes(self) -> bytes:
         return bytes(self._buf)
 
@@ -366,6 +374,14 @@ class BufReader:
         if tag == 1:
             return self.read_i64()
         raise TransportError(f"invalid opt_i64 tag {tag} (expected 0 or 1)")
+
+    def read_opt_u64(self) -> int | None:
+        tag = self.read_u8()
+        if tag == 0:
+            return None
+        if tag == 1:
+            return self.read_u64()
+        raise TransportError(f"invalid opt_u64 tag {tag} (expected 0 or 1)")
 
     def ensure_eof(self, label: str = "RVDT payload") -> None:
         """Raise `TransportError` if unread trailing bytes remain in the payload."""
@@ -695,6 +711,7 @@ class RawQueueStats:
     total_acked: int
     total_redelivered: int
     single_reader: bool
+    oldest_queued_age_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1684,10 +1701,10 @@ class DataClient:
         return requeued
 
     def queue_stats(self, object_id: int) -> RawQueueStats:
-        """`0x0205` QueueStats."""
+        """`0x0206` QueueStatsV2."""
         w = BufWriter()
         w.write_u64(object_id)
-        resp = self._call(Opcode.QUEUE_STATS, w.to_bytes(), idempotent=True)
+        resp = self._call(Opcode.QUEUE_STATS_V2, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
         out = RawQueueStats(
             queued=r.read_u64(),
@@ -1696,8 +1713,9 @@ class DataClient:
             total_acked=r.read_u64(),
             total_redelivered=r.read_u64(),
             single_reader=r.read_u8() != 0,
+            oldest_queued_age_ms=r.read_opt_u64(),
         )
-        r.ensure_eof("QueueStats response")
+        r.ensure_eof("QueueStatsV2 response")
         return out
 
     # -----------------------------------------------------------------------

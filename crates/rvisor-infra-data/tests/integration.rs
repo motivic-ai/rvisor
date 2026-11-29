@@ -3812,3 +3812,144 @@ fn zero_copy_inline_ring_wal_recovery_and_compaction() {
     assert_eq!(tail_after_reopen.len(), 1);
     assert_eq!(tail_after_reopen[0].index, compact_idx + 1);
 }
+
+fn queue_stats_v1_body(c: &mut DataClient, object_id: u64) -> Vec<u8> {
+    let hdr = RawFrameHeader {
+        magic: DATA_FRAME_MAGIC,
+        version: DATA_PROTO_VERSION,
+        flags: 0,
+        opcode: Opcode::QueueStats as u16,
+        status: 0,
+        stream_id: 9,
+        payload_len: 8,
+    };
+    let mut raw = hdr.encode().to_vec();
+    raw.extend_from_slice(&object_id.to_le_bytes());
+    c.write_raw_bytes(&raw).expect("write QueueStats");
+    let (resp_hdr, body) = c
+        .read_raw_unvalidated()
+        .expect("read QueueStats")
+        .expect("non-eof");
+    assert_eq!(resp_hdr.status, StatusCode::Ok as u16);
+    body
+}
+
+#[test]
+fn queue_stats_reports_the_oldest_queued_age() {
+    let clock = Arc::new(ManualClock::new(50_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .expect("open"),
+    );
+    let (_srv, mut c) = serve_and_connect(svc);
+    let age_ms = |c: &mut DataClient, id: u64| {
+        c.queue_stats(id)
+            .expect("stats")
+            .oldest_queued_age
+            .map(|age| age.as_millis())
+    };
+
+    // Single-reader fast path: messages are never in flight, the age follows the head.
+    let mut req = CreateOrOpenReq::named(ObjectKind::Queue, "age", "single");
+    req.obj_flags = OBJ_FLAG_SINGLE_READER;
+    let sq = c.create_or_open(&req).unwrap().object_id;
+    assert_eq!(age_ms(&mut c, sq), None);
+    c.queue_put_batch(sq, &["a"], false).unwrap();
+    clock.advance_ms(300);
+    c.queue_put_batch(sq, &["b"], true).unwrap();
+    clock.advance_ms(200);
+    assert_eq!(age_ms(&mut c, sq), Some(500));
+    assert_eq!(c.queue_get(sq, "solo", 1, 0, 0, false).unwrap().len(), 1);
+    assert_eq!(age_ms(&mut c, sq), Some(200));
+    assert_eq!(c.queue_get(sq, "solo", 1, 0, 0, false).unwrap().len(), 1);
+    assert_eq!(age_ms(&mut c, sq), None);
+
+    // Multi-reader: no age while everything is in flight; a redelivered message has waited
+    // since it was first put, whether a nack or its visibility timeout brought it back.
+    let mq = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "age", "multi"))
+        .unwrap()
+        .object_id;
+    c.queue_put_batch(mq, &["j1"], false).unwrap();
+    clock.advance_ms(100);
+    c.queue_put_batch(mq, &["j2"], false).unwrap();
+    clock.advance_ms(100);
+    let d1 = c.queue_get(mq, "c1", 1, 0, 500, false).unwrap();
+    let d2 = c.queue_get(mq, "c2", 1, 0, 500, false).unwrap();
+    assert_eq!(
+        (d1[0].payload.as_slice(), d2[0].payload.as_slice()),
+        (&b"j1"[..], &b"j2"[..])
+    );
+    let st = c.queue_stats(mq).unwrap();
+    assert_eq!(
+        (st.queued, st.in_flight, st.oldest_queued_age),
+        (0, 2, None)
+    );
+
+    assert_eq!(c.queue_nack(mq, &[d2[0].delivery_id]).unwrap(), 1);
+    assert_eq!(age_ms(&mut c, mq), Some(100));
+    clock.advance_ms(500);
+    let st = c.queue_stats(mq).unwrap();
+    assert_eq!((st.queued, st.in_flight, st.total_redelivered), (2, 0, 2));
+    assert_eq!(st.oldest_queued_age, Some(Duration::from_millis(700)));
+
+    // `QueueStats` (0x0205) keeps the layout clients built before `QueueStatsV2` parse.
+    let body = queue_stats_v1_body(&mut c, mq);
+    let mut expected = BinWriter::new();
+    for v in [
+        st.queued,
+        st.in_flight,
+        st.total_enqueued,
+        st.total_acked,
+        st.total_redelivered,
+    ] {
+        expected.write_u64(v);
+    }
+    expected.write_u8(0);
+    assert_eq!(body, expected.as_slice());
+}
+
+#[test]
+fn queue_oldest_age_is_measured_from_wal_replay_after_a_restart() {
+    let tmp = TempDirGuard::new("queue-age-restart");
+    let clock = Arc::new(ManualClock::new(10_000));
+    let open = || {
+        let log =
+            LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+        let svc = DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(log),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .unwrap();
+        serve_and_connect(Arc::new(svc))
+    };
+    let req = CreateOrOpenReq::named(ObjectKind::Queue, "age", "restart");
+    {
+        let (_srv, mut c) = open();
+        let q = c.create_or_open(&req).unwrap().object_id;
+        c.queue_put_batch(q, &["j1", "j2"], true).unwrap();
+        clock.advance_ms(5_000);
+        assert_eq!(
+            c.queue_stats(q).unwrap().oldest_queued_age,
+            Some(Duration::from_millis(5_000))
+        );
+    }
+
+    clock.advance_ms(1_000);
+    let (_srv, mut c) = open();
+    let q = c.create_or_open(&req).unwrap().object_id;
+    let st = c.queue_stats(q).unwrap();
+    assert_eq!((st.queued, st.oldest_queued_age), (2, Some(Duration::ZERO)));
+    clock.advance_ms(250);
+    assert_eq!(
+        c.queue_stats(q).unwrap().oldest_queued_age,
+        Some(Duration::from_millis(250))
+    );
+}

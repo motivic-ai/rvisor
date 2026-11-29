@@ -106,6 +106,7 @@ class _MockQueueState:
     total_enqueued: int = 0
     total_acked: int = 0
     total_redelivered: int = 0
+    put_ms: dict[int, int] = field(default_factory=dict)  # seq -> first put time
 
 
 @dataclass
@@ -696,6 +697,7 @@ class _MockRvdtServer:
                         seq = qs.next_seq
                         qs.next_seq += 1
                         qs.queued.append((seq, 0, raw))
+                        qs.put_ms[seq] = _now_ms()
                         qs.total_enqueued += 1
                     last_seq = qs.next_seq - 1
                     self._cond.notify_all()
@@ -782,11 +784,12 @@ class _MockRvdtServer:
                 w.write_u32(requeued)
                 return int(StatusCode.OK), w.to_bytes()
 
-            if opcode == Opcode.QUEUE_STATS:
+            if opcode in (Opcode.QUEUE_STATS, Opcode.QUEUE_STATS_V2):
                 if obj.kind != ObjectKind.QUEUE:
                     return self._err_str(StatusCode.KIND_MISMATCH, "not a Queue")
                 qs = obj.state
-                self._sweep_queue_locked(qs, _now_ms())
+                now = _now_ms()
+                self._sweep_queue_locked(qs, now)
                 w = BufWriter()
                 w.write_u64(len(qs.queued))
                 w.write_u64(len(qs.in_flight))
@@ -794,6 +797,10 @@ class _MockRvdtServer:
                 w.write_u64(qs.total_acked)
                 w.write_u64(qs.total_redelivered)
                 w.write_u8(1 if qs.single_reader else 0)
+                if opcode == Opcode.QUEUE_STATS_V2:
+                    w.write_opt_u64(
+                        max((now - qs.put_ms[seq] for seq, _, _ in qs.queued), default=None)
+                    )
                 return int(StatusCode.OK), w.to_bytes()
 
             # --- Dict ---
@@ -1623,10 +1630,13 @@ class TestDataPrimitives(unittest.TestCase):
             m2 = mq.get(consumer="c2")
             assert m1 is not None and m2 is not None
             self.assertEqual({m1.value, m2.value}, {"t1", "t2"})
-            self.assertEqual(mq.stats().in_flight, 2)
+            st = mq.stats()
+            self.assertEqual(st.in_flight, 2)
+            self.assertIsNone(st.oldest_queued_age_ms)
 
             # Explicit nack immediately requeues m1.
             self.assertEqual(mq.nack(m1), 1)
+            self.assertGreaterEqual(mq.stats().oldest_queued_age_ms, 0)
             m1_redel = mq.get(consumer="c2")
             assert m1_redel is not None
             self.assertEqual(m1_redel.value, m1.value)

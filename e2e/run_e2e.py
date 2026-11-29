@@ -875,12 +875,15 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
             mq.put_many(["job-1", "job-2", "job-3"])
             if mq.backlog() != 3 or mq.len() != 3:
                 raise AssertionError(f"expected backlog=3, got {mq.backlog()}")
+            age_ms = mq.stats().oldest_queued_age_ms
+            if age_ms is None or not 0 <= age_ms < 60_000:
+                raise AssertionError(f"expected a small oldest_queued_age_ms, got {age_ms}")
             c1 = mq.get_many(2, consumer="worker-1")
             c2 = mq.get_many(2, consumer="worker-2")
             if len(c1) != 2 or len(c2) != 1:
                 raise AssertionError(f"unexpected competing claims: {c1}, {c2}")
             st = mq.stats()
-            if st.in_flight != 3 or st.queued != 0:
+            if st.in_flight != 3 or st.queued != 0 or st.oldest_queued_age_ms is not None:
                 raise AssertionError(f"unexpected stats during in-flight: {st}")
 
             requeued = mq.nack(c1[0].delivery_id)
