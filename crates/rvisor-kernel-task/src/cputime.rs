@@ -6,6 +6,11 @@
 //! `now - accumulated` (tag bit 1), so readers on other threads see the
 //! in-flight time without a lock; while stopped it holds the accumulated value.
 //! Exited threads fold into their thread group, reaped children into the parent.
+//!
+//! Once a ticker calls [`TaskTables::tick_cpu_clock`] every tick, user time is
+//! read from that coarse clock, so entering and leaving `Platform::run` costs two
+//! atomic loads instead of two host clock reads; like Linux tick accounting, each
+//! run is charged the ticks that fell inside it, which is right on average.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -98,10 +103,38 @@ fn now() -> u64 {
 }
 
 impl TaskTables {
+    /// Switch user-time accounting to the coarse clock; call before any task runs,
+    /// then [`Self::tick_cpu_clock`] every tick.
+    pub fn enable_coarse_cpu_clock(&self) {
+        self.coarse_clock.store(now().max(1), Ordering::Relaxed);
+    }
+
+    /// Back to host clock reads (no ticker after all); call before any task runs.
+    pub fn disable_coarse_cpu_clock(&self) {
+        self.coarse_clock.store(0, Ordering::Relaxed);
+    }
+
+    /// Advance the coarse clock to the host clock.
+    pub fn tick_cpu_clock(&self) {
+        self.coarse_clock.fetch_max(now(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn user_now(&self) -> u64 {
+        match self.coarse_clock.load(Ordering::Relaxed) {
+            0 => now(),
+            c => c,
+        }
+    }
+
     /// Start `task`'s CPU clock (it is runnable). Called only by the task's own thread.
     pub fn cpu_clock_start(&self, task: Handle<Task>) {
         if let Some(c) = self.task_cpu.get_guarded(&self.tasks, task) {
-            start_word(&c.total, now());
+            let t = now();
+            if self.coarse_clock.load(Ordering::Relaxed) != 0 {
+                self.coarse_clock.fetch_max(t, Ordering::Relaxed);
+            }
+            start_word(&c.total, t);
         }
     }
 
@@ -130,20 +163,23 @@ impl TaskTables {
         let Some(c) = self.task_cpu.get_guarded(&self.tasks, task) else {
             return f();
         };
-        start_word(&c.user, now());
+        start_word(&c.user, self.user_now());
         let r = f();
-        stop_word(&c.user, now());
+        stop_word(&c.user, self.user_now());
         r
     }
 
     /// CPU time of one task so far.
     pub fn task_cpu_times(&self, task: Handle<Task>) -> CpuTimes {
-        let t = now();
+        let (t, u) = (now(), self.user_now());
         self.task_cpu
             .get_guarded(&self.tasks, task)
-            .map_or(CpuTimes::default(), |c| CpuTimes {
-                user_ns: read_word(c.user.load(Ordering::Acquire), t),
-                total_ns: read_word(c.total.load(Ordering::Acquire), t),
+            .map_or(CpuTimes::default(), |c| {
+                let total_ns = read_word(c.total.load(Ordering::Acquire), t);
+                CpuTimes {
+                    user_ns: read_word(c.user.load(Ordering::Acquire), u).min(total_ns),
+                    total_ns,
+                }
             })
     }
 

@@ -4,7 +4,7 @@
 
 #![no_main]
 
-use std::ffi::{CStr, c_char, c_int, c_long};
+use std::ffi::{CStr, c_char, c_int, c_long, c_void};
 
 #[repr(C)]
 struct Timespec {
@@ -15,7 +15,7 @@ struct Timespec {
 unsafe extern "C" {
     fn syscall(nr: c_long, ...) -> c_long;
     fn clock_gettime(clock: c_int, ts: *mut Timespec) -> c_int;
-    fn write(fd: c_int, buf: *const u8, n: usize) -> isize;
+    fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -43,6 +43,6 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         unsafe { syscall(SYS_GETPPID) };
     }
     let line = format!("ns {}\n", now() - t0);
-    unsafe { write(1, line.as_ptr(), line.len()) };
+    unsafe { write(1, line.as_ptr().cast(), line.len()) };
     0
 }

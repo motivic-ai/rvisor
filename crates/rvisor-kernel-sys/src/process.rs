@@ -186,10 +186,25 @@ pub struct Kernel {
 }
 
 impl Kernel {
+    /// Also starts the kernel ticker through the spawner; without one, CPU time is
+    /// read from the host clock and interval timers do not fire.
     pub fn new(cfg: KernelConfig) -> Arc<Self> {
         let vcpus = VcpuRegistry::new(Arc::clone(&cfg.platform));
         if let Some(vfs) = &cfg.vfs {
             vfs.set_proc_memory(Arc::new(GuestMmProcView(Arc::clone(&cfg.mm))));
+        }
+        let itimers = Arc::<ItimerTicker>::default();
+        let (ticker, tasks, registry) = (
+            Arc::clone(&itimers),
+            Arc::clone(&cfg.tasks),
+            Arc::clone(&vcpus),
+        );
+        cfg.tasks.enable_coarse_cpu_clock();
+        if !cfg.spawner.spawn_service(
+            "rvisor-ticker",
+            Box::new(move || ticker.run(&tasks, &registry)),
+        ) {
+            cfg.tasks.disable_coarse_cpu_clock();
         }
         Arc::new(Self {
             platform: cfg.platform,
@@ -199,7 +214,7 @@ impl Kernel {
             net: cfg.net,
             spawner: cfg.spawner,
             vcpus,
-            itimers: Arc::default(),
+            itimers,
             vforks: Mutex::new(HashMap::new()),
             execing: Mutex::new(HashMap::new()),
             exec_count: AtomicUsize::new(0),
@@ -230,18 +245,9 @@ impl Kernel {
 
     /// `tg` armed an interval timer: have the ticker fire it.
     pub fn watch_itimers(&self, tg: Handle<ThreadGroup>) {
-        if self.tasks.itimer_check_at(tg).is_none() || !self.itimers.watch(tg) {
-            return;
+        if self.tasks.itimer_check_at(tg).is_some() {
+            self.itimers.watch(tg);
         }
-        let (ticker, tasks, vcpus) = (
-            Arc::clone(&self.itimers),
-            Arc::clone(&self.tasks),
-            Arc::clone(&self.vcpus),
-        );
-        let _ = self.spawner.spawn_service(
-            "rvisor-itimer",
-            Box::new(move || ticker.run(&tasks, &vcpus)),
-        );
     }
 
     /// Exit of the init process's last thread, once it has exited.

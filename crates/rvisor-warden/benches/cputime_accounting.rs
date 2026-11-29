@@ -4,9 +4,11 @@
 //!
 //! The run loop wraps every `Platform::run` in `TaskTables::in_user_mode`, which
 //! reads the host monotonic clock on the way in and on the way out. Part 1 times
-//! that wrapper around a no-op `run` against the bare no-op. Part 2 runs a guest
-//! making `getppid` calls through the warden with the accounting switched on and
-//! off in alternating rounds of the same process (`set_user_time_accounting`).
+//! that wrapper around a no-op `run` against the bare no-op, reading user time
+//! from the host clock and from the ticker's coarse clock. Part 2 runs a guest
+//! making `getppid` calls through the warden (coarse clock, as shipped) with the
+//! accounting switched on and off in alternating rounds of the same process
+//! (`set_user_time_accounting`).
 //!
 //! Run optimised via:
 //! `cargo bench -p rvisor-warden --bench cputime_accounting`
@@ -28,8 +30,8 @@ use rvisor_warden::runtime::{
 
 const MICRO_ITERS: u64 = 20_000_000;
 const MICRO_TRIALS: usize = 7;
-const GUEST_SYSCALLS: u64 = 300_000;
-const GUEST_ROUNDS: usize = 9;
+const GUEST_SYSCALLS: u64 = 100_000;
+const GUEST_ROUNDS: usize = 7;
 
 #[inline(never)]
 fn fake_run(x: &mut u64) {
@@ -78,11 +80,15 @@ fn micro() {
         "case", "median", "min", "max"
     );
     let mut x = 0u64;
-    let (mut bare, mut on, mut off, mut clock) = (vec![], vec![], vec![], vec![]);
+    let (mut bare, mut host_clock, mut coarse, mut off, mut clock) =
+        (vec![], vec![], vec![], vec![], vec![]);
     for _ in 0..MICRO_TRIALS {
         bare.push(trial(|| fake_run(&mut x)));
         set_user_time_accounting(true);
-        on.push(trial(|| tasks.in_user_mode(task, || fake_run(&mut x))));
+        tasks.disable_coarse_cpu_clock();
+        host_clock.push(trial(|| tasks.in_user_mode(task, || fake_run(&mut x))));
+        tasks.enable_coarse_cpu_clock();
+        coarse.push(trial(|| tasks.in_user_mode(task, || fake_run(&mut x))));
         set_user_time_accounting(false);
         off.push(trial(|| tasks.in_user_mode(task, || fake_run(&mut x))));
         clock.push(trial(|| {
@@ -91,12 +97,14 @@ fn micro() {
     }
     set_user_time_accounting(true);
     let bare = row("bare run", bare);
-    let on = row("in_user_mode(run), accounting on", on);
+    let host_clock = row("in_user_mode(run), on, host clock", host_clock);
+    let coarse = row("in_user_mode(run), on, coarse clock", coarse);
     let off = row("in_user_mode(run), accounting off", off);
     row("host().monotonic_nanos()", clock);
     println!(
-        "accounting on - off: {:.2} ns, off - bare: {:.2} ns",
-        on - off,
+        "on - off: host clock {:.2} ns, coarse clock {:.2} ns; off - bare: {:.2} ns",
+        host_clock - off,
+        coarse - off,
         off - bare
     );
     black_box(x);

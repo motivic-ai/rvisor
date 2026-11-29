@@ -312,6 +312,8 @@ pub struct TaskTables {
     pub(crate) init_tg: AtomicHandle<ThreadGroup>,
     pub(crate) pid_index: RwLock<PidIndex>,
     stw_active_fast: AtomicBool,
+    /// Host monotonic time at the last CPU-clock tick (`0`: no ticker, read the host clock).
+    pub(crate) coarse_clock: AtomicU64,
     stw_progress_seq_fast: AtomicU64,
     pub(crate) exiting_in_flight: AtomicUsize,
     stw_gate: Mutex<StwGateState>,
@@ -445,6 +447,7 @@ impl TaskTables {
             init_tg: AtomicHandle::invalid(),
             pid_index: RwLock::new(PidIndex::default()),
             stw_active_fast: AtomicBool::new(false),
+            coarse_clock: AtomicU64::new(0),
             stw_progress_seq_fast: AtomicU64::new(0),
             exiting_in_flight: AtomicUsize::new(0),
             stw_gate: Mutex::new(StwGateState::default()),
