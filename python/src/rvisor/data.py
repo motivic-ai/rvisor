@@ -43,6 +43,7 @@ from .data_client import (
     RawRingAppend,
     RawRingSeek,
     RawRingStats,
+    _parse_data_endpoint,
     resolve_data_url,
 )
 from .errors import (
@@ -76,8 +77,7 @@ def _get_active_frame() -> Any:
 
 
 _DEFAULT_DATA_CLIENT_LOCK = threading.Lock()
-_DEFAULT_DATA_CLIENT_KEY: str | None = None
-_DEFAULT_DATA_CLIENT: DataClient | None = None
+_DEFAULT_DATA_CLIENTS: dict[str, DataClient] = {}
 
 
 def get_default_data_client(
@@ -87,7 +87,6 @@ def get_default_data_client(
     app: Any = None,
 ) -> DataClient:
     """Return an explicit, active-frame, or lazily-cached process-wide `DataClient`."""
-    global _DEFAULT_DATA_CLIENT_KEY, _DEFAULT_DATA_CLIENT
     if data_client is not None:
         return data_client
 
@@ -98,27 +97,23 @@ def get_default_data_client(
 
     explicit_url = data_url if data_url is not None else (app._data_url if app is not None else None)
     resolved = resolve_data_url(explicit_url)
+    canonical = _parse_data_endpoint(resolved).canonical
     with _DEFAULT_DATA_CLIENT_LOCK:
-        if _DEFAULT_DATA_CLIENT is not None and _DEFAULT_DATA_CLIENT_KEY == resolved:
-            return _DEFAULT_DATA_CLIENT
-        new_client = DataClient(url=resolved)
-        old_client = _DEFAULT_DATA_CLIENT
-        _DEFAULT_DATA_CLIENT = new_client
-        _DEFAULT_DATA_CLIENT_KEY = resolved
-    if old_client is not None:
-        old_client.close()
-    return new_client
+        existing = _DEFAULT_DATA_CLIENTS.get(canonical)
+        if existing is not None:
+            return existing
+        new_client = DataClient(url=canonical)
+        _DEFAULT_DATA_CLIENTS[canonical] = new_client
+        return new_client
 
 
 def reset_default_data_client() -> None:
-    """Close and clear the cached process-wide default `DataClient`."""
-    global _DEFAULT_DATA_CLIENT_KEY, _DEFAULT_DATA_CLIENT
+    """Close and clear all cached process-wide default `DataClient` instances."""
     with _DEFAULT_DATA_CLIENT_LOCK:
-        old = _DEFAULT_DATA_CLIENT
-        _DEFAULT_DATA_CLIENT = None
-        _DEFAULT_DATA_CLIENT_KEY = None
-    if old is not None:
-        old.close()
+        clients = list(_DEFAULT_DATA_CLIENTS.values())
+        _DEFAULT_DATA_CLIENTS.clear()
+    for client in clients:
+        client.close()
 
 
 def _resolve_context(
