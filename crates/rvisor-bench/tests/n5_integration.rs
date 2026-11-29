@@ -735,7 +735,7 @@ fn null_worker_handles_direct_terminate_on_listen_port() {
         "--identity",
         "direct-term-worker",
     ]);
-    let _guard = ChildGuard::spawn(&mut cmd);
+    let guard = ChildGuard::spawn(&mut cmd);
 
     let mut cp_stream = accept_with_timeout(&cp_listener, Duration::from_secs(5));
 
@@ -835,4 +835,15 @@ fn null_worker_handles_direct_terminate_on_listen_port() {
         }
         other => panic!("expected ExitReport on control-plane stream, got {other:?}"),
     }
+
+    // 5. Keep an idle direct peer open when closing control plane; verify null-worker
+    //    shuts down all tracked peer threads promptly and exits 0 (no 5s timeout stall).
+    let _idle_direct = TcpStream::connect(&listen_addr).expect("connect idle direct peer");
+    thread::sleep(Duration::from_millis(30));
+    drop(cp_stream);
+    let exit_status = guard.wait_exit(Duration::from_secs(2));
+    assert!(
+        exit_status.success(),
+        "expected clean exit 0 on cp disconnect with open direct peer, got {exit_status}"
+    );
 }

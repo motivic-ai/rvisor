@@ -66,8 +66,8 @@ mod unix_tests {
             self.child.as_mut().expect("child already taken")
         }
 
-        fn take(&mut self) -> Child {
-            self.child.take().expect("child already taken")
+        fn mark_reaped(&mut self) {
+            self.child = None;
         }
     }
 
@@ -288,18 +288,17 @@ while True:
         // Signal `rvisor local up` directly by PID.
         send_signal(rvisor_pid, signal_flag);
 
-        // Wait for `rvisor local up` to exit cleanly.
-        let mut rvisor_child = guard.take();
+        // Wait for `rvisor local up` to exit cleanly while keeping it under `ProcessGuard`.
         let exit_deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
-            if let Some(st) = rvisor_child.try_wait().expect("try_wait rvisor") {
+            if let Some(st) = guard.inner_mut().try_wait().expect("try_wait rvisor") {
+                guard.mark_reaped();
                 break st;
             }
-            if Instant::now() >= exit_deadline {
-                let _ = rvisor_child.kill();
-                let _ = rvisor_child.wait();
-                panic!("rvisor local up did not exit within 5s after {signal_flag}");
-            }
+            assert!(
+                Instant::now() < exit_deadline,
+                "rvisor local up did not exit within 5s after {signal_flag}"
+            );
             thread::sleep(Duration::from_millis(15));
         };
         assert!(
@@ -425,17 +424,16 @@ while True:
         );
 
         send_signal(rvisor_pid, "-TERM");
-        let mut rvisor_child = guard.take();
         let exit_deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
-            if let Some(st) = rvisor_child.try_wait().expect("try_wait") {
+            if let Some(st) = guard.inner_mut().try_wait().expect("try_wait") {
+                guard.mark_reaped();
                 break st;
             }
-            if Instant::now() >= exit_deadline {
-                let _ = rvisor_child.kill();
-                let _ = rvisor_child.wait();
-                panic!("real rvisor local up did not exit within 5s after SIGTERM");
-            }
+            assert!(
+                Instant::now() < exit_deadline,
+                "real rvisor local up did not exit within 5s after SIGTERM"
+            );
             thread::sleep(Duration::from_millis(15));
         };
         assert!(status.success(), "expected clean exit 0, got {status}");

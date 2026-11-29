@@ -13,7 +13,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1136,10 +1136,25 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
     };
 
     stop_listener.store(true, AtomicOrdering::Release);
+    // Drop `rx` before joining listener/peers so any in-flight `DirectRpc` waiting
+    // on `reply_rx` disconnects immediately instead of waiting for DIRECT_PEER_TIMEOUT.
+    drop(rx);
     let _ = stream.shutdown(Shutdown::Both);
     let _ = reader.join();
     let _ = accept_thread.join();
     result
+}
+
+fn reap_finished_peers(peers: &mut Vec<(TcpStream, thread::JoinHandle<()>)>) {
+    let mut i = 0;
+    while i < peers.len() {
+        if peers[i].1.is_finished() {
+            let (_, handle) = peers.swap_remove(i);
+            let _ = handle.join();
+        } else {
+            i += 1;
+        }
+    }
 }
 
 fn run_direct_listener(
@@ -1147,36 +1162,58 @@ fn run_direct_listener(
     tx: mpsc::Sender<InboundEvent>,
     stop: Arc<AtomicBool>,
 ) {
-    let active_peers = Arc::new(AtomicUsize::new(0));
+    let mut peers: Vec<(TcpStream, thread::JoinHandle<()>)> = Vec::new();
     while !stop.load(AtomicOrdering::Acquire) {
+        reap_finished_peers(&mut peers);
         match listener.accept() {
             Ok((peer, _)) => {
-                let prev = active_peers.fetch_add(1, AtomicOrdering::AcqRel);
-                if prev >= MAX_DIRECT_PEERS {
-                    active_peers.fetch_sub(1, AtomicOrdering::AcqRel);
+                if peers.len() >= MAX_DIRECT_PEERS {
                     let _ = peer.shutdown(Shutdown::Both);
                     continue;
                 }
+                let Ok(shutdown_clone) = peer.try_clone() else {
+                    let _ = peer.shutdown(Shutdown::Both);
+                    continue;
+                };
                 let peer_tx = tx.clone();
-                let peer_count = Arc::clone(&active_peers);
-                let _ = thread::spawn(move || {
-                    handle_direct_peer(peer, peer_tx);
-                    peer_count.fetch_sub(1, AtomicOrdering::AcqRel);
-                });
+                match thread::Builder::new()
+                    .name("null-worker-peer".to_owned())
+                    .spawn(move || handle_direct_peer(peer, peer_tx))
+                {
+                    Ok(handle) => peers.push((shutdown_clone, handle)),
+                    Err(_) => {
+                        let _ = shutdown_clone.shutdown(Shutdown::Both);
+                    }
+                }
             }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(DIRECT_ACCEPT_POLL);
             }
-            Err(_) => break,
+            Err(_) => {
+                // Transient accept errors (e.g. ConnectionAborted/EMFILE) must not
+                // permanently kill the `--listen` RPC endpoint.
+                thread::sleep(DIRECT_ACCEPT_POLL);
+            }
         }
+    }
+
+    for (sock, _) in &peers {
+        let _ = sock.shutdown(Shutdown::Both);
+    }
+    for (_, handle) in peers {
+        let _ = handle.join();
     }
 }
 
 fn handle_direct_peer(mut peer: TcpStream, tx: mpsc::Sender<InboundEvent>) {
-    let _ = peer.set_nonblocking(false);
+    if peer.set_nonblocking(false).is_err()
+        || peer.set_read_timeout(Some(DIRECT_PEER_TIMEOUT)).is_err()
+        || peer.set_write_timeout(Some(DIRECT_PEER_TIMEOUT)).is_err()
+    {
+        return;
+    }
     let _ = peer.set_nodelay(true);
-    let _ = peer.set_read_timeout(Some(DIRECT_PEER_TIMEOUT));
-    let _ = peer.set_write_timeout(Some(DIRECT_PEER_TIMEOUT));
 
     let mut write_buf = Vec::with_capacity(128);
     while let Ok(Some((hdr, msg))) = read_frame_or_eof(&mut peer) {
