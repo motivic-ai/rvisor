@@ -85,12 +85,12 @@ done
 
 3-run ranges, TCP rows only (the other rows of these runs are in the raw output below):
 
-| Metric | `native` | `runsc` `release-20261123.2` systrap, `--network=none` | `rvisor` systrap / kvm / ptrace (warden on `main`) |
+| Metric | `native` | `runsc` `release-20261123.2` systrap, `--network=none` | `rvisor` systrap / kvm / ptrace (warden on `main` `d8702f6`) |
 |---|---|---|---|
 | Loopback TCP 64 B RTT p50 | `11.21–13.27 us` (p99 `29–84 us`) | `107.03–134.09 us` (p99 `478–648 us`) | empty: `tcp_error=socket errno=38` |
 | Loopback TCP bulk, 16 MiB one way | `13,950–28,676 Mbps` | `475–1,843 Mbps` | empty: `tcp_error=socket errno=38` |
 
-The `rvisor` cells are empty because `rvisor-warden --run` on `main` builds no `NetSubsystem`, so `socket(2)` returns `ENOSYS`. PR #265 (network/kernel, open) adds it. To check the probe against that warden, one extra invocation at the same commit, immediately after the three runs, passed `--warden-bin` a warden built from #265's head `481eb9d`. That warden is not on `main`, so this run is interim and is not a settled result:
+The `rvisor` cells are empty because `rvisor-warden --run` on `main` builds no `NetSubsystem`, so `socket(2)` returns `ENOSYS`. PR #265 (network/kernel, open) adds it. That still holds on `main` `d4f58dd` (after the process model, #312, and the file syscalls, #281): one run of the same command on this branch merged with it exited 0 with all six `rvisor` TCP cells `tcp_error=socket errno=38`, native `11.29 us` / `21,242 Mbps` and `runsc` `95.89 us` / `491 Mbps`. That run is a check that the rows still run, at another commit, and is not part of the ranges above. To check the probe against that warden, one extra invocation at the same commit, immediately after the three runs, passed `--warden-bin` a warden built from #265's head `481eb9d`. That warden is not on `main`, so this run is interim and is not a settled result:
 
 | Metric (one run, #265 warden) | `native` | `runsc` systrap | `rvisor` systrap | `rvisor` kvm (nested) | `rvisor` ptrace |
 |---|---|---|---|---|---|
