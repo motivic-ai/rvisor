@@ -152,6 +152,8 @@ where
                 "--image" => {
                     let val = take_path_value("--image", iter.next())?;
                     set_once(&mut image, "--image", val)?;
+                    continue;
+                }
                 "--job-id" => {
                     let Some(val) = iter.next() else {
                         return Err("`--job-id` requires a <shard>:<seq> value".into());
