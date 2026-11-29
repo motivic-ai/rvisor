@@ -10,6 +10,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
@@ -792,6 +793,11 @@ pub trait TunnelTransport: Send + Sync {
     /// Non-blocking receive of one datagram into `buf`, returning `Ok(Some((len, peer_addr)))`
     /// if a datagram was available or `Ok(None)` if the socket would block.
     fn try_recv_from(&self, buf: &mut [u8]) -> Result<Option<(usize, SocketAddr)>, TunnelError>;
+
+    /// Pollable fd that becomes readable when a datagram arrives. `None`: the switch loop polls.
+    fn recv_fd(&self) -> Option<RawFd> {
+        None
+    }
 }
 
 /// Best-effort configuration of `SO_RCVBUF` and `SO_SNDBUF` on a standard [`UdpSocket`].
@@ -903,6 +909,10 @@ impl TunnelTransport for UdpTunnelTransport {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(TunnelError::Io(e)),
         }
+    }
+
+    fn recv_fd(&self) -> Option<RawFd> {
+        Some(self.socket.as_raw_fd())
     }
 }
 

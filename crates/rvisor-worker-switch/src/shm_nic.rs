@@ -50,7 +50,7 @@ use rvisor_ring::{
 };
 
 use crate::nic::{
-    MAX_NIC_PAYLOAD_LEN, NIC_FRAME_MAGIC, NicError, NicFrame, NicFrameFlags, NicPort,
+    MAX_NIC_PAYLOAD_LEN, NIC_FRAME_MAGIC, NicError, NicFrame, NicFrameFlags, NicPort, TxWake,
     VirtNicFrameHeader, is_supported_nic_version,
 };
 
@@ -396,6 +396,8 @@ struct RxProducerState {
 struct TxConsumerState {
     consumer: RingConsumer,
     scratch: Vec<u8>,
+    /// Set once `try_pop` reports the ring closed or corrupted: it never yields again.
+    dead: bool,
 }
 
 /// Switch-side shared-memory virtual NIC port implementing [`NicPort`].
@@ -507,6 +509,7 @@ impl SharedMemNicPort {
             from_warden: Mutex::new(TxConsumerState {
                 consumer: from_warden,
                 scratch: Vec::new(),
+                dead: false,
             }),
             fd_sock,
             rx_wake_raw_fd,
@@ -686,7 +689,9 @@ impl SharedMemNicPort {
     /// Non-blocking single-frame pop from the TX (warden -> switch) ring.
     pub fn try_recv(&self) -> Result<NicFrame, ShmNicError> {
         let mut state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-        let TxConsumerState { consumer, scratch } = &mut *state;
+        let TxConsumerState {
+            consumer, scratch, ..
+        } = &mut *state;
         match consumer.try_pop(scratch) {
             Ok(_) => match decode_shm_frame(scratch) {
                 Ok(frame) => {
@@ -711,7 +716,9 @@ impl SharedMemNicPort {
     /// `eventfd` wakeup up to `timeout`.
     pub fn recv_blocking(&self, timeout: Option<Duration>) -> Result<NicFrame, ShmNicError> {
         let mut state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-        let TxConsumerState { consumer, scratch } = &mut *state;
+        let TxConsumerState {
+            consumer, scratch, ..
+        } = &mut *state;
         match consumer.pop_blocking(scratch, timeout) {
             Ok(_) => match decode_shm_frame(scratch) {
                 Ok(frame) => {
@@ -739,7 +746,9 @@ impl SharedMemNicPort {
         payload_out: &mut Vec<u8>,
     ) -> Result<VirtNicFrameHeader, ShmNicError> {
         let mut state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-        let TxConsumerState { consumer, scratch } = &mut *state;
+        let TxConsumerState {
+            consumer, scratch, ..
+        } = &mut *state;
         match consumer.try_pop(scratch) {
             Ok(_) => match decode_shm_frame_ref(scratch) {
                 Ok((header, payload)) => {
@@ -770,7 +779,9 @@ impl SharedMemNicPort {
         timeout: Option<Duration>,
     ) -> Result<VirtNicFrameHeader, ShmNicError> {
         let mut state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-        let TxConsumerState { consumer, scratch } = &mut *state;
+        let TxConsumerState {
+            consumer, scratch, ..
+        } = &mut *state;
         match consumer.pop_blocking(scratch, timeout) {
             Ok(_) => match decode_shm_frame_ref(scratch) {
                 Ok((header, payload)) => {
@@ -895,7 +906,11 @@ impl NicPort for SharedMemNicPort {
             return 0;
         }
         let mut state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-        let TxConsumerState { consumer, scratch } = &mut *state;
+        let TxConsumerState {
+            consumer,
+            scratch,
+            dead,
+        } = &mut *state;
 
         let mut popped = 0usize;
         let mut malformed = 0u64;
@@ -911,9 +926,14 @@ impl NicPort for SharedMemNicPort {
                         malformed += 1;
                     }
                 },
-                Err(RingError::Empty | RingError::Closed) => break,
+                Err(RingError::Empty) => break,
+                Err(RingError::Closed) => {
+                    *dead = true;
+                    break;
+                }
                 Err(_) => {
                     self.ring_errors.fetch_add(1, Ordering::Relaxed);
+                    *dead = true;
                     break;
                 }
             }
@@ -997,6 +1017,27 @@ impl NicPort for SharedMemNicPort {
 
     fn drain_rx_from(&self, consumer_idx: u64) -> Vec<NicFrame> {
         self.drain_rx_from_checked(consumer_idx).unwrap_or_default()
+    }
+
+    fn tx_wake_fd(&self) -> Option<RawFd> {
+        Some(self.tx_wake_raw_fd)
+    }
+
+    fn arm_tx_wakeup(&self) -> TxWake {
+        let state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
+        if state.dead {
+            return TxWake::Dead;
+        }
+        match state.consumer.arm_wakeup() {
+            Ok(true) => TxWake::Armed,
+            Ok(false) => TxWake::Pending,
+            Err(_) => TxWake::Dead,
+        }
+    }
+
+    fn disarm_tx_wakeup(&self) {
+        let state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = state.consumer.disarm_wakeup();
     }
 }
 

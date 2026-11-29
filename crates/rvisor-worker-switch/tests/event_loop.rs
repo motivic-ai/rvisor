@@ -1,0 +1,320 @@
+#![forbid(unsafe_code)]
+
+//! Wake sources of the event-driven [`Switch::run`] loop. Each test idles the loop first, so it
+//! fails if the wake source it exercises is not in the epoll set (the loop has no fallback timer
+//! while every port and the tunnel have a wake fd).
+
+use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_worker_switch::{
+    EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort,
+    LocationEntry, ManualClock, MockUpstreamResolver, NicFrame, NicPort, RateLimits,
+    SandboxRegistration, SharedMemNicPort, Switch, SwitchConfig, UdpTunnelTransport,
+    WardenShmNicHandle, build_ipv6_udp_packet,
+};
+
+const RECV_TIMEOUT: Duration = Duration::from_secs(2);
+const NETWORK: u64 = 42;
+
+struct Cluster {
+    locations: Arc<InMemoryLocationDirectory>,
+}
+
+impl Cluster {
+    fn new() -> Self {
+        Self {
+            locations: Arc::new(InMemoryLocationDirectory::new()),
+        }
+    }
+
+    fn switch(&self, worker_id: u64) -> Arc<Switch> {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        Arc::new(
+            Switch::new(
+                SwitchConfig::new(worker_id, 1, [0x5A; 32], [0xC3; 32]),
+                Arc::new(UdpTunnelTransport::bind(addr).expect("bind")),
+                Arc::clone(&self.locations) as _,
+                Arc::new(InMemoryAliasDirectory::new()),
+                Arc::new(MockUpstreamResolver::new()),
+                Arc::new(ManualClock::new(10_000)),
+                None,
+            )
+            .expect("Switch::new"),
+        )
+    }
+
+    fn register(&self, sw: &Switch, job_id: JobId, nic: Arc<dyn NicPort>) -> Ipv6Addr {
+        let ip = sw
+            .register_sandbox(registration(job_id, nic))
+            .expect("register");
+        self.locations.upsert(LocationEntry {
+            job_id,
+            worker_id: sw.worker_id(),
+            worker_addr: sw.local_tunnel_addr(),
+            region_id: sw.region_id(),
+            epoch: PlacementEpoch(1),
+            network_id: NETWORK,
+        });
+        ip
+    }
+}
+
+fn registration(job_id: JobId, nic: Arc<dyn NicPort>) -> SandboxRegistration {
+    SandboxRegistration {
+        job_id,
+        tenant_id: 1,
+        network_id: NETWORK,
+        epoch: PlacementEpoch(1),
+        lease_deadline_ms: u64::MAX,
+        egress_blocks: vec![],
+        dedicated_ingress_ips: vec![],
+        egress_policy: EgressPolicy::deny_all(),
+        rate_limits: RateLimits::UNLIMITED,
+        nic,
+        imported_state: None,
+    }
+}
+
+fn shm_pair() -> (Arc<SharedMemNicPort>, WardenShmNicHandle) {
+    let (port, warden) = SharedMemNicPort::pair().expect("shm pair");
+    (Arc::new(port), warden)
+}
+
+fn ping(src: Ipv6Addr, dst: Ipv6Addr, n: u32) -> NicFrame {
+    NicFrame::new_ip(build_ipv6_udp_packet(
+        src,
+        dst,
+        40_000,
+        50_000,
+        &n.to_le_bytes(),
+    ))
+}
+
+fn ping_index(frame: &NicFrame) -> u32 {
+    let p = &frame.payload;
+    u32::from_le_bytes(p[p.len() - 4..].try_into().unwrap())
+}
+
+fn recv(warden: &mut WardenShmNicHandle) -> NicFrame {
+    warden
+        .recv_blocking(Some(RECV_TIMEOUT))
+        .expect("frame forwarded by the switch loop")
+}
+
+/// Runs [`Switch::run`] on its own thread; stops and joins on drop.
+struct Running {
+    sw: Arc<Switch>,
+    done: mpsc::Receiver<()>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    fn start(sw: &Arc<Switch>) -> Self {
+        let bg = Arc::clone(sw);
+        let (done_tx, done) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            bg.run();
+            let _ = done_tx.send(());
+        });
+        Self {
+            sw: Arc::clone(sw),
+            done,
+            handle: Some(handle),
+        }
+    }
+
+    /// Stops the loop; `false` if [`Switch::stop`] alone did not wake it.
+    fn stop(&mut self) -> bool {
+        self.sw.stop();
+        let stopped = self.done.recv_timeout(RECV_TIMEOUT).is_ok();
+        if !stopped {
+            // Registration also wakes the loop, so the thread can still be joined.
+            let (port, _w) = shm_pair();
+            let _ = self
+                .sw
+                .register_sandbox(registration(JobId::new(u16::MAX, 0), port));
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        stopped
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            self.stop();
+        }
+    }
+}
+
+/// Waits until the loop stops making passes, i.e. it is blocked in epoll with no timeout.
+fn settle(sw: &Switch) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut last = sw.stats().loop_passes;
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        let now = sw.stats().loop_passes;
+        if now == last {
+            return true;
+        }
+        last = now;
+    }
+    false
+}
+
+#[test]
+fn ring_wakeup_forwards_in_order_after_idle() {
+    let c = Cluster::new();
+    let sw = c.switch(1);
+    let (port_a, mut a) = shm_pair();
+    let (port_b, mut b) = shm_pair();
+    let ip_a = c.register(&sw, JobId::new(1, 1), port_a);
+    let ip_b = c.register(&sw, JobId::new(1, 2), port_b);
+    let _run = Running::start(&sw);
+    assert!(settle(&sw), "loop never went idle");
+
+    for n in 0..200 {
+        a.tx_send(&ping(ip_a, ip_b, n)).expect("tx_send");
+    }
+    for n in 0..200 {
+        assert_eq!(ping_index(&recv(&mut b)), n, "forwarding order");
+    }
+    assert!(settle(&sw), "loop kept running after the burst");
+}
+
+#[test]
+fn idle_loop_with_100_sandboxes_makes_no_passes() {
+    let c = Cluster::new();
+    let sw = c.switch(1);
+    let wardens: Vec<_> = (0..100)
+        .map(|i| {
+            let (port, warden) = shm_pair();
+            c.register(&sw, JobId::new(2, i), port);
+            warden
+        })
+        .collect();
+    let _run = Running::start(&sw);
+    assert!(settle(&sw), "loop never went idle");
+    let before = sw.stats().loop_passes;
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(sw.stats().loop_passes, before, "idle loop woke up");
+    drop(wardens);
+}
+
+#[test]
+fn tunnel_wakeup_delivers_across_workers() {
+    let c = Cluster::new();
+    let sw1 = c.switch(1);
+    let sw2 = c.switch(2);
+    let (port_a, mut a) = shm_pair();
+    let (port_b, mut b) = shm_pair();
+    let ip_a = c.register(&sw1, JobId::new(3, 1), port_a);
+    let ip_b = c.register(&sw2, JobId::new(3, 2), port_b);
+    let _r1 = Running::start(&sw1);
+    let _r2 = Running::start(&sw2);
+    assert!(settle(&sw1) && settle(&sw2), "loops never went idle");
+
+    a.tx_send(&ping(ip_a, ip_b, 7)).expect("tx_send");
+    assert_eq!(ping_index(&recv(&mut b)), 7);
+    b.tx_send(&ping(ip_b, ip_a, 8)).expect("tx_send");
+    assert_eq!(ping_index(&recv(&mut a)), 8);
+    assert!(sw2.stats().tunnel_rx_datagrams >= 1);
+    assert!(sw1.stats().tunnel_rx_datagrams >= 1);
+}
+
+#[test]
+fn registration_wakes_idle_loop_and_drains_queued_frames() {
+    let c = Cluster::new();
+    let sw = c.switch(1);
+    let _run = Running::start(&sw);
+    assert!(settle(&sw), "loop never went idle");
+
+    let (id_a, id_b) = (JobId::new(4, 1), JobId::new(4, 2));
+    let (port_a, mut a) = shm_pair();
+    let (port_b, mut b) = shm_pair();
+    let ip_a = sw.address_config().sandbox_ipv6(id_a);
+    let ip_b = c.register(&sw, id_b, port_b);
+    a.tx_send(&ping(ip_a, ip_b, 1)).expect("tx_send");
+    assert!(settle(&sw), "loop never went idle");
+    c.register(&sw, id_a, port_a);
+    assert_eq!(ping_index(&recv(&mut b)), 1);
+}
+
+#[test]
+fn stop_wakes_blocked_loop() {
+    let c = Cluster::new();
+    let sw = c.switch(1);
+    let (port, _warden) = shm_pair();
+    c.register(&sw, JobId::new(5, 1), port);
+    let mut run = Running::start(&sw);
+    assert!(settle(&sw), "loop never went idle");
+    assert!(run.stop(), "stop did not wake the loop");
+}
+
+#[test]
+fn reregistered_port_and_moved_in_sandbox_are_woken() {
+    let c = Cluster::new();
+    let sw = c.switch(1);
+    let (id_a, id_b, id_m) = (JobId::new(6, 1), JobId::new(6, 2), JobId::new(6, 3));
+    let (port_a, mut a) = shm_pair();
+    let (port_b, mut b) = shm_pair();
+    let ip_a = c.register(&sw, id_a, Arc::clone(&port_a) as _);
+    let ip_b = c.register(&sw, id_b, port_b);
+    let _run = Running::start(&sw);
+
+    sw.unregister_sandbox(id_a).expect("unregister");
+    c.register(&sw, id_a, port_a);
+    assert!(settle(&sw), "loop never went idle");
+    a.tx_send(&ping(ip_a, ip_b, 1)).expect("tx_send");
+    assert_eq!(ping_index(&recv(&mut b)), 1);
+
+    let (port_m, mut m) = shm_pair();
+    sw.prepare_move_in(id_m, PlacementEpoch(2), NETWORK, None)
+        .expect("prepare_move_in");
+    let mut reg = registration(id_m, port_m);
+    reg.epoch = PlacementEpoch(2);
+    let ip_m = sw.attach_moved_sandbox(reg).expect("attach").sandbox_ipv6;
+    assert!(settle(&sw), "loop never went idle");
+    m.tx_send(&ping(ip_m, ip_b, 2)).expect("tx_send");
+    assert_eq!(ping_index(&recv(&mut b)), 2);
+}
+
+#[test]
+fn closed_ring_is_parked_not_spun() {
+    let c = Cluster::new();
+    let sw = c.switch(1);
+    let (port, warden) = shm_pair();
+    c.register(&sw, JobId::new(7, 1), port);
+    let _run = Running::start(&sw);
+    assert!(settle(&sw), "loop never went idle");
+    drop(warden);
+    assert!(settle(&sw), "loop spins on a closed ring");
+}
+
+#[test]
+fn port_without_wake_fd_is_polled() {
+    let c = Cluster::new();
+    let sw = c.switch(1);
+    let (port_a, a) = InMemoryNicPort::pair(64);
+    let (port_b, b) = InMemoryNicPort::pair(64);
+    let ip_a = c.register(&sw, JobId::new(8, 1), Arc::new(port_a));
+    let ip_b = c.register(&sw, JobId::new(8, 2), Arc::new(port_b));
+    let _run = Running::start(&sw);
+    thread::sleep(Duration::from_millis(20));
+    a.tx_send(ping(ip_a, ip_b, 3)).expect("tx_send");
+    let deadline = Instant::now() + RECV_TIMEOUT;
+    let mut got = Vec::new();
+    while got.is_empty() && Instant::now() < deadline {
+        b.rx_recv_batch(&mut got, 1);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(got.len(), 1, "polled port never served");
+    assert_eq!(ping_index(&got[0]), 3);
+}
