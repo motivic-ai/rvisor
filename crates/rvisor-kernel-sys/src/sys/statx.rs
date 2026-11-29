@@ -1,11 +1,12 @@
-//! `statx(2)` — `struct statx` (`STATX_BASIC_STATS`) for a `*at` path.
+//! `statx(2)` — `struct statx` (`STATX_BASIC_STATS`, `STATX_MNT_ID`,
+//! `STATX_ATTR_MOUNT_ROOT`) for a `*at` path.
 
 use rvisor_kernel_arch::x86_64::syscall::SYS_STATX as SYS_STATX_X86_64;
 use rvisor_kernel_abi::errno::Errno;
 
 use crate::sys::_fs::{
     ARM64_SYS_STATX, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_STATX_SYNC_TYPE, AT_SYMLINK_NOFOLLOW,
-    STATX_RESERVED, encode_statx, stat_at, tri,
+    STATX_RESERVED, encode_statx, stat_at_with_mount, tri,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -24,7 +25,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     {
         return Errno::EINVAL.into();
     }
-    let st = tri!(stat_at(ctx, dirfd, args.args[1], flags));
-    tri!(ctx.copy_out(args.args[4], &encode_statx(&st)));
+    let (st, mount) = tri!(stat_at_with_mount(ctx, dirfd, args.args[1], flags));
+    tri!(ctx.copy_out(args.args[4], &encode_statx(&st, mount)));
     SyscallOutcome::Return(0)
 }

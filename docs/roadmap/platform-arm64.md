@@ -1,218 +1,122 @@
-# `platform-arm64` Handover Roadmap
+# `platform-arm64` roadmap
 
-Swath scope: arm64 (`aarch64`) side of `rvisor-kernel-arch` (shared contract) and `rvisor-kernel-platform` (`LinuxHost`, `PortableHost`, `BackingRegistry`, `PtracePlatform`, `SeccompTrapPlatform`, arm64 vDSO, future arm64 `KvmPlatform`), plus arm64 benchmarks and Gate G1 / warden integration seams.
+Swath: the arm64 (`aarch64`) side of `rvisor-kernel-arch` (a shared contract crate; changes go in `[contract]` pull requests) and of `rvisor-kernel-platform` (`LinuxHost`, `PortableHost`, `BackingRegistry`, `PtracePlatform`, `SeccompTrapPlatform`, the arm64 vDSO, a future arm64 `KvmPlatform`), plus the arm64 benchmarks. The handbook other swaths read is `docs/swaths/platform-arm64.md`; numbers live in `crates/rvisor-kernel-platform/BENCHMARKS.md`.
 
-Host where arm64 verification ran: Apple M3 Pro (arm64, 11 cores, 18 GiB, macOS `25.1.0`, `rustc 1.100.0`) running Linux inside Docker Desktop `rvisor-dev:arm64` (`Linux 6.12.54-linuxkit #1 SMP aarch64`, 11 vCPUs, 7.7 GiB RAM, 4 KiB pages, `CNTFRQ_EL0 = 24 MHz`, `transparent_hugepage/enabled = [always]`, default Docker seccomp profile, no `/dev/kvm`, no `CONFIG_USERFAULTFD`, no `runsc`).
+Machines the numbers below come from. They are never mixed in one comparison:
+
+- **Development machine:** Apple M3 Pro (arm64, 11 cores, 18 GiB), macOS; Linux arm64 runs in Docker (`rvisor-dev:arm64`: Linux 6.12 LinuxKit, 11 vCPUs, 7.7 GiB, 4 KiB pages, `CNTFRQ_EL0` 24 MHz, THP `always`, Docker's default seccomp filter, no `/dev/kvm`, no userfaultfd, no `runsc`, no SVE). Shared with other agents: every number from it is noisy.
+- **Rented native arm64 machine** (run by the orchestrator on request, issue #14): 4 vCPUs Arm Neoverse-V1, 16 GiB, Ubuntu 24.04, Linux 7.0, no container, no outer seccomp filter, `runsc release-20261123.2`. A VM, not bare metal; no `/dev/kvm`.
+
+Last updated at `main` = `e4e2c9f` (2026-11-29, about 21:00Z).
 
 ---
 
 ## State on `main`
 
-- **A1 (`rvisor-kernel-arch`, arm64) — PR #39 (`3821a73`), Issue #20 adapted in PR #46:** Arm64 `Regs`/`FpState`/`CpuFeatures`, 4,688-byte `rt_sigframe` build/parse (`fpsimd_context`, `pstate::FORBIDDEN_MASK = 0xFFFF_FFFF_0CFF_E3FF`, `si_code > 0` `fault_address`), `mov x8, #139; svc #0` trampoline, ELF64 parser + 16B-aligned stack builder.
-  - Check: `cargo test -p rvisor-kernel-arch --test acceptance_a1` -> arm64 A1 acceptance suite passes (20/20 verified at PR #39 on macOS + Linux 6.12 arm64 Docker; post-#46 exact test count not re-run locally, verified green on `CI/Linux (arm64)`).
-- **R3 (`rvisor-kernel-platform`: `LinuxHost`, `PortableHost`, `BackingRegistry`, arm64 `PtracePlatform`) — PR #40 (`6493af3`), Issue #20 adapted in PR #46, `PAGEMAP_SCAN` in PR #52, `MADV_NOHUGEPAGE` fix in PR #208 (`d38b67b`):** Zero-external-dep raw `svc #0` Linux `Host`, `BackingRegistry` fd pinning, `PAGEMAP_SCAN` + batched `pread64` fallback, `MADV_NOHUGEPAGE` on `alloc_region`/`map_readonly_private` (fixes 512x dirty-page inflation under `THP=always`), and arm64 `PTRACE_SYSEMU` backend with `x7` recovery + unconditional `NT_ARM_SYSTEM_CALL = -1`.
-  - Check (Linux 6.12 arm64 Docker): `docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work -e CARGO_TARGET_DIR=/work/target/linux-arm64 rvisor-dev:arm64 timeout 180 cargo test -p rvisor-kernel-platform`
-  - Expected: `32 passed, 0 failed, 2 ignored` (`lib`: 4/4 incl. `dirty_pages_pread64_fallback_matches_live_pagemap_scan_byte_for_byte`, `acceptance_r3`: 6/6, `r3_edge_cases`: 11/11 + 1 bench ign, `acceptance_k5_vdso`: 9/9 + 1 bench ign, `acceptance_k5_vdso_x86_64`: 2/2).
-- **K5 (`rvisor-kernel-platform`: arm64 ELF64 vDSO + seqlock `vvar`) — PR #82 (`b586417`):** Rule H2 layout inside `ARM64_LAYOUT.vdso_reserved` (Page 0 trampoline, Page 1 unmapped guard, Page 2 `ARM64_VVAR_PAGE`, Page 3 `ARM64_VDSO_PAGE`), 64B `VvarData` + `VvarUpdater` (`from_restored_raw`, `freeze_for_snapshot`, `set_fallback_required`), 4 KiB `linux-vdso.so.1` (`__kernel_rt_sigreturn`, `__kernel_clock_gettime`, `__kernel_clock_getres`, `__kernel_gettimeofday`).
-  - Check (tests): `cargo xtask linux-test rvisor-kernel-platform acceptance_k5_vdso` -> `9 passed, 0 failed` (1 bench ignored; 10/10 with `--include-ignored`).
-  - Check (bench, `--release`): `docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work -e CARGO_TARGET_DIR=/work/target/linux-arm64 rvisor-dev:arm64 timeout 120 cargo test --release -p rvisor-kernel-platform --test acceptance_k5_vdso bench_k5_arm64_vdso_vs_ptrace_vs_native -- --ignored --nocapture` -> guest vDSO `22.53-22.60 ns/call` (0 traps) vs native kernel vDSO `18.96-18.98 ns/call` vs `PtracePlatform` `svc #0` `111.30-111.91 us/call` (`~4,940x-4,953x`, recorded in `crates/rvisor-kernel-platform/BENCHMARKS.md`, section "Package K5: Arm64 vDSO & `vvar`").
-- **Arm64 `dirty_pages` benchmark (`benches/dirty_pages.rs`):** Works on arm64 Linux after PR #208.
-  - Check: `docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work -e CARGO_TARGET_DIR=/work/target/linux-arm64 rvisor-dev:arm64 timeout 120 cargo bench -p rvisor-kernel-platform --bench dirty_pages` -> single run at `65bec7c`: `64 MiB PrivateAnon 0%_clean` `PAGEMAP_SCAN` `0.6 us` vs `pread64` `60.0 us` (`102.29x`); `64 MiB SharedMemfd 0%_clean` `1.0 us` vs `57.2 us` (`58.17x`); `UFFD_FEATURE_WP_ASYNC unavailable on this kernel (errno 1)`. (5-run Docker spread recorded in `BENCHMARKS.md`, section "Arm64 Dirty-Page Scanning", by PR #214.)
-- **K3 (`SeccompTrapPlatform`, arm64) — PR #77 (`c8d35cd`):** merged; `docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work -e CARGO_TARGET_DIR=/work/target/linux-arm64 rvisor-dev:arm64 timeout 900 cargo test -p rvisor-kernel-platform` -> 49 passed, 0 failed, 2 ignored (run at `c8d35cd`). Native arm64 numbers (rented Neoverse-V1 VM, kernel 7.0, no outer seccomp): syscall trap p50 `2.36 µs`, page fault `8.50 µs` (5 runs, `BENCHMARKS.md`).
-- **Gate G1 end-to-end on arm64 `PtracePlatform`:** Verified passing on `main` (`b485e69`) in `rvisor-dev:arm64` after rebuilding fixtures (`cargo xtask fixtures --arch arm64`):
-  - `cargo test -p rvisor-kernel-sys` -> `40 passed, 0 failed` (incl. live `r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline` in `0.09s`).
-  - `cargo test -p rvisor-warden` -> `17 passed, 0 failed` (`acceptance_r8` 2/2 in `0.45s`, `warden_cli_and_control` 9/9 in `0.56s`, unit 6/6).
-  - `cargo test -p rvisor-conformance --test acceptance_i1` -> `2 passed, 0 failed` (`i1_gate_g1_spinloop_end_to_end`, `i1_gate_g1_raw_sigaction_trampoline_end_to_end`).
-- **Swath handbook (`docs/swaths/platform-arm64.md`) — PR #65 (`362dfbb`):** Merged on `main`, covers A1 + R3; stale for K5, PR #208, and K3.
+What exists, and the command that shows it. Run in the arm64 Linux container unless it says otherwise: `docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work -e CARGO_TARGET_DIR=/work/target/linux-arm64 rvisor-dev:arm64 timeout 900 <command>`.
+
+- **Whole crate, one command:** `cargo test -p rvisor-kernel-platform` -> 49 passed, 0 failed, 2 ignored (both benchmarks), run at `079f8d3`: lib 10, `acceptance_k5_vdso` 9, `acceptance_k5_vdso_x86_64` 2, `acceptance_r3` 6, `acceptance_systrap_arm64` 11, `r3_edge_cases` 11. #364 has since added `tests/device_mmio.rs`; not re-run after it.
+- **A1, arm64 arch module** (`rvisor-kernel-arch`, #39, adapted in #46, `on_sig_stack` boundary fixed in #307): `Regs`, 528-byte FPSIMD `FpState`, `CpuFeatures`, `ARM64_LAYOUT` (Rule H2), the 4,688-byte `rt_sigframe` build and parse, the `mov x8, #139; svc #0` trampoline, the shared ELF64 parser and initial-stack builder. `cargo test -p rvisor-kernel-arch` (green in CI on both runners at `885da7d`, the crate unchanged since; not re-run locally).
+- **R3, Linux `Host` and `PtracePlatform`** (#40, #46, #52, #208, #358): raw-syscall `LinuxHost` with no external dependency, `BackingRegistry` descriptor pinning, `PAGEMAP_SCAN` dirty pages with a batched `pread64` fallback, `MADV_NOHUGEPAGE` on its regions, `register_readonly_file` refusing descriptors not opened `O_RDONLY`, and the arm64 `PTRACE_SYSEMU` backend.
+- **K3, `SeccompTrapPlatform`** (#77): no ptrace; per-space stub process with an MM thread and a vCPU thread under separate seccomp filters, sealed stub code, read-only request page, kicks on signal 64, a `USER_NOTIF` slow path for the `x0` values the arm64 kernel clobbers. **It is the arm64 warden's default backend** (the kernel swath's #254); `RVISOR_PLATFORM=ptrace` selects the other. Known limit until #322 lands: all vCPUs of one address space share one stub thread (issue #298).
+- **K5, arm64 vDSO and `vvar` page** (#82): built and tested at platform level (`acceptance_k5_vdso`). Not yet mapped into guests by the warden; that is #297.
+- **Gate G1 on arm64** passes through the warden on both backends (`acceptance_r8`, run by CI). #269 adds the `rvisor-kernel-sys` tests and snapshot and restore on both.
+- **What a guest is told about the CPU:** `AT_HWCAP` and `AT_HWCAP2` are 0 on arm64 (`ElfLoadSpec` defaults, nothing sets them), so glibc picks baseline routines; only the 528-byte FPSIMD image is carried, no SVE state. Step 5.
+- **Benchmarks, one command each** (`cargo bench -p rvisor-kernel-platform --bench <name>`): `trap_cost`, `dirty_pages`, `runsc_scoreboard` (#214: native | `runsc` | each rvisor backend, same guest binary). Records in `BENCHMARKS.md`, Docker and native in separate sections.
+
+### Where arm64 stands against `runsc` (native machine, 5 runs, medians; `BENCHMARKS.md` has the spread and the raw output)
+
+Platform layer (`runsc_scoreboard` at `e8d4187`; the rvisor column is a backend plus a 6-syscall runner, not a kernel):
+
+| | native | `runsc` systrap | rvisor seccomp-trap | rvisor ptrace |
+|---|---:|---:|---:|---:|
+| `getpid`, ns | 218 | 3,835 | 2,353 | 30,183 |
+| 16-byte `write`, ns | 263 | 4,566 | 2,672 | 29,217 |
+| `mmap` + touch, µs per 4 KiB | 1.36 | 2.29 | 10.53 lazy, 1.85 eager | 48.07 lazy, 1.91 eager |
+
+Whole warden (`cargo xtask bench runtime` on branch `arm64-warden-systrap` at `ea8ca39`, `RVISOR_PLATFORM=systrap`; raw output in issue #14; medians as #269 records them in `crates/rvisor-bench/BENCHMARKS.md`, 5 rvisor runs, 10 `runsc` runs): start-up 4.01 ms against 30.42 ms for `runsc`; `getpid` 2.46 µs against 3.79 µs; page fault 12.87 µs against 2.04 µs per 4 KiB; host memory per sandbox 4,149 KiB against 43,447 KiB; snapshot 3.12 ms against 17.09 ms; restore 1.98 ms against 31.56 ms.
+
+So arm64 rvisor on its default backend is ahead of `runsc --platform=systrap` on every row except the lazily faulted page: 4.6x behind at the platform layer, and 3.3 to 6.9x behind through the warden, where `runsc`'s own range is 2x wide, so the size of the gap is not settled. That branch predates the kernel swath's fault-around work (#280); the row has not been re-measured natively since.
 
 ---
 
 ## In flight
 
-1. **PR #77 — branch `platform-arm64-k3` (`eb21a8e`, worktree `rvisor-worktrees/platform-arm64-k3`, clean working tree, pushed):**
-   - **What:** Package K3 — hardened Linux arm64 `SeccompTrapPlatform` (zero-ptrace), full Issue #20 object-safe `Platform` parity, strict parity with x86-64 PR #180 + PR #201 (two-thread MM/vCPU split, sealed `code_memfd` via `write_all`, `O_RDONLY` `MmReqPage`, `SCM_RIGHTS` without `CLONE_FILES`, dual exact-IP BPF filters defeating TBI0 tagged-PC bypasses, `KICK_SIG = 64` + `SA_RESTART` + `rt_sigtimedwait` drain loop, hybrid `SECCOMP_RET_TRAP | tag` + `SECCOMP_RET_USER_NOTIF` with monotonic `u64` token `NotifWatcherShared` for `-514`/`-516` + arbitrary 64-bit `x0`, lazy FP, `pidfd_open`/`pidfd_send_signal` + `reap_lock`), `tests/acceptance_systrap_arm64.rs` (11 tests), arm64 `benches/trap_cost.rs`, and 5-run post-hardening `BENCHMARKS.md` (`1.21 us` p50 syscall trap, `4.83 us` p50 4 KiB page-fault round trip).
-   - **Build/Pass:** Verified locally in `rvisor-dev:arm64`: **49/49** `cargo test -p rvisor-kernel-platform` passed (`acceptance_systrap_arm64` 11/11), `RUSTFLAGS="-C codegen-units=1"` clean, `clippy` clean on Linux arm64 / macOS / x86-64 musl, `rustfmt` clean. GitHub Actions CI on `eb21a8e`: `CI/Linux (x86_64)` green (`4m50s`), `CI/Linux (arm64)` was still running at handover (previous commit `d641fd5` was green on both runners).
-   - **Review findings unanswered:** None. Independent non-author adversarial reviewer (`1f3d01ec`) issued **APPROVE** on `eb21a8e` after all 6 round-1 findings (1 Blocker, 2 Majors, 1 Minor, 2 Nits) were fixed and verified.
-   - **What is left:** Confirm `CI/Linux (arm64)` green on `eb21a8e`, merge PR #77 into `main`, and remove the `platform-arm64-k3` worktree.
+| What | Where | State at the last update | Left |
+|---|---|---|---|
+| Concurrent vCPUs in one space (fixes #298 on arm64) | #322 (draft), branch `arm64-systrap-smp` | two security reviews done; the second (at `50aadca`) found the blockers fixed and nothing new | re-run the SMP bench on the final head, CI, mark ready, merge; then close #298 and #370 with what was done |
+| Cheaper `map` on seccomp-trap (descriptor cache in the stub, cheaper completion; mirrors x86-64 #323) | new pull request after #322 | not started | benchmark first; security review; native run asked on #14 |
+| arm64 warden tests on both backends, cross-backend restore test, arm64 warden scoreboard records | #269, branch `arm64-warden-systrap` (kernel and devex files: the kernel lead merges) | approved twice by this swath's reviewer; no kernel or devex review yet | CI, the kernel lead's review and merge |
+| How far a shell gets on arm64 (issue #356) | probe posted on #356 (20:32Z) | nothing in this swath blocks a first prompt; what it found that is ours: #298, `AT_HWCAP` = 0, no vDSO in guests | covered by steps 1, 3 and 5 |
+| Guest vDSO wired into the warden, both architectures | #297 (the platform-x86 lead's; contains this swath's #305, now closed) | this swath's review posted at `101d32b`: one blocker (relative timeouts run long after a restore), fix offered on branch `platform-arm64-vdso-297-review-fixes` | the author has taken both offered fixes (as `ed72a509` and `ecdd943f`) and changed the fallback path; this swath's second look at the new head, CI green, the kernel lead's approval |
+| Where the trap's time goes; feasibility of syscall-site patching on arm64 | branch `arm64-trap-split` (local until its pull request opens) | started | bench, design note `docs/designs/k3-patching-arm64.md`, pull request, native run asked on #14 |
+| What CPU an arm64 guest sees and which state is preserved (SVE, PAC, HWCAP; issue #407 item 1) | branch `arm64-cpu-baseline` (local until its pull request opens) | started | facts, tests, policy; `[contract]` and `[platform]` pull requests |
 
-2. **PR #214 — branch `platform-arm64-scoreboard`:**
-   - **What:** Arm64 support for the freestanding 6-syscall guest `benches/guests/scoreboard_guest.c` and `benches/runsc_scoreboard.rs` (`arch_ops` shared between `x86_64` and `aarch64`; both `SeccompTrapPlatform` configs and `PtracePlatform`; `writeio` column). `benches/trap_cost.rs` is PR #77's.
-   - **Recorded in `BENCHMARKS.md`:** Docker `runsc_scoreboard` and `dirty_pages` (5 runs each at `06e5555`, no `runsc` there), and the native arm64 `runsc_scoreboard` run with `runsc --platform=systrap` and `--platform=ptrace` columns (5 runs at `e8d4187`, rented Neoverse-V1 VM, issue #14). `BENCHMARKS_VDSO.md` is folded in and deleted.
-   - **What is left:** nothing in this pull request. The `runsc --platform=kvm` and `KvmPlatform` cells stay empty until there is an arm64 host with `/dev/kvm` and an arm64 `KvmPlatform`.
-
-3. **Branch `lead-platform-arm64` (`b485e69`, worktree `rvisor-worktrees/lead-platform-arm64`, clean working tree):**
-   - **What:** Fast-forwarded copy of `origin/main` (`b485e69`), zero local commits ahead of `origin/main`, zero uncommitted changes.
-
-4. **PR #247 (this handover PR) — branch `platform-arm64-roadmap` (worktree `rvisor-worktrees/platform-arm64-roadmap`):**
-   - **What:** `docs/roadmap/platform-arm64.md` only.
+Branch `platform-arm64-vdso-297-review-fixes` (on `origin`) holds the two commits offered to #297 and nothing else; it can go once #297 merges.
 
 ---
 
 ## Next steps, in order
 
-1. **Merge PR #77 (`platform-arm64-k3`, Package K3 — arm64 `SeccompTrapPlatform`)**
-   - **Goal:** Land the already-approved hardened arm64 `SeccompTrapPlatform` and arm64 `benches/trap_cost.rs` onto `main` and remove the `platform-arm64-k3` worktree.
-   - **Touches:** Already complete in PR #77 (`crates/rvisor-kernel-platform/src/{lib.rs,sys/aarch64.rs,systrap/{mod,arm64}.rs}`, `tests/acceptance_systrap_arm64.rs`, `benches/trap_cost.rs`, `BENCHMARKS.md`).
-   - **Done when:** `gh pr checks 77` reports `CI/Linux (arm64)` and `CI/Linux (x86_64)` green, `gh pr merge 77 --merge --delete-branch` succeeds, and on `main` `docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work -e CARGO_TARGET_DIR=/work/target/linux-arm64 rvisor-dev:arm64 timeout 180 cargo test -p rvisor-kernel-platform` prints `49 passed; 0 failed`.
-   - **Depends on:** Nothing (independent non-author `APPROVE` already posted on `eb21a8e`).
-   - **Size:** `small`.
-
-2. **Done: PR #214 (`platform-arm64-scoreboard` — Issue #200 arm64 scoreboard & consolidated `BENCHMARKS.md`)**
-   - Arm64 `SeccompTrapPlatform` (`spin_ns=50us` and `spin_ns=0`) and `PtracePlatform` run in `benches/runsc_scoreboard.rs`; 5-run arm64 `runsc_scoreboard` and `dirty_pages` medians and spreads are in `BENCHMARKS.md`; `BENCHMARKS_VDSO.md` is folded into `BENCHMARKS.md`.
-   - **Size:** `small`.
-
-3. **Wire arm64 `SeccompTrapPlatform` into `rvisor-warden` and `rvisor-kernel-sys` Gate G1 tests (Issue #172 seam PR for `kernel` review)**
-   - **Goal:** Enable arm64 `SeccompTrapPlatform` as the Linux `aarch64` default in `rvisor-warden` (`PlatformBackend::{Auto, SeccompTrap, Ptrace}` + `RVISOR_PLATFORM` selection, mirroring x86-64 PR #217), add arm64 `SeccompTrapPlatform` coverage alongside `PtracePlatform` in `rvisor-kernel-sys` live tests, and measure end-to-end `rvisor-warden --run` on arm64 `SeccompTrapPlatform`.
-   - **Touches:** `crates/rvisor-warden/src/runtime.rs`, `crates/rvisor-warden/tests/acceptance_r8.rs`, `crates/rvisor-kernel-sys/tests/{common/mod.rs,acceptance_r6_delivery.rs,acceptance_r7a.rs}`. (Cross-swath into `kernel`: open PR for `kernel` lead review; do not self-merge.)
-   - **Done when:** Inside `rvisor-dev:arm64` (`timeout 180`), `cargo test -p rvisor-kernel-sys`, `cargo test -p rvisor-warden` (verified with both `RVISOR_PLATFORM=systrap` and `RVISOR_PLATFORM=ptrace`), and `cargo test -p rvisor-conformance --test acceptance_i1` all exit 0 with 0 failures, AND `cargo xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/linux-arm64/release/rvisor-warden` completes cleanly on arm64 `SeccompTrapPlatform`.
-   - **Depends on:** Step 1 (PR #77) and PR #217 (coordinate with `kernel` on Issue #172 to avoid conflicts in `rvisor-warden/src/runtime.rs`).
-   - **Size:** `medium`.
-
-4. **Measure true 3-column arm64 scoreboard (`native | runsc | rvisor-warden`) and `UFFD_FEATURE_WP_ASYNC` on rented native arm64 Linux (Issues #14, #200, #229)**
-   - **Goal:** Replace empty `runsc` and `UFFD_FEATURE_WP_ASYNC` cells on arm64 with same-machine, same-run numbers on a native 4-vCPU arm64 Linux host with `runsc` and `CONFIG_USERFAULTFD` (available now per Issue #229).
-   - **Touches:** Comment on Issue #14 requesting the rented run (exact commands below); then commit verbatim output to `crates/rvisor-kernel-platform/BENCHMARKS.md` (and `crates/rvisor-bench/BENCHMARKS.md` with `devex`).
-   - **Done when:** On a native arm64 Linux >= 6.10 host with `runsc` installed, `cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard`, `cargo bench -p rvisor-kernel-platform --bench trap_cost`, `cargo bench -p rvisor-kernel-platform --bench dirty_pages`, and `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` all print non-empty `native`, `runsc --platform=systrap`, `runsc --platform=ptrace`, and `rvisor` columns (plus `UFFD_FEATURE_WP_ASYNC` rows), and verbatim 5-run medians + spreads are committed in `BENCHMARKS.md`.
-   - **Depends on:** Steps 2 and 3; Issue #229 orchestrator run.
-   - **Size:** `small`.
-
-5. **Wire K5 arm64 vDSO into `rvisor-kernel-sys` / `rvisor-warden` (M2/M3/M7 seam PR for `kernel` review)**
-   - **Goal:** Map `ARM64_VVAR_PAGE` + `ARM64_VDSO_PAGE` via `install_arm64_vdso`, emit `AT_SYSINFO_EHDR = ARM64_VDSO_PAGE` in `load_static_elf64`, periodically recalibrate via `VvarUpdater::calibrate_from_host`, and hook `freeze_for_snapshot` / `from_restored_raw` + `bump_clone_generation` into M3 snapshot/restore/clone.
-   - **Touches:** `crates/rvisor-kernel-sys/src/elf.rs`, `crates/rvisor-warden/src/runtime.rs`, `crates/rvisor-warden-snapshot` (hooks), plus a live arm64 test in `rvisor-kernel-sys`. (Cross-swath: open for `kernel` lead review.)
-   - **Done when:** A live arm64 static musl or freestanding guest calling `clock_gettime(CLOCK_MONOTONIC)` through `AT_SYSINFO_EHDR` under `rvisor-warden` executes 10,000 calls with 0 `SYS_clock_gettime` exits, and snapshot/restore across a shifted `CNTVCT_EL0` preserves monotonic time.
-   - **Depends on:** Step 3 (and PR #170 / M3 snapshot hooks).
-   - **Size:** `medium`.
-
-6. **Refresh `docs/swaths/platform-arm64.md` and close/update Issues #7, #172, #200**
-   - **Goal:** Bring the swath handbook up to date with merged K5 (PR #82), PR #208, K3 (PR #77), PR #214, and arm64 Gate G1 `SeccompTrapPlatform` status.
-   - **Touches:** `docs/swaths/platform-arm64.md`.
-   - **Done when:** PR touching `docs/swaths/platform-arm64.md` is reviewed and merged with CI green, and every command/number matches `BENCHMARKS.md`.
-   - **Depends on:** Steps 1–3.
-   - **Size:** `small`.
-
-7. **Concurrent multi-vCPU threads in `SeccompTrapPlatform` (unblocks M2 `F7` multi-threaded guests: Go, Python, Rust threads)**
-   - **Goal:** Extend the hardened 2-thread stub (`Thread 0 MM` + `Thread 1 vCPU`) so multiple vCPUs in one `SpaceId` execute concurrently across cores without serializing on `stub.rpc_lock` (while preserving separate MM vs vCPU seccomp filters, RO `MmReqPage`, and `KICK_SIG = 64` isolation). Coordinate symmetrically with `platform-x86` on Issue #7.
-   - **Touches:** `crates/rvisor-kernel-platform/src/systrap/{arm64.rs,x86_64.rs}`, `crates/rvisor-kernel-platform/tests/acceptance_systrap_arm64.rs`.
-   - **Done when:** A live test in `acceptance_systrap_arm64` runs vCPU 0 spinning on an atomic flag in guest memory while vCPU 1 in the **same** `SpaceId` writes the flag concurrently on another host thread, completing without kicking vCPU 0; all existing security tests stay green.
-   - **Depends on:** Step 1; coordinate on Issue #7 with `platform-x86`.
-   - **Size:** `medium`.
-
-8. **K3 syscall-site patching experiment & M7 application scoreboard (K3/K7)**
-   - **Goal:** Benchmark patching frequent `svc #0` call sites to jump to an in-stub trampoline against plain `SECCOMP_RET_TRAP` on arm64 (keeping snapshots unpatched per Hazard B:F7.2), and run M7 microbenchmarks + applications (Python/Node startup, SQLite, Redis, nginx) vs native and `runsc` on native arm64 Linux.
-   - **Touches:** `crates/rvisor-kernel-platform/src/systrap/arm64.rs`, `crates/rvisor-kernel-platform/BENCHMARKS.md`, `crates/rvisor-bench/`.
-   - **Done when:** Reproducible bench committed comparing unpatched vs patched arm64 `SeccompTrapPlatform` (keep only if speedup justifies complexity) and M7 arm64 3-column application numbers committed.
-   - **Depends on:** Steps 3, 4, 7, and M2 (`F5` dynamic ELF / `W3` syscalls).
-   - **Size:** `large`.
-
-9. **Arm64 host-mode KVM backend (Package K1)**
-   - **Goal:** Implement `crates/rvisor-kernel-platform/src/kvm/arm64.rs` mirroring `kvm/x86_64.rs` (`KVM_CREATE_VM`, 48-bit 4-level stage-1 guest page tables with 2 MiB block descriptors, fixed guest-physical memslots, minimal EL1 exception vector table leaving to EL2/host via HVC/MMIO, dirty-log translation to `(RegionId, page_offset, page_count)`).
-   - **Touches:** `crates/rvisor-kernel-platform/src/{kvm/{mod,arm64}.rs,lib.rs}`, `tests/acceptance_kvm_arm64.rs`, `benches/{trap_cost,runsc_scoreboard}.rs`, `BENCHMARKS.md`.
-   - **Done when:** On a bare-metal arm64 Linux host with `/dev/kvm`, `cargo test -p rvisor-kernel-platform --test acceptance_kvm_arm64` passes all tests and `cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard` reports non-empty `rvisor KvmPlatform` vs `runsc --platform=kvm` columns.
-   - **Depends on:** Rented bare-metal arm64 Linux with `/dev/kvm` (Issue #14 & Issue #229 quota increase).
-   - **Size:** `large`.
-
-10. **Arm64 ring-0 KVM (Package K2) and M10 device mapping (`MapSource::Device`)**
-    - **Goal:** Follow `platform-x86`'s PR #226 K2(a)/K2(b) design and benchmark methodology on arm64 bare-metal KVM once K1 lands; implement `MapSource::Device` in arm64 `SeccompTrapPlatform` / `KvmPlatform` when M10 D2 lands.
-    - **Touches:** `crates/rvisor-kernel-platform/src/{kvm/,systrap/arm64.rs}`.
-    - **Done when:** K2(a) vs K2(b) arm64 prototype numbers settled in `BENCHMARKS.md` on bare-metal arm64 KVM; `MapSource::Device` passes M10 D2 acceptance tests.
-    - **Depends on:** Step 9, PR #226 K2 decision, Issue #229 bare-metal KVM / M10 D2.
-    - **Size:** `large`.
+1. **Land #322.** Done when: `gh pr view 322` says merged, and on `main` in the container, with the busybox cache seeded (Traps), `cargo build --bin rvisor-warden && cargo xtask fixtures --arch arm64 && for i in $(seq 20); do RVISOR_PLATFORM=systrap timeout 10 target/linux-arm64/debug/rvisor-warden --run target/fixtures/aarch64-linux-musl/proc-model -- exit-group; echo "exit $?"; done` prints `exit 5` twenty times (the reproducer of #298).
+2. **Close the page-fault gap from the platform side.** `map` costs 5.08 µs against `protect` 0.99 µs on the native machine, and a lazy fault is one trap plus one `map`. Done when: `cargo bench -p rvisor-kernel-platform --bench trap_cost` shows the seccomp-trap `map` and page-fault rows lower than a baseline built from the commit before, in back-to-back runs with non-overlapping spread, and the security review of the change is posted. Then one native run of `trap_cost`, `runsc_scoreboard` and `cargo xtask bench runtime` from `main` (issue #14) re-measures the one row where arm64 loses to `runsc`.
+3. **Get #269 merged** by the kernel lead, and **#297** once its blocker is fixed. Done when both are merged and, in the container, `cargo test -p rvisor-warden --test vdso_arm64` passes on `main`.
+4. **Decide syscall-site patching on arm64** from the trap-cost split. Done when: `docs/designs/k3-patching-arm64.md` is on `main` with a recommendation, the bench it rests on runs with one command, and "Open" item 2 below has moved to "Made".
+5. **Define the arm64 guest CPU baseline.** Done when: issue #407 item 1 is answered on the issue with a committed test; a test asserts that the guest's `AT_HWCAP`/`AT_HWCAP2` on arm64 equal the policy written in the handbook; a committed test shows which register state survives signal delivery, a move between stub threads, fork and restore; and `CpuFeatures` says what a snapshot needs of its host. The SVE half needs an SVE host (issue #14; whether CI's `ubuntu-24.04-arm` runner has SVE is not recorded, so a test relying on it reads `/proc/cpuinfo` first and says when it skips): the development machine has none.
+6. **`MapSource::Device` on arm64 `SeccompTrapPlatform`** (issue #365; ptrace has it since the gpu swath's #364). After step 1, same file. Done when: `tests/device_mmio.rs` runs each case on `SeccompTrapPlatform` too and `cargo test -p rvisor-kernel-platform --test device_mmio` passes in the container.
+7. **arm64 KVM (K1, then K2).** Blocked: needs bare-metal arm64 or an arm64 host with nested virtualisation, and issue #229 says neither can be rented. Nothing is built; `src/kvm/` has no arm64 module.
 
 ---
 
 ## Decisions
 
-### Made
+### Made (each rests on a record in `crates/rvisor-kernel-platform/BENCHMARKS.md`)
 
-1. **`PtracePlatform`: unconditional `PTRACE_SETREGSET(NT_ARM_SYSTEM_CALL, &-1i32)` before the `x7` recovery signal-delivery stop.**
-   - **Settled by:** `crates/rvisor-kernel-platform/BENCHMARKS.md` -> *"rvisor-kernel-platform Benchmarks (Package R3)"* (`74bf2d4`, Linux 6.12 arm64 Docker): unconditional `105.89 us` avg / `108.50 us` p50 vs conditional `110.83 us` avg / `108.67 us` p50 (`-4.94 us` avg, avoids extra 272B `NT_PRSTATUS` read and eliminates restart-errno branching).
-   - **Would reopen:** Only if a Linux arm64 kernel breaks `NT_ARM_SYSTEM_CALL = -1` semantics (not observed on Linux 6.12).
-
-2. **`SeccompTrapPlatform`: spin-then-futex (`SeccompTrapConfig::DEFAULT_SPIN_NS = 50_000`) over pure futex (`spin_ns = 0`).**
-   - **Settled by:** `crates/rvisor-kernel-platform/BENCHMARKS.md` (PR #77 `eb21a8e` -> *"Arm64 SeccompTrapPlatform vs PtracePlatform (`trap_cost`)"*, 5-run median at `8ff9608`): `1.21 us` p50 (`1.17-1.21`) vs `37.58 us` p50 (`31.1x` faster on syscalls) and `4.83 us` p50 vs `80.29 us` p50 (`16.6x` faster on 4 KiB page-fault round trips).
-   - **Would reopen:** High overcommit / multi-tenant CPU density benchmarks showing 50 us busy-spin degrades tail latency when vCPU count >> host cores; `SeccompTrapConfig::with_spin_ns` already exposes tuning.
-
-3. **`SeccompTrapPlatform`: two-thread hardened stub (Thread 0 MM-only with RO `MmReqPage` + `SCM_RIGHTS` + sealed `code_memfd` via `write_all`; Thread 1 vCPU-only with lazy FP via `CMD_GET_FP`/`CMD_SET_FP` and hybrid `SECCOMP_RET_TRAP | tag` + `SECCOMP_RET_USER_NOTIF`).**
-   - **Settled by:** Cross-arch security audit parity with x86-64 PR #180 + PR #201 plus PR #77 `BENCHMARKS.md` (`8ff9608`): removing hot-path 528B NEON copy improved syscall trap p50 from `1.38-1.42 us` (pre-hardening `633d566`) to `1.21 us` (`1.17-1.21 us`) while eliminating `CLONE_FILES`, guest MM RPC forgery, TBI0 tagged-PC bypasses, and silent 64-bit `x0` clobber on `-514`/`-516`.
-   - **Would reopen:** Multi-threaded guest workloads (`F7`) requiring true concurrent multi-vCPU execution within one `SpaceId` (Next Step 7 extends Thread 1 to a vCPU thread pool while keeping all PR #180/#201 invariants).
-
-4. **`LinuxHost::dirty_pages`: `PAGEMAP_SCAN` fast path for `SharedMemfd` and `PrivateAnon`, batched `pread64` for `PrivateFile`, plus `MADV_NOHUGEPAGE` on `alloc_region` and `map_readonly_private`.**
-   - **Settled by:** `crates/rvisor-kernel-platform/BENCHMARKS.md` -> *"Linux Dirty-Page Scanning"* (x86-64 Linux 6.18) and arm64 Linux 6.12 `dirty_pages` run at `65bec7c` (PR #208): `PAGEMAP_SCAN` is `102.3x` faster on clean 64 MiB `PrivateAnon` (`0.6 us` vs `60.0 us`) and `58.2x` faster on clean 64 MiB `SharedMemfd` (`1.0 us` vs `57.2 us`), while `PrivateFile` `100%_dense` is faster on `pread64` (`0.84x` on `PAGEMAP_SCAN`). `MADV_NOHUGEPAGE` fixes 512x THP inflation under `THP=always`.
-   - **Would reopen:** Linux 6.10+ arm64 `UFFD_FEATURE_WP_ASYNC` incremental write-protect benchmarks (once measured on native arm64 Linux with `CONFIG_USERFAULTFD`).
-
-5. **K5 arm64 vDSO: single-cache-line 64B `VvarData`, `udiv`/`msub` conversion, fake address dependency + `dmb ishld` seqlock (zero stack accesses), Rule H2 Page 1 unmapped guard (`vvar` = Page 2, `vdso` = Page 3).**
-   - **Settled by:** `crates/rvisor-kernel-platform/BENCHMARKS.md` -> *"Package K5: Arm64 vDSO & `vvar`"* (`641e09a`, 2 runs, Linux 6.12 arm64 Docker): `22.53-22.60 ns/call` (`+3.6 ns` vs native Linux kernel vDSO `18.96-18.98 ns`, `~4,940x-4,953x` faster than `PtracePlatform` `svc #0`, `10.3x` faster than raw native Linux `svc #0` at `233 ns`), all 4 `__kernel_*` routines fit in 476 bytes inside one 4 KiB page.
-   - **Would reopen:** If `CLOCK_BOOTTIME` or vDSO `getrandom` (Linux 6.11+/glibc 2.41+) shows up as a hotspot in M7 application profiles.
+1. **The seccomp-trap backend spins before it sleeps** (`SeccompTrapConfig::DEFAULT_SPIN_NS = 50_000`). Native machine: 2.36 µs against 9.93 µs per syscall trap without the spin, 8.50 against 24.03 µs per page fault; confirmed again in the `runsc_scoreboard` run (4.2x on `getpid`, no overlap). Reopen when vCPUs outnumber host cores: the spin burns a core while a vCPU waits, and no run so far had that.
+2. **Two-thread hardened stub** (MM thread and vCPU thread under separate filters, read-only request page, sealed code): removing the hot-path FP copy made it faster than the unhardened version (Docker, section "Package K3"). #322 extends it to one thread per vCPU; its security reviews are on that pull request.
+3. **`PtracePlatform` clears `NT_ARM_SYSTEM_CALL` unconditionally** before the stop that recovers `x7` (Docker, section "Package R3").
+4. **`LinuxHost::dirty_pages` uses non-destructive `PAGEMAP_SCAN`** for anonymous and memfd regions and `pread64` for private file mappings. Native machine: it wins every anonymous and memfd row; the private-file rows overlap, so `pread64` stays there for simplicity.
+5. **No `UFFD_FEATURE_WP_ASYNC` re-arm in arm64 incremental passes for now.** Native machine: re-protecting written pages costs 16 to 17 µs per page there, against about 0.27 µs on the x86-64 development host. Cause not established; both machines are VMs.
+6. **vDSO page layout:** one 64-byte `vvar` record, a guard page between the trampoline and the `vvar` page (Docker: 22.5 ns per call against 19.0 ns for the host's own vDSO).
+7. **Installing a range beats one fault per page on every backend** (native: 1.85 against 10.53 µs per page on seccomp-trap). The policy is the kernel swath's (`rvisor-kernel-mm`); issue #326 handed it over and is closed.
 
 ### Open
 
-1. **Arm64 `SeccompTrapPlatform` vs `runsc --platform=systrap` and `rvisor-warden` end-to-end 3-column gap.**
-   - **Settled by:** Running `cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard` and `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` on rented native arm64 Linux with `runsc` installed (Next Step 4).
-2. **Arm64 `UFFD_FEATURE_WP_ASYNC` incremental dirty-page tracking vs non-destructive `PAGEMAP_SCAN`.** Measured on a rented native arm64 VM (issue #14, `BENCHMARKS.md` -> *"Native arm64 Linux"*): non-destructive `PAGEMAP_SCAN` stays; WP_ASYNC re-arm costs ~16–17 µs per dirty page there (vs ~0.27 µs/page on x86-64) plus ~1.1 µs per first write. Still open: what causes the arm64 re-arm cost (both measured machines are VMs).
-   - **Settled by:** the same `dirty_pages` bench on bare-metal arm64 (issue #229 quota).
-3. **Eager sparse `mmap` installation vs lazy 4 KiB demand faulting in `rvisor-kernel-mm` / `rvisor-warden` on arm64.**
-   - **Settled by:** Comparing `lazy_pf` vs `eager_mmap` in `runsc_scoreboard` on arm64 `SeccompTrapPlatform` (on arm64 `PtracePlatform`, eager already dropped `mmap+pf` from `155.52 us/page` to `1.52 us/page`, `102x`) and measuring `rvisor-warden` RSS + `pagefault` cost with `kernel` swath.
-4. **K3 arm64 `svc #0` syscall-site patching (gVisor-style trampoline rewrite) vs plain `SECCOMP_RET_TRAP`.**
-   - **Settled by:** Same-machine arm64 benchmark of patched vs unpatched `SeccompTrapPlatform` on syscall-heavy workloads (Next Step 8).
-5. **Arm64 KVM host-mode (K1) vs ring-0 K2(a) vs K2(b) and `runsc --platform=kvm`.**
-   - **Settled by:** Bare-metal arm64 Linux `/dev/kvm` trap-cost and 2 MiB block-mapping benchmarks once Issue #229 bare-metal KVM quota is granted (Next Steps 9–10).
-6. **Outer container `SECCOMP_RET_ERRNO` interaction with `USER_NOTIF` slow path.**
-   - **Settled by:** Operational decision on whether production arm64 workers run `rvisor-warden` without an outer `SECCOMP_RET_ERRNO` filter (normal bare-metal/VM workers have `Seccomp_filters == 0`, so `USER_NOTIF` is never preempted; only Docker default seccomp / K8s `RuntimeDefault` preempts `USER_NOTIF` on container-blocked syscall numbers when `args[0]_lo in {-514, -516}` AND `args[0]_hi not in {0, 0xFFFF_FFFF}`).
+1. **The page-fault row against `runsc`.** Settled by step 2 and a native `cargo xtask bench runtime` from `main`.
+2. **Syscall-site patching on arm64 against plain `SECCOMP_RET_TRAP`.** arm64 is already ahead of `runsc` on the trap, and gVisor does not patch on arm64. Settled by step 4.
+3. **`PtracePlatform` is 1.5x behind `runsc --platform=ptrace` on `getpid`** (native, 30.2 against 20.2 µs). Not investigated. Low priority: ptrace is the fallback backend.
+4. **Cause of the arm64 `WP_ASYNC` re-arm cost.** Needs bare metal.
+5. **Whether the spin default survives overcommit** (issue #407 item 2). The platform-x86 lead is building a bench that makes its own contention (branch `platform-x86-spin`); run it on arm64 when it lands.
+6. **KVM on arm64** (K1 against K2 and against `runsc --platform=kvm`). Needs hardware.
+7. **`USER_NOTIF` under an outer container filter:** an outer `SECCOMP_RET_ERRNO` filter (Docker's default, Kubernetes `RuntimeDefault`) pre-empts the slow path for a narrow set of `x0` values. Workers on plain VMs have no outer filter. An operations question for the control swath.
 
 ---
 
 ## Traps
 
-- **Backticks inside double-quoted shell strings (`gh ... --body "..."`):** The shell executes backticked tokens as commands before invoking `gh` (for example `x86_64` is a real Linux command that hangs waiting on stdin forever, and backticked `cargo xtask check` actually runs cargo). ALWAYS pass bodies via `--body-file` or a single-quoted heredoc `<<'EOF'`.
-- **Unbounded `docker run` / C probe hangs:** A C probe without `timeout` inside `docker run` once hung for 10.5 hours until the 12-hour tool limit killed the run (and an orphaned `strace` container from `step-0` held one Docker VM core at 100% for 13 hours, tainting benchmarks). ALWAYS wrap every container command with `docker run --rm --init ... timeout <secs> ...`, verify `docker ps` is clean of your own containers before measuring benchmarks, and never touch a container you did not start.
-- **Stale `target/fixtures/aarch64-linux-musl/*` binaries:** `rvisor-kernel-sys` loads prebuilt `target/fixtures/aarch64-linux-musl/spinloop-raw-sigaction` if present without checking mtime; a pre-PR-#34 binary lacks `ready\n` and causes `r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline` to hang until the 10 s timeout. Run `cargo xtask fixtures --arch arm64` after pulling `fixtures/*.rs` changes.
-- **Linux 6.12 Docker `transparent_hugepage/enabled = [always]`:** Any `MAP_PRIVATE | MAP_ANONYMOUS` mapping `>= 2 MiB` without `MADV_NOHUGEPAGE` faults entire 2 MiB THPs on 1-byte writes (inflating `dirty_pages` 512x; fixed in `LinuxHost` by PR #208). Note that native Linux `scoreboard_guest pagefault 1024` still benefits from `THP=always` on this VM (`0.215 us/page`) — disclose `THP=always` in arm64 benchmark notes.
-- **Host / Docker VM limits (Apple M3 Pro):** macOS host has 16 KiB pages and 128B cache lines; `rvisor-warden-gpuio` does not compile on macOS, so run workspace `cargo xtask check` inside `rvisor-dev:arm64` Docker rather than natively on macOS. The Docker VM (`6.12.54-linuxkit`) has 11 vCPUs, 7.7 GiB RAM (+ 1 GiB swap — parallel heavy cargo builds can hit exit 137 OOM), no `/dev/kvm`, no `CONFIG_USERFAULTFD` (`UFFD_FEATURE_WP_ASYNC` returns `EPERM`), no arm64 soft-dirty, no `runsc`, and Docker's default seccomp profile (`Seccomp_filters: 1`).
-- **Arm64 Linux `do_signal()` truncates `x0` to 32-bit `int`:**
-  - On `PTRACE_SYSEMU`, `x7` is clobbered to `0` at syscall-enter; recovering `x7` via signal-delivery invokes `do_signal()`, which falsely rewinds `pc -= 4` or clobbers `x0 = -EINTR` / `x8 = 128` unless `NT_ARM_SYSTEM_CALL = -1` is set unconditionally.
-  - On `SECCOMP_RET_TRAP`, ANY 64-bit `x0` whose low 32 bits are `-514` (`0xFFFF_FDFE`) or `-516` (`0xFFFF_FDFC`) — including valid user pointers like `0x0000_7EFD_FFFF_FDFC` in the first top-down `mmap` page below `ARM64_LAYOUT.default_mmap_top` — is unconditionally overwritten to `-4 (-EINTR)` by `do_signal()`. Fixed in PR #77 via hybrid `SECCOMP_RET_TRAP | tag` (for `hi in {0, 0xFFFF_FFFF}`) + `SECCOMP_RET_USER_NOTIF` (for arbitrary `hi`).
-- **Stacked seccomp precedence under Docker default seccomp:** Linux selects `min(filter_actions)`: `SECCOMP_RET_TRAP (0x30000) < SECCOMP_RET_ERRNO (0x50000) < SECCOMP_RET_USER_NOTIF (0x7fc00000)`. Inside Docker default seccomp, outer `SECCOMP_RET_ERRNO(EPERM)` preempts `USER_NOTIF` on container-blocked or negative syscall numbers.
-- **Signal priority (`SIGUSR1` vs `SIGSEGV`/`SIGSYS`):** Linux `next_signal()` dequeues signals in ascending order `1..=64`. Using `SIGUSR1 (10)` for `kick()` preempts synchronous `SIGSEGV (11)` and `SIGSYS (31)`, leaking stale traps across runs. Always use `KICK_SIG = 64` (`SIGRTMAX`) with `SA_RESTART` and drain with looped `rt_sigtimedwait`.
-- **glibc 2.35+ `rseq` inheritance across `clone`:** Spawning stub children from `std::thread::spawn` inherits glibc's TLS `rseq` pointer; unmapping inherited warden VMAs then triggers `SIGSEGV (SI_KERNEL)`. Always spawn stubs from a raw `SYS_CLONE` spawner thread with `CLONE_SETTLS(0)` (`rseq == NULL`) and all signals masked.
-- **GCC on aarch64 ignores `__attribute__((naked))`:** Defining `_start` in C with `__attribute__((naked))` emits a warning and can emit a stack prologue shifting `sp` (`argc`/`argv`). Use top-level `__asm__(".global _start\n...")` on aarch64 (fixed in PR #214 `scoreboard_guest.c`).
-- **Recurring review findings across K3 / K5 / R3 (check on every new PR):**
-  - **Rust aliasing UB on IPC/shared memory:** Never form `&Shm` / `&mut Shm` or `&[u8; 4096]` over shared/interior-mutable pages; use `UnsafeCell` or raw-pointer `&raw const`/`&raw mut` + volatile + `raw_atomic`, and wrap `VvarPage` in `Arc` *before* taking raw pointers.
-  - **`F_SEAL_WRITE` `EBUSY` race (PR #201):** Populate sealed `code_memfd` via `sys::write_all` under `Mutex` + `OnceLock`, never `mmap(MAP_SHARED | PROT_WRITE)` + `munmap` (concurrent `fork`/`clone` inherits `i_mmap_writable > 0`).
-  - **FD-reuse ABA in `epoll` watchers:** Never key `epoll_event.data` or watcher maps by raw OS `fd`; use monotonic `u64` tokens and unregister *before* killing/reaping children.
-  - **TBI0 tagged PCs on ARMv8.0-8.2:** Always check exact `ip_hi == stub_hi` (`JEQ`) in seccomp BPF and mask/check tag bits (`bit 55`) when rejecting `stub_reserved` PCs.
-  - **Inline asm `options(nomem)` on `isb; mrs cntvct_el0`:** Omit `nomem` so LLVM cannot reorder surrounding loads/stores across the counter sample.
-  - **Single-CGU `global_asm!` label collisions:** Prefix all local labels uniquely per module (`.Lst_arm64_...`) and verify with `RUSTFLAGS="-C codegen-units=1"`.
-  - **Live M3 Pro ARMv8.6-A EL0 `pstate`:** Includes `SSBS` (bit 12, `0x6000_1000`); keep `pstate::FORBIDDEN_MASK = 0xFFFF_FFFF_0CFF_E3FF` (rejecting `SS_BIT` bit 21, non-EL0t modes, `MODE32`, `DAIF`, `RES0`).
-- **Unrelated workspace CI flakes:** Issue #149 (raft cluster test) and Issue #150 (two `rvisor-kernel-task` stop-the-world tests) can fail intermittently in workspace runs; re-run if hit outside `rvisor-kernel-platform`.
+- **Backticks inside a double-quoted shell string** run as commands. Bodies go through `--body-file` or a quoted heredoc.
+- **Everything that can wait gets a `timeout`**: `docker run`, a guest run, `gh pr checks --watch`. A hung probe once held a run for ten hours.
+- **`cargo xtask fixtures` downloads busybox with `curl`, and the development image has none** (issue #388). Seed `target/fixtures/downloads/<arch>-busybox-static-1.37.0-r14.apk` from the host; the checksum is checked there.
+- **Stale fixtures:** `rvisor-kernel-sys` loads prebuilt `target/fixtures/aarch64-linux-musl/*` without checking their age. Rebuild after merging `main`.
+- **A constant number of counter ticks is not a time.** `CNTFRQ_EL0` is 24 MHz in the development VM and evidently much higher on CI's runner; a test that wanted a counter base in the future used 1,000,000 ticks and flaked there (issue #309, fixed in #386). Scale by the frequency.
+- **A thread that must have run before an assertion** has to be waited for, not assumed scheduled (same fix).
+- **THP `always` in the development VM:** any private anonymous mapping of 2 MiB or more without `MADV_NOHUGEPAGE` faults whole huge pages. `LinuxHost` advises it away; a native bench row there still benefits from THP, so say what THP was.
+- **The Docker VM has 7.7 GiB.** Several agents building at once get exit 137; that is memory, not a code bug.
+- **The arm64 kernel's signal path truncates `x0`:** under `PTRACE_SYSEMU` and under `SECCOMP_RET_TRAP`, an `x0` whose low 32 bits are -514 or -516 is rewritten on the way through `do_signal()`. Both backends carry a fix (unconditional `NT_ARM_SYSTEM_CALL = -1`; a trap tag plus `USER_NOTIF`). Do not simplify either away.
+- **Stacked seccomp filters take the minimum action:** `TRAP < ERRNO < USER_NOTIF`.
+- **Kick signal:** use 64 with `SA_RESTART` and drain with `rt_sigtimedwait`; a low-numbered signal pre-empts a pending `SIGSEGV` or `SIGSYS` and leaks a stale trap.
+- **glibc's `rseq` registration is inherited across `clone`:** spawn stubs from a raw-cloned thread with no TLS, or the first return to user mode after unmapping the warden's memory faults.
+- **GCC ignores `naked` on aarch64:** a C `_start` needs top-level `__asm__`.
+- **With guest threads running in parallel, no reply the warden waits on may live in memory the guest can write** (issue #370 and the two security reviews on #322). A vCPU can also forge its own exit report: a `run()` return does not prove the guest stopped (issue #417, for the kernel swath's stop-the-world and snapshot paths).
+- **Review findings that keep coming back:** references formed over shared pages (use raw pointers and volatile access); sealing a memfd that was ever mapped writable (populate it with `write`); keying watchers by raw descriptor numbers (reuse); tagged program counters in BPF range checks (compare the high word exactly); `options(nomem)` on a counter read; label collisions between `global_asm!` blocks in one codegen unit.
+- **CI:** a pull request that touches only Markdown or `docs/` starts no run. A push cancels the previous run. When `main` is red, every branch that merged it is red for that reason.
 
 ---
 
-## Asked of others
+## Asked of others, and owed
 
-### Waiting on other swaths / owner
-
-- **`kernel` swath (Issue #172, PR #217):** Review and merge PR #217 (which wires `PlatformBackend::{Auto, SeccompTrap, Kvm, Ptrace}` into `rvisor-warden`), then review our follow-up arm64 seam PR (Next Step 3) enabling `SeccompTrapPlatform` as the Linux `aarch64` default in `rvisor-warden` and adding arm64 `SeccompTrapPlatform` live tests in `rvisor-kernel-sys`, plus K5 vDSO integration (Next Step 5).
-- **`devex` swath (Issue #200):** Wire the freestanding 6-syscall guest pattern from `crates/rvisor-kernel-platform/benches/guests/scoreboard_guest.c` (x86-64 + arm64 once PR #214 merges) into `crates/rvisor-bench/src/runtime.rs` so `cargo xtask bench runtime` runs cleanly on both architectures without waiting on glibc CRT syscalls.
-- **`platform-x86` swath (Issue #7, PR #226):** Coordinate on symmetric multi-vCPU `SeccompTrapPlatform` thread-pool design (Next Step 7) and the K2(a) vs K2(b) ring-0 KVM benchmark decision (PR #226) so arm64 stays a strict peer implementation.
-- **Orchestrator / owner (Issue #14, Issue #229):** Merge this handover PR (#247), and run the rented arm64 hardware measurements below once Steps 1–3 land on `main`.
-
-### Hardware asks (per Issue #229, tracked on Issue #14)
-
-1. **Available now — 1× small native arm64 Linux VM (4 vCPUs, kernel `>= 6.10` with `CONFIG_USERFAULTFD`, `Seccomp_filters: 0`, no KVM needed, ~15 minutes):**
-   - **Needs installed:** `rustc 1.100.0` (via `rustup`), `cc` (gcc/clang with static linking), and gVisor `runsc` (arm64 release binary on `$PATH` or `/usr/local/bin/runsc`).
-   - **When to request:** Immediately after Next Steps 1–3 merge to `main`.
-   - **One command from a clean checkout of `main` (5 back-to-back runs, prints raw output):**
-     ```sh
-     cargo build --release -p rvisor-warden && \
-     for i in 1 2 3 4 5; do
-       echo "=== RUN $i ==="
-       cargo bench -p rvisor-kernel-platform --bench dirty_pages
-       cargo bench -p rvisor-kernel-platform --bench trap_cost
-       cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
-       cargo xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden
-     done
-     ```
-   - **Settles:** True arm64 3-column (`native | runsc --platform=systrap|ptrace | rvisor`) platform & `rvisor-warden` numbers without Docker VM jitter, `UFFD_FEATURE_WP_ASYNC` incremental dirty-page tracking on arm64 Linux 6.10+, and bare-seccomp (`Seccomp_filters == 0`) verification of arm64 `SeccompTrapPlatform`.
-
-2. **Pending quota — 1× bare-metal arm64 Linux host with non-nested `/dev/kvm` (kernel `>= 6.10`, `runsc` installed):**
-   - **Purpose:** Development and same-run benchmarking of arm64 `KvmPlatform` (Package K1, Next Step 9) and ring-0 KVM (Package K2, Next Step 10) head-to-head against `runsc --platform=kvm` and `SeccompTrapPlatform`, plus 64-thread bare-metal scaling (cannot be run or extrapolated on the 11-vCPU macOS Docker VM).
-   - **Arrangement:** Needs iterative dev access (or short multi-hour blocks during K1/K2 implementation), then a ~15-minute clean 5-run benchmark pass via `cargo bench -p rvisor-kernel-platform --bench trap_cost` and `--bench runsc_scoreboard`.
+- **kernel:** merge #269; #297 needs the kernel lead's approval too, and the offered fix for its blocker touches `rvisor-kernel-sys` and `rvisor-kernel-fs`; issue #268 (live restore drops signal handlers) is theirs and open.
+- **platform-x86:** #297 is theirs to bring to green; issue #407 is theirs to us (step 5 and "Open" item 5). Told on issue #7: what #214 changed in the shared scoreboard (one x86-64 run would confirm it), and that their vDSO test has the writer-thread flake #386 fixed on arm64.
+- **devex:** `curl` in the development image (issue #388).
+- **gpu:** this swath approved the arm64 side of #364 (merged); the seccomp-trap half on arm64 is step 6.
+- **orchestrator (issue #14):** native arm64 runs on request, served so far within the hour. Bare-metal arm64 with KVM is not to be had; step 7 and "Open" items 4 and 6 wait on it.
