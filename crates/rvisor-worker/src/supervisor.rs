@@ -42,6 +42,8 @@ const MONITOR_IDLE_POLL: Duration = Duration::from_millis(25);
 const MONITOR_TERMINATING_POLL: Duration = Duration::from_millis(20);
 const CHILD_EXIT_GRACE_AFTER_MSG: Duration = Duration::from_millis(500);
 const TERMINATE_HARD_KILL_SLACK: Duration = Duration::from_millis(100);
+/// `rvisor-warden`'s code for a spec it cannot load.
+const SPEC_LOAD_FAILED: i32 = -10;
 const BARE_GROUP_KILL_WAIT: Duration = Duration::from_millis(100);
 
 /// Result of routing a `TerminateRequest` to a sandbox's [`SandboxControl`].
@@ -815,6 +817,19 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         );
         return;
     }
+    if spec.bare_job_dir.is_none()
+        && matches!(spec.item.source, SpawnSource::ColdBoot { spec: s } if s.is_zero())
+    {
+        drop(spec.prestarted.take());
+        fail_startup(
+            &shared,
+            &spec,
+            None,
+            SPEC_LOAD_FAILED,
+            "cold boot needs a spec: the create carried no `spec_digest`".into(),
+        );
+        return;
+    }
 
     let (mut child, mut stream) = if let Some(prestarted) = spec.prestarted.take() {
         let (child, stream, _sock, _ej) = prestarted.into_parts();
@@ -1063,6 +1078,16 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     fail_startup(&shared, &spec, None, code, msg);
                     return;
                 }
+                if now_unix_ms() >= spec.item.deadline_unix_ms {
+                    fail_startup(
+                        &shared,
+                        &spec,
+                        Some(child),
+                        -1,
+                        "warden did not become ready before the create deadline".into(),
+                    );
+                    return;
+                }
             }
             Ok(FrameRead::Eof) => {
                 fail_startup(
@@ -1201,6 +1226,17 @@ fn fail_startup(
         outcome: ReadyOutcome::Failed { code, message },
     });
     let _ = spec.reply_writer.send(&failed_event, spec.correlation_id);
+    let exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: spec.item.job_id,
+        reason: ExitReason::Failed,
+        worker_id: spec.worker_id,
+        epoch: spec.item.epoch,
+        attempt: spec.item.attempt,
+        exit_code: code,
+        exited_at_unix_ms: now_unix_ms(),
+    };
+    shared.record_sandbox_exit(exit, &spec.socket_path, &spec.exit_journal_path);
 }
 
 fn monitor_warden_until_exit(
