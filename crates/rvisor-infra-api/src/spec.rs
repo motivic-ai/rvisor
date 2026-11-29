@@ -37,10 +37,10 @@ impl SpecStore {
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-            && parse_blob_id_hex(name).is_none();
+            && !looks_like_id(name);
         if !name_ok {
             return Err(format!(
-                "invalid image alias name `{name}`: 1..={MAX_IMAGE_ALIAS_LEN} of [A-Za-z0-9._:/-], not a blob id"
+                "invalid image alias name `{name}`: 1..={MAX_IMAGE_ALIAS_LEN} of [A-Za-z0-9._:/-], not 64 or 66 hex digits"
             ));
         }
         if self.aliases.insert(name.to_owned(), image).is_some() {
@@ -67,18 +67,19 @@ pub fn parse_image_alias(raw: &str) -> Result<(&str, BlobId), String> {
 
 /// The hex form of a [`BlobId`]'s 33-byte wire encoding, as `rvisor-image` prints it.
 pub fn parse_blob_id_hex(s: &str) -> Option<BlobId> {
-    let raw = s.as_bytes();
-    if raw.len() != 2 * BlobId::WIRE_LEN {
+    if s.len() != 2 * BlobId::WIRE_LEN || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut wire = [0u8; BlobId::WIRE_LEN];
-    for (out, pair) in wire.iter_mut().zip(raw.chunks_exact(2)) {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
-        *out = (hi << 4 | lo) as u8;
+    for (i, out) in wire.iter_mut().enumerate() {
+        *out = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
     }
     let id = BlobId::from_bytes(wire);
     (id.tag.algorithm().is_ok() && !id.is_zero()).then_some(id)
+}
+
+fn looks_like_id(s: &str) -> bool {
+    matches!(s.len(), 64 | 66) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The fields of a create request that name what to run.
@@ -164,9 +165,16 @@ impl SpecStore {
         let name = inline.image.ok_or_else(|| {
             ComposeError::Invalid("`image` is required with `argv`, `env` or `tty`".into())
         })?;
-        let image = parse_blob_id_hex(&name)
-            .or_else(|| self.aliases.get(&name).copied())
-            .ok_or(ComposeError::UnknownImage)?;
+        let image = if looks_like_id(&name) {
+            parse_blob_id_hex(&name).ok_or_else(|| {
+                ComposeError::Invalid(
+                    "`image` must be a 66-hex blob id (tag byte + digest, the `image_id` rvisor-image prints) or an image alias"
+                        .into(),
+                )
+            })?
+        } else {
+            *self.aliases.get(&name).ok_or(ComposeError::UnknownImage)?
+        };
         if self
             .store
             .head(&image)
@@ -190,6 +198,9 @@ impl SpecStore {
     }
 
     pub(crate) fn put(&self, spec: &ComposedSpec) -> Result<(), BlobError> {
-        self.store.put(&spec.id, &spec.bytes).map(|_| ())
+        if self.store.head(&spec.id)?.is_none() {
+            self.store.put(&spec.id, &spec.bytes)?;
+        }
+        Ok(())
     }
 }

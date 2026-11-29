@@ -1070,8 +1070,9 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     assert!(!rvrp_first.deduplicated);
 
     let http_retry_body = format!(
-        r#"{{"request_id":"{}","tier":"on-demand","memory_mib":512}}"#,
-        hex_16(&req_rvrp_first)
+        r#"{{"request_id":"{}","spec_digest":"{}","tier":"on-demand","memory_mib":512}}"#,
+        hex_16(&req_rvrp_first),
+        "11".repeat(32)
     );
     let http_retry = http_post_json(http_addr, "/v1/sandboxes", Some(&t10_key), &http_retry_body);
     assert_eq!(

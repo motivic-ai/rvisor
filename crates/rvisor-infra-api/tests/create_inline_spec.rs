@@ -1,0 +1,528 @@
+#![forbid(unsafe_code)]
+
+//! `POST /v1/sandboxes` with `image`, `argv`, `env` and `tty` instead of `spec_digest`: the API
+//! composes the `ColdBootSpec`, writes it to its blob store and creates the job with its digest.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_blob::{
+    BlobClass, BlobId, BlobStore, BlobTag, ColdBootSpec, HashAlgorithm, LocalDirStore,
+};
+use rvisor_infra_api::{ApiBackend, ApiConfig, ApiServer, MAX_INLINE_SPEC_BYTES, SpecStore};
+use rvisor_infra_log::{ShardLog, SharedShardLog};
+use rvisor_protocol::{JobId, LeaderTerm};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Resp {
+    status: u16,
+    body: String,
+}
+
+impl Resp {
+    fn field(&self, key: &str) -> Option<&str> {
+        let needle = format!("\"{key}\":\"");
+        let start = self.body.find(&needle)? + needle.len();
+        let len = self.body[start..].find('"')?;
+        Some(&self.body[start..start + len])
+    }
+
+    fn error(&self) -> Option<&str> {
+        self.field("error")
+    }
+}
+
+fn post(addr: SocketAddr, body: &str) -> Resp {
+    let mut stream = TcpStream::connect(addr).expect("connect to API");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let req = format!(
+        "POST /v1/sandboxes HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write request");
+    read_response(stream)
+}
+
+fn get(addr: SocketAddr, path: &str) -> Resp {
+    let mut stream = TcpStream::connect(addr).expect("connect to API");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).expect("write request");
+    read_response(stream)
+}
+
+fn read_response(stream: TcpStream) -> Resp {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("status line");
+    let status = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("bad status line {line:?}"));
+    let mut len = 0usize;
+    loop {
+        line.clear();
+        reader.read_line(&mut line).expect("header line");
+        let h = line.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            len = v.trim().parse().expect("content-length");
+        }
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).expect("body");
+    Resp {
+        status,
+        body: String::from_utf8(body).expect("utf-8 body"),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex32(s: &str) -> [u8; 32] {
+    assert_eq!(s.len(), 64, "{s}");
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
+}
+
+fn spec_id(digest_hex: &str) -> BlobId {
+    BlobId {
+        tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        digest: unhex32(digest_hex),
+    }
+}
+
+fn parse_job_id(s: &str) -> JobId {
+    let (shard, seq) = s.split_once(':').expect("job id");
+    JobId::new(shard.parse().unwrap(), seq.parse().unwrap())
+}
+
+struct Stack {
+    api: ApiServer,
+    log: SharedShardLog,
+    store: Arc<LocalDirStore>,
+    image: BlobId,
+    _dir: TempDir,
+}
+
+impl Stack {
+    fn start(with_store: bool) -> Self {
+        let dir = TempDir::new("rvisor-api-inline-spec");
+        let store = Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("open blob dir"));
+        let (image, _) = store.put_data(b"\x7fELF not really").expect("put image");
+        let (missing, _) = rvisor_blob::MemoryStore::new()
+            .put_data(b"never stored here")
+            .unwrap();
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let mut cfg = ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        );
+        if with_store {
+            let specs = SpecStore::new(store.clone())
+                .with_image_alias("ubuntu", image)
+                .unwrap()
+                .with_image_alias("gone", missing)
+                .unwrap();
+            cfg = cfg.with_spec_store(specs);
+        }
+        Self {
+            api: ApiServer::start(cfg).expect("start api"),
+            log,
+            store,
+            image,
+            _dir: dir,
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.api.local_addr()
+    }
+
+    fn image_hex(&self) -> String {
+        hex(&self.image.to_bytes())
+    }
+
+    fn recorded_spec(&self, job: &str) -> [u8; 32] {
+        let st = self.log.query_job(parse_job_id(job));
+        st.create_request.expect("create record").spec_digest
+    }
+}
+
+#[test]
+fn inline_create_by_alias_writes_the_spec_and_creates_with_its_digest() {
+    let stack = Stack::start(true);
+    let r = post(
+        stack.addr(),
+        r#"{"image":"ubuntu","argv":["/bin/bash","-l"],"env":{"TERM":"xterm","LANG":"C.UTF-8"},"tty":true}"#,
+    );
+    assert_eq!(r.status, 201, "{}", r.body);
+    let job = r.field("job_id").unwrap().to_owned();
+    let digest = r
+        .field("spec_digest")
+        .expect("spec_digest in view")
+        .to_owned();
+    assert_eq!(stack.recorded_spec(&job), unhex32(&digest));
+
+    let spec = stack
+        .store
+        .get_cold_boot_spec(&spec_id(&digest))
+        .expect("spec in the blob dir");
+    assert_eq!(
+        spec,
+        ColdBootSpec {
+            image: stack.image,
+            argv: vec!["/bin/bash".into(), "-l".into()],
+            env: vec!["LANG=C.UTF-8".into(), "TERM=xterm".into()],
+            tty: true,
+        }
+    );
+
+    let g = get(stack.addr(), &format!("/v1/sandboxes/{job}"));
+    assert_eq!(g.status, 200, "{}", g.body);
+    assert_eq!(g.field("spec_digest"), Some(digest.as_str()));
+}
+
+#[test]
+fn inline_create_by_raw_id_and_empty_argv_means_the_entrypoint() {
+    let stack = Stack::start(true);
+    let r = post(
+        stack.addr(),
+        &format!(r#"{{"image":"{}","argv":[]}}"#, stack.image_hex()),
+    );
+    assert_eq!(r.status, 201, "{}", r.body);
+    let digest = r.field("spec_digest").unwrap();
+    let spec = stack.store.get_cold_boot_spec(&spec_id(digest)).unwrap();
+    assert_eq!(spec.image, stack.image);
+    assert!(spec.argv.is_empty() && spec.env.is_empty() && !spec.tty);
+
+    let by_alias = post(stack.addr(), r#"{"image":"ubuntu","tty":false}"#);
+    assert_eq!(by_alias.status, 201, "{}", by_alias.body);
+    assert_eq!(by_alias.field("spec_digest"), Some(digest));
+}
+
+#[test]
+fn form_body_takes_the_same_fields() {
+    let stack = Stack::start(true);
+    let r = post(
+        stack.addr(),
+        "image=ubuntu\nargv=[\"/bin/sh\",\"-c\",\"true\"]\nenv={\"A\":\"1\"}\ntty=true\n",
+    );
+    assert_eq!(r.status, 201, "{}", r.body);
+    let spec = stack
+        .store
+        .get_cold_boot_spec(&spec_id(r.field("spec_digest").unwrap()))
+        .unwrap();
+    assert_eq!(spec.argv, ["/bin/sh", "-c", "true"]);
+    assert_eq!(spec.env, ["A=1"]);
+    assert!(spec.tty);
+}
+
+#[test]
+fn image_alone_is_a_label_and_resolves_nothing() {
+    for with_store in [false, true] {
+        let stack = Stack::start(with_store);
+        let digest = "ab".repeat(32);
+        let r = post(
+            stack.addr(),
+            &format!(r#"{{"image":"no-such-alias","spec_digest":"{digest}"}}"#),
+        );
+        assert_eq!(r.status, 201, "{}", r.body);
+        assert_eq!(r.field("spec_digest"), Some(digest.as_str()));
+        let bare = post(stack.addr(), r#"{"image":"alpine:3.20"}"#);
+        assert_eq!(bare.status, 201, "{}", bare.body);
+        assert_eq!(bare.field("spec_digest"), None);
+    }
+}
+
+#[test]
+fn retry_of_the_same_inline_request_is_the_same_job_and_a_different_one_conflicts() {
+    let stack = Stack::start(true);
+    let rid = "00112233445566778899aabbccddeeff";
+    let body =
+        format!(r#"{{"request_id":"{rid}","image":"ubuntu","argv":["/bin/bash"],"tty":true}}"#);
+    let first = post(stack.addr(), &body);
+    assert_eq!(first.status, 201, "{}", first.body);
+    let again = post(stack.addr(), &body);
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.field("job_id"), first.field("job_id"));
+    assert_eq!(again.field("spec_digest"), first.field("spec_digest"));
+
+    let other =
+        format!(r#"{{"request_id":"{rid}","image":"ubuntu","argv":["/bin/sh"],"tty":true}}"#);
+    let conflict = post(stack.addr(), &other);
+    assert_eq!(conflict.status, 409, "{}", conflict.body);
+    assert_eq!(conflict.error(), Some("request_id_conflict"));
+
+    let as_digest = format!(
+        r#"{{"request_id":"{rid}","spec_digest":"{}"}}"#,
+        first.field("spec_digest").unwrap()
+    );
+    let same_by_digest = post(stack.addr(), &as_digest);
+    assert_eq!(same_by_digest.status, 200, "{}", same_by_digest.body);
+    assert_eq!(same_by_digest.field("job_id"), first.field("job_id"));
+
+    let rid2 = "ffeeddccbbaa99887766554433221100";
+    let d1 = format!(
+        r#"{{"request_id":"{rid2}","spec_digest":"{}"}}"#,
+        "11".repeat(32)
+    );
+    let d2 = format!(
+        r#"{{"request_id":"{rid2}","spec_digest":"{}"}}"#,
+        "22".repeat(32)
+    );
+    assert_eq!(post(stack.addr(), &d1).status, 201);
+    assert_eq!(post(stack.addr(), &d1).status, 200);
+    let digest_conflict = post(stack.addr(), &d2);
+    assert_eq!(digest_conflict.status, 409, "{}", digest_conflict.body);
+    assert_eq!(digest_conflict.error(), Some("request_id_conflict"));
+    assert_eq!(stack.log.list_jobs().len(), 2);
+}
+
+#[test]
+fn refusals() {
+    let stack = Stack::start(true);
+    let id = stack.image_hex();
+    let digest = "ab".repeat(32);
+    let too_many: Vec<String> = (0..=256).map(|i| format!("\"a{i}\"")).collect();
+    let big = "x".repeat(MAX_INLINE_SPEC_BYTES);
+    let cases: Vec<(String, &str)> = vec![
+        (
+            format!(r#"{{"image":"ubuntu","argv":[],"spec_digest":"{digest}"}}"#),
+            "invalid_request",
+        ),
+        (
+            format!(r#"{{"image":"ubuntu","tty":true,"manifest_digest":"{digest}"}}"#),
+            "invalid_request",
+        ),
+        (
+            r#"{"image":"ubuntu","env":{},"mode":"resume","job_id":"0:1"}"#.into(),
+            "invalid_request",
+        ),
+        (r#"{"argv":["/bin/sh"]}"#.into(), "invalid_request"),
+        (
+            format!(r#"{{"image":"{digest}","argv":[]}}"#),
+            "invalid_request",
+        ),
+        (
+            format!(r#"{{"image":"ff{digest}","argv":[]}}"#),
+            "invalid_request",
+        ),
+        (
+            format!(r#"{{"image":"{}","argv":[]}}"#, &id[..65]),
+            "unknown_image",
+        ),
+        (r#"{"image":"debian","argv":[]}"#.into(), "unknown_image"),
+        (
+            r#"{"image":"ubuntu","argv":"/bin/sh"}"#.into(),
+            "invalid_request",
+        ),
+        (
+            r#"{"image":"ubuntu","argv":[""]}"#.into(),
+            "invalid_request",
+        ),
+        (
+            r#"{"image":"ubuntu","argv":["/bin/sh\u0000"]}"#.into(),
+            "invalid_request",
+        ),
+        (
+            r#"{"image":"ubuntu","env":{"A=B":"1"}}"#.into(),
+            "invalid_request",
+        ),
+        (
+            r#"{"image":"ubuntu","env":{"A":"\u0000"}}"#.into(),
+            "invalid_request",
+        ),
+        (
+            r#"{"image":"ubuntu","env":["A=1"]}"#.into(),
+            "invalid_request",
+        ),
+        (
+            r#"{"image":"ubuntu","tty":"yes"}"#.into(),
+            "invalid_request",
+        ),
+        (
+            format!(r#"{{"image":"ubuntu","argv":[{}]}}"#, too_many.join(",")),
+            "invalid_request",
+        ),
+        (
+            format!(r#"{{"image":"ubuntu","argv":["{big}","y"]}}"#),
+            "invalid_request",
+        ),
+    ];
+    for (body, code) in &cases {
+        let r = post(stack.addr(), body);
+        assert_eq!(r.status, 400, "{body}: {}", r.body);
+        assert_eq!(r.error(), Some(*code), "{body}: {}", r.body);
+    }
+    assert!(stack.log.list_jobs().is_empty());
+    assert!(
+        stack.store.list(Some(BlobClass::Index)).unwrap().is_empty(),
+        "a refused create writes no spec"
+    );
+}
+
+#[test]
+fn an_alias_tells_nothing_a_raw_id_does_not() {
+    let stack = Stack::start(true);
+    let (missing, _) = rvisor_blob::MemoryStore::new()
+        .put_data(b"never stored here")
+        .unwrap();
+    let bodies = [
+        r#"{"image":"debian","argv":[]}"#.to_owned(),
+        r#"{"image":"gone","argv":[]}"#.to_owned(),
+        format!(r#"{{"image":"{}","argv":[]}}"#, hex(&missing.to_bytes())),
+    ];
+    let answers: Vec<(u16, String)> = bodies
+        .iter()
+        .map(|b| {
+            let r = post(stack.addr(), b);
+            (r.status, r.body)
+        })
+        .collect();
+    assert_eq!(answers[0].0, 400);
+    assert!(answers.iter().all(|a| a == &answers[0]), "{answers:?}");
+}
+
+#[test]
+fn without_a_blob_store_inline_fields_are_refused() {
+    let stack = Stack::start(false);
+    let r = post(
+        stack.addr(),
+        r#"{"image":"ubuntu","argv":["/bin/bash"],"tty":true}"#,
+    );
+    assert_eq!(r.status, 501, "{}", r.body);
+    assert_eq!(r.error(), Some("inline_spec_unavailable"));
+    assert!(stack.log.list_jobs().is_empty());
+}
+
+fn wait_for_addr_file(path: &Path) -> SocketAddr {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(s) = fs::read_to_string(path)
+            && let Ok(addr) = s.trim().parse()
+        {
+            return addr;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    panic!("{} was not written in time", path.display());
+}
+
+#[test]
+fn cli_blob_dir_and_image_alias() {
+    let dir = TempDir::new("rvisor-api-inline-cli");
+    let blobs = dir.0.join("blobs");
+    let store = LocalDirStore::open(&blobs).unwrap();
+    let (image, _) = store.put_data(b"image bytes").unwrap();
+    let addr_file = dir.0.join("api.addr");
+    let child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
+        .args(["--listen", "127.0.0.1:0", "--state-dir"])
+        .arg(dir.0.join("state"))
+        .arg("--addr-file")
+        .arg(&addr_file)
+        .arg("--blob-dir")
+        .arg(&blobs)
+        .arg("--image-alias")
+        .arg(format!("ubuntu={}", hex(&image.to_bytes())))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rvisor-infra-api");
+    let _child = ChildGuard(child);
+    let addr = wait_for_addr_file(&addr_file);
+
+    let r = post(
+        addr,
+        r#"{"image":"ubuntu","argv":["/bin/bash"],"tty":true}"#,
+    );
+    assert_eq!(r.status, 201, "{}", r.body);
+    let spec = store
+        .get_cold_boot_spec(&spec_id(r.field("spec_digest").unwrap()))
+        .unwrap();
+    assert_eq!(spec.image, image);
+    assert!(spec.tty);
+
+    let refused = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
+        .args(["--listen", "127.0.0.1:0", "--state-dir"])
+        .arg(dir.0.join("state2"))
+        .arg("--image-alias")
+        .arg(format!("ubuntu={}", hex(&image.to_bytes())))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rvisor-infra-api");
+    let mut refused = ChildGuard(refused);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = refused.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "--image-alias without --blob-dir was not refused"
+        );
+        thread::sleep(Duration::from_millis(15));
+    };
+    let mut stderr = String::new();
+    refused
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--blob-dir"), "{stderr}");
+}
