@@ -32,7 +32,7 @@ All local x86-64 verification and benchmarks below were run on:
 | **x86-64 `SeccompTrapPlatform` (K3: zero-ptrace)** | `rvisor-kernel-platform` | [#122](https://github.com/motivic-ai/rvisor/pull/122) | **Merged (`91d9007`)** | Zero `ptrace`, sealed `code_memfd` (`F_SEAL_WRITE` blocks guest `mprotect(RWX)` with `-EACCES`), raw-cloned `rseq`-free spawner + pure-asm stub bootstrap, `SECCOMP_RET_TRAP` IP-range BPF filter, spin-then-futex shm ring (`SeccompTrapConfig { spin_ns }` 1:1 parity with `platform-arm64`), precise `#PF` vs `#GP`, `pidfd_open`/`reap_lock`; 12/12 tests in `tests/acceptance_systrap_x86_64.rs`. |
 | **Unified trap-cost & MM head-to-head benchmark** | `rvisor-kernel-platform` | [#137](https://github.com/motivic-ai/rvisor/pull/137) | **Merged (`9b4a00d`)** | Committed `benches/trap_cost.rs` + 5-run unpinned & `taskset -c 0` results in `BENCHMARKS.md` comparing native, `PtracePlatform`, `SeccompTrapPlatform` (`spin_ns = 50_000` & `0`), and nested `KvmPlatform`. |
 | **x86-64 ELF64 vDSO + seqlock `vvar` (Package K5)** | `rvisor-kernel-platform` | [#141](https://github.com/motivic-ai/rvisor/pull/141) | **Merged (`321cb31`)** | Single 4 KiB ELF64 vDSO (`LINUX_2.6` symbols `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`, `__vdso_clock_getres` plus weak aliases; 521B PIC stack-free `.text`), 1:1 shared `VvarData`/`VvarUpdater` with arm64 K5 (#82), `lfence; rdtsc` seqlock + syscall fallback, clone generation counter, live host glibc `dlopen`/`dlvsym` verified, cross-backend (`ptrace`, `systrap`, `kvm`) acceptance tests + `BENCHMARKS_VDSO.md`. |
-| **Next: `KvmPlatform` 2 MiB huge pages (`PDE_PS`)** | `rvisor-kernel-platform` | Planned next | **Queued** | Direct 2 MiB leaf PDE installation on aligned mappings + transparent split on sub-2 MiB `protect`/`unmap`/`map` + M3 Demo 3 4 KiB vs 2 MiB write-protect benchmark (256 MiB / 4 GiB). |
+| **x86-64 `KvmPlatform` 2 MiB huge pages (`PDE_PS`)** | `rvisor-kernel-platform` | `platform-x86-kvm-hugepages` | **Implemented & verified (PR open)** | Direct 2 MiB leaf PDE installation on aligned mappings (`MemSlots::alloc_gpa` 2 MiB alignment for backings `>= 2 MiB`), transparent split on sub-2 MiB `map`/`protect`/`unmap`, deferred break-before-free PT retirement on full-2 MiB promote/unmap, exact 4 KiB `KVM_GET_DIRTY_LOG` dirty granularity underneath 2 MiB PDEs, `KvmPageTableStats` introspection; 19/19 live KVM tests + 5-run 256 MiB / 4 GiB benchmark in `BENCHMARKS.md`. |
 
 ## Shared Contracts & Architecture Notes
 
@@ -95,6 +95,15 @@ Full commands, commits, hardware/OS details, raw outputs, and decisions live in:
 | **Guest rvisor x86-64 vDSO (`PtracePlatform`, 0 traps)** | **18.63 ns** (18.25–19.00) | **18.53 ns** (18.35–18.84) | **1.18×–1.20×** (**~1,029×–1,041×** vs ptrace trap) |
 | Native Linux `clock_gettime` (raw `syscall`) | 131.26 ns (130.90–131.67) | 127.86 ns (127.54–128.21) | 8.13×–8.45× |
 | Guest `PtracePlatform` trapping `SYS_CLOCK_GETTIME` | 19.18 µs (p50 15.57 µs) | 19.28 µs (p50 15.53 µs) | ~1,230× |
+
+### 4. `KvmPlatform` Bulk MM: 4 KiB PTE vs 2 MiB Huge PDE (`cargo bench -p rvisor-kernel-platform --bench trap_cost`, commit `60bb13a`, 5 runs, Linux 6.18.58 WSL2)
+
+| Mapping Size & Granularity | `map` p50 Median (Min–Max) | `wp-protect` p50 Median (Min–Max) | `unmap` p50 Median (Min–Max) | Guest PT RAM (`pt_pages`) |
+|---|---:|---:|---:|---:|
+| 256 MiB (4 KiB PTEs) | 252.97 µs (251.87–257.17) | 40.98 µs (40.75–41.04) | 425.15 µs (421.42–436.65) | 528 KiB (132) |
+| **256 MiB (2 MiB PDEs)** | **0.80 µs** (0.79–0.80, **316×**) | **0.35 µs** (0.34–0.35, **117×**) | **1.19 µs** (1.19–1.20, **357×**) | **12 KiB** (3, **44×**) |
+| 4 GiB (4 KiB PTEs) | 4,120.31 µs (4,091.57–4,233.44) | 672.14 µs (663.93–679.74) | 6,942.13 µs (6,868.91–7,088.61) | 8,224 KiB (2,056) |
+| **4 GiB (2 MiB PDEs)** | **11.80 µs** (11.75–12.09, **349×**) | **4.90 µs** (4.87–5.02, **137×**) | **18.05 µs** (17.90–18.48, **385×**) | **24 KiB** (6, **343×**) |
 
 ## Explicitly Unverified on Local Host
 
