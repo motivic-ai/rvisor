@@ -43,12 +43,17 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
         Some(dir) => RootSource::HostDir(dir.clone()),
         None => RootSource::Empty,
     };
+    let fs = SandboxFsConfig {
+        stderr_passthrough: true,
+        root,
+        nic_socket: args.net.nic_socket.clone(),
+        ..args
+            .net
+            .job_id
+            .map_or_else(SandboxFsConfig::default, SandboxFsConfig::for_job)
+    };
     run_direct_with_launcher(args, |boot| {
-        let fs = SandboxFsConfig {
-            stderr_passthrough: true,
-            ..SandboxFsConfig::with_root(root.clone())
-        };
-        RunningSandbox::launch_with_fs(args.platform, boot, fs)
+        RunningSandbox::launch_with_fs(args.platform, boot, fs.clone())
     })
 }
 

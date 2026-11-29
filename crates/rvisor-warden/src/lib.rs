@@ -11,6 +11,7 @@ pub mod fs_mount;
 pub mod image;
 pub mod rootfs;
 pub mod runtime;
+mod services;
 pub mod snapshot;
 mod tasks;
 

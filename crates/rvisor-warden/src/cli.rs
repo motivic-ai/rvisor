@@ -13,7 +13,9 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use rvisor_protocol::{BlobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION};
+use rvisor_protocol::{
+    BlobId, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION,
+};
 
 use crate::runtime::PlatformBackend;
 
@@ -40,6 +42,16 @@ pub struct DirectRunArgs {
     /// original, lazily restores from the snapshot, and prints timing metrics.
     pub snapshot_roundtrip_dir: Option<PathBuf>,
     pub guest_args: Vec<OsString>,
+    pub net: DirectNetArgs,
+}
+
+/// `--job-id <shard>:<seq>` and `--nic-socket <path>` for `--run`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DirectNetArgs {
+    /// Job identity; `eth0`'s addresses and `/run/rvisor/meta` derive from it.
+    pub job_id: Option<JobId>,
+    /// Unix socket to receive the switch's shared-memory NIC from.
+    pub nic_socket: Option<PathBuf>,
 }
 
 /// Arguments for booting directly from an `RVIM` image (`--image`).
@@ -85,6 +97,8 @@ where
     let mut platform: Option<PathBuf> = None;
     let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
     let mut image: Option<PathBuf> = None;
+    let mut job_id: Option<PathBuf> = None;
+    let mut nic_socket: Option<PathBuf> = None;
     let mut guest_args: Vec<OsString> = Vec::new();
     let mut saw_double_dash = false;
 
@@ -138,6 +152,14 @@ where
                 "--image" => {
                     let val = take_path_value("--image", iter.next())?;
                     set_once(&mut image, "--image", val)?;
+                "--job-id" => {
+                    let val = take_path_value("--job-id", iter.next())?;
+                    set_once(&mut job_id, "--job-id", val)?;
+                    continue;
+                }
+                "--nic-socket" => {
+                    let val = take_path_value("--nic-socket", iter.next())?;
+                    set_once(&mut nic_socket, "--nic-socket", val)?;
                     continue;
                 }
                 _ => {}
@@ -160,6 +182,10 @@ where
             set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--image=") {
             set_once(&mut image, "--image", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--job-id=") {
+            set_once(&mut job_id, "--job-id", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--nic-socket=") {
+            set_once(&mut nic_socket, "--nic-socket", val)?;
         } else {
             return Err(format!("unexpected argument `{}`", arg.to_string_lossy()));
         }
@@ -183,6 +209,11 @@ where
             return Err(
                 "`--image` cannot be combined with `--run`, `--rootfs`, `--control-socket`, `--exit-journal`, or `--snapshot-roundtrip`"
                     .into(),
+            );
+        }
+        if job_id.is_some() || nic_socket.is_some() {
+            return Err(
+                "`--job-id` and `--nic-socket` are only valid with `--run <elf-path>`".into(),
             );
         }
         let Some(blob_dir) = blob_dir else {
@@ -210,13 +241,25 @@ where
         if rootfs.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("`--rootfs` cannot be combined with `--snapshot-roundtrip`".into());
         }
+        if nic_socket.is_some() && snapshot_roundtrip_dir.is_some() {
+            return Err("`--nic-socket` cannot be combined with `--snapshot-roundtrip`".into());
+        }
+        if nic_socket.is_some() && job_id.is_none() {
+            return Err("`--nic-socket` requires `--job-id <shard>:<sequence>`".into());
+        }
+        let job_id = job_id.map(|v| parse_job_id(&v)).transpose()?;
         return Ok(WardenCommand::DirectRun(DirectRunArgs {
             elf_path,
             rootfs,
             platform,
             snapshot_roundtrip_dir,
             guest_args,
+            net: DirectNetArgs { job_id, nic_socket },
         }));
+    }
+
+    if job_id.is_some() || nic_socket.is_some() {
+        return Err("`--job-id` and `--nic-socket` are only valid with `--run <elf-path>`".into());
     }
 
     if rootfs.is_some() {
@@ -275,6 +318,13 @@ pub fn parse_blob_id_hex(s: &str) -> Option<BlobId> {
     Some(BlobId::from_bytes(out))
 }
 
+fn parse_job_id(raw: &std::path::Path) -> Result<JobId, String> {
+    let raw = raw.to_string_lossy();
+    raw.split_once(':')
+        .and_then(|(shard, seq)| Some(JobId::new(shard.parse().ok()?, seq.parse().ok()?)))
+        .ok_or_else(|| format!("invalid `--job-id {raw}`: expected `<shard>:<sequence>`"))
+}
+
 fn take_path_value(flag: &str, value: Option<OsString>) -> Result<PathBuf, String> {
     let Some(val) = value else {
         return Err(format!("`{flag}` requires a path value"));
@@ -319,7 +369,7 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
      rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path>\n  \
-     rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [-- <guest-args...>]\n  \
+     rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
      rvisor-warden [--platform <p>] --image <blob-id-hex> --blob-dir <dir> [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n"
@@ -373,6 +423,7 @@ mod tests {
                 platform: PlatformBackend::Auto,
                 snapshot_roundtrip_dir: None,
                 guest_args: vec![],
+                net: DirectNetArgs::default(),
             })
         );
 
@@ -397,6 +448,30 @@ mod tests {
                     OsString::from("--control-socket"),
                     OsString::from("literal"),
                 ],
+                net: DirectNetArgs::default(),
+            })
+        );
+
+        let with_nic = parse_args([
+            "--run",
+            "/bin/guest",
+            "--job-id=3:42",
+            "--nic-socket",
+            "/tmp/nic.sock",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_nic,
+            WardenCommand::DirectRun(DirectRunArgs {
+                elf_path: PathBuf::from("/bin/guest"),
+                rootfs: None,
+                platform: PlatformBackend::Auto,
+                snapshot_roundtrip_dir: None,
+                guest_args: vec![],
+                net: DirectNetArgs {
+                    job_id: Some(JobId::new(3, 42)),
+                    nic_socket: Some(PathBuf::from("/tmp/nic.sock")),
+                },
             })
         );
     }
@@ -435,6 +510,27 @@ mod tests {
         assert!(parse_args(["--run"]).is_err());
         assert!(parse_args(["--run", ""]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--run", "/bin/b"]).is_err());
+        assert!(parse_args(["--run", "/bin/a", "--nic-socket", "/tmp/n"]).is_err());
+        assert!(parse_args(["--run", "/bin/a", "--job-id", "1"]).is_err());
+        assert!(parse_args(["--run", "/bin/a", "--job-id", "x:1"]).is_err());
+        assert!(
+            parse_args([
+                "--run=/bin/a",
+                "--snapshot-roundtrip=/tmp/s",
+                "--job-id=1:2",
+                "--nic-socket=/tmp/n"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--control-socket=/a",
+                "--blob-dir=/b",
+                "--exit-journal=/c",
+                "--job-id=1:2"
+            ])
+            .is_err()
+        );
         assert!(
             parse_args([
                 "--rootfs",
