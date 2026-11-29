@@ -1095,7 +1095,8 @@ fn snapshot_and_fork_transactions_ebusy_and_parent_vs_clone_resolution() {
         .close(&fx_parent.thread, &fx_parent.fds, p_nb_fd)
         .unwrap();
 
-    // Clone: submit pending fork at epoch 0, spawn blocking reader, resolve via `on_clone_restore`!
+    // Clone: submit pending fork at epoch 0, verify strictly non-blocking EAGAIN inside FileOps::read,
+    // wait offline on `tx_notifier()`, and resolve via `on_clone_restore`!
     let c_fd = fx_clone
         .vfs
         .open(
@@ -1107,10 +1108,28 @@ fn snapshot_and_fork_transactions_ebusy_and_parent_vs_clone_resolution() {
             0,
         )
         .unwrap();
+    // Pre-write readiness MUST include IN | OUT so poll-gated reads observe immediate 0-byte EOF.
+    assert_eq!(
+        fx_clone
+            .vfs
+            .poll_readiness(&fx_clone.thread, &fx_clone.fds, c_fd)
+            .unwrap(),
+        PollEvents::IN | PollEvents::OUT
+    );
     fx_clone
         .vfs
         .write(&fx_clone.thread, &fx_clone.fds, c_fd, fork_wire.as_bytes())
         .unwrap();
+
+    // Pending read on a blocking (non-O_NONBLOCK) FD MUST still return EAGAIN immediately
+    // without parking while holding an OnlinePin!
+    assert_eq!(
+        fx_clone
+            .vfs
+            .read(&fx_clone.thread, &fx_clone.fds, c_fd, &mut probe)
+            .unwrap_err(),
+        Errno::EAGAIN
+    );
 
     // Same epoch (0) is fenced (move/upgrade does NOT resolve a pending fork as clone!).
     assert_eq!(
@@ -1120,11 +1139,19 @@ fn snapshot_and_fork_transactions_ebusy_and_parent_vs_clone_resolution() {
         0
     );
 
+    let tx_seq_before = fx_clone.guestfs.tx_notifier().sequence();
     let dom_r = Arc::clone(&fx_clone.domain);
     let vfs_r = Arc::clone(&fx_clone.vfs);
     let fds_r = Arc::clone(&fx_clone.fds);
+    let g_r = Arc::clone(&fx_clone.guestfs);
     let reader = thread::spawn(move || {
-        let rt = dom_r.register();
+        let mut rt = dom_r.register();
+        // Wait strictly offline on `tx_notifier()` (matching `rvisor-kernel-sys` interruptible wait).
+        rt.while_offline(|| {
+            g_r.tx_notifier()
+                .wait_since(tx_seq_before, Some(Duration::from_secs(2)))
+                .expect("tx_notifier must wake on clone resolution");
+        });
         let mut out = Vec::new();
         let mut buf = [0u8; 64];
         loop {
@@ -1137,8 +1164,7 @@ fn snapshot_and_fork_transactions_ebusy_and_parent_vs_clone_resolution() {
         String::from_utf8(out).unwrap()
     });
 
-    // Give the reader a moment to block, then fire clone restore at epoch 1!
-    thread::sleep(Duration::from_millis(10));
+    // Fire clone restore at epoch 1 -> wakes offline waiter via `tx_notifier()`!
     let (resolved, cloned_count) = fx_clone.guestfs.on_clone_restore(clone_job, 1, None, None);
     assert_eq!(resolved, 1);
     assert_eq!(cloned_count, 1);
@@ -1827,5 +1853,347 @@ fn concurrent_guestfs_readers_writers_holds_and_clones_zero_leaks() {
     assert_eq!(fx.guestfs.active_hold_count(), 0);
     assert_eq!(fx.guestfs.active_events_open_count(), 0);
     assert_eq!(fx.guestfs.active_tx_entry_count(), 0);
+    assert_eq!(fx.vfs.attr_store().active_open_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 10. PR #143 audit regressions: non-blocking tx read + poll_open pre-write IN,
+//     submit_open epoch-fence & panic unwind rollback, hold_notifier on kind/max_ms
+//     updates, and Handle::INVALID rejection + atomic batch apply in `/run/rvisor/signal`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_pr143_tx_nonblocking_unwind_epoch_fence_hold_notify_and_invalid_tg() {
+    // 1. Pre-write `poll_readiness` includes `IN | OUT`, pending `FileOps::read` returns `EAGAIN`
+    //    without blocking, and explicit `wait_transaction_result` works outside `FileOps`!
+    let fx = MountedGuestFs::new(GuestFsConfig::new(
+        JobId::new(12, 1),
+        "ubuntu-slim",
+        "us-east-1",
+        JobTier::OnDemand,
+    ));
+
+    let tx_fd = fx
+        .vfs
+        .open(
+            &fx.thread,
+            fx.ctx,
+            &fx.fds,
+            b"/run/rvisor/snapshot",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        fx.vfs.poll_readiness(&fx.thread, &fx.fds, tx_fd).unwrap(),
+        PollEvents::IN | PollEvents::OUT
+    );
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        fx.vfs.read(&fx.thread, &fx.fds, tx_fd, &mut buf).unwrap(),
+        0
+    );
+
+    fx.vfs
+        .write(&fx.thread, &fx.fds, tx_fd, b"action snapshot\n")
+        .unwrap();
+    assert_eq!(
+        fx.vfs.poll_readiness(&fx.thread, &fx.fds, tx_fd).unwrap(),
+        PollEvents::EMPTY
+    );
+    // Blocking FD (no O_NONBLOCK) still returns EAGAIN immediately while pending!
+    assert_eq!(
+        fx.vfs
+            .read(&fx.thread, &fx.fds, tx_fd, &mut buf)
+            .unwrap_err(),
+        Errno::EAGAIN
+    );
+    let pending = fx.guestfs.pending_transactions();
+    assert_eq!(pending.len(), 1);
+    let open_id = pending[0].open_id;
+    let tx_gen = pending[0].tx_gen;
+
+    // Explicit host/test helper `wait_transaction_result` times out with ETIMEDOUT while pending,
+    // and wakes cleanly when completed from another thread.
+    static WAIT_HOST: OnceLock<ControllableTestHost> = OnceLock::new();
+    let wait_clock = WAIT_HOST.get_or_init(|| ControllableTestHost::new(50_000_000_000));
+    wait_clock.set_monotonic_ns(50_000_000_000);
+    with_scoped_host(wait_clock, || {
+        assert_eq!(
+            fx.guestfs
+                .wait_transaction_result(open_id, Some(Duration::ZERO))
+                .unwrap_err(),
+            Errno::ETIMEDOUT
+        );
+    });
+
+    let g_comp = Arc::clone(&fx.guestfs);
+    let completer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(5));
+        assert!(g_comp.complete_transaction(
+            tx_gen,
+            TxResponse::parent().with_snapshot_id("wait-helper-ok")
+        ));
+    });
+    let waited = fx
+        .guestfs
+        .wait_transaction_result(open_id, None)
+        .expect("wait_transaction_result must wake on complete_transaction");
+    completer.join().unwrap();
+    let parsed = GuestTransactionResult::parse(
+        core::str::from_utf8(&waited).unwrap(),
+        Path::new("/run/rvisor/snapshot"),
+    )
+    .unwrap();
+    assert_eq!(parsed.snapshot_id.as_deref(), Some("wait-helper-ok"));
+    fx.vfs.close(&fx.thread, &fx.fds, tx_fd).unwrap();
+
+    // 2a. `submit_open` panic/unwind rollback keeps `TxStateStore` and `AttrFileStore` in sync!
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    fx.guestfs.set_tx_backend(FnTxBackend::new(move |_sub| {
+        let n = calls_cb.fetch_add(1, Ordering::AcqRel);
+        if n == 0 {
+            panic!("deliberate backend panic to test SubmitRollbackGuard");
+        }
+        Ok(TxOutcome::Ready(
+            TxResponse::parent().with_snapshot_id("recovered-after-panic"),
+        ))
+    }));
+
+    let unwind_fd = fx
+        .vfs
+        .open(
+            &fx.thread,
+            fx.ctx,
+            &fx.fds,
+            b"/run/rvisor/snapshot",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    let seq_before_panic = fx.guestfs.tx_notifier().sequence();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = fx
+            .vfs
+            .write(&fx.thread, &fx.fds, unwind_fd, b"action snapshot\n");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(fx.guestfs.active_tx_entry_count(), 0);
+    assert!(fx.guestfs.pending_transactions().is_empty());
+    assert!(fx.guestfs.tx_notifier().sequence() > seq_before_panic);
+    assert_eq!(
+        fx.vfs
+            .poll_readiness(&fx.thread, &fx.fds, unwind_fd)
+            .unwrap(),
+        PollEvents::IN | PollEvents::OUT
+    );
+
+    // Retrying on the SAME open FD succeeds because both stores rolled back cleanly!
+    fx.vfs
+        .write(&fx.thread, &fx.fds, unwind_fd, b"action snapshot\n")
+        .unwrap();
+    let recovered = fx.read_all_fd(unwind_fd);
+    let parsed_rec =
+        GuestTransactionResult::parse(&recovered, Path::new("/run/rvisor/snapshot")).unwrap();
+    assert_eq!(
+        parsed_rec.snapshot_id.as_deref(),
+        Some("recovered-after-panic")
+    );
+    fx.vfs.close(&fx.thread, &fx.fds, unwind_fd).unwrap();
+
+    // 2b. Epoch-fence race stress: concurrent `submit_open` vs `resolve_pending_for_clone`
+    //     never leaves a stale-epoch (`submitted_epoch < current_epoch`) pending entry!
+    let fx_race = MountedGuestFs::new(GuestFsConfig::new(
+        JobId::new(12, 2),
+        "ubuntu-slim",
+        "us-east-1",
+        JobTier::OnDemand,
+    ));
+    let race_bar = Arc::new(Barrier::new(3));
+    let mut race_joins = Vec::new();
+    {
+        let dom = Arc::clone(&fx_race.domain);
+        let vfs = Arc::clone(&fx_race.vfs);
+        let b = Arc::clone(&race_bar);
+        race_joins.push(thread::spawn(move || {
+            let rt = dom.register();
+            let my_ctx = vfs.create_root_fs_context(&rt, 0o022).unwrap();
+            let my_fds = FdTable::with_default_limit();
+            b.wait();
+            for _ in 0..80 {
+                let fd = vfs
+                    .open(
+                        &rt,
+                        my_ctx,
+                        &my_fds,
+                        b"/run/rvisor/fork",
+                        OpenFlags::RDWR,
+                        0,
+                    )
+                    .unwrap();
+                vfs.write(&rt, &my_fds, fd, b"action fork\n").unwrap();
+                vfs.close(&rt, &my_fds, fd).unwrap();
+            }
+            vfs.unpin_fs_context(&rt, my_ctx);
+        }));
+    }
+    {
+        let g = Arc::clone(&fx_race.guestfs);
+        let b = Arc::clone(&race_bar);
+        race_joins.push(thread::spawn(move || {
+            b.wait();
+            for ep in 1..=80u64 {
+                let _ = g.resolve_pending_fork_for_clone(JobId::new(12, 100 + ep), ep);
+                for p in g.pending_transactions() {
+                    assert!(
+                        p.submitted_epoch >= ep,
+                        "stale-epoch pending tx leaked past epoch {ep}: {p:?}"
+                    );
+                }
+            }
+        }));
+    }
+    race_bar.wait();
+    for j in race_joins {
+        j.join().unwrap();
+    }
+    assert_eq!(fx_race.guestfs.active_tx_entry_count(), 0);
+
+    // 3. `HoldState::apply_commands` wakes `hold_notifier()` on kind and max_ms replacement!
+    fx.guestfs
+        .publish_maintenance("m-hold", MaintenanceKind::Migrate, u64::MAX)
+        .unwrap();
+    let hold_fd = fx
+        .vfs
+        .open(
+            &fx.thread,
+            fx.ctx,
+            &fx.fds,
+            b"/run/rvisor/hold",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    let hold_listener = Arc::new(RecordingListener {
+        events: AtomicU32::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let hold_tok = fx
+        .vfs
+        .register_waiter(
+            &fx.thread,
+            &fx.fds,
+            hold_fd,
+            Arc::clone(&hold_listener) as Arc<dyn ReadinessListener>,
+        )
+        .unwrap();
+
+    // Initial registration wakes hold_notifier.
+    let s0 = fx.guestfs.hold_notifier().sequence();
+    fx.vfs
+        .write(&fx.thread, &fx.fds, hold_fd, b"migrate 12000\n")
+        .unwrap();
+    let s1 = fx.guestfs.hold_notifier().sequence();
+    assert_eq!(s1, s0 + 1);
+    assert_eq!(hold_listener.calls.load(Ordering::Acquire), 1);
+
+    // Identical no-op re-registration does NOT spuriously wake.
+    fx.vfs
+        .write(&fx.thread, &fx.fds, hold_fd, b"migrate 12000\n")
+        .unwrap();
+    assert_eq!(fx.guestfs.hold_notifier().sequence(), s1);
+
+    // Shortening `max_ms` wakes hold_notifier immediately!
+    fx.vfs
+        .write(&fx.thread, &fx.fds, hold_fd, b"migrate 2000\n")
+        .unwrap();
+    let s2 = fx.guestfs.hold_notifier().sequence();
+    assert_eq!(s2, s1 + 1);
+    assert_eq!(fx.guestfs.max_hold_ms(MaintenanceKind::Migrate), Some(2000));
+
+    // Switching `kind` away from `migrate` wakes hold_notifier and unblocks `all_holds_acked("m-hold")`!
+    let g_hold = Arc::clone(&fx.guestfs);
+    let waiter = thread::spawn(move || {
+        g_hold
+            .hold_notifier()
+            .wait_since(s2, Some(Duration::from_secs(2)))
+            .expect("hold_notifier must wake when hold kind switches")
+    });
+    fx.vfs
+        .write(&fx.thread, &fx.fds, hold_fd, b"pause 2000\n")
+        .unwrap();
+    let s3 = waiter.join().unwrap();
+    assert_eq!(s3, s2 + 1);
+    assert!(
+        fx.guestfs
+            .active_holds_for(MaintenanceKind::Migrate)
+            .is_empty()
+    );
+    assert!(fx.guestfs.all_holds_acked("m-hold"));
+
+    fx.vfs
+        .unregister_waiter(&fx.thread, &fx.fds, hold_fd, hold_tok)
+        .unwrap();
+    fx.vfs.close(&fx.thread, &fx.fds, hold_fd).unwrap();
+
+    // 4. `SignalRegistry` rejects `Handle::INVALID` with `ESRCH` and applies multi-line writes atomically!
+    assert_eq!(
+        fx.guestfs
+            .register_event_signal(Handle::INVALID, EventKey::Cloned, SIGUSR1)
+            .unwrap_err(),
+        Errno::ESRCH
+    );
+    assert_eq!(
+        fx.guestfs
+            .register_event_signal(Handle::INVALID, EventKey::Cloned, 0)
+            .unwrap_err(),
+        Errno::ESRCH
+    );
+    let sig_fd = fx
+        .vfs
+        .open(
+            &fx.thread,
+            fx.ctx,
+            &fx.fds,
+            b"/run/rvisor/signal",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    // Default calling context has `Handle::INVALID` -> write MUST fail with ESRCH and insert nothing!
+    assert_eq!(
+        fx.vfs
+            .write(&fx.thread, &fx.fds, sig_fd, b"cloned SIGUSR1\n")
+            .unwrap_err(),
+        Errno::ESRCH
+    );
+    assert!(fx.guestfs.signals_to_raise_for(EventKey::Cloned).is_empty());
+
+    // Multi-line write with a bad second line must NOT partially apply the first line!
+    let tasks = TaskTables::new(Arc::clone(&fx.domain)).unwrap();
+    let proc_init = tasks
+        .spawn_init_process(&fx.thread, TaskHandleSet::default())
+        .unwrap();
+    with_calling_thread_group(proc_init.thread_group, || {
+        assert_eq!(
+            fx.vfs
+                .write(
+                    &fx.thread,
+                    &fx.fds,
+                    sig_fd,
+                    b"cloned SIGUSR1\nmaintenance SIGKILL\n",
+                )
+                .unwrap_err(),
+            Errno::EINVAL
+        );
+        assert!(
+            fx.guestfs
+                .registered_signals_for(proc_init.thread_group)
+                .is_empty()
+        );
+    });
+    fx.vfs.close(&fx.thread, &fx.fds, sig_fd).unwrap();
+    let _ = tasks.park_owner(proc_init.owner);
     assert_eq!(fx.vfs.attr_store().active_open_count(), 0);
 }

@@ -78,7 +78,7 @@ impl HoldState {
                             .filter(|h| h.kind == kind)
                             .map(|h| h.acked_events.clone())
                             .unwrap_or_default();
-                        guard.insert(
+                        let prev = guard.insert(
                             open_id,
                             ActiveHold {
                                 open_id,
@@ -88,6 +88,11 @@ impl HoldState {
                                 acked_events,
                             },
                         );
+                        match prev {
+                            None => notify = true,
+                            Some(old) if old.kind != kind || old.max_ms != max_ms => notify = true,
+                            Some(_) => {}
+                        }
                     }
                     HoldCommand::Ack { event_id } => {
                         if let Some(entry) = guard.get_mut(&open_id) {

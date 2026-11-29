@@ -29,6 +29,7 @@ pub mod signal;
 pub mod transaction;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{FsContext, Mount, ThreadGroup};
@@ -384,7 +385,8 @@ impl GuestFs {
         self.holds.max_hold_deadline_ns(kind, active_ev.as_ref())
     }
 
-    /// Access the [`AttrNotifier`] woken when holds are acknowledged or released.
+    /// Access the [`AttrNotifier`] woken when holds are registered, updated, acknowledged,
+    /// or released.
     #[inline]
     pub fn hold_notifier(&self) -> &AttrNotifier {
         self.holds.notifier()
@@ -530,6 +532,23 @@ impl GuestFs {
     /// Snapshot all currently pending transactions in ascending `tx_gen` order.
     pub fn pending_transactions(&self) -> Vec<PendingTransaction> {
         self.tx.pending_transactions()
+    }
+
+    /// Access the [`AttrNotifier`] woken whenever a pending transaction completes, fails,
+    /// resolves for clone, or rolls back.
+    #[inline]
+    pub fn tx_notifier(&self) -> &AttrNotifier {
+        self.tx.notifier()
+    }
+
+    /// Explicit blocking wait helper for non-`FileOps` host/test callers awaiting `open_id`'s
+    /// transaction response (never called from `FileOps::read` or while holding an `OnlinePin`).
+    pub fn wait_transaction_result(
+        &self,
+        open_id: u64,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, Errno> {
+        self.tx.wait_result(open_id, timeout)
     }
 
     /// Number of currently tracked open transaction FDs (diagnostics).

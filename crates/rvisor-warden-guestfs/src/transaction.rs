@@ -9,9 +9,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_fs::{AttrContext, AttrNotifier, AttrOps, AttrReadMode, OpenFlags, PollEvents};
+use rvisor_kernel_core::host;
+use rvisor_kernel_fs::{AttrContext, AttrNotifier, AttrOps, AttrReadMode, PollEvents};
+use rvisor_kernel_table::held_lock_count;
 use rvisor_protocol::JobId;
 
 use crate::context::{require_root, validate_single_token};
@@ -178,9 +181,10 @@ pub enum TxOutcome {
     /// Transaction completed synchronously; `read()` immediately serves `response`.
     Ready(TxResponse),
     /// Transaction is pending (e.g. awaiting stop-the-world / snapshot commit / clone restore).
-    /// `write()` returns immediately; `read()` blocks (or returns `EAGAIN` if `O_NONBLOCK`)
-    /// until resolved via `complete_transaction`, `fail_transaction`, or
-    /// `resolve_pending_fork_for_clone`.
+    /// `write()` returns immediately; `FileOps::read()` stays strictly non-blocking and returns
+    /// `Err(Errno::EAGAIN)` (never parking inside `Vfs::read` while holding an `OnlinePin`) so
+    /// the syscall layer can wait offline via `tx_notifier()` until resolved via
+    /// `complete_transaction`, `fail_transaction`, or `resolve_pending_fork_for_clone`.
     Pending,
 }
 
@@ -247,6 +251,37 @@ struct TxEntry {
     submitted_epoch: u64,
     request: TxRequest,
     status: TxStatus,
+}
+
+/// RAII rollback guard ensuring an entry inserted before `backend.submit(...)` is removed
+/// and waiters are woken if `backend.submit(...)` returns an error or unwinds on panic,
+/// keeping `TxStateStore` synchronized with `AttrFileStore`'s `TxRollbackGuard`.
+struct SubmitRollbackGuard<'a> {
+    store: &'a TxStateStore,
+    open_id: u64,
+    disarmed: bool,
+}
+
+impl Drop for SubmitRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let removed = self
+                .store
+                .entries
+                .lock()
+                .map(|mut guard| guard.remove(&self.open_id).is_some())
+                .unwrap_or(false);
+            if removed {
+                self.store.cv.notify_all();
+                let events = PollEvents::IN | PollEvents::OUT;
+                if held_lock_count() == 0 {
+                    let _ = self.store.notifier.notify(events);
+                } else {
+                    let _ = self.store.notifier.record_event(events);
+                }
+            }
+        }
+    }
 }
 
 /// Shared transaction coordinator backing `/run/rvisor/snapshot` and `/run/rvisor/fork`.
@@ -327,6 +362,10 @@ impl TxStateStore {
     /// Advance `sandbox_epoch` to at least `new_epoch` and resolve every pending transaction
     /// submitted in an earlier epoch (`submitted_epoch < new_epoch`) as [`TxRole::Clone`].
     ///
+    /// Both `sandbox_epoch.fetch_max(new_epoch)` and the `entries` scan execute under
+    /// `self.entries.lock()` so a concurrent `submit_open` cannot observe a stale epoch
+    /// after `new_epoch` has already been committed.
+    ///
     /// Returns the number of pending open file descriptions resolved.
     pub(crate) fn resolve_pending_for_clone(
         &self,
@@ -335,7 +374,6 @@ impl TxStateStore {
         snapshot_id: Option<String>,
         manifest_digest: Option<String>,
     ) -> usize {
-        self.sandbox_epoch.fetch_max(new_epoch, Ordering::AcqRel);
         let mut resp = TxResponse::clone_with_job(new_job_id, new_epoch);
         if let Some(id) = snapshot_id {
             resp = resp.with_snapshot_id(id);
@@ -347,6 +385,7 @@ impl TxStateStore {
 
         let resolved = {
             let mut guard = self.entries.lock().unwrap();
+            self.sandbox_epoch.fetch_max(new_epoch, Ordering::AcqRel);
             let mut count = 0usize;
             for entry in guard.values_mut() {
                 if matches!(entry.status, TxStatus::Pending) && entry.submitted_epoch < new_epoch {
@@ -389,15 +428,18 @@ impl TxStateStore {
         let removed = self.entries.lock().unwrap().remove(&open_id).is_some();
         if removed {
             self.cv.notify_all();
+            self.notifier.notify(PollEvents::IN | PollEvents::OUT);
         }
     }
 
     fn submit_open(&self, open_id: u64, kind: TxKind, request: TxRequest) -> Result<(), Errno> {
         let tx_gen = self.next_tx_gen.fetch_add(1, Ordering::AcqRel);
-        let epoch = self.sandbox_epoch.load(Ordering::Acquire);
 
-        {
+        // Load `sandbox_epoch` while holding `self.entries` so `resolve_pending_for_clone`
+        // cannot advance the epoch in between the load and the `Pending` insertion.
+        let epoch = {
             let mut guard = self.entries.lock().unwrap();
+            let epoch = self.sandbox_epoch.load(Ordering::Acquire);
             guard.insert(
                 open_id,
                 TxEntry {
@@ -409,7 +451,16 @@ impl TxStateStore {
                     status: TxStatus::Pending,
                 },
             );
-        }
+            epoch
+        };
+
+        // RAII rollback guard cleans up `open_id` if `backend.submit(...)` returns `Err`
+        // or panics/unwinds, matching `AttrFileStore`'s `TxRollbackGuard`.
+        let mut rollback = SubmitRollbackGuard {
+            store: self,
+            open_id,
+            disarmed: false,
+        };
 
         // Invoke backend strictly OUTSIDE `self.entries` and `AttrFileStore` locks!
         let backend = self.backend.read().unwrap().clone();
@@ -421,19 +472,24 @@ impl TxStateStore {
         });
 
         match outcome {
-            Ok(TxOutcome::Pending) => Ok(()),
+            Ok(TxOutcome::Pending) => {
+                rollback.disarmed = true;
+                Ok(())
+            }
             Ok(TxOutcome::Ready(resp)) => {
                 let wire = resp.format_wire();
                 let updated = {
                     let mut guard = self.entries.lock().unwrap();
-                    if let Some(entry) = guard.get_mut(&open_id)
+                    let did_update = if let Some(entry) = guard.get_mut(&open_id)
                         && matches!(entry.status, TxStatus::Pending)
                     {
                         entry.status = TxStatus::Ready(wire);
                         true
                     } else {
                         false
-                    }
+                    };
+                    rollback.disarmed = true;
+                    did_update
                 };
                 if updated {
                     self.cv.notify_all();
@@ -442,26 +498,58 @@ impl TxStateStore {
                 Ok(())
             }
             Err(e) => {
-                self.entries.lock().unwrap().remove(&open_id);
-                self.cv.notify_all();
+                drop(rollback);
                 Err(e)
             }
         }
     }
 
-    fn read_open(&self, open_id: u64, nonblock: bool) -> Result<Vec<u8>, Errno> {
+    /// Strictly non-blocking read for `FileOps::read` / `pread`.
+    ///
+    /// Never parks on a `Condvar` while the caller holds a VFS `OnlinePin`: returns
+    /// `Err(Errno::EAGAIN)` whenever `open_id` is still `Pending` so `rvisor-kernel-sys`
+    /// can wait offline on [`Self::notifier`] (`WaitKind::Interruptible`).
+    fn read_open_nonblocking(&self, open_id: u64) -> Result<Vec<u8>, Errno> {
+        let guard = self.entries.lock().unwrap();
+        match guard.get(&open_id).map(|e| &e.status) {
+            None => Ok(Vec::new()),
+            Some(TxStatus::Ready(bytes)) => Ok(bytes.clone()),
+            Some(TxStatus::Failed(errno)) => Err(*errno),
+            Some(TxStatus::Pending) => Err(Errno::EAGAIN),
+        }
+    }
+
+    /// Explicit blocking wait helper for non-`FileOps` host/test callers (NEVER invoked from
+    /// `FileOps::read` or while holding an `OnlinePin`). Uses `Host::monotonic_nanos()` (Rule H1).
+    pub(crate) fn wait_result(
+        &self,
+        open_id: u64,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, Errno> {
+        let deadline_ns = timeout.map(|dur| {
+            let dur_ns = u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX);
+            host().monotonic_nanos().saturating_add(dur_ns)
+        });
         let mut guard = self.entries.lock().unwrap();
         loop {
             match guard.get(&open_id).map(|e| &e.status) {
                 None => return Ok(Vec::new()),
                 Some(TxStatus::Ready(bytes)) => return Ok(bytes.clone()),
                 Some(TxStatus::Failed(errno)) => return Err(*errno),
-                Some(TxStatus::Pending) => {
-                    if nonblock {
-                        return Err(Errno::EAGAIN);
+                Some(TxStatus::Pending) => match deadline_ns {
+                    None => {
+                        guard = self.cv.wait(guard).unwrap();
                     }
-                    guard = self.cv.wait(guard).unwrap();
-                }
+                    Some(dl) => {
+                        let now_ns = host().monotonic_nanos();
+                        if now_ns >= dl {
+                            return Err(Errno::ETIMEDOUT);
+                        }
+                        let rem = Duration::from_nanos(dl - now_ns);
+                        let (new_guard, _) = self.cv.wait_timeout(guard, rem).unwrap();
+                        guard = new_guard;
+                    }
+                },
             }
         }
     }
@@ -477,7 +565,8 @@ impl TxStateStore {
     fn poll_open(&self, open_id: u64) -> PollEvents {
         let guard = self.entries.lock().unwrap();
         match guard.get(&open_id).map(|e| &e.status) {
-            None => PollEvents::OUT,
+            // Pre-write state: `read()` immediately returns 0-byte EOF and `write()` is ready.
+            None => PollEvents::IN | PollEvents::OUT,
             Some(TxStatus::Pending) => PollEvents::EMPTY,
             Some(TxStatus::Ready(_)) => PollEvents::IN,
             Some(TxStatus::Failed(_)) => PollEvents::IN | PollEvents::ERR,
@@ -485,7 +574,7 @@ impl TxStateStore {
     }
 
     #[inline]
-    fn notifier(&self) -> &AttrNotifier {
+    pub(crate) fn notifier(&self) -> &AttrNotifier {
         &self.notifier
     }
 }
@@ -584,8 +673,7 @@ impl AttrOps for TxAttr {
 
     fn read_transaction(&self, ctx: &AttrContext) -> Result<Option<Vec<u8>>, Errno> {
         require_root(ctx)?;
-        let nonblock = ctx.flags.contains(OpenFlags::NONBLOCK);
-        let bytes = self.store.read_open(ctx.open_id, nonblock)?;
+        let bytes = self.store.read_open_nonblocking(ctx.open_id)?;
         Ok(Some(bytes))
     }
 

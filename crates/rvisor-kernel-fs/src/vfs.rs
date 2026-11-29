@@ -1039,10 +1039,27 @@ impl Vfs {
         fd: u32,
         f: impl FnOnce(&dyn FileOps, &FileOpContext<'_>) -> Result<R, Errno>,
     ) -> Result<R, Errno> {
+        struct UnpinGuard<'a> {
+            vfs: &'a Vfs,
+            thread: &'a RegisteredThread,
+            pinned: Option<PinnedFile>,
+        }
+        impl Drop for UnpinGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(pinned) = self.pinned.take() {
+                    self.vfs.unpin_file(self.thread, pinned);
+                }
+            }
+        }
+
         let pinned = fd_table.get_and_pin(thread, &self.files, fd)?;
-        let res = self.with_pinned_file_ops(thread, pinned.handle(), f);
-        self.unpin_file(thread, pinned);
-        res
+        let handle = pinned.handle();
+        let _unpin = UnpinGuard {
+            vfs: self,
+            thread,
+            pinned: Some(pinned),
+        };
+        self.with_pinned_file_ops(thread, handle, f)
     }
 
     /// Dispatch a [`FileOps`] call directly on an already-pinned `Handle<FileDescription>`.

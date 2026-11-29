@@ -47,22 +47,43 @@ impl SignalRegistry {
 
     /// Register a catchable signal `signo` for `(tg, event)` (or unregister when `signo == 0`).
     ///
-    /// Rejects out-of-range signal numbers and uncatchable signals (`SIGKILL`, `SIGSTOP`)
-    /// with [`Errno::EINVAL`].
+    /// Rejects invalid `ThreadGroup` handles with [`Errno::ESRCH`], and rejects out-of-range
+    /// signal numbers and uncatchable signals (`SIGKILL`, `SIGSTOP`) with [`Errno::EINVAL`].
     pub(crate) fn register(
         &self,
         tg: Handle<ThreadGroup>,
         event: EventKey,
         signo: i32,
     ) -> Result<(), Errno> {
-        if signo == 0 {
-            self.entries.lock().unwrap().remove(&(tg, event));
-            return Ok(());
+        self.register_batch(tg, &[(event, signo)])
+    }
+
+    /// Atomically validate and apply a batch of `(event, signo)` signal updates for `tg`
+    /// under a single lock acquisition.
+    ///
+    /// Rejects `!tg.is_valid()` with [`Errno::ESRCH`] and invalid/uncatchable signals with
+    /// [`Errno::EINVAL`] without mutating any entries.
+    pub(crate) fn register_batch(
+        &self,
+        tg: Handle<ThreadGroup>,
+        commands: &[(EventKey, i32)],
+    ) -> Result<(), Errno> {
+        if !tg.is_valid() {
+            return Err(Errno::ESRCH);
         }
-        if !is_valid_signal(signo) || is_uncatchable(signo) {
-            return Err(Errno::EINVAL);
+        for &(_, signo) in commands {
+            if signo != 0 && (!is_valid_signal(signo) || is_uncatchable(signo)) {
+                return Err(Errno::EINVAL);
+            }
         }
-        self.entries.lock().unwrap().insert((tg, event), signo);
+        let mut guard = self.entries.lock().unwrap();
+        for &(event, signo) in commands {
+            if signo == 0 {
+                guard.remove(&(tg, event));
+            } else {
+                guard.insert((tg, event), signo);
+            }
+        }
         Ok(())
     }
 
@@ -81,6 +102,9 @@ impl SignalRegistry {
 
     /// Return all registered `(EventKey, signo)` pairs for `tg` in canonical key order.
     pub(crate) fn registered_for_group(&self, tg: Handle<ThreadGroup>) -> Vec<(EventKey, i32)> {
+        if !tg.is_valid() {
+            return Vec::new();
+        }
         let guard = self.entries.lock().unwrap();
         let mut out = Vec::new();
         for key in EventKey::ALL {
@@ -288,9 +312,7 @@ impl AttrOps for SignalAttr {
     fn store(&self, _ctx: &AttrContext, data: &[u8]) -> Result<usize, Errno> {
         let commands = parse_signal_commands(data)?;
         let tg = current_calling_context().thread_group;
-        for (key, signo) in commands {
-            self.registry.register(tg, key, signo)?;
-        }
+        self.registry.register_batch(tg, &commands)?;
         Ok(data.len())
     }
 }
