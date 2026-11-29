@@ -175,6 +175,7 @@ impl core::fmt::Debug for SyscallSpec {
 
 /// Build-time generated syscall module list and multi-arch dispatch tables.
 pub mod sys {
+    pub(crate) mod _fs;
     pub(crate) mod _sock;
     pub(crate) mod _task;
 

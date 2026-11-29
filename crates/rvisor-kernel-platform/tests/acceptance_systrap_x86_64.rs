@@ -3152,7 +3152,6 @@ fn kvm_x86_64_mt_mm_ops_complete_while_a_vcpu_spins() {
 }
 
 #[test]
-#[ignore = "KvmPlatform bug: protect(READ) racing a running writer vCPU sometimes returns Fault { addr: 0, access: READ } (1 in ~20 full-suite runs); issue #333"]
 fn kvm_x86_64_mt_protect_and_unmap_revoke_a_running_vcpu() {
     if let Some(k) = kvm_or_skip() {
         mt::protect_unmap_revoke_running_vcpu(k);
