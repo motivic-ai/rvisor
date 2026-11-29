@@ -270,14 +270,15 @@ fn ring_signer_signs_every_scheme_and_signatures_verify() {
         .to_vec();
 
     // PEM, base64 DER text (the edge's convention), and raw DER are all accepted.
-    let cases: [(
-        &str,
+    type Case<'a> = (
+        &'a str,
         u64,
         Vec<u8>,
-        &str,
+        &'a str,
         &'static dyn VerificationAlgorithm,
-        &[u8],
-    ); 3] = [
+        &'a [u8],
+    );
+    let cases: [Case<'_>; 3] = [
         (
             "p256.example.com",
             31,

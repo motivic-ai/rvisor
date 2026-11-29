@@ -10,6 +10,7 @@
 //! - Tenant-isolated sandbox alias directory, Issue #105 shared-address ingress name &
 //!   custom-domain ownership directory (fail-closed), and redacted certificate key source
 //!   ([`directory`]).
+//! - Issue #210 service bearer tokens, authenticated by default ([`service_auth`]).
 //! - Issue #98 read-only `/v1/frontend/*` JSON display surface cleanly separated from
 //!   `/v1/sandboxes`.
 //! - Direct `WorkerMessage::TerminateRequest` (`RVSP` frame) routing to hosting workers.
