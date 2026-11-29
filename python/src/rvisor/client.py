@@ -245,7 +245,7 @@ class Client:
         spec_digest: str | None = None,
         image_digest: str | None = None,
         image: str | None = None,
-        tier: str | JobTier = JobTier.GENERAL,
+        tier: str | JobTier = JobTier.ON_DEMAND,
         preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,

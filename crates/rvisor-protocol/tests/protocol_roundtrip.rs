@@ -58,6 +58,10 @@ fn create_record_fixed_192_bytes_and_flags() {
     assert_eq!(bytes.len(), 192);
     assert_eq!(JobCreateRequest::decode(&bytes).unwrap(), req);
 
+    // The on-demand tier keeps discriminant 0 and stays the default.
+    assert_eq!(JobTier::OnDemand as u8, 0);
+    assert_eq!(JobTier::default(), JobTier::OnDemand);
+
     // Byte 3 is the job kind: a sandbox encodes as 0 and an unknown kind is refused.
     assert_eq!(bytes[3], JobKind::Sandbox as u8);
     assert_eq!(
@@ -82,7 +86,7 @@ fn create_record_fixed_192_bytes_and_flags() {
     let mut resume = bad;
     resume.flags = CreateFlags::new(
         CreateMode::Resume,
-        JobTier::General,
+        JobTier::OnDemand,
         PreemptionOutcome::Move,
         false,
     );

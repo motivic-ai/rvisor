@@ -5,7 +5,7 @@
 //! 2. Host platform guardrails (#18): 4096-byte page size and sufficient user VA width
 //!    (`>= 48` on arm64, `>= 47` on x86-64).
 //! 3. Refusal/cancel exclusion: not in the job's excluded worker set.
-//! 4. Strict job-tier filter: [`JobTier::General`] MUST exclude any worker with
+//! 4. Strict job-tier filter: [`JobTier::OnDemand`] MUST exclude any worker with
 //!    `probe.reclaimable == true`.
 //! 5. Capacity: sufficient unreserved CPU and memory headroom.
 
@@ -46,7 +46,7 @@ pub enum FilterReject {
     UnsupportedUserVaBits,
     ExcludedWorker,
     InvalidRequestTier,
-    GeneralTierExcludesReclaimable,
+    OnDemandTierExcludesReclaimable,
     InsufficientCapacity,
 }
 
@@ -96,8 +96,8 @@ pub fn filter_candidate(
         .flags
         .tier()
         .map_err(|_| FilterReject::InvalidRequestTier)?;
-    if tier == JobTier::General && candidate.probe.reclaimable {
-        return Err(FilterReject::GeneralTierExcludesReclaimable);
+    if tier == JobTier::OnDemand && candidate.probe.reclaimable {
+        return Err(FilterReject::OnDemandTierExcludesReclaimable);
     }
 
     // Stage 5: Capacity check (accounting for in-flight reservations).
@@ -134,7 +134,7 @@ fn score_candidate(
 ) -> CandidateScore {
     let tier_preference = match tier {
         JobTier::Spot => u8::from(candidate.probe.reclaimable),
-        JobTier::General => 0,
+        JobTier::OnDemand => 0,
     };
     let affinity_match = u8::from(
         request.affinity_hint.worker_id != 0
@@ -250,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn general_tier_excludes_reclaimable_and_spot_prefers_reclaimable() {
+    fn on_demand_tier_excludes_reclaimable_and_spot_prefers_reclaimable() {
         let now = Instant::now();
         let exp = now + Duration::from_secs(30);
         let reclaimable_probe = base_probe(HostArch::Arm64, true);
@@ -267,11 +267,11 @@ mod tests {
             free_memory_mib: 8192,
             active_jobs: 0,
         }];
-        let gen_req = base_request(JobTier::General, 500, 256);
+        let on_demand_req = base_request(JobTier::OnDemand, 500, 256);
         let spot_req = base_request(JobTier::Spot, 500, 256);
 
         assert_eq!(
-            select_worker(reclaim_only.clone(), &gen_req, &excluded, now),
+            select_worker(reclaim_only.clone(), &on_demand_req, &excluded, now),
             None
         );
         assert_eq!(
@@ -280,7 +280,7 @@ mod tests {
         );
 
         // With both steady (worker 1) and reclaimable (worker 2), Spot prefers reclaimable (2),
-        // while General must pick steady (1).
+        // while OnDemand must pick steady (1).
         let both = vec![
             PlacementCandidate {
                 worker_id: 1,
@@ -304,7 +304,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            select_worker(both.clone(), &gen_req, &excluded, now),
+            select_worker(both.clone(), &on_demand_req, &excluded, now),
             Some(1)
         );
         assert_eq!(select_worker(both, &spot_req, &excluded, now), Some(2));
@@ -314,7 +314,7 @@ mod tests {
     fn expired_lease_draining_and_excluded_workers_are_filtered_out() {
         let now = Instant::now();
         let probe = base_probe(HostArch::X86_64, false);
-        let req = base_request(JobTier::General, 500, 256);
+        let req = base_request(JobTier::OnDemand, 500, 256);
 
         let expired = PlacementCandidate {
             worker_id: 1,
