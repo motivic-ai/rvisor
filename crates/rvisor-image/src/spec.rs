@@ -1,5 +1,5 @@
 //! Canonical `ImageBuildSpec` (`RVBS` inside [`IndexKind::Spec`]) codec for
-//! `JobKind::RESERVED_IMAGE_BUILD` jobs (Issue #161).
+//! `JobKind::ImageBuild` jobs (Issue #161).
 //!
 //! Every blob referenced by a build job — the ingested build context (`RVIM`),
 //! any pre-ingested base images (`RVIM`), and any warm step-cache [`BuildIndex`]
@@ -56,7 +56,7 @@ pub enum ImageBuildBase {
     OciRef(String),
 }
 
-/// Canonical job specification payload for image-build jobs (`JobKind::RESERVED_IMAGE_BUILD`),
+/// Canonical job specification payload for image-build jobs (`JobKind::ImageBuild`),
 /// stored as an [`IndexEnvelope`] of kind [`IndexKind::Spec`] with magic [`IMAGE_BUILD_SPEC_MAGIC`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImageBuildSpec {

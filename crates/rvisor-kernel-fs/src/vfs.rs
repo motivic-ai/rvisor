@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::kind::{FileDescription, FsContext, Mount, Task};
+use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, Task};
 use rvisor_kernel_core::{HostError, host};
 use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, TableSet};
 use rvisor_kernel_task::{Deadline, TaskTables, WaitTable};
@@ -17,12 +17,16 @@ use crate::abi::{
     is_symlink,
 };
 use crate::attr::AttrFileStore;
+use crate::cgroupfs::{CgroupConfig, CgroupFs};
 use crate::devfs::{CHAR_DEV_PTMX, CHAR_DEV_TTY, CharDevFileOps, DevFs};
 use crate::epoll::{
     EPOLL_CLOEXEC, EpollEvent, EpollRegistry, EpollWaitOutcome, PollFd, PollOutcome, SelectReady,
     poll_fds, select_fds,
 };
 use crate::eventfd::{EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, EventFdStore};
+use crate::extentfs::{
+    ExtentFileStore, ExtentFs, ExtentFsConfig, ExtentImageSource, FileContentHost,
+};
 use crate::fd_table::FdTable;
 use crate::file::{FileDescSpec, FileDescriptionTable, FileReleaseHook, PinnedFile};
 use crate::fs::{CreateInodeSpec, Filesystem, FsBudget, TableMemoryTracker};
@@ -31,9 +35,11 @@ use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{FileKind, FileOpContext, FileOps, FileOpsRegistry, ReadinessListener};
 use crate::pipe::{PIPE_END_READ, PIPE_END_WRITE, PipeStore};
+use crate::procfs::{ProcFs, ProcFsConfig, VfsMountsProvider};
 use crate::pty::{
     DevPtsFs, PtyIoctl, PtyIoctlResult, PtyMasterFileOps, PtyRegistry, PtySlaveFileOps,
 };
+use crate::sysfs::{SysFs, SysFsConfig};
 use crate::tmpfs::{TmpFs, TmpFsConfig};
 use crate::walk::{LookupFlags, WalkStats, lookup_parent, lookup_path};
 
@@ -48,6 +54,7 @@ pub struct Vfs {
     fs_contexts: FsContextTable,
     memory_tracker: Arc<TableMemoryTracker>,
     mem_store: Arc<MemFileStore>,
+    extent_store: Arc<ExtentFileStore>,
     attr_store: Arc<AttrFileStore>,
     epoll: Arc<EpollRegistry>,
     pipes: Arc<PipeStore>,
@@ -58,8 +65,8 @@ pub struct Vfs {
 
 impl Vfs {
     /// Construct a new [`Vfs`] sharing `quiescence`, with a dedicated [`TaskTables`]
-    /// and all built-in [`FileOps`] registered (`REGULAR`, `DIRECTORY`, `SYMLINK`, `ATTR`,
-    /// `PIPE`, `EVENTFD`, `EPOLL`, `PTY_MASTER`, `PTY_SLAVE`, `CHAR_DEV`).
+    /// and all built-in [`FileOps`] registered (`REGULAR`, `EXTENT_FILE`, `DIRECTORY`,
+    /// `SYMLINK`, `ATTR`, `PIPE`, `EVENTFD`, `EPOLL`, `PTY_MASTER`, `PTY_SLAVE`, `CHAR_DEV`).
     pub fn new(quiescence: Arc<QuiescenceDomain>) -> Result<Arc<Self>, HostError> {
         let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence))?);
         Self::with_tasks(tasks)
@@ -75,6 +82,7 @@ impl Vfs {
         let fs_contexts = FsContextTable::new(&core_tables)?;
         let ops = FileOpsRegistry::new();
         let mem_store = MemFileStore::new();
+        let extent_store = ExtentFileStore::new();
         let attr_store = AttrFileStore::new();
         let epoll = EpollRegistry::new(Arc::clone(&tasks));
         let pipes = PipeStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
@@ -86,6 +94,10 @@ impl Vfs {
         ops.register(
             FileKind::REGULAR,
             Arc::clone(&mem_store) as Arc<dyn FileOps>,
+        );
+        ops.register(
+            FileKind::EXTENT_FILE,
+            Arc::clone(&extent_store) as Arc<dyn FileOps>,
         );
         ops.register(FileKind::DIRECTORY, Arc::new(DirectoryFileOps));
         ops.register(FileKind::SYMLINK, Arc::new(SymlinkFileOps));
@@ -110,6 +122,7 @@ impl Vfs {
             fs_contexts,
             memory_tracker: TableMemoryTracker::new(FsBudget::default()),
             mem_store,
+            extent_store,
             attr_store,
             epoll,
             pipes,
@@ -191,6 +204,11 @@ impl Vfs {
     #[inline]
     pub fn mem_store(&self) -> &Arc<MemFileStore> {
         &self.mem_store
+    }
+
+    #[inline]
+    pub fn extent_store(&self) -> &Arc<ExtentFileStore> {
+        &self.extent_store
     }
 
     #[inline]
@@ -423,6 +441,121 @@ impl Vfs {
         Ok(tmpfs)
     }
 
+    /// Construct and mount an [`ExtentFs`] overlay over `image` at `mountpoint_path`.
+    pub fn mount_extentfs(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        mountpoint_path: &[u8],
+        image: Arc<dyn ExtentImageSource>,
+        content_host: Arc<dyn FileContentHost>,
+        config: ExtentFsConfig,
+    ) -> Result<ExtentFs, Errno> {
+        let extentfs = ExtentFs::new(
+            Arc::clone(&self.quiescence),
+            thread,
+            image,
+            Arc::clone(&self.extent_store),
+            content_host,
+            config,
+        )?;
+        self.mount_at(
+            thread,
+            fs_ctx,
+            mountpoint_path,
+            extentfs.filesystem(),
+            MountFlags::EMPTY,
+        )?;
+        Ok(extentfs)
+    }
+
+    /// Construct and mount a [`ProcFs`] (`/proc`) wired to this `Vfs`'s `TaskTables`,
+    /// `MountTable`, `TableMemoryTracker`, and `AttrFileStore`.
+    pub fn mount_procfs(
+        self: &Arc<Self>,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        mountpoint_path: &[u8],
+        mut config: ProcFsConfig,
+    ) -> Result<ProcFs, Errno> {
+        if config.mounts_provider.is_none() {
+            config.mounts_provider = Some(VfsMountsProvider::new(self));
+        }
+        if config.memory_tracker.is_none() {
+            config.memory_tracker = Some(Arc::clone(&self.memory_tracker));
+        }
+        if config.vfs.is_none() {
+            config.vfs = Some(Arc::downgrade(self));
+        }
+        let procfs = ProcFs::new(
+            Arc::clone(&self.quiescence),
+            thread,
+            Arc::clone(&self.tasks),
+            Arc::clone(&self.attr_store),
+            config,
+        )?;
+        self.mount_at(
+            thread,
+            fs_ctx,
+            mountpoint_path,
+            procfs.filesystem(),
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        )?;
+        Ok(procfs)
+    }
+
+    /// Construct and mount a [`SysFs`] (`/sys`) wired to this `Vfs`'s `AttrFileStore`.
+    pub fn mount_sysfs(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        mountpoint_path: &[u8],
+        config: SysFsConfig,
+    ) -> Result<SysFs, Errno> {
+        let sysfs = SysFs::new(
+            Arc::clone(&self.quiescence),
+            thread,
+            Arc::clone(&self.attr_store),
+            config,
+        )?;
+        self.mount_at(
+            thread,
+            fs_ctx,
+            mountpoint_path,
+            sysfs.filesystem(),
+            MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        )?;
+        Ok(sysfs)
+    }
+
+    /// Construct and mount a [`CgroupFs`] (`/sys/fs/cgroup`) wired to this `Vfs`'s
+    /// `TaskTables` (unless overridden in `config.tasks`) and `AttrFileStore`.
+    pub fn mount_cgroupfs(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        mountpoint_path: &[u8],
+        mut config: CgroupConfig,
+    ) -> Result<CgroupFs, Errno> {
+        if config.tasks.is_none() {
+            config.tasks = Some(Arc::clone(&self.tasks));
+        }
+        let cgroupfs = CgroupFs::new(
+            Arc::clone(&self.quiescence),
+            thread,
+            Arc::clone(&self.attr_store),
+            config,
+        )?;
+        self.mount_at(
+            thread,
+            fs_ctx,
+            mountpoint_path,
+            cgroupfs.filesystem(),
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        )?;
+        Ok(cgroupfs)
+    }
+
     // -----------------------------------------------------------------------
     // Path resolution
     // -----------------------------------------------------------------------
@@ -507,11 +640,11 @@ impl Vfs {
         let rp = rp?;
 
         let res = (|| {
-            self.check_mount_writable(thread, rp.parent.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
             let spec = CreateInodeSpec::directory(mode_perms & !umask);
             let _ = fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, false)?;
             Ok(())
@@ -542,11 +675,11 @@ impl Vfs {
         let rp = rp?;
 
         let res = (|| {
-            self.check_mount_writable(thread, rp.parent.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
             fs.rmdir(thread, rp.parent.dentry, &rp.name)
         })();
         self.unpin_path(thread, rp.parent);
@@ -578,11 +711,11 @@ impl Vfs {
             if rp.trailing_slash {
                 return Err(Errno::EISDIR);
             }
-            self.check_mount_writable(thread, rp.parent.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
             fs.unlink(thread, rp.parent.dentry, &rp.name)
         })();
         self.unpin_path(thread, rp.parent);
@@ -618,11 +751,11 @@ impl Vfs {
             if rp.trailing_slash {
                 return Err(Errno::EEXIST);
             }
-            self.check_mount_writable(thread, rp.parent.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
             let spec = CreateInodeSpec::symlink(target.to_vec());
             let _ = fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, false)?;
             Ok(())
@@ -643,14 +776,16 @@ impl Vfs {
                 .mounts
                 .get_fs_for_thread(thread, pinned.mount)
                 .ok_or(Errno::ENOENT)?;
-            let pin = thread.pin();
-            let mode = fs
-                .inode_mode_lockfree(&pin, pinned.inode)
-                .ok_or(Errno::ENOENT)?;
-            if !is_symlink(mode) {
+            let is_sym = {
+                let pin = thread.pin();
+                fs.inode_mode_lockfree(&pin, pinned.inode)
+                    .ok_or(Errno::ENOENT)
+                    .map(is_symlink)?
+            };
+            if !is_sym {
                 return Err(Errno::EINVAL);
             }
-            fs.readlink_lockfree(&pin, pinned.inode).ok_or(Errno::EIO)
+            fs.readlink_inode(thread, pinned.inode)
         })();
         self.unpin_path(thread, pinned);
         res
@@ -699,11 +834,11 @@ impl Vfs {
             if target.mount != rp.parent.mount {
                 return Err(Errno::EXDEV);
             }
-            self.check_mount_writable(thread, rp.parent.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
             let _ = fs.link_inode(thread, rp.parent.dentry, &rp.name, target.inode, false)?;
             Ok(())
         })();
@@ -759,11 +894,11 @@ impl Vfs {
             if old_rp.parent.mount != new_rp.parent.mount {
                 return Err(Errno::EXDEV);
             }
-            self.check_mount_writable(thread, old_rp.parent.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, old_rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            self.check_namespace_mutable(thread, old_rp.parent.mount, &fs)?;
             fs.rename_with_slash(
                 thread,
                 old_rp.parent.dentry,
@@ -938,20 +1073,29 @@ impl Vfs {
         }
 
         let mut kind = FileKind::from_raw(meta.file_kind);
-        if flags.contains(OpenFlags::TRUNC)
-            && flags.is_writable()
-            && is_reg(meta.mode)
-            && kind == FileKind::REGULAR
-        {
-            let _ = self
-                .mem_store
-                .truncate_with_fs(meta.backend_id, 0, Some(&fs));
-            let now = host().realtime_nanos();
-            let _ = fs.update_inode_meta(target.inode, |m| {
-                m.size = 0;
-                m.mtime_ns = now;
-                m.ctime_ns = now;
-            });
+        if flags.contains(OpenFlags::TRUNC) && flags.is_writable() && is_reg(meta.mode) {
+            match fs.truncate_inode(thread, target.inode, 0) {
+                Ok(true) => {
+                    fs.set_dentry_evictable(thread, target.dentry, false);
+                }
+                Ok(false) => {
+                    if kind == FileKind::REGULAR {
+                        let _ = self
+                            .mem_store
+                            .truncate_with_fs(meta.backend_id, 0, Some(&fs));
+                        let now = host().realtime_nanos();
+                        let _ = fs.update_inode_meta(target.inode, |m| {
+                            m.size = 0;
+                            m.mtime_ns = now;
+                            m.ctime_ns = now;
+                        });
+                    }
+                }
+                Err(e) => {
+                    self.unpin_path(thread, target);
+                    return Err(e);
+                }
+            }
         }
 
         let (backend_id, backend_aux) = if flags.contains(OpenFlags::PATH) {
@@ -1091,7 +1235,7 @@ impl Vfs {
             if !excl && !nofollow {
                 match fs.lookup_child_pinned(thread, rp.parent.dentry, &rp.name) {
                     Ok(existing_dentry) => {
-                        let (is_sym, sym_target) = {
+                        let (inode_h, is_sym) = {
                             let pin = thread.pin();
                             let inode_h = fs
                                 .dentry_cold
@@ -1100,12 +1244,12 @@ impl Vfs {
                             let sym = fs
                                 .inode_mode_lockfree(&pin, inode_h)
                                 .is_some_and(is_symlink);
-                            let tgt = if sym {
-                                fs.readlink_lockfree(&pin, inode_h)
-                            } else {
-                                None
-                            };
-                            (sym, tgt)
+                            (inode_h, sym)
+                        };
+                        let sym_target = if is_sym {
+                            fs.readlink_inode(thread, inode_h).ok()
+                        } else {
+                            None
                         };
                         fs.unpin_dentry(thread, existing_dentry);
                         if is_sym {
@@ -1145,17 +1289,28 @@ impl Vfs {
             }
 
             let create_res = (|| {
-                self.check_mount_writable(thread, rp.parent.mount)?;
-                let backend_id = self.mem_store.alloc_buffer();
-                let spec = CreateInodeSpec::regular(mode_perms & !umask, backend_id);
-                let (child_dentry, child_inode) =
+                self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
+                let (child_dentry, child_inode) = if let Some((spec, fc)) =
+                    fs.prepare_regular_file(thread, mode_perms & !umask)?
+                {
+                    match fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, true) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            fs.abort_regular_file(thread, &spec, fc);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    let backend_id = self.mem_store.alloc_buffer();
+                    let spec = CreateInodeSpec::regular(mode_perms & !umask, backend_id);
                     match fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, true) {
                         Ok(pair) => pair,
                         Err(e) => {
                             self.mem_store.remove_buffer(backend_id);
                             return Err(e);
                         }
-                    };
+                    }
+                };
                 let pin_ok = {
                     let pin = thread.pin();
                     self.mounts.try_pin_mount(&pin, rp.parent.mount)
@@ -1252,7 +1407,14 @@ impl Vfs {
             if is_dir(meta.mode) {
                 return Err(Errno::EISDIR);
             }
-            if !is_reg(meta.mode) || FileKind::from_raw(meta.file_kind) != FileKind::REGULAR {
+            if !is_reg(meta.mode) {
+                return Err(Errno::EINVAL);
+            }
+            if fs.truncate_inode(thread, target.inode, new_len)? {
+                fs.set_dentry_evictable(thread, target.dentry, false);
+                return Ok(());
+            }
+            if FileKind::from_raw(meta.file_kind) != FileKind::REGULAR {
                 return Err(Errno::EINVAL);
             }
             self.mem_store
@@ -1280,13 +1442,19 @@ impl Vfs {
             if !ctx.flags.is_writable() {
                 return Err(Errno::EINVAL);
             }
-            if ctx.kind != FileKind::REGULAR {
-                return Err(Errno::EINVAL);
-            }
             if ctx.mount.is_valid() {
                 self.check_mount_writable(thread, ctx.mount)?;
             }
             let fs = ctx.fs.ok_or(Errno::EINVAL)?;
+            if fs.truncate_inode(thread, ctx.inode, new_len)? {
+                if ctx.dentry.is_valid() {
+                    fs.set_dentry_evictable(thread, ctx.dentry, false);
+                }
+                return Ok(());
+            }
+            if ctx.kind != FileKind::REGULAR {
+                return Err(Errno::EINVAL);
+            }
             self.mem_store
                 .truncate_with_fs(ctx.backend_id, new_len, Some(fs))?;
             let now = host().realtime_nanos();
@@ -1317,7 +1485,9 @@ impl Vfs {
             fs.update_inode_meta(target.inode, |m| {
                 m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
                 m.ctime_ns = now;
-            })
+            })?;
+            fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
+            Ok(())
         })();
         self.unpin_path(thread, target);
         res
@@ -1343,7 +1513,92 @@ impl Vfs {
             fs.update_inode_meta(ctx.inode, |m| {
                 m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
                 m.ctime_ns = now;
-            })
+            })?;
+            fs.notify_metadata_changed(
+                thread,
+                ctx.dentry.is_valid().then_some(ctx.dentry),
+                ctx.inode,
+            );
+            Ok(())
+        })
+    }
+
+    /// Update owner `uid` and/or `gid` on `path` (`chown` / `lchown`).
+    pub fn chown(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        uid: Option<u32>,
+        gid: Option<u32>,
+        follow_symlink: bool,
+    ) -> Result<(), Errno> {
+        let flags = if follow_symlink {
+            LookupFlags::FOLLOW_LAST_SYMLINK
+        } else {
+            LookupFlags::EMPTY
+        };
+        let target = self.lookup_path(thread, fs_ctx, path, flags)?;
+        let res = (|| {
+            self.check_mount_writable(thread, target.mount)?;
+            let fs = self
+                .mounts
+                .get_fs_for_thread(thread, target.mount)
+                .ok_or(Errno::ENOENT)?;
+            let now = host().realtime_nanos();
+            fs.update_inode_meta(target.inode, |m| {
+                if let Some(u) = uid {
+                    m.uid = u;
+                }
+                if let Some(g) = gid {
+                    m.gid = g;
+                }
+                if uid.is_some() || gid.is_some() {
+                    m.ctime_ns = now;
+                }
+            })?;
+            fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
+            Ok(())
+        })();
+        self.unpin_path(thread, target);
+        res
+    }
+
+    /// Update owner `uid` and/or `gid` on open descriptor `fd` (`fchown`).
+    pub fn fchown(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), Errno> {
+        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            if ctx.mount.is_valid() {
+                self.check_mount_writable(thread, ctx.mount)?;
+            }
+            let fs = ctx.fs.ok_or(Errno::EINVAL)?;
+            let now = host().realtime_nanos();
+            fs.update_inode_meta(ctx.inode, |m| {
+                if let Some(u) = uid {
+                    m.uid = u;
+                }
+                if let Some(g) = gid {
+                    m.gid = g;
+                }
+                if uid.is_some() || gid.is_some() {
+                    m.ctime_ns = now;
+                }
+            })?;
+            fs.notify_metadata_changed(
+                thread,
+                ctx.dentry.is_valid().then_some(ctx.dentry),
+                ctx.inode,
+            );
+            Ok(())
         })
     }
 
@@ -1369,7 +1624,9 @@ impl Vfs {
                 .mounts
                 .get_fs_for_thread(thread, target.mount)
                 .ok_or(Errno::ENOENT)?;
-            apply_utimens(&fs, target.inode, atime, mtime)
+            apply_utimens(&fs, target.inode, atime, mtime)?;
+            fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
+            Ok(())
         })();
         self.unpin_path(thread, target);
         res
@@ -1392,7 +1649,36 @@ impl Vfs {
                 self.check_mount_writable(thread, ctx.mount)?;
             }
             let fs = ctx.fs.ok_or(Errno::EINVAL)?;
-            apply_utimens(fs, ctx.inode, atime, mtime)
+            apply_utimens(fs, ctx.inode, atime, mtime)?;
+            fs.notify_metadata_changed(
+                thread,
+                ctx.dentry.is_valid().then_some(ctx.dentry),
+                ctx.inode,
+            );
+            Ok(())
+        })
+    }
+
+    /// Return the `rvisor-kernel-mm` `Handle<FileContent>` attached to the open descriptor `fd`
+    /// (for `mmap(2)` on `ExtentFs` and other `FileContent`-backed files).
+    pub fn file_content_for_fd(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+    ) -> Result<Option<Handle<FileContent>>, Errno> {
+        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            let Some(fs) = ctx.fs else {
+                return Ok(None);
+            };
+            let pin = thread.pin();
+            let fc = fs
+                .file_content_of(&pin, ctx.inode)
+                .unwrap_or(Handle::INVALID);
+            Ok(fc.is_valid().then_some(fc))
         })
     }
 
@@ -2079,6 +2365,19 @@ impl Vfs {
             .ok_or(Errno::ENOENT)?;
         if MountFlags(meta.flags).contains(MountFlags::RDONLY) {
             return Err(Errno::EROFS);
+        }
+        Ok(())
+    }
+
+    fn check_namespace_mutable(
+        &self,
+        thread: &RegisteredThread,
+        mount: Handle<Mount>,
+        fs: &Filesystem,
+    ) -> Result<(), Errno> {
+        self.check_mount_writable(thread, mount)?;
+        if !fs.allows_namespace_mutations() {
+            return Err(Errno::EACCES);
         }
         Ok(())
     }

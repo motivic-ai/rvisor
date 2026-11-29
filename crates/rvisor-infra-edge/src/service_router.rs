@@ -1,0 +1,2948 @@
+#![forbid(unsafe_code)]
+
+//! Production Per-Service Tenant-Boundary L7 Router (`ServiceRouter`).
+//!
+//! Promotes the Issue #101 Candidate (c) tenant-boundary L7 router from evaluation into
+//! first-party production code:
+//! - Strictly declarative configuration (`ServiceRouterConfig`) — ZERO tenant code executes inside
+//!   the router process.
+//! - TLS 1.3 (+ TLS 1.2 for local keys) termination via `rustls` (`ring` crypto provider),
+//!   supporting both local DER private keys and out-of-process remote signing via
+//!   [`AsyncRemoteSignerPool`] (so tenant private keys never reside inside the router process).
+//! - Optional inbound HAProxy PROXY protocol v2 decoding (`expect_proxy_v2`) to recover the real
+//!   external client IP:port and authority from [`crate::proxy_tier::ProxyTierServer`], paired
+//!   with anti-spoofing `X-Forwarded-For` + RFC 7239 `Forwarded` injection and optional upstream
+//!   PROXY v2.
+//! - Constant-time bearer-token authentication (`ring::constant_time::verify_slices_are_equal`)
+//!   evaluated BEFORE touching [`ServicePool`] or triggering scale-from-zero so unauthenticated
+//!   probes can never wake replicas from zero.
+//! - Full protocol support: multiplexed HTTP/2 (including gRPC headers, trailers, and streaming
+//!   bodies), HTTP/1.1 keep-alive, chunked SSE (`text/event-stream`), and bidirectional WebSocket
+//!   (`101 Switching Protocols`) upgrades.
+//! - All four named [`BalancingPolicy`] strategies via [`ServicePool`], with RAII
+//!   [`InFlightLease`] held across the full lifetime of streaming responses and WebSockets.
+//! - Per-request/per-stream scale-from-zero hold via [`ScaleFromZeroCoordinator`] +
+//!   [`ReplicaWakeup`], returning `503 Service Unavailable` + `Retry-After` on timeout/cap.
+//! - Bounded graceful draining for both departing replicas (`begin_replica_drain`) and router
+//!   self-upgrades (`drain_and_shutdown` sending HTTP/2 `GOAWAY(NO_ERROR)`).
+//! - Live lock-free autoscaler metrics snapshot (`ServiceAutoscalerSignals`).
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::task::{Context, Poll, Waker};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::header::{self, HeaderName, HeaderValue};
+use http::{Request, Response, StatusCode, Uri, Version};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::client::conn::{http1 as h1_client, http2 as h2_client};
+use hyper::server::conn::http2 as h2_server;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto as auto_server;
+use hyper_util::server::graceful::GracefulShutdown;
+use rustls::server::ResolvesServerCert;
+use rustls::sign::{CertifiedKey, Signer, SigningKey};
+use rustls::{ServerConfig, SignatureAlgorithm, SignatureScheme};
+use rustls_pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+};
+use rvisor_protocol::{JobId, TenantId};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, oneshot};
+use tokio_rustls::TlsAcceptor;
+
+use crate::api_client::{AsyncRemoteSignerPool, RemoteSignScheme, SignRequest};
+use crate::proxy_tier::{
+    BalancingPolicy, ClientIpForwardingConfig, HashKeySource, InFlightLease, ReplicaDrainReport,
+    ReplicaWakeup, RequestContext, ScaleFromZeroCoordinator, ScaleFromZeroError, ServicePool,
+    inject_client_ip_headers,
+};
+use crate::service_domains::{
+    ServiceDomainRegistry, ServiceDomainResolveError, extract_host_without_port,
+    matches_wildcard_service_domain, normalize_dns_hostname, normalize_service_domain,
+};
+use crate::sni_proxy::{PROXY_V2_SIGNATURE, ProxyV2Header};
+
+/// Single-constant switch controlling whether `@app.server(...)` services require
+/// bearer-token authentication by default (Issue #210).
+///
+/// Flipping this one constant changes the default policy returned by
+/// [`ServiceAuthConfig::default_for_service`], [`ServiceAuthConfig::for_service`],
+/// and [`ServiceRouterConfig::with_default_service_auth`].
+pub const DEFAULT_SERVICE_AUTH_REQUIRED: bool = true;
+
+/// Boxed error type returned by streaming HTTP bodies.
+pub type RouterError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Fixed lock-free ring buffer capacity for queue-wait latency percentiles.
+const QUEUE_WAIT_RING_LEN: usize = 512;
+
+/// Maximum idle HTTP/1.1 keep-alive connections cached per replica.
+const MAX_IDLE_H1_PER_REPLICA: usize = 32;
+
+/// Default inbound PROXY v2 + TLS handshake timeout.
+const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+// ===========================================================================
+// 1. Declarative Configuration & Report Types (Zero Tenant Code!)
+// ===========================================================================
+
+/// TLS certificate & private-key source for [`ServiceTlsConfig`].
+#[derive(Clone)]
+pub enum TlsKeySource {
+    /// Local DER-encoded certificate chain and private key (PKCS#8, SEC1, or PKCS#1).
+    /// Supports ECDSA P-256, Ed25519, and RSA via `rustls::crypto::ring`.
+    LocalDer {
+        cert_chain_der: Vec<Vec<u8>>,
+        private_key_der: Vec<u8>,
+    },
+    /// Out-of-process remote TLS 1.3 `CertificateVerify` signing backed by
+    /// [`AsyncRemoteSignerPool`]. Private key bytes never enter the router process.
+    RemoteSigner {
+        cert_chain_der: Vec<Vec<u8>>,
+        signer_pool: Arc<AsyncRemoteSignerPool>,
+        tenant_id: TenantId,
+        hostname: String,
+        cert_id: u64,
+    },
+}
+
+impl fmt::Debug for TlsKeySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalDer {
+                cert_chain_der,
+                private_key_der,
+            } => f
+                .debug_struct("LocalDer")
+                .field("cert_chain_len", &cert_chain_der.len())
+                .field(
+                    "private_key_der",
+                    &format!("[REDACTED; {} bytes]", private_key_der.len()),
+                )
+                .finish(),
+            Self::RemoteSigner {
+                cert_chain_der,
+                tenant_id,
+                hostname,
+                cert_id,
+                ..
+            } => f
+                .debug_struct("RemoteSigner")
+                .field("cert_chain_len", &cert_chain_der.len())
+                .field("tenant_id", tenant_id)
+                .field("hostname", hostname)
+                .field("cert_id", cert_id)
+                .finish(),
+        }
+    }
+}
+
+/// TLS termination configuration for [`ServiceRouter`].
+///
+/// Supports both single-certificate termination ([`Self::local_der`] / [`Self::remote_signer`])
+/// and multi-certificate SNI selection serving a platform wildcard certificate
+/// (`*.<service_domain>`) alongside per-domain custom certificates ([`Self::with_service_domain`]
+/// and [`Self::with_custom_domain_cert`]).
+#[derive(Clone, Debug)]
+pub struct ServiceTlsConfig {
+    /// Primary / platform wildcard certificate (`*.<service_domain>`) and key source.
+    pub key_source: TlsKeySource,
+    /// ALPN protocols advertised in preference order (default: `["h2", "http/1.1"]`).
+    pub alpn_protocols: Vec<Vec<u8>>,
+    /// Maximum time allowed for an out-of-process remote signature RPC (default: 5s).
+    pub remote_sign_timeout: Duration,
+    /// Optional platform wildcard service domain (e.g. `"svc.rvisor.local"`).
+    /// When set, `key_source` acts as the wildcard certificate for `*.<service_domain>`.
+    pub service_domain: Option<String>,
+    /// Optional per-domain certificates keyed by custom domain hostname (normalized to
+    /// lowercase ASCII on build/lookup). Supports both [`TlsKeySource::LocalDer`] and
+    /// [`TlsKeySource::RemoteSigner`].
+    pub custom_domain_certs: HashMap<String, TlsKeySource>,
+}
+
+impl ServiceTlsConfig {
+    /// Build a [`ServiceTlsConfig`] backed by local DER certificate chain + private key.
+    pub fn local_der(cert_chain_der: Vec<Vec<u8>>, private_key_der: Vec<u8>) -> Self {
+        Self {
+            key_source: TlsKeySource::LocalDer {
+                cert_chain_der,
+                private_key_der,
+            },
+            alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            remote_sign_timeout: Duration::from_secs(5),
+            service_domain: None,
+            custom_domain_certs: HashMap::new(),
+        }
+    }
+
+    /// Build a [`ServiceTlsConfig`] backed by an out-of-process [`AsyncRemoteSignerPool`].
+    pub fn remote_signer(
+        cert_chain_der: Vec<Vec<u8>>,
+        signer_pool: Arc<AsyncRemoteSignerPool>,
+        tenant_id: TenantId,
+        hostname: impl Into<String>,
+        cert_id: u64,
+    ) -> Self {
+        Self {
+            key_source: TlsKeySource::RemoteSigner {
+                cert_chain_der,
+                signer_pool,
+                tenant_id,
+                hostname: hostname.into(),
+                cert_id,
+            },
+            alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            remote_sign_timeout: Duration::from_secs(5),
+            service_domain: None,
+            custom_domain_certs: HashMap::new(),
+        }
+    }
+
+    /// Configure the platform wildcard service domain (e.g. `"svc.rvisor.local"`)
+    /// served by `self.key_source`.
+    pub fn with_service_domain(mut self, service_domain: impl Into<String>) -> Self {
+        self.service_domain = Some(service_domain.into());
+        self
+    }
+
+    /// Attach a per-domain certificate ([`TlsKeySource::LocalDer`] or
+    /// [`TlsKeySource::RemoteSigner`]) for a custom tenant domain hostname.
+    pub fn with_custom_domain_cert(
+        mut self,
+        hostname: impl Into<String>,
+        key_source: TlsKeySource,
+    ) -> Self {
+        self.custom_domain_certs.insert(hostname.into(), key_source);
+        self
+    }
+}
+
+/// Declarative edge authentication policy evaluated BEFORE pool selection or scale-from-zero.
+///
+/// Note: [`Default`] remains [`ServiceAuthConfig::Public`] for low-level router tests;
+/// `@app.server(...)` service pool builders should use [`ServiceAuthConfig::default_for_service`]
+/// or [`ServiceAuthConfig::for_service`], which are governed by the single-constant switch
+/// [`DEFAULT_SERVICE_AUTH_REQUIRED`].
+#[derive(Clone, Default)]
+pub enum ServiceAuthConfig {
+    /// No authentication required.
+    #[default]
+    Public,
+    /// Require `Authorization: Bearer <token>` matching one of the configured secret tokens
+    /// via constant-time comparison (`ring::constant_time::verify_slices_are_equal`).
+    /// An empty token list fails closed (`401 Unauthorized` for every request).
+    BearerTokens(Vec<Vec<u8>>),
+}
+
+impl ServiceAuthConfig {
+    /// Build the default authentication policy for a service according to
+    /// [`DEFAULT_SERVICE_AUTH_REQUIRED`].
+    ///
+    /// - When [`DEFAULT_SERVICE_AUTH_REQUIRED`] is `true`, returns
+    ///   [`ServiceAuthConfig::BearerTokens`]. If `tokens` is empty, every request fails
+    ///   closed with `401 Unauthorized` before touching the pool or waking from zero.
+    /// - When [`DEFAULT_SERVICE_AUTH_REQUIRED`] is `false`, returns
+    ///   [`ServiceAuthConfig::Public`].
+    pub fn default_for_service(tokens: Vec<Vec<u8>>) -> Self {
+        Self::for_service(None, tokens)
+    }
+
+    /// Build the authentication policy for a service with an optional explicit override:
+    /// - `None`: defer to [`DEFAULT_SERVICE_AUTH_REQUIRED`].
+    /// - `Some(true)`: require bearer-token authentication (`BearerTokens(tokens)`).
+    /// - `Some(false)`: allow unauthenticated public traffic (`Public`).
+    pub fn for_service(auth_override: Option<bool>, tokens: Vec<Vec<u8>>) -> Self {
+        let required = auth_override.unwrap_or(DEFAULT_SERVICE_AUTH_REQUIRED);
+        if required {
+            Self::BearerTokens(tokens)
+        } else {
+            Self::Public
+        }
+    }
+
+    /// Return `true` if incoming requests must present a matching bearer token.
+    pub fn requires_auth(&self) -> bool {
+        matches!(self, Self::BearerTokens(_))
+    }
+}
+
+impl fmt::Debug for ServiceAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Public => write!(f, "Public"),
+            Self::BearerTokens(tokens) => {
+                write!(f, "BearerTokens([REDACTED; {} token(s)])", tokens.len())
+            }
+        }
+    }
+}
+
+/// Strictly declarative configuration for a per-service tenant-boundary [`ServiceRouter`].
+#[derive(Clone)]
+pub struct ServiceRouterConfig {
+    pub service_id: String,
+    pub tenant_id: TenantId,
+    pub listen_addr: SocketAddr,
+    /// Number of dedicated Tokio worker threads for this router instance (default: `1`).
+    pub worker_threads: usize,
+    /// Optional TLS termination configuration (`None` = cleartext HTTP/1.1 + h2c).
+    pub tls: Option<ServiceTlsConfig>,
+    /// Decode inbound HAProxy PROXY protocol v2 preamble before TLS/HTTP parsing.
+    pub expect_proxy_v2: bool,
+    /// Anti-spoofing `X-Forwarded-For` + RFC 7239 `Forwarded` (+ optional upstream PROXY v2).
+    pub client_ip_forwarding: ClientIpForwardingConfig,
+    /// Authentication gate evaluated before touching the pool or scale-from-zero.
+    pub auth: ServiceAuthConfig,
+    /// Optional service URL & custom-domain ownership registry (Issue #210).
+    /// When set, both TLS SNI certificate selection and HTTP `Host` / `:authority`
+    /// dispatch verify that the target hostname belongs to this active service (either
+    /// its generated FQDN or a verified custom domain) and fail closed on unverified
+    /// (`PendingProof`) or deleted/tombstoned (`ServiceDeleted`) domains.
+    pub domain_registry: Option<Arc<ServiceDomainRegistry>>,
+    /// Default graceful drain timeout for replica scale-down and router shutdown (default: 30s).
+    pub drain_timeout: Duration,
+    /// Upstream TCP connect + handshake timeout per replica (default: 3s).
+    pub upstream_connect_timeout: Duration,
+    /// When `true`, always use HTTP/2 prior knowledge (`h2c`) to upstream replicas (except for
+    /// WebSocket upgrades, which always use HTTP/1.1). When `false`, mirrors client protocol
+    /// (`HTTP/2` -> `h2c` with automatic fallback to HTTP/1.1; `HTTP/1.1` -> HTTP/1.1 keep-alive).
+    pub upstream_h2_prior_knowledge: bool,
+    /// Optional per-request/per-stream scale-from-zero hold coordinator and wakeup hook.
+    pub scale_from_zero: Option<(Arc<ScaleFromZeroCoordinator>, Arc<dyn ReplicaWakeup>)>,
+    /// Freshness TTL for [`BalancingPolicy::LeastLoadedReported`] scores before falling back
+    /// to [`BalancingPolicy::LeastInFlight`] (default: 30s).
+    pub load_ttl: Duration,
+}
+
+impl ServiceRouterConfig {
+    /// Apply [`ServiceAuthConfig::default_for_service`] (governed by
+    /// [`DEFAULT_SERVICE_AUTH_REQUIRED`]) to this router configuration.
+    pub fn with_default_service_auth(mut self, tokens: Vec<Vec<u8>>) -> Self {
+        self.auth = ServiceAuthConfig::default_for_service(tokens);
+        self
+    }
+
+    /// Apply [`ServiceAuthConfig::for_service`] with an optional explicit auth override
+    /// (`None` falls back to [`DEFAULT_SERVICE_AUTH_REQUIRED`]).
+    pub fn with_service_auth(mut self, auth_override: Option<bool>, tokens: Vec<Vec<u8>>) -> Self {
+        self.auth = ServiceAuthConfig::for_service(auth_override, tokens);
+        self
+    }
+
+    /// Attach a live [`ServiceDomainRegistry`] enforcing generated URLs, verified custom
+    /// domains, and anti-takeover tombstones on TLS SNI and HTTP `Host` dispatch.
+    pub fn with_domain_registry(mut self, registry: Arc<ServiceDomainRegistry>) -> Self {
+        self.domain_registry = Some(registry);
+        self
+    }
+}
+
+impl Default for ServiceRouterConfig {
+    fn default() -> Self {
+        Self {
+            service_id: "default".to_owned(),
+            tenant_id: 0,
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            worker_threads: 1,
+            tls: None,
+            expect_proxy_v2: false,
+            client_ip_forwarding: ClientIpForwardingConfig::default(),
+            auth: ServiceAuthConfig::Public,
+            domain_registry: None,
+            drain_timeout: Duration::from_secs(30),
+            upstream_connect_timeout: Duration::from_secs(3),
+            upstream_h2_prior_knowledge: false,
+            scale_from_zero: None,
+            load_ttl: Duration::from_secs(30),
+        }
+    }
+}
+
+impl fmt::Debug for ServiceRouterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceRouterConfig")
+            .field("service_id", &self.service_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("listen_addr", &self.listen_addr)
+            .field("worker_threads", &self.worker_threads)
+            .field("tls", &self.tls)
+            .field("expect_proxy_v2", &self.expect_proxy_v2)
+            .field("client_ip_forwarding", &self.client_ip_forwarding)
+            .field("auth", &self.auth)
+            .field("domain_registry", &self.domain_registry)
+            .field("drain_timeout", &self.drain_timeout)
+            .field("upstream_connect_timeout", &self.upstream_connect_timeout)
+            .field(
+                "upstream_h2_prior_knowledge",
+                &self.upstream_h2_prior_knowledge,
+            )
+            .field("scale_from_zero_enabled", &self.scale_from_zero.is_some())
+            .field("load_ttl", &self.load_ttl)
+            .finish()
+    }
+}
+
+/// Live autoscaler and observability signals exported by [`ServiceRouter::signals`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServiceAutoscalerSignals {
+    pub service_id: String,
+    pub in_flight_requests: u64,
+    pub held_requests: u64,
+    pub active_connections: u64,
+    pub ready_replicas: usize,
+    pub draining_replicas: usize,
+    pub total_requests: u64,
+    pub rejected_auth: u64,
+    pub rejected_503: u64,
+    pub queue_wait_p50_us: u64,
+    pub queue_wait_p99_us: u64,
+}
+
+/// Result returned by [`ServiceRouter::drain_and_shutdown`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouterDrainReport {
+    pub service_id: String,
+    pub drained_gracefully: usize,
+    pub forcibly_reset: usize,
+    pub elapsed: Duration,
+}
+
+// ===========================================================================
+// 2. Zero-Proc-Macro Async Utility & Cancellation Primitives
+// ===========================================================================
+
+enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+
+async fn race_biased<A, B, FA, FB>(fut_a: FA, fut_b: FB) -> Either<A, B>
+where
+    FA: Future<Output = A>,
+    FB: Future<Output = B>,
+{
+    let mut fut_a = std::pin::pin!(fut_a);
+    let mut fut_b = std::pin::pin!(fut_b);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(a) = fut_a.as_mut().poll(cx) {
+            return Poll::Ready(Either::Left(a));
+        }
+        if let Poll::Ready(b) = fut_b.as_mut().poll(cx) {
+            return Poll::Ready(Either::Right(b));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Per-request / per-stream cancellation primitive woken immediately on replica or router drain timeout.
+struct DrainCancelToken {
+    cancelled: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+    notify: Notify,
+}
+
+impl DrainCancelToken {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            waker: Mutex::new(None),
+            notify: Notify::new(),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(w) = self.waker.lock().unwrap().take() {
+            w.wake();
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn register_waker(&self, waker: &Waker) {
+        let mut slot = self.waker.lock().unwrap();
+        match slot.as_mut() {
+            Some(existing) if existing.will_wake(waker) => {}
+            _ => *slot = Some(waker.clone()),
+        }
+    }
+
+    async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Lock-free fixed-size ring buffer recording replica-acquire / scale-from-zero queue wait times.
+struct QueueWaitTracker {
+    samples: Box<[AtomicU64; QUEUE_WAIT_RING_LEN]>,
+    cursor: AtomicUsize,
+    count: AtomicU64,
+}
+
+impl QueueWaitTracker {
+    fn new() -> Self {
+        let vec: Vec<AtomicU64> = (0..QUEUE_WAIT_RING_LEN)
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        let samples: Box<[AtomicU64; QUEUE_WAIT_RING_LEN]> = vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self {
+            samples,
+            cursor: AtomicUsize::new(0),
+            count: AtomicU64::new(0),
+        }
+    }
+
+    fn record_us(&self, wait_us: u64) {
+        let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % QUEUE_WAIT_RING_LEN;
+        self.samples[idx].store(wait_us, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn percentiles_us(&self) -> (u64, u64) {
+        let n = (self.count.load(Ordering::Relaxed) as usize).min(QUEUE_WAIT_RING_LEN);
+        if n == 0 {
+            return (0, 0);
+        }
+        let mut vals = Vec::with_capacity(n);
+        for i in 0..n {
+            vals.push(self.samples[i].load(Ordering::Relaxed));
+        }
+        vals.sort_unstable();
+        let p50 = vals[n / 2];
+        let p99_idx = ((n as f64) * 0.99).ceil() as usize;
+        let p99 = vals[p99_idx.saturating_sub(1).min(n - 1)];
+        (p50, p99)
+    }
+}
+
+// ===========================================================================
+// 3. TLS ServerConfig Builder (Local DER + Out-of-Process AsyncRemoteSignerPool
+//    + Multi-Certificate Wildcard & Custom-Domain SNI Resolution)
+// ===========================================================================
+
+fn build_rustls_server_config(
+    tls_cfg: &ServiceTlsConfig,
+    service_id: &str,
+    domain_registry: Option<Arc<ServiceDomainRegistry>>,
+) -> io::Result<(Arc<ServerConfig>, Arc<ServiceCertResolver>)> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let alpn = if tls_cfg.alpn_protocols.is_empty() {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        tls_cfg.alpn_protocols.clone()
+    };
+
+    let (default_cert, _default_cert_id) = build_certified_key(
+        provider.as_ref(),
+        &tls_cfg.key_source,
+        tls_cfg.remote_sign_timeout,
+    )?;
+
+    let normalized_service_domain = match (&tls_cfg.service_domain, &domain_registry) {
+        (Some(raw), Some(reg)) => {
+            let norm = normalize_service_domain(raw).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("tls service_domain: {e}"),
+                )
+            })?;
+            if norm != reg.service_domain() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "tls service_domain `{norm}` does not match ServiceDomainRegistry `{}`",
+                        reg.service_domain()
+                    ),
+                ));
+            }
+            Some(norm)
+        }
+        (Some(raw), None) => Some(normalize_service_domain(raw).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("tls service_domain: {e}"),
+            )
+        })?),
+        (None, Some(reg)) => Some(reg.service_domain().to_owned()),
+        (None, None) => None,
+    };
+
+    let mut custom_certs = HashMap::with_capacity(tls_cfg.custom_domain_certs.len());
+    for (raw_host, ks) in &tls_cfg.custom_domain_certs {
+        let norm_host = normalize_dns_hostname(raw_host).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("tls custom domain `{raw_host}`: {e}"),
+            )
+        })?;
+        let (certified_key, cert_id) =
+            build_certified_key(provider.as_ref(), ks, tls_cfg.remote_sign_timeout)?;
+        custom_certs.insert(
+            norm_host,
+            StoredDomainCert {
+                cert_id,
+                certified_key,
+            },
+        );
+    }
+
+    let any_remote_signer = matches!(tls_cfg.key_source, TlsKeySource::RemoteSigner { .. })
+        || tls_cfg
+            .custom_domain_certs
+            .values()
+            .any(|ks| matches!(ks, TlsKeySource::RemoteSigner { .. }));
+
+    let resolver = Arc::new(ServiceCertResolver {
+        provider: Arc::clone(&provider),
+        remote_sign_timeout: tls_cfg.remote_sign_timeout,
+        service_id: service_id.to_owned(),
+        service_domain: normalized_service_domain,
+        domain_registry,
+        default_cert,
+        custom_certs: RwLock::new(custom_certs),
+    });
+
+    // Remote signing pool strictly enforces RFC 8446 §4.4.3 TLS 1.3 CertificateVerify prefix.
+    let versions: &[&rustls::SupportedProtocolVersion] = if any_remote_signer {
+        &[&rustls::version::TLS13]
+    } else {
+        &[&rustls::version::TLS13, &rustls::version::TLS12]
+    };
+
+    let mut server_cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("tls cfg: {e}")))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
+
+    server_cfg.alpn_protocols = alpn;
+    server_cfg.send_tls13_tickets = 0;
+    Ok((Arc::new(server_cfg), resolver))
+}
+
+fn build_certified_key(
+    provider: &rustls::crypto::CryptoProvider,
+    key_source: &TlsKeySource,
+    remote_sign_timeout: Duration,
+) -> io::Result<(Arc<CertifiedKey>, Option<u64>)> {
+    match key_source {
+        TlsKeySource::LocalDer {
+            cert_chain_der,
+            private_key_der,
+        } => {
+            if cert_chain_der.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "empty TLS certificate chain",
+                ));
+            }
+            let certs: Vec<CertificateDer<'static>> = cert_chain_der
+                .iter()
+                .map(|c| CertificateDer::from(c.clone()))
+                .collect();
+            let key_der = load_private_key_der(provider, private_key_der)?;
+            let signing_key = provider
+                .key_provider
+                .load_private_key(key_der)
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("tls key: {e}"))
+                })?;
+            let certified = CertifiedKey::new(certs, signing_key);
+            certified.end_entity_cert().map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("tls cert: {e}"))
+            })?;
+            if let Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch)) =
+                certified.keys_match()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "TLS certificate public key does not match private key",
+                ));
+            }
+            Ok((Arc::new(certified), None))
+        }
+        TlsKeySource::RemoteSigner {
+            cert_chain_der,
+            signer_pool,
+            tenant_id,
+            hostname,
+            cert_id,
+        } => {
+            if cert_chain_der.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "empty TLS certificate chain for remote signer",
+                ));
+            }
+            let certs: Vec<CertificateDer<'static>> = cert_chain_der
+                .iter()
+                .map(|c| CertificateDer::from(c.clone()))
+                .collect();
+            let scheme = detect_remote_sign_scheme(&cert_chain_der[0]);
+            let signing_key = Arc::new(RemotePoolSigningKey {
+                pool: Arc::clone(signer_pool),
+                tenant_id: *tenant_id,
+                hostname: hostname.clone(),
+                cert_id: *cert_id,
+                scheme,
+                timeout: remote_sign_timeout,
+            });
+            Ok((
+                Arc::new(CertifiedKey::new(certs, signing_key)),
+                Some(*cert_id),
+            ))
+        }
+    }
+}
+
+fn load_private_key_der(
+    provider: &rustls::crypto::CryptoProvider,
+    der: &[u8],
+) -> io::Result<PrivateKeyDer<'static>> {
+    let pkcs8 = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.to_vec()));
+    if provider
+        .key_provider
+        .load_private_key(pkcs8.clone_key())
+        .is_ok()
+    {
+        return Ok(pkcs8);
+    }
+    let sec1 = PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der.to_vec()));
+    if provider
+        .key_provider
+        .load_private_key(sec1.clone_key())
+        .is_ok()
+    {
+        return Ok(sec1);
+    }
+    let pkcs1 = PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der.to_vec()));
+    if provider
+        .key_provider
+        .load_private_key(pkcs1.clone_key())
+        .is_ok()
+    {
+        return Ok(pkcs1);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "unsupported or invalid DER private key (expected PKCS#8, SEC1, or PKCS#1)",
+    ))
+}
+
+/// Inspect leaf X.509 DER bytes to identify P-256 vs Ed25519 remote signing scheme.
+fn detect_remote_sign_scheme(leaf_cert_der: &[u8]) -> RemoteSignScheme {
+    // prime256v1 OID (1.2.840.10045.3.1.7): 06 08 2a 86 48 ce 3d 03 01 07
+    const OID_P256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    // id-Ed25519 OID (1.3.101.112): 06 03 2b 65 70
+    const OID_ED25519: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
+
+    if leaf_cert_der.windows(OID_P256.len()).any(|w| w == OID_P256) {
+        RemoteSignScheme::EcdsaP256Sha256
+    } else if leaf_cert_der
+        .windows(OID_ED25519.len())
+        .any(|w| w == OID_ED25519)
+    {
+        RemoteSignScheme::Ed25519
+    } else {
+        RemoteSignScheme::EcdsaP256Sha256
+    }
+}
+
+struct StoredDomainCert {
+    cert_id: Option<u64>,
+    certified_key: Arc<CertifiedKey>,
+}
+
+struct ServiceCertResolver {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    remote_sign_timeout: Duration,
+    service_id: String,
+    service_domain: Option<String>,
+    domain_registry: Option<Arc<ServiceDomainRegistry>>,
+    default_cert: Arc<CertifiedKey>,
+    custom_certs: RwLock<HashMap<String, StoredDomainCert>>,
+}
+
+impl fmt::Debug for ServiceCertResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let custom_count = self.custom_certs.read().unwrap().len();
+        f.debug_struct("ServiceCertResolver")
+            .field("service_id", &self.service_id)
+            .field("service_domain", &self.service_domain)
+            .field("has_registry", &self.domain_registry.is_some())
+            .field("custom_cert_count", &custom_count)
+            .finish()
+    }
+}
+
+impl ServiceCertResolver {
+    fn upsert_custom_cert(&self, hostname: &str, key_source: &TlsKeySource) -> io::Result<()> {
+        let norm_host = normalize_dns_hostname(hostname).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid custom domain `{hostname}`: {e}"),
+            )
+        })?;
+        let (certified_key, cert_id) =
+            build_certified_key(self.provider.as_ref(), key_source, self.remote_sign_timeout)?;
+        self.custom_certs.write().unwrap().insert(
+            norm_host,
+            StoredDomainCert {
+                cert_id,
+                certified_key,
+            },
+        );
+        Ok(())
+    }
+
+    fn remove_custom_cert(&self, hostname: &str) -> bool {
+        let Ok(norm_host) = normalize_dns_hostname(hostname) else {
+            return false;
+        };
+        self.custom_certs
+            .write()
+            .unwrap()
+            .remove(&norm_host)
+            .is_some()
+    }
+}
+
+impl ResolvesServerCert for ServiceCertResolver {
+    fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        // 1. Registry-backed mode (Issue #210): fail closed on missing SNI, unverified
+        //    (`PendingProof`), tombstoned (`DanglingTombstone`), deleted, or foreign hosts.
+        if let Some(ref registry) = self.domain_registry {
+            let sni = client_hello.server_name()?;
+            let norm_sni = normalize_dns_hostname(sni).ok()?;
+            let resolved = registry
+                .resolve_for_service(&self.service_id, &norm_sni)
+                .ok()?;
+            if !resolved.is_custom_domain {
+                if !matches_wildcard_service_domain(&resolved.hostname, registry.service_domain()) {
+                    return None;
+                }
+                return Some(Arc::clone(&self.default_cert));
+            }
+            // Verified custom domain MUST serve its per-domain cert (never fall back to wildcard).
+            let guard = self.custom_certs.read().unwrap();
+            let stored = guard.get(&resolved.hostname)?;
+            if let (Some(stored_id), Some(expected_id)) = (stored.cert_id, resolved.cert_id)
+                && stored_id != expected_id
+            {
+                return None;
+            }
+            return Some(Arc::clone(&stored.certified_key));
+        }
+
+        // 2. Multi-certificate SNI mode without a registry (wildcard domain + custom certs).
+        let custom_guard = self.custom_certs.read().unwrap();
+        let has_custom = !custom_guard.is_empty();
+        if self.service_domain.is_some() || has_custom {
+            let sni = client_hello.server_name()?;
+            let norm_sni = normalize_dns_hostname(sni).ok()?;
+            if let Some(stored) = custom_guard.get(&norm_sni) {
+                return Some(Arc::clone(&stored.certified_key));
+            }
+            drop(custom_guard);
+            if let Some(ref svc_domain) = self.service_domain {
+                if matches_wildcard_service_domain(&norm_sni, svc_domain) {
+                    return Some(Arc::clone(&self.default_cert));
+                }
+                return None;
+            }
+            return Some(Arc::clone(&self.default_cert));
+        }
+        drop(custom_guard);
+
+        // 3. Legacy single-certificate mode (backward compatible with local_der / remote_signer).
+        Some(Arc::clone(&self.default_cert))
+    }
+}
+
+struct RemotePoolSigningKey {
+    pool: Arc<AsyncRemoteSignerPool>,
+    tenant_id: TenantId,
+    hostname: String,
+    cert_id: u64,
+    scheme: RemoteSignScheme,
+    timeout: Duration,
+}
+
+impl fmt::Debug for RemotePoolSigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemotePoolSigningKey")
+            .field("tenant_id", &self.tenant_id)
+            .field("hostname", &self.hostname)
+            .field("cert_id", &self.cert_id)
+            .field("scheme", &self.scheme)
+            .finish()
+    }
+}
+
+impl SigningKey for RemotePoolSigningKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        let rustls_scheme = match self.scheme {
+            RemoteSignScheme::EcdsaP256Sha256 => SignatureScheme::ECDSA_NISTP256_SHA256,
+            RemoteSignScheme::Ed25519 => SignatureScheme::ED25519,
+        };
+        if offered.contains(&rustls_scheme) {
+            Some(Box::new(RemotePoolSigner {
+                pool: Arc::clone(&self.pool),
+                tenant_id: self.tenant_id,
+                hostname: self.hostname.clone(),
+                cert_id: self.cert_id,
+                scheme: self.scheme,
+                rustls_scheme,
+                timeout: self.timeout,
+            }))
+        } else {
+            None
+        }
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        match self.scheme {
+            RemoteSignScheme::EcdsaP256Sha256 => SignatureAlgorithm::ECDSA,
+            RemoteSignScheme::Ed25519 => SignatureAlgorithm::ED25519,
+        }
+    }
+}
+
+struct RemotePoolSigner {
+    pool: Arc<AsyncRemoteSignerPool>,
+    tenant_id: TenantId,
+    hostname: String,
+    cert_id: u64,
+    scheme: RemoteSignScheme,
+    rustls_scheme: SignatureScheme,
+    timeout: Duration,
+}
+
+impl fmt::Debug for RemotePoolSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemotePoolSigner")
+            .field("tenant_id", &self.tenant_id)
+            .field("hostname", &self.hostname)
+            .field("cert_id", &self.cert_id)
+            .field("scheme", &self.scheme)
+            .finish()
+    }
+}
+
+impl Signer for RemotePoolSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        let ticket = self
+            .pool
+            .submit(SignRequest {
+                hostname: self.hostname.clone(),
+                tenant_id: self.tenant_id,
+                cert_id: self.cert_id,
+                scheme: self.scheme,
+                payload: message.to_vec(),
+            })
+            .map_err(|e| rustls::Error::General(format!("remote signer submit: {e}")))?;
+
+        let wait_result = match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| ticket.recv_timeout(self.timeout))
+            }
+            _ => ticket.recv_timeout(self.timeout),
+        };
+        wait_result.map_err(|e| rustls::Error::General(format!("remote signer await: {e}")))
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.rustls_scheme
+    }
+}
+
+// ===========================================================================
+// 4. Async PROXY Protocol v2 Reader
+// ===========================================================================
+
+async fn read_proxy_v2_async(stream: &mut TcpStream) -> io::Result<ProxyV2Header> {
+    let mut fixed = [0u8; 16];
+    stream.read_exact(&mut fixed).await?;
+    if fixed[0..12] != PROXY_V2_SIGNATURE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid PROXY v2 signature",
+        ));
+    }
+    let payload_len = u16::from_be_bytes([fixed[14], fixed[15]]) as usize;
+    if payload_len > 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PROXY v2 header exceeds 4096-byte limit",
+        ));
+    }
+    let mut full = Vec::with_capacity(16 + payload_len);
+    full.extend_from_slice(&fixed);
+    if payload_len > 0 {
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await?;
+        full.extend_from_slice(&payload);
+    }
+    ProxyV2Header::decode(&full)
+        .map(|(hdr, _)| hdr)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("PROXY v2: {e:?}")))
+}
+
+// ===========================================================================
+// 5. Upstream Per-Replica Connection Pool (H2 Multiplexed + H1.1 Keep-Alive)
+// ===========================================================================
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+struct ReplicaKey {
+    replica_id: JobId,
+    addr: SocketAddr,
+}
+
+struct ReplicaConnSlot {
+    /// Lock-free-read fast slot for the persistent HTTP/2 multiplexed upstream sender.
+    h2_fast: RwLock<Option<h2_client::SendRequest<Incoming>>>,
+    /// Serializes concurrent cold-connects to the same replica so only 1 H2 TCP conn opens.
+    h2_connect_lock: tokio::sync::Mutex<()>,
+    /// Cached negative hint when a replica rejects `h2c` prior knowledge (HTTP/1.1-only replica).
+    h2_unsupported: AtomicBool,
+    /// Idle HTTP/1.1 keep-alive senders ready for reuse.
+    h1_idle: Mutex<Vec<h1_client::SendRequest<Incoming>>>,
+}
+
+impl ReplicaConnSlot {
+    fn new() -> Self {
+        Self {
+            h2_fast: RwLock::new(None),
+            h2_connect_lock: tokio::sync::Mutex::new(()),
+            h2_unsupported: AtomicBool::new(false),
+            h1_idle: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+struct UpstreamPool {
+    connect_timeout: Duration,
+    slots: RwLock<HashMap<ReplicaKey, Arc<ReplicaConnSlot>>>,
+}
+
+impl UpstreamPool {
+    fn new(connect_timeout: Duration) -> Self {
+        Self {
+            connect_timeout,
+            slots: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn slot_for(&self, key: ReplicaKey) -> Arc<ReplicaConnSlot> {
+        if let Some(slot) = self.slots.read().unwrap().get(&key) {
+            return Arc::clone(slot);
+        }
+        let mut map = self.slots.write().unwrap();
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(ReplicaConnSlot::new())),
+        )
+    }
+
+    fn evict_replica(&self, replica_id: JobId) {
+        let mut map = self.slots.write().unwrap();
+        map.retain(|k, _| k.replica_id != replica_id);
+    }
+
+    fn evict_all(&self) {
+        self.slots.write().unwrap().clear();
+    }
+
+    fn is_h2_unsupported(&self, key: ReplicaKey) -> bool {
+        self.slots
+            .read()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|s| s.h2_unsupported.load(Ordering::Acquire))
+    }
+
+    fn mark_h2_unsupported(&self, key: ReplicaKey) {
+        let slot = self.slot_for(key);
+        slot.h2_unsupported.store(true, Ordering::Release);
+    }
+
+    async fn get_h2_sender(&self, key: ReplicaKey) -> io::Result<h2_client::SendRequest<Incoming>> {
+        let slot = self.slot_for(key);
+        // Hot path: read-lock only (zero async mutex contention across multiplexed streams!).
+        {
+            let guard = slot.h2_fast.read().unwrap();
+            if let Some(ref sender) = *guard
+                && !sender.is_closed()
+            {
+                return Ok(sender.clone());
+            }
+        }
+
+        // Cold path: serialize TCP connect + H2 handshake per replica.
+        let _conn_guard = slot.h2_connect_lock.lock().await;
+        {
+            let guard = slot.h2_fast.read().unwrap();
+            if let Some(ref sender) = *guard
+                && !sender.is_closed()
+            {
+                return Ok(sender.clone());
+            }
+        }
+
+        let stream = connect_tcp_with_timeout(key.addr, self.connect_timeout).await?;
+        let mut builder = h2_client::Builder::new(TokioExecutor::new());
+        builder
+            .initial_connection_window_size(4 * 1024 * 1024)
+            .initial_stream_window_size(1024 * 1024);
+
+        let (sender, conn) = tokio::time::timeout(
+            self.connect_timeout,
+            builder.handshake(TokioIo::new(stream)),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream h2 handshake timeout"))?
+        .map_err(|e| io::Error::other(format!("upstream h2 handshake: {e}")))?;
+
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        *slot.h2_fast.write().unwrap() = Some(sender.clone());
+        Ok(sender)
+    }
+
+    fn clear_h2_sender(&self, key: ReplicaKey) {
+        if let Some(slot) = self.slots.read().unwrap().get(&key) {
+            *slot.h2_fast.write().unwrap() = None;
+        }
+    }
+
+    async fn checkout_h1_sender(
+        &self,
+        key: ReplicaKey,
+    ) -> io::Result<h1_client::SendRequest<Incoming>> {
+        let slot = self.slot_for(key);
+        loop {
+            let maybe = slot.h1_idle.lock().unwrap().pop();
+            let Some(mut sender) = maybe else {
+                break;
+            };
+            if !sender.is_closed() && sender.ready().await.is_ok() {
+                return Ok(sender);
+            }
+        }
+
+        let stream = connect_tcp_with_timeout(key.addr, self.connect_timeout).await?;
+        let (sender, conn) = tokio::time::timeout(
+            self.connect_timeout,
+            h1_client::handshake(TokioIo::new(stream)),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream h1 handshake timeout"))?
+        .map_err(|e| io::Error::other(format!("upstream h1 handshake: {e}")))?;
+
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    }
+
+    fn return_h1(&self, key: ReplicaKey, sender: h1_client::SendRequest<Incoming>) {
+        if sender.is_closed() {
+            return;
+        }
+        if let Some(slot) = self.slots.read().unwrap().get(&key) {
+            let mut idle = slot.h1_idle.lock().unwrap();
+            if idle.len() < MAX_IDLE_H1_PER_REPLICA {
+                idle.push(sender);
+            }
+        }
+    }
+}
+
+async fn connect_tcp_with_timeout(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream connect timeout"))??;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+// ===========================================================================
+// 6. Active Request / Stream / WebSocket Tracking + Streaming Tracked Body
+// ===========================================================================
+
+struct ActiveItem {
+    replica_id: JobId,
+    cancel: Arc<DrainCancelToken>,
+}
+
+struct ActiveRegistry {
+    next_id: AtomicU64,
+    items: Mutex<HashMap<u64, ActiveItem>>,
+    cv: Condvar,
+    notify: Notify,
+}
+
+impl ActiveRegistry {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            items: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+            notify: Notify::new(),
+        }
+    }
+
+    fn register(self: &Arc<Self>, replica_id: JobId) -> (ActiveItemGuard, Arc<DrainCancelToken>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = Arc::new(DrainCancelToken::new());
+        self.items.lock().unwrap().insert(
+            id,
+            ActiveItem {
+                replica_id,
+                cancel: Arc::clone(&cancel),
+            },
+        );
+        (
+            ActiveItemGuard {
+                id,
+                registry: Arc::clone(self),
+            },
+            cancel,
+        )
+    }
+
+    fn total_count(&self) -> usize {
+        self.items.lock().unwrap().len()
+    }
+
+    fn count_for_replica(&self, replica_id: JobId) -> usize {
+        self.items
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|i| i.replica_id == replica_id)
+            .count()
+    }
+
+    fn cancel_replica(&self, replica_id: JobId) -> usize {
+        let map = self.items.lock().unwrap();
+        let mut count = 0usize;
+        for item in map.values() {
+            if item.replica_id == replica_id {
+                item.cancel.cancel();
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn cancel_all(&self) -> usize {
+        let map = self.items.lock().unwrap();
+        let mut count = 0usize;
+        for item in map.values() {
+            item.cancel.cancel();
+            count += 1;
+        }
+        count
+    }
+}
+
+struct ActiveItemGuard {
+    id: u64,
+    registry: Arc<ActiveRegistry>,
+}
+
+impl Drop for ActiveItemGuard {
+    fn drop(&mut self) {
+        self.registry.items.lock().unwrap().remove(&self.id);
+        self.registry.cv.notify_all();
+        self.registry.notify.notify_waiters();
+    }
+}
+
+/// Streaming response body holding the replica's RAII [`InFlightLease`] and [`ActiveItemGuard`]
+/// across the ENTIRE response lifetime (including SSE / gRPC / HTTP/2 streaming), without
+/// buffering the body and with immediate wakeup on replica or router drain cancellation.
+struct TrackedStreamBody {
+    inner: Incoming,
+    _lease: InFlightLease,
+    _item_guard: ActiveItemGuard,
+    cancel: Arc<DrainCancelToken>,
+    h1_return: Option<(
+        ReplicaKey,
+        h1_client::SendRequest<Incoming>,
+        Arc<UpstreamPool>,
+    )>,
+}
+
+impl Drop for TrackedStreamBody {
+    fn drop(&mut self) {
+        if let Some((key, sender, pool)) = self.h1_return.take()
+            && self.inner.is_end_stream()
+            && !self.cancel.is_cancelled()
+        {
+            pool.return_h1(key, sender);
+        }
+    }
+}
+
+impl Body for TrackedStreamBody {
+    type Data = Bytes;
+    type Error = RouterError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.cancel.is_cancelled() {
+            self.h1_return = None;
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "stream cancelled by drain timeout",
+            )
+            .into())));
+        }
+
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Err(err))) => {
+                self.h1_return = None;
+                Poll::Ready(Some(Err(Box::new(err))))
+            }
+            Poll::Ready(None) => {
+                if let Some((key, sender, pool)) = self.h1_return.take() {
+                    pool.return_h1(key, sender);
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                self.cancel.register_waker(cx.waker());
+                if self.cancel.is_cancelled() {
+                    self.h1_return = None;
+                    return Poll::Ready(Some(Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "stream cancelled by drain timeout",
+                    )
+                    .into())));
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+enum RouterBody {
+    Static(Option<Bytes>),
+    Stream(Box<TrackedStreamBody>),
+}
+
+impl RouterBody {
+    fn from_static(bytes: &'static [u8]) -> Self {
+        if bytes.is_empty() {
+            Self::Static(None)
+        } else {
+            Self::Static(Some(Bytes::from_static(bytes)))
+        }
+    }
+
+    fn empty() -> Self {
+        Self::Static(None)
+    }
+}
+
+impl Body for RouterBody {
+    type Data = Bytes;
+    type Error = RouterError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match &mut *self {
+            Self::Static(opt) => Poll::Ready(opt.take().map(|b| Ok(Frame::data(b)))),
+            Self::Stream(stream) => Pin::new(stream.as_mut()).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Static(opt) => opt.is_none(),
+            Self::Stream(stream) => stream.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Static(Some(b)) => SizeHint::with_exact(b.len() as u64),
+            Self::Static(None) => SizeHint::with_exact(0),
+            Self::Stream(stream) => stream.size_hint(),
+        }
+    }
+}
+
+// ===========================================================================
+// 7. Shared Router Core & Request Dispatch Pipeline
+// ===========================================================================
+
+struct RouterCounters {
+    active_connections: AtomicU64,
+    held_requests: AtomicU64,
+    total_requests: AtomicU64,
+    rejected_auth: AtomicU64,
+    rejected_503: AtomicU64,
+    queue_wait: QueueWaitTracker,
+}
+
+impl RouterCounters {
+    fn new() -> Self {
+        Self {
+            active_connections: AtomicU64::new(0),
+            held_requests: AtomicU64::new(0),
+            total_requests: AtomicU64::new(0),
+            rejected_auth: AtomicU64::new(0),
+            rejected_503: AtomicU64::new(0),
+            queue_wait: QueueWaitTracker::new(),
+        }
+    }
+}
+
+struct RouterCore {
+    config: ServiceRouterConfig,
+    pool: Arc<ServicePool>,
+    upstream: Arc<UpstreamPool>,
+    active: Arc<ActiveRegistry>,
+    counters: RouterCounters,
+}
+
+#[derive(Clone)]
+struct ConnMeta {
+    client_addr: SocketAddr,
+    original_dst: SocketAddr,
+    authority: Option<String>,
+    proto: &'static str,
+}
+
+struct ActiveConnGuard {
+    core: Arc<RouterCore>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.core
+            .counters
+            .active_connections
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct HeldRequestGuard<'a> {
+    counter: &'a AtomicU64,
+}
+
+impl Drop for HeldRequestGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl RouterCore {
+    async fn handle_request(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        meta: ConnMeta,
+    ) -> Response<RouterBody> {
+        self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+
+        // 0. Optional service-domain / custom-domain ownership check FIRST — fail closed
+        //    with `404 Not Found` on unknown, unverified (`PendingProof`), or deleted /
+        //    tombstoned (`ServiceDeleted`) hosts BEFORE auth, pool lookup, or wakeup!
+        if let Some(ref registry) = self.config.domain_registry
+            && let Err(err) = check_request_domain(registry, &self.config.service_id, &req, &meta)
+        {
+            let reason = match err {
+                ServiceDomainResolveError::ServiceDeleted => "service deleted",
+                ServiceDomainResolveError::DomainNotVerified => "custom domain not verified",
+                ServiceDomainResolveError::NotFound => "unknown service host",
+            };
+            return build_error_response(StatusCode::NOT_FOUND, None, reason);
+        }
+
+        // 1. Authentication gate — BEFORE touching the pool or triggering scale-from-zero!
+        if !check_auth(&self.config.auth, req.headers()) {
+            self.counters.rejected_auth.fetch_add(1, Ordering::Relaxed);
+            return build_401_response();
+        }
+
+        // 2. Build RequestContext lazily (zero header allocations unless BoundedConsistentHash needs them).
+        let ctx = build_request_context(&self.pool, meta.client_addr, req.headers());
+
+        // 3. Acquire an eligible replica via ServicePool (with optional per-request/stream scale-from-zero hold).
+        let acquire_start = Instant::now();
+        let lease = match self.acquire_replica_or_hold(&req, &ctx).await {
+            Ok(l) => l,
+            Err((status, retry_after, reason)) => {
+                if status == StatusCode::SERVICE_UNAVAILABLE {
+                    self.counters.rejected_503.fetch_add(1, Ordering::Relaxed);
+                }
+                return build_error_response(status, retry_after, reason);
+            }
+        };
+        self.counters
+            .queue_wait
+            .record_us(acquire_start.elapsed().as_micros() as u64);
+
+        // 4. Register active stream/request BEFORE connecting upstream so replica/router drain sees it immediately.
+        let replica_id = lease.replica_id();
+        let replica_addr = lease.addr();
+        let (item_guard, cancel) = self.active.register(replica_id);
+
+        // 5. Route WebSocket upgrades vs streaming HTTP/2 & HTTP/1.1 requests.
+        if is_websocket_upgrade(&req) {
+            return self
+                .forward_websocket(req, meta, lease, item_guard, cancel)
+                .await;
+        }
+
+        self.forward_http(
+            req,
+            meta,
+            replica_id,
+            replica_addr,
+            lease,
+            item_guard,
+            cancel,
+        )
+        .await
+    }
+
+    async fn acquire_replica_or_hold(
+        &self,
+        req: &Request<Incoming>,
+        ctx: &RequestContext,
+    ) -> Result<InFlightLease, (StatusCode, Option<u64>, &'static str)> {
+        let load_ttl = Some(self.config.load_ttl);
+        if let Some(lease) = self.pool.acquire_replica_with_load_ttl(ctx, load_ttl) {
+            return Ok(lease);
+        }
+
+        let Some((ref coord, ref wakeup)) = self.config.scale_from_zero else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(1),
+                "no ready replicas",
+            ));
+        };
+
+        if !self.pool.scale_from_zero() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(1),
+                "no ready replicas",
+            ));
+        }
+
+        self.counters.held_requests.fetch_add(1, Ordering::AcqRel);
+        let _held_guard = HeldRequestGuard {
+            counter: &self.counters.held_requests,
+        };
+        let head_bytes = estimate_request_head_bytes(req);
+
+        match coord
+            .acquire_or_hold_async(&self.pool, head_bytes, ctx, load_ttl, Some(wakeup))
+            .await
+        {
+            Ok(lease) => Ok(lease),
+            Err(ScaleFromZeroError::ColdStartTimeout) => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(1),
+                "scale-from-zero cold start timed out",
+            )),
+            Err(ScaleFromZeroError::HoldLimitExceeded) => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(2),
+                "scale-from-zero hold limit exceeded",
+            )),
+            Err(ScaleFromZeroError::NoReadyReplicas) => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(1),
+                "no ready replicas",
+            )),
+            Err(ScaleFromZeroError::WakeupFailed(_)) => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(2),
+                "scale-from-zero replica wakeup failed",
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_http(
+        &self,
+        req: Request<Incoming>,
+        meta: ConnMeta,
+        replica_id: JobId,
+        replica_addr: SocketAddr,
+        lease: InFlightLease,
+        item_guard: ActiveItemGuard,
+        cancel: Arc<DrainCancelToken>,
+    ) -> Response<RouterBody> {
+        let client_version = req.version();
+        let key = ReplicaKey {
+            replica_id,
+            addr: replica_addr,
+        };
+
+        let want_h2 = if self.config.upstream_h2_prior_knowledge {
+            true
+        } else {
+            client_version == Version::HTTP_2 && !self.upstream.is_h2_unsupported(key)
+        };
+
+        // When upstream PROXY v2 is enabled, each upstream TCP leg carries the specific
+        // client's original IP:port, so we use a dedicated upstream connection rather than a
+        // cross-client shared pool.
+        if self.config.client_ip_forwarding.emit_proxy_v2 {
+            return self
+                .forward_http_with_proxy_v2(
+                    req,
+                    meta,
+                    key,
+                    want_h2,
+                    client_version,
+                    lease,
+                    item_guard,
+                    cancel,
+                )
+                .await;
+        }
+
+        if want_h2 {
+            match self.upstream.get_h2_sender(key).await {
+                Ok(mut sender) => {
+                    if sender.ready().await.is_err() {
+                        self.upstream.clear_h2_sender(key);
+                        match self.upstream.get_h2_sender(key).await {
+                            Ok(s) => sender = s,
+                            Err(_) => {
+                                return build_error_response(
+                                    StatusCode::BAD_GATEWAY,
+                                    None,
+                                    "upstream h2 reconnect failed",
+                                );
+                            }
+                        }
+                        if sender.ready().await.is_err() {
+                            return build_error_response(
+                                StatusCode::BAD_GATEWAY,
+                                None,
+                                "upstream h2 not ready",
+                            );
+                        }
+                    }
+
+                    let out_req = build_upstream_request(
+                        req,
+                        &meta,
+                        &self.config.client_ip_forwarding,
+                        true,
+                        false,
+                        replica_addr,
+                    );
+                    let resp = send_and_wrap_streaming(
+                        sender.send_request(out_req),
+                        client_version,
+                        lease,
+                        item_guard,
+                        cancel,
+                        None,
+                    )
+                    .await;
+                    if resp.status() == StatusCode::BAD_GATEWAY {
+                        self.upstream.clear_h2_sender(key);
+                    }
+                    return resp;
+                }
+                Err(_) if !self.config.upstream_h2_prior_knowledge => {
+                    // Backend may speak HTTP/1.1 only — remember hint and fall back cleanly!
+                    self.upstream.mark_h2_unsupported(key);
+                }
+                Err(_) => {
+                    return build_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        None,
+                        "upstream h2 connect failed",
+                    );
+                }
+            }
+        }
+
+        // HTTP/1.1 pooled keep-alive path (supports plain HTTP/1.1 and streaming SSE!).
+        let mut sender = match self.upstream.checkout_h1_sender(key).await {
+            Ok(s) => s,
+            Err(_) => {
+                return build_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    None,
+                    "upstream http/1.1 connect failed",
+                );
+            }
+        };
+        if sender.ready().await.is_err() {
+            return build_error_response(
+                StatusCode::BAD_GATEWAY,
+                None,
+                "upstream http/1.1 not ready",
+            );
+        }
+
+        let out_req = build_upstream_request(
+            req,
+            &meta,
+            &self.config.client_ip_forwarding,
+            false,
+            false,
+            replica_addr,
+        );
+        let fut = sender.send_request(out_req);
+        send_and_wrap_streaming(
+            fut,
+            client_version,
+            lease,
+            item_guard,
+            cancel,
+            Some((key, sender, Arc::clone(&self.upstream))),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_http_with_proxy_v2(
+        &self,
+        req: Request<Incoming>,
+        meta: ConnMeta,
+        key: ReplicaKey,
+        use_h2: bool,
+        client_version: Version,
+        lease: InFlightLease,
+        item_guard: ActiveItemGuard,
+        cancel: Arc<DrainCancelToken>,
+    ) -> Response<RouterBody> {
+        let mut stream =
+            match connect_tcp_with_timeout(key.addr, self.config.upstream_connect_timeout).await {
+                Ok(s) => s,
+                Err(_) => {
+                    return build_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        None,
+                        "upstream connect failed",
+                    );
+                }
+            };
+
+        if let Ok(mut hdr) = ProxyV2Header::proxy(meta.client_addr, meta.original_dst) {
+            if let Some(ref auth) = meta.authority {
+                hdr = hdr.with_authority(auth);
+            }
+            if stream.write_all(&hdr.encode()).await.is_err() {
+                return build_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    None,
+                    "upstream proxy v2 write failed",
+                );
+            }
+        }
+
+        if use_h2 {
+            let mut builder = h2_client::Builder::new(TokioExecutor::new());
+            builder
+                .initial_connection_window_size(4 * 1024 * 1024)
+                .initial_stream_window_size(1024 * 1024);
+            let Ok((mut sender, conn)) = builder.handshake(TokioIo::new(stream)).await else {
+                return build_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    None,
+                    "upstream h2 handshake failed",
+                );
+            };
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            if sender.ready().await.is_err() {
+                return build_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    None,
+                    "upstream h2 not ready",
+                );
+            }
+            let out_req = build_upstream_request(
+                req,
+                &meta,
+                &self.config.client_ip_forwarding,
+                true,
+                false,
+                key.addr,
+            );
+            send_and_wrap_streaming(
+                sender.send_request(out_req),
+                client_version,
+                lease,
+                item_guard,
+                cancel,
+                None,
+            )
+            .await
+        } else {
+            let Ok((mut sender, conn)) = h1_client::handshake(TokioIo::new(stream)).await else {
+                return build_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    None,
+                    "upstream http/1.1 handshake failed",
+                );
+            };
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            if sender.ready().await.is_err() {
+                return build_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    None,
+                    "upstream http/1.1 not ready",
+                );
+            }
+            let out_req = build_upstream_request(
+                req,
+                &meta,
+                &self.config.client_ip_forwarding,
+                false,
+                false,
+                key.addr,
+            );
+            send_and_wrap_streaming(
+                sender.send_request(out_req),
+                client_version,
+                lease,
+                item_guard,
+                cancel,
+                None,
+            )
+            .await
+        }
+    }
+
+    async fn forward_websocket(
+        &self,
+        mut req: Request<Incoming>,
+        meta: ConnMeta,
+        lease: InFlightLease,
+        item_guard: ActiveItemGuard,
+        cancel: Arc<DrainCancelToken>,
+    ) -> Response<RouterBody> {
+        let replica_addr = lease.addr();
+        let mut stream = match connect_tcp_with_timeout(
+            replica_addr,
+            self.config.upstream_connect_timeout,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(_) => {
+                return build_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    None,
+                    "upstream websocket connect failed",
+                );
+            }
+        };
+
+        if self.config.client_ip_forwarding.emit_proxy_v2
+            && let Ok(mut hdr) = ProxyV2Header::proxy(meta.client_addr, meta.original_dst)
+        {
+            if let Some(ref auth) = meta.authority {
+                hdr = hdr.with_authority(auth);
+            }
+            if stream.write_all(&hdr.encode()).await.is_err() {
+                return build_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    None,
+                    "upstream websocket proxy v2 write failed",
+                );
+            }
+        }
+
+        let Ok((mut sender, conn)) = h1_client::handshake(TokioIo::new(stream)).await else {
+            return build_error_response(
+                StatusCode::BAD_GATEWAY,
+                None,
+                "upstream websocket handshake failed",
+            );
+        };
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+
+        let client_upgrade = hyper::upgrade::on(&mut req);
+        let out_req = build_upstream_request(
+            req,
+            &meta,
+            &self.config.client_ip_forwarding,
+            false,
+            true,
+            replica_addr,
+        );
+
+        let send_outcome = race_biased(cancel.cancelled(), sender.send_request(out_req)).await;
+        let Either::Right(Ok(mut upstream_resp)) = send_outcome else {
+            return build_error_response(
+                StatusCode::BAD_GATEWAY,
+                None,
+                "upstream websocket upgrade failed",
+            );
+        };
+
+        if upstream_resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
+            let mut client_resp = Response::new(RouterBody::empty());
+            *client_resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+            *client_resp.headers_mut() = upstream_resp.headers().clone();
+
+            // Hold `lease` + `item_guard` for the ENTIRE WebSocket tunnel lifetime!
+            tokio::spawn(async move {
+                let _lease = lease;
+                let _guard = item_guard;
+                let upgraded = race_biased(cancel.cancelled(), async move {
+                    let c = client_upgrade.await.ok()?;
+                    let u = upstream_upgrade.await.ok()?;
+                    Some((c, u))
+                })
+                .await;
+                let Either::Right(Some((c_up, u_up))) = upgraded else {
+                    return;
+                };
+                let mut c_io = TokioIo::new(c_up);
+                let mut u_io = TokioIo::new(u_up);
+                let _ = race_biased(
+                    cancel.cancelled(),
+                    tokio::io::copy_bidirectional(&mut c_io, &mut u_io),
+                )
+                .await;
+                let _ = c_io.shutdown().await;
+                let _ = u_io.shutdown().await;
+            });
+
+            client_resp
+        } else {
+            // Upstream declined the upgrade (e.g. 400/403); stream its response body cleanly.
+            let (parts, body) = upstream_resp.into_parts();
+            let tracked = TrackedStreamBody {
+                inner: body,
+                _lease: lease,
+                _item_guard: item_guard,
+                cancel,
+                h1_return: None,
+            };
+            let mut resp = Response::new(RouterBody::Stream(Box::new(tracked)));
+            *resp.status_mut() = parts.status;
+            *resp.headers_mut() = parts.headers;
+            resp
+        }
+    }
+}
+
+async fn send_and_wrap_streaming<F>(
+    send_fut: F,
+    client_version: Version,
+    lease: InFlightLease,
+    item_guard: ActiveItemGuard,
+    cancel: Arc<DrainCancelToken>,
+    h1_return: Option<(
+        ReplicaKey,
+        h1_client::SendRequest<Incoming>,
+        Arc<UpstreamPool>,
+    )>,
+) -> Response<RouterBody>
+where
+    F: Future<Output = Result<Response<Incoming>, hyper::Error>>,
+{
+    match race_biased(cancel.cancelled(), send_fut).await {
+        Either::Left(()) => build_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(1),
+            "request cancelled by drain timeout",
+        ),
+        Either::Right(Ok(upstream_resp)) => {
+            let (mut parts, body) = upstream_resp.into_parts();
+            if client_version == Version::HTTP_2 {
+                strip_h1_hop_by_hop_response_headers(&mut parts.headers);
+            }
+            let tracked = TrackedStreamBody {
+                inner: body,
+                _lease: lease,
+                _item_guard: item_guard,
+                cancel,
+                h1_return,
+            };
+            let mut resp = Response::new(RouterBody::Stream(Box::new(tracked)));
+            *resp.status_mut() = parts.status;
+            *resp.headers_mut() = parts.headers;
+            resp
+        }
+        Either::Right(Err(_)) => {
+            build_error_response(StatusCode::BAD_GATEWAY, None, "upstream request failed")
+        }
+    }
+}
+
+// ===========================================================================
+// 8. Domain Gate, Auth, RequestContext, Header Sanitization & Client-IP Helpers
+// ===========================================================================
+
+fn check_request_domain(
+    registry: &ServiceDomainRegistry,
+    service_id: &str,
+    req: &Request<Incoming>,
+    meta: &ConnMeta,
+) -> Result<(), ServiceDomainResolveError> {
+    if req.headers().get_all(header::HOST).iter().count() > 1 {
+        return Err(ServiceDomainResolveError::NotFound);
+    }
+    let host_hdr = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_host_without_port);
+    let uri_host = req.uri().authority().map(|a| a.host());
+
+    if let (Some(h), Some(u)) = (host_hdr, uri_host)
+        && !h
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(u.trim_end_matches('.'))
+    {
+        return Err(ServiceDomainResolveError::NotFound);
+    }
+
+    let effective = host_hdr
+        .or(uri_host)
+        .or_else(|| {
+            meta.authority
+                .as_deref()
+                .and_then(extract_host_without_port)
+        })
+        .ok_or(ServiceDomainResolveError::NotFound)?;
+
+    registry.resolve_for_service(service_id, effective)?;
+    Ok(())
+}
+
+fn check_auth(auth: &ServiceAuthConfig, headers: &http::HeaderMap) -> bool {
+    let ServiceAuthConfig::BearerTokens(tokens) = auth else {
+        return true;
+    };
+    let Some(raw) = headers.get(header::AUTHORIZATION) else {
+        return false;
+    };
+    let bytes = raw.as_bytes();
+    // RFC 6750 / RFC 7235: `Bearer <token>` (case-insensitive scheme).
+    if bytes.len() <= 7 || !bytes[..6].eq_ignore_ascii_case(b"bearer") || bytes[6] != b' ' {
+        return false;
+    }
+    let candidate = trim_ascii_whitespace(&bytes[7..]);
+    if candidate.is_empty() {
+        return false;
+    }
+    let mut matched = false;
+    for expected in tokens {
+        #[allow(deprecated)]
+        if ring::constant_time::verify_slices_are_equal(candidate, expected).is_ok() {
+            matched = true;
+        }
+    }
+    matched
+}
+
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn build_request_context(
+    pool: &ServicePool,
+    client_addr: SocketAddr,
+    headers: &http::HeaderMap,
+) -> RequestContext {
+    let mut ctx = RequestContext::from_client_addr(client_addr);
+    if let BalancingPolicy::BoundedConsistentHash { key_source, .. } = pool.policy() {
+        match key_source {
+            HashKeySource::ClientAddr => {}
+            HashKeySource::Header(ref target_name) => {
+                for val in headers.get_all(target_name.as_str()) {
+                    if let Ok(s) = val.to_str() {
+                        ctx.headers.push((target_name.clone(), s.to_owned()));
+                    }
+                }
+            }
+            HashKeySource::Cookie(_) => {
+                for val in headers.get_all(header::COOKIE) {
+                    if let Ok(s) = val.to_str() {
+                        ctx.headers.push(("cookie".to_owned(), s.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    ctx
+}
+
+fn estimate_request_head_bytes(req: &Request<Incoming>) -> usize {
+    let mut total = req.method().as_str().len() + req.uri().to_string().len() + 16;
+    for (k, v) in req.headers() {
+        total += k.as_str().len() + v.len() + 4;
+    }
+    total
+}
+
+fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
+    if req.version() != Version::HTTP_11 {
+        return false;
+    }
+    let has_ws_upgrade = req
+        .headers()
+        .get_all(header::UPGRADE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+        });
+    if !has_ws_upgrade {
+        return false;
+    }
+    req.headers()
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
+}
+
+fn build_upstream_request(
+    req: Request<Incoming>,
+    meta: &ConnMeta,
+    fwd_cfg: &ClientIpForwardingConfig,
+    target_h2: bool,
+    is_ws_upgrade: bool,
+    replica_addr: SocketAddr,
+) -> Request<Incoming> {
+    let (mut parts, body) = req.into_parts();
+
+    // Determine effective host / authority before rewriting headers.
+    let host_from_header = parts
+        .headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let host_from_uri = parts.uri.authority().map(|a| a.as_str().to_owned());
+    let effective_host = host_from_header
+        .or(host_from_uri)
+        .or_else(|| meta.authority.clone());
+
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+
+    if target_h2 {
+        parts.version = Version::HTTP_2;
+        let auth_str = effective_host
+            .clone()
+            .unwrap_or_else(|| replica_addr.to_string());
+        if let Ok(uri) = Uri::builder()
+            .scheme("http")
+            .authority(auth_str.as_str())
+            .path_and_query(path_and_query)
+            .build()
+        {
+            parts.uri = uri;
+        }
+        // RFC 9113 §8.2.2: strip HTTP/1.1 connection-specific headers when forwarding over HTTP/2.
+        parts.headers.remove(header::CONNECTION);
+        parts.headers.remove(header::UPGRADE);
+        parts.headers.remove(header::TRANSFER_ENCODING);
+        parts.headers.remove(HeaderName::from_static("keep-alive"));
+        parts
+            .headers
+            .remove(HeaderName::from_static("proxy-connection"));
+        // Remove Host because HTTP/2 carries :authority via URI (avoid mismatched duplicate).
+        parts.headers.remove(header::HOST);
+        // Preserve `te: trailers` for gRPC; drop any other TE values disallowed in HTTP/2.
+        let keep_te_trailers = parts
+            .headers
+            .get_all(header::TE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|s| s.trim().eq_ignore_ascii_case("trailers"));
+        parts.headers.remove(header::TE);
+        if keep_te_trailers {
+            parts
+                .headers
+                .insert(header::TE, HeaderValue::from_static("trailers"));
+        }
+    } else {
+        parts.version = Version::HTTP_11;
+        if let Ok(uri) = path_and_query.parse::<Uri>() {
+            parts.uri = uri;
+        }
+        if !parts.headers.contains_key(header::HOST) {
+            let host_str = effective_host
+                .clone()
+                .unwrap_or_else(|| replica_addr.to_string());
+            if let Ok(hv) = HeaderValue::from_str(&host_str) {
+                parts.headers.insert(header::HOST, hv);
+            }
+        }
+        if !is_ws_upgrade {
+            parts.headers.remove(header::CONNECTION);
+            parts.headers.remove(HeaderName::from_static("keep-alive"));
+            parts
+                .headers
+                .remove(HeaderName::from_static("proxy-connection"));
+        }
+    }
+
+    // Reuse `proxy_tier::inject_client_ip_headers` for anti-spoofing XFF + RFC 7239 Forwarded!
+    apply_client_ip_headers(
+        &mut parts.headers,
+        meta.client_addr.ip(),
+        meta.proto,
+        effective_host.as_deref(),
+        fwd_cfg,
+    );
+
+    Request::from_parts(parts, body)
+}
+
+fn apply_client_ip_headers(
+    headers: &mut http::HeaderMap,
+    client_ip: IpAddr,
+    proto: &str,
+    host: Option<&str>,
+    fwd_cfg: &ClientIpForwardingConfig,
+) {
+    let mut existing: Vec<(String, String)> = Vec::new();
+    if fwd_cfg.trust_existing_xff {
+        for v in headers.get_all("x-forwarded-for") {
+            if let Ok(s) = v.to_str() {
+                existing.push(("X-Forwarded-For".to_owned(), s.to_owned()));
+            }
+        }
+        for v in headers.get_all(header::FORWARDED) {
+            if let Ok(s) = v.to_str() {
+                existing.push(("Forwarded".to_owned(), s.to_owned()));
+            }
+        }
+    }
+    headers.remove("x-forwarded-for");
+    headers.remove(header::FORWARDED);
+
+    let injected = inject_client_ip_headers(&existing, client_ip, proto, host, fwd_cfg);
+    for (k, v) in injected {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(&v),
+        ) {
+            headers.insert(hn, hv);
+        }
+    }
+}
+
+fn strip_h1_hop_by_hop_response_headers(headers: &mut http::HeaderMap) {
+    headers.remove(header::CONNECTION);
+    headers.remove(header::TRANSFER_ENCODING);
+    headers.remove(header::UPGRADE);
+    headers.remove(HeaderName::from_static("keep-alive"));
+    headers.remove(HeaderName::from_static("proxy-connection"));
+}
+
+fn build_401_response() -> Response<RouterBody> {
+    let mut resp = Response::new(RouterBody::from_static(b"unauthorized"));
+    *resp.status_mut() = StatusCode::UNAUTHORIZED;
+    resp.headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    resp
+}
+
+fn build_error_response(
+    status: StatusCode,
+    retry_after_secs: Option<u64>,
+    body: &'static str,
+) -> Response<RouterBody> {
+    let mut resp = Response::new(RouterBody::from_static(body.as_bytes()));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    if let Some(secs) = retry_after_secs
+        && let Ok(hv) = HeaderValue::from_str(&secs.to_string())
+    {
+        resp.headers_mut().insert(header::RETRY_AFTER, hv);
+    }
+    resp
+}
+
+// ===========================================================================
+// 9. Production `ServiceRouter` Lifecycle, Accept Loop & Graceful Draining
+// ===========================================================================
+
+struct ShutdownCommand {
+    drain_timeout: Duration,
+    reply: oneshot::Sender<RouterDrainReport>,
+}
+
+/// First-party per-service tenant-boundary L7 router (`HTTP/2`, `gRPC`, `HTTP/1.1`, `SSE`,
+/// `WebSocket`, optional TLS 1.3 + remote signing, PROXY v2 decode, bearer auth, scale-from-zero
+/// hold, graceful replica & router draining, and live autoscaler signals).
+pub struct ServiceRouter {
+    listen_addr: SocketAddr,
+    core: Arc<RouterCore>,
+    cert_resolver: Option<Arc<ServiceCertResolver>>,
+    shutdown_tx: Option<oneshot::Sender<ShutdownCommand>>,
+    runtime_thread: Option<JoinHandle<()>>,
+}
+
+impl ServiceRouter {
+    /// Start a production [`ServiceRouter`] on its own dedicated Tokio runtime with
+    /// `config.worker_threads` worker threads (clamped `>= 1`).
+    pub fn start(config: ServiceRouterConfig, pool: Arc<ServicePool>) -> io::Result<Self> {
+        let (tls_acceptor, cert_resolver) = match &config.tls {
+            Some(tls_cfg) => {
+                let (server_cfg, resolver) = build_rustls_server_config(
+                    tls_cfg,
+                    &config.service_id,
+                    config.domain_registry.clone(),
+                )?;
+                (Some(TlsAcceptor::from(server_cfg)), Some(resolver))
+            }
+            None => (None, None),
+        };
+
+        let worker_threads = config.worker_threads.max(1);
+        let listen_bind = config.listen_addr;
+        let connect_timeout = config.upstream_connect_timeout;
+        let service_name = config.service_id.clone();
+
+        let core = Arc::new(RouterCore {
+            config,
+            pool,
+            upstream: Arc::new(UpstreamPool::new(connect_timeout)),
+            active: Arc::new(ActiveRegistry::new()),
+            counters: RouterCounters::new(),
+        });
+
+        let (ready_tx, ready_rx) = mpsc::channel::<io::Result<SocketAddr>>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<ShutdownCommand>();
+        let core_bg = Arc::clone(&core);
+
+        let runtime_thread = thread::Builder::new()
+            .name(format!("rvisor-svc-router-{service_name}"))
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(worker_threads)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+
+                rt.block_on(async move {
+                    let listener = match TcpListener::bind(listen_bind).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let local_addr = match listener.local_addr() {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(local_addr));
+
+                    run_router_loop(listener, local_addr, tls_acceptor, core_bg, shutdown_rx).await;
+                });
+            })?;
+
+        let listen_addr = ready_rx
+            .recv()
+            .map_err(|_| io::Error::other("service router exited before bind"))??;
+
+        Ok(Self {
+            listen_addr,
+            core,
+            cert_resolver,
+            shutdown_tx: Some(shutdown_tx),
+            runtime_thread: Some(runtime_thread),
+        })
+    }
+
+    /// Return the actual bound socket address of this router.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.listen_addr
+    }
+
+    /// Access the live [`ServicePool`] backing this router.
+    pub fn pool(&self) -> &Arc<ServicePool> {
+        &self.core.pool
+    }
+
+    /// Dynamically install or rotate a per-domain TLS certificate ([`TlsKeySource::LocalDer`]
+    /// or [`TlsKeySource::RemoteSigner`]) for `hostname` on this running TLS router.
+    ///
+    /// When a [`ServiceDomainRegistry`] is attached, installing a certificate never bypasses
+    /// proof-of-ownership or deleted-service tombstones: the SNI resolver still verifies that
+    /// `hostname` is actively [`crate::service_domains::CustomDomainState::Verified`] for this
+    /// service on every handshake.
+    pub fn upsert_custom_domain_cert(
+        &self,
+        hostname: &str,
+        key_source: &TlsKeySource,
+    ) -> io::Result<()> {
+        let Some(ref resolver) = self.cert_resolver else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cannot install custom domain cert on a non-TLS ServiceRouter",
+            ));
+        };
+        resolver.upsert_custom_cert(hostname, key_source)
+    }
+
+    /// Remove a previously installed per-domain TLS certificate for `hostname`.
+    pub fn remove_custom_domain_cert(&self, hostname: &str) -> bool {
+        let Some(ref resolver) = self.cert_resolver else {
+            return false;
+        };
+        resolver.remove_custom_cert(hostname)
+    }
+
+    /// Snapshot live autoscaler & operational signals.
+    pub fn signals(&self) -> ServiceAutoscalerSignals {
+        let (p50, p99) = self.core.counters.queue_wait.percentiles_us();
+        ServiceAutoscalerSignals {
+            service_id: self.core.config.service_id.clone(),
+            in_flight_requests: self.core.pool.total_in_flight(),
+            held_requests: self.core.counters.held_requests.load(Ordering::Acquire),
+            active_connections: self
+                .core
+                .counters
+                .active_connections
+                .load(Ordering::Acquire),
+            ready_replicas: self.core.pool.eligible_replica_count(),
+            draining_replicas: self.core.pool.draining_replica_count(),
+            total_requests: self.core.counters.total_requests.load(Ordering::Acquire),
+            rejected_auth: self.core.counters.rejected_auth.load(Ordering::Acquire),
+            rejected_503: self.core.counters.rejected_503.load(Ordering::Acquire),
+            queue_wait_p50_us: p50,
+            queue_wait_p99_us: p99,
+        }
+    }
+
+    /// Gracefully drain one departing replica synchronously:
+    /// 1. Marks `replica_id` as `Draining` in `ServicePool` (zero new traffic immediately).
+    /// 2. Evicts cached idle upstream connections for `replica_id`.
+    /// 3. Allows active H2 streams, SSE streams, and WebSocket tunnels on `replica_id` to
+    ///    complete cleanly up to `drain_timeout`.
+    /// 4. Cancels/resets only stragglers on `replica_id` at `drain_timeout` (never disturbing
+    ///    healthy replicas) and removes `replica_id` from the pool.
+    pub fn begin_replica_drain(
+        &self,
+        replica_id: JobId,
+        drain_timeout: Duration,
+    ) -> ReplicaDrainReport {
+        let start = Instant::now();
+        let deadline = start + drain_timeout;
+
+        self.core.pool.mark_replica_draining(replica_id, deadline);
+        self.core.upstream.evict_replica(replica_id);
+
+        let initial = {
+            let mut items = self.core.active.items.lock().unwrap();
+            let init = items
+                .values()
+                .filter(|i| i.replica_id == replica_id)
+                .count();
+            while items.values().any(|i| i.replica_id == replica_id) {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let wait_for = deadline.saturating_duration_since(now);
+                let (next, _) = self.core.active.cv.wait_timeout(items, wait_for).unwrap();
+                items = next;
+            }
+            init
+        };
+
+        let remaining = self.core.active.count_for_replica(replica_id);
+        let drained_gracefully = initial.saturating_sub(remaining);
+
+        if remaining > 0 {
+            self.core.active.cancel_replica(replica_id);
+            let cleanup_deadline = Instant::now() + Duration::from_secs(1);
+            let mut items = self.core.active.items.lock().unwrap();
+            while items.values().any(|i| i.replica_id == replica_id)
+                && Instant::now() < cleanup_deadline
+            {
+                let wait_for = cleanup_deadline.saturating_duration_since(Instant::now());
+                let (next, _) = self.core.active.cv.wait_timeout(items, wait_for).unwrap();
+                items = next;
+            }
+        }
+
+        self.core.pool.remove_replica(replica_id);
+        self.core.upstream.evict_replica(replica_id);
+
+        ReplicaDrainReport {
+            service_id: self.core.config.service_id.clone(),
+            replica_id,
+            drained_gracefully,
+            forcibly_reset: remaining,
+            elapsed: start.elapsed(),
+        }
+    }
+
+    /// Async variant of [`Self::begin_replica_drain`] safe to await on any Tokio runtime.
+    pub async fn begin_replica_drain_async(
+        &self,
+        replica_id: JobId,
+        drain_timeout: Duration,
+    ) -> ReplicaDrainReport {
+        let start = Instant::now();
+        let deadline = start + drain_timeout;
+
+        self.core.pool.mark_replica_draining(replica_id, deadline);
+        self.core.upstream.evict_replica(replica_id);
+
+        let initial = self.core.active.count_for_replica(replica_id);
+        loop {
+            let notified = self.core.active.notify.notified();
+            if self.core.active.count_for_replica(replica_id) == 0 {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            let _ = tokio::time::timeout(wait_for, notified).await;
+        }
+
+        let remaining = self.core.active.count_for_replica(replica_id);
+        let drained_gracefully = initial.saturating_sub(remaining);
+
+        if remaining > 0 {
+            self.core.active.cancel_replica(replica_id);
+            let cleanup_deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let notified = self.core.active.notify.notified();
+                if self.core.active.count_for_replica(replica_id) == 0 {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= cleanup_deadline {
+                    break;
+                }
+                let wait_for = cleanup_deadline.saturating_duration_since(now);
+                let _ = tokio::time::timeout(wait_for, notified).await;
+            }
+        }
+
+        self.core.pool.remove_replica(replica_id);
+        self.core.upstream.evict_replica(replica_id);
+
+        ReplicaDrainReport {
+            service_id: self.core.config.service_id.clone(),
+            replica_id,
+            drained_gracefully,
+            forcibly_reset: remaining,
+            elapsed: start.elapsed(),
+        }
+    }
+
+    /// Gracefully drain and stop the entire router (self-upgrade path):
+    /// 1. Stops accepting new TCP connections immediately.
+    /// 2. Signals HTTP/2 `GOAWAY(NO_ERROR)` and HTTP/1.1 graceful close on every active client
+    ///    connection via `hyper_util::server::graceful::GracefulShutdown`.
+    /// 3. Waits up to `drain_timeout` for active requests, streams, and WebSockets to finish.
+    /// 4. Cancels any remaining stragglers at `drain_timeout` and joins the router runtime.
+    pub fn drain_and_shutdown(&mut self, drain_timeout: Duration) -> RouterDrainReport {
+        let start = Instant::now();
+        let Some(tx) = self.shutdown_tx.take() else {
+            return RouterDrainReport {
+                service_id: self.core.config.service_id.clone(),
+                drained_gracefully: 0,
+                forcibly_reset: 0,
+                elapsed: start.elapsed(),
+            };
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = tx.send(ShutdownCommand {
+            drain_timeout,
+            reply: reply_tx,
+        });
+
+        let report = reply_rx
+            .blocking_recv()
+            .unwrap_or_else(|_| RouterDrainReport {
+                service_id: self.core.config.service_id.clone(),
+                drained_gracefully: 0,
+                forcibly_reset: 0,
+                elapsed: start.elapsed(),
+            });
+
+        if let Some(h) = self.runtime_thread.take() {
+            let _ = h.join();
+        }
+        report
+    }
+
+    /// Async variant of [`Self::drain_and_shutdown`] safe to await on any Tokio runtime.
+    pub async fn drain_and_shutdown_async(&mut self, drain_timeout: Duration) -> RouterDrainReport {
+        let start = Instant::now();
+        let Some(tx) = self.shutdown_tx.take() else {
+            return RouterDrainReport {
+                service_id: self.core.config.service_id.clone(),
+                drained_gracefully: 0,
+                forcibly_reset: 0,
+                elapsed: start.elapsed(),
+            };
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = tx.send(ShutdownCommand {
+            drain_timeout,
+            reply: reply_tx,
+        });
+
+        let report = reply_rx.await.unwrap_or_else(|_| RouterDrainReport {
+            service_id: self.core.config.service_id.clone(),
+            drained_gracefully: 0,
+            forcibly_reset: 0,
+            elapsed: start.elapsed(),
+        });
+
+        if let Some(h) = self.runtime_thread.take() {
+            let _ = tokio::task::spawn_blocking(move || h.join()).await;
+        }
+        report
+    }
+}
+
+impl Drop for ServiceRouter {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let (reply_tx, _reply_rx) = oneshot::channel();
+            let _ = tx.send(ShutdownCommand {
+                drain_timeout: Duration::from_millis(200),
+                reply: reply_tx,
+            });
+        }
+        if let Some(h) = self.runtime_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+async fn run_router_loop(
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    tls_acceptor: Option<TlsAcceptor>,
+    core: Arc<RouterCore>,
+    mut shutdown_rx: oneshot::Receiver<ShutdownCommand>,
+) {
+    let graceful = GracefulShutdown::new();
+    let mut shutdown_cmd: Option<ShutdownCommand> = None;
+
+    loop {
+        match race_biased(&mut shutdown_rx, listener.accept()).await {
+            Either::Left(res) => {
+                shutdown_cmd = res.ok();
+                break;
+            }
+            Either::Right(Ok((stream, peer_addr))) => {
+                let _ = stream.set_nodelay(true);
+                core.counters
+                    .active_connections
+                    .fetch_add(1, Ordering::AcqRel);
+                let conn_guard = ActiveConnGuard {
+                    core: Arc::clone(&core),
+                };
+                let core_c = Arc::clone(&core);
+                let tls_c = tls_acceptor.clone();
+                let watcher = graceful.watcher();
+
+                tokio::spawn(async move {
+                    let _conn_guard = conn_guard;
+                    serve_client_connection(stream, peer_addr, local_addr, tls_c, core_c, watcher)
+                        .await;
+                });
+            }
+            Either::Right(Err(_)) => break,
+        }
+    }
+
+    // Stop accepting new connections immediately.
+    drop(listener);
+
+    let drain_start = Instant::now();
+    let drain_timeout = shutdown_cmd
+        .as_ref()
+        .map_or(core.config.drain_timeout, |c| c.drain_timeout);
+    let initial_items = core.active.total_count();
+
+    // Signal HTTP/2 GOAWAY(NO_ERROR) & HTTP/1.1 close on every active connection,
+    // and also wait for any upgraded WebSockets tracked in `core.active`.
+    let drain_all = async {
+        graceful.shutdown().await;
+        loop {
+            let notified = core.active.notify.notified();
+            if core.active.total_count() == 0 {
+                break;
+            }
+            notified.await;
+        }
+    };
+
+    let timed_out = tokio::time::timeout(drain_timeout, drain_all)
+        .await
+        .is_err();
+
+    let remaining = core.active.total_count();
+    let drained_gracefully = initial_items.saturating_sub(remaining);
+
+    if timed_out || remaining > 0 {
+        core.active.cancel_all();
+        let cleanup_deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let notified = core.active.notify.notified();
+            if core.active.total_count() == 0 || Instant::now() >= cleanup_deadline {
+                break;
+            }
+            let wait_for = cleanup_deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(wait_for, notified).await;
+        }
+    }
+
+    core.upstream.evict_all();
+
+    if let Some(cmd) = shutdown_cmd {
+        let _ = cmd.reply.send(RouterDrainReport {
+            service_id: core.config.service_id.clone(),
+            drained_gracefully,
+            forcibly_reset: remaining,
+            elapsed: drain_start.elapsed(),
+        });
+    }
+}
+
+async fn serve_client_connection(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    local_addr: SocketAddr,
+    tls_acceptor: Option<TlsAcceptor>,
+    core: Arc<RouterCore>,
+    watcher: hyper_util::server::graceful::Watcher,
+) {
+    // 1. Optional inbound HAProxy PROXY protocol v2 decode BEFORE TLS handshake.
+    let (client_addr, original_dst, authority) = if core.config.expect_proxy_v2 {
+        match tokio::time::timeout(INBOUND_HANDSHAKE_TIMEOUT, read_proxy_v2_async(&mut stream))
+            .await
+        {
+            Ok(Ok(hdr)) => (
+                hdr.src_addr.unwrap_or(peer_addr),
+                hdr.dst_addr.unwrap_or(local_addr),
+                hdr.authority().map(str::to_owned),
+            ),
+            _ => return,
+        }
+    } else {
+        (peer_addr, local_addr, None)
+    };
+
+    // 2. Optional TLS termination.
+    match tls_acceptor {
+        Some(acc) => {
+            let Ok(Ok(tls_stream)) =
+                tokio::time::timeout(INBOUND_HANDSHAKE_TIMEOUT, acc.accept(stream)).await
+            else {
+                return;
+            };
+            let alpn_is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            let sni_host = tls_stream
+                .get_ref()
+                .1
+                .server_name()
+                .map(str::to_owned)
+                .or(authority);
+            let meta = ConnMeta {
+                client_addr,
+                original_dst,
+                authority: sni_host,
+                proto: "https",
+            };
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let core_r = Arc::clone(&core);
+                let meta_r = meta.clone();
+                async move { Ok::<_, Infallible>(core_r.handle_request(req, meta_r).await) }
+            });
+
+            if alpn_is_h2 {
+                // Fast path for TLS+ALPN `h2`: direct hyper HTTP/2 server (no auto-peek overhead).
+                let mut h2_builder = h2_server::Builder::new(TokioExecutor::new());
+                h2_builder
+                    .max_concurrent_streams(1024)
+                    .initial_connection_window_size(4 * 1024 * 1024)
+                    .initial_stream_window_size(1024 * 1024);
+                let conn = h2_builder.serve_connection(TokioIo::new(tls_stream), svc);
+                let _ = watcher.watch(conn).await;
+            } else {
+                let mut auto = auto_server::Builder::new(TokioExecutor::new());
+                auto.http2()
+                    .max_concurrent_streams(1024)
+                    .initial_connection_window_size(4 * 1024 * 1024)
+                    .initial_stream_window_size(1024 * 1024);
+                let conn = auto.serve_connection_with_upgrades(TokioIo::new(tls_stream), svc);
+                let _ = watcher.watch(conn).await;
+            }
+        }
+        None => {
+            let meta = ConnMeta {
+                client_addr,
+                original_dst,
+                authority,
+                proto: "http",
+            };
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let core_r = Arc::clone(&core);
+                let meta_r = meta.clone();
+                async move { Ok::<_, Infallible>(core_r.handle_request(req, meta_r).await) }
+            });
+            let mut auto = auto_server::Builder::new(TokioExecutor::new());
+            auto.http2()
+                .max_concurrent_streams(1024)
+                .initial_connection_window_size(4 * 1024 * 1024)
+                .initial_stream_window_size(1024 * 1024);
+            let conn = auto.serve_connection_with_upgrades(TokioIo::new(stream), svc);
+            let _ = watcher.watch(conn).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_service_auth_constant_and_fail_closed_empty_tokens() {
+        const { assert!(DEFAULT_SERVICE_AUTH_REQUIRED) };
+
+        let default_with_tokens = ServiceAuthConfig::default_for_service(vec![b"tok-1".to_vec()]);
+        assert_eq!(
+            default_with_tokens.requires_auth(),
+            DEFAULT_SERVICE_AUTH_REQUIRED
+        );
+
+        let default_empty = ServiceAuthConfig::default_for_service(Vec::new());
+        assert_eq!(default_empty.requires_auth(), DEFAULT_SERVICE_AUTH_REQUIRED);
+
+        // Fail-closed check: BearerTokens(vec![]) rejects every request (missing or present header).
+        let mut no_hdr = http::HeaderMap::new();
+        assert!(!check_auth(
+            &ServiceAuthConfig::BearerTokens(vec![]),
+            &no_hdr
+        ));
+        no_hdr.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer anything"),
+        );
+        assert!(!check_auth(
+            &ServiceAuthConfig::BearerTokens(vec![]),
+            &no_hdr
+        ));
+
+        // Explicit per-service overrides work independently of DEFAULT_SERVICE_AUTH_REQUIRED.
+        let forced_public = ServiceAuthConfig::for_service(Some(false), vec![b"tok-1".to_vec()]);
+        assert!(!forced_public.requires_auth());
+        assert!(check_auth(&forced_public, &http::HeaderMap::new()));
+
+        let forced_auth = ServiceAuthConfig::for_service(Some(true), vec![b"tok-1".to_vec()]);
+        assert!(forced_auth.requires_auth());
+        assert!(!check_auth(&forced_auth, &http::HeaderMap::new()));
+        let mut valid_hdr = http::HeaderMap::new();
+        valid_hdr.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-1"),
+        );
+        assert!(check_auth(&forced_auth, &valid_hdr));
+
+        // ServiceRouterConfig builder hooks cleanly.
+        let cfg =
+            ServiceRouterConfig::default().with_default_service_auth(vec![b"s3cr3t".to_vec()]);
+        assert_eq!(cfg.auth.requires_auth(), DEFAULT_SERVICE_AUTH_REQUIRED);
+    }
+}

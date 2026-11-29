@@ -119,6 +119,28 @@ impl FdTable {
         self.slots.allocated_bytes()
     }
 
+    /// Snapshot all currently open `(fd, Handle<FileDescription>)` pairs in ascending FD order
+    /// (used by `/proc/<pid>/fd` enumeration).
+    pub fn list_open_fds(&self) -> Vec<(u32, Handle<FileDescription>)> {
+        let _guard = self.lock.read();
+        let meta = self.meta.lock().unwrap();
+        let mut out = Vec::with_capacity(meta.open_count);
+        for &chunk_idx in meta.active_chunks.keys() {
+            let base = chunk_idx << FD_CHUNK_SHIFT;
+            for offset in 0..FD_CHUNK_LEN {
+                let fd = base + offset;
+                let Some(slot) = self.slots.get(fd) else {
+                    break;
+                };
+                let h = slot.file.load(Ordering::Acquire);
+                if h.is_valid() {
+                    out.push((fd, h));
+                }
+            }
+        }
+        out
+    }
+
     // -----------------------------------------------------------------------
     // Lock-free hot path: `get_and_pin`
     // -----------------------------------------------------------------------

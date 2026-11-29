@@ -6,6 +6,11 @@
 use core::arch::asm;
 
 // Linux arm64 (`uapi/asm-generic/unistd.h`) syscall numbers.
+pub const SYS_EVENTFD2: usize = 19;
+pub const SYS_EPOLL_CREATE1: usize = 20;
+pub const SYS_EPOLL_CTL: usize = 21;
+pub const SYS_EPOLL_PWAIT: usize = 22;
+pub const SYS_DUP3: usize = 24;
 pub const SYS_FCNTL: usize = 25;
 pub const SYS_IOCTL: usize = 29;
 pub const SYS_FTRUNCATE: usize = 46;
@@ -23,21 +28,32 @@ pub const SYS_PTRACE: usize = 117;
 pub const SYS_KILL: usize = 129;
 pub const SYS_TKILL: usize = 130;
 pub const SYS_TGKILL: usize = 131;
+pub const SYS_SIGALTSTACK: usize = 132;
 pub const SYS_RT_SIGACTION: usize = 134;
 pub const SYS_RT_SIGPROCMASK: usize = 135;
+pub const SYS_RT_SIGTIMEDWAIT: usize = 137;
+pub const SYS_RT_SIGRETURN: usize = 139;
 pub const SYS_SETSID: usize = 157;
 pub const SYS_PRCTL: usize = 167;
 pub const SYS_GETPID: usize = 172;
 pub const SYS_GETPPID: usize = 173;
 pub const SYS_GETTID: usize = 178;
+pub const SYS_SOCKETPAIR: usize = 199;
+pub const SYS_SENDMSG: usize = 211;
+pub const SYS_RECVMSG: usize = 212;
 pub const SYS_MUNMAP: usize = 215;
 pub const SYS_CLONE: usize = 220;
 pub const SYS_MMAP: usize = 222;
 pub const SYS_MPROTECT: usize = 226;
 pub const SYS_MADVISE: usize = 233;
 pub const SYS_WAIT4: usize = 260;
+pub const SYS_PRLIMIT64: usize = 261;
+pub const SYS_SECCOMP: usize = 277;
 pub const SYS_GETRANDOM: usize = 278;
 pub const SYS_MEMFD_CREATE: usize = 279;
+pub const SYS_PIDFD_SEND_SIGNAL: usize = 424;
+pub const SYS_PIDFD_OPEN: usize = 434;
+pub const SYS_CLOSE_RANGE: usize = 436;
 
 /// Raw 0-argument Linux syscall on `aarch64`.
 ///

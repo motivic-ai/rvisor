@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use rvisor_protocol::{JobTier, WorkerId};
+use rvisor_protocol::{JobKind, JobTier, WorkerId};
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, ResourceLimiter, Store, StoreLimits,
     StoreLimitsBuilder, Trap, TypedFunc,
@@ -43,7 +43,7 @@ use crate::plugin::trace::{
 };
 use crate::plugin::wasm_gen::{build_pack_plugin_wasm, build_spread_plugin_wasm};
 use crate::reservations::ReservationTracker;
-use crate::stages::{StageContext, run_builtin_stages};
+use crate::stages::{FilterReject, StageContext, run_builtin_stages};
 use crate::table::{REGION_FLAG_HOST_ELIGIBLE, REGION_FLAG_RECLAIMABLE, WorkerTable};
 
 /// Default per-call Wasmtime fuel budget (50M fuel: accommodates large batches while
@@ -1124,6 +1124,131 @@ fn execute_slot_batch(
                 total_latency_ns: total_start.elapsed().as_nanos() as u64,
                 batch_fallback_reason: FallbackReason::None,
                 requests: Vec::new(),
+            },
+        };
+    }
+
+    // Short-circuit unsupported `JobKind`s BEFORE invoking Wasmtime so direct `place_batch`
+    // calls with `JobKind::ImageBuild` refuse cleanly with `worker_id: None`, zero
+    // spurious `fallback_count`, and zero Wasmtime instance reset/teardown.
+    let has_unsupported_kind = requests.iter().any(|r| match r.request.kind {
+        JobKind::Sandbox => false,
+        JobKind::ImageBuild => true,
+    });
+    if has_unsupported_kind {
+        let mut schedulable_indices = Vec::with_capacity(b);
+        let mut schedulable_reqs = Vec::with_capacity(b);
+        let mut decisions = Vec::with_capacity(b);
+        let mut req_traces: Vec<Option<RequestDecisionTrace>> = if cfg.trace_enabled {
+            vec![None; b]
+        } else {
+            Vec::new()
+        };
+
+        for (idx, req) in requests.iter().enumerate() {
+            match req.request.kind {
+                JobKind::Sandbox => {
+                    schedulable_indices.push(idx);
+                    schedulable_reqs.push(req.clone());
+                    decisions.push(PlacementDecision {
+                        job_id: req.job_id,
+                        worker_id: None,
+                        affinity_tier: AffinityTier::None,
+                        score: -1,
+                        fallback_reason: FallbackReason::None,
+                    });
+                }
+                JobKind::ImageBuild => {
+                    decisions.push(PlacementDecision {
+                        job_id: req.job_id,
+                        worker_id: None,
+                        affinity_tier: AffinityTier::None,
+                        score: -1,
+                        fallback_reason: FallbackReason::None,
+                    });
+                    if cfg.trace_enabled {
+                        let mut sr = StageRejectionCounts::default();
+                        sr.record(FilterReject::UnsupportedJobKind);
+                        req_traces[idx] = Some(RequestDecisionTrace {
+                            request_index: idx as u32,
+                            job_id: req.job_id,
+                            candidates_evaluated: 0,
+                            stage_rejections: sr,
+                            chosen_worker_id: None,
+                            affinity_tier: AffinityTier::None,
+                            score: -1,
+                            fallback_reason: FallbackReason::None,
+                        });
+                    }
+                }
+            }
+        }
+
+        if schedulable_reqs.is_empty() {
+            return BatchPlacementResult {
+                decisions,
+                trace: BatchDecisionTrace {
+                    schema_version: DECISION_TRACE_SCHEMA_VERSION,
+                    batch_id,
+                    plugin_name: slot.name.clone(),
+                    plugin_version: slot.version,
+                    seed,
+                    worker_count: w as u32,
+                    request_count: b as u32,
+                    placed_count: 0,
+                    fallback_count: 0,
+                    fuel_budget: cfg.fuel_budget,
+                    fuel_consumed: 0,
+                    copy_latency_ns: 0,
+                    plugin_latency_ns: 0,
+                    validate_latency_ns: 0,
+                    total_latency_ns: total_start.elapsed().as_nanos() as u64,
+                    batch_fallback_reason: FallbackReason::None,
+                    requests: req_traces.into_iter().flatten().collect(),
+                },
+            };
+        }
+
+        let sub_res = execute_slot_batch(
+            slot,
+            table,
+            reservations,
+            &schedulable_reqs,
+            seed,
+            batch_id,
+            now,
+            cfg,
+            high_water_memory_bytes,
+        );
+        for (local_i, &orig_i) in schedulable_indices.iter().enumerate() {
+            decisions[orig_i] = sub_res.decisions[local_i];
+            if cfg.trace_enabled
+                && let Some(mut tr) = sub_res.trace.requests.get(local_i).cloned()
+            {
+                tr.request_index = orig_i as u32;
+                req_traces[orig_i] = Some(tr);
+            }
+        }
+        return BatchPlacementResult {
+            decisions,
+            trace: BatchDecisionTrace {
+                schema_version: DECISION_TRACE_SCHEMA_VERSION,
+                batch_id,
+                plugin_name: slot.name.clone(),
+                plugin_version: slot.version,
+                seed,
+                worker_count: w as u32,
+                request_count: b as u32,
+                placed_count: sub_res.trace.placed_count,
+                fallback_count: sub_res.trace.fallback_count,
+                fuel_budget: cfg.fuel_budget,
+                fuel_consumed: sub_res.trace.fuel_consumed,
+                copy_latency_ns: sub_res.trace.copy_latency_ns,
+                plugin_latency_ns: sub_res.trace.plugin_latency_ns,
+                validate_latency_ns: sub_res.trace.validate_latency_ns,
+                total_latency_ns: total_start.elapsed().as_nanos() as u64,
+                batch_fallback_reason: sub_res.trace.batch_fallback_reason,
+                requests: req_traces.into_iter().flatten().collect(),
             },
         };
     }
@@ -2770,5 +2895,65 @@ mod tests {
             res_bypass.decisions[0].fallback_reason,
             FallbackReason::HostValidationRejected(FilterReject::OnDemandTierExcludesReclaimable)
         );
+    }
+
+    #[test]
+    fn place_batch_short_circuits_image_build_without_wasm_fallback() {
+        let now = Instant::now();
+        let meta = WorkerHostMeta::compliant(HostArch::X86_64, now + Duration::from_secs(60));
+        let mut table = WorkerTable::with_capacity(2);
+        table.upsert(
+            WorkerRow {
+                worker_id: 1,
+                lease_term: 1,
+                last_telemetry_ms: 0,
+                shape_class: 1,
+                az_id: 1,
+                vpc_id: 1,
+                reclaim_notice_ms: 0,
+                free_cpu_millis: 4000,
+                free_memory_mib: 8192,
+                total_cpu_millis: 4000,
+                total_memory_mib: 8192,
+                active_jobs: 0,
+                region_id: 1,
+                reclaimable: 0,
+                draining: 0,
+            },
+            meta,
+        );
+        table.sync_soa_bytes();
+
+        let reservations = ReservationTracker::new(0);
+        let host = PluginHost::with_builtin_spread(PluginHostConfig::default()).unwrap();
+
+        let mut build_req = make_req(10, JobTier::OnDemand, 500, 256, 1);
+        build_req.request.kind = JobKind::ImageBuild;
+        let sandbox_req = make_req(11, JobTier::OnDemand, 500, 256, 1);
+
+        // 1. Pure ImageBuild batch -> zero Wasm invocation, zero fallback_count.
+        let res_only_build = host.place_batch(&table, &reservations, &[build_req.clone()], 0, now);
+        assert_eq!(res_only_build.decisions.len(), 1);
+        assert_eq!(res_only_build.decisions[0].worker_id, None);
+        assert_eq!(
+            res_only_build.decisions[0].fallback_reason,
+            FallbackReason::None
+        );
+        assert_eq!(res_only_build.trace.placed_count, 0);
+        assert_eq!(res_only_build.trace.fallback_count, 0);
+        assert_eq!(res_only_build.trace.fuel_consumed, 0);
+        assert_eq!(
+            res_only_build.trace.batch_fallback_reason,
+            FallbackReason::None
+        );
+
+        // 2. Mixed [ImageBuild, Sandbox] batch -> Sandbox places cleanly, ImageBuild refused, fallback_count == 0.
+        let res_mixed = host.place_batch(&table, &reservations, &[build_req, sandbox_req], 0, now);
+        assert_eq!(res_mixed.decisions.len(), 2);
+        assert_eq!(res_mixed.decisions[0].worker_id, None);
+        assert_eq!(res_mixed.decisions[1].worker_id, Some(1));
+        assert_eq!(res_mixed.trace.placed_count, 1);
+        assert_eq!(res_mixed.trace.fallback_count, 0);
+        assert_eq!(res_mixed.trace.batch_fallback_reason, FallbackReason::None);
     }
 }

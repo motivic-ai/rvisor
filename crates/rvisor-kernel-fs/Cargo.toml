@@ -11,8 +11,12 @@ readme.workspace = true
 rvisor-kernel-abi = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-table = { workspace = true }
+rvisor-kernel-frames = { workspace = true }
 rvisor-kernel-task = { workspace = true }
 rvisor-kernel-mm = { workspace = true }
+
+[dev-dependencies]
+rvisor-kernel-arch = { workspace = true }
 
 [lints]
 workspace = true
