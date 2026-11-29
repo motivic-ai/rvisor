@@ -7,14 +7,14 @@
 //! Claiming a syscall number already claimed by another file on either
 //! architecture fails compilation on every host.
 
-use crate::{PLACEHOLDER_SYSCALL_NR, SyscallArgs, SyscallOutcome};
+use crate::{PLACEHOLDER_SYSCALL_NR, SyscallArgs, SyscallCtx, SyscallOutcome};
 use rvisor_kernel_abi::errno::Errno;
 
 pub const SYSCALL_NAME: &str = "placeholder";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(PLACEHOLDER_SYSCALL_NR);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(PLACEHOLDER_SYSCALL_NR);
 
-pub fn handle(args: &SyscallArgs) -> SyscallOutcome {
+pub fn handle(_ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     if args.args[0] == 0 {
         SyscallOutcome::Error(Errno::ENOSYS)
     } else {

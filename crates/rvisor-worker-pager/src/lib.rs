@@ -10,6 +10,7 @@ pub mod error;
 pub mod external;
 pub mod peer;
 pub mod presence;
+pub mod profile;
 pub mod proto;
 pub mod relay;
 pub mod upload;
@@ -30,6 +31,11 @@ pub use peer::PeerRegistry;
 pub use presence::{
     PRESENCE_CHECKSUM_LEN, PRESENCE_HEADER_LEN, PRESENCE_MAGIC, PRESENCE_VERSION, PresenceRecord,
     check_or_reset_boot_marker, format_blob_filename, parse_blob_filename, read_host_boot_id,
+};
+pub use profile::{
+    BLOB_PROFILE_MAGIC, BLOB_PROFILE_VERSION, BlobProfile, BlobProfileKey, BlobProfileRecorder,
+    HOT_SET_HINT_MAGIC, HOT_SET_HINT_VERSION, HotSetHintIndex, HotSetMapping, LogicalRange,
+    LogicalSpace, ProfileTrigger,
 };
 pub use proto::{
     DEFAULT_PAGER_MAX_MSG_LEN, DEFAULT_PAGER_RING_CAPACITY, MIN_PAGER_PROTO_VERSION,

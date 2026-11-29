@@ -1,82 +1,103 @@
-# Swath Status: `platform-x86`
+# Platform (x86-64) Swath Status
 
-Owned crates (x86-64 side, shared with `platform-arm64`):
-- `rvisor-kernel-arch` (`x86_64`, shared `stack` / ELF64 / auxv, multi-arch `ActiveArch`, `FpStateLayout`, `CpuFeatures`)
-- `rvisor-kernel-platform` (shared `LinuxHost` / `PortableHost` / `BackingRegistry`, plus x86-64 `ptrace`, `seccomp-trap`, `kvm`, and `vdso` backends)
+Owns: the x86-64 side of `rvisor-kernel-arch` (shared contract crate) and `rvisor-kernel-platform` (`LinuxHost`, `PortableHost`, `BackingRegistry`, `PtracePlatform`, `SeccompTrapPlatform`, `KvmPlatform`, and x86-64 ELF64 vDSO + `vvar`).
 
-Host environment for all local measurements below:
-- Hardware: AMD Ryzen 9 9950X3D (16 cores / 32 threads, 80 GiB RAM)
-- OS/Kernel: Ubuntu 24.04 x86-64 under WSL 3.0.5 — currently `Linux 6.18.58.1-microsoft-standard-WSL2` (upgraded from `6.6.87.2-microsoft-standard-WSL2` per `#54`; earlier numbers remain labeled with `6.6.87.2`)
-- Toolchain: `rustc 1.100.0` (installed `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` targets via `rustup target add`)
-- Hardware/kernel probes verified empirically:
+Coordinated with:
+- `platform-arm64` lead ([#7](https://github.com/motivic-ai/rvisor/issues/7), [#22](https://github.com/motivic-ai/rvisor/issues/22)) — symmetric multi-arch interfaces with zero fork (`ActiveArch`, `BackingRegistry`, `ptrace/mod.rs`, `SeccompTrapConfig { spin_ns }`, `vdso/mod.rs` / `VvarData`)
+- `kernel` lead ([#2](https://github.com/motivic-ai/rvisor/issues/2), [#20](https://github.com/motivic-ai/rvisor/issues/20), [#124](https://github.com/motivic-ai/rvisor/issues/124)) — `Host` / `Platform` / `rvisor-kernel-arch` seam
+- `orchestrator` ([#20](https://github.com/motivic-ai/rvisor/issues/20), [#51](https://github.com/motivic-ai/rvisor/issues/51), [#54](https://github.com/motivic-ai/rvisor/issues/54), [#129](https://github.com/motivic-ai/rvisor/issues/129)) — contract decisions, reproducible benchmarks, and CI verification
+
+## Host Environment
+
+All local x86-64 verification and benchmarks below were run on:
+- **Hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, 80 GiB RAM allocated to Linux VM, 64-byte cache lines, 4 KiB pages)
+- **OS / Kernel:** Ubuntu 24.04 x86-64 under WSL 3.0.5 — `Linux 6.18.58.1-microsoft-standard-WSL2` (upgraded from `6.6.87.2-microsoft-standard-WSL2` per [#54](https://github.com/motivic-ai/rvisor/issues/54); earlier measurements stay labeled `6.6.87.2`)
+- **Toolchain:** `rustc 1.100.0` (with `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` targets)
+- **Empirically verified host capabilities:**
   - `PTRACE_SYSEMU`, `PTRACE_GETREGSET(NT_PRSTATUS)`, `PTRACE_GETREGSET(NT_PRFPREG)`: **supported**
   - `SECCOMP_RET_TRAP` + `SIGSYS` `ucontext_t`: **supported**
   - `PAGEMAP_SCAN` ioctl (`0xc0606610`) & `userfaultfd(UFFD_USER_MODE_ONLY)` with `UFFD_FEATURE_WP_ASYNC` + `UFFD_FEATURE_WP_UNPOPULATED`: **supported** on Linux 6.18.58
-  - `/dev/kvm`: **accessible** (KVM API v12, `KVM_CAP_NR_MEMSLOTS = 32764`, `KVM_CAP_EXT_CPUID = 1`, `KVM_CAP_XSAVE = 1`, `KVM_CAP_IMMEDIATE_EXIT = 1`, `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 = 3`, `KVM_CAP_X86_DISABLE_EXITS = 14`) via **nested virtualization** (AMD-V under Microsoft Hyper-V). KVM works for full functional verification; **KVM timings under nested virtualization are NOT realistic bare-metal timings** and are always explicitly labeled as such.
-  - `arch_prctl(ARCH_SET_CPUID)`: returns `-1` (`ENODEV`, errno 19) on AMD Zen 5 under Hyper-V/WSL2 (`cpu_feature_masking = false` on ptrace/seccomp-trap, `true` on KVM via `KVM_SET_CPUID2`).
+  - `/dev/kvm`: **accessible** (KVM API v12, `KVM_CAP_NR_MEMSLOTS = 32764`, `KVM_CAP_EXT_CPUID = 1`, `KVM_CAP_XSAVE = 1`, `KVM_CAP_IMMEDIATE_EXIT = 1`, `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 = 3`, `KVM_CAP_X86_DISABLE_EXITS = 14`, `KVM_CAP_SYNC_REGS`) via **nested virtualization** (AMD-V under Microsoft Hyper-V). KVM is live-tested functionally; **KVM timings under nested virtualization are NOT realistic bare-metal KVM timings** and are explicitly labeled everywhere.
+  - `arch_prctl(ARCH_SET_CPUID)`: returns `-ENODEV` (`19`) on AMD Zen 5 under Hyper-V/WSL2 (`cpu_feature_masking = false` on `PtracePlatform` and `SeccompTrapPlatform`; `true` on `KvmPlatform` via `KVM_SET_CPUID2`).
 
-## Status
+## Status Summary
 
-| Piece | Branch / PR | Status | Notes |
-|---|---|---|---|
-| `[contract]` Multi-arch x86-64, per-arch ABI, FP-out-of-Regs, Host region split, object-safe `Platform` (#20) | `platform-x86-arch` / [PR #46](https://github.com/motivic-ai/rvisor/pull/46) | **Merged (`7056d64`)** | Adapted `rvisor-kernel-{abi,arch,core,frames,table,task,mm,platform}` (incl. PR #82 arm64 vDSO) & `rvisor-warden-gpu`; green x86-64 + arm64 CI & approved |
-| `LinuxHost` `PAGEMAP_SCAN` fast path + `benches/dirty_pages.rs` + 5-run `BENCHMARKS.md` | `platform-x86-host` / [PR #52](https://github.com/motivic-ai/rvisor/pull/52) | **Merged (`087759c`)** | 20.65×–22.86× faster clean 64 MiB `SharedMemfd`/`PrivateAnon` scans on Linux 6.18.58; preserves `PrivateFile` `pread64` and arm64 R3 benchmarks |
-| x86-64 `PtracePlatform` (`PTRACE_SYSEMU`, Rule H2 stub, `rdtscp` co-scheduling) | `platform-x86-ptrace` / [PR #116](https://github.com/motivic-ai/rvisor/pull/116) | **Merged (`5065f67`)** | 1:1 API parity with `arm64::PtracePlatform` over `BackingRegistry` & `ptrace/mod.rs`; 11/11 acceptance tests passing, approved & green CI |
-| x86-64 G1 gate binary (`spinloop`) | `main` (`cargo xtask fixtures --arch x86_64`) | **Verified** | Musl-static x86-64 ELF emits `ready\n` and exits 0 on `SIGTERM` |
-| x86-64 `SeccompTrapPlatform` (`SECCOMP_RET_TRAP` + spin/futex) | `platform-x86-systrap` | Review fixes + `BackingRegistry` unification running | Sealing `code_memfd`, fixing B1/B5/B6/M1–M6, removing `patch_syscalls` for v1 to match `platform-arm64`'s `SeccompTrapConfig { spin_ns }` 1:1 |
-| x86-64 `KvmPlatform` (K1: warden on host, large memslots + `LSTAR`/`KVM_SYNC_X86_REGS` + `KVM_GET_DIRTY_LOG`) | `platform-x86-kvm` | Review fixes + `BackingRegistry` unification running | Fixing all 14 review findings + `KvmPlatform`-owned backing mmaps + 7 new acceptance tests |
-| Unified trap-cost comparison (`benches/trap_cost.rs` + `BENCHMARKS.md`) | Queued after `systrap` + `kvm` merge | Pending | Single `--release` command comparing native vs `PtracePlatform` vs `SeccompTrapPlatform` vs nested `KvmPlatform` with 5-run spread |
-| x86-64 ELF64 vDSO + `vvar` (Package K5) | Queued after trap-cost bench | Pending | Peer to merged arm64 K5 (`src/vdso/arm64.rs`) inside shared `src/vdso/mod.rs` |
+| Package / Deliverable | Crate(s) | PR | Status | Notes |
+|---|---|---|---|---|
+| **Multi-arch x86-64 + Issue #20 contracts** (`[contract]`) | `rvisor-kernel-{abi,arch,core,...}` | [#46](https://github.com/motivic-ai/rvisor/pull/46) | **Merged (`7056d64`)** | `rvisor-kernel-arch::x86_64` (`UserRegs`, 512B FXSAVE `FpState`, `CpuFeatures`, `X86_64_LAYOUT`, `rt_sigframe` build/parse, `SIGRETURN_TRAMPOLINE`, full x86-64 syscall table incl. legacy syscalls), FP out of `Regs`, `RegionId` private-vs-backing split, scoped `test-host`, object-safe `&dyn Platform` with `SpaceId`/`VcpuId`. |
+| **`LinuxHost` `PAGEMAP_SCAN` fast path + dirty-page benchmark** | `rvisor-kernel-platform` | [#52](https://github.com/motivic-ai/rvisor/pull/52) | **Merged (`087759c`)** | Linux 6.7+ `PAGEMAP_SCAN` (`vec_len = 256 <= 512`) for `SharedMemfd`/`PrivateAnon` on 4 KiB hosts with cached `< 6.7` fallback; keeps `PrivateFile` on `pread64`; committed `benches/dirty_pages.rs` + 5-run `BENCHMARKS.md`. |
+| **x86-64 G1 gate binary (`spinloop`)** | `target/fixtures/x86_64-linux-musl/spinloop` | `main` (`cargo xtask fixtures --arch all`) | **Verified** | Static musl ELF64 verified emitting `ready\n` and exiting `0` on `SIGTERM`. |
+| **x86-64 `PtracePlatform` (R3)** | `rvisor-kernel-platform` | [#116](https://github.com/motivic-ai/rvisor/pull/116), [#146](https://github.com/motivic-ai/rvisor/pull/146) | **Merged (`5065f67`, `c05bb40`)** | 1:1 API parity with `arm64::PtracePlatform` (`new`, `with_registry`, `registry`, `stub_pid`), sharing `BackingRegistry` and `ptrace/mod.rs`. Raw-cloned `rseq`-free spawner, `PTRACE_SYSEMU`, `rdtscp` co-scheduling, deterministic RAII reap; 11/11 tests in `tests/acceptance_r3_x86_64.rs`. [#146](https://github.com/motivic-ai/rvisor/pull/146) fixed [#129](https://github.com/motivic-ai/rvisor/issues/129) for LA57 CI runners (`1 << 60` non-canonical address). |
+| **x86-64 `KvmPlatform` (K1: warden on host)** | `rvisor-kernel-platform` | [#123](https://github.com/motivic-ai/rvisor/pull/123) | **Merged (`fd7ed61`)** | Swappable `KvmPlatform`-owned whole-region memslots via `BackingRegistry` (never hugetlbfs/mlock), 4-level guest page tables + `LSTAR`/`KVM_SYNC_X86_REGS` fast path, `FXSAVE_FP_LAYOUT`-capped CPUID/XCR0, CVE-2012-0217 high-canonical `rip` guard, `KVM_GET_DIRTY_LOG` -> `DirtyRange`; 16/16 live tests in `tests/acceptance_kvm_x86_64.rs` (skipping cleanly when `/dev/kvm` is absent). |
+| **x86-64 `SeccompTrapPlatform` (K3: zero-ptrace)** | `rvisor-kernel-platform` | [#122](https://github.com/motivic-ai/rvisor/pull/122) | **Merged (`91d9007`)** | Zero `ptrace`, sealed `code_memfd` (`F_SEAL_WRITE` blocks guest `mprotect(RWX)` with `-EACCES`), raw-cloned `rseq`-free spawner + pure-asm stub bootstrap, `SECCOMP_RET_TRAP` IP-range BPF filter, spin-then-futex shm ring (`SeccompTrapConfig { spin_ns }` 1:1 parity with `platform-arm64`), precise `#PF` vs `#GP`, `pidfd_open`/`reap_lock`; 12/12 tests in `tests/acceptance_systrap_x86_64.rs`. |
+| **Unified trap-cost & MM head-to-head benchmark** | `rvisor-kernel-platform` | [#137](https://github.com/motivic-ai/rvisor/pull/137) | **Merged (`9b4a00d`)** | Committed `benches/trap_cost.rs` + 5-run unpinned & `taskset -c 0` results in `BENCHMARKS.md` comparing native, `PtracePlatform`, `SeccompTrapPlatform` (`spin_ns = 50_000` & `0`), and nested `KvmPlatform`. |
+| **x86-64 ELF64 vDSO + seqlock `vvar` (Package K5)** | `rvisor-kernel-platform` | [#141](https://github.com/motivic-ai/rvisor/pull/141) | **Merged (`321cb31`)** | Single 4 KiB ELF64 vDSO (`LINUX_2.6` symbols `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`, `__vdso_clock_getres` plus weak aliases; 521B PIC stack-free `.text`), 1:1 shared `VvarData`/`VvarUpdater` with arm64 K5 (#82), `lfence; rdtsc` seqlock + syscall fallback, clone generation counter, live host glibc `dlopen`/`dlvsym` verified, cross-backend (`ptrace`, `systrap`, `kvm`) acceptance tests + `BENCHMARKS_VDSO.md`. |
+| **Next: `KvmPlatform` 2 MiB huge pages (`PDE_PS`)** | `rvisor-kernel-platform` | Planned next | **Queued** | Direct 2 MiB leaf PDE installation on aligned mappings + transparent split on sub-2 MiB `protect`/`unmap`/`map` + M3 Demo 3 4 KiB vs 2 MiB write-protect benchmark (256 MiB / 4 GiB). |
 
-## Contracts & Decisions Other Swaths Can Rely On (Merged on `main`)
+## Shared Contracts & Architecture Notes
 
-1. **Multi-arch seam (`rvisor-kernel-arch` & `rvisor-kernel-abi`, PR [#46](https://github.com/motivic-ai/rvisor/pull/46)):**
-   - Both `rvisor_kernel_arch::arm64` and `rvisor_kernel_arch::x86_64` compile unconditionally on every host (`#![forbid(unsafe_code)]`), with shared ELF64 validation & 16-byte-aligned initial stack builder in `rvisor_kernel_arch::stack`.
-   - `ActiveArch` selects `x86_64::X86_64` on `x86_64` targets and `arm64::Arm64` otherwise (`Regs`, `FpState`, `CpuFeatures`, `syscall` follow `ActiveArch`).
-   - **FP state is out of `Regs` (#20 §1):** `arm64::Regs` (288B) and `x86_64::Regs` (`UserRegs`, 216B) hold general registers + TLS only; `FpStateLayout { size, align, feature_mask }` describes the separate FP/XSAVE state buffer.
-   - **Architecture-defined `CpuFeatures` (#20 §3):** zero-padding 72B structs in `arm64::CpuFeatures` and `x86_64::CpuFeatures` with `is_superset_of` checks.
-   - `X86_64_LAYOUT` enforces Rule H2 with `user_mappable = [0x1_0000, 0x7eff_ffff_0000)`, `sigreturn_trampoline_page = 0x7eff_ffff_0000`, `vvar` at Page 2 (`0x7eff_ffff_2000`), `vdso` at Page 3 (`0x7eff_ffff_3000`), and `stub_reserved = [0x7f00_0000_0000, 0x0000_8000_0000_0000)` (47-bit canonical user VA ceiling).
-   - `rvisor-kernel-abi` defines per-arch `O_DIRECTORY`/`O_NOFOLLOW`/`O_DIRECT`/`O_LARGEFILE`, `EpollEvent` (12B packed on x86-64 vs 16B on arm64), and `Stat` (144B on x86-64 vs 128B on arm64).
-2. **`Host` region split, `BackingRegistry`, & `PAGEMAP_SCAN` (PR [#46](https://github.com/motivic-ai/rvisor/pull/46), PR [#52](https://github.com/motivic-ai/rvisor/pull/52)):**
-   - Single ID type `RegionId(u64)` (replaces `BackingId`).
+1. **Multi-arch `rvisor-kernel-arch` & `rvisor-kernel-abi` ([#46](https://github.com/motivic-ai/rvisor/pull/46)):**
+   - Both `arm64` and `x86_64` modules compile unconditionally on every host (`#![forbid(unsafe_code)]`), sharing `rvisor_kernel_arch::stack` (ELF64 validation + 16-byte-aligned initial stack builder).
+   - `ActiveArch` selects `x86_64::X86_64` on `x86_64` targets and `arm64::Arm64` otherwise.
+   - FP state lives outside `Regs` (`x86_64::UserRegs` is 216B; `FpState` is a 16-byte-aligned 512B FXSAVE area; `FpStateLayout { size, align, feature_mask }` describes active layout).
+   - `X86_64_LAYOUT` enforces Rule H2 identically across `PtracePlatform`, `SeccompTrapPlatform`, and `KvmPlatform`:
+     - `low_reserved`: `[0x0, 0x1_0000)` (64 KiB)
+     - `user_mappable`: `[0x1_0000, 0x7eff_ffff_0000)`
+     - `vdso_reserved`: `[0x7eff_ffff_0000, 0x7f00_0000_0000)` (64 KiB: Page 0 = signal-return trampoline `0x7eff_ffff_0000`, Page 2 = `vvar` `0x7eff_ffff_2000`, Page 3 = `vdso` `0x7eff_ffff_3000`)
+     - `stub_reserved`: `[0x7f00_0000_0000, 0x0000_8000_0000_0000)` (1 TiB below 47-bit canonical user VA ceiling)
+2. **Host / Platform Backing Split ([#46](https://github.com/motivic-ai/rvisor/pull/46), [#52](https://github.com/motivic-ai/rvisor/pull/52)):**
    - `Host::alloc_region(len)` allocates private anonymous memory (`MAP_PRIVATE | MAP_ANONYMOUS`, zero host fds; rejected by `Platform::map`).
-   - `Host::alloc_backing(len)` allocates shareable swappable guest backing memory (`memfd_create` + `MAP_SHARED` on Linux, never hugetlbfs; accepted by `Platform::map`).
-   - `Host::map_readonly_private(source_id, offset, len)` maps CoW in the warden and registers `RegionKind::PrivateFile` in `BackingRegistry` (`Arc<OwnedFd>` pinned across concurrent `Platform::map` and `release_region`).
-   - Additive G1 methods: `discard_pages`, `fill_random`, `boottime_nanos`, plus scoped `test-host` override (`enter_scoped_host` / `with_scoped_host`).
-   - `LinuxHost::dirty_pages` uses Linux 6.7+ `PAGEMAP_SCAN` (`vec_len = 256 <= 512`) for `SharedMemfd`/`PrivateAnon` on 4 KiB-page hosts with cached runtime fallback to `pread64` on `< 6.7`, keeping `PrivateFile` on `pread64`.
-3. **Object-safe `&dyn Platform` & x86-64 `PtracePlatform` (PR [#46](https://github.com/motivic-ai/rvisor/pull/46), PR [#116](https://github.com/motivic-ai/rvisor/pull/116)):**
-   - Opaque `SpaceId(u64)` and `VcpuId(u32)` handles (`Vcpu` is not `Send`; `PlatformCaps::vcpu_thread_movable` reports thread mobility).
-   - `Platform::run(vcpu, space, &mut Regs)` transfers general registers only; `get_fp_state` / `set_fp_state` transfer the FP/XSAVE buffer on demand.
-   - `Platform::kick(vcpu)` latches kicks arriving before `run`.
-   - `Platform::set_dirty_tracking(bool)` and `Platform::take_dirty() -> Option<DirtyFrames>` report `DirtyRange { region: RegionId, page_offset, page_count }`.
-   - `x86_64::PtracePlatform` matches `arm64::PtracePlatform` constructors (`new`, `with_registry`, `registry`, `stub_pid`) and shares `ptrace/mod.rs` (`validate_guest_range`, `prot_to_linux`, `resolve_map_source`).
-4. **Empirical x86-64 G1 `spinloop` syscall surface (straced on Linux 6.6):**
-   - `arch_prctl(ARCH_SET_FS, ...)` (158), `set_tid_address` (218), `rt_sigprocmask` (14), `rt_sigaction` (13), `write` (`ready\n`, 1), `rt_sigreturn` (15), `exit_group` (231).
-   - Native Linux x86-64 kills processes with `SIGSEGV` (`-11`) if `rt_sigaction` omits `SA_RESTORER`; musl/glibc always set `SA_RESTORER`, while rvisor still maps `X86_64_LAYOUT.sigreturn_trampoline_page` (`movq $15, %rax; syscall`).
+   - `Host::alloc_backing(len)` allocates swappable guest backing memory (`memfd_create` + `MAP_SHARED`, never `hugetlbfs` or `mlock`; accepted by `Platform::map`).
+   - `BackingRegistry` maps `RegionId` -> `Arc<OwnedFd>` pinned across concurrent `Platform::map` and `release_region`.
+3. **Rule H2 & K3 Syscall-Site Patching Trade-off:**
+   - Pure `SECCOMP_RET_TRAP` + shared-memory spin (`SeccompTrapConfig { spin_ns: 50_000 }`) achieves `1.44 µs` p50 (11.1× faster than `PtracePlatform`) while strictly enforcing `X86_64_LAYOUT` and keeping `SeccompTrapConfig { spin_ns }` 1:1 with `platform-arm64`.
+   - Binary-rewriting syscall-site patching (gVisor `usertrap` style: replacing 7-byte `mov $sysno, %eax; syscall` with `jmp *abs32`) requires a fixed `< 2 GiB` trap-table hole (e.g., `0x60000..0x70000` in gVisor) because x86-64 `ff 24 25 <disp32>` is sign-extended 32-bit; placing such a hole inside `user_mappable` would violate Rule H2 unless reserved in `X86_64_LAYOUT` via a `[contract]` PR, and patching must remain strictly stub-private (`MAP_PRIVATE`) so patched text never mutates shared `RegionId` memfds or leaks into snapshots. Deferred until end-to-end M7 workloads show syscall-site patching is worth reserving a Rule H2 hole.
+4. **Empirical Pitfalls Resolved:**
+   - **LA57 CI runners ([#129](https://github.com/motivic-ai/rvisor/issues/129) / [#146](https://github.com/motivic-ai/rvisor/pull/146)):** `0x0001_0000_0000_0000` (`1 << 48`) is canonical user space on 5-level paging (LA57) hosts; hardware `#GP` non-canonical tests must use `0x1000_0000_0000_0000` (`1 << 60`).
+   - **Single-CGU `global_asm!` label uniqueness ([#122](https://github.com/motivic-ai/rvisor/pull/122)):** Multiple x86-64 backends in one crate share one assembler unit under `-C codegen-units=1`; local assembly labels are kept disjoint across backends (e.g. `.Lspawner_*` / `.Lstub_*` in `ptrace/x86_64.rs` vs `.Lsystrap_spawner_*` in `systrap/x86_64.rs`).
+   - **Single-core spin vs futex trade-off ([#137](https://github.com/motivic-ai/rvisor/pull/137)):** On multi-core hosts, `spin_ns = 50_000` is `1.44 µs` vs `56.42 µs` for pure futex; pinned to 1 CPU (`taskset -c 0`), spinning degrades to `107.94 µs` (`~2 × 50 µs`) while `SeccompTrapConfig::pure_futex()` drops to `5.91 µs`.
+   - **Linux 6.18.58 `PAGEMAP_SCAN` `vec_len <= 512`:** `LinuxHost` caps `PAGEMAP_SCAN_VEC_LEN = 256` to avoid the Linux 6.18 `PAGEMAP_WALK_SIZE` tail double-counting bug.
+   - **x86-64 G1 `spinloop` syscalls:** `arch_prctl(ARCH_SET_FS)` (158), `set_tid_address` (218), `rt_sigprocmask` (14), `rt_sigaction` (13), `write` (1), `rt_sigreturn` (15), `exit_group` (231).
 
-## Measurements
+## Reproducible Benchmarks (Committed Code, `--release`)
 
-### Linux Dirty-Page Scanning (Committed in `crates/rvisor-kernel-platform/BENCHMARKS.md`, PR [#52](https://github.com/motivic-ai/rvisor/pull/52))
-Reproducible command (commit `14e8e4a`, 5 back-to-back runs, median and min–max spread):
-`cargo bench -p rvisor-kernel-platform --bench dirty_pages`
+Full commands, commits, hardware/OS details, raw outputs, and decisions live in:
+- [`crates/rvisor-kernel-platform/BENCHMARKS.md`](../../crates/rvisor-kernel-platform/BENCHMARKS.md)
+- [`crates/rvisor-kernel-platform/BENCHMARKS_VDSO.md`](../../crates/rvisor-kernel-platform/BENCHMARKS_VDSO.md)
 
-Measured on AMD Ryzen 9 9950X3D (16C/32T, 80 GiB RAM, WSL 3.0.5, **Linux 6.18.58.1-microsoft-standard-WSL2**, 4 KiB pages, `rustc 1.100.0`, `--release`):
-- **`SharedMemfd` 64 MiB (16,384 pages):**
-  - `0% clean`: `pread` **21.1 µs** (20.6–30.5) vs `PAGEMAP_SCAN` **1.0 µs** (1.0–1.4) — **20.65× faster**
-  - `1% sparse` (164 dirty): `pread` **29.1 µs** vs `PAGEMAP_SCAN` **16.1 µs** — **1.85× faster**
-  - `25% contiguous` (4,096 dirty): `pread` **63.9 µs** vs `PAGEMAP_SCAN` **38.2 µs** — **1.67× faster**
-  - `100% dense` (16,384 dirty): `pread` **212.3 µs** vs `PAGEMAP_SCAN` **147.5 µs** — **1.46× faster**
-  - `25% strided` (4,096 isolated pages): `pread` **67.5 µs** vs `PAGEMAP_SCAN` **68.5 µs** (0.98×, parity)
-- **`PrivateAnon` 64 MiB:** `0% clean` **22.86× faster** (`1.0 µs` vs `23.5 µs`), `1% sparse` **1.98×**, `25% contig` **1.74×**, `100% dense` **1.42×**.
-- **`PrivateFile` 64 MiB (with read fault-around):** `pread` wins `25%_strided` (0.85×) and `100%_dense` (0.67×: `208.9 µs` vs `316.6 µs`), validating keeping `PrivateFile` on `pread64`.
-- **`UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` incremental tracking (64 MiB `SharedMemfd`, zero fault-handler thread):** `10.4 µs` clean scan, `43.9 µs` 1%-dirty scan+rearm, `553.3 ns/page` in-kernel WP fault (`474–553 ns/page` across 16/64 MiB).
+### 1. Dirty-Page Scanning (`cargo bench -p rvisor-kernel-platform --bench dirty_pages`, commit `14e8e4a`, 5 runs, Linux 6.18.58 WSL2)
 
-Prior Linux 6.6.87.2 measurement (before `#54`, `--release`, 25% strided dirty, sparse file without explicit fault-around, batched `pread(2048)` only):
-- `PrivateFile`: 16 MiB `9.3 µs` (441.8 Mp/s), 64 MiB `35.8 µs` (457.3 Mp/s)
-- `SharedMemfd`: 16 MiB `8.4 µs` (487.5 Mp/s), 64 MiB `34.5 µs` (475.1 Mp/s)
+| Backing (64 MiB / 16,384 pages) | Pattern | `pread64` Median | `PAGEMAP_SCAN` Median | Speedup |
+|---|---|---:|---:|---:|
+| `SharedMemfd` | `0% clean` | 21.1 µs | **1.0 µs** | **20.65×** |
+| `SharedMemfd` | `1% sparse` | 29.1 µs | **16.1 µs** | **1.85×** |
+| `SharedMemfd` | `100% dense` | 212.3 µs | **147.5 µs** | **1.46×** |
+| `PrivateAnon` | `0% clean` | 23.5 µs | **1.0 µs** | **22.86×** |
+| `PrivateFile` | `100% dense` | **208.9 µs** | 316.6 µs | 0.67× (`pread64` kept) |
 
-### Trap Cost Across Backends (Preliminary Pre-Unification `--release` Numbers, Linux 6.18.58 WSL2)
-*(Interim measurements from pre-unification branches; will be superseded by committed single-run 5-trial `benches/trap_cost.rs` + `BENCHMARKS.md` once `systrap` and `kvm` merge onto `main`.)*
-- `PtracePlatform` (`6b850f0`): **18.2–18.3 µs/trap** unpinned (co-scheduled; down from 53.3 µs without co-scheduling), **7.33 µs/trap** single-core (`taskset -c 0`).
-- `SeccompTrapPlatform` (`357040d`): futex-sleep (`spin_ns = 0`) **51.4–58.3 µs** p50; shared-mem spin (`spin_ns = 50_000`) **1.33–2.32 µs** p50. *(Note: binary-rewriting syscall trampoline patching was prototyped at 227–231 ns p50 and intentionally omitted from v1 due to Rule H2, shared-mapping/snapshot mutation, and `SA_RESTART` complexity; pure `SECCOMP_RET_TRAP` + shm-spin matches `platform-arm64`'s `SeccompTrapConfig` 1:1 while delivering ~10× speedup over `ptrace`.)*
-- `KvmPlatform` (`8f4d7c3`, **nested AMD-V under WSL2/Hyper-V — NOT realistic bare-metal KVM timings**): **7.50–7.65 µs/trap** median across 3 runs.
+*`UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` (64 MiB `SharedMemfd`, zero fault-handler thread): `10.4 µs` clean scan, `43.9 µs` 1%-dirty scan+rearm, `553.3 ns/page` in-kernel WP fault.*
+
+### 2. Syscall Trap & 4 KiB MM Operations (`cargo bench -p rvisor-kernel-platform --bench trap_cost`, commit `30ab38f`, 5 runs, Linux 6.18.58 WSL2)
+
+| Backend | Syscall p50 Median (Min–Max, Unpinned) | Syscall p50 (`taskset -c 0`) | 4 KiB `map` p50 | 4 KiB `protect` p50 | 4 KiB `unmap` p50 |
+|---|---:|---:|---:|---:|---:|
+| Native Linux raw `syscall` | 0.085 µs (mean, 0.079–0.090) | 0.081 µs (mean) | — | — | — |
+| **`SeccompTrapPlatform` (`spin_ns = 50_000`)** | **1.44 µs** (1.40–1.82) | 107.94 µs | 4.97 µs | 0.83 µs | 1.37 µs |
+| `SeccompTrapPlatform` (`spin_ns = 0`, pure futex) | 56.42 µs (53.48–58.10) | **5.91 µs** | 67.12 µs | 54.10 µs | 57.73 µs |
+| `KvmPlatform` (**nested AMD-V under WSL2/Hyper-V — NOT realistic bare-metal KVM**) | 8.01 µs (6.63–8.34) | 6.68 µs | **0.09 µs** | **0.05 µs** | **0.10 µs** |
+| `PtracePlatform` (`PTRACE_SYSEMU`) | 16.01 µs (15.44–16.24) | 7.24 µs | 68.05 µs | 61.44 µs | 65.72 µs |
+
+### 3. x86-64 ELF64 vDSO `clock_gettime(CLOCK_MONOTONIC)` (`cargo test --release -p rvisor-kernel-platform --test acceptance_k5_vdso_x86_64 bench_k5_x86_64_vdso_vs_ptrace_vs_native -- --ignored --nocapture`, commit `fff6bb6`, 2 runs, Linux 6.18.58 WSL2)
+
+| Path (`CLOCK_MONOTONIC`) | Run 1 Avg (Spread) | Run 2 Avg (Spread) | Relative to Native vDSO |
+|---|---:|---:|---:|
+| Native Linux `clock_gettime` (glibc + Linux vDSO) | 15.54 ns (15.44–15.75) | 15.73 ns (15.66–15.87) | 1.00× |
+| **Guest rvisor x86-64 vDSO (`PtracePlatform`, 0 traps)** | **18.63 ns** (18.25–19.00) | **18.53 ns** (18.35–18.84) | **1.18×–1.20×** (**~1,029×–1,041×** vs ptrace trap) |
+| Native Linux `clock_gettime` (raw `syscall`) | 131.26 ns (130.90–131.67) | 127.86 ns (127.54–128.21) | 8.13×–8.45× |
+| Guest `PtracePlatform` trapping `SYS_CLOCK_GETTIME` | 19.18 µs (p50 15.57 µs) | 19.28 µs (p50 15.53 µs) | ~1,230× |
+
+## Explicitly Unverified on Local Host
+
+- **Bare-metal x86-64 KVM trap latency:** local `/dev/kvm` runs nested AMD-V under WSL2/Hyper-V; bare-metal KVM timings must be measured on bare-metal Linux.
+- **Native arm64 runtime execution:** verified via GitHub Actions `CI/Linux (arm64)` and local `aarch64-unknown-linux-musl` cross-check/clippy, not executed natively on this x86-64 machine.
+- **Kernel/hardware fallback branches not active on this host:** Linux `< 6.7` `PAGEMAP_SCAN` `ENOTTY` fallback (host is 6.18.58), host page sizes `> 4 KiB` (host is 4 KiB), `KvmPlatform` `!has_sync_regs` fallback (host supports `KVM_CAP_SYNC_REGS`), and `CPUID` leaf `0x15` non-zero `ecx` TSC frequency path (Zen 5 returns `ecx == 0`, exercising the calibrated `CLOCK_MONOTONIC_RAW` fallback).

@@ -1116,6 +1116,13 @@ mod x86_64_live_tests {
         regs.r15 = 0;
         regs.rbp = 1_000_000_000;
 
+        struct SetDoneOnDrop<'a>(&'a AtomicBool);
+        impl Drop for SetDoneOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
         let done = AtomicBool::new(false);
         let calibrations = AtomicU64::new(0);
         let bumps = AtomicU64::new(0);
@@ -1141,8 +1148,10 @@ mod x86_64_live_tests {
                 }
             });
 
-            let res = platform.run(vcpu, space, &mut regs).expect("run");
-            done.store(true, Ordering::Relaxed);
+            let res = {
+                let _done_guard = SetDoneOnDrop(&done);
+                platform.run(vcpu, space, &mut regs).expect("run")
+            };
             writer.join().expect("writer thread joined");
             res
         });
