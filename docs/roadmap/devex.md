@@ -60,18 +60,18 @@ Ordered to get a real x86-64 guest workload running and measured 3-column (`nati
    - Left: a KVM column on a machine with `/dev/kvm` (only nested KVM can be rented, issue 229). Page faults are the losing row (issue 277, kernel/platform-x86).
    - Check: `cargo build --release --bin rvisor-warden && cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --warden-bin target/release/rvisor-warden --rvisor-platforms systrap,kvm,ptrace` exits 0 with every `rvisor` row measured.
 
-2. **Populate x86-64 `rvisor` column in `rvisor-conformance` (kernel work queue)** — **Size: small** — **Done in PR #282 (draft, measured at `31ff097`)**
+2. **Populate x86-64 `rvisor` column in `rvisor-conformance` (kernel work queue)** — **Size: small** — **Column on `main` (PR #282); per-case counting and a guest root in flight (PR #493, issue 371)**
    - **Goal:** Run the 3-column (`native | runsc | rvisor`) gVisor syscall conformance harness against live x86-64 `rvisor-warden` (`g1-adjacent`, `vfs-proc`, `threads-readiness-pty`, and full 263-bin sweep), commit baselines, and give the kernel a ranked work queue.
    - **Result:** `rvisor` (`platform=systrap`, `warden-mode=direct`) is `0/9`, `0/11`, `0/7`, and `0/263`. Every binary crashes on `futex` `ENOSYS` before GoogleTest starts a test (subtests `0/0`). `cargo xtask conform triage` ranks the missing syscalls; the queue is posted on Issue #6 and recorded in `crates/rvisor-conformance/BENCHMARKS.md`.
    - **Touches:** `crates/rvisor-conformance/{BENCHMARKS.md,NATIVE_BASELINE.md,src/runner.rs,src/cli.rs,src/triage.rs,tests/harness.rs}`.
-   - **What is left:** Merge PR #282 after review and CI. Re-run the four sweeps and `triage` once the kernel lands `futex` + `tgkill`, which is the point where subtests first become countable.
+   - **What is left:** PR #493 (one counting rule for all three columns; four binaries that were linked with no test cases counted as passes in every earlier baseline, so earlier totals are over-counted by those four). Then the guest root for the rvisor column (test binary at its own path, `helpers/`, `/tmp`, busybox `sh` and `true`, passed with `--rootfs`), and a rerun of the three presets, the full sweep and `triage`. On `main` before PR 299 the rvisor column was still 0/N: the cause had moved from `futex` to `getcwd` (no VFS in the warden).
    - **Done when:** `cargo build --release --bin rvisor-warden && cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 60` exits 0 with `rvisor` binary counts and latency committed to `crates/rvisor-conformance/BENCHMARKS.md` (met: exit 0, `0/9` crashed, 22–27 ms each; subtests stay `0/0` until `futex` exists).
 
 3. **`[contract]` PR #231** — **Merged** (`rvisor-rpc` runtime hooks: `unix://`, `handle_unary_into`, durable batch flush, lazy responders, connection caps). `data` confirmed on #111 nothing is missing; its migration onto RVRP v2 starts after its Wave 3. Check: `cargo test -p rvisor-rpc --test runtime_hooks`.
 
 4. **Done:** `RVRP` v2 SDK/CLI/local-stack/Python/e2e wiring — see the `rvisor-rpc` adoption bullet under "State on `main`".
 
-5. **Wire `rvisor local up --worker real` (`rvisor-worker` + `rvisor-warden`) and live real-guest Python SDK E2E** — **Size: medium** — **Done (this PR, awaiting CI/review)**
+5. **Wire `rvisor local up --worker real` (`rvisor-worker` + `rvisor-warden`) and live real-guest Python SDK E2E** — **Size: medium** — **Done (PR #270)**
    - **Goal:** Support `--worker real` in `rvisor local up`/`smoke` (initializing a blob dir with built musl fixtures and launching real `rvisor-worker` + `rvisor-warden`) so `e2e/run_e2e.py` boots and terminates a real guest binary end-to-end through the Python SDK.
    - **Touches:** `crates/rvisor/{Cargo.toml,src/{local,cli}.rs,tests/local_real_worker.rs}`, `crates/xtask/src/main.rs`, `e2e/{run_e2e.py,README.md}`, `.github/workflows/ci.yml`.
    - **Depends on:** PR #217 (merged).
@@ -86,11 +86,12 @@ Ordered to get a real x86-64 guest workload running and measured 3-column (`nati
    - **Depends on:** PR #265 (warden networking, for the `rvisor` TCP cells), PR #233/#236 (storage), and PR #215 (M2 VFS for rootfs storage benchmarks).
    - **Done when:** `cargo xtask bench storage` exits 0, and the `rvisor` TCP cells are measured, with 3-run spreads recorded in `crates/rvisor-bench/BENCHMARKS.md`.
 
-7. **M2 SDK/CLI `exec` + PTY attach & `ubuntu-slim` / busybox E2E** — **Size: medium**
-   - **Goal:** Expose `Sandbox.exec()` and interactive PTY attach in `rvisor-sdk`, `rvisor` CLI, and `python/`, add static busybox fixture support in `xtask`, and un-skip the `m2` tier in `e2e/run_e2e.py` (`busybox sh -c 'sleep 1; echo ok'`, `ubuntu-slim` PTY, 4 KiB extent copy-up).
-   - **Touches:** `crates/rvisor-sdk/`, `crates/rvisor/`, `python/src/rvisor/`, `e2e/run_e2e.py`, `crates/xtask/src/main.rs`.
-   - **Depends on:** M2 packages F1–F11 (especially F9 exec/PTY over warden/worker/API, PR #215 VFS, PR #232 `ImageOverlay`).
-   - **Done when:** `PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,m2` exits 0 with `0` skipped `m2` cases.
+7. **`rvisor shell` end to end (issue 356; replaces the old "M2 exec + PTY attach" step)** — **Size: medium, most of it other swaths'**
+   - **Goal:** `rvisor shell` on a second machine gives a prompt in a stock Ubuntu 24.04 image in an ephemeral sandbox. See "Target" above for the path, the transport and who builds what.
+   - **Devex pieces, in order:** (a) PR #380, the remote stack and the `remote` tier; (b) PR #424, the client; (c) branch `devex-shell-stack`: the stack imports the Ubuntu tarball, names it `ubuntu` for the API, and `e2e --tier shell` drives the client on a pty; (d) `rvisor shell --image ubuntu [-- cmd]` once control's PR 409 is on `main`; (e) the two-machine run through the orchestrator (stack on a rented x86-64 VM with native networking, since WSL2's NAT hides this host; client on arm64), first with the `remote` tier, then with the `shell` tier; (f) the two-machine row in `crates/rvisor-bench/BENCHMARKS.md`.
+   - **Depends on:** kernel #430 and #422, control #396, #409 and #432, storage #273.
+   - **Done when:** on one host, `cargo xtask local-stack --release --worker real --shell` in one terminal and `rvisor shell --image ubuntu` in another gives a `bash` prompt, `cat /etc/os-release` says Ubuntu 24.04, a window resize is seen by `stty size`, `exit 7` makes the client exit 7, and `rvisor ls` shows no sandbox left; then the same with the client on a second machine; and `PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --api-url ... --api-key-file ... --tier shell` exits 0 against that stack. (`--shell` is the working name of the stack flag; the PR decides it.)
+   - **Not in this step:** exec into a running sandbox (the shell is the sandbox's main process), guest networking (`apt`, `curl`), TLS on the attach stream.
 
 8. **M3 Snapshot, clone, fork SDK/CLI, `m3` E2E, and S7 fork-pause/density scoreboards** — **Size: medium**
    - **Goal:** Expose `snapshot`/`fork`/`resume` in `rvisor-sdk`, `rvisor`, and `python/`; un-skip `m3` tier in `e2e/run_e2e.py`; implement package S7 in `rvisor-bench` measuring template clone start, fork parent pause (table dirty pages + write-protect walk at 256 MiB / 4 GiB / 64 GiB), and multi-clone unique PSS vs `runsc`; test `rvisor-guest` S8 knobs (`events`, `snapshot`, `fork`) live.
@@ -140,6 +141,22 @@ Ordered to get a real x86-64 guest workload running and measured 3-column (`nati
   - *Settled by:* `crates/rvisor-conformance/BENCHMARKS.md` (`## Three-Column Summary`, `## Decisions Made From These Measurements`) — `0` harness errors across 263 ELFs, exact `gtest_stdout`/`gtest_json` parity (`9/9`, `200/201` on Tier 0), `<20 ms` static ELF verification.
   - *Reopen if:* Non-nested KVM hardware adds `--platform=kvm` as an additional reference column.
 
+- **Interactive console transport = control's HTTP/1.1 upgrade (`rvisor-console/1`), not an RVRP method.**
+  - *Settled by:* issue 356 (2026-11-29). Not a measurement: the two had the same frame kinds, and the upgrade needs no contract change, no dependency on the RVRP client and nothing but a socket on the client. Echo latency through the client is measured in PR #424.
+  - *Reopen if:* the stream needs TLS or has to survive a reconnect.
+- **`rvisor-rpc`: the existing `flush_durable_batch` hook also runs for read chunks whose durable calls were all parked; no new API. Skip-wake and a cross-thread direct socket write were measured and left out.**
+  - *Settled by:* `crates/rvisor-rpc/BENCHMARKS.md` (`parked_durable`, 3 runs, shared host at load 73-99): 16 pipelined calls in memory, wave p50 67-73 us with the hook against 228-431 us through a worker thread at 1 client, ranges disjoint. The `fdatasync` rows overlap for every handler and decide nothing; skip-wake and the direct write gained 5-13 us with overlapping ranges.
+  - *Reopen if:* a quiet host separates the ranges for skip-wake or the direct write, or the data service's own `rvrp_bench` shows the hook is not enough.
+- **Ubuntu fixture = upstream `ubuntu-base` 24.04.5 tarball from cdimage, sha256-pinned, both arches; the tarball is the fixture and the unpacked tree is secondary.**
+  - *Settled by:* `crates/xtask/BENCHMARKS.md`. Storage imports from the tarball because a tree unpacked without root is owned by whoever unpacked it. cdimage drops old point releases; the checked cache is the offline path.
+  - *Reopen if:* the pinned URL disappears (bump the point release and both digests).
+- **No CI build cache beyond what PR 328 added.**
+  - *Settled by:* PR #330 (closed): a warm `Swatinem/rust-cache` saved 0-23 s of a ~400 s job, inside the runner spread. The action PR 328 added is pinned to the v2.9.3 commit since PR #287.
+  - *Reopen if:* job time grows well past 7 minutes.
+- **x86-64 default platform for the warden in devex's scoreboards and stacks = systrap.**
+  - *Settled by:* `crates/rvisor-bench/BENCHMARKS.md` sections 0 and 0a (shared host and a quiet rented 8-vCPU VM): against `runsc` systrap, start-up 7-10x faster, `getpid` ~1.9x faster, PSS ~10x lower, restore 12-21x faster; page faults 6-7x slower (issue 277). KVM here is nested and is not a basis for a decision.
+  - *Reopen if:* a machine with bare-metal KVM can be had.
+
 ### Open
 - **x86-64 & arm64 `rvisor-warden` (`Ptrace` vs `SeccompTrap` vs non-nested `KVM`) vs `runsc` across all 6 runtime metrics:** Settled by 3-run `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` on bare-metal KVM Linux (Step 1 + Issue #229 hardware).
 - **Unified `RVRP` v2 (`rvisor-rpc` + PR #231) vs `RVDT` v1 inside real `rvisor-infra-data` over real NICs + NVMe:** Settled by back-to-back multi-node `rvisor-infra-data` bench once `data` adopts PR #231.
@@ -162,6 +179,13 @@ Ordered to get a real x86-64 guest workload running and measured 3-column (`nati
   - Always pass `PYTHONDONTWRITEBYTECODE=1` to `python3` commands so `__pycache__/*.pyc` does not dirty worktrees.
   - `rustls` under 32-stream TLS load stalls if plaintext/ciphertext drain loops exit early (`025c418`); Python reader threads hit FD-reuse races on rapid TLS reconnect unless joined before socket close (`4f86aa3`).
   - Occasional unrelated CI flake on `main`: `live_snapshot_restore` (`67 ExtentPool frames live after teardown`, Issue #227; fix in open PR #236).
+- **Working with agents and the shared host (third lead):**
+  - A reviewer agent's completion notice can reach the lead instead of the agent that started it; the author then waits for ever. Authors poll the pull request for the signed review.
+  - `/tmp` is shared: an agent deleted another agent's logs with a cleanup that removed "the newest `/tmp/tmp.*`". Delete only paths created by exact name.
+  - `target/` is removed from idle worktrees, and with it anything built there that is not cargo's: the 263 gVisor test binaries take a long build; keep a copy outside `target/`.
+  - The shared cargo config above the worktrees sets line-table debug info, no incremental builds and `sccache`; none of it applies in CI.
+  - A real-worker stack on `main` stopped placing jobs ~25 s after start (issue 393) and no test saw it, because every real-worker step finished sooner. A live test of anything long-lived has to outlive one lease.
+  - Two green pull requests can break `main` together (two `rustix` lines in the root `Cargo.toml`, 2026-11-29). Before adding a workspace dependency, grep for the name.
 - **Recurring review findings (check before asking for review):**
   - `rvisor-rpc`: `GOAWAY` vs `FRAME_OPEN` race (`SeqCst` Dekker pair on `draining` / `last_accepted_stream_id`), checking duplicate active `stream_id` *before* side-effecting inline handler execution, flushing staged unary replies before direct writes (`PING`, oversize errors, streaming `OPEN`) + capping/shrinking `reply_slab`, poisoning `SyncClientConn` on partial I/O/timeout/framing errors, calling `flush_durable_batch()` on non-inline `FLAG_DURABLE` unary calls, and `#[cfg(unix)]` gating Unix-socket tests.
   - Python SDK / E2E: exact `data.py` signatures (`Dict.cas(new_value=...)`, `Queue.get(timeout=...)`, `Ring.seek_earliest`/`read`, `FutureHandle` reattach requiring `future_read_token`), check-then-act races on worker dicts/cron CAS (register under lock; validate & write state before CAS; clean up on CAS loss), `shlex.quote` + newline rejection in `Image` builders, and process-group teardown on subprocess timeout.
@@ -170,14 +194,14 @@ Ordered to get a real x86-64 guest workload running and measured 3-column (`nati
 ## Asked of others
 
 ### Waiting on other swaths / orchestrator
-- **Orchestrator:** Merge `[contract]` PR #231 (`rvisor-rpc` runtime hooks) once CI is green and marked ready.
-- **`platform-x86` & `kernel` (Issue #172, PR #217, PR #215):** Rebase and merge PR #217 (x86-64 Gate G1 `rvisor-warden`; already has devex `+1/APPROVED`) to unblock Steps 1, 2, and 5; merge PR #215 (M2 VFS/procfs) and M2 F9 (`exec`/PTY) to unblock Tier 1 conformance and Step 7 (`m2` E2E).
-- **`storage` & `kernel` (Issue #140, PR #236, PR #233, PR #232):** Merge PR #236 (`rvisor-warden --run --snapshot-roundtrip` + Issue #227 `live_snapshot_restore` CI flake fix) to unblock the `rvisor` snapshot/restore cells in `rvisor-bench runtime` (Step 1), and PR #233/#232 for Steps 6–7.
-- **`network` (Issue #192, PR #191, PR #235):** Merge PR #191 (live guest TCP 3-column benchmark) to unblock Step 6 (`rvisor-bench net`), and PR #235 (single-label service URLs) for M6 E2E.
-- **`control` (Issues #212, #216):** Land server-side compute primitive endpoints (`/v1/functions`, `/v1/workflows`, `/v1/services`, `/v1/builds`, `JobTier::Batch`) for Step 9, and M2/M3 `exec`/`snapshot`/`fork` API routes for Steps 7–8.
-- **`data` (Issue #111):** Confirm PR #231 hooks satisfy `rvisor-infra-data` migration onto `rvisor-rpc` (`RVRP` v2) and signal when `rvisor-infra-data` accepts `RVRP` v2 so `python/src/rvisor/data.py` can switch from `RVDT` v1 to unified `RVRP` v2.
+- **Kernel:** PR #430 (stock Ubuntu userland: dynamic first program, `pselect6`, tty ioctls, `setfsuid`) and PR #422 (`--tty`, console as a terminal) for `rvisor shell`; devex's `bash` census is a comment of 2026-11-29 on issue 356. Issue 277 (page faults) and issue 338 (Ready before the guest's SIGTERM handler) are older and still open.
+- **Control:** PR #396 (attach and output through the API and worker), PR #409 (create by image, argv, env, tty), PR #432 (the scheduler answers lease renewals; issue 393, filed by devex), issue 387 (a lease test that flaked on arm64 CI).
+- **Storage:** PR #273 (an image as `/`). `rvisor-image import|pull` is on `main`.
+- **Network:** PR #265 (sockets in the warden binary) for the rvisor TCP cells of the runtime scoreboard (issue 192 stays open for them).
+- **Orchestrator / owner:** issue 459 (a merge queue on `main`; devex's workflow side is PR #495). The two-machine run for issue 356, to be asked in a `[to:orchestrator]` issue once PR #380 is on `main`.
+- **`rvisor-rpc` gaps found while landing #287, each a `[contract]` change nobody has asked for yet:** the RVRP sandbox record has no exit reason or time (so `get`/`list` over RVRP report `reason=exited`, `exited_at_unix_ms=0`); the RVRP create has no resume, manifest digest, shape class, deadline or batch tier (those creates stay on HTTP); `ClientConn` has no health check (the SDK probes with `PING`); the Python runtime shares one TLS socket between its reader thread and callers.
 
 ### Hardware to request (Issue #229)
-- **Bare-metal non-nested KVM (1× x86-64, 1× arm64 Linux ≥ 6.10; pending quota):** Request once PR #217 + PR #236 merge (~15 min/arch). Needs `rustc 1.100.0` (with musl targets), `gcc`, `runsc` (`release-20261123.2`). Command: `cargo build --release --bin rvisor-warden && for i in 1 2 3; do cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --warden-bin target/release/rvisor-warden; done` (plus `cargo xtask conform run --preset g1-adjacent --compare-runners all --warden-bin target/release/rvisor-warden` if prebuilt gVisor bins are mounted). Settles true 3-column `native | runsc | rvisor` numbers without WSL2 nested KVM or shared-host noise.
-- **2× small 4-vCPU Linux x86-64 machines on real network + NVMe (available now; ~15 min):** Request after Step 4 (`RVRP` SDK/CLI) merges (and again for M4/M5 cross-host pager/drain runs). Needs `rustc 1.100.0`, `python3`. Replaces WSL2 loopback-only numbers in `crates/rvisor-rpc/BENCHMARKS.md` and measures multi-node `rvisor-bench join` / `loadgen` / `RVRP` TLS 1.3.
+- **Bare-metal non-nested KVM (1× x86-64, 1× arm64 Linux ≥ 6.10; pending quota):** Not on offer (issue 229: only nested KVM can be rented). If it becomes available (~15 min/arch): Needs `rustc 1.100.0` (with musl targets), `gcc`, `runsc` (`release-20261123.2`). Command: `cargo build --release --bin rvisor-warden && for i in 1 2 3; do cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --warden-bin target/release/rvisor-warden; done` (plus `cargo xtask conform run --preset g1-adjacent --compare-runners all --warden-bin target/release/rvisor-warden` if prebuilt gVisor bins are mounted). Settles true 3-column `native | runsc | rvisor` numbers without WSL2 nested KVM or shared-host noise.
+- **2× small 4-vCPU Linux x86-64 machines on real network + NVMe (available now; ~15 min):** Step 4 has merged, so this can be asked now; it is queued behind the issue 356 two-machine run, which needs the same two machines (and again for M4/M5 cross-host pager/drain runs). Needs `rustc 1.100.0`, `python3`. Replaces WSL2 loopback-only numbers in `crates/rvisor-rpc/BENCHMARKS.md` and measures multi-node `rvisor-bench join` / `loadgen` / `RVRP` TLS 1.3.
 - **Native Linux x86-64 with NVIDIA GPU + MIG (pending quota; M10 only):** Request only after M10 D3/D8 land on `main` to run Package D10 3-column GPU proxy/snapshot benchmarks against `runsc --nvproxy`.
