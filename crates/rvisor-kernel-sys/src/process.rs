@@ -543,6 +543,11 @@ pub fn run_guest_task(
         return Ok(killed);
     }
     kernel.vcpus.insert(handle, vcpu);
+    let tgid = kernel
+        .tasks
+        .thread_group_meta(thread, thread_group)
+        .map_or(0, |m| m.tgid);
+    let _proc_self = rvisor_kernel_fs::enter_proc_tgid(tgid);
 
     let space = match kernel.mm.platform_space(address_space) {
         Ok(s) => s,
