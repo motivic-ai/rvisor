@@ -517,7 +517,7 @@ trial=3 op=CounterGetStale clients=16 ops/s=580339 p50_us=17 p99_us=130 redirect
 
 The harness for the rented-machine run in [`MULTIHOST.md`](MULTIHOST.md), run here with all three nodes on one host over loopback. It is the WSL2 baseline for that run, not a multi-host number. It decides only that the harness runs end to end on this host with its defaults: every cell ran, no failover trial failed, and the driver and the three agents exited 0. No comparison is decided from it.
 
-- **Commit:** `351d545` (branch `data-raft-multihost`, the second review's fixes plus a merge of `main`). Later commits change only docs, or merge `main`.
+- **Commit:** `351d545` (branch `data-raft-multihost`, the second review's fixes plus a merge of `main`). Later commits change only docs, or merge `main`; the merge `23f29db` brings in #461 (WAL group commit, `src/log.rs`), and this baseline was not re-run on it.
 - **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`. `nats-server` v2.10.7 (Ubuntu package `2.10.7-1ubuntu0.3`).
 - **Machine:** x86-64 AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. `fdatasync` lands on a WSL2 VHDX, not real NVMe. The host was heavily shared with other agents' builds and tests: 1-minute load average 91.4 at the start and 134.6 at the end, on 32 threads.
 - **Command** (one invocation, 16 min 46 s wall time, exit 0):
