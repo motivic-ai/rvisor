@@ -70,6 +70,16 @@ An interactive shell in an ephemeral sandbox, from any machine that can reach th
 - **Works today:** everything above against the sim, on Linux; `cargo check`/`clippy` for `aarch64-apple-darwin` pass, nothing has run on macOS.
 - **Waits on:** control's API handler and worker relay (PR #396) for a real console; kernel's guest pty in the warden (keyed on the spec's `tty`) for raw-mode line editing, job control and window size (until then a shell over pipes works with `--no-tty`); storage's image path (PRs #392, #273) and a dynamically linked first program for `bash` in Ubuntu; control's create with `image`/`argv`/`tty` for `rvisor shell --image ubuntu` without a digest.
 
+### 5. CI (`.github/workflows/ci.yml`, `.github/scripts/ci-plan.py`)
+- One workflow, two jobs, `Linux (x86_64)` and `Linux (arm64)`: these names are what a branch rule would require, so they do not change.
+- Triggers: every `pull_request` (no path filter, so a docs-only pull request reports both checks too), `merge_group` (merge queue entries; inert until a queue is switched on for `main`, issue 459), and `push` to `main` (Markdown and `docs/` skipped).
+- `ci-plan.py --event` decides what a run does: a pull request diffs `HEAD^1 HEAD` of its merge commit; a queue entry diffs the current tip of its `merge_group.base_ref` (`main`, fetched) against `head_sha`, which is everything the entry would add to `main`: every pull request batched in it or queued ahead of it and not yet merged, whatever `base_sha` means (GitHub does not document it for a later entry); a push to `main` runs everything. It prints `check`, `tests`, `stack`, `warden`. When only Markdown and `docs/` change, `check=false`: both jobs check out, install the toolchain and finish without the cache, `cargo xtask check` or any test.
+- Its unit tests are `.github/scripts/test_ci_plan.py` (`python3 -m unittest discover -s .github/scripts -p 'test_*.py'`), run in the Python SDK step.
+- `concurrency`: a new push cancels a pull request's previous run; a queue entry's run is never cancelled (each entry has its own `gh-readonly-queue/main/...` ref, so its concurrency group is its own); pushes to `main` run one at a time with only the newest waiting. The push run on `main` stays: it is the only run that saves the dependency cache, it runs everything rather than the scoped plan, and it covers anything merged around the queue.
+- Never put `[skip ci]` in a commit message. In a pull request's head commit it stops the pull request reporting its checks; in any of its commits it reaches the squash commit on `main` (squash messages here are built from every commit message) and skips the full push run there.
+- The queue setting "Only merge non-failing pull requests" stays on: with it off, a pull request whose own entry failed can still land with a later entry that passed.
+- Every action is pinned to a commit sha with its version in a comment, since the two jobs would gate every merge.
+
 ---
 
 ## Key Engineering Decisions & Reproducible Benchmarks
