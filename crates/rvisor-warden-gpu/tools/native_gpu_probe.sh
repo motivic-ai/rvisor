@@ -54,7 +54,7 @@ run() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
-redact() { sed -E 's/^(\s*(Serial Number|GPU UUID|UUID|GPU PDI|Board ID|Board Part Number|GPU Part Number|Bus Id|Bus|Device|Domain|Module ID|GPU Fabric GUID|Platform Info|Chassis Serial Number)\s*:).*/\1 <redacted>/I'; }
+redact() { sed -E 's/^(\s*(Serial Number|GPU UUID|UUID|GPU PDI|Board ID|Board Part Number|GPU Part Number|Bus Id|Bus|Device|Domain|Module ID|GPU Fabric GUID|Platform Info|Chassis Serial Number)\s*:).*/\1 <redacted>/I; s/^(GPU) [0-9A-Fa-f]{4,8}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9A-Fa-f].*/\1 <redacted>/'; }
 
 section "native_gpu_probe.sh"
 echo "date_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -71,7 +71,7 @@ have lscpu && lscpu | grep -E '^(Model name|Socket|Core|Thread|CPU\(s\)|NUMA nod
 grep -m1 MemTotal /proc/meminfo
 echo "/proc/driver/nvidia/version:"
 cat /proc/driver/nvidia/version 2>&1
-ls -l /dev/nvidia* /dev/nvidia-caps 2>&1
+ls -l /dev/nvidia* 2>&1
 lsmod 2>/dev/null | grep -E '^nvidia' || echo "lsmod: no nvidia modules"
 if have nvidia-smi; then
     nvidia-smi --query-gpu=name,driver_version,memory.total,mig.mode.current,persistence_mode,compute_mode,pci.device_id --format=csv 2>&1

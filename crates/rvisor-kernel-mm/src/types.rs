@@ -26,9 +26,6 @@ pub enum MappingKind {
     PrivateExtent = 5,
     /// File-backed `mmap` mapping referencing a [`FileContent`] row.
     File = 6,
-    /// Anonymous copy of a file without a [`FileContent`] (TmpFs / MemFs `MAP_PRIVATE`).
-    /// `madvise` never discards it, because a refault could not restore the file bytes.
-    FileSnapshot = 7,
 }
 
 impl MappingKind {
@@ -41,7 +38,6 @@ impl MappingKind {
             4 => Self::Trampoline,
             5 => Self::PrivateExtent,
             6 => Self::File,
-            7 => Self::FileSnapshot,
             _ => Self::Anonymous,
         }
     }
