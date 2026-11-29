@@ -24,9 +24,10 @@ use rvisor_kernel_frames::PAGE_SIZE;
 use crate::error::SnapshotError;
 use crate::extent_tree::{ExtentBacking, ExtentTreeReader};
 
-/// Binary magic header distinguishing logical [`BlobProfile`] payloads inside
-/// [`IndexKind::WorkingSetList`] envelopes (`"RVBP"`).
-pub const BLOB_PROFILE_MAGIC: [u8; 4] = *b"RVBP";
+/// Binary magic header distinguishing multi-object warden [`BlobProfile`] payloads inside
+/// [`IndexKind::WorkingSetList`] envelopes (`"RVWP"`), distinct from
+/// `rvisor_worker_pager::BLOB_PROFILE_MAGIC` (`"RVBP"`).
+pub const BLOB_PROFILE_MAGIC: [u8; 4] = *b"RVWP";
 
 /// Current wire version for [`BlobProfile`] payloads.
 pub const BLOB_PROFILE_VERSION: u16 = 1;

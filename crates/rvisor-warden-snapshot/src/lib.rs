@@ -30,10 +30,10 @@ pub use extent_tree::{
     file_content_object_id, gpu_memory_object_id,
 };
 pub use manifest::{
-    FileContentDesc, FsRootRef, GpuSnapshotMeta, MIN_SNAPSHOT_MANIFEST_VERSION, MemorySpaceDesc,
-    SNAPSHOT_MANIFEST_MAGIC, SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest,
-    SnapshotMode, SnapshotParts, TABLE_IMAGE_INDEX_MAGIC, TABLE_IMAGE_INDEX_VERSION,
-    TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc,
+    CapturedTaskState, FileContentDesc, FsRootRef, GpuSnapshotMeta, MIN_SNAPSHOT_MANIFEST_VERSION,
+    MemorySpaceDesc, SNAPSHOT_MANIFEST_MAGIC, SNAPSHOT_MANIFEST_VERSION, SavedClocks,
+    SnapshotManifest, SnapshotMode, SnapshotParts, TABLE_IMAGE_INDEX_MAGIC,
+    TABLE_IMAGE_INDEX_VERSION, TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc,
 };
 pub use passes::{ExposureTracker, PassMetrics, PassPolicy, PassScheduler, PassTrigger};
 pub use profile::{

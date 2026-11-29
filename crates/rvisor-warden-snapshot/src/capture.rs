@@ -43,9 +43,9 @@ use crate::extent_tree::{
     address_space_object_id, file_content_object_id,
 };
 use crate::manifest::{
-    FileContentDesc, FsRootRef, GpuSnapshotMeta, MemorySpaceDesc, SNAPSHOT_MANIFEST_VERSION,
-    SavedClocks, SnapshotManifest, SnapshotMode, SnapshotParts, TableImageIndex, TableImageRef,
-    VmaSnapshotDesc,
+    CapturedTaskState, FileContentDesc, FsRootRef, GpuSnapshotMeta, MemorySpaceDesc,
+    SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest, SnapshotMode, SnapshotParts,
+    TableImageIndex, TableImageRef, VmaSnapshotDesc,
 };
 use crate::profile::BlobProfile;
 use crate::restore::{CloneContext, CloneResetHook, IdentityRewriteHook};
@@ -410,6 +410,7 @@ pub struct FrozenSnapshot {
     dirty_pages: DirtyPageSet,
     hold: FrozenExtentHold,
     transient_secrets: Option<Vec<u8>>,
+    live_tasks: Vec<CapturedTaskState>,
     stw_pause_ns: u64,
     table_dump_ns: u64,
     write_protect_ns: u64,
@@ -463,6 +464,7 @@ impl FrozenSnapshot {
             dirty_pages,
             hold,
             transient_secrets,
+            live_tasks,
             stw_pause_ns,
             table_dump_ns,
             write_protect_ns,
@@ -604,6 +606,7 @@ impl FrozenSnapshot {
             fs_roots: options.fs_roots,
             gpu_meta: options.gpu_meta,
             transient_secrets,
+            live_tasks,
         };
         let (manifest_id, manifest_meta) = manifest.commit(store.as_ref())?;
         stats.index_bytes_written += manifest_meta.size;
@@ -918,6 +921,43 @@ impl SnapshotEngine {
         };
         let write_protect_ns = host().monotonic_nanos().saturating_sub(wp_start);
 
+        // 4b. Capture parked live task execution contexts (GPRs, FP/FXSAVE, restart record,
+        //     private state) while every task is safely parked under STW.
+        let mut live_tasks = Vec::new();
+        if options.parts.contains(SnapshotParts::MEMORY) {
+            let as_handle_to_oid: HashMap<Handle<AddressSpace>, u64> = input
+                .address_spaces
+                .iter()
+                .map(|&(raw_id, h)| (h, address_space_object_id(raw_id)))
+                .collect();
+            let reg_thread = input.tasks.quiescence().register();
+            for task_h in input.tasks.alive_tasks() {
+                let Some(claim) = input.tasks.try_claim_task(task_h) else {
+                    continue;
+                };
+                let meta = input.tasks.task_meta(&reg_thread, task_h);
+                let handles = input.tasks.task_handles(&reg_thread, task_h);
+                let as_oid = handles
+                    .and_then(|h| as_handle_to_oid.get(&h.address_space).copied())
+                    .unwrap_or_else(|| {
+                        input
+                            .address_spaces
+                            .first()
+                            .map(|&(raw_id, _)| address_space_object_id(raw_id))
+                            .unwrap_or(0)
+                    });
+                live_tasks.push(CapturedTaskState {
+                    tid: meta.map_or(1, |m| m.tid),
+                    tgid: meta.map_or(1, |m| m.tgid),
+                    address_space_object_id: as_oid,
+                    general_regs: *input.tasks.general_regs_claimed(&claim),
+                    fp_state: *input.tasks.fp_state_claimed(&claim),
+                    restart_record: *input.tasks.restart_record_claimed(&claim),
+                    private_state: *input.tasks.private_state_claimed(&claim),
+                });
+            }
+        }
+
         // 5. RESUME THE WORLD IMMEDIATELY!
         let stw_pause_ns = host().monotonic_nanos().saturating_sub(pause_start_ns);
         let _ = stw_guard.resume();
@@ -935,6 +975,7 @@ impl SnapshotEngine {
             dirty_pages,
             hold,
             transient_secrets,
+            live_tasks,
             stw_pause_ns,
             table_dump_ns,
             write_protect_ns,

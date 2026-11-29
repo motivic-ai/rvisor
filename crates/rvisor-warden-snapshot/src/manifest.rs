@@ -4,16 +4,22 @@
 //! (`IndexKind::TableImageIndex`) binary codecs and validation (Package S1 & Issue #100).
 //!
 //! # Envelope Reference Rule
-//! Every referenced [`BlobId`] (`table_images`, `memory_tree_root`,
-//! `parent_manifest`, `fs_roots`, `gpu_meta`, and every data blob inside a
-//! [`TableImageIndex`]) MUST live in [`IndexEnvelope::refs`] and be addressed by
-//! `u32` `ref_index` inside the payload so garbage collection and replication
-//! traverse blob graphs from envelope headers alone.
+//! Every GC-rooted [`BlobId`] (`table_images`, `memory_tree_root`, `fs_roots`,
+//! `gpu_meta`, and every data blob inside a [`TableImageIndex`]) MUST live in
+//! [`IndexEnvelope::refs`] and be addressed by `u32` `ref_index` inside the
+//! payload so garbage collection and replication traverse blob graphs from
+//! envelope headers alone. `parent_manifest` is lineage provenance only and is
+//! encoded strictly inline in the payload (never in `IndexEnvelope::refs`) so
+//! dropping a parent snapshot immediately makes parent-only blobs collectable
+//! (Issue #100).
 
 use std::collections::HashMap;
 
 use rvisor_blob::{BlobId, BlobMeta, BlobSlice, BlobStore, IndexEnvelope, IndexKind, split_fixed};
-use rvisor_kernel_task::SnapshotClocks;
+use rvisor_kernel_table::Handle;
+use rvisor_kernel_task::{
+    RestartRecord, SnapshotClocks, TaskFpState, TaskGeneralRegs, TaskPrivateState,
+};
 use rvisor_protocol::{HostArch, JobId};
 
 use crate::error::SnapshotError;
@@ -26,6 +32,14 @@ pub const SNAPSHOT_MANIFEST_VERSION: u16 = 1;
 
 /// Minimum supported wire version for [`SnapshotManifest`] payloads.
 pub const MIN_SNAPSHOT_MANIFEST_VERSION: u16 = 1;
+
+/// Manifest header flag: `parent_manifest` is stored strictly inline as raw provenance bytes
+/// (`1 + 33` bytes) rather than interned in `IndexEnvelope::refs` (Issue #100 GC independence).
+const MANIFEST_FLAG_INLINE_PARENT: u16 = 1 << 0;
+/// Manifest header flag: payload ends with captured [`CapturedTaskState`] records for live
+/// multi-arch (`arm64` / `x86_64`) task execution restore.
+const MANIFEST_FLAG_HAS_LIVE_TASKS: u16 = 1 << 1;
+const MANIFEST_KNOWN_FLAGS: u16 = MANIFEST_FLAG_INLINE_PARENT | MANIFEST_FLAG_HAS_LIVE_TASKS;
 
 /// Binary magic header for a [`TableImageIndex`] payload (`"RVTI"`).
 pub const TABLE_IMAGE_INDEX_MAGIC: [u8; 4] = *b"RVTI";
@@ -249,6 +263,21 @@ pub struct FileContentDesc {
     pub size: u64,
 }
 
+/// Captured live task execution state persisted alongside a [`SnapshotManifest`] so a
+/// restored sandbox can resume live vCPU execution directly into `run_task_loop` with
+/// bit-for-bit GPR, FP/SIMD/FXSAVE, syscall-restart, and private task state on both
+/// `arm64` and `x86_64`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapturedTaskState {
+    pub tid: u32,
+    pub tgid: u32,
+    pub address_space_object_id: u64,
+    pub general_regs: TaskGeneralRegs,
+    pub fp_state: TaskFpState,
+    pub restart_record: RestartRecord,
+    pub private_state: TaskPrivateState,
+}
+
 /// Complete snapshot manifest persisted as [`IndexEnvelope`] of kind
 /// [`IndexKind::Manifest`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -268,7 +297,7 @@ pub struct SnapshotManifest {
     /// family and release any hold on earlier families.
     pub family_id: u64,
     /// Optional parent manifest for provenance/lineage only — **NEVER read on
-    /// restore**. Always `None` on `Full` snapshots.
+    /// restore** and **NEVER placed in `IndexEnvelope::refs`**. Always `None` on `Full` snapshots.
     pub parent_manifest: Option<BlobId>,
     pub sandbox_epoch: u64,
     pub saved_clocks: SavedClocks,
@@ -284,6 +313,9 @@ pub struct SnapshotManifest {
     pub gpu_meta: Option<GpuSnapshotMeta>,
     /// Ephemeral TLS / session secrets allowed ONLY when `durable == false`.
     pub transient_secrets: Option<Vec<u8>>,
+    /// Captured live task execution contexts (registers, FP/FXSAVE, restart record,
+    /// private state) for direct live-guest restore into `run_task_loop`.
+    pub live_tasks: Vec<CapturedTaskState>,
 }
 
 impl SnapshotManifest {
@@ -337,9 +369,13 @@ impl SnapshotManifest {
 
         let mut refs = RefTable::new();
         let mut p = Vec::new();
+        let mut flags = MANIFEST_FLAG_INLINE_PARENT;
+        if !self.live_tasks.is_empty() {
+            flags |= MANIFEST_FLAG_HAS_LIVE_TASKS;
+        }
         p.extend_from_slice(&SNAPSHOT_MANIFEST_MAGIC);
         p.extend_from_slice(&self.format_version.to_le_bytes());
-        p.extend_from_slice(&0u16.to_le_bytes()); // reserved flags
+        p.extend_from_slice(&flags.to_le_bytes());
         p.extend_from_slice(&self.schema_epoch.to_le_bytes());
         p.extend_from_slice(&self.min_build.to_le_bytes());
         p.push(self.arch as u8);
@@ -356,10 +392,19 @@ impl SnapshotManifest {
         p.extend_from_slice(&self.saved_clocks.realtime_ns.to_le_bytes());
         p.extend_from_slice(&self.saved_clocks.boottime_ns.to_le_bytes());
 
-        // Optional parent_manifest & memory_tree_root as u32 ref_index (NO_REF when None).
-        let parent_ref = refs.intern_opt(self.parent_manifest)?;
+        // Parent provenance is encoded strictly inline (NEVER in `envelope.refs`) so GC
+        // never pins ancestor manifests/blobs when a parent snapshot is dropped (Issue #100).
+        match self.parent_manifest {
+            Some(pid) => {
+                p.push(1u8);
+                p.extend_from_slice(&pid.to_bytes());
+            }
+            None => {
+                p.push(0u8);
+                p.extend_from_slice(&[0u8; BlobId::WIRE_LEN]);
+            }
+        }
         let mem_tree_ref = refs.intern_opt(self.memory_tree_root)?;
-        p.extend_from_slice(&parent_ref.to_le_bytes());
         p.extend_from_slice(&mem_tree_ref.to_le_bytes());
 
         // Table entries
@@ -444,6 +489,14 @@ impl SnapshotManifest {
             }
         }
 
+        // Captured live task states (present when MANIFEST_FLAG_HAS_LIVE_TASKS is set)
+        if !self.live_tasks.is_empty() {
+            write_len_u32(&mut p, self.live_tasks.len(), "live_tasks")?;
+            for task in &self.live_tasks {
+                encode_captured_task_state(&mut p, task);
+            }
+        }
+
         Ok(IndexEnvelope::new(IndexKind::Manifest, refs.into_vec(), p))
     }
 
@@ -469,9 +522,9 @@ impl SnapshotManifest {
             )));
         }
         let flags = r.read_u16()?;
-        if flags != 0 {
+        if (flags & !MANIFEST_KNOWN_FLAGS) != 0 {
             return Err(SnapshotError::InvalidManifest(format!(
-                "non-zero SnapshotManifest reserved flags {flags:#x}"
+                "unknown SnapshotManifest flags {flags:#x}"
             )));
         }
         let schema_epoch = r.read_u32()?;
@@ -516,7 +569,20 @@ impl SnapshotManifest {
             boottime_ns: r.read_u64()?,
         };
 
-        let parent_manifest = resolve_opt_ref(&env.refs, r.read_u32()?, "parent_manifest")?;
+        let parent_manifest = if (flags & MANIFEST_FLAG_INLINE_PARENT) != 0 {
+            let has_parent = read_bool(&mut r, "has_parent_manifest")?;
+            let raw: [u8; BlobId::WIRE_LEN] = r
+                .read_bytes(BlobId::WIRE_LEN)?
+                .try_into()
+                .expect("BlobId::WIRE_LEN bytes");
+            if has_parent {
+                Some(BlobId::from_bytes(raw))
+            } else {
+                None
+            }
+        } else {
+            resolve_opt_ref(&env.refs, r.read_u32()?, "parent_manifest")?
+        };
         let memory_tree_root = resolve_opt_ref(&env.refs, r.read_u32()?, "memory_tree_root")?;
 
         let table_count = r.read_u32()? as usize;
@@ -624,6 +690,17 @@ impl SnapshotManifest {
             None
         };
 
+        let live_tasks = if (flags & MANIFEST_FLAG_HAS_LIVE_TASKS) != 0 {
+            let count = r.read_u32()? as usize;
+            let mut tasks = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                tasks.push(decode_captured_task_state(&mut r)?);
+            }
+            tasks
+        } else {
+            Vec::new()
+        };
+
         if r.remaining() != 0 {
             return Err(SnapshotError::InvalidManifest(format!(
                 "SnapshotManifest has {} trailing bytes",
@@ -651,6 +728,7 @@ impl SnapshotManifest {
             fs_roots,
             gpu_meta,
             transient_secrets,
+            live_tasks,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -1073,4 +1151,141 @@ fn read_bool(r: &mut PayloadReader<'_>, field: &'static str) -> Result<bool, Sna
             "invalid bool byte {other} for {field}"
         ))),
     }
+}
+
+fn encode_captured_task_state(out: &mut Vec<u8>, task: &CapturedTaskState) {
+    out.extend_from_slice(&task.tid.to_le_bytes());
+    out.extend_from_slice(&task.tgid.to_le_bytes());
+    out.extend_from_slice(&task.address_space_object_id.to_le_bytes());
+
+    for &x in &task.general_regs.x {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.extend_from_slice(&task.general_regs.sp.to_le_bytes());
+    out.extend_from_slice(&task.general_regs.pc.to_le_bytes());
+    out.extend_from_slice(&task.general_regs.pstate.to_le_bytes());
+    out.extend_from_slice(&task.general_regs.tpidr_el0.to_le_bytes());
+    out.extend_from_slice(&task.general_regs.orig_x0.to_le_bytes());
+
+    for pair in &task.fp_state.vregs {
+        out.extend_from_slice(&pair[0].to_le_bytes());
+        out.extend_from_slice(&pair[1].to_le_bytes());
+    }
+    out.extend_from_slice(&task.fp_state.fpsr.to_le_bytes());
+    out.extend_from_slice(&task.fp_state.fpcr.to_le_bytes());
+    out.extend_from_slice(&task.fp_state.reserved[0].to_le_bytes());
+    out.extend_from_slice(&task.fp_state.reserved[1].to_le_bytes());
+
+    let rec = &task.restart_record;
+    out.extend_from_slice(&rec.pinned_fd0.index.to_le_bytes());
+    out.extend_from_slice(&rec.pinned_fd0.generation.to_le_bytes());
+    out.extend_from_slice(&rec.pinned_fd1.index.to_le_bytes());
+    out.extend_from_slice(&rec.pinned_fd1.generation.to_le_bytes());
+    out.extend_from_slice(&rec.pinned_wait_queue.index.to_le_bytes());
+    out.extend_from_slice(&rec.pinned_wait_queue.generation.to_le_bytes());
+    out.extend_from_slice(&rec.pinned_aux.to_le_bytes());
+    out.extend_from_slice(&rec.bytes_transferred.to_le_bytes());
+    out.extend_from_slice(&rec.deadline_nanos.to_le_bytes());
+    out.extend_from_slice(&rec.syscall_nr.to_le_bytes());
+    out.extend_from_slice(&rec.saved_sigmask.to_le_bytes());
+    for &arg in &rec.args {
+        out.extend_from_slice(&arg.to_le_bytes());
+    }
+    out.extend_from_slice(&rec.clock_id.to_le_bytes());
+    out.extend_from_slice(&rec.flags.to_le_bytes());
+    out.extend_from_slice(&rec.restart_kind.to_le_bytes());
+    out.extend_from_slice(&rec.phase.to_le_bytes());
+
+    let st = &task.private_state;
+    out.extend_from_slice(&st.clear_child_tid.to_le_bytes());
+    out.extend_from_slice(&st.set_child_tid.to_le_bytes());
+    out.extend_from_slice(&st.robust_list_head.to_le_bytes());
+    out.extend_from_slice(&st.robust_list_len.to_le_bytes());
+    out.extend_from_slice(&st.sigaltstack_sp.to_le_bytes());
+    out.extend_from_slice(&st.sigaltstack_size.to_le_bytes());
+    out.extend_from_slice(&st.blocked_mask.to_le_bytes());
+    out.extend_from_slice(&st.saved_sigmask.to_le_bytes());
+    out.extend_from_slice(&st.sigaltstack_flags.to_le_bytes());
+    out.extend_from_slice(&st.has_saved_sigmask.to_le_bytes());
+}
+
+fn decode_captured_task_state(r: &mut PayloadReader<'_>) -> Result<CapturedTaskState, SnapshotError> {
+    let tid = r.read_u32()?;
+    let tgid = r.read_u32()?;
+    let address_space_object_id = r.read_u64()?;
+
+    let mut x = [0u64; 31];
+    for slot in &mut x {
+        *slot = r.read_u64()?;
+    }
+    let general_regs = TaskGeneralRegs {
+        x,
+        sp: r.read_u64()?,
+        pc: r.read_u64()?,
+        pstate: r.read_u64()?,
+        tpidr_el0: r.read_u64()?,
+        orig_x0: r.read_u64()?,
+    };
+
+    let mut vregs = [[0u64; 2]; 32];
+    for pair in &mut vregs {
+        pair[0] = r.read_u64()?;
+        pair[1] = r.read_u64()?;
+    }
+    let fp_state = TaskFpState {
+        vregs,
+        fpsr: r.read_u32()?,
+        fpcr: r.read_u32()?,
+        reserved: [r.read_u32()?, r.read_u32()?],
+    };
+
+    let pinned_fd0 = Handle::from_raw_parts(r.read_u32()?, r.read_u32()?);
+    let pinned_fd1 = Handle::from_raw_parts(r.read_u32()?, r.read_u32()?);
+    let pinned_wait_queue = Handle::from_raw_parts(r.read_u32()?, r.read_u32()?);
+    let pinned_aux = r.read_u64()?;
+    let bytes_transferred = r.read_u64()?;
+    let deadline_nanos = r.read_u64()?;
+    let syscall_nr = r.read_u64()?;
+    let saved_sigmask = r.read_u64()?;
+    let mut args = [0u64; 6];
+    for a in &mut args {
+        *a = r.read_u64()?;
+    }
+    let restart_record = RestartRecord {
+        pinned_fd0,
+        pinned_fd1,
+        pinned_wait_queue,
+        pinned_aux,
+        bytes_transferred,
+        deadline_nanos,
+        syscall_nr,
+        saved_sigmask,
+        args,
+        clock_id: r.read_u32()?,
+        flags: r.read_u32()?,
+        restart_kind: r.read_u32()?,
+        phase: r.read_u32()?,
+    };
+
+    let mut private_state = TaskPrivateState::initial();
+    private_state.clear_child_tid = r.read_u64()?;
+    private_state.set_child_tid = r.read_u64()?;
+    private_state.robust_list_head = r.read_u64()?;
+    private_state.robust_list_len = r.read_u64()?;
+    private_state.sigaltstack_sp = r.read_u64()?;
+    private_state.sigaltstack_size = r.read_u64()?;
+    private_state.blocked_mask = r.read_u64()?;
+    private_state.saved_sigmask = r.read_u64()?;
+    private_state.sigaltstack_flags = r.read_u32()?;
+    private_state.has_saved_sigmask = r.read_u32()?;
+
+    Ok(CapturedTaskState {
+        tid,
+        tgid,
+        address_space_object_id,
+        general_regs,
+        fp_state,
+        restart_record,
+        private_state,
+    })
 }

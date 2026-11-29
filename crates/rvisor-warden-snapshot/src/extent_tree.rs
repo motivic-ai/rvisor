@@ -23,8 +23,9 @@ use rvisor_kernel_frames::PAGE_SIZE;
 
 use crate::error::SnapshotError;
 
-/// Binary magic header for an [`ExtentTreeNode`] payload (`"RVET"`).
-pub const EXTENT_TREE_MAGIC: [u8; 4] = *b"RVET";
+/// Binary magic header for a multi-object warden [`ExtentTreeNode`] payload (`"RVWT"`),
+/// distinct from `rvisor_blob::EXTENT_TREE_MAGIC` (`"RVET"`).
+pub const EXTENT_TREE_MAGIC: [u8; 4] = *b"RVWT";
 
 /// Current wire version for [`ExtentTreeNode`] payloads.
 pub const EXTENT_TREE_VERSION: u16 = 1;

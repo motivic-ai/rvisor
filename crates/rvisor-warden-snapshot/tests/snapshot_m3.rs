@@ -506,6 +506,7 @@ fn snapshot_parts_validation_and_manifest_roundtrip() {
         }],
         gpu_meta: None,
         transient_secrets: None,
+        live_tasks: Vec::new(),
     };
     let (id, _) = fs_only_manifest.commit(&store).unwrap();
     let loaded = SnapshotManifest::load(&store, &id).unwrap();

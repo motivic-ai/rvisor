@@ -541,6 +541,10 @@ pub struct RestoreResult {
     pub restored_tables: Vec<(String, TableSnapshotInfo)>,
     pub restored_spaces: Vec<(u64, Handle<AddressSpace>)>,
     pub restored_files: Vec<(u64, Handle<FileContent>)>,
+    /// Internal lazy-backing [`FileContent`] handles attached to restored anonymous/ELF/brk VMAs.
+    /// Callers MUST destroy these via `mm.destroy_file_content(thread, fc)` after
+    /// `mm.destroy_address_space(thread, as_handle)` so `ExtentPool::live_frames()` returns `0`.
+    pub lazy_backing_files: Vec<Handle<FileContent>>,
     pub extent_tree: Option<Arc<ExtentTreeReader>>,
     pub warm_cache: Option<Arc<WarmPageCache>>,
     pub preload_report: PreloadReport,
@@ -636,6 +640,7 @@ impl SnapshotEngine {
 
         let mut restored_spaces = Vec::new();
         let mut restored_files = Vec::new();
+        let mut lazy_backing_files = Vec::new();
         let mut backings = Vec::new();
         let mut extent_tree: Option<Arc<ExtentTreeReader>> = None;
         let mut warm_cache: Option<Arc<WarmPageCache>> = None;
@@ -691,6 +696,9 @@ impl SnapshotEngine {
                     let as_handle = mm.create_address_space(thread)?;
                     if space_desc.brk_start != 0 {
                         let _ = mm.init_brk(as_handle, space_desc.brk_start);
+                        if space_desc.brk_current > space_desc.brk_start {
+                            let _ = mm.brk(thread, as_handle, space_desc.brk_current);
+                        }
                     }
                     let mut space_has_lazy = false;
                     for vma in &space_desc.vmas {
@@ -744,6 +752,7 @@ impl SnapshotEngine {
                         mm.mmap_file(
                             thread, as_handle, vma.start, vma.len, prot, abi_flags, lazy_fc, 0,
                         )?;
+                        lazy_backing_files.push(lazy_fc);
                         backings.push(backing);
                         space_has_lazy = true;
                     }
@@ -883,6 +892,7 @@ impl SnapshotEngine {
             restored_tables,
             restored_spaces,
             restored_files,
+            lazy_backing_files,
             extent_tree,
             warm_cache,
             preload_report,
