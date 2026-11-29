@@ -1884,3 +1884,194 @@ fn audit_medium_and_minor_regressions_atomic_copyout_sigaction_ss_onstack_and_ex
         env2.teardown();
     }
 }
+
+#[test]
+fn audit_fp_lazy_sync_signal_delivery_stw_park_and_faulting_sigreturn() {
+    use rvisor_kernel_arch::arm64::FpState;
+
+    let mut env = TestKernelEnv::new_stub();
+    let stack_top = env
+        .mm
+        .map_stack(
+            &env.thread,
+            env.as_handle,
+            ARM64_LAYOUT.default_stack_top,
+            16 * PAGE_U64,
+        )
+        .unwrap()
+        .end()
+        .unwrap();
+    let alt_base = env
+        .mm
+        .mmap_anonymous_abi(
+            &env.thread,
+            env.as_handle,
+            0,
+            4 * PAGE_U64,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    let handler_va = 0x5500_0000u64;
+    let segv_handler_va = 0x5500_1000u64;
+    let main_pc = 0x4400_0000u64;
+
+    // Install caught SIGUSR1 and caught SA_ONSTACK SIGSEGV handlers.
+    env.tasks
+        .sigaction(
+            env.thread_group,
+            SIGUSR1,
+            Some(KernelSigAction {
+                handler: handler_va,
+                flags: 0,
+                restorer: 0,
+                mask: SigSet::EMPTY,
+            }),
+            &env.thread,
+        )
+        .unwrap();
+    env.tasks
+        .sigaction(
+            env.thread_group,
+            SIGSEGV,
+            Some(KernelSigAction {
+                handler: segv_handler_va,
+                flags: SA_ONSTACK,
+                restorer: 0,
+                mask: SigSet::EMPTY,
+            }),
+            &env.thread,
+        )
+        .unwrap();
+    env.tasks
+        .sigaltstack(
+            env.owner.as_mut().unwrap(),
+            Some(SignalStack {
+                sp: alt_base,
+                flags: 0,
+                _pad: 0,
+                size: 4 * PAGE_U64,
+            }),
+            stack_top - 64,
+        )
+        .unwrap();
+
+    // Start guest with default/zeroed TaskFpState in the table.
+    let mut init_regs = Regs::default();
+    init_regs.pt.pc = main_pc;
+    init_regs.pt.sp = stack_top - 64;
+    init_regs.pt.x[0] = 0xCAFE_BABE;
+    env.tasks
+        .store_regs(env.owner.as_mut().unwrap(), init_regs, FpState::default());
+
+    let pspace = env.mm.platform_space(env.as_handle).unwrap();
+    let vcpu = env
+        .platform
+        .new_vcpu(&VcpuConfig {
+            id: common::next_vcpu_id(),
+            cpu_features: Default::default(),
+        })
+        .unwrap();
+
+    // Build two distinct live FP states to mutate directly on the vCPU (bypassing TaskFpState).
+    let mut live_fp_1 = FpState::default();
+    live_fp_1.vregs[0] = [0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00];
+    live_fp_1.vregs[31] = [0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF];
+    live_fp_1.fpsr = 0x15;
+    live_fp_1.fpcr = 0x0300_0000;
+
+    let mut live_fp_2 = FpState::default();
+    live_fp_2.vregs[3] = [0xA5A5_5A5A_F0F0_0F0F, 0x1357_2468_ACE0_BDF1];
+    live_fp_2.fpsr = 0x07;
+
+    let live_fp_1_bytes = live_fp_1.to_le_bytes();
+    let live_fp_2_bytes = live_fp_2.to_le_bytes();
+
+    let tasks_s1 = Arc::clone(&env.tasks);
+    let tg = env.thread_group;
+    let domain_s1 = Arc::clone(&env.quiescence);
+    let plat_s1 = Arc::clone(&env.platform);
+    // Step 1: guest mutates live vCPU FP to `live_fp_1`, then receives SIGUSR1.
+    env.platform.push_step(vcpu, move |_, regs| {
+        assert_eq!(regs.pt.pc, main_pc);
+        plat_s1.set_fp_state(vcpu, &live_fp_1_bytes).unwrap();
+        let reg = domain_s1.register();
+        tasks_s1
+            .queue_group_signal(tg, SIGUSR1, SigInfo::default(), &reg)
+            .unwrap();
+        Exit::Kicked
+    });
+
+    // Step 2: inside SIGUSR1 handler -> vCPU FP must be clean default; return via rt_sigreturn!
+    let plat_s2 = Arc::clone(&env.platform);
+    env.platform.push_step(vcpu, move |_, regs| {
+        assert_eq!(regs.pt.pc, handler_va);
+        assert_eq!(
+            plat_s2.read_fp_state(vcpu),
+            FpState::default(),
+            "signal handler must enter with clean default FP state"
+        );
+        regs.pt.x[8] = syscall::SYS_RT_SIGRETURN;
+        Exit::Syscall
+    });
+
+    // Step 3: back in main_pc -> live vCPU FP must equal `live_fp_1`! Now mutate live vCPU FP
+    // to `live_fp_2` and trigger a FAULTING rt_sigreturn (misaligned SP) -> live vCPU FP must
+    // NOT be clobbered with stale `live_fp_1`, so the SA_ONSTACK SIGSEGV handler's sigframe
+    // captures `live_fp_2`!
+    let plat_s3 = Arc::clone(&env.platform);
+    env.platform.push_step(vcpu, move |_, regs| {
+        assert_eq!(regs.pt.pc, main_pc);
+        assert_eq!(regs.pt.x[0], 0xCAFE_BABE);
+        assert_eq!(
+            plat_s3.read_fp_state(vcpu),
+            live_fp_1,
+            "rt_sigreturn must restore live_fp_1 captured lazily via Platform::get_fp_state"
+        );
+        plat_s3.set_fp_state(vcpu, &live_fp_2_bytes).unwrap();
+        regs.pt.sp = stack_top - 63; // misaligned SP -> rt_sigreturn faults with SIGSEGV!
+        regs.pt.x[8] = syscall::SYS_RT_SIGRETURN;
+        Exit::Syscall
+    });
+
+    // Step 4: inside SA_ONSTACK SIGSEGV handler -> parse its rt_sigframe and verify `live_fp_2`
+    // was preserved (NOT clobbered back to `live_fp_1` by the failed rt_sigreturn!).
+    let captured_segv_sp = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let cap_sp = Arc::clone(&captured_segv_sp);
+    env.platform.push_step(vcpu, move |_, regs| {
+        assert_eq!(regs.pt.pc, segv_handler_va);
+        cap_sp.store(regs.pt.sp, Ordering::Release);
+        regs.pt.x[0] = 0;
+        regs.pt.x[8] = syscall::SYS_EXIT_GROUP;
+        Exit::Syscall
+    });
+
+    let owner = env.owner.take().unwrap();
+    let out = run_task_loop(
+        env.platform.as_ref(),
+        &env.mm,
+        &env.tasks,
+        vcpu,
+        pspace,
+        owner,
+        env.thread_group,
+        env.as_handle,
+        &mut env.thread,
+    )
+    .expect("run_task_loop");
+    env.owner = Some(out.owner);
+    assert_eq!(out.exit, TaskExit::GroupExited(0));
+
+    let segv_frame_sp = captured_segv_sp.load(Ordering::Acquire);
+    assert!(segv_frame_sp >= alt_base && segv_frame_sp < alt_base + 4 * PAGE_U64);
+    let mut frame_bytes = [0u8; RT_SIGFRAME_SIZE];
+    env.mm
+        .copy_in(env.as_handle, segv_frame_sp, &mut frame_bytes)
+        .unwrap();
+    let parsed = parse_rt_sigframe_at(segv_frame_sp, &frame_bytes, 0).unwrap();
+    assert_eq!(
+        parsed.fp, live_fp_2,
+        "faulting rt_sigreturn must NOT clobber live vCPU FP state before SIGSEGV delivery"
+    );
+    env.teardown();
+}

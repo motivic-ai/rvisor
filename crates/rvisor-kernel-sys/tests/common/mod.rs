@@ -1267,6 +1267,7 @@ impl<P: Platform> TestKernelEnv<P> {
             deferred: &mut self.deferred,
             syscall_nr: 0,
             orig_arg0: 0,
+            fp_restored: false,
         }
     }
 

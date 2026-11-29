@@ -214,6 +214,8 @@ pub struct SyscallCtx<'a> {
     pub syscall_nr: u64,
     /// Original first argument register (`orig_x0`) saved at syscall entry for restart.
     pub orig_arg0: u64,
+    /// Set by `handle_rt_sigreturn` only when FP/SIMD state was actually restored into `TaskFpState`.
+    pub fp_restored: bool,
 }
 
 impl SyscallCtx<'_> {

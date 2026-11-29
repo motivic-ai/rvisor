@@ -360,14 +360,18 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
 
     loop {
         // 1. Safe point: park for stop-the-world or per-task stop if requested.
+        //    Keep `park_if_stop_requested` INSIDE the request check so a stop
+        //    request racing after the check cannot park without first capturing
+        //    live vCPU FP state via `sync_fp_from_platform` (and subsequently
+        //    clobbering vCPU FP with stale `TaskFpState` on unpark).
         if thread.domain().is_park_requested() || tasks.is_task_stop_requested(owner.handle()) {
             sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
-        }
-        let (returned_owner, parked) = tasks.park_if_stop_requested(owner, thread);
-        owner = returned_owner;
-        if parked {
-            stats.stop_parks += 1;
-            sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+            let (returned_owner, parked) = tasks.park_if_stop_requested(owner, thread);
+            owner = returned_owner;
+            if parked {
+                stats.stop_parks += 1;
+                sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+            }
         }
 
         // 2. Check if another thread or fatal signal initiated thread-group exit.
@@ -402,52 +406,56 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
         if !defer_signals_for_stw_restart {
             if tasks.has_deliverable_signal(&owner, thread) {
                 sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
-            }
-            match deliver_pending_signals(
-                mm,
-                tasks,
-                &mut owner,
-                thread_group,
-                address_space,
-                thread,
-                None,
-            ) {
-                SignalDeliveryResult::None => {}
-                SignalDeliveryResult::DeliveredHandler { signo, layout } => {
-                    stats.signals_delivered += 1;
-                    // Signal handler enters with clean default FP/SIMD state.
-                    sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
-                    let (handler_regs, _) = tasks.load_regs(&owner);
-                    hooks.on_signal_delivered(signo, &layout, &handler_regs);
-                }
-                SignalDeliveryResult::Terminated { signo, core_dump } => {
-                    drain_task_deferred_with_hooks(tasks, &mut owner, thread, hooks, &mut stats);
-                    return Ok(RunLoopOutcome {
-                        exit: TaskExit::Signaled { signo, core_dump },
-                        owner,
-                        stats,
-                    });
-                }
-                SignalDeliveryResult::Stopped { .. } => {
-                    let (returned_owner, maybe_exit) = wait_while_stopped(
-                        platform,
-                        vcpu,
-                        tasks,
-                        owner,
-                        thread_group,
-                        thread,
-                        &mut stats,
-                    )?;
-                    owner = returned_owner;
-                    if let Some(exit) = maybe_exit {
+                match deliver_pending_signals(
+                    mm,
+                    tasks,
+                    &mut owner,
+                    thread_group,
+                    address_space,
+                    thread,
+                    None,
+                ) {
+                    SignalDeliveryResult::None => {}
+                    SignalDeliveryResult::DeliveredHandler { signo, layout } => {
+                        stats.signals_delivered += 1;
+                        // Signal handler enters with clean default FP/SIMD state.
+                        sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+                        let (handler_regs, _) = tasks.load_regs(&owner);
+                        hooks.on_signal_delivered(signo, &layout, &handler_regs);
+                    }
+                    SignalDeliveryResult::Terminated { signo, core_dump } => {
                         drain_task_deferred_with_hooks(
                             tasks, &mut owner, thread, hooks, &mut stats,
                         );
-                        thread.quiesce();
-                        return Ok(RunLoopOutcome { exit, owner, stats });
+                        return Ok(RunLoopOutcome {
+                            exit: TaskExit::Signaled { signo, core_dump },
+                            owner,
+                            stats,
+                        });
                     }
-                    continue;
+                    SignalDeliveryResult::Stopped { .. } => {
+                        let (returned_owner, maybe_exit) = wait_while_stopped(
+                            platform,
+                            vcpu,
+                            tasks,
+                            owner,
+                            thread_group,
+                            thread,
+                            &mut stats,
+                        )?;
+                        owner = returned_owner;
+                        if let Some(exit) = maybe_exit {
+                            drain_task_deferred_with_hooks(
+                                tasks, &mut owner, thread, hooks, &mut stats,
+                            );
+                            thread.quiesce();
+                            return Ok(RunLoopOutcome { exit, owner, stats });
+                        }
+                        continue;
+                    }
                 }
+            } else if tasks.private_state(&owner).has_saved_sigmask != 0 {
+                let _ = tasks.restore_saved_sigmask(&mut owner);
             }
         }
 
@@ -494,7 +502,7 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
                     DeferredList::new(),
                 );
 
-                let outcome = {
+                let (outcome, fp_restored) = {
                     let mut ctx = SyscallCtx {
                         mm,
                         tasks,
@@ -505,11 +513,13 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
                         deferred: &mut deferred,
                         syscall_nr: nr,
                         orig_arg0,
+                        fp_restored: false,
                     };
-                    match guest_arch {
+                    let outcome = match guest_arch {
                         ArchKind::Arm64 => dispatch_syscall_arm64(nr as usize, &mut ctx, &args),
                         ArchKind::X86_64 => dispatch_syscall_x86_64(nr as usize, &mut ctx, &args),
-                    }
+                    };
+                    (outcome, ctx.fp_restored)
                 };
 
                 hooks.on_syscall_exit(nr, outcome);
@@ -534,10 +544,14 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
                         tasks.general_regs_mut(&mut owner).x[0] = errno.to_syscall_ret();
                     }
                     SyscallOutcome::NoWriteReturn => {
-                        // Intentionally preserve restored `x0` (`rt_sigreturn`), keep any
-                        // outer interrupted syscall's `RestartRecord` intact, and push the
-                        // restored FP/SIMD state back onto the live vCPU.
-                        sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+                        // Intentionally preserve restored `x0` (`rt_sigreturn`) and keep any
+                        // outer interrupted syscall's `RestartRecord` intact. Only push
+                        // `TaskFpState` onto the live vCPU when `rt_sigreturn` actually
+                        // parsed and restored FP state (a faulting `rt_sigreturn` leaves live
+                        // vCPU FP untouched for any `SA_ONSTACK` `SIGSEGV` handler!).
+                        if fp_restored {
+                            sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+                        }
                     }
                     SyscallOutcome::ExitTask(code) => {
                         let _ = sync_fp_from_platform(platform, vcpu, tasks, &mut owner);
@@ -568,9 +582,10 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
                         }
                     }
                     SyscallOutcome::Restart(kind) => {
-                        if tasks.has_deliverable_signal(&owner, thread) {
-                            sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
-                        }
+                        // Slow interrupted-blocking-syscall path: always capture live vCPU
+                        // FP/SIMD state before `deliver_pending_signals` so a concurrently
+                        // arriving signal never builds a sigframe from stale `TaskFpState`.
+                        sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
                         match deliver_pending_signals(
                             mm,
                             tasks,
@@ -823,16 +838,18 @@ fn wait_while_stopped(
 
     loop {
         // 1. Restore real blocked mask before parking at STW safe point so
-        //    snapshots / claims observe the guest's true signal mask.
+        //    snapshots / claims observe the guest's true signal mask, and keep
+        //    `park_if_stop_requested` inside the request check so live vCPU FP
+        //    is always captured before parking.
         tasks.set_blocked_mask(&mut owner, saved_blocked);
         if thread.domain().is_park_requested() || tasks.is_task_stop_requested(owner.handle()) {
             sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
-        }
-        let (returned_owner, parked) = tasks.park_if_stop_requested(owner, thread);
-        owner = returned_owner;
-        if parked {
-            stats.stop_parks += 1;
-            sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+            let (returned_owner, parked) = tasks.park_if_stop_requested(owner, thread);
+            owner = returned_owner;
+            if parked {
+                stats.stop_parks += 1;
+                sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+            }
         }
 
         // 2. Leave stopped state immediately on thread-group exit.

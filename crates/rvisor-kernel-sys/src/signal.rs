@@ -408,6 +408,7 @@ pub fn handle_rt_sigreturn(ctx: &mut SyscallCtx<'_>) -> SyscallOutcome {
     };
 
     ctx.tasks.store_regs(ctx.owner, restored.regs, restored.fp);
+    ctx.fp_restored = true;
     ctx.tasks.set_blocked_mask(ctx.owner, restored.sigmask);
 
     // Best-effort altstack restoration (masking runtime-only SS_ONSTACK flag).
