@@ -18,6 +18,7 @@ pub mod abi;
 pub mod broker_transport;
 pub mod chardev;
 pub mod dxg;
+pub mod inventory;
 pub mod nvidia;
 pub mod object_tree;
 pub mod passthrough;

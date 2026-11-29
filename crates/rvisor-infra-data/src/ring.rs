@@ -11,8 +11,8 @@ use rvisor_blob::BlobId;
 use crate::catalog::{BlobSpiller, StoredValue};
 use crate::error::DataError;
 use crate::proto::{
-    BinWriter, MAX_DATA_FRAME_LEN, RingAppendResp, RingFetchItem, RingFetchResp, RingSeekResp,
-    RingStatsResp,
+    BinReader, BinWriter, MAX_DATA_FRAME_LEN, RingAppendResp, RingFetchItem, RingFetchResp,
+    RingSeekResp, RingStatsResp,
 };
 use crate::util::FastBuildHasher;
 
@@ -455,5 +455,67 @@ impl RingObject {
             total_bytes: g.total_bytes,
             capacity: g.capacity as u64,
         }
+    }
+
+    /// Encode canonical self-contained binary state for Raft snapshotting.
+    pub fn encode_snapshot(
+        &self,
+        spiller: &BlobSpiller,
+        w: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        w.write_u64(g.earliest_seq);
+        w.write_u64(g.tail_seq);
+        w.write_u32(g.entries.len() as u32);
+        for entry in &g.entries {
+            w.write_u64(entry.seq);
+            spiller.encode_wal_value(&entry.payload, true, w)?;
+        }
+        let mut cursors: Vec<(&str, u64)> =
+            g.cursors.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        cursors.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        w.write_u32(cursors.len() as u32);
+        for (reader_id, seq) in cursors {
+            w.write_str(reader_id);
+            w.write_u64(seq);
+        }
+        Ok(())
+    }
+
+    /// Restore ring state from a snapshot produced by [`Self::encode_snapshot`].
+    pub fn restore_snapshot(
+        &self,
+        spiller: &BlobSpiller,
+        r: &mut BinReader<'_>,
+    ) -> Result<(), DataError> {
+        let earliest_seq = r.read_u64()?;
+        let tail_seq = r.read_u64()?;
+        let entry_count = r.read_checked_count(13)?;
+        let mut entries = VecDeque::with_capacity(entry_count);
+        let mut total_bytes = 0u64;
+        for _ in 0..entry_count {
+            let seq = r.read_u64()?;
+            let payload = spiller.decode_wal_value(r)?;
+            total_bytes = total_bytes.saturating_add(payload.byte_len() as u64);
+            entries.push_back(RingEntry { seq, payload });
+        }
+        let cursor_count = r.read_checked_count(12)?;
+        let mut cursors = HashMap::with_capacity_and_hasher(cursor_count, FastBuildHasher::new());
+        for _ in 0..cursor_count {
+            let reader_id = r.read_string()?;
+            let seq = r.read_u64()?;
+            cursors.insert(reader_id, seq);
+        }
+
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.earliest_seq = earliest_seq;
+        g.tail_seq = tail_seq;
+        g.total_bytes = total_bytes;
+        g.entries = entries;
+        g.cursors = cursors;
+        if g.waiters > 0 {
+            self.cv.notify_all();
+        }
+        Ok(())
     }
 }

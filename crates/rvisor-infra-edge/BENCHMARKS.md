@@ -984,7 +984,860 @@ veth_2netns: active (veth0 10.200.0.1:46293 <-> veth1 10.200.0.2, mtu 1500, unpr
 | *Comparator: `runsc --platform=systrap --network=sandbox` (`veth mtu 1500`)* | **268.14 us** | vs L1: `-200.23 us` / vs L4: `+13.44 us` | **3125.9 Mbps** | L1/runsc: `1.47x` / L4/runsc: `0.13x` |
 ```
 
+### 6.1 Step 5 Re-measure: `WardenShmNicPump` Inline TX + Explicit RX Wake (Before vs After)
+
+Layer 2 after the pump change described in `crates/rvisor-worker-switch/BENCHMARKS.md`
+(`## Layer 2 Wakeup Strategy`): TX frames are pushed on the thread that queued them instead of via
+two condvar hops to TX threads, and the TX thread wakes only for timers/backpressure.
+
+- **Before**: `guest_tcp_3col` built with `crates/rvisor-worker-switch` at `origin/main`
+  `9eb231a`. **After**: the same bench at `8e5867e` (pump code identical to the PR head apart from
+  doc comments). Only the switch crate differs between the two binaries.
+- **Command**: `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` at each tree; for the
+  back-to-back pairs both bench executables were built once (`--no-run`) and then run alternately,
+  `before, after, before, after, ...`, 5 pairs, each run `3` interleaved trials (`timeout 900`).
+- **Toolchain / profile / machine**: as section 6 (`rustc 1.100.0`, `bench` profile, AMD Ryzen 9
+  9950X3D 16C/32T, 78 GiB, WSL2 `6.18.58.1`, nested `/dev/kvm`), `runsc release-20261123.2`.
+- **Host load**: shared with other agents; 1-minute load average `14-20` across these 10 runs
+  (recorded per run in the raw output). Layer 1 itself read `~112 us` p50 here versus `67.91 us` in
+  section 6, so absolute numbers are not comparable with section 6; compare before vs after only.
+- **Discarded batches**: three earlier batches of pairs (14 pairs) ran at load `25-77` with the
+  host disk full; Layer 1 medians alone swung `96-387 us` between them and 5 runs aborted
+  (`runsc` exit `128`, guest `rustc` compile timeout, native connect failure), so they decide
+  nothing and are not reported as results.
+
+#### Workload 2, 5 back-to-back pairs (15 trials per side, median `[min–max]` over trials)
+
+| Row | p50 before | p50 after | p99 before | p99 after | 2 MiB Mbps before | 2 MiB Mbps after |
+|---|---:|---:|---:|---:|---:|---:|
+| native Linux (`veth mtu 1500`) | **76.40** `[18.48–106.95]` | **77.57** `[17.31–101.09]` | **127.07** `[40.96–183.74]` | **120.57** `[46.05–171.07]` | **10044.5** `[5890.4–14658.0]` | **9456.2** `[2065.2–15121.2]` |
+| runsc (`--platform=systrap --network=sandbox`) | **305.70** `[291.61–449.12]` | **303.35** `[237.31–409.31]` | **456.84** `[418.88–4623.73]` | **481.38** `[418.45–2255.33]` | **1948.4** `[726.9–3825.7]` | **1981.6** `[550.6–4215.6]` |
+| rvisor L1 (`SeccompTrapPlatform`) | **112.03** `[35.68–147.42]` | **112.90** `[31.58–486.52]` | **172.86** `[151.99–562.14]` | **206.09** `[157.58–4140.56]` | **4468.0** `[1432.1–5556.0]` | **3335.0** `[366.0–5552.5]` |
+| **rvisor L2** (`+ WardenShmNicPump + Switch local`) | **234.83** `[219.59–307.49]` | **172.26** `[115.22–459.56]` | **315.37** `[297.20–3646.73]` | **267.41** `[223.67–3662.58]` | **1995.0** `[1252.2–2794.2]` | **3267.0** `[333.6–4973.8]` |
+| rvisor L3 (`+ NAT + RVTN plain UDP + Edge`) | **304.36** `[287.61–451.85]` | **281.57** `[257.89–522.40]` | **410.60** `[380.15–6632.31]` | **387.93** `[344.75–8705.92]` | **1208.7** `[301.4–1477.7]` | **1244.4** `[159.3–1476.7]` |
+| **rvisor L4** (`SeccompTrapPlatform`, full stack) | **314.27** `[292.29–380.82]` | **290.19** `[259.80–664.36]` | **425.71** `[370.47–3547.28]` | **388.20** `[343.44–8134.41]` | **368.7** `[234.2–409.2]` | **366.7** `[61.1–401.0]` |
+| rvisor L1 (`KvmPlatform`) | **106.89** `[76.42–142.63]` | **106.16** `[66.02–142.65]` | **184.65** `[156.92–256.55]` | **188.16** `[134.59–2129.94]` | **3567.8** `[1236.9–4442.9]` | **3500.8** `[1058.8–4324.0]` |
+| rvisor L4 (`KvmPlatform`, full stack) | **300.33** `[214.59–391.50]` | **263.37** `[158.47–362.01]` | **413.50** `[355.74–3948.71]` | **388.47** `[346.06–9787.53]` | **383.6** `[150.4–444.0]` | **371.7** `[98.5–407.4]` |
+
+Per-run L2 p50 medians: before `234.83, 221.03, 221.31, 241.82, 277.56`; after `164.52, 159.07,
+172.26, 420.90, 193.50` us. Pairs 1-3 (L1 `108-119 us` in all trials but one `75.79 us` before) separate cleanly:
+every before trial `219.59-239.90 us`, every after trial `156.74-177.29 us`. Pair 4's after run was hit
+by a host stall (its L1 trial read `486.52 us`) and is the only overlap.
+
+#### What this decides
+
+- **L2 added cost (L2 minus L1, per trial, pairs 1-3): before `102.1-145.0 us` (median `111.4`),
+  after `45.7-68.4 us` (median `50.2`)**, consistent with removing two of the three extra thread
+  wakeups. L2 p50 median `234.83 -> 172.26 us`.
+- **Targets not met on this host state**: L2 `172.26 us` vs `< 150 us`, L4 `290.19 us` vs `< 230 us`.
+  L1 was `~44 us` slower than in section 6, which alone exceeds the L2 target gap; L4 does land under
+  same-run `runsc --network=sandbox` (`303.35 us`). Re-run on a quiet host before calling the targets.
+- Bulk goodput is within spread on every row.
+
+#### Raw Output (Workload 2 per-trial lines of the 10 runs, in execution order)
+
+```text
+# variant=before pair=1 start=2026-11-29T17:12:54Z load=19.90 39.02 42.52
+  trial 1 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   78.29 us p99=  132.43 us avg=   81.42 us | bulk=  8712.4 Mbps (1038.6 MiB/s,    1.93 ms) | mss=65483 retrans=0/-
+  trial 1 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   75.81 us p99=  140.84 us avg=   79.29 us | bulk= 10263.9 Mbps (1223.5 MiB/s,    1.63 ms) | mss= 1448 retrans=0/- veth0_rx=2136296B/380p tx=2134514B/353p
+  trial 1 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  109.04 us p99=  278.70 us avg=  120.59 us | bulk=  1415.5 Mbps ( 168.7 MiB/s,   11.85 ms) | mss=65483 retrans=0/-
+  trial 1 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  298.89 us p99=  446.96 us avg=  306.62 us | bulk=  3825.7 Mbps ( 456.1 MiB/s,    4.39 ms) | mss= 1420 retrans=0/- veth0_rx=2135750B/371p tx=2133788B/342p
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  112.09 us p99=  158.80 us avg=  105.54 us | bulk=  3929.4 Mbps ( 468.4 MiB/s,    4.27 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  223.81 us p99=  305.11 us avg=  226.94 us | bulk=  2477.4 Mbps ( 295.3 MiB/s,    6.77 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  305.98 us p99=  398.35 us avg=  310.46 us | bulk=  1222.1 Mbps ( 145.7 MiB/s,   13.73 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  314.27 us p99=  440.09 us avg=  317.08 us | bulk=   367.3 Mbps (  43.8 MiB/s,   45.67 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  109.26 us p99=  182.29 us avg=  103.45 us | bulk=  3562.3 Mbps ( 424.7 MiB/s,    4.71 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  300.33 us p99=  381.95 us avg=  304.00 us | bulk=   380.3 Mbps (  45.3 MiB/s,   44.12 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   87.83 us p99=  174.46 us avg=   92.16 us | bulk= 12967.3 Mbps (1545.8 MiB/s,    1.29 ms) | mss=65483 retrans=0/-
+  trial 2 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   79.93 us p99=  125.88 us avg=   82.16 us | bulk=  7385.3 Mbps ( 880.4 MiB/s,    2.27 ms) | mss= 1448 retrans=0/- veth0_rx=2136560B/384p tx=2136824B/388p
+  trial 2 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  107.04 us p99=  297.45 us avg=  114.39 us | bulk=  1082.7 Mbps ( 129.1 MiB/s,   15.50 ms) | mss=65483 retrans=0/-
+  trial 2 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  305.70 us p99=  456.84 us avg=  320.81 us | bulk=  1806.0 Mbps ( 215.3 MiB/s,    9.29 ms) | mss= 1420 retrans=0/- veth0_rx=2136824B/388p tx=2136824B/388p
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  117.51 us p99=  185.28 us avg=  108.97 us | bulk=  3858.5 Mbps ( 460.0 MiB/s,    4.35 ms) | mss= 1448 retrans=225/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  234.83 us p99=  313.92 us avg=  237.20 us | bulk=  1859.2 Mbps ( 221.6 MiB/s,    9.02 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  329.31 us p99=  682.04 us avg=  344.70 us | bulk=  1208.7 Mbps ( 144.1 MiB/s,   13.88 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  340.69 us p99=  469.83 us avg=  342.69 us | bulk=   368.7 Mbps (  44.0 MiB/s,   45.51 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  117.09 us p99=  217.85 us avg=  113.64 us | bulk=  2303.2 Mbps ( 274.6 MiB/s,    7.28 ms) | mss= 1448 retrans=31/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  315.36 us p99=  431.72 us avg=  320.02 us | bulk=   388.0 Mbps (  46.3 MiB/s,   43.24 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   76.92 us p99=  164.74 us avg=   82.72 us | bulk= 11855.3 Mbps (1413.3 MiB/s,    1.42 ms) | mss=65483 retrans=0/-
+  trial 3 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   76.06 us p99=  183.74 us avg=   79.85 us | bulk=  9405.6 Mbps (1121.2 MiB/s,    1.78 ms) | mss= 1448 retrans=0/- veth0_rx=2136362B/381p tx=2134184B/348p
+  trial 3 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  115.80 us p99=  293.50 us avg=  129.39 us | bulk=  1053.1 Mbps ( 125.5 MiB/s,   15.93 ms) | mss=65483 retrans=0/-
+  trial 3 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  314.18 us p99=  459.28 us avg=  324.17 us | bulk=  1779.8 Mbps ( 212.2 MiB/s,    9.43 ms) | mss= 1420 retrans=0/- veth0_rx=2136428B/382p tx=2137550B/399p
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  111.78 us p99=  178.67 us avg=  102.02 us | bulk=  4991.3 Mbps ( 595.0 MiB/s,    3.36 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  239.90 us p99=  338.00 us avg=  240.07 us | bulk=  1689.6 Mbps ( 201.4 MiB/s,    9.93 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  321.07 us p99=  461.94 us avg=  325.31 us | bulk=  1152.6 Mbps ( 137.4 MiB/s,   14.56 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  340.90 us p99=  461.01 us avg=  343.63 us | bulk=   356.8 Mbps (  42.5 MiB/s,   47.02 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  117.67 us p99=  212.23 us avg=  111.53 us | bulk=  3289.8 Mbps ( 392.2 MiB/s,    5.10 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  325.42 us p99=  730.34 us avg=  339.88 us | bulk=   379.0 Mbps (  45.2 MiB/s,   44.27 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+# exit=0 end=2026-11-29T17:12:59Z load=18.87 38.49 42.33
+
+# variant=after pair=1 start=2026-11-29T17:12:59Z load=18.87 38.49 42.33
+  trial 1 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   84.89 us p99=  132.66 us avg=   87.85 us | bulk=  8882.0 Mbps (1058.8 MiB/s,    1.89 ms) | mss=65483 retrans=0/-
+  trial 1 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   90.03 us p99=  139.10 us avg=   91.32 us | bulk=  5156.6 Mbps ( 614.7 MiB/s,    3.25 ms) | mss= 1448 retrans=0/- veth0_rx=2136758B/387p tx=2137484B/398p
+  trial 1 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  138.77 us p99=  333.40 us avg=  168.34 us | bulk=   942.8 Mbps ( 112.4 MiB/s,   17.80 ms) | mss=65483 retrans=0/-
+  trial 1 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  319.22 us p99=  464.46 us avg=  332.04 us | bulk=  3137.1 Mbps ( 374.0 MiB/s,    5.35 ms) | mss= 1420 retrans=0/- veth0_rx=2135594B/369p tx=2134910B/359p
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  112.90 us p99=  206.09 us avg=  107.37 us | bulk=  3335.0 Mbps ( 397.6 MiB/s,    5.03 ms) | mss= 1448 retrans=183/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  158.56 us p99=  225.66 us avg=  163.31 us | bulk=  3537.5 Mbps ( 421.7 MiB/s,    4.74 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  263.52 us p99=  344.75 us avg=  264.29 us | bulk=  1280.1 Mbps ( 152.6 MiB/s,   13.11 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  270.27 us p99=  388.20 us avg=  274.07 us | bulk=   393.0 Mbps (  46.9 MiB/s,   42.68 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  108.59 us p99=  160.39 us avg=   99.98 us | bulk=  3391.3 Mbps ( 404.3 MiB/s,    4.95 ms) | mss= 1448 retrans=52/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  266.71 us p99=  382.14 us avg=  272.65 us | bulk=   371.7 Mbps (  44.3 MiB/s,   45.14 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   92.66 us p99=  133.84 us avg=   93.09 us | bulk= 12747.5 Mbps (1519.6 MiB/s,    1.32 ms) | mss=65483 retrans=0/-
+  trial 2 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   83.92 us p99=  126.91 us avg=   84.78 us | bulk=  8358.0 Mbps ( 996.4 MiB/s,    2.01 ms) | mss= 1448 retrans=0/- veth0_rx=2135438B/367p tx=2133524B/338p
+  trial 2 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  130.44 us p99=  319.92 us avg=  157.90 us | bulk=  1043.1 Mbps ( 124.3 MiB/s,   16.08 ms) | mss=65483 retrans=0/-
+  trial 2 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  334.79 us p99=  518.93 us avg=  348.89 us | bulk=  1430.2 Mbps ( 170.5 MiB/s,   11.73 ms) | mss= 1420 retrans=0/- veth0_rx=2136890B/389p tx=2134976B/360p
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  108.89 us p99=  174.98 us avg=  100.87 us | bulk=  5552.5 Mbps ( 661.9 MiB/s,    3.02 ms) | mss= 1448 retrans=115/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  177.29 us p99=  255.56 us avg=  183.23 us | bulk=  2954.2 Mbps ( 352.2 MiB/s,    5.68 ms) | mss= 1428 retrans=52/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  311.04 us p99=  437.78 us avg=  307.60 us | bulk=  1414.5 Mbps ( 168.6 MiB/s,   11.86 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  293.28 us p99=  375.10 us avg=  288.33 us | bulk=   382.7 Mbps (  45.6 MiB/s,   43.84 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  110.38 us p99=  217.36 us avg=  106.55 us | bulk=  3911.7 Mbps ( 466.3 MiB/s,    4.29 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  274.94 us p99=  378.83 us avg=  279.01 us | bulk=   398.5 Mbps (  47.5 MiB/s,   42.10 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   85.05 us p99=  128.04 us avg=   86.38 us | bulk= 12840.4 Mbps (1530.7 MiB/s,    1.31 ms) | mss=65483 retrans=0/-
+  trial 3 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   80.07 us p99=  126.33 us avg=   81.60 us | bulk= 11100.3 Mbps (1323.3 MiB/s,    1.51 ms) | mss= 1448 retrans=0/- veth0_rx=2136296B/380p tx=2134250B/349p
+  trial 3 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  113.02 us p99=  330.41 us avg=  121.10 us | bulk=  1097.3 Mbps ( 130.8 MiB/s,   15.29 ms) | mss=65483 retrans=0/-
+  trial 3 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  303.35 us p99=  437.26 us avg=  314.87 us | bulk=  2917.6 Mbps ( 347.8 MiB/s,    5.75 ms) | mss= 1420 retrans=0/- veth0_rx=2136362B/381p tx=2135702B/371p
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  114.33 us p99=  182.77 us avg=  107.11 us | bulk=  4838.5 Mbps ( 576.8 MiB/s,    3.47 ms) | mss= 1448 retrans=24/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  164.52 us p99=  232.78 us avg=  169.21 us | bulk=  4973.8 Mbps ( 592.9 MiB/s,    3.37 ms) | mss= 1428 retrans=72/24 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  276.75 us p99=  387.93 us avg=  281.48 us | bulk=  1187.8 Mbps ( 141.6 MiB/s,   14.12 ms) | mss= 1448 retrans=374/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  270.99 us p99=  384.35 us avg=  273.43 us | bulk=   379.7 Mbps (  45.3 MiB/s,   44.19 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  108.47 us p99=  177.97 us avg=  102.74 us | bulk=  3717.9 Mbps ( 443.2 MiB/s,    4.51 ms) | mss= 1448 retrans=52/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  262.84 us p99=  346.06 us avg=  266.07 us | bulk=   392.6 Mbps (  46.8 MiB/s,   42.73 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+# exit=0 end=2026-11-29T17:13:04Z load=17.92 37.97 42.14
+
+# variant=before pair=2 start=2026-11-29T17:13:04Z load=17.92 37.97 42.14
+  trial 1 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   82.19 us p99=  128.02 us avg=   84.69 us | bulk= 11970.5 Mbps (1427.0 MiB/s,    1.40 ms) | mss=65483 retrans=0/-
+  trial 1 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   75.63 us p99=  136.37 us avg=   77.67 us | bulk= 13626.4 Mbps (1624.4 MiB/s,    1.23 ms) | mss= 1448 retrans=0/- veth0_rx=2136296B/380p tx=2135108B/362p
+  trial 1 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  111.42 us p99=  281.06 us avg=  116.20 us | bulk=  1102.4 Mbps ( 131.4 MiB/s,   15.22 ms) | mss=65483 retrans=0/-
+  trial 1 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  292.04 us p99=  456.56 us avg=  303.15 us | bulk=  2431.2 Mbps ( 289.8 MiB/s,    6.90 ms) | mss= 1420 retrans=0/- veth0_rx=2136188B/378p tx=2136296B/380p
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  118.94 us p99=  160.63 us avg=  109.22 us | bulk=  4568.4 Mbps ( 544.6 MiB/s,    3.67 ms) | mss= 1448 retrans=105/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  221.03 us p99=  297.20 us avg=  222.78 us | bulk=  1981.8 Mbps ( 236.3 MiB/s,    8.47 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  291.28 us p99=  385.37 us avg=  292.69 us | bulk=  1339.3 Mbps ( 159.7 MiB/s,   12.53 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  292.39 us p99=  384.69 us avg=  294.88 us | bulk=   385.3 Mbps (  45.9 MiB/s,   43.55 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  104.11 us p99=  208.79 us avg=   94.35 us | bulk=  3661.2 Mbps ( 436.5 MiB/s,    4.58 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  288.62 us p99=  355.74 us avg=  291.65 us | bulk=   399.9 Mbps (  47.7 MiB/s,   41.95 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   80.51 us p99=  125.12 us avg=   81.97 us | bulk= 12385.0 Mbps (1476.4 MiB/s,    1.35 ms) | mss=65483 retrans=0/-
+  trial 2 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   75.59 us p99=  112.87 us avg=   77.47 us | bulk=  8913.8 Mbps (1062.6 MiB/s,    1.88 ms) | mss= 1448 retrans=0/- veth0_rx=2135768B/372p tx=2134448B/352p
+  trial 2 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  112.07 us p99=  317.24 us avg=  122.72 us | bulk=  1121.1 Mbps ( 133.6 MiB/s,   14.97 ms) | mss=65483 retrans=0/-
+  trial 2 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  291.61 us p99=  418.88 us avg=  300.75 us | bulk=  2208.0 Mbps ( 263.2 MiB/s,    7.60 ms) | mss= 1420 retrans=0/- veth0_rx=2135834B/373p tx=2135504B/368p
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  110.25 us p99=  151.99 us avg=  101.29 us | bulk=  5135.7 Mbps ( 612.2 MiB/s,    3.27 ms) | mss= 1448 retrans=70/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  219.59 us p99=  315.37 us avg=  222.16 us | bulk=  2217.2 Mbps ( 264.3 MiB/s,    7.57 ms) | mss= 1428 retrans=25/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  290.47 us p99=  383.58 us avg=  289.96 us | bulk=  1477.7 Mbps ( 176.2 MiB/s,   11.35 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  292.29 us p99=  408.34 us avg=  295.39 us | bulk=   388.7 Mbps (  46.3 MiB/s,   43.16 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  102.65 us p99=  156.92 us avg=   95.64 us | bulk=  3873.6 Mbps ( 461.8 MiB/s,    4.33 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  287.96 us p99=  371.78 us avg=  288.30 us | bulk=   404.1 Mbps (  48.2 MiB/s,   41.52 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   80.75 us p99=  133.99 us avg=   82.80 us | bulk= 13673.2 Mbps (1630.0 MiB/s,    1.23 ms) | mss=65483 retrans=0/-
+  trial 3 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   76.85 us p99=  117.69 us avg=   78.20 us | bulk= 11542.7 Mbps (1376.0 MiB/s,    1.45 ms) | mss= 1448 retrans=0/- veth0_rx=2137220B/394p tx=2133326B/335p
+  trial 3 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  107.39 us p99=  193.92 us avg=  105.73 us | bulk=  1161.6 Mbps ( 138.5 MiB/s,   14.44 ms) | mss=65483 retrans=0/-
+  trial 3 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  303.32 us p99=  432.36 us avg=  313.21 us | bulk=  2303.1 Mbps ( 274.6 MiB/s,    7.28 ms) | mss= 1420 retrans=0/- veth0_rx=2136164B/378p tx=2135594B/369p
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  112.03 us p99=  166.34 us avg=  104.76 us | bulk=  4468.0 Mbps ( 532.6 MiB/s,    3.75 ms) | mss= 1448 retrans=168/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  223.38 us p99=  302.94 us avg=  226.78 us | bulk=  1995.0 Mbps ( 237.8 MiB/s,    8.41 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  295.26 us p99=  393.94 us avg=  299.21 us | bulk=  1306.2 Mbps ( 155.7 MiB/s,   12.84 ms) | mss= 1448 retrans=2/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  296.72 us p99=  370.47 us avg=  296.23 us | bulk=   379.0 Mbps (  45.2 MiB/s,   44.27 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  109.29 us p99=  184.67 us avg=  100.76 us | bulk=  4442.9 Mbps ( 529.6 MiB/s,    3.78 ms) | mss= 1448 retrans=14/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  295.28 us p99=  413.56 us avg=  301.72 us | bulk=   421.3 Mbps (  50.2 MiB/s,   39.83 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+# exit=0 end=2026-11-29T17:13:08Z load=16.56 37.36 41.92
+
+# variant=after pair=2 start=2026-11-29T17:13:08Z load=16.56 37.36 41.92
+  trial 1 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   79.28 us p99=  133.74 us avg=   81.91 us | bulk= 11197.9 Mbps (1334.9 MiB/s,    1.50 ms) | mss=65483 retrans=0/-
+  trial 1 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   72.77 us p99=  111.67 us avg=   75.31 us | bulk=  7574.2 Mbps ( 902.9 MiB/s,    2.22 ms) | mss= 1448 retrans=0/- veth0_rx=2136032B/376p tx=2134646B/355p
+  trial 1 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  107.91 us p99=  266.04 us avg=  115.31 us | bulk=  1206.6 Mbps ( 143.8 MiB/s,   13.90 ms) | mss=65483 retrans=0/-
+  trial 1 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  293.77 us p99=  481.38 us avg=  305.93 us | bulk=  4215.6 Mbps ( 502.5 MiB/s,    3.98 ms) | mss= 1420 retrans=0/- veth0_rx=2135594B/369p tx=2132930B/329p
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  112.60 us p99=  157.58 us avg=  105.20 us | bulk=  4099.6 Mbps ( 488.7 MiB/s,    4.09 ms) | mss= 1448 retrans=19/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  162.78 us p99=  293.96 us avg=  169.80 us | bulk=  3267.0 Mbps ( 389.5 MiB/s,    5.14 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  270.00 us p99=  370.46 us avg=  277.42 us | bulk=  1308.1 Mbps ( 155.9 MiB/s,   12.83 ms) | mss= 1448 retrans=1/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  270.81 us p99=  384.23 us avg=  277.69 us | bulk=   401.0 Mbps (  47.8 MiB/s,   41.84 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   66.02 us p99=  134.59 us avg=   82.66 us | bulk=  3364.0 Mbps ( 401.0 MiB/s,    4.99 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  267.20 us p99=  385.67 us avg=  274.39 us | bulk=   407.4 Mbps (  48.6 MiB/s,   41.18 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   77.94 us p99=  130.37 us avg=   82.65 us | bulk= 10961.7 Mbps (1306.7 MiB/s,    1.53 ms) | mss=65483 retrans=0/-
+  trial 2 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   75.82 us p99=  105.46 us avg=   77.59 us | bulk=  8831.8 Mbps (1052.8 MiB/s,    1.90 ms) | mss= 1448 retrans=0/- veth0_rx=2137220B/394p tx=2132006B/315p
+  trial 2 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  107.92 us p99=  288.65 us avg=  111.79 us | bulk=  1171.1 Mbps ( 139.6 MiB/s,   14.33 ms) | mss=65483 retrans=0/-
+  trial 2 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  298.90 us p99=  446.45 us avg=  309.85 us | bulk=  2698.1 Mbps ( 321.6 MiB/s,    6.22 ms) | mss= 1420 retrans=0/- veth0_rx=2135900B/374p tx=2133986B/345p
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  112.61 us p99=  176.62 us avg=  103.50 us | bulk=  4140.0 Mbps ( 493.5 MiB/s,    4.05 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  159.07 us p99=  267.41 us avg=  164.27 us | bulk=  4666.6 Mbps ( 556.3 MiB/s,    3.60 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  258.31 us p99=  389.11 us avg=  260.36 us | bulk=  1312.1 Mbps ( 156.4 MiB/s,   12.79 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  265.25 us p99=  360.41 us avg=  263.10 us | bulk=   366.7 Mbps (  43.7 MiB/s,   45.75 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  104.74 us p99=  188.16 us avg=   95.81 us | bulk=  3571.6 Mbps ( 425.8 MiB/s,    4.70 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  259.79 us p99=  352.88 us avg=  264.13 us | bulk=   389.1 Mbps (  46.4 MiB/s,   43.12 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   80.88 us p99=  119.06 us avg=   83.16 us | bulk= 13150.9 Mbps (1567.7 MiB/s,    1.28 ms) | mss=65483 retrans=0/-
+  trial 3 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   76.75 us p99=  120.57 us avg=   78.58 us | bulk=  9945.6 Mbps (1185.6 MiB/s,    1.69 ms) | mss= 1448 retrans=0/- veth0_rx=2136626B/385p tx=2132166B/317p
+  trial 3 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=   97.85 us p99=  281.24 us avg=  117.51 us | bulk=  1197.8 Mbps ( 142.8 MiB/s,   14.01 ms) | mss=65483 retrans=0/-
+  trial 3 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  305.12 us p99=  479.22 us avg=  318.38 us | bulk=  2293.8 Mbps ( 273.4 MiB/s,    7.31 ms) | mss= 1420 retrans=0/- veth0_rx=2135504B/368p tx=2135636B/370p
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  109.60 us p99=  160.88 us avg=  100.38 us | bulk=  4916.4 Mbps ( 586.1 MiB/s,    3.41 ms) | mss= 1448 retrans=20/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  156.74 us p99=  262.76 us avg=  160.62 us | bulk=  3827.1 Mbps ( 456.2 MiB/s,    4.38 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  268.05 us p99=  347.81 us avg=  268.37 us | bulk=  1476.7 Mbps ( 176.0 MiB/s,   11.36 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  259.80 us p99=  366.37 us avg=  257.28 us | bulk=   382.8 Mbps (  45.6 MiB/s,   43.83 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  108.81 us p99=  215.97 us avg=  105.71 us | bulk=  4008.2 Mbps ( 477.8 MiB/s,    4.19 ms) | mss= 1448 retrans=13/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  256.23 us p99=  434.27 us avg=  262.25 us | bulk=   359.2 Mbps (  42.8 MiB/s,   46.70 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+# exit=0 end=2026-11-29T17:13:13Z load=15.63 36.82 41.72
+
+# variant=before pair=3 start=2026-11-29T17:13:13Z load=15.63 36.82 41.72
+  trial 1 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   84.02 us p99=  143.75 us avg=   87.25 us | bulk= 11563.1 Mbps (1378.4 MiB/s,    1.45 ms) | mss=65483 retrans=0/-
+  trial 1 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   73.62 us p99=  127.07 us avg=   77.83 us | bulk= 14399.0 Mbps (1716.5 MiB/s,    1.17 ms) | mss= 1448 retrans=0/- veth0_rx=2135834B/373p tx=2134052B/346p
+  trial 1 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  106.46 us p99=  272.93 us avg=  111.86 us | bulk=  1150.4 Mbps ( 137.1 MiB/s,   14.58 ms) | mss=65483 retrans=0/-
+  trial 1 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  305.54 us p99=  444.44 us avg=  310.09 us | bulk=  2369.9 Mbps ( 282.5 MiB/s,    7.08 ms) | mss= 1420 retrans=0/- veth0_rx=2135660B/370p tx=2136032B/376p
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=   75.79 us p99=  172.86 us avg=   90.31 us | bulk=  4239.6 Mbps ( 505.4 MiB/s,    3.96 ms) | mss= 1448 retrans=17/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  220.81 us p99=  311.75 us avg=  224.14 us | bulk=  2069.4 Mbps ( 246.7 MiB/s,    8.11 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  287.61 us p99=  424.89 us avg=  291.64 us | bulk=  1338.0 Mbps ( 159.5 MiB/s,   12.54 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  294.45 us p99=  429.05 us avg=  296.56 us | bulk=   368.2 Mbps (  43.9 MiB/s,   45.56 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  104.39 us p99=  160.20 us avg=   94.12 us | bulk=  3700.7 Mbps ( 441.2 MiB/s,    4.53 ms) | mss= 1448 retrans=23/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  286.66 us p99=  410.72 us avg=  290.10 us | bulk=   383.6 Mbps (  45.7 MiB/s,   43.74 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   80.34 us p99=  119.64 us avg=   82.17 us | bulk= 11896.5 Mbps (1418.2 MiB/s,    1.41 ms) | mss=65483 retrans=0/-
+  trial 2 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   76.40 us p99=  130.07 us avg=   78.85 us | bulk= 14658.0 Mbps (1747.4 MiB/s,    1.14 ms) | mss= 1448 retrans=0/- veth0_rx=2136560B/384p tx=2135570B/369p
+  trial 2 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  107.38 us p99=  213.61 us avg=  107.74 us | bulk=  1061.6 Mbps ( 126.5 MiB/s,   15.80 ms) | mss=65483 retrans=0/-
+  trial 2 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  296.07 us p99=  492.79 us avg=  308.34 us | bulk=  2398.5 Mbps ( 285.9 MiB/s,    6.99 ms) | mss= 1420 retrans=0/- veth0_rx=2136032B/376p tx=2134976B/360p
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  110.36 us p99=  167.00 us avg=  105.62 us | bulk=  4832.3 Mbps ( 576.1 MiB/s,    3.47 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  221.31 us p99=  299.52 us avg=  223.66 us | bulk=  2794.2 Mbps ( 333.1 MiB/s,    6.00 ms) | mss= 1428 retrans=10/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  291.78 us p99=  410.60 us avg=  295.23 us | bulk=   923.4 Mbps ( 110.1 MiB/s,   18.17 ms) | mss= 1448 retrans=1174/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  297.25 us p99=  380.18 us avg=  293.86 us | bulk=   409.2 Mbps (  48.8 MiB/s,   41.00 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  106.89 us p99=  170.72 us avg=   96.64 us | bulk=  4105.2 Mbps ( 489.4 MiB/s,    4.09 ms) | mss= 1448 retrans=17/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  296.16 us p99=  388.09 us avg=  301.74 us | bulk=   444.0 Mbps (  52.9 MiB/s,   37.78 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   81.62 us p99=  170.48 us avg=   83.57 us | bulk= 11695.4 Mbps (1394.2 MiB/s,    1.43 ms) | mss=65483 retrans=0/-
+  trial 3 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   75.31 us p99=  123.57 us avg=   77.84 us | bulk= 11145.4 Mbps (1328.6 MiB/s,    1.51 ms) | mss= 1448 retrans=0/- veth0_rx=2136956B/390p tx=2133656B/340p
+  trial 3 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  108.40 us p99=  263.63 us avg=  113.39 us | bulk=  1160.3 Mbps ( 138.3 MiB/s,   14.46 ms) | mss=65483 retrans=0/-
+  trial 3 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  297.74 us p99=  441.13 us avg=  305.75 us | bulk=  3488.3 Mbps ( 415.8 MiB/s,    4.81 ms) | mss= 1420 retrans=0/- veth0_rx=2135174B/363p tx=2135372B/366p
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  111.60 us p99=  156.04 us avg=  102.88 us | bulk=  5556.0 Mbps ( 662.3 MiB/s,    3.02 ms) | mss= 1448 retrans=36/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  222.37 us p99=  336.85 us avg=  226.69 us | bulk=  2549.8 Mbps ( 304.0 MiB/s,    6.58 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  289.57 us p99=  380.15 us avg=  290.76 us | bulk=   923.8 Mbps ( 110.1 MiB/s,   18.16 ms) | mss= 1448 retrans=1297/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  296.11 us p99=  424.08 us avg=  296.46 us | bulk=   376.2 Mbps (  44.9 MiB/s,   44.59 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   78.56 us p99=  179.26 us avg=   90.13 us | bulk=  3567.8 Mbps ( 425.3 MiB/s,    4.70 ms) | mss= 1448 retrans=14/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  293.44 us p99=  408.03 us avg=  297.67 us | bulk=   366.6 Mbps (  43.7 MiB/s,   45.77 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+# exit=0 end=2026-11-29T17:13:17Z load=15.26 36.39 41.56
+
+# variant=after pair=3 start=2026-11-29T17:13:17Z load=15.26 36.39 41.56
+  trial 1 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   82.64 us p99=  153.04 us avg=   84.67 us | bulk= 10435.8 Mbps (1244.0 MiB/s,    1.61 ms) | mss=65483 retrans=0/-
+  trial 1 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   77.57 us p99=  119.80 us avg=   78.91 us | bulk= 10869.9 Mbps (1295.8 MiB/s,    1.54 ms) | mss= 1448 retrans=0/- veth0_rx=2135438B/367p tx=2133392B/336p
+  trial 1 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  107.01 us p99=  276.60 us avg=  108.06 us | bulk=  1178.7 Mbps ( 140.5 MiB/s,   14.23 ms) | mss=65483 retrans=0/-
+  trial 1 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  294.34 us p99=  418.45 us avg=  300.42 us | bulk=  2591.5 Mbps ( 308.9 MiB/s,    6.47 ms) | mss= 1420 retrans=0/- veth0_rx=2135726B/371p tx=2135260B/364p
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  117.41 us p99=  222.71 us avg=  110.90 us | bulk=  3721.9 Mbps ( 443.7 MiB/s,    4.51 ms) | mss= 1448 retrans=140/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  172.26 us p99=  257.60 us avg=  176.71 us | bulk=  3681.0 Mbps ( 438.8 MiB/s,    4.56 ms) | mss= 1428 retrans=11/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  281.57 us p99=  364.01 us avg=  282.66 us | bulk=  1327.5 Mbps ( 158.3 MiB/s,   12.64 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  276.19 us p99=  376.69 us avg=  278.61 us | bulk=   363.0 Mbps (  43.3 MiB/s,   46.22 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   83.30 us p99=  155.97 us avg=   91.87 us | bulk=  3500.8 Mbps ( 417.3 MiB/s,    4.79 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  271.75 us p99=  371.38 us avg=  272.51 us | bulk=   386.0 Mbps (  46.0 MiB/s,   43.46 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   78.81 us p99=  118.40 us avg=   81.00 us | bulk= 21711.0 Mbps (2588.1 MiB/s,    0.77 ms) | mss=65483 retrans=0/-
+  trial 2 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   74.95 us p99=   86.76 us avg=   75.45 us | bulk= 12286.1 Mbps (1464.6 MiB/s,    1.37 ms) | mss= 1448 retrans=0/- veth0_rx=2136626B/385p tx=2134250B/349p
+  trial 2 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  117.60 us p99=  284.08 us avg=  124.26 us | bulk=   998.8 Mbps ( 119.1 MiB/s,   16.80 ms) | mss=65483 retrans=0/-
+  trial 2 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  295.98 us p99=  461.06 us avg=  307.83 us | bulk=  2053.6 Mbps ( 244.8 MiB/s,    8.17 ms) | mss= 1420 retrans=0/- veth0_rx=2135702B/371p tx=2135438B/367p
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  114.65 us p99=  175.13 us avg=  108.17 us | bulk=  4986.5 Mbps ( 594.4 MiB/s,    3.36 ms) | mss= 1448 retrans=53/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  162.45 us p99=  223.67 us avg=  166.76 us | bulk=  3708.1 Mbps ( 442.0 MiB/s,    4.52 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  279.75 us p99=  373.91 us avg=  283.58 us | bulk=  1130.6 Mbps ( 134.8 MiB/s,   14.84 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  299.96 us p99=  416.11 us avg=  304.43 us | bulk=   366.8 Mbps (  43.7 MiB/s,   45.74 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  106.16 us p99=  206.72 us avg=   99.39 us | bulk=  3642.7 Mbps ( 434.2 MiB/s,    4.61 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  263.37 us p99=  382.06 us avg=  269.06 us | bulk=   401.8 Mbps (  47.9 MiB/s,   41.76 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   81.86 us p99=  135.32 us avg=   85.05 us | bulk= 13044.2 Mbps (1555.0 MiB/s,    1.29 ms) | mss=65483 retrans=0/-
+  trial 3 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   78.52 us p99=  153.81 us avg=   85.97 us | bulk= 15121.2 Mbps (1802.6 MiB/s,    1.11 ms) | mss= 1448 retrans=0/- veth0_rx=2136362B/381p tx=2135042B/361p
+  trial 3 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  110.25 us p99=  221.56 us avg=  113.62 us | bulk=  1171.9 Mbps ( 139.7 MiB/s,   14.32 ms) | mss=65483 retrans=0/-
+  trial 3 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  327.32 us p99=  442.56 us avg=  336.21 us | bulk=  1981.6 Mbps ( 236.2 MiB/s,    8.47 ms) | mss= 1420 retrans=0/- veth0_rx=2136362B/381p tx=2135438B/367p
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  118.55 us p99=  192.59 us avg=  114.43 us | bulk=  3233.0 Mbps ( 385.4 MiB/s,    5.19 ms) | mss= 1448 retrans=80/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  177.28 us p99=  262.96 us avg=  181.29 us | bulk=  3309.5 Mbps ( 394.5 MiB/s,    5.07 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  257.89 us p99=  369.58 us avg=  262.36 us | bulk=  1336.0 Mbps ( 159.3 MiB/s,   12.56 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  260.61 us p99=  343.44 us avg=  261.01 us | bulk=   372.9 Mbps (  44.4 MiB/s,   44.99 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  100.93 us p99=  157.69 us avg=   92.56 us | bulk=  4324.0 Mbps ( 515.5 MiB/s,    3.88 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  266.75 us p99=  388.47 us avg=  274.52 us | bulk=   397.5 Mbps (  47.4 MiB/s,   42.20 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+# exit=0 end=2026-11-29T17:13:22Z load=14.84 35.95 41.39
+
+# variant=before pair=4 start=2026-11-29T17:13:22Z load=14.84 35.95 41.39
+  trial 1 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   76.20 us p99=  134.93 us avg=   80.33 us | bulk=  9909.3 Mbps (1181.3 MiB/s,    1.69 ms) | mss=65483 retrans=0/-
+  trial 1 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   82.26 us p99=  114.63 us avg=   83.66 us | bulk= 11986.3 Mbps (1428.9 MiB/s,    1.40 ms) | mss= 1448 retrans=0/- veth0_rx=2137022B/391p tx=2135174B/363p
+  trial 1 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  126.11 us p99=  315.83 us avg=  148.81 us | bulk=  1017.8 Mbps ( 121.3 MiB/s,   16.48 ms) | mss=65483 retrans=0/-
+  trial 1 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  342.06 us p99=  503.30 us avg=  348.77 us | bulk=  1514.2 Mbps ( 180.5 MiB/s,   11.08 ms) | mss= 1420 retrans=0/- veth0_rx=2136254B/379p tx=2136890B/389p
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=   78.61 us p99=  168.35 us avg=  100.68 us | bulk=  3028.3 Mbps ( 361.0 MiB/s,    5.54 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  245.53 us p99=  324.11 us avg=  245.41 us | bulk=  2019.9 Mbps ( 240.8 MiB/s,    8.31 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  301.87 us p99=  456.40 us avg=  309.41 us | bulk=   842.6 Mbps ( 100.4 MiB/s,   19.91 ms) | mss= 1448 retrans=1772/0 shm_drops=1 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  318.06 us p99=  413.86 us avg=  321.77 us | bulk=   399.1 Mbps (  47.6 MiB/s,   42.04 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   83.73 us p99=  176.53 us avg=   94.68 us | bulk=  3438.9 Mbps ( 409.9 MiB/s,    4.88 ms) | mss= 1448 retrans=119/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  323.67 us p99=  622.32 us avg=  340.48 us | bulk=   399.3 Mbps (  47.6 MiB/s,   42.01 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   91.28 us p99=  150.24 us avg=   91.74 us | bulk=  8188.0 Mbps ( 976.1 MiB/s,    2.05 ms) | mss=65483 retrans=0/-
+  trial 2 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   90.48 us p99=  130.37 us avg=   90.93 us | bulk=  5890.4 Mbps ( 702.2 MiB/s,    2.85 ms) | mss= 1448 retrans=0/- veth0_rx=2137418B/397p tx=2136692B/386p
+  trial 2 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  135.52 us p99=  575.69 us avg=  179.56 us | bulk=   997.4 Mbps ( 118.9 MiB/s,   16.82 ms) | mss=65483 retrans=0/-
+  trial 2 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  387.21 us p99= 4623.73 us avg=  489.36 us | bulk=   999.7 Mbps ( 119.2 MiB/s,   16.78 ms) | mss= 1420 retrans=0/- veth0_rx=2136362B/381p tx=2136824B/388p
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  147.42 us p99=  500.19 us avg=  159.99 us | bulk=  4545.1 Mbps ( 541.8 MiB/s,    3.69 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  240.28 us p99=  339.31 us avg=  239.46 us | bulk=  1642.2 Mbps ( 195.8 MiB/s,   10.22 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  304.36 us p99=  380.48 us avg=  305.22 us | bulk=  1327.6 Mbps ( 158.3 MiB/s,   12.64 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  303.14 us p99=  425.71 us avg=  304.24 us | bulk=   380.8 Mbps (  45.4 MiB/s,   44.06 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  107.21 us p99=  171.92 us avg=   96.88 us | bulk=  3573.1 Mbps ( 425.9 MiB/s,    4.70 ms) | mss= 1448 retrans=20/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  310.29 us p99=  402.31 us avg=  314.32 us | bulk=   404.2 Mbps (  48.2 MiB/s,   41.51 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   83.34 us p99=  153.78 us avg=   85.11 us | bulk= 11815.0 Mbps (1408.5 MiB/s,    1.42 ms) | mss=65483 retrans=0/-
+  trial 3 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   80.27 us p99=  124.74 us avg=   81.90 us | bulk= 10044.5 Mbps (1197.4 MiB/s,    1.67 ms) | mss= 1448 retrans=0/- veth0_rx=2135438B/367p tx=2133986B/345p
+  trial 3 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  113.80 us p99=  281.49 us avg=  123.42 us | bulk=  1189.6 Mbps ( 141.8 MiB/s,   14.10 ms) | mss=65483 retrans=0/-
+  trial 3 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  313.45 us p99=  441.84 us avg=  324.01 us | bulk=  1948.4 Mbps ( 232.3 MiB/s,    8.61 ms) | mss= 1420 retrans=0/- veth0_rx=2135966B/375p tx=2135636B/370p
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  121.19 us p99=  229.41 us avg=  122.86 us | bulk=  4926.3 Mbps ( 587.3 MiB/s,    3.41 ms) | mss= 1448 retrans=82/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  241.82 us p99=  310.85 us avg=  242.06 us | bulk=  2229.4 Mbps ( 265.8 MiB/s,    7.53 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  316.64 us p99=  409.82 us avg=  321.48 us | bulk=  1213.9 Mbps ( 144.7 MiB/s,   13.82 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  322.06 us p99=  423.03 us avg=  325.72 us | bulk=   363.0 Mbps (  43.3 MiB/s,   46.22 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  112.75 us p99=  191.29 us avg=  104.27 us | bulk=  3335.9 Mbps ( 397.7 MiB/s,    5.03 ms) | mss= 1448 retrans=14/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  312.02 us p99=  413.50 us avg=  316.85 us | bulk=   379.4 Mbps (  45.2 MiB/s,   44.22 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+# exit=0 end=2026-11-29T17:13:27Z load=14.13 35.45 41.20
+
+# variant=after pair=4 start=2026-11-29T17:13:27Z load=14.13 35.45 41.20
+  trial 1 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   95.67 us p99=  153.77 us avg=   97.35 us | bulk=  9758.0 Mbps (1163.2 MiB/s,    1.72 ms) | mss=65483 retrans=0/-
+  trial 1 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=  101.09 us p99=  171.07 us avg=  103.86 us | bulk=  9785.7 Mbps (1166.6 MiB/s,    1.71 ms) | mss= 1448 retrans=0/- veth0_rx=2137022B/391p tx=2133590B/339p
+  trial 1 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  172.38 us p99= 2322.19 us avg=  253.29 us | bulk=  1108.2 Mbps ( 132.1 MiB/s,   15.14 ms) | mss=65483 retrans=0/-
+  trial 1 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  252.80 us p99=  678.91 us avg=  275.89 us | bulk=   550.6 Mbps (  65.6 MiB/s,   30.47 ms) | mss= 1420 retrans=0/- veth0_rx=2141468B/458p tx=2136956B/390p
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=   38.52 us p99= 2863.89 us avg=  228.92 us | bulk=   509.0 Mbps (  60.7 MiB/s,   32.96 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  459.56 us p99= 2987.98 us avg=  564.21 us | bulk=   403.5 Mbps (  48.1 MiB/s,   41.58 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  500.57 us p99= 3739.37 us avg=  608.15 us | bulk=   178.7 Mbps (  21.3 MiB/s,   93.87 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  664.36 us p99= 8134.41 us avg= 1549.25 us | bulk=   123.9 Mbps (  14.8 MiB/s,  135.42 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   68.86 us p99= 2129.94 us avg=  136.62 us | bulk=  1233.3 Mbps ( 147.0 MiB/s,   13.60 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  263.33 us p99= 4937.75 us avg=  884.47 us | bulk=    98.5 Mbps (  11.7 MiB/s,  170.27 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   19.38 us p99=   60.94 us avg=   22.04 us | bulk= 10673.7 Mbps (1272.4 MiB/s,    1.57 ms) | mss=65483 retrans=0/-
+  trial 2 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   17.31 us p99=   46.05 us avg=   19.14 us | bulk=  9456.2 Mbps (1127.3 MiB/s,    1.77 ms) | mss= 1448 retrans=0/- veth0_rx=2134976B/360p tx=2133920B/344p
+  trial 2 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  106.23 us p99=  310.85 us avg=  157.86 us | bulk=  1758.8 Mbps ( 209.7 MiB/s,    9.54 ms) | mss=65483 retrans=0/-
+  trial 2 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  252.82 us p99= 2255.33 us avg=  340.83 us | bulk=  1128.5 Mbps ( 134.5 MiB/s,   14.87 ms) | mss= 1420 retrans=0/- veth0_rx=2136956B/390p tx=2135858B/373p
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  486.52 us p99= 4140.56 us avg=  556.17 us | bulk=   366.0 Mbps (  43.6 MiB/s,   45.84 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  416.68 us p99= 3545.89 us avg=  435.13 us | bulk=   333.6 Mbps (  39.8 MiB/s,   50.29 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  463.67 us p99= 5696.76 us avg= 1008.86 us | bulk=   159.3 Mbps (  19.0 MiB/s,  105.30 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  380.64 us p99= 7821.40 us avg=  854.67 us | bulk=    61.1 Mbps (   7.3 MiB/s,  274.72 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   79.19 us p99= 1274.62 us avg=  150.21 us | bulk=  1058.8 Mbps ( 126.2 MiB/s,   15.85 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  238.46 us p99= 9787.53 us avg=  850.81 us | bulk=   148.3 Mbps (  17.7 MiB/s,  113.13 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   19.52 us p99=  278.80 us avg=   31.85 us | bulk=  5220.9 Mbps ( 622.4 MiB/s,    3.21 ms) | mss=65483 retrans=0/-
+  trial 3 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   21.85 us p99=   63.17 us avg=   24.55 us | bulk=  3026.7 Mbps ( 360.8 MiB/s,    5.54 ms) | mss= 1448 retrans=0/- veth0_rx=2135306B/365p tx=2136560B/384p
+  trial 3 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  119.09 us p99= 1467.45 us avg=  213.40 us | bulk=  1685.0 Mbps ( 200.9 MiB/s,    9.96 ms) | mss=65483 retrans=0/-
+  trial 3 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  237.31 us p99= 2115.50 us avg=  333.33 us | bulk=   763.3 Mbps (  91.0 MiB/s,   21.98 ms) | mss= 1420 retrans=0/- veth0_rx=2137748B/402p tx=2135042B/361p
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=   47.95 us p99=  562.91 us avg=  249.32 us | bulk=   423.4 Mbps (  50.5 MiB/s,   39.63 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  420.90 us p99= 3662.58 us avg=  506.93 us | bulk=  1285.9 Mbps ( 153.3 MiB/s,   13.05 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  522.40 us p99= 8705.92 us avg= 1182.20 us | bulk=   573.2 Mbps (  68.3 MiB/s,   29.27 ms) | mss= 1448 retrans=582/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  346.07 us p99=  438.93 us avg=  357.59 us | bulk=   317.6 Mbps (  37.9 MiB/s,   52.83 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  141.98 us p99=  199.22 us avg=  138.84 us | bulk=  2266.4 Mbps ( 270.2 MiB/s,    7.40 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  362.01 us p99=  654.14 us avg=  379.03 us | bulk=   365.7 Mbps (  43.6 MiB/s,   45.88 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+# exit=0 end=2026-11-29T17:13:35Z load=15.88 35.46 41.17
+
+# variant=before pair=5 start=2026-11-29T17:13:35Z load=15.88 35.46 41.17
+  trial 1 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=  117.54 us p99=  237.35 us avg=  120.49 us | bulk= 11346.7 Mbps (1352.6 MiB/s,    1.48 ms) | mss=65483 retrans=0/-
+  trial 1 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=  106.95 us p99=  134.54 us avg=  104.70 us | bulk=  5907.4 Mbps ( 704.2 MiB/s,    2.84 ms) | mss= 1448 retrans=0/- veth0_rx=2136296B/380p tx=2134250B/349p
+  trial 1 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  137.58 us p99=  440.19 us avg=  183.20 us | bulk=   858.8 Mbps ( 102.4 MiB/s,   19.53 ms) | mss=65483 retrans=0/-
+  trial 1 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  429.67 us p99=  563.98 us avg=  423.25 us | bulk=  1328.7 Mbps ( 158.4 MiB/s,   12.63 ms) | mss= 1420 retrans=0/- veth0_rx=2136782B/387p tx=2135528B/368p
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  142.27 us p99=  231.87 us avg=  142.46 us | bulk=  3347.6 Mbps ( 399.1 MiB/s,    5.01 ms) | mss= 1448 retrans=21/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  277.56 us p99=  428.55 us avg=  275.68 us | bulk=  1430.3 Mbps ( 170.5 MiB/s,   11.73 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  345.03 us p99=  436.75 us avg=  347.49 us | bulk=   888.7 Mbps ( 105.9 MiB/s,   18.88 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  359.94 us p99= 3547.28 us avg=  504.88 us | bulk=   234.2 Mbps (  27.9 MiB/s,   71.65 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   76.42 us p99=  254.39 us avg=   89.88 us | bulk=  1236.9 Mbps ( 147.4 MiB/s,   13.56 ms) | mss= 1448 retrans=6/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  214.59 us p99= 3948.71 us avg=  538.35 us | bulk=   150.4 Mbps (  17.9 MiB/s,  111.53 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   19.19 us p99=   41.56 us avg=   20.50 us | bulk= 13890.6 Mbps (1655.9 MiB/s,    1.21 ms) | mss=65483 retrans=0/-
+  trial 2 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   18.48 us p99=   40.96 us avg=   30.79 us | bulk=  7388.4 Mbps ( 880.8 MiB/s,    2.27 ms) | mss= 1448 retrans=0/- veth0_rx=2136032B/376p tx=2135174B/363p
+  trial 2 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  130.87 us p99= 3921.56 us avg=  229.33 us | bulk=  1793.5 Mbps ( 213.8 MiB/s,    9.35 ms) | mss=65483 retrans=0/-
+  trial 2 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  403.51 us p99= 1089.25 us avg=  438.94 us | bulk=   726.9 Mbps (  86.7 MiB/s,   23.08 ms) | mss= 1420 retrans=0/- veth0_rx=2137088B/392p tx=2134542B/353p
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=   35.68 us p99=  562.14 us avg=  123.33 us | bulk=  1432.1 Mbps ( 170.7 MiB/s,   11.72 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  307.49 us p99= 3646.73 us avg=  424.01 us | bulk=  1252.2 Mbps ( 149.3 MiB/s,   13.40 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  451.85 us p99= 6632.31 us avg=  778.86 us | bulk=   301.4 Mbps (  35.9 MiB/s,   55.66 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  380.82 us p99=  588.62 us avg=  382.69 us | bulk=   325.7 Mbps (  38.8 MiB/s,   51.52 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  142.63 us p99=  256.55 us avg=  144.26 us | bulk=  1845.1 Mbps ( 220.0 MiB/s,    9.09 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  391.50 us p99=  484.50 us avg=  386.89 us | bulk=   222.4 Mbps (  26.5 MiB/s,   75.45 ms) | mss= 1448 retrans=1676/0 shm_drops=0 udp_drops=0
+  trial 3 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   94.98 us p99=  144.15 us avg=   98.94 us | bulk= 12522.8 Mbps (1492.8 MiB/s,    1.34 ms) | mss=65483 retrans=0/-
+  trial 3 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   92.25 us p99=  130.68 us avg=   91.89 us | bulk=  8430.8 Mbps (1005.0 MiB/s,    1.99 ms) | mss= 1448 retrans=0/- veth0_rx=2136692B/386p tx=2135636B/370p
+  trial 3 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  143.56 us p99=  358.48 us avg=  189.01 us | bulk=   864.4 Mbps ( 103.1 MiB/s,   19.41 ms) | mss=65483 retrans=0/-
+  trial 3 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  449.12 us p99=  740.54 us avg=  453.95 us | bulk=  1083.6 Mbps ( 129.2 MiB/s,   15.48 ms) | mss= 1420 retrans=0/- veth0_rx=2136494B/383p tx=2136032B/376p
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  134.66 us p99=  239.70 us avg=  128.55 us | bulk=  3205.9 Mbps ( 382.2 MiB/s,    5.23 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  267.62 us p99=  500.26 us avg=  274.14 us | bulk=  1707.8 Mbps ( 203.6 MiB/s,    9.82 ms) | mss= 1428 retrans=127/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  354.33 us p99=  482.04 us avg=  361.24 us | bulk=   920.8 Mbps ( 109.8 MiB/s,   18.22 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  358.48 us p99=  659.64 us avg=  364.18 us | bulk=   342.9 Mbps (  40.9 MiB/s,   48.93 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   85.04 us p99=  184.65 us avg=   97.44 us | bulk=  3675.1 Mbps ( 438.1 MiB/s,    4.57 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  331.15 us p99=  430.95 us avg=  331.10 us | bulk=   351.6 Mbps (  41.9 MiB/s,   47.71 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+# exit=0 end=2026-11-29T17:13:44Z load=19.26 35.53 41.13
+
+# variant=after pair=5 start=2026-11-29T17:13:44Z load=19.26 35.53 41.13
+  trial 1 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=  100.84 us p99=  140.04 us avg=  102.77 us | bulk=  8566.7 Mbps (1021.2 MiB/s,    1.96 ms) | mss=65483 retrans=0/-
+  trial 1 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   93.07 us p99=  148.45 us avg=   96.56 us | bulk=  6741.7 Mbps ( 803.7 MiB/s,    2.49 ms) | mss= 1448 retrans=0/- veth0_rx=2135504B/368p tx=2131742B/311p
+  trial 1 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  129.82 us p99=  347.97 us avg=  133.61 us | bulk=   824.3 Mbps (  98.3 MiB/s,   20.35 ms) | mss=65483 retrans=0/-
+  trial 1 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  402.06 us p99=  676.70 us avg=  400.73 us | bulk=  1619.2 Mbps ( 193.0 MiB/s,   10.36 ms) | mss= 1420 retrans=0/- veth0_rx=2136848B/388p tx=2135128B/362p
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  141.39 us p99=  223.33 us avg=  139.76 us | bulk=  2799.6 Mbps ( 333.7 MiB/s,    5.99 ms) | mss= 1448 retrans=49/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  193.50 us p99=  348.74 us avg=  198.74 us | bulk=  3266.9 Mbps ( 389.4 MiB/s,    5.14 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  292.84 us p99=  385.56 us avg=  296.52 us | bulk=  1244.4 Mbps ( 148.3 MiB/s,   13.48 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  290.19 us p99=  394.34 us avg=  290.81 us | bulk=   359.2 Mbps (  42.8 MiB/s,   46.71 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  112.27 us p99=  177.67 us avg=  104.63 us | bulk=  3524.2 Mbps ( 420.1 MiB/s,    4.76 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  289.73 us p99=  467.27 us avg=  292.65 us | bulk=   336.8 Mbps (  40.1 MiB/s,   49.81 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   90.84 us p99=  124.98 us avg=   92.01 us | bulk=  8205.4 Mbps ( 978.2 MiB/s,    2.04 ms) | mss=65483 retrans=0/-
+  trial 2 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   91.67 us p99=  131.35 us avg=   92.08 us | bulk= 11980.2 Mbps (1428.2 MiB/s,    1.40 ms) | mss= 1448 retrans=0/- veth0_rx=2136230B/379p tx=2134052B/346p
+  trial 2 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  132.61 us p99=  323.54 us avg=  163.88 us | bulk=   847.0 Mbps ( 101.0 MiB/s,   19.81 ms) | mss=65483 retrans=0/-
+  trial 2 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  409.31 us p99=  551.05 us avg=  406.34 us | bulk=  1317.0 Mbps ( 157.0 MiB/s,   12.74 ms) | mss= 1420 retrans=0/- veth0_rx=2137178B/393p tx=2137286B/395p
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  142.45 us p99=  268.17 us avg=  117.32 us | bulk=  2747.9 Mbps ( 327.6 MiB/s,    6.11 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  250.43 us p99=  917.01 us avg=  327.89 us | bulk=  2800.0 Mbps ( 333.8 MiB/s,    5.99 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  453.00 us p99= 6016.12 us avg=  830.29 us | bulk=   280.0 Mbps (  33.4 MiB/s,   59.91 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  420.50 us p99= 5257.32 us avg=  820.62 us | bulk=   149.2 Mbps (  17.8 MiB/s,  112.42 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   68.22 us p99=  135.19 us avg=   73.64 us | bulk=  1945.0 Mbps ( 231.9 MiB/s,    8.63 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  193.24 us p99= 4172.86 us avg=  371.10 us | bulk=   239.3 Mbps (  28.5 MiB/s,   70.10 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | native Linux (loopback) -> 127.0.0.1                     | rtt p50=   20.22 us p99=  156.49 us avg=   52.46 us | bulk=  9595.7 Mbps (1143.9 MiB/s,    1.75 ms) | mss=65483 retrans=0/-
+  trial 3 | native Linux (veth mtu 1500) -> 10.200.0.1               | rtt p50=   17.67 us p99=   55.96 us avg=   19.24 us | bulk=  2065.2 Mbps ( 246.2 MiB/s,    8.12 ms) | mss= 1448 retrans=0/- veth0_rx=2136230B/379p tx=2135174B/363p
+  trial 3 | runsc (systrap, --network=host) -> 127.0.0.1             | rtt p50=  108.03 us p99=  300.98 us avg=  120.02 us | bulk=  1062.1 Mbps ( 126.6 MiB/s,   15.80 ms) | mss=65483 retrans=0/-
+  trial 3 | runsc (systrap, --network=sandbox, veth mtu 1500)        | rtt p50=  316.39 us p99=  845.71 us avg=  372.09 us | bulk=   670.4 Mbps (  79.9 MiB/s,   25.03 ms) | mss= 1420 retrans=0/- veth0_rx=2137220B/394p tx=2138144B/408p
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=   31.58 us p99=  254.42 us avg=   47.54 us | bulk=  2487.0 Mbps ( 296.5 MiB/s,    6.75 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  115.22 us p99= 2246.22 us avg=  276.90 us | bulk=   379.5 Mbps (  45.2 MiB/s,   44.21 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  357.38 us p99= 3994.48 us avg=  571.74 us | bulk=   186.6 Mbps (  22.2 MiB/s,   89.92 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  313.08 us p99= 4282.48 us avg=  544.75 us | bulk=   304.8 Mbps (  36.3 MiB/s,   55.05 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  142.65 us p99=  312.42 us avg=  145.81 us | bulk=  1203.3 Mbps ( 143.4 MiB/s,   13.94 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  158.47 us p99= 3339.37 us avg=  261.62 us | bulk=   262.8 Mbps (  31.3 MiB/s,   63.84 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+# exit=0 end=2026-11-29T17:13:50Z load=19.08 35.22 41.00
+```
+
 ---
+
+### 6a. Step 2 Re-measurement: `tx_queue` Order and Spurious Retransmits (network roadmap step 2)
+
+Re-measured for network roadmap step 2 (`rvisor-kernel-net`). Two causes of the guest
+retransmits above turned out to be layered:
+
+1. **`tx_queue` reordering (the diagnosis in finding 4 above, confirmed).** `tcp_send` and
+   `process_rx_batch` released the shard lock before pushing their frames into `NetStack::tx_queue`,
+   so segments of one flow could reach the NIC out of sequence order. Signature: tens to a few
+   hundred retransmits on most high-rate L1/L2 trials. Fixed by routing every frame while the
+   emitting lock is held. With only this fix (`7f0d1d2`, 6 invocations = 18 trials per row) L1, L2
+   and L3 showed 0 retransmits in every trial, but L4 still had 3 trials with 662, 1,233 and 2,011.
+2. **Retransmit cascades in TCP loss recovery.** Instrumented runs (temporary `eprintln!`, not
+   committed) showed each of those bursts starting from one trigger (a real out-of-order arrival,
+   a RACK loss caused by send timestamps read out of order by concurrent threads, or three
+   window-update ACKs identical to the previous ACK because the advertised window is clamped to the
+   16-bit field) and then growing to most of the window: SACK fast recovery resent the first hole
+   on every duplicate ACK and the segment after `snd_una` on every partial ACK. Fixed in
+   `tcp/shard.rs` and `tcp/rack.rs` (`35695e6`). Regression tests in
+   `crates/rvisor-kernel-net/tests/spurious_retransmit.rs`.
+
+- **Command**: `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` (each invocation is 3
+  trials), wrapped in `timeout 900`.
+- **Binaries**: "main" is the benchmark at `origin/main` `9eb231a` (content identical to branch
+  head) with `crates/rvisor-kernel-net/src` from `origin/main`; "step 2" is `35695e6`. Both were
+  built back to back and run interleaved main/step 2 x 4 in one session (12 trials per row each).
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile; guest ELF as in
+  section 6. `runsc version release-20261123.2`, `--platform=systrap`.
+- **Machine**: x86-64 AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under
+  WSL2, Linux 6.18.58, `/dev/kvm` (nested). Shared with other agents: load average 43-54 during the
+  recorded runs. Absolute RTT and goodput are far noisier than in section 6 (which ran on a quieter
+  host) and are not comparable to it; compare columns only within this table.
+
+| Row | main: trials with retransmits | main: total `a/peer` | step 2: trials with retransmits | step 2: total `a/peer` | main goodput median [min-max] | step 2 goodput median [min-max] |
+|---|---:|---:|---:|---:|---:|---:|
+| L1 `SeccompTrap` | 7 / 12 | 1008 / 0 | 0 / 12 | 0 / 0 | 3293.3 [518.2-4495.0] Mbps | 2883.4 [837.6-3668.0] Mbps |
+| L2 `SeccompTrap` | 5 / 12 | 180 / 1 | 0 / 12 | 0 / 0 | 1748.9 [280.7-2049.6] Mbps | 1517.7 [331.1-1966.4] Mbps |
+| L3 `SeccompTrap` | 1 / 12 | 2111 / 0 | 1 / 12 | 13 / 0 | 902.1 [291.7-1323.5] Mbps | 828.0 [191.7-1203.3] Mbps |
+| L4 `SeccompTrap` | 2 / 12 | 2450 / 0 | 0 / 12 | 0 / 0 | 337.2 [187.3-371.1] Mbps | 307.8 [173.0-355.0] Mbps |
+| L1 `KvmPlatform` | 6 / 12 | 244 / 0 | 0 / 12 | 0 / 0 | 3048.3 [1140.3-3713.3] Mbps | 2928.0 [1623.4-4131.6] Mbps |
+| L4 `KvmPlatform` | 3 / 12 | 6205 / 0 | 1 / 12 | 1 / 0 | 348.4 [167.0-367.0] Mbps | 330.4 [176.6-363.2] Mbps |
+
+**Decision**: keep both fixes. Retransmits drop from 24 of 72 rvisor trials (12,198 guest + 1 peer
+in total) to 2 of 72 (14 in total). The goal of 0 retransmits in every trial is **not** fully met.
+These runs were not instrumented; in the instrumented runs the same small counts came from a
+genuine out-of-order arrival at the peer (repaired with one retransmission per missing segment)
+and from single tail-loss probes when the host stalled the flow for longer than the 10 ms PTO.
+Where the out-of-order arrivals come from was not found: the instrumented runs saw no
+receive-window drops in the peer `NetStack`, and the hops checked (warden NIC pump TX thread,
+switch pump thread) each have a single producer and consumer; the edge and UDP hops were not
+checked. Goodput spreads are wider than any gap between the columns; nothing is concluded about
+throughput from this host.
+
+<details>
+<summary>Raw output: Workload 2 rvisor rows of all 8 invocations (header from invocation 1, step 2)</summary>
+
+```text
+=== End-to-End 3-Column Live Guest TCP Benchmark (native Linux | gVisor runsc | rvisor) ===
+trials=3
+workload1_loopback: rtt_warmup=50 rtt_iters=500 (64 B ping-pong), bulk=256x16384 B (4 MiB)
+workload2_external: rtt_warmup=20 rtt_iters=200 (64 B echo), bulk=128x16384 B (2 MiB sent + echoed)
+rvisor_tcp_config: TcpConfig::default() (mtu=1500, rcvbuf=262144->4194304, sndbuf=262144->4194304, autotuning=true)
+udp_socket_buffers: requested=4194304 B effective=(rcv=8388608 B, snd=8388608 B)
+runsc_version: runsc version release-20261123.2 | spec: 1.2.1
+kvm_available: true
+```
+
+Invocation 1, main:
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  141.13 us p99=  196.73 us avg=  135.34 us | bulk=  3205.4 Mbps ( 382.1 MiB/s,    5.23 ms) | mss= 1448 retrans=96/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  283.72 us p99=  402.37 us avg=  289.21 us | bulk=  1714.0 Mbps ( 204.3 MiB/s,    9.79 ms) | mss= 1428 retrans=109/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  375.03 us p99=  514.27 us avg=  381.88 us | bulk=   914.9 Mbps ( 109.1 MiB/s,   18.34 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  360.12 us p99=  572.93 us avg=  366.81 us | bulk=   347.4 Mbps (  41.4 MiB/s,   48.29 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  139.40 us p99=  236.33 us avg=  135.81 us | bulk=  2452.0 Mbps ( 292.3 MiB/s,    6.84 ms) | mss= 1448 retrans=25/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  372.20 us p99=  477.59 us avg=  370.97 us | bulk=   219.2 Mbps (  26.1 MiB/s,   76.54 ms) | mss= 1448 retrans=1320/0 shm_drops=1 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  170.63 us p99=  483.98 us avg=  184.57 us | bulk=  3001.9 Mbps ( 357.9 MiB/s,    5.59 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  313.34 us p99=  731.94 us avg=  345.12 us | bulk=  1506.4 Mbps ( 179.6 MiB/s,   11.14 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  406.69 us p99=  778.30 us avg=  424.82 us | bulk=   889.4 Mbps ( 106.0 MiB/s,   18.86 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  402.63 us p99=  748.20 us avg=  417.32 us | bulk=   325.6 Mbps (  38.8 MiB/s,   51.53 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  146.21 us p99=  234.30 us avg=  142.11 us | bulk=  2300.2 Mbps ( 274.2 MiB/s,    7.29 ms) | mss= 1448 retrans=121/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  397.15 us p99=  589.42 us avg=  397.65 us | bulk=   355.8 Mbps (  42.4 MiB/s,   47.15 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  153.59 us p99=  262.00 us avg=  158.01 us | bulk=  3019.0 Mbps ( 359.9 MiB/s,    5.56 ms) | mss= 1448 retrans=23/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  287.86 us p99=  388.83 us avg=  290.27 us | bulk=  1739.3 Mbps ( 207.3 MiB/s,    9.65 ms) | mss= 1428 retrans=31/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  381.84 us p99=  509.71 us avg=  384.18 us | bulk=   784.4 Mbps (  93.5 MiB/s,   21.39 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  383.60 us p99=  514.14 us avg=  386.51 us | bulk=   327.1 Mbps (  39.0 MiB/s,   51.29 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  148.63 us p99=  223.12 us avg=  148.33 us | bulk=  2638.7 Mbps ( 314.6 MiB/s,    6.36 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  391.97 us p99=  660.26 us avg=  401.75 us | bulk=   341.3 Mbps (  40.7 MiB/s,   49.16 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 1, step 2 (`35695e6`):
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  454.33 us p99=  777.00 us avg=  425.38 us | bulk=   837.6 Mbps (  99.9 MiB/s,   20.03 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  534.41 us p99= 4415.18 us avg=  650.34 us | bulk=   331.1 Mbps (  39.5 MiB/s,   50.67 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  564.69 us p99= 3615.33 us avg=  686.40 us | bulk=   191.7 Mbps (  22.9 MiB/s,   87.53 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  537.31 us p99= 6517.39 us avg=  934.65 us | bulk=   173.0 Mbps (  20.6 MiB/s,   96.99 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   86.82 us p99=  230.69 us avg=   97.33 us | bulk=  1623.4 Mbps ( 193.5 MiB/s,   10.33 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  223.14 us p99= 4053.15 us avg=  427.02 us | bulk=   176.6 Mbps (  21.1 MiB/s,   95.00 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=   34.21 us p99=  551.35 us avg=  120.42 us | bulk=  1079.8 Mbps ( 128.7 MiB/s,   15.54 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  523.68 us p99= 5076.27 us avg=  742.94 us | bulk=   334.2 Mbps (  39.8 MiB/s,   50.20 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  477.06 us p99= 4039.18 us avg=  660.76 us | bulk=   262.0 Mbps (  31.2 MiB/s,   64.04 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  438.15 us p99= 3996.28 us avg=  615.84 us | bulk=   306.3 Mbps (  36.5 MiB/s,   54.78 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  133.78 us p99=  217.96 us avg=  131.20 us | bulk=  2728.0 Mbps ( 325.2 MiB/s,    6.15 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  371.10 us p99= 3323.48 us avg=  530.06 us | bulk=   315.9 Mbps (  37.7 MiB/s,   53.11 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  160.21 us p99=  393.78 us avg=  166.29 us | bulk=  2808.8 Mbps ( 334.8 MiB/s,    5.97 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  305.39 us p99=  448.88 us avg=  308.83 us | bulk=  1437.1 Mbps ( 171.3 MiB/s,   11.67 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  385.00 us p99=  544.30 us avg=  390.48 us | bulk=   967.8 Mbps ( 115.4 MiB/s,   17.34 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  383.73 us p99=  536.26 us avg=  388.66 us | bulk=   307.1 Mbps (  36.6 MiB/s,   54.63 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  130.47 us p99=  234.88 us avg=  127.89 us | bulk=  3652.4 Mbps ( 435.4 MiB/s,    4.59 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  367.91 us p99=  640.22 us avg=  374.21 us | bulk=   327.3 Mbps (  39.0 MiB/s,   51.26 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 2, main:
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  130.75 us p99=  195.71 us avg=  130.88 us | bulk=  3239.7 Mbps ( 386.2 MiB/s,    5.18 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  258.02 us p99=  362.31 us avg=  259.40 us | bulk=  2014.8 Mbps ( 240.2 MiB/s,    8.33 ms) | mss= 1428 retrans=5/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  338.64 us p99=  468.35 us avg=  341.25 us | bulk=  1180.3 Mbps ( 140.7 MiB/s,   14.21 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  338.44 us p99=  428.83 us avg=  338.65 us | bulk=   187.3 Mbps (  22.3 MiB/s,   89.59 ms) | mss= 1448 retrans=2448/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  129.07 us p99=  219.34 us avg=  129.80 us | bulk=  3713.3 Mbps ( 442.7 MiB/s,    4.52 ms) | mss= 1448 retrans=20/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  337.25 us p99=  453.25 us avg=  339.17 us | bulk=   355.0 Mbps (  42.3 MiB/s,   47.26 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  128.38 us p99=  228.72 us avg=  128.48 us | bulk=  3347.0 Mbps ( 399.0 MiB/s,    5.01 ms) | mss= 1448 retrans=249/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  250.01 us p99=  344.69 us avg=  255.50 us | bulk=  1586.8 Mbps ( 189.2 MiB/s,   10.57 ms) | mss= 1428 retrans=35/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  344.74 us p99=  433.08 us avg=  345.74 us | bulk=   746.4 Mbps (  89.0 MiB/s,   22.48 ms) | mss= 1448 retrans=2111/0 shm_drops=2 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  342.42 us p99=  464.17 us avg=  348.25 us | bulk=   360.7 Mbps (  43.0 MiB/s,   46.52 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  118.91 us p99=  251.80 us avg=  120.00 us | bulk=  2856.7 Mbps ( 340.5 MiB/s,    5.87 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  333.75 us p99=  433.31 us avg=  334.52 us | bulk=   364.5 Mbps (  43.5 MiB/s,   46.03 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  141.86 us p99=  205.70 us avg=  139.90 us | bulk=  4022.7 Mbps ( 479.5 MiB/s,    4.17 ms) | mss= 1448 retrans=150/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  272.81 us p99=  364.40 us avg=  273.97 us | bulk=  1783.7 Mbps ( 212.6 MiB/s,    9.41 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  341.66 us p99=  455.88 us avg=  342.28 us | bulk=  1323.5 Mbps ( 157.8 MiB/s,   12.68 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  342.63 us p99=  456.23 us avg=  345.62 us | bulk=   366.9 Mbps (  43.7 MiB/s,   45.73 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  115.80 us p99=  187.73 us avg=  113.38 us | bulk=  3711.1 Mbps ( 442.4 MiB/s,    4.52 ms) | mss= 1448 retrans=14/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  325.59 us p99=  437.09 us avg=  329.22 us | bulk=   366.8 Mbps (  43.7 MiB/s,   45.73 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 2, step 2 (`35695e6`):
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  132.98 us p99=  213.65 us avg=  129.03 us | bulk=  3124.9 Mbps ( 372.5 MiB/s,    5.37 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  268.70 us p99=  515.02 us avg=  275.49 us | bulk=  1966.4 Mbps ( 234.4 MiB/s,    8.53 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  329.80 us p99=  476.41 us avg=  332.38 us | bulk=  1105.3 Mbps ( 131.8 MiB/s,   15.18 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  339.63 us p99=  444.43 us avg=  345.20 us | bulk=   352.9 Mbps (  42.1 MiB/s,   47.54 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  116.29 us p99=  202.01 us avg=  112.37 us | bulk=  3431.7 Mbps ( 409.1 MiB/s,    4.89 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  334.38 us p99=  440.72 us avg=  339.88 us | bulk=   338.5 Mbps (  40.4 MiB/s,   49.56 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  152.15 us p99=  263.12 us avg=  156.72 us | bulk=  3668.0 Mbps ( 437.3 MiB/s,    4.57 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  286.01 us p99=  503.69 us avg=  294.13 us | bulk=  1943.0 Mbps ( 231.6 MiB/s,    8.63 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  366.09 us p99=  632.37 us avg=  374.76 us | bulk=   871.7 Mbps ( 103.9 MiB/s,   19.25 ms) | mss= 1448 retrans=13/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  357.87 us p99=  507.72 us avg=  361.21 us | bulk=   355.0 Mbps (  42.3 MiB/s,   47.26 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  130.85 us p99=  193.42 us avg=  123.61 us | bulk=  3610.8 Mbps ( 430.4 MiB/s,    4.65 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  349.25 us p99=  526.26 us avg=  356.36 us | bulk=   363.2 Mbps (  43.3 MiB/s,   46.20 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  140.65 us p99=  208.14 us avg=  137.47 us | bulk=  3005.4 Mbps ( 358.3 MiB/s,    5.58 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  265.83 us p99=  394.30 us avg=  269.51 us | bulk=  1850.7 Mbps ( 220.6 MiB/s,    9.07 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  330.94 us p99=  516.61 us avg=  333.29 us | bulk=  1203.3 Mbps ( 143.4 MiB/s,   13.94 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  342.15 us p99=  560.79 us avg=  351.26 us | bulk=   343.3 Mbps (  40.9 MiB/s,   48.87 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  126.28 us p99=  211.42 us avg=  121.06 us | bulk=  4131.6 Mbps ( 492.5 MiB/s,    4.06 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  346.79 us p99=  464.42 us avg=  350.58 us | bulk=   355.8 Mbps (  42.4 MiB/s,   47.15 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 3, main:
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  111.79 us p99=  204.53 us avg=  109.11 us | bulk=  4495.0 Mbps ( 535.8 MiB/s,    3.73 ms) | mss= 1448 retrans=205/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  237.30 us p99=  367.24 us avg=  239.75 us | bulk=  2036.0 Mbps ( 242.7 MiB/s,    8.24 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  315.43 us p99=  418.62 us avg=  320.87 us | bulk=  1156.1 Mbps ( 137.8 MiB/s,   14.51 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  325.65 us p99=  487.67 us avg=  333.06 us | bulk=   371.1 Mbps (  44.2 MiB/s,   45.21 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  109.09 us p99=  259.57 us avg=  106.98 us | bulk=  3445.9 Mbps ( 410.8 MiB/s,    4.87 ms) | mss= 1448 retrans=41/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  304.21 us p99=  426.74 us avg=  312.77 us | bulk=   367.0 Mbps (  43.8 MiB/s,   45.71 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  121.48 us p99=  195.37 us avg=  120.59 us | bulk=  3634.8 Mbps ( 433.3 MiB/s,    4.62 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  248.21 us p99=  331.65 us avg=  249.96 us | bulk=  2049.6 Mbps ( 244.3 MiB/s,    8.19 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  302.73 us p99=  425.61 us avg=  313.48 us | bulk=  1208.3 Mbps ( 144.0 MiB/s,   13.89 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  311.54 us p99=  445.18 us avg=  318.93 us | bulk=   369.5 Mbps (  44.0 MiB/s,   45.40 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   66.14 us p99=  196.67 us avg=   88.91 us | bulk=  3240.0 Mbps ( 386.2 MiB/s,    5.18 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  304.36 us p99=  470.30 us avg=  316.27 us | bulk=   362.1 Mbps (  43.2 MiB/s,   46.34 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  125.82 us p99=  279.14 us avg=  125.55 us | bulk=  4237.3 Mbps ( 505.1 MiB/s,    3.96 ms) | mss= 1448 retrans=210/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  245.54 us p99=  401.24 us avg=  251.69 us | bulk=  2034.1 Mbps ( 242.5 MiB/s,    8.25 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  324.22 us p99=  449.44 us avg=  326.34 us | bulk=  1260.1 Mbps ( 150.2 MiB/s,   13.31 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  326.60 us p99=  483.38 us avg=  328.66 us | bulk=   365.5 Mbps (  43.6 MiB/s,   45.91 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   84.44 us p99=  175.21 us avg=   96.63 us | bulk=  3261.9 Mbps ( 388.8 MiB/s,    5.14 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  328.28 us p99=  459.70 us avg=  334.96 us | bulk=   341.8 Mbps (  40.7 MiB/s,   49.09 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 3, step 2 (`35695e6`):
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  149.96 us p99=  228.36 us avg=  148.49 us | bulk=  2988.7 Mbps ( 356.3 MiB/s,    5.61 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  305.55 us p99= 2293.57 us avg=  398.27 us | bulk=  1520.4 Mbps ( 181.2 MiB/s,   11.04 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  387.48 us p99=  632.78 us avg=  395.95 us | bulk=   784.3 Mbps (  93.5 MiB/s,   21.39 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  379.17 us p99=  515.24 us avg=  379.92 us | bulk=   306.7 Mbps (  36.6 MiB/s,   54.70 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  153.94 us p99=  276.01 us avg=  148.77 us | bulk=  2168.1 Mbps ( 258.5 MiB/s,    7.74 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  406.74 us p99=  921.50 us avg=  429.63 us | bulk=   326.0 Mbps (  38.9 MiB/s,   51.46 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  141.91 us p99=  575.17 us avg=  147.45 us | bulk=  2091.1 Mbps ( 249.3 MiB/s,    8.02 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  310.79 us p99= 2247.44 us avg=  358.99 us | bulk=  1514.9 Mbps ( 180.6 MiB/s,   11.07 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  401.39 us p99=  741.51 us avg=  413.62 us | bulk=   871.8 Mbps ( 103.9 MiB/s,   19.24 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  423.57 us p99= 1282.50 us avg=  469.74 us | bulk=   307.2 Mbps (  36.6 MiB/s,   54.61 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  146.46 us p99=  240.38 us avg=  144.88 us | bulk=  2890.5 Mbps ( 344.6 MiB/s,    5.80 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  377.41 us p99=  693.70 us avg=  389.12 us | bulk=   333.5 Mbps (  39.8 MiB/s,   50.31 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  168.23 us p99=  401.34 us avg=  172.06 us | bulk=  2876.8 Mbps ( 342.9 MiB/s,    5.83 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  318.97 us p99=  985.52 us avg=  360.16 us | bulk=   649.5 Mbps (  77.4 MiB/s,   25.83 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  420.10 us p99= 3218.20 us avg=  524.57 us | bulk=   559.5 Mbps (  66.7 MiB/s,   29.99 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  564.46 us p99= 7411.30 us avg= 1020.19 us | bulk=   308.4 Mbps (  36.8 MiB/s,   54.41 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  159.06 us p99=  388.15 us avg=  158.33 us | bulk=  2132.1 Mbps ( 254.2 MiB/s,    7.87 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  391.45 us p99= 4802.61 us avg=  761.89 us | bulk=   183.3 Mbps (  21.9 MiB/s,   91.51 ms) | mss= 1448 retrans=1/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 4, main:
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  118.50 us p99=  717.85 us avg=  293.91 us | bulk=   518.2 Mbps (  61.8 MiB/s,   32.37 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  524.88 us p99= 3860.69 us avg=  645.18 us | bulk=   280.7 Mbps (  33.5 MiB/s,   59.76 ms) | mss= 1428 retrans=0/1 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  617.67 us p99= 5991.25 us avg= 1120.38 us | bulk=   291.7 Mbps (  34.8 MiB/s,   57.51 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  572.75 us p99= 4206.68 us avg=  864.77 us | bulk=   253.7 Mbps (  30.2 MiB/s,   66.12 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   72.33 us p99=  154.30 us avg=   80.61 us | bulk=  1140.3 Mbps ( 135.9 MiB/s,   14.71 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  256.12 us p99= 4335.54 us avg=  531.94 us | bulk=   218.9 Mbps (  26.1 MiB/s,   76.63 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  492.66 us p99= 1284.12 us avg=  465.63 us | bulk=  1316.4 Mbps ( 156.9 MiB/s,   12.74 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  457.07 us p99= 3705.20 us avg=  535.40 us | bulk=   870.4 Mbps ( 103.8 MiB/s,   19.27 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  564.66 us p99= 3898.74 us avg=  715.55 us | bulk=   754.7 Mbps (  90.0 MiB/s,   22.23 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  287.40 us p99= 6878.66 us avg=  657.98 us | bulk=   244.6 Mbps (  29.2 MiB/s,   68.58 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  153.78 us p99=  232.65 us avg=  151.34 us | bulk=  2757.4 Mbps ( 328.7 MiB/s,    6.08 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  405.67 us p99=  603.89 us avg=  414.60 us | bulk=   167.0 Mbps (  19.9 MiB/s,  100.46 ms) | mss= 1448 retrans=2899/0 shm_drops=6 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  136.76 us p99=  215.87 us avg=  134.53 us | bulk=  3512.2 Mbps ( 418.7 MiB/s,    4.78 ms) | mss= 1448 retrans=75/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  277.09 us p99=  419.69 us avg=  282.29 us | bulk=  1758.5 Mbps ( 209.6 MiB/s,    9.54 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  361.23 us p99=  457.12 us avg=  361.38 us | bulk=   785.3 Mbps (  93.6 MiB/s,   21.36 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  354.92 us p99=  476.80 us avg=  354.89 us | bulk=   322.8 Mbps (  38.5 MiB/s,   51.98 ms) | mss= 1448 retrans=2/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  136.87 us p99=  210.64 us avg=  128.46 us | bulk=  3305.7 Mbps ( 394.1 MiB/s,    5.08 ms) | mss= 1448 retrans=23/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  352.38 us p99=  492.91 us avg=  353.59 us | bulk=   230.5 Mbps (  27.5 MiB/s,   72.80 ms) | mss= 1448 retrans=1986/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 4, step 2 (`35695e6`):
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  154.31 us p99=  416.39 us avg=  139.51 us | bulk=  1909.0 Mbps ( 227.6 MiB/s,    8.79 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  328.09 us p99= 4084.08 us avg=  555.04 us | bulk=   544.6 Mbps (  64.9 MiB/s,   30.81 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  449.77 us p99= 3452.09 us avg=  657.64 us | bulk=   778.3 Mbps (  92.8 MiB/s,   21.56 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  387.11 us p99=  687.27 us avg=  417.27 us | bulk=   325.7 Mbps (  38.8 MiB/s,   51.52 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  132.04 us p99=  205.88 us avg=  125.66 us | bulk=  2965.5 Mbps ( 353.5 MiB/s,    5.66 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  382.80 us p99=  522.21 us avg=  396.31 us | bulk=   347.5 Mbps (  41.4 MiB/s,   48.27 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  151.22 us p99=  238.15 us avg=  154.82 us | bulk=  2926.3 Mbps ( 348.8 MiB/s,    5.73 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  277.44 us p99=  388.11 us avg=  281.29 us | bulk=  1562.3 Mbps ( 186.2 MiB/s,   10.74 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  367.64 us p99=  492.16 us avg=  370.01 us | bulk=   930.7 Mbps ( 110.9 MiB/s,   18.03 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  362.72 us p99=  560.63 us avg=  368.43 us | bulk=   352.8 Mbps (  42.1 MiB/s,   47.55 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  121.20 us p99=  231.94 us avg=  119.42 us | bulk=  3134.0 Mbps ( 373.6 MiB/s,    5.35 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  368.07 us p99=  519.61 us avg=  371.47 us | bulk=   345.6 Mbps (  41.2 MiB/s,   48.55 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  145.61 us p99=  233.95 us avg=  142.09 us | bulk=  2889.9 Mbps ( 344.5 MiB/s,    5.81 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  277.12 us p99=  469.38 us avg=  283.50 us | bulk=  1946.2 Mbps ( 232.0 MiB/s,    8.62 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  428.20 us p99= 2514.80 us avg=  556.93 us | bulk=   705.6 Mbps (  84.1 MiB/s,   23.78 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  419.96 us p99= 2230.65 us avg=  504.43 us | bulk=   287.7 Mbps (  34.3 MiB/s,   58.31 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  126.33 us p99=  280.06 us avg=  128.76 us | bulk=  1732.6 Mbps ( 206.5 MiB/s,    9.68 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  336.28 us p99= 3117.61 us avg=  476.80 us | bulk=   321.4 Mbps (  38.3 MiB/s,   52.20 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+</details>
+
+#### 6a.1 Re-run after review: partial-ACK tail fallback and `HighRxt` on RTO (`75416b5`)
+
+Review of `35695e6` found that a lost segment at `snd_una` with too few SACKed segments above it
+(the tail of a burst) waited a full RTO, because partial ACKs in fast recovery only resent holes
+that were already `IsLost`. `75416b5` restores the resend of `snd_una` on a partial ACK, once per
+recovery (only while `snd_una` has not been retransmitted), and makes the RTO leave `HighRxt` at
+the end of its own retransmission instead of a value left from an earlier recovery
+(`tests/spurious_retransmit.rs`: `partial_ack_resends_a_lost_tail_without_waiting_for_rto`,
+`sack_holes_below_an_old_high_rxt_are_resent_after_rto`; each fails with its fix removed).
+Re-measured with the same protocol: two binaries built back to back, "main" being `75416b5` with
+`crates/rvisor-kernel-net/src` from `origin/main` `7e57eda`, run interleaved main/`75416b5` x 4
+(12 trials per row each). Same machine, toolchain, `runsc` release and command as above; load
+average 17-20.
+
+| Row | main: trials with retransmits | main: total `a/peer` | `75416b5`: trials with retransmits | `75416b5`: total `a/peer` | main goodput median [min-max] | `75416b5` goodput median [min-max] |
+|---|---:|---:|---:|---:|---:|---:|
+| L1 `SeccompTrap` | 6 / 12 | 319 / 0 | 0 / 12 | 0 / 0 | 3460.8 [576.0-4951.9] Mbps | 3554.5 [459.8-4767.1] Mbps |
+| L2 `SeccompTrap` | 5 / 12 | 36 / 329 | 0 / 12 | 0 / 0 | 1802.2 [929.0-2273.3] Mbps | 1823.1 [982.0-2423.9] Mbps |
+| L3 `SeccompTrap` | 4 / 12 | 6871 / 0 | 1 / 12 | 1 / 0 | 1046.6 [222.6-1219.4] Mbps | 1230.0 [276.7-1387.0] Mbps |
+| L4 `SeccompTrap` | 1 / 12 | 2708 / 0 | 1 / 12 | 5 / 0 | 353.4 [195.2-372.8] Mbps | 354.9 [143.3-384.9] Mbps |
+| L1 `KvmPlatform` | 8 / 12 | 294 / 0 | 0 / 12 | 0 / 0 | 3468.6 [1259.3-4010.7] Mbps | 3238.2 [1844.7-4103.4] Mbps |
+| L4 `KvmPlatform` | 2 / 12 | 14 / 0 | 0 / 12 | 0 / 0 | 358.8 [208.9-392.9] Mbps | 358.5 [158.8-373.3] Mbps |
+
+**Decision**: keep the fallback. It brings no cascades back: 2 of 72 trials with retransmits (6 in
+total) vs 26 of 72 on main (10,242 guest + 329 peer), the same as `35695e6` measured above. The
+goal of 0 in every trial is still not met, for the reasons above. Goodput spreads are again wider
+than any gap.
+
+<details>
+<summary>Raw output: Workload 2 rvisor rows of all 8 invocations (6a.1)</summary>
+
+Invocation 1, main:
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  115.69 us p99=  186.25 us avg=  111.86 us | bulk=  3612.3 Mbps ( 430.6 MiB/s,    4.64 ms) | mss= 1448 retrans=90/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  249.72 us p99=  412.42 us avg=  253.36 us | bulk=  1884.0 Mbps ( 224.6 MiB/s,    8.91 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  337.66 us p99=  419.06 us avg=  336.09 us | bulk=  1162.3 Mbps ( 138.6 MiB/s,   14.43 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  346.05 us p99=  488.90 us avg=  347.96 us | bulk=   195.2 Mbps (  23.3 MiB/s,   85.96 ms) | mss= 1448 retrans=2708/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   88.20 us p99=  216.40 us avg=  100.45 us | bulk=  3186.2 Mbps ( 379.8 MiB/s,    5.27 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  338.96 us p99=  403.34 us avg=  335.62 us | bulk=   359.8 Mbps (  42.9 MiB/s,   46.63 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  143.16 us p99=  253.85 us avg=  144.31 us | bulk=  3436.9 Mbps ( 409.7 MiB/s,    4.88 ms) | mss= 1448 retrans=57/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  275.86 us p99=  486.51 us avg=  278.99 us | bulk=  1761.2 Mbps ( 210.0 MiB/s,    9.53 ms) | mss= 1428 retrans=0/11 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  350.03 us p99=  447.63 us avg=  350.38 us | bulk=  1044.9 Mbps ( 124.6 MiB/s,   16.06 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  316.66 us p99=  419.20 us avg=  319.64 us | bulk=   372.8 Mbps (  44.4 MiB/s,   45.01 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   86.27 us p99=  173.23 us avg=   95.74 us | bulk=  3045.1 Mbps ( 363.0 MiB/s,    5.51 ms) | mss= 1448 retrans=35/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  306.35 us p99=  389.39 us avg=  308.23 us | bulk=   390.6 Mbps (  46.6 MiB/s,   42.96 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=   81.37 us p99=  198.86 us avg=  100.16 us | bulk=  4951.9 Mbps ( 590.3 MiB/s,    3.39 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  242.57 us p99=  355.47 us avg=  249.87 us | bulk=  2273.3 Mbps ( 271.0 MiB/s,    7.38 ms) | mss= 1428 retrans=0/15 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  331.69 us p99=  436.35 us avg=  332.85 us | bulk=  1205.3 Mbps ( 143.7 MiB/s,   13.92 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  325.03 us p99=  402.26 us avg=  321.57 us | bulk=   353.0 Mbps (  42.1 MiB/s,   47.53 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   68.67 us p99=  170.15 us avg=   93.93 us | bulk=  3992.4 Mbps ( 475.9 MiB/s,    4.20 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  332.00 us p99=  422.36 us avg=  331.67 us | bulk=   335.7 Mbps (  40.0 MiB/s,   49.98 ms) | mss= 1448 retrans=12/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 1, `75416b5`:
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  126.30 us p99=  205.70 us avg=  126.58 us | bulk=  3225.2 Mbps ( 384.5 MiB/s,    5.20 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  246.19 us p99=  335.75 us avg=  249.91 us | bulk=  1945.7 Mbps ( 231.9 MiB/s,    8.62 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  357.36 us p99=  453.70 us avg=  354.49 us | bulk=   871.9 Mbps ( 103.9 MiB/s,   19.24 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  373.99 us p99=  661.26 us avg=  376.40 us | bulk=   339.1 Mbps (  40.4 MiB/s,   49.48 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  135.14 us p99=  214.57 us avg=  128.59 us | bulk=  3102.2 Mbps ( 369.8 MiB/s,    5.41 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  389.20 us p99= 2860.48 us avg=  439.02 us | bulk=   298.0 Mbps (  35.5 MiB/s,   56.31 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  121.84 us p99=  180.55 us avg=  118.82 us | bulk=  4079.1 Mbps ( 486.3 MiB/s,    4.11 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  250.79 us p99=  355.37 us avg=  253.90 us | bulk=  1808.4 Mbps ( 215.6 MiB/s,    9.28 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  328.68 us p99=  423.78 us avg=  331.67 us | bulk=  1248.2 Mbps ( 148.8 MiB/s,   13.44 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  333.36 us p99=  452.47 us avg=  335.15 us | bulk=   346.9 Mbps (  41.4 MiB/s,   48.36 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  118.82 us p99=  210.01 us avg=  112.40 us | bulk=  4103.4 Mbps ( 489.2 MiB/s,    4.09 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  325.19 us p99=  417.52 us avg=  329.45 us | bulk=   364.3 Mbps (  43.4 MiB/s,   46.05 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  144.43 us p99=  197.13 us avg=  140.91 us | bulk=  3677.8 Mbps ( 438.4 MiB/s,    4.56 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  275.20 us p99=  380.32 us avg=  277.56 us | bulk=  1696.3 Mbps ( 202.2 MiB/s,    9.89 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  317.95 us p99=  468.03 us avg=  324.65 us | bulk=   945.8 Mbps ( 112.7 MiB/s,   17.74 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  316.11 us p99=  455.15 us avg=  324.17 us | bulk=   361.6 Mbps (  43.1 MiB/s,   46.40 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   67.38 us p99=  179.25 us avg=   91.49 us | bulk=  3388.4 Mbps ( 403.9 MiB/s,    4.95 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  311.71 us p99=  400.36 us avg=  318.84 us | bulk=   363.8 Mbps (  43.4 MiB/s,   46.11 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 2, main:
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  136.09 us p99=  182.06 us avg=  131.49 us | bulk=  3218.7 Mbps ( 383.7 MiB/s,    5.21 ms) | mss= 1448 retrans=3/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  253.98 us p99=  402.41 us avg=  257.99 us | bulk=  1806.1 Mbps ( 215.3 MiB/s,    9.29 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  336.54 us p99=  429.31 us avg=  337.63 us | bulk=   697.5 Mbps (  83.1 MiB/s,   24.05 ms) | mss= 1448 retrans=1624/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  362.72 us p99=  578.34 us avg=  366.87 us | bulk=   320.6 Mbps (  38.2 MiB/s,   52.33 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  123.27 us p99=  179.60 us avg=  116.31 us | bulk=  3261.7 Mbps ( 388.8 MiB/s,    5.14 ms) | mss= 1448 retrans=23/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  360.12 us p99=  431.01 us avg=  356.30 us | bulk=   323.5 Mbps (  38.6 MiB/s,   51.86 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  139.17 us p99=  364.28 us avg=  138.67 us | bulk=  3681.4 Mbps ( 438.9 MiB/s,    4.56 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  276.19 us p99=  736.44 us avg=  294.73 us | bulk=  1825.9 Mbps ( 217.7 MiB/s,    9.19 ms) | mss= 1428 retrans=34/54 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  516.26 us p99= 4144.95 us avg=  697.76 us | bulk=   222.6 Mbps (  26.5 MiB/s,   75.38 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=10071
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  387.05 us p99= 3792.16 us avg=  543.69 us | bulk=   270.2 Mbps (  32.2 MiB/s,   62.09 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=11451
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   79.57 us p99= 4650.29 us avg=  179.34 us | bulk=  1259.3 Mbps ( 150.1 MiB/s,   13.32 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  250.80 us p99=11136.36 us avg= 1701.14 us | bulk=   208.9 Mbps (  24.9 MiB/s,   80.32 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=598
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  135.32 us p99=  199.51 us avg=  135.54 us | bulk=  3217.4 Mbps ( 383.5 MiB/s,    5.21 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  261.74 us p99=  362.12 us avg=  263.59 us | bulk=  1685.0 Mbps ( 200.9 MiB/s,    9.96 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  345.23 us p99=  457.69 us avg=  346.14 us | bulk=  1048.2 Mbps ( 125.0 MiB/s,   16.01 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  369.64 us p99=  487.96 us avg=  367.75 us | bulk=   317.1 Mbps (  37.8 MiB/s,   52.92 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   96.26 us p99=  170.72 us avg=  107.99 us | bulk=  3447.1 Mbps ( 410.9 MiB/s,    4.87 ms) | mss= 1448 retrans=53/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  350.73 us p99=  409.65 us avg=  347.58 us | bulk=   376.6 Mbps (  44.9 MiB/s,   44.55 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 2, `75416b5`:
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  151.24 us p99=  224.88 us avg=  154.31 us | bulk=  2549.7 Mbps ( 303.9 MiB/s,    6.58 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  265.19 us p99=  401.05 us avg=  269.63 us | bulk=  1674.7 Mbps ( 199.6 MiB/s,   10.02 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  335.74 us p99=  438.37 us avg=  337.44 us | bulk=  1221.9 Mbps ( 145.7 MiB/s,   13.73 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  357.57 us p99=  486.74 us avg=  363.92 us | bulk=   326.8 Mbps (  39.0 MiB/s,   51.33 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  147.94 us p99=  207.21 us avg=  141.92 us | bulk=  2401.4 Mbps ( 286.3 MiB/s,    6.99 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  391.86 us p99=  700.74 us avg=  403.94 us | bulk=   340.3 Mbps (  40.6 MiB/s,   49.30 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  142.15 us p99=  216.71 us avg=  140.80 us | bulk=  3897.3 Mbps ( 464.6 MiB/s,    4.30 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  260.33 us p99=  480.70 us avg=  266.28 us | bulk=  1873.4 Mbps ( 223.3 MiB/s,    8.96 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  332.30 us p99=  502.78 us avg=  334.54 us | bulk=  1042.1 Mbps ( 124.2 MiB/s,   16.10 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  333.52 us p99=  420.60 us avg=  335.26 us | bulk=   384.9 Mbps (  45.9 MiB/s,   43.59 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  123.08 us p99=  243.58 us avg=  120.40 us | bulk=  3070.7 Mbps ( 366.1 MiB/s,    5.46 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  349.71 us p99=  496.93 us avg=  353.97 us | bulk=   363.0 Mbps (  43.3 MiB/s,   46.21 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  141.36 us p99=  222.60 us avg=  138.06 us | bulk=  4422.2 Mbps ( 527.2 MiB/s,    3.79 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  271.15 us p99=  507.88 us avg=  278.86 us | bulk=  1837.8 Mbps ( 219.1 MiB/s,    9.13 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  355.25 us p99=  426.60 us avg=  354.29 us | bulk=  1308.2 Mbps ( 155.9 MiB/s,   12.83 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  349.37 us p99=  479.64 us avg=  349.75 us | bulk=   365.9 Mbps (  43.6 MiB/s,   45.85 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  126.34 us p99=  192.91 us avg=  117.25 us | bulk=  3005.3 Mbps ( 358.3 MiB/s,    5.58 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  354.40 us p99=  824.28 us avg=  362.01 us | bulk=   328.9 Mbps (  39.2 MiB/s,   51.01 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 3, main:
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  146.17 us p99=  386.00 us avg=  149.28 us | bulk=  3326.5 Mbps ( 396.6 MiB/s,    5.04 ms) | mss= 1448 retrans=43/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  255.39 us p99=  406.12 us avg=  272.11 us | bulk=  1642.4 Mbps ( 195.8 MiB/s,   10.21 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  344.98 us p99=  523.55 us avg=  348.74 us | bulk=   389.1 Mbps (  46.4 MiB/s,   43.11 ms) | mss= 1448 retrans=3711/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  356.17 us p99=  446.33 us avg=  356.05 us | bulk=   371.1 Mbps (  44.2 MiB/s,   45.21 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  133.37 us p99=  203.50 us avg=  133.15 us | bulk=  2813.6 Mbps ( 335.4 MiB/s,    5.96 ms) | mss= 1448 retrans=31/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  353.18 us p99=  475.49 us avg=  352.27 us | bulk=   370.1 Mbps (  44.1 MiB/s,   45.33 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  153.86 us p99=  414.49 us avg=  153.63 us | bulk=  2671.2 Mbps ( 318.4 MiB/s,    6.28 ms) | mss= 1448 retrans=124/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  280.19 us p99=  385.89 us avg=  284.23 us | bulk=  1983.1 Mbps ( 236.4 MiB/s,    8.46 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  377.76 us p99=  510.28 us avg=  378.92 us | bulk=  1072.0 Mbps ( 127.8 MiB/s,   15.65 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  336.64 us p99=  412.59 us avg=  337.81 us | bulk=   367.8 Mbps (  43.8 MiB/s,   45.62 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  118.34 us p99=  212.19 us avg=  117.95 us | bulk=  4010.7 Mbps ( 478.1 MiB/s,    4.18 ms) | mss= 1448 retrans=23/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  329.99 us p99=  423.96 us avg=  334.30 us | bulk=   357.8 Mbps (  42.7 MiB/s,   46.89 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  149.35 us p99=  192.91 us avg=  151.71 us | bulk=  3509.2 Mbps ( 418.3 MiB/s,    4.78 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  303.24 us p99=  558.51 us avg=  335.40 us | bulk=  1187.7 Mbps ( 141.6 MiB/s,   14.13 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  569.20 us p99= 5926.65 us avg= 1123.80 us | bulk=   794.3 Mbps (  94.7 MiB/s,   21.12 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  686.18 us p99= 4183.47 us avg= 1038.37 us | bulk=   287.9 Mbps (  34.3 MiB/s,   58.27 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  147.47 us p99=  270.10 us avg=  146.35 us | bulk=  3556.6 Mbps ( 424.0 MiB/s,    4.72 ms) | mss= 1448 retrans=49/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  393.17 us p99=  512.13 us avg=  396.79 us | bulk=   322.7 Mbps (  38.5 MiB/s,   51.99 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 3, `75416b5`:
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  137.90 us p99=  188.53 us avg=  135.92 us | bulk=  3431.2 Mbps ( 409.0 MiB/s,    4.89 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  299.15 us p99=  437.43 us avg=  301.17 us | bulk=  1627.7 Mbps ( 194.0 MiB/s,   10.31 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  378.57 us p99=  487.32 us avg=  380.45 us | bulk=   978.2 Mbps ( 116.6 MiB/s,   17.15 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  398.57 us p99= 1052.34 us avg=  441.21 us | bulk=   316.6 Mbps (  37.7 MiB/s,   53.00 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  143.39 us p99=  233.16 us avg=  141.58 us | bulk=  2887.0 Mbps ( 344.2 MiB/s,    5.81 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  360.93 us p99=  916.56 us avg=  383.11 us | bulk=   357.3 Mbps (  42.6 MiB/s,   46.95 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  130.60 us p99=  208.74 us avg=  131.47 us | bulk=  4054.9 Mbps ( 483.4 MiB/s,    4.14 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  244.62 us p99=  310.61 us avg=  246.38 us | bulk=  1936.3 Mbps ( 230.8 MiB/s,    8.66 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  328.82 us p99=  408.98 us avg=  331.00 us | bulk=  1238.1 Mbps ( 147.6 MiB/s,   13.55 ms) | mss= 1448 retrans=1/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  324.84 us p99=  439.31 us avg=  326.24 us | bulk=   367.7 Mbps (  43.8 MiB/s,   45.63 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   83.76 us p99=  184.06 us avg=   94.33 us | bulk=  4052.2 Mbps ( 483.1 MiB/s,    4.14 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  314.36 us p99=  414.65 us avg=  317.31 us | bulk=   357.9 Mbps (  42.7 MiB/s,   46.87 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  433.82 us p99=  601.64 us avg=  321.64 us | bulk=   459.8 Mbps (  54.8 MiB/s,   36.49 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  269.24 us p99= 3807.58 us avg=  494.95 us | bulk=   982.0 Mbps ( 117.1 MiB/s,   17.09 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  219.78 us p99= 8664.52 us avg=  712.14 us | bulk=   276.7 Mbps (  33.0 MiB/s,   60.62 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  464.82 us p99= 3926.14 us avg=  642.99 us | bulk=   143.3 Mbps (  17.1 MiB/s,  117.10 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=   79.28 us p99=  190.11 us avg=  101.61 us | bulk=  1844.7 Mbps ( 219.9 MiB/s,    9.10 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  197.55 us p99= 5690.65 us avg=  461.37 us | bulk=   158.8 Mbps (  18.9 MiB/s,  105.63 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 4, main:
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  128.41 us p99=  201.61 us avg=  128.33 us | bulk=  3484.7 Mbps ( 415.4 MiB/s,    4.81 ms) | mss= 1448 retrans=2/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  243.29 us p99=  361.09 us avg=  247.26 us | bulk=  1798.3 Mbps ( 214.4 MiB/s,    9.33 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  331.15 us p99=  443.21 us avg=  336.49 us | bulk=   937.5 Mbps ( 111.8 MiB/s,   17.90 ms) | mss= 1448 retrans=862/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  341.12 us p99=  452.24 us avg=  344.70 us | bulk=   353.7 Mbps (  42.2 MiB/s,   47.43 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  120.75 us p99=  190.10 us avg=  118.47 us | bulk=  3490.2 Mbps ( 416.1 MiB/s,    4.81 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  336.65 us p99=  502.39 us avg=  343.47 us | bulk=   365.2 Mbps (  43.5 MiB/s,   45.94 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  177.75 us p99=  594.77 us avg=  195.84 us | bulk=   576.0 Mbps (  68.7 MiB/s,   29.13 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  302.62 us p99= 2761.69 us avg=  393.22 us | bulk=   929.0 Mbps ( 110.7 MiB/s,   18.06 ms) | mss= 1428 retrans=0/249 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  331.28 us p99=  510.27 us avg=  338.85 us | bulk=  1219.4 Mbps ( 145.4 MiB/s,   13.76 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  325.76 us p99=  416.40 us avg=  330.23 us | bulk=   354.2 Mbps (  42.2 MiB/s,   47.37 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  115.83 us p99=  199.31 us avg=  110.94 us | bulk=  3694.9 Mbps ( 440.5 MiB/s,    4.54 ms) | mss= 1448 retrans=37/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  313.37 us p99=  424.93 us avg=  324.01 us | bulk=   351.1 Mbps (  41.9 MiB/s,   47.78 ms) | mss= 1448 retrans=2/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  121.99 us p99=  227.22 us avg=  117.25 us | bulk=  4871.9 Mbps ( 580.8 MiB/s,    3.44 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  244.65 us p99=  318.89 us avg=  244.71 us | bulk=  2019.6 Mbps ( 240.8 MiB/s,    8.31 ms) | mss= 1428 retrans=2/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  332.10 us p99=  453.85 us avg=  336.46 us | bulk=  1060.8 Mbps ( 126.5 MiB/s,   15.82 ms) | mss= 1448 retrans=674/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  314.22 us p99=  483.26 us avg=  322.42 us | bulk=   366.2 Mbps (  43.7 MiB/s,   45.81 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  114.39 us p99=  215.91 us avg=  108.87 us | bulk=  3838.9 Mbps ( 457.6 MiB/s,    4.37 ms) | mss= 1448 retrans=43/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  325.65 us p99=  391.06 us avg=  325.00 us | bulk=   392.9 Mbps (  46.8 MiB/s,   42.70 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+Invocation 4, `75416b5`:
+
+```text
+  trial 1 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  122.45 us p99=  297.26 us avg=  127.69 us | bulk=  2775.7 Mbps ( 330.9 MiB/s,    6.04 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  270.37 us p99=  577.12 us avg=  278.01 us | bulk=  1558.9 Mbps ( 185.8 MiB/s,   10.76 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  347.36 us p99=  525.05 us avg=  351.96 us | bulk=  1242.7 Mbps ( 148.1 MiB/s,   13.50 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  348.30 us p99=  422.73 us avg=  344.04 us | bulk=   350.4 Mbps (  41.8 MiB/s,   47.88 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  112.52 us p99=  234.22 us avg=  106.20 us | bulk=  3374.3 Mbps ( 402.3 MiB/s,    4.97 ms) | mss= 1448 retrans=0/0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  325.09 us p99=  436.16 us avg=  328.58 us | bulk=   364.6 Mbps (  43.5 MiB/s,   46.02 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=   86.92 us p99=  183.77 us avg=   99.06 us | bulk=  4767.1 Mbps ( 568.3 MiB/s,    3.52 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  233.20 us p99=  337.30 us avg=  237.39 us | bulk=  2298.6 Mbps ( 274.0 MiB/s,    7.30 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  321.55 us p99=  426.03 us avg=  321.98 us | bulk=  1308.6 Mbps ( 156.0 MiB/s,   12.82 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  337.42 us p99=  417.61 us avg=  338.54 us | bulk=   359.3 Mbps (  42.8 MiB/s,   46.70 ms) | mss= 1448 retrans=5/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  139.00 us p99=  186.63 us avg=  136.03 us | bulk=  3402.7 Mbps ( 405.6 MiB/s,    4.93 ms) | mss= 1448 retrans=0/0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  355.54 us p99=  606.56 us avg=  361.75 us | bulk=   359.1 Mbps (  42.8 MiB/s,   46.71 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (SeccompTrap, direct NIC -> peer NetStack)     | rtt p50=  142.80 us p99=  263.92 us avg=  146.11 us | bulk=  3275.6 Mbps ( 390.5 MiB/s,    5.12 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L2 (SeccompTrap, + ShmNic + Switch local)         | rtt p50=  239.26 us p99=  313.89 us avg=  245.18 us | bulk=  2423.9 Mbps ( 289.0 MiB/s,    6.92 ms) | mss= 1428 retrans=0/0 shm_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  312.42 us p99=  440.43 us avg=  316.18 us | bulk=  1387.0 Mbps ( 165.3 MiB/s,   12.10 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  316.68 us p99=  430.27 us avg=  320.38 us | bulk=   365.4 Mbps (  43.6 MiB/s,   45.92 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  115.53 us p99=  224.43 us avg=  114.31 us | bulk=  3670.1 Mbps ( 437.5 MiB/s,    4.57 ms) | mss= 1448 retrans=0/0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  320.43 us p99=  417.86 us avg=  323.76 us | bulk=   373.3 Mbps (  44.5 MiB/s,   44.94 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+</details>
 
 ## 7. Production `ServiceRouter` Benchmark (Pass 3: First-Party Per-Service Tenant-Boundary L7 Router)
 
@@ -1077,4 +1930,677 @@ haproxy_comparator="HAProxy version 2.8.32-6b68c81 2026/11/18 - https://haproxy.
 | Skew 1 H2 conn (max/mean; p99) | pass-through: 8.00 [8.00–8.00] x; 21.30 [21.07–21.50] ms | 1.08 [1.05–1.09] x; 7.01 [7.00–7.12] ms | 1.06 [1.05–1.08] x; 6.94 [6.90–7.20] ms |
 | Skew 8 skewed conns (max/mean; p99) | pass-through: 2.80 [2.80–2.80] x; 16.49 [16.33–17.50] ms | 1.12 [1.09–1.12] x; 6.49 [6.48–6.58] ms | 1.06 [1.05–1.09] x; 7.02 [6.79–7.05] ms |
 | 50 ms Scale-From-Zero Hold TTFB (p50; p99) | N/A | 51.67 [51.59–51.67] ms; 51.76 [51.74–51.85] ms | N/A |
+```
+
+---
+
+## 8. `guest_tcp_3col` Layer 4 After Moving `RVTN` HMAC-SHA256 to `ring::hmac` (Before = `main` vs After, Interleaved)
+
+`hmac_sha256_parts` / `verify_hmac_sha256_parts` in `rvisor-worker-switch` and `rvisor-infra-edge` now call `ring::hmac`; wire format, tag and keys are unchanged. The micro-benchmark behind the choice is in `crates/rvisor-worker-switch/BENCHMARKS.md` ("Intra-Region `RVTN` v2 Tunnel MAC"). This section only re-measures Layers 3 and 4 of section 6; the other rows of the same runs are not reported here.
+
+### Environment & Reproduction
+
+- **Before**: `main` at `9eb231a`. **After**: `0b41225` (branch `net-tunnel-mac`, `main` merged in). The two trees differ only in the two `crypto.rs` files, the switch's `Cargo.toml` and the new switch bench, so each invocation was run from the same checkout with `git checkout <rev> -- crates/rvisor-worker-switch/src/crypto.rs crates/rvisor-infra-edge/src/crypto.rs`.
+- **Command** (6 invocations, alternating before, after, before, after, before, after):
+  ```bash
+  cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+  ```
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `ring 0.17.14`
+- **Build Profile**: `bench` (optimized)
+- **OS / Kernel**: Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, nested `/dev/kvm`; `runsc release-20261123.2`; UDP socket buffers `8,388,608 B` effective
+- **Hardware**: AMD Ryzen 9 9950X3D (16 cores / 32 threads, `sha_ni`), 78 GiB RAM
+- **Repetitions**: 3 trials per invocation x 3 invocations per side = 9 trials per row. Host shared with other agents' builds: 1-minute load average 20.3-27.6 on 32 threads at the start of each invocation.
+
+### Summary (9-Trial Median `[min-max]`, 2 MiB Echo Goodput One Way)
+
+| Row | Before (`9eb231a`, pure-Rust HMAC) | After (`0b41225`, `ring::hmac`) | Per-invocation medians, before / after | Total retrans `a/peer`, before / after |
+|---|---:|---:|---|---|
+| Layer 3 (`SeccompTrapPlatform`, plain UDP, no MAC; unaffected by the change) | 975.6 Mbps `[239.8-1286.3]` | 899.2 Mbps `[562.2-1317.0]` | 1222.9, 835.8, 952.9 / 1311.1, 686.3, 899.2 | `3088/0` / `4/0` |
+| **Layer 4** (`SeccompTrapPlatform`, HMAC-SHA256, full stack) | **360.5 Mbps** `[205.7-414.9]` | **1191.3 Mbps** `[425.3-1305.1]` | 371.8, 360.5, 317.5 / 1304.5, 508.8, 1191.3 | `5/0` / `0/0` |
+| **Layer 4** (`KvmPlatform`, HMAC-SHA256, full stack) | **362.9 Mbps** `[220.1-379.8]` | **727.1 Mbps** `[379.1-1304.8]` | 362.9, 373.5, 234.2 / 1293.8, 413.0, 690.7 | `0/0` / `4486/0` |
+
+64 B echo RTT p50 (9-trial median): Layer 4 `SeccompTrapPlatform` 338.12 us before / 350.43 us after, `KvmPlatform` 324.94 / 336.25 us, Layer 3 341.30 / 361.57 us. The spreads overlap; no RTT change is claimed.
+
+### Decisions & Findings
+
+1. **Layer 4 is no longer bounded by the MAC.** On `SeccompTrapPlatform` the slowest after-trial (425.3 Mbps) is above the fastest before-trial (414.9 Mbps), and the median goes from 360.5 to 1191.3 Mbps (3.3x). Before, Layer 4 sat at about 37% of Layer 3 in the same runs (360.5 vs 975.6); after, Layer 4 and Layer 3 are within each other's spread (1191.3 vs 899.2). On `KvmPlatform` the median doubles (362.9 -> 727.1 Mbps), but the lowest after-trial (379.1) only just reaches the highest before-trial (379.8) and the after-trials carry `4,486` sender retransmits, so its spread is wide.
+2. **What limits Layer 3 and Layer 4 now is not the MAC**: run-to-run spread under host load, and the sender retransmits from the `NetStack` `tx_queue` reordering (roadmap step 2; `3,088` on Layer 3 before, `4,486` on `KvmPlatform` Layer 4 after) both show up with no MAC at all. The roadmap target (`> 1,200 Mbps` with `0/0` retransmits) was reached by 3 of the 9 `SeccompTrapPlatform` Layer 4 after-trials (all with `0/0` retransmits), but not by the median.
+
+### What Was Not Measured Here
+
+- A quiet host. An earlier interleaved set (3 before / 3 after at the equivalent pre-merge revisions `7002caa` / `2623bf4`, load average 28-41) was thrown away: Layer 3 alone, which does not run the MAC, ranged 121.9-1039.4 Mbps, wider than any before/after gap.
+- Real NICs, hosts in separate machines, arm64, and `UDP_SEGMENT` / `UDP_GRO` (Issue `#229`).
+
+### Raw Output (Layer 3 / Layer 4 Lines of All 6 Invocations)
+
+The other rows of each invocation (Workload 1, native, `runsc`, Layers 1-2) ran too and are left out.
+
+```text
+--- before-1
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  327.44 us p99=  427.24 us avg=  329.03 us | bulk=  1222.9 Mbps ( 145.8 MiB/s,   13.72 ms) | mss= 1448 retrans=2/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  323.95 us p99=  462.46 us avg=  328.59 us | bulk=   414.9 Mbps (  49.5 MiB/s,   40.44 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  324.94 us p99=  439.39 us avg=  331.19 us | bulk=   362.9 Mbps (  43.3 MiB/s,   46.23 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  327.46 us p99=  485.61 us avg=  330.12 us | bulk=  1286.3 Mbps ( 153.3 MiB/s,   13.04 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  338.12 us p99=  406.61 us avg=  332.69 us | bulk=   371.0 Mbps (  44.2 MiB/s,   45.22 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  339.99 us p99=  464.23 us avg=  344.75 us | bulk=   379.8 Mbps (  45.3 MiB/s,   44.18 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  325.21 us p99=  494.10 us avg=  333.66 us | bulk=  1066.3 Mbps ( 127.1 MiB/s,   15.73 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  329.51 us p99=  425.38 us avg=  330.74 us | bulk=   371.8 Mbps (  44.3 MiB/s,   45.12 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  321.89 us p99=  435.19 us avg=  327.94 us | bulk=   346.5 Mbps (  41.3 MiB/s,   48.42 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+--- before-2
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  341.30 us p99=  474.02 us avg=  346.89 us | bulk=   639.9 Mbps (  76.3 MiB/s,   26.22 ms) | mss= 1448 retrans=1550/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  351.08 us p99=  476.78 us avg=  352.85 us | bulk=   358.8 Mbps (  42.8 MiB/s,   46.76 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  352.29 us p99=  460.04 us avg=  366.43 us | bulk=   373.5 Mbps (  44.5 MiB/s,   44.92 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  345.82 us p99=  483.84 us avg=  354.75 us | bulk=   975.6 Mbps ( 116.3 MiB/s,   17.20 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  337.66 us p99=  448.26 us avg=  334.85 us | bulk=   374.0 Mbps (  44.6 MiB/s,   44.86 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  327.46 us p99=  437.52 us avg=  335.57 us | bulk=   376.6 Mbps (  44.9 MiB/s,   44.55 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  352.30 us p99=  451.31 us avg=  354.97 us | bulk=   835.8 Mbps (  99.6 MiB/s,   20.07 ms) | mss= 1448 retrans=1536/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  344.75 us p99=  458.58 us avg=  348.54 us | bulk=   360.5 Mbps (  43.0 MiB/s,   46.53 ms) | mss= 1448 retrans=5/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  339.00 us p99=  436.20 us avg=  340.97 us | bulk=   358.2 Mbps (  42.7 MiB/s,   46.84 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+--- before-3
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  345.76 us p99=  471.11 us avg=  349.96 us | bulk=  1039.8 Mbps ( 124.0 MiB/s,   16.13 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  346.81 us p99=  416.82 us avg=  345.59 us | bulk=   337.1 Mbps (  40.2 MiB/s,   49.77 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  319.83 us p99=  411.97 us avg=  328.54 us | bulk=   364.2 Mbps (  43.4 MiB/s,   46.06 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  343.51 us p99=  446.93 us avg=  353.62 us | bulk=   952.9 Mbps ( 113.6 MiB/s,   17.61 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  366.70 us p99=  876.09 us avg=  403.88 us | bulk=   317.5 Mbps (  37.8 MiB/s,   52.84 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  254.05 us p99= 4095.08 us avg=  529.79 us | bulk=   234.2 Mbps (  27.9 MiB/s,   71.62 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  279.07 us p99= 5567.56 us avg=  673.20 us | bulk=   239.8 Mbps (  28.6 MiB/s,   69.95 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  209.25 us p99= 5115.26 us avg=  570.83 us | bulk=   205.7 Mbps (  24.5 MiB/s,   81.58 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  197.12 us p99= 4271.10 us avg=  428.36 us | bulk=   220.1 Mbps (  26.2 MiB/s,   76.21 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+--- after-1
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  299.24 us p99=  379.03 us avg=  299.07 us | bulk=  1207.2 Mbps ( 143.9 MiB/s,   13.90 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  305.82 us p99=  436.64 us avg=  309.41 us | bulk=  1304.5 Mbps ( 155.5 MiB/s,   12.86 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  302.23 us p99=  401.69 us avg=  305.60 us | bulk=  1304.8 Mbps ( 155.5 MiB/s,   12.86 ms) | mss= 1448 retrans=4/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  297.79 us p99=  449.67 us avg=  307.62 us | bulk=  1317.0 Mbps ( 157.0 MiB/s,   12.74 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  303.35 us p99=  451.44 us avg=  308.83 us | bulk=  1305.1 Mbps ( 155.6 MiB/s,   12.85 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  293.93 us p99=  381.65 us avg=  298.45 us | bulk=  1284.1 Mbps ( 153.1 MiB/s,   13.07 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  286.66 us p99=  395.22 us avg=  285.79 us | bulk=  1311.1 Mbps ( 156.3 MiB/s,   12.80 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  291.85 us p99=  371.86 us avg=  285.60 us | bulk=  1227.4 Mbps ( 146.3 MiB/s,   13.67 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  292.64 us p99=  417.82 us avg=  298.97 us | bulk=  1293.8 Mbps ( 154.2 MiB/s,   12.97 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+--- after-2
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  431.68 us p99= 1834.96 us avg=  525.55 us | bulk=   562.2 Mbps (  67.0 MiB/s,   29.84 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  341.14 us p99= 3522.49 us avg=  647.27 us | bulk=   425.3 Mbps (  50.7 MiB/s,   39.44 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  632.43 us p99= 2694.49 us avg=  728.28 us | bulk=   379.1 Mbps (  45.2 MiB/s,   44.26 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  468.38 us p99= 1326.66 us avg=  537.65 us | bulk=   686.3 Mbps (  81.8 MiB/s,   24.44 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  464.27 us p99= 2966.08 us avg=  526.61 us | bulk=   508.8 Mbps (  60.7 MiB/s,   32.98 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  685.70 us p99= 2892.59 us avg=  805.38 us | bulk=   413.0 Mbps (  49.2 MiB/s,   40.62 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  377.59 us p99=  733.53 us avg=  402.99 us | bulk=   777.9 Mbps (  92.7 MiB/s,   21.57 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  410.56 us p99= 2983.84 us avg=  517.25 us | bulk=   673.5 Mbps (  80.3 MiB/s,   24.91 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  436.19 us p99=  570.67 us avg=  443.19 us | bulk=   727.1 Mbps (  86.7 MiB/s,   23.07 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+--- after-3
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  361.57 us p99=  637.63 us avg=  403.27 us | bulk=   765.4 Mbps (  91.2 MiB/s,   21.92 ms) | mss= 1448 retrans=4/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  350.43 us p99=  428.09 us avg=  351.21 us | bulk=  1191.8 Mbps ( 142.1 MiB/s,   14.08 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  327.79 us p99=  464.47 us avg=  335.19 us | bulk=   690.7 Mbps (  82.3 MiB/s,   24.29 ms) | mss= 1448 retrans=1759/0 shm_drops=52 udp_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  346.81 us p99=  435.76 us avg=  344.90 us | bulk=  1305.9 Mbps ( 155.7 MiB/s,   12.85 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  350.84 us p99=  463.07 us avg=  350.42 us | bulk=  1191.3 Mbps ( 142.0 MiB/s,   14.08 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  336.25 us p99=  454.54 us avg=  337.21 us | bulk=   608.4 Mbps (  72.5 MiB/s,   27.58 ms) | mss= 1448 retrans=1864/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  371.86 us p99=  458.90 us avg=  369.42 us | bulk=   899.2 Mbps ( 107.2 MiB/s,   18.66 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  377.53 us p99=  495.21 us avg=  381.08 us | bulk=   909.3 Mbps ( 108.4 MiB/s,   18.45 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  371.85 us p99= 3734.07 us avg=  448.72 us | bulk=   843.5 Mbps ( 100.6 MiB/s,   19.89 ms) | mss= 1448 retrans=859/0 shm_drops=66 udp_drops=0
+
+---
+
+## 9. Where the Service Auth Check Sits: Router Always Up vs Refused Wake (Issue #210)
+
+Issue #210 made a server authenticated by default and asked for the cost of each place the
+token check can sit, in the same run: in the pool's `ServiceRouter`, which must then be up
+before any replica, or in the replica's warden, where a stranger's connection wakes a replica
+to be told no. The network swath built the router arrangement (PR #235); this measures both.
+
+### Environment & Reproduction
+
+- **Commit**: `e40e240` (benchmark code; both runs below ran at this commit)
+- **Command** (both runs; I wrapped each in `timeout 1500`):
+  ```bash
+  cargo bench -p rvisor-infra-edge --bench auth_wake_bench
+  ```
+  The bench builds `rvisor-warden` itself with `cargo build --release -p rvisor-warden`.
+  `AUTH_WAKE_IDLE_SECS` shortens the idle window for development; the runs below use the default 60 s.
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile**: `bench` (optimised) for the bench, `release` for `rvisor-warden`
+- **Machine**: AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under WSL2,
+  `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, nested KVM. Shared with about eight other
+  agents building at the same time.
+- **Repetitions**: two invocations back to back, three trials each (six trials).
+
+### What is measured
+
+1. **Router always up.** The bench re-executes itself as two child processes: an empty process
+   (prints `READY`, blocks on stdin) and a `ServiceRouter` built the way a default server is
+   (`with_default_service_auth`, so `DEFAULT_SERVICE_AUTH_REQUIRED` decides; TLS 1.3 with a local
+   ECDSA P-256 key, `worker_threads = 1`, zero replicas, scale-from-zero on, a wakeup hook that
+   counts calls). Per trial:
+   - 1,000 unauthenticated requests, each on a new TCP + TLS 1.3 + H2 connection (wall time from
+     connect to the `401`), then 20,000 on one warm H2 connection. Router CPU is the sum of
+     `/proc/<pid>/task/*/schedstat` run time over the router's threads before and after; the trial
+     fails if the set of thread IDs differs between the two samples (an exited thread's time would
+     be lost) or if any difference is negative.
+   - The hook count after all refusals (`21,200` per trial, with warm-up) must be `0`; then one
+     request with the right token must reach the hook (`1` call, `503` after a 200 ms hold), so the
+     zero is not a disconnected hook. The bench exits non-zero otherwise.
+   - Both children idle for 60 s: CPU and context switches as above (same thread-set check),
+     RSS / PSS (`smaps_rollup`), threads, fds.
+2. **Refused wake.** Release `rvisor-warden --run` of a 193-byte static x86-64 ELF built by the
+   bench (`write(1, "R", 1); nanosleep; exit_group(0)`), on `RVISOR_PLATFORM=systrap` (the x86-64
+   default) and `kvm`. Per platform per trial:
+   - 100 cold boots: wall time from `spawn` to the guest's byte on the warden's stdout (the first
+     guest instruction is a few instructions before it), and to the warden's exit. CPU per wake is
+     the growth of the bench process's `cutime + cstime` over the 100 reaped wardens, which includes
+     the systrap stub the warden reaps (resolution 10 ms over 100 runs, so 0.1 ms per wake).
+   - 30 more cold boots for memory-time: PSS of the warden's process tree (`smaps_rollup`, tree from
+     `/proc/<pid>/task/*/children`) sampled every 1 ms from spawn until the warden is reaped, and
+     integrated over time (trapezoid, `0` at spawn and at reap). These runs are separate so the
+     sampling does not touch the timing and CPU numbers. A `systrap` wake gets about 4 samples, so
+     its integral is coarse; a `kvm` wake gets about 40.
+   - 5 boots of a guest that sleeps 300 ms after its byte, sampled every 10 ms, for peak RSS
+     (`VmHWM`) and PSS.
+3. **Break-even** per trial, on that trial's numbers:
+   - CPU: router idle CPU per minute / (wake CPU − router CPU to refuse on a new connection).
+   - Memory: router PSS × 60 s / the wake's integrated PSS × time (p50 of 30).
+
+**The refused wake is a lower bound.** The warden cannot terminate TLS yet, so the wake numbers
+exclude the TLS handshake inside the warden and the check itself, and also everything a real wake
+adds before the warden starts (the scheduler placing it, the worker starting it, the image) and any
+time the replica stays up after refusing. Nothing here estimates those parts.
+
+### Summary (six trials, median [min–max])
+
+| Metric | Run 1 (3 trials) | Run 2 (3 trials) |
+|---|---:|---:|
+| Router idle CPU (60 s window) | **0 us/min** [0–0] | **0 us/min** [0–0] |
+| Router idle context switches | 0/min [0–0] | 0/min [0–0] |
+| Router PSS / RSS after traffic, idle | 2,811 [2,783–2,843] / 6,848 KiB | 2,869 [2,823–2,872] / 6,988 KiB |
+| Router PSS minus empty process PSS | 2,109 [2,082–2,146] KiB | 2,148 [2,119–2,154] KiB |
+| Router threads / fds | 3 / 8 | 3 / 8 |
+| Refuse on new TLS 1.3 + H2 conn: p50 / p99 | 801 [617–872] / 1,366 [893–1,412] us | 574 [555–851] / 906 [904–3,689] us |
+| Refuse on new conn: router CPU | **471 us** [400–480] | **378 us** [360–427] |
+| Refuse on warm H2: p50 / p99 | 152 [150–165] / 249 [241–258] us | 132 [59–140] / 251 [242–269] us |
+| Refuse on warm H2: router CPU | 75 [64–75] us | 68 [51–71] us |
+| Scale-from-zero hook calls on refusals | **0** of 63,600 | **0** of 63,600 |
+| Wake `systrap`: first guest byte p50 | 2.62 [2.60–2.92] ms | 2.30 [2.28–2.32] ms |
+| Wake `systrap`: exit p50 | 3.62 [3.61–4.07] ms | 3.17 [3.12–3.19] ms |
+| Wake `systrap`: CPU per wake | **3.8 ms** [3.8–4.1] | **3.4 ms** [3.3–3.5] |
+| Wake `systrap`: PSS × time, spawn to reap | 8.82 [8.71–12.30] KiB·s | 8.50 [8.32–8.51] KiB·s |
+| Wake `systrap`: peak PSS / RSS (held guest) | 4,533 [4,524–4,541] / 6,552 KiB | 4,555 [4,540–4,571] / 6,568 KiB |
+| Wake `kvm`: first guest byte p50 | 5.02 [3.03–5.02] ms | 3.97 [3.48–4.14] ms |
+| Wake `kvm`: exit p50 | 58.71 [48.12–59.38] ms | 44.29 [44.21–47.90] ms |
+| Wake `kvm`: CPU per wake | 7.5 ms [4.8–7.5] | 5.5 ms [5.2–5.9] |
+| Wake `kvm`: PSS × time, spawn to reap | 246 [194–277] KiB·s | 202 [190–212] KiB·s |
+| Wake `kvm`: peak PSS / RSS (held guest) | 4,653 [4,647–4,653] / 6,548 KiB | 4,666 [4,659–4,668] / 6,548 KiB |
+| Break-even CPU (`systrap` and `kvm`) | **0 refused conns/min** in every trial | **0** in every trial |
+| Break-even memory, `systrap` (router PSS; minus empty) | 19,112 [13,575–19,593]; 14,339 [10,156–14,789] /min | 20,241 [19,920–20,683]; 15,181 [14,952–15,485] /min |
+| Break-even memory, `kvm` (router PSS; minus empty) | 686 [604–880]; 514 [452–664] /min | 839 [811–909]; 630 [607–682] /min |
+
+The new-connection p99 tails and the first run's wider wake spreads are load from other agents
+on the host. An earlier version of this bench (`e2d0d81`) used held-guest peak PSS × exit p50 as
+the wake's memory-time. On the Run 1 medians that overstates the integral 1.9x on `systrap`
+(4,533 KiB × 3.62 ms = 16.4 KiB·s against 8.82) and 1.1x on `kvm` (4,653 KiB × 58.71 ms = 273 KiB·s
+against 246); this version uses the integral.
+
+### Decision Guided by These Numbers
+
+**The check stays in the pool's `ServiceRouter`, and the router is up whenever the server is,
+including at zero replicas. This is taken on CPU and on the owner's rule in Issue #210 that a
+request that will be refused should not start a replica; on memory it is interim.**
+
+- **CPU (settled by this run):** an idle router uses no CPU: zero run time and zero context
+  switches in each of six 60 s windows, so on CPU the always-up router is cheaper at any rate of
+  strangers above zero. Refusing at the router costs 0.36–0.48 ms of router CPU per stranger on a
+  new TLS 1.3 connection (0.05–0.08 ms on a warm one). The floor of a wake, a bare warden boot and
+  teardown with no TLS, costs 3.3–4.1 ms (`systrap`) and 4.8–7.5 ms (`kvm`) in the same runs: more
+  than 6x the refusal in every trial, far wider than the spread.
+- **No replica for a refused request (owner's rule):** a refused request never reached the
+  scale-from-zero hook (0 of 127,200), and the authorized control request did, in every trial.
+- **Memory (interim):** the router's standing cost is 2,783–2,872 KiB PSS (2,082–2,154 KiB over an
+  empty process of the same binary). Against the measured wake floor, the floor uses *less*
+  memory-time than a standing router below 10,156–20,683 strangers per minute on `systrap` and
+  452–909 on `kvm`, in every trial. So at low stranger rates the measured numbers favour the wake
+  on memory, and the choice accepts about 2 MiB PSS per authenticated server for the CPU win and the
+  owner's rule. The floor is a lower bound, so the true break-even is lower than these figures.
+- **What settles memory:** the memory-time of a full refused wake, with TLS terminated and the token
+  checked in the warden, measured from placement through the replica's linger until scale-down (once
+  a replica scale-down window exists), compared in the same run against this router.
+
+What would reopen it: that measurement showing a full refused wake still cheaper in memory-time
+than a standing router at the stranger rates servers actually see, or routers shared across
+servers changing the per-server cost.
+
+### What Was Not Measured Here
+
+- TLS termination and the token check inside the warden (not built yet); placement, worker start,
+  image fetch and the time a woken replica stays up. The wake column is a floor.
+- Several routers in one process (each router here is its own process; the PSS includes this bench
+  binary's own pages).
+- arm64: the guest ELF builder is x86-64 only; the bench reports the wake half as not run elsewhere.
+- Bare metal: KVM here is nested.
+
+### Raw Output (Run 1 at `e40e240`)
+
+```text
+# Auth check placement: router always up vs refused wake (Issue #210)
+trials=3 idle_secs=60 new_conns=1000 warm_reqs=20000 wakes=100 held_wakes=5 hold_ms=300
+warden: rvisor-warden
+
+## Trial 1
+router always up (auth on, 0 replicas, 1 worker thread):
+  empty process, pristine    rss=3304 KiB pss=712 KiB hwm=3304 KiB threads=1 fds=3
+  router process, pristine   rss=5592 KiB pss=2173 KiB hwm=5592 KiB threads=3 fds=7
+  empty process, idle end    rss=3304 KiB pss=701 KiB hwm=3304 KiB threads=1 fds=3
+  router process, idle end   rss=6808 KiB pss=2783 KiB hwm=6808 KiB threads=3 fds=8
+  idle 60 s: empty cpu=0.0 us/min ctx=0.0/min | router cpu=0.0 us/min ctx=0.0/min
+  refuse on new TLS 1.3 + H2 conn (N=1000): p50=871.8 us p99=1412.4 us router_cpu=471.0 us/refusal
+  refuse on warm H2 conn (N=20000): p50=164.9 us p99=258.5 us router_cpu=75.43 us/refusal
+  scale-from-zero hook calls: 0 after 21200 refusals; authorized control request -> 503 and 1 call(s)
+refused wake, rvisor-warden --run (systrap, N=100): first_guest_byte p50=2.62 ms p99=3.23 ms | exit p50=3.61 ms p99=4.45 ms | cpu=3.80 ms/wake | pss x time spawn->reap (N=30) p50=12.30 KiB*s p99=44.20 KiB*s samples p50=4 | peak (N=5 held) rss=6552 KiB pss=4541 KiB procs=2 threads=5
+refused wake, rvisor-warden --run (kvm, N=100): first_guest_byte p50=5.02 ms p99=15.63 ms | exit p50=58.71 ms p99=104.20 ms | cpu=7.50 ms/wake | pss x time spawn->reap (N=30) p50=276.55 KiB*s p99=377.92 KiB*s samples p50=45 | peak (N=5 held) rss=6552 KiB pss=4653 KiB procs=1 threads=3
+
+## Trial 2
+router always up (auth on, 0 replicas, 1 worker thread):
+  empty process, pristine    rss=3320 KiB pss=692 KiB hwm=3320 KiB threads=1 fds=3
+  router process, pristine   rss=5576 KiB pss=2011 KiB hwm=5576 KiB threads=3 fds=7
+  empty process, idle end    rss=3320 KiB pss=697 KiB hwm=3320 KiB threads=1 fds=3
+  router process, idle end   rss=6880 KiB pss=2843 KiB hwm=6880 KiB threads=3 fds=8
+  idle 60 s: empty cpu=0.0 us/min ctx=0.0/min | router cpu=0.0 us/min ctx=0.0/min
+  refuse on new TLS 1.3 + H2 conn (N=1000): p50=801.2 us p99=1366.1 us router_cpu=480.3 us/refusal
+  refuse on warm H2 conn (N=20000): p50=151.7 us p99=248.8 us router_cpu=64.24 us/refusal
+  scale-from-zero hook calls: 0 after 21200 refusals; authorized control request -> 503 and 1 call(s)
+refused wake, rvisor-warden --run (systrap, N=100): first_guest_byte p50=2.60 ms p99=3.34 ms | exit p50=3.62 ms p99=4.40 ms | cpu=3.80 ms/wake | pss x time spawn->reap (N=30) p50=8.71 KiB*s p99=13.79 KiB*s samples p50=4 | peak (N=5 held) rss=6560 KiB pss=4533 KiB procs=2 threads=5
+refused wake, rvisor-warden --run (kvm, N=100): first_guest_byte p50=3.03 ms p99=4.44 ms | exit p50=48.12 ms p99=88.11 ms | cpu=4.80 ms/wake | pss x time spawn->reap (N=30) p50=193.80 KiB*s p99=264.99 KiB*s samples p50=37 | peak (N=5 held) rss=6536 KiB pss=4647 KiB procs=1 threads=3
+
+## Trial 3
+router always up (auth on, 0 replicas, 1 worker thread):
+  empty process, pristine    rss=3320 KiB pss=713 KiB hwm=3320 KiB threads=1 fds=3
+  router process, pristine   rss=5632 KiB pss=2047 KiB hwm=5632 KiB threads=3 fds=7
+  empty process, idle end    rss=3320 KiB pss=702 KiB hwm=3320 KiB threads=1 fds=3
+  router process, idle end   rss=6848 KiB pss=2811 KiB hwm=6848 KiB threads=3 fds=8
+  idle 60 s: empty cpu=0.0 us/min ctx=0.0/min | router cpu=0.0 us/min ctx=0.0/min
+  refuse on new TLS 1.3 + H2 conn (N=1000): p50=617.0 us p99=893.2 us router_cpu=400.5 us/refusal
+  refuse on warm H2 conn (N=20000): p50=149.7 us p99=241.3 us router_cpu=74.51 us/refusal
+  scale-from-zero hook calls: 0 after 21200 refusals; authorized control request -> 503 and 1 call(s)
+refused wake, rvisor-warden --run (systrap, N=100): first_guest_byte p50=2.92 ms p99=3.45 ms | exit p50=4.07 ms p99=4.88 ms | cpu=4.10 ms/wake | pss x time spawn->reap (N=30) p50=8.82 KiB*s p99=14.06 KiB*s samples p50=4 | peak (N=5 held) rss=6552 KiB pss=4524 KiB procs=2 threads=5
+refused wake, rvisor-warden --run (kvm, N=100): first_guest_byte p50=5.02 ms p99=26.75 ms | exit p50=59.38 ms p99=118.95 ms | cpu=7.50 ms/wake | pss x time spawn->reap (N=30) p50=245.98 KiB*s p99=523.87 KiB*s samples p50=44 | peak (N=5 held) rss=6548 KiB pss=4653 KiB procs=1 threads=3
+
+## Summary over 3 trials: median [min-max]
+router idle cpu (us/min):            0.00 [0.00-0.00]
+empty process idle cpu (us/min):     0.00 [0.00-0.00]
+router idle wakeups (ctx/min):       0.00 [0.00-0.00]
+router pss idle end (KiB):           2811.00 [2783.00-2843.00]
+router rss idle end (KiB):           6848.00 [6808.00-6880.00]
+empty pss idle end (KiB):            701.00 [697.00-702.00]
+router threads / fds:                3.00 [3.00-3.00] / 8.00 [8.00-8.00]
+refuse new conn p50 (us):            801.16 [616.96-871.79]
+refuse new conn p99 (us):            1366.08 [893.20-1412.37]
+refuse new conn router cpu (us):     470.98 [400.48-480.34]
+refuse warm h2 p50 (us):             151.69 [149.67-164.88]
+refuse warm h2 p99 (us):             248.80 [241.34-258.48]
+refuse warm h2 router cpu (us):      74.51 [64.24-75.43]
+scale-from-zero hook calls on refusals: 0 over 63600 refused requests
+router pss minus empty pss (KiB):    2109.00 [2082.00-2146.00]
+wake systrap  first guest byte p50 (ms): 2.62 [2.60-2.92]
+wake systrap  exit p50 (ms):             3.62 [3.61-4.07]
+wake systrap  cpu per wake (ms):         3.80 [3.80-4.10]
+wake systrap  peak pss (KiB):            4533.00 [4524.00-4541.00]
+wake systrap  peak rss (KiB):            6552.00 [6552.00-6560.00]
+break-even systrap cpu (refused conns/min) = router idle cpu/min / (wake cpu - router refusal cpu): 0.00 [0.00-0.00]
+wake systrap  pss x time p50 (KiB*s):    8.82 [8.71-12.30]
+break-even systrap memory (refused conns/min) = router pss x 60 s / wake pss x time p50: 19112.44 [13575.43-19592.78]
+break-even systrap memory, router pss minus empty pss: 14339.43 [10155.97-14789.34]
+wake kvm      first guest byte p50 (ms): 5.02 [3.03-5.02]
+wake kvm      exit p50 (ms):             58.71 [48.12-59.38]
+wake kvm      cpu per wake (ms):         7.50 [4.80-7.50]
+wake kvm      peak pss (KiB):            4653.00 [4647.00-4653.00]
+wake kvm      peak rss (KiB):            6548.00 [6536.00-6552.00]
+break-even kvm cpu (refused conns/min) = router idle cpu/min / (wake cpu - router refusal cpu): 0.00 [0.00-0.00]
+wake kvm      pss x time p50 (KiB*s):    245.98 [193.80-276.55]
+break-even kvm memory (refused conns/min) = router pss x 60 s / wake pss x time p50: 685.65 [603.81-880.20]
+break-even kvm memory, router pss minus empty pss: 514.42 [451.72-664.40]
+```
+
+### Raw Output (Run 2 at `e40e240`)
+
+```text
+# Auth check placement: router always up vs refused wake (Issue #210)
+trials=3 idle_secs=60 new_conns=1000 warm_reqs=20000 wakes=100 held_wakes=5 hold_ms=300
+warden: rvisor-warden
+
+## Trial 1
+router always up (auth on, 0 replicas, 1 worker thread):
+  empty process, pristine    rss=3356 KiB pss=726 KiB hwm=3356 KiB threads=1 fds=3
+  router process, pristine   rss=5504 KiB pss=2135 KiB hwm=5504 KiB threads=3 fds=7
+  empty process, idle end    rss=3356 KiB pss=704 KiB hwm=3356 KiB threads=1 fds=3
+  router process, idle end   rss=6852 KiB pss=2823 KiB hwm=6852 KiB threads=3 fds=8
+  idle 60 s: empty cpu=0.0 us/min ctx=0.0/min | router cpu=0.0 us/min ctx=0.0/min
+  refuse on new TLS 1.3 + H2 conn (N=1000): p50=850.7 us p99=3689.3 us router_cpu=426.7 us/refusal
+  refuse on warm H2 conn (N=20000): p50=59.2 us p99=268.8 us router_cpu=50.58 us/refusal
+  scale-from-zero hook calls: 0 after 21200 refusals; authorized control request -> 503 and 1 call(s)
+refused wake, rvisor-warden --run (systrap, N=100): first_guest_byte p50=2.30 ms p99=3.04 ms | exit p50=3.19 ms p99=3.83 ms | cpu=3.50 ms/wake | pss x time spawn->reap (N=30) p50=8.50 KiB*s p99=9.45 KiB*s samples p50=3 | peak (N=5 held) rss=6560 KiB pss=4540 KiB procs=2 threads=5
+refused wake, rvisor-warden --run (kvm, N=100): first_guest_byte p50=3.48 ms p99=3.91 ms | exit p50=44.29 ms p99=68.07 ms | cpu=5.20 ms/wake | pss x time spawn->reap (N=30) p50=201.86 KiB*s p99=279.76 KiB*s samples p50=40 | peak (N=5 held) rss=6552 KiB pss=4666 KiB procs=1 threads=3
+
+## Trial 2
+router always up (auth on, 0 replicas, 1 worker thread):
+  empty process, pristine    rss=3324 KiB pss=715 KiB hwm=3324 KiB threads=1 fds=3
+  router process, pristine   rss=5524 KiB pss=1955 KiB hwm=5524 KiB threads=3 fds=7
+  empty process, idle end    rss=3324 KiB pss=718 KiB hwm=3324 KiB threads=1 fds=3
+  router process, idle end   rss=7008 KiB pss=2872 KiB hwm=7008 KiB threads=3 fds=8
+  idle 60 s: empty cpu=0.0 us/min ctx=0.0/min | router cpu=0.0 us/min ctx=0.0/min
+  refuse on new TLS 1.3 + H2 conn (N=1000): p50=573.6 us p99=903.9 us router_cpu=378.0 us/refusal
+  refuse on warm H2 conn (N=20000): p50=139.8 us p99=251.2 us router_cpu=70.87 us/refusal
+  scale-from-zero hook calls: 0 after 21200 refusals; authorized control request -> 503 and 1 call(s)
+refused wake, rvisor-warden --run (systrap, N=100): first_guest_byte p50=2.32 ms p99=3.24 ms | exit p50=3.17 ms p99=4.09 ms | cpu=3.40 ms/wake | pss x time spawn->reap (N=30) p50=8.51 KiB*s p99=10.10 KiB*s samples p50=3 | peak (N=5 held) rss=6568 KiB pss=4555 KiB procs=2 threads=5
+refused wake, rvisor-warden --run (kvm, N=100): first_guest_byte p50=3.97 ms p99=5.16 ms | exit p50=44.21 ms p99=64.23 ms | cpu=5.50 ms/wake | pss x time spawn->reap (N=30) p50=189.50 KiB*s p99=252.69 KiB*s samples p50=37 | peak (N=5 held) rss=6548 KiB pss=4668 KiB procs=1 threads=3
+
+## Trial 3
+router always up (auth on, 0 replicas, 1 worker thread):
+  empty process, pristine    rss=3316 KiB pss=720 KiB hwm=3316 KiB threads=1 fds=3
+  router process, pristine   rss=5416 KiB pss=1904 KiB hwm=5416 KiB threads=3 fds=7
+  empty process, idle end    rss=3316 KiB pss=721 KiB hwm=3316 KiB threads=1 fds=3
+  router process, idle end   rss=6988 KiB pss=2869 KiB hwm=6988 KiB threads=3 fds=8
+  idle 60 s: empty cpu=0.0 us/min ctx=0.0/min | router cpu=0.0 us/min ctx=0.0/min
+  refuse on new TLS 1.3 + H2 conn (N=1000): p50=555.5 us p99=905.9 us router_cpu=360.0 us/refusal
+  refuse on warm H2 conn (N=20000): p50=132.3 us p99=242.0 us router_cpu=67.86 us/refusal
+  scale-from-zero hook calls: 0 after 21200 refusals; authorized control request -> 503 and 1 call(s)
+refused wake, rvisor-warden --run (systrap, N=100): first_guest_byte p50=2.28 ms p99=2.83 ms | exit p50=3.12 ms p99=3.83 ms | cpu=3.30 ms/wake | pss x time spawn->reap (N=30) p50=8.32 KiB*s p99=12.39 KiB*s samples p50=3 | peak (N=5 held) rss=6580 KiB pss=4571 KiB procs=2 threads=5
+refused wake, rvisor-warden --run (kvm, N=100): first_guest_byte p50=4.14 ms p99=7.35 ms | exit p50=47.90 ms p99=64.38 ms | cpu=5.90 ms/wake | pss x time spawn->reap (N=30) p50=212.34 KiB*s p99=303.20 KiB*s samples p50=43 | peak (N=5 held) rss=6548 KiB pss=4659 KiB procs=1 threads=3
+
+## Summary over 3 trials: median [min-max]
+router idle cpu (us/min):            0.00 [0.00-0.00]
+empty process idle cpu (us/min):     0.00 [0.00-0.00]
+router idle wakeups (ctx/min):       0.00 [0.00-0.00]
+router pss idle end (KiB):           2869.00 [2823.00-2872.00]
+router rss idle end (KiB):           6988.00 [6852.00-7008.00]
+empty pss idle end (KiB):            718.00 [704.00-721.00]
+router threads / fds:                3.00 [3.00-3.00] / 8.00 [8.00-8.00]
+refuse new conn p50 (us):            573.58 [555.47-850.67]
+refuse new conn p99 (us):            905.87 [903.91-3689.29]
+refuse new conn router cpu (us):     377.97 [360.00-426.71]
+refuse warm h2 p50 (us):             132.32 [59.22-139.78]
+refuse warm h2 p99 (us):             251.17 [241.97-268.81]
+refuse warm h2 router cpu (us):      67.86 [50.58-70.87]
+scale-from-zero hook calls on refusals: 0 over 63600 refused requests
+router pss minus empty pss (KiB):    2148.00 [2119.00-2154.00]
+wake systrap  first guest byte p50 (ms): 2.30 [2.28-2.32]
+wake systrap  exit p50 (ms):             3.17 [3.12-3.19]
+wake systrap  cpu per wake (ms):         3.40 [3.30-3.50]
+wake systrap  peak pss (KiB):            4555.00 [4540.00-4571.00]
+wake systrap  peak rss (KiB):            6568.00 [6560.00-6580.00]
+break-even systrap cpu (refused conns/min) = router idle cpu/min / (wake cpu - router refusal cpu): 0.00 [0.00-0.00]
+wake systrap  pss x time p50 (KiB*s):    8.50 [8.32-8.51]
+break-even systrap memory (refused conns/min) = router pss x 60 s / wake pss x time p50: 20241.06 [19920.08-20682.76]
+break-even systrap memory, router pss minus empty pss: 15180.80 [14952.41-15485.03]
+wake kvm      first guest byte p50 (ms): 3.97 [3.48-4.14]
+wake kvm      exit p50 (ms):             44.29 [44.21-47.90]
+wake kvm      cpu per wake (ms):         5.50 [5.20-5.90]
+wake kvm      peak pss (KiB):            4666.00 [4659.00-4668.00]
+wake kvm      peak rss (KiB):            6548.00 [6548.00-6552.00]
+break-even kvm cpu (refused conns/min) = router idle cpu/min / (wake cpu - router refusal cpu): 0.00 [0.00-0.00]
+wake kvm      pss x time p50 (KiB*s):    201.86 [189.50-212.34]
+break-even kvm memory (refused conns/min) = router pss x 60 s / wake pss x time p50: 839.11 [810.68-909.33]
+break-even kvm memory, router pss minus empty pss: 629.85 [606.95-682.00]
+
+---
+
+## 10. Multi-Host Tunnel Benchmark (`multihost_tunnel`: `Switch` <-> `EdgeUdpNode` vs native UDP/TCP)
+
+Roadmap step 7. One bench with two roles, so the same code runs on one host over loopback and across two rented hosts. Until the rented run (Issue `#319`) lands, **every number below is loopback on one WSL2 host and says nothing about a real network.**
+
+### What it measures
+
+- **Switch role (worker host):**
+  - A real `Switch` on the production `UdpTunnelTransport` (4 MiB `SO_RCVBUF`/`SO_SNDBUF`, HMAC intra-region key), busy-polled with `run_until(.., Duration::ZERO)`.
+  - One registered sandbox. Its guest is a spinning thread on the `WardenShmNicHandle` that echoes every frame with addresses and ports swapped, or blasts on command.
+  - A native UDP echo socket and a native TCP echo listener on the same address. Both spin on nonblocking sockets while traffic flows and sleep 1 ms only after 10 ms with none. So on the switch host every column busy-polls during its phase, and none pays a wake-up there.
+  - Production's switch CLI idles differently (`run_until(&stop, Duration::from_millis(1))`). The tunnel column is therefore a best case against production idle behaviour, not production's latency.
+- **Edge role (edge host, drives the run):**
+  - A real `EdgeUdpNode` (4 MiB buffers; blocking-`recv` reactor threads, as in production).
+  - The internet peer: a blocking UDP socket on the edge host's own address that sends raw IPv4 packets to the edge's internet socket, as in `m6_e2e_bench`.
+  - Native clients block on `recv` too. Per round trip, the tunnel column adds two loopback hops on the edge host (peer <-> edge internet socket) and one more wake-up there (edge reactor plus peer) on top of the network crossings every column makes.
+- **Columns, same invocation, same two hosts:**
+  - `native UDP`: edge host <-> switch host.
+  - `tunnel`: peer -> edge -> RVTN v2 HMAC -> switch -> guest echo -> switch -> RVTN -> edge -> peer.
+  - `native TCP`: with `TCP_NODELAY`.
+  - RTT crosses the network twice in every column, bulk once.
+- **RTT:** 64 B application payload, request/response, 10,000 samples after 1,000 warm-up, 200 ms per-try timeout (retries are counted as `timeouts`).
+- **Bulk switch -> edge, 2 s per column:**
+  - UDP columns send 1,264 B application payloads unpaced. The tunnel datagram on the wire is 1,400 B: inner 1,292 B, plus 48 B RVTN header, 32 B HMAC and 28 B outer IP/UDP. Native UDP datagrams are 1,292 B. Each host prints its MTU (`lo` when bound to loopback, otherwise the smallest up non-loopback interface) and a `WARNING` if it is below 1,400 B, because the tunnel column would then be IP-fragmented and native UDP would not.
+  - Counts: `sent` = guest or native sends; `on_wire` = datagrams the switch's tunnel socket accepted; `received` = arrivals at the peer. Goodput = received payload bytes over first-to-last arrival.
+  - After each trial the edge prints the kernel receive-buffer drop counters (`/proc/net/udp`) of the native receiver, the edge tunnel socket and the peer socket.
+  - Native TCP writes 64 KiB chunks for 2 s.
+- **Socket buffers:** the edge prints every socket's kernel-reported `SO_RCVBUF`/`SO_SNDBUF`. Linux reports twice the granted size, so it warns when any value is below 8 MiB (2 x the 4 MiB request).
+- **Rendezvous and deadlines:**
+  - One TCP control connection. The edge retries the connect for 600 s; the switch waits 900 s for it, serves one run, then exits.
+  - Every phase is bounded: each RTT column 120 s; each bulk column `RVISOR_NET_BULK_SECS + 120` s, including the control reply; the switch-side tunnel drain 10 s; the control connection 300 s idle. Either side exits 1 if the other disappears or a phase overruns.
+  - All `RVISOR_NET_*` values are parsed in `main` before anything starts; a bad or zero value exits 1 with a message.
+  - Every address after the one in the environment comes from the control connection, and nothing printed contains an address.
+
+### Commands
+
+```sh
+# single host, both roles in one process over loopback (default)
+cargo bench -q -p rvisor-infra-edge --bench multihost_tunnel
+
+# two processes or two hosts, either start order
+RVISOR_NET_ROLE=switch RVISOR_LISTEN=0.0.0.0:$PORT cargo bench -q -p rvisor-infra-edge --bench multihost_tunnel
+RVISOR_NET_ROLE=edge RVISOR_NET_PEER_ADDR=$SWITCH_IP:$PORT cargo bench -q -p rvisor-infra-edge --bench multihost_tunnel
+```
+
+Optional settings: `RVISOR_NET_TRIALS` (3), `RVISOR_NET_RTT_ROUNDS` (10000), `RVISOR_NET_BULK_SECS` (2, at most 60); each must be at least 1. In the two-process loopback run below, the edge was started 5 s before the switch, the switch listened on `0.0.0.0:$PORT`, and the edge connected to `127.0.0.1:$PORT`, with `$PORT` a free port picked at run time. The rented-machine request is Issue `#319`.
+
+### Environment (loopback runs)
+
+- **Commit:** `816c885`.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under WSL2, kernel `6.18.58.1-microsoft-standard-WSL2`, `net.core.rmem_max = wmem_max = 4194304`.
+- **Load:** the host was shared with other agents building at the same time; load average was 19-26 during these runs.
+- **Runs:** three single-host invocations, then one two-process invocation, back to back, each with 3 trials.
+
+### Summary (loopback only; median `[min-max]` over the 3 trials of each invocation)
+
+| Invocation | RTT p50 native UDP | RTT p50 tunnel | RTT p50 native TCP | RTT p99 tunnel | Bulk native UDP | Bulk tunnel | Bulk native TCP |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| single-host 1 | 55.31 [53.87-56.62] us | 167.63 [167.43-169.46] us | 58.11 [55.52-67.60] us | 266.57 [260.86-268.85] us | 1.05 [0.95-1.11] Gbit/s | 0.38 [0.38-0.40] Gbit/s | 17.76 [17.62-19.87] Gbit/s |
+| single-host 2 | 55.59 [53.63-56.77] us | 163.31 [162.11-169.17] us | 58.98 [57.87-66.06] us | 270.27 [262.52-311.14] us | 1.06 [1.05-1.19] Gbit/s | 0.38 [0.37-0.40] Gbit/s | 18.38 [17.14-18.59] Gbit/s |
+| single-host 3 | 55.14 [54.57-58.70] us | 167.81 [119.08-170.86] us | 62.50 [17.86-63.72] us | 270.94 [263.62-2080.45] us | 1.01 [0.96-1.19] Gbit/s | 0.42 [0.35-0.54] Gbit/s | 17.26 [16.82-17.61] Gbit/s |
+| two-process | 55.73 [20.55-61.78] us | 131.59 [101.56-179.84] us | 22.28 [20.43-66.92] us | 1586.15 [1055.44-3407.53] us | 0.94 [0.94-0.96] Gbit/s | 0.37 [0.36-0.47] Gbit/s | 16.82 [16.53-17.66] Gbit/s |
+
+### What these numbers decide
+
+- **The multi-host path works and terminates by itself.** That was the purpose of these runs. The two-process run exercised the env-driven path end to end, with the edge started first and the switch on `0.0.0.0`.
+- Failure-path checks at `816c885`, not recorded as numbers:
+  - Edge process killed mid-run: the switch exited 1 with `control connection closed`.
+  - `RVISOR_NET_TRIALS=x`, `RVISOR_NET_RTT_ROUNDS=0` and `RVISOR_NET_BULK_SECS=0`: each exited 1 at once with a message.
+- **Nothing about performance across hosts.** This loopback host is loaded, and its trial spread (native TCP p50 17.86-67.60 us, tunnel p99 up to 3.4 ms in the two-process run) is far wider than the gaps the bench could show.
+- **Where tunnel bulk loss happens (measured, loopback only):**
+  - In all 12 tunnel bulk trials every datagram left the switch (`on_wire == sent`), and 36.83-66.53% were lost before the peer (median 64.06%).
+  - In every trial, the edge tunnel socket's kernel drop counter rose by exactly `sent - received`, and the peer socket's by 0. So all of the loss is receive-buffer overflow on the edge's tunnel socket.
+  - That the edge's single tunnel reactor (HMAC verify + forward) is what fails to keep up, at about 0.4 Gbit/s here, is an inference. A thread starved of CPU on this loaded host would look the same.
+  - It matches the Layer 3 -> 4 drop in `guest_tcp_3col` (section 6), which the tunnel MAC work is changing.
+
+### Not measured here
+
+- Anything across a real network: waiting on Issue `#319`.
+- 3-node `ReplicatedPortBlockGroup` failover across hosts: not built. It needs a third machine and a cross-process leader kill, and is left for a follow-up.
+- Guest TCP through `NetStack` across hosts. `guest_tcp_3col` covers it on one host; this bench uses raw UDP frames at the guest, so the tunnel and the edge are what it measures.
+- arm64.
+
+### Raw output
+
+The cargo manifest warnings about unused workspace dependencies are stripped.
+
+Single-host 1:
+```text
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1264B tunnel_outer=1400B cpus=32
+role=edge connecting to the switch (deadline 600s)
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+mtu: edge host 65536, switch host 65536 (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram 1400 B, native UDP bulk datagram 1292 B
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   53.87 us  p99=   88.19 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  169.46 us  p99=  260.86 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   58.11 us  p99=   93.03 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.947 Gbit/s  sent=187392  on_wire=187392  received=187392  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.401 Gbit/s  sent=230605  on_wire=230605  received=82874  loss=64.06%
+  bulk switch->edge  native TCP             goodput= 17.763 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 147731, tunnel peer socket 0
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   55.31 us  p99=  100.17 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  167.63 us  p99=  268.85 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   67.60 us  p99=  168.45 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.047 Gbit/s  sent=207040  on_wire=207040  received=207040  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.380 Gbit/s  sent=216077  on_wire=216077  received=78225  loss=63.80%
+  bulk switch->edge  native TCP             goodput= 19.872 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 137852, tunnel peer socket 0
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   56.62 us  p99=   96.09 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  167.43 us  p99=  266.57 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   55.52 us  p99=   92.35 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.113 Gbit/s  sent=220160  on_wire=220160  received=220160  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.380 Gbit/s  sent=217613  on_wire=217613  received=78226  loss=64.05%
+  bulk switch->edge  native TCP             goodput= 17.616 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 139387, tunnel peer socket 0
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 55.31 [53.87-56.62] us  p99 96.09 [88.19-100.17] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 167.63 [167.43-169.46] us  p99 266.57 [260.86-268.85] us
+  rtt 64 B  native TCP             p50 58.11 [55.52-67.60] us  p99 93.03 [92.35-168.45] us
+  bulk switch->edge  native UDP             goodput 1.05 [0.95-1.11] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.38 [0.38-0.40] Gbit/s
+  bulk switch->edge  native TCP             goodput 17.76 [17.62-19.87] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+```
+
+Single-host 2:
+```text
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1264B tunnel_outer=1400B cpus=32
+role=edge connecting to the switch (deadline 600s)
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+mtu: edge host 65536, switch host 65536 (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram 1400 B, native UDP bulk datagram 1292 B
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   55.59 us  p99=  146.78 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  162.11 us  p99=  311.14 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   58.98 us  p99=   97.67 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.189 Gbit/s  sent=235136  on_wire=235136  received=235136  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.380 Gbit/s  sent=232013  on_wire=232013  received=78263  loss=66.27%
+  bulk switch->edge  native TCP             goodput= 18.593 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 153750, tunnel peer socket 0
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   53.63 us  p99=   86.55 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  163.31 us  p99=  262.52 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   57.87 us  p99=   98.02 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.046 Gbit/s  sent=206976  on_wire=206976  received=206976  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.404 Gbit/s  sent=231309  on_wire=231309  received=82803  loss=64.20%
+  bulk switch->edge  native TCP             goodput= 18.379 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 148506, tunnel peer socket 0
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   56.77 us  p99=   93.72 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  169.17 us  p99=  270.27 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   66.06 us  p99=  106.14 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.058 Gbit/s  sent=209216  on_wire=209216  received=209216  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.371 Gbit/s  sent=209677  on_wire=209677  received=76317  loss=63.60%
+  bulk switch->edge  native TCP             goodput= 17.141 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 133360, tunnel peer socket 0
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 55.59 [53.63-56.77] us  p99 93.72 [86.55-146.78] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 163.31 [162.11-169.17] us  p99 270.27 [262.52-311.14] us
+  rtt 64 B  native TCP             p50 58.98 [57.87-66.06] us  p99 98.02 [97.67-106.14] us
+  bulk switch->edge  native UDP             goodput 1.06 [1.05-1.19] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.38 [0.37-0.40] Gbit/s
+  bulk switch->edge  native TCP             goodput 18.38 [17.14-18.59] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+```
+
+Single-host 3:
+```text
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1264B tunnel_outer=1400B cpus=32
+role=edge connecting to the switch (deadline 600s)
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+mtu: edge host 65536, switch host 65536 (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram 1400 B, native UDP bulk datagram 1292 B
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   54.57 us  p99=   95.45 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  170.86 us  p99=  270.94 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   62.50 us  p99=  101.95 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.014 Gbit/s  sent=200512  on_wire=200512  received=200512  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.540 Gbit/s  sent=173786  on_wire=173786  received=109780  loss=36.83%
+  bulk switch->edge  native TCP             goodput= 17.262 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 64006, tunnel peer socket 0
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   55.14 us  p99=  201.92 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  119.08 us  p99= 2080.45 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   17.86 us  p99=  243.35 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.188 Gbit/s  sent=234944  on_wire=234944  received=234944  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.421 Gbit/s  sent=177613  on_wire=177613  received=86152  loss=51.49%
+  bulk switch->edge  native TCP             goodput= 16.816 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 91461, tunnel peer socket 0
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   58.70 us  p99=   93.39 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  167.81 us  p99=  263.62 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   63.72 us  p99=   96.29 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.957 Gbit/s  sent=189248  on_wire=189248  received=189248  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.352 Gbit/s  sent=211405  on_wire=211405  received=72576  loss=65.67%
+  bulk switch->edge  native TCP             goodput= 17.607 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 138829, tunnel peer socket 0
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 55.14 [54.57-58.70] us  p99 95.45 [93.39-201.92] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 167.81 [119.08-170.86] us  p99 270.94 [263.62-2080.45] us
+  rtt 64 B  native TCP             p50 62.50 [17.86-63.72] us  p99 101.95 [96.29-243.35] us
+  bulk switch->edge  native UDP             goodput 1.01 [0.96-1.19] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.42 [0.35-0.54] Gbit/s
+  bulk switch->edge  native TCP             goodput 17.26 [16.82-17.61] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+```
+
+Two-process loopback, edge role:
+```text
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+mode=multi-host trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1264B tunnel_outer=1400B cpus=32
+role=edge connecting to the switch (deadline 600s)
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+mtu: edge host 65536, switch host 65536 (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram 1400 B, native UDP bulk datagram 1292 B
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   20.55 us  p99=  268.52 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  101.56 us  p99= 3407.53 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   20.43 us  p99=  241.44 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.944 Gbit/s  sent=186816  on_wire=186816  received=186816  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.469 Gbit/s  sent=169805  on_wire=169805  received=96765  loss=43.01%
+  bulk switch->edge  native TCP             goodput= 16.818 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 73040, tunnel peer socket 0
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   61.78 us  p99=  100.89 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  179.84 us  p99= 1055.44 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   66.92 us  p99= 1144.26 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.960 Gbit/s  sent=189952  on_wire=189952  received=189952  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.357 Gbit/s  sent=218829  on_wire=218829  received=73470  loss=66.43%
+  bulk switch->edge  native TCP             goodput= 16.527 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 145359, tunnel peer socket 0
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   55.73 us  p99=   91.41 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  131.59 us  p99= 1586.15 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   22.28 us  p99=  305.39 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.944 Gbit/s  sent=186752  on_wire=186752  received=186752  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.371 Gbit/s  sent=229581  on_wire=229581  received=76851  loss=66.53%
+  bulk switch->edge  native TCP             goodput= 17.656 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 152730, tunnel peer socket 0
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 55.73 [20.55-61.78] us  p99 100.89 [91.41-268.52] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 131.59 [101.56-179.84] us  p99 1586.15 [1055.44-3407.53] us
+  rtt 64 B  native TCP             p50 22.28 [20.43-66.92] us  p99 305.39 [241.44-1144.26] us
+  bulk switch->edge  native UDP             goodput 0.94 [0.94-0.96] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.37 [0.36-0.47] Gbit/s
+  bulk switch->edge  native TCP             goodput 16.82 [16.53-17.66] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+```
+
+Two-process loopback, switch role:
+```text
+role=switch waiting up to 900s for the edge
+role=switch done
 ```

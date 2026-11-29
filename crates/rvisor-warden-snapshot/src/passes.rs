@@ -282,10 +282,11 @@ impl ExposureTracker {
         {
             return false;
         }
-        if let Some(budget) = self.policy.drain_exposure_budget_bytes()
-            && self.total_exposure_bytes() >= budget
-        {
-            return false;
+        if let Some(budget) = self.policy.drain_exposure_budget_bytes() {
+            let exposure = self.total_exposure_bytes();
+            if exposure > 0 && exposure >= budget {
+                return false;
+            }
         }
         true
     }
@@ -298,7 +299,7 @@ impl ExposureTracker {
 
         if let Some(budget) = self.policy.drain_exposure_budget_bytes() {
             let exposure = self.total_exposure_bytes();
-            if exposure >= budget {
+            if exposure > 0 && exposure >= budget {
                 return PassTrigger::ExposureBudgetExceeded {
                     exposure_bytes: exposure,
                     budget_bytes: budget,
@@ -445,11 +446,11 @@ impl PassScheduler {
                     .saturating_add(committed.stats.background_commit_ns);
                 self.tracker
                     .record_durable_commit(committed.manifest_id, committed_at);
-                self.pass_seq += 1;
+                self.pass_seq = self.pass_seq.saturating_add(1);
                 if mode == SnapshotMode::Full {
                     self.consecutive_deltas = 0;
                 } else {
-                    self.consecutive_deltas += 1;
+                    self.consecutive_deltas = self.consecutive_deltas.saturating_add(1);
                 }
                 let metrics = PassMetrics {
                     pass_seq: self.pass_seq,

@@ -109,7 +109,7 @@ pub use fs::{
     TableMemoryTracker,
 };
 pub use fs_context::{FsContextState, FsContextTable};
-pub use memfs::{DirectoryFileOps, MemFileStore, MemFs, SymlinkFileOps};
+pub use memfs::{DirectoryFileOps, MemFileStore, MemFs, SymlinkFileOps, dir_cookie};
 pub use mount::{MountInfo, MountMeta, MountTable, PathHandle, PinnedPath};
 pub use name::{FROZEN_CHUNK_INLINE, FrozenStrChunk, FrozenStrTable, hash_name, hash_parent_name};
 pub use ops::{
