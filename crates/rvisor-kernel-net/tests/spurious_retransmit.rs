@@ -600,6 +600,10 @@ fn syn_cookie_timestamp_is_not_ahead_of_the_connection_clock() {
     );
     let (_, syn_ack) = net.pop_tx_tcp().expect("cookie SYN-ACK");
     let cookie_tsval = tsval(&syn_ack);
+    assert!(
+        cookie_tsval & 0x3f == 54 && (net.now_us / 1_000) & 0x3f < 54,
+        "the test needs option bits above the clock's low 6 bits"
+    );
     net.inject_tcp(
         &TEST_PEER_IPV4,
         &local_ip,
@@ -633,8 +637,9 @@ fn restored_connection_does_not_send_an_older_timestamp() {
     net.stack.tcp_send(sock, &[1; TS_MSS], t + 10_000).unwrap();
     let before = tsval(&data_segments(&mut net)[0]);
 
-    // The per-connection floor is not in the snapshot. The caller's clock carries on across a
-    // restore (the timer deadlines in the snapshot are on it too), and that is enough.
+    // The per-connection floor is not in the snapshot: this holds only while the host clock
+    // carries on across the restore (the timer deadlines assume it too). A restore onto a
+    // smaller clock sends older TSvals, as on main; that fix is open in the roadmap.
     let snap = net.stack.snapshot_transient();
     let mut restored = TestNet {
         stack: NetStack::restore_snapshot(&snap, net.stack.config()).unwrap(),

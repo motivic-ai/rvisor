@@ -1660,8 +1660,9 @@ inlined   0.732    0.561
 
 Senders read the clock before they take the shard lock, so two threads sending on one connection
 could put an older TSval on a later segment. The peer's RFC 7323 PAWS check drops such a segment
-and answers with a duplicate ACK; that was the source of the retransmit bursts in
-`guest_tcp_3col` (`crates/rvisor-infra-edge/BENCHMARKS.md`, 6a.4). Each connection now keeps the
+and answers with a duplicate ACK. In `guest_tcp_3col` every retransmit burst of the runs in
+`crates/rvisor-infra-edge/BENCHMARKS.md` 6a.4 coincides with such drops, and none is left after
+the change. Each connection now keeps the
 latest clock a TSval was made from (`AuxConnState::tsval_clock_us`, not serialised) and never
 goes below it. Also: a SYN cookie's TSval is no longer up to 63 ms ahead of the connection's
 clock, a `TS.Recent` outdated by 24 idle days is replaced (RFC 7323 §5.5), and a restored
@@ -1669,8 +1670,20 @@ connection ages `TS.Recent` from the last ACK (`TimersRow::last_activity_us`) in
 so PAWS keeps working after a restore on a clock past 24 days. Tests in
 `tests/spurious_retransmit.rs`; four fail without the change.
 
-Memory: `AuxConnState` grows from 288 to 296 bytes (`size_of`, measured with a throwaway test),
-8 bytes per connection slot; nothing is added to the snapshot.
+**Restore precondition, not fixed here**: a restore assumes the host monotonic clock carries on
+from the one in the snapshot (TSval, `TS.Recent` age and the absolute timer deadlines all do).
+Restored onto a host whose clock is smaller, a connection sends older TSvals than before the
+snapshot, as on `main`, and a peer that enforces PAWS drops them until the clock catches up. The
+fix (save the clock in the snapshot and rebase `ts_offset` and the deadlines on restore, as Linux
+`TCP_REPAIR` does with `TCP_TIMESTAMP`) is open in the roadmap.
+
+**Memory**: `AuxConnState` grows from 288 to 296 bytes (`size_of`, measured with a throwaway
+test), 8 bytes per connection slot; nothing is added to the snapshot. The 420 B/conn the bench
+prints is the snapshotted column bytes and excludes `AuxConnState`; the 50,000-connection RSS of
+section 3 includes it. `t2_tcp_bench --snapshot-child 50000` (section 3 at 50k), same binaries, 3
+interleaved pairs, load average 110-117: RSS delta 68.93 / 68.87 / 68.87 MiB before, 69.19 /
+69.32 / 69.19 MiB after, +0.26 to +0.45 MiB (8 B x 50,000 = 0.38 MiB). Dirty pages and bytes
+copied are identical.
 
 - **Command**: `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bulk` (section 1) and
   `-- netstack` (section 6). Two binaries built back to back on base `079f8d3`: "before" is
@@ -1698,13 +1711,13 @@ Memory: `AuxConnState` grows from 288 to 296 bytes (`size_of`, measured with a t
 | S6 1 flow, sender + NIC thread | 15.27 / 19.48 / 16.80 | 21.30 / 12.65 / 16.19 |
 | S6 8 flows, 8 senders + NIC thread | 12.79 / 11.85 / 9.39 | 9.74 / 10.13 / 11.19 |
 
-**What this decides**: throughput spreads are wider than every gap. The two round-trip sections
-point opposite ways: section 1 (engine directly) is lower after in 7 of 11 pairs for each checksum
-mode (equal in 1, higher in 3), section 6 (through `NetStack`) is 0.00-0.05 us higher after in
-all 9 pairs, inside the 0.95-1.14 us min-max of the 7 repetitions within each run. One fixed cost cannot lower one and
-raise the other, so this reads as code layout and host noise, but a section 6 cost of up to
-0.05 us is not ruled out on this host. Kept: the change removes the PAWS drops behind the
-`guest_tcp_3col` bursts.
+**What this decides**: throughput spreads are wider than every gap. Section 1 (engine directly)
+is lower after in 7 of 11 pairs for each checksum mode (equal in 1, higher in 3). Section 6
+(through `NetStack`) is higher after in 8 of 9 pairs and equal in 1, median +0.02 us (+0.04,
++0.02, +0.04, +0.01, 0.00, +0.01, +0.02, +0.05, +0.02). "Before" always ran first in a pair, so
+that is confounded with run order: a section 6 cost of up to 0.05 us (about 5 %) is possible and
+not separated by this run. The change adds a load and store in `aux[idx]` per segment sent.
+Kept: it removes the PAWS drops behind the `guest_tcp_3col` bursts of 6a.4.
 
 <details>
 <summary>Raw output (3 interleaved rounds of sections 1 and 6, then 8 pairs of section 1 and 6 pairs of section 6)</summary>
@@ -1954,6 +1967,44 @@ Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128
 | 8 flows, 8 sender threads + NIC thread, Gbps | 8.80 [7.46-16.50] |
 | 64 B round trip p50, us | 1.03 [0.99-1.06] |
 | 64 B round trip p99, us | 2.80 [2.34-3.91] |
+```
+
+</details>
+
+<details>
+<summary>Raw output: section 3 at 50,000 connections, 3 interleaved pairs (before <code>7aae811</code>, after <code>7c8e877</code>)</summary>
+
+```text
+=== 1 before loadavg: 109.65 116.48 117.80
+|  50000 | 1% dirty (hot col)      |   68.93 MiB |     8 |    32.0 KiB |   5000 |   0.805 ms |   8.826 ms |
+|  50000 | 10% dirty (hot col)     |   68.93 MiB |    79 |   316.0 KiB |   5000 |   0.423 ms |   8.573 ms |
+|  50000 | 1% dirty (scattered)    |   68.93 MiB |   500 |  2000.0 KiB |   5000 |   0.784 ms |   5.687 ms |
+|  50000 | 100% dirty (full table) |   68.93 MiB |  5131 | 20524.0 KiB |   5000 |   3.483 ms |  17.375 ms |
+=== 1 after loadavg: 110.08 116.46 117.78
+|  50000 | 1% dirty (hot col)      |   69.19 MiB |     8 |    32.0 KiB |   5000 |   0.361 ms |   1.032 ms |
+|  50000 | 10% dirty (hot col)     |   69.19 MiB |    79 |   316.0 KiB |   5000 |   0.350 ms |   0.694 ms |
+|  50000 | 1% dirty (scattered)    |   69.19 MiB |   500 |  2000.0 KiB |   5000 |   0.383 ms |   1.300 ms |
+|  50000 | 100% dirty (full table) |   69.19 MiB |  5131 | 20524.0 KiB |   5000 |   1.320 ms |  18.705 ms |
+=== 2 before loadavg: 110.08 116.46 117.78
+|  50000 | 1% dirty (hot col)      |   68.87 MiB |     8 |    32.0 KiB |   5000 |   0.408 ms |   6.544 ms |
+|  50000 | 10% dirty (hot col)     |   68.87 MiB |    79 |   316.0 KiB |   5000 |   0.379 ms |   2.737 ms |
+|  50000 | 1% dirty (scattered)    |   68.87 MiB |   500 |  2000.0 KiB |   5000 |   0.383 ms |   2.870 ms |
+|  50000 | 100% dirty (full table) |   68.87 MiB |  5131 | 20524.0 KiB |   5000 |   3.211 ms |  41.782 ms |
+=== 2 after loadavg: 110.08 116.46 117.78
+|  50000 | 1% dirty (hot col)      |   69.32 MiB |     8 |    32.0 KiB |   5000 |   0.343 ms |   4.506 ms |
+|  50000 | 10% dirty (hot col)     |   69.32 MiB |    79 |   316.0 KiB |   5000 |   0.338 ms |   1.122 ms |
+|  50000 | 1% dirty (scattered)    |   69.32 MiB |   500 |  2000.0 KiB |   5000 |   0.381 ms |   4.518 ms |
+|  50000 | 100% dirty (full table) |   69.32 MiB |  5131 | 20524.0 KiB |   5000 |  10.104 ms |  30.708 ms |
+=== 3 before loadavg: 110.08 116.46 117.78
+|  50000 | 1% dirty (hot col)      |   68.87 MiB |     8 |    32.0 KiB |   5000 |   0.367 ms |   1.347 ms |
+|  50000 | 10% dirty (hot col)     |   68.87 MiB |    79 |   316.0 KiB |   5000 |   0.390 ms |   0.690 ms |
+|  50000 | 1% dirty (scattered)    |   68.87 MiB |   500 |  2000.0 KiB |   5000 |   0.559 ms |   1.696 ms |
+|  50000 | 100% dirty (full table) |   68.87 MiB |  5131 | 20524.0 KiB |   5000 |   4.019 ms |  13.926 ms |
+=== 3 after loadavg: 110.08 116.46 117.78
+|  50000 | 1% dirty (hot col)      |   69.19 MiB |     8 |    32.0 KiB |   5000 |   0.367 ms |   1.184 ms |
+|  50000 | 10% dirty (hot col)     |   69.19 MiB |    79 |   316.0 KiB |   5000 |   0.459 ms |   1.392 ms |
+|  50000 | 1% dirty (scattered)    |   69.19 MiB |   500 |  2000.0 KiB |   5000 |   0.560 ms |   1.685 ms |
+|  50000 | 100% dirty (full table) |   69.19 MiB |  5131 | 20524.0 KiB |   5000 |   4.155 ms |  13.588 ms |
 ```
 
 </details>
