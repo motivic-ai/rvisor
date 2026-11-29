@@ -743,9 +743,10 @@ fn parse_base_layout_inner(bytes: &[u8]) -> Result<TableBaseLayout, PersistError
             || header_len == 0
             || (header_len as u64) < min_hdr_bytes
             || !(header_len as u64).is_multiple_of(page_size)
+            || header_offset.checked_add(header_len as u64).is_none()
         {
             return Err(PersistError::CorruptImage(
-                "invalid, overlapping, undersized, or unaligned header chunk placement in base image",
+                "invalid, overflowing, overlapping, undersized, or unaligned header chunk placement in base image",
             ));
         }
         let mut column_offsets = Vec::with_capacity(col_count);
@@ -760,9 +761,10 @@ fn parse_base_layout_inner(bytes: &[u8]) -> Result<TableBaseLayout, PersistError
                 || col_len == 0
                 || (col_len as u64) < min_col_bytes
                 || !(col_len as u64).is_multiple_of(page_size)
+                || col_off.checked_add(col_len as u64).is_none()
             {
                 return Err(PersistError::CorruptImage(
-                    "invalid, overlapping, undersized, or unaligned column chunk placement in base image",
+                    "invalid, overflowing, overlapping, undersized, or unaligned column chunk placement in base image",
                 ));
             }
             column_offsets.push((col_off, col_len));
@@ -1575,7 +1577,7 @@ fn decode_snapshot_info(r: &mut Reader<'_>) -> Result<TableSnapshotInfo, Persist
         ));
     }
     let retired_total = r.read_u64()?;
-    let chunk_directory = decode_chunk_directory(r)?;
+    let chunk_directory = decode_chunk_directory(r, schema.chunk_len())?;
     let chunk_free_state = decode_chunk_free_state(r, schema.chunk_len(), &chunk_directory)?;
 
     Ok(TableSnapshotInfo {
@@ -1689,7 +1691,10 @@ fn decode_column_descriptor(r: &mut Reader<'_>) -> Result<ColumnDescriptor, Pers
     })
 }
 
-fn decode_chunk_directory(r: &mut Reader<'_>) -> Result<Vec<ChunkDirEntry>, PersistError> {
+fn decode_chunk_directory(
+    r: &mut Reader<'_>,
+    chunk_len: usize,
+) -> Result<Vec<ChunkDirEntry>, PersistError> {
     const DIR_ENTRY_BYTES: usize = 1 + 1 + 4 + 4 + 4;
     let len = r.read_u32()? as usize;
     if len > MAX_CHUNKS || len > r.remaining() / DIR_ENTRY_BYTES {
@@ -1715,6 +1720,28 @@ fn decode_chunk_directory(r: &mut Reader<'_>) -> Result<Vec<ChunkDirEntry>, Pers
         }
         let live_count = r.read_u32()?;
         let retired_count = r.read_u32()?;
+        let counts_sum = (live_count as u64) + (retired_count as u64);
+        if (live_count as usize) > chunk_len
+            || (retired_count as usize) > chunk_len
+            || counts_sum > chunk_len as u64
+        {
+            return Err(PersistError::CorruptImage(
+                "chunk directory live_count/retired_count exceeds chunk_len",
+            ));
+        }
+        match state {
+            ChunkState::Absent if live_count != 0 || retired_count != 0 => {
+                return Err(PersistError::CorruptImage(
+                    "Absent chunk directory entry has non-zero live or retired counts",
+                ));
+            }
+            ChunkState::Retired if live_count != 0 => {
+                return Err(PersistError::CorruptImage(
+                    "Retired chunk directory entry has non-zero live_count",
+                ));
+            }
+            _ => {}
+        }
         dir.push(ChunkDirEntry {
             state,
             gen_floor,

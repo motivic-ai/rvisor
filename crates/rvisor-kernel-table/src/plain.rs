@@ -33,9 +33,17 @@ pub(crate) mod sealed {
 /// [`crate::SeqLock`], [`crate::OwnershipWord`], or padded types.
 pub trait DirectMapSafe: sealed::Sealed {}
 
+/// Internal macro-only witness module used strictly by [`define_plain!`] and
+/// [`define_atomic_row!`].
+///
+/// Downstream crates MUST NEVER import or invoke items from `__seal` directly:
+/// `define_plain!` and `define_atomic_row!` statically enforce `#[repr(C)]`,
+/// zero internal/trailing padding (`size_of::<Self>() == PLAIN_SIZE`), and
+/// that every field is itself sealed and dense before constructing an enabled
+/// [`DirectMapSeal`](__seal::DirectMapSeal).
 #[doc(hidden)]
 pub mod __seal {
-    /// Opaque seal proving a [`Plain`](crate::Plain) or
+    /// Opaque internal witness proving a [`Plain`](crate::Plain) or
     /// [`AtomicRow`](crate::AtomicRow) type's direct-map eligibility was
     /// certified by `rvisor-kernel-table` (built-in [`DirectMapSafe`](super::DirectMapSafe)
     /// impls, [`CachePadded`](super::CachePadded) over a dense certified inner
@@ -44,7 +52,7 @@ pub mod __seal {
     ///
     /// External manual `impl Plain` / `impl AtomicRow` implementations inherit
     /// [`Self::DISABLED`] so safe code cannot inject raw unvalidated bytes into
-    /// `UnsafeCell<T>` via `restore_mapped_base` or `overlay_chunk_page_bytes`.
+    /// `UnsafeCell<T>` via `restore_mapped_base` or staged delta page overlays.
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     pub struct DirectMapSeal(bool);
 
