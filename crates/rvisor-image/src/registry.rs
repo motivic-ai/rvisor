@@ -25,8 +25,8 @@ use sha2::{Digest as _, Sha256};
 use crate::error::ImageError;
 use crate::format::ImageConfig;
 use crate::ingest::{
-    IngestOptions, IngestStats, LayerDelta, StoreRef, TreeState, extract_layer_delta,
-    parse_image_config_json,
+    IngestOptions, IngestStats, LayerDelta, LayerExtractLimits, StoreRef, TreeState,
+    extract_layer_delta, parse_image_config_json,
 };
 use crate::json::JsonValue;
 
@@ -40,11 +40,17 @@ const MANIFEST_ACCEPT_HEADER: &str = concat!(
 
 const MAX_HEADER_LINES: usize = 256;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_INTERIM_RESPONSES: usize = 8;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOKEN_BYTES: usize = 1024 * 1024;
 const MAX_OCI_INDEX_DEPTH: usize = 4;
+const MAX_CACHED_TOKENS: usize = 256;
+const MAX_CACHED_LAYERS: usize = 256;
 const DEFAULT_MAX_REDIRECTS: usize = 10;
+const DEFAULT_MAX_LAYER_COMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_MAX_LAYER_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const DEFAULT_MAX_LAYER_ENTRIES: u64 = 200_000;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_TOKEN_TTL_SECS: u64 = 60;
@@ -135,8 +141,9 @@ impl ImageRef {
                 format!("library/{name_part}"),
             ),
             Some((first, rest)) => {
-                let is_registry =
-                    first == "localhost" || first.contains('.') || first.contains(':');
+                let is_registry = first.eq_ignore_ascii_case("localhost")
+                    || first.contains('.')
+                    || first.contains(':');
                 if is_registry {
                     validate_registry_authority(first)?;
                     let norm_reg = if first.eq_ignore_ascii_case("docker.io")
@@ -205,15 +212,23 @@ impl fmt::Display for ImageRef {
 }
 
 fn validate_registry_authority(authority: &str) -> Result<(), ImageError> {
-    if authority.is_empty() || authority.starts_with(':') || authority.ends_with(':') {
+    if authority.is_empty()
+        || authority.starts_with(':')
+        || authority.ends_with(':')
+        || authority.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'?' | b'#' | b'@' | b'/')
+        })
+    {
         return Err(ImageError::InvalidImageRef(format!(
             "invalid registry host {authority:?}"
         )));
     }
     if let Some((host, port_str)) = split_authority_host_port(authority) {
-        if host.is_empty() {
+        if !is_valid_host(host) {
             return Err(ImageError::InvalidImageRef(format!(
-                "empty registry host in {authority:?}"
+                "invalid registry host {host:?} in {authority:?}"
             )));
         }
         if let Some(port) = port_str {
@@ -232,6 +247,23 @@ fn validate_registry_authority(authority: &str) -> Result<(), ImageError> {
         )));
     }
     Ok(())
+}
+
+fn is_valid_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return !inner.is_empty()
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'));
+    }
+    if host.contains('[') || host.contains(']') || host.contains(':') {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
 }
 
 fn split_authority_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
@@ -351,12 +383,14 @@ impl Default for TargetPlatform {
 }
 
 impl TargetPlatform {
-    /// Construct a [`TargetPlatform`].
+    /// Construct a [`TargetPlatform`], normalizing architecture aliases and empty variants.
     pub fn new(os: impl Into<String>, arch: impl Into<String>, variant: Option<String>) -> Self {
         Self {
             os: os.into().to_ascii_lowercase(),
-            arch: arch.into().to_ascii_lowercase(),
-            variant: variant.map(|v| v.to_ascii_lowercase()),
+            arch: normalize_oci_arch(&arch.into()),
+            variant: variant
+                .filter(|v| !v.is_empty())
+                .map(|v| v.to_ascii_lowercase()),
         }
     }
 
@@ -603,15 +637,15 @@ impl Write for TransportStream {
 
 impl RegistryHttpTransport for HttpRegistryTransport {
     fn send(&self, req: RegistryRequest) -> Result<RegistryResponse, ImageError> {
-        validate_no_crlf("method", &req.method)?;
+        validate_http_token("method", &req.method)?;
         for (k, v) in &req.headers {
-            validate_no_crlf("header name", k)?;
-            validate_no_crlf("header value", v)?;
+            validate_http_token("header name", k)?;
+            validate_header_value(v)?;
         }
 
         let parsed = ParsedUrl::parse(&req.url)?;
-        validate_no_crlf("target", &parsed.target)?;
-        validate_no_crlf("host", &parsed.host_header)?;
+        validate_request_field("target", &parsed.target)?;
+        validate_request_field("host", &parsed.host_header)?;
 
         let tcp = connect_tcp(&parsed.connect_addr, self.connect_timeout, self.io_timeout)?;
 
@@ -654,8 +688,9 @@ impl RegistryHttpTransport for HttpRegistryTransport {
         stream.write_all(&head)?;
         stream.flush()?;
 
-        // Read response status line and headers (skipping any 1xx interim responses).
+        // Read response status line and headers (skipping up to MAX_INTERIM_RESPONSES 1xx blocks).
         let mut reader = BufReader::new(stream);
+        let mut interim_count = 0usize;
         let (status, headers) = loop {
             let status_line = read_http_line(&mut reader, MAX_HEADER_BYTES)?;
             let status = parse_status_code(&status_line)?;
@@ -680,6 +715,15 @@ impl RegistryHttpTransport for HttpRegistryTransport {
                 headers.push((name.trim().to_ascii_lowercase(), val.trim().to_owned()));
             }
             if (100..200).contains(&status) && status != 101 {
+                interim_count += 1;
+                if interim_count > MAX_INTERIM_RESPONSES {
+                    return Err(ImageError::Registry {
+                        status: Some(status),
+                        message: format!(
+                            "exceeded maximum HTTP 1xx interim responses ({MAX_INTERIM_RESPONSES})"
+                        ),
+                    });
+                }
                 continue;
             }
             break (status, headers);
@@ -694,11 +738,7 @@ impl RegistryHttpTransport for HttpRegistryTransport {
             Box::new(io::empty())
         } else if is_chunked(&headers) {
             Box::new(ChunkedBodyReader::new(reader))
-        } else if let Some(cl_raw) = find_header(&headers, "content-length") {
-            let cl: u64 = cl_raw.parse().map_err(|e| ImageError::Registry {
-                status: Some(status),
-                message: format!("invalid Content-Length {cl_raw:?}: {e}"),
-            })?;
+        } else if let Some(cl) = parse_content_length(&headers, status)? {
             Box::new(ContentLengthReader {
                 inner: reader,
                 remaining: cl,
@@ -821,11 +861,22 @@ impl<R: BufRead> Read for ChunkedBodyReader<R> {
                         )
                     })?;
                     if chunk_len == 0 {
-                        // Drain optional trailer lines until empty line.
+                        // Drain optional trailer lines until empty line, enforcing header limits.
+                        let mut trailer_lines = 0usize;
+                        let mut trailer_bytes = 0usize;
                         loop {
                             let trailer = read_http_line_io(&mut self.inner, MAX_HEADER_BYTES)?;
                             if trailer.is_empty() {
                                 break;
+                            }
+                            trailer_lines += 1;
+                            trailer_bytes = trailer_bytes.saturating_add(trailer.len());
+                            if trailer_lines > MAX_HEADER_LINES || trailer_bytes > MAX_HEADER_BYTES
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "HTTP chunked trailers exceeded safety limit",
+                                ));
                             }
                         }
                         self.state = ChunkState::Done;
@@ -866,14 +917,95 @@ impl<R: BufRead> Read for ChunkedBodyReader<R> {
     }
 }
 
-fn validate_no_crlf(field: &str, value: &str) -> Result<(), ImageError> {
-    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+fn validate_http_token(field: &str, value: &str) -> Result<(), ImageError> {
+    if value.is_empty()
+        || !value.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+    {
         return Err(ImageError::Registry {
             status: None,
-            message: format!("HTTP {field} contains forbidden control character"),
+            message: format!("HTTP {field} contains invalid token character: {value:?}"),
         });
     }
     Ok(())
+}
+
+fn validate_header_value(value: &str) -> Result<(), ImageError> {
+    if value
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(ImageError::Registry {
+            status: None,
+            message: "HTTP header value contains forbidden control character".into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_request_field(field: &str, value: &str) -> Result<(), ImageError> {
+    if value.is_empty() || value.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(ImageError::Registry {
+            status: None,
+            message: format!("HTTP {field} contains whitespace or control character"),
+        });
+    }
+    Ok(())
+}
+
+fn parse_content_length(
+    headers: &[(String, String)],
+    status: u16,
+) -> Result<Option<u64>, ImageError> {
+    let mut parsed: Option<u64> = None;
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        for part in v.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ImageError::Registry {
+                    status: Some(status),
+                    message: format!("invalid Content-Length {v:?}"),
+                });
+            }
+            let val: u64 = trimmed.parse().map_err(|e| ImageError::Registry {
+                status: Some(status),
+                message: format!("invalid Content-Length {v:?}: {e}"),
+            })?;
+            if let Some(prev) = parsed
+                && prev != val
+            {
+                return Err(ImageError::Registry {
+                    status: Some(status),
+                    message: format!(
+                        "conflicting duplicate Content-Length headers ({prev} vs {val})"
+                    ),
+                });
+            }
+            parsed = Some(val);
+        }
+    }
+    Ok(parsed)
 }
 
 fn read_http_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<String, ImageError> {
@@ -947,13 +1079,6 @@ fn parse_status_code(line: &str) -> Result<u16, ImageError> {
     })
 }
 
-fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
-}
-
 fn is_chunked(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("transfer-encoding")
@@ -999,35 +1124,56 @@ impl ParsedUrl {
             Some(pos) => {
                 let auth = &rest[..pos];
                 let tail = &rest[pos..];
-                let tgt = if tail.starts_with('?') {
-                    format!("/{tail}")
+                let without_frag = tail.split('#').next().unwrap_or("");
+                let tgt = if without_frag.is_empty() {
+                    "/".to_owned()
+                } else if without_frag.starts_with('?') {
+                    format!("/{without_frag}")
                 } else {
-                    tail.to_owned()
+                    without_frag.to_owned()
                 };
                 (auth, tgt)
             }
             None => (rest, "/".to_owned()),
         };
 
-        // Strip any URL fragment.
-        let target = target.split('#').next().unwrap_or("/").to_owned();
+        if authority.contains('@')
+            || authority.contains('#')
+            || authority
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(ImageError::Registry {
+                status: None,
+                message: format!("malformed authority {authority:?} in URL {url:?}"),
+            });
+        }
 
         let (host_raw, port_opt) =
             split_authority_host_port(authority).ok_or_else(|| ImageError::Registry {
                 status: None,
                 message: format!("malformed authority {authority:?} in URL {url:?}"),
             })?;
-        if host_raw.is_empty() {
+        if !is_valid_host(host_raw) {
             return Err(ImageError::Registry {
                 status: None,
-                message: format!("empty host in URL {url:?}"),
+                message: format!("invalid host {host_raw:?} in URL {url:?}"),
             });
         }
         let port = match port_opt {
-            Some(p) => p.parse::<u16>().map_err(|_| ImageError::Registry {
-                status: None,
-                message: format!("invalid port {p:?} in URL {url:?}"),
-            })?,
+            Some(p) => {
+                let parsed: u16 = p.parse().map_err(|_| ImageError::Registry {
+                    status: None,
+                    message: format!("invalid port {p:?} in URL {url:?}"),
+                })?;
+                if parsed == 0 {
+                    return Err(ImageError::Registry {
+                        status: None,
+                        message: format!("port cannot be 0 in URL {url:?}"),
+                    });
+                }
+                parsed
+            }
             None => default_port,
         };
 
@@ -1062,7 +1208,9 @@ impl ParsedUrl {
 
     fn resolve_location(&self, location: &str) -> Result<String, ImageError> {
         let loc = location.trim();
-        if loc.starts_with("http://") || loc.starts_with("https://") {
+        if strip_ascii_prefix_ci(loc, "http://").is_some()
+            || strip_ascii_prefix_ci(loc, "https://").is_some()
+        {
             return Ok(loc.to_owned());
         }
         if let Some(after_slashes) = loc.strip_prefix("//") {
@@ -1137,7 +1285,10 @@ fn parse_www_authenticate(header: &str) -> Option<AuthChallenge> {
 }
 
 fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    debug_assert!(prefix.is_ascii());
+    let head = s.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        // Every matched byte is ASCII (< 0x80), so `prefix.len()` is a guaranteed char boundary.
         Some(&s[prefix.len()..])
     } else {
         None
@@ -1266,11 +1417,17 @@ pub struct PullOptions {
     pub auth: RegistryAuth,
     /// Underlying `RVIM` image ingestion options (`blob_cap`, small-file packing).
     pub ingest: IngestOptions,
-    /// Use plain `http://` instead of `https://` for the registry endpoint (e.g. local test
-    /// registries).
+    /// Use plain `http://` instead of `https://` for the registry endpoint, Bearer token realms,
+    /// and redirects (e.g. local test registries). Defaults to `false` (strict HTTPS-only).
     pub insecure_http: bool,
     /// Maximum number of HTTP redirects followed per request (defaults to 10).
     pub max_redirects: usize,
+    /// Maximum compressed bytes permitted for any single layer download (defaults to 512 MiB).
+    pub max_layer_compressed_bytes: u64,
+    /// Maximum decompressed tar bytes permitted for any single layer (defaults to 2 GiB).
+    pub max_layer_uncompressed_bytes: u64,
+    /// Maximum tar entries permitted inside any single layer (defaults to 200,000).
+    pub max_layer_entries: u64,
 }
 
 impl Default for PullOptions {
@@ -1281,6 +1438,9 @@ impl Default for PullOptions {
             ingest: IngestOptions::default(),
             insecure_http: false,
             max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_layer_compressed_bytes: DEFAULT_MAX_LAYER_COMPRESSED_BYTES,
+            max_layer_uncompressed_bytes: DEFAULT_MAX_LAYER_UNCOMPRESSED_BYTES,
+            max_layer_entries: DEFAULT_MAX_LAYER_ENTRIES,
         }
     }
 }
@@ -1307,6 +1467,24 @@ impl PullOptions {
     /// Enable plain `http://` registry access.
     pub const fn with_insecure_http(mut self, insecure: bool) -> Self {
         self.insecure_http = insecure;
+        self
+    }
+
+    /// Override the maximum compressed byte size per layer download.
+    pub const fn with_max_layer_compressed_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_layer_compressed_bytes = max_bytes;
+        self
+    }
+
+    /// Override the maximum decompressed byte size per layer (gzip zip-bomb defense).
+    pub const fn with_max_layer_uncompressed_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_layer_uncompressed_bytes = max_bytes;
+        self
+    }
+
+    /// Override the maximum number of tar entries allowed inside a single layer.
+    pub const fn with_max_layer_entries(mut self, max_entries: u64) -> Self {
+        self.max_layer_entries = max_entries;
         self
     }
 }
@@ -1423,12 +1601,14 @@ impl TempLayerFile {
         loop {
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let path = tmp_dir.join(format!("rvisor-oci-layer-{pid}-{seq}.tmp"));
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            let mut open_opts = OpenOptions::new();
+            open_opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            match open_opts.open(&path) {
                 Ok(file) => return Ok(Self { path, file }),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(ImageError::Io(e)),
@@ -1451,6 +1631,14 @@ impl Drop for TempLayerFile {
 struct CachedToken {
     token: String,
     expires_at: Instant,
+    seq: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct TokenCacheKey {
+    registry: String,
+    scope: String,
+    auth_fingerprint: [u8; 32],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -1461,11 +1649,18 @@ struct LayerCacheKey {
     small_file_threshold: usize,
 }
 
-/// OCI Distribution v1.1 registry pull client with token caching and layer deduplication.
+struct CachedLayerEntry {
+    delta: Arc<LayerDelta>,
+    seq: u64,
+}
+
+/// OCI Distribution v1.1 registry pull client with credential-isolated token caching and bounded
+/// layer deduplication.
 pub struct OciRegistryClient {
     transport: Arc<dyn RegistryHttpTransport>,
-    tokens: Mutex<HashMap<(String, String), CachedToken>>,
-    layer_cache: Mutex<HashMap<LayerCacheKey, Arc<LayerDelta>>>,
+    tokens: Mutex<HashMap<TokenCacheKey, CachedToken>>,
+    layer_cache: Mutex<HashMap<LayerCacheKey, CachedLayerEntry>>,
+    cache_seq: AtomicU64,
 }
 
 impl fmt::Debug for OciRegistryClient {
@@ -1492,6 +1687,7 @@ impl OciRegistryClient {
             transport,
             tokens: Mutex::new(HashMap::new()),
             layer_cache: Mutex::new(HashMap::new()),
+            cache_seq: AtomicU64::new(0),
         }
     }
 
@@ -1503,6 +1699,9 @@ impl OciRegistryClient {
         opts: &PullOptions,
     ) -> Result<PullResult, ImageError> {
         opts.ingest.validate()?;
+        if let Some(exp) = image_ref.expected_digest() {
+            require_sha256_digest(exp)?;
+        }
 
         let scheme = if opts.insecure_http { "http" } else { "https" };
         let scope_hint = format!("repository:{}:pull", image_ref.repository);
@@ -1527,7 +1726,7 @@ impl OciRegistryClient {
                             status: None,
                             message: "OCI image manifest config missing digest".into(),
                         })?;
-                validate_oci_digest(cfg_digest)?;
+                require_sha256_digest(cfg_digest)?;
                 let cfg_url = format!(
                     "{scheme}://{}/v2/{}/blobs/{cfg_digest}",
                     image_ref.registry, image_ref.repository
@@ -1579,7 +1778,20 @@ impl OciRegistryClient {
                         status: None,
                         message: format!("OCI manifest layers[{idx}] missing digest"),
                     })?;
-            validate_oci_digest(layer_digest)?;
+            require_sha256_digest(layer_digest)?;
+
+            let declared_size = layer_desc.get("size").and_then(JsonValue::as_u64);
+            if let Some(sz) = declared_size
+                && sz > opts.max_layer_compressed_bytes
+            {
+                return Err(ImageError::Registry {
+                    status: None,
+                    message: format!(
+                        "layer {layer_digest} declared size ({sz} bytes) exceeds limit ({} bytes)",
+                        opts.max_layer_compressed_bytes
+                    ),
+                });
+            }
 
             let cache_key = LayerCacheKey {
                 digest: layer_digest.to_owned(),
@@ -1589,8 +1801,13 @@ impl OciRegistryClient {
             };
 
             let cached_hit = {
-                let guard = self.layer_cache.lock().unwrap_or_else(|e| e.into_inner());
-                guard.get(&cache_key).cloned()
+                let mut guard = self.layer_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get_mut(&cache_key) {
+                    entry.seq = self.cache_seq.fetch_add(1, Ordering::Relaxed);
+                    Some(Arc::clone(&entry.delta))
+                } else {
+                    None
+                }
             };
 
             let delta = if let Some(cached) = cached_hit
@@ -1621,12 +1838,28 @@ impl OciRegistryClient {
                     });
                 }
 
-                // Stream layer into temp file while computing SHA-256 and verifying digest BEFORE
-                // unpacking into the filesystem tree!
+                // Stream layer into temp file while enforcing compressed size cap + SHA-256
+                // verification BEFORE unpacking into the filesystem tree!
                 let mut tmp = TempLayerFile::create()?;
-                let (actual_digest, nbytes, magic) =
-                    stream_and_hash_to_file(&mut resp.body, &mut tmp.file)?;
+                let (actual_digest, nbytes, magic) = stream_and_hash_to_file(
+                    &mut resp.body,
+                    &mut tmp.file,
+                    declared_size.filter(|&sz| sz > 0),
+                    opts.max_layer_compressed_bytes,
+                )?;
                 bytes_downloaded = bytes_downloaded.saturating_add(nbytes);
+
+                if let Some(sz) = declared_size
+                    && sz > 0
+                    && nbytes != sz
+                {
+                    return Err(ImageError::Registry {
+                        status: None,
+                        message: format!(
+                            "layer {layer_digest} byte length mismatch: manifest declared {sz}, downloaded {nbytes}"
+                        ),
+                    });
+                }
 
                 if actual_digest != layer_digest {
                     return Err(ImageError::DigestMismatch {
@@ -1643,10 +1876,17 @@ impl OciRegistryClient {
                 }
 
                 tmp.file.seek(SeekFrom::Start(0))?;
-                let extracted =
-                    Arc::new(extract_layer_delta(&dedupe_store, &tmp.file, &opts.ingest)?);
-                let mut guard = self.layer_cache.lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(cache_key, Arc::clone(&extracted));
+                let extract_limits = LayerExtractLimits {
+                    max_uncompressed_bytes: opts.max_layer_uncompressed_bytes,
+                    max_entries: opts.max_layer_entries,
+                };
+                let extracted = Arc::new(extract_layer_delta(
+                    &dedupe_store,
+                    &tmp.file,
+                    &opts.ingest,
+                    extract_limits,
+                )?);
+                self.insert_cached_layer(cache_key, Arc::clone(&extracted));
                 extracted
             };
 
@@ -1681,6 +1921,21 @@ impl OciRegistryClient {
         })
     }
 
+    fn insert_cached_layer(&self, key: LayerCacheKey, delta: Arc<LayerDelta>) {
+        let seq = self.cache_seq.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.layer_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(&key)
+            && guard.len() >= MAX_CACHED_LAYERS
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.seq)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(key, CachedLayerEntry { delta, seq });
+    }
+
     fn fetch_and_resolve_manifest(
         &self,
         scheme: &str,
@@ -1694,6 +1949,9 @@ impl OciRegistryClient {
         let mut index_digest: Option<String> = None;
 
         for depth in 0..=MAX_OCI_INDEX_DEPTH {
+            if let Some(exp) = &expected_digest {
+                require_sha256_digest(exp)?;
+            }
             let url = format!(
                 "{scheme}://{}/v2/{}/manifests/{current_ref}",
                 image_ref.registry, image_ref.repository
@@ -1748,7 +2006,7 @@ impl OciRegistryClient {
             }
 
             let child_digest = select_platform_manifest(&doc, &opts.platform)?;
-            validate_oci_digest(&child_digest)?;
+            require_sha256_digest(&child_digest)?;
             current_ref = child_digest.clone();
             expected_digest = Some(child_digest);
         }
@@ -1756,8 +2014,9 @@ impl OciRegistryClient {
         unreachable!("loop terminates at MAX_OCI_INDEX_DEPTH")
     }
 
-    /// Execute a registry HTTP request with token lookup, 401 challenge handling, and redirect
-    /// following (stripping `Authorization` on cross-origin redirects).
+    /// Execute a registry HTTP request with credential-isolated token lookup, 401 challenge
+    /// handling, and redirect following (stripping `Authorization` on cross-origin redirects and
+    /// enforcing HTTPS when `!opts.insecure_http`).
     fn send_authenticated(
         &self,
         method: &str,
@@ -1774,6 +2033,7 @@ impl OciRegistryClient {
             &base_headers,
             initial_auth.as_deref(),
             opts.max_redirects,
+            opts.insecure_http,
         )?;
 
         if resp.status != 401 {
@@ -1817,6 +2077,7 @@ impl OciRegistryClient {
             &base_headers,
             Some(&retry_auth),
             opts.max_redirects,
+            opts.insecure_http,
         )
     }
 
@@ -1826,32 +2087,66 @@ impl OciRegistryClient {
         scope_hint: &str,
         auth: &RegistryAuth,
     ) -> Option<String> {
-        if let Some(tok) = self.get_cached_token(registry, scope_hint) {
-            return Some(format!("Bearer {tok}"));
+        // Explicit static `BearerToken` always takes precedence and bypasses cached tokens.
+        if let RegistryAuth::BearerToken(t) = auth {
+            return Some(format!("Bearer {t}"));
         }
-        match auth {
-            RegistryAuth::BearerToken(t) => Some(format!("Bearer {t}")),
-            RegistryAuth::Anonymous | RegistryAuth::Basic { .. } => None,
-        }
+        let fp = auth_fingerprint(auth);
+        self.get_cached_token(registry, scope_hint, fp)
+            .map(|tok| format!("Bearer {tok}"))
     }
 
-    fn get_cached_token(&self, registry: &str, scope: &str) -> Option<String> {
-        let guard = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get(&(registry.to_owned(), scope.to_owned()))?;
+    fn get_cached_token(&self, registry: &str, scope: &str, auth_fp: [u8; 32]) -> Option<String> {
+        let mut guard = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let key = TokenCacheKey {
+            registry: registry.to_owned(),
+            scope: scope.to_owned(),
+            auth_fingerprint: auth_fp,
+        };
+        let entry = guard.get_mut(&key)?;
         if Instant::now() + TOKEN_EXPIRY_SAFETY_MARGIN < entry.expires_at {
+            entry.seq = self.cache_seq.fetch_add(1, Ordering::Relaxed);
             Some(entry.token.clone())
         } else {
+            guard.remove(&key);
             None
         }
     }
 
-    fn cache_token(&self, registry: &str, scope: &str, token: String, ttl_secs: u64) {
+    fn cache_token(
+        &self,
+        registry: &str,
+        scope: &str,
+        auth_fp: [u8; 32],
+        token: String,
+        ttl_secs: u64,
+    ) {
+        let now = Instant::now();
+        let seq = self.cache_seq.fetch_add(1, Ordering::Relaxed);
+        let key = TokenCacheKey {
+            registry: registry.to_owned(),
+            scope: scope.to_owned(),
+            auth_fingerprint: auth_fp,
+        };
         let mut guard = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(&key) && guard.len() >= MAX_CACHED_TOKENS {
+            // First purge expired tokens, then evict the oldest entry if still full.
+            guard.retain(|_, v| now + TOKEN_EXPIRY_SAFETY_MARGIN < v.expires_at);
+            if guard.len() >= MAX_CACHED_TOKENS
+                && let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.seq)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
         guard.insert(
-            (registry.to_owned(), scope.to_owned()),
+            key,
             CachedToken {
                 token,
-                expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+                expires_at: now + Duration::from_secs(ttl_secs),
+                seq,
             },
         );
     }
@@ -1862,6 +2157,17 @@ impl OciRegistryClient {
         challenge: &BearerChallenge,
         opts: &PullOptions,
     ) -> Result<String, ImageError> {
+        let parsed_realm = ParsedUrl::parse(&challenge.realm)?;
+        if !opts.insecure_http && parsed_realm.scheme != "https" {
+            return Err(ImageError::Registry {
+                status: Some(401),
+                message: format!(
+                    "refusing non-HTTPS Bearer token realm {:?} when insecure_http is false",
+                    challenge.realm
+                ),
+            });
+        }
+
         let mut token_url = challenge.realm.clone();
         let mut has_query = token_url.contains('?');
         if let Some(service) = &challenge.service {
@@ -1891,6 +2197,7 @@ impl OciRegistryClient {
             &[],
             token_auth.as_deref(),
             opts.max_redirects,
+            opts.insecure_http,
         )?;
         if resp.status != 200 {
             return Err(ImageError::Registry {
@@ -1916,8 +2223,18 @@ impl OciRegistryClient {
             .and_then(JsonValue::as_u64)
             .unwrap_or(DEFAULT_TOKEN_TTL_SECS);
 
-        if let Some(scope) = &challenge.scope {
-            self.cache_token(registry, scope, token.clone(), ttl);
+        // Cache exchanged Bearer tokens isolated by credential fingerprint (skipping explicit
+        // static BearerToken overrides).
+        if !matches!(opts.auth, RegistryAuth::BearerToken(_))
+            && let Some(scope) = &challenge.scope
+        {
+            self.cache_token(
+                registry,
+                scope,
+                auth_fingerprint(&opts.auth),
+                token.clone(),
+                ttl,
+            );
         }
         Ok(token)
     }
@@ -1929,6 +2246,7 @@ impl OciRegistryClient {
         base_headers: &[(String, String)],
         auth_header: Option<&str>,
         max_redirects: usize,
+        allow_insecure_http: bool,
     ) -> Result<RegistryResponse, ImageError> {
         let mut current_method = method.to_owned();
         let mut current_url = initial_url.to_owned();
@@ -1936,6 +2254,16 @@ impl OciRegistryClient {
 
         for hop in 0..=max_redirects {
             let parsed_cur = ParsedUrl::parse(&current_url)?;
+            if !allow_insecure_http && parsed_cur.scheme != "https" {
+                return Err(ImageError::Registry {
+                    status: None,
+                    message: format!(
+                        "refusing non-HTTPS URL {:?} when insecure_http is false",
+                        current_url
+                    ),
+                });
+            }
+
             let mut headers = base_headers.to_vec();
             if let Some(auth) = &current_auth {
                 headers.push(("Authorization".to_owned(), auth.clone()));
@@ -1973,6 +2301,16 @@ impl OciRegistryClient {
             let next_url = parsed_cur.resolve_location(&location)?;
             let parsed_next = ParsedUrl::parse(&next_url)?;
 
+            if !allow_insecure_http && parsed_next.scheme != "https" {
+                return Err(ImageError::Registry {
+                    status: Some(resp.status),
+                    message: format!(
+                        "refusing HTTPS-to-HTTP redirect downgrade to {:?} when insecure_http is false",
+                        next_url
+                    ),
+                });
+            }
+
             // CRITICAL SECURITY RULE: strip `Authorization` whenever redirecting to a different
             // origin (scheme, host, or port), e.g. Docker Hub -> Cloudflare/S3 signed blob URLs.
             if parsed_next.origin() != parsed_cur.origin() {
@@ -1984,6 +2322,27 @@ impl OciRegistryClient {
 
         unreachable!("redirect loop terminates at max_redirects")
     }
+}
+
+fn auth_fingerprint(auth: &RegistryAuth) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"rvisor-oci-auth-v1\0");
+    match auth {
+        RegistryAuth::Anonymous => h.update([0u8]),
+        RegistryAuth::Basic { username, password } => {
+            h.update([1u8]);
+            h.update((username.len() as u64).to_le_bytes());
+            h.update(username.as_bytes());
+            h.update((password.len() as u64).to_le_bytes());
+            h.update(password.as_bytes());
+        }
+        RegistryAuth::BearerToken(tok) => {
+            h.update([2u8]);
+            h.update((tok.len() as u64).to_le_bytes());
+            h.update(tok.as_bytes());
+        }
+    }
+    h.finalize().into()
 }
 
 /// Convenience one-shot OCI image pull using a fresh [`OciRegistryClient`].
@@ -2074,14 +2433,19 @@ fn sha256_digest_string(bytes: &[u8]) -> String {
     format!("sha256:{}", hex_encode(&digest))
 }
 
-fn verify_sha256_digest(expected: &str, bytes: &[u8]) -> Result<(), ImageError> {
-    let (alg, _) = validate_oci_digest(expected)?;
+fn require_sha256_digest(digest: &str) -> Result<(), ImageError> {
+    let (alg, _) = validate_oci_digest(digest)?;
     if alg != "sha256" {
         return Err(ImageError::Registry {
             status: None,
-            message: format!("unsupported OCI digest algorithm {alg:?} (expected sha256)"),
+            message: format!("unsupported OCI digest algorithm {alg:?} (only sha256 is supported)"),
         });
     }
+    Ok(())
+}
+
+fn verify_sha256_digest(expected: &str, bytes: &[u8]) -> Result<(), ImageError> {
+    require_sha256_digest(expected)?;
     let actual = sha256_digest_string(bytes);
     if actual != expected {
         return Err(ImageError::DigestMismatch {
@@ -2095,6 +2459,8 @@ fn verify_sha256_digest(expected: &str, bytes: &[u8]) -> Result<(), ImageError> 
 fn stream_and_hash_to_file(
     reader: &mut dyn Read,
     file: &mut File,
+    declared_size: Option<u64>,
+    max_bytes: u64,
 ) -> Result<(String, u64, [u8; 4]), ImageError> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
@@ -2109,6 +2475,25 @@ fn stream_and_hash_to_file(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(ImageError::Io(e)),
         };
+        let next_total = total.saturating_add(n as u64);
+        if next_total > max_bytes {
+            return Err(ImageError::Registry {
+                status: None,
+                message: format!(
+                    "compressed layer stream exceeded safety limit of {max_bytes} bytes"
+                ),
+            });
+        }
+        if let Some(sz) = declared_size
+            && next_total > sz
+        {
+            return Err(ImageError::Registry {
+                status: None,
+                message: format!(
+                    "compressed layer stream exceeded manifest declared size of {sz} bytes"
+                ),
+            });
+        }
         if magic_len < 4 {
             let take = (4 - magic_len).min(n);
             magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
@@ -2116,7 +2501,7 @@ fn stream_and_hash_to_file(
         }
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n])?;
-        total = total.saturating_add(n as u64);
+        total = next_total;
     }
     file.flush()?;
     let digest: [u8; 32] = hasher.finalize().into();
@@ -2183,7 +2568,12 @@ mod tests {
         assert_eq!(r7.registry, "registry-1.docker.io");
         assert_eq!(r7.repository, "library/busybox");
 
-        // Reject invalid refs
+        // Nit #5: case-insensitive localhost authority.
+        let r8 = ImageRef::parse("LOCALHOST/myrepo:dev").unwrap();
+        assert_eq!(r8.registry, "localhost");
+        assert_eq!(r8.repository, "myrepo");
+
+        // Reject invalid refs (including Minor #5 host/authority validation)
         assert!(ImageRef::parse("").is_err());
         assert!(ImageRef::parse("ubuntu:24.04 extra").is_err());
         assert!(ImageRef::parse("UPPERCASE/repo:v1").is_err());
@@ -2192,6 +2582,9 @@ mod tests {
         assert!(ImageRef::parse("ubuntu@md5:0123456789abcdef").is_err());
         assert!(ImageRef::parse("localhost:0/repo").is_err());
         assert!(ImageRef::parse("ghcr.io/org//app").is_err());
+        assert!(ImageRef::parse("example.com?q=1/repo").is_err());
+        assert!(ImageRef::parse("example.com#frag/repo").is_err());
+        assert!(ImageRef::parse("user@example.com/repo").is_err());
     }
 
     #[test]
@@ -2209,6 +2602,11 @@ mod tests {
 
         let basic = parse_www_authenticate(r#"Basic realm="private""#).expect("parse basic");
         assert_eq!(basic, AuthChallenge::Basic);
+
+        // Blocking #2: non-ASCII WWW-Authenticate headers MUST NOT panic on UTF-8 char boundaries!
+        assert_eq!(parse_www_authenticate("a€€"), None);
+        assert_eq!(parse_www_authenticate("€Bearer realm=\"https://x\""), None);
+        assert_eq!(parse_www_authenticate("éééé"), None);
     }
 
     #[test]
@@ -2221,6 +2619,12 @@ mod tests {
         let arm64v8 = TargetPlatform::parse("linux/arm64/v8").unwrap();
         assert_eq!(arm64v8.match_score("linux", "arm64", Some("v8")), Some(2));
         assert_eq!(arm64v8.match_score("linux", "arm64", None), Some(1));
+
+        // Minor #6: TargetPlatform::new normalizes arch aliases and empty variant.
+        let norm = TargetPlatform::new("Linux", "x86_64", Some(String::new()));
+        assert_eq!(norm.os, "linux");
+        assert_eq!(norm.arch, "amd64");
+        assert_eq!(norm.variant, None);
     }
 
     #[test]
@@ -2239,5 +2643,38 @@ mod tests {
         assert_eq!(rel, "https://registry-1.docker.io/v2/other/path");
         let parsed_rel = ParsedUrl::parse(&rel).unwrap();
         assert_eq!(u1.origin(), parsed_rel.origin());
+
+        // Minor #5: uppercase scheme in Location, port 0, `#`/`@` in authority, conflicting CL.
+        assert_eq!(
+            u1.resolve_location("HTTPS://cdn.example/blob").unwrap(),
+            "HTTPS://cdn.example/blob"
+        );
+        assert!(ParsedUrl::parse("https://example.com:0/v2/").is_err());
+        assert!(ParsedUrl::parse("https://user@example.com/v2/").is_err());
+        assert!(ParsedUrl::parse("https://example.com#evil/v2/").is_err());
+        assert!(ParsedUrl::parse("https://example.com#evil").is_err());
+        assert!(validate_http_token("method", "GET /").is_err());
+        assert!(validate_http_token("header name", "Bad:Name").is_err());
+        assert!(
+            parse_content_length(
+                &[
+                    ("content-length".into(), "5".into()),
+                    ("content-length".into(), "10".into()),
+                ],
+                200
+            )
+            .is_err()
+        );
+        assert_eq!(
+            parse_content_length(
+                &[
+                    ("content-length".into(), "5".into()),
+                    ("content-length".into(), "5".into()),
+                ],
+                200
+            )
+            .unwrap(),
+            Some(5)
+        );
     }
 }

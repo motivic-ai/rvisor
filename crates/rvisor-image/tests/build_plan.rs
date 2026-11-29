@@ -642,3 +642,235 @@ fn build_index_round_trip_gc_envelope_refs_and_corruption_rejection() {
         .is_err()
     );
 }
+
+#[test]
+fn regression_rejects_invalid_self_forward_and_empty_copy_from() {
+    // Blocking #7 + Nit #2:
+    let bad_cases = [
+        // Empty `--from=`
+        "FROM scratch AS a\nCOPY --from= foo /bar\n",
+        // `--from=$UNSET` expands to empty
+        "FROM scratch AS a\nCOPY --from=$UNSET foo /bar\n",
+        // Self-reference by stage name
+        "FROM scratch AS builder\nCOPY --from=builder /a /b\n",
+        // Self-reference by numeric index
+        "FROM scratch AS builder\nCOPY --from=0 /a /b\n",
+        // Forward reference by stage name
+        "FROM scratch AS first\nCOPY --from=second /a /b\nFROM scratch AS second\n",
+        // Forward / out-of-range numeric index
+        "FROM scratch AS first\nCOPY --from=1 /a /b\nFROM scratch AS second\n",
+        "FROM scratch AS first\nCOPY --from=99 /a /b\n",
+    ];
+
+    for (idx, src) in bad_cases.iter().enumerate() {
+        let df = Dockerfile::parse(src).unwrap_or_else(|e| panic!("case {idx} parse: {e}"));
+        let err = BuildPlan::compile(&df, &BuildOptions::default()).unwrap_err();
+        assert!(
+            matches!(err, ImageError::BuildPlan(_)),
+            "case {idx} ({src:?}) should fail with BuildPlan, got {err:?}"
+        );
+    }
+
+    // Nit #2: manually constructed Dockerfile with mismatched stage.index fails cleanly (no panic).
+    let mut df = Dockerfile::parse("FROM scratch AS a\nFROM a AS b\n").unwrap();
+    df.stages[1].index = 99;
+    assert!(matches!(
+        BuildPlan::compile(&df, &BuildOptions::default()),
+        Err(ImageError::BuildPlan(_))
+    ));
+}
+
+#[test]
+fn regression_multimatch_glob_empty_dest_owner_norm_dockerignore_symlink_and_escape() {
+    // Blocking #8 + Minors #1, #7, #8, #12:
+    let store_dir = TempDir::new("reg-b8-store");
+    let ctx_dir = TempDir::new("reg-b8-ctx");
+    let store = LocalDirStore::open(store_dir.path()).expect("open store");
+
+    write_file(&ctx_dir.path().join("a.txt"), b"alpha");
+    write_file(&ctx_dir.path().join("b.txt"), b"beta");
+    write_file(&ctx_dir.path().join("src/keep.rs"), b"fn keep() {}");
+    write_file(&ctx_dir.path().join("src/skip.tmp"), b"temporary");
+    fs::create_dir_all(ctx_dir.path().join("empty_dir")).unwrap();
+
+    let ctx = ingest_build_context(&store, ctx_dir.path(), &IngestOptions::default()).unwrap();
+
+    // Minor #1: build context normalizes host uid/gid to 0:0 across all inodes!
+    for ino in 1..=(ctx.reader.inode_count() as u32) {
+        let attrs = ctx.reader.getattr(rvisor_image::ImageInodeId(ino)).unwrap();
+        assert_eq!(attrs.uid, 0, "inode {ino} uid must be normalized to 0");
+        assert_eq!(attrs.gid, 0, "inode {ino} gid must be normalized to 0");
+    }
+
+    let plat = TargetPlatform::parse("linux/amd64").unwrap();
+    let parent = StepParent::Scratch;
+    let src_fs = CopySourceFs {
+        reader: &ctx.reader,
+        store: &store,
+    };
+
+    // Blocking #8 (part 1): multi-match single glob WITHOUT trailing `/` must fail instead of
+    // silently dropping earlier matched files!
+    let df_bad_glob = Dockerfile::parse("FROM scratch\nCOPY *.txt /app\n").unwrap();
+    let plan_bad_glob = BuildPlan::compile(&df_bad_glob, &BuildOptions::default()).unwrap();
+    let err_glob = compute_step_cache_key(
+        &parent,
+        &plat,
+        &plan_bad_glob.stages[0].steps[0],
+        Some(CopySourceFs {
+            reader: &ctx.reader,
+            store: &store,
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(err_glob, ImageError::BuildPlan(_)));
+
+    // With trailing `/`, BOTH `a.txt` and `b.txt` contribute to the cache key!
+    let df_good_glob = Dockerfile::parse("FROM scratch\nCOPY *.txt /app/\n").unwrap();
+    let plan_good_glob = BuildPlan::compile(&df_good_glob, &BuildOptions::default()).unwrap();
+    let k_glob_1 = compute_step_cache_key(
+        &parent,
+        &plat,
+        &plan_good_glob.stages[0].steps[0],
+        Some(CopySourceFs {
+            reader: &ctx.reader,
+            store: &store,
+        }),
+    )
+    .unwrap();
+    write_file(&ctx_dir.path().join("a.txt"), b"alpha-MODIFIED");
+    let ctx_mod = ingest_build_context(&store, ctx_dir.path(), &IngestOptions::default()).unwrap();
+    let k_glob_2 = compute_step_cache_key(
+        &parent,
+        &plat,
+        &plan_good_glob.stages[0].steps[0],
+        Some(CopySourceFs {
+            reader: &ctx_mod.reader,
+            store: &store,
+        }),
+    )
+    .unwrap();
+    assert_ne!(
+        k_glob_1, k_glob_2,
+        "changing first glob match a.txt must bust key"
+    );
+
+    // Blocking #8 (part 2): empty directory copies to different destinations MUST NOT collide!
+    let df_empty_a = Dockerfile::parse("FROM scratch\nCOPY empty_dir/ /dir_a/\n").unwrap();
+    let df_empty_b = Dockerfile::parse("FROM scratch\nCOPY empty_dir/ /dir_b/\n").unwrap();
+    let plan_ea = BuildPlan::compile(&df_empty_a, &BuildOptions::default()).unwrap();
+    let plan_eb = BuildPlan::compile(&df_empty_b, &BuildOptions::default()).unwrap();
+    let k_ea = compute_step_cache_key(
+        &parent,
+        &plat,
+        &plan_ea.stages[0].steps[0],
+        Some(CopySourceFs {
+            reader: &ctx.reader,
+            store: &store,
+        }),
+    )
+    .unwrap();
+    let k_eb = compute_step_cache_key(
+        &parent,
+        &plat,
+        &plan_eb.stages[0].steps[0],
+        Some(CopySourceFs {
+            reader: &ctx.reader,
+            store: &store,
+        }),
+    )
+    .unwrap();
+    assert_ne!(
+        k_ea, k_eb,
+        "empty COPY to distinct destinations must not collide"
+    );
+
+    // Minor #8: root-escaping `..` in COPY source rejected cleanly!
+    let df_escape = Dockerfile::parse("FROM scratch\nCOPY ../secret /app/\n").unwrap();
+    let plan_escape = BuildPlan::compile(&df_escape, &BuildOptions::default()).unwrap();
+    assert!(matches!(
+        compute_step_cache_key(
+            &parent,
+            &plat,
+            &plan_escape.stages[0].steps[0],
+            Some(src_fs)
+        ),
+        Err(ImageError::BuildPlan(_))
+    ));
+
+    // Minor #12: COPY `--exclude=$PAT` expands variables AND ONBUILD uses canonical hashing!
+    let df_excl = Dockerfile::parse(
+        "FROM scratch\n\
+         ENV EXCL=**/*.tmp\n\
+         COPY --exclude=$EXCL src/ /app/\n\
+         ONBUILD RUN echo one\n\
+         ONBUILD RUN echo two\n",
+    )
+    .unwrap();
+    let plan_excl = BuildPlan::compile(&df_excl, &BuildOptions::default()).unwrap();
+    let excl_step = &plan_excl.stages[0].steps[1];
+    assert!(matches!(
+        &excl_step.kind,
+        BuildStepKind::Copy { exclude, .. } if exclude == &["**/*.tmp"]
+    ));
+    let k_excl_1 = compute_step_cache_key(
+        &parent,
+        &plat,
+        excl_step,
+        Some(CopySourceFs {
+            reader: &ctx.reader,
+            store: &store,
+        }),
+    )
+    .unwrap();
+    // Editing excluded `src/skip.tmp` MUST NOT bust `COPY --exclude=$EXCL src/ /app/`!
+    write_file(
+        &ctx_dir.path().join("src/skip.tmp"),
+        b"changed-temp-ignored",
+    );
+    let ctx_excl2 =
+        ingest_build_context(&store, ctx_dir.path(), &IngestOptions::default()).unwrap();
+    let k_excl_2 = compute_step_cache_key(
+        &parent,
+        &plat,
+        excl_step,
+        Some(CopySourceFs {
+            reader: &ctx_excl2.reader,
+            store: &store,
+        }),
+    )
+    .unwrap();
+    assert_eq!(k_excl_1, k_excl_2);
+
+    // Distinct ONBUILD steps produce distinct canonical keys!
+    let k_ob1 = compute_step_cache_key::<LocalDirStore>(
+        &parent,
+        &plat,
+        &plan_excl.stages[0].steps[2],
+        None,
+    )
+    .unwrap();
+    let k_ob2 = compute_step_cache_key::<LocalDirStore>(
+        &parent,
+        &plat,
+        &plan_excl.stages[0].steps[3],
+        None,
+    )
+    .unwrap();
+    assert_ne!(k_ob1, k_ob2);
+
+    // Minor #7: `.dockerignore` symlink rejected!
+    #[cfg(unix)]
+    {
+        let sym_ctx = TempDir::new("dockerignore-symlink");
+        write_file(&sym_ctx.path().join("real.ignore"), b"*.log\n");
+        std::os::unix::fs::symlink(
+            sym_ctx.path().join("real.ignore"),
+            sym_ctx.path().join(".dockerignore"),
+        )
+        .unwrap();
+        let err =
+            ingest_build_context(&store, sym_ctx.path(), &IngestOptions::default()).unwrap_err();
+        assert!(matches!(err, ImageError::DockerIgnore(_)));
+    }
+}

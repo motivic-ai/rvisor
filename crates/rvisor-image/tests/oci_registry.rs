@@ -26,8 +26,9 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use rvisor_blob::{BlobStore, IndexEnvelope, LocalDirStore, hex_encode};
 use rvisor_image::{
-    ImageError, ImageReader, ImageRef, OciRegistryClient, PullOptions, RegistryAuth,
-    TargetPlatform, pull_oci_image,
+    HttpRegistryTransport, ImageError, ImageReader, ImageRef, OciRegistryClient, PullOptions,
+    RegistryAuth, RegistryHttpTransport, RegistryRequest, RegistryResponse, TargetPlatform,
+    pull_oci_image,
 };
 use sha2::{Digest as _, Sha256};
 use tar::{Builder, EntryType, Header};
@@ -835,7 +836,14 @@ fn rejects_tampered_manifest_config_and_layer_digests() {
 
     let good_layer = build_gzip_layer(&[("hello.txt", b"authentic", 0o644)]);
     let good_layer_digest = sha256_oci(&good_layer);
-    let tampered_layer = build_gzip_layer(&[("hello.txt", b"TAMPERED!", 0o644)]);
+    // Same-length tampered layer tests SHA-256 digest mismatch even when byte count matches.
+    let mut tampered_layer = good_layer.clone();
+    let mid = tampered_layer.len() / 2;
+    tampered_layer[mid] ^= 0x01;
+    // Oversized tampered layer tests manifest descriptor `size` enforcement during streaming.
+    let mut oversized_layer = good_layer.clone();
+    oversized_layer.extend_from_slice(b"extra-trailing-bytes");
+    let oversized_digest = format!("sha256:{}", "d".repeat(64));
 
     let good_cfg = br#"{"config":{}}"#.to_vec();
     let good_cfg_digest = sha256_oci(&good_cfg);
@@ -858,6 +866,24 @@ fn rejects_tampered_manifest_config_and_layer_digests() {
         "v1",
         "application/vnd.oci.image.manifest.v1+json",
         mf_bad_layer,
+    );
+
+    // Case 1b: Oversized layer exceeding manifest declared descriptor size!
+    b.add_blob(&oversized_digest, oversized_layer);
+    let mf_oversized_layer = make_image_manifest(
+        &good_cfg_digest,
+        good_cfg.len(),
+        &[(
+            &oversized_digest,
+            good_layer.len(),
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+        )],
+    );
+    b.add_manifest(
+        "tamper/oversizedlayer",
+        "v1",
+        "application/vnd.oci.image.manifest.v1+json",
+        mf_oversized_layer,
     );
 
     // Case 2: Tampered config served under fake digest!
@@ -898,6 +924,18 @@ fn rejects_tampered_manifest_config_and_layer_digests() {
     // Tampered layer MUST NOT have written any blobs to the store!
     assert!(store.list(None).unwrap().is_empty());
 
+    let e1b = pull_oci_image(
+        &store,
+        &format!("{}/tamper/oversizedlayer:v1", server.registry_addr),
+        &opts,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(e1b, ImageError::Registry { ref message, .. } if message.contains("declared size")),
+        "expected declared size rejection, got {e1b:?}"
+    );
+    assert!(store.list(None).unwrap().is_empty());
+
     let e2 = pull_oci_image(
         &store,
         &format!("{}/tamper/badcfg:v1", server.registry_addr),
@@ -919,6 +957,403 @@ fn rejects_tampered_manifest_config_and_layer_digests() {
         matches!(e3, ImageError::DigestMismatch { .. }),
         "got {e3:?}"
     );
+}
+
+#[test]
+fn regression_cross_credential_token_isolation_and_bearer_override() {
+    // Blocking #3:
+    // 1. Caller A with Basic auth pulls private repo -> token cached under Basic fingerprint.
+    // 2. Caller B with Anonymous auth on the SAME client MUST NOT reuse Caller A's token!
+    // 3. Caller C with explicit static BearerToken MUST send that explicit token (never stale cache).
+    let mut b = MockOciRegistryBuilder::new("priv-jwt-token")
+        .require_basic_on_token("Basic ZGV2OnMzY3JldA==");
+
+    let layer = build_gzip_layer(&[("secret.txt", b"classified", 0o600)]);
+    let layer_digest = sha256_oci(&layer);
+    b.add_blob(&layer_digest, layer.clone());
+    let cfg = br#"{"config":{}}"#.to_vec();
+    let cfg_digest = sha256_oci(&cfg);
+    b.add_blob(&cfg_digest, cfg.clone());
+    let mf = make_image_manifest(
+        &cfg_digest,
+        cfg.len(),
+        &[(
+            &layer_digest,
+            layer.len(),
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+        )],
+    );
+    b.add_manifest(
+        "private/app",
+        "v1",
+        "application/vnd.oci.image.manifest.v1+json",
+        mf,
+    );
+
+    let server = b.start();
+    let tmp = TempDir::new("cred-isolation");
+    let store = LocalDirStore::open(tmp.path()).expect("open store");
+    let client = OciRegistryClient::new();
+    let image_ref = ImageRef::parse(&format!("{}/private/app:v1", server.registry_addr)).unwrap();
+
+    // Caller A: valid Basic creds -> succeeds & caches token under Basic fingerprint.
+    let opts_basic = PullOptions::default()
+        .with_auth(RegistryAuth::Basic {
+            username: "dev".into(),
+            password: "s3cret".into(),
+        })
+        .with_insecure_http(true);
+    client
+        .pull_image(&store, &image_ref, &opts_basic)
+        .expect("authorized Basic pull succeeds");
+
+    // Caller B: Anonymous on the SAME client -> MUST NOT reuse Caller A's cached token!
+    let opts_anon = PullOptions::default()
+        .with_auth(RegistryAuth::Anonymous)
+        .with_insecure_http(true);
+    let anon_err = client
+        .pull_image(&store, &image_ref, &opts_anon)
+        .unwrap_err();
+    assert!(
+        matches!(
+            anon_err,
+            ImageError::Registry {
+                status: Some(401),
+                ..
+            }
+        ),
+        "Anonymous pull must fail with 401, got {anon_err:?}"
+    );
+
+    // Caller C: Explicit static BearerToken with a WRONG token -> MUST NOT fall back to Caller A's
+    // cached token, and explicit valid BearerToken succeeds directly without token exchange!
+    let opts_bad_bearer = PullOptions::default()
+        .with_auth(RegistryAuth::BearerToken("wrong-static-token".into()))
+        .with_insecure_http(true);
+    let bad_bearer_err = client
+        .pull_image(&store, &image_ref, &opts_bad_bearer)
+        .unwrap_err();
+    assert!(
+        matches!(
+            bad_bearer_err,
+            ImageError::Registry {
+                status: Some(401),
+                ..
+            }
+        ),
+        "Wrong explicit BearerToken must fail with 401, got {bad_bearer_err:?}"
+    );
+
+    let token_reqs_before = server.state.token_requests.load(Ordering::SeqCst);
+    let opts_good_bearer = PullOptions::default()
+        .with_auth(RegistryAuth::BearerToken("priv-jwt-token".into()))
+        .with_insecure_http(true);
+    client
+        .pull_image(&store, &image_ref, &opts_good_bearer)
+        .expect("explicit valid BearerToken succeeds");
+    assert_eq!(
+        server.state.token_requests.load(Ordering::SeqCst),
+        token_reqs_before,
+        "explicit static BearerToken should authenticate directly without calling /token"
+    );
+}
+
+#[test]
+fn regression_rejects_https_to_http_downgrade_on_realm_and_redirect() {
+    // Blocking #4: When `insecure_http == false`, reject non-HTTPS Bearer token realms AND
+    // HTTPS->HTTP redirects before ever transmitting credentials or fetching downgraded targets!
+    struct DowngradeTransport {
+        mode: &'static str,
+        saw_http_request: AtomicBool,
+    }
+
+    impl RegistryHttpTransport for DowngradeTransport {
+        fn send(&self, req: RegistryRequest) -> Result<RegistryResponse, ImageError> {
+            if req.url.starts_with("http://") {
+                self.saw_http_request.store(true, Ordering::SeqCst);
+            }
+            match self.mode {
+                "http_realm" => Ok(RegistryResponse {
+                    status: 401,
+                    headers: vec![(
+                        "www-authenticate".into(),
+                        r#"Bearer realm="http://evil.example/token",service="reg",scope="repository:org/app:pull""#
+                            .into(),
+                    )],
+                    body: Box::new(std::io::empty()),
+                }),
+                "http_redirect" => Ok(RegistryResponse {
+                    status: 302,
+                    headers: vec![(
+                        "location".into(),
+                        "http://downgraded.example/v2/org/app/manifests/v1".into(),
+                    )],
+                    body: Box::new(std::io::empty()),
+                }),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let tmp = TempDir::new("https-downgrade");
+    let store = LocalDirStore::open(tmp.path()).expect("open store");
+    let image_ref = ImageRef::parse("registry.example/org/app:v1").unwrap();
+    let opts = PullOptions::default().with_auth(RegistryAuth::Basic {
+        username: "alice".into(),
+        password: "secret".into(),
+    }); // insecure_http == false!
+
+    let t1 = Arc::new(DowngradeTransport {
+        mode: "http_realm",
+        saw_http_request: AtomicBool::new(false),
+    });
+    let c1 = OciRegistryClient::with_transport(Arc::clone(&t1) as Arc<dyn RegistryHttpTransport>);
+    let e1 = c1.pull_image(&store, &image_ref, &opts).unwrap_err();
+    assert!(matches!(e1, ImageError::Registry { .. }), "got {e1:?}");
+    assert!(
+        !t1.saw_http_request.load(Ordering::SeqCst),
+        "must never send credentials to http:// realm"
+    );
+
+    let t2 = Arc::new(DowngradeTransport {
+        mode: "http_redirect",
+        saw_http_request: AtomicBool::new(false),
+    });
+    let c2 = OciRegistryClient::with_transport(Arc::clone(&t2) as Arc<dyn RegistryHttpTransport>);
+    let e2 = c2.pull_image(&store, &image_ref, &opts).unwrap_err();
+    assert!(matches!(e2, ImageError::Registry { .. }), "got {e2:?}");
+    assert!(
+        !t2.saw_http_request.load(Ordering::SeqCst),
+        "must never follow HTTPS->HTTP downgrade redirect"
+    );
+}
+
+#[test]
+fn regression_layer_zip_bomb_entry_cap_compressed_cap_and_sha512_upfront_rejection() {
+    // Blocking #5 + Minor #9:
+    // 1. Gzip zip bomb (1 MiB of zeros compressing to ~1 KiB) rejected by `max_layer_uncompressed_bytes`.
+    // 2. Entry-count bomb (30 files) rejected by `max_layer_entries`.
+    // 3. Compressed download cap enforced by `max_layer_compressed_bytes`.
+    // 4. Unsupported `sha512:...` layer digest rejected BEFORE downloading from CDN!
+    let mut b = MockOciRegistryBuilder::new("tok-limits");
+
+    let cfg = br#"{"config":{}}"#.to_vec();
+    let cfg_digest = sha256_oci(&cfg);
+    b.add_blob(&cfg_digest, cfg.clone());
+
+    // 1. Gzip zip bomb: 1 MiB of zeros -> compresses to ~1.2 KiB!
+    let big_zeros = vec![0u8; 1024 * 1024];
+    let zip_bomb = build_gzip_layer(&[("zeros.bin", &big_zeros, 0o644)]);
+    let zip_bomb_digest = sha256_oci(&zip_bomb);
+    assert!(zip_bomb.len() < 8 * 1024);
+    b.add_blob(&zip_bomb_digest, zip_bomb.clone());
+    let mf_bomb = make_image_manifest(
+        &cfg_digest,
+        cfg.len(),
+        &[(
+            &zip_bomb_digest,
+            zip_bomb.len(),
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+        )],
+    );
+    b.add_manifest(
+        "lim/bomb",
+        "v1",
+        "application/vnd.oci.image.manifest.v1+json",
+        mf_bomb,
+    );
+
+    // 2. Many-entries layer (30 files).
+    let names: Vec<String> = (0..30).map(|i| format!("f{i}.txt")).collect();
+    let entries: Vec<(&str, &[u8], u32)> = names
+        .iter()
+        .map(|n| (n.as_str(), b"x".as_slice(), 0o644))
+        .collect();
+    let many_layer = build_gzip_layer(&entries);
+    let many_digest = sha256_oci(&many_layer);
+    b.add_blob(&many_digest, many_layer.clone());
+    let mf_many = make_image_manifest(
+        &cfg_digest,
+        cfg.len(),
+        &[(
+            &many_digest,
+            many_layer.len(),
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+        )],
+    );
+    b.add_manifest(
+        "lim/many",
+        "v1",
+        "application/vnd.oci.image.manifest.v1+json",
+        mf_many,
+    );
+
+    // 3. Unsupported sha512 layer digest.
+    let sha512_digest = format!("sha512:{}", "a".repeat(128));
+    b.add_blob(&sha512_digest, b"should-never-be-fetched".to_vec());
+    let mf_sha512 = make_image_manifest(
+        &cfg_digest,
+        cfg.len(),
+        &[(
+            &sha512_digest,
+            23,
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+        )],
+    );
+    b.add_manifest(
+        "lim/sha512",
+        "v1",
+        "application/vnd.oci.image.manifest.v1+json",
+        mf_sha512,
+    );
+
+    let server = b.start();
+    let tmp = TempDir::new("layer-limits");
+    let store = LocalDirStore::open(tmp.path()).expect("open store");
+    let client = OciRegistryClient::new();
+
+    // 1a. Uncompressed zip-bomb limit triggers `InvalidArchive` cleanly!
+    let e_bomb = client
+        .pull_image(
+            &store,
+            &ImageRef::parse(&format!("{}/lim/bomb:v1", server.registry_addr)).unwrap(),
+            &PullOptions::default()
+                .with_insecure_http(true)
+                .with_max_layer_uncompressed_bytes(64 * 1024),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e_bomb, ImageError::InvalidArchive(_)),
+        "zip bomb should trigger InvalidArchive, got {e_bomb:?}"
+    );
+
+    // 1b. Compressed byte cap triggers `Registry` error!
+    let e_comp = client
+        .pull_image(
+            &store,
+            &ImageRef::parse(&format!("{}/lim/bomb:v1", server.registry_addr)).unwrap(),
+            &PullOptions::default()
+                .with_insecure_http(true)
+                .with_max_layer_compressed_bytes(128),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e_comp, ImageError::Registry { .. }),
+        "compressed cap should trigger Registry error, got {e_comp:?}"
+    );
+
+    // 2. Entry count cap triggers `InvalidArchive`!
+    let e_entries = client
+        .pull_image(
+            &store,
+            &ImageRef::parse(&format!("{}/lim/many:v1", server.registry_addr)).unwrap(),
+            &PullOptions::default()
+                .with_insecure_http(true)
+                .with_max_layer_entries(10),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e_entries, ImageError::InvalidArchive(_)),
+        "entry cap should trigger InvalidArchive, got {e_entries:?}"
+    );
+
+    // 3. Unsupported sha512 rejected upfront BEFORE touching CDN!
+    let e_sha512 = client
+        .pull_image(
+            &store,
+            &ImageRef::parse(&format!("{}/lim/sha512:v1", server.registry_addr)).unwrap(),
+            &PullOptions::default().with_insecure_http(true),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e_sha512, ImageError::Registry { .. }),
+        "sha512 should be rejected upfront as unsupported, got {e_sha512:?}"
+    );
+    assert!(
+        !server
+            .state
+            .cdn_blob_requests
+            .lock()
+            .unwrap()
+            .contains(&sha512_digest),
+        "sha512 blob must never be downloaded"
+    );
+}
+
+#[test]
+fn regression_http_transport_bounds_1xx_trailers_and_duplicate_content_length() {
+    // Blocking #6 + Minor #5: verify raw TCP HTTP/1.1 defenses against:
+    // 1. Infinite / >8 `100 Continue` interim responses
+    // 2. Infinite / >256 chunked trailer lines
+    // 3. Conflicting duplicate `Content-Length` headers
+    fn spawn_raw_http(payload: Vec<u8>) -> (SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+            }
+        });
+        (addr, handle)
+    }
+
+    let transport = HttpRegistryTransport::default();
+
+    // 1. Too many `100 Continue` interim responses (> 8).
+    let mut interim_spam = Vec::new();
+    for _ in 0..12 {
+        interim_spam.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    interim_spam.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    let (addr1, h1) = spawn_raw_http(interim_spam);
+    let e1 = transport
+        .send(RegistryRequest {
+            method: "GET".into(),
+            url: format!("http://{addr1}/test"),
+            headers: vec![],
+        })
+        .err()
+        .expect("excessive 1xx must fail");
+    assert!(matches!(e1, ImageError::Registry { .. }), "got {e1:?}");
+    let _ = h1.join();
+
+    // 2. Excessive chunked trailer lines (> 256).
+    let mut trailer_spam =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n".to_vec();
+    for i in 0..300 {
+        trailer_spam.extend_from_slice(format!("X-Trailer-{i}: spam\r\n").as_bytes());
+    }
+    trailer_spam.extend_from_slice(b"\r\n");
+    let (addr2, h2) = spawn_raw_http(trailer_spam);
+    let mut resp2 = transport
+        .send(RegistryRequest {
+            method: "GET".into(),
+            url: format!("http://{addr2}/test"),
+            headers: vec![],
+        })
+        .expect("response headers ok");
+    let e2 = resp2.read_body_limited(1024).unwrap_err();
+    assert!(
+        matches!(e2, ImageError::Io(_)),
+        "excessive trailers must fail, got {e2:?}"
+    );
+    let _ = h2.join();
+
+    // 3. Conflicting duplicate Content-Length headers.
+    let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhello".to_vec();
+    let (addr3, h3) = spawn_raw_http(dup_cl);
+    let e3 = transport
+        .send(RegistryRequest {
+            method: "GET".into(),
+            url: format!("http://{addr3}/test"),
+            headers: vec![],
+        })
+        .err()
+        .expect("conflicting duplicate Content-Length must fail");
+    assert!(matches!(e3, ImageError::Registry { .. }), "got {e3:?}");
+    let _ = h3.join();
 }
 
 /// Optional live HTTPS pull verification against Docker Hub (`registry-1.docker.io`).

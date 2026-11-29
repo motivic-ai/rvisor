@@ -4,15 +4,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 use rvisor_blob::{BlobId, BlobStore, IndexEnvelope, IndexKind, hash_data, hex_encode};
 use sha2::{Digest as _, Sha256};
 
 use crate::dockerfile::{
-    CommandForm, CopySource, DockerIgnore, Dockerfile, Healthcheck, Heredoc, InstructionKind,
-    KeyValue, StageBase, expand_vars, expand_word, match_glob_path, resolve_stage_base,
+    AddInstruction, ArgDecl, CommandForm, CopyInstruction, CopySource, DockerIgnore, Dockerfile,
+    Healthcheck, Heredoc, InstructionKind, KeyValue, RunInstruction, StageBase, expand_vars,
+    expand_word, match_glob_path, resolve_stage_base,
 };
 use crate::error::ImageError;
 use crate::format::{ImageConfig, ImageInodeId, InodeKind, ROOT_INODE_ID};
@@ -38,6 +40,9 @@ pub const BUILD_INDEX_HEADER_LEN: usize = 24;
 /// Fixed byte length of one encoded step cache entry (`32-byte key + u32 ref_index`).
 pub const BUILD_STEP_ENTRY_LEN: usize = 36;
 
+/// Maximum permitted `.dockerignore` file size (4 MiB).
+const MAX_DOCKERIGNORE_BYTES: u64 = 4 * 1024 * 1024;
+
 const NO_CONTEXT_REF: u32 = u32::MAX;
 
 // ---------------------------------------------------------------------------
@@ -59,14 +64,41 @@ pub struct BuildContext {
 
 /// Walk `context_dir`, apply `<context_dir>/.dockerignore` if present, and ingest the filtered
 /// build context into `store` as a content-addressed `RVIM` [`ImageIndex`](crate::ImageIndex).
+///
+/// Host file ownership (`uid`/`gid`) is normalized to `0:0` so build context `BlobId`s and step
+/// cache keys remain reproducible across machines with different local user IDs.
 pub fn ingest_build_context<S: BlobStore + ?Sized>(
     store: &S,
     context_dir: &Path,
     opts: &IngestOptions,
 ) -> Result<BuildContext, ImageError> {
     let ignore_path = context_dir.join(".dockerignore");
-    let ignore = match fs::read_to_string(&ignore_path) {
-        Ok(text) => DockerIgnore::parse(&text)?,
+    let ignore = match fs::symlink_metadata(&ignore_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(ImageError::DockerIgnore(
+                    ".dockerignore must be a regular file, not a symlink or directory".into(),
+                ));
+            }
+            if meta.len() > MAX_DOCKERIGNORE_BYTES {
+                return Err(ImageError::DockerIgnore(format!(
+                    ".dockerignore exceeds maximum size limit ({MAX_DOCKERIGNORE_BYTES} bytes)"
+                )));
+            }
+            let file = File::open(&ignore_path)?;
+            let mut raw = Vec::new();
+            file.take(MAX_DOCKERIGNORE_BYTES + 1)
+                .read_to_end(&mut raw)?;
+            if raw.len() as u64 > MAX_DOCKERIGNORE_BYTES {
+                return Err(ImageError::DockerIgnore(format!(
+                    ".dockerignore exceeds maximum size limit ({MAX_DOCKERIGNORE_BYTES} bytes)"
+                )));
+            }
+            let text = String::from_utf8(raw).map_err(|e| {
+                ImageError::DockerIgnore(format!(".dockerignore is not valid UTF-8: {e}"))
+            })?;
+            DockerIgnore::parse(&text)?
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => DockerIgnore::empty(),
         Err(e) => return Err(ImageError::Io(e)),
     };
@@ -74,7 +106,7 @@ pub fn ingest_build_context<S: BlobStore + ?Sized>(
 }
 
 /// Walk `context_dir` applying an explicit [`DockerIgnore`] matcher and ingest the build context
-/// into `store` as an `RVIM` [`ImageIndex`](crate::ImageIndex).
+/// into `store` as an `RVIM` [`ImageIndex`](crate::ImageIndex), normalizing ownership to `0:0`.
 pub fn ingest_build_context_with_ignore<S: BlobStore + ?Sized>(
     store: &S,
     context_dir: &Path,
@@ -86,6 +118,7 @@ pub fn ingest_build_context_with_ignore<S: BlobStore + ?Sized>(
         context_dir,
         ImageConfig::default(),
         Some(ignore),
+        true,
         opts,
     )?;
     let reader = ImageReader::load(store, &res.image_id)?;
@@ -186,7 +219,7 @@ pub enum BuildStepKind {
     Stopsignal(String),
     Shell(Vec<String>),
     Healthcheck(Healthcheck),
-    Onbuild(String),
+    Onbuild(Box<InstructionKind>),
     Maintainer(String),
 }
 
@@ -269,12 +302,33 @@ impl BuildPlan {
             env: BTreeMap<String, String>,
         }
 
+        // Pre-validate stage indices and pre-index all stage names so invalid, self-referential,
+        // or forward `COPY --from` references are rejected cleanly instead of misclassified as
+        // external images or panicking on manually constructed `Dockerfile`s.
+        let mut all_stage_names: HashMap<String, usize> = HashMap::new();
+        for (idx, stage) in dockerfile.stages.iter().enumerate() {
+            if stage.index != idx {
+                return Err(ImageError::BuildPlan(format!(
+                    "stage at position {idx} has mismatched stage.index {}",
+                    stage.index
+                )));
+            }
+            if let Some(name) = &stage.name {
+                let lower = name.to_ascii_lowercase();
+                if all_stage_names.insert(lower, idx).is_some() {
+                    return Err(ImageError::BuildPlan(format!(
+                        "duplicate build stage name {name:?}"
+                    )));
+                }
+            }
+        }
+
         // First pass: resolve each stage's name, base, platform, and concrete steps.
-        let mut stage_name_to_idx: HashMap<String, usize> = HashMap::new();
+        let mut prior_stage_names: HashMap<String, usize> = HashMap::new();
         let mut all_stage_plans: Vec<BuildStagePlan> = Vec::with_capacity(dockerfile.stages.len());
         let mut stage_final_states: Vec<StageState> = Vec::with_capacity(dockerfile.stages.len());
 
-        for stage in &dockerfile.stages {
+        for (idx, stage) in dockerfile.stages.iter().enumerate() {
             let expanded_base = expand_vars(&stage.base_raw, &global_vars, escape)?;
             if expanded_base.trim().is_empty() {
                 return Err(ImageError::BuildPlan(format!(
@@ -282,7 +336,7 @@ impl BuildPlan {
                     stage.index, stage.line
                 )));
             }
-            let base = resolve_stage_base(&expanded_base, &stage_name_to_idx);
+            let base = resolve_stage_base(&expanded_base, &prior_stage_names);
             let stage_platform = match &stage.platform_raw {
                 Some(raw_p) => {
                     let expanded_p = expand_vars(raw_p, &global_vars, escape)?;
@@ -299,7 +353,14 @@ impl BuildPlan {
                 mut shell,
                 mut env,
             } = match base {
-                StageBase::Stage(parent_idx) => stage_final_states[parent_idx].clone(),
+                StageBase::Stage(parent_idx) => {
+                    if parent_idx >= idx {
+                        return Err(ImageError::BuildPlan(format!(
+                            "stage {idx} cannot derive from stage {parent_idx}"
+                        )));
+                    }
+                    stage_final_states[parent_idx].clone()
+                }
                 StageBase::Scratch | StageBase::Image(_) => StageState {
                     workdir: "/".to_owned(),
                     user: String::new(),
@@ -378,7 +439,7 @@ impl BuildPlan {
                             None => CopyFrom::Context,
                             Some(raw_from) => {
                                 let expanded = expand_vars(raw_from, &effective, escape)?;
-                                resolve_copy_from(&expanded, stage.index, &stage_name_to_idx)
+                                resolve_copy_from(&expanded, idx, &all_stage_names)?
                             }
                         };
                         let chown = cp
@@ -391,6 +452,10 @@ impl BuildPlan {
                             .as_deref()
                             .map(|s| expand_vars(s, &effective, escape))
                             .transpose()?;
+                        let mut exclude = Vec::with_capacity(cp.exclude.len());
+                        for pat in &cp.exclude {
+                            exclude.push(expand_vars(pat, &effective, escape)?);
+                        }
                         let sources = expand_copy_sources(&cp.sources, &effective, escape)?;
                         let dest = expand_vars(&cp.dest, &effective, escape)?;
                         BuildStepKind::Copy {
@@ -399,7 +464,7 @@ impl BuildPlan {
                             chmod,
                             link: cp.link,
                             parents: cp.parents,
-                            exclude: cp.exclude.clone(),
+                            exclude,
                             sources,
                             dest,
                         }
@@ -420,6 +485,10 @@ impl BuildPlan {
                             .as_deref()
                             .map(|s| expand_vars(s, &effective, escape))
                             .transpose()?;
+                        let mut exclude = Vec::with_capacity(add.exclude.len());
+                        for pat in &add.exclude {
+                            exclude.push(expand_vars(pat, &effective, escape)?);
+                        }
                         let sources = expand_copy_sources(&add.sources, &effective, escape)?;
                         let dest = expand_vars(&add.dest, &effective, escape)?;
                         BuildStepKind::Add {
@@ -429,7 +498,7 @@ impl BuildPlan {
                             keep_git_dir: add.keep_git_dir,
                             checksum,
                             unpack: add.unpack,
-                            exclude: add.exclude.clone(),
+                            exclude,
                             sources,
                             dest,
                         }
@@ -463,13 +532,13 @@ impl BuildPlan {
                     }
                     InstructionKind::Healthcheck(hc) => BuildStepKind::Healthcheck(hc.clone()),
                     InstructionKind::Onbuild(inner) => {
-                        BuildStepKind::Onbuild(format!("{:?}", inner.kind))
+                        BuildStepKind::Onbuild(Box::new(inner.kind.clone()))
                     }
                     InstructionKind::Maintainer(m) => BuildStepKind::Maintainer(m.clone()),
                 };
 
                 steps.push(BuildStep {
-                    stage_index: stage.index,
+                    stage_index: idx,
                     step_index: step_idx,
                     line: instr.line,
                     kind,
@@ -482,7 +551,7 @@ impl BuildPlan {
             }
 
             if let Some(name) = &stage.name {
-                stage_name_to_idx.insert(name.to_ascii_lowercase(), stage.index);
+                prior_stage_names.insert(name.to_ascii_lowercase(), idx);
             }
             stage_final_states.push(StageState {
                 workdir,
@@ -491,7 +560,7 @@ impl BuildPlan {
                 env,
             });
             all_stage_plans.push(BuildStagePlan {
-                stage_index: stage.index,
+                stage_index: idx,
                 name: stage.name.clone(),
                 platform: stage_platform,
                 base,
@@ -501,7 +570,7 @@ impl BuildPlan {
 
         // Determine target stage index.
         let target_stage_index = match &opts.target_stage {
-            Some(target_name) => *stage_name_to_idx
+            Some(target_name) => *all_stage_names
                 .get(&target_name.to_ascii_lowercase())
                 .ok_or_else(|| {
                     ImageError::BuildPlan(format!(
@@ -630,19 +699,44 @@ fn expand_copy_sources(
 fn resolve_copy_from(
     from_val: &str,
     current_stage_idx: usize,
-    prior_stages: &HashMap<String, usize>,
-) -> CopyFrom {
-    if let Some(&idx) = prior_stages.get(&from_val.to_ascii_lowercase())
-        && idx < current_stage_idx
-    {
-        return CopyFrom::Stage(idx);
+    all_stage_names: &HashMap<String, usize>,
+) -> Result<CopyFrom, ImageError> {
+    let trimmed = from_val.trim();
+    if trimmed.is_empty() {
+        return Err(ImageError::BuildPlan(
+            "`COPY --from` cannot be empty".into(),
+        ));
     }
-    if let Ok(idx) = from_val.parse::<usize>()
-        && idx < current_stage_idx
-    {
-        return CopyFrom::Stage(idx);
+
+    if let Some(&idx) = all_stage_names.get(&trimmed.to_ascii_lowercase()) {
+        if idx == current_stage_idx {
+            return Err(ImageError::BuildPlan(format!(
+                "`COPY --from={trimmed}` cannot reference its own stage ({current_stage_idx})"
+            )));
+        }
+        if idx > current_stage_idx {
+            return Err(ImageError::BuildPlan(format!(
+                "`COPY --from={trimmed}` references later stage {idx} from stage {current_stage_idx}"
+            )));
+        }
+        return Ok(CopyFrom::Stage(idx));
     }
-    CopyFrom::ExternalImage(from_val.to_owned())
+
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let idx: usize = trimmed.parse().map_err(|_| {
+            ImageError::BuildPlan(format!(
+                "`COPY --from={trimmed}` is an out-of-range numeric stage index"
+            ))
+        })?;
+        if idx >= current_stage_idx {
+            return Err(ImageError::BuildPlan(format!(
+                "`COPY --from={trimmed}` stage index {idx} is invalid or not earlier than current stage {current_stage_idx}"
+            )));
+        }
+        return Ok(CopyFrom::Stage(idx));
+    }
+
+    Ok(CopyFrom::ExternalImage(trimmed.to_owned()))
 }
 
 fn resolve_workdir(current: &str, path: &str) -> String {
@@ -816,8 +910,6 @@ pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
                 &step.workdir,
                 *parents,
                 exclude,
-                chown.as_deref(),
-                chmod.as_deref(),
                 None,
                 copy_source,
             )?;
@@ -851,8 +943,6 @@ pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
                 &step.workdir,
                 false,
                 exclude,
-                chown.as_deref(),
-                chmod.as_deref(),
                 checksum.as_deref(),
                 copy_source,
             )?;
@@ -915,35 +1005,11 @@ pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
         }
         BuildStepKind::Healthcheck(hc) => {
             h.update([15u8]);
-            match hc {
-                Healthcheck::None => h.update([0u8]),
-                Healthcheck::Cmd {
-                    interval,
-                    timeout,
-                    start_period,
-                    start_interval,
-                    retries,
-                    command,
-                } => {
-                    h.update([1u8]);
-                    hash_opt_str(&mut h, interval.as_deref());
-                    hash_opt_str(&mut h, timeout.as_deref());
-                    hash_opt_str(&mut h, start_period.as_deref());
-                    hash_opt_str(&mut h, start_interval.as_deref());
-                    match retries {
-                        None => h.update([0u8]),
-                        Some(n) => {
-                            h.update([1u8]);
-                            h.update(n.to_le_bytes());
-                        }
-                    }
-                    hash_command_form(&mut h, command);
-                }
-            }
+            hash_healthcheck(&mut h, hc);
         }
-        BuildStepKind::Onbuild(s) => {
+        BuildStepKind::Onbuild(inner) => {
             h.update([16u8]);
-            hash_str(&mut h, s);
+            hash_instruction_kind(&mut h, inner);
         }
         BuildStepKind::Maintainer(m) => {
             h.update([17u8]);
@@ -973,13 +1039,16 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
     workdir: &str,
     parents: bool,
     excludes: &[String],
-    chown: Option<&str>,
-    chmod: Option<&str>,
     checksum: Option<&str>,
     copy_source: Option<CopySourceFs<'_, S>>,
 ) -> Result<(), ImageError> {
     let dest_is_dir = dest.ends_with('/') || dest == "." || dest == ".." || sources.len() > 1;
     let abs_dest = resolve_workdir(workdir, dest);
+
+    // Always bind the resolved destination path and directory-target flag so empty matches
+    // (e.g. `COPY empty_dir/ /a/` vs `/b/`) never collide on the same StepCacheKey.
+    hash_str(h, &abs_dest);
+    h.update([u8::from(dest_is_dir)]);
 
     let mut resolved_map: BTreeMap<String, ResolvedCopyEntry> = BTreeMap::new();
 
@@ -1050,14 +1119,10 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
         match entry {
             ResolvedCopyEntry::Heredoc(bytes) => {
                 h.update([0u8]);
-                hash_opt_str(h, chown);
-                hash_opt_str(h, chmod);
                 hash_bytes(h, bytes);
             }
             ResolvedCopyEntry::RemoteUrl { url, checksum } => {
                 h.update([1u8]);
-                hash_opt_str(h, chown);
-                hash_opt_str(h, chmod);
                 hash_str(h, url);
                 hash_opt_str(h, checksum.as_deref());
             }
@@ -1137,7 +1202,7 @@ fn collect_matched_inodes(
     excludes: &[String],
     out: &mut BTreeMap<String, ResolvedCopyEntry>,
 ) -> Result<(), ImageError> {
-    let cleaned = normalize_rel_src(raw_src);
+    let cleaned = normalize_rel_src(raw_src)?;
     let has_glob = cleaned.contains('*') || cleaned.contains('?') || cleaned.contains('[');
 
     if !has_glob {
@@ -1180,7 +1245,7 @@ fn collect_matched_inodes(
     let mut all_paths = Vec::new();
     enumerate_image_paths(reader, ROOT_INODE_ID, "", &mut all_paths)?;
 
-    let mut matched_any = false;
+    let mut matched: Vec<(String, ImageInodeId)> = Vec::new();
     for (rel, ino) in all_paths {
         if !match_glob_path(&cleaned, &rel)? {
             continue;
@@ -1188,7 +1253,22 @@ fn collect_matched_inodes(
         if is_excluded(&rel, excludes)? {
             continue;
         }
-        matched_any = true;
+        matched.push((rel, ino));
+    }
+
+    if matched.is_empty() {
+        return Err(ImageError::BuildPlan(format!(
+            "COPY/ADD glob {raw_src:?} matched no files in source image"
+        )));
+    }
+    if matched.len() > 1 && !dest_is_dir && !parents {
+        return Err(ImageError::BuildPlan(format!(
+            "COPY/ADD glob {raw_src:?} matched {} entries; destination {abs_dest:?} must be a directory (end with '/')",
+            matched.len()
+        )));
+    }
+
+    for (rel, ino) in matched {
         let inode = reader.getattr(ino)?;
         if inode.kind.is_dir() {
             let dest_base = if parents {
@@ -1210,11 +1290,6 @@ fn collect_matched_inodes(
         }
     }
 
-    if !matched_any {
-        return Err(ImageError::BuildPlan(format!(
-            "COPY/ADD glob {raw_src:?} matched no files in source image"
-        )));
-    }
     Ok(())
 }
 
@@ -1284,19 +1359,23 @@ fn is_excluded(rel_path: &str, excludes: &[String]) -> Result<bool, ImageError> 
     Ok(false)
 }
 
-fn normalize_rel_src(raw: &str) -> String {
+fn normalize_rel_src(raw: &str) -> Result<String, ImageError> {
     let mut parts = Vec::new();
     for seg in raw.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
         if seg == ".." {
-            parts.pop();
+            if parts.pop().is_none() {
+                return Err(ImageError::BuildPlan(format!(
+                    "COPY/ADD source path {raw:?} escapes source root"
+                )));
+            }
             continue;
         }
         parts.push(seg);
     }
-    parts.join("/")
+    Ok(parts.join("/"))
 }
 
 fn join_abs(base: &str, child: &str) -> String {
@@ -1362,6 +1441,191 @@ fn hash_heredoc(h: &mut Sha256, doc: &Heredoc) {
     hash_str(h, &doc.name);
     h.update([u8::from(doc.chomp), u8::from(doc.expand)]);
     hash_str(h, &doc.content);
+}
+
+fn hash_healthcheck(h: &mut Sha256, hc: &Healthcheck) {
+    match hc {
+        Healthcheck::None => h.update([0u8]),
+        Healthcheck::Cmd {
+            interval,
+            timeout,
+            start_period,
+            start_interval,
+            retries,
+            command,
+        } => {
+            h.update([1u8]);
+            hash_opt_str(h, interval.as_deref());
+            hash_opt_str(h, timeout.as_deref());
+            hash_opt_str(h, start_period.as_deref());
+            hash_opt_str(h, start_interval.as_deref());
+            match retries {
+                None => h.update([0u8]),
+                Some(n) => {
+                    h.update([1u8]);
+                    h.update(n.to_le_bytes());
+                }
+            }
+            hash_command_form(h, command);
+        }
+    }
+}
+
+fn hash_copy_sources(h: &mut Sha256, sources: &[CopySource]) {
+    hash_u32(h, sources.len() as u32);
+    for src in sources {
+        match src {
+            CopySource::Path(p) => {
+                h.update([0u8]);
+                hash_str(h, p);
+            }
+            CopySource::Heredoc(doc) => {
+                h.update([1u8]);
+                hash_heredoc(h, doc);
+            }
+        }
+    }
+}
+
+fn hash_key_values(h: &mut Sha256, kvs: &[KeyValue]) {
+    hash_u32(h, kvs.len() as u32);
+    for kv in kvs {
+        hash_str(h, &kv.key);
+        hash_str(h, &kv.value);
+        hash_str(h, &kv.raw_value);
+    }
+}
+
+fn hash_arg_decls(h: &mut Sha256, decls: &[ArgDecl]) {
+    hash_u32(h, decls.len() as u32);
+    for d in decls {
+        hash_str(h, &d.name);
+        hash_opt_str(h, d.default.as_deref());
+        hash_opt_str(h, d.raw_default.as_deref());
+    }
+}
+
+/// Deterministic, format-stable hashing of a raw [`InstructionKind`] (used for `ONBUILD`
+/// triggers so `StepCacheKey` never relies on Rust's `Debug` formatting).
+fn hash_instruction_kind(h: &mut Sha256, kind: &InstructionKind) {
+    match kind {
+        InstructionKind::Arg(decls) => {
+            h.update([1u8]);
+            hash_arg_decls(h, decls);
+        }
+        InstructionKind::Env(kvs) => {
+            h.update([2u8]);
+            hash_key_values(h, kvs);
+        }
+        InstructionKind::Run(RunInstruction {
+            command,
+            mounts,
+            network,
+            security,
+            heredocs,
+        }) => {
+            h.update([3u8]);
+            hash_command_form(h, command);
+            hash_str_slice(h, mounts);
+            hash_opt_str(h, network.as_deref());
+            hash_opt_str(h, security.as_deref());
+            hash_u32(h, heredocs.len() as u32);
+            for doc in heredocs {
+                hash_heredoc(h, doc);
+            }
+        }
+        InstructionKind::Copy(CopyInstruction {
+            from,
+            chown,
+            chmod,
+            link,
+            parents,
+            exclude,
+            sources,
+            dest,
+        }) => {
+            h.update([4u8]);
+            hash_opt_str(h, from.as_deref());
+            hash_opt_str(h, chown.as_deref());
+            hash_opt_str(h, chmod.as_deref());
+            h.update([u8::from(*link), u8::from(*parents)]);
+            hash_str_slice(h, exclude);
+            hash_copy_sources(h, sources);
+            hash_str(h, dest);
+        }
+        InstructionKind::Add(AddInstruction {
+            chown,
+            chmod,
+            link,
+            keep_git_dir,
+            checksum,
+            unpack,
+            exclude,
+            sources,
+            dest,
+        }) => {
+            h.update([5u8]);
+            hash_opt_str(h, chown.as_deref());
+            hash_opt_str(h, chmod.as_deref());
+            h.update([u8::from(*link), u8::from(*keep_git_dir)]);
+            hash_opt_str(h, checksum.as_deref());
+            match unpack {
+                None => h.update([0u8]),
+                Some(b) => h.update([1u8, u8::from(*b)]),
+            }
+            hash_str_slice(h, exclude);
+            hash_copy_sources(h, sources);
+            hash_str(h, dest);
+        }
+        InstructionKind::Workdir(w) => {
+            h.update([6u8]);
+            hash_str(h, w);
+        }
+        InstructionKind::User(u) => {
+            h.update([7u8]);
+            hash_str(h, u);
+        }
+        InstructionKind::Entrypoint(cmd) => {
+            h.update([8u8]);
+            hash_command_form(h, cmd);
+        }
+        InstructionKind::Cmd(cmd) => {
+            h.update([9u8]);
+            hash_command_form(h, cmd);
+        }
+        InstructionKind::Expose(ports) => {
+            h.update([10u8]);
+            hash_str_slice(h, ports);
+        }
+        InstructionKind::Label(kvs) => {
+            h.update([11u8]);
+            hash_key_values(h, kvs);
+        }
+        InstructionKind::Volume(vols) => {
+            h.update([12u8]);
+            hash_str_slice(h, vols);
+        }
+        InstructionKind::Stopsignal(sig) => {
+            h.update([13u8]);
+            hash_str(h, sig);
+        }
+        InstructionKind::Shell(arr) => {
+            h.update([14u8]);
+            hash_str_slice(h, arr);
+        }
+        InstructionKind::Healthcheck(hc) => {
+            h.update([15u8]);
+            hash_healthcheck(h, hc);
+        }
+        InstructionKind::Onbuild(inner) => {
+            h.update([16u8]);
+            hash_instruction_kind(h, &inner.kind);
+        }
+        InstructionKind::Maintainer(m) => {
+            h.update([17u8]);
+            hash_str(h, m);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

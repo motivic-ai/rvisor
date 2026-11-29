@@ -20,6 +20,9 @@ use crate::json::JsonValue;
 /// Maximum recursion depth for variable expansion (`${A:-${B:-...}}`).
 const MAX_EXPAND_DEPTH: usize = 32;
 
+/// Maximum expanded output length (1 MiB) to prevent exponential variable-expansion blowups.
+const MAX_EXPANDED_LEN: usize = 1024 * 1024;
+
 /// Parsed top-of-file Dockerfile parser directives.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParserDirectives {
@@ -67,11 +70,15 @@ impl Dockerfile {
         })
     }
 
-    /// Build a map of global `ARG` defaults (for all global `ARG`s that declare a default value).
+    /// Build a map of sequentially expanded global `ARG` defaults matching `FROM` evaluation.
     pub fn global_arg_defaults(&self) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
         for arg in &self.global_args {
-            if let Some(def) = &arg.default {
+            if let Some(raw_def) = &arg.raw_default {
+                let expanded = expand_word(raw_def, &map, self.directives.escape)
+                    .unwrap_or_else(|_| arg.default.clone().unwrap_or_default());
+                map.insert(arg.name.clone(), expanded);
+            } else if let Some(def) = &arg.default {
                 map.insert(arg.name.clone(), def.clone());
             }
         }
@@ -275,6 +282,32 @@ pub fn expand_vars(
     expand_internal(input, vars, escape, false, 0)
 }
 
+fn push_char_bounded(out: &mut String, ch: char) -> Result<(), ImageError> {
+    if out.len().saturating_add(ch.len_utf8()) > MAX_EXPANDED_LEN {
+        return Err(ImageError::DockerfileParse {
+            line: 0,
+            message: format!(
+                "variable expansion exceeded maximum length ({MAX_EXPANDED_LEN} bytes)"
+            ),
+        });
+    }
+    out.push(ch);
+    Ok(())
+}
+
+fn push_str_bounded(out: &mut String, s: &str) -> Result<(), ImageError> {
+    if out.len().saturating_add(s.len()) > MAX_EXPANDED_LEN {
+        return Err(ImageError::DockerfileParse {
+            line: 0,
+            message: format!(
+                "variable expansion exceeded maximum length ({MAX_EXPANDED_LEN} bytes)"
+            ),
+        });
+    }
+    out.push_str(s);
+    Ok(())
+}
+
 fn expand_internal(
     input: &str,
     vars: &BTreeMap<String, String>,
@@ -288,9 +321,17 @@ fn expand_internal(
             message: "variable expansion nesting depth exceeded".into(),
         });
     }
+    if input.len() > MAX_EXPANDED_LEN {
+        return Err(ImageError::DockerfileParse {
+            line: 0,
+            message: format!(
+                "variable expansion exceeded maximum length ({MAX_EXPANDED_LEN} bytes)"
+            ),
+        });
+    }
 
     let chars: Vec<char> = input.chars().collect();
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(MAX_EXPANDED_LEN));
     let mut i = 0usize;
     let mut in_single = false;
     let mut in_double = false;
@@ -302,7 +343,7 @@ fn expand_internal(
             if ch == '\'' {
                 in_single = false;
             } else {
-                out.push(ch);
+                push_char_bounded(&mut out, ch)?;
             }
             i += 1;
             continue;
@@ -314,31 +355,31 @@ fn expand_internal(
                 if process_quotes && in_double {
                     // Inside double quotes, escape only quotes, `$`, or escape itself.
                     if next == '"' || next == '$' || next == escape {
-                        out.push(next);
+                        push_char_bounded(&mut out, next)?;
                         i += 2;
                         continue;
                     }
-                    out.push(ch);
+                    push_char_bounded(&mut out, ch)?;
                     i += 1;
                     continue;
                 }
                 if !process_quotes {
                     // Without quote processing, only escape `$` or `escape`.
                     if next == '$' || next == escape {
-                        out.push(next);
+                        push_char_bounded(&mut out, next)?;
                         i += 2;
                         continue;
                     }
-                    out.push(ch);
+                    push_char_bounded(&mut out, ch)?;
                     i += 1;
                     continue;
                 }
                 // Unquoted with quote processing: escape applies to any following char.
-                out.push(next);
+                push_char_bounded(&mut out, next)?;
                 i += 2;
                 continue;
             }
-            out.push(ch);
+            push_char_bounded(&mut out, ch)?;
             i += 1;
             continue;
         }
@@ -358,15 +399,22 @@ fn expand_internal(
 
         if ch == '$' {
             if i + 1 >= chars.len() {
-                out.push('$');
+                push_char_bounded(&mut out, '$')?;
                 i += 1;
                 continue;
             }
             let next = chars[i + 1];
             if next == '{' {
-                let (expanded, next_idx) =
-                    expand_braced(&chars, i + 2, vars, escape, process_quotes, depth + 1)?;
-                out.push_str(&expanded);
+                let (expanded, next_idx) = expand_braced(
+                    &chars,
+                    i + 2,
+                    vars,
+                    escape,
+                    process_quotes,
+                    in_double,
+                    depth + 1,
+                )?;
+                push_str_bounded(&mut out, &expanded)?;
                 i = next_idx;
                 continue;
             }
@@ -378,17 +426,17 @@ fn expand_internal(
                 }
                 let name: String = chars[start..end].iter().collect();
                 if let Some(val) = vars.get(&name) {
-                    out.push_str(val);
+                    push_str_bounded(&mut out, val)?;
                 }
                 i = end;
                 continue;
             }
-            out.push('$');
+            push_char_bounded(&mut out, '$')?;
             i += 1;
             continue;
         }
 
-        out.push(ch);
+        push_char_bounded(&mut out, ch)?;
         i += 1;
     }
 
@@ -408,16 +456,21 @@ fn expand_braced(
     vars: &BTreeMap<String, String>,
     escape: char,
     process_quotes: bool,
+    outer_in_double: bool,
     depth: usize,
 ) -> Result<(String, usize), ImageError> {
-    // Find matching closing '}' respecting nested `${...}`, quotes, and escape.
+    // Honor quotes inside `${...}` only when quote processing is active and we are NOT already
+    // inside double quotes (so apostrophes in `expand_vars("${X:-don't}")` and
+    // `ENV MSG="${X:-don't}"` are literal rather than opening single quotes).
+    let inner_quotes = process_quotes && !outer_in_double;
+
     let mut brace_depth = 1usize;
     let mut j = start;
     let mut in_single = false;
     let mut in_double = false;
     while j < chars.len() {
         let c = chars[j];
-        if in_single {
+        if inner_quotes && in_single {
             if c == '\'' {
                 in_single = false;
             }
@@ -428,15 +481,17 @@ fn expand_braced(
             j += 2;
             continue;
         }
-        if c == '\'' && !in_double {
-            in_single = true;
-            j += 1;
-            continue;
-        }
-        if c == '"' {
-            in_double = !in_double;
-            j += 1;
-            continue;
+        if inner_quotes {
+            if c == '\'' && !in_double {
+                in_single = true;
+                j += 1;
+                continue;
+            }
+            if c == '"' {
+                in_double = !in_double;
+                j += 1;
+                continue;
+            }
         }
         if c == '$' && j + 1 < chars.len() && chars[j + 1] == '{' {
             brace_depth += 1;
@@ -492,21 +547,21 @@ fn expand_braced(
     let expanded = if let Some(word) = rest.strip_prefix(":-") {
         match val {
             Some(v) if !v.is_empty() => v.clone(),
-            _ => expand_internal(word, vars, escape, process_quotes, depth)?,
+            _ => expand_internal(word, vars, escape, inner_quotes, depth)?,
         }
     } else if let Some(word) = rest.strip_prefix('-') {
         match val {
             Some(v) => v.clone(),
-            None => expand_internal(word, vars, escape, process_quotes, depth)?,
+            None => expand_internal(word, vars, escape, inner_quotes, depth)?,
         }
     } else if let Some(word) = rest.strip_prefix(":+") {
         match val {
-            Some(v) if !v.is_empty() => expand_internal(word, vars, escape, process_quotes, depth)?,
+            Some(v) if !v.is_empty() => expand_internal(word, vars, escape, inner_quotes, depth)?,
             _ => String::new(),
         }
     } else if let Some(word) = rest.strip_prefix('+') {
         match val {
-            Some(_) => expand_internal(word, vars, escape, process_quotes, depth)?,
+            Some(_) => expand_internal(word, vars, escape, inner_quotes, depth)?,
             None => String::new(),
         }
     } else {
@@ -817,14 +872,10 @@ fn collect_logical_statements(
             continue;
         }
 
-        // Detect BuildKit heredoc markers on RUN / COPY / ADD statements.
+        // Detect BuildKit heredoc markers on RUN / COPY / ADD (including `ONBUILD RUN|COPY|ADD`).
         let (kw, rest) = split_keyword(trimmed_stmt);
         let kw_upper = kw.to_ascii_uppercase();
-        let pending = match kw_upper.as_str() {
-            "RUN" => detect_run_heredocs(rest, escape),
-            "COPY" | "ADD" => detect_copy_heredocs(rest, escape),
-            _ => Vec::new(),
-        };
+        let pending = detect_statement_heredocs(&kw_upper, rest, escape);
 
         let mut heredocs = Vec::with_capacity(pending.len());
         for spec in pending {
@@ -899,7 +950,24 @@ fn detect_copy_heredocs(rest: &str, escape: char) -> Vec<PendingHeredoc> {
     specs
 }
 
-/// Detect heredoc specifiers inside a `RUN` instruction (ignoring quoted strings and `$((...))`).
+fn detect_statement_heredocs(kw_upper: &str, rest: &str, escape: char) -> Vec<PendingHeredoc> {
+    match kw_upper {
+        "RUN" => detect_run_heredocs(rest, escape),
+        "COPY" | "ADD" => detect_copy_heredocs(rest, escape),
+        "ONBUILD" => {
+            let (inner_kw, inner_rest) = split_keyword(rest.trim());
+            match inner_kw.to_ascii_uppercase().as_str() {
+                "RUN" => detect_run_heredocs(inner_rest, escape),
+                "COPY" | "ADD" => detect_copy_heredocs(inner_rest, escape),
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Detect heredoc specifiers inside a `RUN` instruction (ignoring quoted strings, `$((...))`
+/// arithmetic expansions, and trailing unquoted `#` shell comments).
 fn detect_run_heredocs(rest: &str, escape: char) -> Vec<PendingHeredoc> {
     let (_, remainder) = split_leading_flags(rest, escape);
     let trimmed = remainder.trim();
@@ -908,11 +976,13 @@ fn detect_run_heredocs(rest: &str, escape: char) -> Vec<PendingHeredoc> {
     }
 
     let bytes = trimmed.as_bytes();
+    let escape_byte = escape as u8;
     let mut specs = Vec::new();
     let mut i = 0usize;
     let mut in_single = false;
     let mut in_double = false;
-    let mut arith_depth = 0usize;
+    // Stack of nested `(` counts for active `$(( ... ))` arithmetic expansions.
+    let mut arith_stack: Vec<usize> = Vec::new();
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -923,8 +993,10 @@ fn detect_run_heredocs(rest: &str, escape: char) -> Vec<PendingHeredoc> {
             i += 1;
             continue;
         }
-        if b == escape as u8 && i + 1 < bytes.len() {
-            i += 2;
+        if b == escape_byte && i + 1 < bytes.len() {
+            // `b == escape_byte` is ASCII (< 0x80), so `i + 1` is guaranteed a UTF-8 char boundary.
+            let next_char_len = trimmed[i + 1..].chars().next().map_or(0, char::len_utf8);
+            i += 1 + next_char_len;
             continue;
         }
         if b == b'\'' && !in_double {
@@ -937,20 +1009,44 @@ fn detect_run_heredocs(rest: &str, escape: char) -> Vec<PendingHeredoc> {
             i += 1;
             continue;
         }
+
         if !in_double {
-            if trimmed[i..].starts_with("$((") {
-                arith_depth += 1;
+            // Stop at unquoted `#` shell comments at a word boundary.
+            if arith_stack.is_empty()
+                && b == b'#'
+                && (i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b' ' | b'\t' | b';' | b'|' | b'&' | b'(' | b')'
+                    ))
+            {
+                break;
+            }
+            if bytes[i..].starts_with(b"$((") {
+                arith_stack.push(0);
                 i += 3;
                 continue;
             }
-            if arith_depth > 0 && trimmed[i..].starts_with("))") {
-                arith_depth -= 1;
-                i += 2;
-                continue;
+            if let Some(paren_depth) = arith_stack.last_mut() {
+                if b == b'(' {
+                    *paren_depth += 1;
+                    i += 1;
+                    continue;
+                }
+                if *paren_depth > 0 && b == b')' {
+                    *paren_depth -= 1;
+                    i += 1;
+                    continue;
+                }
+                if *paren_depth == 0 && bytes[i..].starts_with(b"))") {
+                    arith_stack.pop();
+                    i += 2;
+                    continue;
+                }
             }
         }
 
-        if !in_double && arith_depth == 0 && trimmed[i..].starts_with("<<") {
+        if !in_double && arith_stack.is_empty() && bytes[i..].starts_with(b"<<") {
             // Skip `<<<` here-strings.
             if bytes.get(i + 2) == Some(&b'<') {
                 i += 3;
@@ -987,6 +1083,8 @@ fn detect_run_heredocs(rest: &str, escape: char) -> Vec<PendingHeredoc> {
                         end += 1;
                     }
                 }
+                // Both `i` (ASCII `<`) and `end` (ASCII quote/ident end or `bytes.len()`) are
+                // guaranteed UTF-8 character boundaries.
                 let candidate = &trimmed[i..end];
                 if let Some(spec) = parse_heredoc_token(candidate, false) {
                     specs.push(spec);
@@ -1340,16 +1438,14 @@ fn parse_key_values(
         });
     }
 
-    let tokens = split_shell_tokens(trimmed, escape).map_err(|e| with_line(e, line))?;
-    if tokens.is_empty() {
-        return Err(ImageError::DockerfileParse {
-            line,
-            message: format!("`{instr_name}` requires at least one key-value pair"),
-        });
-    }
+    // Inspect ONLY the first shell word before tokenizing the rest of the line so legacy
+    // space-delimited values containing apostrophes (e.g. `ENV MSG don't panic`) are not
+    // rejected as unterminated quotes!
+    let (first_word, after_first) =
+        split_first_shell_word(trimmed, escape).map_err(|e| with_line(e, line))?;
 
-    // Modern `=` form if the first token contains an unquoted `=`!
-    if has_unquoted_eq(&tokens[0], escape) {
+    if has_unquoted_eq(first_word, escape) {
+        let tokens = split_shell_tokens(trimmed, escape).map_err(|e| with_line(e, line))?;
         let mut pairs = Vec::with_capacity(tokens.len());
         for tok in tokens {
             let Some(eq_pos) = find_unquoted_eq(&tok, escape) else {
@@ -1377,18 +1473,24 @@ fn parse_key_values(
         Ok(pairs)
     } else {
         // Legacy space-delimited single-pair form: `ENV <key> <value>` / `LABEL <key> <value>`.
-        let (raw_key, raw_val) = split_keyword(trimmed);
+        let raw_val = after_first.trim_start_matches([' ', '\t']);
         if raw_val.is_empty() {
             return Err(ImageError::DockerfileParse {
                 line,
                 message: format!(
-                    "`{instr_name}` legacy form requires a value after key {raw_key:?}"
+                    "`{instr_name}` legacy form requires a value after key {first_word:?}"
                 ),
             });
         }
-        let key = unquote_word(raw_key, escape).map_err(|e| with_line(e, line))?;
+        let key = unquote_word(first_word, escape).map_err(|e| with_line(e, line))?;
+        if key.is_empty() {
+            return Err(ImageError::DockerfileParse {
+                line,
+                message: format!("`{instr_name}` contains empty key"),
+            });
+        }
         // In legacy `ENV KEY value with spaces`, preserve spaces as a single value; unquote if
-        // quoted/escaped cleanly, otherwise keep raw string.
+        // quoted/escaped cleanly, otherwise keep raw string verbatim.
         let value = unquote_word(raw_val, escape).unwrap_or_else(|_| raw_val.to_owned());
         Ok(vec![KeyValue {
             key,
@@ -1396,6 +1498,43 @@ fn parse_key_values(
             raw_value: raw_val.to_owned(),
         }])
     }
+}
+
+/// Extract the first shell word (respecting quotes and escapes) without parsing the remaining tail.
+fn split_first_shell_word(input: &str, escape: char) -> Result<(&str, &str), ImageError> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut iter = input.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if ch == escape {
+            let _ = iter.next();
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = true;
+            continue;
+        }
+        if ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_double && matches!(ch, ' ' | '\t') {
+            return Ok((&input[..idx], &input[idx..]));
+        }
+    }
+    if in_single || in_double {
+        return Err(ImageError::DockerfileParse {
+            line: 0,
+            message: format!("unterminated quote in {input:?}"),
+        });
+    }
+    Ok((input, ""))
 }
 
 fn parse_run(
@@ -1728,7 +1867,7 @@ fn split_leading_flags(input: &str, escape: char) -> (Vec<String>, &str) {
         while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
             pos += 1;
         }
-        if !input[pos..].starts_with("--") {
+        if !bytes[pos..].starts_with(b"--") {
             break;
         }
         // Scan one token respecting quotes & escapes.
@@ -1745,7 +1884,8 @@ fn split_leading_flags(input: &str, escape: char) -> (Vec<String>, &str) {
                 continue;
             }
             if b == escape as u8 && pos + 1 < bytes.len() {
-                pos += 2;
+                let next_char_len = input[pos + 1..].chars().next().map_or(0, char::len_utf8);
+                pos += 1 + next_char_len;
                 continue;
             }
             if b == b'\'' && !in_double {

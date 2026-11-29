@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use rvisor_image::{
     CommandForm, CopySource, DockerIgnore, Dockerfile, Healthcheck, InstructionKind, StageBase,
-    expand_word,
+    expand_vars, expand_word,
 };
 
 // 1. Official-style nginx Dockerfile (Debian base, multi-line RUN with inline comments, LABEL,
@@ -729,4 +729,103 @@ docs/**
     assert!(!ignore.is_ignored("docs/README.md"));
     assert!(!ignore.can_prune_dir("docs"));
     assert!(!ignore.is_ignored("src/main.rs"));
+}
+
+#[test]
+fn regression_non_ascii_utf8_in_run_comments_nested_arith_and_onbuild_heredocs() {
+    // Blocking #1: non-ASCII UTF-8 characters (including escaped multi-byte UTF-8) in RUN must
+    // never panic on char boundaries!
+    let df = Dockerfile::parse(
+        "FROM alpine:3.20\n\
+         RUN echo café && echo 日本語\\é && cat <<EOF\n\
+         naïve résumé 🚀\n\
+         EOF\n\
+         RUN echo hi # <<FAKE_COMMENT_HEREDOC\n\
+         RUN echo $(( (1 + (2 << 3)) )) && echo ok\n\
+         ONBUILD RUN <<DONE\n\
+         echo triggered\n\
+         DONE\n\
+         ONBUILD COPY <<cfg.txt /etc/\n\
+         hello onbuild\n\
+         cfg.txt\n",
+    )
+    .expect("parse UTF-8 RUN, comment, nested arith, and ONBUILD heredocs");
+
+    let instrs = &df.stages[0].instructions;
+    assert_eq!(instrs.len(), 5);
+    let InstructionKind::Run(r0) = &instrs[0].kind else {
+        panic!("expected RUN 0");
+    };
+    assert_eq!(r0.heredocs.len(), 1);
+    assert_eq!(r0.heredocs[0].content, "naïve résumé 🚀\n");
+
+    // Trailing `# <<FAKE_COMMENT_HEREDOC` must NOT open a heredoc.
+    let InstructionKind::Run(r1) = &instrs[1].kind else {
+        panic!("expected RUN 1");
+    };
+    assert!(r1.heredocs.is_empty());
+
+    // Nested `(` inside `$(( (1 + (2 << 3)) ))` must NOT misdetect `<<` as heredoc.
+    let InstructionKind::Run(r2) = &instrs[2].kind else {
+        panic!("expected RUN 2");
+    };
+    assert!(r2.heredocs.is_empty());
+
+    // ONBUILD RUN and ONBUILD COPY heredocs must be captured.
+    let InstructionKind::Onbuild(ob_run) = &instrs[3].kind else {
+        panic!("expected ONBUILD RUN");
+    };
+    assert!(matches!(
+        &ob_run.kind,
+        InstructionKind::Run(r) if r.heredocs.len() == 1 && r.heredocs[0].content == "echo triggered\n"
+    ));
+    let InstructionKind::Onbuild(ob_cp) = &instrs[4].kind else {
+        panic!("expected ONBUILD COPY");
+    };
+    assert!(matches!(
+        &ob_cp.kind,
+        InstructionKind::Copy(c) if matches!(&c.sources[0], CopySource::Heredoc(h) if h.name == "cfg.txt" && h.content == "hello onbuild\n")
+    ));
+}
+
+#[test]
+fn regression_apostrophes_expansion_limit_and_global_arg_defaults() {
+    // Minor #2: apostrophes inside `${X:-don't}` in expand_vars and double-quoted expand_word.
+    let vars = BTreeMap::new();
+    assert_eq!(expand_vars("${X:-don't}", &vars, '\\').unwrap(), "don't");
+    assert_eq!(
+        expand_word("\"${X:-don't}\"", &vars, '\\').unwrap(),
+        "don't"
+    );
+
+    // Minor #3: legacy ENV / LABEL with unmatched apostrophe.
+    let df = Dockerfile::parse(
+        "ARG A=base\n\
+         ARG B=${A}-derived\n\
+         FROM alpine:3.20\n\
+         ENV MSG don't panic\n\
+         LABEL note it's working\n",
+    )
+    .expect("parse legacy ENV/LABEL apostrophes");
+
+    // Minor #11: global_arg_defaults sequentially expands defaults matching FROM evaluation.
+    let defaults = df.global_arg_defaults();
+    assert_eq!(defaults.get("A").map(String::as_str), Some("base"));
+    assert_eq!(defaults.get("B").map(String::as_str), Some("base-derived"));
+
+    let instrs = &df.stages[0].instructions;
+    assert!(matches!(
+        &instrs[0].kind,
+        InstructionKind::Env(kvs) if kvs[0].key == "MSG" && kvs[0].value == "don't panic"
+    ));
+    assert!(matches!(
+        &instrs[1].kind,
+        InstructionKind::Label(kvs) if kvs[0].key == "note" && kvs[0].value == "it's working"
+    ));
+
+    // Minor #4: exponential variable-expansion blowup bounded without OOM.
+    let mut big_vars = BTreeMap::new();
+    big_vars.insert("BIG".into(), "A".repeat(200_000));
+    let huge_expr = "$BIG".repeat(10); // 2 MB > 1 MiB cap
+    assert!(expand_vars(&huge_expr, &big_vars, '\\').is_err());
 }

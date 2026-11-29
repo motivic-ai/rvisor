@@ -6,13 +6,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use flate2::read::GzDecoder;
 use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobMeta, BlobSlice, BlobStore, DEFAULT_BLOB_CAP,
     DEFAULT_LEAF_SIZE, ExtentPacker, split_fixed,
 };
+use sha2::{Digest as _, Sha256};
 use tar::{Archive, EntryType};
 
 use crate::dockerfile::DockerIgnore;
@@ -273,17 +275,19 @@ pub fn ingest_dir<S: BlobStore + ?Sized>(
     config: ImageConfig,
     opts: &IngestOptions,
 ) -> Result<IngestResult, ImageError> {
-    let (res, _) = ingest_dir_filtered(store, root, config, None, opts)?;
+    let (res, _) = ingest_dir_filtered(store, root, config, None, false, opts)?;
     Ok(res)
 }
 
 /// Ingest a local host directory tree applying optional `.dockerignore` rules, returning
-/// `(IngestResult, ignored_entries)`.
+/// `(IngestResult, ignored_entries)`. When `normalize_owner` is `true`, host `uid`/`gid` are
+/// normalized to `0:0` so build contexts and step cache keys stay deterministic across hosts.
 pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
     store: &S,
     root: &Path,
     config: ImageConfig,
     ignore: Option<&DockerIgnore>,
+    normalize_owner: bool,
     opts: &IngestOptions,
 ) -> Result<(IngestResult, u64), ImageError> {
     opts.validate()?;
@@ -298,6 +302,10 @@ pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
     let store_ref = StoreRef(store);
     let mut tree = TreeState::new();
     apply_host_meta(&mut tree.nodes[ROOT_NODE_IDX], &root_meta);
+    if normalize_owner {
+        tree.nodes[ROOT_NODE_IDX].uid = 0;
+        tree.nodes[ROOT_NODE_IDX].gid = 0;
+    }
 
     let mut hardlinks: HashMap<(u64, u64), usize> = HashMap::new();
     let mut ignored_entries = 0u64;
@@ -309,6 +317,7 @@ pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
         &mut tree,
         &mut hardlinks,
         ignore,
+        normalize_owner,
         &mut ignored_entries,
         opts,
     )?;
@@ -1716,13 +1725,62 @@ pub(crate) struct LayerDelta {
     pub blob_ids: Vec<BlobId>,
 }
 
+/// Safety limits enforced while decompressing and extracting a single OCI tar layer.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LayerExtractLimits {
+    pub max_uncompressed_bytes: u64,
+    pub max_entries: u64,
+}
+
+struct LimitedDecompressReader<R> {
+    inner: R,
+    max_bytes: u64,
+    read_bytes: u64,
+    limit_exceeded: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for LimitedDecompressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.read_bytes >= self.max_bytes {
+            // Probe for 1 more byte to distinguish exact-fit EOF from overflow.
+            let mut probe = [0u8; 1];
+            match self.inner.read(&mut probe)? {
+                0 => return Ok(0),
+                _ => {
+                    self.limit_exceeded.store(true, Ordering::Relaxed);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "decompressed layer exceeded safety limit of {} bytes",
+                            self.max_bytes
+                        ),
+                    ));
+                }
+            }
+        }
+        let remaining = self.max_bytes - self.read_bytes;
+        let to_read = (buf.len() as u64).min(remaining) as usize;
+        let n = self.inner.read(&mut buf[..to_read])?;
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
 /// Parse a raw or gzip-compressed tar layer and persist all regular-file payloads into `store`
 /// scoped to this single layer (so identical layers always yield identical packed `BlobId`s
 /// regardless of upper layers).
-pub(crate) fn extract_layer_delta<S: BlobStore>(
+///
+/// Enforces `limits` on decompressed byte volume and tar entry count (zip-bomb defense) and
+/// deduplicates file payloads by `(len, sha256)` digest so raw file bytes are never retained in
+/// RAM after being written to `store`.
+pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
     store: &S,
     layer_reader: impl Read,
     opts: &IngestOptions,
+    limits: LayerExtractLimits,
 ) -> Result<LayerDelta, ImageError> {
     opts.validate()?;
     let stream = MaybeGzipReader::new(layer_reader)?;
@@ -1733,18 +1791,47 @@ pub(crate) fn extract_layer_delta<S: BlobStore>(
         });
     }
 
+    let limit_exceeded = Arc::new(AtomicBool::new(false));
+    let bounded_stream = LimitedDecompressReader {
+        inner: stream,
+        max_bytes: limits.max_uncompressed_bytes,
+        read_bytes: 0,
+        limit_exceeded: Arc::clone(&limit_exceeded),
+    };
+
+    let store_ref = StoreRef(store);
     let mut ops = Vec::new();
-    let mut small_dedupe: HashMap<Vec<u8>, usize> = HashMap::new();
-    let mut split_dedupe: HashMap<Vec<u8>, Vec<BlobSlice>> = HashMap::new();
+    let mut small_dedupe: HashMap<(u64, [u8; 32]), usize> = HashMap::new();
+    let mut split_dedupe: HashMap<(u64, [u8; 32]), Vec<BlobSlice>> = HashMap::new();
     let mut pending_packed: Vec<(usize, usize)> = Vec::new();
-    let mut packer = ExtentPacker::new(store, opts.blob_cap)?;
+    let mut packer = ExtentPacker::new(&store_ref, opts.blob_cap)?;
     let effective_pack_limit = opts
         .small_file_threshold
         .min(opts.blob_cap.saturating_sub(1));
 
-    let mut archive = Archive::new(stream);
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
+    let map_io = |err: io::Error| -> ImageError {
+        if limit_exceeded.load(Ordering::Relaxed) {
+            ImageError::InvalidArchive(format!(
+                "decompressed layer exceeded safety limit of {} bytes",
+                limits.max_uncompressed_bytes
+            ))
+        } else {
+            ImageError::Io(err)
+        }
+    };
+
+    let mut entry_count = 0u64;
+    let mut archive = Archive::new(bounded_stream);
+    for entry_res in archive.entries().map_err(map_io)? {
+        let mut entry = entry_res.map_err(map_io)?;
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > limits.max_entries {
+            return Err(ImageError::InvalidArchive(format!(
+                "layer tar entry count exceeded safety limit of {}",
+                limits.max_entries
+            )));
+        }
+
         let entry_type = entry.header().entry_type();
 
         if matches!(
@@ -1796,7 +1883,11 @@ pub(crate) fn extract_layer_delta<S: BlobStore>(
                 });
             }
             EntryType::Regular | EntryType::Continuous => {
-                let content = read_tar_file_content(store, &mut entry, opts.blob_cap)?;
+                let content = read_tar_file_content(&store_ref, &mut entry, opts.blob_cap)
+                    .map_err(|e| match e {
+                        ImageError::Io(io_err) => map_io(io_err),
+                        other => other,
+                    })?;
                 match content {
                     FileContent::InMemory(bytes) => {
                         let size = bytes.len() as u64;
@@ -1808,42 +1899,45 @@ pub(crate) fn extract_layer_delta<S: BlobStore>(
                                 size: 0,
                                 slices: Vec::new(),
                             });
-                        } else if opts.pack_small_files && bytes.len() <= effective_pack_limit {
-                            let run_idx = match small_dedupe.get(&bytes) {
-                                Some(&existing) => existing,
-                                None => {
-                                    let run = packer.push(&bytes)?;
-                                    small_dedupe.insert(bytes, run);
-                                    run
-                                }
-                            };
-                            let op_idx = ops.len();
-                            ops.push(LayerOp::Regular {
-                                parents,
-                                name: name.clone(),
-                                meta,
-                                size,
-                                slices: Vec::new(),
-                            });
-                            pending_packed.push((op_idx, run_idx));
-                        } else if let Some(existing_slices) = split_dedupe.get(&bytes) {
-                            ops.push(LayerOp::Regular {
-                                parents,
-                                name: name.clone(),
-                                meta,
-                                size,
-                                slices: existing_slices.clone(),
-                            });
                         } else {
-                            let slices = split_fixed(store, &bytes, opts.blob_cap)?;
-                            split_dedupe.insert(bytes, slices.clone());
-                            ops.push(LayerOp::Regular {
-                                parents,
-                                name: name.clone(),
-                                meta,
-                                size,
-                                slices,
-                            });
+                            let content_key = (size, Sha256::digest(&bytes).into());
+                            if opts.pack_small_files && bytes.len() <= effective_pack_limit {
+                                let run_idx = match small_dedupe.get(&content_key) {
+                                    Some(&existing) => existing,
+                                    None => {
+                                        let run = packer.push(&bytes)?;
+                                        small_dedupe.insert(content_key, run);
+                                        run
+                                    }
+                                };
+                                let op_idx = ops.len();
+                                ops.push(LayerOp::Regular {
+                                    parents,
+                                    name: name.clone(),
+                                    meta,
+                                    size,
+                                    slices: Vec::new(),
+                                });
+                                pending_packed.push((op_idx, run_idx));
+                            } else if let Some(existing_slices) = split_dedupe.get(&content_key) {
+                                ops.push(LayerOp::Regular {
+                                    parents,
+                                    name: name.clone(),
+                                    meta,
+                                    size,
+                                    slices: existing_slices.clone(),
+                                });
+                            } else {
+                                let slices = split_fixed(&store_ref, &bytes, opts.blob_cap)?;
+                                split_dedupe.insert(content_key, slices.clone());
+                                ops.push(LayerOp::Regular {
+                                    parents,
+                                    name: name.clone(),
+                                    meta,
+                                    size,
+                                    slices,
+                                });
+                            }
                         }
                     }
                     FileContent::Stored { size, slices } => {
@@ -2284,6 +2378,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
     tree: &mut TreeState,
     hardlinks: &mut HashMap<(u64, u64), usize>,
     ignore: Option<&DockerIgnore>,
+    normalize_owner: bool,
     ignored_entries: &mut u64,
     opts: &IngestOptions,
 ) -> Result<(), ImageError> {
@@ -2330,6 +2425,10 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 body: NodeBody::Directory(BTreeMap::new()),
             };
             apply_host_meta(&mut node, &meta);
+            if normalize_owner {
+                node.uid = 0;
+                node.gid = 0;
+            }
             let child_idx = tree.alloc_node(node);
             walk_host_dir(
                 store,
@@ -2339,6 +2438,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 tree,
                 hardlinks,
                 ignore,
+                normalize_owner,
                 ignored_entries,
                 opts,
             )?;
@@ -2384,6 +2484,10 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 body: NodeBody::Symlink(target),
             };
             apply_host_meta(&mut node, &meta);
+            if normalize_owner {
+                node.uid = 0;
+                node.gid = 0;
+            }
             tree.alloc_node(node)
         } else if file_type.is_file() {
             let content = read_host_file_content(store, &path, meta.len(), opts.blob_cap)?;
@@ -2399,6 +2503,10 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 body: NodeBody::Regular(content),
             };
             apply_host_meta(&mut node, &meta);
+            if normalize_owner {
+                node.uid = 0;
+                node.gid = 0;
+            }
             tree.alloc_node(node)
         } else if let Some((kind, major, minor)) = host_special_node(&meta) {
             let mut node = Node {
@@ -2413,6 +2521,10 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 body: NodeBody::Special,
             };
             apply_host_meta(&mut node, &meta);
+            if normalize_owner {
+                node.uid = 0;
+                node.gid = 0;
+            }
             tree.alloc_node(node)
         } else {
             // Skip Unix domain sockets or unsupported host filesystem entries.
