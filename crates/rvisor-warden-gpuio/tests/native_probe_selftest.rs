@@ -3,6 +3,7 @@
 //! Keeps the native NVIDIA confirmation probe runnable from a clean checkout: builds the
 //! `native_gpu_probe` example and runs its `--self-test`, which needs no NVIDIA device.
 
+use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -22,20 +23,31 @@ fn native_gpu_probe_self_test_passes() {
     cmd.args(["run", "--quiet", "-p", "rvisor-warden-gpuio"])
         .args(["--example", "native_gpu_probe", "--", "--self-test"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
     let mut child = Reaped(cmd.spawn().expect("spawn cargo run native_gpu_probe"));
-    let deadline = Instant::now() + Duration::from_secs(900);
-    loop {
+    let mut stdout = child.0.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = stdout.read_to_string(&mut out);
+        out
+    });
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let status = loop {
         if let Some(status) = child.0.try_wait().expect("wait for native_gpu_probe") {
-            assert!(status.success(), "native_gpu_probe --self-test: {status}");
-            return;
+            break status;
         }
         assert!(
             Instant::now() < deadline,
             "native_gpu_probe --self-test timed out"
         );
         std::thread::sleep(Duration::from_millis(100));
-    }
+    };
+    let out = reader.join().expect("stdout reader");
+    assert!(
+        status.success() && out.contains("self-test: PASS"),
+        "native_gpu_probe --self-test: {status}\n{out}"
+    );
 }
 
 #[test]
