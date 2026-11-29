@@ -4,8 +4,8 @@
 
 use rvisor_kernel_abi::mm::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use rvisor_kernel_core::Prot;
-use rvisor_kernel_core::kind::Mapping;
-use rvisor_kernel_table::{ListHead, define_plain};
+use rvisor_kernel_core::kind::{FileContent, Mapping};
+use rvisor_kernel_table::{Handle, ListHead, define_plain};
 
 use crate::error::MmError;
 
@@ -24,6 +24,8 @@ pub enum MappingKind {
     Trampoline = 4,
     /// Privately mapped pre-existing `ExtentSlice` (e.g., CoW backing or snapshot page).
     PrivateExtent = 5,
+    /// File-backed `mmap` mapping referencing a [`FileContent`] row.
+    File = 6,
 }
 
 impl MappingKind {
@@ -35,6 +37,7 @@ impl MappingKind {
             3 => Self::ElfLoad,
             4 => Self::Trampoline,
             5 => Self::PrivateExtent,
+            6 => Self::File,
             _ => Self::Anonymous,
         }
     }
@@ -58,6 +61,8 @@ impl MappingFlags {
     pub const BRK: Self = Self(1 << 4);
     /// Kernel-managed immutable mapping (e.g. Rule H2 trampoline); guest `munmap`/`mprotect`/`MAP_FIXED` rejected.
     pub const IMMUTABLE: Self = Self(1 << 5);
+    /// File-backed mapping referencing a `FileContent` object.
+    pub const FILE: Self = Self(1 << 6);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -93,10 +98,15 @@ impl MappingFlags {
     pub const fn is_immutable(self) -> bool {
         self.contains(Self::IMMUTABLE)
     }
+
+    #[inline]
+    pub const fn is_file(self) -> bool {
+        self.contains(Self::FILE)
+    }
 }
 
 define_plain! {
-    /// Canonical plain-data VMA row stored in `Table<Mapping>` (24 bytes, zero padding).
+    /// Canonical plain-data VMA row stored in `Table<Mapping>` (40 bytes, zero padding).
     ///
     /// Guarded by the owning `AddressSpace`'s `LockLevel::AddressSpaceMapping` lock
     /// via `ContainerGuardedColumn<AddressSpace, Mapping, MappingRow>`.
@@ -106,6 +116,10 @@ define_plain! {
         pub start: u64,
         /// Page-aligned byte length (`> 0`).
         pub len: u64,
+        /// Page-aligned byte offset into `file_content` (`0` for non-file mappings).
+        pub file_offset: u64,
+        /// Backing `FileContent` handle (`Handle::INVALID` for non-file mappings).
+        pub file_content: Handle<FileContent>,
         /// Guest virtual page protection bitmask (`Prot.0`).
         pub prot: u8,
         /// Logical mapping kind (`MappingKind as u8`).
@@ -129,8 +143,31 @@ impl MappingRow {
         Self {
             start,
             len,
+            file_offset: 0,
+            file_content: Handle::INVALID,
             prot: prot.0,
             kind: kind as u8,
+            _pad: 0,
+            flags: flags.0,
+        }
+    }
+
+    #[inline]
+    pub const fn new_file(
+        start: u64,
+        len: u64,
+        prot: Prot,
+        flags: MappingFlags,
+        file_content: Handle<FileContent>,
+        file_offset: u64,
+    ) -> Self {
+        Self {
+            start,
+            len,
+            file_offset,
+            file_content,
+            prot: prot.0,
+            kind: MappingKind::File as u8,
             _pad: 0,
             flags: flags.0,
         }
@@ -154,6 +191,11 @@ impl MappingRow {
     #[inline]
     pub const fn flags(self) -> MappingFlags {
         MappingFlags(self.flags)
+    }
+
+    #[inline]
+    pub const fn is_file_backed(self) -> bool {
+        self.file_content.is_valid()
     }
 }
 
@@ -201,6 +243,25 @@ define_plain! {
     }
 }
 
+define_plain! {
+    /// Per-file-content metadata stored in `Table<FileContent>` (32 bytes, zero padding).
+    ///
+    /// Guarded by `LockLevel::FileContent` (Level 50).
+    #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+    pub struct FileContentMeta {
+        /// Exact byte length of the file (mirrored atomically in `fc_size`).
+        pub size: u64,
+        /// Monotonic sequence counter incremented on every content, extent, or size mutation.
+        pub content_seq: u64,
+        /// Total 4 KiB pages currently resident in this file's extent page cache.
+        pub cached_pages: u64,
+        /// Number of active reverse-map entries referencing this file.
+        pub rmap_count: u32,
+        /// Flags (`bit 0`: lazy backing attached).
+        pub flags: u32,
+    }
+}
+
 /// Read-only snapshot of a single VMA for inspection, `/proc/pid/maps`, and tests.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct VmaInfo {
@@ -209,6 +270,8 @@ pub struct VmaInfo {
     pub prot: Prot,
     pub kind: MappingKind,
     pub flags: MappingFlags,
+    pub file_content: Handle<FileContent>,
+    pub file_offset: u64,
 }
 
 impl VmaInfo {
@@ -220,6 +283,11 @@ impl VmaInfo {
     #[inline]
     pub const fn is_empty(self) -> bool {
         self.start >= self.end
+    }
+
+    #[inline]
+    pub const fn is_file_backed(self) -> bool {
+        self.file_content.is_valid()
     }
 }
 

@@ -14,7 +14,7 @@ pub enum ImageError {
     Blob(BlobError),
     /// Filesystem or stream I/O error.
     Io(io::Error),
-    /// Envelope had a different [`IndexKind`] than [`IndexKind::ImageIndex`].
+    /// Envelope had a different [`IndexKind`] than expected.
     UnexpectedIndexKind(IndexKind),
     /// Binary payload ended before the required length.
     BufferTooShort { expected: usize, actual: usize },
@@ -46,6 +46,26 @@ pub enum ImageError {
     SymlinkLoop,
     /// Invalid path argument (empty, NUL byte, or root-escaping traversal).
     InvalidPath(String),
+    /// Dockerfile syntax or semantic error at a 1-based line number.
+    DockerfileParse { line: usize, message: String },
+    /// `.dockerignore` pattern syntax error.
+    DockerIgnore(String),
+    /// Invalid OCI image reference string.
+    InvalidImageRef(String),
+    /// OCI registry protocol, authentication, or HTTP transport error.
+    Registry {
+        status: Option<u16>,
+        message: String,
+    },
+    /// Content digest verification failed for a manifest, config, or layer.
+    DigestMismatch { expected: String, actual: String },
+    /// Multi-platform OCI index did not contain a manifest matching the requested platform.
+    PlatformNotFound {
+        platform: String,
+        available: Vec<String>,
+    },
+    /// Build plan compilation, step resolution, or cache key computation failed.
+    BuildPlan(String),
 }
 
 impl fmt::Display for ImageError {
@@ -54,7 +74,7 @@ impl fmt::Display for ImageError {
             Self::Blob(err) => write!(f, "blob error: {err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::UnexpectedIndexKind(kind) => {
-                write!(f, "expected IndexKind::ImageIndex envelope, got {kind:?}")
+                write!(f, "unexpected IndexEnvelope kind: {kind:?}")
             }
             Self::BufferTooShort { expected, actual } => write!(
                 f,
@@ -83,6 +103,31 @@ impl fmt::Display for ImageError {
             Self::NotASymlink(ino) => write!(f, "inode {ino} is not a symlink"),
             Self::SymlinkLoop => write!(f, "too many levels of symbolic links"),
             Self::InvalidPath(msg) => write!(f, "invalid path: {msg}"),
+            Self::DockerfileParse { line, message } => {
+                write!(f, "Dockerfile parse error at line {line}: {message}")
+            }
+            Self::DockerIgnore(msg) => write!(f, "invalid .dockerignore pattern: {msg}"),
+            Self::InvalidImageRef(msg) => write!(f, "invalid image reference: {msg}"),
+            Self::Registry {
+                status: Some(code),
+                message,
+            } => write!(f, "OCI registry error (HTTP {code}): {message}"),
+            Self::Registry {
+                status: None,
+                message,
+            } => write!(f, "OCI registry error: {message}"),
+            Self::DigestMismatch { expected, actual } => {
+                write!(f, "digest mismatch: expected {expected}, got {actual}")
+            }
+            Self::PlatformNotFound {
+                platform,
+                available,
+            } => write!(
+                f,
+                "no manifest matching platform {platform} (available: {})",
+                available.join(", ")
+            ),
+            Self::BuildPlan(msg) => write!(f, "build plan error: {msg}"),
         }
     }
 }
