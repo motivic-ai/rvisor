@@ -82,6 +82,7 @@ jobs:
         run: cargo xtask fixtures --arch all
 
       - name: Verify static busybox fixture runs natively
+        if: steps.plan.outputs.warden != 'false'
         run: |
           set -euo pipefail
           case "${{ matrix.arch }}" in
