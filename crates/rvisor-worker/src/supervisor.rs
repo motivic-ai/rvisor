@@ -9,20 +9,22 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    BlobId, ExitReason, ExitRecord, RECORD_VERSION, ReadyOutcome, SpawnItem, SpawnReadyEvent,
-    WorkerId, WorkerMessage,
+    BlobId, ExitReason, ExitRecord, PROTOCOL_VERSION, RECORD_VERSION, ReadyOutcome, SpawnItem,
+    SpawnReadyEvent, WorkerId, WorkerMessage,
 };
 use rvisor_warden_control::{
     WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate,
 };
 
 use crate::journal::{ActiveSandboxRecord, now_unix_ms, read_exit_journal};
-use crate::wire::{FrameRead, FrameWriter, WardenFrameReader, write_warden_frame};
+use crate::pool::PrestartedWarden;
+use crate::wire::{FrameRead, FrameWriter, WardenFrameReader, write_warden_frame_with_version};
 use crate::worker::WorkerShared;
 
 const WARDEN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,39 +49,86 @@ pub enum TerminateDelivery {
 struct SandboxControlInner {
     write_stream: Option<UnixStream>,
     pending_terminate: Option<u32>,
+    pending_renew_lease: Option<u64>,
     terminate_deadline: Option<Instant>,
     terminated: bool,
     closed: bool,
 }
 
-/// Shared handle allowing `TerminateRequest` handlers to signal a supervised
-/// warden concurrently without blocking the worker's control-plane read loop.
-#[derive(Default)]
+/// Shared handle allowing `TerminateRequest`, `LeaseRenewResponse`, and
+/// self-fencing handlers to signal a supervised warden concurrently without
+/// blocking the worker's control-plane read loop.
 pub struct SandboxControl {
+    warden_protocol_version: AtomicU16,
     inner: Mutex<SandboxControlInner>,
+    renew_acks: AtomicU64,
+    force_fence_killed: AtomicBool,
+    next_corr_id: AtomicU64,
+}
+
+impl Default for SandboxControl {
+    fn default() -> Self {
+        Self::new_with_version(PROTOCOL_VERSION)
+    }
 }
 
 impl SandboxControl {
     pub fn new() -> Self {
-        Self::default()
+        Self::new_with_version(PROTOCOL_VERSION)
+    }
+
+    pub fn new_with_version(warden_protocol_version: u16) -> Self {
+        Self {
+            warden_protocol_version: AtomicU16::new(warden_protocol_version),
+            inner: Mutex::new(SandboxControlInner::default()),
+            renew_acks: AtomicU64::new(0),
+            force_fence_killed: AtomicBool::new(false),
+            next_corr_id: AtomicU64::new(10),
+        }
     }
 
     pub fn with_stream(stream: UnixStream) -> Self {
+        Self::with_stream_and_version(stream, PROTOCOL_VERSION)
+    }
+
+    pub fn with_stream_and_version(stream: UnixStream, warden_protocol_version: u16) -> Self {
         Self {
+            warden_protocol_version: AtomicU16::new(warden_protocol_version),
             inner: Mutex::new(SandboxControlInner {
                 write_stream: Some(stream),
                 ..SandboxControlInner::default()
             }),
+            renew_acks: AtomicU64::new(0),
+            force_fence_killed: AtomicBool::new(false),
+            next_corr_id: AtomicU64::new(10),
         }
     }
 
+    /// Update the negotiated protocol version used when framing outbound warden
+    /// control messages (called after `join` completes for re-attached wardens).
+    pub fn set_warden_protocol_version(&self, version: u16) {
+        self.warden_protocol_version
+            .store(version, Ordering::Release);
+    }
+
+    fn protocol_version(&self) -> u16 {
+        self.warden_protocol_version.load(Ordering::Acquire)
+    }
+
     /// Attach the connected control socket write half and flush any queued
-    /// termination request that arrived while the warden was still starting.
+    /// termination or lease-renewal frame that arrived while starting.
     pub fn attach_stream(&self, mut stream: UnixStream) -> io::Result<()> {
+        let ver = self.protocol_version();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(grace_ms) = guard.pending_terminate.take() {
             let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms });
-            write_warden_frame(&mut stream, &msg, 2)?;
+            write_warden_frame_with_version(&mut stream, ver, &msg, 2)?;
+        } else if ver >= 2
+            && let Some(lease_deadline_ms) = guard.pending_renew_lease.take()
+        {
+            let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
+            let msg = WardenControlMessage::RenewLease { lease_deadline_ms };
+            write_warden_frame_with_version(&mut stream, ver, &msg, corr)?;
         }
         guard.write_stream = Some(stream);
         Ok(())
@@ -88,6 +137,7 @@ impl SandboxControl {
     /// Deliver `WardenControlMessage::Terminate` (or queue it if the warden is
     /// still starting) and arm the hard-kill grace deadline.
     pub fn request_terminate(&self, grace_ms: u32) -> TerminateDelivery {
+        let ver = self.protocol_version();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
             return TerminateDelivery::AlreadyGone;
@@ -104,7 +154,7 @@ impl SandboxControl {
 
         if let Some(ref mut stream) = guard.write_stream {
             let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms });
-            match write_warden_frame(stream, &msg, 2) {
+            match write_warden_frame_with_version(stream, ver, &msg, 2) {
                 Ok(()) => TerminateDelivery::Delivered,
                 Err(_) => {
                     guard.closed = true;
@@ -117,10 +167,73 @@ impl SandboxControl {
         }
     }
 
+    /// Immediately stop and arm a zero-slack hard-kill deadline when the worker
+    /// self-fences due to lease expiry or renewal refusal.
+    pub fn force_fence_kill(&self) {
+        self.force_fence_killed.store(true, Ordering::Release);
+        let ver = self.protocol_version();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return;
+        }
+        let now = Instant::now();
+        guard.terminate_deadline = Some(match guard.terminate_deadline {
+            Some(existing) => existing.min(now),
+            None => now,
+        });
+        guard.terminated = true;
+        guard.pending_renew_lease = None;
+
+        if let Some(ref mut stream) = guard.write_stream {
+            let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+            let _ = write_warden_frame_with_version(stream, ver, &msg, 2);
+        } else {
+            guard.pending_terminate = Some(0);
+        }
+    }
+
+    /// Forward `WardenControlMessage::RenewLease` to this warden when running
+    /// on wire protocol v2+. Never emits v2 frames on v1 sessions.
+    pub fn send_renew_lease(&self, lease_deadline_ms: u64) -> bool {
+        let ver = self.protocol_version();
+        if ver < 2 {
+            return false;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || guard.terminated {
+            return false;
+        }
+        if let Some(ref mut stream) = guard.write_stream {
+            let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
+            let msg = WardenControlMessage::RenewLease { lease_deadline_ms };
+            write_warden_frame_with_version(stream, ver, &msg, corr).is_ok()
+        } else {
+            guard.pending_renew_lease = Some(lease_deadline_ms);
+            true
+        }
+    }
+
     pub fn mark_closed(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
         guard.write_stream = None;
+    }
+
+    pub fn is_alive(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !guard.closed && !guard.terminated
+    }
+
+    pub fn record_renew_ack(&self) {
+        self.renew_acks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn renew_acks(&self) -> u64 {
+        self.renew_acks.load(Ordering::Relaxed)
+    }
+
+    pub fn was_force_fence_killed(&self) -> bool {
+        self.force_fence_killed.load(Ordering::Acquire)
     }
 
     pub fn terminate_deadline(&self) -> Option<Instant> {
@@ -163,6 +276,15 @@ pub enum RecoveryOutcome {
 /// unstarted `Idle` warden, reads the follow-up `Exited(ExitRecord)` frame /
 /// exit journal on `Exited`, or synthesizes a terminal failure/kill `ExitRecord`.
 pub fn probe_and_reattach(active: &ActiveSandboxRecord) -> RecoveryOutcome {
+    probe_and_reattach_with_version(active, PROTOCOL_VERSION)
+}
+
+/// Inspect a persisted active sandbox after a worker restart using an explicit
+/// negotiated warden control-socket protocol version (`N` or `N - 1`).
+pub fn probe_and_reattach_with_version(
+    active: &ActiveSandboxRecord,
+    warden_protocol_version: u16,
+) -> RecoveryOutcome {
     if let Some(rec) = read_exit_journal(&active.exit_journal_path) {
         return RecoveryOutcome::RecoveredExit {
             record: rec,
@@ -175,12 +297,22 @@ pub fn probe_and_reattach(active: &ActiveSandboxRecord) -> RecoveryOutcome {
         let _ = stream.set_read_timeout(Some(REATTACH_PROBE_TIMEOUT));
         let _ = stream.set_write_timeout(Some(REATTACH_PROBE_TIMEOUT));
         let mut reader = WardenFrameReader::new();
-        if write_warden_frame(&mut stream, &WardenControlMessage::QueryStatus, 1).is_ok() {
+        if write_warden_frame_with_version(
+            &mut stream,
+            warden_protocol_version,
+            &WardenControlMessage::QueryStatus,
+            1,
+        )
+        .is_ok()
+        {
             match reader.read_next(&mut stream) {
                 Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Running))) => {
                     if let Ok(write_stream) = stream.try_clone() {
                         let _ = write_stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
-                        let control = Arc::new(SandboxControl::with_stream(write_stream));
+                        let control = Arc::new(SandboxControl::with_stream_and_version(
+                            write_stream,
+                            warden_protocol_version,
+                        ));
                         return RecoveryOutcome::StillAlive(ReattachedWarden {
                             record: active.clone(),
                             read_stream: stream,
@@ -193,8 +325,9 @@ pub fn probe_and_reattach(active: &ActiveSandboxRecord) -> RecoveryOutcome {
                     // A warden reporting `Idle` either never started or reset to `Idle`
                     // after a failed cold boot. Never mark it `Running`; ask it to
                     // terminate cleanly and recover any exit record or synthesize `Failed`.
-                    let _ = write_warden_frame(
+                    let _ = write_warden_frame_with_version(
                         &mut stream,
+                        warden_protocol_version,
                         &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
                         2,
                     );
@@ -285,6 +418,7 @@ pub struct FreshLaunchSpec {
     pub spec_blob: BlobId,
     pub worker_id: WorkerId,
     pub lease_deadline_ms: u64,
+    pub warden_protocol_version: u16,
     pub socket_path: PathBuf,
     pub exit_journal_path: PathBuf,
     pub warden_bin: PathBuf,
@@ -292,6 +426,8 @@ pub struct FreshLaunchSpec {
     pub correlation_id: u64,
     pub reply_writer: Arc<FrameWriter>,
     pub control: Arc<SandboxControl>,
+    /// Optional pre-started idle warden acquired from [`crate::pool::WardenPool`].
+    pub prestarted: Option<PrestartedWarden>,
 }
 
 /// Spawn a dedicated supervisor thread for a newly admitted sandbox.
@@ -400,44 +536,50 @@ pub fn spawn_reattached_supervisor(
     }
 }
 
-fn run_fresh_supervisor(shared: Arc<WorkerShared>, spec: FreshLaunchSpec) {
-    let _ = fs::remove_file(&spec.socket_path);
-    let _ = fs::remove_file(&spec.exit_journal_path);
+fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
+    let (mut child, mut stream) = if let Some(prestarted) = spec.prestarted.take() {
+        let (child, stream, _sock, _ej) = prestarted.into_parts();
+        (child, stream)
+    } else {
+        let _ = fs::remove_file(&spec.socket_path);
+        let _ = fs::remove_file(&spec.exit_journal_path);
 
-    let mut child = match Command::new(&spec.warden_bin)
-        .arg("--control-socket")
-        .arg(&spec.socket_path)
-        .arg("--blob-dir")
-        .arg(&spec.blob_dir)
-        .arg("--exit-journal")
-        .arg(&spec.exit_journal_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            fail_startup(
-                &shared,
-                &spec,
-                None,
-                -1,
-                format!(
-                    "failed to spawn warden `{}`: {err}",
-                    spec.warden_bin.display()
-                ),
-            );
-            return;
-        }
-    };
+        let mut child = match Command::new(&spec.warden_bin)
+            .arg("--control-socket")
+            .arg(&spec.socket_path)
+            .arg("--blob-dir")
+            .arg(&spec.blob_dir)
+            .arg("--exit-journal")
+            .arg(&spec.exit_journal_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                fail_startup(
+                    &shared,
+                    &spec,
+                    None,
+                    -1,
+                    format!(
+                        "failed to spawn warden `{}`: {err}",
+                        spec.warden_bin.display()
+                    ),
+                );
+                return;
+            }
+        };
 
-    let mut stream = match connect_warden_socket(&spec.socket_path, &mut child, &spec.control) {
-        Ok(s) => s,
-        Err((code, msg)) => {
-            fail_startup(&shared, &spec, Some(child), code, msg);
-            return;
-        }
+        let stream = match connect_warden_socket(&spec.socket_path, &mut child, &spec.control) {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                fail_startup(&shared, &spec, Some(child), code, msg);
+                return;
+            }
+        };
+        (child, stream)
     };
     let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
 
@@ -449,7 +591,9 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, spec: FreshLaunchSpec) {
         spec_blob: spec.spec_blob,
         lease_deadline_ms: spec.lease_deadline_ms,
     });
-    if let Err(err) = write_warden_frame(&mut stream, &start_msg, 1) {
+    if let Err(err) =
+        write_warden_frame_with_version(&mut stream, spec.warden_protocol_version, &start_msg, 1)
+    {
         fail_startup(
             &shared,
             &spec,
@@ -532,6 +676,10 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, spec: FreshLaunchSpec) {
                 let _ = spec.reply_writer.send(&failed_event, spec.correlation_id);
                 shared.record_sandbox_exit(rec, &spec.socket_path, &spec.exit_journal_path);
                 return;
+            }
+            Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
+                spec.control.record_renew_ack();
+                continue;
             }
             Ok(FrameRead::Frame(_, _)) => continue,
             Ok(FrameRead::Timeout) => {
@@ -681,6 +829,19 @@ fn monitor_warden_until_exit(
     let mut forced_kill = false;
 
     loop {
+        if child.is_some()
+            && (control.was_force_fence_killed()
+                || control
+                    .terminate_deadline()
+                    .is_some_and(|deadline| Instant::now() >= deadline))
+        {
+            forced_kill = true;
+            if let Some(mut c) = child.take() {
+                let _ = c.kill();
+                child_status = c.wait().ok();
+            }
+            break;
+        }
         let poll = if control.terminate_deadline().is_some() {
             MONITOR_TERMINATING_POLL
         } else {
@@ -703,6 +864,10 @@ fn monitor_warden_until_exit(
                 );
                 break;
             }
+            Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
+                control.record_renew_ack();
+                continue;
+            }
             Ok(FrameRead::Frame(_, _)) => continue,
             Ok(FrameRead::Eof) | Err(_) => break,
             Ok(FrameRead::Timeout) => {
@@ -720,8 +885,10 @@ fn monitor_warden_until_exit(
                     break;
                 }
                 if child.is_some()
-                    && let Some(deadline) = control.terminate_deadline()
-                    && Instant::now() >= deadline
+                    && (control.was_force_fence_killed()
+                        || control
+                            .terminate_deadline()
+                            .is_some_and(|deadline| Instant::now() >= deadline))
                 {
                     forced_kill = true;
                     if let Some(mut c) = child.take() {
@@ -863,9 +1030,10 @@ fn synthesized_exit(
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use rvisor_protocol::{Attempt, JobId, JobLimits, PlacementEpoch};
+
+    use crate::wire::write_warden_frame;
 
     struct TempDir(PathBuf);
 

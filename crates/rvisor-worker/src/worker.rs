@@ -16,23 +16,33 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    AdmitDecision, Attempt, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
-    DrainResponse, ExitRecord, ExitReport, JobId, JobLimits, JoinRequest, LeaderTerm, LeaseTerm,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, ReadyOutcome, RefusalReason,
-    RequestId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, SpawnSource,
-    TerminateRequest, TerminateResponse, TerminateStatus, WorkerId, WorkerMessage,
-    is_supported_version,
+    AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
+    DrainResponse, ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JoinRequest, LeaderTerm,
+    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId,
+    SnapshotMode, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
+    SpawnItem, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
+    WorkerId, WorkerMessage, is_supported_version,
 };
 
 use crate::cli::WorkerConfig;
+use crate::exposure::{
+    ExposureConfig, ExposureTracker, LocalSnapshotBackend, SnapshotBackend, SnapshotTask,
+};
+use crate::hooks::{GpuCleanupReason, WorkerHooks};
+use crate::imds::{ImdsClient, ImdsConfig, ImdsEndpoint, RebalanceNotice, ReclaimNotice};
 use crate::journal::{
     ActiveSandboxRecord, CompletedOutcome, CompletedRequestRecord, JournalData, JournalStore,
     TombstoneRecord, now_unix_ms,
 };
+use crate::pool::{WardenPool, WardenPoolConfig};
 use crate::probe::{ProbeOptions, default_identity, probe_host};
 use crate::supervisor::{
     FreshLaunchSpec, ReattachedWarden, RecoveryOutcome, SandboxControl, TerminateDelivery,
-    probe_and_reattach, spawn_fresh_supervisor, spawn_reattached_supervisor,
+    probe_and_reattach_with_version, spawn_fresh_supervisor, spawn_reattached_supervisor,
+};
+use crate::telemetry::{
+    TelemetrySnapshotInput, WatermarkTracker, WorkerLocality, build_telemetry_batch, remaining_ms,
 };
 use crate::wire::{FrameWriter, read_worker_frame, write_worker_frame};
 
@@ -107,6 +117,10 @@ struct WorkerState {
     lease_granted_at: Instant,
     lease_duration_ms: u64,
     fence_margin_ms: u64,
+    self_fenced: bool,
+    pending_lease_renew: Option<(u64, Instant)>,
+    last_renew_sent_at: Option<Instant>,
+    locality: WorkerLocality,
     total_cpu_millis: u32,
     total_memory_mib: u32,
     used_cpu_millis: u32,
@@ -114,6 +128,9 @@ struct WorkerState {
     draining: bool,
     shutdown: bool,
     drain_deadline: Option<Instant>,
+    reclaim_notice_received: bool,
+    reclaim_deadline: Option<Instant>,
+    rebalance_notice_received: bool,
     highest_leader_term: LeaderTerm,
     tombstones: HashMap<(RequestId, Attempt), u64>,
     sandboxes: HashMap<JobId, ActiveSandboxEntry>,
@@ -121,6 +138,8 @@ struct WorkerState {
     exited_sandboxes: HashMap<JobId, PlacementEpoch>,
     exited_sandbox_order: VecDeque<JobId>,
     exit_outbox: HashMap<ExitOutboxKey, ExitRecord>,
+    watermarks: WatermarkTracker,
+    exposure: ExposureTracker,
 }
 
 impl WorkerState {
@@ -289,14 +308,36 @@ impl WorkerState {
     }
 }
 
+#[derive(Default)]
+struct TelemetryWake {
+    urgent: bool,
+    shutdown: bool,
+}
+
+#[derive(Default)]
+struct LeaseWake {
+    updated: bool,
+    shutdown: bool,
+}
+
 /// Shared runtime state accessed by the control-plane loop, inbound listener
-/// connections, per-sandbox supervisors, and exit-outbox flusher.
+/// connections, per-sandbox supervisors, exit-outbox flusher, telemetry loop,
+/// monotonic lease monitor, IMDS poller, and pre-started warden pool.
 pub struct WorkerShared {
     blob_dir: PathBuf,
     warden_bin: PathBuf,
     journal: JournalStore,
+    negotiated_protocol_version: u16,
+    telemetry_interval_ms: u32,
+    pool: WardenPool,
+    snapshot_backend: Arc<dyn SnapshotBackend>,
+    hooks: WorkerHooks,
     state: Mutex<WorkerState>,
     outbox_cv: Condvar,
+    telemetry_mu: Mutex<TelemetryWake>,
+    telemetry_cv: Condvar,
+    lease_mu: Mutex<LeaseWake>,
+    lease_cv: Condvar,
     shutdown_mu: Mutex<bool>,
     shutdown_cv: Condvar,
     shutdown: AtomicBool,
@@ -304,11 +345,99 @@ pub struct WorkerShared {
 }
 
 impl WorkerShared {
+    /// Access the cross-swath TLS signer and GPU cleanup hooks owned by this worker.
+    pub fn hooks(&self) -> &WorkerHooks {
+        &self.hooks
+    }
+
     /// Persist the current state snapshot into `--journal-dir` atomically while
     /// holding `state` so journal writes are strictly linearizable.
     fn persist_locked(&self, state: &WorkerState) -> io::Result<()> {
         let data = state.snapshot_journal();
         self.journal.save(&data)
+    }
+
+    /// Wake the telemetry thread immediately to push an out-of-band
+    /// `TelemetryBatch` (e.g., on IMDS reclaim notice).
+    fn request_immediate_telemetry(&self) {
+        if self.negotiated_protocol_version < 2 {
+            return;
+        }
+        {
+            let mut wake = self.telemetry_mu.lock().unwrap_or_else(|e| e.into_inner());
+            wake.urgent = true;
+        }
+        self.telemetry_cv.notify_all();
+    }
+
+    /// Wake the lease monitor so it recalculates renewal/fence timers immediately.
+    fn notify_lease_updated(&self) {
+        {
+            let mut wake = self.lease_mu.lock().unwrap_or_else(|e| e.into_inner());
+            wake.updated = true;
+        }
+        self.lease_cv.notify_all();
+    }
+
+    /// Immediately self-fence the worker: mark `self_fenced = true`, stop/kill
+    /// all locally hosted wardens, drain pre-started idle wardens, revoke TLS
+    /// signing keys, and trigger GPU cleanup. Refuses all new spawns until a
+    /// fresh `join` establishes a higher `LeaseTerm`.
+    pub(crate) fn trigger_self_fence(&self, reason: &str) {
+        let live_controls: Vec<(JobId, Arc<SandboxControl>)> = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let already_fenced = state.self_fenced;
+            state.self_fenced = true;
+            state.pending_lease_renew = None;
+            let controls: Vec<(JobId, Arc<SandboxControl>)> = state
+                .sandboxes
+                .iter()
+                .map(|(&jid, entry)| (jid, Arc::clone(&entry.control)))
+                .collect();
+            if already_fenced && controls.is_empty() {
+                return;
+            }
+            controls
+        };
+
+        eprintln!(
+            "rvisor-worker: self-fencing ({reason}); stopping {} active sandbox(es)",
+            live_controls.len()
+        );
+        self.pool.drain_and_pause();
+        self.hooks.tls_signer.revoke_all();
+        for (job_id, control) in live_controls {
+            control.force_fence_kill();
+            let _ = self
+                .hooks
+                .gpu_cleanup
+                .on_job_cleanup(job_id, GpuCleanupReason::SelfFenced);
+        }
+        let _ = self.hooks.gpu_cleanup.on_worker_drain();
+        self.notify_lease_updated();
+    }
+
+    fn build_telemetry_snapshot(&self, now: Instant) -> rvisor_protocol::TelemetryBatch {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        build_telemetry_batch(&TelemetrySnapshotInput {
+            worker_id: state.worker_id,
+            lease_term: state.lease_term,
+            locality: state.locality,
+            total_cpu_millis: state.total_cpu_millis,
+            used_cpu_millis: state.used_cpu_millis,
+            total_memory_mib: state.total_memory_mib,
+            used_memory_mib: state.used_memory_mib,
+            active_jobs: state.sandboxes.len(),
+            pending_exits: state.exit_outbox.len(),
+            draining: state.draining || state.self_fenced,
+            drain_deadline: state.drain_deadline,
+            reclaim_notice_received: state.reclaim_notice_received,
+            reclaim_deadline: state.reclaim_deadline,
+            exposure_bytes: state.exposure.total_exposure_bytes(),
+            drain_rate_bps: state.exposure.drain_rate_bps(),
+            watermarks: &state.watermarks,
+            now,
+        })
     }
 
     pub(crate) fn mark_sandbox_running(
@@ -343,32 +472,42 @@ impl WorkerShared {
         code: i32,
         message: String,
     ) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let effective_deadline = if let Some(entry) = state.sandboxes.remove(&job_id) {
-            state.release(entry.record.limits);
-            entry.record.deadline_unix_ms
-        } else {
-            deadline_unix_ms
-        };
-        let now_ms = now_unix_ms();
-        if effective_deadline > now_ms {
-            state.request_index.insert(
-                (request_id, attempt),
-                RequestOutcome::Failed {
-                    job_id,
-                    epoch,
-                    code,
-                    message: truncate_utf8(message, MAX_COMPLETED_ERROR_MESSAGE_BYTES),
-                    deadline_unix_ms: effective_deadline,
-                },
-            );
-        } else {
-            state.request_index.remove(&(request_id, attempt));
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let effective_deadline = if let Some(entry) = state.sandboxes.remove(&job_id) {
+                state.release(entry.record.limits);
+                entry.record.deadline_unix_ms
+            } else {
+                deadline_unix_ms
+            };
+            state.exposure.unregister_job(job_id);
+            let now_ms = now_unix_ms();
+            if effective_deadline > now_ms {
+                state.request_index.insert(
+                    (request_id, attempt),
+                    RequestOutcome::Failed {
+                        job_id,
+                        epoch,
+                        code,
+                        message: truncate_utf8(message, MAX_COMPLETED_ERROR_MESSAGE_BYTES),
+                        deadline_unix_ms: effective_deadline,
+                    },
+                );
+            } else {
+                state.request_index.remove(&(request_id, attempt));
+            }
+            state.prune_expired_entries(now_ms);
+            if let Err(err) = self.persist_locked(&state) {
+                eprintln!(
+                    "rvisor-worker: failed to persist worker journal on startup failure: {err}"
+                );
+            }
         }
-        state.prune_expired_entries(now_ms);
-        if let Err(err) = self.persist_locked(&state) {
-            eprintln!("rvisor-worker: failed to persist worker journal on startup failure: {err}");
-        }
+        let _ = self.hooks.tls_signer.revoke_job_keys(job_id);
+        let _ = self
+            .hooks
+            .gpu_cleanup
+            .on_job_cleanup(job_id, GpuCleanupReason::StartupFailed);
     }
 
     pub(crate) fn rollback_reattached_in_memory(&self, job_id: JobId) {
@@ -379,6 +518,7 @@ impl WorkerShared {
                 .request_index
                 .remove(&(entry.record.request_id, entry.record.attempt));
         }
+        state.exposure.unregister_job(job_id);
     }
 
     pub(crate) fn record_sandbox_exit(
@@ -407,6 +547,7 @@ impl WorkerShared {
                         .remove(&(entry.record.request_id, entry.record.attempt));
                 }
             }
+            state.exposure.unregister_job(record.job_id);
             state.prune_expired_entries(now_ms);
             state.record_exited_sandbox(record.job_id, record.epoch);
             state
@@ -414,6 +555,17 @@ impl WorkerShared {
                 .insert((record.job_id, record.attempt, record.epoch), record);
             self.persist_locked(&state)
         };
+
+        let _ = self.hooks.tls_signer.revoke_job_keys(record.job_id);
+        let gpu_reason = if matches!(record.reason, ExitReason::Killed | ExitReason::Signaled) {
+            GpuCleanupReason::SandboxKilled
+        } else {
+            GpuCleanupReason::SandboxExited
+        };
+        let _ = self
+            .hooks
+            .gpu_cleanup
+            .on_job_cleanup(record.job_id, gpu_reason);
 
         match persisted {
             Ok(()) => {
@@ -477,10 +629,19 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         }
     }
 
+    let mut watermarks = WatermarkTracker::new();
+    let mut exposure = ExposureTracker::new(ExposureConfig::from_worker_flags(
+        config.reclaimable,
+        config.reclaim_notice_ms,
+        config.exposure_reserve_ms,
+        config.initial_drain_rate_bps,
+    ));
+
     let mut exit_outbox: HashMap<ExitOutboxKey, ExitRecord> = HashMap::new();
     let mut exited_sandboxes: HashMap<JobId, PlacementEpoch> = HashMap::new();
     let mut exited_sandbox_order: VecDeque<JobId> = VecDeque::new();
     for rec in loaded.exit_outbox {
+        watermarks.record_applied(rec.job_id);
         exit_outbox.insert((rec.job_id, rec.attempt, rec.epoch), rec);
         match exited_sandboxes.entry(rec.job_id) {
             Entry::Vacant(v) => {
@@ -497,6 +658,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
 
     let mut request_index: HashMap<(RequestId, Attempt), RequestOutcome> = HashMap::new();
     for c in loaded.completed_requests {
+        watermarks.record_applied(c.job_id);
         if c.deadline_unix_ms > now_ms {
             let outcome = match c.outcome {
                 CompletedOutcome::Exited => {
@@ -538,10 +700,18 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     let mut used_memory_mib: u32 = 0;
 
     for active in loaded.active_jobs {
-        match probe_and_reattach(&active) {
+        watermarks.record_applied(active.job_id);
+        match probe_and_reattach_with_version(&active, MIN_SUPPORTED_PROTOCOL_VERSION) {
             RecoveryOutcome::StillAlive(reattached) => {
                 used_cpu_millis = used_cpu_millis.saturating_add(active.limits.cpu_millis);
                 used_memory_mib = used_memory_mib.saturating_add(active.limits.memory_mib);
+                let initial_bytes = u64::from(active.limits.memory_mib).saturating_mul(1024 * 1024);
+                exposure.register_job(
+                    active.job_id,
+                    initial_bytes,
+                    PreemptionOutcome::Move,
+                    Instant::now(),
+                );
                 let endpoint = active.control_socket_path.to_string_lossy().into_owned();
                 request_index.insert(
                     (active.request_id, active.attempt),
@@ -685,12 +855,31 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         trace.total_us,
     );
 
+    // Align re-attached warden controls with the negotiated wire protocol version
+    // so v1 sessions never send v2 `RenewLease` frames.
+    for reattached in &reattached_wardens {
+        reattached
+            .control
+            .set_warden_protocol_version(negotiated_protocol_version);
+    }
+
+    let locality = WorkerLocality {
+        region_id: config.region_id,
+        az_id: config.az_id,
+        vpc_id: config.vpc_id,
+    };
+
+    let initially_expired = join_resp.lease_duration_ms <= join_resp.fence_margin_ms;
     let mut worker_state = WorkerState {
         worker_id: join_resp.worker_id,
         lease_term: join_resp.lease_term,
         lease_granted_at,
         lease_duration_ms: join_resp.lease_duration_ms,
         fence_margin_ms: join_resp.fence_margin_ms,
+        self_fenced: initially_expired,
+        pending_lease_renew: None,
+        last_renew_sent_at: None,
+        locality,
         total_cpu_millis: probe.total_cpu_millis,
         total_memory_mib: probe.total_memory_mib,
         used_cpu_millis,
@@ -698,6 +887,9 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         draining: false,
         shutdown: false,
         drain_deadline: None,
+        reclaim_notice_received: false,
+        reclaim_deadline: None,
+        rebalance_notice_received: false,
         highest_leader_term: loaded.highest_leader_term,
         tombstones,
         sandboxes: recovered_sandboxes,
@@ -705,6 +897,8 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         exited_sandboxes,
         exited_sandbox_order,
         exit_outbox,
+        watermarks,
+        exposure,
     };
     worker_state.trim_exited_sandboxes();
 
@@ -718,12 +912,48 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         }
     }
 
+    // Start the pre-started idle warden pool strictly OFF the join critical path.
+    let pool = if config.warden_pool_size > 0 && !initially_expired {
+        WardenPool::start(WardenPoolConfig {
+            target_size: config.warden_pool_size,
+            warden_bin: warden_bin.clone(),
+            blob_dir: config.blob_dir.clone(),
+            socket_dir: journal.dir().to_path_buf(),
+        })?
+    } else {
+        WardenPool::disabled()
+    };
+
+    let imds_config = match config.imds_endpoint.as_deref() {
+        Some(raw) => {
+            let ep =
+                ImdsEndpoint::parse(raw).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+            Some(ImdsConfig::new(
+                ep,
+                config.imds_poll_interval_ms,
+                config.reclaim_notice_ms,
+            ))
+        }
+        None => None,
+    };
+    let pass_interval = (config.reclaimable && config.pass_interval_ms > 0)
+        .then(|| Duration::from_millis(config.pass_interval_ms));
+
     let shared = Arc::new(WorkerShared {
         blob_dir: config.blob_dir,
         warden_bin,
         journal,
+        negotiated_protocol_version,
+        telemetry_interval_ms: join_resp.telemetry_interval_ms,
+        pool,
+        snapshot_backend: Arc::new(LocalSnapshotBackend),
+        hooks: WorkerHooks::default_for_gpu_count(probe.gpu_count),
         state: Mutex::new(worker_state),
         outbox_cv: Condvar::new(),
+        telemetry_mu: Mutex::new(TelemetryWake::default()),
+        telemetry_cv: Condvar::new(),
+        lease_mu: Mutex::new(LeaseWake::default()),
+        lease_cv: Condvar::new(),
         shutdown_mu: Mutex::new(false),
         shutdown_cv: Condvar::new(),
         shutdown: AtomicBool::new(false),
@@ -741,32 +971,78 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         spawn_reattached_supervisor(Arc::clone(&shared), reattached)?;
     }
 
+    let mut bg_threads: Vec<JoinHandle<()>> = Vec::with_capacity(6);
+
     // Spawn the exit outbox flusher (flushes recovered exits immediately and retries until ExitAck).
     let flusher_shared = Arc::clone(&shared);
     let flusher_writer = Arc::clone(&cp_writer);
-    let flusher_handle = thread::Builder::new()
-        .name("exit-outbox".into())
-        .spawn(move || run_exit_outbox_flusher(flusher_shared, flusher_writer))?;
+    bg_threads.push(
+        thread::Builder::new()
+            .name("exit-outbox".into())
+            .spawn(move || run_exit_outbox_flusher(flusher_shared, flusher_writer))?,
+    );
 
     // Spawn inbound `--listen` accept loop so direct control callers (e.g. terminate) also work.
     let listener_shared = Arc::clone(&shared);
-    let listener_handle = match thread::Builder::new()
+    match thread::Builder::new()
         .name("worker-listen".into())
         .spawn(move || run_inbound_listener(listener, listener_shared, negotiated_protocol_version))
     {
-        Ok(h) => h,
+        Ok(h) => bg_threads.push(h),
         Err(err) => {
-            {
-                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.shutdown = true;
-                shared.shutdown.store(true, Ordering::Release);
+            signal_shutdown(&shared, &cp_writer);
+            for h in bg_threads {
+                let _ = h.join();
             }
-            shared.outbox_cv.notify_all();
-            cp_writer.shutdown();
-            let _ = flusher_handle.join();
             return Err(err);
         }
-    };
+    }
+
+    // Spawn periodic v2 telemetry emitter ONLY when wire protocol >= 2 was negotiated.
+    if negotiated_protocol_version >= 2 {
+        let tel_shared = Arc::clone(&shared);
+        let tel_writer = Arc::clone(&cp_writer);
+        if let Ok(h) = thread::Builder::new()
+            .name("worker-telemetry".into())
+            .spawn(move || run_telemetry_loop(tel_shared, tel_writer))
+        {
+            bg_threads.push(h);
+        }
+    }
+
+    // Spawn monotonic lease renewal & self-fencing monitor.
+    {
+        let lease_shared = Arc::clone(&shared);
+        let lease_writer = Arc::clone(&cp_writer);
+        if let Ok(h) = thread::Builder::new()
+            .name("lease-monitor".into())
+            .spawn(move || run_lease_monitor(lease_shared, lease_writer))
+        {
+            bg_threads.push(h);
+        }
+    }
+
+    // Spawn optional IMDSv2 reclaim & rebalance notice poller.
+    if let Some(cfg) = imds_config {
+        let imds_shared = Arc::clone(&shared);
+        if let Ok(h) = thread::Builder::new()
+            .name("imds-poller".into())
+            .spawn(move || run_imds_poller(imds_shared, cfg))
+        {
+            bg_threads.push(h);
+        }
+    }
+
+    // Spawn optional background pass snapshot scheduler on reclaimable workers.
+    if let Some(interval) = pass_interval {
+        let pass_shared = Arc::clone(&shared);
+        if let Ok(h) = thread::Builder::new()
+            .name("pass-scheduler".into())
+            .spawn(move || run_pass_scheduler(pass_shared, interval))
+        {
+            bg_threads.push(h);
+        }
+    }
 
     // Main bidirectional control-plane read loop.
     let loop_result = run_connection_loop(
@@ -776,9 +1052,19 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         false,
     );
 
-    // Clean shutdown without killing live wardens (wardens survive worker process restart).
-    // Set `state.shutdown` and `shutdown_mu` while holding their mutexes so neither
-    // the flusher nor the inbound listener can miss the wakeup.
+    // Clean shutdown without killing live active wardens (active wardens survive
+    // worker process restart for re-attach), while cleanly reaping all idle
+    // pre-started wardens in `WardenPool` and joining every background thread.
+    signal_shutdown(&shared, &cp_writer);
+    shared.pool.shutdown();
+    for handle in bg_threads {
+        let _ = handle.join();
+    }
+
+    loop_result
+}
+
+fn signal_shutdown(shared: &WorkerShared, cp_writer: &FrameWriter) {
     {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.shutdown = true;
@@ -788,13 +1074,22 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         let mut flag = shared.shutdown_mu.lock().unwrap_or_else(|e| e.into_inner());
         *flag = true;
     }
+    {
+        let mut wake = shared
+            .telemetry_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        wake.shutdown = true;
+    }
+    {
+        let mut wake = shared.lease_mu.lock().unwrap_or_else(|e| e.into_inner());
+        wake.shutdown = true;
+    }
     shared.outbox_cv.notify_all();
     shared.shutdown_cv.notify_all();
+    shared.telemetry_cv.notify_all();
+    shared.lease_cv.notify_all();
     cp_writer.shutdown();
-    let _ = flusher_handle.join();
-    let _ = listener_handle.join();
-
-    loop_result
 }
 
 fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protocol_version: u16) {
@@ -961,6 +1256,22 @@ fn run_connection_loop(
             } => {
                 handle_exit_ack(&shared, job_id, attempt, epoch);
             }
+            WorkerMessage::LeaseRenewResponse(resp) => {
+                if shared.negotiated_protocol_version >= 2 {
+                    handle_lease_renew_response(&shared, hdr.correlation_id, resp);
+                }
+            }
+            WorkerMessage::SnapshotRequest(req) => {
+                if writer.protocol_version() >= 2
+                    && let Err(err) =
+                        handle_snapshot_request(&shared, &writer, hdr.correlation_id, req)
+                {
+                    eprintln!(
+                        "rvisor-worker: journal persistence error during SnapshotRequest: {err}"
+                    );
+                    return Err(err);
+                }
+            }
             _ => {
                 // Ignore unexpected message directions on an established session.
             }
@@ -977,7 +1288,8 @@ fn handle_spawn_batch(
     if batch.items.is_empty() {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if batch.lease_term == state.lease_term
+        if !state.self_fenced
+            && batch.lease_term == state.lease_term
             && !state.lease_expired(now)
             && batch.leader_term > state.highest_leader_term
         {
@@ -1025,9 +1337,9 @@ fn process_single_spawn_item(
     let admission = {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        // Check LeaseTerm & lease expiration FIRST; never mutate highest_leader_term
-        // when the LeaseTerm is stale or the lease has expired.
-        if lease_term != state.lease_term || state.lease_expired(now) {
+        // Check LeaseTerm, self-fence, & lease expiration FIRST; never mutate
+        // highest_leader_term or placement watermarks when fenced or stale.
+        if state.self_fenced || lease_term != state.lease_term || state.lease_expired(now) {
             ItemAdmission::Refuse(RefusalReason::StaleLeaseTerm)
         } else if leader_term < state.highest_leader_term {
             ItemAdmission::Refuse(RefusalReason::StaleLeaderTerm)
@@ -1147,6 +1459,8 @@ fn admit_fresh_item(
     let prev_leader_term = state.highest_leader_term;
     let leader_term_advanced = leader_term > prev_leader_term;
 
+    let initial_exposure_bytes = u64::from(item.limits.memory_mib).saturating_mul(1024 * 1024);
+
     // Enforce the exact same `<= now_ms` cutoff used by `prune_expired_entries`
     // and `handle_cancel_request`: once a request's deadline has passed, its
     // tombstone or completed-request record may have been evicted, so a delayed
@@ -1160,7 +1474,11 @@ fn admit_fresh_item(
         Some(RefusalReason::UnsupportedBuild)
     } else if state.sandboxes.contains_key(&item.job_id) {
         Some(RefusalReason::InvalidSpec)
-    } else if !state.can_fit(item.limits) {
+    } else if !state.can_fit(item.limits)
+        || !state
+            .exposure
+            .can_admit(initial_exposure_bytes, PreemptionOutcome::Move)
+    {
         Some(RefusalReason::NoCapacity)
     } else {
         None
@@ -1181,10 +1499,20 @@ fn admit_fresh_item(
         unreachable!("checked above");
     };
 
-    let (socket_path, exit_journal_path) =
-        shared.sandbox_paths(item.job_id, item.attempt, item.epoch);
-    let lease_deadline_ms = state.remaining_fenced_lease_ms(Instant::now());
-    let control = Arc::new(SandboxControl::new());
+    let prestarted = shared.pool.try_acquire();
+    let (socket_path, exit_journal_path) = if let Some(ref pre) = prestarted {
+        (
+            pre.socket_path().to_path_buf(),
+            pre.exit_journal_path().to_path_buf(),
+        )
+    } else {
+        shared.sandbox_paths(item.job_id, item.attempt, item.epoch)
+    };
+    let now = Instant::now();
+    let lease_deadline_ms = state.remaining_fenced_lease_ms(now);
+    let control = Arc::new(SandboxControl::new_with_version(
+        shared.negotiated_protocol_version,
+    ));
     let key = (item.request_id, item.attempt);
 
     let record = ActiveSandboxRecord {
@@ -1214,18 +1542,31 @@ fn admit_fresh_item(
 
     if let Err(err) = shared.persist_locked(state) {
         // Roll back all in-memory state and capacity; do not admit or launch a warden.
+        // Any acquired `prestarted` warden is cleanly killed/reaped on drop.
         state.highest_leader_term = prev_leader_term;
         state.sandboxes.remove(&item.job_id);
         state.request_index.remove(&key);
         state.release(item.limits);
+        drop(prestarted);
         return Err(err);
     }
+
+    // Placement is durably admitted and accounted locally: advance per-shard
+    // placement watermark and register initial exposure bytes.
+    state.watermarks.record_applied(item.job_id);
+    state.exposure.register_job(
+        item.job_id,
+        initial_exposure_bytes,
+        PreemptionOutcome::Move,
+        now,
+    );
 
     Ok(ItemAdmission::Launch(Box::new(FreshLaunchSpec {
         item,
         spec_blob,
         worker_id: state.worker_id,
         lease_deadline_ms,
+        warden_protocol_version: shared.negotiated_protocol_version,
         socket_path,
         exit_journal_path,
         warden_bin: shared.warden_bin.clone(),
@@ -1233,6 +1574,7 @@ fn admit_fresh_item(
         correlation_id,
         reply_writer: Arc::clone(writer),
         control,
+        prestarted,
     })))
 }
 
@@ -1249,7 +1591,8 @@ fn handle_cancel_request(
         let now_ms = now_unix_ms();
         state.prune_expired_entries(now_ms);
 
-        if req.lease_term != state.lease_term
+        if state.self_fenced
+            || req.lease_term != state.lease_term
             || state.lease_expired(now)
             || req.leader_term < state.highest_leader_term
         {
@@ -1333,7 +1676,8 @@ fn handle_terminate_request(
     let lookup = {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if req.lease_term != state.lease_term
+        if state.self_fenced
+            || req.lease_term != state.lease_term
             || state.lease_expired(now)
             || req.leader_term < state.highest_leader_term
         {
@@ -1419,9 +1763,560 @@ fn handle_drain_request(
 
     // Always send DrainResponse before waking the outbox flusher so synchronous
     // callers reading the immediate reply see DrainResponse first.
+    let accepted = resp.accepted;
     let _ = writer.send(&WorkerMessage::DrainResponse(resp), correlation_id);
+    if accepted {
+        shared.pool.drain_and_pause();
+        let _ = shared.hooks.gpu_cleanup.on_worker_drain();
+    }
     if should_flush {
         shared.outbox_cv.notify_all();
+    }
+}
+
+fn handle_lease_renew_response(
+    shared: &WorkerShared,
+    correlation_id: u64,
+    resp: LeaseRenewResponse,
+) {
+    if !resp.accepted {
+        shared.trigger_self_fence("lease renewal refused by control plane");
+        return;
+    }
+
+    enum RenewOutcome {
+        IgnoreStale,
+        SelfFence(&'static str),
+        Extend {
+            warden_lease_ms: u64,
+            controls: Vec<Arc<SandboxControl>>,
+        },
+    }
+
+    let outcome = {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.self_fenced {
+            // Once self-fenced, only a fresh `join` with a higher `LeaseTerm` may resume.
+            RenewOutcome::IgnoreStale
+        } else if resp.lease_term < state.lease_term {
+            RenewOutcome::IgnoreStale
+        } else if resp.lease_duration_ms <= resp.fence_margin_ms {
+            RenewOutcome::SelfFence("accepted lease renewal had zero fenced window")
+        } else {
+            let now = Instant::now();
+            let anchor = match state.pending_lease_renew.take() {
+                Some((corr, sent_at)) if corr == correlation_id => sent_at,
+                Some((_, sent_at)) => sent_at,
+                None => now,
+            };
+            state.lease_term = resp.lease_term;
+            state.lease_granted_at = anchor;
+            state.lease_duration_ms = resp.lease_duration_ms;
+            state.fence_margin_ms = resp.fence_margin_ms;
+            state.last_renew_sent_at = None;
+
+            let warden_lease_ms = state.remaining_fenced_lease_ms(now);
+            if warden_lease_ms == 0 {
+                RenewOutcome::SelfFence("lease renewal response arrived past monotonic fence")
+            } else {
+                let controls = state
+                    .sandboxes
+                    .values()
+                    .map(|e| Arc::clone(&e.control))
+                    .collect();
+                RenewOutcome::Extend {
+                    warden_lease_ms,
+                    controls,
+                }
+            }
+        }
+    };
+
+    match outcome {
+        RenewOutcome::IgnoreStale => {}
+        RenewOutcome::SelfFence(reason) => shared.trigger_self_fence(reason),
+        RenewOutcome::Extend {
+            warden_lease_ms,
+            controls,
+        } => {
+            shared.notify_lease_updated();
+            for control in controls {
+                let _ = control.send_renew_lease(warden_lease_ms);
+            }
+        }
+    }
+}
+
+fn handle_snapshot_request(
+    shared: &WorkerShared,
+    writer: &FrameWriter,
+    correlation_id: u64,
+    req: SnapshotRequest,
+) -> io::Result<()> {
+    enum Lookup {
+        Immediate(SnapshotStatus, String),
+        Execute {
+            worker_id: WorkerId,
+            dirty_bytes: u64,
+            control: Arc<SandboxControl>,
+        },
+    }
+
+    let lookup = {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if state.self_fenced
+            || req.lease_term != state.lease_term
+            || state.lease_expired(now)
+            || req.leader_term < state.highest_leader_term
+        {
+            Lookup::Immediate(
+                SnapshotStatus::StaleTerm,
+                "stale lease or leader term".into(),
+            )
+        } else {
+            if req.leader_term > state.highest_leader_term {
+                let prev = state.highest_leader_term;
+                state.highest_leader_term = req.leader_term;
+                if let Err(err) = shared.persist_locked(&state) {
+                    state.highest_leader_term = prev;
+                    return Err(err);
+                }
+            }
+
+            if let Some(entry) = state.sandboxes.get(&req.job_id) {
+                if entry.record.epoch != req.epoch {
+                    Lookup::Immediate(SnapshotStatus::StaleTerm, "stale placement epoch".into())
+                } else if !entry.control.is_alive() {
+                    Lookup::Immediate(
+                        SnapshotStatus::AlreadyExited,
+                        "sandbox is already exiting".into(),
+                    )
+                } else {
+                    let dirty_bytes = state.exposure.job_exposure_bytes(req.job_id);
+                    Lookup::Execute {
+                        worker_id: state.worker_id,
+                        dirty_bytes,
+                        control: Arc::clone(&entry.control),
+                    }
+                }
+            } else if let Some(&exited_epoch) = state.exited_sandboxes.get(&req.job_id) {
+                if exited_epoch == req.epoch {
+                    Lookup::Immediate(
+                        SnapshotStatus::AlreadyExited,
+                        "sandbox already exited".into(),
+                    )
+                } else {
+                    Lookup::Immediate(SnapshotStatus::StaleTerm, "stale placement epoch".into())
+                }
+            } else {
+                Lookup::Immediate(SnapshotStatus::NotFound, "sandbox not found".into())
+            }
+        }
+    };
+
+    let resp = match lookup {
+        Lookup::Immediate(status, message) => SnapshotResponse {
+            job_id: req.job_id,
+            epoch: req.epoch,
+            status,
+            manifest: BlobId::ZERO,
+            dirty_bytes: 0,
+            message,
+        },
+        Lookup::Execute {
+            worker_id,
+            dirty_bytes,
+            control,
+        } => {
+            if !control.is_alive() {
+                SnapshotResponse {
+                    job_id: req.job_id,
+                    epoch: req.epoch,
+                    status: SnapshotStatus::AlreadyExited,
+                    manifest: BlobId::ZERO,
+                    dirty_bytes: 0,
+                    message: "sandbox exited before snapshot started".into(),
+                }
+            } else {
+                match shared.snapshot_backend.execute_snapshot(SnapshotTask {
+                    worker_id,
+                    job_id: req.job_id,
+                    epoch: req.epoch,
+                    mode: req.mode,
+                    dirty_bytes,
+                    blob_dir: &shared.blob_dir,
+                }) {
+                    Ok(exec) => {
+                        {
+                            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.exposure.record_snapshot_committed(
+                                req.job_id,
+                                req.mode,
+                                exec.dirty_bytes,
+                                exec.elapsed,
+                                Instant::now(),
+                            );
+                        }
+                        if matches!(req.mode, SnapshotMode::Stop) {
+                            let _ = control.request_terminate(1_000);
+                        }
+                        SnapshotResponse {
+                            job_id: req.job_id,
+                            epoch: req.epoch,
+                            status: SnapshotStatus::Committed,
+                            manifest: exec.manifest,
+                            dirty_bytes: exec.dirty_bytes,
+                            message: exec.message,
+                        }
+                    }
+                    Err(err) => SnapshotResponse {
+                        job_id: req.job_id,
+                        epoch: req.epoch,
+                        status: SnapshotStatus::Failed,
+                        manifest: BlobId::ZERO,
+                        dirty_bytes: 0,
+                        message: err,
+                    },
+                }
+            }
+        }
+    };
+
+    let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
+    Ok(())
+}
+
+fn run_telemetry_loop(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
+    let interval = (shared.telemetry_interval_ms > 0)
+        .then(|| Duration::from_millis(u64::from(shared.telemetry_interval_ms)));
+
+    loop {
+        let should_send = {
+            let mut wake = shared
+                .telemetry_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if wake.shutdown {
+                return;
+            }
+            if wake.urgent {
+                wake.urgent = false;
+                true
+            } else {
+                let (mut guard, timed_out) = match interval {
+                    Some(dur) => {
+                        let (g, res) = shared
+                            .telemetry_cv
+                            .wait_timeout(wake, dur)
+                            .unwrap_or_else(|e| e.into_inner());
+                        (g, res.timed_out())
+                    }
+                    None => {
+                        let g = shared
+                            .telemetry_cv
+                            .wait(wake)
+                            .unwrap_or_else(|e| e.into_inner());
+                        (g, false)
+                    }
+                };
+                if guard.shutdown {
+                    return;
+                }
+                if guard.urgent {
+                    guard.urgent = false;
+                    true
+                } else {
+                    timed_out
+                }
+            }
+        };
+
+        if !should_send || shared.shutdown.load(Ordering::Acquire) {
+            continue;
+        }
+
+        let batch = shared.build_telemetry_snapshot(Instant::now());
+        let corr = shared.next_correlation_id();
+        if cp_writer
+            .send(&WorkerMessage::TelemetryBatch(batch), corr)
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn run_lease_monitor(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+
+        enum Action {
+            Wait(Duration),
+            WaitIndefinite,
+            SendRenew(u64, LeaseRenewRequest),
+            SelfFence(&'static str),
+        }
+
+        let action = {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown {
+                return;
+            }
+            if state.self_fenced {
+                Action::WaitIndefinite
+            } else {
+                let now = Instant::now();
+                let fenced_window_ms = state
+                    .lease_duration_ms
+                    .saturating_sub(state.fence_margin_ms);
+                if fenced_window_ms == 0 {
+                    // Already expired on arrival; mark fenced without emitting spurious renew.
+                    state.self_fenced = true;
+                    Action::WaitIndefinite
+                } else if state.lease_expired(now) {
+                    Action::SelfFence("monotonic lease fence expired")
+                } else {
+                    let fenced_window = Duration::from_millis(fenced_window_ms);
+                    let renew_offset = fenced_window / 2;
+                    let retry_step = (fenced_window / 4)
+                        .clamp(Duration::from_millis(25), Duration::from_secs(2));
+                    let fenced_deadline = state.lease_granted_at.checked_add(fenced_window);
+                    let renew_at = state.lease_granted_at.checked_add(renew_offset);
+
+                    let due_for_renew = shared.negotiated_protocol_version >= 2
+                        && renew_at.is_some_and(|t| now >= t)
+                        && state
+                            .last_renew_sent_at
+                            .is_none_or(|prev| now.saturating_duration_since(prev) >= retry_step);
+
+                    if due_for_renew {
+                        let corr = shared.next_correlation_id();
+                        state.pending_lease_renew = Some((corr, now));
+                        state.last_renew_sent_at = Some(now);
+                        let req = LeaseRenewRequest {
+                            worker_id: state.worker_id,
+                            current_lease_term: state.lease_term,
+                            draining: state.draining,
+                            drain_until_ms: remaining_ms(state.drain_deadline, now),
+                        };
+                        Action::SendRenew(corr, req)
+                    } else {
+                        let mut next_wait = Duration::from_secs(1);
+                        if let Some(dl) = fenced_deadline {
+                            next_wait = next_wait.min(dl.saturating_duration_since(now));
+                        }
+                        if shared.negotiated_protocol_version >= 2 {
+                            if let Some(prev) = state.last_renew_sent_at {
+                                let next_retry =
+                                    retry_step.saturating_sub(now.saturating_duration_since(prev));
+                                next_wait = next_wait.min(next_retry);
+                            } else if let Some(ra) = renew_at {
+                                next_wait = next_wait.min(ra.saturating_duration_since(now));
+                            }
+                        }
+                        Action::Wait(next_wait.max(Duration::from_millis(5)))
+                    }
+                }
+            }
+        };
+
+        match action {
+            Action::SelfFence(reason) => {
+                shared.trigger_self_fence(reason);
+            }
+            Action::SendRenew(corr, req) => {
+                let _ = cp_writer.send(&WorkerMessage::LeaseRenewRequest(req), corr);
+            }
+            Action::Wait(dur) => {
+                let mut wake = shared.lease_mu.lock().unwrap_or_else(|e| e.into_inner());
+                if wake.shutdown {
+                    return;
+                }
+                if wake.updated {
+                    wake.updated = false;
+                    continue;
+                }
+                let (mut guard, _) = shared
+                    .lease_cv
+                    .wait_timeout(wake, dur)
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.shutdown {
+                    return;
+                }
+                guard.updated = false;
+            }
+            Action::WaitIndefinite => {
+                let mut wake = shared.lease_mu.lock().unwrap_or_else(|e| e.into_inner());
+                if wake.shutdown {
+                    return;
+                }
+                if wake.updated {
+                    wake.updated = false;
+                    continue;
+                }
+                let (mut guard, _) = shared
+                    .lease_cv
+                    .wait_timeout(wake, Duration::from_millis(200))
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.shutdown {
+                    return;
+                }
+                guard.updated = false;
+            }
+        }
+    }
+}
+
+fn run_imds_poller(shared: Arc<WorkerShared>, cfg: ImdsConfig) {
+    let poll_interval = cfg.poll_interval;
+    let mut client = ImdsClient::new(cfg);
+
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+
+        if let Ok(outcome) = client.poll_once() {
+            if let Some(rebalance) = outcome.rebalance {
+                apply_imds_rebalance(&shared, &rebalance);
+            }
+            if let Some(reclaim) = outcome.reclaim {
+                apply_imds_reclaim(&shared, &reclaim);
+            }
+        }
+
+        let guard = shared.shutdown_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return;
+        }
+        let (guard, _) = shared
+            .shutdown_cv
+            .wait_timeout(guard, poll_interval)
+            .unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return;
+        }
+    }
+}
+
+fn apply_imds_rebalance(shared: &WorkerShared, _notice: &RebalanceNotice) {
+    let newly_triggered = {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !state.rebalance_notice_received;
+        state.rebalance_notice_received = true;
+        state.draining = true;
+        state.exposure.set_rebalance_tightened(true);
+        first
+    };
+    if newly_triggered {
+        // Cordon new spawns and tighten passes without killing running sandboxes.
+        shared.pool.drain_and_pause();
+        shared.request_immediate_telemetry();
+    }
+}
+
+fn apply_imds_reclaim(shared: &WorkerShared, notice: &ReclaimNotice) {
+    let newly_triggered = {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !state.reclaim_notice_received;
+        state.reclaim_notice_received = true;
+        state.draining = true;
+        state.exposure.set_rebalance_tightened(true);
+        if first {
+            let dl = Instant::now().checked_add(Duration::from_millis(notice.deadline_ms));
+            state.reclaim_deadline = dl;
+            state.drain_deadline = match (state.drain_deadline, dl) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        first
+    };
+    if newly_triggered {
+        shared.pool.drain_and_pause();
+        let _ = shared.hooks.gpu_cleanup.on_worker_drain();
+        // Flush pending exit records and push an immediate TelemetryBatch so the
+        // control plane / autoscaler sees the reclaim notice without waiting for
+        // the next periodic telemetry tick.
+        shared.outbox_cv.notify_all();
+        shared.request_immediate_telemetry();
+    }
+}
+
+fn run_pass_scheduler(shared: Arc<WorkerShared>, base_interval: Duration) {
+    loop {
+        let wait_dur = {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown {
+                return;
+            }
+            state.exposure.effective_pass_interval(base_interval)
+        };
+
+        {
+            let guard = shared.shutdown_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                return;
+            }
+            let (guard, _) = shared
+                .shutdown_cv
+                .wait_timeout(guard, wait_dur)
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                return;
+            }
+        }
+
+        let targets: Vec<(WorkerId, JobId, PlacementEpoch, u64, Arc<SandboxControl>)> = {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown || state.self_fenced {
+                continue;
+            }
+            state
+                .exposure
+                .jobs_needing_pass()
+                .into_iter()
+                .filter_map(|jid| {
+                    let entry = state.sandboxes.get(&jid)?;
+                    let dirty = state.exposure.job_exposure_bytes(jid);
+                    (dirty > 0 && entry.control.is_alive()).then(|| {
+                        (
+                            state.worker_id,
+                            jid,
+                            entry.record.epoch,
+                            dirty,
+                            Arc::clone(&entry.control),
+                        )
+                    })
+                })
+                .collect()
+        };
+
+        for (worker_id, job_id, epoch, dirty_bytes, control) in targets {
+            if shared.shutdown.load(Ordering::Acquire) || !control.is_alive() {
+                break;
+            }
+            if let Ok(exec) = shared.snapshot_backend.execute_snapshot(SnapshotTask {
+                worker_id,
+                job_id,
+                epoch,
+                mode: SnapshotMode::Pass,
+                dirty_bytes,
+                blob_dir: &shared.blob_dir,
+            }) {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.exposure.record_snapshot_committed(
+                    job_id,
+                    SnapshotMode::Pass,
+                    exec.dirty_bytes,
+                    exec.elapsed,
+                    Instant::now(),
+                );
+            }
+        }
     }
 }
 
@@ -1539,6 +2434,10 @@ mod tests {
             lease_granted_at: Instant::now(),
             lease_duration_ms,
             fence_margin_ms,
+            self_fenced: false,
+            pending_lease_renew: None,
+            last_renew_sent_at: None,
+            locality: WorkerLocality::default(),
             total_cpu_millis: 4000,
             total_memory_mib: 4096,
             used_cpu_millis: 0,
@@ -1546,6 +2445,9 @@ mod tests {
             draining: false,
             shutdown: false,
             drain_deadline: None,
+            reclaim_notice_received: false,
+            reclaim_deadline: None,
+            rebalance_notice_received: false,
             highest_leader_term: LeaderTerm(1),
             tombstones: HashMap::new(),
             sandboxes: HashMap::new(),
@@ -1553,6 +2455,8 @@ mod tests {
             exited_sandboxes: HashMap::new(),
             exited_sandbox_order: VecDeque::new(),
             exit_outbox: HashMap::new(),
+            watermarks: WatermarkTracker::new(),
+            exposure: ExposureTracker::new(ExposureConfig::from_worker_flags(false, 0, None, None)),
         }
     }
 
