@@ -61,6 +61,18 @@ pub enum LeaseMode {
     /// monotonic [`FencingToken`] and independent TTL. Conflicts with `Exclusive` and `Reentrant`.
     /// The same holder acquiring `Shared` again increments its `reentrant_depth` (up to
     /// `max_reentrant_depth`), keeps the same [`FencingToken`], and refreshes TTL.
+    ///
+    /// # O(1) Per-Resource Fencing History
+    /// Each resource retains O(1) fencing history (`last_token`, `last_holder`, and
+    /// `last_disposition`) rather than unbounded per-token history. Consequently:
+    /// - If a `Shared` lease with an older token (`token < last_token`, because another concurrent
+    ///   `Shared` holder acquired a newer token afterwards) expires or is released, subsequent
+    ///   `check`/`renew`/`release` calls for that non-active older token report
+    ///   [`LeaseCheckError::Taken`] referencing `last_token`.
+    /// - Only the holder of `last_token` (when no newer token has been granted since) receives
+    ///   [`LeaseCheckError::Expired`] upon expiry or [`LeaseCheckError::NotHeld`] after release.
+    /// - While an older `Shared` token is still actively held by holder `H`, calls by a different
+    ///   holder `H' != H` presenting `H`'s active token return [`LeaseCheckError::NotHeld`].
     Shared = 3,
 }
 
@@ -99,6 +111,15 @@ pub struct LeaseConfig {
     /// leader change.
     pub leader_grace_ms: u64,
     /// Maximum nesting depth allowed for `Reentrant` (and nested same-holder `Shared`) leases.
+    ///
+    /// - For [`LeaseMode::Reentrant`], `0` disables reentrant locks entirely (initial `acquire`
+    ///   fails with [`LeaseError::MaxReentrantDepthExceeded`] without creating resource state),
+    ///   and `1` permits single-level acquisition without nested re-entry.
+    /// - For [`LeaseMode::Shared`], distinct holders may always acquire at depth `1`; this limit
+    ///   caps same-holder nested re-entry (so values `0` or `1` forbid same-holder nesting beyond
+    ///   depth `1`).
+    /// - For [`LeaseMode::Exclusive`], this setting has no effect (depth is always `1` and
+    ///   re-entry always contends).
     pub max_reentrant_depth: u32,
 }
 
@@ -363,15 +384,22 @@ pub enum LeaseCommand {
         reason: u8,
         now_ms: u64,
     },
-    /// Report forward flush progress for a recalled lease, extending its silence deadline.
+    /// Report forward flush progress for a recalled lease held by `(holder, fencing_token)`,
+    /// extending its silence deadline.
     ReportRecallProgress {
         resource: String,
         holder: String,
+        fencing_token: FencingToken,
         bytes_remaining: u64,
         now_ms: u64,
     },
-    /// Announce a planned pause (e.g. live migration) excusing `holder` until `pause_until_ms`.
-    AnnouncePause { holder: String, pause_until_ms: u64 },
+    /// Announce a planned pause (e.g. live migration) at `now_ms` excusing `holder`'s currently
+    /// non-expired leases until `pause_until_ms`.
+    AnnouncePause {
+        holder: String,
+        pause_until_ms: u64,
+        now_ms: u64,
+    },
     /// Notify the state machine of a consensus leader change, extending active deadlines by `leader_grace_ms`.
     LeaderChange { new_term: LeaderTerm, now_ms: u64 },
     /// Reap all leases expired or timed out on recall at `now_ms`.

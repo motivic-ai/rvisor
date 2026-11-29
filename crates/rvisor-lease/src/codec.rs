@@ -308,22 +308,26 @@ pub fn encode_command(cmd: &LeaseCommand) -> Result<Vec<u8>, WireError> {
         LeaseCommand::ReportRecallProgress {
             resource,
             holder,
+            fencing_token,
             bytes_remaining,
             now_ms,
         } => {
             w.put_u8(CMD_REPORT_RECALL_PROGRESS);
             w.put_str("resource", resource)?;
             w.put_str("holder", holder)?;
+            w.put_u64(fencing_token.0);
             w.put_u64(*bytes_remaining);
             w.put_u64(*now_ms);
         }
         LeaseCommand::AnnouncePause {
             holder,
             pause_until_ms,
+            now_ms,
         } => {
             w.put_u8(CMD_ANNOUNCE_PAUSE);
             w.put_str("holder", holder)?;
             w.put_u64(*pause_until_ms);
+            w.put_u64(*now_ms);
         }
         LeaseCommand::LeaderChange { new_term, now_ms } => {
             w.put_u8(CMD_LEADER_CHANGE);
@@ -382,12 +386,14 @@ pub fn decode_command(bytes: &[u8]) -> Result<LeaseCommand, WireError> {
         CMD_REPORT_RECALL_PROGRESS => LeaseCommand::ReportRecallProgress {
             resource: r.get_string("resource")?,
             holder: r.get_string("holder")?,
+            fencing_token: FencingToken(r.get_u64()?),
             bytes_remaining: r.get_u64()?,
             now_ms: r.get_u64()?,
         },
         CMD_ANNOUNCE_PAUSE => LeaseCommand::AnnouncePause {
             holder: r.get_string("holder")?,
             pause_until_ms: r.get_u64()?,
+            now_ms: r.get_u64()?,
         },
         CMD_LEADER_CHANGE => LeaseCommand::LeaderChange {
             new_term: LeaderTerm(r.get_u64()?),
@@ -453,8 +459,9 @@ fn encode_active_lease(
 
 /// Encode a canonical, deterministic binary snapshot of `engine`.
 pub fn encode_snapshot(engine: &LeaseEngine) -> Result<Vec<u8>, WireError> {
-    let est_cap =
-        64 + engine.pauses.len().saturating_mul(24) + engine.resources.len().saturating_mul(96);
+    let est_cap = 64usize
+        .saturating_add(engine.pauses.len().saturating_mul(24))
+        .saturating_add(engine.resources.len().saturating_mul(96));
     let mut w = BinWriter::with_capacity(est_cap);
 
     w.put_bytes(&SNAPSHOT_MAGIC);
@@ -576,7 +583,13 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<LeaseEngine, WireError> {
         }
         let last_token = FencingToken(r.get_u64()?);
         let last_holder = r.get_string("last_holder")?;
-        if last_token != FencingToken::ZERO && last_holder.is_empty() {
+        if last_token == FencingToken::ZERO {
+            if !last_holder.is_empty() {
+                return Err(WireError::InvalidField(
+                    "zero last_token with non-empty last_holder",
+                ));
+            }
+        } else if last_holder.is_empty() {
             return Err(WireError::InvalidField(
                 "non-zero last_token with empty last_holder",
             ));
@@ -594,6 +607,11 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<LeaseEngine, WireError> {
                 });
             }
         };
+        if last_token == FencingToken::ZERO && last_disposition != LastDisposition::Released {
+            return Err(WireError::InvalidField(
+                "zero last_token must have Released disposition",
+            ));
+        }
 
         // Minimum bytes per active lease:
         // 4 (holder len) + 1 (holder) + 8 (token) + 1 (mode) + 8 (acq) + 8 (exp) + 4 (depth) + 1 (recall tag) = 35.
@@ -633,6 +651,11 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<LeaseEngine, WireError> {
             let reentrant_depth = r.get_u32()?;
             if reentrant_depth == 0 {
                 return Err(WireError::InvalidField("active lease reentrant_depth is 0"));
+            }
+            if mode == LeaseMode::Exclusive && reentrant_depth != 1 {
+                return Err(WireError::InvalidField(
+                    "exclusive active lease reentrant_depth must be 1",
+                ));
             }
             let recall = match r.get_u8()? {
                 0 => None,
@@ -708,6 +731,28 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<LeaseEngine, WireError> {
                 fencing_token,
             }));
             total_active_leases += 1;
+        }
+
+        match active.get_by_token(last_token) {
+            Some((active_holder, _)) => {
+                if active_holder != last_holder {
+                    return Err(WireError::InvalidField(
+                        "active lease for last_token does not match last_holder",
+                    ));
+                }
+                if last_disposition != LastDisposition::Active {
+                    return Err(WireError::InvalidField(
+                        "active last_token must have Active disposition",
+                    ));
+                }
+            }
+            None => {
+                if last_disposition == LastDisposition::Active {
+                    return Err(WireError::InvalidField(
+                        "Active disposition without active last_token",
+                    ));
+                }
+            }
         }
 
         if resource_index.insert(name.clone(), res_idx).is_some() {

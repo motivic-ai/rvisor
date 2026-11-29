@@ -560,7 +560,7 @@ fn bench_3_codec_wal_apply_and_snapshot_10k() {
         }
     }
     for j in 0..200 {
-        eng.announce_pause(&format!("sandbox-{j:05}"), 90_000);
+        eng.announce_pause(&format!("sandbox-{j:05}"), 90_000, 1_500);
     }
 
     let mut enc_us = Vec::with_capacity(rounds);

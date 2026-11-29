@@ -10,7 +10,7 @@ use std::collections::BinaryHeap;
 use rvisor_protocol::{LeaderTerm, WireError};
 
 use crate::codec;
-use crate::hash::FastMap;
+use crate::hash::{FastBuildHasher, FastMap, FastSet};
 use crate::types::{
     AcquireOutcome, FencingToken, LeaseCheckError, LeaseCheckOk, LeaseCommand, LeaseConfig,
     LeaseError, LeaseEvent, LeaseGrant, LeaseMode, MAX_KEY_LEN, RecallNotice, RecallState,
@@ -90,6 +90,19 @@ impl ActiveHolders {
             Self::Empty => None,
             Self::Single(h, lease) => (h == holder).then_some(lease),
             Self::Multi(m) => m.by_holder.get_mut(holder),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_by_token(&self, token: FencingToken) -> Option<(&str, &ActiveLease)> {
+        match self {
+            Self::Empty => None,
+            Self::Single(h, lease) => (lease.fencing_token == token).then_some((h.as_str(), lease)),
+            Self::Multi(m) => {
+                let h = m.by_token.get(&token)?;
+                let lease = m.by_holder.get(h)?;
+                Some((h.as_str(), lease))
+            }
         }
     }
 
@@ -241,6 +254,14 @@ pub(crate) struct ExpiryEntry {
 
 /// Deterministic lease, lock (`Lock` / `RLock` / `RWLock`), fencing token, recall, pause, and
 /// leader-grace state machine.
+///
+/// # Timestamp Saturation Boundary
+/// All deadline calculations (`now_ms + ttl_ms`, `now_ms + recall_silence_ms`,
+/// `now_ms + leader_grace_ms`) saturate at `u64::MAX`, and expiry checks use half-open intervals
+/// (`active` iff `now_ms < effective_deadline_ms`, `expired` iff `now_ms >= effective_deadline_ms`).
+/// Consequently, `u64::MAX` is the saturation ceiling at which every deadline—including saturated
+/// `u64::MAX` deadlines—is considered elapsed; callers should supply operational timestamps
+/// strictly below `u64::MAX`.
 #[derive(Clone, Debug)]
 pub struct LeaseEngine {
     pub(crate) config: LeaseConfig,
@@ -512,19 +533,22 @@ impl LeaseEngine {
             LeaseCommand::ReportRecallProgress {
                 resource,
                 holder,
+                fencing_token,
                 bytes_remaining,
                 now_ms,
             } => LeaseEvent::RecallProgress(self.report_recall_progress(
                 &resource,
                 &holder,
+                fencing_token,
                 bytes_remaining,
                 now_ms,
             )),
             LeaseCommand::AnnouncePause {
                 holder,
                 pause_until_ms,
+                now_ms,
             } => {
-                self.announce_pause(&holder, pause_until_ms);
+                self.announce_pause(&holder, pause_until_ms, now_ms);
                 LeaseEvent::PauseAnnounced
             }
             LeaseCommand::LeaderChange { new_term, now_ms } => {
@@ -593,6 +617,8 @@ impl LeaseEngine {
         let pauses = &self.pauses;
         let grace = self.leader_grace_until_ms;
         let resources = &mut self.resources;
+        let mut seen: FastSet<(usize, FencingToken)> =
+            FastSet::with_capacity_and_hasher(self.total_active_leases, FastBuildHasher::new());
         let mut kept = Vec::with_capacity(self.total_active_leases);
         for Reverse(entry) in self.expiry_heap.drain() {
             let Some(res) = resources.get_mut(entry.res_idx) else {
@@ -602,7 +628,7 @@ impl LeaseEngine {
             else {
                 continue;
             };
-            if entry.deadline_ms != lease.scheduled_deadline_ms {
+            if !seen.insert((entry.res_idx, entry.fencing_token)) {
                 continue;
             }
             let (evict_at, _) = lease_eviction_raw(lease, holder, pauses, grace);
@@ -613,6 +639,7 @@ impl LeaseEngine {
                 fencing_token: entry.fencing_token,
             }));
         }
+        debug_assert_eq!(kept.len(), self.total_active_leases);
         self.expiry_heap = BinaryHeap::from(kept);
     }
 
@@ -728,6 +755,9 @@ impl LeaseEngine {
         validate_key("resource", resource, LeaseError::EmptyResource)?;
         validate_key("holder", holder, LeaseError::EmptyHolder)?;
         let ttl = self.resolve_ttl_checked(ttl_ms)?;
+        if mode == LeaseMode::Reentrant && self.config.max_reentrant_depth == 0 {
+            return Err(LeaseError::MaxReentrantDepthExceeded { max: 0 });
+        }
 
         let res_idx = if let Some(&idx) = self.resource_index.get(resource) {
             self.lazy_expire_resource(idx, now_ms);
@@ -751,9 +781,6 @@ impl LeaseEngine {
         let active_mode = self.resources[res_idx].state.active.active_mode();
         match active_mode {
             None => {
-                if mode == LeaseMode::Reentrant && self.config.max_reentrant_depth == 0 {
-                    return Err(LeaseError::MaxReentrantDepthExceeded { max: 0 });
-                }
                 // Free resource: grant new monotonic fencing token.
                 let res = &mut self.resources[res_idx].state;
                 let token = res
@@ -862,9 +889,15 @@ impl LeaseEngine {
 
         let res = &mut self.resources[res_idx].state;
         let Some(lease) = res.active.get_mut(holder) else {
+            if res.active.get_by_token(fencing_token).is_some() {
+                return Err(LeaseCheckError::NotHeld);
+            }
             return Err(classify_not_active(res, holder, fencing_token));
         };
         if lease.fencing_token != fencing_token {
+            if res.active.get_by_token(fencing_token).is_some() {
+                return Err(LeaseCheckError::NotHeld);
+            }
             return Err(classify_not_active(res, holder, fencing_token));
         }
 
@@ -879,6 +912,7 @@ impl LeaseEngine {
         let grant = lease_grant_raw(lease, holder, pauses, grace);
         if need_schedule {
             self.schedule_deadline(res_idx, fencing_token, evict_at);
+            self.maybe_compact_heap();
         }
         Ok(grant)
     }
@@ -898,9 +932,15 @@ impl LeaseEngine {
 
         let res = &mut self.resources[res_idx].state;
         let Some(lease) = res.active.get_mut(holder) else {
+            if res.active.get_by_token(fencing_token).is_some() {
+                return Err(LeaseCheckError::NotHeld);
+            }
             return Err(classify_not_active(res, holder, fencing_token));
         };
         if lease.fencing_token != fencing_token {
+            if res.active.get_by_token(fencing_token).is_some() {
+                return Err(LeaseCheckError::NotHeld);
+            }
             return Err(classify_not_active(res, holder, fencing_token));
         }
 
@@ -965,6 +1005,19 @@ impl LeaseEngine {
                 expired_at_ms: evict_at,
                 last_token: fencing_token,
             });
+        }
+        // If `fencing_token` is actively (non-expired) held by a different holder, return NotHeld
+        // rather than falling through to Taken (important for concurrent `Shared` tokens).
+        if let Some((active_holder, lease)) = res.active.get_by_token(fencing_token) {
+            let (evict_at, _) = lease_eviction_raw(
+                lease,
+                active_holder,
+                &self.pauses,
+                self.leader_grace_until_ms,
+            );
+            if now_ms < evict_at {
+                return Err(LeaseCheckError::NotHeld);
+            }
         }
         Err(classify_not_active(res, holder, fencing_token))
     }
@@ -1063,54 +1116,29 @@ impl LeaseEngine {
             }
         }
 
-        for (token, deadline_ms) in to_schedule {
-            self.schedule_deadline(res_idx, token, deadline_ms);
+        if !to_schedule.is_empty() {
+            for (token, deadline_ms) in to_schedule {
+                self.schedule_deadline(res_idx, token, deadline_ms);
+            }
+            self.maybe_compact_heap();
         }
 
         notices
     }
 
-    /// Report recall flush progress for `(resource, holder)`.
+    /// Report recall flush progress for `(resource, holder, fencing_token)`.
     ///
     /// Extends the recall's silence deadline to `max(silence_deadline_ms, now_ms + recall_silence_ms)`
     /// and returns `true` only when:
-    /// 1. `holder` actively holds a non-expired lease on `resource` with a pending recall, and
-    /// 2. `bytes_remaining` demonstrates forward progress (first report, strictly smaller than the
-    ///    previous report, or `0`).
+    /// 1. `holder` actively holds a non-expired lease on `resource` with exact `fencing_token`
+    ///    and a pending recall, and
+    /// 2. `bytes_remaining` demonstrates strict forward progress (first report, or strictly
+    ///    smaller than the previous report).
     pub fn report_recall_progress(
         &mut self,
         resource: &str,
         holder: &str,
-        bytes_remaining: u64,
-        now_ms: u64,
-    ) -> bool {
-        self.report_recall_progress_inner(resource, holder, None, bytes_remaining, now_ms)
-    }
-
-    /// Same as [`Self::report_recall_progress`], additionally requiring that the active lease
-    /// matches `fencing_token`.
-    pub fn report_recall_progress_for_token(
-        &mut self,
-        resource: &str,
-        holder: &str,
         fencing_token: FencingToken,
-        bytes_remaining: u64,
-        now_ms: u64,
-    ) -> bool {
-        self.report_recall_progress_inner(
-            resource,
-            holder,
-            Some(fencing_token),
-            bytes_remaining,
-            now_ms,
-        )
-    }
-
-    fn report_recall_progress_inner(
-        &mut self,
-        resource: &str,
-        holder: &str,
-        expected_token: Option<FencingToken>,
         bytes_remaining: u64,
         now_ms: u64,
     ) -> bool {
@@ -1122,9 +1150,7 @@ impl LeaseEngine {
         let Some(lease) = self.resources[res_idx].state.active.get_mut(holder) else {
             return false;
         };
-        if let Some(tok) = expected_token
-            && lease.fencing_token != tok
-        {
+        if lease.fencing_token != fencing_token {
             return false;
         }
         let Some(recall) = &mut lease.recall else {
@@ -1132,7 +1158,7 @@ impl LeaseEngine {
         };
         let made_progress = recall
             .last_bytes_remaining
-            .is_none_or(|prev| bytes_remaining < prev || bytes_remaining == 0);
+            .is_none_or(|prev| bytes_remaining < prev);
         if !made_progress {
             return false;
         }
@@ -1142,16 +1168,92 @@ impl LeaseEngine {
         true
     }
 
-    /// Announce a planned pause (e.g., live sandbox migration) for `holder` until
-    /// `pause_until_ms`, extending all of `holder`'s effective lease and recall deadlines to at
-    /// least `pause_until_ms`.
-    pub fn announce_pause(&mut self, holder: &str, pause_until_ms: u64) {
+    /// Announce a planned pause (e.g., live sandbox migration) for `holder` at `now_ms` until
+    /// `pause_until_ms`, extending all of `holder`'s currently non-expired lease and recall
+    /// deadlines to at least `pause_until_ms`.
+    ///
+    /// Any leases of `holder` already expired at `now_ms` are eagerly reaped before the new pause
+    /// takes effect so that `announce_pause` can never resurrect an already-expired lease and
+    /// pre-/post-[`Self::tick`] checks remain identical.
+    pub fn announce_pause(&mut self, holder: &str, pause_until_ms: u64, now_ms: u64) {
         if holder.is_empty() || holder.len() > MAX_KEY_LEN {
             return;
         }
+
+        // Eagerly reap any leases of `holder` whose pre-pause effective deadline is `<= now_ms`.
+        // Every active lease maintains `scheduled_deadline_ms <= evict_at`, so any already-expired
+        // lease of `holder` sits at or below `now_ms` in `expiry_heap`. Other holders' expired
+        // leases are returned to `expiry_heap` untouched so `tick()` still reports them.
+        if now_ms >= self.leader_grace_until_ms {
+            let mut rescheduled = Vec::new();
+            let mut reaped = 0usize;
+
+            while let Some(&Reverse(top)) = self.expiry_heap.peek() {
+                if top.deadline_ms > now_ms {
+                    break;
+                }
+                self.expiry_heap.pop();
+
+                let Some(res_entry) = self.resources.get_mut(top.res_idx) else {
+                    continue;
+                };
+                let Some((active_holder, lease)) =
+                    res_entry.state.active.get_by_token_mut(top.fencing_token)
+                else {
+                    continue;
+                };
+                if top.deadline_ms != lease.scheduled_deadline_ms {
+                    continue;
+                }
+
+                let (evict_at, _) = lease_eviction_raw(
+                    lease,
+                    active_holder,
+                    &self.pauses,
+                    self.leader_grace_until_ms,
+                );
+                if evict_at <= now_ms {
+                    if active_holder == holder {
+                        let Some((_, removed_lease)) =
+                            res_entry.state.active.remove_token(top.fencing_token)
+                        else {
+                            continue;
+                        };
+                        if removed_lease.fencing_token == res_entry.state.last_token {
+                            res_entry.state.last_disposition = LastDisposition::Expired {
+                                expired_at_ms: evict_at,
+                            };
+                        }
+                        reaped += 1;
+                    } else {
+                        rescheduled.push(top);
+                    }
+                } else {
+                    lease.scheduled_deadline_ms = evict_at;
+                    rescheduled.push(ExpiryEntry {
+                        deadline_ms: evict_at,
+                        res_idx: top.res_idx,
+                        fencing_token: top.fencing_token,
+                    });
+                }
+            }
+
+            for entry in rescheduled {
+                self.expiry_heap.push(Reverse(entry));
+            }
+
+            if reaped > 0 {
+                self.total_active_leases = self.total_active_leases.saturating_sub(reaped);
+                self.maybe_compact_heap();
+            }
+        }
+
         if let Some(existing) = self.pauses.get_mut(holder) {
             *existing = (*existing).max(pause_until_ms);
-        } else {
+            if *existing <= now_ms {
+                self.pauses.remove(holder);
+            }
+        } else if pause_until_ms > now_ms {
             self.pauses.insert(holder.to_owned(), pause_until_ms);
         }
     }
@@ -1159,8 +1261,14 @@ impl LeaseEngine {
     /// Record a consensus leader change to `new_term` at `now_ms`, extending all active lease and
     /// recall deadlines by at least `now_ms + config.leader_grace_ms`, and returning the active
     /// leader-grace deadline (ms).
+    ///
+    /// Idempotent for duplicate or stale terms: if `new_term <= self.leader_term()`, returns the
+    /// existing `leader_grace_until_ms` unchanged without extending grace again.
     pub fn on_leader_change(&mut self, new_term: LeaderTerm, now_ms: u64) -> u64 {
-        self.leader_term = self.leader_term.max(new_term);
+        if new_term <= self.leader_term {
+            return self.leader_grace_until_ms;
+        }
+        self.leader_term = new_term;
         let grace_until = now_ms.saturating_add(self.config.leader_grace_ms);
         self.leader_grace_until_ms = self.leader_grace_until_ms.max(grace_until);
         self.leader_grace_until_ms
@@ -1317,5 +1425,138 @@ impl LeaseEngine {
     /// Restore a [`LeaseEngine`] from a binary snapshot produced by [`Self::encode_snapshot`].
     pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, WireError> {
         codec::decode_snapshot(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiry_heap_stays_bounded_under_shorten_extend_compact_repeat() {
+        let cfg = LeaseConfig {
+            default_ttl_ms: 100_000,
+            max_ttl_ms: 100_000,
+            recall_silence_ms: 5_000,
+            leader_grace_ms: 10_000,
+            max_reentrant_depth: 8,
+        };
+        let mut eng = LeaseEngine::new(cfg);
+
+        let AcquireOutcome::Granted(g) = eng
+            .acquire("hot", "A", LeaseMode::Exclusive, 100_000, 0)
+            .unwrap()
+        else {
+            panic!("expected grant");
+        };
+
+        // Part 1: Exact shorten -> extend -> compact -> repeat sequence.
+        // Without deduplication in `maybe_compact_heap()`, compacting while `expires_at_ms`
+        // equals a previously scheduled deadline (`100_000`) emitted duplicate entries on every
+        // compaction (doubling exponentially: 1 -> 2 -> 4 -> 8 -> ...).
+        for round in 0..15usize {
+            // Shorten from 100_000 to 50_000 (pushes `(50_000, hot, tok)` while `(100_000, hot, tok)` stays in heap).
+            eng.renew("hot", "A", g.fencing_token, 50_000, 0).unwrap();
+            // Extend back to 100_000 (`scheduled_deadline_ms` remains 50_000).
+            eng.renew("hot", "A", g.fencing_token, 100_000, 0).unwrap();
+
+            // Trigger compaction via transient acquire/release churn while `hot` is extended to 100_000.
+            let mut compacted = false;
+            for _ in 0..4_200usize {
+                let AcquireOutcome::Granted(tmp) = eng
+                    .acquire("tmp", "B", LeaseMode::Exclusive, 10_000, 0)
+                    .unwrap()
+                else {
+                    panic!("expected tmp grant");
+                };
+                let before = eng.expiry_heap.len();
+                eng.release("tmp", "B", tmp.fencing_token, 0).unwrap();
+                if eng.expiry_heap.len() < before {
+                    compacted = true;
+                    break;
+                }
+            }
+            assert!(compacted, "round {round}: expected compaction to trigger");
+            assert_eq!(
+                eng.expiry_heap.len(),
+                1,
+                "round {round}: compaction must emit exactly 1 entry per active lease (no duplicates)"
+            );
+            assert_eq!(eng.expiry_heap.len(), eng.total_active_leases);
+        }
+
+        // Part 2: Pure `renew()` shorten -> extend loop (no release/tick) must also stay bounded
+        // because `renew()` invokes `maybe_compact_heap()` after scheduling shorter deadlines.
+        let mut renew_compactions = 0usize;
+        for step in 1..=25_000u64 {
+            let prev_len = eng.expiry_heap.len();
+            eng.renew("hot", "A", g.fencing_token, 100_000 - step, 0)
+                .unwrap();
+            assert!(
+                eng.expiry_heap.len() <= 4096,
+                "step {step}: expiry_heap exceeded bound: {}",
+                eng.expiry_heap.len()
+            );
+            if eng.expiry_heap.len() < prev_len {
+                renew_compactions += 1;
+                assert_eq!(eng.expiry_heap.len(), eng.total_active_leases);
+            }
+            eng.renew("hot", "A", g.fencing_token, 100_000, 0).unwrap();
+        }
+        assert!(
+            renew_compactions >= 5,
+            "expected >= 5 renew-driven compactions, saw {renew_compactions}"
+        );
+
+        // Final check: lease still expires at exact 100_000 ms!
+        assert!(eng.tick(99_999).is_empty());
+        let revoked = eng.tick(100_000);
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0].fencing_token, g.fencing_token);
+        assert_eq!(eng.active_lease_count(), 0);
+    }
+
+    #[test]
+    fn expiry_heap_compacts_during_request_recall_burst() {
+        let cfg = LeaseConfig {
+            default_ttl_ms: 100_000,
+            max_ttl_ms: 100_000,
+            recall_silence_ms: 1_000,
+            leader_grace_ms: 10_000,
+            max_reentrant_depth: 8,
+        };
+        let mut eng = LeaseEngine::new(cfg);
+
+        // Create 5000 active leases (threshold = max(4096, 4 * 5000) = 20_000).
+        // First churn stale heap entries to sit just under threshold, then recall many leases.
+        let mut active_res = Vec::new();
+        for i in 0..50usize {
+            let name = format!("r-{i}");
+            eng.acquire(&name, "A", LeaseMode::Exclusive, 100_000, 0)
+                .unwrap();
+            active_res.push(name);
+        }
+        // Push stale entries via shorten-only renewals (not yet triggering compaction).
+        let tok0 = FencingToken(1);
+        for step in 1..=4_040u64 {
+            eng.renew("r-0", "A", tok0, 100_000 - step, 0).unwrap();
+        }
+        assert!(eng.expiry_heap.len() > 4_080);
+
+        // Recalling all 50 active resources pushes 50 shorter recall deadlines, crossing 4096 and
+        // triggering compaction directly from `request_recall_filtered()`.
+        for name in &active_res {
+            let notices = eng.request_recall(name, 1, 100);
+            assert_eq!(notices.len(), 1);
+            assert!(eng.expiry_heap.len() <= 4096);
+        }
+        // After compaction, heap must be small (around 50, certainly << 4096).
+        assert!(
+            eng.expiry_heap.len() <= active_res.len() * 2,
+            "expected compacted heap near active count, got {}",
+            eng.expiry_heap.len()
+        );
+        assert!(eng.tick(1_099).is_empty());
+        assert_eq!(eng.tick(1_100).len(), active_res.len());
     }
 }

@@ -18,12 +18,20 @@ pub enum VolumeResourceKey {
     Dir { volume_id: u64, dir_inode: u64 },
 }
 
+#[inline]
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 /// Thin adapter demonstrating how `rvisor-infra-volume` maps file leases (`Exclusive` /
 /// `SharedWrite`), directory leases (`Exclusive`), and [`JobId`] holders onto [`LeaseEngine`].
 ///
 /// Volume leases live until explicitly released or revoked on recall silence timeout, so the
 /// underlying [`LeaseConfig`] sets `default_ttl_ms = u64::MAX` and `max_ttl_ms = u64::MAX` while
-/// enforcing `recall_silence_ms`, `announce_pause`, and `leader_grace_ms`.
+/// enforcing `recall_silence_ms`, `announce_pause`, and `leader_grace_ms`. As with
+/// [`LeaseEngine`], operational timestamps must be `< u64::MAX` because deadlines saturate at
+/// `u64::MAX` and expire when `now_ms >= effective_deadline_ms`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VolumeLeaseAdapter {
     engine: LeaseEngine,
@@ -81,10 +89,17 @@ impl VolumeLeaseAdapter {
     }
 
     /// Parse a canonical [`JobId`] holder key back into a [`JobId`].
+    ///
+    /// Strictly requires canonical lowercase hexadecimal digits (rejects leading `+` and uppercase
+    /// `A`–`F`).
     pub fn parse_job_holder_key(holder: &str) -> Option<JobId> {
         let rest = holder.strip_prefix("job:")?;
         let (shard_hex, seq_hex) = rest.split_once(':')?;
-        if shard_hex.len() != 4 || seq_hex.len() != 16 {
+        if shard_hex.len() != 4
+            || seq_hex.len() != 16
+            || !is_lower_hex(shard_hex)
+            || !is_lower_hex(seq_hex)
+        {
             return None;
         }
         let shard = u16::from_str_radix(shard_hex, 16).ok()?;
@@ -93,15 +108,18 @@ impl VolumeLeaseAdapter {
     }
 
     /// Parse a canonical volume resource key back into [`VolumeResourceKey`].
+    ///
+    /// Strictly requires canonical lowercase hexadecimal digits (rejects leading `+` and uppercase
+    /// `A`–`F`).
     pub fn parse_resource_key(resource: &str) -> Option<VolumeResourceKey> {
         let rest = resource.strip_prefix("vol:")?;
         let (vol_hex, tail) = rest.split_once(':')?;
-        if vol_hex.len() != 16 {
+        if vol_hex.len() != 16 || !is_lower_hex(vol_hex) {
             return None;
         }
         let volume_id = u64::from_str_radix(vol_hex, 16).ok()?;
         let (kind, ino_hex) = tail.split_once(':')?;
-        if ino_hex.len() != 16 {
+        if ino_hex.len() != 16 || !is_lower_hex(ino_hex) {
             return None;
         }
         let inode = u64::from_str_radix(ino_hex, 16).ok()?;
@@ -257,13 +275,8 @@ impl VolumeLeaseAdapter {
     ) -> bool {
         let resource = Self::file_resource_key(volume_id, inode);
         let holder = Self::job_holder_key(job_id);
-        self.engine.report_recall_progress_for_token(
-            &resource,
-            &holder,
-            token,
-            bytes_remaining,
-            now_ms,
-        )
+        self.engine
+            .report_recall_progress(&resource, &holder, token, bytes_remaining, now_ms)
     }
 
     /// Report flush progress for a recalled directory lease held by `(job_id, token)`.
@@ -278,19 +291,14 @@ impl VolumeLeaseAdapter {
     ) -> bool {
         let resource = Self::dir_resource_key(volume_id, dir_inode);
         let holder = Self::job_holder_key(job_id);
-        self.engine.report_recall_progress_for_token(
-            &resource,
-            &holder,
-            token,
-            bytes_remaining,
-            now_ms,
-        )
+        self.engine
+            .report_recall_progress(&resource, &holder, token, bytes_remaining, now_ms)
     }
 
-    /// Announce a planned pause (live migration) for `job_id` until `pause_until_ms`.
-    pub fn announce_job_pause(&mut self, job_id: JobId, pause_until_ms: u64) {
+    /// Announce a planned pause (live migration) for `job_id` at `now_ms` until `pause_until_ms`.
+    pub fn announce_job_pause(&mut self, job_id: JobId, pause_until_ms: u64, now_ms: u64) {
         let holder = Self::job_holder_key(job_id);
-        self.engine.announce_pause(&holder, pause_until_ms);
+        self.engine.announce_pause(&holder, pause_until_ms, now_ms);
     }
 
     /// Extend active volume lease/recall deadlines on a consensus leader change.
