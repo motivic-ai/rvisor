@@ -2684,6 +2684,7 @@ impl DataService {
         // + commit_acquire, NEVER while parked waiting for contention to clear!
         let resp = loop {
             let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _commit_guard = lock.begin_commit_guard();
             match lock.preview_acquire(
                 holder_id,
                 mode,
@@ -2694,20 +2695,20 @@ impl DataService {
             ) {
                 Ok(plan) => {
                     // Locks ALWAYS commit durably through the WAL + regional quorum BEFORE
-                    // mutating in-memory grants or advancing `next_token`!
+                    // mutating in-memory grants or advancing `fencing_token`!
                     self.ensure_object_logged(&entry)?;
-                    let mut w = BinWriter::with_capacity(64 + holder_id.len());
+                    let mut w = BinWriter::with_capacity(48 + holder_id.len());
                     w.write_u8(WAL_CMD_LOCK_GRANT);
                     w.write_u64(object_id);
                     w.write_str(holder_id);
                     w.write_u8(plan.mode as u8);
-                    w.write_u64(plan.fencing_token);
-                    w.write_u64(plan.expires_at_ms);
-                    w.write_u32(plan.reentrant_depth);
+                    w.write_u64(plan.ttl_ms);
+                    w.write_u64(plan.now_ms);
                     self.commit_wal_bytes(w.as_slice())?;
-                    break lock.commit_acquire(holder_id, plan);
+                    break lock.commit_acquire(holder_id, plan)?;
                 }
                 Err(DataError::LockContended { .. }) if deadline.is_some() => {
+                    drop(_commit_guard);
                     drop(_gate);
                     lock.wait_until_retryable(
                         holder_id,
@@ -2752,8 +2753,9 @@ impl DataService {
             unreachable!();
         };
         let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
-        let remaining_depth =
-            lock.preview_release(holder_id, fencing_token, self.clock.now_ms())?;
+        let _commit_guard = lock.begin_commit_guard();
+        let now_ms = self.clock.now_ms();
+        let _ = lock.preview_release(holder_id, fencing_token, now_ms)?;
 
         self.ensure_object_logged(&entry)?;
         let mut w = BinWriter::with_capacity(48 + holder_id.len());
@@ -2761,9 +2763,9 @@ impl DataService {
         w.write_u64(object_id);
         w.write_str(holder_id);
         w.write_u64(fencing_token);
-        w.write_u32(remaining_depth);
+        w.write_u64(now_ms);
         self.commit_wal_bytes(w.as_slice())?;
-        lock.commit_release(holder_id, fencing_token, remaining_depth);
+        let remaining_depth = lock.commit_release(holder_id, fencing_token, now_ms)?;
 
         out.write_u32(remaining_depth);
         Ok(())
@@ -2793,6 +2795,7 @@ impl DataService {
             unreachable!();
         };
         let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _commit_guard = lock.begin_commit_guard();
         let plan = lock.preview_renew(holder_id, fencing_token, ttl_ms, self.clock.now_ms())?;
 
         self.ensure_object_logged(&entry)?;
@@ -2801,9 +2804,10 @@ impl DataService {
         w.write_u64(object_id);
         w.write_str(holder_id);
         w.write_u64(plan.fencing_token);
-        w.write_u64(plan.expires_at_ms);
+        w.write_u64(plan.ttl_ms);
+        w.write_u64(plan.now_ms);
         self.commit_wal_bytes(w.as_slice())?;
-        let resp = lock.commit_renew(holder_id, plan);
+        let resp = lock.commit_renew(holder_id, plan)?;
 
         out.write_u64(resp.fencing_token);
         out.write_u64(resp.expires_at_ms);
@@ -3542,49 +3546,43 @@ impl DataService {
             }
             WAL_CMD_LOCK_GRANT => {
                 let object_id = r.read_u64()?;
-                let holder_id = r.read_string()?;
+                let holder_id = r.read_str_slice()?;
                 let mode_raw = r.read_u8()?;
                 let mode = LockMode::from_u8(mode_raw).ok_or_else(|| {
                     DataError::InvalidFrame(format!("invalid WAL lock mode {mode_raw}"))
                 })?;
-                let fencing_token = r.read_u64()?;
-                let expires_at_ms = r.read_u64()?;
-                let reentrant_depth = r.read_u32()?;
+                let ttl_ms = r.read_u64()?;
+                let now_ms = r.read_u64()?;
                 r.finish()?;
                 if let Ok(entry) = self.lookup_lock_object(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                 {
-                    l.replay_grant(
-                        holder_id,
-                        mode,
-                        fencing_token,
-                        expires_at_ms,
-                        reentrant_depth,
-                    );
+                    let _ = l.replay_grant(holder_id, mode, ttl_ms, now_ms);
                 }
             }
             WAL_CMD_LOCK_RENEW => {
                 let object_id = r.read_u64()?;
                 let holder_id = r.read_str_slice()?;
                 let fencing_token = r.read_u64()?;
-                let expires_at_ms = r.read_u64()?;
+                let ttl_ms = r.read_u64()?;
+                let now_ms = r.read_u64()?;
                 r.finish()?;
                 if let Ok(entry) = self.lookup_lock_object(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                 {
-                    l.replay_renew(holder_id, fencing_token, expires_at_ms);
+                    let _ = l.replay_renew(holder_id, fencing_token, ttl_ms, now_ms);
                 }
             }
             WAL_CMD_LOCK_RELEASE => {
                 let object_id = r.read_u64()?;
                 let holder_id = r.read_str_slice()?;
                 let fencing_token = r.read_u64()?;
-                let remaining_depth = r.read_u32()?;
+                let now_ms = r.read_u64()?;
                 r.finish()?;
                 if let Ok(entry) = self.lookup_lock_object(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                 {
-                    l.replay_release(holder_id, fencing_token, remaining_depth);
+                    let _ = l.replay_release(holder_id, fencing_token, now_ms);
                 }
             }
             WAL_CMD_FUTURE_RESOLVE => {
