@@ -386,20 +386,44 @@ impl FileBacking for SnapshotExtentBacking {
             .ok_or(MmError::BackingIo)?;
 
         // Fast path: check BlobProfile warm preload cache (0 BlobStore reads!).
+        // Coalesce consecutive warm-cached pages up to `fetch_unit_pages` so warm
+        // hits enjoy the same multi-page batching as cold fetch-unit reads.
         if let Some(ref cache) = self.warm_cache
-            && let Some(page_slice) = cache.get(self.object_id, logical_page)
+            && let Some(first_slice) = cache.get(self.object_id, logical_page)
         {
+            let max_pages = self.fetch_unit_pages.max(1);
+            let mut warm_pages = Vec::with_capacity(max_pages as usize);
+            warm_pages.push(first_slice);
+            for delta in 1..max_pages {
+                if let Some(next_slice) = cache.get(self.object_id, logical_page + u64::from(delta))
+                {
+                    warm_pages.push(next_slice);
+                } else {
+                    break;
+                }
+            }
+            let count = warm_pages.len() as u32;
+            let slice = pool.alloc_extent(count)?;
+            for (idx, page_slice) in warm_pages.iter().enumerate() {
+                let src = page_slice.as_slice();
+                if !src.is_empty()
+                    && pool
+                        .copy_to_guest(slice.extent, (idx * PAGE_SIZE) as u64, src)
+                        .is_err()
+                {
+                    let _ = pool.release_range(slice);
+                    return Err(MmError::BackingIo);
+                }
+            }
             if let Some(ref rec) = self.recorder {
-                rec.record(self.object_id, logical_page, 1);
+                rec.record(self.object_id, logical_page, count);
             }
-            self.stats.warm_cache_hits.fetch_add(1, Ordering::Relaxed);
-            self.stats.pages_faulted.fetch_add(1, Ordering::Relaxed);
-            let slice = pool.alloc_extent(1)?;
-            let src = page_slice.as_slice();
-            if !src.is_empty() && pool.copy_to_guest(slice.extent, 0, src).is_err() {
-                let _ = pool.release_range(slice);
-                return Err(MmError::BackingIo);
-            }
+            self.stats
+                .warm_cache_hits
+                .fetch_add(count as u64, Ordering::Relaxed);
+            self.stats
+                .pages_faulted
+                .fetch_add(count as u64, Ordering::Relaxed);
             return Ok(Some(PageInExtent {
                 file_page_start: file_page,
                 slice,
