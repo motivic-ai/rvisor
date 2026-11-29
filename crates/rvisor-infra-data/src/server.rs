@@ -225,9 +225,9 @@ impl DataServer {
         self
     }
 
-    /// Run `hook` during shutdown once new requests are refused and every replicated mutation
-    /// already running has been answered: the point at which a Raft member can stop without
-    /// leaving a client with an unknown outcome.
+    /// Run `hook` during shutdown once new requests are refused, every connection has left its
+    /// request loop and the reaper has stopped: the point at which a Raft member can stop
+    /// without cutting off a proposal.
     pub fn on_writes_stopped(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
         self.on_writes_stopped = Some(Box::new(hook));
         self
@@ -255,6 +255,7 @@ impl DataServer {
             self.max_connections,
             self.shutdown_timeout,
             self.on_writes_stopped,
+            &reaper,
         );
         stop.store(true, Ordering::SeqCst);
         self.service.signal_shutdown();
@@ -351,6 +352,13 @@ struct ConnSlotGuard {
 }
 
 impl ConnSlotGuard {
+    fn enter(active: &Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self {
+            active: Arc::clone(active),
+        }
+    }
+
     fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
         let mut cur = active.load(Ordering::Acquire);
         loop {
@@ -382,9 +390,12 @@ fn run_accept_loop(
     max_connections: usize,
     shutdown_timeout: Option<Duration>,
     mut on_writes_stopped: Option<ShutdownHook>,
+    reaper: &JoinHandle<()>,
 ) -> Result<(), DataError> {
     static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
     let active_conns = Arc::new(AtomicUsize::new(0));
+    // Connections still in their request loop, where they may propose.
+    let executing = Arc::new(AtomicUsize::new(0));
     // Connections accepted before the drain began; the drain ends when the last one is done.
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let mut draining: Option<Option<Instant>> = None;
@@ -395,8 +406,12 @@ fn run_accept_loop(
             None if stop.load(Ordering::Relaxed) => {
                 let deadline = shutdown_timeout.and_then(|t| Instant::now().checked_add(t));
                 service.signal_shutdown();
-                service.wait_replicated_mutations(deadline);
                 if let Some(hook) = on_writes_stopped.take() {
+                    while (executing.load(Ordering::Acquire) != 0 || !reaper.is_finished())
+                        && deadline.is_none_or(|d| Instant::now() < d)
+                    {
+                        thread::sleep(Duration::from_millis(1));
+                    }
                     hook();
                 }
                 draining = Some(deadline);
@@ -423,11 +438,12 @@ fn run_accept_loop(
                     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
                     let svc = Arc::clone(&service);
                     let stop_conn = Arc::clone(&stop);
+                    let executing = (!late).then(|| ConnSlotGuard::enter(&executing));
                     if let Ok(h) = thread::Builder::new()
                         .name("rvisor-data-conn".into())
                         .spawn(move || {
                             let _slot = slot;
-                            handle_connection(conn_id, stream, svc, stop_conn);
+                            handle_connection(conn_id, stream, svc, stop_conn, executing);
                         })
                         && !late
                     {
@@ -636,6 +652,7 @@ fn handle_connection(
     stream: ConnStream,
     service: Arc<DataService>,
     stop: Arc<AtomicBool>,
+    executing: Option<ConnSlotGuard>,
 ) {
     let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(ACTIVE_WRITE_TIMEOUT));
@@ -900,6 +917,7 @@ fn handle_connection(
         }
     }
 
+    drop(executing);
     if stop.load(Ordering::Relaxed) {
         refuse_until_quiet(&mut reader, &mut writer, &mut err_writer);
     }

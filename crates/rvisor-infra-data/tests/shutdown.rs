@@ -575,6 +575,8 @@ fn single_node_sigterm_under_load(durability: &'static str) {
         idle.counter_add(ctr.object_id, 1, true),
         Err(DataError::Draining(_))
     ));
+    // Having taken the notice, the client sends nothing more on that connection.
+    assert!(matches!(idle.ping(2), Err(DataError::Draining(_))));
     let notice = read_frame_header(&mut half);
     assert_eq!(
         (notice.status, notice.stream_id, notice.opcode),

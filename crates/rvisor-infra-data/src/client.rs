@@ -52,6 +52,14 @@ impl ClientTransport {
             Self::Unix(s) => s.set_write_timeout(dur),
         }
     }
+
+    fn shutdown(&self) {
+        let _ = match self {
+            Self::Tcp(s) => s.shutdown(std::net::Shutdown::Both),
+            #[cfg(unix)]
+            Self::Unix(s) => s.shutdown(std::net::Shutdown::Both),
+        };
+    }
 }
 
 impl Read for ClientTransport {
@@ -89,6 +97,8 @@ pub struct DataClient {
     next_stream_id: u64,
     req_buf: BinWriter,
     resp_buf: Vec<u8>,
+    /// The server sent its shutdown notice; nothing more is sent on this connection.
+    drained: bool,
 }
 
 impl DataClient {
@@ -139,6 +149,7 @@ impl DataClient {
             next_stream_id: 1,
             req_buf: BinWriter::with_capacity(64 * 1024),
             resp_buf: Vec::with_capacity(64 * 1024),
+            drained: false,
         })
     }
 
@@ -165,6 +176,7 @@ impl DataClient {
         flags: u16,
         payload: &[u8],
     ) -> Result<u64, DataError> {
+        self.check_drained()?;
         let sid = self.alloc_stream_id();
         let hdr = FrameHeader::request(opcode, flags, sid, payload.len() as u32);
         write_frame(&mut self.writer, &hdr, payload)?;
@@ -184,12 +196,34 @@ impl DataClient {
         };
         let hdr = raw.validate(true)?;
         if hdr.status != StatusCode::Ok {
+            self.take_shutdown_notice(hdr.status, hdr.stream_id);
             return Err(decode_error_payload(hdr.status, &self.resp_buf));
         }
         Ok((hdr, self.resp_buf.clone()))
     }
 
+    /// A stream-0 `Draining` frame is the server's shutdown notice: the request it answers did
+    /// not run, and what follows on the connection is stale, so the connection is closed.
+    fn take_shutdown_notice(&mut self, status: StatusCode, stream_id: u64) -> bool {
+        let notice = status == StatusCode::Draining && stream_id == 0;
+        if notice {
+            self.drained = true;
+            self.writer.get_ref().shutdown();
+        }
+        notice
+    }
+
+    fn check_drained(&self) -> Result<(), DataError> {
+        if self.drained {
+            return Err(DataError::Draining(
+                "not sent: the server closed this connection for shutdown".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn call_unary(&mut self, opcode: Opcode, flags: u16) -> Result<(), DataError> {
+        self.check_drained()?;
         let sid = self.alloc_stream_id();
         let payload = self.req_buf.as_slice();
         let hdr = FrameHeader::request(opcode, flags, sid, payload.len() as u32);
@@ -202,8 +236,7 @@ impl DataClient {
             ));
         };
         let resp_hdr = raw.validate(true)?;
-        // A stream-0 `Draining` frame is the server's shutdown notice: this request did not run.
-        let shutdown_notice = resp_hdr.status == StatusCode::Draining && resp_hdr.stream_id == 0;
+        let shutdown_notice = self.take_shutdown_notice(resp_hdr.status, resp_hdr.stream_id);
         if resp_hdr.stream_id != sid && !shutdown_notice {
             return Err(DataError::InvalidFrame(format!(
                 "stream_id mismatch: expected {sid}, got {}",

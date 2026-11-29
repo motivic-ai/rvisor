@@ -3807,3 +3807,64 @@ fn zero_copy_inline_ring_wal_recovery_and_compaction() {
     assert_eq!(tail_after_reopen.len(), 1);
     assert_eq!(tail_after_reopen[0].index, compact_idx + 1);
 }
+
+/// `Draining` means the server is going away: a lock deleted under a waiting acquire answers
+/// `Cancelled` instead, and a buffered WAL refuses appends after its final flush rather than
+/// acknowledging a record nobody will flush.
+#[test]
+fn draining_is_only_shutdown_and_close_seals_the_buffered_wal() {
+    use rvisor_infra_data::lock::LockObject;
+    use std::sync::atomic::AtomicBool;
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let wait_on_closed = |shutdown: bool| {
+        let flag = Arc::new(AtomicBool::new(false));
+        let lock = Arc::new(LockObject::new(ObjectKind::Lock, 10_000));
+        lock.acquire(
+            "h1",
+            LockMode::Exclusive,
+            10_000,
+            0,
+            clock.as_ref(),
+            &flag,
+            None,
+        )
+        .unwrap();
+        let waiter = {
+            let (lock, clock, flag) = (Arc::clone(&lock), Arc::clone(&clock), Arc::clone(&flag));
+            thread::spawn(move || {
+                lock.acquire(
+                    "h2",
+                    LockMode::Exclusive,
+                    10_000,
+                    5_000,
+                    clock.as_ref(),
+                    &flag,
+                    None,
+                )
+            })
+        };
+        thread::sleep(Duration::from_millis(40));
+        flag.store(shutdown, Ordering::SeqCst);
+        lock.close_and_wake();
+        waiter.join().unwrap().unwrap_err().status_code()
+    };
+    assert_eq!(wait_on_closed(false), StatusCode::Cancelled);
+    assert_eq!(wait_on_closed(true), StatusCode::Draining);
+
+    let tmp = TempDirGuard::new("wal-close");
+    {
+        let log = LocalWalDataLog::open(tmp.path(), DurabilityMode::WalBuffered).unwrap();
+        log.append(b"kept").unwrap();
+        log.close().unwrap();
+        assert!(matches!(log.append(b"late"), Err(DataError::Draining(_))));
+    }
+    let reopened = LocalWalDataLog::open(tmp.path(), DurabilityMode::WalBuffered).unwrap();
+    let payloads: Vec<Vec<u8>> = reopened
+        .replay_from(1)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(payloads, vec![b"kept".to_vec()]);
+}

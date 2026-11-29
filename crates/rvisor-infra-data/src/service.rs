@@ -424,16 +424,6 @@ pub struct DataService {
     /// Fast-path hint indicating whether any object with `durable_default == true` exists.
     any_durable_default: AtomicBool,
     shutdown: AtomicBool,
-    /// Replicated mutations between dispatch and reply; shutdown stops Raft only at zero.
-    inflight_replicated: AtomicUsize,
-}
-
-struct InflightGuard<'a>(&'a AtomicUsize);
-
-impl Drop for InflightGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 impl DataService {
@@ -466,7 +456,6 @@ impl DataService {
             inflight_streams: Mutex::new(HashMap::with_hasher(FastBuildHasher::new())),
             any_durable_default: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
-            inflight_replicated: AtomicUsize::new(0),
         };
 
         // If opening on a Raft leader, attempt a linearizable ReadIndex barrier first so
@@ -742,19 +731,6 @@ impl DataService {
 
     pub fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::Relaxed)
-    }
-
-    /// After [`Self::signal_shutdown`], wait until every replicated mutation that was already
-    /// dispatched has been answered, so stopping Raft leaves none with an unknown outcome.
-    /// Returns `false` if `deadline` passes first.
-    pub fn wait_replicated_mutations(&self, deadline: Option<Instant>) -> bool {
-        while self.inflight_replicated.load(Ordering::SeqCst) != 0 {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                return false;
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        }
-        true
     }
 
     /// Persist `WAL_CMD_DELETE_OBJECT` if `entry` has been logged to the WAL (prevents reaped or
@@ -1181,15 +1157,6 @@ impl DataService {
     ) -> (Result<(), DataError>, Vec<u8>) {
         if !(self.log.is_replicated() && is_replicated_mutating_opcode(opcode)) {
             return self.dispatch_frame_inner(conn_id, opcode, flags, stream_id, req_payload, out);
-        }
-        self.inflight_replicated.fetch_add(1, Ordering::SeqCst);
-        let _inflight = InflightGuard(&self.inflight_replicated);
-        if self.shutdown.load(Ordering::SeqCst) {
-            out.clear();
-            return (
-                Err(DataError::Draining("server is shutting down".into())),
-                req_payload,
-            );
         }
         // A mutation answered without proposing (a CAS mismatch, a contended lock, an existing
         // object) was judged on local state, which a deposed leader may hold stale.

@@ -46,10 +46,10 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `14` `BoundViolated` (payload: `current_value: i64, min_val: opt_i64, max_val: opt_i64, msg: str`)
 - `15` `TxConflict` (payload: `msg: str`)
 - `16` `Timeout` (payload: `msg: str`)
-- `17` `Cancelled` (payload: `msg: str`)
+- `17` `Cancelled` (payload: `msg: str`); also a waiting `LockAcquire` whose lock was deleted, reaped or replaced meanwhile (not acquired)
 - `18` `NotLeader` (payload: `leader_addr: str, msg: str`); see section 6
 - `19` `InternalError` (payload: `msg: str`)
-- `20` `Draining` (payload: `msg: str`); the request was not applied, see section 8
+- `20` `Draining` (payload: `msg: str`); this server is shutting down and the request was not applied, see section 8
 
 ## 4. Shared Enums (`u8`)
 - `ObjectKind`: `1 = Ring`, `2 = Queue`, `3 = Dict`, `4 = Counter`, `5 = Lock`, `6 = RLock`, `7 = RWLock`, `8 = Future`
@@ -162,7 +162,7 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 ### Lock / RLock / RWLock (`0x05xx`)
 - `0x0501` `LockAcquire`:
   - Req: `object_id: u64, holder_id: str, mode: u8, ttl_ms: u64` (`0` = object default), `wait_ms: u32`
-  - Resp: `fencing_token: u64, expires_at_ms: u64, reentrant_depth: u32` (or `LockContended` / `Timeout`)
+  - Resp: `fencing_token: u64, expires_at_ms: u64, reentrant_depth: u32` (or `LockContended` / `Timeout`; `Cancelled` if the lock goes away during the wait)
 - `0x0502` `LockRelease`:
   - Req: `object_id: u64, holder_id: str, fencing_token: u64`
   - Resp: `remaining_depth: u32` (or `LockExpired` / `LockTaken` / `LockNotHeld`)
@@ -226,11 +226,14 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 
 ## 8. Shutdown
 
-SIGTERM or SIGINT to the `rvisor-infra-data` binary starts a drain bounded by `--shutdown-timeout-ms` (default 3000).
+SIGTERM or SIGINT to the `rvisor-infra-data` binary starts a drain bounded by `--shutdown-timeout-ms` (default 3000). The handlers are installed before the address is published (`--addr-file`, stdout), so a signal sent as soon as the address is known is a drain too.
 
-- From the signal on, a request that has not started executing is answered `Draining`. It was not applied, so a client may send it again to another member, non-idempotent requests included. A request already executing is completed and answered as usual.
+- `Draining` means one thing: this server is shutting down, and the request it answers was not applied. A client may send the request again to another member, non-idempotent requests included, and should leave this member's `NotLeader` hints alone for about a second. The only other source is a member whose Raft node or WAL committer has stopped on its own, which is as good as gone too. A `LockAcquire` whose lock goes away while it waits answers `Cancelled`, not `Draining`.
+- From the signal on, a request that has not started executing is answered `Draining`. A request already executing is completed and answered as usual.
 - Waits are woken: a parked `RingFetch`, `QueueGet` or `FutureAwait` answers as if its wait had run out (no items, not resolved), and a waiting `LockAcquire` answers `Draining`.
-- Once the last request a connection executes is answered, the server sends a frame with status `Draining`, opcode `Ping` and stream id `0`, unsolicited. A client that has a request outstanding on that connection takes it as the answer: that request did not run. Frames the client still sends are answered `Draining` on their own stream ids until it has been quiet for 50 ms (at most 1 s), then the connection is closed. The listener stays open during the drain, and a connection accepted then gets the stream-0 frame at once, so a late client is refused rather than reset.
-- In Raft mode (section 6) a member stops its Raft node once every replicated mutation already executing has been answered. A leader does not hand leadership over: the other members elect a successor after their election timeout, and until then they answer `NotLeader` naming the stopping leader, which answers `Draining`. A client that has been told `Draining` should leave that member's hints alone for about a second. Sessions are not tied to connections, so a member's restart does not close a session or delete its ephemeral objects; a client heartbeats them through another member.
-- The WAL is flushed and synced before the process exits, in every durability mode, so a write acknowledged in `buffered` mode is kept too. The exit status is `0` when every connection has closed in time.
-- When connections are still open at the timeout (a client that does not read, for example), the server flushes the WAL anyway and exits `1`; a request still executing then may be cut off with an unknown outcome. One second after the timeout, or on a second signal, the process exits `1` at once, without the final flush.
+- Once the last request a connection executes is answered, the server sends a frame with status `Draining`, opcode `Ping` and stream id `0`, unsolicited. A client that has a request outstanding on that connection takes it as the answer: that request did not run. The frames that follow on that connection are stale, so the client closes it (the Rust `DataClient` does, and refuses later calls on it with `Draining` without sending them). Frames the client still sends are answered `Draining` on their own stream ids until it has been quiet for 50 ms (at most 1 s), then the connection is closed. The listener stays open during the drain, and a connection accepted then gets the stream-0 frame at once.
+- A client can still see its connection reset, with unread data on the server side, in three cases: it is still sending when the 1 s refusal limit is reached; its connection was accepted during the drain and is still being refused when the process exits; or it had sent only part of a frame header when the connection noticed the stop. In each case the stream-0 frame was sent before the reset and nothing the client sent after it was applied.
+- In Raft mode (section 6) a member stops its Raft node once every connection has left its request loop (an idle connection notices the stop within 100 ms) and the session reaper has stopped, so no proposal is cut off by the stop. A leader does not hand leadership over: the other members elect a successor after their election timeout, and until then they answer `NotLeader` naming the stopping leader, which answers `Draining`. Sessions are not tied to connections, so a member's restart does not close a session or delete its ephemeral objects; a client heartbeats them through another member.
+- The WAL is flushed and synced before the process exits, in every durability mode, so a write acknowledged in `buffered` mode is kept too. A buffered write that reaches the WAL after that final flush has started is refused with `Draining`, never acknowledged; with `fdatasync` an acknowledgement already waits for the disk. The exit status is `0` when every connection has closed in time.
+- When connections are still open at the timeout (a client that does not read, for example), the server flushes the WAL anyway and exits `1`; a request still executing then may end with an unknown outcome. One second after the timeout, or on a second signal, the process exits `1` at once, without the final flush: `buffered` writes acknowledged since the last flush can then be lost.
+- A supervisor's grace between SIGTERM and SIGKILL must therefore exceed `--shutdown-timeout-ms` plus one second for the final flush to be certain.

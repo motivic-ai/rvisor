@@ -92,7 +92,8 @@ fn usage() -> &'static str {
      each connection gets a stream-0 Draining frame and is closed, and the WAL is flushed and\n\
      synced in every durability mode. If connections are still open after --shutdown-timeout-ms\n\
      the WAL is flushed anyway and the exit status is 1; one second later, or on a second\n\
-     signal, the process exits 1 at once.\n"
+     signal, the process exits 1 at once without the final flush. A supervisor's grace before\n\
+     SIGKILL must exceed --shutdown-timeout-ms plus that second for the flush to be certain.\n"
 }
 
 fn parse_raft_peer(spec: &str) -> Result<RaftPeer, String> {
@@ -391,6 +392,10 @@ fn run() -> Result<(), String> {
         print!("{}", usage());
         return Ok(());
     };
+    // Before anything is published: whoever learns the address may signal at once.
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    stop_on_signals(&stop, cli.shutdown_timeout + SHUTDOWN_HARD_SLACK)?;
     // A peer waiting on `@<path>` must never read the address of a previous run.
     let raft_addr_file = cli.raft.as_ref().and_then(|r| r.addr_file.as_ref());
     for path in cli.addr_file.iter().chain(raft_addr_file) {
@@ -486,16 +491,11 @@ fn run() -> Result<(), String> {
     println!("RVISOR_DATA_URL={bound}");
     let _ = io::stdout().flush();
 
-    // Until here a signal kills the process as before: nothing has been acknowledged yet.
-    let stop = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
-    stop_on_signals(&stop, cli.shutdown_timeout + SHUTDOWN_HARD_SLACK)?;
-
     let served = server.serve_until(stop);
     if let Some(raft_log) = &raft_log {
         raft_log.shutdown();
     }
-    let flushed = log.flush();
+    let flushed = log.close();
     served.map_err(|e| format!("shutdown was not clean: {e}"))?;
     flushed.map_err(|e| format!("failed to flush the WAL at shutdown: {e}"))
 }
