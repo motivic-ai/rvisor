@@ -27,7 +27,7 @@ use rvisor_infra_edge::tunnel::{TunnelFlags, TunnelHeader, encode_intra_region_f
 use rvisor_protocol::{JobId, PlacementEpoch};
 
 const KEY: [u8; 32] = [0x7A; 32];
-// Same sizes as `multihost_tunnel`: 1,352 B payload, 1,380 B inner packet, 1,488 B on the wire.
+// 1,352 B payload, 1,380 B inner packet, 1,488 B on the wire (BENCHMARKS.md section 11).
 const PAYLOAD: usize = 1352;
 
 #[derive(Clone, Copy)]
