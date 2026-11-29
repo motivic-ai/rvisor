@@ -721,6 +721,11 @@ impl Platform for Arm64MockPlatform {
 // ============================================================================
 
 /// Locate and read a built musl-static arm64 gate fixture (`spinloop` or `spinloop-raw-sigaction`).
+///
+/// Checks `RVISOR_FIXTURES_DIR` and `target/fixtures/aarch64-linux-musl/` first;
+/// if the fixture has not been prebuilt (for example under plain `cargo test --workspace`
+/// before `cargo xtask fixtures` runs), compiles it on demand with `rustc` into a
+/// fresh per-process temporary file and cleans up the temp file before returning.
 pub fn load_arm64_fixture(name: &str) -> Vec<u8> {
     if let Some(dir) = std::env::var_os("RVISOR_FIXTURES_DIR") {
         let p = PathBuf::from(dir).join(name);
@@ -729,21 +734,75 @@ pub fn load_arm64_fixture(name: &str) -> Vec<u8> {
                 .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", p.display()));
         }
     }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let fallback = manifest_dir
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
         .expect("workspace root")
+        .to_path_buf();
+    let fallback = workspace_root
         .join("target")
         .join("fixtures")
         .join("aarch64-linux-musl")
         .join(name);
-    fs::read(&fallback).unwrap_or_else(|e| {
-        panic!(
-            "failed to read arm64 fixture `{name}` from {}: {e} (run `cargo xtask fixtures`)",
+    if fallback.is_file() {
+        return fs::read(&fallback).unwrap_or_else(|e| {
+            panic!(
+                "failed to read arm64 fixture `{name}` from {}: {e}",
+                fallback.display()
+            )
+        });
+    }
+
+    let src_rel = match name {
+        "spinloop" => "fixtures/spinloop.rs",
+        "spinloop-raw-sigaction" => "fixtures/spinloop_raw_sigaction.rs",
+        other => panic!(
+            "unknown arm64 fixture `{other}` and {} does not exist (run `cargo xtask fixtures`)",
             fallback.display()
-        )
-    })
+        ),
+    };
+    let src = workspace_root.join(src_rel);
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_out = std::env::temp_dir().join(format!(
+        "rvisor-sys-fixture-{name}-{}-{seq}",
+        std::process::id()
+    ));
+
+    let status = std::process::Command::new("rustc")
+        .current_dir(&workspace_root)
+        .args([
+            "--edition=2024",
+            "--target",
+            "aarch64-unknown-linux-musl",
+            "-C",
+            "linker=rust-lld",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-O",
+            "-o",
+        ])
+        .arg(&tmp_out)
+        .arg(&src)
+        .status()
+        .unwrap_or_else(|e| {
+            panic!(
+                "failed to invoke rustc to build arm64 fixture `{name}` (run `cargo xtask fixtures`): {e}"
+            )
+        });
+    let bytes = if status.success() {
+        fs::read(&tmp_out)
+    } else {
+        let _ = fs::remove_file(&tmp_out);
+        panic!(
+            "arm64 fixture `{name}` missing at {} and on-demand rustc build exited with {status} (run `cargo xtask fixtures`)",
+            fallback.display()
+        );
+    };
+    let _ = fs::remove_file(&tmp_out);
+    bytes.unwrap_or_else(|e| panic!("failed to read compiled fixture `{name}`: {e}"))
 }
 
 /// Build a valid static `ET_EXEC` arm64 ELF64 binary containing `code` at `entry_vaddr`.
