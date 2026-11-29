@@ -1,7 +1,8 @@
-//! Platform backends (`ptrace`, `seccomp-trap`, future KVM) and Linux/portable
+//! Platform backends (`ptrace`, `seccomp-trap`, `kvm`) and Linux/portable
 //! [`rvisor_kernel_core::Host`] implementations.
 
 pub mod host;
+pub mod kvm;
 pub mod ptrace;
 pub mod systrap;
 pub mod vdso;
@@ -21,6 +22,8 @@ pub use host::LinuxHost;
 ))]
 pub use ptrace::PtracePlatform;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use kvm::KvmPlatform;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use systrap::SeccompTrapPlatform;
 
