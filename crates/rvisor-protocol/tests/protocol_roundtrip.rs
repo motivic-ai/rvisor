@@ -12,8 +12,8 @@ use rvisor_protocol::{
     SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
     WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
     WardenStartFromManifest, WardenStatus, WardenTerminate, WireError, WorkerMessage,
-    deterministic_cron_firing_id,
-    is_supported_record_version, is_supported_version, negotiate_protocol_version,
+    deterministic_cron_firing_id, is_supported_record_version, is_supported_version,
+    negotiate_protocol_version,
 };
 
 #[test]

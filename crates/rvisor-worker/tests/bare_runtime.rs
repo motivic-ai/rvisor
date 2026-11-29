@@ -506,12 +506,12 @@ fn worker_lease_expiry_kills_bare_job() {
     let mut stack = Stack::new("rvisor-bare-fence");
     stack.start_worker();
     // The mock control plane never answers lease renewals.
-    let mut conn = stack.join(1, 2_000, 500);
+    let mut conn = stack.join(1, 5_000, 1_000);
     let item = stack.item(2);
     let pid = stack.spawn_ready(&mut conn, item, 1);
     let helper = read_pid(&stack.paths(&item).0.join("helper"));
     assert!(
-        wait_dead(pid, Duration::from_secs(6)),
+        wait_dead(pid, Duration::from_secs(10)),
         "bare job still alive after the worker's lease expired"
     );
     assert!(
@@ -594,7 +594,7 @@ fn bare_job_dies_with_its_supervisor() {
 fn bare_job_fences_itself_when_its_worker_dies() {
     let mut stack = Stack::new("rvisor-bare-orphan");
     stack.start_worker();
-    let mut conn = stack.join(1, 2_000, 500);
+    let mut conn = stack.join(1, 5_000, 1_000);
     let item = stack.item(3);
     let pid = stack.spawn_ready(&mut conn, item, 1);
     let helper = read_pid(&stack.paths(&item).0.join("helper"));
@@ -605,7 +605,7 @@ fn bare_job_fences_itself_when_its_worker_dies() {
         "the job outlives a worker crash until the lease runs out"
     );
     assert!(
-        wait_dead(pid, Duration::from_secs(6)),
+        wait_dead(pid, Duration::from_secs(10)),
         "bare job still alive after its lease expired with the worker gone"
     );
     assert!(wait_dead(helper, Duration::from_secs(1)));

@@ -1836,9 +1836,11 @@ fn admit_fresh_item(
     let now = Instant::now();
     let lease_fence_deadline = state.fenced_lease_deadline();
     let lease_deadline_ms = state.remaining_fenced_lease_ms(now);
-    let control = Arc::new(SandboxControl::new_with_version(
-        shared.negotiated_protocol_version,
-    ));
+    // v3 changed no warden message, and a fresh warden has agreed to nothing yet.
+    let warden_protocol_version = shared
+        .negotiated_protocol_version
+        .min(DEFAULT_FRAME_VERSION);
+    let control = Arc::new(SandboxControl::new_with_version(warden_protocol_version));
     let key = (item.request_id, item.attempt);
 
     let record = ActiveSandboxRecord {
@@ -1895,7 +1897,7 @@ fn admit_fresh_item(
         worker_id: state.worker_id,
         lease_fence_deadline,
         lease_deadline_ms,
-        warden_protocol_version: shared.negotiated_protocol_version,
+        warden_protocol_version,
         socket_path,
         exit_journal_path,
         warden_bin: bare_bin.unwrap_or_else(|| shared.warden_bin.clone()),
