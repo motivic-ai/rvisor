@@ -228,6 +228,136 @@ rvisor plane cold: create returned 16.66 .. 20.29 | exit 36.20 .. 43.42
 rvisor plane pool=4: create returned 14.75 .. 20.05 | exit 33.39 .. 45.49
 ```
 
+## Real-workload rows (`cargo xtask bench workloads`, issue 353)
+
+`rvisor-bench workloads` runs the same command on the same root directory in three columns, one fresh
+sandbox per run, 10 measured runs per cell after one unmeasured warm-up (cold sandbox, warm page
+cache):
+
+- native: `unshare -Ur --root=<root> <argv>`
+- runsc: an OCI bundle with `root.path` = `<root>` (writable, pid/ipc/uts/mount namespaces, `/proc`
+  mounted), `runsc --rootless --ignore-cgroups --network=none --overlay2=root:memory run --bundle`;
+  writes go to memory and the directory is not touched
+- rvisor: `rvisor-warden --rootfs <root> --run <argv0> -- <argv1..>`
+
+Every column gets `TERM=xterm-256color HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`
+and nothing else. The roots are fresh copies made once per invocation:
+
+- Ubuntu root: `target/fixtures/<arch>-linux-gnu/ubuntu-rootfs` (`cargo xtask fixtures --ubuntu`,
+  `ubuntu-base` 24.04.5) copied with `cp -a`, plus the static busybox as `/usr/bin/busybox`.
+- busybox root: `/bin/busybox` (`cargo xtask fixtures`, Alpine `busybox-static` 1.37.0) with
+  symlinks `sh`, `true`, `mkdir`, `tar`, `rm`, `echo`, and empty `/tmp`, `/proc`, `/dev`.
+
+**`--rootfs` copies the host directory into the sandbox's memory at start**, so every rvisor cell
+on the Ubuntu root carries that copy until the image root replaces it. `busybox sh -c true` runs on
+both roots to show it: for rvisor the difference between the two rows is the copy of the Ubuntu tree
+(84 MiB on disk); native and runsc do not copy.
+
+**"First prompt"** (last row): `script -qec '<column command> /bin/bash' /dev/null` gives the
+command a pty. The time runs from spawning `script` until the pty output first ends in `# `, the
+end of Ubuntu's root prompt from `/root/.bashrc` (nothing is typed before it). It therefore includes
+bash reading `/etc/bash.bashrc` and `/root/.bashrc` and the two programs those start (`groups`,
+`dircolors -b`). The harness then types `exit` and requires exit status 0. The command and root are
+the ones the kernel lead's `rvisor-warden --tty --rootfs <ubuntu root> --run /bin/bash` uses; the
+rvisor cell stays empty until the warden has `--tty` on `main` (kernel PR #422).
+
+### Measurement
+
+- Commit `872d510` (branch `devex-workload-rows`, `main` `5daf4d5` merged), `rustc 1.100.0`,
+  release profile for `rvisor-bench` and `rvisor-warden`, both built from that checkout.
+  `runsc version release-20261123.2`, `--platform=systrap`.
+- Machine: x86-64, 16 cores / 32 threads, ~78 GiB RAM, Linux 6.18 under WSL2, ext4. Shared with
+  other agents' builds: the 1-minute load average was 69 to 145 during these runs (recorded per run
+  below), so every spread is wide.
+- Command, three times back to back:
+
+```sh
+cargo build --release -p rvisor-bench -p rvisor-warden
+target/release/rvisor-bench workloads --iters 10 \
+  --busybox target/fixtures/x86_64-linux-musl/busybox \
+  --ubuntu-rootfs target/fixtures/x86_64-linux-gnu/ubuntu-rootfs \
+  --warden-bin target/release/rvisor-warden
+```
+
+p50 per run, then the range across the three runs (ms):
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| `bash -lc true` (Ubuntu root) | 15.48 / 9.08 / 11.99 | 194.83 / 177.83 / 164.30 | empty: `ELF load error: dynamically linked ELF (PT_INTERP) passed to the static loader` |
+| `busybox sh -c true` (busybox root) | 2.67 / 4.56 / 3.63 | 197.03 / 151.58 / 104.64 | 29.66 / 29.50 / 28.09 |
+| `busybox sh -c true` (Ubuntu root) | 1.70 / 1.65 / 3.82 | 101.53 / 131.06 / 192.03 | 249.21 / 245.28 / 264.05 |
+| process churn, 200 x `/bin/true` | 81.09 / 519.42 / 500.50 | 1265.20 / 1239.16 / 1440.90 | 12335.28 / 14999.00 / 10554.19 |
+| file tree, 3000 files: create, `tar`, `rm` | 1004.74 / 1183.68 / 440.08 | 1786.80 / 2332.51 / 2665.28 | 3580.06 / 2153.47 / 3714.47 |
+| glibc `/usr/bin/true` (Ubuntu root) | 6.21 / 5.29 / 5.42 | 111.65 / 116.47 / 152.95 | empty: same `PT_INTERP` error |
+| `bash` to first prompt (pty) | 20.17 / 18.71 / 20.44 | 211.96 / 186.90 / 171.34 | empty: no `--tty` yet |
+
+What the spreads allow (on this busy host; each holds in all three runs):
+
+- busybox start-up (busybox root): rvisor 28.09–29.66 ms against runsc 104.64–197.03 ms.
+- The `--rootfs` copy of the Ubuntu tree costs rvisor 216–236 ms per start (Ubuntu-root row
+  minus busybox-root row, run by run). The rvisor number on the Ubuntu root is copy cost, not
+  start-up cost.
+- Process churn: rvisor 10.6–15.0 s against runsc 1.24–1.44 s for 200 fork+exec+wait, so about
+  53–75 ms per `/bin/true` under rvisor. That is where fork cost shows (platform-x86 reported about
+  10 ms per guest `fork` on systrap on issue 356). The split between fork, exec and wait is not
+  measured here.
+- File tree: the ranges overlap (rvisor 2.15–3.71 s, runsc 1.79–2.67 s), and the min–max inside
+  each rvisor cell spans 0.87–11.1 s. Nothing is decided from that row.
+- Native is a reference, not a contest: its spread (churn 81–519 ms) is the host load.
+
+Not run here: arm64 (no arm64 machine; the rows are not in CI); the rvisor cells of the two
+dynamic rows on kernel PR #430's branch; a quiet host.
+
+Raw output, all three runs (exit 0 each):
+
+```
+== run 1 20:52:47Z loadavg 69.17 90.41 105.53
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | loadavg start 69.17 90.41 105.53 end 141.45 126.86 116.98 | 10 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 15.48 ms (6.55-30.11) | 194.83 ms (138.95-378.94) | (exited with exit status: 1: rvisor-warden: ELF load error: dynamically linked ELF (PT_INTERP) passed to the static loader) |
+| busybox sh -c true | 2.67 ms (1.47-7.99) | 197.03 ms (94.98-637.56) | 29.66 ms (23.35-45.54) |
+| busybox sh -c true (Ubuntu root) | 1.70 ms (1.33-2.63) | 101.53 ms (75.79-124.82) | 249.21 ms (212.13-422.84) |
+| process churn (200 x /bin/true) | 81.09 ms (69.05-285.72) | 1265.20 ms (1164.49-1537.60) | 12335.28 ms (6449.85-28781.32) |
+| file tree (3000 files: create, tar, rm) | 1004.74 ms (546.42-1387.57) | 1786.80 ms (1190.14-2553.54) | 3580.06 ms (1067.36-8127.84) |
+| glibc /usr/bin/true (dynamic) | 6.21 ms (2.75-9.00) | 111.65 ms (89.71-237.43) | (exited with exit status: 1: rvisor-warden: ELF load error: dynamically linked ELF (PT_INTERP) passed to the static loader) |
+| bash to first prompt (pty) | 20.17 ms (10.08-21.69) | 211.96 ms (157.36-279.71) | (rvisor-warden has no --tty yet: the guest console is not a terminal) |
+exit 0
+== run 2 20:57:10Z loadavg 141.45 126.86 116.98
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | loadavg start 141.45 126.86 116.98 end 144.46 140.98 124.74 | 10 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 9.08 ms (4.18-13.88) | 177.83 ms (146.05-238.27) | (exited with exit status: 1: rvisor-warden: ELF load error: dynamically linked ELF (PT_INTERP) passed to the static loader) |
+| busybox sh -c true | 4.56 ms (2.23-7.25) | 151.58 ms (100.17-195.90) | 29.50 ms (20.24-46.25) |
+| busybox sh -c true (Ubuntu root) | 1.65 ms (1.25-5.21) | 131.06 ms (101.90-158.58) | 245.28 ms (236.09-297.97) |
+| process churn (200 x /bin/true) | 519.42 ms (352.23-724.71) | 1239.16 ms (1073.62-1561.71) | 14999.00 ms (3890.37-22325.85) |
+| file tree (3000 files: create, tar, rm) | 1183.68 ms (438.34-1827.31) | 2332.51 ms (1691.69-5444.28) | 2153.47 ms (868.26-7126.76) |
+| glibc /usr/bin/true (dynamic) | 5.29 ms (2.61-10.44) | 116.47 ms (84.93-165.73) | (exited with exit status: 1: rvisor-warden: ELF load error: dynamically linked ELF (PT_INTERP) passed to the static loader) |
+| bash to first prompt (pty) | 18.71 ms (11.73-32.91) | 186.90 ms (150.98-230.13) | (rvisor-warden has no --tty yet: the guest console is not a terminal) |
+exit 0
+== run 3 21:01:16Z loadavg 144.46 140.98 124.74
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | loadavg start 144.46 140.98 124.74 end 125.28 145.20 131.11 | 10 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 11.99 ms (7.42-29.44) | 164.30 ms (125.48-186.26) | (exited with exit status: 1: rvisor-warden: ELF load error: dynamically linked ELF (PT_INTERP) passed to the static loader) |
+| busybox sh -c true | 3.63 ms (1.93-16.27) | 104.64 ms (86.68-119.64) | 28.09 ms (18.31-44.58) |
+| busybox sh -c true (Ubuntu root) | 3.82 ms (2.08-5.73) | 192.03 ms (108.64-233.86) | 264.05 ms (206.38-320.95) |
+| process churn (200 x /bin/true) | 500.50 ms (371.29-620.20) | 1440.90 ms (1251.19-2695.39) | 10554.19 ms (7467.80-15575.37) |
+| file tree (3000 files: create, tar, rm) | 440.08 ms (355.93-916.24) | 2665.28 ms (1842.07-3776.46) | 3714.47 ms (2163.94-11061.86) |
+| glibc /usr/bin/true (dynamic) | 5.42 ms (2.24-11.55) | 152.95 ms (79.96-243.06) | (exited with exit status: 1: rvisor-warden: ELF load error: dynamically linked ELF (PT_INTERP) passed to the static loader) |
+| bash to first prompt (pty) | 20.44 ms (12.24-26.55) | 171.34 ms (150.08-773.79) | (rvisor-warden has no --tty yet: the guest console is not a terminal) |
+exit 0
+```
+
 ## Summary Tables
 
 ### 0. First x86-64 `rvisor` Column, One Column per Warden Platform (`f5133cf`, 3 Back-to-Back Runs)
