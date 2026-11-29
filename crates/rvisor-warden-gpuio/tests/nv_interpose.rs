@@ -1,0 +1,373 @@
+#![cfg(target_os = "linux")]
+
+//! Keeps the `nv_interpose` example alive without a GPU: this test binary runs itself under
+//! `LD_PRELOAD` against a stand-in device root (regular files and a FIFO where the device
+//! nodes would be) with a real `rvisor-warden-gpuio` broker. A stand-in node answers every
+//! ioctl with `ENOTTY`, which only the broker's descriptor can produce: the placeholder in
+//! the process is `O_PATH` (`EBADF`) and a call the proxy refuses is `EINVAL`.
+
+use std::ffi::{CString, c_int, c_void};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use rvisor_warden_gpu::abi::constants as c;
+use rvisor_warden_gpu::abi::{DriverAbi, DriverVersion, IoctlKind};
+
+const VICTIM_ENV: &str = "NV_INTERPOSE_VICTIM_ROOT";
+const PAGE: usize = 4096;
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rvisor-nv-interpose-test-{}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn file(&self, rel: &str, bytes: &[u8]) -> &Self {
+        let path = self.0.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+        self
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Waits for `child` with a deadline and returns its exit status and standard output.
+fn collect(child: &mut Reaped, what: &str) -> (ExitStatus, String) {
+    let mut stdout = child.0.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = stdout.read_to_string(&mut out);
+        out
+    });
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "{what} timed out");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    (status, reader.join().unwrap())
+}
+
+fn run(mut cmd: Command, what: &str) -> (ExitStatus, String) {
+    let mut child = Reaped(cmd.spawn().unwrap_or_else(|e| panic!("spawn {what}: {e}")));
+    collect(&mut child, what)
+}
+
+fn page() -> Vec<u8> {
+    (0..PAGE).map(|i| (i % 251) as u8).collect()
+}
+
+/// A one-GPU host on driver 580.95.05, which has no ABI profile of its own.
+fn stand_in_root() -> Fixture {
+    let fx = Fixture::new();
+    let nv = "proc/driver/nvidia";
+    fx.file(
+        "proc/devices",
+        b"Character devices:\n195 nvidia\n195 nvidiactl\n236 nvidia-uvm\n",
+    )
+    .file(
+        &format!("{nv}/version"),
+        b"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.95.05  Release Build\n",
+    )
+    .file(
+        &format!("{nv}/gpus/0000:01:00.0/information"),
+        b"Model: \t\t Stand-in\nGPU UUID: \t GPU-5c7b3e7a-0e9f-4c2d-8b51-3f0d6a1c2e94\n\
+              Bus Location: \t 0000:01:00.0\nDevice Minor: \t 0\nGPU Excluded:\t No\n",
+    )
+    .file("dev/nvidiactl", &page())
+    .file("dev/nvidia-uvm", &page())
+    .file("dev/nvidia-modeset", b"");
+    let fifo = CString::new(fx.0.join("dev/nvidia0").to_str().unwrap()).unwrap();
+    // SAFETY: `fifo` is a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    // A second name for the FIFO that the interposer does not take for a device.
+    fs::hard_link(fx.0.join("dev/nvidia0"), fx.0.join("poke")).unwrap();
+    fx
+}
+
+fn errno() -> c_int {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+fn open(root: &Path, node: &str) -> c_int {
+    let path = CString::new(root.join("dev").join(node).to_str().unwrap()).unwrap();
+    // SAFETY: `path` is a NUL-terminated path.
+    unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) }
+}
+
+/// The errno of one ioctl, 0 if it succeeded.
+fn ioctl(fd: c_int, request: u64, arg: *mut c_void) -> c_int {
+    // SAFETY: the device under test validates `arg`; the stand-ins never touch it.
+    match unsafe { libc::ioctl(fd, request as libc::Ioctl, arg) } {
+        -1 => errno(),
+        _ => 0,
+    }
+}
+
+fn frontend(nr: u32, size: u32) -> u64 {
+    (3 << 30) | (u64::from(size) << 16) | (u64::from(c::NV_IOCTL_MAGIC) << 8) | u64::from(nr)
+}
+
+fn victim(root: &Path) {
+    let abi = DriverAbi::for_version(DriverVersion::parse("580.196.11").unwrap(), true).unwrap();
+    let Some(IoctlKind::Simple { size }) = abi
+        .frontend_ioctl(c::NV_ESC_CHECK_VERSION_STR)
+        .map(|s| s.kind)
+    else {
+        panic!("NV_ESC_CHECK_VERSION_STR is not a flat ioctl in the R580 profile");
+    };
+    let version = frontend(c::NV_ESC_CHECK_VERSION_STR, size);
+    let mut block = vec![0u8; size as usize];
+    let arg = block.as_mut_ptr().cast::<c_void>();
+
+    let ctl = open(root, "nvidiactl");
+    assert!(ctl >= 0, "open nvidiactl: errno {}", errno());
+    // SAFETY: plain descriptor queries.
+    unsafe {
+        assert_eq!(libc::fcntl(ctl, libc::F_GETFL), libc::O_RDWR);
+        assert_eq!(
+            libc::fcntl(ctl, libc::F_SETFL, libc::O_RDWR | libc::O_NONBLOCK),
+            0
+        );
+        assert_eq!(
+            libc::fcntl(ctl, libc::F_GETFL),
+            libc::O_RDWR | libc::O_NONBLOCK
+        );
+    }
+
+    assert_eq!(
+        ioctl(ctl, version, arg),
+        libc::ENOTTY,
+        "issued by the broker"
+    );
+    assert_eq!(
+        ioctl(ctl, frontend(0xEE, 16), arg),
+        libc::EINVAL,
+        "refused by the proxy"
+    );
+    assert_eq!(
+        ioctl(ctl, version, PAGE as *mut c_void),
+        libc::EFAULT,
+        "bad pointer"
+    );
+    // SAFETY: a raw system call with the arguments of the ioctl above.
+    let raw = unsafe { libc::syscall(libc::SYS_ioctl, ctl, version, arg) };
+    assert_eq!(
+        (raw, errno()),
+        (-1, libc::EBADF),
+        "a raw system call meets the placeholder"
+    );
+
+    // SAFETY: maps one page of the stand-in file read-only at an address the kernel picks.
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            PAGE,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            ctl,
+            0,
+        )
+    };
+    assert_ne!(
+        map,
+        libc::MAP_FAILED,
+        "mmap of the broker's descriptor: errno {}",
+        errno()
+    );
+    // SAFETY: `map` is a readable mapping of `PAGE` bytes.
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(map.cast::<u8>(), PAGE) },
+        page()
+    );
+
+    // SAFETY: plain descriptor calls on descriptors this function owns.
+    unsafe {
+        let twin = libc::dup(ctl);
+        assert!(twin >= 0);
+        assert_eq!(libc::close(ctl), 0);
+        assert_eq!(
+            ioctl(twin, version, arg),
+            libc::ENOTTY,
+            "the duplicate keeps the open"
+        );
+        assert_eq!(libc::close(twin), 0);
+        assert_eq!(ioctl(twin, version, arg), libc::EBADF);
+    }
+
+    assert_eq!(
+        (open(root, "nvidia1"), errno()),
+        (-1, libc::ENOENT),
+        "unassigned GPU"
+    );
+    assert_eq!((open(root, "nvidia-modeset"), errno()), (-1, libc::ENOENT));
+
+    let uvm = open(root, "nvidia-uvm");
+    assert!(uvm >= 0, "open nvidia-uvm: errno {}", errno());
+    let mut params = [0u8; 64];
+    let pageable = u64::from(c::UVM_PAGEABLE_MEM_ACCESS);
+    assert_eq!(
+        ioctl(uvm, pageable, params.as_mut_ptr().cast()),
+        libc::ENOTTY
+    );
+    assert_eq!(
+        ioctl(uvm, 0x7FFF_0000, params.as_mut_ptr().cast()),
+        libc::EINVAL
+    );
+
+    let gpu = open(root, "nvidia0");
+    assert!(gpu >= 0, "open nvidia0: errno {}", errno());
+    let mut set = [libc::pollfd {
+        fd: gpu,
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    // SAFETY: `set` is one valid pollfd.
+    assert_eq!(
+        unsafe { libc::poll(set.as_mut_ptr(), 1, 0) },
+        0,
+        "nothing latched yet"
+    );
+    fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("poke"))
+        .unwrap()
+        .write_all(b"x")
+        .unwrap();
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { libc::poll(set.as_mut_ptr(), 1, 10_000) },
+        1,
+        "the broker's latch"
+    );
+    assert_ne!(set[0].revents & libc::POLLIN, 0);
+
+    // SAFETY: the child only issues system calls and `_exit`s.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        let inherited = ioctl(gpu, version, arg);
+        let fresh = open(root, "nvidiactl");
+        let ok =
+            inherited == libc::EBADF && fresh >= 0 && ioctl(fresh, version, arg) == libc::ENOTTY;
+        // SAFETY: leaves without running the parent's exit handlers.
+        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+    }
+    let mut status = 0;
+    // SAFETY: `child` is this process's child.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert_eq!(
+        status, 0,
+        "forked child: dead inherited descriptor, working fresh open"
+    );
+    assert_eq!(
+        ioctl(gpu, version, arg),
+        libc::ENOTTY,
+        "the parent is untouched by the fork"
+    );
+    println!("victim: PASS");
+}
+
+#[test]
+fn victim_under_the_interposer() {
+    if let Some(root) = std::env::var_os(VICTIM_ENV) {
+        victim(Path::new(&root));
+    }
+}
+
+#[test]
+fn device_calls_go_through_the_proxy_and_the_broker() {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut build = Command::new(cargo);
+    build
+        .args([
+            "build",
+            "--quiet",
+            "-p",
+            "rvisor-warden-gpuio",
+            "--example",
+            "nv_interpose",
+        ])
+        .arg("--message-format=json")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    if !cfg!(debug_assertions) {
+        build.arg("--release");
+    }
+    let (status, messages) = run(build, "cargo build --example nv_interpose");
+    assert!(
+        status.success(),
+        "cargo build --example nv_interpose: {status}"
+    );
+    let lib = messages
+        .split('"')
+        .find(|s| s.ends_with("/libnv_interpose.so"))
+        .expect("cargo reports the built library");
+
+    let fx = stand_in_root();
+    let (stats, log) = (fx.0.join("stats"), fx.0.join("log"));
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "victim_under_the_interposer", "--nocapture"])
+        .env(VICTIM_ENV, &fx.0)
+        .env("LD_PRELOAD", lib)
+        .env(
+            "RVISOR_NV_BROKER",
+            env!("CARGO_BIN_EXE_rvisor-warden-gpuio"),
+        )
+        .env("RVISOR_NV_DEV_ROOT", &fx.0)
+        .env("RVISOR_NV_STATS", &stats)
+        .env("RVISOR_NV_LOG", &log)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    let mut child = Reaped(cmd.spawn().expect("spawn the victim"));
+    let pid = child.0.id();
+    let (status, out) = collect(&mut child, "victim");
+    assert!(
+        status.success() && out.contains("victim: PASS"),
+        "victim: {status}\n{out}"
+    );
+
+    let stats = fs::read_to_string(format!("{}.{pid}", stats.display())).expect("stats file");
+    let version = format!("K ctl {:#x} 0x0 count=3 ", c::NV_ESC_CHECK_VERSION_STR);
+    assert!(
+        stats.starts_with(&format!("nvstat 1 pid={pid} mode=interposed ioctls=7 ")),
+        "{stats}"
+    );
+    assert!(stats.contains(&version), "{stats}");
+    assert!(stats.contains("X mmap count=1 "), "{stats}");
+    let log = fs::read_to_string(log).expect("log file");
+    assert!(
+        log.contains("refused ctl") && log.contains("refused uvm"),
+        "{log}"
+    );
+}

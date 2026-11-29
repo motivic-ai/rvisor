@@ -1,0 +1,112 @@
+//! Per-ioctl timing, written to `$RVISOR_NV_STATS.<pid>` when the process exits.
+//!
+//! One call's time is the monotonic time from entering the proxy to its return, as the
+//! calling thread sees it. Percentiles are nearest-rank over every sample.
+
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+
+use crate::state::{Node, Spin};
+
+type Kind = (&'static str, u64, u32);
+
+static SAMPLES: Spin<Option<HashMap<Kind, Vec<u64>>>> = Spin::new(None);
+/// `[count, ns]` of guest-memory copies, device `mmap`s, device opens and broker starts.
+static EXTRA: [[AtomicU64; 2]; 4] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 4];
+
+fn path() -> Option<&'static str> {
+    static PATH: OnceLock<Option<String>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var("RVISOR_NV_STATS")
+            .ok()
+            .filter(|v| !v.is_empty())
+    })
+    .as_deref()
+}
+
+pub fn enabled() -> bool {
+    path().is_some()
+}
+
+fn note(slot: usize, took: Duration) {
+    EXTRA[slot][0].fetch_add(1, Relaxed);
+    EXTRA[slot][1].fetch_add(took.as_nanos() as u64, Relaxed);
+}
+
+pub fn note_copy(took: Duration) {
+    note(0, took);
+}
+
+pub fn note_mmap(took: Duration) {
+    note(1, took);
+}
+
+pub fn note_open(took: Duration) {
+    note(2, took);
+}
+
+pub fn note_start(took: Duration) {
+    note(3, took);
+}
+
+pub fn record(node: Node, request: u64, sub: u32, ns: u64) {
+    if !enabled() {
+        return;
+    }
+    let nr = if node == Node::Uvm {
+        request
+    } else {
+        request & 0xFF
+    };
+    let mut samples = SAMPLES.lock();
+    let kinds = samples.get_or_insert_with(HashMap::new);
+    kinds.entry((node.name(), nr, sub)).or_default().push(ns);
+}
+
+pub fn forked_child() {
+    SAMPLES.force_unlock();
+    *SAMPLES.lock() = None;
+    for slot in &EXTRA {
+        slot[0].store(0, Relaxed);
+        slot[1].store(0, Relaxed);
+    }
+}
+
+pub extern "C" fn write() {
+    let Some(path) = path() else { return };
+    let mut kinds: Vec<(Kind, Vec<u64>)> = match SAMPLES.lock().as_ref() {
+        Some(kinds) => kinds.iter().map(|(k, v)| (*k, v.clone())).collect(),
+        None => return,
+    };
+    let total = |v: &[u64]| v.iter().sum::<u64>();
+    kinds.sort_by_key(|(k, v)| (std::cmp::Reverse(total(v)), *k));
+    let extra = |slot: usize| (EXTRA[slot][0].load(Relaxed), EXTRA[slot][1].load(Relaxed));
+    let (pid, mut out) = (std::process::id(), String::new());
+    let _ = writeln!(
+        out,
+        "nvstat 1 pid={pid} mode=interposed ioctls={} ioctl_ns={}",
+        kinds.iter().map(|(_, v)| v.len()).sum::<usize>(),
+        kinds.iter().map(|(_, v)| total(v)).sum::<u64>(),
+    );
+    for (name, slot) in [("copy", 0), ("mmap", 1), ("open", 2), ("broker_start", 3)] {
+        let (count, ns) = extra(slot);
+        let _ = writeln!(out, "X {name} count={count} total_ns={ns}");
+    }
+    for ((node, nr, sub), mut v) in kinds {
+        v.sort_unstable();
+        let rank = |p: f64| v[((v.len() as f64 * p) as usize).min(v.len() - 1)];
+        let _ = writeln!(
+            out,
+            "K {node} {nr:#x} {sub:#x} count={} total_ns={} p50_ns={} p99_ns={} max_ns={}",
+            v.len(),
+            total(&v),
+            rank(0.50),
+            rank(0.99),
+            v[v.len() - 1],
+        );
+    }
+    let _ = std::fs::write(format!("{path}.{pid}"), out);
+}
