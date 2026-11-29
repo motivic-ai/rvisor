@@ -131,6 +131,11 @@ pub trait GuestMm: Send + Sync {
     ) -> Result<(), MmError> {
         Err(MmError::Unsupported)
     }
+
+    /// The ELF loader's view of this memory manager (for `execve`).
+    fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
+        None
+    }
 }
 
 impl<P: Platform> GuestMm for MmManager<P> {
@@ -256,6 +261,11 @@ impl<P: Platform> GuestMm for MmManager<P> {
         f: &mut dyn FnMut(&GuestU32Reader<'_>),
     ) -> Result<(), MmError> {
         MmManager::with_resident_u32_reader(self, as_handle, |load| f(load))
+    }
+
+    #[inline]
+    fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
+        Some(self)
     }
 }
 
