@@ -1336,7 +1336,7 @@ mod arm64_live_tests {
         {
             let freq = read_cntfrq_el0();
             let prev_clamp = vdso.updater().mono_clamp_ns();
-            let future_cntvct = read_cntvct_el0().saturating_add(1_000_000);
+            let future_cntvct = read_cntvct_el0().saturating_add(freq.saturating_mul(3600));
             let earlier_real_ns = 1_600_000_000_123_456_000u64;
             let snap = vdso
                 .updater_mut()
@@ -1547,6 +1547,9 @@ mod arm64_live_tests {
                 }
             });
 
+            while calibrations.load(Ordering::Relaxed) == 0 {
+                thread::yield_now();
+            }
             let res = platform.run(vcpu, space, &mut regs).expect("run");
             done.store(true, Ordering::Relaxed);
             writer.join().expect("writer thread joined");
