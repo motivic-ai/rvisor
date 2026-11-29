@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_blob::{BlobId, BlobStore};
-use rvisor_kernel_core::kind::AddressSpace;
-use rvisor_kernel_core::{Platform, VcpuId};
+use rvisor_kernel_core::Platform;
+use rvisor_kernel_core::kind::{AddressSpace, Task};
 use rvisor_kernel_mm::MmManager;
+use rvisor_kernel_sys::VcpuRegistry;
 use rvisor_kernel_table::{Handle, QuiescenceDomain};
 use rvisor_kernel_task::{ClockOffsets, ClockRebase, StopTheWorldCoordinator, TaskTables};
 use rvisor_protocol::JobId;
@@ -81,13 +82,14 @@ pub(crate) trait LiveSnapshotOps: Send + Sync {
 /// `commit_gate` is read-held from Phase 1 until the frozen extent holds drop, and
 /// the runner write-locks it before sampling `ExtentPool::live_frames()`.
 pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
-    pub(crate) platform: Arc<P>,
     pub(crate) tasks: Arc<TaskTables>,
     pub(crate) quiescence: Arc<QuiescenceDomain>,
     pub(crate) mm: Weak<MmManager<P>>,
     pub(crate) as_handle: Handle<AddressSpace>,
     pub(crate) as_raw_id: u64,
-    pub(crate) vcpu: VcpuId,
+    /// Init task; its current address space (it changes on `execve`) is captured.
+    pub(crate) init_task: Handle<Task>,
+    pub(crate) vcpus: Arc<VcpuRegistry>,
     pub(crate) stw: StopTheWorldCoordinator,
     pub(crate) exited: Arc<AtomicBool>,
     pub(crate) teardown_gate: Arc<RwLock<bool>>,
@@ -127,7 +129,16 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                 return Err(WardenError::SandboxExited);
             };
             let commit = self.commit_gate.read().unwrap_or_else(|e| e.into_inner());
-            let spaces = [(self.as_raw_id, self.as_handle)];
+            if self.tasks.alive_tasks().len() > 1 {
+                return Err(multi_task_unsupported());
+            }
+            let as_handle = {
+                let thread = self.quiescence.register();
+                self.tasks
+                    .task_handles(&thread, self.init_task)
+                    .map_or(self.as_handle, |h| h.address_space)
+            };
+            let spaces = [(self.as_raw_id, as_handle)];
             let input = CaptureInput {
                 tasks: &self.tasks,
                 stw: &self.stw,
@@ -139,14 +150,16 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                 tables: &[],
                 secrets_provider: None,
             };
-            let platform = Arc::clone(&self.platform);
-            let vcpu = self.vcpu;
+            let vcpus = Arc::clone(&self.vcpus);
             let frozen =
-                SnapshotEngine::prepare_snapshot_stw(&input, options, &lineage_guard, |_task_h| {
-                    let _ = platform.kick(vcpu);
+                SnapshotEngine::prepare_snapshot_stw(&input, options, &lineage_guard, |task| {
+                    vcpus.kick_task(task)
                 })?;
             if frozen.live_tasks_count() == 0 {
                 return Err(WardenError::SandboxExited);
+            }
+            if frozen.live_tasks_count() > 1 {
+                return Err(multi_task_unsupported());
             }
             (frozen, commit)
         };
@@ -188,6 +201,15 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
     }
 }
 
+/// Capture freezes one address space and restore resumes one task, so a
+/// sandbox with several tasks would be described wrongly (multi-process
+/// snapshot is M3 work).
+pub(crate) fn multi_task_unsupported() -> WardenError {
+    WardenError::Snapshot(SnapshotError::InvalidArgument(
+        "live snapshot of a sandbox with more than one task is not supported yet".into(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicU8, AtomicU64};
@@ -198,7 +220,7 @@ mod tests {
     use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs};
     use rvisor_kernel_core::{
         DirtyFrames, Exit, GuestRange, Host, HostError, HostRegion, MapSource, PlatformCaps,
-        PlatformError, Prot, RegionId, SpaceId, VcpuConfig, with_scoped_host,
+        PlatformError, Prot, RegionId, SpaceId, VcpuConfig, VcpuId, with_scoped_host,
     };
     use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
     use rvisor_kernel_mm::MmConfig;
@@ -364,13 +386,13 @@ mod tests {
             let as_h = mm.create_address_space(&reg).unwrap();
 
             let state = LiveSnapshotState {
-                platform: plat,
                 tasks,
                 quiescence: Arc::clone(&q),
                 mm: Arc::downgrade(&mm),
                 as_handle: as_h,
                 as_raw_id: 1,
-                vcpu: VcpuId(0),
+                init_task: Handle::INVALID,
+                vcpus: rvisor_kernel_sys::VcpuRegistry::new(plat),
                 stw: StopTheWorldCoordinator::new(),
                 exited: Arc::new(AtomicBool::new(false)),
                 teardown_gate: Arc::new(RwLock::new(true)),

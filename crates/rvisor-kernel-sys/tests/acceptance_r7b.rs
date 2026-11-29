@@ -215,7 +215,7 @@ fn r7b_anonymous_mmap_and_munmap_enforce_h2_and_alignment() {
     };
     assert!(ARM64_LAYOUT.is_user_mappable(shared_va, PAGE_U64));
 
-    // Non-anonymous mmap is rejected cleanly in G1.
+    // File mmap without an attached VFS: no descriptor can be open, so EBADF.
     {
         let mut ctx = env.make_ctx();
         assert_eq!(
@@ -236,7 +236,7 @@ fn r7b_anonymous_mmap_and_munmap_enforce_h2_and_alignment() {
                     args: [0, PAGE_U64, rw, MAP_PRIVATE as u64, 3, 0],
                 }
             ),
-            SyscallOutcome::Error(Errno::ENOSYS)
+            SyscallOutcome::Error(Errno::EBADF)
         );
     }
 

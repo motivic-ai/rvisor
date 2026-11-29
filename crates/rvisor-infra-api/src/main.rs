@@ -12,11 +12,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, DEFAULT_APPS_DOMAIN, DEFAULT_BATCH_WINDOW, IngressDirectory,
-    MembershipApiBridge, MultiShardConfig, ShardEndpoint, probe_remote_log,
+    MembershipApiBridge, MultiShardConfig, RingIngressRemoteSigner, ShardEndpoint,
+    probe_remote_log,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_protocol::{LeaderTerm, ShardId};
@@ -480,7 +482,8 @@ fn main() {
     let mut config = ApiConfig::new(listen_addr, backend)
         .with_api_key(api_key)
         .with_ingress_signer_token(ingress_signer_token)
-        .with_ingress(ingress);
+        .with_ingress(ingress)
+        .with_ingress_remote_signer(Arc::new(RingIngressRemoteSigner::new()));
     if let Some(rpc_addr) = rpc_addr {
         config = config.with_rpc_listen(rpc_addr);
     }

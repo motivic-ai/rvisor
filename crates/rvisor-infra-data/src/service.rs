@@ -1,5 +1,5 @@
 //! Core [`DataService`] engine tying together catalog, sessions, all 7 data primitives,
-//! `rvisor-blob` spilling, group-commit WAL replay, regional quorum replication, and cross-region
+//! `rvisor-blob` spilling, group-commit WAL replay, Raft regional replication, and cross-region
 //! CRDT sync / global home-region forwarding.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -29,14 +29,15 @@ use crate::proto::{
 };
 use crate::queue::QueueObject;
 use crate::raft_log::{DataRaftStateMachine, RaftDataLog};
-use crate::replication::{QuorumReplicator, RemoteRegionPool};
+use crate::replication::RemoteRegionPool;
 use crate::ring::{MAX_LONG_POLL_WAIT_MS, RingObject};
 use crate::util::{
     Clock, FastBuildHasher, SystemClock, crc32c, generate_capability_token, generate_server_id,
 };
 
 const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVDS";
-const DATA_SNAPSHOT_VERSION: u16 = 1;
+/// v2 adds each object's session and standalone expiry, then the session table; v1 still restores.
+const DATA_SNAPSHOT_VERSION: u16 = 2;
 
 // WAL command record discriminants
 const WAL_CMD_CREATE_OBJECT: u8 = 1;
@@ -59,6 +60,16 @@ const WAL_CMD_FUTURE_RESOLVE: u8 = 17;
 const WAL_CMD_FUTURE_SUBSCRIBE: u8 = 18;
 const WAL_CMD_FUTURE_ACK: u8 = 19;
 const WAL_CMD_RING_APPEND_INLINE: u8 = 20;
+thread_local! {
+    /// Whether the request running on this thread is already backed by the log: it handed an
+    /// entry to `DataLog::append`, or confirmed leadership itself.
+    static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Session commands are written only in Raft mode.
+const WAL_CMD_SESSION_OPEN: u8 = 21;
+const WAL_CMD_SESSION_HEARTBEAT: u8 = 22;
+const WAL_CMD_SESSION_CLOSE: u8 = 23;
 
 /// Configuration for [`DataService`].
 #[derive(Clone, Debug)]
@@ -67,8 +78,6 @@ pub struct DataServiceConfig {
     pub region_id: u32,
     pub server_id: u64,
     pub blob_spill_threshold: usize,
-    pub quorum_timeout: Duration,
-    pub peers: Vec<String>,
     pub remote_regions: HashMap<String, String>,
 }
 
@@ -79,8 +88,6 @@ impl Default for DataServiceConfig {
             region_id: 1,
             server_id: generate_server_id(),
             blob_spill_threshold: DEFAULT_BLOB_SPILL_THRESHOLD,
-            quorum_timeout: Duration::from_secs(3),
-            peers: Vec::new(),
             remote_regions: HashMap::new(),
         }
     }
@@ -404,9 +411,8 @@ pub struct DataService {
     clock: Arc<dyn Clock>,
     catalog: RwLock<CatalogState>,
     sessions: Mutex<SessionTable>,
-    replicator: Option<QuorumReplicator>,
     remote_regions: RemoteRegionPool,
-    /// Follower-side applied log index for `ReplicateLogBatch` and snapshot recovery.
+    /// Highest log index applied to this service (snapshot recovery and Raft takeover sync).
     applied_index: Mutex<u64>,
     /// Highest Raft leader term for which this `DataService` has linearized and synced
     /// state from `self.log` (`0` when not yet synced as leader or when using local WAL).
@@ -430,11 +436,6 @@ impl DataService {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, DataError> {
         let spiller = BlobSpiller::new(blob_store, cfg.blob_spill_threshold);
-        let replicator = if cfg.peers.is_empty() || log.is_replicated() {
-            None
-        } else {
-            Some(QuorumReplicator::start(cfg.peers.clone(), Arc::clone(&log)))
-        };
         let remote_regions = RemoteRegionPool::new(cfg.remote_regions.clone());
 
         let svc = Self {
@@ -448,7 +449,6 @@ impl DataService {
                 by_name: HashMap::with_hasher(FastBuildHasher::new()),
             }),
             sessions: Mutex::new(SessionTable::new()),
-            replicator,
             remote_regions,
             applied_index: Mutex::new(0),
             synced_leader_term: AtomicU64::new(0),
@@ -482,15 +482,13 @@ impl DataService {
 
     /// Construct a [`DataService`] bound directly onto a [`RaftDataLog`].
     ///
-    /// Legacy `QuorumReplicator` (`cfg.peers`) is disabled automatically because `RaftDataLog`
-    /// handles Multi-Raft quorum consensus and `InstallSnapshot` transfer natively.
+    /// `RaftDataLog` handles quorum consensus and `InstallSnapshot` transfer natively.
     pub fn with_raft_log<L: ReplicatedLog + ?Sized + 'static>(
-        mut cfg: DataServiceConfig,
+        cfg: DataServiceConfig,
         raft_log: Arc<RaftDataLog<L>>,
         blob_store: Arc<dyn BlobStore>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, DataError> {
-        cfg.peers.clear();
         Self::open(cfg, raft_log, blob_store, clock)
     }
 
@@ -652,7 +650,11 @@ impl DataService {
     /// Returns `true` if dispatching `(opcode, flags, req_payload)` may block or perform slow
     /// disk/network I/O (so the server MUST flush any buffered pipelined responses beforehand).
     pub fn may_block_or_slow_op(&self, opcode: Opcode, flags: u16, req_payload: &[u8]) -> bool {
-        if (flags & FLAG_DURABLE) != 0 {
+        if (flags & FLAG_DURABLE) != 0
+            || (self.log.is_replicated()
+                && (is_replicated_mutating_opcode(opcode)
+                    || is_replicated_read_opcode(opcode) && (flags & FLAG_STALE_OK) == 0))
+        {
             return true;
         }
         match opcode {
@@ -669,8 +671,7 @@ impl DataService {
             | Opcode::CreateOrOpenObject
             | Opcode::DeleteObject
             | Opcode::SyncDictDelta
-            | Opcode::SyncCounterDelta
-            | Opcode::ReplicateLogBatch => return true,
+            | Opcode::SyncCounterDelta => return true,
             _ => {}
         }
         // Check Global remote-region forwarding or durable-default object writes ONLY when those
@@ -719,9 +720,6 @@ impl DataService {
     /// Signal graceful shutdown and wake all blocked long-poll waiters.
     pub fn signal_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        if let Some(ref repl) = self.replicator {
-            repl.shutdown();
-        }
         let entries: Vec<Arc<ObjectEntry>> = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             cat.by_id.values().cloned().collect()
@@ -757,31 +755,23 @@ impl DataService {
     /// Periodic maintenance tick: expire sessions + ephemeral objects, queue visibility timeouts,
     /// and lock TTL leases.
     pub fn tick_reaper(&self) {
+        // Only a Raft leader that has synced its term reaps: until then its local session
+        // expiries and object set may predate committed heartbeats.
+        if self.log.is_replicated()
+            && (!self.log.is_leader() || self.ensure_leader_synced().is_err())
+        {
+            return;
+        }
         let now_ms = self.clock.now_ms();
 
         // 1. Reap expired sessions and their ephemeral objects.
-        let expired_from_sessions = {
-            let mut sess = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            sess.reap_expired(now_ms)
-        };
-        if !expired_from_sessions.is_empty() {
-            let mut removed = Vec::new();
-            {
-                let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
-                for oid in expired_from_sessions {
-                    if let Some(entry) = cat.by_id.remove(&oid) {
-                        if !entry.meta.ephemeral {
-                            cat.by_name
-                                .remove(&(entry.meta.namespace.clone(), entry.meta.name.clone()));
-                        }
-                        removed.push(entry);
-                    }
-                }
-            }
-            for e in removed {
-                e.close_and_wake();
-                let _ = self.persist_delete_if_logged(&e);
-            }
+        let expired = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expired_ids(now_ms);
+        for sid in expired {
+            let _ = self.close_session(sid);
         }
 
         // 2. Snapshot current entries without holding catalog lock while ticking individual objects.
@@ -909,14 +899,12 @@ impl DataService {
     }
 
     fn inline_wal_values(&self) -> bool {
-        self.replicator.is_some() || self.log.is_replicated()
+        self.log.is_replicated()
     }
 
     fn commit_wal_bytes(&self, wal_payload: &[u8]) -> Result<u64, DataError> {
+        CONFIRMED.set(true);
         let idx = self.log.append(wal_payload)?;
-        if let Some(ref repl) = self.replicator {
-            repl.replicate_and_wait(idx, self.cfg.quorum_timeout)?;
-        }
         if self.log.is_replicated() {
             let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
             if idx > *applied {
@@ -928,7 +916,7 @@ impl DataService {
 
     /// Execute an unconditional durable mutation with strict WAL-before-mutate AND strict
     /// WAL-index apply order, coalescing `fdatasync` across concurrent threads on the same object
-    /// when running single-node local WAL group commit (`self.replicator.is_none()` and not Raft).
+    /// when running single-node local WAL group commit (not Raft).
     fn commit_ordered_durable<R: Send + 'static>(
         &self,
         entry: &ObjectEntry,
@@ -945,7 +933,7 @@ impl DataService {
         wal_payload: &[u8],
         apply_fn: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, DataError> {
-        if self.replicator.is_some() || self.log.is_replicated() {
+        if self.log.is_replicated() {
             let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
             entry.pending_applies.wait_empty();
             self.ensure_object_logged(entry)?;
@@ -1047,6 +1035,7 @@ impl DataService {
             &entry.create_params,
             read_token,
             write_token,
+            entry.meta.standalone_expires_at_ms,
         );
         self.commit_wal_bytes(w.as_slice())?;
         *logged = true;
@@ -1166,6 +1155,33 @@ impl DataService {
         req_payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
+        if !(self.log.is_replicated() && is_replicated_mutating_opcode(opcode)) {
+            return self.dispatch_frame_inner(conn_id, opcode, flags, stream_id, req_payload, out);
+        }
+        // A mutation answered without proposing (a CAS mismatch, a contended lock, an existing
+        // object) was judged on local state, which a deposed leader may hold stale.
+        CONFIRMED.set(false);
+        let (res, payload) =
+            self.dispatch_frame_inner(conn_id, opcode, flags, stream_id, req_payload, out);
+        if !CONFIRMED.get()
+            && !matches!(res, Err(DataError::NotLeader { .. }))
+            && let Err(err) = self.log.linearize_barrier()
+        {
+            out.clear();
+            return (Err(err), payload);
+        }
+        (res, payload)
+    }
+
+    fn dispatch_frame_inner(
+        &self,
+        conn_id: u64,
+        opcode: Opcode,
+        flags: u16,
+        stream_id: u64,
+        req_payload: Vec<u8>,
+        out: &mut BinWriter,
+    ) -> (Result<(), DataError>, Vec<u8>) {
         out.clear();
         if self.shutdown.load(Ordering::Relaxed) && opcode != Opcode::Ping {
             return (
@@ -1174,7 +1190,8 @@ impl DataService {
             );
         }
 
-        let durable_flag = (flags & FLAG_DURABLE) != 0;
+        // In Raft mode every mutation is proposed; a leader-local write would be lost on failover.
+        let durable_flag = (flags & FLAG_DURABLE) != 0 || self.log.is_replicated();
         let stale_ok = (flags & FLAG_STALE_OK) != 0;
 
         if self.log.is_replicated() {
@@ -1188,7 +1205,15 @@ impl DataService {
                 }
             } else if is_replicated_read_opcode(opcode) {
                 if self.log.is_leader() {
-                    if let Err(err) = self.ensure_leader_synced() {
+                    // ReadIndex: a deposed leader still believes it leads until check_quorum fires.
+                    let synced = self.ensure_leader_synced().and_then(|()| {
+                        if stale_ok {
+                            Ok(())
+                        } else {
+                            self.log.linearize_barrier().map(drop)
+                        }
+                    });
+                    if let Err(err) = synced {
                         return (Err(err), req_payload);
                     }
                 } else if stale_ok {
@@ -1271,7 +1296,6 @@ impl DataService {
 
             Opcode::SyncDictDelta => self.handle_sync_dict_delta(&req_payload, out),
             Opcode::SyncCounterDelta => self.handle_sync_counter_delta(&req_payload, out),
-            Opcode::ReplicateLogBatch => self.handle_replicate_log_batch(&req_payload, out),
 
             Opcode::RingAppend | Opcode::QueuePut => unreachable!(),
         };
@@ -1291,8 +1315,7 @@ impl DataService {
         flags: u16,
         payload: &[u8],
     ) -> bool {
-        if self.replicator.is_some()
-            || self.log.is_replicated()
+        if self.log.is_replicated()
             || self.shutdown.load(Ordering::Relaxed)
             || (flags & FLAG_CANCEL) != 0
         {
@@ -2085,11 +2108,24 @@ impl DataService {
         let label = r.read_string()?;
         r.finish()?;
         let now_ms = self.clock.now_ms();
-        let (sid, exp) = self
+        let (sid, ttl_ms, exp) = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .open(ttl_ms, label, now_ms);
+            .reserve(ttl_ms, now_ms);
+        if self.log.is_replicated() {
+            let mut w = BinWriter::with_capacity(32 + label.len());
+            w.write_u8(WAL_CMD_SESSION_OPEN);
+            w.write_u64(sid);
+            w.write_u64(ttl_ms);
+            w.write_u64(exp);
+            w.write_str(&label);
+            self.commit_wal_bytes(w.as_slice())?;
+        }
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sid, ttl_ms, exp, label);
         out.write_u64(sid);
         out.write_u64(exp);
         Ok(())
@@ -2105,11 +2141,29 @@ impl DataService {
         let ttl_ms = r.read_u64()?;
         r.finish()?;
         let now_ms = self.clock.now_ms();
+        let (ttl_ms, exp) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .renewal(session_id, ttl_ms, now_ms)?;
+        if self.log.is_replicated() {
+            let mut w = BinWriter::with_capacity(32);
+            w.write_u8(WAL_CMD_SESSION_HEARTBEAT);
+            w.write_u64(session_id);
+            w.write_u64(ttl_ms);
+            w.write_u64(exp);
+            self.commit_wal_bytes(w.as_slice())?;
+        }
         let exp = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .heartbeat(session_id, ttl_ms, now_ms)?;
+            .set_expiry(session_id, ttl_ms, exp);
+        if exp == 0 {
+            return Err(DataError::NotFound(format!(
+                "session {session_id} not found"
+            )));
+        }
         out.write_u64(exp);
         Ok(())
     }
@@ -2118,12 +2172,45 @@ impl DataService {
         let mut r = BinReader::new(payload);
         let session_id = r.read_u64()?;
         r.finish()?;
+        let reaped = self.close_session(session_id)?;
+        out.write_u32(reaped);
+        Ok(())
+    }
+
+    /// Close `session_id` and delete its ephemeral objects. In Raft mode one replicated
+    /// `WAL_CMD_SESSION_CLOSE` covers the objects too.
+    fn close_session(&self, session_id: u64) -> Result<u32, DataError> {
+        let replicated = self.log.is_replicated();
+        if replicated {
+            let open = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(session_id);
+            if !open {
+                return Ok(0);
+            }
+            let mut w = BinWriter::with_capacity(16);
+            w.write_u8(WAL_CMD_SESSION_CLOSE);
+            w.write_u64(session_id);
+            self.commit_wal_bytes(w.as_slice())?;
+        }
+        let removed = self.remove_session_objects(session_id);
+        let reaped = removed.len() as u32;
+        if !replicated {
+            for e in &removed {
+                self.persist_delete_if_logged(e)?;
+            }
+        }
+        Ok(reaped)
+    }
+
+    fn remove_session_objects(&self, session_id: u64) -> Vec<Arc<ObjectEntry>> {
         let ephemeral_oids = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .close(session_id);
-
         let mut removed = Vec::with_capacity(ephemeral_oids.len());
         {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
@@ -2133,13 +2220,10 @@ impl DataService {
                 }
             }
         }
-        let reaped = removed.len() as u32;
-        for e in removed {
+        for e in &removed {
             e.close_and_wake();
-            self.persist_delete_if_logged(&e)?;
         }
-        out.write_u32(reaped);
-        Ok(())
+        removed
     }
 
     fn handle_create_or_open(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
@@ -2331,7 +2415,7 @@ impl DataService {
         // Persist named or always-durable objects to WAL + quorum immediately; roll back catalog
         // insertion if WAL/quorum persistence fails!
         if created
-            && (!entry.meta.ephemeral || entry.meta.durable_default)
+            && (!entry.meta.ephemeral || entry.meta.durable_default || self.log.is_replicated())
             && !is_remote_global
             && let Err(err) = self.ensure_object_logged(&entry)
         {
@@ -2950,7 +3034,7 @@ impl DataService {
             }
         }
 
-        let _delivered_seqs = queue.get_into_writer(
+        let delivery_ids = queue.get_into_writer(
             consumer_id,
             max_items,
             wait_ms,
@@ -2962,6 +3046,14 @@ impl DataService {
             cancel_ref,
             out,
         )?;
+        // A delivery from a deposed leader must not hide the message until visibility timeout.
+        if self.log.is_replicated() && !delivery_ids.is_empty() {
+            if let Err(err) = self.log.linearize_barrier() {
+                queue.nack(&delivery_ids);
+                return Err(err);
+            }
+            CONFIRMED.set(true);
+        }
         Ok(())
     }
 
@@ -3647,10 +3739,7 @@ impl DataService {
             w.write_u8(WAL_CMD_COUNTER_ADD);
             w.write_u64(object_id);
             w.write_i64(delta);
-            if self.replicator.is_none()
-                && !self.log.is_replicated()
-                && counter.is_safe_to_pipeline_add(delta)
-            {
+            if !self.log.is_replicated() && counter.is_safe_to_pipeline_add(delta) {
                 let entry_clone = Arc::clone(&entry);
                 self.commit_ordered_durable(&entry, w.as_slice(), move || {
                     let PrimitiveBody::Counter(ref c) = entry_clone.body else {
@@ -4389,89 +4478,6 @@ impl DataService {
         Ok(())
     }
 
-    fn handle_replicate_log_batch(
-        &self,
-        payload: &[u8],
-        out: &mut BinWriter,
-    ) -> Result<(), DataError> {
-        let mut r = BinReader::new(payload);
-        let leader_term = r.read_u64()?;
-        let prev_log_index = r.read_u64()?;
-        let commit_index = r.read_u64()?;
-        let entry_count = r.read_checked_count(20)?;
-        let mut entries = Vec::with_capacity(entry_count);
-        for _ in 0..entry_count {
-            let index = r.read_u64()?;
-            let term = r.read_u64()?;
-            let data = r.read_bytes_vec()?;
-            entries.push((index, term, data));
-        }
-        r.finish()?;
-
-        // Validate contiguous entry indices: entries[0].index == prev_log_index + 1 and each
-        // subsequent entry has index == prev + 1.
-        if !entries.is_empty() {
-            let mut expected = prev_log_index.checked_add(1).ok_or_else(|| {
-                DataError::InvalidArgument("prev_log_index overflow in ReplicateLogBatch".into())
-            })?;
-            for &(idx, _, _) in &entries {
-                if idx != expected {
-                    return Err(DataError::InvalidArgument(format!(
-                        "non-contiguous ReplicateLogBatch entry index {idx}, expected {expected}"
-                    )));
-                }
-                expected = expected.checked_add(1).ok_or_else(|| {
-                    DataError::InvalidArgument("entry index overflow in ReplicateLogBatch".into())
-                })?;
-            }
-        }
-
-        let local_term = self.log.leader_term().0;
-        let local_last = self.log.last_index();
-        if leader_term < local_term {
-            out.write_u8(0);
-            out.write_u64(local_last);
-            out.write_u64(local_term);
-            return Ok(());
-        }
-        if leader_term > local_term {
-            self.log.advance_leader_term(LeaderTerm(leader_term))?;
-        }
-        if prev_log_index > local_last {
-            out.write_u8(0);
-            out.write_u64(local_last);
-            out.write_u64(self.log.leader_term().0);
-            return Ok(());
-        }
-
-        // Persist ALL replicated entries into local WAL first, then apply committed entries
-        // strictly in ascending index order so previously persisted uncommitted entries are
-        // never skipped or applied out of order.
-        let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
-        let mut new_last = local_last;
-        for (idx, term, data) in entries {
-            if idx > new_last {
-                new_last = self.log.append_replicated(idx, LeaderTerm(term), &data)?;
-            }
-        }
-        let apply_target = commit_index.min(new_last);
-        if apply_target > *applied_guard {
-            let pending = self.log.replay_from(*applied_guard + 1)?;
-            for e in pending {
-                if e.index > apply_target {
-                    break;
-                }
-                self.apply_wal_command(&e.payload)?;
-                *applied_guard = e.index;
-            }
-        }
-
-        out.write_u8(1);
-        out.write_u64(new_last);
-        out.write_u64(self.log.leader_term().0);
-        Ok(())
-    }
-
     // -----------------------------------------------------------------------
     // Deterministic State Snapshot & Restore (Raft Compaction / InstallSnapshot)
     // -----------------------------------------------------------------------
@@ -4541,6 +4547,21 @@ impl DataService {
                 PrimitiveBody::Future(fut) => fut.encode_snapshot(&self.spiller, &mut body_w)?,
             }
             w.write_bytes(body_w.as_slice());
+            w.write_u64(entry.meta.session_id);
+            w.write_u64(entry.meta.standalone_expires_at_ms.unwrap_or(0));
+        }
+
+        {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = sessions.entries();
+            w.write_u64(sessions.next_session_id());
+            w.write_u32(entries.len() as u32);
+            for s in entries {
+                w.write_u64(s.session_id);
+                w.write_u64(s.ttl_ms);
+                w.write_u64(s.expires_at_ms);
+                w.write_str(&s.label);
+            }
         }
 
         let checksum = crc32c(w.as_slice());
@@ -4581,7 +4602,7 @@ impl DataService {
             )));
         }
         let version = r.read_u16()?;
-        if version != DATA_SNAPSHOT_VERSION {
+        if version != 1 && version != DATA_SNAPSHOT_VERSION {
             return Err(DataError::InvalidFrame(format!(
                 "unsupported data snapshot version: {version}"
             )));
@@ -4641,6 +4662,13 @@ impl DataService {
                     br.finish()?;
                 }
             }
+            let (session_id, standalone_expires_at_ms) = if version >= 2 {
+                let sid = r.read_u64()?;
+                let exp = r.read_u64()?;
+                (sid, (exp != 0).then_some(exp))
+            } else {
+                (0, None)
+            };
 
             let ephemeral = req.name.is_empty();
             let durable_default = req.durable_default || req.kind.always_durable();
@@ -4653,8 +4681,8 @@ impl DataService {
                 namespace: req.namespace.clone(),
                 name: req.name.clone(),
                 ephemeral,
-                session_id: 0,
-                standalone_expires_at_ms: None,
+                session_id,
+                standalone_expires_at_ms,
                 consistency: req.consistency,
                 durable_default,
                 home_region: if req.home_region.is_empty() {
@@ -4670,6 +4698,22 @@ impl DataService {
             }
             by_id.insert(object_id, entry);
         }
+
+        let mut sessions = SessionTable::new();
+        if version >= 2 {
+            sessions.raise_next_session_id(r.read_u64()?);
+            let count = r.read_checked_count(28)?;
+            for _ in 0..count {
+                let session_id = r.read_u64()?;
+                let ttl_ms = r.read_u64()?;
+                let expires_at_ms = r.read_u64()?;
+                let label = r.read_string()?;
+                sessions.insert(session_id, ttl_ms, expires_at_ms, label);
+            }
+            for e in by_id.values().filter(|e| e.meta.session_id != 0) {
+                let _ = sessions.attach_ephemeral(e.meta.session_id, e.meta.object_id, 0);
+            }
+        }
         r.finish()?;
 
         let old_entries: Vec<Arc<ObjectEntry>> = {
@@ -4677,6 +4721,9 @@ impl DataService {
             let old = std::mem::replace(&mut cat.by_id, by_id);
             cat.by_name = by_name;
             cat.next_object_id = next_object_id.max(1);
+            if version >= 2 {
+                *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = sessions;
+            }
             old.into_values().collect()
         };
         self.any_durable_default
@@ -4701,16 +4748,29 @@ impl DataService {
                 let req = CreateOrOpenReq::decode(&mut r)?;
                 let read_token = r.read_u128()?;
                 let write_token = r.read_u128()?;
+                let standalone_expires_at_ms = if r.remaining() == 0 {
+                    None
+                } else {
+                    Some(r.read_u64()?)
+                };
                 r.finish()?;
 
                 let body = build_primitive_body(&req, self.cfg.region_id, read_token, write_token)?;
                 let ephemeral = req.name.is_empty();
+                let session_id = if ephemeral { req.session_id } else { 0 };
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
                 if object_id >= cat.next_object_id {
                     cat.next_object_id = object_id + 1;
                 }
                 if cat.by_id.contains_key(&object_id) {
                     return Ok(());
+                }
+                if session_id != 0 {
+                    let _ = self
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .attach_ephemeral(session_id, object_id, 0);
                 }
                 let durable_default = req.durable_default || req.kind.always_durable();
                 if durable_default {
@@ -4722,8 +4782,8 @@ impl DataService {
                     namespace: req.namespace.clone(),
                     name: req.name.clone(),
                     ephemeral,
-                    session_id: 0,
-                    standalone_expires_at_ms: None,
+                    session_id,
+                    standalone_expires_at_ms,
                     consistency: req.consistency,
                     durable_default,
                     home_region: if req.home_region.is_empty() {
@@ -4739,15 +4799,47 @@ impl DataService {
                     cat.by_name.insert((req.namespace, req.name), object_id);
                 }
             }
+            WAL_CMD_SESSION_OPEN => {
+                let session_id = r.read_u64()?;
+                let ttl_ms = r.read_u64()?;
+                let expires_at_ms = r.read_u64()?;
+                let label = r.read_string()?;
+                r.finish()?;
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(session_id, ttl_ms, expires_at_ms, label);
+            }
+            WAL_CMD_SESSION_HEARTBEAT => {
+                let session_id = r.read_u64()?;
+                let ttl_ms = r.read_u64()?;
+                let expires_at_ms = r.read_u64()?;
+                r.finish()?;
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_expiry(session_id, ttl_ms, expires_at_ms);
+            }
+            WAL_CMD_SESSION_CLOSE => {
+                let session_id = r.read_u64()?;
+                r.finish()?;
+                self.remove_session_objects(session_id);
+            }
             WAL_CMD_DELETE_OBJECT => {
                 let object_id = r.read_u64()?;
                 r.finish()?;
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = cat.by_id.remove(&object_id)
-                    && !entry.meta.ephemeral
-                {
+                let Some(entry) = cat.by_id.remove(&object_id) else {
+                    return Ok(());
+                };
+                if !entry.meta.ephemeral {
                     cat.by_name
                         .remove(&(entry.meta.namespace.clone(), entry.meta.name.clone()));
+                } else if entry.meta.session_id != 0 {
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .detach_ephemeral(entry.meta.session_id, object_id);
                 }
             }
             WAL_CMD_RING_APPEND => {
@@ -5095,19 +5187,27 @@ fn encode_wal_create_object(
     req: &CreateOrOpenReq,
     read_token: u128,
     write_token: u128,
+    standalone_expires_at_ms: Option<u64>,
 ) {
     w.write_u8(WAL_CMD_CREATE_OBJECT);
     w.write_u64(object_id);
     req.encode(w);
     w.write_u128(read_token);
     w.write_u128(write_token);
+    // Optional trailing field, so records written before it existed still decode.
+    if let Some(exp) = standalone_expires_at_ms {
+        w.write_u64(exp);
+    }
 }
 
 #[inline]
 const fn is_replicated_mutating_opcode(opcode: Opcode) -> bool {
     matches!(
         opcode,
-        Opcode::CreateOrOpenObject
+        Opcode::OpenSession
+            | Opcode::HeartbeatSession
+            | Opcode::CloseSession
+            | Opcode::CreateOrOpenObject
             | Opcode::DeleteObject
             | Opcode::RingAppend
             | Opcode::QueuePut
