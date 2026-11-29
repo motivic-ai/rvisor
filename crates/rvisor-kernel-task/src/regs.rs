@@ -147,20 +147,14 @@ impl From<TaskFpState> for FpState {
     }
 }
 
-/// Assemble a combined [`Regs`] from separate general and FP columns.
+/// Assemble architecture `(Regs, FpState)` values from separate general and FP columns.
 #[inline]
-pub const fn combine_regs(general: TaskGeneralRegs, fp: TaskFpState) -> Regs {
-    Regs {
-        general: general.to_arch(),
-        fp: fp.to_arch(),
-    }
+pub const fn combine_regs(general: TaskGeneralRegs, fp: TaskFpState) -> (Regs, FpState) {
+    (general.to_arch(), fp.to_arch())
 }
 
-/// Split a combined [`Regs`] into separate general and FP column payloads.
+/// Convert architecture `(Regs, FpState)` values into separate general and FP column payloads.
 #[inline]
-pub const fn split_regs(regs: Regs) -> (TaskGeneralRegs, TaskFpState) {
-    (
-        TaskGeneralRegs::from_arch(regs.general),
-        TaskFpState::from_arch(regs.fp),
-    )
+pub const fn split_regs(regs: Regs, fp: FpState) -> (TaskGeneralRegs, TaskFpState) {
+    (TaskGeneralRegs::from_arch(regs), TaskFpState::from_arch(fp))
 }
