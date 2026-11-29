@@ -775,3 +775,318 @@ class FrontendQuotasResponse:
             surface=_opt_str(data, "surface") or "frontend_readonly_v1",
             quotas=tuple(TenantQuotaSnapshot.from_dict(item) for item in raw_items),
         )
+
+
+def validate_path_segment(value: str, field_name: str = "segment") -> str:
+    """Validate a single URL path/query segment against empty values and injection characters."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a str, got {type(value).__name__}")
+    trimmed = value.strip()
+    if not trimmed:
+        raise ValueError(f"{field_name} must not be empty")
+    for ch in trimmed:
+        code = ord(ch)
+        if code <= 0x20 or code >= 0x7F or ch in "/\\?#%&":
+            raise ValueError(f"{field_name} contains forbidden URL character: {trimmed!r}")
+    return trimmed
+
+
+@dataclass(frozen=True)
+class AliasBinding:
+    """Tenant-scoped sandbox alias binding from `/v1/aliases`."""
+
+    alias: str
+    tenant_id: int
+    network_id: int
+    job_id: str
+    updated_at_unix_ms: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AliasBinding:
+        alias = _opt_str(data, "alias")
+        jid = _opt_str(data, "job_id")
+        if not alias or not jid:
+            raise ValueError("alias binding missing 'alias' or 'job_id'")
+        tid = _opt_int(data, "tenant_id")
+        nid = _opt_int(data, "network_id")
+        return cls(
+            alias=alias,
+            tenant_id=1 if tid is None else tid,
+            network_id=(1 if tid is None else tid) if nid is None else nid,
+            job_id=validate_job_id(jid),
+            updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
+        )
+
+
+@dataclass(frozen=True)
+class AliasListResponse:
+    """Response from `GET /v1/aliases`."""
+
+    tenant_id: int
+    aliases: tuple[AliasBinding, ...]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AliasListResponse:
+        raw_items = data.get("aliases")
+        if not isinstance(raw_items, list):
+            raise ValueError("alias list response missing 'aliases' array")
+        tid = _opt_int(data, "tenant_id")
+        return cls(
+            tenant_id=1 if tid is None else tid,
+            aliases=tuple(AliasBinding.from_dict(item) for item in raw_items),
+        )
+
+
+@dataclass(frozen=True)
+class DeleteAliasResponse:
+    """Response from `DELETE /v1/aliases/<alias>`."""
+
+    deleted: bool
+    alias: str
+    tenant_id: int
+    job_id: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DeleteAliasResponse:
+        alias = _opt_str(data, "alias")
+        jid = _opt_str(data, "job_id")
+        if not alias or not jid:
+            raise ValueError("delete alias response missing 'alias' or 'job_id'")
+        tid = _opt_int(data, "tenant_id")
+        return cls(
+            deleted=bool(_opt_bool(data, "deleted")),
+            alias=alias,
+            tenant_id=1 if tid is None else tid,
+            job_id=validate_job_id(jid),
+        )
+
+
+@dataclass(frozen=True)
+class ApiKeyMetadata:
+    """Non-secret API key metadata from `/v1/tenants/<id>/keys`."""
+
+    key_id: str
+    tenant_id: int
+    label: str
+    revoked: bool = False
+    created_at_unix_ms: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ApiKeyMetadata:
+        kid = _opt_str(data, "key_id")
+        if not kid:
+            raise ValueError("API key metadata missing 'key_id'")
+        return cls(
+            key_id=kid,
+            tenant_id=_opt_int(data, "tenant_id") or 0,
+            label=_opt_str(data, "label") or "default",
+            revoked=bool(_opt_bool(data, "revoked")),
+            created_at_unix_ms=_opt_int(data, "created_at_unix_ms") or 0,
+        )
+
+
+@dataclass(frozen=True)
+class IssuedApiKey:
+    """Newly issued API key from `POST /v1/tenants/<id>/keys`."""
+
+    key_id: str
+    tenant_id: int
+    label: str
+    api_key: str
+    created_at_unix_ms: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> IssuedApiKey:
+        kid = _opt_str(data, "key_id")
+        key = _opt_str(data, "api_key")
+        if not kid or not key:
+            raise ValueError("issued API key missing 'key_id' or 'api_key'")
+        return cls(
+            key_id=kid,
+            tenant_id=_opt_int(data, "tenant_id") or 0,
+            label=_opt_str(data, "label") or "default",
+            api_key=key,
+            created_at_unix_ms=_opt_int(data, "created_at_unix_ms") or 0,
+        )
+
+
+@dataclass(frozen=True)
+class TenantRecord:
+    """Tenant record returned by `/v1/tenants` and `/v1/tenants/<id>`."""
+
+    tenant_id: int
+    name: str
+    quota_mode: str
+    enabled: bool
+    on_demand: TierQuotaConfig
+    spot: TierQuotaConfig
+    created_at_unix_ms: int = 0
+    key_id: str | None = None
+    api_key: str | None = None
+    keys: tuple[ApiKeyMetadata, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TenantRecord:
+        tid = _opt_int(data, "tenant_id")
+        if tid is None:
+            raise ValueError("tenant record missing 'tenant_id'")
+        raw_od = data.get("on_demand")
+        raw_sp = data.get("spot")
+        enabled_opt = _opt_bool(data, "enabled")
+        raw_keys = data.get("keys")
+        keys = (
+            tuple(ApiKeyMetadata.from_dict(k) for k in raw_keys)
+            if isinstance(raw_keys, list)
+            else ()
+        )
+        return cls(
+            tenant_id=tid,
+            name=_opt_str(data, "name") or "default",
+            quota_mode=_opt_str(data, "quota_mode") or "home_shard",
+            enabled=True if enabled_opt is None else enabled_opt,
+            on_demand=(
+                TierQuotaConfig.from_dict(raw_od)
+                if isinstance(raw_od, Mapping)
+                else TierQuotaConfig(0, 0, 0, 0)
+            ),
+            spot=(
+                TierQuotaConfig.from_dict(raw_sp)
+                if isinstance(raw_sp, Mapping)
+                else TierQuotaConfig(0, 0, 0, 0)
+            ),
+            created_at_unix_ms=_opt_int(data, "created_at_unix_ms") or 0,
+            key_id=_opt_str(data, "key_id"),
+            api_key=_opt_str(data, "api_key"),
+            keys=keys,
+        )
+
+
+@dataclass(frozen=True)
+class IngressRouteRecord:
+    """Ingress route record returned by `POST /v1/ingress/routes`."""
+
+    hostname: str
+    tenant_id: int
+    domain_kind: str
+    exposure_mode: str
+    target_kind: str
+    job_id: str | None
+    service_id: str | None
+    network_id: int
+    port: int | None
+    tls_mode: str | None
+    cert_id: int | None
+    directory_version: int
+    updated_at_unix_ms: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> IngressRouteRecord:
+        host = _opt_str(data, "hostname")
+        if not host:
+            raise ValueError("ingress route missing 'hostname'")
+        tid = _opt_int(data, "tenant_id")
+        tenant_id = 1 if tid is None else tid
+        raw_target = data.get("target")
+        target = raw_target if isinstance(raw_target, Mapping) else {}
+        raw_jid = _opt_str(target, "job_id")
+        nid = _opt_int(target, "network_id")
+        return cls(
+            hostname=host,
+            tenant_id=tenant_id,
+            domain_kind=_opt_str(data, "domain_kind") or "platform_wildcard",
+            exposure_mode=_opt_str(data, "exposure_mode") or "shared_proxy",
+            target_kind=_opt_str(target, "kind") or "single_job",
+            job_id=validate_job_id(raw_jid) if raw_jid else None,
+            service_id=_opt_str(target, "service_id"),
+            network_id=tenant_id if nid is None else nid,
+            port=_opt_int(target, "port"),
+            tls_mode=_opt_str(target, "tls_mode"),
+            cert_id=_opt_int(data, "cert_id"),
+            directory_version=_opt_int(data, "directory_version") or 0,
+            updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
+        )
+
+
+@dataclass(frozen=True)
+class DeleteIngressRouteResponse:
+    """Response from `DELETE /v1/ingress/routes?host=<hostname>`."""
+
+    deleted: bool
+    hostname: str
+    directory_version: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DeleteIngressRouteResponse:
+        host = _opt_str(data, "hostname")
+        if not host:
+            raise ValueError("delete ingress route response missing 'hostname'")
+        return cls(
+            deleted=bool(_opt_bool(data, "deleted")),
+            hostname=host,
+            directory_version=_opt_int(data, "directory_version") or 0,
+        )
+
+
+@dataclass(frozen=True)
+class IngressLookupResponse:
+    """Resolution record from `GET /v1/ingress/lookup?host=<hostname>`."""
+
+    routable: bool
+    hostname: str
+    directory_version: int
+    tenant_id: int | None = None
+    domain_kind: str | None = None
+    exposure_mode: str | None = None
+    target_kind: str | None = None
+    job_id: str | None = None
+    port: int | None = None
+    cert_id: int | None = None
+    ownership_state: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> IngressLookupResponse:
+        raw_target = data.get("target")
+        target = raw_target if isinstance(raw_target, Mapping) else {}
+        raw_jid = _opt_str(target, "job_id")
+        return cls(
+            routable=bool(_opt_bool(data, "routable")),
+            hostname=_opt_str(data, "hostname") or "",
+            directory_version=_opt_int(data, "directory_version") or 0,
+            tenant_id=_opt_int(data, "tenant_id"),
+            domain_kind=_opt_str(data, "domain_kind"),
+            exposure_mode=_opt_str(data, "exposure_mode"),
+            target_kind=_opt_str(target, "kind"),
+            job_id=validate_job_id(raw_jid) if raw_jid else None,
+            port=_opt_int(target, "port"),
+            cert_id=_opt_int(data, "cert_id"),
+            ownership_state=_opt_str(data, "ownership_state"),
+        )
+
+
+@dataclass(frozen=True)
+class CustomDomainRecord:
+    """Custom domain ownership record from `/v1/ingress/domains*`."""
+
+    hostname: str
+    tenant_id: int
+    ownership_state: str
+    txt_token: str | None
+    owner_since_unix_ms: int | None
+    directory_version: int
+    updated_at_unix_ms: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CustomDomainRecord:
+        host = _opt_str(data, "hostname")
+        if not host:
+            raise ValueError("custom domain record missing 'hostname'")
+        tid = _opt_int(data, "tenant_id")
+        return cls(
+            hostname=host,
+            tenant_id=1 if tid is None else tid,
+            ownership_state=_opt_str(data, "ownership_state") or "pending_ownership",
+            txt_token=_opt_str(data, "txt_token"),
+            owner_since_unix_ms=_opt_int(data, "owner_since_unix_ms"),
+            directory_version=_opt_int(data, "directory_version") or 0,
+            updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
+        )

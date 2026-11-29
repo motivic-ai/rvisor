@@ -287,3 +287,167 @@ fn parses_pr9_active_jobs_and_legacy_sandbox_id_aliases() {
     let w2 = WorkerInfo::from_json_value(&w_legacy).unwrap();
     assert_eq!(w2.active_sandboxes, Some(3));
 }
+
+#[test]
+fn m5_types_roundtrip_and_path_segment_validation() {
+    use rvisor_sdk::{
+        AliasBinding, AliasListResponse, CreateTenantRequest, CustomDomainRecord,
+        DeleteAliasResponse, DeleteIngressRouteResponse, IngressLookupResponse, IngressRouteRecord,
+        IssuedApiKey, TenantRecord, UpsertIngressRouteRequest, validate_path_segment,
+    };
+
+    // URL path/query injection rejection.
+    for bad in [
+        "", "   ", "../etc", "a/b", "a?b=1", "a#frag", "a%20b", "a&b", "a b", "a\nb",
+    ] {
+        assert!(
+            matches!(
+                validate_path_segment(bad, "alias"),
+                Err(Error::InvalidInput(_))
+            ),
+            "expected InvalidInput for {bad:?}"
+        );
+    }
+    assert_eq!(
+        validate_path_segment("web-api.example.com", "hostname").unwrap(),
+        "web-api.example.com"
+    );
+
+    // Alias types roundtrip.
+    let binding = AliasBinding {
+        alias: "api".into(),
+        tenant_id: 7,
+        network_id: 7,
+        job_id: JobId::new(1, 42),
+        updated_at_unix_ms: 1_700_000_000_000,
+    };
+    let parsed_binding = AliasBinding::from_json_value(&binding.to_json_value()).unwrap();
+    assert_eq!(parsed_binding, binding);
+
+    let list = AliasListResponse {
+        tenant_id: 7,
+        aliases: vec![binding.clone()],
+    };
+    assert_eq!(
+        AliasListResponse::from_json_value(&list.to_json_value()).unwrap(),
+        list
+    );
+
+    let del_alias = DeleteAliasResponse {
+        deleted: true,
+        alias: "api".into(),
+        tenant_id: 7,
+        job_id: JobId::new(1, 42),
+    };
+    assert_eq!(
+        DeleteAliasResponse::from_json_value(&del_alias.to_json_value()).unwrap(),
+        del_alias
+    );
+
+    // Tenant request validation & record roundtrip.
+    assert!(matches!(
+        CreateTenantRequest::new(0).to_json_value(),
+        Err(Error::InvalidInput(_))
+    ));
+    let mut create_t = CreateTenantRequest::new(9);
+    create_t.name = Some("acme".into());
+    create_t.issue_key = true;
+    let create_t_json = create_t.to_json_value().unwrap();
+    assert_eq!(
+        create_t_json
+            .as_object()
+            .unwrap()
+            .get("tenant_id")
+            .and_then(|v| v.as_u64()),
+        Some(9)
+    );
+
+    let issued = IssuedApiKey {
+        key_id: "key-1".into(),
+        tenant_id: 9,
+        label: "ci".into(),
+        api_key: "rvk_secret".into(),
+        created_at_unix_ms: 123,
+    };
+    assert_eq!(
+        IssuedApiKey::from_json_value(&issued.to_json_value()).unwrap(),
+        issued
+    );
+
+    let tenant_json = parse_json(
+        r#"{"tenant_id":9,"name":"acme","quota_mode":"home_shard","enabled":true,"created_at_unix_ms":55,"keys":[{"key_id":"k1","tenant_id":9,"label":"initial","revoked":false,"created_at_unix_ms":55}]}"#,
+    )
+    .unwrap();
+    let trec = TenantRecord::from_json_value(&tenant_json).unwrap();
+    assert_eq!(trec.tenant_id, 9);
+    assert_eq!(trec.keys.len(), 1);
+    assert_eq!(
+        TenantRecord::from_json_value(&trec.to_json_value()).unwrap(),
+        trec
+    );
+
+    // Ingress route, lookup, delete, and custom domain roundtrip.
+    let req = UpsertIngressRouteRequest::single_job("app.example.com", JobId::new(0, 5), 8080);
+    let req_json = req.to_json_value().unwrap();
+    assert_eq!(
+        req_json
+            .as_object()
+            .unwrap()
+            .get("hostname")
+            .and_then(|v| v.as_str()),
+        Some("app.example.com")
+    );
+
+    let route = IngressRouteRecord {
+        hostname: "app.example.com".into(),
+        tenant_id: 9,
+        domain_kind: "custom".into(),
+        exposure_mode: "shared_proxy".into(),
+        target_kind: "single_job".into(),
+        job_id: Some(JobId::new(0, 5)),
+        service_id: None,
+        network_id: 9,
+        port: Some(8080),
+        tls_mode: Some("terminate".into()),
+        cert_id: None,
+        directory_version: 3,
+        updated_at_unix_ms: 999,
+    };
+    assert_eq!(
+        IngressRouteRecord::from_json_value(&route.to_json_value()).unwrap(),
+        route
+    );
+
+    let del_route = DeleteIngressRouteResponse {
+        deleted: true,
+        hostname: "app.example.com".into(),
+        directory_version: 4,
+    };
+    assert_eq!(
+        DeleteIngressRouteResponse::from_json_value(&del_route.to_json_value()).unwrap(),
+        del_route
+    );
+
+    let lookup_json = parse_json(
+        r#"{"routable":true,"hostname":"app.example.com","directory_version":3,"tenant_id":9,"domain_kind":"custom","exposure_mode":"shared_proxy","target":{"kind":"single_job","job_id":"0:5","port":8080},"cert_id":0,"ownership_state":"verified"}"#,
+    )
+    .unwrap();
+    let lookup = IngressLookupResponse::from_json_value(&lookup_json).unwrap();
+    assert!(lookup.routable);
+    assert_eq!(lookup.job_id, Some(JobId::new(0, 5)));
+    assert_eq!(lookup.port, Some(8080));
+
+    let dom = CustomDomainRecord {
+        hostname: "app.example.com".into(),
+        tenant_id: 9,
+        ownership_state: "pending_ownership".into(),
+        txt_token: Some("tok-123".into()),
+        owner_since_unix_ms: None,
+        directory_version: 2,
+        updated_at_unix_ms: 500,
+    };
+    assert_eq!(
+        CustomDomainRecord::from_json_value(&dom.to_json_value()).unwrap(),
+        dom
+    );
+}

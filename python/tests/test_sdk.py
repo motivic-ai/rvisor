@@ -56,6 +56,33 @@ class _MockControlPlane:
         self.sandboxes: dict[str, dict[str, Any]] = {}
         self.sandbox_resources: dict[str, tuple[int, int]] = {}
         self.idempotency: dict[str, str] = {}
+        self.aliases: dict[str, dict[str, Any]] = {}
+        self.tenants: dict[int, dict[str, Any]] = {
+            1: {
+                "tenant_id": 1,
+                "name": "default",
+                "quota_mode": "home_shard",
+                "enabled": True,
+                "on_demand": {
+                    "max_concurrent_jobs": 1024,
+                    "max_create_rate_per_sec": 500,
+                    "burst": 1000,
+                    "max_memory_mib": 262144,
+                },
+                "spot": {
+                    "max_concurrent_jobs": 2048,
+                    "max_create_rate_per_sec": 1000,
+                    "burst": 2000,
+                    "max_memory_mib": 524288,
+                },
+                "created_at_unix_ms": int(time.time() * 1000),
+            }
+        }
+        self.tenant_keys: dict[int, list[dict[str, Any]]] = {1: []}
+        self.ingress_domains: dict[str, dict[str, Any]] = {}
+        self.ingress_routes: dict[str, dict[str, Any]] = {}
+        self._dir_version = 1
+        self._next_key_seq = 1
         self.requests: list[dict[str, Any]] = []
         self.accepted_connections = 0
         self._request_count = 0
@@ -399,6 +426,137 @@ class _MockControlPlane:
                     )
                     return
 
+                if path == "/v1/aliases":
+                    with parent._lock:
+                        items = list(parent.aliases.values())
+                    self._send_json(200, {"tenant_id": 1, "aliases": items}, force_close=force_close)
+                    return
+
+                if path.startswith("/v1/aliases/"):
+                    alias = path.removeprefix("/v1/aliases/")
+                    with parent._lock:
+                        b = parent.aliases.get(alias)
+                    if b is None:
+                        self._send_json(404, {"error": "not_found", "message": f"alias `{alias}` not found"})
+                        return
+                    self._send_json(200, b, force_close=force_close)
+                    return
+
+                if path == "/v1/tenants":
+                    with parent._lock:
+                        items = list(parent.tenants.values())
+                    self._send_json(200, {"tenants": items}, force_close=force_close)
+                    return
+
+                if path.startswith("/v1/tenants/"):
+                    rest = path.removeprefix("/v1/tenants/")
+                    if "/" in rest:
+                        tid_s, sub = rest.split("/", 1)
+                        try:
+                            tid = int(tid_s)
+                        except ValueError:
+                            self._send_json(400, {"error": "invalid_tenant_id", "message": "bad tenant_id"})
+                            return
+                        with parent._lock:
+                            trec = parent.tenants.get(tid)
+                            keys = list(parent.tenant_keys.get(tid, []))
+                        if trec is None:
+                            self._send_json(404, {"error": "not_found", "message": f"tenant {tid} not found"})
+                            return
+                        if sub == "keys":
+                            self._send_json(200, {"tenant_id": tid, "keys": keys}, force_close=force_close)
+                            return
+                        if sub == "quotas":
+                            self._send_json(
+                                200,
+                                {
+                                    "tenant_id": tid,
+                                    "name": trec["name"],
+                                    "quota_mode": trec["quota_mode"],
+                                    "enabled": trec["enabled"],
+                                    "shard_count": 1,
+                                    "home_shard": 0,
+                                    "on_demand": {
+                                        "configured": trec["on_demand"],
+                                        "per_shard_max_concurrent_jobs": trec["on_demand"]["max_concurrent_jobs"],
+                                        "per_shard_max_memory_mib": trec["on_demand"]["max_memory_mib"],
+                                        "active_jobs": 0,
+                                        "active_memory_mib": 0,
+                                        "per_shard": {"0": {"active_jobs": 0, "active_memory_mib": 0}},
+                                    },
+                                    "spot": {
+                                        "configured": trec["spot"],
+                                        "per_shard_max_concurrent_jobs": trec["spot"]["max_concurrent_jobs"],
+                                        "per_shard_max_memory_mib": trec["spot"]["max_memory_mib"],
+                                        "active_jobs": 0,
+                                        "active_memory_mib": 0,
+                                        "per_shard": {"0": {"active_jobs": 0, "active_memory_mib": 0}},
+                                    },
+                                },
+                                force_close=force_close,
+                            )
+                            return
+                    else:
+                        try:
+                            tid = int(rest)
+                        except ValueError:
+                            self._send_json(400, {"error": "invalid_tenant_id", "message": "bad tenant_id"})
+                            return
+                        with parent._lock:
+                            trec = parent.tenants.get(tid)
+                            keys = list(parent.tenant_keys.get(tid, []))
+                        if trec is None:
+                            self._send_json(404, {"error": "not_found", "message": f"tenant {tid} not found"})
+                            return
+                        out = dict(trec)
+                        out["keys"] = keys
+                        self._send_json(200, out, force_close=force_close)
+                        return
+
+                if path == "/v1/ingress/lookup":
+                    qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+                    host = ""
+                    for part in qs.split("&"):
+                        if part.startswith("host=") or part.startswith("hostname="):
+                            host = part.split("=", 1)[1]
+                    with parent._lock:
+                        route = parent.ingress_routes.get(host)
+                        dom = parent.ingress_domains.get(host)
+                        dver = parent._dir_version
+                    if route is None:
+                        self._send_json(404, {"error": "not_found", "routable": False, "directory_version": dver})
+                        return
+                    if dom is not None and dom["ownership_state"] != "verified":
+                        self._send_json(403, {"error": "blocked_unverified", "routable": False, "directory_version": dver})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "routable": True,
+                            "hostname": route["hostname"],
+                            "directory_version": dver,
+                            "tenant_id": route["tenant_id"],
+                            "domain_kind": route["domain_kind"],
+                            "exposure_mode": route["exposure_mode"],
+                            "target": route["target"],
+                            "cert_id": route.get("cert_id") or 0,
+                            "cert_tenant_id": route["tenant_id"],
+                            "ownership_state": dom["ownership_state"] if dom else "platform_wildcard",
+                        },
+                        force_close=force_close,
+                    )
+                    return
+
+                if path.startswith("/v1/ingress/domains/"):
+                    host = path.removeprefix("/v1/ingress/domains/")
+                    with parent._lock:
+                        dom = parent.ingress_domains.get(host)
+                    if dom is None:
+                        self._send_json(404, {"error": "not_found", "message": f"domain `{host}` not found"})
+                        return
+                    self._send_json(200, dom, force_close=force_close)
+                    return
+
                 if path.startswith("/v1/sandboxes/"):
                     jid = path.removeprefix("/v1/sandboxes/")
                     with parent._lock:
@@ -574,7 +732,252 @@ class _MockControlPlane:
                         self._send_json(201, self._sandbox_wire(child))
                         return
 
+                if path == "/v1/tenants":
+                    tid = payload.get("tenant_id")
+                    if not isinstance(tid, int) or tid <= 0:
+                        self._send_json(400, {"error": "invalid_request", "message": "bad tenant_id"})
+                        return
+                    with parent._lock:
+                        if tid in parent.tenants:
+                            self._send_json(409, {"error": "conflict", "message": "tenant exists"})
+                            return
+                        now_ms = int(time.time() * 1000)
+                        rec = {
+                            "tenant_id": tid,
+                            "name": payload.get("name") or f"tenant-{tid}",
+                            "quota_mode": payload.get("quota_mode") or "home_shard",
+                            "enabled": bool(payload.get("enabled", True)),
+                            "on_demand": {
+                                "max_concurrent_jobs": 1024,
+                                "max_create_rate_per_sec": 500,
+                                "burst": 1000,
+                                "max_memory_mib": 262144,
+                            },
+                            "spot": {
+                                "max_concurrent_jobs": 2048,
+                                "max_create_rate_per_sec": 1000,
+                                "burst": 2000,
+                                "max_memory_mib": 524288,
+                            },
+                            "created_at_unix_ms": now_ms,
+                        }
+                        parent.tenants[tid] = rec
+                        parent.tenant_keys[tid] = []
+                        out = dict(rec)
+                        if payload.get("issue_key") or payload.get("api_key"):
+                            kid = f"key-{parent._next_key_seq}"
+                            parent._next_key_seq += 1
+                            raw_key = payload.get("api_key") or f"rvk_test_{tid}_{kid}"
+                            parent.tenant_keys[tid].append(
+                                {
+                                    "key_id": kid,
+                                    "tenant_id": tid,
+                                    "label": "initial",
+                                    "revoked": False,
+                                    "created_at_unix_ms": now_ms,
+                                }
+                            )
+                            out["key_id"] = kid
+                            out["api_key"] = raw_key
+                    self._send_json(201, out, force_close=force_close)
+                    return
+
+                if path.startswith("/v1/tenants/") and path.endswith("/keys"):
+                    tid_s = path.removeprefix("/v1/tenants/").removesuffix("/keys")
+                    tid = int(tid_s)
+                    with parent._lock:
+                        if tid not in parent.tenants:
+                            self._send_json(404, {"error": "not_found", "message": "missing tenant"})
+                            return
+                        now_ms = int(time.time() * 1000)
+                        kid = f"key-{parent._next_key_seq}"
+                        parent._next_key_seq += 1
+                        label = payload.get("label") or "default"
+                        raw_key = payload.get("api_key") or f"rvk_test_{tid}_{kid}"
+                        parent.tenant_keys.setdefault(tid, []).append(
+                            {
+                                "key_id": kid,
+                                "tenant_id": tid,
+                                "label": label,
+                                "revoked": False,
+                                "created_at_unix_ms": now_ms,
+                            }
+                        )
+                    self._send_json(
+                        201,
+                        {
+                            "key_id": kid,
+                            "tenant_id": tid,
+                            "label": label,
+                            "api_key": raw_key,
+                            "created_at_unix_ms": now_ms,
+                        },
+                        force_close=force_close,
+                    )
+                    return
+
+                if path == "/v1/ingress/routes":
+                    host = payload.get("hostname") or payload.get("host")
+                    target = payload.get("target") or payload
+                    if not host or not target.get("job_id"):
+                        self._send_json(400, {"error": "invalid_request", "message": "missing fields"})
+                        return
+                    with parent._lock:
+                        parent._dir_version += 1
+                        rec = {
+                            "hostname": host,
+                            "tenant_id": int(payload.get("tenant_id") or 1),
+                            "domain_kind": "custom" if host in parent.ingress_domains else "platform_wildcard",
+                            "exposure_mode": payload.get("exposure_mode") or "shared_proxy",
+                            "target": {
+                                "kind": target.get("kind") or "single_job",
+                                "job_id": target["job_id"],
+                                "network_id": int(target.get("network_id") or 1),
+                                "port": int(target.get("port") or 8080),
+                                "tls_mode": target.get("tls_mode") or "terminate",
+                            },
+                            "cert_id": payload.get("cert_id"),
+                            "directory_version": parent._dir_version,
+                            "updated_at_unix_ms": int(time.time() * 1000),
+                        }
+                        parent.ingress_routes[host] = rec
+                    self._send_json(201, rec, force_close=force_close)
+                    return
+
+                if path == "/v1/ingress/domains":
+                    host = payload.get("hostname") or payload.get("host")
+                    if not host:
+                        self._send_json(400, {"error": "invalid_request", "message": "hostname required"})
+                        return
+                    with parent._lock:
+                        parent._dir_version += 1
+                        rec = {
+                            "hostname": host,
+                            "tenant_id": 1,
+                            "ownership_state": "pending_ownership",
+                            "txt_token": f"rvisor-verify-{parent._dir_version}",
+                            "directory_version": parent._dir_version,
+                            "updated_at_unix_ms": int(time.time() * 1000),
+                        }
+                        parent.ingress_domains[host] = rec
+                    self._send_json(201, rec, force_close=force_close)
+                    return
+
+                if path.startswith("/v1/ingress/domains/") and path.endswith("/verify"):
+                    host = path.removeprefix("/v1/ingress/domains/").removesuffix("/verify")
+                    tok = payload.get("txt_token")
+                    with parent._lock:
+                        dom = parent.ingress_domains.get(host)
+                        if dom is None:
+                            self._send_json(404, {"error": "not_found", "message": "domain not found"})
+                            return
+                        if dom.get("txt_token") != tok:
+                            self._send_json(400, {"error": "invalid_request", "message": "txt_token mismatch"})
+                            return
+                        parent._dir_version += 1
+                        now_ms = int(time.time() * 1000)
+                        dom = {
+                            "hostname": host,
+                            "tenant_id": dom["tenant_id"],
+                            "ownership_state": "verified",
+                            "owner_since_unix_ms": now_ms,
+                            "directory_version": parent._dir_version,
+                            "updated_at_unix_ms": now_ms,
+                        }
+                        parent.ingress_domains[host] = dom
+                    self._send_json(200, dom, force_close=force_close)
+                    return
+
+                if path.startswith("/v1/ingress/domains/") and path.endswith("/revoke"):
+                    host = path.removeprefix("/v1/ingress/domains/").removesuffix("/revoke")
+                    with parent._lock:
+                        dom = parent.ingress_domains.get(host)
+                        if dom is None:
+                            self._send_json(404, {"error": "not_found", "message": "domain not found"})
+                            return
+                        parent._dir_version += 1
+                        dom = {
+                            "hostname": host,
+                            "tenant_id": dom["tenant_id"],
+                            "ownership_state": "revoked",
+                            "directory_version": parent._dir_version,
+                            "updated_at_unix_ms": int(time.time() * 1000),
+                        }
+                        parent.ingress_domains[host] = dom
+                    self._send_json(200, dom, force_close=force_close)
+                    return
+
                 self._send_json(404, {"error": "not_found", "message": "unknown path"})
+
+            def do_PUT(self) -> None:
+                body = self._read_body()
+                path = self.path.split("?", 1)[0]
+                force_close = self._record("PUT", self.path, body)
+                if not self._check_auth():
+                    return
+                payload: dict[str, Any] = json.loads(body.decode("utf-8")) if body else {}
+                if path.startswith("/v1/aliases/"):
+                    alias = path.removeprefix("/v1/aliases/")
+                    jid = payload.get("job_id")
+                    if not jid:
+                        self._send_json(400, {"error": "invalid_request", "message": "job_id required"})
+                        return
+                    with parent._lock:
+                        binding = {
+                            "alias": alias,
+                            "tenant_id": 1,
+                            "network_id": int(payload.get("network_id") or 1),
+                            "job_id": jid,
+                            "updated_at_unix_ms": int(time.time() * 1000),
+                        }
+                        parent.aliases[alias] = binding
+                    self._send_json(200, binding, force_close=force_close)
+                    return
+                self._send_json(404, {"error": "not_found", "message": "unknown PUT path"})
+
+            def do_DELETE(self) -> None:
+                path = self.path.split("?", 1)[0]
+                force_close = self._record("DELETE", self.path, b"")
+                if not self._check_auth():
+                    return
+                if path.startswith("/v1/aliases/"):
+                    alias = path.removeprefix("/v1/aliases/")
+                    with parent._lock:
+                        removed = parent.aliases.pop(alias, None)
+                    if removed is None:
+                        self._send_json(404, {"error": "not_found", "message": f"alias `{alias}` not found"})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "deleted": True,
+                            "alias": removed["alias"],
+                            "tenant_id": removed["tenant_id"],
+                            "job_id": removed["job_id"],
+                        },
+                        force_close=force_close,
+                    )
+                    return
+                if path == "/v1/ingress/routes":
+                    qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+                    host = ""
+                    for part in qs.split("&"):
+                        if part.startswith("host=") or part.startswith("hostname="):
+                            host = part.split("=", 1)[1]
+                    with parent._lock:
+                        removed = parent.ingress_routes.pop(host, None)
+                        parent._dir_version += 1
+                        dver = parent._dir_version
+                    if removed is None:
+                        self._send_json(404, {"error": "not_found", "message": "route not found"})
+                        return
+                    self._send_json(
+                        200,
+                        {"deleted": True, "hostname": host, "directory_version": dver},
+                        force_close=force_close,
+                    )
+                    return
+                self._send_json(404, {"error": "not_found", "message": "unknown DELETE path"})
 
         self._server = CountingHTTPServer(("127.0.0.1", 0), Handler)
         host, port = self._server.server_address
@@ -1165,6 +1568,60 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                     with self.assertRaises(rvisor.ApiError) as bad_ctx:
                         client._request("GET", "/v1/frontend/quotas?tenant_id")
                     self.assertEqual(bad_ctx.exception.status, 400)
+        finally:
+            srv.close()
+
+    def test_m5_aliases_tenants_and_ingress(self) -> None:
+        srv = _MockControlPlane()
+        try:
+            os.environ["RVISOR_API_URL"] = srv.url
+            os.environ.pop("RVISOR_API_KEY", None)
+            rvisor.reset_default_client()
+            with rvisor.Sandbox(tier=rvisor.JobTier.ON_DEMAND) as sb:
+                b = sb.bind_alias("web-primary")
+                self.assertEqual(b.alias, "web-primary")
+                self.assertEqual(b.job_id, sb.id)
+                self.assertEqual(rvisor.aliases.get("web-primary").job_id, sb.id)
+                listed = rvisor.aliases.list()
+                self.assertEqual([a.alias for a in listed.aliases], ["web-primary"])
+                deleted = rvisor.aliases.delete("web-primary")
+                self.assertTrue(deleted.deleted)
+                with self.assertRaises(rvisor.NotFoundError):
+                    rvisor.aliases.get("web-primary")
+                with self.assertRaises(ValueError):
+                    rvisor.aliases.get("../etc/passwd")
+
+                created_t = rvisor.tenants.create(42, name="acme", issue_key=True)
+                self.assertEqual(created_t.tenant_id, 42)
+                self.assertEqual(created_t.name, "acme")
+                self.assertIsNotNone(created_t.api_key)
+                self.assertIn(42, {t.tenant_id for t in rvisor.tenants.list()})
+                issued = rvisor.tenants.issue_key(42, label="ci")
+                self.assertEqual(issued.label, "ci")
+                self.assertEqual(len(rvisor.tenants.keys(42)), 2)
+                detail = rvisor.tenants.get(42)
+                self.assertEqual(len(detail.keys), 2)
+                q = rvisor.tenants.quotas(42)
+                self.assertEqual(q.tenant_id, 42)
+
+                dom = rvisor.ingress.register_domain("app.example.com")
+                self.assertEqual(dom.ownership_state, "pending_ownership")
+                assert dom.txt_token is not None
+                self.assertEqual(rvisor.ingress.get_domain("app.example.com").txt_token, dom.txt_token)
+                verified = rvisor.ingress.verify_domain("app.example.com", dom.txt_token)
+                self.assertEqual(verified.ownership_state, "verified")
+
+                route = rvisor.ingress.upsert_route("app.example.com", job_id=sb.id, port=8080)
+                self.assertEqual(route.job_id, sb.id)
+                self.assertEqual(route.port, 8080)
+                lk = rvisor.ingress.lookup("app.example.com")
+                self.assertTrue(lk.routable)
+                self.assertEqual(lk.job_id, sb.id)
+                self.assertEqual(lk.port, 8080)
+                rm = rvisor.ingress.delete_route("app.example.com")
+                self.assertTrue(rm.deleted)
+                rev = rvisor.ingress.revoke_domain("app.example.com")
+                self.assertEqual(rev.ownership_state, "revoked")
         finally:
             srv.close()
 

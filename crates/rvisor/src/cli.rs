@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    Client, ClientConfig, CreateSandboxRequest, Error, ExecRequest, ForkRequest, JsonObject,
-    JsonValue, SandboxInfo, SnapshotMode, SnapshotRequest, WaitOptions, WorkerInfo,
-    exit_reason_str, job_tier_str, parse_create_mode, parse_digest, parse_job_id, parse_job_tier,
+    Client, ClientConfig, CreateSandboxRequest, CreateTenantRequest, Error, ExecRequest,
+    ForkRequest, JsonObject, JsonValue, SandboxInfo, SnapshotMode, SnapshotRequest,
+    UpsertIngressRouteRequest, WaitOptions, WorkerInfo, exit_reason_str, format_job_id,
+    job_tier_str, parse_create_mode, parse_digest, parse_job_id, parse_job_tier,
     parse_preemption_outcome, parse_request_id, preemption_outcome_str,
 };
 
@@ -155,6 +156,9 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "workers" => cmd_workers(&mut global, rest),
         "frontend" => cmd_frontend(&mut global, rest),
         "quotas" => cmd_frontend_quotas(&mut global, rest),
+        "alias" | "aliases" => cmd_alias(&mut global, rest),
+        "tenant" | "tenants" => cmd_tenant(&mut global, rest),
+        "ingress" => cmd_ingress(&mut global, rest),
         "up" => cmd_local_up(&mut global, rest),
         "local" => cmd_local(&mut global, rest),
         other => Err(CliExit::usage(format!(
@@ -937,6 +941,708 @@ fn cmd_frontend_quotas(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
     Ok(EXIT_OK)
 }
 
+fn cmd_alias(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print_subcommand_help("alias");
+        return Ok(EXIT_USAGE);
+    };
+    let rest = &args[1..];
+    match sub {
+        "-h" | "--help" | "help" => {
+            print_subcommand_help("alias");
+            Ok(EXIT_OK)
+        }
+        "ls" | "list" => {
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("alias");
+                    return Ok(EXIT_OK);
+                }
+                if !try_consume_global(rest, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `alias list`: `{}`",
+                        rest[i]
+                    )));
+                }
+                i += 1;
+            }
+            let client = global.build_client()?;
+            let resp = client.list_aliases().map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", resp.to_json_value().to_json_string());
+            } else if resp.aliases.is_empty() {
+                println!("(no aliases for tenant {})", resp.tenant_id);
+            } else {
+                println!(
+                    "{:<24} {:<14} {:<10} {:<10}",
+                    "ALIAS", "JOB_ID", "TENANT", "NETWORK"
+                );
+                for a in &resp.aliases {
+                    println!(
+                        "{:<24} {:<14} {:<10} {:<10}",
+                        a.alias,
+                        format_job_id(a.job_id),
+                        a.tenant_id,
+                        a.network_id
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "get" => {
+            let mut alias: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("alias");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                if alias.is_none() && !rest[i].starts_with('-') {
+                    alias = Some(rest[i].clone());
+                } else {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `alias get`: `{}`",
+                        rest[i]
+                    )));
+                }
+                i += 1;
+            }
+            let alias = alias.ok_or_else(|| CliExit::usage("`alias get` requires <ALIAS>"))?;
+            let client = global.build_client()?;
+            let binding = client.get_alias(&alias).map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", binding.to_json_value().to_json_string());
+            } else {
+                println!("alias: {}", binding.alias);
+                println!("job_id: {}", format_job_id(binding.job_id));
+                println!("tenant_id: {}", binding.tenant_id);
+                println!("network_id: {}", binding.network_id);
+            }
+            Ok(EXIT_OK)
+        }
+        "set" => {
+            let mut alias: Option<String> = None;
+            let mut job_id_raw: Option<String> = None;
+            let mut network_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("alias");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                if rest[i] == "--network-id" {
+                    let raw = next_value(rest, &mut i, "--network-id")?;
+                    network_id = Some(parse_u64(&raw, "--network-id")?);
+                } else if !rest[i].starts_with('-') && alias.is_none() {
+                    alias = Some(rest[i].clone());
+                } else if !rest[i].starts_with('-') && job_id_raw.is_none() {
+                    job_id_raw = Some(rest[i].clone());
+                } else {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `alias set`: `{}`",
+                        rest[i]
+                    )));
+                }
+                i += 1;
+            }
+            let alias = alias.ok_or_else(|| CliExit::usage("`alias set` requires <ALIAS> <ID>"))?;
+            let raw_id =
+                job_id_raw.ok_or_else(|| CliExit::usage("`alias set` requires <ALIAS> <ID>"))?;
+            let job_id = parse_job_id(&raw_id).map_err(CliExit::from_sdk)?;
+            let client = global.build_client()?;
+            let binding = client
+                .set_alias(&alias, job_id, network_id)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", binding.to_json_value().to_json_string());
+            } else {
+                println!(
+                    "alias {} -> {} (tenant={}, network={})",
+                    binding.alias,
+                    format_job_id(binding.job_id),
+                    binding.tenant_id,
+                    binding.network_id
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        "delete" | "rm" => {
+            let mut alias: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("alias");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                if alias.is_none() && !rest[i].starts_with('-') {
+                    alias = Some(rest[i].clone());
+                } else {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `alias delete`: `{}`",
+                        rest[i]
+                    )));
+                }
+                i += 1;
+            }
+            let alias = alias.ok_or_else(|| CliExit::usage("`alias delete` requires <ALIAS>"))?;
+            let client = global.build_client()?;
+            let resp = client.delete_alias(&alias).map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", resp.to_json_value().to_json_string());
+            } else {
+                println!(
+                    "deleted alias {} (job_id={})",
+                    resp.alias,
+                    format_job_id(resp.job_id)
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        other => Err(CliExit::usage(format!(
+            "unknown `alias` subcommand `{other}` (expected `list`, `get`, `set`, or `delete`)"
+        ))),
+    }
+}
+
+fn cmd_tenant(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print_subcommand_help("tenant");
+        return Ok(EXIT_USAGE);
+    };
+    let rest = &args[1..];
+    match sub {
+        "-h" | "--help" | "help" => {
+            print_subcommand_help("tenant");
+            Ok(EXIT_OK)
+        }
+        "ls" | "list" => {
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("tenant");
+                    return Ok(EXIT_OK);
+                }
+                if !try_consume_global(rest, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `tenant list`: `{}`",
+                        rest[i]
+                    )));
+                }
+                i += 1;
+            }
+            let client = global.build_client()?;
+            let tenants = client.list_tenants().map_err(CliExit::from_sdk)?;
+            if global.json {
+                let mut obj = JsonObject::new();
+                obj.insert(
+                    "tenants".into(),
+                    JsonValue::Array(tenants.iter().map(|t| t.to_json_value()).collect()),
+                );
+                println!("{}", JsonValue::Object(obj).to_json_string());
+            } else if tenants.is_empty() {
+                println!("(no tenants)");
+            } else {
+                println!(
+                    "{:<10} {:<18} {:<12} {:<8}",
+                    "TENANT_ID", "NAME", "QUOTA_MODE", "ENABLED"
+                );
+                for t in &tenants {
+                    println!(
+                        "{:<10} {:<18} {:<12} {:<8}",
+                        t.tenant_id, t.name, t.quota_mode, t.enabled
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "create" => {
+            let mut tenant_id: Option<u64> = None;
+            let mut name: Option<String> = None;
+            let mut quota_mode: Option<String> = None;
+            let mut issue_key = false;
+            let mut custom_key: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("tenant");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--name" => name = Some(next_value(rest, &mut i, "--name")?),
+                    "--quota-mode" => quota_mode = Some(next_value(rest, &mut i, "--quota-mode")?),
+                    "--issue-key" => issue_key = true,
+                    "--initial-api-key" => {
+                        custom_key = Some(next_value(rest, &mut i, "--initial-api-key")?);
+                    }
+                    arg if !arg.starts_with('-') && tenant_id.is_none() => {
+                        tenant_id = Some(parse_u64(arg, "<tenant_id>")?);
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `tenant create`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let tid =
+                tenant_id.ok_or_else(|| CliExit::usage("`tenant create` requires <TENANT_ID>"))?;
+            let mut req = CreateTenantRequest::new(tid);
+            req.name = name;
+            req.quota_mode = quota_mode;
+            req.issue_key = issue_key;
+            req.api_key = custom_key;
+            let client = global.build_client()?;
+            let rec = client.create_tenant(&req).map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", rec.to_json_value().to_json_string());
+            } else {
+                println!("tenant_id: {}", rec.tenant_id);
+                println!("name: {}", rec.name);
+                println!("quota_mode: {}", rec.quota_mode);
+                if let Some(ref kid) = rec.key_id {
+                    println!("key_id: {kid}");
+                }
+                if let Some(ref key) = rec.api_key {
+                    println!("api_key: {key}");
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "get" => {
+            let tid = parse_single_u64_arg(global, rest, "tenant", "tenant get")?;
+            let Some(tid) = tid else {
+                return Ok(EXIT_OK);
+            };
+            let client = global.build_client()?;
+            let rec = client.get_tenant(tid).map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", rec.to_json_value().to_json_string());
+            } else {
+                println!("tenant_id: {}", rec.tenant_id);
+                println!("name: {}", rec.name);
+                println!("quota_mode: {}", rec.quota_mode);
+                println!("enabled: {}", rec.enabled);
+                println!("keys: {}", rec.keys.len());
+            }
+            Ok(EXIT_OK)
+        }
+        "keys" => {
+            let tid = parse_single_u64_arg(global, rest, "tenant", "tenant keys")?;
+            let Some(tid) = tid else {
+                return Ok(EXIT_OK);
+            };
+            let client = global.build_client()?;
+            let keys = client.list_tenant_keys(tid).map_err(CliExit::from_sdk)?;
+            if global.json {
+                let mut obj = JsonObject::new();
+                obj.insert("tenant_id".into(), JsonValue::from(tid));
+                obj.insert(
+                    "keys".into(),
+                    JsonValue::Array(keys.iter().map(|k| k.to_json_value()).collect()),
+                );
+                println!("{}", JsonValue::Object(obj).to_json_string());
+            } else if keys.is_empty() {
+                println!("(no keys for tenant {tid})");
+            } else {
+                println!("{:<20} {:<16} {:<8}", "KEY_ID", "LABEL", "REVOKED");
+                for k in &keys {
+                    println!("{:<20} {:<16} {:<8}", k.key_id, k.label, k.revoked);
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "issue-key" => {
+            let mut tid: Option<u64> = None;
+            let mut label: Option<String> = None;
+            let mut custom_key: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("tenant");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--label" => label = Some(next_value(rest, &mut i, "--label")?),
+                    "--custom-key" => custom_key = Some(next_value(rest, &mut i, "--custom-key")?),
+                    arg if !arg.starts_with('-') && tid.is_none() => {
+                        tid = Some(parse_u64(arg, "<tenant_id>")?);
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `tenant issue-key`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let tid =
+                tid.ok_or_else(|| CliExit::usage("`tenant issue-key` requires <TENANT_ID>"))?;
+            let client = global.build_client()?;
+            let issued = client
+                .issue_tenant_key(tid, label.as_deref(), custom_key.as_deref())
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", issued.to_json_value().to_json_string());
+            } else {
+                println!("key_id: {}", issued.key_id);
+                println!("tenant_id: {}", issued.tenant_id);
+                println!("label: {}", issued.label);
+                println!("api_key: {}", issued.api_key);
+            }
+            Ok(EXIT_OK)
+        }
+        "quotas" => {
+            let tid = parse_single_u64_arg(global, rest, "tenant", "tenant quotas")?;
+            let Some(tid) = tid else {
+                return Ok(EXIT_OK);
+            };
+            let client = global.build_client()?;
+            let q = client.get_tenant_quotas(tid).map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", q.to_json_value().to_json_string());
+            } else {
+                println!(
+                    "tenant_id={} name={} mode={} on_demand={}/{} spot={}/{}",
+                    q.tenant_id,
+                    q.name,
+                    q.quota_mode,
+                    q.on_demand.active_jobs,
+                    q.on_demand.configured.max_concurrent_jobs,
+                    q.spot.active_jobs,
+                    q.spot.configured.max_concurrent_jobs
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        other => Err(CliExit::usage(format!(
+            "unknown `tenant` subcommand `{other}` (expected `list`, `create`, `get`, `keys`, `issue-key`, or `quotas`)"
+        ))),
+    }
+}
+
+fn parse_single_u64_arg(
+    global: &mut GlobalOpts,
+    args: &[String],
+    help_topic: &str,
+    label: &str,
+) -> Result<Option<u64>, CliExit> {
+    let mut val: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "-h" | "--help") {
+            print_subcommand_help(help_topic);
+            return Ok(None);
+        }
+        if try_consume_global(args, &mut i, global)? {
+            i += 1;
+            continue;
+        }
+        if val.is_none() && !args[i].starts_with('-') {
+            val = Some(parse_u64(&args[i], "<tenant_id>")?);
+        } else {
+            return Err(CliExit::usage(format!(
+                "unexpected argument for `{label}`: `{}`",
+                args[i]
+            )));
+        }
+        i += 1;
+    }
+    val.map(Some)
+        .ok_or_else(|| CliExit::usage(format!("`{label}` requires <TENANT_ID>")))
+}
+
+fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print_subcommand_help("ingress");
+        return Ok(EXIT_USAGE);
+    };
+    let rest = &args[1..];
+    match sub {
+        "-h" | "--help" | "help" => {
+            print_subcommand_help("ingress");
+            Ok(EXIT_OK)
+        }
+        "route-set" => {
+            let mut hostname: Option<String> = None;
+            let mut job_id_raw: Option<String> = None;
+            let mut port: u16 = 8080;
+            let mut network_id: Option<u64> = None;
+            let mut exposure_mode = "shared_proxy".to_owned();
+            let mut tls_mode = "terminate".to_owned();
+            let mut cert_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("ingress");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--job-id" | "--sandbox-id" => {
+                        job_id_raw = Some(next_value(rest, &mut i, "--job-id")?);
+                    }
+                    "--port" => {
+                        let raw = next_value(rest, &mut i, "--port")?;
+                        port = raw
+                            .parse::<u16>()
+                            .map_err(|_| CliExit::usage(format!("invalid --port `{raw}`")))?;
+                    }
+                    "--network-id" => {
+                        let raw = next_value(rest, &mut i, "--network-id")?;
+                        network_id = Some(parse_u64(&raw, "--network-id")?);
+                    }
+                    "--exposure" => exposure_mode = next_value(rest, &mut i, "--exposure")?,
+                    "--tls-mode" => tls_mode = next_value(rest, &mut i, "--tls-mode")?,
+                    "--cert-id" => {
+                        let raw = next_value(rest, &mut i, "--cert-id")?;
+                        cert_id = Some(parse_u64(&raw, "--cert-id")?);
+                    }
+                    arg if !arg.starts_with('-') && hostname.is_none() => {
+                        hostname = Some(arg.to_owned());
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `ingress route-set`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let host = hostname.ok_or_else(|| {
+                CliExit::usage("`ingress route-set` requires <HOSTNAME> --job-id <ID>")
+            })?;
+            let raw_id = job_id_raw
+                .ok_or_else(|| CliExit::usage("`ingress route-set` requires --job-id <ID>"))?;
+            let job_id = parse_job_id(&raw_id).map_err(CliExit::from_sdk)?;
+            let mut req = UpsertIngressRouteRequest::single_job(host, job_id, port);
+            req.network_id = network_id;
+            req.exposure_mode = exposure_mode;
+            req.tls_mode = tls_mode;
+            req.cert_id = cert_id;
+            let client = global.build_client()?;
+            let rec = client
+                .upsert_ingress_route(&req)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", rec.to_json_value().to_json_string());
+            } else {
+                println!(
+                    "route {} -> {} (port={:?}, exposure={}, version={})",
+                    rec.hostname,
+                    rec.job_id.map_or_else(|| "-".to_owned(), format_job_id),
+                    rec.port,
+                    rec.exposure_mode,
+                    rec.directory_version
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        "route-delete" => {
+            let Some(host) = parse_single_str_arg(global, rest, "ingress", "ingress route-delete")?
+            else {
+                return Ok(EXIT_OK);
+            };
+            let client = global.build_client()?;
+            let resp = client
+                .delete_ingress_route(&host)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", resp.to_json_value().to_json_string());
+            } else {
+                println!(
+                    "deleted route {} (version={})",
+                    resp.hostname, resp.directory_version
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        "lookup" => {
+            let Some(host) = parse_single_str_arg(global, rest, "ingress", "ingress lookup")?
+            else {
+                return Ok(EXIT_OK);
+            };
+            let client = global.build_client()?;
+            let resp = client.lookup_ingress(&host).map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", resp.to_json_value().to_json_string());
+            } else {
+                println!(
+                    "hostname={} routable={} exposure={} job_id={} port={:?} ownership={} version={}",
+                    resp.hostname,
+                    resp.routable,
+                    resp.exposure_mode.as_deref().unwrap_or("-"),
+                    resp.job_id.map_or_else(|| "-".to_owned(), format_job_id),
+                    resp.port,
+                    resp.ownership_state.as_deref().unwrap_or("-"),
+                    resp.directory_version
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        "domain-register" => {
+            let Some(host) =
+                parse_single_str_arg(global, rest, "ingress", "ingress domain-register")?
+            else {
+                return Ok(EXIT_OK);
+            };
+            let client = global.build_client()?;
+            let rec = client
+                .register_ingress_domain(&host)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", rec.to_json_value().to_json_string());
+            } else {
+                println!("hostname: {}", rec.hostname);
+                println!("ownership_state: {}", rec.ownership_state);
+                if let Some(ref tok) = rec.txt_token {
+                    println!("txt_token: {tok}");
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "domain-get" => {
+            let Some(host) = parse_single_str_arg(global, rest, "ingress", "ingress domain-get")?
+            else {
+                return Ok(EXIT_OK);
+            };
+            let client = global.build_client()?;
+            let rec = client
+                .get_ingress_domain(&host)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", rec.to_json_value().to_json_string());
+            } else {
+                println!("hostname: {}", rec.hostname);
+                println!("ownership_state: {}", rec.ownership_state);
+                if let Some(ref tok) = rec.txt_token {
+                    println!("txt_token: {tok}");
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "domain-verify" => {
+            let mut host: Option<String> = None;
+            let mut txt_token: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("ingress");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                if rest[i] == "--txt-token" {
+                    txt_token = Some(next_value(rest, &mut i, "--txt-token")?);
+                } else if !rest[i].starts_with('-') && host.is_none() {
+                    host = Some(rest[i].clone());
+                } else {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `ingress domain-verify`: `{}`",
+                        rest[i]
+                    )));
+                }
+                i += 1;
+            }
+            let host = host.ok_or_else(|| {
+                CliExit::usage("`ingress domain-verify` requires <HOSTNAME> --txt-token <TOKEN>")
+            })?;
+            let tok = txt_token.ok_or_else(|| {
+                CliExit::usage("`ingress domain-verify` requires --txt-token <TOKEN>")
+            })?;
+            let client = global.build_client()?;
+            let rec = client
+                .verify_ingress_domain(&host, &tok)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", rec.to_json_value().to_json_string());
+            } else {
+                println!("hostname: {}", rec.hostname);
+                println!("ownership_state: {}", rec.ownership_state);
+            }
+            Ok(EXIT_OK)
+        }
+        "domain-revoke" => {
+            let Some(host) =
+                parse_single_str_arg(global, rest, "ingress", "ingress domain-revoke")?
+            else {
+                return Ok(EXIT_OK);
+            };
+            let client = global.build_client()?;
+            let rec = client
+                .revoke_ingress_domain(&host)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", rec.to_json_value().to_json_string());
+            } else {
+                println!("hostname: {}", rec.hostname);
+                println!("ownership_state: {}", rec.ownership_state);
+            }
+            Ok(EXIT_OK)
+        }
+        other => Err(CliExit::usage(format!(
+            "unknown `ingress` subcommand `{other}` (expected `route-set`, `route-delete`, `lookup`, `domain-register`, `domain-get`, `domain-verify`, or `domain-revoke`)"
+        ))),
+    }
+}
+
+fn parse_single_str_arg(
+    global: &mut GlobalOpts,
+    args: &[String],
+    help_topic: &str,
+    label: &str,
+) -> Result<Option<String>, CliExit> {
+    let mut val: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "-h" | "--help") {
+            print_subcommand_help(help_topic);
+            return Ok(None);
+        }
+        if try_consume_global(args, &mut i, global)? {
+            i += 1;
+            continue;
+        }
+        if val.is_none() && !args[i].starts_with('-') {
+            val = Some(args[i].clone());
+        } else {
+            return Err(CliExit::usage(format!(
+                "unexpected argument for `{label}`: `{}`",
+                args[i]
+            )));
+        }
+        i += 1;
+    }
+    val.map(Some)
+        .ok_or_else(|| CliExit::usage(format!("`{label}` requires <HOSTNAME>")))
+}
+
 fn cmd_local(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let Some(sub) = args.first().map(String::as_str) else {
         print_subcommand_help("local");
@@ -1172,6 +1878,9 @@ fn print_root_help() {
          \x20 workers                      List workers (GET /v1/workers)\n\
          \x20 frontend <SUBCMD>            Read-only /v1/frontend/* JSON display views (sandboxes|sandbox|workers|quotas)\n\
          \x20 quotas                       Show tenant quota usage (GET /v1/frontend/quotas)\n\
+         \x20 alias <SUBCMD>               Manage sandbox aliases (list|get|set|delete)\n\
+         \x20 tenant <SUBCMD>              Manage tenants, API keys, and quotas (list|create|get|keys|issue-key|quotas)\n\
+         \x20 ingress <SUBCMD>             Manage ingress routes and custom domains\n\
          \x20 local up | up                Start a one-command local stack (real or sim)\n\
          \x20 local smoke                  Start an ephemeral local stack and run an end-to-end smoke check\n\n\
          EXIT CODES:\n\
@@ -1235,6 +1944,32 @@ fn print_subcommand_help(cmd: &str) {
         "quotas" => {
             println!("Usage: rvisor quotas [--tenant-id ID] [--url URL] [--api-key KEY] [--json]")
         }
+        "alias" | "aliases" => println!(
+            "Usage:\n\
+             \x20 rvisor alias list [--json]\n\
+             \x20 rvisor alias get <ALIAS> [--json]\n\
+             \x20 rvisor alias set <ALIAS> <SHARD:SEQ> [--network-id ID] [--json]\n\
+             \x20 rvisor alias delete <ALIAS> [--json]"
+        ),
+        "tenant" | "tenants" => println!(
+            "Usage:\n\
+             \x20 rvisor tenant list [--json]\n\
+             \x20 rvisor tenant create <TENANT_ID> [--name NAME] [--quota-mode home_shard|replicated] [--issue-key] [--initial-api-key KEY] [--json]\n\
+             \x20 rvisor tenant get <TENANT_ID> [--json]\n\
+             \x20 rvisor tenant keys <TENANT_ID> [--json]\n\
+             \x20 rvisor tenant issue-key <TENANT_ID> [--label LABEL] [--custom-key KEY] [--json]\n\
+             \x20 rvisor tenant quotas <TENANT_ID> [--json]"
+        ),
+        "ingress" => println!(
+            "Usage:\n\
+             \x20 rvisor ingress route-set <HOSTNAME> --job-id <SHARD:SEQ> [--port 8080] [--network-id ID] [--exposure shared_proxy] [--tls-mode terminate] [--cert-id ID] [--json]\n\
+             \x20 rvisor ingress route-delete <HOSTNAME> [--json]\n\
+             \x20 rvisor ingress lookup <HOSTNAME> [--json]\n\
+             \x20 rvisor ingress domain-register <HOSTNAME> [--json]\n\
+             \x20 rvisor ingress domain-get <HOSTNAME> [--json]\n\
+             \x20 rvisor ingress domain-verify <HOSTNAME> --txt-token <TOKEN> [--json]\n\
+             \x20 rvisor ingress domain-revoke <HOSTNAME> [--json]"
+        ),
         "local" | "up" | "local up" | "local smoke" => println!(
             "Usage:\n\
              \x20 rvisor local up [OPTIONS]    (alias: rvisor up)\n\

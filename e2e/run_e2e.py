@@ -320,6 +320,115 @@ def run_frontend_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
+def run_m5_tier(*, strict: bool) -> list[CaseResult]:
+    results: list[CaseResult] = []
+    suffix = f"{os.getpid()}-{int(time.time() * 1000) % 100000}"
+
+    def case_aliases_crud() -> str:
+        alias = f"e2e-alias-{suffix}"
+        with rvisor.Sandbox(tier=rvisor.JobTier.ON_DEMAND) as sb:
+            bound = sb.bind_alias(alias)
+            if bound.alias != alias or bound.job_id != sb.id:
+                raise AssertionError(f"unexpected alias binding: {bound}")
+            fetched = rvisor.aliases.get(alias)
+            if fetched.job_id != sb.id:
+                raise AssertionError(f"get_alias mismatch: {fetched.job_id} != {sb.id}")
+            listed = rvisor.aliases.list()
+            if alias not in {a.alias for a in listed.aliases}:
+                raise AssertionError(f"{alias} missing from GET /v1/aliases")
+            deleted = rvisor.aliases.delete(alias)
+            if not deleted.deleted:
+                raise AssertionError(f"expected deleted=True, got {deleted}")
+            try:
+                rvisor.aliases.get(alias)
+            except rvisor.NotFoundError:
+                pass
+            else:
+                raise AssertionError(f"deleted alias {alias} still resolved")
+            return f"alias={alias} -> {sb.id} (set/get/list/delete ok)"
+
+    def case_tenants_keys_and_quotas() -> str:
+        tid = 40000 + (os.getpid() % 10000)
+        created = rvisor.tenants.create(tid, name=f"e2e-{tid}", issue_key=True)
+        if created.tenant_id != tid or not created.api_key:
+            raise AssertionError(f"unexpected created tenant: {created}")
+        if tid not in {t.tenant_id for t in rvisor.tenants.list()}:
+            raise AssertionError(f"tenant {tid} missing from GET /v1/tenants")
+        issued = rvisor.tenants.issue_key(tid, label="e2e")
+        if not issued.api_key or issued.label != "e2e":
+            raise AssertionError(f"unexpected issued key: {issued}")
+        keys = rvisor.tenants.keys(tid)
+        if len(keys) < 2:
+            raise AssertionError(f"expected >= 2 keys for tenant {tid}, got {len(keys)}")
+        detail = rvisor.tenants.get(tid)
+        if len(detail.keys) < 2:
+            raise AssertionError(f"tenant detail keys mismatch: {detail.keys}")
+        quotas = rvisor.tenants.quotas(tid)
+        if quotas.tenant_id != tid or quotas.shard_count < 1:
+            raise AssertionError(f"unexpected tenant quotas: {quotas}")
+        auth_note = ""
+        if os.environ.get("RVISOR_API_KEY"):
+            api_url = rvisor.resolve_api_url() if hasattr(rvisor, "resolve_api_url") else os.environ["RVISOR_API_URL"]
+            # Unauthenticated caller must fail-closed with HTTP 401 on /v1/aliases.
+            with rvisor.connect(api_url, api_key="") as unauth:
+                try:
+                    unauth.list_aliases()
+                except rvisor.ApiError as exc:
+                    if exc.status != 401:
+                        raise AssertionError(f"expected HTTP 401 without key, got {exc.status}")
+                else:
+                    raise AssertionError("expected HTTP 401 without key on /v1/aliases")
+            # Issued tenant API key can query its own quotas & aliases, but cannot create tenants (403).
+            with rvisor.connect(api_url, api_key=created.api_key) as tclient:
+                tq = tclient.get_tenant_quotas(tid)
+                if tq.tenant_id != tid:
+                    raise AssertionError(f"tenant-auth quotas mismatch: {tq}")
+                tclient.list_aliases()
+                try:
+                    tclient.create_tenant(tid + 1, name="forbidden")
+                except rvisor.ApiError as exc:
+                    if exc.status != 403:
+                        raise AssertionError(f"expected HTTP 403 on tenant create_tenant, got {exc.status}")
+                else:
+                    raise AssertionError("expected HTTP 403 when tenant key calls POST /v1/tenants")
+            auth_note = ", fail_closed_401+tenant_key+403_ok"
+        return f"tenant={tid} keys={len(keys)} shards={quotas.shard_count}{auth_note}"
+
+    def case_ingress_domains_and_routes() -> str:
+        host = f"e2e-{suffix}.example.com"
+        with rvisor.Sandbox(tier=rvisor.JobTier.ON_DEMAND) as sb:
+            dom = rvisor.ingress.register_domain(host)
+            if dom.ownership_state != "pending_ownership" or not dom.txt_token:
+                raise AssertionError(f"unexpected pending domain: {dom}")
+            fetched_dom = rvisor.ingress.get_domain(host)
+            if fetched_dom.txt_token != dom.txt_token:
+                raise AssertionError("custom domain txt_token mismatch on GET")
+            verified = rvisor.ingress.verify_domain(host, dom.txt_token)
+            if verified.ownership_state != "verified":
+                raise AssertionError(f"expected verified domain, got {verified}")
+            route = rvisor.ingress.upsert_route(host, job_id=sb.id, port=8080)
+            if route.job_id != sb.id or route.port != 8080:
+                raise AssertionError(f"unexpected ingress route: {route}")
+            lookup = rvisor.ingress.lookup(host)
+            if not lookup.routable or lookup.job_id != sb.id or lookup.port != 8080:
+                raise AssertionError(f"unexpected ingress lookup: {lookup}")
+            deleted = rvisor.ingress.delete_route(host)
+            if not deleted.deleted:
+                raise AssertionError(f"expected deleted=True for route, got {deleted}")
+            revoked = rvisor.ingress.revoke_domain(host)
+            if revoked.ownership_state != "revoked":
+                raise AssertionError(f"expected revoked domain, got {revoked}")
+            return f"host={host} -> {sb.id}:8080 (register/verify/route/lookup/delete/revoke ok)"
+
+    for name, fn in [
+        ("aliases_crud", case_aliases_crud),
+        ("tenants_keys_and_quotas", case_tenants_keys_and_quotas),
+        ("ingress_domains_and_routes", case_ingress_domains_and_routes),
+    ]:
+        results.append(_run_case("m5", name, fn, strict=strict))
+    return results
+
+
 def run_m2_tier(*, strict: bool) -> list[CaseResult]:
     results: list[CaseResult] = []
 
@@ -420,6 +529,7 @@ class _ManagedLocalStack:
         worker: str = "null",
         capacity: int = 256,
         strict_g1: bool = False,
+        api_key: str | None = None,
         startup_timeout: float = 15.0,
     ) -> None:
         self._tmpdir = tempfile.TemporaryDirectory(prefix="rvisor-e2e-stack-")
@@ -427,6 +537,7 @@ class _ManagedLocalStack:
         self._log_fh: Any = None
         self._log_path = os.path.join(self._tmpdir.name, "local-stack.log")
         self.api_url: str | None = None
+        self.api_key: str | None = api_key
         self.data_url: str | None = None
         try:
             state_dir = os.path.join(self._tmpdir.name, "state")
@@ -460,6 +571,8 @@ class _ManagedLocalStack:
             ]
             if strict_g1:
                 cmd.append("--strict-g1")
+            if api_key:
+                cmd.extend(["--api-key", api_key])
 
             self._log_fh = open(self._log_path, "wb")
             self._proc = subprocess.Popen(
@@ -1173,7 +1286,7 @@ def _format_runtime_table(rc: dict[str, Any]) -> str:
     )
 
 
-_ALL_TIERS = ("g1", "frontend", "m2", "m3", "data", "perf")
+_ALL_TIERS = ("g1", "frontend", "m2", "m3", "m5", "data", "perf")
 
 
 def _parse_tiers(raw: str) -> list[str]:
@@ -1199,7 +1312,7 @@ def main(argv: list[str] | None = None) -> int:
         dest="tiers",
         type=_parse_tiers,
         default=list(_ALL_TIERS),
-        help="Milestone tier(s) to execute, comma-separated or 'all' (g1,frontend,m2,m3,data,perf; default: all)",
+        help="Milestone tier(s) to execute, comma-separated or 'all' (g1,frontend,m2,m3,m5,data,perf; default: all)",
     )
     parser.add_argument(
         "--strict",
@@ -1246,7 +1359,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test and args.local_stack:
         parser.error("--self-test and --local-stack are mutually exclusive")
     tiers: list[str] = args.tiers
-    needs_api = any(t in tiers for t in ("g1", "frontend", "m2", "m3", "perf"))
+    needs_api = any(t in tiers for t in ("g1", "frontend", "m2", "m3", "m5", "perf"))
     needs_data = "data" in tiers
 
     mock_srv = None
@@ -1284,15 +1397,19 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(
                     "could not find `rvisor` binary for --local-stack (run `cargo build -p rvisor` or use `cargo xtask e2e --local-stack`)"
                 )
+            local_api_key = f"rvk_e2e_{secrets.token_hex(12)}" if "m5" in tiers else None
             local_stack = _ManagedLocalStack(
                 rvisor_bin,
                 mode=args.local_mode,
                 worker=args.worker,
                 capacity=max(256, args.perf_iters + 64),
                 strict_g1=False,
+                api_key=local_api_key,
             )
             assert local_stack.api_url is not None
             os.environ["RVISOR_API_URL"] = local_stack.api_url
+            if local_stack.api_key:
+                os.environ["RVISOR_API_KEY"] = local_stack.api_key
             if local_stack.data_url:
                 os.environ["RVISOR_DATA_URL"] = local_stack.data_url
             rvisor.reset_default_client()
@@ -1308,6 +1425,8 @@ def main(argv: list[str] | None = None) -> int:
             all_results.extend(run_m2_tier(strict=args.strict))
         if "m3" in tiers:
             all_results.extend(run_m3_tier(strict=args.strict))
+        if "m5" in tiers:
+            all_results.extend(run_m5_tier(strict=args.strict))
         if "data" in tiers:
             all_results.extend(run_data_tier(strict=args.strict))
         if "perf" in tiers:
