@@ -59,7 +59,7 @@ Run by the orchestrator, unattended, on one rented x86-64 VM: 8 vCPUs (Intel Xeo
 | Snapshot (4 MiB dirty) | n/a | `10.88–52.75 ms` | `7.59–7.80 ms` (stw `1.41–1.48 ms`) | `15.12–17.66 ms` (stw `8.3–8.7 ms`) |
 | Restore | n/a | `20.74–30.19 ms` (background) | `1.45–1.66 ms` (lazy) | `1.50–1.61 ms` (lazy) |
 
-Settled on this machine (no overlap across the three runs, spreads far narrower than on the shared host):
+Settled on this machine (no overlap across the three runs). Most spreads are much tighter than on the shared host; `runsc` snapshot (`10.88–52.75 ms`) and ptrace page faults (`36–137 us`) stay wide, so for those two rows only the direction is settled, not the ratio:
 
 - `rvisor` systrap against `runsc` systrap: start-up 7–10x faster, `getpid` 1.9–2.0x faster, host PSS 9.7–9.9x lower, snapshot 1.4–7x faster, lazy restore 12–21x faster.
 - Page faults are 6–7x slower than `runsc` (`~10.2 us` vs `~1.55 us`), the one row where `rvisor` loses (issue 277).
