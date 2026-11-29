@@ -31,7 +31,7 @@ use rvisor_blob::{BlobId, FamilyId, format_key, hex_decode_32, parse_key};
 use crate::error::RegistryError;
 use crate::family::{
     FamilyCollector, FamilyGcReport, FamilyRecord, FamilyRegistry, LeasedProfileHint,
-    ProfileHintKey, SnapshotLease,
+    ProfileHintKey, SnapshotLease, validate_workload_key,
 };
 use crate::gc::{GarbageCollector, GcReport};
 use crate::registry::ManifestRegistry;
@@ -764,14 +764,7 @@ impl RegistryHttpHandler {
         };
 
         let workload_key = match obj.get("workload_key") {
-            Some(JsonVal::Str(s)) if !s.is_empty() => s.clone(),
-            Some(JsonVal::Str(_)) => {
-                return HttpResponse::json_error(
-                    400,
-                    "Bad Request",
-                    "field 'workload_key' must not be empty",
-                );
-            }
+            Some(JsonVal::Str(s)) => s.clone(),
             _ => {
                 return HttpResponse::json_error(
                     400,
@@ -876,63 +869,24 @@ impl RegistryHttpHandler {
             Err(resp) => return resp,
         };
 
-        let raw_target = match strict_query_param(query, "target_blob") {
-            Ok(Some(v)) => v,
-            Ok(None) => {
-                return HttpResponse::json_error(
-                    400,
-                    "Bad Request",
-                    "missing required query parameter 'target_blob'",
-                );
-            }
-            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
-        };
-        let target_decoded = match percent_decode(raw_target) {
-            Ok(s) => s,
-            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
-        };
-        let target_blob = match parse_blob_id_param(&target_decoded) {
+        let [raw_target, raw_workload, raw_tenant] =
+            match strict_query(query, ["target_blob", "workload_key", "tenant_id"]) {
+                Ok(vals) => vals,
+                Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+            };
+        let target_blob = match percent_decode(raw_target).and_then(|s| parse_blob_id_param(&s)) {
             Ok(id) => id,
             Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
         };
-
-        let raw_workload = match strict_query_param(query, "workload_key") {
-            Ok(Some(v)) => v,
-            Ok(None) => {
-                return HttpResponse::json_error(
-                    400,
-                    "Bad Request",
-                    "missing required query parameter 'workload_key'",
-                );
-            }
+        let workload_key = match percent_decode(raw_workload)
+            .and_then(|s| validate_workload_key(&s).map(|()| s))
+        {
+            Ok(s) => s,
             Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
         };
-        let workload_key = match percent_decode(raw_workload) {
-            Ok(s) if !s.is_empty() => s,
-            Ok(_) => {
-                return HttpResponse::json_error(
-                    400,
-                    "Bad Request",
-                    "query parameter 'workload_key' must not be empty",
-                );
-            }
-            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
-        };
-
-        let raw_tenant = match strict_query_param(query, "tenant_id") {
-            Ok(Some(v)) => v,
-            Ok(None) => {
-                return HttpResponse::json_error(
-                    400,
-                    "Bad Request",
-                    "missing required query parameter 'tenant_id'",
-                );
-            }
-            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
-        };
-        let tenant_id = match raw_tenant.parse::<u64>() {
-            Ok(v) => v,
-            Err(_) => {
+        let tenant_id = match parse_decimal_u64(raw_tenant) {
+            Some(v) => v,
+            None => {
                 return HttpResponse::json_error(
                     400,
                     "Bad Request",
@@ -1255,22 +1209,37 @@ fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
     None
 }
 
-fn strict_query_param<'a>(query: Option<&'a str>, key: &str) -> Result<Option<&'a str>, String> {
-    let Some(q) = query else {
-        return Ok(None);
-    };
-    let mut found: Option<&'a str> = None;
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            if found.is_some() {
-                return Err(format!("duplicate query parameter '{key}'"));
-            }
-            found = Some(v);
+/// Parse `query` in one pass into exactly the values of `keys`: every pair needs `=`, keys are
+/// matched literally, and missing, duplicate, or unknown keys are rejected.
+fn strict_query<'a, const N: usize>(
+    query: Option<&'a str>,
+    keys: [&str; N],
+) -> Result<[&'a str; N], String> {
+    let mut vals: [Option<&'a str>; N] = [None; N];
+    for pair in query.into_iter().flat_map(|q| q.split('&')) {
+        let (k, v) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("query pair {pair:?} is missing '='"))?;
+        let idx = keys
+            .iter()
+            .position(|key| *key == k)
+            .ok_or_else(|| format!("unknown query parameter {k:?}"))?;
+        if vals[idx].replace(v).is_some() {
+            return Err(format!("duplicate query parameter '{k}'"));
         }
     }
-    Ok(found)
+    let mut out = [""; N];
+    for (i, val) in vals.into_iter().enumerate() {
+        out[i] = val.ok_or_else(|| format!("missing required query parameter '{}'", keys[i]))?;
+    }
+    Ok(out)
+}
+
+fn parse_decimal_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
 }
 
 fn map_registry_error(err: RegistryError) -> HttpResponse {
@@ -1485,6 +1454,9 @@ fn parse_json_object(body: &[u8]) -> Result<BTreeMap<String, JsonVal>, String> {
         p.expect_byte(b':')?;
         p.skip_ws();
         let val = p.parse_value()?;
+        if map.contains_key(&key) {
+            return Err(format!("duplicate JSON key {key:?}"));
+        }
         map.insert(key, val);
         p.skip_ws();
         match p.peek() {
@@ -1539,41 +1511,38 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// `self.bytes` is valid UTF-8 and every delimiter is ASCII, so copying raw bytes between
+    /// delimiters keeps `out` valid UTF-8 in one pass.
     fn parse_string(&mut self) -> Result<String, String> {
         self.expect_byte(b'"')?;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+        let mut out = Vec::new();
+        loop {
+            let b = self.peek().ok_or("unterminated JSON string")?;
             self.pos += 1;
             match b {
-                b'"' => return Ok(out),
+                b'"' => break,
                 b'\\' => {
-                    if self.pos >= self.bytes.len() {
-                        return Err("unterminated escape in JSON string".into());
-                    }
-                    let esc = self.bytes[self.pos];
+                    let esc = self.peek().ok_or("unterminated escape in JSON string")?;
                     self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                    let ch = match esc {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{0008}',
+                        b'f' => '\u{000C}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
                         b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err("truncated \\u escape in JSON string".into());
-                            }
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| "invalid \\u escape".to_owned())?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| "invalid hex in \\u escape".to_owned())?;
-                            let ch = char::from_u32(code)
-                                .ok_or_else(|| "invalid unicode scalar in \\u escape".to_owned())?;
-                            out.push(ch);
+                            let code = self
+                                .bytes
+                                .get(self.pos..self.pos + 4)
+                                .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+                                .and_then(|h| std::str::from_utf8(h).ok())
+                                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                .ok_or("invalid \\u escape in JSON string")?;
                             self.pos += 4;
+                            char::from_u32(code).ok_or("invalid unicode scalar in \\u escape")?
                         }
                         other => {
                             return Err(format!(
@@ -1581,23 +1550,14 @@ impl<'a> JsonParser<'a> {
                                 other as char
                             ));
                         }
-                    }
+                    };
+                    out.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes());
                 }
-                c if c < 0x20 => {
-                    return Err("unescaped control character in JSON string".into());
-                }
-                _ => {
-                    // Decode full UTF-8 character starting at self.pos - 1.
-                    let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..])
-                        .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
-                    let ch = rest.chars().next().expect("non-empty UTF-8 slice");
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
-                }
+                c if c < 0x20 => return Err("unescaped control character in JSON string".into()),
+                c => out.push(c),
             }
         }
-        Err("unterminated JSON string".into())
+        String::from_utf8(out).map_err(|_| "invalid UTF-8 in JSON string".into())
     }
 
     fn parse_value(&mut self) -> Result<JsonVal, String> {

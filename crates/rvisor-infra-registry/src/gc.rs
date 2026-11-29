@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use rvisor_blob::{BlobClass, BlobError, BlobId, BlobStore, IndexEnvelope};
+use rvisor_blob::{
+    BlobClass, BlobError, BlobId, BlobStore, FamilyArenaStore, FamilyId, IndexEnvelope,
+};
 
 use crate::clock::Clock;
 use crate::error::{DanglingReason, DanglingRef, RegistryError};
@@ -153,7 +155,7 @@ pub struct GarbageCollector {
     store: Arc<dyn BlobStore>,
     live_roots: Arc<dyn LiveRootSource>,
     volume_roots: Arc<dyn VolumeRootSource>,
-    families: Option<Arc<FamilyRegistry>>,
+    families: Option<FamilyArenas>,
     clock: Arc<dyn Clock>,
 }
 
@@ -190,9 +192,18 @@ impl GarbageCollector {
 
     /// Attach a [`FamilyRegistry`] so global mark protects every active family's `base_image`,
     /// every active `BlobProfile` / `HotSetHintIndex` hint blob, and every live non-family
-    /// snapshot (`FamilyRegistry::global_roots`).
-    pub fn with_family_registry(mut self, families: Arc<FamilyRegistry>) -> Self {
-        self.families = Some(families);
+    /// snapshot (`FamilyRegistry::global_roots`). Index blobs absent from the shared store
+    /// (family-scoped snapshots run by live jobs, hints stored in a family) are read from
+    /// `arena` so the shared blobs they reach stay marked.
+    pub fn with_family_registry(
+        mut self,
+        families: Arc<FamilyRegistry>,
+        arena: Arc<FamilyArenaStore>,
+    ) -> Self {
+        self.families = Some(FamilyArenas {
+            registry: families,
+            arena,
+        });
         self
     }
 
@@ -221,8 +232,8 @@ impl GarbageCollector {
         // fail-closed.
         let (mut root_ids, reserved_ids) =
             self.registry.collect_committed_and_reserved(mark_start_ms);
-        if let Some(families) = &self.families {
-            root_ids.extend(families.global_roots());
+        if let Some(fa) = &self.families {
+            root_ids.extend(fa.registry.global_roots_at(mark_start_ms));
         }
         let live_job_roots = self.live_roots.live_job_roots()?;
         let volume_roots = self.volume_roots.live_volume_roots()?;
@@ -230,77 +241,20 @@ impl GarbageCollector {
         root_ids.extend(live_job_roots);
         root_ids.extend(volume_roots.iter_all());
 
-        // Step 3: envelope-only BFS traversal over committed roots with cycle/DAG deduplication.
-        // Every blob reachable from a committed root is recorded in `parent_of` so sweep reports
-        // any genuinely missing committed reference as a `DanglingRef`.
-        let mut marked: HashSet<BlobId> = HashSet::new();
-        let mut parent_of: HashMap<BlobId, Option<BlobId>> = HashMap::new();
-        let mut queue: VecDeque<(Option<BlobId>, BlobId)> = VecDeque::new();
-        let mut root_count = 0usize;
-
-        for id in root_ids {
-            if marked.insert(id) {
-                root_count += 1;
-                parent_of.insert(id, None);
-                queue.push_back((None, id));
-            }
-        }
-
-        let mut dangling_refs = Vec::new();
-        let mut dangling_ids = HashSet::new();
-
-        while let Some((parent, id)) = queue.pop_front() {
-            if id.tag.class() != BlobClass::Index {
-                continue;
-            }
-
-            let bytes = if self.config.verify_index_blobs {
-                self.store.get_verified(&id)
-            } else {
-                self.store.get(&id)
-            };
-
-            match bytes {
-                Ok(raw) => match IndexEnvelope::parse_refs(&raw) {
-                    Ok((_kind, refs)) => {
-                        for child in refs {
-                            if marked.insert(child) {
-                                parent_of.insert(child, Some(id));
-                                queue.push_back((Some(id), child));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        dangling_ids.insert(id);
-                        dangling_refs.push(DanglingRef {
-                            parent,
-                            missing: id,
-                            reason: DanglingReason::InvalidIndexEnvelope(err.to_string()),
-                        });
-                    }
-                },
-                Err(BlobError::NotFound(_)) => {
-                    dangling_ids.insert(id);
-                    dangling_refs.push(DanglingRef {
-                        parent,
-                        missing: id,
-                        reason: DanglingReason::MissingIndexBlob,
-                    });
-                }
-                Err(err @ BlobError::BlobIdMismatch { .. }) if self.config.verify_index_blobs => {
-                    dangling_ids.insert(id);
-                    dangling_refs.push(DanglingRef {
-                        parent,
-                        missing: id,
-                        reason: DanglingReason::InvalidIndexEnvelope(err.to_string()),
-                    });
-                }
-                Err(other) => {
-                    // Fail closed on transient store/I/O errors.
-                    return Err(RegistryError::Blob(other));
-                }
-            }
-        }
+        // Step 3: envelope-only BFS traversal over committed roots (index blobs missing from the
+        // store are resolved from active family arenas).
+        let Traced {
+            root_count,
+            mut marked,
+            parent_of,
+            mut dangling_refs,
+            dangling_ids,
+        } = trace_roots(
+            self.store.as_ref(),
+            self.families.as_ref(),
+            self.config.verify_index_blobs,
+            root_ids,
+        )?;
 
         // Step 4: pin pre-upload reservations in `marked` (and transitively mark any already-
         // present reserved index blobs), WITHOUT adding reservation-only blobs to `parent_of` or
@@ -316,12 +270,7 @@ impl GarbageCollector {
             if id.tag.class() != BlobClass::Index {
                 continue;
             }
-            let bytes = if self.config.verify_index_blobs {
-                self.store.get_verified(&id)
-            } else {
-                self.store.get(&id)
-            };
-            match bytes {
+            match fetch(self.store.as_ref(), &id, self.config.verify_index_blobs) {
                 Ok(raw) => {
                     if let Ok((_kind, refs)) = IndexEnvelope::parse_refs(&raw) {
                         for child in refs {
@@ -476,6 +425,129 @@ impl GarbageCollector {
     pub fn run_cycle(&self) -> Result<GcReport, RegistryError> {
         self.collect()
     }
+}
+
+/// Family registry plus arena store consulted by global mark.
+pub(crate) struct FamilyArenas {
+    pub(crate) registry: Arc<FamilyRegistry>,
+    pub(crate) arena: Arc<FamilyArenaStore>,
+}
+
+pub(crate) struct Traced {
+    pub(crate) root_count: usize,
+    pub(crate) marked: HashSet<BlobId>,
+    pub(crate) parent_of: HashMap<BlobId, Option<BlobId>>,
+    pub(crate) dangling_refs: Vec<DanglingRef>,
+    pub(crate) dangling_ids: HashSet<BlobId>,
+}
+
+fn fetch<S: BlobStore + ?Sized>(
+    store: &S,
+    id: &BlobId,
+    verify: bool,
+) -> Result<Vec<u8>, BlobError> {
+    if verify {
+        store.get_verified(id)
+    } else {
+        store.get(id)
+    }
+}
+
+/// Envelope-only BFS from committed `roots`. An index blob missing from `store` is read from the
+/// parent's family arena first, then from every active family arena; one missing from all of them
+/// is dangling. Blobs found in a family (and their children) stay out of `parent_of`, since they
+/// are not expected in the `store` listing.
+pub(crate) fn trace_roots<S: BlobStore + ?Sized>(
+    store: &S,
+    families: Option<&FamilyArenas>,
+    verify: bool,
+    roots: Vec<BlobId>,
+) -> Result<Traced, RegistryError> {
+    let family_ids = families
+        .map(|f| f.registry.family_ids())
+        .unwrap_or_default();
+    let mut family_of: HashMap<BlobId, FamilyId> = HashMap::new();
+    let mut marked = HashSet::new();
+    let mut parent_of = HashMap::new();
+    let mut queue: VecDeque<(Option<BlobId>, BlobId)> = VecDeque::new();
+    let mut root_count = 0usize;
+
+    for id in roots {
+        if marked.insert(id) {
+            root_count += 1;
+            parent_of.insert(id, None);
+            queue.push_back((None, id));
+        }
+    }
+
+    let mut dangling_refs = Vec::new();
+    let mut dangling_ids = HashSet::new();
+
+    while let Some((parent, id)) = queue.pop_front() {
+        if id.tag.class() != BlobClass::Index {
+            continue;
+        }
+
+        let mut bytes = fetch(store, &id, verify);
+        let mut home = None;
+        if let (Err(BlobError::NotFound(_)), Some(fa)) = (&bytes, families) {
+            let hint = parent.and_then(|p| family_of.get(&p).copied());
+            for fid in hint.into_iter().chain(family_ids.iter().copied()) {
+                if !fa.arena.family_dir(fid).exists() {
+                    continue;
+                }
+                match fetch(fa.arena.family_store(fid)?.as_ref(), &id, verify) {
+                    Err(BlobError::NotFound(_)) => {}
+                    other => {
+                        bytes = other;
+                        home = Some(fid);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(fid) = home {
+            family_of.insert(id, fid);
+            parent_of.remove(&id);
+        }
+
+        let reason = match bytes {
+            Ok(raw) => match IndexEnvelope::parse_refs(&raw) {
+                Ok((_kind, refs)) => {
+                    for child in refs {
+                        if marked.insert(child) {
+                            if home.is_none() {
+                                parent_of.insert(child, Some(id));
+                            }
+                            queue.push_back((Some(id), child));
+                        }
+                    }
+                    continue;
+                }
+                Err(err) => DanglingReason::InvalidIndexEnvelope(err.to_string()),
+            },
+            Err(BlobError::NotFound(_)) => DanglingReason::MissingIndexBlob,
+            Err(err @ BlobError::BlobIdMismatch { .. }) if verify => {
+                DanglingReason::InvalidIndexEnvelope(err.to_string())
+            }
+            // Fail closed on transient store/I/O errors.
+            Err(other) => return Err(RegistryError::Blob(other)),
+        };
+        dangling_ids.insert(id);
+        dangling_refs.push(DanglingRef {
+            parent,
+            missing: id,
+            reason,
+        });
+    }
+
+    Ok(Traced {
+        root_count,
+        marked,
+        parent_of,
+        dangling_refs,
+        dangling_ids,
+    })
 }
 
 /// Verify that every blob reachable from `roots` (transitively across `IndexEnvelope` refs)

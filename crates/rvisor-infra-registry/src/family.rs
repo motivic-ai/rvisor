@@ -47,8 +47,23 @@ pub const FAMILY_STATE_VERSION: u16 = 1;
 /// Filename stored inside `state_dir` beside `registry.state`.
 pub const FAMILY_STATE_FILE_NAME: &str = "families.bin";
 
+/// Longest accepted `ProfileHintKey::workload_key`, in bytes.
+pub const MAX_WORKLOAD_KEY_BYTES: usize = 4096;
+
 const FAMILY_STATE_HEADER_LEN: usize = 8; // magic(4) + version(2) + flags(2)
 const FAMILY_STATE_CHECKSUM_LEN: usize = 32; // SHA-256 leaf digest over header + body
+
+pub(crate) fn validate_workload_key(key: &str) -> Result<(), String> {
+    if key.is_empty() {
+        return Err("profile workload_key must not be empty".into());
+    }
+    if key.len() > MAX_WORKLOAD_KEY_BYTES {
+        return Err(format!(
+            "profile workload_key exceeds {MAX_WORKLOAD_KEY_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
 
 /// Lease entry for an ephemeral/cached snapshot (1 record per snapshot, 0 per blob).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -309,6 +324,19 @@ impl FamilyRegistryState {
             let created_unix_ms = cur.read_u64()?;
             let earliest_death_ms = cur.read_opt_u64("earliest_death_ms")?;
             let last_death_ms = cur.read_opt_u64("last_death_ms")?;
+            match (earliest_death_ms, last_death_ms) {
+                (Some(e), Some(l)) if e > l => {
+                    return Err(RegistryError::StateFormat(format!(
+                        "family {family_id} earliest_death_ms {e} exceeds last_death_ms {l}"
+                    )));
+                }
+                (Some(_), None) => {
+                    return Err(RegistryError::StateFormat(format!(
+                        "family {family_id} has earliest_death_ms without last_death_ms"
+                    )));
+                }
+                _ => {}
+            }
             let prev = families.insert(
                 family_id,
                 FamilyRecord {
@@ -414,6 +442,7 @@ impl FamilyRegistryState {
         for _ in 0..profile_count {
             let target_blob = cur.read_blob_id()?;
             let workload_key = cur.read_str()?;
+            validate_workload_key(&workload_key).map_err(RegistryError::StateFormat)?;
             let tenant_id = cur.read_u64()?;
             let profile_blob_id = cur.read_blob_id()?;
             let hot_set_hint_blob_id = match cur.read_u8()? {
@@ -605,6 +634,11 @@ impl FamilyRegistry {
         added_delta_bytes: u64,
     ) -> Result<(), RegistryError> {
         validate_blob_id(&snapshot_id)?;
+        if ttl_ms == 0 {
+            return Err(RegistryError::InvalidInput(
+                "snapshot lease ttl_ms must be > 0".into(),
+            ));
+        }
         let now = self.clock.now_unix_ms();
         let new_expiry = now.saturating_add(ttl_ms);
         self.mutate_and_persist(|st| {
@@ -873,7 +907,11 @@ impl FamilyRegistry {
     /// the global shared store and are traced by [`FamilyCollector`], so they are intentionally
     /// excluded from global shared-store roots.
     pub fn global_roots(&self) -> Vec<BlobId> {
-        let now = self.clock.now_unix_ms();
+        self.global_roots_at(self.clock.now_unix_ms())
+    }
+
+    /// [`Self::global_roots`] evaluated at `now` (GC passes its `mark_start_ms`).
+    pub fn global_roots_at(&self, now: u64) -> Vec<BlobId> {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut seen = HashSet::new();
         let mut roots = Vec::new();
@@ -1117,15 +1155,20 @@ impl FamilyRegistry {
         generation: u32,
         ttl_ms: u64,
     ) -> Result<LeasedProfileHint, RegistryError> {
-        if key.workload_key.is_empty() {
+        validate_workload_key(&key.workload_key).map_err(RegistryError::InvalidInput)?;
+        if ttl_ms == 0 {
             return Err(RegistryError::InvalidInput(
-                "profile workload_key must not be empty".into(),
+                "profile ttl_ms must be > 0".into(),
             ));
         }
         validate_blob_id(&key.target_blob)?;
-        validate_blob_id(&profile_blob_id)?;
-        if let Some(hot) = &hot_set_hint_blob_id {
-            validate_blob_id(hot)?;
+        for id in std::iter::once(&profile_blob_id).chain(&hot_set_hint_blob_id) {
+            validate_blob_id(id)?;
+            if id.tag.class() != BlobClass::Index {
+                return Err(RegistryError::InvalidInput(format!(
+                    "profile / hot-set blob {id:?} must be an index blob"
+                )));
+            }
         }
         let now = self.clock.now_unix_ms();
         let hint = LeasedProfileHint {
@@ -1188,6 +1231,12 @@ impl FamilyRegistry {
     pub fn list_families(&self) -> Vec<FamilyRecord> {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         st.families.values().cloned().collect()
+    }
+
+    /// Return every active [`FamilyId`] in ascending order.
+    pub fn family_ids(&self) -> Vec<FamilyId> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        st.families.keys().copied().collect()
     }
 
     /// Look up a single [`FamilyRecord`] by `family_id`.
@@ -1331,13 +1380,14 @@ impl FamilyCollector {
                 && (!active_job_roots.is_empty() || !active_profile_blobs.is_empty())
             {
                 let fam_store = self.arena.family_store(fid)?;
-                let pinned_by_job = active_job_roots
-                    .iter()
-                    .any(|id| fam_store.head(id).ok().flatten().is_some());
-                let pinned_by_hint = active_profile_blobs
-                    .iter()
-                    .any(|id| fam_store.head(id).ok().flatten().is_some());
-                if pinned_by_job || pinned_by_hint {
+                let mut pinned = false;
+                for id in active_job_roots.iter().chain(&active_profile_blobs) {
+                    if fam_store.head(id)?.is_some() {
+                        pinned = true;
+                        break;
+                    }
+                }
+                if pinned {
                     continue;
                 }
             }

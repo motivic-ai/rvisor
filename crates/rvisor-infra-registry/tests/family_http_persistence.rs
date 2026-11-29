@@ -23,9 +23,10 @@ use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_infra_registry::{
     CompositeLiveRootSource, FAMILY_STATE_FILE_NAME, FAMILY_STATE_MAGIC, FAMILY_STATE_VERSION,
     FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, HttpRequest,
-    InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, ManifestRegistry,
-    ManualClock, ProfileHintKey, RegistryError, RegistryHttpHandler, RegistryHttpServer,
-    ShardLogLiveRootSource,
+    InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LocalStagingTier,
+    ManifestRegistry, ManualClock, ProfileHintKey, RegistryError, RegistryHttpHandler,
+    RegistryHttpServer, ShardLogLiveRootSource, StagingGarbageCollector, StagingGcConfig,
+    verify_reachable_closure,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, CreateFlags, ExitReason, ExitRecord, JobCreateRequest, JobId, JobKind,
@@ -478,10 +479,13 @@ fn http_server_family_profile_global_gc_and_shard_log_lifecycle() {
 
     // Populate base image + profile + hot-set hint + orphan in the global shared store.
     let (base_data, _) = shared.put_data(b"python-runtime-base-image-bytes").unwrap();
+    let base_mem = fill_bytes(7, 64 * 1024);
+    let (base_tree, _) =
+        ExtentTree::write_full(shared.as_ref(), &base_mem, DEFAULT_BLOB_CAP, &[]).unwrap();
     let (base_image, _) = shared
         .put_index(&IndexEnvelope::new(
             IndexKind::ImageIndex,
-            vec![base_data],
+            vec![base_data, base_tree.root_blob()],
             b"RVIM-base".to_vec(),
         ))
         .unwrap();
@@ -530,7 +534,7 @@ fn http_server_family_profile_global_gc_and_shard_log_lifecycle() {
             clock.clone(),
         )
         .unwrap()
-        .with_family_registry(Arc::clone(&family_reg)),
+        .with_family_registry(Arc::clone(&family_reg), Arc::clone(&arena)),
     );
 
     let family_collector = Arc::new(
@@ -574,9 +578,6 @@ fn http_server_family_profile_global_gc_and_shard_log_lifecycle() {
     // 2. Write pinned template snapshot & leased invocation delta snapshot into Family 1's arena.
     let fam_id = FamilyId(1);
     let overlay = arena.overlay_store(fam_id).unwrap();
-    let base_mem = fill_bytes(7, 64 * 1024);
-    let (base_tree, _) =
-        ExtentTree::write_full(shared.as_ref(), &base_mem, DEFAULT_BLOB_CAP, &[]).unwrap();
     let (tpl_tree, tpl_stats) = base_tree
         .write_delta(
             overlay.as_ref(),
@@ -1136,4 +1137,626 @@ fn http_input_validation_and_binary_family_restart_persistence() {
             "next_family_id must remain monotonic across restart: {body}"
         );
     }
+}
+
+fn put_profile_body(target: &str, workload_key: &str, profile: &str, ttl_ms: u64) -> String {
+    format!(
+        "{{\"target_blob\":\"{target}\",\"workload_key\":\"{workload_key}\",\"tenant_id\":7,\"profile_blob_id\":\"{profile}\",\"ttl_ms\":{ttl_ms}}}"
+    )
+}
+
+fn handler_with_families(
+    tmp: &TempDir,
+    clock: Arc<ManualClock>,
+) -> (RegistryHttpHandler, Arc<FamilyRegistry>) {
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
+    let state_dir = tmp.path().join("state");
+    let manifest_reg =
+        Arc::new(ManifestRegistry::open_with_clock(&state_dir, clock.clone()).unwrap());
+    let family_reg = Arc::new(FamilyRegistry::open_or_create(&state_dir, clock.clone()).unwrap());
+    let gc = Arc::new(
+        GarbageCollector::new(
+            GcConfig::new(100, 100, 100, 1_000).unwrap(),
+            Arc::clone(&manifest_reg),
+            arena.shared_store(),
+            Arc::new(InMemoryLiveRootSource::new()),
+            Arc::new(InMemoryVolumeRootSource::new()),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let collector =
+        Arc::new(FamilyCollector::new(Arc::clone(&family_reg), arena, clock, 500, 0.20).unwrap());
+    let handler = RegistryHttpHandler::new(manifest_reg, gc)
+        .with_families(Arc::clone(&family_reg), collector);
+    (handler, family_reg)
+}
+
+fn call(
+    handler: &RegistryHttpHandler,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    body: &str,
+) -> u16 {
+    handler
+        .handle(&HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: query.map(str::to_owned),
+            body: body.as_bytes().to_vec(),
+        })
+        .status
+}
+
+/// Review finding (critical): global mark must trace a live job's family-scoped snapshot (and a
+/// profile hint stored in a family arena) through the arena instead of aborting with 409.
+#[test]
+fn global_gc_with_live_job_on_family_snapshot_succeeds_and_keeps_reachable_blobs() {
+    let tmp = TempDir::new("gc-live-family");
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
+    let shared = arena.shared_store();
+    let state_dir = tmp.path().join("state");
+
+    let base_mem = fill_bytes(3, 64 * 1024);
+    let (base_tree, _) =
+        ExtentTree::write_full(shared.as_ref(), &base_mem, DEFAULT_BLOB_CAP, &[]).unwrap();
+    let (base_image, _) = shared
+        .put_index(&IndexEnvelope::new(
+            IndexKind::ImageIndex,
+            vec![base_tree.root_blob()],
+            b"RVIM-base".to_vec(),
+        ))
+        .unwrap();
+    let (prof_data, _) = shared.put_data(b"profile-referenced-shared-data").unwrap();
+    let (orphan, _) = shared.put_data(b"shared-orphan").unwrap();
+
+    let start_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 10_000_000;
+    let clock = Arc::new(ManualClock::new(start_ms));
+    let manifest_reg =
+        Arc::new(ManifestRegistry::open_with_clock(&state_dir, clock.clone()).unwrap());
+    let family_reg = Arc::new(FamilyRegistry::open_or_create(&state_dir, clock.clone()).unwrap());
+    let fam_id = family_reg.try_create_family(Some(base_image)).unwrap();
+
+    // Family-scoped delta snapshot: its tree nodes live in the family arena and reach the
+    // shared base tree's blobs.
+    let overlay = arena.overlay_store(fam_id).unwrap();
+    let (delta_tree, _) = base_tree
+        .write_delta(
+            overlay.as_ref(),
+            &[(4096, &fill_bytes(5, 4096))],
+            None,
+            DEFAULT_BLOB_CAP,
+        )
+        .unwrap();
+    let manifest = SnapshotManifest {
+        parts: SnapshotParts::FILESYSTEM.union(SnapshotParts::MEMORY),
+        mode: SnapshotMode::Delta,
+        kind: SnapshotKind::Durable,
+        family_id: Some(fam_id),
+        parent_snapshot: None,
+        base_image: Some(base_image),
+        fs_root: base_image,
+        memory_tree_root: Some(delta_tree.root_blob()),
+        memory_size: base_mem.len() as u64,
+        gpu_tree_root: None,
+        gpu_size: 0,
+        schema_epoch: 1,
+        arch: 1,
+        created_unix_ms: start_ms,
+    };
+    let (snap_id, _) = manifest.store_to(overlay.as_ref()).unwrap();
+    family_reg
+        .register_leased_snapshot(snap_id, Some(fam_id), 500, 4096)
+        .unwrap();
+
+    // Profile hint stored in the family arena, referencing a shared data blob.
+    let fam_store = arena.family_store(fam_id).unwrap();
+    let (profile_blob, _) = fam_store
+        .put_index(&IndexEnvelope::new(
+            IndexKind::WorkingSetList,
+            vec![prof_data],
+            b"RVBP-family".to_vec(),
+        ))
+        .unwrap();
+    family_reg
+        .try_put_profile_hint(
+            ProfileHintKey {
+                target_blob: snap_id,
+                workload_key: "fn:family".into(),
+                tenant_id: 42,
+            },
+            profile_blob,
+            None,
+            1,
+            60_000,
+        )
+        .unwrap();
+
+    // Live job running from the family snapshot; its lease then expires.
+    let term = LeaderTerm(1);
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, term));
+    let job_id = shared_log
+        .append_create(
+            Some(term),
+            job_create_req(Some(snap_id), None, 3, start_ms),
+            start_ms,
+        )
+        .unwrap()
+        .job_id;
+    shared_log
+        .append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0),
+        )
+        .unwrap();
+    clock.advance(5_000);
+    let live_roots: Arc<dyn LiveRootSource> = Arc::new(ShardLogLiveRootSource::single(shared_log));
+
+    let gc = Arc::new(
+        GarbageCollector::new(
+            GcConfig::new(100, 100, 100, 1_000).unwrap(),
+            Arc::clone(&manifest_reg),
+            shared.clone(),
+            Arc::clone(&live_roots),
+            Arc::new(InMemoryVolumeRootSource::new()),
+            clock.clone(),
+        )
+        .unwrap()
+        .with_family_registry(Arc::clone(&family_reg), Arc::clone(&arena)),
+    );
+    let collector = Arc::new(
+        FamilyCollector::new(
+            Arc::clone(&family_reg),
+            Arc::clone(&arena),
+            clock.clone(),
+            500,
+            0.20,
+        )
+        .unwrap()
+        .with_live_roots(Arc::clone(&live_roots)),
+    );
+    let server = RegistryHttpServer::bind("127.0.0.1:0", Arc::clone(&manifest_reg), gc)
+        .unwrap()
+        .with_families(Arc::clone(&family_reg), collector);
+    let addr = server.local_addr().unwrap();
+    thread::spawn(move || {
+        let _ = server.serve_forever();
+    });
+
+    let (code, body) = http_request(addr, "POST", "/v1/gc/run", "");
+    assert_eq!(code, 200, "POST /v1/gc/run with a live family job: {body}");
+    assert!(body.contains("\"dangling_ref_count\":0"), "body: {body}");
+    assert!(
+        shared.head(&orphan).unwrap().is_none(),
+        "orphan must be swept"
+    );
+    let dangling = verify_reachable_closure(overlay.as_ref(), &[snap_id, profile_blob]).unwrap();
+    assert!(dangling.is_empty(), "reachable blobs deleted: {dangling:?}");
+
+    // The staging collector shares the same mark and must also resolve the family arena.
+    let tier = Arc::new(LocalStagingTier::new(
+        shared.clone(),
+        Arc::new(LocalDirStore::open(tmp.path().join("staging")).unwrap()),
+    ));
+    let staging_gc = StagingGarbageCollector::new(
+        StagingGcConfig::default(),
+        manifest_reg,
+        tier,
+        live_roots,
+        Arc::new(InMemoryVolumeRootSource::new()),
+        clock,
+    )
+    .unwrap()
+    .with_family_registry(family_reg, Arc::clone(&arena));
+    let mark = staging_gc
+        .mark()
+        .expect("staging mark with a live family job");
+    for run in base_tree.all_runs() {
+        if let rvisor_blob::ExtentSource::Blob { blob_id, .. } = run.source {
+            assert!(mark.marked.contains(&blob_id), "base tree blob unmarked");
+        }
+    }
+    assert!(mark.marked.contains(&prof_data));
+}
+
+/// Review finding (high): Phase A must fail closed when a family arena `head` errors instead of
+/// treating the error as "not pinned" and purging the family.
+#[test]
+fn family_gc_phase_a_propagates_arena_head_errors() {
+    let tmp = TempDir::new("phase-a-head-err");
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let family_reg = Arc::new(FamilyRegistry::new(clock.clone()));
+    let fid = family_reg.try_create_family(None).unwrap();
+    let fam_store = arena.family_store(fid).unwrap();
+    let (job_blob, _) = fam_store.put_data(b"job-pinned-family-blob").unwrap();
+    family_reg
+        .register_leased_snapshot(hash_index(b"short-lived"), Some(fid), 100, 0)
+        .unwrap();
+    clock.advance(10_000);
+
+    let live = Arc::new(InMemoryLiveRootSource::new());
+    live.set_job_roots(JobId::new(1, 1), vec![job_blob]);
+    let collector = FamilyCollector::new(
+        Arc::clone(&family_reg),
+        Arc::clone(&arena),
+        clock,
+        500,
+        0.20,
+    )
+    .unwrap()
+    .with_live_roots(live);
+
+    // Make `head` on the family's data directory fail with ENOTDIR.
+    let data_dir = arena.family_dir(fid).join("d");
+    fs::remove_dir_all(&data_dir).unwrap();
+    fs::write(&data_dir, b"not a directory").unwrap();
+
+    let res = collector.collect_direct();
+    assert!(res.is_err(), "head I/O error must abort, got {res:?}");
+    assert!(family_reg.get_family(fid).is_some(), "family must survive");
+    assert!(arena.family_dir(fid).exists(), "family arena must survive");
+}
+
+/// Review finding (high): with `--family-arena-dir` separate from `--blob-dir`, the family
+/// collector must still find base images in `--blob-dir`.
+#[test]
+fn daemon_split_family_arena_dir_family_gc_resolves_blob_dir_base() {
+    let tmp = TempDir::new("split-arena");
+    let blob_dir = tmp.path().join("blobs");
+    let arena_dir = tmp.path().join("arena");
+    let state_dir = tmp.path().join("state");
+    let store = LocalDirStore::open(&blob_dir).unwrap();
+    let (base_data, _) = store.put_data(b"split-base-bytes").unwrap();
+    let (base_image, _) = store
+        .put_index(&IndexEnvelope::new(
+            IndexKind::ImageIndex,
+            vec![base_data],
+            b"split-base".to_vec(),
+        ))
+        .unwrap();
+    let arena = FamilyArenaStore::open(&arena_dir).unwrap();
+    let fam_store = arena.family_store(FamilyId(1)).unwrap();
+    let (live_snap, _) = fam_store
+        .put_index(&IndexEnvelope::new(
+            IndexKind::ImageIndex,
+            vec![base_image],
+            b"live-snap".to_vec(),
+        ))
+        .unwrap();
+    let (dead_snap, _) = fam_store
+        .put_index(&IndexEnvelope::new(
+            IndexKind::ImageIndex,
+            vec![],
+            b"dead-snap".to_vec(),
+        ))
+        .unwrap();
+
+    let addr_file = tmp.path().join("reg.addr");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-registry"))
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--family-arena-dir",
+            arena_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+            "--freshness-ms",
+            "10",
+            "--max-commit-ms",
+            "10",
+            "--clock-slack-ms",
+            "10",
+            "--grace-ms",
+            "50",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-infra-registry");
+    let stdout = child.stdout.take().unwrap();
+    let _guard = ChildGuard(child);
+    let mut line = String::new();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    let addr: SocketAddr = line
+        .trim()
+        .strip_prefix("listening=")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let base_key = format_key(&base_image).unwrap();
+    let (code, body) = http_request(
+        addr,
+        "POST",
+        "/v1/families",
+        &format!("{{\"base_image\":\"{base_key}\"}}"),
+    );
+    assert_eq!(code, 200, "{body}");
+    for snap in [live_snap, dead_snap] {
+        let key = format_key(&snap).unwrap();
+        let (code, body) = http_request(
+            addr,
+            "POST",
+            "/v1/families/1/snapshots",
+            &format!("{{\"snapshot_id\":\"{key}\",\"pinned\":true,\"added_delta_bytes\":100}}"),
+        );
+        assert_eq!(code, 200, "{body}");
+    }
+    let dead_key = format_key(&dead_snap).unwrap();
+    let (code, body) = http_request(
+        addr,
+        "DELETE",
+        &format!("/v1/families/1/snapshots/{dead_key}"),
+        "",
+    );
+    assert_eq!(code, 200, "{body}");
+
+    let (code, body) = http_request(addr, "POST", "/v1/gc/families/run", "");
+    assert_eq!(code, 200, "family GC with split arena dir: {body}");
+    assert!(body.contains("\"live_families_swept\":1"), "body: {body}");
+    assert!(fam_store.head(&live_snap).unwrap().is_some());
+    assert!(store.head(&base_image).unwrap().is_some());
+}
+
+/// Review finding (high): JSON string parsing must be linear in the body size and
+/// `workload_key` must be capped.
+#[test]
+fn put_profile_large_workload_key_parses_linearly_and_is_capped() {
+    let tmp = TempDir::new("wk-cap");
+    let (handler, _) = handler_with_families(&tmp, Arc::new(ManualClock::new(100_000)));
+    let target = format_key(&hash_index(b"target")).unwrap();
+    let profile = format_key(&hash_index(b"profile")).unwrap();
+
+    let at_cap = "k".repeat(4096);
+    assert_eq!(
+        call(
+            &handler,
+            "PUT",
+            "/v1/profiles",
+            None,
+            &put_profile_body(&target, &at_cap, &profile, 1_000)
+        ),
+        200
+    );
+    let over_cap = "k".repeat(4097);
+    assert_eq!(
+        call(
+            &handler,
+            "PUT",
+            "/v1/profiles",
+            None,
+            &put_profile_body(&target, &over_cap, &profile, 1_000)
+        ),
+        400
+    );
+
+    let huge = put_profile_body(&target, &"é".repeat(1024 * 1024), &profile, 1_000);
+    let handler = Arc::new(handler);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = Arc::clone(&handler);
+    thread::spawn(move || {
+        let _ = tx.send(call(&h, "PUT", "/v1/profiles", None, &huge));
+    });
+    let status = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("2 MiB JSON body must parse in linear time");
+    assert_eq!(status, 400);
+}
+
+/// Review finding (medium): `/v1/profiles` query and JSON bodies are parsed strictly.
+#[test]
+fn profile_query_and_json_parsing_is_strict() {
+    let tmp = TempDir::new("strict-parse");
+    let (handler, _) = handler_with_families(&tmp, Arc::new(ManualClock::new(100_000)));
+    let target = format_key(&hash_index(b"target")).unwrap();
+    let target_q = target.replace('/', "%2F");
+    let profile = format_key(&hash_index(b"profile")).unwrap();
+    assert_eq!(
+        call(
+            &handler,
+            "PUT",
+            "/v1/profiles",
+            None,
+            &put_profile_body(&target, "fn", &profile, 60_000)
+        ),
+        200
+    );
+
+    let ok = format!("target_blob={target_q}&workload_key=fn&tenant_id=7");
+    assert_eq!(call(&handler, "GET", "/v1/profiles", Some(&ok), ""), 200);
+    for bad in [
+        format!("{ok}&flag"),
+        format!("{ok}&bogus=1"),
+        format!("{ok}&tenant%5Fid=7"),
+        format!("{ok}&tenant_id=7"),
+        format!("target_blob={target_q}&workload_key=fn&tenant_id=+7"),
+        format!("target_blob={target_q}&workload_key=fn"),
+    ] {
+        assert_eq!(
+            call(&handler, "GET", "/v1/profiles", Some(&bad), ""),
+            400,
+            "query {bad}"
+        );
+    }
+
+    let dup = format!(
+        "{{\"target_blob\":\"{target}\",\"workload_key\":\"fn\",\"tenant_id\":7,\"tenant_id\":8,\"profile_blob_id\":\"{profile}\",\"ttl_ms\":1000}}"
+    );
+    assert_eq!(call(&handler, "PUT", "/v1/profiles", None, &dup), 400);
+    let bad_escape = put_profile_body(&target, "fn\\u+041", &profile, 1_000);
+    assert_eq!(
+        call(&handler, "PUT", "/v1/profiles", None, &bad_escape),
+        400
+    );
+}
+
+/// Review finding (low): zero TTLs and non-index profile / hot-set blob ids are rejected.
+#[test]
+fn zero_ttl_and_non_index_profile_ids_rejected() {
+    let tmp = TempDir::new("zero-ttl");
+    let (handler, family_reg) = handler_with_families(&tmp, Arc::new(ManualClock::new(100_000)));
+    let fid = family_reg.try_create_family(None).unwrap();
+    let target = format_key(&hash_index(b"target")).unwrap();
+    let profile = format_key(&hash_index(b"profile")).unwrap();
+    let data_blob = format_key(&hash_data(b"data")).unwrap();
+
+    assert_eq!(
+        call(
+            &handler,
+            "PUT",
+            "/v1/profiles",
+            None,
+            &put_profile_body(&target, "fn", &profile, 0)
+        ),
+        400
+    );
+    assert_eq!(
+        call(
+            &handler,
+            "PUT",
+            "/v1/profiles",
+            None,
+            &put_profile_body(&target, "fn", &data_blob, 1_000)
+        ),
+        400
+    );
+    let hot_data = format!(
+        "{{\"target_blob\":\"{target}\",\"workload_key\":\"fn\",\"tenant_id\":7,\"profile_blob_id\":\"{profile}\",\"hot_set_hint_blob_id\":\"{data_blob}\",\"ttl_ms\":1000}}"
+    );
+    assert_eq!(call(&handler, "PUT", "/v1/profiles", None, &hot_data), 400);
+
+    let snap = format_key(&hash_index(b"snap")).unwrap();
+    let path = format!("/v1/families/{}/snapshots", fid.0);
+    let zero = format!("{{\"snapshot_id\":\"{snap}\",\"pinned\":false,\"ttl_ms\":0}}");
+    assert_eq!(call(&handler, "POST", &path, None, &zero), 400);
+    let one = format!("{{\"snapshot_id\":\"{snap}\",\"pinned\":false,\"ttl_ms\":1}}");
+    assert_eq!(call(&handler, "POST", &path, None, &one), 200);
+}
+
+fn encode_family_state(body_after_header: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&FAMILY_STATE_MAGIC);
+    out.extend_from_slice(&FAMILY_STATE_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(body_after_header);
+    let digest = hash_data(&out).digest;
+    out.extend_from_slice(&digest);
+    out
+}
+
+fn family_record_bytes(earliest: u64, last: u64) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&2u64.to_le_bytes()); // next_family_id
+    b.extend_from_slice(&0u64.to_le_bytes()); // registry_writes
+    b.extend_from_slice(&1u32.to_le_bytes()); // families
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.push(0); // base_image
+    b.extend_from_slice(&0u32.to_le_bytes()); // live snapshots
+    b.extend_from_slice(&[0u8; 24]); // total, dead, created
+    b.push(1);
+    b.extend_from_slice(&earliest.to_le_bytes());
+    b.push(1);
+    b.extend_from_slice(&last.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes()); // snapshots
+    b.extend_from_slice(&0u32.to_le_bytes()); // profiles
+    b
+}
+
+/// Review finding (low): `families.bin` with an empty `workload_key` or inverted death
+/// timestamps is rejected on load.
+#[test]
+fn family_state_decode_rejects_empty_workload_key_and_inverted_deaths() {
+    let tmp = TempDir::new("decode-strict");
+    let clock = Arc::new(ManualClock::new(1));
+    let path = tmp.path().join(FAMILY_STATE_FILE_NAME);
+    let load = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        FamilyRegistry::open_or_create(tmp.path(), clock.clone())
+    };
+
+    assert!(load(&encode_family_state(&family_record_bytes(5, 10))).is_ok());
+    assert!(matches!(
+        load(&encode_family_state(&family_record_bytes(10, 5))),
+        Err(RegistryError::StateFormat(_))
+    ));
+
+    let mut b = Vec::new();
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes()); // families
+    b.extend_from_slice(&0u32.to_le_bytes()); // snapshots
+    b.extend_from_slice(&1u32.to_le_bytes()); // profiles
+    b.extend_from_slice(&hash_index(b"target").to_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes()); // empty workload_key
+    b.extend_from_slice(&7u64.to_le_bytes());
+    b.extend_from_slice(&hash_index(b"profile").to_bytes());
+    b.push(0);
+    b.extend_from_slice(&1u32.to_le_bytes());
+    b.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert!(matches!(
+        load(&encode_family_state(&b)),
+        Err(RegistryError::StateFormat(_))
+    ));
+}
+
+/// Review finding (low): global mark evaluates family root leases at `mark_start_ms`, not at a
+/// later clock read.
+#[test]
+fn global_gc_evaluates_family_roots_at_mark_start() {
+    let tmp = TempDir::new("roots-at");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
+    let (profile, _) = store
+        .put_index(&IndexEnvelope::new(
+            IndexKind::WorkingSetList,
+            vec![],
+            b"RVBP".to_vec(),
+        ))
+        .unwrap();
+
+    let gc_clock = Arc::new(ManualClock::new(100_000));
+    let family_clock = Arc::new(ManualClock::new(99_000));
+    let family_reg = Arc::new(FamilyRegistry::new(family_clock.clone()));
+    family_reg
+        .try_put_profile_hint(
+            ProfileHintKey {
+                target_blob: hash_index(b"target"),
+                workload_key: "fn".into(),
+                tenant_id: 1,
+            },
+            profile,
+            None,
+            1,
+            1_500,
+        )
+        .unwrap();
+    // The hint expires at 100_500: live at mark start (100_000), expired by 101_000.
+    family_clock.advance(2_000);
+    assert!(family_reg.global_roots_at(100_000).contains(&profile));
+    assert!(!family_reg.global_roots().contains(&profile));
+
+    let gc = GarbageCollector::new(
+        GcConfig::new(100, 100, 100, 1_000).unwrap(),
+        Arc::new(
+            ManifestRegistry::open_with_clock(tmp.path().join("state"), gc_clock.clone()).unwrap(),
+        ),
+        store,
+        Arc::new(InMemoryLiveRootSource::new()),
+        Arc::new(InMemoryVolumeRootSource::new()),
+        gc_clock,
+    )
+    .unwrap()
+    .with_family_registry(family_reg, arena);
+    assert!(gc.mark().unwrap().marked.contains(&profile));
 }

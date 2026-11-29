@@ -80,22 +80,21 @@ fn run(args: CliArgs) -> Result<(), String> {
             clock.clone(),
         )
         .map_err(|e| e.to_string())?
-        .with_family_registry(Arc::clone(&families)),
+        .with_family_registry(Arc::clone(&families), Arc::clone(&arena)),
     );
 
-    let mut family_collector = FamilyCollector::new(
-        Arc::clone(&families),
-        arena,
-        clock,
-        args.gc_config.grace_period_g_ms,
-        DEFAULT_FAMILY_DEAD_SHARE_THRESHOLD,
-    )
-    .map_err(|e| e.to_string())?
-    .with_live_roots(live_roots);
-    if args.family_arena_dir.is_none() {
-        family_collector = family_collector.with_shared_store(store as Arc<dyn BlobStore>);
-    }
-    let family_collector = Arc::new(family_collector);
+    let family_collector = Arc::new(
+        FamilyCollector::new(
+            Arc::clone(&families),
+            arena,
+            clock,
+            args.gc_config.grace_period_g_ms,
+            DEFAULT_FAMILY_DEAD_SHARE_THRESHOLD,
+        )
+        .map_err(|e| e.to_string())?
+        .with_live_roots(live_roots)
+        .with_shared_store(store),
+    );
 
     let server = RegistryHttpServer::bind(&args.listen, registry, gc)
         .map_err(|e| e.to_string())?
