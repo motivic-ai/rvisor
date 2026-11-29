@@ -9,7 +9,7 @@
 //! from `JobCreateRequest::spec_digest` via envelope-only graph traversal without
 //! parsing build-spec payloads.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rvisor_blob::{BlobId, BlobMeta, BlobStore, IndexEnvelope, IndexKind};
 
@@ -123,9 +123,9 @@ impl ImageBuildSpec {
         self
     }
 
-    /// Set the target platform (`os`/`arch`/`variant`).
+    /// Set the target platform (`os`/`arch`/`variant`), canonicalizing via [`TargetPlatform::new`].
     pub fn with_target_platform(mut self, platform: TargetPlatform) -> Self {
-        self.target_platform = platform;
+        self.target_platform = TargetPlatform::new(platform.os, platform.arch, platform.variant);
         self
     }
 
@@ -178,6 +178,7 @@ impl ImageBuildSpec {
         if let Some(ref v) = self.target_platform.variant {
             validate_non_empty_str(v, "target_platform.variant")?;
         }
+        validate_canonical_platform(&self.target_platform)?;
         if self.build_args.len() > MAX_MAP_ENTRIES {
             return Err(ImageError::InvalidFormat(format!(
                 "ImageBuildSpec build_args count {} exceeds limit {MAX_MAP_ENTRIES}",
@@ -288,8 +289,14 @@ impl ImageBuildSpec {
         if env.kind != IndexKind::Spec {
             return Err(ImageError::UnexpectedIndexKind(env.kind));
         }
+        let mut seen_refs = HashSet::with_capacity(env.refs.len());
         for id in &env.refs {
             validate_blob_ref(id, "envelope.refs")?;
+            if !seen_refs.insert(*id) {
+                return Err(ImageError::InvalidFormat(
+                    "ImageBuildSpec envelope.refs contains duplicate BlobId".into(),
+                ));
+            }
         }
 
         let payload = &env.payload;
@@ -333,13 +340,17 @@ impl ImageBuildSpec {
             });
         }
 
-        let resolve_ref = |idx: u32, label: &str| -> Result<BlobId, ImageError> {
-            env.refs.get(idx as usize).copied().ok_or_else(|| {
+        let mut used_refs = vec![false; env.refs.len()];
+        let mut resolve_ref = |idx: u32, label: &str| -> Result<BlobId, ImageError> {
+            let slot = idx as usize;
+            let id = env.refs.get(slot).copied().ok_or_else(|| {
                 ImageError::InvalidFormat(format!(
                     "ImageBuildSpec {label} ref_index {idx} out of bounds (refs.len() = {})",
                     env.refs.len()
                 ))
-            })
+            })?;
+            used_refs[slot] = true;
+            Ok(id)
         };
 
         let context_blob = resolve_ref(context_ref_idx, "context_blob")?;
@@ -389,6 +400,7 @@ impl ImageBuildSpec {
             arch: plat_arch,
             variant: plat_variant,
         };
+        validate_canonical_platform(&target_platform)?;
 
         let arg_count = read_u32(payload, &mut cursor)? as usize;
         if arg_count > MAX_MAP_ENTRIES {
@@ -441,6 +453,11 @@ impl ImageBuildSpec {
             return Err(ImageError::InvalidFormat(format!(
                 "ImageBuildSpec payload has {} trailing bytes",
                 payload.len() - cursor
+            )));
+        }
+        if let Some(unused_idx) = used_refs.iter().position(|&used| !used) {
+            return Err(ImageError::InvalidFormat(format!(
+                "ImageBuildSpec envelope.refs[{unused_idx}] is unreferenced by payload"
             )));
         }
 
@@ -506,18 +523,39 @@ fn validate_non_empty_str(s: &str, label: &str) -> Result<(), ImageError> {
     Ok(())
 }
 
+fn validate_canonical_platform(platform: &TargetPlatform) -> Result<(), ImageError> {
+    let canonical = TargetPlatform::new(
+        platform.os.as_str(),
+        platform.arch.as_str(),
+        platform.variant.clone(),
+    );
+    if canonical != *platform {
+        return Err(ImageError::InvalidFormat(format!(
+            "ImageBuildSpec target_platform {:?} is not canonical (expected {:?})",
+            platform, canonical
+        )));
+    }
+    Ok(())
+}
+
 fn validate_dockerfile_path(path: &str) -> Result<(), ImageError> {
     validate_non_empty_str(path, "dockerfile_path")?;
-    if path.starts_with('/') {
+    if path.contains('\\') {
         return Err(ImageError::InvalidFormat(
-            "ImageBuildSpec dockerfile_path must be relative to build context".into(),
+            "ImageBuildSpec dockerfile_path must use `/` separators (no backslashes)".into(),
+        ));
+    }
+    if path.starts_with('/') || path.ends_with('/') {
+        return Err(ImageError::InvalidFormat(
+            "ImageBuildSpec dockerfile_path must be a relative file path (no leading or trailing `/`)"
+                .into(),
         ));
     }
     for comp in path.split('/') {
-        if comp == ".." {
-            return Err(ImageError::InvalidFormat(
-                "ImageBuildSpec dockerfile_path must not contain `..` traversal".into(),
-            ));
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return Err(ImageError::InvalidFormat(format!(
+                "ImageBuildSpec dockerfile_path contains invalid segment `{comp}`"
+            )));
         }
     }
     Ok(())

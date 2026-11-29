@@ -173,26 +173,81 @@ fn rejects_corrupt_reserved_unsorted_traversal_and_trailing_bytes() {
     )
     .expect("ctx");
 
-    // Path traversal & absolute Dockerfile path rejected on encode.
-    assert!(
-        ImageBuildSpec::new(ctx.image_id)
-            .with_dockerfile_path("../secret")
-            .to_envelope()
-            .is_err()
-    );
-    assert!(
-        ImageBuildSpec::new(ctx.image_id)
-            .with_dockerfile_path("/etc/Dockerfile")
-            .to_envelope()
-            .is_err()
-    );
+    // Path traversal, backslashes, non-canonical segments, & absolute Dockerfile paths rejected.
+    for bad_path in [
+        "../secret",
+        "dir/../Dockerfile",
+        "/etc/Dockerfile",
+        "\\etc\\Dockerfile",
+        "..\\secret",
+        ".",
+        "dir/.",
+        "./Dockerfile",
+        "Dockerfile/",
+        "dir//Dockerfile",
+    ] {
+        assert!(
+            ImageBuildSpec::new(ctx.image_id)
+                .with_dockerfile_path(bad_path)
+                .to_envelope()
+                .is_err(),
+            "expected bad dockerfile_path {bad_path:?} to be rejected"
+        );
+    }
     assert!(ImageBuildSpec::new(BlobId::ZERO).to_envelope().is_err());
+
+    // Non-canonical TargetPlatform rejected when constructed directly, canonicalized via builder.
+    let mut non_canon = ImageBuildSpec::new(ctx.image_id);
+    non_canon.target_platform = TargetPlatform {
+        os: "Linux".into(),
+        arch: "x86_64".into(),
+        variant: None,
+    };
+    assert!(non_canon.to_envelope().is_err());
+    let canon = ImageBuildSpec::new(ctx.image_id).with_target_platform(TargetPlatform {
+        os: "Linux".into(),
+        arch: "x86_64".into(),
+        variant: Some("".into()),
+    });
+    assert_eq!(
+        canon.target_platform,
+        TargetPlatform::new("linux", "amd64", None)
+    );
+    assert!(canon.to_envelope().is_ok());
 
     let valid_env = ImageBuildSpec::new(ctx.image_id)
         .with_build_arg("A", "1")
         .with_build_arg("B", "2")
         .to_envelope()
         .expect("valid envelope");
+
+    // Orphaned unreferenced BlobId in envelope.refs rejected.
+    let extra = ingest_single_binary(
+        &store,
+        "/extra",
+        b"extra-blob",
+        ImageConfig::default(),
+        &IngestOptions::default(),
+    )
+    .expect("extra");
+    let mut orphan_refs = valid_env.clone();
+    orphan_refs.refs.push(extra.image_id);
+    assert!(ImageBuildSpec::from_envelope(&orphan_refs).is_err());
+
+    // Duplicate BlobId in envelope.refs rejected.
+    let mut dup_refs = valid_env.clone();
+    dup_refs.refs.push(ctx.image_id);
+    assert!(ImageBuildSpec::from_envelope(&dup_refs).is_err());
+
+    // Unsorted build_args keys ("Z" before "B") rejected.
+    let mut unsorted = valid_env.clone();
+    let pos_a = unsorted
+        .payload
+        .windows(10)
+        .position(|w| w == [1, 0, 0, 0, b'A', 1, 0, 0, 0, b'1'])
+        .expect("find arg A");
+    unsorted.payload[pos_a + 4] = b'Z';
+    assert!(ImageBuildSpec::from_envelope(&unsorted).is_err());
 
     // Wrong IndexKind rejected.
     let mut bad_kind = valid_env.clone();
