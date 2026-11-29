@@ -13,20 +13,28 @@
 //! 3. 1k / 10k / 50k established TCP connections snapshot pause (1%, 10%, 100% dirty) & RSS delta.
 //! 4. Egress port-block NAT translation throughput (Mpps / Gbps, Software RFC 1624 & Offloaded).
 //! 5. M8 chained schema upgrades (`V1 -> V2`, `V2 -> V3`, `V3 -> V2` rollback) at 10k / 50k conns.
+//! 6. `NetStack` TX path (`tcp_send` -> `tx_queue` -> `drain_tx_batch`, ACKs via `process_rx_batch`):
+//!    one flow single-threaded, one flow with a sender and a NIC thread, 8 flows with 8 senders
+//!    and one NIC thread, and a 64 B round trip. `-- netstack` runs only this section.
 
 use std::net::Ipv4Addr;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_net::abi::{DeferredActions, SandboxEpoch};
 use rvisor_kernel_net::nat::{EgressPortBlock, NatOutcome, NatTable};
+use rvisor_kernel_net::stack::{NetStack, PeerConnState, TestNet};
 use rvisor_kernel_net::tcp::{
     ShardSnapshot, TABLE_BYTES_PER_CONN_V1, TcpConfig, TcpEngine, TcpShard,
 };
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
-use rvisor_kernel_net::wire::nic::{ChecksumMode, NIC_FLAG_TX_CSUM, NicFrameMeta, SlabTxSink};
+use rvisor_kernel_net::wire::nic::{
+    ChecksumMode, NIC_FLAG_TX_CSUM, NicFrameMeta, SlabTxSink, VecTxSink,
+};
 use rvisor_kernel_net::wire::tcp::{
     TCP_ACK, TCP_PSH, TcpOptions, TcpTxParams, build_ip_tcp_vec, parse_ip_tcp,
 };
@@ -627,11 +635,245 @@ fn bench_m8_upgrades(num_conns: usize, runs: usize) {
     );
 }
 
+// ============================================================================
+// 6. NetStack TX Path: tcp_send -> tx_queue -> drain_tx_batch, ACKs via process_rx_batch
+// ============================================================================
+
+const NS_CHUNK: usize = 16 * 1024;
+
+fn netstack_config() -> TcpConfig {
+    TcpConfig {
+        checksum: ChecksumMode::Offloaded,
+        enable_timestamps: false,
+        enable_delayed_ack: false,
+        ..TcpConfig::default()
+    }
+}
+
+fn netstack_flows(
+    n: usize,
+) -> (
+    TestNet,
+    Vec<(rvisor_kernel_net::tcp::TcpSocketId, PeerConnState)>,
+) {
+    let mut net = TestNet::with_config(netstack_config());
+    let opts = TcpOptions {
+        mss: Some(1460),
+        window_scale: Some(7),
+        ..Default::default()
+    };
+    let flows = (0..n)
+        .map(|i| net.create_active_established_v4(9000 + i as u16, 0x1000_0000, opts))
+        .collect();
+    (net, flows)
+}
+
+fn peer_frame(peer: &PeerConnState, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
+    let opts = TcpOptions::default();
+    build_ip_tcp_vec(
+        &TcpTxParams {
+            src_ip: &peer.peer_ip,
+            dst_ip: &peer.local_ip,
+            src_port: peer.peer_port,
+            dst_port: peer.local_port,
+            seq,
+            ack,
+            flags: if payload.is_empty() {
+                TCP_ACK
+            } else {
+                TCP_ACK | TCP_PSH
+            },
+            window: u16::MAX,
+            ipv4_id: 1,
+            ttl: 64,
+            dscp_ecn: 0,
+            options: &opts,
+            csum: ChecksumMode::Offloaded,
+        },
+        payload,
+    )
+}
+
+/// NIC side of the peer: drain `tx_queue`, ACK the highest byte seen per flow. Returns
+/// `false` once nothing is queued and nothing was newly acked.
+fn netstack_pump(
+    stack: &NetStack,
+    flows: &[(rvisor_kernel_net::tcp::TcpSocketId, PeerConnState)],
+    acked: &mut [u32],
+    sink: &mut VecTxSink,
+    now_us: u64,
+) -> bool {
+    sink.clear();
+    stack.drain_tx_batch(sink, now_us);
+    let mut highest = acked.to_vec();
+    for f in &sink.frames {
+        let Some(seg) = parse_ip_tcp(&f.bytes, ChecksumMode::Offloaded) else {
+            continue;
+        };
+        let Some(i) = flows.iter().position(|(_, p)| p.local_port == seg.src_port) else {
+            continue;
+        };
+        let end = seg.seq.wrapping_add(seg.payload.len() as u32);
+        if (end.wrapping_sub(highest[i]) as i32) > 0 {
+            highest[i] = end;
+        }
+    }
+    let mut acks = Vec::new();
+    for (i, (_, peer)) in flows.iter().enumerate() {
+        if highest[i] != acked[i] {
+            acked[i] = highest[i];
+            acks.push(peer_frame(peer, peer.peer_seq, acked[i], &[]));
+        }
+    }
+    if acks.is_empty() {
+        return false;
+    }
+    let batch: Vec<(NicFrameMeta, &[u8])> = acks
+        .iter()
+        .map(|a| (NicFrameMeta::new(0, 0, a.len() as u32), a.as_slice()))
+        .collect();
+    stack.process_rx_batch(&batch, now_us);
+    true
+}
+
+/// `senders == 0`: one thread sends and pumps. Otherwise one sender thread per flow plus
+/// this thread as the NIC thread. Returns goodput in Gbps.
+fn bench_netstack_bulk(num_flows: usize, senders: usize, bytes_per_flow: usize) -> f64 {
+    let (net, flows) = netstack_flows(num_flows);
+    let stack = &net.stack;
+    let start: Vec<u32> = flows.iter().map(|(_, p)| p.peer_ack).collect();
+    let mut acked = start.clone();
+    let mut sink = VecTxSink::new();
+    let done = AtomicBool::new(false);
+    let t0 = Instant::now();
+    let now = || 2_000_000 + t0.elapsed().as_micros() as u64;
+    let all_acked = |acked: &[u32]| {
+        acked
+            .iter()
+            .zip(&start)
+            .all(|(a, s)| a.wrapping_sub(*s) as usize >= bytes_per_flow)
+    };
+    let chunk = [0x5Au8; NS_CHUNK];
+    if senders == 0 {
+        let mut sent = vec![0usize; num_flows];
+        while !all_acked(&acked) {
+            for (i, (sock, _)) in flows.iter().enumerate() {
+                while sent[i] < bytes_per_flow {
+                    let want = NS_CHUNK.min(bytes_per_flow - sent[i]);
+                    match stack.tcp_send(*sock, &chunk[..want], now()) {
+                        Ok((n, _)) if n > 0 => sent[i] += n,
+                        _ => break,
+                    }
+                }
+            }
+            netstack_pump(stack, &flows, &mut acked, &mut sink, now());
+        }
+    } else {
+        thread::scope(|s| {
+            for (sock, _) in &flows {
+                let (done, chunk) = (&done, &chunk);
+                s.spawn(move || {
+                    let mut sent = 0usize;
+                    while sent < bytes_per_flow && !done.load(Ordering::Acquire) {
+                        let want = NS_CHUNK.min(bytes_per_flow - sent);
+                        match stack.tcp_send(*sock, &chunk[..want], now()) {
+                            Ok((n, _)) => sent += n,
+                            Err(e) if e == Errno::EAGAIN => thread::yield_now(),
+                            Err(e) => panic!("tcp_send: {e:?}"),
+                        }
+                    }
+                });
+            }
+            while !all_acked(&acked) {
+                if !netstack_pump(stack, &flows, &mut acked, &mut sink, now()) {
+                    thread::yield_now();
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    (num_flows * bytes_per_flow) as f64 * 8.0 / (elapsed * 1e9)
+}
+
+/// 64 B request/response through `tcp_send` -> `drain_tx_batch` -> `process_rx_batch` -> `tcp_recv`.
+fn bench_netstack_rtt(rounds: usize) -> (f64, f64) {
+    let (net, flows) = netstack_flows(1);
+    let stack = &net.stack;
+    let (sock, peer) = flows[0];
+    let _ = stack.tcp_setsockopt(
+        sock,
+        rvisor_kernel_net::abi::IPPROTO_TCP,
+        1, // TCP_NODELAY
+        &1i32.to_ne_bytes(),
+        2_000_000,
+    );
+    let msg = [0x42u8; 64];
+    let mut rbuf = [0u8; 64];
+    let mut sink = VecTxSink::new();
+    let mut peer_seq = peer.peer_seq;
+    let mut samples = Vec::with_capacity(rounds);
+    for r in 0..rounds + 200 {
+        let now_us = 2_000_000 + r as u64 * 100;
+        let t = Instant::now();
+        stack.tcp_send(sock, &msg, now_us).unwrap();
+        sink.clear();
+        stack.drain_tx_batch(&mut sink, now_us);
+        let seg = sink
+            .frames
+            .iter()
+            .find_map(|f| {
+                parse_ip_tcp(&f.bytes, ChecksumMode::Offloaded).filter(|s| !s.payload.is_empty())
+            })
+            .expect("data segment");
+        let reply = peer_frame(&peer, peer_seq, seg.seq.wrapping_add(64), &msg);
+        peer_seq = peer_seq.wrapping_add(64);
+        stack.process_rx_batch(
+            &[(NicFrameMeta::new(0, 0, reply.len() as u32), &reply)],
+            now_us,
+        );
+        let n = stack.tcp_recv(sock, &mut rbuf, false, now_us).unwrap().0;
+        assert_eq!(n, 64);
+        sink.clear();
+        stack.drain_tx_batch(&mut sink, now_us);
+        if r >= 200 {
+            samples.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    (percentile(&samples, 0.50), percentile(&samples, 0.99))
+}
+
+fn run_netstack_section() {
+    println!(
+        "## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS)"
+    );
+    println!("| Case | Goodput (Gbps) |");
+    println!("|---|---:|");
+    let cases: [(&str, usize, usize, usize); 3] = [
+        ("1 flow, 1 thread (send + pump)", 1, 0, 64 << 20),
+        ("1 flow, sender thread + NIC thread", 1, 1, 64 << 20),
+        ("8 flows, 8 sender threads + NIC thread", 8, 8, 16 << 20),
+    ];
+    for (label, flows, senders, bytes) in cases {
+        println!(
+            "| {label} | {:>8.2} |",
+            bench_netstack_bulk(flows, senders, bytes)
+        );
+    }
+    let (p50, p99) = bench_netstack_rtt(20_000);
+    println!("| 64 B round trip p50 / p99 (us) | {p50:.3} / {p99:.3} |\n");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 3 && args[1] == "--snapshot-child" {
         let n: usize = args[2].parse().expect("valid conn count");
         bench_snapshot_scale(n, 25);
+        return;
+    }
+    if args.iter().any(|a| a == "netstack") {
+        run_netstack_section();
         return;
     }
 
@@ -742,4 +984,7 @@ fn main() {
     for n in [10_000usize, 50_000] {
         bench_m8_upgrades(n, 7);
     }
+    println!();
+
+    run_netstack_section();
 }
