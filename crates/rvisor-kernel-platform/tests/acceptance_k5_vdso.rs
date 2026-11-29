@@ -551,6 +551,26 @@ fn k5_vvar_tracking_falls_back_when_the_counter_rate_is_far_from_nominal() {
 }
 
 #[test]
+fn k5_vvar_seeded_seqlock_never_matches_a_page_that_started_at_zero() {
+    let start = |seed: Option<u32>| {
+        let page = VvarPage::new();
+        // SAFETY: `page` stays alive and exclusively written by `updater`.
+        let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
+        if let Some(seed) = seed {
+            updater.seed_seq(seed);
+        }
+        updater.set_clone_generation(1);
+        updater
+            .calibrate(5_000, 6_000, 100, 24_000_000)
+            .expect("calibrate")
+            .seq
+    };
+    // Every unseeded page is at the same sequence number once it is calibrated.
+    assert_eq!(start(None), 4);
+    assert_eq!(start(Some(0x8000_0007)), 0x8000_000a);
+}
+
+#[test]
 fn k5_pooled_vvar_writes_into_its_extent_and_keeps_it_resident() {
     // Any working host will do if another test in this binary installed one first.
     let _ = rvisor_kernel_core::init_host(Box::leak(Box::new(

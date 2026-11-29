@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rvisor_kernel_core::Platform;
+use rvisor_kernel_core::{Platform, try_host};
 use rvisor_kernel_mm::{MmConfig, MmManager, VdsoConfig};
 use rvisor_kernel_platform::{PooledVvar, guest_vdso_for_host};
 use rvisor_kernel_task::{ClockId, TaskTables};
@@ -61,6 +61,11 @@ impl GuestVdso {
         };
         let mut vvar = PooledVvar::new(Arc::clone(mm.pool()), slice)
             .map_err(|e| WardenError::Internal(format!("vvar setup failed: {e}")))?;
+        let mut seed = [0u8; 4];
+        if let Some(host) = try_host() {
+            let _ = host.fill_random(&mut seed);
+        }
+        vvar.updater_mut().seed_seq(u32::from_le_bytes(seed));
         vvar.updater_mut()
             .set_clone_generation(tasks.sandbox_epoch());
         let this = Arc::new(Self {
