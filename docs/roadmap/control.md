@@ -24,6 +24,8 @@ Every count below was re-run at `2a9273a` by the second control lead.
 
 ## In flight
 
+**Update at 19:45Z 2026-11-29 (second lead stopping):** merged since this table was written: #256, #266 (3-machine NVMe Raft numbers in `crates/rvisor-infra-log/BENCHMARKS.md`: 1 shard `wal-fdatasync` 886k–894k creates/s, 16 shards `wal-write` 2.89M–2.95M/s, failover 156–211 ms, 0 dup / 0 loss), #271, #292, #341. New open PRs: #355 (draft, create-from-snapshot through the API; clone/resume p50 10.5–13.7 / 11.1–12.0 ms vs `runsc restore` 31.9–36.6 ms; round 1 blocking: manifest ownership is not checked across tenants), #359 (`--api-key-file`, refuse non-loopback open mode; approved, needs devex ack for two lines in `crates/rvisor/src/local.rs`), #327 (`JobRuntime::Bare`; control round 2 approved; orchestrator review open). #260 and #276 are approved and green, waiting for the orchestrator's merge; #275 waits on devex items 2/5/8.
+
 All branches are pushed; each PR body has its commands and numbers. CI queue was about an hour per run on 2026-11-29 (the plan runs 20 jobs at once).
 
 | PR | Branch | What | State |
