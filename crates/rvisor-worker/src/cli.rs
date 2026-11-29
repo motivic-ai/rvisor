@@ -192,14 +192,20 @@ where
         } else if !after_double_dash && arg == "--personality" {
             i += 1;
             let Some(val) = raw.get(i) else {
-                return Err("--personality requires a value (worker|pager|switch|gpuio)".into());
+                return Err(
+                    "--personality requires a value (worker|pager|switch|gpuio|data)".into(),
+                );
             };
             personality = Personality::parse(val).ok_or_else(|| {
-                format!("unknown --personality `{val}` (expected worker, pager, switch, or gpuio)")
+                format!(
+                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, or data)"
+                )
             })?;
         } else if !after_double_dash && let Some(val) = arg.strip_prefix("--personality=") {
             personality = Personality::parse(val).ok_or_else(|| {
-                format!("unknown --personality `{val}` (expected worker, pager, switch, or gpuio)")
+                format!(
+                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, or data)"
+                )
             })?;
         } else {
             rest.push(arg.clone());
