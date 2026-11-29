@@ -16,11 +16,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-read -r p1 p2 p3 < <(python3 -c '
+ports=$(python3 -c '
 import socket
 socks = [socket.socket() for _ in range(3)]
 for s in socks: s.bind(("127.0.0.1", 0))
 print(*(s.getsockname()[1] for s in socks))')
+read -r p1 p2 p3 <<<"$ports"
 peers="1=127.0.0.1:$p1,2=127.0.0.1:$p2,3=127.0.0.1:$p3"
 
 RVISOR_NODE_ID=2 RVISOR_LISTEN="127.0.0.1:$p2" RVISOR_DATA_DIR="$work/n2" "$bin" &
@@ -29,3 +30,5 @@ RVISOR_NODE_ID=3 RVISOR_LISTEN="127.0.0.1:$p3" RVISOR_DATA_DIR="$work/n3" "$bin"
 pids+=($!)
 RVISOR_NODE_ID=1 RVISOR_LISTEN="127.0.0.1:$p1" RVISOR_DATA_DIR="$work/n1" \
     RVISOR_RAFT_PEERS="$peers" "$bin"
+for pid in "${pids[@]}"; do wait "$pid"; done
+pids=()

@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,6 +35,7 @@ const OP_KILL: u8 = 7;
 const OP_LOSSES: u8 = 8;
 const OP_SUMMARY: u8 = 9;
 const OP_TEARDOWN: u8 = 10;
+const OP_DONE: u8 = 11;
 
 const OK: u8 = 0;
 const ERR_NOT_LEADER: u8 = 1;
@@ -44,6 +45,8 @@ const ERR_OTHER: u8 = 4;
 
 const MAX_FRAME: usize = 64 << 20;
 const CONNECT_WAIT: Duration = Duration::from_secs(600);
+const RENDEZVOUS_WAIT: Duration = Duration::from_secs(900);
+const NODE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 const ACKED_LEN: usize = 16 + JobId::WIRE_LEN;
 const ITEM_LEN: usize = 1 + JobId::WIRE_LEN;
@@ -146,6 +149,7 @@ struct Node {
     bind_ip: IpAddr,
     data_dir: PathBuf,
     exit_on_session_end: bool,
+    session_started: AtomicBool,
     trial: Mutex<Trial>,
 }
 
@@ -164,9 +168,20 @@ pub fn serve_from_env() -> bool {
         bind_ip: listener.local_addr().expect("listen addr").ip(),
         data_dir,
         exit_on_session_end: env_var("RVISOR_RAFT_PEERS").is_none(),
+        session_started: AtomicBool::new(false),
         trial: Mutex::default(),
     });
     eprintln!("bench node {id} ready");
+    if node.exit_on_session_end {
+        let node = Arc::clone(&node);
+        thread::spawn(move || {
+            thread::sleep(RENDEZVOUS_WAIT);
+            if !node.session_started.load(Ordering::Acquire) {
+                eprintln!("bench node {id}: no driver within {RENDEZVOUS_WAIT:?}");
+                process::exit(1);
+            }
+        });
+    }
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let node = Arc::clone(&node);
@@ -179,10 +194,15 @@ pub fn serve_from_env() -> bool {
 impl Node {
     fn serve(&self, mut s: TcpStream) {
         let _ = s.set_nodelay(true);
+        let _ = s.set_read_timeout(Some(NODE_IDLE_TIMEOUT));
         let mut buf = Vec::new();
-        let mut session = false;
+        let (mut session, mut done) = (false, false);
         while let Ok((op, body)) = read_frame(&mut s, &mut buf) {
-            session |= op == OP_HELLO;
+            if op == OP_HELLO {
+                session = true;
+                self.session_started.store(true, Ordering::Release);
+            }
+            done |= op == OP_DONE;
             let (status, reply) = match self.handle(op, body) {
                 Ok(reply) => (OK, reply),
                 Err(RaftError::NotLeader { .. }) => (ERR_NOT_LEADER, Vec::new()),
@@ -197,8 +217,15 @@ impl Node {
         if session {
             self.teardown();
             if self.exit_on_session_end {
-                eprintln!("bench node {} done", self.id);
-                process::exit(0);
+                if done {
+                    eprintln!("bench node {} done", self.id);
+                    process::exit(0);
+                }
+                eprintln!(
+                    "bench node {}: driver session ended before the run finished",
+                    self.id
+                );
+                process::exit(1);
             }
         }
     }
@@ -207,7 +234,7 @@ impl Node {
         let mut c = Cur(body);
         match op {
             OP_HELLO => return Ok(self.id.to_le_bytes().to_vec()),
-            OP_PING => return Ok(Vec::new()),
+            OP_PING | OP_DONE => return Ok(Vec::new()),
             OP_PREPARE => {
                 let durability = durability_from(c.u8()?)?;
                 return self.prepare(durability, c.u16()?);
@@ -436,6 +463,13 @@ impl RemoteBackend {
         Some(Self {
             nodes: Arc::new(nodes),
         })
+    }
+
+    /// Tells every node the run finished, so node-only processes exit 0.
+    pub fn finish(&self) {
+        for n in self.nodes.iter() {
+            lock(&n.session).call(OP_DONE, &[]).expect("done");
+        }
     }
 
     pub fn print_rtt(&self) {

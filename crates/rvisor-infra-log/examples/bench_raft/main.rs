@@ -17,9 +17,11 @@
 //! `RVISOR_NODE_ID` serves one node: it binds `RVISOR_LISTEN` for the driver and
 //! its Raft listeners on the same IP with port 0, and keeps WALs under
 //! `RVISOR_DATA_DIR`. `RVISOR_RAFT_PEERS` (the nodes' `RVISOR_LISTEN` addresses)
-//! makes the process the driver: it sets up every trial's clusters over the
-//! wire, runs the load against the leaders and asks the leader to kill its
-//! replica for failover. Nodes exit when the driver's session closes.
+//! makes the process the driver, with or without `RVISOR_NODE_ID`: it sets up
+//! every trial's clusters over the wire, runs the load against the leaders and
+//! asks the leader to kill its replica for failover. A node-only process exits 0
+//! when the driver finishes, 1 if the driver's session ends early or no driver
+//! connects within 15 minutes.
 //! `examples/bench_raft/loopback.sh` runs the same commands on 127.0.0.1.
 
 mod remote;
@@ -667,6 +669,7 @@ fn main() {
         println!("{title}");
         backend.print_rtt();
         run_all(&backend);
+        backend.finish();
     } else if serving {
         loop {
             thread::park();
