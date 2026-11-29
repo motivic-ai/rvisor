@@ -86,11 +86,13 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
    - **Size:** medium.
 
 5. **Cut `+131.91 us` Layer 2 RTT (`WardenShmNicPump` `eventfd` + `Switch` handoff) and optimize in-sandbox loopback MTU.**
-   - **Goal:** Reduce `+L2` latency (`61.7%` of L1->L4 added RTT in `guest_tcp_3col`: `67.91 -> 199.82 us`) via adaptive short spin-before-`eventfd` / direct batched wake in `WardenShmNicPump` + switch RX loop, and evaluate 64 KiB `lo` MTU vs 1,500 B `eth0` MTU.
-   - **Touches:** `crates/rvisor-worker-switch/src/shm_nic.rs`, `crates/rvisor-worker-switch/src/switch.rs`, `crates/rvisor-kernel-net/src/stack/mod.rs`, `crates/rvisor-infra-edge/BENCHMARKS.md`.
-   - **Done when:** `cargo test -p rvisor-worker-switch -p rvisor-infra-edge` passes AND `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` shows a measured median RTT drop beyond 3-trial spread on Layer 2 (`< 150 us` p50) and Layer 4 (`< 230 us` p50, beating `runsc --network=sandbox` `268.14 us` p50 end-to-end).
-   - **Depends on:** Step 1 (PR `#191`).
-   - **Size:** medium.
+   - **Landed (PR for branch `net-nic-wakeup`):** `WardenShmNicPump` pushes TX frames on the thread that queued them (vCPU `tx_waker` caller, or the RX thread after `process_rx_batch`) and wakes the TX/timer thread only for timers, backpressure or lock contention (`WardenNicPumpConfig::inline_tx`, default on); the RX thread blocks in `epoll` with an explicit stop waker, so `rx_poll_timeout` went `25 ms -> 1 s`; a bounded RX spin window exists (`rx_spin`) but defaults off. Per round trip the request path now crosses 3 sleeping threads instead of 5 (Layer 1 crosses 2).
+   - **Measured:** `cargo bench -p rvisor-worker-switch --bench l2_wakeup_bench` (2 runs x 5 trials): pump CPU per round trip `107-112 -> 25-32 us`, 100 idle pumps `6.95-7.94% -> 0.20-0.23%` of a core, 100 trickle pumps `41-44% -> 15-18%`. `guest_tcp_3col` 5 back-to-back before/after pairs (`crates/rvisor-infra-edge/BENCHMARKS.md` section 6.1): L2 p50 `234.83 -> 172.26 us`, L2-minus-L1 `~111 -> ~50 us`, L4 `314.27 -> 290.19 us` (same-run `runsc --network=sandbox` `303.35 us`). Layer 1 read `~112 us` on that loaded host versus `67.91 us` in section 6, so the absolute targets (L2 `< 150 us`, L4 `< 230 us`) are **not yet shown**; re-run on a quiet host.
+   - **Remaining:** quiet-host / bare-metal re-measure of the targets; a blocking `Switch` loop (today `run_until` sleeps and the benches spin a core; it needs to wait on the sandbox TX ring `eventfd`s); the guest bench drivers return a constant `5 ms` `next_timer_wait`, which wakes each TX thread 200 times a second, so the warden's real driver must return real deadlines; 64 KiB `lo` MTU vs 1,500 B `eth0` MTU not evaluated.
+   - **Touches:** `crates/rvisor-worker-switch/src/shm_nic.rs`, `crates/rvisor-worker-switch/src/switch.rs`, `crates/rvisor-infra-edge/BENCHMARKS.md`.
+   - **Done when:** the remaining items above are done and `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` shows Layer 2 `< 150 us` p50 and Layer 4 `< 230 us` p50 beyond 3-trial spread on a quiet host.
+   - **Depends on:** Step 1 (PR `#191`, merged).
+   - **Size:** small (remaining).
 
 6. **Wire `ServiceRouter` + `ServiceDomainRegistry` + `ApiIngressDirectory` end-to-end into `rvisor-infra-api`, `rvisor-infra-autoscaler`, and local stack (`@app.server(...)`).**
    - **Goal:** Run a real `@app.server(...)` service pool end-to-end through `rvisor-infra-api` (with configured `ingress_remote_signer`), `rvisor-infra-edge service-router`, `ServiceAutoscalerSignals`, and `rvisor-infra-autoscaler`.
@@ -168,8 +170,8 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
    - **Question:** How much of the `-954.1 Mbps` Layer 3 -> Layer 4 drop (`guest_tcp_3col`) is recovered by `ring::hmac` + GSO vs needing `UDP_SEGMENT`/`UDP_GRO` or `io_uring`?
    - **Measurement that settles it:** Same-run 3-trial `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` (Layer 4) and 2-host real-NIC UDP tunnel benchmark (Issue `#229`) comparing pure-Rust HMAC vs `ring::hmac` vs `ring::hmac` + GSO/`UDP_SEGMENT`.
 2. **`WardenShmNicPump` wakeup strategy (pure blocking `eventfd` vs adaptive short busy-poll spin before `eventfd`):**
-   - **Question:** Can adaptive spin cut `+131.91 us` Layer 2 RTT (`guest_tcp_3col`) without burning idle host CPU across 100+ idle sandboxes per worker?
-   - **Measurement that settles it:** Same-run `guest_tcp_3col` Layer 2 p50/p99 RTT paired with idle CPU% measurement across 100 idle sandboxes on one worker.
+   - **Interim answer:** remove hops rather than spin. Inline TX + TX-thread wake only on timers/backpressure + explicit RX stop wake is the default; `rx_spin` stays `0`. In `l2_wakeup_bench` (same run, 2 x 5 trials) a 25 us or 50 us spin window gave no RTT win beyond spread over inline TX and cost 2-4x its CPU under trickle traffic (`42-70%` vs `15-18%` of a core across 100 pumps); idle CPU is `~0.2%` across 100 pumps for every strategy now that the RX timeout re-wake is gone. Numbers: `crates/rvisor-worker-switch/BENCHMARKS.md` (`## Layer 2 Wakeup Strategy`).
+   - **What would settle it:** the same bench and `guest_tcp_3col` on a quiet bare-metal host (WSL2 wakeups cost `~25-35 us` each, and every run here shared the host with other builds), where spin might show an RTT win beyond spread; if it does, weigh it against the trickle CPU row.
 3. **Sandbox-to-sandbox IPv4 reachability (M6 Decision 1, open for owner):**
    - **Question:** Keep IPv6-only + DNS names between sandboxes (current implementation, like Fly) or allocate per-tenant private IPv4s for IPv4-only peer programs?
    - **Measurement/evidence that settles it:** Compatibility audit of target user workloads (distributed PyTorch/Ray/vLLM/Postgres) + owner decision.
