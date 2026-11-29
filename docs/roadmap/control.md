@@ -35,3 +35,93 @@
   - PR #232 (`[storage]` `ImageOverlay` + `ImageBuildExecutor` in `rvisor-image`) and PR #234 (`[storage]` durable `FamilyRegistry` + `CompositeLiveRootSource` + `ProfileRecordingBlobStore`): storage halves for Next Steps 5 and 6.
   - PR #235 (`[network]` single-label service URLs, custom-domain ownership & multi-cert SNI, `DEFAULT_SERVICE_AUTH_REQUIRED`): network half for Next Step 2.
   - PR #231 (`[contract]` draft, `rvisor-rpc` runtime hooks): additive `rvisor-rpc` hooks; does not break `rvisor-infra-api/src/rpc_edge.rs`.
+
+---
+
+## Next steps, in order
+
+Ordered to get real guest workloads running end-to-end through the control plane and measured against `runsc` soonest, then down through compute primitives and M8–M11.
+
+1. **Refresh `docs/swaths/control.md` and run x86-64 real-warden Gate G1 E2E once PR #217 lands**
+   - **Goal:** Update `docs/swaths/control.md` for PRs #176–#224 (removing stale `JobKind::RESERVED_IMAGE_BUILD` prose flagged on PR #209) and verify real `rvisor-warden` runs end-to-end through `rvisor-infra-api`/`scheduler`/`worker` on x86-64.
+   - **Touches:** `docs/swaths/control.md` (and `crates/rvisor-worker/src/supervisor.rs` only if real x86-64 warden control-socket handshake surfaces a mismatch).
+   - **Done when:** `git grep RESERVED_IMAGE_BUILD docs/swaths/control.md` returns exit 1 (0 hits), `cargo xtask check` exits 0, and (after PR #217) `cargo xtask test rvisor-conformance` passes `i1_gate_g1_spinloop_end_to_end` on x86-64 (`ok`).
+   - **Depends on:** Docs update: nothing. x86-64 `i1` run: open PR #217 (`[kernel][platform]`).
+   - **Size:** small.
+
+2. **Wire `SpawnSource::Manifest` clone/resume and real-warden snapshot execution in `rvisor-worker` + `rvisor-infra-api`**
+   - **Goal:** Replace mock/local-only snapshot backend hooks with real `rvisor-warden` manifest cold-clone/resume and live `SnapshotRequest` forwarding so multi-sandbox clone/restore benchmarks run end-to-end through the control plane against `runsc`.
+   - **Touches:** `crates/rvisor-worker/src/{supervisor.rs,worker.rs,exposure.rs}`, `crates/rvisor-infra-api/src/routes.rs`, `crates/rvisor-worker/tests/m5_worker_scale.rs`.
+   - **Done when:** `cargo xtask test rvisor-worker` and `cargo xtask test rvisor-infra-api` exit 0 with a real-warden clone+resume+snapshot round-trip test passing, and `cargo xtask bench` / `rvisor-bench` can drive clone/restore through the control plane.
+   - **Depends on:** PR #217 (x86-64 real warden), PR #236 / #237 (`rvisor-warden-snapshot` hardening & CLI), PR #234 (`FamilyRegistry`).
+   - **Size:** medium.
+
+3. **Add in-process `RingIngressRemoteSigner`, service auth token records, single-label service URLs, and custom-domain tombstones in `rvisor-infra-api`**
+   - **Goal:** Enable live cryptographic `POST /v1/internal/ingress/sign` out of the box in standalone `rvisor-infra-api` (Issue #105), enforce `DEFAULT_SERVICE_AUTH_REQUIRED = true` with salted SHA-256 revocable per-service/workspace tokens (`POST/GET/DELETE /v1/services/<id>/tokens`, `GET /v1/internal/ingress/service-auth`, `POST /v1/internal/ingress/service-auth/verify`, rejecting tokens in URL query strings), deterministic `<= 63`-byte single-DNS-label generated URLs (56-char + `-` + 6-hex SHA-256 truncation), and dangling-CNAME custom-domain tombstones on delete (Issues #210, #212).
+   - **Touches:** `crates/rvisor-infra-api/{Cargo.toml,src/{lib.rs,main.rs,directory.rs,internal_ingress.rs,routes_m5.rs,routes.rs,service_auth.rs},tests/service_auth_and_signer.rs}`.
+   - **Done when:** `cargo xtask check` exits 0 and `cargo xtask test rvisor-infra-api` passes all existing 78 tests + new tests verifying `ring` P-256/P-384/Ed25519 signatures via `UnparsedPublicKey::verify`, `<= 63`B label truncation, custom-domain tombstone `403`, and constant-time service-token verification.
+   - **Depends on:** Nothing (aligns with merged network PR #228 and open PR #235; `ring` is already in root `[workspace.dependencies]`).
+   - **Size:** medium.
+
+4. **Add unified Service & Function `PoolAutoscaler` in `rvisor-infra-autoscaler`**
+   - **Goal:** Scale unified replica pools from `ServiceAutoscalerSignals` (`in_flight_requests`, `held_requests`, `ready_replicas`, `draining_replicas`, `queue_wait_p99_us`) and function `Queue` depth with immediate scale-from-zero wake, asymmetric `scaleup_window`/`scaledown_window` monotonic hysteresis, draining-replica exclusion, strict `rejected_auth` non-scaling guarantee, and fleet `ClassSignals` aggregation.
+   - **Touches:** `crates/rvisor-infra-autoscaler/src/{lib.rs,pool_scaler.rs}`, `crates/rvisor-infra-autoscaler/tests/pool_autoscaler.rs`.
+   - **Done when:** `cargo xtask check` exits 0 and `cargo xtask test rvisor-infra-autoscaler` passes all existing 38 tests + new `pool_autoscaler` tests (including `rejected_auth = 1_000_000` keeping desired replicas at `0`).
+   - **Depends on:** Nothing (matches `rvisor-infra-edge::service_router::ServiceAutoscalerSignals` already merged in PR #228).
+   - **Size:** small.
+
+5. **`[contract]` Add compute-primitives protocol types in `rvisor-protocol` (orchestrator merges)**
+   - **Goal:** Add `JobKind::{Function = 2, Workflow = 3}`, `JobTier::Batch = 2`, `JobCreateRequest::batch_start_deadline_unix_ms: u64` (bytes `152..160` of existing 192B record, validated `0` unless `Batch`), and `CronFlags` + `CronTriggerRecord` + `deterministic_cron_firing_id(schedule_id, scheduled_unix_sec) -> RequestId`, updating all exhaustive workspace matches (with scheduler failing closed by name on `Function`/`Workflow` until Step 7).
+   - **Touches:** `crates/rvisor-protocol/src/{lib.rs,records.rs}`, `crates/rvisor-protocol/tests/protocol_roundtrip.rs`, plus call-site updates in `rvisor-infra-{log,scheduler,api,autoscaler,registry}`, `rvisor-warden-guestfs`, `rvisor-sdk`, `rvisor`.
+   - **Done when:** `cargo xtask check` exits 0 and `cargo xtask test rvisor-protocol`, `cargo xtask test rvisor-infra-log`, `cargo xtask test rvisor-infra-scheduler`, `cargo xtask test rvisor-infra-api`, `cargo test -p rvisor-sdk -p rvisor -p rvisor-warden-guestfs -p rvisor-infra-registry` all exit 0.
+   - **Depends on:** Nothing (wait for PR #231 only if touching `rvisor-rpc`; otherwise independent).
+   - **Size:** medium.
+
+6. **Implement `JobTier::Batch` fleet-utilization heuristic and deadline-to-`Spot` promotion in `rvisor-infra-scheduler` + `rvisor-infra-api`**
+   - **Goal:** Schedule `JobTier::Batch` jobs during low fleet utilization and automatically promote to `JobTier::Spot` once `now_unix_ms >= batch_start_deadline_unix_ms` (Issue #210); expose `batch` + `within_ms` on HTTP + `RVRP` (and `rvisor-infra-api` tenancy quotas).
+   - **Touches:** `crates/rvisor-infra-scheduler/src/{scheduler.rs,filter.rs,stages/mod.rs,plugin/abi.rs}`, `crates/rvisor-infra-api/src/{routes.rs,rpc_edge.rs,tenancy.rs}`, tests in both crates.
+   - **Done when:** `cargo xtask test rvisor-infra-scheduler` and `cargo xtask test rvisor-infra-api` exit 0 with tests proving batch defers on busy fleet, promotes to `Spot` at `batch_start_deadline_unix_ms`, and rejects `within_ms` on `on-demand`/`spot` with `400`.
+   - **Depends on:** Step 5 merged by orchestrator.
+   - **Size:** medium.
+
+7. **Wire unified Pool/Service/Function/Workflow/Cron control-plane endpoints (HTTP + `RVRP`) and `JobKind::ImageBuild` execution**
+   - **Goal:** Add unified `PoolRecord` (`/v1/services`, `/v1/functions` returning `rvisor-infra-data` queue/future IDs), `/v1/workflows/<name>/runs` + O(1) run summary + `pause`/`resume`/`fork`/`cancel`, `/v1/triggers/cron` (orthogonal `at_least_once` and `cancel_existing_run` tick dispatcher using `deterministic_cron_firing_id`), and `POST /v1/builds` + worker `ImageBuild` execution backed by `rvisor-image::ImageBuildExecutor` (Issues #161, #210, #212, #216).
+   - **Touches:** `crates/rvisor-infra-api/src/`, `crates/rvisor-infra-scheduler/src/`, `crates/rvisor-worker/src/`, `crates/rvisor-protocol/src/worker.rs` (if adding `JobKind` to `SpawnItem` via `[contract]` PR).
+   - **Done when:** `cargo xtask check`, `cargo xtask test rvisor-infra-api`, `cargo xtask test rvisor-infra-scheduler`, `cargo xtask test rvisor-worker`, and `python3 e2e/run_e2e.py --tier compute` exit 0 against live control-plane endpoints.
+   - **Depends on:** Step 3, Step 4, Step 5, and storage PR #232 (`ImageBuildExecutor`).
+   - **Size:** large.
+
+8. **Wire `SnapshotCommittedHook` to durable `FamilyRegistry` and propagate `BlobProfile` digest (Issue #161 Item #2)**
+   - **Goal:** Connect `rvisor-worker`'s `SnapshotCommittedHook` (`SnapshotCommitEvent`) to storage's `FamilyRegistry` HTTP/daemon client so committed snapshots register before `Stop` teardown and `FamilyCollector` sees live leases alongside `ShardLog::live_job_roots()`.
+   - **Touches:** `crates/rvisor-worker/src/{hooks.rs,cli.rs,worker.rs}`, `crates/rvisor-worker/tests/m5_worker_scale.rs`.
+   - **Done when:** `cargo xtask test rvisor-worker` exits 0 with an E2E test registering a committed snapshot into a live `FamilyRegistry` endpoint before `Stop` exit.
+   - **Depends on:** Storage PR #234 (`FamilyRegistry` HTTP/daemon API).
+   - **Size:** small.
+
+9. **`[contract]` + `rvisor-worker` `JobRuntime::Bare = 1` admin-only supervised process path (Issues #113, #210)**
+   - **Goal:** Promote `JobRuntime::Bare = 1` (admin API key only; rejected `403` for tenant keys) and supervise plain static binaries (e.g. `rvisor-infra-data` nodes) in `rvisor-worker/src/supervisor.rs` with `--listen`/`--state-dir`, clean `SIGTERM`, and lease fencing.
+   - **Touches:** `crates/rvisor-protocol/src/records.rs` (`[contract]` PR), `crates/rvisor-infra-api/src/routes.rs`, `crates/rvisor-worker/src/{supervisor.rs,worker.rs}`.
+   - **Done when:** `cargo xtask check`, `cargo xtask test rvisor-protocol`, `cargo xtask test rvisor-worker` exit 0 with tests proving tenant `bare` rejection (`403`) and admin `bare` spawn + `SIGTERM` exit + lease self-fence.
+   - **Depends on:** Step 5 (optional, can run independently).
+   - **Size:** medium.
+
+10. **M8 live upgrades (U5 worker self-upgrade, U6 signed warden builds, U7 live rollout wiring)**
+    - **Goal:** Add descriptor handover + warden re-attach across `rvisor-worker` self-replacement, boot-time bundle self-update when older than `N-1`, signed warden blob verification/caching on workers, and wire `rvisor-infra-autoscaler::RolloutController` to live blue-green warden handovers while ignoring spot reclaims in health gates.
+    - **Touches:** `crates/rvisor-worker/src/{supervisor.rs,journal.rs,worker.rs}`, `crates/rvisor-infra-autoscaler/src/rollout.rs`.
+    - **Done when:** `cargo xtask test rvisor-worker` and `cargo xtask test rvisor-infra-autoscaler` pass kill-at-every-step handover and live worker-restart re-attach tests with 0 dropped exits and 0 double-running wardens.
+    - **Depends on:** Kernel M8 U1/U3 (blue-green warden handover).
+    - **Size:** large.
+
+11. **M10 worker GPU inventory/scrub (D6) and shape-class GPU filtering (D9)**
+    - **Goal:** Enumerate real GPUs/MIG slices and driver versions in `rvisor-worker::probe`, enforce host device cgroups on `rvisor-warden-gpuio` brokers, persist clean-scrub marks (treating unverified cards dirty on restart), and populate manifest-keyed GPU/MIG/driver shape-class filter stages in `rvisor-infra-api` + `rvisor-infra-scheduler`.
+    - **Touches:** `crates/rvisor-worker/src/{probe.rs,hooks.rs,worker.rs}`, `crates/rvisor-infra-scheduler/src/{stages/,table.rs}`, `crates/rvisor-infra-api/src/routes.rs`.
+    - **Done when:** Mixed-GPU placement, GPU scrub-on-kill, and MIG isolation tests pass on native Linux GPU hardware.
+    - **Depends on:** Native Linux NVIDIA GPU host (Issue #134 / #229) and GPU swath D1–D7.
+    - **Size:** large.
+
+12. **M11 live migration drain orchestration (L7), cross-region locality/relay (L10), and region evacuation (L11)**
+    - **Goal:** Upgrade `DrainOrchestrator` from stop-and-resume to live `MoveIntent`/`MoveAborted` peer-pull migrations with concurrency/bandwidth budgets; add lexicographic `(VPC, AZ, region)` target ranking and region-pinning enforcement in `rvisor-infra-scheduler`; implement planned region evacuation (draining flag, learner->voter relocation across all Raft groups, repeating replicator, emptiness check).
+    - **Touches:** `crates/rvisor-infra-autoscaler/src/drain.rs`, `crates/rvisor-infra-scheduler/src/{scheduler.rs,table.rs,stages/}`, `crates/rvisor-infra-log/src/raft/`, `crates/rvisor-infra-membership/src/`.
+    - **Done when:** Loop-move under fault injection (target kill pre-commit, source partition, leader change mid-move) passes with 0 split-brain and 0 lost exits, and multi-region evacuation empties a region cleanly.
+    - **Depends on:** M8 U3, kernel L1, storage L2 (peer tier), network L4 (dataplane cutover).
+    - **Size:** large.
