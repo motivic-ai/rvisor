@@ -502,7 +502,6 @@ dependencies = [
 name = "rvisor-warden-data"
 version = "0.1.0"
 dependencies = [
- "rvisor-infra-data",
  "rvisor-lease",
  "rvisor-ring",
 ]
@@ -569,7 +568,6 @@ dependencies = [
 name = "rvisor-worker-data"
 version = "0.1.0"
 dependencies = [
- "rvisor-infra-data",
  "rvisor-lease",
  "rvisor-ring",
 ]
