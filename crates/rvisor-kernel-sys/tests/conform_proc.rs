@@ -22,7 +22,10 @@ use rvisor_kernel_core::{
     VcpuConfig, VcpuId,
 };
 use rvisor_kernel_frames::ExtentPool;
-use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, ProcFs, ProcFsConfig, TmpFs, TmpFsConfig, Vfs};
+use rvisor_kernel_fs::{
+    FdTable, FileKind, FileOpContext, FileOps, MemFs, MountFlags, OpenFlags, ProcFs, ProcFsConfig,
+    TmpFs, TmpFsConfig, Vfs,
+};
 use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_sys::{
     GuestMm, GuestMmProcView, SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64,
@@ -1290,6 +1293,37 @@ fn proc_fd_link_to_a_deleted_directory_can_be_entered() {
     env.ok("chdir", &[p]);
     let p = env.cstr("/tmp");
     env.ok("chdir", &[p]);
+}
+
+/// Stand-in for the warden console: a pathless custom kind that records writes.
+struct Sink(std::sync::Mutex<Vec<(u64, Vec<u8>)>>);
+
+impl FileOps for Sink {
+    fn read(&self, _: &FileOpContext<'_>, _: &mut [u8]) -> Result<usize, Errno> {
+        Err(Errno::EBADF)
+    }
+    fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+        self.0.lock().unwrap().push((ctx.backend_id, data.to_vec()));
+        Ok(data.len())
+    }
+}
+
+/// `echo x > /dev/stdout` in bash: `/dev/stdout` is `/proc/self/fd/1`, a pathless console.
+#[test]
+fn proc_fd_link_reopens_a_custom_pathless_kind() {
+    let mut env = Env::new(ArchKind::X86_64);
+    let kind = FileKind(FileKind::CUSTOM_BASE + 7);
+    let sink = Arc::new(Sink(std::sync::Mutex::new(Vec::new())));
+    env.vfs.register_file_ops(kind, Arc::clone(&sink) as Arc<dyn FileOps>);
+    let fd = env
+        .vfs
+        .create_anon_fd(&env.thread, &env.fds, kind, OpenFlags::WRONLY, 1, 0)
+        .unwrap();
+    let again = env.open(&format!("/proc/self/fd/{fd}"), O_WRONLY);
+    assert_ne!(again, u64::from(fd));
+    env.write_fd(again, b"x\n");
+    assert_eq!(*sink.0.lock().unwrap(), vec![(1, b"x\n".to_vec())]);
+    env.ok("close", &[again]);
 }
 
 #[test]
