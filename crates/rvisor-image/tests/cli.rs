@@ -108,11 +108,25 @@ fn import_writes_an_image_and_a_spec_the_store_resolves() {
     let ino = reader.resolve_path("/etc/os-release").unwrap().unwrap();
     assert_eq!(reader.read_file(&store, ino).unwrap(), b"NAME=test\n");
 
-    let respec = key_values(&run(&["spec", &kv["image_id"], "--blob-dir", blobs]));
+    let respec = key_values(&run(&[
+        "spec",
+        &kv["image_id"],
+        "--blob-dir",
+        blobs,
+        "--",
+        "/bin/sh",
+    ]));
     assert_eq!(respec["image_id"], kv["image_id"]);
     assert_ne!(respec["spec_digest"], kv["spec_digest"]);
     let spec_id = BlobId::new(image_id.tag, hex_decode_32(&respec["spec_digest"]).unwrap());
-    assert!(store.get_cold_boot_spec(&spec_id).unwrap().argv.is_empty());
+    assert_eq!(
+        store.get_cold_boot_spec(&spec_id).unwrap().argv,
+        ["/bin/sh"]
+    );
+
+    let out = run(&["spec", &kv["image_id"], "--blob-dir", blobs]);
+    assert_eq!(out.status.code(), Some(1), "no argv and no image cmd");
+    assert!(out.stdout.is_empty());
 }
 
 #[test]
@@ -122,13 +136,22 @@ fn ls_and_inspect_describe_the_image() {
     let root = tmp.path().join("root");
     let blobs = tmp.path().join("blobs");
     let (root, blobs) = (root.to_str().unwrap(), blobs.to_str().unwrap());
-    let kv = key_values(&run(&["import", root, "--blob-dir", blobs]));
+    let big: Vec<u8> = (0..3 * 512 * 1024 + 7).map(|i| (i % 251) as u8).collect();
+    fs::write(Path::new(root).join("etc/big"), &big).unwrap();
+    let kv = key_values(&run(&[
+        "import",
+        root,
+        "--blob-dir",
+        blobs,
+        "--",
+        "/bin/sh",
+    ]));
 
     let out = run(&["ls", &kv["image_id"], "--blob-dir", blobs, "--hash"]);
     assert!(out.status.success());
     let listing = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<&str> = listing.lines().collect();
-    assert_eq!(lines.len(), 6, "{listing}");
+    assert_eq!(lines.len(), 7, "{listing}");
     assert!(lines[0].starts_with("040") && lines[0].ends_with(" /"));
     let sha = |data: &[u8]| hex_encode(&Sha256::digest(data));
     let has = |line: String| assert!(lines.contains(&line.as_str()), "{line}\n{listing}");
@@ -140,11 +163,16 @@ fn ls_and_inspect_describe_the_image() {
         sha(b"NAME=test\n")
     ));
     has(format!("120777 {owner} 10 1 - /etc/link -> os-release"));
+    has(format!(
+        "100644 {owner} {} 1 {} /etc/big",
+        big.len(),
+        sha(&big)
+    ));
 
     let out = run(&["inspect", &kv["image_id"], "--blob-dir", blobs]);
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("inodes=6"), "{text}");
+    assert!(text.contains("inodes=7"), "{text}");
     assert!(text.contains("cmd=[]"), "{text}");
 }
 
@@ -174,6 +202,8 @@ fn import_of_a_rootfs_tarball_keeps_the_archive_owners() {
         blobs,
         "--format",
         "rootfs",
+        "--",
+        "/usr/bin/tool",
     ]));
     let out = run(&["ls", &kv["image_id"], "--blob-dir", blobs]);
     let listing = String::from_utf8(out.stdout).unwrap();
@@ -182,10 +212,25 @@ fn import_of_a_rootfs_tarball_keeps_the_archive_owners() {
         "{listing}"
     );
 
-    let out = run(&["import", tar_path, "--blob-dir", blobs]);
+    let out = run(&[
+        "import",
+        tar_path,
+        "--blob-dir",
+        blobs,
+        "--",
+        "/usr/bin/tool",
+    ]);
     assert_eq!(out.status.code(), Some(1), "a rootfs is not a docker save");
-    let out = run(&["import", tar_path, "--blob-dir", blobs, "--format", "zip"]);
-    assert_eq!(out.status.code(), Some(1));
+    let out = run(&[
+        "import",
+        tar_path,
+        "--blob-dir",
+        blobs,
+        "--format",
+        "rootfs",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "nothing to boot");
+    assert!(out.stdout.is_empty());
 }
 
 #[test]
@@ -193,23 +238,57 @@ fn bad_arguments_exit_2_and_a_missing_image_exits_1() {
     let tmp = TempDir::new("bad");
     let blobs = tmp.path().join("blobs");
     let blobs = blobs.to_str().unwrap();
+    let id = format!("81{}", "ab".repeat(32));
     for args in [
         &["frobnicate"][..],
         &["pull", "ubuntu:24.04"],
         &["import", "--blob-dir", blobs],
-        &["spec", "x", "--blob-dir", blobs, "--env", "NOEQUALS"],
-        &["spec", "x", "--blob-dir", blobs, "--bogus"],
+        &["spec", &id, "--blob-dir", blobs, "--env", "NOEQUALS"],
+        &["spec", &id, "--blob-dir", blobs, "--env", "=v"],
+        &["spec", &id, "--blob-dir", blobs, "--bogus"],
+        &["spec", "nothex", "--blob-dir", blobs],
+        &["spec", &id.replace("81", "+1"), "--blob-dir", blobs],
+        &[
+            "spec",
+            &id,
+            "--blob-dir",
+            blobs,
+            "--platform",
+            "linux/arm64",
+        ],
+        &[
+            "import",
+            "x",
+            "--blob-dir",
+            blobs,
+            "--platform",
+            "linux/arm64",
+        ],
+        &["import", "x", "--blob-dir", blobs, "--format", "zip"],
+        &["import", "x", "--blob-dir", blobs, "--hash"],
+        &["pull", "x", "--blob-dir", blobs, "--platform", "nonsense"],
+        &["pull", "x", "--blob-dir", blobs, "--tag", "a:b"],
+        &["inspect", &id, "--blob-dir", blobs, "--env", "A=b"],
+        &["inspect", &id, "--blob-dir", blobs, "--", "/bin/sh"],
+        &["ls", &id, "--blob-dir", blobs, "--format", "oci"],
     ] {
-        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
     }
-    let absent = format!("81{}", "ab".repeat(32));
+    assert!(
+        !Path::new(blobs).exists(),
+        "a bad command line touches nothing"
+    );
     for args in [
-        &["spec", "nothex", "--blob-dir", blobs][..],
-        &["spec", &absent, "--blob-dir", blobs],
+        &["spec", &id, "--blob-dir", blobs, "--", "/bin/sh"][..],
         &["import", "/nonexistent/archive.tar", "--blob-dir", blobs],
     ] {
         let out = run(args);
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert!(out.stdout.is_empty());
     }
+    let out = run(&["--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8(out.stdout).unwrap().starts_with("Usage:"));
 }
