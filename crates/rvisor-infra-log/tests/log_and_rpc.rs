@@ -1083,6 +1083,7 @@ fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
                 page_size_bytes: 4096,
                 user_va_bits: 47,
                 warden_build_digest: [0; 32],
+                gpu_classes: Vec::new(),
             },
         });
         s.write_all(&join.encode_frame(7).unwrap()).unwrap();

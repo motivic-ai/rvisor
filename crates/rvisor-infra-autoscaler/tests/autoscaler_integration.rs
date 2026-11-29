@@ -73,6 +73,7 @@ fn make_probe(
             HostArch::X86_64 => 47,
         },
         warden_build_digest: build,
+        gpu_classes: Vec::new(),
     }
 }
 

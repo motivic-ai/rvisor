@@ -154,6 +154,7 @@ fn join_mock_worker(
                 page_size_bytes: 4096,
                 user_va_bits: 47,
                 warden_build_digest: [0x22; 32],
+                gpu_classes: Vec::new(),
             },
         }),
         1,

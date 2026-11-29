@@ -186,6 +186,7 @@ fn worker_and_warden_messages_roundtrip() {
                 page_size_bytes: 4096,
                 user_va_bits: 48,
                 warden_build_digest: [0x44; 32],
+                gpu_classes: Vec::new(),
             },
         }),
         WorkerMessage::JoinResponse(JoinResponse {
@@ -468,8 +469,9 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
         SnapshotRequest, SnapshotResponse, SnapshotStatus, TelemetryBatch,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(PROTOCOL_VERSION, 3);
     assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(negotiate_protocol_version(1, 3), Some(3));
     assert_eq!(negotiate_protocol_version(1, 1), Some(1));
     assert_eq!(negotiate_protocol_version(1, 2), Some(2));
     assert_eq!(negotiate_protocol_version(2, 2), Some(2));

@@ -29,15 +29,19 @@ pub use worker::{
     SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
     TelemetryBatch, TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
+pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
 
 /// Current wire protocol version.
 ///
 /// Version 2 adds M5 control-plane messages (`TelemetryBatch`, `LeaseRenew*`,
 /// `Snapshot*`, and `WardenControlMessage::RenewLease*`) while keeping all v1
 /// frame layouts identical and negotiating `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
-pub const PROTOCOL_VERSION: u16 = 2;
+///
+/// Version 3 appends `HostProbe::gpu_classes` to a `JoinRequest` framed at v3; every other
+/// layout, and a `JoinRequest` framed at v1 or v2, is unchanged.
+pub const PROTOCOL_VERSION: u16 = 3;
 
-/// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
+/// Oldest wire protocol version accepted by this build (`N - 1` and, for now, `N - 2`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;
 
 /// Current fixed-layout persisted log record version.

@@ -11,6 +11,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use rvisor_protocol::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
+
 use crate::nvidia::GpuUuid;
 use crate::scrub::GpuSlotKey;
 
@@ -78,6 +80,89 @@ pub struct NvidiaHost {
 pub struct HostGpuInventory {
     pub nvidia: Option<NvidiaHost>,
     pub dxg: Option<DeviceNode>,
+}
+
+/// What procfs and sysfs do not say about a slot; the worker reads it from the driver.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GpuSlotDetail {
+    pub host_minor: u32,
+    /// GPU instance id when the slot is a MIG slice, `None` for the whole card.
+    pub mig_gi_id: Option<u32>,
+    pub memory_mib: u32,
+    /// MIG profile such as `1g.10gb`; ignored for a whole card.
+    pub mig_profile: String,
+}
+
+impl NvidiaGpu {
+    /// Ids of the MIG GPU instances procfs lists for this card (`gpu<minor>/mig/gi<id>/access`).
+    pub fn mig_gi_ids(&self) -> Vec<u32> {
+        let prefix = format!("gpu{}/mig/gi", self.device.minor);
+        self.caps
+            .iter()
+            .filter_map(|c| {
+                c.name
+                    .strip_prefix(&prefix)?
+                    .strip_suffix("/access")?
+                    .parse()
+                    .ok()
+            })
+            .collect()
+    }
+}
+
+impl HostGpuInventory {
+    /// The host's assignable NVIDIA slots as the classes a worker reports on join, in wire order.
+    ///
+    /// A card with no MIG GPU instance is one slot. A card with instances is one slot per
+    /// instance `details` gives a profile for, because procfs lists instances without their
+    /// profile. Excluded cards, cards whose PCI ids could not be read and `/dev/dxg` adapters
+    /// are no slots. Memory is `0` for a slot `details` does not cover.
+    pub fn slot_classes(&self, details: &[GpuSlotDetail]) -> Vec<GpuSlotClass> {
+        let Some(nv) = &self.nvidia else {
+            return Vec::new();
+        };
+        let mut counts: BTreeMap<GpuClass, u16> = BTreeMap::new();
+        for gpu in nv.gpus.iter().filter(|g| !g.excluded) {
+            let (Some(pci_vendor_id), Some(pci_device_id)) = (gpu.pci_vendor_id, gpu.pci_device_id)
+            else {
+                continue;
+            };
+            let gi_ids = gpu.mig_gi_ids();
+            let slots: Vec<Option<u32>> = if gi_ids.is_empty() {
+                vec![None]
+            } else {
+                gi_ids.into_iter().map(Some).collect()
+            };
+            for gi in slots {
+                let detail = details
+                    .iter()
+                    .find(|d| d.host_minor == gpu.device.minor && d.mig_gi_id == gi);
+                let mig_profile = match (gi, detail) {
+                    (None, _) => String::new(),
+                    (Some(_), Some(d)) if !d.mig_profile.is_empty() => d.mig_profile.clone(),
+                    _ => continue,
+                };
+                let class = GpuClass {
+                    pci_vendor_id,
+                    pci_device_id,
+                    memory_mib: detail.map_or(0, |d| d.memory_mib),
+                    model: gpu.model.clone(),
+                    driver_version: nv.driver_version.clone(),
+                    mig_profile,
+                };
+                let fits = |s: &String| s.len() <= MAX_GPU_CLASS_STRING_LEN;
+                if fits(&class.model) && fits(&class.driver_version) && fits(&class.mig_profile) {
+                    let count = counts.entry(class).or_default();
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .take(MAX_GPU_SLOT_CLASSES)
+            .map(|(class, count)| GpuSlotClass { class, count })
+            .collect()
+    }
 }
 
 fn invalid(msg: String) -> io::Error {
