@@ -3,10 +3,16 @@
 //! Spilled data-service blobs as `rvisor-infra-registry` GC roots: a real `GarbageCollector`
 //! sweeps a `LocalDirStore` the data service spills into, and learns the data service's roots
 //! through `BlobRoots` (`0x000A`).
+//!
+//! Two `LocalDirStore` instances on one directory are not safe while a sweep runs concurrently
+//! with a put of the same id (issue 484: the conditional delete is not atomic against another
+//! instance's rename). These tests are safe because no put of an id runs while a sweep may delete
+//! it: every sweep here runs between client calls, and the mid-spill sweep runs after the rename,
+//! on the same store instance the data service writes through.
 
 use std::collections::HashMap;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,9 +23,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobMeta, BlobStore, LocalDirStore, MemoryStore, hash_data,
 };
+use rvisor_infra_data::proto::{read_raw_frame, write_frame};
 use rvisor_infra_data::{
-    CreateOrOpenReq, DataClient, DataRaftStateMachine, DataServer, DataServerHandle, DataService,
-    DataServiceConfig, ListenEndpoint, LocalWalDataLog, ObjectKind, RaftDataLog, SystemClock,
+    BinWriter, CreateOrOpenReq, DataClient, DataError, DataRaftStateMachine, DataServer,
+    DataServerHandle, DataService, DataServiceConfig, FrameHeader, ListenEndpoint, LocalWalDataLog,
+    ObjectKind, Opcode, RaftDataLog, StatusCode, SystemClock,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
@@ -560,4 +568,68 @@ fn raft_every_member_answers_and_a_lagging_member_keeps_its_blobs() {
         present(&disk, &orphan),
         "nothing deleted while a member is unreachable"
     );
+}
+
+fn page(done: bool, ids: &[BlobId]) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.write_u8(u8::from(done));
+    w.write_u32(ids.len() as u32);
+    for id in ids {
+        w.write_raw(&id.to_bytes());
+    }
+    w.into_vec()
+}
+
+/// Answers every request on one connection with the next of `pages` (repeating the last).
+fn fake_member(pages: Vec<Vec<u8>>) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let join = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        for i in 0.. {
+            let Ok(Some(req)) = read_raw_frame(&mut conn, &mut buf) else {
+                return;
+            };
+            let body = &pages[i.min(pages.len() - 1)];
+            let hdr = FrameHeader::response(
+                Opcode::BlobRoots,
+                StatusCode::Ok,
+                req.stream_id,
+                body.len() as u32,
+            );
+            if write_frame(&mut conn, &hdr, body).is_err() {
+                return;
+            }
+        }
+    });
+    (addr, join)
+}
+
+#[test]
+fn blob_roots_walk_rejects_pages_out_of_order_and_terminates() {
+    let ids: Vec<BlobId> = (1..=3u8).map(|i| hash_data(&[i])).collect();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    let (a, b, c) = (sorted[0], sorted[1], sorted[2]);
+
+    for pages in [
+        vec![page(true, &[b, a])],
+        vec![page(true, &[a, a])],
+        vec![page(false, &[a, b]), page(true, &[b, c])],
+        vec![page(false, &[a, b])],
+    ] {
+        let (addr, join) = fake_member(pages);
+        let mut client = DataClient::connect_str(&addr).unwrap();
+        let err = client.blob_roots().unwrap_err();
+        assert!(matches!(err, DataError::InvalidFrame(_)), "{err:?}");
+        drop(client);
+        join.join().unwrap();
+    }
+
+    let (addr, join) = fake_member(vec![page(false, &[a]), page(true, &[b, c])]);
+    let mut client = DataClient::connect_str(&addr).unwrap();
+    assert_eq!(client.blob_roots().unwrap(), sorted);
+    drop(client);
+    join.join().unwrap();
 }

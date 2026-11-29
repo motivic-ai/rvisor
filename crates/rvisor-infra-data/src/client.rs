@@ -15,10 +15,10 @@ use crate::proto::{
     BinReader, BinWriter, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
     DATA_PROTO_VERSION, DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictTxWrite,
     FLAG_DURABLE, FLAG_STALE_OK, FrameHeader, FutureAwaitResp, FutureSubscribeResp, HelloResp,
-    LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, MIN_DATA_PROTO_VERSION, ObjectKind,
-    ObjectSummary, Opcode, QueueDelivery, QueuePutResp, QueueStatsResp, RingAppendResp,
-    RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp, decode_error_payload,
-    read_raw_frame, write_frame,
+    LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, MAX_BLOB_ROOTS_PAGE,
+    MAX_BLOB_ROOTS_TOTAL, MIN_DATA_PROTO_VERSION, ObjectKind, ObjectSummary, Opcode, QueueDelivery,
+    QueuePutResp, QueueStatsResp, RingAppendResp, RingFetchItem, RingFetchResp, RingSeekResp,
+    RingStatsResp, decode_error_payload, read_raw_frame, write_frame,
 };
 use crate::server::BoundAddress;
 
@@ -379,20 +379,43 @@ impl DataClient {
         let mut r = BinReader::new(&self.resp_buf);
         let done = r.read_bool_u8("done")?;
         let count = r.read_checked_count(BlobId::WIRE_LEN)?;
+        let max = match limit as usize {
+            0 => MAX_BLOB_ROOTS_PAGE,
+            n => n.min(MAX_BLOB_ROOTS_PAGE),
+        };
+        if count > max {
+            return Err(DataError::InvalidFrame(format!(
+                "BlobRoots page of {count} ids exceeds {max}"
+            )));
+        }
         let mut ids = Vec::with_capacity(count);
+        let mut prev = after;
         for _ in 0..count {
-            ids.push(r.read_blob_id()?);
+            let id = r.read_blob_id()?;
+            if id <= prev {
+                return Err(DataError::InvalidFrame(
+                    "BlobRoots page is not strictly ascending above the cursor".into(),
+                ));
+            }
+            ids.push(id);
+            prev = id;
         }
         r.finish()?;
         Ok((ids, done))
     }
 
     /// Every spilled blob id the server's state references, read page by page on this connection.
+    /// Fails with `InvalidFrame` past [`MAX_BLOB_ROOTS_TOTAL`] ids.
     pub fn blob_roots(&mut self) -> Result<Vec<BlobId>, DataError> {
         let mut all = Vec::new();
         let mut after = BlobId::ZERO;
         loop {
             let (ids, done) = self.blob_roots_page(after, 0)?;
+            if all.len() + ids.len() > MAX_BLOB_ROOTS_TOTAL {
+                return Err(DataError::InvalidFrame(format!(
+                    "BlobRoots walk exceeds {MAX_BLOB_ROOTS_TOTAL} ids"
+                )));
+            }
             if done {
                 all.extend(ids);
                 return Ok(all);
