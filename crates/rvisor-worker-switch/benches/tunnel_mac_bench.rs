@@ -263,7 +263,7 @@ fn main() {
             inter_region_key_id: 0,
             intra_region_key: Some(KEY),
         },
-        nonce_gen: NonceGenerator::new(1, 0),
+        nonce_gen: NonceGenerator::new(),
         ring_hmac: hmac::Key::new(hmac::HMAC_SHA256, &KEY),
         aes: LessSafeKey::new(UnboundKey::new(&aead::AES_128_GCM, &KEY[..16]).unwrap()),
         chacha: LessSafeKey::new(UnboundKey::new(&aead::CHACHA20_POLY1305, &KEY).unwrap()),

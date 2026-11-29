@@ -2,7 +2,7 @@
 
 //! Comprehensive unit & integration tests for `rvisor-infra-data`:
 //! wire framing validation, all 7 primitives, error paths, sessions/ephemeral cleanup,
-//! `rvisor-blob` spilling, WAL crash/torn-tail recovery, 3-node regional quorum replication,
+//! `rvisor-blob` spilling, WAL crash/torn-tail recovery,
 //! 2-region CRDT convergence + `Global` forwarding + `stale_ok`, Unix sockets, and CLI binary.
 
 use std::collections::HashMap;
@@ -1207,126 +1207,6 @@ fn wal_crash_restart_torn_tail_and_compaction_recovery() {
 }
 
 #[test]
-fn three_node_regional_quorum_replication() {
-    let tmp = TempDirGuard::new("quorum-3node");
-
-    // Start 2 follower nodes first so we know their ephemeral bound ports.
-    let start_follower = |name: &str| {
-        let dir = tmp.path().join(name);
-        let log =
-            Arc::new(LocalWalDataLog::open(dir.join("wal"), DurabilityMode::WalBuffered).unwrap());
-        let blobs = Arc::new(LocalDirStore::open(dir.join("blobs")).unwrap());
-        let svc = Arc::new(
-            DataService::open(
-                DataServiceConfig::default(),
-                log,
-                blobs,
-                Arc::new(SystemClock::new()),
-            )
-            .unwrap(),
-        );
-        DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
-            .unwrap()
-            .spawn()
-    };
-
-    let f1 = start_follower("follower-1");
-    let f2 = start_follower("follower-2");
-    let f1_addr = f1.bound_addr().clone();
-    let f2_addr = f2.bound_addr().clone();
-
-    let leader_dir = tmp.path().join("leader");
-    let leader_log = Arc::new(
-        LocalWalDataLog::open(
-            leader_dir.join("wal"),
-            DurabilityMode::WalFdatasyncGroupCommit,
-        )
-        .unwrap(),
-    );
-    let leader_blobs = Arc::new(LocalDirStore::open(leader_dir.join("blobs")).unwrap());
-    let leader_cfg = DataServiceConfig {
-        peers: vec![f1_addr.to_string(), f2_addr.to_string()],
-        quorum_timeout: Duration::from_millis(600),
-        ..DataServiceConfig::default()
-    };
-    let leader_svc = Arc::new(
-        DataService::open(
-            leader_cfg,
-            leader_log,
-            leader_blobs,
-            Arc::new(SystemClock::new()),
-        )
-        .unwrap(),
-    );
-    let leader = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), leader_svc)
-        .unwrap()
-        .spawn();
-
-    let mut lc = DataClient::connect(leader.bound_addr()).expect("connect leader");
-    let dict = lc
-        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "rep", "kv"))
-        .unwrap();
-    let big_val = vec![0xABu8; 80 * 1024];
-    lc.dict_put(
-        dict.object_id,
-        &[(&b"k1"[..], &b"v1"[..]), (&b"big"[..], big_val.as_slice())],
-        true,
-    )
-    .expect("3-node quorum put");
-
-    let fut = lc
-        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "rep", "f1"))
-        .unwrap();
-    lc.future_resolve(fut.object_id, fut.write_token, false, 0, b"quorum-ok")
-        .expect("3-node quorum future resolve");
-
-    // Stop follower 2 -> 2/3 nodes still alive -> durable writes MUST still succeed!
-    f2.shutdown();
-    lc.dict_put(dict.object_id, &[("k2", "v2-with-2-of-3")], true)
-        .expect("2/3 quorum put succeeds");
-
-    // Verify surviving follower 1 receives committed durable state (commit_index advances
-    // asynchronously after quorum persist, so allow a brief bounded wait for the final commit
-    // advance frame).
-    let mut fc1 = DataClient::connect(&f1_addr).expect("connect follower 1");
-    let f1_dict = fc1
-        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "rep", "kv"))
-        .unwrap();
-    assert!(!f1_dict.created);
-    let wait_deadline = Instant::now() + Duration::from_secs(2);
-    let f1_vals = loop {
-        let vals = fc1
-            .dict_get(f1_dict.object_id, &["k1", "k2", "big"], false)
-            .unwrap();
-        if vals[1].is_some() || Instant::now() >= wait_deadline {
-            break vals;
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
-    assert_eq!(f1_vals[0].as_ref().unwrap().value, b"v1");
-    assert_eq!(f1_vals[1].as_ref().unwrap().value, b"v2-with-2-of-3");
-    assert_eq!(f1_vals[2].as_ref().unwrap().value, big_val);
-
-    let f1_fut = fc1
-        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "rep", "f1"))
-        .unwrap();
-    assert!(!f1_fut.created);
-    let f1_res = fc1
-        .future_await(f1_fut.object_id, f1_fut.read_token, 0)
-        .unwrap();
-    assert!(f1_res.resolved);
-    assert_eq!(f1_res.payload, b"quorum-ok");
-
-    // Stop follower 1 too -> 1/3 alive (below majority 2) -> durable write MUST fail with Timeout!
-    drop(fc1);
-    f1.shutdown();
-    let no_quorum = lc
-        .dict_put(dict.object_id, &[("k3", "cannot-commit")], true)
-        .unwrap_err();
-    assert_eq!(no_quorum.status_code(), StatusCode::Timeout);
-}
-
-#[test]
 fn two_region_crdt_convergence_and_global_forwarding_stale_ok() {
     // Use Unix domain sockets inside a fresh TempDirGuard to wire bidirectional remote_regions
     // with ZERO TCP port drop-and-rebind TOCTOU race!
@@ -2111,17 +1991,6 @@ fn b4_wal_before_mutate_catalog_rollback_and_queue_first_seq_replay() {
             }
             self.inner.append_batch(payloads)
         }
-        fn append_replicated(
-            &self,
-            index: u64,
-            term: LeaderTerm,
-            payload: &[u8],
-        ) -> Result<u64, DataError> {
-            if self.fail_writes.load(Ordering::SeqCst) {
-                return Err(DataError::Io("injected WAL failure".into()));
-            }
-            self.inner.append_replicated(index, term, payload)
-        }
         fn replay_from(&self, from_index: u64) -> Result<Vec<DataLogEntry>, DataError> {
             self.inner.replay_from(from_index)
         }
@@ -2402,137 +2271,6 @@ fn b4_wal_before_mutate_catalog_rollback_and_queue_first_seq_replay() {
         assert_eq!(rem.len(), 1);
         assert_eq!(rem[0].seq, 2);
         assert_eq!(rem[0].payload, b"durable-2");
-    }
-}
-
-#[test]
-fn b5_chunked_replicate_log_batch_catchup_over_20mib_and_contiguous_validation() {
-    use rvisor_infra_data::ReplicateLogEntry;
-
-    // 1. Validate contiguous entry index enforcement on ReplicateLogBatch!
-    let (_h, mut cli) = spawn_in_memory_server();
-    // Non-contiguous start (entries[0].index != prev_log_index + 1)
-    let bad_start = cli
-        .replicate_log_batch(
-            1,
-            0,
-            0,
-            &[ReplicateLogEntry {
-                index: 2,
-                term: 1,
-                payload: vec![1, 2, 3],
-            }],
-        )
-        .unwrap_err();
-    assert_eq!(bad_start.status_code(), StatusCode::InvalidArgument);
-    // Gap inside batch (indices 1, 3)
-    let bad_gap = cli
-        .replicate_log_batch(
-            1,
-            0,
-            0,
-            &[
-                ReplicateLogEntry {
-                    index: 1,
-                    term: 1,
-                    payload: vec![1],
-                },
-                ReplicateLogEntry {
-                    index: 3,
-                    term: 1,
-                    payload: vec![2],
-                },
-            ],
-        )
-        .unwrap_err();
-    assert_eq!(bad_gap.status_code(), StatusCode::InvalidArgument);
-
-    // 2. Lagging follower catching up >20 MiB of WAL entries via chunked ReplicateLogBatch frames!
-    let tmp = TempDirGuard::new("b5-20mib-catchup");
-    let f1_sock = tmp.path().join("f1.sock");
-    let f2_sock = tmp.path().join("f2.sock");
-    let f1_addr_str = format!("unix://{}", f1_sock.display());
-    let f2_addr_str = format!("unix://{}", f2_sock.display());
-
-    // Start follower 1 right away so leader has 2/3 quorum while follower 2 is OFFLINE!
-    let f1_svc = Arc::new(
-        DataService::open(
-            DataServiceConfig::default(),
-            Arc::new(LocalWalDataLog::in_memory()),
-            Arc::new(MemoryStore::new()),
-            Arc::new(SystemClock::new()),
-        )
-        .unwrap(),
-    );
-    let _f1 = DataServer::bind(ListenEndpoint::Unix(f1_sock), f1_svc)
-        .unwrap()
-        .spawn();
-
-    let leader_svc = Arc::new(
-        DataService::open(
-            DataServiceConfig {
-                peers: vec![f1_addr_str, f2_addr_str],
-                quorum_timeout: Duration::from_secs(5),
-                ..DataServiceConfig::default()
-            },
-            Arc::new(LocalWalDataLog::in_memory()),
-            Arc::new(MemoryStore::new()),
-            Arc::new(SystemClock::new()),
-        )
-        .unwrap(),
-    );
-    let leader = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), leader_svc)
-        .unwrap()
-        .spawn();
-
-    let mut lc = DataClient::connect(leader.bound_addr()).unwrap();
-    let d = lc
-        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "b5", "big"))
-        .unwrap();
-
-    // Write 24 x 1 MiB = 24 MiB (> MAX_DATA_FRAME_LEN = 16 MiB!) while follower 2 is offline!
-    for i in 0..24u8 {
-        let key = format!("chunk-{i:02}");
-        let val = vec![i.wrapping_add(1); 1024 * 1024];
-        lc.dict_put(d.object_id, &[(key.as_bytes(), val.as_slice())], true)
-            .expect("quorum put with f1 alive");
-    }
-
-    // Now bring follower 2 online — it MUST catch up all 24 MiB across multiple chunked frames!
-    let f2_svc = Arc::new(
-        DataService::open(
-            DataServiceConfig::default(),
-            Arc::new(LocalWalDataLog::in_memory()),
-            Arc::new(MemoryStore::new()),
-            Arc::new(SystemClock::new()),
-        )
-        .unwrap(),
-    );
-    let _f2 = DataServer::bind(ListenEndpoint::Unix(f2_sock.clone()), Arc::clone(&f2_svc))
-        .unwrap()
-        .spawn();
-
-    let mut f2c = DataClient::connect_unix(&f2_sock).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(objs) = f2c.list_objects("b5", Some(ObjectKind::Dict))
-            && let Some(obj) = objs.first()
-            && f2c.dict_len(obj.object_id, false).unwrap_or(0) == 24
-        {
-            let got = f2c
-                .dict_get(obj.object_id, &["chunk-00", "chunk-23"], false)
-                .unwrap();
-            assert_eq!(got[0].as_ref().unwrap().value.len(), 1024 * 1024);
-            assert_eq!(got[0].as_ref().unwrap().value[0], 1);
-            assert_eq!(got[1].as_ref().unwrap().value.len(), 1024 * 1024);
-            assert_eq!(got[1].as_ref().unwrap().value[0], 24);
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "lagging follower 2 failed to catch up >20 MiB WAL via chunked ReplicateLogBatch"
-        );
-        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -2931,7 +2669,7 @@ fn m4_reaped_durable_ephemeral_objects_do_not_resurrect_after_restart() {
 }
 
 #[test]
-fn m5_lock_cancel_rwlock_shared_replay_and_quorum_commit_index() {
+fn m5_lock_cancel_rwlock_shared_replay() {
     use rvisor_infra_data::Clock;
     use rvisor_infra_data::lock::LockObject;
     use std::sync::atomic::AtomicBool;
@@ -3060,69 +2798,6 @@ fn m5_lock_cancel_rwlock_shared_replay_and_quorum_commit_index() {
             StatusCode::LockTaken
         );
     }
-
-    // 3. QuorumReplicator sends ONLY true quorum-committed commit_index (not speculative last):
-    // 5-node config (leader + 4 peers, only 1 peer alive -> 2/5 < quorum 3).
-    let tmp_q = TempDirGuard::new("m5-quorum-commit");
-    let f1_sock = tmp_q.path().join("f1.sock");
-    let dead2 = tmp_q.path().join("dead2.sock");
-    let dead3 = tmp_q.path().join("dead3.sock");
-    let dead4 = tmp_q.path().join("dead4.sock");
-
-    let f1_svc = Arc::new(
-        DataService::open(
-            DataServiceConfig::default(),
-            Arc::new(LocalWalDataLog::in_memory()),
-            Arc::new(MemoryStore::new()),
-            Arc::new(SystemClock::new()),
-        )
-        .unwrap(),
-    );
-    let _f1 = DataServer::bind(ListenEndpoint::Unix(f1_sock.clone()), Arc::clone(&f1_svc))
-        .unwrap()
-        .spawn();
-
-    let leader_svc = Arc::new(
-        DataService::open(
-            DataServiceConfig {
-                peers: vec![
-                    format!("unix://{}", f1_sock.display()),
-                    format!("unix://{}", dead2.display()),
-                    format!("unix://{}", dead3.display()),
-                    format!("unix://{}", dead4.display()),
-                ],
-                quorum_timeout: Duration::from_millis(250),
-                ..DataServiceConfig::default()
-            },
-            Arc::new(LocalWalDataLog::in_memory()),
-            Arc::new(MemoryStore::new()),
-            Arc::new(SystemClock::new()),
-        )
-        .unwrap(),
-    );
-    let leader = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), leader_svc)
-        .unwrap()
-        .spawn();
-    let mut lc = DataClient::connect(leader.bound_addr()).unwrap();
-    // Write fails quorum (2/5 < 3)!
-    assert_eq!(
-        lc.create_or_open(&CreateOrOpenReq::named(
-            ObjectKind::Dict,
-            "m5q",
-            "uncommitted"
-        ))
-        .unwrap_err()
-        .status_code(),
-        StatusCode::Timeout
-    );
-    // Surviving follower 1 received the WAL entry, but MUST NOT have applied it because
-    // commit_index stayed 0 (no quorum)!
-    assert!(f1_svc.log().last_index() >= 1);
-    let mut f1c = DataClient::connect_unix(&f1_sock).unwrap();
-    assert!(
-        f1c.list_objects("m5q", None).unwrap().is_empty(),
-        "follower MUST NOT apply uncommitted entries before quorum commit_index advances"
-    );
 }
 
 #[test]
@@ -3899,14 +3574,6 @@ fn pipelined_durable_burst_wal_failure_no_mutation_b3_b4() {
             }
             self.inner.append_batch(payloads)
         }
-        fn append_replicated(
-            &self,
-            index: u64,
-            term: rvisor_protocol::LeaderTerm,
-            payload: &[u8],
-        ) -> Result<u64, DataError> {
-            self.inner.append_replicated(index, term, payload)
-        }
         fn replay_from(
             &self,
             from_index: u64,
@@ -4116,88 +3783,4 @@ fn zero_copy_inline_ring_wal_recovery_and_compaction() {
     let tail_after_reopen = log3.replay_from(1).unwrap();
     assert_eq!(tail_after_reopen.len(), 1);
     assert_eq!(tail_after_reopen[0].index, compact_idx + 1);
-}
-
-#[test]
-fn replicate_log_batch_applies_earlier_persisted_entries_before_newer_batch() {
-    // Regression test from PR #138 (`a1b8225`) preserved across merge:
-    // Batch 1 persists indices 1..=3 with `commit_index = 2` (entry 3 persisted, NOT applied).
-    // Batch 2 delivers index 4 (`FutureResolve`) with `commit_index = 4` -> MUST apply 3 then 4!
-    let leader_log = Arc::new(LocalWalDataLog::in_memory());
-    let leader_svc = Arc::new(
-        DataService::open(
-            DataServiceConfig::default(),
-            Arc::clone(&leader_log) as Arc<dyn DataLog>,
-            Arc::new(MemoryStore::new()),
-            Arc::new(SystemClock::new()),
-        )
-        .unwrap(),
-    );
-    let leader = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), leader_svc)
-        .unwrap()
-        .spawn();
-    let mut lc = DataClient::connect(leader.bound_addr()).unwrap();
-    let dict = lc
-        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "ord", "d"))
-        .unwrap();
-    lc.dict_put(dict.object_id, &[("k1", "v1")], true).unwrap();
-    let fut = lc
-        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "ord", "f1"))
-        .unwrap();
-    lc.future_resolve(fut.object_id, fut.write_token, false, 0, b"ordered-ok")
-        .unwrap();
-
-    let entries = leader_log.replay_from(1).unwrap();
-    assert_eq!(entries.len(), 4);
-
-    let follower_svc = Arc::new(
-        DataService::open(
-            DataServiceConfig::default(),
-            Arc::new(LocalWalDataLog::in_memory()),
-            Arc::new(MemoryStore::new()),
-            Arc::new(SystemClock::new()),
-        )
-        .unwrap(),
-    );
-    let follower = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), follower_svc)
-        .unwrap()
-        .spawn();
-    let mut fc = DataClient::connect(follower.bound_addr()).unwrap();
-
-    let batch1: Vec<rvisor_infra_data::ReplicateLogEntry> = entries[0..3]
-        .iter()
-        .map(|e| rvisor_infra_data::ReplicateLogEntry {
-            index: e.index,
-            term: e.term.0,
-            payload: e.payload.clone(),
-        })
-        .collect();
-    let resp1 = fc.replicate_log_batch(1, 0, 2, &batch1).unwrap();
-    assert!(resp1.success);
-    assert_eq!(resp1.match_index, 3);
-
-    let batch2 = [rvisor_infra_data::ReplicateLogEntry {
-        index: entries[3].index,
-        term: entries[3].term.0,
-        payload: entries[3].payload.clone(),
-    }];
-    let resp2 = fc.replicate_log_batch(1, 3, 4, &batch2).unwrap();
-    assert!(resp2.success);
-    assert_eq!(resp2.match_index, 4);
-
-    let f_fut = fc
-        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "ord", "f1"))
-        .unwrap();
-    assert!(
-        !f_fut.created,
-        "entry 3 (CreateObject Future) must have been applied"
-    );
-    let f_res = fc
-        .future_await(f_fut.object_id, f_fut.read_token, 0)
-        .unwrap();
-    assert!(
-        f_res.resolved,
-        "entry 4 (FutureResolve) must have been applied after entry 3"
-    );
-    assert_eq!(f_res.payload, b"ordered-ok");
 }

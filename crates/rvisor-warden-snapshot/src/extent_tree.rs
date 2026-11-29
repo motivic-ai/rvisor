@@ -15,11 +15,12 @@
 //!   `BlobId` referenced by a node is stored in `IndexEnvelope.refs` and
 //!   addressed by `u32` `ref_index` inside the binary payload.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use rvisor_blob::{BlobId, BlobStore, IndexEnvelope, IndexKind};
 use rvisor_kernel_frames::PAGE_SIZE;
+use rvisor_protocol::JobId;
 
 use crate::error::SnapshotError;
 
@@ -27,14 +28,23 @@ use crate::error::SnapshotError;
 /// distinct from `rvisor_blob::EXTENT_TREE_MAGIC` (`"RVET"`).
 pub const EXTENT_TREE_MAGIC: [u8; 4] = *b"RVWT";
 
-/// Current wire version for [`ExtentTreeNode`] payloads.
-pub const EXTENT_TREE_VERSION: u16 = 1;
+/// Newest wire version for [`ExtentTreeNode`] payloads. Version 2 widened the
+/// `ExtentBacking::Peer` job id to the full [`JobId`]; nodes without a `Peer` entry are
+/// still written as version 1, byte-identical to what earlier releases wrote.
+pub const EXTENT_TREE_VERSION: u16 = 2;
+const EXTENT_TREE_VERSION_V1: u16 = 1;
 
 /// Default maximum leaf entries per [`ExtentTreeNode::Leaf`] (~2–3 KiB/node).
 pub const DEFAULT_MAX_LEAF_ENTRIES: usize = 64;
 
 /// Default maximum children per [`ExtentTreeNode::Internal`] (~3.4 KiB/node).
 pub const DEFAULT_MAX_INTERNAL_CHILDREN: usize = 64;
+
+/// Strict upper bound on persistent CoW extent-tree depth enforced on read/write
+/// traversals to prevent stack overflow or infinite loops on corrupt/malicious blobs.
+///
+/// Even at the minimum branching factor of 4, depth 16 spans `4^16 > 4 billion` leaves.
+pub const MAX_TREE_DEPTH: u32 = 16;
 
 const NODE_KIND_LEAF: u8 = 0;
 const NODE_KIND_INTERNAL: u8 = 1;
@@ -139,7 +149,7 @@ pub enum ExtentBacking {
     /// Unhashed live peer extent on a source worker (for same-host fork or live move).
     Peer {
         worker_id: u64,
-        job_id: u64,
+        job_id: JobId,
         placement_epoch: u64,
         extent_id: u64,
         start_page: u32,
@@ -490,8 +500,15 @@ impl ExtentTreeNode {
         };
 
         let mut payload = Vec::new();
+        let has_peer = matches!(self, Self::Leaf(entries)
+            if entries.iter().any(|e| matches!(e.backing, ExtentBacking::Peer { .. })));
+        let version = if has_peer {
+            EXTENT_TREE_VERSION
+        } else {
+            EXTENT_TREE_VERSION_V1
+        };
         payload.extend_from_slice(&EXTENT_TREE_MAGIC);
-        payload.extend_from_slice(&EXTENT_TREE_VERSION.to_le_bytes());
+        payload.extend_from_slice(&version.to_le_bytes());
 
         match self {
             Self::Leaf(entries) => {
@@ -525,6 +542,7 @@ impl ExtentTreeNode {
                     payload.extend_from_slice(&entry.object_id.to_le_bytes());
                     payload.extend_from_slice(&entry.page_start.to_le_bytes());
                     payload.extend_from_slice(&entry.page_count.to_le_bytes());
+                    validate_backing_for_pages(entry.page_count, entry.backing)?;
                     match entry.backing {
                         ExtentBacking::Zero { len } => {
                             payload.push(BACKING_ZERO);
@@ -574,12 +592,18 @@ impl ExtentTreeNode {
                 payload.extend_from_slice(&count.to_le_bytes());
 
                 let mut prev_key: Option<ExtentKey> = None;
+                let mut seen_children: HashSet<BlobId> = HashSet::with_capacity(children.len());
                 for child in children {
                     if let Some(pk) = prev_key
                         && child.first_key <= pk
                     {
                         return Err(SnapshotError::InvalidExtentTree(
                             "internal child keys are not strictly ascending".into(),
+                        ));
+                    }
+                    if !seen_children.insert(child.child) {
+                        return Err(SnapshotError::InvalidExtentTree(
+                            "internal node contains duplicate child BlobId".into(),
                         ));
                     }
                     prev_key = Some(child.first_key);
@@ -615,7 +639,7 @@ impl ExtentTreeNode {
             ));
         }
         let version = u16::from_le_bytes([p[4], p[5]]);
-        if version != EXTENT_TREE_VERSION {
+        if version != EXTENT_TREE_VERSION && version != EXTENT_TREE_VERSION_V1 {
             return Err(SnapshotError::InvalidExtentTree(format!(
                 "unsupported extent tree node version {version}"
             )));
@@ -684,9 +708,15 @@ impl ExtentTreeNode {
                                 len,
                             }
                         }
+                        BACKING_PEER if version == EXTENT_TREE_VERSION_V1 => {
+                            return Err(SnapshotError::InvalidExtentTree(
+                                "version 1 Peer backing has no job shard".into(),
+                            ));
+                        }
                         BACKING_PEER => {
                             let worker_id = read_u64(p, &mut cur)?;
-                            let job_id = read_u64(p, &mut cur)?;
+                            let job_bytes = read_fixed::<{ JobId::WIRE_LEN }>(p, &mut cur)?;
+                            let job_id = JobId::from_le_bytes(job_bytes);
                             let placement_epoch = read_u64(p, &mut cur)?;
                             let extent_id = read_u64(p, &mut cur)?;
                             let start_page = read_u32(p, &mut cur)?;
@@ -706,6 +736,7 @@ impl ExtentTreeNode {
                             )));
                         }
                     };
+                    validate_backing_for_pages(page_count, backing)?;
                     entries.push(ExtentEntry {
                         object_id,
                         page_start,
@@ -735,6 +766,7 @@ impl ExtentTreeNode {
                 }
                 let mut children = Vec::with_capacity(count);
                 let mut prev_key: Option<ExtentKey> = None;
+                let mut seen_children: HashSet<BlobId> = HashSet::with_capacity(count);
                 for _ in 0..count {
                     let object_id = read_u64(p, &mut cur)?;
                     let page_start = read_u64(p, &mut cur)?;
@@ -745,6 +777,11 @@ impl ExtentTreeNode {
                             env.refs.len()
                         ))
                     })?;
+                    if !seen_children.insert(child) {
+                        return Err(SnapshotError::InvalidExtentTree(
+                            "internal node contains duplicate child BlobId".into(),
+                        ));
+                    }
                     let first_key = ExtentKey::new(object_id, page_start);
                     if let Some(pk) = prev_key
                         && first_key <= pk
@@ -839,12 +876,26 @@ impl<'a> ExtentTreeWriter<'a> {
             return self.write_empty();
         }
 
-        // Coalesce adjacent compatible entries.
+        // Validate strict global sorting + non-overlap (including across leaf boundaries)
+        // and coalesce adjacent compatible entries.
         let mut coalesced: Vec<ExtentEntry> = Vec::with_capacity(entries.len());
+        let mut prev_bound: Option<(u64, u64)> = None;
         for &e in entries {
             if e.page_count == 0 {
                 continue;
             }
+            let end_page = e.end_page().ok_or_else(|| {
+                SnapshotError::InvalidExtentTree("extent entry end_page overflow".into())
+            })?;
+            validate_backing_for_pages(e.page_count, e.backing)?;
+            if let Some((prev_obj, prev_end)) = prev_bound
+                && (e.object_id < prev_obj || (e.object_id == prev_obj && e.page_start < prev_end))
+            {
+                return Err(SnapshotError::InvalidExtentTree(
+                    "build_from_sorted entries are not strictly sorted and non-overlapping".into(),
+                ));
+            }
+            prev_bound = Some((e.object_id, end_page));
             if let Some(last) = coalesced.last_mut()
                 && let Some(merged) = last.try_coalesce(e)
             {
@@ -874,6 +925,14 @@ impl<'a> ExtentTreeWriter<'a> {
 
         // Build internal levels bottom-up until a single root remains.
         while level.len() > 1 {
+            let next_height = stats.tree_height.checked_add(1).ok_or_else(|| {
+                SnapshotError::InvalidExtentTree("extent tree height overflow".into())
+            })?;
+            if next_height > MAX_TREE_DEPTH {
+                return Err(SnapshotError::InvalidExtentTree(format!(
+                    "extent tree height {next_height} exceeds MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+                )));
+            }
             let mut next_level = Vec::new();
             for chunk in level.chunks(self.config.max_internal_children) {
                 let first_key = chunk[0].first_key;
@@ -887,7 +946,7 @@ impl<'a> ExtentTreeWriter<'a> {
                 });
             }
             level = next_level;
-            stats.tree_height += 1;
+            stats.tree_height = next_height;
         }
 
         Ok((level[0].child, stats))
@@ -929,7 +988,16 @@ impl<'a> ExtentTreeWriter<'a> {
         };
 
         let mut stats = ExtentTreeWriteStats::default();
-        let mut level = self.update_node(&root_id, &normalized, &mut stats)?;
+        let mut ancestors = Vec::with_capacity(MAX_TREE_DEPTH as usize);
+        let (mut level, mut height_opt) = self.update_node(
+            &root_id,
+            &normalized,
+            1,
+            None,
+            None,
+            &mut ancestors,
+            &mut stats,
+        )?;
 
         if level.is_empty() {
             let (empty_root, bytes) = ExtentTreeNode::Leaf(Vec::new()).store_to(self.store)?;
@@ -940,6 +1008,17 @@ impl<'a> ExtentTreeWriter<'a> {
         }
 
         while level.len() > 1 {
+            if let Some(h) = height_opt {
+                let next_h = h.checked_add(1).ok_or_else(|| {
+                    SnapshotError::InvalidExtentTree("extent tree height overflow".into())
+                })?;
+                if next_h > MAX_TREE_DEPTH {
+                    return Err(SnapshotError::InvalidExtentTree(format!(
+                        "extent tree height {next_h} exceeds MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+                    )));
+                }
+                height_opt = Some(next_h);
+            }
             let mut next_level = Vec::new();
             for chunk in level.chunks(self.config.max_internal_children) {
                 let first_key = chunk[0].first_key;
@@ -952,36 +1031,73 @@ impl<'a> ExtentTreeWriter<'a> {
                 });
             }
             level = next_level;
-            stats.tree_height += 1;
         }
 
-        // Collapse single-child root internal nodes if deletions shrank height.
+        // Collapse single-child root internal nodes if deletions shrank height,
+        // bounded by MAX_TREE_DEPTH and cycle checks.
         let mut final_root = level[0].child;
+        let mut seen = Vec::with_capacity(MAX_TREE_DEPTH as usize);
         loop {
+            if seen.contains(&final_root) {
+                return Err(SnapshotError::InvalidExtentTree(
+                    "cycle detected while collapsing root".into(),
+                ));
+            }
+            if seen.len() >= MAX_TREE_DEPTH as usize {
+                return Err(SnapshotError::InvalidExtentTree(format!(
+                    "root collapse exceeded MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+                )));
+            }
+            seen.push(final_root);
             let node = ExtentTreeNode::load_from(self.store, &final_root)?;
             match node {
                 ExtentTreeNode::Internal(children) if children.len() == 1 => {
                     final_root = children[0].child;
+                    if let Some(h) = height_opt {
+                        height_opt = Some(h.saturating_sub(1).max(1));
+                    }
                 }
                 _ => break,
             }
         }
+        stats.tree_height = match height_opt {
+            Some(h) => h,
+            None => measure_tree_height(self.store, final_root)?,
+        };
 
         Ok((final_root, stats))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_node(
         &self,
         node_id: &BlobId,
         updates: &[ExtentUpdate],
+        depth: u32,
+        lo: Option<ExtentKey>,
+        hi: Option<ExtentKey>,
+        ancestors: &mut Vec<BlobId>,
         stats: &mut ExtentTreeWriteStats,
-    ) -> Result<Vec<InternalChild>, SnapshotError> {
+    ) -> Result<(Vec<InternalChild>, Option<u32>), SnapshotError> {
+        if ancestors.contains(node_id) {
+            return Err(SnapshotError::InvalidExtentTree(
+                "cycle detected in extent tree during update".into(),
+            ));
+        }
+        if depth > MAX_TREE_DEPTH {
+            return Err(SnapshotError::InvalidExtentTree(format!(
+                "extent tree depth {depth} exceeds MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+            )));
+        }
+
         let node = ExtentTreeNode::load_from(self.store, node_id)?;
+        validate_node_bounds(&node, depth, lo, hi)?;
+
         match node {
             ExtentTreeNode::Leaf(entries) => {
                 let merged = apply_updates_to_leaf(&entries, updates)?;
                 if merged.is_empty() {
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), None));
                 }
                 let mut out = Vec::new();
                 let num_chunks = merged.len().div_ceil(self.config.max_leaf_entries);
@@ -996,35 +1112,56 @@ impl<'a> ExtentTreeWriter<'a> {
                         child: id,
                     });
                 }
-                stats.tree_height = stats.tree_height.max(1);
-                Ok(out)
+                Ok((out, Some(1)))
             }
             ExtentTreeNode::Internal(children) => {
+                if depth >= MAX_TREE_DEPTH {
+                    return Err(SnapshotError::InvalidExtentTree(format!(
+                        "internal node at depth {depth} would exceed MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+                    )));
+                }
+                ancestors.push(*node_id);
                 let mut new_children: Vec<InternalChild> = Vec::with_capacity(children.len());
+                let mut observed_child_height: Option<u32> = None;
+
                 for (i, child) in children.iter().enumerate() {
-                    let lo = if i == 0 {
+                    let clip_lo = if i == 0 {
                         ExtentKey::MIN
                     } else {
                         child.first_key
                     };
-                    let hi = children.get(i + 1).map(|next| next.first_key);
-                    let clipped = clip_updates_to_range(updates, lo, hi)?;
+                    let clip_hi = children.get(i + 1).map(|next| next.first_key);
+                    let child_lo = Some(child.first_key);
+                    let child_hi = clip_hi;
+                    let clipped = clip_updates_to_range(updates, clip_lo, clip_hi)?;
                     if clipped.is_empty() {
                         stats.subtrees_reused += 1;
                         new_children.push(*child);
                     } else {
-                        let replaced = self.update_node(&child.child, &clipped, stats)?;
+                        let (replaced, ch_height) = self.update_node(
+                            &child.child,
+                            &clipped,
+                            depth + 1,
+                            child_lo,
+                            child_hi,
+                            ancestors,
+                            stats,
+                        )?;
+                        // Trees written before version 2 can have uneven heights after
+                        // deletions, so report the tallest rewritten subtree.
+                        observed_child_height = observed_child_height.max(ch_height);
                         new_children.extend(replaced);
                     }
                 }
+                ancestors.pop();
 
                 if new_children.is_empty() {
-                    return Ok(Vec::new());
-                }
-                if new_children.len() == 1 {
-                    return Ok(new_children);
+                    return Ok((Vec::new(), None));
                 }
 
+                // Always wrap in Internal node(s) (even when `new_children.len() == 1`) so
+                // sibling subtrees maintain strictly uniform B-tree height; single-child
+                // root collapse is handled exclusively at the root in `apply_updates`.
                 let mut out = Vec::new();
                 let num_chunks = new_children
                     .len()
@@ -1041,8 +1178,34 @@ impl<'a> ExtentTreeWriter<'a> {
                         child: id,
                     });
                 }
-                stats.tree_height = stats.tree_height.saturating_add(1);
-                Ok(out)
+                Ok((out, observed_child_height.map(|h| h.saturating_add(1))))
+            }
+        }
+    }
+}
+
+fn measure_tree_height(store: &dyn BlobStore, root: BlobId) -> Result<u32, SnapshotError> {
+    let mut depth = 1u32;
+    let mut current = root;
+    let mut ancestors = Vec::with_capacity(MAX_TREE_DEPTH as usize);
+    loop {
+        if ancestors.contains(&current) {
+            return Err(SnapshotError::InvalidExtentTree(
+                "cycle detected measuring extent tree height".into(),
+            ));
+        }
+        if depth > MAX_TREE_DEPTH {
+            return Err(SnapshotError::InvalidExtentTree(format!(
+                "extent tree height exceeds MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+            )));
+        }
+        let node = ExtentTreeNode::load_from(store, &current)?;
+        match node {
+            ExtentTreeNode::Leaf(_) => return Ok(depth),
+            ExtentTreeNode::Internal(children) => {
+                ancestors.push(current);
+                current = children[0].child;
+                depth += 1;
             }
         }
     }
@@ -1101,6 +1264,15 @@ impl ExtentTreeReader {
         Ok(Arc::clone(w.entry(*id).or_insert(decoded)))
     }
 
+    fn check_internal_depth(&self, depth: u32) -> Result<(), SnapshotError> {
+        if depth >= MAX_TREE_DEPTH {
+            return Err(SnapshotError::InvalidExtentTree(format!(
+                "extent tree internal node at depth {depth} exceeds MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+            )));
+        }
+        Ok(())
+    }
+
     /// Look up the [`ExtentEntry`] covering `(object_id, page)`, returning the
     /// full contiguous leaf entry containing `page` (or `None` if sparse/unmapped).
     pub fn lookup_page(
@@ -1110,31 +1282,53 @@ impl ExtentTreeReader {
     ) -> Result<Option<ExtentEntry>, SnapshotError> {
         let key = ExtentKey::new(object_id, page);
         let mut current = self.root;
+        let mut depth = 1u32;
+        let mut lo: Option<ExtentKey> = None;
+        let mut hi: Option<ExtentKey> = None;
+        let mut ancestors: Vec<BlobId> = Vec::with_capacity(MAX_TREE_DEPTH as usize);
+
         loop {
+            if ancestors.contains(&current) {
+                return Err(SnapshotError::InvalidExtentTree(
+                    "cycle detected in extent tree".into(),
+                ));
+            }
+            if depth > MAX_TREE_DEPTH {
+                return Err(SnapshotError::InvalidExtentTree(format!(
+                    "extent tree depth {depth} exceeds MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+                )));
+            }
             let node = self.load_node(&current)?;
+            validate_node_bounds(&node, depth, lo, hi)?;
+
             match node.as_ref() {
                 ExtentTreeNode::Leaf(entries) => {
                     let idx = entries.partition_point(|e| {
                         e.object_id < object_id
                             || (e.object_id == object_id
-                                && e.end_page().unwrap_or(u64::MAX) <= page)
+                                && e.end_page().is_some_and(|end| end <= page))
                     });
                     let Some(&entry) = entries.get(idx) else {
                         return Ok(None);
                     };
-                    if entry.object_id == object_id
-                        && page >= entry.page_start
-                        && page < entry.end_page().unwrap_or(u64::MAX)
-                    {
+                    let e_end = entry.end_page().ok_or_else(|| {
+                        SnapshotError::InvalidExtentTree("leaf entry end_page overflow".into())
+                    })?;
+                    if entry.object_id == object_id && page >= entry.page_start && page < e_end {
                         return Ok(Some(entry));
                     }
                     return Ok(None);
                 }
                 ExtentTreeNode::Internal(children) => {
+                    self.check_internal_depth(depth)?;
+                    ancestors.push(current);
                     // Find rightmost child whose `first_key <= key` (defaulting to child 0).
                     let pos = children.partition_point(|c| c.first_key <= key);
                     let child_idx = pos.saturating_sub(1);
+                    lo = Some(children[child_idx].first_key);
+                    hi = children.get(child_idx + 1).map(|c| c.first_key);
                     current = children[child_idx].child;
+                    depth += 1;
                 }
             }
         }
@@ -1155,33 +1349,63 @@ impl ExtentTreeReader {
             .checked_add(page_count as u64)
             .ok_or_else(|| SnapshotError::InvalidExtentTree("lookup_range overflow".into()))?;
         let mut out = Vec::new();
-        self.collect_range_inner(self.root, object_id, start_page, end_page, &mut out)?;
+        let mut ancestors = Vec::with_capacity(MAX_TREE_DEPTH as usize);
+        self.collect_range_inner(
+            self.root,
+            object_id,
+            start_page,
+            end_page,
+            1,
+            None,
+            None,
+            &mut ancestors,
+            &mut out,
+        )?;
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_range_inner(
         &self,
         node_id: BlobId,
         object_id: u64,
         start_page: u64,
         end_page: u64,
+        depth: u32,
+        lo: Option<ExtentKey>,
+        hi: Option<ExtentKey>,
+        ancestors: &mut Vec<BlobId>,
         out: &mut Vec<ExtentEntry>,
     ) -> Result<(), SnapshotError> {
+        if ancestors.contains(&node_id) {
+            return Err(SnapshotError::InvalidExtentTree(
+                "cycle detected in extent tree".into(),
+            ));
+        }
+        if depth > MAX_TREE_DEPTH {
+            return Err(SnapshotError::InvalidExtentTree(format!(
+                "extent tree depth {depth} exceeds MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+            )));
+        }
         let node = self.load_node(&node_id)?;
+        validate_node_bounds(&node, depth, lo, hi)?;
+
         match node.as_ref() {
             ExtentTreeNode::Leaf(entries) => {
-                let lo = entries.partition_point(|e| {
+                let lo_idx = entries.partition_point(|e| {
                     e.object_id < object_id
                         || (e.object_id == object_id
-                            && e.end_page().unwrap_or(u64::MAX) <= start_page)
+                            && e.end_page().is_some_and(|end| end <= start_page))
                 });
-                for &entry in &entries[lo..] {
+                for &entry in &entries[lo_idx..] {
                     if entry.object_id > object_id
                         || (entry.object_id == object_id && entry.page_start >= end_page)
                     {
                         break;
                     }
-                    let e_end = entry.end_page().unwrap_or(u64::MAX);
+                    let e_end = entry.end_page().ok_or_else(|| {
+                        SnapshotError::InvalidExtentTree("leaf entry end_page overflow".into())
+                    })?;
                     let ov_start = entry.page_start.max(start_page);
                     let ov_end = e_end.min(end_page);
                     if ov_start < ov_end {
@@ -1190,17 +1414,32 @@ impl ExtentTreeReader {
                 }
             }
             ExtentTreeNode::Internal(children) => {
+                self.check_internal_depth(depth)?;
+                ancestors.push(node_id);
                 let q_start = ExtentKey::new(object_id, start_page);
                 let q_end = ExtentKey::new(object_id, end_page);
                 let first_idx = children
                     .partition_point(|c| c.first_key <= q_start)
                     .saturating_sub(1);
-                for child in &children[first_idx..] {
+                for (offset, child) in children[first_idx..].iter().enumerate() {
                     if child.first_key >= q_end {
                         break;
                     }
-                    self.collect_range_inner(child.child, object_id, start_page, end_page, out)?;
+                    let c_lo = Some(child.first_key);
+                    let c_hi = children.get(first_idx + offset + 1).map(|c| c.first_key);
+                    self.collect_range_inner(
+                        child.child,
+                        object_id,
+                        start_page,
+                        end_page,
+                        depth + 1,
+                        c_lo,
+                        c_hi,
+                        ancestors,
+                        out,
+                    )?;
                 }
+                ancestors.pop();
             }
         }
         Ok(())
@@ -1209,22 +1448,46 @@ impl ExtentTreeReader {
     /// Collect every live [`ExtentEntry`] in the tree in ascending `(object_id, page_start)` order.
     pub fn collect_all(&self) -> Result<Vec<ExtentEntry>, SnapshotError> {
         let mut out = Vec::new();
-        self.collect_all_inner(self.root, &mut out)?;
+        let mut ancestors = Vec::with_capacity(MAX_TREE_DEPTH as usize);
+        self.collect_all_inner(self.root, 1, None, None, &mut ancestors, &mut out)?;
         Ok(out)
     }
 
     fn collect_all_inner(
         &self,
         node_id: BlobId,
+        depth: u32,
+        lo: Option<ExtentKey>,
+        hi: Option<ExtentKey>,
+        ancestors: &mut Vec<BlobId>,
         out: &mut Vec<ExtentEntry>,
     ) -> Result<(), SnapshotError> {
+        if ancestors.contains(&node_id) {
+            return Err(SnapshotError::InvalidExtentTree(
+                "cycle detected in extent tree".into(),
+            ));
+        }
+        if depth > MAX_TREE_DEPTH {
+            return Err(SnapshotError::InvalidExtentTree(format!(
+                "extent tree depth {depth} exceeds MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+            )));
+        }
         let node = self.load_node(&node_id)?;
+        validate_node_bounds(&node, depth, lo, hi)?;
+
         match node.as_ref() {
-            ExtentTreeNode::Leaf(entries) => out.extend_from_slice(entries),
+            ExtentTreeNode::Leaf(entries) => {
+                out.extend_from_slice(entries);
+            }
             ExtentTreeNode::Internal(children) => {
-                for child in children {
-                    self.collect_all_inner(child.child, out)?;
+                self.check_internal_depth(depth)?;
+                ancestors.push(node_id);
+                for (i, child) in children.iter().enumerate() {
+                    let c_lo = Some(child.first_key);
+                    let c_hi = children.get(i + 1).map(|c| c.first_key);
+                    self.collect_all_inner(child.child, depth + 1, c_lo, c_hi, ancestors, out)?;
                 }
+                ancestors.pop();
             }
         }
         Ok(())
@@ -1232,15 +1495,35 @@ impl ExtentTreeReader {
 
     /// Measure tree height (`1` for leaf root).
     pub fn height(&self) -> Result<u32, SnapshotError> {
-        let mut h = 1u32;
+        let mut depth = 1u32;
         let mut current = self.root;
+        let mut lo: Option<ExtentKey> = None;
+        let mut hi: Option<ExtentKey> = None;
+        let mut ancestors: Vec<BlobId> = Vec::with_capacity(MAX_TREE_DEPTH as usize);
         loop {
+            if ancestors.contains(&current) {
+                return Err(SnapshotError::InvalidExtentTree(
+                    "cycle detected in extent tree".into(),
+                ));
+            }
+            if depth > MAX_TREE_DEPTH {
+                return Err(SnapshotError::InvalidExtentTree(format!(
+                    "extent tree depth {depth} exceeds MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+                )));
+            }
             let node = self.load_node(&current)?;
+            validate_node_bounds(&node, depth, lo, hi)?;
             match node.as_ref() {
-                ExtentTreeNode::Leaf(_) => return Ok(h),
+                ExtentTreeNode::Leaf(_) => {
+                    return Ok(depth);
+                }
                 ExtentTreeNode::Internal(children) => {
-                    h += 1;
+                    self.check_internal_depth(depth)?;
+                    ancestors.push(current);
+                    lo = Some(children[0].first_key);
+                    hi = children.get(1).map(|c| c.first_key);
                     current = children[0].child;
+                    depth += 1;
                 }
             }
         }
@@ -1257,7 +1540,10 @@ impl ExtentTreeReader {
         let Some(entry) = self.lookup_page(object_id, page)? else {
             return Ok(None);
         };
-        let sliced = entry.slice_pages(page, page + 1)?;
+        let next_page = page.checked_add(1).ok_or_else(|| {
+            SnapshotError::InvalidExtentTree("read_page_bytes page index u64::MAX overflow".into())
+        })?;
+        let sliced = entry.slice_pages(page, next_page)?;
         match sliced.backing {
             ExtentBacking::Zero { .. } => Ok(None),
             ExtentBacking::Blob {
@@ -1281,55 +1567,196 @@ impl ExtentTreeReader {
 }
 
 // ---------------------------------------------------------------------------
-// Internal range-merging and update-clipping helpers
+// Internal validation, chronological interval-map normalization, and clipping
 // ---------------------------------------------------------------------------
 
-/// Normalize updates into strictly sorted, non-overlapping updates (if overlapping
-/// updates appear in input, later updates overwrite earlier ones).
-fn normalize_updates(updates: &[ExtentUpdate]) -> Result<Vec<ExtentUpdate>, SnapshotError> {
-    let mut non_empty: Vec<(usize, ExtentUpdate)> = updates
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(_, u)| u.page_count > 0)
-        .collect();
-    if non_empty.is_empty() {
-        return Ok(Vec::new());
+fn validate_backing_for_pages(
+    page_count: u32,
+    backing: ExtentBacking,
+) -> Result<(), SnapshotError> {
+    let max_bytes = (page_count as u64)
+        .checked_mul(PAGE_SIZE_U64)
+        .ok_or_else(|| SnapshotError::InvalidExtentTree("entry page_count byte overflow".into()))?;
+    if (backing.byte_len() as u64) > max_bytes {
+        return Err(SnapshotError::InvalidExtentTree(
+            "extent backing byte length exceeds page_count * PAGE_SIZE".into(),
+        ));
     }
-    for &(_, u) in &non_empty {
-        if u.end_page().is_none() {
-            return Err(SnapshotError::InvalidExtentTree(
-                "ExtentUpdate end_page overflow".into(),
-            ));
+    match backing {
+        ExtentBacking::Zero { .. } => Ok(()),
+        ExtentBacking::Blob {
+            blob_offset, len, ..
+        } => {
+            if blob_offset.checked_add(len).is_none() {
+                return Err(SnapshotError::InvalidExtentTree(
+                    "extent blob_offset + len overflows u32".into(),
+                ));
+            }
+            Ok(())
+        }
+        ExtentBacking::Peer { start_page, .. } => {
+            if start_page.checked_add(page_count).is_none() {
+                return Err(SnapshotError::InvalidExtentTree(
+                    "extent peer start_page + page_count overflows u32".into(),
+                ));
+            }
+            Ok(())
         }
     }
-    non_empty.sort_by_key(|&(seq, u)| (u.object_id, u.page_start, seq));
+}
 
-    // Resolve any overlaps in input (later seq wins), then coalesce adjacent compatible updates.
-    let mut resolved: Vec<ExtentUpdate> = Vec::with_capacity(non_empty.len());
-    for (_, u) in non_empty {
-        if let Some(prev) = resolved.last().copied()
-            && prev.object_id == u.object_id
-            && prev.end_page().unwrap() > u.page_start
-        {
-            // Rare overlapping update in batch: trim/replace previous overlapping tail.
-            let prev_end = prev.end_page().unwrap();
-            let u_end = u.end_page().unwrap();
-            resolved.pop();
-            if prev.page_start < u.page_start {
-                resolved.push(prev.slice_pages(prev.page_start, u.page_start)?);
+fn validate_node_bounds(
+    node: &ExtentTreeNode,
+    depth: u32,
+    lo: Option<ExtentKey>,
+    hi: Option<ExtentKey>,
+) -> Result<(), SnapshotError> {
+    match node {
+        ExtentTreeNode::Leaf(entries) => {
+            if entries.is_empty() {
+                if depth > 1 {
+                    return Err(SnapshotError::InvalidExtentTree(
+                        "non-root extent tree leaf node is empty".into(),
+                    ));
+                }
+                return Ok(());
             }
-            resolved.push(u);
-            if prev_end > u_end {
-                resolved.push(prev.slice_pages(u_end, prev_end)?);
+            let first = entries.first().unwrap();
+            let last = entries.last().unwrap();
+            if let Some(lo_k) = lo
+                && first.key() < lo_k
+            {
+                return Err(SnapshotError::InvalidExtentTree(
+                    "leaf first entry key is below parent separator".into(),
+                ));
             }
+            if let Some(hi_k) = hi {
+                let last_end = last.end_page().ok_or_else(|| {
+                    SnapshotError::InvalidExtentTree("leaf entry end_page overflow".into())
+                })?;
+                if last.object_id > hi_k.object_id
+                    || (last.object_id == hi_k.object_id && last_end > hi_k.page_start)
+                {
+                    return Err(SnapshotError::InvalidExtentTree(
+                        "leaf last entry extends past next sibling separator".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        ExtentTreeNode::Internal(children) => {
+            let first_k = children.first().unwrap().first_key;
+            let last_k = children.last().unwrap().first_key;
+            if let Some(lo_k) = lo
+                && first_k < lo_k
+            {
+                return Err(SnapshotError::InvalidExtentTree(
+                    "internal first child key is below parent separator".into(),
+                ));
+            }
+            if let Some(hi_k) = hi
+                && last_k >= hi_k
+            {
+                return Err(SnapshotError::InvalidExtentTree(
+                    "internal last child key is at or above next sibling separator".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Attempt to coalesce two immediately adjacent [`ExtentUpdate`]s.
+fn try_coalesce_update(prev: ExtentUpdate, next: ExtentUpdate) -> Option<ExtentUpdate> {
+    if prev.object_id != next.object_id || prev.end_page()? != next.page_start {
+        return None;
+    }
+    match (prev.backing, next.backing) {
+        (None, None) => {
+            let page_count = prev.page_count.checked_add(next.page_count)?;
+            Some(ExtentUpdate::remove(
+                prev.object_id,
+                prev.page_start,
+                page_count,
+            ))
+        }
+        (Some(b1), Some(b2)) => {
+            let e1 = ExtentEntry::new(prev.object_id, prev.page_start, prev.page_count, b1);
+            let e2 = ExtentEntry::new(next.object_id, next.page_start, next.page_count, b2);
+            let merged = e1.try_coalesce(e2)?;
+            Some(ExtentUpdate::set(
+                merged.object_id,
+                merged.page_start,
+                merged.page_count,
+                merged.backing,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Normalize updates into strictly sorted, non-overlapping updates via a
+/// chronological per-object interval map: updates are applied in exact input
+/// order so any later update cleanly overwrites earlier overlapping sub-ranges
+/// while preserving adjacent non-overlapping remnants intact.
+fn normalize_updates(updates: &[ExtentUpdate]) -> Result<Vec<ExtentUpdate>, SnapshotError> {
+    let mut per_obj: BTreeMap<u64, BTreeMap<u64, ExtentUpdate>> = BTreeMap::new();
+
+    for &u in updates {
+        if u.page_count == 0 {
             continue;
         }
-        resolved.push(u);
+        let u_end = u.end_page().ok_or_else(|| {
+            SnapshotError::InvalidExtentTree("ExtentUpdate end_page overflow".into())
+        })?;
+        if let Some(backing) = u.backing {
+            validate_backing_for_pages(u.page_count, backing)?;
+        }
+
+        let obj_map = per_obj.entry(u.object_id).or_default();
+
+        // Collect all existing intervals overlapping `[u.page_start, u_end)`.
+        let mut overlapping_keys: Vec<u64> = Vec::new();
+        if let Some((&prev_start, &prev_u)) = obj_map.range(..u.page_start).next_back()
+            && prev_u.end_page().is_some_and(|end| end > u.page_start)
+        {
+            overlapping_keys.push(prev_start);
+        }
+        for (&k, _) in obj_map.range(u.page_start..u_end) {
+            overlapping_keys.push(k);
+        }
+
+        // Remove overlapping intervals and re-insert any non-overlapping prefix/suffix remnants.
+        for key in overlapping_keys {
+            let old = obj_map.remove(&key).expect("collected key must exist");
+            let old_end = old.end_page().expect("validated on insert");
+            if old.page_start < u.page_start {
+                let left = old.slice_pages(old.page_start, u.page_start)?;
+                obj_map.insert(left.page_start, left);
+            }
+            if old_end > u_end {
+                let right = old.slice_pages(u_end, old_end)?;
+                obj_map.insert(right.page_start, right);
+            }
+        }
+
+        obj_map.insert(u.page_start, u);
     }
 
-    // Re-sort in case an enclosing earlier update split a tail past the next item.
-    resolved.sort_by_key(|u| (u.object_id, u.page_start));
+    // Emit in strictly sorted `(object_id, page_start)` order, coalescing adjacent compatible runs.
+    let mut resolved: Vec<ExtentUpdate> = Vec::new();
+    for (_, obj_map) in per_obj {
+        for (_, u) in obj_map {
+            if let Some(last) = resolved.last_mut()
+                && let Some(merged) = try_coalesce_update(*last, u)
+            {
+                *last = merged;
+                continue;
+            }
+            resolved.push(u);
+        }
+    }
+
     Ok(resolved)
 }
 
@@ -1341,7 +1768,9 @@ fn clip_updates_to_range(
 ) -> Result<Vec<ExtentUpdate>, SnapshotError> {
     let mut out = Vec::new();
     for &u in updates {
-        let u_end_page = u.end_page().unwrap();
+        let u_end_page = u.end_page().ok_or_else(|| {
+            SnapshotError::InvalidExtentTree("ExtentUpdate end_page overflow".into())
+        })?;
 
         // Check lower bound `lo`.
         if u.object_id < lo.object_id {
@@ -1402,7 +1831,9 @@ fn apply_updates_to_leaf(
 
     while ui < updates.len() {
         let u = updates[ui];
-        let u_end = u.end_page().unwrap();
+        let u_end = u.end_page().ok_or_else(|| {
+            SnapshotError::InvalidExtentTree("ExtentUpdate end_page overflow".into())
+        })?;
 
         let Some(e) = cur_entry else {
             // No more existing entries; emit update if Some.
@@ -1415,7 +1846,9 @@ fn apply_updates_to_leaf(
             ui += 1;
             continue;
         };
-        let e_end = e.end_page().unwrap();
+        let e_end = e.end_page().ok_or_else(|| {
+            SnapshotError::InvalidExtentTree("ExtentEntry end_page overflow".into())
+        })?;
 
         // Case 1: existing entry is strictly before update.
         if e.object_id < u.object_id || (e.object_id == u.object_id && e_end <= u.page_start) {
@@ -1472,6 +1905,18 @@ fn apply_updates_to_leaf(
     }
 
     Ok(out)
+}
+
+fn read_fixed<const N: usize>(buf: &[u8], cur: &mut usize) -> Result<[u8; N], SnapshotError> {
+    let end = cur
+        .checked_add(N)
+        .ok_or_else(|| SnapshotError::InvalidExtentTree("cursor overflow".into()))?;
+    if end > buf.len() {
+        return Err(SnapshotError::InvalidExtentTree("unexpected EOF".into()));
+    }
+    let arr: [u8; N] = buf[*cur..end].try_into().expect("N bytes");
+    *cur = end;
+    Ok(arr)
 }
 
 fn read_u8(buf: &[u8], cur: &mut usize) -> Result<u8, SnapshotError> {
