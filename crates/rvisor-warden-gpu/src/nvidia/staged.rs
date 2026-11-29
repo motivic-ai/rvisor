@@ -119,6 +119,12 @@ const fn is_enumeration_rm_control(cmd: u32) -> bool {
     )
 }
 
+/// Controls the driver forwards to the GSP whole: legacy GSS commands and the
+/// `NV2081_BINAPI` class's commands.
+const fn is_gsp_forwarded_control(cmd: u32) -> bool {
+    cmd & c::RM_GSS_LEGACY_MASK != 0 || cmd >> 16 == c::NV2081_BINAPI.raw()
+}
+
 impl<B: BrokerTransport> NvidiaProxy<B> {
     /// Handles ioctls that need staging; `None` leaves `request` to the flat translator.
     pub(super) fn staged_ioctl<M: GuestMemory>(
@@ -692,13 +698,23 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let primary = read_guest(mem, addr, len)?;
         let p = Nvos54Parameters::from_bytes(&primary).map_err(abi_err)?;
         let caps = capability_mask_to_driver_caps(fd.capabilities);
-        let spec = abi
-            .check_rm_control(p.cmd, caps, p.params_size)
-            .map_err(|e| map_abi_error(u64::from(p.cmd), e))?;
-        let deny = PassthroughError::IoctlDenied {
-            request: u64::from(p.cmd),
-            required: crate::passthrough::CapabilityMask::NONE,
+        let spec = match abi.check_rm_control(p.cmd, caps, p.params_size) {
+            Ok(spec) => spec,
+            Err(AbiError::UnknownCommand(_)) if is_gsp_forwarded_control(p.cmd) => {
+                return self.gsp_control(fd, request, addr, mem, primary, &p);
+            }
+            Err(e) => {
+                return match map_abi_error(u64::from(p.cmd), e) {
+                    PassthroughError::IoctlDenied { .. } => {
+                        self.deny_control(addr, mem, &primary, p.cmd)
+                    }
+                    e => Err(e),
+                };
+            }
         };
+        if let Some(r) = self.translated_control(spec, fd, request, addr, mem, &primary, &p) {
+            return r;
+        }
         let size = p.params_size as usize;
         let fd_field = match spec.kind {
             IoctlKind::Simple { .. }
@@ -724,7 +740,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                         Nv0000CtrlOsUnixGetExportObjectInfoParams::SIZE,
                         offset_of!(Nv0000CtrlOsUnixGetExportObjectInfoParams, fd),
                     ),
-                    _ => return Err(deny),
+                    _ => return self.deny_control(addr, mem, &primary, p.cmd),
                 };
                 check_layout(spec.name, spec.struct_name, spec.max_payload, c_name, sz)?;
                 if size != sz {
@@ -735,7 +751,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 }
                 Some(off)
             }
-            _ => return Err(deny),
+            _ => return self.deny_control(addr, mem, &primary, p.cmd),
         };
 
         let params_off = offset_of!(Nvos54Parameters, params);
@@ -955,6 +971,55 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         }
         self.write_out(addr, mem, &staged, address)?;
         Ok(ret)
+    }
+
+    /// A refused control answers `NV_ERR_NOT_SUPPORTED` with return 0, as the driver does
+    /// for a control the object lacks (gVisor `rmControl`, `resControlLookup_IMPL`).
+    pub(super) fn deny_control<M: GuestMemory>(
+        &self,
+        addr: u64,
+        mem: &M,
+        primary: &[u8],
+        cmd: u32,
+    ) -> Result<i32> {
+        self.record_denied(super::DeniedCall::Control(cmd));
+        self.control_status(addr, mem, primary, c::NV_ERR_NOT_SUPPORTED)
+    }
+
+    /// Legacy GSS controls and `NV2081_BINAPI` controls, which the driver hands whole to
+    /// the GSP, so their parameters cannot carry pointers (gVisor `rmControl`, citing
+    /// `RmGssLegacyRpcCmd` and `binapiControl_IMPL`). The ABI tables do not list them;
+    /// they are forwarded at the guest's `paramsSize`, up to the 1 MiB parameter cap.
+    fn gsp_control<M: GuestMemory>(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        mem: &M,
+        primary: Vec<u8>,
+        p: &Nvos54Parameters,
+    ) -> Result<i32> {
+        let size = p.params_size as usize;
+        if size > crate::abi::MAX_IOCTL_PAYLOAD_SIZE as usize || (size == 0) != (p.params.0 == 0) {
+            return Err(invalid(format!(
+                "control 0x{:x}: paramsSize {size} with params 0x{:x}",
+                p.cmd, p.params.0
+            )));
+        }
+        let nested = if size == 0 {
+            None
+        } else {
+            Some((
+                offset_of!(Nvos54Parameters, params),
+                read_guest(mem, p.params.0, size)?,
+            ))
+        };
+        let mut staged = StagedIoctl {
+            primary,
+            nested,
+            fd_patch: None,
+        };
+        self.finish(fd, request, addr, mem, &mut staged, p.params.0)
     }
 
     /// Dispatches `staged` and, when `ret >= 0`, copies the primary struct (and the nested

@@ -1,0 +1,503 @@
+//! Real-layout RM controls whose parameters the proxy rewrites: GPU enumeration and
+//! identity, where the guest sees only its assigned GPUs under virtual ids and device
+//! instances, and controls whose parameters point at further buffers.
+//!
+//! gVisor (`frontend.go` `ctrlGpuGetIDInfo`, `ctrlClientSystemGetBuildVersion`)
+//! forwards the enumeration controls unexamined (`rmControlSimple`) and lets the
+//! sandbox see every host GPU; this proxy is stricter and filters them.
+
+use core::mem::offset_of;
+
+use crate::abi::RmControlSpec;
+use crate::abi::constants as c;
+use crate::abi::structs::{
+    Nv0000CtrlGpuAsyncAttachIdParams, Nv0000CtrlGpuAttachIdsParams, Nv0000CtrlGpuDetachIdsParams,
+    Nv0000CtrlGpuGetAttachedIdsParams, Nv0000CtrlGpuGetIdInfoParams,
+    Nv0000CtrlGpuGetIdInfoV2Params, Nv0000CtrlGpuGetPciInfoParams, Nv0000CtrlGpuGetProbedIdsParams,
+    Nv0000CtrlGpuGetProbedIdsParamsV580, Nv0000CtrlGpuGetUuidFromGpuIdParams,
+    Nv0000CtrlGpuGetUuidInfoParams, Nv0000CtrlGpuQueryDrainStateParams,
+    Nv0000CtrlGpuWaitAttachIdParams, Nv0000CtrlSystemGetBuildVersionParams, Nvos54Parameters,
+};
+use crate::passthrough::{BrokerTransport, GuestMemory, PassthroughFd, StagedBlock};
+
+use super::staged::{Result, check_layout, invalid, read_guest, read_u64};
+use super::{AssignedGpu, NvidiaProxy};
+
+const PARAMS_OFF: usize = offset_of!(Nvos54Parameters, params);
+const STATUS_OFF: usize = offset_of!(Nvos54Parameters, status);
+const INVALID_ID: u32 = c::NV0000_CTRL_GPU_INVALID_ID;
+/// What the driver answers for a GPU id it does not know.
+const UNKNOWN_GPU: u32 = c::NV_ERR_INVALID_ARGUMENT;
+
+fn u32_at(buf: &[u8], off: usize) -> u32 {
+    read_u64(buf, off) as u32
+}
+
+fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn ids(buf: &[u8]) -> Vec<u32> {
+    buf.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect()
+}
+
+fn put_ids(buf: &mut [u8], ids: &[u32]) {
+    let mut ids = ids.iter().copied().chain(core::iter::repeat(INVALID_ID));
+    for slot in buf.as_chunks_mut::<4>().0 {
+        *slot = ids.next().unwrap_or(INVALID_ID).to_le_bytes();
+    }
+}
+
+/// A nested-parameter control as the driver will see it: the guest's bytes with the
+/// guest's ids replaced, or the status to answer without calling the driver.
+type Inbound = core::result::Result<Vec<u8>, u32>;
+
+impl<B: BrokerTransport> NvidiaProxy<B> {
+    /// Handles the controls of this module; `None` for any other command.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn translated_control<M: GuestMemory>(
+        &self,
+        spec: &RmControlSpec,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        mem: &M,
+        primary: &[u8],
+        p: &Nvos54Parameters,
+    ) -> Option<Result<i32>> {
+        let call = Call {
+            spec,
+            fd,
+            request,
+            addr,
+            primary,
+            p,
+        };
+        let r = match p.cmd {
+            c::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS => self.attached_ids(&call, mem),
+            c::NV0000_CTRL_CMD_GPU_GET_PROBED_IDS => self.probed_ids(&call, mem),
+            c::NV0000_CTRL_CMD_GPU_GET_ID_INFO => self.id_info(&call, mem),
+            c::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 => self.id_info_v2(&call, mem),
+            c::NV0000_CTRL_CMD_GPU_GET_PCI_INFO => self.gpu_id_first(
+                &call,
+                mem,
+                Nv0000CtrlGpuGetPciInfoParams::C_NAME,
+                Nv0000CtrlGpuGetPciInfoParams::SIZE,
+                offset_of!(Nv0000CtrlGpuGetPciInfoParams, gpu_id),
+            ),
+            c::NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE => self.gpu_id_first(
+                &call,
+                mem,
+                Nv0000CtrlGpuQueryDrainStateParams::C_NAME,
+                Nv0000CtrlGpuQueryDrainStateParams::SIZE,
+                offset_of!(Nv0000CtrlGpuQueryDrainStateParams, gpu_id),
+            ),
+            c::NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID => self.gpu_id_first(
+                &call,
+                mem,
+                Nv0000CtrlGpuAsyncAttachIdParams::C_NAME,
+                Nv0000CtrlGpuAsyncAttachIdParams::SIZE,
+                offset_of!(Nv0000CtrlGpuAsyncAttachIdParams, gpu_id),
+            ),
+            c::NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID => self.gpu_id_first(
+                &call,
+                mem,
+                Nv0000CtrlGpuWaitAttachIdParams::C_NAME,
+                Nv0000CtrlGpuWaitAttachIdParams::SIZE,
+                offset_of!(Nv0000CtrlGpuWaitAttachIdParams, gpu_id),
+            ),
+            c::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID => self.gpu_id_first(
+                &call,
+                mem,
+                Nv0000CtrlGpuGetUuidFromGpuIdParams::C_NAME,
+                Nv0000CtrlGpuGetUuidFromGpuIdParams::SIZE,
+                offset_of!(Nv0000CtrlGpuGetUuidFromGpuIdParams, gpu_id),
+            ),
+            c::NV0000_CTRL_CMD_GPU_GET_UUID_INFO => self.uuid_info(&call, mem),
+            c::NV0000_CTRL_CMD_GPU_ATTACH_IDS => self.attach_ids(
+                &call,
+                mem,
+                Nv0000CtrlGpuAttachIdsParams::C_NAME,
+                Nv0000CtrlGpuAttachIdsParams::SIZE,
+                c::NV0000_CTRL_GPU_ATTACH_ALL_PROBED_IDS,
+            ),
+            c::NV0000_CTRL_CMD_GPU_DETACH_IDS => self.attach_ids(
+                &call,
+                mem,
+                Nv0000CtrlGpuDetachIdsParams::C_NAME,
+                Nv0000CtrlGpuDetachIdsParams::SIZE,
+                c::NV0000_CTRL_GPU_DETACH_ALL_ATTACHED_IDS,
+            ),
+            c::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION => self.build_version(&call, mem),
+            _ => return None,
+        };
+        Some(r)
+    }
+
+    /// The guest's nested parameters, once the table's layout and `paramsSize` match.
+    fn control_params<M: GuestMemory>(
+        &self,
+        call: &Call<'_>,
+        mem: &M,
+        c_name: &str,
+        size: usize,
+    ) -> Result<Vec<u8>> {
+        let spec = call.spec;
+        check_layout(spec.name, spec.struct_name, spec.max_payload, c_name, size)?;
+        if call.p.params_size as usize != size || call.p.params.0 == 0 {
+            return Err(invalid(format!(
+                "{}: paramsSize {} must be {size}, with parameters",
+                spec.name, call.p.params_size
+            )));
+        }
+        read_guest(mem, call.p.params.0, size)
+    }
+
+    /// Issues the control with `nested`; on `NV_OK`, `out` rewrites the driver's answer
+    /// and returns the status the guest sees (non-zero: the parameters are not copied out).
+    fn run_nested<M: GuestMemory>(
+        &self,
+        call: &Call<'_>,
+        mem: &M,
+        nested: Inbound,
+        out: impl FnOnce(&mut [u8]) -> Result<u32>,
+    ) -> Result<i32> {
+        let nested = match nested {
+            Ok(n) => n,
+            Err(status) => return self.control_status(call.addr, mem, call.primary, status),
+        };
+        let mut block = StagedBlock::new(call.primary.to_vec());
+        let at = block.push(PARAMS_OFF, &nested);
+        let ret = self
+            .passthrough
+            .dispatch_block(call.fd, call.request, &mut block)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        if u32_at(&block.bytes, STATUS_OFF) == 0 {
+            let params = &mut block.bytes[at..at + nested.len()];
+            let status = out(params)?;
+            if status == 0 {
+                mem.write_bytes(call.p.params.0, params)?;
+            } else {
+                put_u32(&mut block.bytes, STATUS_OFF, status);
+            }
+        }
+        mem.write_bytes(call.addr, &block.bytes[..call.primary.len()])?;
+        Ok(ret)
+    }
+
+    /// Answers a control with `status` and return 0, without calling the driver.
+    pub(super) fn control_status<M: GuestMemory>(
+        &self,
+        addr: u64,
+        mem: &M,
+        primary: &[u8],
+        status: u32,
+    ) -> Result<i32> {
+        let mut out = primary.to_vec();
+        put_u32(&mut out, STATUS_OFF, status);
+        mem.write_bytes(addr, &out)?;
+        Ok(0)
+    }
+
+    fn by_virtual_id(&self, id: u32) -> core::result::Result<&AssignedGpu, u32> {
+        self.find_by_virtual_gpu_id(id).ok_or(UNKNOWN_GPU)
+    }
+
+    /// Host GPU ids of `list` rewritten to the virtual ids of the assigned GPUs, in
+    /// assignment order; every other id is dropped.
+    fn virtual_ids(&self, list: &[u32]) -> Vec<u32> {
+        self.assigned_gpus
+            .iter()
+            .filter(|g| list.contains(&g.host_gpu_id))
+            .map(|g| g.virtual_gpu_id)
+            .collect()
+    }
+
+    fn record_device_instance(&self, gpu: &AssignedGpu, host_instance: u32) {
+        self.device_instances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(gpu.virtual_index, host_instance);
+    }
+
+    /// `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS`.
+    fn attached_ids<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        type P = Nv0000CtrlGpuGetAttachedIdsParams;
+        let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
+        self.run_nested(call, mem, Ok(guest), |out| {
+            let v = self.virtual_ids(&ids(out));
+            put_ids(out, &v);
+            Ok(0)
+        })
+    }
+
+    /// `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS`; `gpuFlags` (R580 on) follows its id.
+    fn probed_ids<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        type V580 = Nv0000CtrlGpuGetProbedIdsParamsV580;
+        type Base = Nv0000CtrlGpuGetProbedIdsParams;
+        let (c_name, size, excluded, flags) = if call.spec.max_payload as usize == V580::SIZE {
+            (
+                V580::C_NAME,
+                V580::SIZE,
+                offset_of!(V580, excluded_gpu_ids),
+                Some(offset_of!(V580, gpu_flags)),
+            )
+        } else {
+            (
+                Base::C_NAME,
+                Base::SIZE,
+                offset_of!(Base, excluded_gpu_ids),
+                None,
+            )
+        };
+        let guest = self.control_params(call, mem, c_name, size)?;
+        self.run_nested(call, mem, Ok(guest), |out| {
+            let host = ids(&out[..excluded]);
+            let host_flags = flags.map(|f| ids(&out[f..f + excluded]));
+            let mut gpus = Vec::new();
+            let mut gpu_flags = Vec::new();
+            for g in &self.assigned_gpus {
+                if let Some(i) = host.iter().position(|&id| id == g.host_gpu_id) {
+                    gpus.push(g.virtual_gpu_id);
+                    gpu_flags.push(host_flags.as_ref().map_or(0, |f| f[i]));
+                }
+            }
+            let excl = self.virtual_ids(&ids(&out[excluded..2 * excluded]));
+            put_ids(&mut out[..excluded], &gpus);
+            put_ids(&mut out[excluded..2 * excluded], &excl);
+            if let Some(f) = flags {
+                gpu_flags.resize(excluded / 4, 0);
+                for (slot, v) in out[f..f + excluded]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(gpu_flags)
+                {
+                    *slot = v.to_le_bytes();
+                }
+            }
+            Ok(0)
+        })
+    }
+
+    /// `NV0000_CTRL_CMD_GPU_GET_ID_INFO`. `szName` is unused by the driver and reaches
+    /// it null (gVisor `ctrlGpuGetIDInfo`).
+    fn id_info<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        type P = Nv0000CtrlGpuGetIdInfoParams;
+        let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
+        let name = offset_of!(P, sz_name);
+        let fields = IdInfoFields {
+            gpu_id: offset_of!(P, gpu_id),
+            device_instance: offset_of!(P, device_instance),
+            gpu_instance: offset_of!(P, gpu_instance),
+        };
+        let nested = self.id_info_in(&guest, &fields).map(|mut n| {
+            n[name..name + 8].fill(0);
+            n
+        });
+        self.run_nested(call, mem, nested, |out| {
+            out[name..name + 8].copy_from_slice(&guest[name..name + 8]);
+            self.id_info_out(&guest, out, &fields)
+        })
+    }
+
+    /// `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2`.
+    fn id_info_v2<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        type P = Nv0000CtrlGpuGetIdInfoV2Params;
+        let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
+        let fields = IdInfoFields {
+            gpu_id: offset_of!(P, gpu_id),
+            device_instance: offset_of!(P, device_instance),
+            gpu_instance: offset_of!(P, gpu_instance),
+        };
+        let nested = self.id_info_in(&guest, &fields);
+        self.run_nested(call, mem, nested, |out| {
+            self.id_info_out(&guest, out, &fields)
+        })
+    }
+
+    fn id_info_in(&self, guest: &[u8], f: &IdInfoFields) -> Inbound {
+        let gpu = self.by_virtual_id(u32_at(guest, f.gpu_id))?;
+        let mut n = guest.to_vec();
+        put_u32(&mut n, f.gpu_id, gpu.host_gpu_id);
+        Ok(n)
+    }
+
+    /// Records the host device instance and shows the guest its virtual one.
+    fn id_info_out(&self, guest: &[u8], out: &mut [u8], f: &IdInfoFields) -> Result<u32> {
+        let gpu = self
+            .by_virtual_id(u32_at(guest, f.gpu_id))
+            .map_err(|_| invalid("GPU_GET_ID_INFO: GPU vanished".into()))?;
+        self.record_device_instance(gpu, u32_at(out, f.device_instance));
+        put_u32(out, f.gpu_id, gpu.virtual_gpu_id);
+        put_u32(out, f.device_instance, gpu.virtual_index);
+        put_u32(out, f.gpu_instance, gpu.virtual_index);
+        Ok(0)
+    }
+
+    /// Controls whose only id is a `gpuId` input: the driver gets the host id, the guest
+    /// its own back. The UUID query answers with the host UUID, so it is refused while a
+    /// MIG slice (whose visible UUID differs) is assigned.
+    fn gpu_id_first(
+        &self,
+        call: &Call<'_>,
+        mem: &impl GuestMemory,
+        c_name: &str,
+        size: usize,
+        gpu_id: usize,
+    ) -> Result<i32> {
+        if call.p.cmd == c::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID && self.has_mig_assignment() {
+            return self.control_status(call.addr, mem, call.primary, c::NV_ERR_NOT_SUPPORTED);
+        }
+        let guest = self.control_params(call, mem, c_name, size)?;
+        let nested = self.by_virtual_id(u32_at(&guest, gpu_id)).map(|gpu| {
+            let mut n = guest.clone();
+            put_u32(&mut n, gpu_id, gpu.host_gpu_id);
+            n
+        });
+        self.run_nested(call, mem, nested, |out| {
+            out[gpu_id..gpu_id + 4].copy_from_slice(&guest[gpu_id..gpu_id + 4]);
+            Ok(0)
+        })
+    }
+
+    /// `NV0000_CTRL_CMD_GPU_GET_UUID_INFO`: the driver resolves the UUID; an answer naming
+    /// a GPU that is not assigned is replaced by `NV_ERR_OBJECT_NOT_FOUND`.
+    fn uuid_info<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        type P = Nv0000CtrlGpuGetUuidInfoParams;
+        if self.has_mig_assignment() {
+            return self.control_status(call.addr, mem, call.primary, c::NV_ERR_NOT_SUPPORTED);
+        }
+        let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
+        self.run_nested(call, mem, Ok(guest), |out| {
+            let (id, inst) = (offset_of!(P, gpu_id), offset_of!(P, device_instance));
+            let Some(gpu) = self.find_by_host_gpu_id(u32_at(out, id)) else {
+                return Ok(c::NV_ERR_OBJECT_NOT_FOUND);
+            };
+            self.record_device_instance(gpu, u32_at(out, inst));
+            put_u32(out, id, gpu.virtual_gpu_id);
+            put_u32(out, inst, gpu.virtual_index);
+            Ok(0)
+        })
+    }
+
+    /// `NV0000_CTRL_CMD_GPU_ATTACH_IDS` / `DETACH_IDS`: the list ends at the first invalid
+    /// id; `all` as the first id means every assigned GPU.
+    fn attach_ids<M: GuestMemory>(
+        &self,
+        call: &Call<'_>,
+        mem: &M,
+        c_name: &str,
+        size: usize,
+        all: u32,
+    ) -> Result<i32> {
+        // `gpuIds[]` is all of DETACH_IDS and is followed by `failedId` in ATTACH_IDS.
+        const LIST: usize = offset_of!(Nv0000CtrlGpuAttachIdsParams, failed_id);
+        let guest = self.control_params(call, mem, c_name, size)?;
+        let requested: Vec<u32> = ids(&guest[..LIST])
+            .into_iter()
+            .take_while(|&id| id != INVALID_ID)
+            .collect();
+        let host: core::result::Result<Vec<u32>, u32> = if requested.first() == Some(&all) {
+            Ok(self.assigned_gpus.iter().map(|g| g.host_gpu_id).collect())
+        } else {
+            requested
+                .iter()
+                .map(|&id| self.by_virtual_id(id).map(|g| g.host_gpu_id))
+                .collect()
+        };
+        let nested = host.map(|host| {
+            let mut n = guest.clone();
+            put_ids(&mut n[..LIST], &host);
+            n
+        });
+        self.run_nested(call, mem, nested, |out| {
+            out[..LIST].copy_from_slice(&guest[..LIST]);
+            if out.len() > LIST {
+                let failed = u32_at(out, LIST);
+                let v = self
+                    .find_by_host_gpu_id(failed)
+                    .map_or(INVALID_ID, |g| g.virtual_gpu_id);
+                put_u32(out, LIST, v);
+            }
+            Ok(0)
+        })
+    }
+
+    /// `NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION`: three string buffers staged at
+    /// `sizeOfStrings` (capped as the driver caps it); all three reach the driver null if
+    /// any is null. gVisor `ctrlClientSystemGetBuildVersion`.
+    fn build_version<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        type P = Nv0000CtrlSystemGetBuildVersionParams;
+        let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
+        let q = P::from_bytes(&guest).map_err(super::staged::abi_err)?;
+        let fields = [
+            (
+                offset_of!(P, p_driver_version_buffer),
+                q.p_driver_version_buffer.0,
+            ),
+            (offset_of!(P, p_version_buffer), q.p_version_buffer.0),
+            (offset_of!(P, p_title_buffer), q.p_title_buffer.0),
+        ];
+        let strings = fields.iter().all(|&(_, ptr)| ptr != 0);
+        if strings && q.size_of_strings == 0 {
+            return Err(invalid("GET_BUILD_VERSION: sizeOfStrings 0".into()));
+        }
+        let len = q
+            .size_of_strings
+            .min(c::NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_V2_MAX_STRING_SIZE)
+            as usize;
+        let mut nested = guest.clone();
+        put_u32(&mut nested, offset_of!(P, size_of_strings), len as u32);
+        let mut block = StagedBlock::new(call.primary.to_vec());
+        let at = block.push(PARAMS_OFF, &nested);
+        let mut bufs = Vec::new();
+        for &(field, _) in &fields {
+            if strings {
+                bufs.push(block.push(at + field, &vec![0u8; len]));
+            } else {
+                block.bytes[at + field..at + field + 8].fill(0);
+            }
+        }
+        let ret = self
+            .passthrough
+            .dispatch_block(call.fd, call.request, &mut block)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        if u32_at(&block.bytes, STATUS_OFF) == 0 {
+            for (&(_, ptr), &buf) in fields.iter().zip(&bufs) {
+                mem.write_bytes(ptr, &block.bytes[buf..buf + len])?;
+            }
+            let mut out = block.bytes[at..at + P::SIZE].to_vec();
+            for &(field, _) in &fields {
+                out[field..field + 8].copy_from_slice(&guest[field..field + 8]);
+            }
+            mem.write_bytes(call.p.params.0, &out)?;
+        }
+        mem.write_bytes(call.addr, &block.bytes[..call.primary.len()])?;
+        Ok(ret)
+    }
+}
+
+/// One `NV_ESC_RM_CONTROL` call as the handlers see it.
+struct Call<'a> {
+    spec: &'a RmControlSpec,
+    fd: &'a PassthroughFd,
+    request: u64,
+    addr: u64,
+    primary: &'a [u8],
+    p: &'a Nvos54Parameters,
+}
+
+struct IdInfoFields {
+    gpu_id: usize,
+    device_instance: usize,
+    gpu_instance: usize,
+}
