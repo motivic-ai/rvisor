@@ -4,7 +4,8 @@
 //! (p50/p99), pipelined Ring append batches and Queue put/get batches against a fresh
 //! `rvisor-infra-data` server process per guest run (`DataServer`, in-memory, Unix socket).
 //! Native and runsc connect the server's Unix socket; rvisor opens `/run/rvisor/data`, whose
-//! `DataFile` forwards to it. Column order rotates every trial.
+//! `DataFile` forwards to it. Each invocation draws a column order from a seed (printed) and
+//! rotates it every trial, so every column runs first once.
 //!
 //! `cargo bench -p rvisor-warden-data --bench guest_data_3col` (`RUNSC` overrides the `runsc`
 //! found on `PATH`).
@@ -49,7 +50,8 @@ mod bench {
         systrap,
     };
 
-    const TRIALS: usize = 3;
+    /// One trial per column, so every column runs first once per invocation.
+    const TRIALS: usize = 5;
     const DICT_ITERS: usize = 2000;
     const RING_FRAMES: usize = 2000;
     const RING_BATCH: usize = 64;
@@ -284,8 +286,11 @@ mod bench {
             .collect();
 
         let n = cols.len();
+        let seed = order_seed();
+        let base = shuffled(n, seed);
+        println!("order seed: {seed} (set GUEST_3COL_SEED to repeat it)");
         for trial in 1..=TRIALS {
-            let order: Vec<usize> = (0..n).map(|k| (k + trial - 1) % n).collect();
+            let order: Vec<usize> = (0..n).map(|k| base[(k + trial - 1) % n]).collect();
             println!(
                 "trial {trial} order: {}",
                 order
@@ -372,6 +377,31 @@ mod bench {
             }
         }
         println!("host load average at end: {}", loadavg());
+    }
+
+    /// `GUEST_3COL_SEED`, or the clock, so each invocation uses a different column order.
+    fn order_seed() -> u64 {
+        std::env::var("GUEST_3COL_SEED")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_nanos() as u64)
+            })
+    }
+
+    /// `0..n` in an order drawn from `seed` (Fisher-Yates over xorshift64).
+    fn shuffled(n: usize, seed: u64) -> Vec<usize> {
+        let mut x = seed | 1;
+        let mut v: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.swap(i, (x % (i as u64 + 1)) as usize);
+        }
+        v
     }
 
     fn loadavg() -> String {

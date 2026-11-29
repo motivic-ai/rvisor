@@ -9,7 +9,8 @@ One static musl x86-64 guest (`guest/data_guest.rs`) is built at bench start wit
 Each guest run talks to a fresh `rvisor-infra-data` server process: `DataServer` plus an in-memory
 `DataService`, the same construction as the `rvisor-infra-data` binary with `--durability memory`.
 The bench starts it by re-executing itself as `__data-server <socket>`, on a Unix socket in a
-fresh temp dir. Each invocation runs 3 trials, and the column order rotates every trial.
+fresh temp dir. The column order changes every trial; "Command" gives the orders the recorded
+runs used.
 
 Workloads, with 64 B values and messages and every reply checked by the guest:
 
@@ -47,13 +48,26 @@ timeout 1200 cargo bench -p rvisor-warden-data --bench guest_data_3col
 
 The invocation was run 3 times back to back, for 9 trials per column.
 
+The recorded runs used 3 trials per invocation, with one fixed order rotated by one place per
+trial. All three invocations used the same orders: trial 1 was native, runsc, SeccompTrap, read
+spin, Ptrace, KVM; trial 2 started at runsc; trial 3 started at SeccompTrap. So Ptrace and KVM
+never ran first, and native ran directly before runsc in trials 1 and 3. Since then the bench
+runs 5 trials per invocation (one per column). Each invocation draws its base order from a seed
+that it prints (`GUEST_3COL_SEED` repeats it), so every column runs first once and the
+neighbours change between invocations. That ordering has not been run yet.
+
 ### Environment
 
 - Commit `48c2d13`, `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
 - AMD Ryzen 9 9950X3D 16C/32T, 78 GiB RAM, x86-64, Ubuntu 24.04 under WSL2, Linux
   6.18.58.1-microsoft-standard-WSL2. KVM is nested (WSL2/Hyper-V).
-- The measured `DataFile` path is the one on this branch now. With `read_spin = 0` (the rows in
-  the table), `read` at `48c2d13` made the same single non-blocking call that it makes today.
+- The numbers are of `DataFile` at `48c2d13` and were not re-measured after the review fixes that
+  followed. Those fixes change the hot path in two places. A read that fills the caller's buffer
+  and clears `POLLIN` now re-registers the socket with epoll: one more host call per such read,
+  plus a wake-thread wakeup. A blocking write the socket takes only in part now keeps the tail
+  instead of returning a short count. The bench guest reads into the free space of its receive
+  buffer (`fill` in `guest/data_guest.rs`), so a read fills that buffer only when more bytes are
+  queued than fit. How often that happened in these runs was not counted.
 - `runsc version release-20261123.2` (spec 1.2.1), `--platform=systrap`.
 - The host was shared and overloaded: other agents were compiling throughout. The 1-minute load
   average was 108.9, 109.7 and 101.2 at the start of each invocation, on 32 hardware threads.
@@ -78,27 +92,33 @@ invocation's own summary covers only its 3 trials.
 
 ### What it decides
 
-Almost nothing. At a load average of about 100 to 110 on 32 threads, the spreads are wider than
-the gaps between the sandboxed columns:
+At a load average of about 100 to 110 on 32 threads, the spreads decide little:
 
-- Native Linux beats every sandboxed column on Dict round trips. Dict get p50 is 13.0-15.9 us
-  natively, against 55.1 us or more in every other column, so those spreads are disjoint.
-- rvisor against runsc systrap: not decided. The rvisor SeccompTrap Dict get p50 (55.1-407 us)
-  overlaps runsc (76.2-95.9 us). So do the Ptrace row (69.1-79.1 us) and the nested KVM row
-  (74.4-88.0 us). Ring append and Queue put+get overlap in every rvisor row as well.
-- A bounded read spin (a blocking read retried the socket for 50 us before parking) was
-  measured at `48c2d13` as a sixth column. It overlapped parking at once in every row, so it was
-  removed. Its rows are left in the raw output below, as recorded, so the claim can be
-  reproduced from that commit.
-- The SeccompTrap rows are dominated by the platform itself under overload, not by the data
-  file. The guest clock_gettime row involves no data file, and it costs 3.7-503 us on SeccompTrap
-  against 14-148 us on Ptrace in the same runs. At `49cf18b`, under a load of 33-50, the same row
-  was 1.9-2.8 us on SeccompTrap. The `SeccompTrapPlatform` hand-off sleeps past its spin window
-  when the host has no free core.
+- **Native Linux against the sandboxed columns.** Spreads are disjoint, with native ahead, on
+  these rows only:
+  - Dict put p50 and Dict get p50, against every sandboxed column. Each of those samples includes
+    one guest clock read, which costs 19-33 ns natively and microseconds in every sandboxed
+    column, so these rows partly measure the clock.
+  - Dict get mean (no clock), Ring append, and Queue put+get, against runsc and nested KVM.
+  - Dict get mean (no clock) and Ring append, against Ptrace.
+  - guest clock_gettime, against every sandboxed column.
 
-These numbers carry no "interim" status: they measure the code path on this branch, and they
-decide nothing beyond native being faster. To settle the rvisor | runsc comparison, the same
-command has to be re-run on a quieter host.
+  Every other native comparison overlaps. That includes every row against rvisor SeccompTrap
+  except the two p50 rows and the clock row, and both p99 rows against every column.
+- **rvisor against runsc systrap: not decided.** The spreads overlap on every row in every rvisor
+  column.
+- **Read spin: removed.** A bounded read spin (a blocking read retried the socket for 50 us before
+  parking) was measured at `48c2d13` as a sixth column. It overlapped parking at once in every
+  row, so it was removed. Its rows are left in the raw output below, as recorded, so the claim can
+  be reproduced from that commit.
+- **Hypothesis, not measured:** the SeccompTrap column's wide spreads come from the platform's
+  own trap hand-off under host overload rather than from the data file. The only evidence here is
+  the guest clock row, which involves no data file. It spans 3.7-503 us on SeccompTrap against
+  14-148 us on Ptrace in the same runs, and those spreads overlap. Nothing in these runs measures
+  the hand-off itself.
+
+These numbers carry no "interim" status, and beyond the rows named above they decide nothing.
+To settle the rvisor | runsc comparison, the same command has to be re-run on a quieter host.
 
 ### Earlier record: `WriteMode::Forward` over `Coalesce` (at `49cf18b`)
 
@@ -113,8 +133,14 @@ That run's raw output is in this file at commit `1f8b860`. Its column order was 
 server process grew across all trials, so its rvisor | runsc numbers are superseded by the table
 above, not confirmed by it.
 
-### Not measured
+### Not measured, and limits
 
+- Scoping. The data file is a transparent pipe to whatever the socket serves. A guest can send any
+  `RVDT` opcode, `ListObjects`, `DeleteObject` and the server-to-server sync opcodes included, to
+  any namespace. The bench and tests use a private server per run. Before `DataFile::install` is
+  wired into a warden that runs untrusted guests, the endpoint behind the socket must be
+  per-sandbox and scoped (namespace pinned, opcode allowlist). That is a tracked roadmap step,
+  not done here.
 - The shared-memory path (`WardenDataClient` over `rvisor_ring::RingPair` to
   `rvisor-worker-data`). The worker daemon speaks `RVDR`, not `RVDT`, and has no
   `rvisor-infra-data` upstream, so the guest cannot reach this server through it. It has no

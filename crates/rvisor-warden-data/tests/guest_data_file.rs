@@ -9,13 +9,16 @@
 mod guest_harness;
 
 use std::os::unix::net::UnixListener;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use guest_harness::{TempDir, compile_guest, run_rvisor, systrap};
 use rvisor_infra_data::{
     CreateOrOpenReq, DataClient, DataServer, DataService, ListenEndpoint, ObjectKind,
 };
+use rvisor_kernel_platform::SeccompTrapPlatform;
 
 fn argv(tag: &str) -> [&str; 11] {
     [
@@ -31,6 +34,23 @@ fn argv(tag: &str) -> [&str; 11] {
         "16",
         "64",
     ]
+}
+
+/// `run_rvisor` on its own thread, failing if it has not returned 30 s after its own timeout
+/// (the guest watchdog's kill is what is under test, so it must not be trusted to end the run).
+fn run_bounded(
+    platform: Arc<SeccompTrapPlatform>,
+    elf: Vec<u8>,
+    tag: &'static str,
+    sock: PathBuf,
+    timeout: Duration,
+) -> Result<String, String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(run_rvisor(platform, &elf, &argv(tag), &sock, timeout));
+    });
+    rx.recv_timeout(timeout + Duration::from_secs(30))
+        .unwrap_or_else(|_| panic!("{tag}: guest run did not end"))
 }
 
 #[test]
@@ -55,14 +75,8 @@ fn guest_runs_data_ops_through_rvisor_data_file() {
     .spawn();
 
     let tag = "guest";
-    let out = run_rvisor(
-        Arc::clone(&platform),
-        &elf,
-        &argv(tag),
-        &sock,
-        Duration::from_secs(60),
-    )
-    .unwrap_or_else(|e| panic!("{tag}: {e}"));
+    let out = run_bounded(platform, elf, tag, sock.clone(), Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{tag}: {e}"));
     for line in [
         "dict_put n=40 ",
         "dict_get n=40 ",
@@ -113,13 +127,10 @@ fn guest_blocked_in_read_is_parked_offline_and_killable() {
     let sock = tmp.0.join("mute.sock");
     let _listener = UnixListener::bind(&sock).expect("bind mute server");
 
-    let started = Instant::now();
-    let timeout = Duration::from_secs(3);
-    let err = run_rvisor(platform, &elf, &argv("mute"), &sock, timeout)
+    let err = run_bounded(platform, elf, "mute", sock, Duration::from_secs(3))
         .expect_err("guest cannot finish without a reply");
     assert!(
         err.contains("interruptible wait: true, epoch advancing: true"),
         "{err}"
     );
-    assert!(started.elapsed() < Duration::from_secs(30), "{err}");
 }

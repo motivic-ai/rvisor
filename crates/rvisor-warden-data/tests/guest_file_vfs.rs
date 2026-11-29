@@ -22,7 +22,7 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_platform::{BackingRegistry, LinuxHost};
 use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{ClockId, Deadline, TaskHandleSet, TaskTables};
-use rvisor_warden_data::{DATA_FILE_DIR, DATA_FILE_PATH, DataFile};
+use rvisor_warden_data::{DATA_FILE_DIR, DATA_FILE_PATH, DataFile, MAX_CONNS};
 
 const ECONNREFUSED: Errno = Errno(111);
 const ECONNRESET: Errno = Errno(104);
@@ -170,6 +170,29 @@ fn spawn_waiter<T: Send + 'static>(
     Waiter { task, result }
 }
 
+/// Join `h`, failing instead of hanging if it does not finish within [`WAIT`].
+fn join<T>(h: thread::JoinHandle<T>) -> T {
+    let deadline = Instant::now() + WAIT;
+    while !h.is_finished() {
+        assert!(Instant::now() < deadline, "thread never finished");
+        thread::sleep(Duration::from_millis(1));
+    }
+    h.join().unwrap()
+}
+
+fn after_ms(ms: u64) -> Deadline {
+    let now = ClockId::Monotonic.now_nanos();
+    Deadline::new(ClockId::Monotonic, now + ms * 1_000_000)
+}
+
+fn poll_in(fd: u32) -> [PollFd; 1] {
+    [PollFd {
+        fd: fd as i32,
+        events: PollEvents::IN.bits() as u16,
+        revents: 0,
+    }]
+}
+
 fn accept(listener: &UnixListener) -> UnixStream {
     let (s, _) = listener.accept().unwrap();
     s.set_read_timeout(Some(WAIT)).unwrap();
@@ -217,7 +240,7 @@ fn server_closing_mid_reply_gives_partial_bytes_then_eof_then_epipe() {
     let fd = env.open();
     let req: Vec<u8> = (0..24).collect();
     assert_eq!(env.write(fd, &req), Ok(24));
-    assert_eq!(server.join().unwrap(), req.as_slice());
+    assert_eq!(join(server), req.as_slice());
 
     env.wait_ready(fd, PollEvents::IN | PollEvents::HUP);
     let mut got = Vec::new();
@@ -263,11 +286,7 @@ fn read_is_eagain_until_the_reply_and_a_blocked_poll_is_woken_offline() {
     assert_eq!(&req, b"ping");
 
     let waiter = spawn_waiter(&env, move |vfs, fds, owner, reg| {
-        let mut pfds = [PollFd {
-            fd: fd as i32,
-            events: PollEvents::IN.bits() as u16,
-            revents: 0,
-        }];
+        let mut pfds = poll_in(fd);
         let out = vfs.poll_fds(fds, &mut pfds, None, owner, reg);
         (out, pfds[0].revents)
     });
@@ -275,7 +294,7 @@ fn read_is_eagain_until_the_reply_and_a_blocked_poll_is_woken_offline() {
     assert!(env.tasks.waiters().is_in_interruptible_wait(waiter.task));
 
     server.write_all(b"pong").unwrap();
-    let (out, revents) = waiter.result.join().unwrap();
+    let (out, revents) = join(waiter.result);
     assert_eq!(out, Ok(PollOutcome::Ready(1)));
     assert_eq!(revents, PollEvents::IN.bits() as u16);
     assert_eq!(env.read(fd, &mut buf), Ok(4));
@@ -285,12 +304,12 @@ fn read_is_eagain_until_the_reply_and_a_blocked_poll_is_woken_offline() {
 }
 
 #[test]
-fn write_is_eagain_while_the_server_does_not_read_and_out_returns_when_it_does() {
+fn nonblocking_write_is_short_then_eagain_while_the_server_does_not_read() {
     let dir = TempDir::new();
     let path = dir.0.join("data.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let env = Env::new(&path);
-    let fd = env.open();
+    let fd = env.try_open(OpenFlags::RDWR | OpenFlags::NONBLOCK).unwrap();
 
     let chunk = [0u8; 64 * 1024];
     let mut sent = 0;
@@ -304,6 +323,27 @@ fn write_is_eagain_while_the_server_does_not_read_and_out_returns_when_it_does()
 
     let mut server = accept(&listener);
     server.read_exact(&mut vec![0u8; sent]).unwrap();
+    env.wait_ready(fd, PollEvents::OUT);
+    assert_eq!(env.write(fd, b"x"), Ok(1));
+}
+
+#[test]
+fn blocking_write_completes_and_the_tail_reaches_the_server() {
+    let dir = TempDir::new();
+    let path = dir.0.join("data.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let env = Env::new(&path);
+    let fd = env.open();
+
+    let data: Vec<u8> = (0..4u32 << 20).map(|i| (i % 251) as u8).collect();
+    assert_eq!(env.write(fd, &data), Ok(data.len()));
+    assert_eq!(env.write(fd, b"x"), Err(Errno::EAGAIN));
+    assert!(!env.ready(fd).contains(PollEvents::OUT));
+
+    let mut server = accept(&listener);
+    let mut got = vec![0u8; data.len()];
+    server.read_exact(&mut got).unwrap();
+    assert!(got == data, "server got different bytes");
     env.wait_ready(fd, PollEvents::OUT);
     assert_eq!(env.write(fd, b"x"), Ok(1));
 }
@@ -332,23 +372,88 @@ fn blocked_epoll_wait_is_woken_by_the_reply() {
         .unwrap();
     let mut server = accept(&listener);
 
-    let mut none = [EpollEvent::default(); 1];
-    let soon = Deadline::new(
-        ClockId::Monotonic,
-        ClockId::Monotonic.now_nanos() + 20_000_000,
-    );
+    let (timed_tx, timed_rx) = mpsc::channel();
     let waiter = spawn_waiter(&env, move |vfs, fds, owner, reg| {
-        let timed_out = vfs.epoll_wait(fds, epfd, &mut none, Some(soon), owner, reg);
+        let mut none = [EpollEvent::default(); 1];
+        let timed_out = vfs.epoll_wait(fds, epfd, &mut none, Some(after_ms(20)), owner, reg);
+        timed_tx.send(timed_out).unwrap();
         let mut events = [EpollEvent::default(); 1];
         let out = vfs.epoll_wait(fds, epfd, &mut events, None, owner, reg);
-        (timed_out, out, events[0])
+        (out, events[0])
     });
-    thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        timed_rx.recv_timeout(WAIT).unwrap(),
+        Ok(EpollWaitOutcome::TimedOut)
+    );
+    let deadline = Instant::now() + WAIT;
+    while !env.tasks.waiters().is_in_interruptible_wait(waiter.task) {
+        assert!(Instant::now() < deadline, "second epoll_wait never blocked");
+        thread::sleep(Duration::from_millis(1));
+    }
     server.write_all(b"pong").unwrap();
-    let (timed_out, out, event) = waiter.result.join().unwrap();
-    assert_eq!(timed_out, Ok(EpollWaitOutcome::TimedOut));
+    let (out, event) = join(waiter.result);
     assert_eq!(out, Ok(EpollWaitOutcome::Ready(1)));
     assert_eq!((event.events, event.data), (EPOLLIN, 7));
+}
+
+#[test]
+fn exact_size_read_of_the_last_bytes_clears_pollin_and_a_timed_poll_waits() {
+    let dir = TempDir::new();
+    let path = dir.0.join("data.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let env = Env::new(&path);
+    let fd = env.open();
+    let mut server = accept(&listener);
+
+    server.write_all(b"pong").unwrap();
+    env.wait_ready(fd, PollEvents::IN);
+    let mut buf = [0u8; 4];
+    assert_eq!(env.read(fd, &mut buf), Ok(4));
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(env.ready(fd), PollEvents::OUT);
+
+    let waiter = spawn_waiter(&env, move |vfs, fds, owner, reg| {
+        let mut pfds = poll_in(fd);
+        vfs.poll_fds(fds, &mut pfds, Some(after_ms(200)), owner, reg)
+    });
+    assert_eq!(join(waiter.result), Ok(PollOutcome::TimedOut));
+
+    server.write_all(b"ab").unwrap();
+    env.wait_ready(fd, PollEvents::IN);
+    assert_eq!(env.read(fd, &mut buf[..1]), Ok(1));
+    env.wait_ready(fd, PollEvents::IN);
+    assert_eq!(env.read(fd, &mut buf[..1]), Ok(1));
+    assert_eq!(&buf[..1], b"b");
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(env.ready(fd), PollEvents::OUT);
+}
+
+#[test]
+fn access_mode_is_enforced() {
+    let dir = TempDir::new();
+    let path = dir.0.join("data.sock");
+    let _listener = UnixListener::bind(&path).unwrap();
+    let env = Env::new(&path);
+    let ro = env.try_open(OpenFlags::RDONLY).unwrap();
+    let wo = env.try_open(OpenFlags::WRONLY).unwrap();
+    assert_eq!(env.write(ro, b"x"), Err(Errno::EBADF));
+    assert_eq!(env.read(wo, &mut [0u8; 4]), Err(Errno::EBADF));
+    assert_eq!(env.read(ro, &mut [0u8; 4]), Err(Errno::EAGAIN));
+    assert_eq!(env.write(wo, b"x"), Ok(1));
+}
+
+#[test]
+fn connections_per_file_are_capped() {
+    let dir = TempDir::new();
+    let path = dir.0.join("data.sock");
+    let _listener = UnixListener::bind(&path).unwrap();
+    let env = Env::new(&path);
+    let fds: Vec<u32> = (0..MAX_CONNS).map(|_| env.open()).collect();
+    assert_eq!(env.try_open(OpenFlags::RDWR), Err(Errno::ENFILE));
+    assert_eq!(env.file.open_count(), MAX_CONNS);
+    env.vfs.close(&env.thread, &env.fds, fds[0]).unwrap();
+    assert!(env.try_open(OpenFlags::RDWR).is_ok());
+    assert_eq!(env.file.open_count(), MAX_CONNS);
 }
 
 #[test]

@@ -2,21 +2,49 @@
 //!
 //! A character-device node. Each open file description owns one host Unix-socket connection to
 //! the data service (`rvisor-infra-data`, `RVDT` v1): guest `write(2)` carries request frames,
-//! guest `read(2)` returns reply bytes. The file is a byte pipe: frames are validated by the
-//! server, not here. `pread`/`pwrite`/`lseek` fail with `ESPIPE`, as on a socket.
+//! guest `read(2)` returns reply bytes. `pread`/`pwrite`/`lseek` fail with `ESPIPE`, as on a
+//! socket.
+//!
+//! Not scoped: the file is a transparent pipe to whatever the socket serves. Frame headers are
+//! not parsed on this path (so not even the server-to-server opcode range is refused here), and
+//! a guest can send any `RVDT` opcode, `ListObjects`,
+//! `DeleteObject` and the server-to-server sync opcodes included, to any namespace. Before
+//! [`DataFile::install`] is wired into a warden that runs untrusted guests, the endpoint behind
+//! the socket must be per-sandbox and scoped (namespace pinned, opcode allowlist). That is a
+//! tracked roadmap step, not done here.
 //!
 //! No call waits in the host. The socket is non-blocking; `read` and `write` return `EAGAIN`
 //! when it is not ready, and the syscall layer then parks the task on the description's wait
 //! queue ([`FileOps::wait_queues`]) the way it does for a pipe: offline for quiescence and
 //! interruptible by a signal. One `data-file-wake` thread per [`DataFile`] waits on every
 //! connection (edge-triggered) and notifies that queue, which serves `poll`, `select` and
-//! `epoll` as well.
+//! `epoll` as well. A read that takes the last queued byte clears `POLLIN`; when it filled the
+//! caller's buffer, the connection is re-armed so the wake thread reports any bytes left.
+//!
+//! A blocking `write` completes: the tail the socket does not take is kept (up to
+//! [`MAX_WRITE`], the syscall layer's per-call cap) and sent by the wake thread, and `POLLOUT`
+//! stays clear until it is. A non-blocking `write` may return a short count, as on a socket.
 //!
 //! `open(2)` makes the connection ([`FileOps::on_open`]), so a dead server fails the open
-//! (`ENOENT`, `ECONNREFUSED`, or `EAGAIN` when its accept backlog is full).
+//! (`ENOENT`, `ECONNREFUSED`, or `EAGAIN` when its accept backlog is full). At most
+//! [`MAX_CONNS`] descriptions per [`DataFile`] hold a connection; the next open fails with
+//! `ENFILE`.
 //!
-//! Limit: a parked reader is woken through the wake thread, one host thread hop more than a
-//! thread sleeping in `recv` itself.
+//! Host writes use `write(2)`, which std and mio give no `MSG_NOSIGNAL` for. `SIGPIPE` cannot
+//! fire: Rust's runtime sets it to `SIG_IGN` before `main`, and nothing in the warden restores
+//! it, so a write to a closed server returns `EPIPE`. A host that sets `SIG_DFL` must not
+//! install this file.
+//!
+//! If the wake thread's poll fails, every connection goes into an error state (`POLLERR`,
+//! `EIO`) and every waiter is woken.
+//!
+//! Limits:
+//! - A parked reader is woken through the wake thread, one host thread hop more than a thread
+//!   sleeping in `recv` itself.
+//! - Between a read that fills the caller's buffer and the wake thread's report, `poll` can miss
+//!   bytes still queued; a waiting `poll` or `read` is woken by that report.
+//! - After a blocking write was cut short and its tail kept, `POLLOUT` waits for the tail. A
+//!   write that the socket takes whole leaves `POLLOUT` set, even if it filled the buffer.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -42,38 +70,111 @@ pub const DATA_FILE_DIR: &[u8] = b"/run/rvisor";
 pub const DATA_FILE_PATH: &[u8] = b"/run/rvisor/data";
 /// [`FileOps`] slot of the data file.
 pub const DATA_FILE_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE + 24);
+/// Open descriptions per [`DataFile`] that may hold a host connection.
+pub const MAX_CONNS: usize = 64;
+/// Bytes of one blocking write the file keeps when the socket does not take them.
+pub const MAX_WRITE: usize = 4 << 20;
 
 const NODE_NAME: &[u8] = b"data";
 /// Major 240 is the first of Linux's local/experimental character majors.
 const NODE_RDEV: u64 = makedev(240, 0);
 /// Never a connection id: ids start at 1, and `O_PATH` descriptions carry 0.
 const STOP: Token = Token(0);
+const INTEREST: Interest = Interest::READABLE.add(Interest::WRITABLE);
+const FAILED: PollEvents =
+    PollEvents(PollEvents::IN.0 | PollEvents::OUT.0 | PollEvents::ERR.0 | PollEvents::HUP.0);
+
+struct State {
+    stream: UnixStream,
+    ready: PollEvents,
+    /// Tail of a blocking write the socket did not take; the wake thread sends it.
+    unsent: Vec<u8>,
+}
 
 struct Conn {
-    stream: UnixStream,
+    id: u64,
     queue: Handle<WaitQueue>,
-    ready: Mutex<PollEvents>,
+    state: Mutex<State>,
 }
 
 impl Conn {
-    fn ready(&self) -> MutexGuard<'_, PollEvents> {
-        self.ready.lock().unwrap_or_else(|e| e.into_inner())
+    /// The host calls run under this lock, so the wake thread cannot set a bit between a call
+    /// finding the socket not ready and the bit being cleared.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// One non-blocking host call. It runs under the readiness lock so that the wake thread
-    /// cannot set `bit` between the call finding the socket not ready and `bit` being cleared.
-    fn io(
-        &self,
-        bit: PollEvents,
-        call: impl FnOnce(&UnixStream) -> io::Result<usize>,
-    ) -> Result<usize, Errno> {
-        let mut ready = self.ready();
-        call(&self.stream).map_err(|e| {
-            if e.kind() == io::ErrorKind::WouldBlock {
-                ready.0 &= !bit.0;
+    fn read(&self, buf: &mut [u8], registry: &Registry) -> Result<usize, Errno> {
+        let mut st = self.state();
+        match st.stream.read(buf) {
+            Ok(n) => {
+                if n > 0 && !st.ready.contains(PollEvents::RDHUP) {
+                    st.ready.0 &= !PollEvents::IN.0;
+                    // A full buffer may have left bytes behind, and they raise no new edge:
+                    // re-registering makes epoll report what is still queued.
+                    let token = Token(self.id as usize);
+                    if n == buf.len()
+                        && registry
+                            .reregister(&mut st.stream, token, INTEREST)
+                            .is_err()
+                    {
+                        st.ready |= PollEvents::IN;
+                    }
+                }
+                Ok(n)
             }
-            errno(&e)
-        })
+            Err(e) => {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    st.ready.0 &= !PollEvents::IN.0;
+                }
+                Err(errno(&e))
+            }
+        }
+    }
+
+    fn write(&self, data: &[u8], blocking: bool) -> Result<usize, Errno> {
+        let mut st = self.state();
+        if !st.unsent.is_empty() {
+            st.ready.0 &= !PollEvents::OUT.0;
+            return Err(Errno::EAGAIN);
+        }
+        match st.stream.write(data) {
+            Ok(n) if n < data.len() => {
+                st.ready.0 &= !PollEvents::OUT.0;
+                if !blocking {
+                    return Ok(n);
+                }
+                let kept = (data.len() - n).min(MAX_WRITE);
+                st.unsent.extend_from_slice(&data[n..n + kept]);
+                Ok(n + kept)
+            }
+            Ok(n) => Ok(n),
+            Err(e) => {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    st.ready.0 &= !PollEvents::OUT.0;
+                }
+                Err(errno(&e))
+            }
+        }
+    }
+
+    /// Send the kept tail; true once nothing is left. On an error the tail is dropped and the
+    /// next write meets the error itself.
+    fn flush(&self, st: &mut State) -> bool {
+        while !st.unsent.is_empty() {
+            let State { stream, unsent, .. } = &mut *st;
+            match stream.write(unsent) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    unsent.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        st.unsent = Vec::new();
+        true
     }
 }
 
@@ -87,6 +188,7 @@ struct Shared {
     conns: RwLock<HashMap<u64, Arc<Conn>>>,
     next_id: AtomicU64,
     stop: AtomicBool,
+    failed: AtomicBool,
 }
 
 impl Shared {
@@ -106,6 +208,32 @@ impl Shared {
             .remove(&id);
         if let Some(conn) = conn {
             self.tasks.wait_table().destroy_queue(conn.queue, thread);
+        }
+    }
+
+    fn notify(&self, conn: &Conn, ev: PollEvents, thread: &RegisteredThread) {
+        let mut deferred = DeferredList::new();
+        let _ = self
+            .tasks
+            .wait_table()
+            .notify(conn.queue, ev.bits(), thread, &mut deferred);
+        if !deferred.is_empty() {
+            self.epoll.drain_deferred(thread, &mut deferred);
+        }
+    }
+
+    fn fail(&self, thread: &RegisteredThread) {
+        self.failed.store(true, Ordering::Release);
+        let conns: Vec<_> = self
+            .conns
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for conn in conns {
+            conn.state().ready |= FAILED;
+            self.notify(&conn, FAILED, thread);
         }
     }
 }
@@ -135,24 +263,32 @@ fn wake_loop(mut poll: Poll, shared: &Shared, domain: &Arc<QuiescenceDomain>) {
     let mut events = Events::with_capacity(64);
     loop {
         let polled = thread.while_offline(|| poll.poll(&mut events, None));
-        if shared.stop.load(Ordering::Acquire)
-            || polled.is_err_and(|e| e.kind() != io::ErrorKind::Interrupted)
-        {
+        if shared.stop.load(Ordering::Acquire) {
             return;
+        }
+        match polled {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("data-file-wake: poll failed, data file now fails: {e}");
+                shared.fail(&thread);
+                return;
+            }
+            Ok(()) => {}
         }
         for event in &events {
             let Some(conn) = shared.conn(event.token().0 as u64) else {
                 continue;
             };
-            let ev = guest_events(event);
-            *conn.ready() |= ev;
-            let mut deferred = DeferredList::new();
-            let _ = shared
-                .tasks
-                .wait_table()
-                .notify(conn.queue, ev.bits(), &thread, &mut deferred);
-            if !deferred.is_empty() {
-                shared.epoll.drain_deferred(&thread, &mut deferred);
+            let mut ev = guest_events(event);
+            {
+                let mut st = conn.state();
+                if ev.contains(PollEvents::OUT) && !conn.flush(&mut st) {
+                    ev.0 &= !PollEvents::OUT.0;
+                }
+                st.ready |= ev;
+            }
+            if ev != PollEvents::EMPTY {
+                shared.notify(&conn, ev, &thread);
             }
         }
     }
@@ -212,6 +348,7 @@ impl DataFile {
             conns: RwLock::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             stop: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
         });
         let bg = Arc::clone(&shared);
         let domain = Arc::clone(vfs.quiescence());
@@ -237,6 +374,9 @@ impl DataFile {
     }
 
     fn conn(&self, ctx: &FileOpContext<'_>) -> Result<Arc<Conn>, Errno> {
+        if self.shared.failed.load(Ordering::Acquire) {
+            return Err(Errno::EIO);
+        }
         self.shared.conn(ctx.backend_aux).ok_or(Errno::EBADF)
     }
 }
@@ -253,20 +393,28 @@ impl Drop for DataFile {
 
 impl FileOps for DataFile {
     fn read(&self, ctx: &FileOpContext<'_>, buf: &mut [u8]) -> Result<usize, Errno> {
-        self.conn(ctx)?.io(PollEvents::IN, |mut s| s.read(buf))
+        if !ctx.flags.is_readable() {
+            return Err(Errno::EBADF);
+        }
+        self.conn(ctx)?.read(buf, &self.registry)
     }
 
     fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
-        self.conn(ctx)?.io(PollEvents::OUT, |mut s| s.write(data))
+        if !ctx.flags.is_writable() {
+            return Err(Errno::EBADF);
+        }
+        let blocking = !ctx.flags.contains(OpenFlags::NONBLOCK);
+        self.conn(ctx)?.write(data, blocking)
     }
 
     fn poll_readiness(&self, ctx: &FileOpContext<'_>) -> PollEvents {
-        self.conn(ctx).map_or(PollEvents::ERR, |c| *c.ready())
+        self.conn(ctx).map_or(FAILED, |c| c.state().ready)
     }
 
     fn wait_queues(&self, ctx: &FileOpContext<'_>) -> Vec<Handle<WaitQueue>> {
-        self.conn(ctx)
-            .map_or_else(|_| Vec::new(), |c| vec![c.queue])
+        self.shared
+            .conn(ctx.backend_aux)
+            .map_or_else(Vec::new, |c| vec![c.queue])
     }
 
     fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
@@ -283,26 +431,35 @@ impl FileOps for DataFile {
         inode_backend_id: u64,
         _flags: OpenFlags,
     ) -> Result<(u64, u64), Errno> {
+        if self.shared.failed.load(Ordering::Acquire) {
+            return Err(Errno::EIO);
+        }
+        // Held across the connect so the cap cannot be overshot, and so the wake thread, which
+        // looks a token up under the read lock, cannot drop the first event of a new connection.
+        let mut conns = self.shared.conns.write().unwrap_or_else(|e| e.into_inner());
+        if conns.len() >= MAX_CONNS {
+            return Err(Errno::ENFILE);
+        }
         let mut stream = UnixStream::connect(&self.socket).map_err(|e| errno(&e))?;
         let waits = self.shared.tasks.wait_table();
         let queue = waits.create_queue(thread).map_err(|_| Errno::ENOMEM)?;
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-        // Registered and inserted under the write lock: the wake thread looks a token up under
-        // the read lock, so it cannot drop the first event of a connection it does not see yet.
-        let mut conns = self.shared.conns.write().unwrap_or_else(|e| e.into_inner());
-        let interest = Interest::READABLE | Interest::WRITABLE;
         if let Err(e) = self
             .registry
-            .register(&mut stream, Token(id as usize), interest)
+            .register(&mut stream, Token(id as usize), INTEREST)
         {
             drop(conns);
             waits.destroy_queue(queue, thread);
             return Err(errno(&e));
         }
         let conn = Conn {
-            stream,
+            id,
             queue,
-            ready: Mutex::new(PollEvents::OUT),
+            state: Mutex::new(State {
+                stream,
+                ready: PollEvents::OUT,
+                unsent: Vec::new(),
+            }),
         };
         conns.insert(id, Arc::new(conn));
         Ok((inode_backend_id, id))
