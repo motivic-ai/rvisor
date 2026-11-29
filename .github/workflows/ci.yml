@@ -69,6 +69,10 @@ jobs:
           target/debug/rvisor local smoke --mode real --worker null --strict-g1 --bin-dir target/debug
           PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,frontend,data,perf --perf-iters 15
 
+      - name: Run Gate G1 Package I1 end-to-end suite (arm64 Linux live warden)
+        if: matrix.arch == 'arm64'
+        run: cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture
+
       - name: Verify arm64 gate fixtures handle SIGTERM and exit 0
         if: matrix.arch == 'arm64'
         run: |

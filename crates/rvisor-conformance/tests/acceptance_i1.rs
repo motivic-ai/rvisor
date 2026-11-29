@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 
 //! Black-box Gate G1 end-to-end integration tests for Package I1 (`rvisor-conformance`).
 //!
@@ -15,8 +16,10 @@
 //!    log exactly once (`exit_count=1`) with zero lingering worker child
 //!    processes or temporary Unix sockets.
 //!
-//! Run on arm64 Linux via `cargo xtask linux-test rvisor-conformance acceptance_i1`.
-//! Do not weaken these tests; remove `#[ignore]` once passing.
+//! Runs live on arm64 Linux in default `cargo test --workspace` and via
+//! `cargo xtask linux-test rvisor-conformance acceptance_i1`.
+//! (Gated to `linux` + `aarch64` matching `rvisor-warden/tests/acceptance_r8.rs`
+//! until x86-64 `rvisor-warden` lands.)
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -24,6 +27,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -192,6 +196,54 @@ fn find_leftover_sockets(dir: &Path) -> Vec<PathBuf> {
     sockets
 }
 
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn ensure_workspace_bins(profile_dir: &Path) {
+    static BUILT: OnceLock<()> = OnceLock::new();
+    let required = [
+        "rvisor-infra-scheduler",
+        "rvisor-infra-api",
+        "rvisor-worker",
+        "rvisor-warden",
+    ];
+    if required.iter().all(|b| profile_dir.join(b).is_file()) {
+        return;
+    }
+    BUILT.get_or_init(|| {
+        if required.iter().all(|b| profile_dir.join(b).is_file()) {
+            return;
+        }
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(workspace_root()).args([
+            "build",
+            "-p",
+            "rvisor-infra-scheduler",
+            "-p",
+            "rvisor-infra-api",
+            "-p",
+            "rvisor-worker",
+            "-p",
+            "rvisor-warden",
+        ]);
+        if profile_dir.file_name().and_then(|s| s.to_str()) == Some("release") {
+            cmd.arg("--release");
+        }
+        let status = cmd
+            .status()
+            .expect("invoke cargo build for I1 sibling binaries");
+        assert!(
+            status.success(),
+            "failed to build I1 sibling binaries (exit {status})"
+        );
+    });
+}
+
 fn workspace_bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     // test binary lives in <target>/<profile>/deps/<test-bin>
@@ -199,6 +251,7 @@ fn workspace_bin(name: &str) -> PathBuf {
         .parent()
         .and_then(Path::parent)
         .expect("target profile dir");
+    ensure_workspace_bins(profile_dir);
     let candidate = profile_dir.join(name);
     assert!(
         candidate.is_file(),
@@ -208,18 +261,76 @@ fn workspace_bin(name: &str) -> PathBuf {
     candidate
 }
 
-fn fixtures_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("RVISOR_FIXTURES_DIR") {
-        return PathBuf::from(dir);
+fn load_arm64_fixture(name: &str) -> Vec<u8> {
+    if let Some(dir) = std::env::var_os("RVISOR_FIXTURES_DIR") {
+        let p = PathBuf::from(dir).join(name);
+        if p.is_file() {
+            return fs::read(&p)
+                .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", p.display()));
+        }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
+
+    let root = workspace_root();
+    let fallback = root
         .join("target")
         .join("fixtures")
         .join("aarch64-linux-musl")
+        .join(name);
+    let src_rel = match name {
+        "spinloop" => "fixtures/spinloop.rs",
+        "spinloop-raw-sigaction" => "fixtures/spinloop_raw_sigaction.rs",
+        other => panic!(
+            "unknown arm64 fixture `{other}` and {} does not exist (run `cargo xtask fixtures`)",
+            fallback.display()
+        ),
+    };
+    let src = root.join(src_rel);
+    let fallback_fresh = fallback.is_file()
+        && match (
+            fs::metadata(&fallback).and_then(|m| m.modified()),
+            fs::metadata(&src).and_then(|m| m.modified()),
+        ) {
+            (Ok(bin_m), Ok(src_m)) => bin_m >= src_m,
+            _ => true,
+        };
+    if fallback_fresh {
+        return fs::read(&fallback).unwrap_or_else(|e| {
+            panic!(
+                "failed to read arm64 fixture `{name}` from {}: {e}",
+                fallback.display()
+            )
+        });
+    }
+
+    // Plain `cargo test --workspace` may run before `cargo xtask fixtures`; compile
+    // the fixture on demand inside an RAII TempDir so panics never leak artifacts.
+    let build_dir = TempDir::new("rvisor-i1-fixture");
+    let tmp_out = build_dir.0.join(name);
+    let status = Command::new("rustc")
+        .current_dir(&root)
+        .args([
+            "--edition=2024",
+            "--target",
+            "aarch64-unknown-linux-musl",
+            "-C",
+            "linker=rust-lld",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-O",
+            "-o",
+        ])
+        .arg(&tmp_out)
+        .arg(&src)
+        .status()
+        .unwrap_or_else(|e| panic!("failed to invoke rustc to build arm64 fixture `{name}`: {e}"));
+    assert!(
+        status.success(),
+        "arm64 fixture `{name}` missing/stale at {} and on-demand rustc build exited with {status}",
+        fallback.display()
+    );
+    fs::read(&tmp_out).unwrap_or_else(|e| panic!("failed to read compiled fixture `{name}`: {e}"))
 }
 
 fn wait_for_addr_file(path: &Path, label: &str, timeout: Duration) -> SocketAddr {
@@ -313,12 +424,7 @@ fn body_indicates_exited(body: &str) -> bool {
 }
 
 fn run_gate_g1_end_to_end(fixture_name: &str, request_id_hex: &str) {
-    let fixture = fixtures_dir().join(fixture_name);
-    assert!(
-        fixture.is_file(),
-        "missing gate fixture {} — run `cargo xtask fixtures`",
-        fixture.display()
-    );
+    let fixture_bytes = load_arm64_fixture(fixture_name);
 
     let tmp = TempDir::new(&format!("rvisor-i1-{fixture_name}"));
     let sched_state = tmp.0.join("sched-state");
@@ -330,8 +436,6 @@ fn run_gate_g1_end_to_end(fixture_name: &str, request_id_hex: &str) {
     }
 
     // 1. Populate the B0 LocalDirStore with the static fixture ELF and ColdBootSpec index blob.
-    let fixture_bytes = fs::read(&fixture)
-        .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", fixture.display()));
     let blob_store = LocalDirStore::open(&blob_dir).expect("open LocalDirStore");
     let (image_blob, _) = blob_store
         .put_data(&fixture_bytes)
@@ -457,6 +561,21 @@ fn run_gate_g1_end_to_end(fixture_name: &str, request_id_hex: &str) {
     );
     let create_to_ready_ms = ready_start.elapsed().as_secs_f64() * 1000.0;
 
+    // Brief settle window after `Ready` so the guest binary completes musl CRT
+    // initialization and `rt_sigaction(SIGTERM)` before we deliver `SIGTERM`,
+    // and verify the sandbox remains alive rather than exiting prematurely.
+    thread::sleep(Duration::from_millis(250));
+    sched.assert_alive();
+    api.assert_alive();
+    worker.assert_alive();
+    let (pre_term_st, pre_term_body) =
+        http_request(api_addr, "GET", &format!("/v1/sandboxes/{job_id}"), "");
+    assert_eq!(pre_term_st, 200);
+    assert!(
+        !body_indicates_exited(&pre_term_body),
+        "sandbox {job_id} exited prematurely during post-ready settle: {pre_term_body}"
+    );
+
     // 4. Send SIGTERM via API terminate and wait for exact-once ExitRecord(exit_code=0).
     let term_start = Instant::now();
     let (term_status, term_body) = http_request(
@@ -529,13 +648,11 @@ fn run_gate_g1_end_to_end(fixture_name: &str, request_id_hex: &str) {
 }
 
 #[test]
-#[ignore = "acceptance: G1 I1"]
 fn i1_gate_g1_spinloop_end_to_end() {
     run_gate_g1_end_to_end("spinloop", "101112131415161718191a1b1c1d1e1f");
 }
 
 #[test]
-#[ignore = "acceptance: G1 I1"]
 fn i1_gate_g1_raw_sigaction_trampoline_end_to_end() {
     run_gate_g1_end_to_end("spinloop-raw-sigaction", "202122232425262728292a2b2c2d2e2f");
 }
