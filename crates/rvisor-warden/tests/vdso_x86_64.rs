@@ -252,7 +252,7 @@ fn vdso_x86_64_relative_sleep_after_restore_and_clone_excludes_the_time_spent_de
             Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("blob store"));
 
         guard.console.clear();
-        // The guest spins for 500 ms of guest time, then waits 100 ms in nanosleep,
+        // The guest spins for 1 s of guest time, then waits 100 ms in nanosleep,
         // poll and epoll_wait.
         let mut orig = RunningSandbox::launch_on_backend(backend, boot(&elf, &["nap", "100"]))
             .expect("launch");
@@ -263,7 +263,7 @@ fn vdso_x86_64_relative_sleep_after_restore_and_clone_excludes_the_time_spent_de
                 &store,
                 CaptureOptions::durable_full(JobId::new(8, 3), HostArch::X86_64),
             )
-            .expect("snapshot");
+            .expect("snapshot (refused if it landed after the guest opened its epoll fd)");
         finish_nap(&guard, backend, "source", orig);
 
         thread::sleep(Duration::from_millis(1500));

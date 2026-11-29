@@ -159,7 +159,7 @@ fn relative_sleep_after_restore_and_clone_excludes_the_time_spent_dead() {
     let in_bounds = |ns: u64| (100_000_000..1_100_000_000).contains(&ns);
 
     guard.console.clear();
-    // The guest spins for 500 ms of guest time, then calls nanosleep(100 ms).
+    // The guest spins for 1 s of guest time, then calls nanosleep(100 ms).
     let mut orig = RunningSandbox::launch_native(boot(&elf, &["nap", "100"])).expect("launch");
     wait_ready(&guard, &mut orig);
     thread::sleep(Duration::from_millis(200));
@@ -168,7 +168,7 @@ fn relative_sleep_after_restore_and_clone_excludes_the_time_spent_dead() {
             &store,
             CaptureOptions::durable_full(JobId::new(9, 1), HostArch::Arm64),
         )
-        .expect("snapshot");
+        .expect("snapshot (refused if it landed after the guest opened its epoll fd)");
     let slept = finish_nap(&guard, orig);
     eprintln!("source: nanosleep(100 ms) took {slept} ns");
     assert!(in_bounds(slept), "source slept {slept} ns");

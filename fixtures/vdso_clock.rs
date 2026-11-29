@@ -16,7 +16,7 @@
 //! - `vdso_clock fork <n>` / `vdso_clock thread <n>`: a forked child or a second
 //!   thread does the `libc <n>` run (its `ok` line), around which the parent prints
 //!   `parent before_ns=<ns> after_ns=<ns>` from its own musl reads (exit 0).
-//! - `vdso_clock nap <ms>`: prints `ready`, spins on its clock for 500 ms, waits `ms`
+//! - `vdso_clock nap <ms>`: prints `ready`, spins on its clock for 1 s, waits `ms`
 //!   milliseconds each in `nanosleep`, an empty `poll` and an empty `epoll_wait`, then
 //!   prints `ok slept_ns=<ns> poll_ns=<ns> epoll_ns=<ns>` as its clock saw them.
 
@@ -201,7 +201,7 @@ fn threaded(n: u64) -> c_int {
 
 fn nap(ms: u64) -> c_int {
     emit(format_args!("ready\n"));
-    let spin_end = libc_now() + 500_000_000;
+    let spin_end = libc_now() + 1_000_000_000;
     while libc_now() < spin_end {}
     let req = Timespec {
         sec: (ms / 1000) as i64,
