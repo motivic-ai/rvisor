@@ -2283,15 +2283,30 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
 
 #[test]
 fn systrap_x86_64_kick_vs_fault_and_syscall_delivery_order() {
+    kick_vs_fault_and_syscall_delivery_order(false);
+}
+
+/// Part 1 (warden kicks only) with syscall-site patching on: `vcpu_b`'s site is patched.
+#[test]
+fn systrap_x86_64_kick_vs_fault_and_syscall_delivery_order_patched() {
+    kick_vs_fault_and_syscall_delivery_order(true);
+}
+
+fn kick_vs_fault_and_syscall_delivery_order(patching: bool) {
     let registry = Arc::new(BackingRegistry::new());
     let host = LinuxHost::with_registry(Arc::clone(&registry));
     // Part 2 counts externally injected, process-directed `SIGRTMAX` instances, which the
     // kernel queues only while every thread blocks them (the trap path). A patched-mode
-    // thread takes them unblocked and latches one kick, so keep this space unpatched.
+    // thread takes them unblocked and latches one kick, so part 2 runs unpatched only.
+    let threshold = if patching {
+        SeccompTrapConfig::DEFAULT_PATCH_THRESHOLD
+    } else {
+        0
+    };
     let plat = Arc::new(
         SeccompTrapPlatform::with_registry_and_config(
             Arc::clone(&registry),
-            SeccompTrapConfig::default().with_patch_threshold(0),
+            SeccompTrapConfig::default().with_patch_threshold(threshold),
         )
         .expect("create SeccompTrapPlatform"),
     );
@@ -2452,6 +2467,18 @@ fn systrap_x86_64_kick_vs_fault_and_syscall_delivery_order() {
         kick_count > 0,
         "expected at least one Exit::Kicked during concurrent kick hammer"
     );
+    if patching {
+        let st = plat.debug_usertrap_stats(space).expect("stats");
+        if st.patched_sites > 0 {
+            assert!(st.patched_exits > 0, "{st:?}");
+        }
+        plat.destroy_vcpu(vcpu_a).expect("destroy vcpu_a");
+        plat.destroy_vcpu(vcpu_b).expect("destroy vcpu_b");
+        plat.destroy_address_space(space)
+            .expect("destroy_address_space");
+        host.release_region(mem.id).expect("release mem");
+        return;
+    }
 
     // 2. Verify Linux queues multiple `SIGRTMAX (64)` instances without coalescing,
     //    AND verify `.Lst_cmd_drain_kick_loop` (`rpc_drain_kick_locked`) drains ALL queued
@@ -3994,4 +4021,36 @@ fn systrap_x86_64_mt_forged_mm_completions_do_not_skip_or_mix_requests() {
     }
     assert!(forger.still_running());
     assert_eq!(forger.kick_and_wait(plat.as_ref()), Ok(Exit::Kicked));
+}
+
+/// A private-file page can hold the guest's CoW writes, which a copy made from the file
+/// would undo: such pages are never patched, and the guest keeps seeing its own bytes.
+#[test]
+fn systrap_x86_64_ut_private_file_pages_are_never_patched() {
+    if !ut::has_fsgsbase() {
+        return;
+    }
+    let env = ut::Env::new();
+    let vcpu = env.vcpu();
+    let tmp = TempDir::new("ut-private");
+    let path = tmp.0.join("text.bin");
+    fs::write(&path, ut::code_page()).expect("write text.bin");
+    let src = env
+        .host
+        .register_readonly_file(File::open(&path).expect("open text.bin"))
+        .expect("register text.bin");
+    let file = env
+        .host
+        .map_readonly_private(src, 0, PAGE_SIZE as usize)
+        .expect("map text.bin");
+    env.map_code(file.id, Prot::READ.union(Prot::EXEC));
+    env.hammer(vcpu, ut::LOOP, ut::THRESHOLD * 4, syscall::SYS_GETPID);
+    assert_eq!(env.stats().patched_sites, 0);
+    assert!(!env.code_mapping().contains("rvisor-usertrap"));
+    env.plat
+        .unmap(env.space, GuestRange::new(ut::CODE_VA, PAGE_SIZE))
+        .expect("unmap");
+    env.plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    env.host.release_region(file.id).expect("release file");
+    env.host.unregister_source(src).expect("unregister");
 }

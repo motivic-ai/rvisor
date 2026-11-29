@@ -86,7 +86,13 @@
 //!     patched site into the syscall in `rax` (also when the guest jumps there). Backing
 //!     memfds and snapshots never see patched bytes. `protect` over a patched page puts the
 //!     backing back first; `map`/`unmap` over it forget it; a writable mapping of the same
-//!     backing page in any space drops every copy (`UtIndex`).
+//!     backing page in any space drops every copy (`UtIndex`, entered before the other
+//!     spaces are checked). Only shared-memfd backings are patched: a private-file page may
+//!     hold the guest's CoW writes, which a copy made from the file would undo.
+//!   - Limitation (as in gVisor): a patched page behaves as if the guest's page had been
+//!     CoW'd at patch time. Writes the warden makes into the backing in place, not through
+//!     a mapping (kernel `write(2)` into a mapped page-cache frame, a future
+//!     `PTRACE_POKETEXT`), are not seen by the copy until the page's mapping changes.
 //!   - Identity: 64-bit Linux has no per-thread descriptor (`set_thread_area` is
 //!     compat-only, the LDT is per mm), so a guest `gs_base` of 0 is virtualised as
 //!     "hardware `%gs` = this thread's [`VcpuShm`]". `__rvisor_stub_ut_entry` checks
@@ -104,12 +110,14 @@
 //!     through `ud2` -> signal handler -> `rt_sigreturn` instead.
 //!   - Signals are unblocked on the patched path. `KICK_SIG` landing in stub code is
 //!     latched in `VcpuShm::ut_kick` and reported as `Exit::Kicked` at the next resume (or
-//!     cleared by `CMD_DRAIN_KICK`); in the resume tail the handler reports it at once with
+//!     cleared by `CMD_DRAIN_KICK`); from the command loop's return to the guest (the latch
+//!     check, both resume paths, the slow-resume `ud2`) the handler reports it at once with
 //!     the warden's resume registers. A synchronous signal at a trampoline entry (only `TF`)
 //!     is reported at the site; resuming with `TF` at a patched site runs its `mov` in the
 //!     warden and resumes at `site + 5`.
-//!   - All shared pages stay untrusted: a guest can forge anything there, which only
-//!     misroutes its own syscalls or kills its own stub. The patched path adds no syscall:
+//!   - All shared pages stay untrusted: a guest can forge anything there (including a
+//!     `%gs` aimed at another thread's `VcpuShm`), which only misroutes its space's
+//!     syscalls or kills its own stub. The patched path adds no syscall:
 //!     it only reaches the vCPU-window `futex` the trap path already uses.
 
 use core::arch::{asm, global_asm};
@@ -139,7 +147,7 @@ use rvisor_kernel_core::{
 };
 
 use super::SeccompTrapConfig;
-use crate::host::{BackingRegistry, OwnedFd};
+use crate::host::{BackingRegistry, OwnedFd, RegionKind};
 use crate::ptrace::{prot_to_linux, resolve_map_source, validate_guest_range};
 use crate::sys;
 
@@ -763,6 +771,9 @@ unsafe extern "C" {
     static __rvisor_stub_code_start: u8;
     static __rvisor_stub_ut_entry: u8;
     static __rvisor_stub_ut_fallback: u8;
+    static __rvisor_stub_ut_tail: u8;
+    static __rvisor_stub_ut_slow_resume: u8;
+    static __rvisor_stub_ut_tail_end: u8;
     static __rvisor_stub_entry: u8;
     static __rvisor_stub_mm_start: u8;
     static __rvisor_stub_vcpu_start: u8;
@@ -1370,7 +1381,7 @@ global_asm!(
     "je .Lst_sig_kick",
     "cmp r15d, 4",                                  // SIGILL
     "jne .Lst_sig_guest_trap",
-    "lea rax, [rip + .Lst_ut_slow_resume]",
+    "lea rax, [rip + __rvisor_stub_ut_slow_resume]",
     "cmp qword ptr [r13 + {UC_RIP}], rax",
     "je .Lst_sig_resume_guest",                     // patched-mode resume via rt_sigreturn
     "jmp .Lst_sig_guest_trap",
@@ -1380,10 +1391,10 @@ global_asm!(
     // with them. Anywhere else in the stub, latch it for the patched path to report.
     ".Lst_sig_kick:",
     "mov rax, qword ptr [r13 + {UC_RIP}]",
-    "lea rcx, [rip + .Lst_ut_tail]",
+    "lea rcx, [rip + __rvisor_stub_ut_tail]",
     "cmp rax, rcx",
     "jb 1f",
-    "lea rcx, [rip + .Lst_ut_tail_end]",
+    "lea rcx, [rip + __rvisor_stub_ut_tail_end]",
     "cmp rax, rcx",
     "jb .Lst_sig_ut_tail_kick",
     "1:",
@@ -1913,14 +1924,16 @@ global_asm!(
     "call .Lst_publish_and_wake_warden",
     ".Lst_ut_wait:",
     "call .Lst_stub_cmd_loop",
+    // From the return of the command loop to `__rvisor_stub_ut_tail_end` shm holds the
+    // warden's resume registers: a KICK_SIG anywhere here is reported at once with them.
+    ".globl __rvisor_stub_ut_tail",
+    "__rvisor_stub_ut_tail:",
     "cmp dword ptr [r12 + {OFF_UT_KICK}], 0",
     "jne .Lst_ut_kicked",
-    // From here to `.Lst_ut_tail_end` shm still holds the warden's resume registers.
-    ".Lst_ut_tail:",
     "cmp qword ptr [r12 + {OFF_REGS_GS_BASE}], 0",
-    "jne .Lst_ut_slow_resume",
+    "jne __rvisor_stub_ut_slow_resume",
     "test dword ptr [r12 + {OFF_REGS_EFLAGS}], {EFLAGS_TF}",
-    "jnz .Lst_ut_slow_resume",
+    "jnz __rvisor_stub_ut_slow_resume",
     "mov rax, qword ptr [r12 + {OFF_REGS_FS_BASE}]",
     "cmp rax, qword ptr [r12 + {OFF_CACHED_FS_BASE}]",
     "je 1f",
@@ -1950,7 +1963,13 @@ global_asm!(
     "mov rsp, qword ptr [r11 + {OFF_REGS_RSP}]",
     "mov r11, qword ptr [r11 + {OFF_REGS_R11}]",
     "jmp qword ptr gs:[{OFF_UT_RET}]",
-    ".Lst_ut_tail_end:",
+    // Resume through the signal handler and rt_sigreturn when the fast path cannot
+    // restore exactly: a non-virtual gs_base, or TF (popfq would trap inside the stub).
+    ".globl __rvisor_stub_ut_slow_resume",
+    "__rvisor_stub_ut_slow_resume:",
+    "ud2",
+    ".globl __rvisor_stub_ut_tail_end",
+    "__rvisor_stub_ut_tail_end:",
 
     ".Lst_ut_kicked:",
     "mov dword ptr [r12 + {OFF_UT_KICK}], 0",
@@ -1959,11 +1978,6 @@ global_asm!(
     "mov edi, {STATE_STUB_EXIT}",
     "call .Lst_publish_and_wake_warden",
     "jmp .Lst_ut_wait",
-
-    // Resume through the signal handler and rt_sigreturn when the fast path cannot
-    // restore exactly: a non-virtual gs_base, or TF (popfq would trap inside the stub).
-    ".Lst_ut_slow_resume:",
-    "ud2",
 
     // %gs is not a VcpuShm page (the guest set its own): restore rflags and raise #UD;
     // the warden turns it into the syscall encoded in rcx.
@@ -4815,7 +4829,13 @@ impl StubProcess {
         let (start, e) = u.entry(page).ok_or(PlatformError::InvalidArgument)?;
         let (region, region_off) = e.src.ok_or(PlatformError::InvalidArgument)?;
         let page_off = region_off + (page - start);
-        if off > 4096 - 7
+        // A private-file page may hold the guest's CoW writes, which a copy built from the
+        // file would undo: only shared memfd backings are patched.
+        let shared = registry
+            .get(region)
+            .is_some_and(|b| b.kind == RegionKind::SharedMemfd);
+        if !shared
+            || off > 4096 - 7
             || e.end < page + 4096
             || e.prot != Prot::READ.union(Prot::EXEC)
             || u.writable_alias(region, page_off, page_off + 4096)
@@ -4895,9 +4915,8 @@ impl StubProcess {
             return Err(err);
         }
         let key = (region, page_off);
-        match u.pages.insert(page, PatchedPage { pool, key }) {
-            Some(old) => u.free_pool.push(old.pool),
-            None => self.ut_index.add(key, (self.space, page)),
+        if let Some(old) = u.pages.insert(page, PatchedPage { pool, key }) {
+            u.free_pool.push(old.pool);
         }
         u.sites.insert(site, nr);
         Ok(())
@@ -5367,7 +5386,12 @@ impl Platform for SeccompTrapPlatform {
         let end = at.start + at.len;
         if let Some(u) = ut.as_deref_mut() {
             for page in u.changed(at.start, end) {
-                stub.ut_forget(u, page, res.is_ok());
+                if res.is_ok() {
+                    stub.ut_forget(u, page, true);
+                } else {
+                    // The old mapping may still be there: never leave a copy untracked.
+                    let _ = stub.ut_restore(u, &self.registry, page);
+                }
             }
             u.remove(at.start, end);
             if res.is_ok() {
@@ -5436,7 +5460,11 @@ impl Platform for SeccompTrapPlatform {
         let mut u = lock_ut(ut);
         let res = stub.rpc_munmap(at.start, at.len);
         for page in u.changed(at.start, end) {
-            stub.ut_forget(&mut u, page, res.is_ok());
+            if res.is_ok() {
+                stub.ut_forget(&mut u, page, true);
+            } else {
+                let _ = stub.ut_restore(&mut u, &self.registry, page);
+            }
         }
         if res.is_ok() {
             u.remove(at.start, end);
@@ -5619,6 +5647,12 @@ impl SeccompTrapPlatform {
             let (r, o) = e.src?;
             Some((r, o + (page - start)))
         });
+        // A new copy is in the index before the other spaces are checked, so a writable
+        // mapping made after the check finds it and drops it (`ut_drop_aliases`).
+        let fresh = backing.filter(|_| !u.pages.contains_key(&page));
+        if let Some(key) = fresh {
+            stub.ut_index.add(key, (stub.space, page));
+        }
         let next = match backing.map(|(r, o)| self.ut_writable_elsewhere(stub.space, r, o)) {
             Some(Some(false)) => match stub.ut_patch(&mut u, &self.registry, site, nr) {
                 Ok(()) => None,
@@ -5627,6 +5661,11 @@ impl SeccompTrapPlatform {
             Some(None) => Some(0), // another space is busy: count again
             _ => Some(u32::MAX),
         };
+        if let Some(key) = fresh
+            && !u.pages.contains_key(&page)
+        {
+            stub.ut_index.remove(key, (stub.space, page));
+        }
         match next {
             Some(n) => {
                 u.hits.insert(site, n);
@@ -5894,6 +5933,43 @@ mod tests {
                 other => panic!("unexpected BPF opcode {other:#x}"),
             }
         }
+    }
+
+    /// Every instruction from the return of the patched-mode command loop to the guest
+    /// resume (the latch check, both resume paths, the slow-resume `ud2`) lies inside
+    /// `[__rvisor_stub_ut_tail, __rvisor_stub_ut_tail_end)`, where the signal handler
+    /// reports a kick at once instead of latching it.
+    #[test]
+    fn usertrap_resume_tail_covers_everything_after_the_command_loop() {
+        let start = (&raw const __rvisor_stub_code_start) as usize;
+        let tail = (&raw const __rvisor_stub_ut_tail) as usize;
+        let end = (&raw const __rvisor_stub_ut_tail_end) as usize;
+        let slow = (&raw const __rvisor_stub_ut_slow_resume) as usize;
+        // SAFETY: All three symbols lie inside the stub's `.text` blob.
+        let byte = |a: usize| unsafe { core::ptr::read((a) as *const u8) };
+        // The tail starts right after `call rel32` (`e8`) into the command loop.
+        assert_eq!(byte(tail - 5), 0xe8);
+        let rel = i32::from_le_bytes([
+            byte(tail - 4),
+            byte(tail - 3),
+            byte(tail - 2),
+            byte(tail - 1),
+        ]);
+        let target = tail.wrapping_add_signed(rel as isize);
+        assert!(target >= (&raw const __rvisor_stub_vcpu_start) as usize && target < tail);
+        // ...and ends with `jmp gs:[ut_ret]` (`65 ff 24 25 disp32`), then the slow-resume `ud2`.
+        assert_eq!([byte(slow), byte(slow + 1)], [0x0f, 0x0b]);
+        assert_eq!(slow + 2, end);
+        assert_eq!(
+            [
+                byte(slow - 8),
+                byte(slow - 7),
+                byte(slow - 6),
+                byte(slow - 5)
+            ],
+            [0x65, 0xff, 0x24, 0x25]
+        );
+        assert!(start < tail && tail < slow);
     }
 
     #[test]
