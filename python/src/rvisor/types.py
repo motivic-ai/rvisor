@@ -8,9 +8,9 @@ import re
 from typing import Any, Mapping
 
 
-_JOB_ID_RE = re.compile(r"^\d+:\d+$")
-_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
-_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_JOB_ID_RE = re.compile(r"^[0-9]+:[0-9]+\Z")
+_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}\Z")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 
 
 class JobTier(str, Enum):
@@ -108,11 +108,13 @@ class TerminateOutcome(str, Enum):
 
 
 class ExitReason(str, Enum):
-    """Reason a sandbox exited."""
+    """Reason a sandbox exited (aligned with `rvisor_protocol::ExitReason`)."""
 
     EXITED = "exited"
     STOPPED = "stopped"
     SIGNALED = "signaled"
+    MOVED = "moved"
+    KILLED = "killed"
     FAILED = "failed"
     PREEMPTED = "preempted"
     UNKNOWN = "unknown"
@@ -386,13 +388,13 @@ class WorkerInfo:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WorkerInfo:
-        wid = _opt_int(data, "worker_id")
+        wid = _opt_int(data, "worker_id", "id")
         if wid is None:
             raise ValueError("worker response missing 'worker_id'")
         return cls(
             worker_id=wid,
             state=_opt_str(data, "state") or "unknown",
-            endpoint=_opt_str(data, "endpoint"),
+            endpoint=_opt_str(data, "endpoint", "addr", "listen_addr"),
             arch=_opt_str(data, "arch"),
             reclaimable=_opt_bool(data, "reclaimable"),
             draining=_opt_bool(data, "draining"),
@@ -419,8 +421,13 @@ class TerminateResponse:
         return self.job_id
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> TerminateResponse:
-        raw_id = _opt_str(data, "job_id", "sandbox_id")
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        fallback_job_id: str | None = None,
+    ) -> TerminateResponse:
+        raw_id = _opt_str(data, "job_id", "sandbox_id") or fallback_job_id
         if not raw_id:
             raise ValueError("terminate response missing 'job_id' (or 'sandbox_id')")
         status_raw = _opt_str(data, "status") or "delivered"
@@ -430,8 +437,13 @@ class TerminateResponse:
         )
 
     @classmethod
-    def from_kv_text(cls, text: str) -> TerminateResponse:
-        return cls.from_dict(parse_kv_lines(text))
+    def from_kv_text(
+        cls,
+        text: str,
+        *,
+        fallback_job_id: str | None = None,
+    ) -> TerminateResponse:
+        return cls.from_dict(parse_kv_lines(text), fallback_job_id=fallback_job_id)
 
 
 @dataclass(frozen=True)
@@ -449,10 +461,15 @@ class ExecResult:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExecResult:
+        raw_code = data.get("exit_code")
+        if raw_code is None or isinstance(raw_code, bool):
+            raise ValueError("exec response missing integer 'exit_code'")
+        raw_stdout = data.get("stdout")
+        raw_stderr = data.get("stderr")
         return cls(
-            exit_code=int(data.get("exit_code", 0)),
-            stdout=str(data.get("stdout", "")),
-            stderr=str(data.get("stderr", "")),
+            exit_code=int(raw_code),
+            stdout="" if raw_stdout is None else str(raw_stdout),
+            stderr="" if raw_stderr is None else str(raw_stderr),
             snapshot_id=_opt_str(data, "snapshot_id"),
         )
 

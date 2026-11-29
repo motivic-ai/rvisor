@@ -13,7 +13,7 @@ RVISOR_API_URL=http://127.0.0.1:<port> PYTHONPATH=python/src python3 e2e/run_e2e
 
 # Track performance regressions across runs (+ optional native | runsc | rvisor table)
 RVISOR_API_URL=http://127.0.0.1:<port> PYTHONPATH=python/src python3 e2e/run_e2e.py \
-  --tier perf --runtime-bench --save /tmp/baseline.json
+  --tier perf --runtime-bench --save baseline.json
 ```
 
 ## Tiers

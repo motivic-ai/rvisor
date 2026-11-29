@@ -585,6 +585,297 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_app_list_and_from_id_do_not_terminate_unrelated_sandboxes(self) -> None:
+        srv = _MockControlPlane()
+        try:
+            os.environ["RVISOR_API_URL"] = srv.url
+            preexisting = rvisor.Sandbox()
+            self.assertEqual(preexisting.state, "running")
+
+            app = rvisor.App("inspector")
+            with app.run():
+                listed = rvisor.Sandbox.list()
+                self.assertTrue(any(s.id == preexisting.id for s in listed))
+                attached = rvisor.Sandbox.from_id(preexisting.id)
+                self.assertEqual(attached.id, preexisting.id)
+                owned = rvisor.Sandbox()
+                owned_id = owned.id
+
+            # Pre-existing sandbox MUST remain running; only newly created `owned` is terminated.
+            self.assertEqual(rvisor.Sandbox.from_id(preexisting.id).state, "running")
+            self.assertTrue(rvisor.Sandbox.from_id(owned_id).info.is_exited)
+            preexisting.terminate()
+        finally:
+            srv.close()
+
+    def test_app_run_is_thread_safe_and_handles_nested_and_repeated_runs(self) -> None:
+        srv = _MockControlPlane()
+        try:
+            os.environ["RVISOR_API_URL"] = srv.url
+            app = rvisor.App("concurrent-app")
+
+            # Nested runs isolate clients and tracked sandboxes cleanly.
+            with app.run():
+                outer_sb = rvisor.Sandbox()
+                with app.run():
+                    inner_sb = rvisor.Sandbox()
+                    self.assertEqual(len(app.sandboxes), 1)
+                self.assertTrue(rvisor.Sandbox.from_id(inner_sb.id).info.is_exited)
+                # Outer sandbox and outer client are still alive!
+                self.assertEqual(outer_sb.status().state, "running")
+            self.assertTrue(rvisor.Sandbox.from_id(outer_sb.id).info.is_exited)
+            self.assertEqual(app.sandboxes, [])
+
+            # Concurrent threads invoking the same App do not cross-terminate or close each other's client.
+            barrier = threading.Barrier(4)
+
+            def run_thread(_: int) -> str:
+                with app.run():
+                    sb = rvisor.Sandbox()
+                    barrier.wait(timeout=5.0)
+                    # Every thread's sandbox must still be running before exit.
+                    self.assertEqual(sb.status().state, "running")
+                    return sb.id
+
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                ids = list(ex.map(run_thread, range(4)))
+            for jid in ids:
+                self.assertTrue(rvisor.Sandbox.from_id(jid).info.is_exited)
+        finally:
+            srv.close()
+
+    def test_real_multi_stale_socket_recovery_and_non_idempotent_no_retry(self) -> None:
+        # Custom raw TCP server that sends Connection: keep-alive so sockets enter the pool,
+        # then closes all idle server-side sockets to create REAL stale pooled sockets!
+        listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listen_sock.bind(("127.0.0.1", 0))
+        listen_sock.listen(16)
+        host, port = listen_sock.getsockname()
+
+        stop = threading.Event()
+        idle_conns: list[socket.socket] = []
+        idle_lock = threading.Lock()
+        exec_hits = 0
+        drop_next_exec_after_recv = threading.Event()
+        drop_next_body_midway = threading.Event()
+
+        def handle_peer(conn: socket.socket) -> None:
+            nonlocal exec_hits
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(0.2)
+            buf = b""
+            try:
+                while not stop.is_set():
+                    try:
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\r\n\r\n" in buf:
+                        hdr_end = buf.index(b"\r\n\r\n")
+                        hdr_block = buf[:hdr_end].decode("ascii", errors="replace")
+                        lines = hdr_block.split("\r\n")
+                        method, target, _ = lines[0].split(" ", 2)
+                        cl = 0
+                        for ln in lines[1:]:
+                            if ln.lower().startswith("content-length:"):
+                                cl = int(ln.split(":", 1)[1].strip())
+                        total = hdr_end + 4 + cl
+                        if len(buf) < total:
+                            break
+                        buf = buf[total:]
+
+                        if method == "POST" and target.endswith("/exec"):
+                            exec_hits += 1
+                            if drop_next_exec_after_recv.is_set():
+                                drop_next_exec_after_recv.clear()
+                                return  # Drop right after receiving non-idempotent exec!
+                            body = b'{"exit_code":0,"stdout":"ok\\n","stderr":""}'
+                            resp = (
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                b"Connection: keep-alive\r\n"
+                                + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                                + body
+                            )
+                            conn.sendall(resp)
+                        elif drop_next_body_midway.is_set():
+                            drop_next_body_midway.clear()
+                            # Send headers claiming 100 bytes, send 5 bytes, then close!
+                            conn.sendall(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                b"Connection: keep-alive\r\nContent-Length: 100\r\n\r\n{\"st"
+                            )
+                            return
+                        else:
+                            body = b'{"status":"ok"}'
+                            resp = (
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                b"Connection: keep-alive\r\n"
+                                + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                                + body
+                            )
+                            conn.sendall(resp)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        def accept_loop() -> None:
+            listen_sock.settimeout(0.1)
+            while not stop.is_set():
+                try:
+                    c, _ = listen_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with idle_lock:
+                    idle_conns.append(c)
+                threading.Thread(target=handle_peer, args=(c,), daemon=True).start()
+
+        t = threading.Thread(target=accept_loop, daemon=True)
+        t.start()
+        try:
+            with rvisor.connect(f"http://{host}:{port}") as client:
+                # Populate >=2 idle pooled keep-alive sockets via parallel GET /healthz.
+                with ThreadPoolExecutor(max_workers=3) as ex:
+                    self.assertTrue(all(ex.map(lambda _: client.health().ok, range(3))))
+                self.assertGreaterEqual(len(client._transport._pool), 2)
+
+                # Forcibly close ALL server-side sockets while idle in the client pool!
+                with idle_lock:
+                    for c in idle_conns:
+                        try:
+                            c.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        c.close()
+                    idle_conns.clear()
+                time.sleep(0.05)
+
+                # 1. Idempotent GET recovers in 1 retry onto a FRESH socket even with >=2 stale pooled sockets!
+                self.assertTrue(client.health().ok)
+
+                # 2. Close server-side socket again while idle; non-idempotent POST /exec probes
+                #    and evicts stale socket BEFORE sending, so it succeeds on a fresh socket!
+                with idle_lock:
+                    for c in idle_conns:
+                        try:
+                            c.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        c.close()
+                    idle_conns.clear()
+                time.sleep(0.05)
+                res = client.exec_sandbox("0:1", ["echo", "ok"])
+                self.assertTrue(res.ok)
+                self.assertEqual(exec_hits, 1)
+
+                # 3. If server drops AFTER receiving non-idempotent POST /exec on a reused socket,
+                #    client MUST NOT retry (exec_hits stays 2, NOT 3!).
+                drop_next_exec_after_recv.set()
+                with self.assertRaises(rvisor.TransportError):
+                    client.exec_sandbox("0:1", ["echo", "once"])
+                self.assertEqual(exec_hits, 2)
+
+                # 4. Mid-body truncation after response headers MUST NOT retry even on GET!
+                self.assertTrue(client.health().ok)  # prime pool
+                drop_next_body_midway.set()
+                with self.assertRaises(rvisor.TransportError):
+                    client.health()
+        finally:
+            stop.set()
+            listen_sock.close()
+            t.join(timeout=3.0)
+
+    def test_transport_validation_closed_keep_alive_false_and_default_cache_poisoning(self) -> None:
+        from rvisor.transport import HttpTransport
+
+        for bad_url in (
+            "",
+            "http://[::1",
+            "http://127.0.0.1:0",
+            "http://user:pass@127.0.0.1:8080",
+            "http://127.0.0.1:8080?x=1",
+            "http://127.0.0.1:8080#frag",
+            "ftp://127.0.0.1:8080",
+        ):
+            with self.assertRaises(rvisor.ConfigurationError, msg=f"bad_url={bad_url!r}"):
+                HttpTransport(bad_url)
+
+        srv = _MockControlPlane()
+        try:
+            # close() must block further requests even when keep_alive=False.
+            tr = HttpTransport(srv.url, keep_alive=False)
+            self.assertEqual(tr.request("GET", "/healthz").status, 200)
+            tr.close()
+            with self.assertRaises(rvisor.TransportError):
+                tr.request("GET", "/healthz")
+
+            # Header injection & invalid timeout validation.
+            tr2 = HttpTransport(srv.url)
+            try:
+                with self.assertRaises(rvisor.ConfigurationError):
+                    tr2.request("GET", "/healthz", headers={"X-Bad": "a\x00b"})
+                with self.assertRaises(rvisor.ConfigurationError):
+                    tr2.request("GET", "/healthz", headers={"X-Bad": "a\r\nb"})
+                with self.assertRaises(rvisor.ConfigurationError):
+                    tr2.request("GET", "/healthz", timeout=0.0)
+                with self.assertRaises(rvisor.ConfigurationError):
+                    tr2.request("GET", "/healthz", timeout=-1.0)
+                with self.assertRaises(rvisor.ConfigurationError):
+                    tr2.request("GET", "/healthz", timeout=float("nan"))
+            finally:
+                tr2.close()
+
+            # Transient invalid RVISOR_API_URL must NOT poison the cached default client!
+            os.environ["RVISOR_API_URL"] = srv.url
+            self.assertTrue(rvisor.health().ok)
+            os.environ["RVISOR_API_URL"] = "http://[::1"
+            with self.assertRaises(rvisor.ConfigurationError):
+                rvisor.health()
+            os.environ["RVISOR_API_URL"] = srv.url
+            self.assertTrue(rvisor.health().ok)
+        finally:
+            srv.close()
+
+    def test_protocol_edge_cases_exit_reason_exec_args_and_kv_health(self) -> None:
+        self.assertEqual(ExitReason.coerce("moved"), ExitReason.MOVED)
+        self.assertEqual(ExitReason.coerce("killed"), ExitReason.KILLED)
+
+        # ExecResult null stdout/stderr and required exit_code.
+        er = rvisor.ExecResult.from_dict({"exit_code": 0, "stdout": None, "stderr": None})
+        self.assertEqual(er.stdout, "")
+        self.assertEqual(er.stderr, "")
+        with self.assertRaises(ValueError):
+            rvisor.ExecResult.from_dict({"stdout": "missing exit_code"})
+
+        # ASCII-only job_id validation (rejects Arabic-Indic digits).
+        with self.assertRaises(ValueError):
+            SandboxInfo.from_dict({"job_id": "\u0660:\u0661", "state": "running"})
+
+        srv = _MockControlPlane()
+        try:
+            with rvisor.connect(srv.url) as client:
+                with self.assertRaises(TypeError):
+                    client.exec_sandbox("0:1", "echo hi")  # type: ignore[arg-type]
+                sb = rvisor.Sandbox(client=client)
+                with self.assertRaises(TypeError):
+                    sb.exec(["echo", "hi"], "extra")  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    sb.exec("echo", "hi", timeout=-1.0)
+                # Very small positive timeout clamps to >= 1 ms.
+                res = sb.exec("echo", "tiny", timeout=0.0001)
+                self.assertTrue(res.ok)
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
+import math
 import threading
 from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
 
@@ -40,8 +41,27 @@ from .types import (
 
 _T = TypeVar("_T")
 
-# Active `App.run()` context (thread-safe & async-task-safe).
-_ACTIVE_APP: ContextVar[App | None] = ContextVar("rvisor_active_app", default=None)
+
+@dataclass
+class _AppRunFrame:
+    """Per-run isolated state for `with app.run():` (thread- and nested-run-safe)."""
+
+    app: App
+    client: Client
+    tracked_sandboxes: list[Sandbox] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def track(self, sb: Sandbox) -> None:
+        with self.lock:
+            self.tracked_sandboxes.append(sb)
+
+    def snapshot_tracked(self) -> list[Sandbox]:
+        with self.lock:
+            return list(self.tracked_sandboxes)
+
+
+# Active `App.run()` frame (isolated per thread / asyncio task / nested block).
+_ACTIVE_FRAME: ContextVar[_AppRunFrame | None] = ContextVar("rvisor_active_frame", default=None)
 
 # Default lazily-cached client keyed by (resolved_url, resolved_api_key) so
 # changing RVISOR_API_URL in tests or scripts automatically targets the new server.
@@ -50,35 +70,40 @@ _DEFAULT_CLIENT_KEY: tuple[str, str | None] | None = None
 _DEFAULT_CLIENT: Client | None = None
 
 
-def _get_default_client(client: Client | None = None) -> Client:
+def _get_default_client(client: Client | None = None, app: App | None = None) -> Client:
     global _DEFAULT_CLIENT_KEY, _DEFAULT_CLIENT
     if client is not None:
         return client
-    active_app = _ACTIVE_APP.get()
-    if active_app is not None and active_app._active_client is not None:
-        return active_app._active_client
+    frame = _ACTIVE_FRAME.get()
+    if frame is not None and (app is None or frame.app is app):
+        return frame.client
 
-    url = resolve_api_url()
-    key = resolve_api_key()
+    url = resolve_api_url(app._url if app is not None else None)
+    key = resolve_api_key(app._api_key if app is not None else None)
     cache_key = (url, key)
     with _DEFAULT_CLIENT_LOCK:
         if _DEFAULT_CLIENT is not None and _DEFAULT_CLIENT_KEY == cache_key:
             return _DEFAULT_CLIENT
-        if _DEFAULT_CLIENT is not None:
-            _DEFAULT_CLIENT.close()
-        _DEFAULT_CLIENT = Client(url=url, api_key=key)
+        # Construct the new client BEFORE closing the old one so invalid config
+        # never poisons the cached default client.
+        new_client = Client(url=url, api_key=key)
+        old_client = _DEFAULT_CLIENT
+        _DEFAULT_CLIENT = new_client
         _DEFAULT_CLIENT_KEY = cache_key
-        return _DEFAULT_CLIENT
+    if old_client is not None:
+        old_client.close()
+    return new_client
 
 
 def reset_default_client() -> None:
     """Close and clear the cached default process-wide client."""
     global _DEFAULT_CLIENT_KEY, _DEFAULT_CLIENT
     with _DEFAULT_CLIENT_LOCK:
-        if _DEFAULT_CLIENT is not None:
-            _DEFAULT_CLIENT.close()
-            _DEFAULT_CLIENT = None
-            _DEFAULT_CLIENT_KEY = None
+        old = _DEFAULT_CLIENT
+        _DEFAULT_CLIENT = None
+        _DEFAULT_CLIENT_KEY = None
+    if old is not None:
+        old.close()
 
 
 @dataclass(frozen=True)
@@ -199,12 +224,18 @@ class Sandbox:
         app: App | None = None,
         client: Client | None = None,
         _info: SandboxInfo | None = None,
+        _track: bool = True,
     ) -> None:
-        resolved_client = _get_default_client(
-            client if client is not None else (app._active_client if app is not None else None)
-        )
+        active_frame = _ACTIVE_FRAME.get()
+        resolved_client = _get_default_client(client=client, app=app)
         self._client = resolved_client
-        self._app = app if app is not None else _ACTIVE_APP.get()
+        self._app = app if app is not None else (active_frame.app if active_frame is not None else None)
+        self._frame: _AppRunFrame | None = (
+            active_frame
+            if (active_frame is not None and (app is None or active_frame.app is app))
+            else None
+        )
+        self._terminated_locally = False
 
         if _info is not None:
             self._info = _info
@@ -231,8 +262,8 @@ class Sandbox:
                 wait_ready=wait_ready,
             )
 
-        if self._app is not None:
-            self._app._track_sandbox(self)
+        if _track and self._frame is not None:
+            self._frame.track(self)
 
     @classmethod
     def create(
@@ -273,10 +304,13 @@ class Sandbox:
 
     @classmethod
     def from_id(cls, job_id: str, *, client: Client | None = None) -> Sandbox:
-        """Attach to an existing sandbox by `<shard>:<sequence>` job ID."""
-        c = _get_default_client(client)
+        """Attach to an existing sandbox by `<shard>:<sequence>` job ID.
+
+        Does NOT register the attached sandbox for `App.run()` auto-termination.
+        """
+        c = _get_default_client(client=client)
         info = c.get_sandbox(validate_job_id(job_id))
-        return cls(client=c, _info=info)
+        return cls(client=c, _info=info, _track=False)
 
     @classmethod
     def resume(
@@ -291,7 +325,7 @@ class Sandbox:
         client: Client | None = None,
     ) -> Sandbox:
         """Resume a previously stopped sandbox by job ID."""
-        c = _get_default_client(client)
+        c = _get_default_client(client=client, app=app)
         info = c.create_sandbox(
             request_id=request_id,
             mode=CreateMode.RESUME,
@@ -300,13 +334,17 @@ class Sandbox:
             preemption_outcome=preemption_outcome,
             wait_ready=wait_ready,
         )
-        return cls(app=app, client=c, _info=info)
+        return cls(app=app, client=c, _info=info, _track=True)
 
     @classmethod
     def list(cls, *, client: Client | None = None) -> list[Sandbox]:
-        """List all sandboxes known to the API server."""
-        c = _get_default_client(client)
-        return [cls(client=c, _info=info) for info in c.list_sandboxes()]
+        """List all sandboxes known to the API server.
+
+        Returned handles are read-only attachments and are NOT registered for
+        `App.run()` auto-termination.
+        """
+        c = _get_default_client(client=client)
+        return [cls(client=c, _info=info, _track=False) for info in c.list_sandboxes()]
 
     @property
     def id(self) -> str:
@@ -345,7 +383,7 @@ class Sandbox:
 
     def exec(
         self,
-        *cmd: str,
+        *cmd: str | Sequence[str],
         env: Mapping[str, str] | None = None,
         workdir: str | None = None,
         timeout: float | None = None,
@@ -356,10 +394,26 @@ class Sandbox:
         Accepts either `sb.exec("echo", "hello")` or `sb.exec(["echo", "hello"])`.
         """
         if len(cmd) == 1 and isinstance(cmd[0], (list, tuple)):
-            argv: Sequence[str] = cmd[0]  # type: ignore[assignment]
+            argv: list[str] = []
+            for part in cmd[0]:
+                if not isinstance(part, str):
+                    raise TypeError(f"exec command element must be str, got {type(part).__name__}")
+                argv.append(part)
         else:
-            argv = cmd
-        timeout_ms = int(round(timeout * 1000)) if timeout is not None else None
+            argv = []
+            for part in cmd:
+                if not isinstance(part, str):
+                    raise TypeError(
+                        "exec expects either `sb.exec('cmd', 'arg', ...)` or a single `sb.exec(['cmd', 'arg'])`"
+                    )
+                argv.append(part)
+
+        timeout_ms: int | None = None
+        if timeout is not None:
+            if isinstance(timeout, bool) or not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
+                raise ValueError(f"exec timeout must be positive and finite, got {timeout!r}")
+            timeout_ms = max(1, int(round(float(timeout) * 1000.0)))
+
         return self._client.exec_sandbox(
             self._info.job_id,
             argv,
@@ -389,11 +443,13 @@ class Sandbox:
             preemption_outcome=preemption_outcome,
             wait_ready=wait_ready,
         )
-        return Sandbox(app=self._app, client=self._client, _info=info)
+        return Sandbox(app=self._app, client=self._client, _info=info, _track=True)
 
     def terminate(self, *, grace_ms: int | None = None) -> TerminateResponse:
         """Request graceful termination (`SIGTERM`, then `SIGKILL` after grace period)."""
-        return self._client.terminate_sandbox(self._info.job_id, grace_ms=grace_ms)
+        resp = self._client.terminate_sandbox(self._info.job_id, grace_ms=grace_ms)
+        self._terminated_locally = True
+        return resp
 
     def wait(
         self,
@@ -417,6 +473,10 @@ class Sandbox:
             self.terminate()
         except NotFoundError:
             pass
+        except RvisorError:
+            # Never mask an active exception raised inside the `with` block.
+            if exc_type is None:
+                raise
 
     def __repr__(self) -> str:
         return f"Sandbox(id={self.id!r}, state={self.state!r})"
@@ -428,6 +488,9 @@ class App:
     Supports both:
     - Context manager: `with app.run(): sb = rvisor.Sandbox()`
     - Decorator: `@rvisor.App("my-job")` or `@app.function()`
+
+    Each `with app.run():` block gets its own isolated `ContextVar` frame, so
+    concurrent threads and nested/repeated runs never cross-talk or leak handles.
     """
 
     def __init__(
@@ -442,19 +505,15 @@ class App:
         self._url = url
         self._api_key = api_key
         self._cleanup_on_exit = cleanup_on_exit
-        self._active_client: Client | None = None
-        self._tracked_sandboxes: list[Sandbox] = []
-        self._lock = threading.Lock()
         self._functions: dict[str, Callable[..., Any]] = {}
-
-    def _track_sandbox(self, sb: Sandbox) -> None:
-        with self._lock:
-            self._tracked_sandboxes.append(sb)
 
     @property
     def sandboxes(self) -> list[Sandbox]:
-        with self._lock:
-            return list(self._tracked_sandboxes)
+        """Sandboxes created/forked/resumed within the current active `app.run()` frame."""
+        frame = _ACTIVE_FRAME.get()
+        if frame is not None and frame.app is self:
+            return frame.snapshot_tracked()
+        return []
 
     def sandbox(self, **kwargs: Any) -> Sandbox:
         """Create a sandbox scoped to this `App`."""
@@ -463,31 +522,27 @@ class App:
 
     @contextmanager
     def run(self, *, client: Client | None = None) -> Iterator[App]:
-        """Run a block with this `App` active, cleaning up tracked sandboxes on exit."""
+        """Run a block with this `App` active, cleaning up newly owned sandboxes on exit."""
         owns_client = client is None
         active_client = (
             client
             if client is not None
             else Client(url=self._url, api_key=self._api_key)
         )
-        prev_client = self._active_client
-        self._active_client = active_client
-        token = _ACTIVE_APP.set(self)
-        start_count = len(self.sandboxes)
+        frame = _AppRunFrame(app=self, client=active_client)
+        token = _ACTIVE_FRAME.set(frame)
         try:
             yield self
         finally:
-            _ACTIVE_APP.reset(token)
+            _ACTIVE_FRAME.reset(token)
             if self._cleanup_on_exit:
-                with self._lock:
-                    to_clean = list(self._tracked_sandboxes[start_count:])
-                for sb in reversed(to_clean):
+                for sb in reversed(frame.snapshot_tracked()):
+                    if sb._terminated_locally or sb.info.is_exited:
+                        continue
                     try:
-                        if not sb.info.is_exited:
-                            sb.terminate()
+                        sb.terminate()
                     except RvisorError:
                         pass
-            self._active_client = prev_client
             if owns_client:
                 active_client.close()
 
@@ -555,12 +610,12 @@ class _RvisorNamespace:
     @staticmethod
     def health(*, client: Client | None = None) -> HealthStatus:
         """Check `GET /healthz` against the active or default client."""
-        return _get_default_client(client).health()
+        return _get_default_client(client=client).health()
 
     @staticmethod
     def workers(*, client: Client | None = None) -> list[WorkerInfo]:
         """List workers via `GET /v1/workers`."""
-        return _get_default_client(client).list_workers()
+        return _get_default_client(client=client).list_workers()
 
     @staticmethod
     def generate_request_id() -> str:

@@ -27,6 +27,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable
 
@@ -37,7 +38,7 @@ _SDK_SRC = os.path.join(_REPO_ROOT, "python", "src")
 if _SDK_SRC not in sys.path and os.path.isdir(_SDK_SRC):
     sys.path.insert(0, _SDK_SRC)
 
-from rvisor import rvisor  # noqa: E402
+from rvisor import resolve_api_url, rvisor  # noqa: E402
 
 
 @dataclass
@@ -55,6 +56,13 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
     idx = int(round((pct / 100.0) * (len(sorted_vals) - 1)))
     idx = max(0, min(len(sorted_vals) - 1, idx))
     return sorted_vals[idx]
+
+
+def _safe_api_url() -> str:
+    try:
+        return resolve_api_url()
+    except rvisor.ConfigurationError:
+        return ""
 
 
 def _run_case(
@@ -121,35 +129,44 @@ def run_g1_tier(*, strict: bool) -> list[CaseResult]:
             memory_mib=256,
             request_id=req_id,
         )
-        sb2 = rvisor.Sandbox.create(
-            image=rvisor.Image.ubuntu_slim(),
-            request_id=req_id,
-        )
-        if sb1.id != sb2.id:
-            raise AssertionError(f"idempotent retry returned {sb2.id} != {sb1.id}")
+        terminated = False
+        try:
+            sb2 = rvisor.Sandbox.create(
+                image=rvisor.Image.ubuntu_slim(),
+                request_id=req_id,
+            )
+            if sb1.id != sb2.id:
+                raise AssertionError(f"idempotent retry returned {sb2.id} != {sb1.id}")
 
-        fetched = rvisor.Sandbox.from_id(sb1.id)
-        if fetched.id != sb1.id:
-            raise AssertionError(f"GET returned {fetched.id} != {sb1.id}")
+            fetched = rvisor.Sandbox.from_id(sb1.id)
+            if fetched.id != sb1.id:
+                raise AssertionError(f"GET returned {fetched.id} != {sb1.id}")
 
-        listed_ids = {s.id for s in rvisor.Sandbox.list()}
-        if sb1.id not in listed_ids:
-            raise AssertionError(f"{sb1.id} missing from GET /v1/sandboxes")
+            listed_ids = {s.id for s in rvisor.Sandbox.list()}
+            if sb1.id not in listed_ids:
+                raise AssertionError(f"{sb1.id} missing from GET /v1/sandboxes")
 
-        term1 = sb1.terminate(grace_ms=5000)
-        final = sb1.wait(timeout=10.0)
-        if final.exit is None:
-            raise AssertionError(f"sandbox {sb1.id} exited without exit record")
-        if final.exit.exit_code != 0:
-            raise AssertionError(f"expected exit_code=0, got {final.exit.exit_code}")
-        if final.exit.exit_count != 1:
-            raise AssertionError(f"expected exit_count=1, got {final.exit.exit_count}")
+            term1 = sb1.terminate(grace_ms=5000)
+            terminated = True
+            final = sb1.wait(timeout=10.0)
+            if final.exit is None:
+                raise AssertionError(f"sandbox {sb1.id} exited without exit record")
+            if final.exit.exit_code != 0:
+                raise AssertionError(f"expected exit_code=0, got {final.exit.exit_code}")
+            if final.exit.exit_count != 1:
+                raise AssertionError(f"expected exit_count=1, got {final.exit.exit_count}")
 
-        term2 = sb1.terminate()
-        if term2.status != rvisor.TerminateOutcome.ALREADY_EXITED:
-            raise AssertionError(f"second terminate expected already_exited, got {term2.status}")
+            term2 = sb1.terminate()
+            if term2.status != rvisor.TerminateOutcome.ALREADY_EXITED:
+                raise AssertionError(f"second terminate expected already_exited, got {term2.status}")
 
-        return f"job_id={sb1.id}, terminate={term1.status.value}, exit_code=0, exit_count=1"
+            return f"job_id={sb1.id}, terminate={term1.status.value}, exit_code=0, exit_count=1"
+        finally:
+            if not terminated:
+                try:
+                    sb1.terminate()
+                except rvisor.RvisorError:
+                    pass
 
     def case_cold_boot_and_spot_tier() -> str:
         img = rvisor.Image.cold_boot(spec_digest="a" * 64, image_digest="b" * 64)
@@ -281,72 +298,87 @@ def run_perf_tier(
     *,
     iterations: int,
     run_runtime_bench: bool,
-) -> tuple[list[CaseResult], dict[str, Any]]:
-    create_lats: list[float] = []
-    terminate_lats: list[float] = []
-    cycle_lats: list[float] = []
+    strict: bool,
+) -> tuple[list[CaseResult], dict[str, Any] | None]:
+    scoreboard_holder: list[dict[str, Any]] = []
 
-    # Warm up connection pool and server.
-    for _ in range(min(5, max(1, iterations // 5))):
-        sb = rvisor.Sandbox()
-        sb.terminate()
+    def case_scoreboard() -> str:
+        if iterations < 1:
+            raise ValueError(f"--perf-iters must be >= 1, got {iterations}")
 
-    t_total_start = time.perf_counter()
-    for _ in range(iterations):
-        t0 = time.perf_counter_ns()
-        sb = rvisor.Sandbox()
-        t1 = time.perf_counter_ns()
-        sb.terminate()
-        t2 = time.perf_counter_ns()
-        create_lats.append((t1 - t0) / 1e6)
-        terminate_lats.append((t2 - t1) / 1e6)
-        cycle_lats.append((t2 - t0) / 1e6)
-    total_elapsed = time.perf_counter() - t_total_start
+        create_lats: list[float] = []
+        terminate_lats: list[float] = []
+        cycle_lats: list[float] = []
 
-    create_lats.sort()
-    terminate_lats.sort()
-    cycle_lats.sort()
+        # Warm up connection pool and server.
+        for _ in range(min(5, max(1, iterations // 5))):
+            sb = rvisor.Sandbox()
+            sb.terminate()
 
-    scoreboard: dict[str, Any] = {
-        "api_url": os.environ.get("RVISOR_API_URL", ""),
-        "iterations": iterations,
-        "total_elapsed_s": round(total_elapsed, 4),
-        "cycles_per_sec": round(iterations / total_elapsed, 2) if total_elapsed > 0 else 0.0,
-        "create_ms": {
-            "mean": round(statistics.fmean(create_lats), 3),
-            "p50": round(_percentile(create_lats, 50), 3),
-            "p95": round(_percentile(create_lats, 95), 3),
-            "p99": round(_percentile(create_lats, 99), 3),
-        },
-        "terminate_ms": {
-            "mean": round(statistics.fmean(terminate_lats), 3),
-            "p50": round(_percentile(terminate_lats, 50), 3),
-            "p95": round(_percentile(terminate_lats, 95), 3),
-            "p99": round(_percentile(terminate_lats, 99), 3),
-        },
-        "cycle_ms": {
-            "mean": round(statistics.fmean(cycle_lats), 3),
-            "p50": round(_percentile(cycle_lats, 50), 3),
-            "p95": round(_percentile(cycle_lats, 95), 3),
-            "p99": round(_percentile(cycle_lats, 99), 3),
-        },
-        "runtime_comparison": _collect_runtime_comparison(enabled=run_runtime_bench),
-    }
+        t_total_start = time.perf_counter()
+        for _ in range(iterations):
+            t0 = time.perf_counter_ns()
+            sb = rvisor.Sandbox()
+            t1 = time.perf_counter_ns()
+            sb.terminate()
+            t2 = time.perf_counter_ns()
+            create_lats.append((t1 - t0) / 1e6)
+            terminate_lats.append((t2 - t1) / 1e6)
+            cycle_lats.append((t2 - t0) / 1e6)
+        total_elapsed = time.perf_counter() - t_total_start
 
-    detail = (
-        f"iters={iterations}, create p50={scoreboard['create_ms']['p50']:.3f}ms "
-        f"p99={scoreboard['create_ms']['p99']:.3f}ms, "
-        f"term p50={scoreboard['terminate_ms']['p50']:.3f}ms, "
-        f"throughput={scoreboard['cycles_per_sec']:.1f} cycles/s"
-    )
-    return [CaseResult("perf", "create_terminate_scoreboard", "pass", total_elapsed * 1000.0, detail)], scoreboard
+        create_lats.sort()
+        terminate_lats.sort()
+        cycle_lats.sort()
+
+        scoreboard: dict[str, Any] = {
+            "api_url": _safe_api_url(),
+            "iterations": iterations,
+            "total_elapsed_s": round(total_elapsed, 4),
+            "cycles_per_sec": round(iterations / total_elapsed, 2) if total_elapsed > 0 else 0.0,
+            "create_ms": {
+                "mean": round(statistics.fmean(create_lats), 3),
+                "p50": round(_percentile(create_lats, 50), 3),
+                "p95": round(_percentile(create_lats, 95), 3),
+                "p99": round(_percentile(create_lats, 99), 3),
+            },
+            "terminate_ms": {
+                "mean": round(statistics.fmean(terminate_lats), 3),
+                "p50": round(_percentile(terminate_lats, 50), 3),
+                "p95": round(_percentile(terminate_lats, 95), 3),
+                "p99": round(_percentile(terminate_lats, 99), 3),
+            },
+            "cycle_ms": {
+                "mean": round(statistics.fmean(cycle_lats), 3),
+                "p50": round(_percentile(cycle_lats, 50), 3),
+                "p95": round(_percentile(cycle_lats, 95), 3),
+                "p99": round(_percentile(cycle_lats, 99), 3),
+            },
+            "runtime_comparison": _collect_runtime_comparison(enabled=run_runtime_bench),
+        }
+        scoreboard_holder.append(scoreboard)
+        return (
+            f"iters={iterations}, create p50={scoreboard['create_ms']['p50']:.3f}ms "
+            f"p99={scoreboard['create_ms']['p99']:.3f}ms, "
+            f"term p50={scoreboard['terminate_ms']['p50']:.3f}ms, "
+            f"throughput={scoreboard['cycles_per_sec']:.1f} cycles/s"
+        )
+
+    res = _run_case("perf", "create_terminate_scoreboard", case_scoreboard, strict=strict)
+    return [res], (scoreboard_holder[0] if scoreboard_holder else None)
 
 
-def _measure_command_ms(argv: list[str], runs: int) -> dict[str, float]:
+def _measure_command_ms(argv: list[str], runs: int, *, timeout_s: float = 30.0) -> dict[str, float]:
     lats: list[float] = []
     for _ in range(runs):
         t0 = time.perf_counter_ns()
-        proc = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
+        proc = subprocess.run(
+            argv,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s,
+            check=False,
+        )
         t1 = time.perf_counter_ns()
         if proc.returncode != 0:
             raise RuntimeError(
@@ -385,25 +417,41 @@ def _collect_runtime_comparison(*, enabled: bool) -> dict[str, Any]:
 
     runsc_bin = shutil.which("runsc")
     if runsc_bin:
-        ver_proc = subprocess.run([runsc_bin, "--version"], capture_output=True, text=True, check=False)
+        ver_proc = subprocess.run(
+            [runsc_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
         version_line = (ver_proc.stdout.strip().splitlines() or ["unknown"])[0]
-        cmd = [runsc_bin, "--platform=systrap", "--rootless", "--network=none", "do", true_bin]
-        try:
-            metrics = _measure_command_ms(cmd, runs=5)
-            table["runsc"] = {
-                "status": "measured",
-                "version": version_line,
-                "platform": "systrap",
-                "command": cmd,
-                **metrics,
-            }
-        except Exception as exc:
-            table["runsc"] = {
-                "status": "unavailable",
-                "version": version_line,
-                "platform": "systrap",
-                "reason": str(exc),
-            }
+        # Isolate runsc state root in a fresh temporary directory (shared-machine hygiene).
+        with tempfile.TemporaryDirectory(prefix="rvisor-runsc-root-") as runsc_root:
+            cmd = [
+                runsc_bin,
+                f"--root={runsc_root}",
+                "--platform=systrap",
+                "--rootless",
+                "--ignore-cgroups",
+                "--network=none",
+                "do",
+                true_bin,
+            ]
+            try:
+                metrics = _measure_command_ms(cmd, runs=5)
+                table["runsc"] = {
+                    "status": "measured",
+                    "version": version_line,
+                    "platform": "systrap",
+                    **metrics,
+                }
+            except Exception as exc:
+                table["runsc"] = {
+                    "status": "unavailable",
+                    "version": version_line,
+                    "platform": "systrap",
+                    "reason": str(exc),
+                }
     else:
         table["runsc"] = {"status": "unavailable", "reason": "runsc not found in PATH"}
 
@@ -477,12 +525,14 @@ def main(argv: list[str] | None = None) -> int:
 
     mock_srv = None
     old_url = os.environ.get("RVISOR_API_URL")
+    old_key = os.environ.get("RVISOR_API_KEY")
     if args.self_test:
         sys.path.insert(0, os.path.join(_REPO_ROOT, "python"))
         from tests.test_sdk import _MockControlPlane
 
         mock_srv = _MockControlPlane()
         os.environ["RVISOR_API_URL"] = mock_srv.url
+        os.environ.pop("RVISOR_API_KEY", None)
         rvisor.reset_default_client()
 
     try:
@@ -500,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
             perf_res, scoreboard = run_perf_tier(
                 iterations=args.perf_iters,
                 run_runtime_bench=args.runtime_bench,
+                strict=args.strict,
             )
             all_results.extend(perf_res)
 
@@ -525,7 +576,7 @@ def main(argv: list[str] | None = None) -> int:
                 "machine": platform.machine(),
                 "cpu_count": os.cpu_count(),
                 "self_test": args.self_test,
-                "api_url": os.environ.get("RVISOR_API_URL", ""),
+                "api_url": _safe_api_url(),
             },
             "summary": {
                 "passed": passed,
@@ -569,6 +620,10 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ.pop("RVISOR_API_URL", None)
             else:
                 os.environ["RVISOR_API_URL"] = old_url
+            if old_key is None:
+                os.environ.pop("RVISOR_API_KEY", None)
+            else:
+                os.environ["RVISOR_API_KEY"] = old_key
 
 
 if __name__ == "__main__":

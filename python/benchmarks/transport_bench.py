@@ -149,7 +149,9 @@ class FastLoopbackServer:
                     buf = buffers[conn]
                     try:
                         chunk = conn.recv(65536)
-                    except (BlockingIOError, ConnectionResetError, OSError):
+                    except BlockingIOError:
+                        continue
+                    except (ConnectionResetError, OSError):
                         chunk = b""
                     if not chunk:
                         self._drop_conn(conn, buffers)
@@ -461,6 +463,33 @@ def make_threadlocal_http_client_fn(
     return call, cleanup
 
 
+def make_sdk_transport_fn(
+    host: str, port: int, *, pool_size: int = 16
+) -> tuple[Callable[[], dict[str, Any]], Callable[[], None]]:
+    src_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+    if src_path not in sys.path:
+        sys.path.insert(0, src_path)
+    from rvisor.transport import HttpTransport
+
+    transport = HttpTransport(
+        f"http://{host}:{port}",
+        timeout=5.0,
+        pool_size=pool_size,
+        keep_alive=True,
+    )
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Idempotency-Key": "0102030405060708090a0b0c0d0e0f10",
+    }
+
+    def call() -> dict[str, Any]:
+        resp = transport.request("POST", "/v1/sandboxes", body=SAMPLE_PAYLOAD, headers=headers)
+        return json.loads(resp.body)
+
+    return call, transport.close
+
+
 def run_serial(
     name: str,
     fn: Callable[[], dict[str, Any]],
@@ -577,6 +606,10 @@ def main() -> None:
                 "http.client list+Lock (TCP_NODELAY, lazy retry)",
                 lambda: make_lock_list_pool_fn(server.host, server.port, stale_check=False),
             ),
+            (
+                "rvisor.transport.HttpTransport (pooled)",
+                lambda: make_sdk_transport_fn(server.host, server.port, pool_size=16),
+            ),
         ]:
             fn, cleanup = factory()
             try:
@@ -600,6 +633,10 @@ def main() -> None:
             (
                 "http.client list+Lock (TCP_NODELAY, lazy retry)",
                 lambda: make_lock_list_pool_fn(server.host, server.port, stale_check=False, pool_size=16),
+            ),
+            (
+                "rvisor.transport.HttpTransport (pooled)",
+                lambda: make_sdk_transport_fn(server.host, server.port, pool_size=16),
             ),
             (
                 "http.client thread-local (TCP_NODELAY)",

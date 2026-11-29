@@ -6,18 +6,24 @@ Design chosen by measurement (`python/benchmarks/transport_bench.py`, recorded i
   `HTTPSConnection` only for `https://` URLs so HTTP import latency stays minimal).
 - Pools idle connections in a bounded LIFO `list` protected by a `threading.Lock`,
   with `TCP_NODELAY` enabled on connect.
-- Avoids per-request `select()`/`MSG_PEEK` overhead (note: CPython's
-  `sock.recv(1, MSG_PEEK | MSG_DONTWAIT)` on a socket with a timeout still blocks in
-  `internal_select` for the full timeout!). Instead, stale keep-alive sockets closed
-  by the server while idle are detected lazily on `RemoteDisconnected` /
-  `BadStatusLine` / `ConnectionResetError` / `BrokenPipeError` and transparently
-  reconnected once.
+- Stale keep-alive socket recovery:
+  - For idempotent requests (`GET`/`HEAD`/`PUT`/`DELETE`/`OPTIONS`, requests with
+    `Idempotency-Key`, or `idempotent=True`): zero-syscall fast path with a single
+    automatic retry on a **fresh** TCP connection if sending or reading the status
+    line fails on a reused idle socket (`RemoteDisconnected`, `CannotSendRequest`,
+    `ConnectionResetError`, `BrokenPipeError`, `ConnectionAbortedError`). Once
+    `getresponse()` succeeds, body reads are never retried.
+  - For non-idempotent requests (e.g., `POST /exec`, `POST /snapshot`): probes
+    `select.select([sock], [], [], 0)` before acquiring a pooled socket to evict
+    already-closed sockets up front and never retries after writing the request.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import http.client
+import math
+import select
 import socket
 import threading
 import urllib.parse
@@ -27,6 +33,48 @@ from .errors import ConfigurationError, TransportError
 
 
 _MAX_POOL_SIZE = 16
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
+_ILLEGAL_CTRL = frozenset({"\r", "\n", "\x00"})
+
+
+def _validate_timeout(value: float, label: str = "timeout") -> float:
+    if isinstance(value, bool):
+        raise ConfigurationError(f"{label} must be a positive finite number")
+    try:
+        out = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(f"invalid {label}: {value!r}") from exc
+    if not math.isfinite(out) or out <= 0.0:
+        raise ConfigurationError(f"{label} must be positive and finite, got {value!r}")
+    return out
+
+
+def _has_illegal_ctrl(text: str) -> bool:
+    return any(ch in _ILLEGAL_CTRL for ch in text)
+
+
+def _validate_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    if not headers:
+        return cleaned
+    for raw_k, raw_v in headers.items():
+        key = str(raw_k)
+        val = str(raw_v)
+        if not key or _has_illegal_ctrl(key) or ":" in key or any(c.isspace() for c in key):
+            raise ConfigurationError(f"invalid HTTP header name {key!r}")
+        if _has_illegal_ctrl(val):
+            raise ConfigurationError(f"HTTP header {key!r} contains illegal control characters")
+        cleaned[key] = val
+    return cleaned
+
+
+def _socket_has_pending_eof(sock: socket.socket) -> bool:
+    """Return True if a pooled idle socket is readable (EOF/RST/unexpected data)."""
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable)
+    except (OSError, ValueError):
+        return True
 
 
 @dataclass(frozen=True)
@@ -56,32 +104,45 @@ class HttpTransport:
         raw = base_url.strip()
         if not raw:
             raise ConfigurationError("API URL must not be empty")
-        if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        if _has_illegal_ctrl(raw):
             raise ConfigurationError("API URL contains illegal control characters")
 
-        parsed = urllib.parse.urlsplit(raw)
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+        except ValueError as exc:
+            raise ConfigurationError(f"malformed API URL {base_url!r}: {exc}") from exc
+
         scheme = parsed.scheme.lower()
         if scheme not in ("http", "https"):
             raise ConfigurationError(
                 f"unsupported API URL scheme {parsed.scheme!r} (expected 'http' or 'https')"
             )
+        if parsed.username is not None or parsed.password is not None:
+            raise ConfigurationError("API URL must not contain embedded userinfo/credentials")
+        if parsed.query or parsed.fragment:
+            raise ConfigurationError("API URL must not contain query parameters or fragments")
         if not parsed.hostname:
             raise ConfigurationError(f"API URL missing host: {base_url!r}")
         try:
-            port = parsed.port or (443 if scheme == "https" else 80)
+            explicit_port = parsed.port
         except ValueError as exc:
             raise ConfigurationError(f"invalid port in API URL {base_url!r}: {exc}") from exc
+        if explicit_port is not None:
+            if explicit_port < 1 or explicit_port > 65535:
+                raise ConfigurationError(f"API URL port out of range: {explicit_port}")
+            port = explicit_port
+        else:
+            port = 443 if scheme == "https" else 80
 
-        if timeout <= 0:
-            raise ConfigurationError("timeout must be positive")
-        if pool_size < 1:
+        validated_timeout = _validate_timeout(timeout, "timeout")
+        if isinstance(pool_size, bool) or int(pool_size) < 1:
             raise ConfigurationError("pool_size must be at least 1")
 
         self._scheme = scheme
         self._host = parsed.hostname
         self._port = port
         self._base_path = parsed.path.rstrip("/")
-        self._timeout = float(timeout)
+        self._timeout = validated_timeout
         self._pool_size = int(pool_size)
         self._keep_alive = bool(keep_alive)
         self.base_url = f"{scheme}://{parsed.netloc}{self._base_path}"
@@ -92,25 +153,32 @@ class HttpTransport:
         self._ssl_context: object | None = None
 
     def _get_ssl_context(self) -> object:
-        if self._ssl_context is None:
-            import ssl  # Lazy import: keeps cold import time low for HTTP/local stack.
+        with self._lock:
+            if self._ssl_context is None:
+                import ssl  # Lazy import: keeps cold import time low for HTTP/local stack.
 
-            self._ssl_context = ssl.create_default_context()
-        return self._ssl_context
+                self._ssl_context = ssl.create_default_context()
+            return self._ssl_context
 
-    def _open_connection(self) -> http.client.HTTPConnection:
+    def _ensure_open(self) -> None:
+        with self._lock:
+            if self._closed:
+                raise TransportError("HTTP transport is closed")
+
+    def _open_connection(self, timeout: float) -> http.client.HTTPConnection:
+        self._ensure_open()
         if self._scheme == "https":
             conn: http.client.HTTPConnection = http.client.HTTPSConnection(
                 self._host,
                 self._port,
-                timeout=self._timeout,
+                timeout=timeout,
                 context=self._get_ssl_context(),  # type: ignore[arg-type]
             )
         else:
             conn = http.client.HTTPConnection(
                 self._host,
                 self._port,
-                timeout=self._timeout,
+                timeout=timeout,
             )
         conn.connect()
         if conn.sock is not None:
@@ -120,17 +188,30 @@ class HttpTransport:
                 pass
         return conn
 
-    def _acquire(self) -> tuple[http.client.HTTPConnection, bool]:
-        if self._keep_alive:
+    def _acquire(
+        self,
+        *,
+        timeout: float,
+        probe_stale: bool,
+        force_fresh: bool = False,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        if force_fresh or not self._keep_alive:
+            return self._open_connection(timeout), False
+
+        while True:
             with self._lock:
                 if self._closed:
                     raise TransportError("HTTP transport is closed")
-                while self._pool:
-                    conn = self._pool.pop()
-                    if conn.sock is not None:
-                        return conn, True
-                    conn.close()
-        return self._open_connection(), False
+                conn = self._pool.pop() if self._pool else None
+            if conn is None:
+                return self._open_connection(timeout), False
+            if conn.sock is None:
+                conn.close()
+                continue
+            if probe_stale and _socket_has_pending_eof(conn.sock):
+                conn.close()
+                continue
+            return conn, True
 
     def _release(self, conn: http.client.HTTPConnection) -> None:
         if not self._keep_alive or conn.sock is None:
@@ -146,6 +227,8 @@ class HttpTransport:
             conn.close()
 
     def _build_target(self, path: str) -> str:
+        if _has_illegal_ctrl(path):
+            raise ConfigurationError("HTTP request path contains illegal control characters")
         if not path.startswith("/"):
             path = "/" + path
         return f"{self._base_path}{path}"
@@ -158,30 +241,80 @@ class HttpTransport:
         body: bytes | None = None,
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        idempotent: bool | None = None,
     ) -> RawHttpResponse:
-        """Perform an HTTP/1.1 request, transparently recovering from stale pooled sockets."""
-        target = self._build_target(path)
-        req_headers = {
-            "Connection": "keep-alive" if self._keep_alive else "close",
-            "User-Agent": "rvisor-python-sdk/0.1.0",
-        }
-        if headers:
-            req_headers.update(headers)
+        """Perform an HTTP/1.1 request with safe pooled-socket recovery."""
+        method_up = method.strip().upper()
+        if not method_up or _has_illegal_ctrl(method_up) or any(c.isspace() for c in method_up):
+            raise ConfigurationError(f"invalid HTTP method {method!r}")
 
-        req_timeout = self._timeout if timeout is None else float(timeout)
+        target = self._build_target(path)
+        req_timeout = self._timeout if timeout is None else _validate_timeout(timeout, "timeout")
+        caller_headers = _validate_headers(headers)
+
+        # Merge caller headers case-insensitively so defaults never duplicate caller keys.
+        lower_caller_keys = {k.lower() for k in caller_headers}
+        req_headers: dict[str, str] = {}
+        if "connection" not in lower_caller_keys:
+            req_headers["Connection"] = "keep-alive" if self._keep_alive else "close"
+        if "user-agent" not in lower_caller_keys:
+            req_headers["User-Agent"] = "rvisor-python-sdk/0.1.0"
+        req_headers.update(caller_headers)
+
+        can_retry = (
+            idempotent
+            if idempotent is not None
+            else (
+                method_up in _IDEMPOTENT_METHODS
+                or "idempotency-key" in lower_caller_keys
+            )
+        )
+        max_attempts = 2 if can_retry else 1
         last_exc: Exception | None = None
 
-        for attempt in range(2):
+        for attempt in range(max_attempts):
             try:
-                conn, reused = self._acquire()
+                conn, reused = self._acquire(
+                    timeout=req_timeout,
+                    probe_stale=not can_retry,
+                    force_fresh=(attempt > 0),
+                )
+            except TransportError:
+                raise
             except (OSError, http.client.HTTPException) as exc:
                 raise TransportError(f"failed to connect to {self.base_url}: {exc}") from exc
 
+            # Phase 1: send request & read response headers (retryable only on reused socket + idempotent).
             try:
-                if conn.sock is not None and req_timeout != self._timeout:
+                if conn.sock is not None:
                     conn.sock.settimeout(req_timeout)
-                conn.request(method, target, body=body, headers=req_headers)
+                conn.request(method_up, target, body=body, headers=req_headers)
                 resp = conn.getresponse()
+            except (
+                http.client.RemoteDisconnected,
+                http.client.CannotSendRequest,
+                ConnectionResetError,
+                BrokenPipeError,
+                ConnectionAbortedError,
+            ) as exc:
+                conn.close()
+                last_exc = exc
+                if reused and can_retry and attempt == 0:
+                    continue
+                raise TransportError(
+                    f"HTTP {method_up} {target} failed on {self.base_url}: {exc}"
+                ) from exc
+            except (OSError, http.client.HTTPException) as exc:
+                conn.close()
+                raise TransportError(
+                    f"HTTP {method_up} {target} failed on {self.base_url}: {exc}"
+                ) from exc
+            except BaseException:
+                conn.close()
+                raise
+
+            # Phase 2: response headers received — NEVER retry after this point.
+            try:
                 raw_body = resp.read()
                 resp_headers = {k.lower(): v for k, v in resp.getheaders()}
                 status = resp.status
@@ -199,34 +332,21 @@ class HttpTransport:
                     headers=resp_headers,
                     body=raw_body,
                 )
-            except (
-                http.client.RemoteDisconnected,
-                http.client.BadStatusLine,
-                http.client.CannotSendRequest,
-                ConnectionResetError,
-                BrokenPipeError,
-                ConnectionAbortedError,
-            ) as exc:
-                conn.close()
-                last_exc = exc
-                if reused and attempt == 0:
-                    # Pooled idle socket was closed by the peer; retry once on a fresh TCP socket.
-                    continue
-                raise TransportError(
-                    f"HTTP {method} {target} failed on {self.base_url}: {exc}"
-                ) from exc
             except (OSError, http.client.HTTPException) as exc:
                 conn.close()
                 raise TransportError(
-                    f"HTTP {method} {target} failed on {self.base_url}: {exc}"
+                    f"HTTP {method_up} {target} body read failed on {self.base_url}: {exc}"
                 ) from exc
+            except BaseException:
+                conn.close()
+                raise
 
         raise TransportError(
-            f"HTTP {method} {target} failed on {self.base_url}: {last_exc}"
+            f"HTTP {method_up} {target} failed on {self.base_url}: {last_exc}"
         )
 
     def close(self) -> None:
-        """Close all idle pooled sockets."""
+        """Close all idle pooled sockets and prevent further requests."""
         with self._lock:
             self._closed = True
             conns = list(self._pool)

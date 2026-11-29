@@ -26,6 +26,7 @@ from .types import (
     SandboxInfo,
     Snapshot,
     SnapshotMode,
+    TerminateOutcome,
     TerminateResponse,
     WorkerInfo,
     parse_kv_lines,
@@ -149,6 +150,7 @@ class Client:
         json_body: Mapping[str, Any] | None = None,
         extra_headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        idempotent: bool | None = None,
     ) -> RawHttpResponse:
         body_bytes: bytes | None = None
         if json_body is not None:
@@ -162,6 +164,7 @@ class Client:
                 extra=extra_headers,
             ),
             timeout=timeout,
+            idempotent=idempotent,
         )
         if not (200 <= resp.status < 300):
             self._raise_api_error(resp)
@@ -173,7 +176,10 @@ class Client:
 
     @staticmethod
     def _try_parse_json(resp: RawHttpResponse) -> Any | None:
-        text = resp.body.decode("utf-8", errors="strict").strip()
+        try:
+            text = resp.body.decode("utf-8", errors="strict").strip()
+        except UnicodeDecodeError as exc:
+            raise TransportError(f"non-UTF-8 bytes in HTTP {resp.status} response: {exc}") from exc
         if not text:
             return None
         content_type = (resp.header("content-type") or "").lower()
@@ -199,6 +205,8 @@ class Client:
                         code = payload["code"]
                     if isinstance(payload.get("message"), str):
                         message = payload["message"]
+                    elif isinstance(payload.get("detail"), str):
+                        message = payload["detail"]
                     elif code:
                         message = code
             except json.JSONDecodeError:
@@ -221,6 +229,10 @@ class Client:
         if isinstance(parsed, dict) and "status" in parsed:
             return HealthStatus(status=str(parsed["status"]))
         text = self._decode_text(resp).strip()
+        if "=" in text:
+            kv = parse_kv_lines(text)
+            if "status" in kv:
+                return HealthStatus(status=kv["status"])
         return HealthStatus(status=text or "ok")
 
     def create_sandbox(
@@ -283,6 +295,7 @@ class Client:
             path,
             json_body=payload,
             extra_headers={"Idempotency-Key": req_id},
+            idempotent=True,
         )
         return self._parse_sandbox_response(resp)
 
@@ -296,6 +309,8 @@ class Client:
         """List sandboxes via `GET /v1/sandboxes`."""
         resp = self._request("GET", "/v1/sandboxes")
         parsed = self._try_parse_json(resp)
+        if parsed is None:
+            return []
         if isinstance(parsed, list):
             items = parsed
         elif isinstance(parsed, dict) and isinstance(parsed.get("sandboxes"), list):
@@ -308,6 +323,8 @@ class Client:
         """List workers via `GET /v1/workers`."""
         resp = self._request("GET", "/v1/workers")
         parsed = self._try_parse_json(resp)
+        if parsed is None:
+            return []
         if isinstance(parsed, list):
             items = parsed
         elif isinstance(parsed, dict) and isinstance(parsed.get("workers"), list):
@@ -327,11 +344,19 @@ class Client:
         body: dict[str, Any] | None = None
         if grace_ms is not None:
             body = {"grace_ms": int(grace_ms)}
-        resp = self._request("POST", f"/v1/sandboxes/{jid}/terminate", json_body=body)
+        resp = self._request(
+            "POST",
+            f"/v1/sandboxes/{jid}/terminate",
+            json_body=body,
+            idempotent=True,
+        )
         parsed = self._try_parse_json(resp)
         if isinstance(parsed, dict):
-            return TerminateResponse.from_dict(parsed)
-        return TerminateResponse.from_kv_text(self._decode_text(resp))
+            return TerminateResponse.from_dict(parsed, fallback_job_id=jid)
+        text = self._decode_text(resp).strip()
+        if not text:
+            return TerminateResponse(job_id=jid, status=TerminateOutcome.DELIVERED)
+        return TerminateResponse.from_kv_text(text, fallback_job_id=jid)
 
     def wait_for_exit(
         self,
@@ -342,17 +367,23 @@ class Client:
     ) -> SandboxInfo:
         """Poll `GET /v1/sandboxes/<id>` until the sandbox reports an exit."""
         jid = validate_job_id(job_id)
+        if timeout is not None and timeout < 0:
+            raise ValueError(f"timeout must be non-negative, got {timeout!r}")
         deadline = None if timeout is None else (time.monotonic() + float(timeout))
         sleep_s = max(0.005, float(poll_interval))
         while True:
             info = self.get_sandbox(jid)
             if info.is_exited:
                 return info
-            if deadline is not None and time.monotonic() >= deadline:
-                raise RvisorTimeoutError(
-                    f"timed out after {timeout}s waiting for sandbox {jid} to exit (state={info.state})"
-                )
-            time.sleep(sleep_s)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise RvisorTimeoutError(
+                        f"timed out after {timeout}s waiting for sandbox {jid} to exit (state={info.state})"
+                    )
+                time.sleep(min(sleep_s, remaining))
+            else:
+                time.sleep(sleep_s)
 
     def exec_sandbox(
         self,
@@ -366,9 +397,13 @@ class Client:
     ) -> ExecResult:
         """Run a command inside a sandbox via `POST /v1/sandboxes/<id>/exec` (M2+)."""
         jid = validate_job_id(job_id)
+        if isinstance(cmd, (str, bytes)):
+            raise TypeError("exec cmd must be a sequence of argv strings, not a bare string/bytes")
         cmd_list = [str(part) for part in cmd]
         if not cmd_list:
             raise ValueError("exec cmd must not be empty")
+        if timeout_ms is not None and (isinstance(timeout_ms, bool) or int(timeout_ms) <= 0):
+            raise ValueError(f"timeout_ms must be positive, got {timeout_ms!r}")
         payload: dict[str, Any] = {
             "cmd": cmd_list,
             "env": {str(k): str(v) for k, v in (env or {}).items()},
@@ -376,12 +411,13 @@ class Client:
             "timeout_ms": int(timeout_ms) if timeout_ms is not None else None,
             "snapshot": bool(snapshot),
         }
-        req_timeout = (timeout_ms / 1000.0 + 5.0) if timeout_ms is not None else None
+        req_timeout = (int(timeout_ms) / 1000.0 + 5.0) if timeout_ms is not None else None
         resp = self._request(
             "POST",
             f"/v1/sandboxes/{jid}/exec",
             json_body=payload,
             timeout=req_timeout,
+            idempotent=False,
         )
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
@@ -401,6 +437,7 @@ class Client:
             "POST",
             f"/v1/sandboxes/{jid}/snapshot",
             json_body={"mode": mode_enum.value},
+            idempotent=False,
         )
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
@@ -431,6 +468,7 @@ class Client:
             f"/v1/sandboxes/{jid}/fork",
             json_body=payload,
             extra_headers={"Idempotency-Key": req_id},
+            idempotent=True,
         )
         return self._parse_sandbox_response(resp)
 
