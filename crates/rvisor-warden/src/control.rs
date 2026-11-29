@@ -1,29 +1,38 @@
 //! Control-socket supervision mode for `rvisor-warden`.
 //!
 //! Binds `--control-socket <path>` BEFORE loading blobs or booting any guest,
-//! handles `WardenControlMessage` lifecycle transitions (`StartColdBoot`, `Ready`,
-//! `Terminate`, `QueryStatus`, `Status`, `RenewLease`, `Exited`, `Error`),
+//! handles `WardenControlMessage` lifecycle transitions (`StartColdBoot`,
+//! `StartFromManifest`, `Ready`, `Snapshot`, `Terminate`, `QueryStatus`, `Status`,
+//! `RenewLease`, `Exited`, `Error`),
 //! enforces monotonic `Terminate { grace_ms }` and `LeaseFence` deadlines,
 //! atomically writes `--exit-journal <path>`, and guarantees leak-free teardown.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_blob::LocalDirStore;
+use rvisor_blob::{BlobStore, LocalDirStore};
 use rvisor_kernel_abi::signal::SIGKILL;
 use rvisor_kernel_sys::TaskExit;
-use rvisor_protocol::{ExitReason, ExitRecord, RECORD_VERSION, WardenStartColdBoot};
-use rvisor_warden_control::{
-    ControlCommand, ControlError, ExitJournal, WardenControlServer, WardenTerminate,
+use rvisor_protocol::{
+    Attempt, ExitReason, ExitRecord, HostArch, JobId, PlacementEpoch, RECORD_VERSION,
+    SnapshotParts, SpawnMode, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
+    WardenStartFromManifest, WorkerId,
 };
+use rvisor_warden_control::{
+    ControlCommand, ControlError, ControlHandle, ExitJournal, LeaseFence, WardenControlServer,
+    WardenTerminate,
+};
+use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions, SnapshotError, SnapshotManifest};
 
 use crate::cli::ControlSocketArgs;
 use crate::error::{WardenError, warden_error_codes};
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
-    RunningSandbox, SandboxCompletion, ensure_host_initialized, monotonic_nanos, now_unix_ms,
+    LiveSnapshotter, RunningSandbox, SandboxCompletion, ensure_host_initialized, monotonic_nanos,
+    now_unix_ms,
 };
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
@@ -42,6 +51,15 @@ const EXITED_FLUSH_POLL: Duration = Duration::from_millis(5);
 /// Maximum byte length for `WardenControlMessage::Error` text so wire encoding
 /// (`u16::MAX` limit) can never fail and wedge `WardenControlServer` in `Starting`.
 const MAX_WIRE_ERROR_BYTES: usize = 4_096;
+
+/// Warden build number written into captured manifests and checked on restore.
+const SNAPSHOT_BUILD: u32 = 1;
+
+const HOST_ARCH: HostArch = if cfg!(target_arch = "aarch64") {
+    HostArch::Arm64
+} else {
+    HostArch::X86_64
+};
 
 /// Summary returned by [`run_control_socket_with_launcher`] for testing and inspection.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -111,8 +129,8 @@ where
 
     let host_signals = HostStopSignals::install();
 
-    // Phase 1: Wait in `Idle` until a valid `StartColdBoot` boots a sandbox,
-    // or a `Terminate` / host stop signal ends the idle warden cleanly.
+    // Phase 1: Wait in `Idle` until a valid `StartColdBoot` or `StartFromManifest`
+    // starts a sandbox, or a `Terminate` / host stop signal ends the idle warden cleanly.
     let (start_req, mut sandbox) = loop {
         if host_signals.is_triggered() {
             cleanup.shutdown_and_join();
@@ -126,9 +144,18 @@ where
             Ok(None) => continue,
             Ok(Some(ControlCommand::StartColdBoot(req))) => {
                 match start_sandbox_from_blob_dir(&args.blob_dir, &req, &mut launcher) {
-                    Ok(sandbox) => break (req, sandbox),
+                    Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: cold boot failed: {err}");
+                        notify_start_failed_bounded(&server, err.error_code(), &err.to_string());
+                    }
+                }
+            }
+            Ok(Some(ControlCommand::StartFromManifest(req))) => {
+                match start_sandbox_from_manifest(&args.blob_dir, &req, server.lease_fence()) {
+                    Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
+                    Err(err) => {
+                        eprintln!("rvisor-warden: start from manifest failed: {err}");
                         notify_start_failed_bounded(&server, err.error_code(), &err.to_string());
                     }
                 }
@@ -233,6 +260,14 @@ where
     // guest completion, incoming control commands, `Terminate` grace deadlines,
     // dynamic `LeaseFence` monitoring, and host termination signals.
     let mut term_state = TerminationState::default();
+    let mut snapshots = SnapshotRunner {
+        server: server.handle(),
+        blob_dir: args.blob_dir.clone(),
+        identity: start_req,
+        snapshotter: sandbox.live_snapshotter(),
+        busy: Arc::new(AtomicBool::new(false)),
+        thread: None,
+    };
     let mut lease_expired = false;
     let mut host_signal_forwarded = false;
 
@@ -247,10 +282,9 @@ where
                     drained_done = Some(comp);
                     break;
                 }
-                MonitorEvent::Command(ControlCommand::Terminate(WardenTerminate { grace_ms })) => {
-                    term_state.apply_terminate(&sandbox, grace_ms);
+                MonitorEvent::Command(cmd) => {
+                    on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots);
                 }
-                MonitorEvent::Command(_) => {}
             }
         }
         if let Some(comp) = drained_done {
@@ -287,10 +321,9 @@ where
         let wait = compute_next_wait(&term_state, active_fence);
         match event_rx.recv_timeout(wait) {
             Ok(MonitorEvent::GuestDone(comp)) => break comp,
-            Ok(MonitorEvent::Command(ControlCommand::Terminate(WardenTerminate { grace_ms }))) => {
-                term_state.apply_terminate(&sandbox, grace_ms);
+            Ok(MonitorEvent::Command(cmd)) => {
+                on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots);
             }
-            Ok(MonitorEvent::Command(_)) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 break SandboxCompletion {
@@ -307,6 +340,7 @@ where
     // Ensure the guest runner and bridge thread have fully joined (stub processes
     // and extents were already reaped/released inside the runner before sending
     // `SandboxCompletion`).
+    snapshots.join();
     sandbox.finish_after_completion();
     if let Some(h) = cleanup.guest_bridge.take() {
         let _ = h.join();
@@ -380,6 +414,33 @@ fn truncate_wire_error(msg: &str, max_bytes: usize) -> String {
     out
 }
 
+fn start_sandbox_from_manifest(
+    blob_dir: &Path,
+    req: &WardenStartFromManifest,
+    fence: Option<LeaseFence>,
+) -> Result<RunningSandbox, WardenError> {
+    if fence.is_some_and(|f| f.is_expired()) {
+        return Err(WardenError::Internal(
+            "lease fence expired before restore".into(),
+        ));
+    }
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(blob_dir)?);
+    let manifest = SnapshotManifest::load(store.as_ref(), &req.manifest)?;
+    let invalid = |msg: &str| WardenError::Snapshot(SnapshotError::InvalidManifest(msg.into()));
+    let options = match req.mode {
+        SpawnMode::Resume if manifest.job_id == req.job_id => {
+            RestoreOptions::resume(SNAPSHOT_BUILD)
+        }
+        SpawnMode::Clone if manifest.job_id != req.job_id => {
+            RestoreOptions::clone_sandbox(SNAPSHOT_BUILD, req.job_id, None)
+        }
+        SpawnMode::Resume => return Err(invalid("resume must keep the manifest's job id")),
+        SpawnMode::Clone => return Err(invalid("clone must name a new job id")),
+    };
+    let (sandbox, _info) = RunningSandbox::restore_native(&store, &req.manifest, options)?;
+    Ok(sandbox)
+}
+
 fn start_sandbox_from_blob_dir<F>(
     blob_dir: &std::path::Path,
     req: &WardenStartColdBoot,
@@ -391,6 +452,152 @@ where
     let store = LocalDirStore::open(blob_dir)?;
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
     launcher(boot)
+}
+
+/// Identity of the started sandbox, stamped on its [`ExitRecord`].
+#[derive(Copy, Clone)]
+struct StartIdentity {
+    job_id: JobId,
+    worker_id: WorkerId,
+    attempt: Attempt,
+    epoch: PlacementEpoch,
+}
+
+impl From<&WardenStartColdBoot> for StartIdentity {
+    fn from(s: &WardenStartColdBoot) -> Self {
+        Self {
+            job_id: s.job_id,
+            worker_id: s.worker_id,
+            attempt: s.attempt,
+            epoch: s.epoch,
+        }
+    }
+}
+
+impl From<&WardenStartFromManifest> for StartIdentity {
+    fn from(s: &WardenStartFromManifest) -> Self {
+        Self {
+            job_id: s.job_id,
+            worker_id: s.worker_id,
+            attempt: s.attempt,
+            epoch: s.epoch,
+        }
+    }
+}
+
+fn on_running_command(
+    cmd: ControlCommand,
+    sandbox: &RunningSandbox,
+    term_state: &mut TerminationState,
+    snapshots: &mut SnapshotRunner,
+) {
+    match cmd {
+        ControlCommand::Terminate(WardenTerminate { grace_ms }) => {
+            term_state.apply_terminate(sandbox, grace_ms);
+        }
+        ControlCommand::Snapshot {
+            request,
+            client_id,
+            correlation_id,
+        } => snapshots.start(request, client_id, correlation_id),
+        _ => {}
+    }
+}
+
+/// Runs live snapshots one at a time, each on its own thread, so neither the
+/// control accept loop nor the supervising loop ever waits on one.
+struct SnapshotRunner {
+    server: ControlHandle,
+    blob_dir: PathBuf,
+    identity: StartIdentity,
+    snapshotter: LiveSnapshotter,
+    busy: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl SnapshotRunner {
+    fn start(&mut self, request: WardenSnapshot, client_id: u64, correlation_id: u64) {
+        let refusal = if request.epoch != self.identity.epoch {
+            Some("stale placement epoch")
+        } else if request.parts.contains(SnapshotParts::GPU) {
+            Some("GPU snapshots are not supported")
+        } else if self.busy.swap(true, Ordering::AcqRel) {
+            Some("snapshot already in progress")
+        } else {
+            None
+        };
+        if let Some(msg) = refusal {
+            let err = (warden_error_codes::SNAPSHOT_FAILED, msg.to_owned());
+            let _ = self
+                .server
+                .notify_snapshot_result(client_id, correlation_id, Err(err));
+            return;
+        }
+
+        self.join();
+        let server = self.server.clone();
+        let blob_dir = self.blob_dir.clone();
+        let snapshotter = self.snapshotter.clone();
+        let busy = Arc::clone(&self.busy);
+        let job_id = self.identity.job_id;
+        let spawned = thread::Builder::new()
+            .name("warden-snapshot".into())
+            .spawn(move || {
+                let result = take_snapshot(&blob_dir, &snapshotter, job_id, request);
+                busy.store(false, Ordering::Release);
+                let _ = server.notify_snapshot_result(client_id, correlation_id, result);
+            });
+        match spawned {
+            Ok(h) => self.thread = Some(h),
+            Err(err) => {
+                self.busy.store(false, Ordering::Release);
+                let err = (
+                    warden_error_codes::INTERNAL_ERROR,
+                    format!("failed to spawn snapshot thread: {err}"),
+                );
+                let _ = self
+                    .server
+                    .notify_snapshot_result(client_id, correlation_id, Err(err));
+            }
+        }
+    }
+
+    fn join(&mut self) {
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn take_snapshot(
+    blob_dir: &Path,
+    snapshotter: &LiveSnapshotter,
+    job_id: JobId,
+    request: WardenSnapshot,
+) -> Result<WardenSnapshotCommitted, (i32, String)> {
+    let run = || -> Result<WardenSnapshotCommitted, WardenError> {
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(blob_dir)?);
+        let mut options = CaptureOptions::durable_full(job_id, HOST_ARCH);
+        options.parts = rvisor_warden_snapshot::SnapshotParts(u32::from(request.parts.0));
+        let committed = snapshotter.snapshot_live(&store, options)?;
+        let captured_parts = u8::try_from(committed.manifest.parts.0)
+            .map(SnapshotParts)
+            .map_err(|_| WardenError::Internal("manifest records unknown parts".into()))?;
+        Ok(WardenSnapshotCommitted {
+            manifest: committed.manifest_id,
+            captured_parts,
+            bytes_written: committed
+                .stats
+                .data_bytes_written
+                .saturating_add(committed.stats.index_bytes_written),
+        })
+    };
+    run().map_err(|err| {
+        (
+            err.error_code(),
+            truncate_wire_error(&err.to_string(), MAX_WIRE_ERROR_BYTES),
+        )
+    })
 }
 
 enum MonitorEvent {
@@ -476,7 +683,7 @@ fn compute_next_wait(
 }
 
 fn build_exit_record(
-    start: &WardenStartColdBoot,
+    start: &StartIdentity,
     completion: &SandboxCompletion,
     forced_kill: bool,
     lease_expired: bool,

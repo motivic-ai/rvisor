@@ -72,11 +72,6 @@ jobs:
       - name: Run repository checks (policies, fmt, check, clippy)
         run: cargo xtask check
 
-      - name: Run default workspace tests (main stays green)
-        if: steps.plan.outputs.tests != 'none'
-        timeout-minutes: 10
-        run: cargo test ${{ steps.plan.outputs.tests }}
-
       - name: Build musl-static arm64 and x86_64 gate fixtures
         if: steps.plan.outputs.warden != 'false'
         run: cargo xtask fixtures --arch all
@@ -91,6 +86,11 @@ jobs:
           esac
           out=$(timeout 30 "target/fixtures/$dir/busybox" sh -c 'sleep 1; echo ok')
           test "$out" = ok
+
+      - name: Run default workspace tests (main stays green)
+        if: steps.plan.outputs.tests != 'none'
+        timeout-minutes: 10
+        run: cargo test ${{ steps.plan.outputs.tests }}
 
       - name: Run join scoreboard
         if: steps.plan.outputs.stack != 'false'
