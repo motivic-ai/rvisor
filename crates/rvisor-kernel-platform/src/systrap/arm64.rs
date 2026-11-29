@@ -1310,11 +1310,16 @@ global_asm!(
     "str w13, [x20, #{OFF_SIG_EXIT_KIND}]",
     "b .Lst_arm64_sig_publish_exit",
 
-    // 2. SIGSEGV (11): extract `ESR_MAGIC (0x4553_5201)` from `ucontext.__reserved`.
-    //    Hardware faults (`si_code > 0 || esr != 0`) -> `EXIT_FAULT`; user-sent SIGSEGV -> `EXIT_SIGNAL`.
+    // 2. SIGSEGV (11): user-sent / non-kernel SIGSEGV (`si_code <= 0`, e.g. SI_USER / SI_TKILL)
+    //    is ALWAYS `EXIT_SIGNAL` — ignore any stale `thread.fault_code` ESR record left behind
+    //    by Linux arm64 `setup_sigframe` from an earlier trap.
+    //    Hardware faults (`si_code > 0`, e.g. SEGV_MAPERR / SEGV_ACCERR) extract `ESR_MAGIC`
+    //    (0x4553_5201) from `ucontext.__reserved` and report `EXIT_FAULT`.
     ".Lst_arm64_sig_not_sys:",
     "cmp w24, #11",
     "b.ne .Lst_arm64_sig_not_segv",
+    "cmp w9, #0",                           // w9 still holds si_code
+    "b.le .Lst_arm64_sig_other",
     "add x10, x22, #{UC_RESERVED}",
     "mov x11, #0",
     "movz w12, #0x5201",
@@ -1347,10 +1352,6 @@ global_asm!(
     "b .Lst_arm64_esr_loop",
     ".Lst_arm64_esr_done:",
     "str x15, [x20, #{OFF_SIG_ESR}]",
-    "cbnz x15, .Lst_arm64_sig_is_fault",
-    "cmp w9, #0",                           // w9 still holds si_code
-    "b.le .Lst_arm64_sig_other",
-    ".Lst_arm64_sig_is_fault:",
     "mov w13, #{EXIT_FAULT}",
     "str w13, [x20, #{OFF_SIG_EXIT_KIND}]",
     "b .Lst_arm64_sig_publish_exit",
@@ -2990,6 +2991,8 @@ impl StubSpawner {
 // `0x0000_7EFD_FFFF_FDFC` or `0x1234_5678_FFFF_FDFC`) are recovered losslessly
 // before Linux arm64 `do_signal()` can clobber them to `-EINTR`.
 
+type NotifEntryMap = HashMap<i32, (Arc<OwnedFd>, Weak<StubProcess>)>;
+
 struct NotifWatcherShared {
     epfd: OwnedFd,
     shutdown_efd: OwnedFd,
@@ -2997,7 +3000,7 @@ struct NotifWatcherShared {
     /// Map from raw `notif_fd` -> `(Arc<OwnedFd>, Weak<StubProcess>)`.
     /// Holding `Arc<OwnedFd>` during `ioctl` prevents fd closure/reuse races;
     /// `epoll_ctl(EPOLL_CTL_DEL)` always runs before the last `Arc<OwnedFd>` drops.
-    entries: Mutex<HashMap<i32, (Arc<OwnedFd>, Weak<StubProcess>)>>,
+    entries: Mutex<NotifEntryMap>,
 }
 
 impl NotifWatcherShared {
@@ -4940,6 +4943,40 @@ mod tests {
         assert_eq!(
             decode_stub_dead_error(i64::MIN),
             PlatformError::Backend(Errno::EIO.raw())
+        );
+    }
+
+    #[test]
+    fn sealed_code_memfd_rejects_mprotect_prot_write_with_eacces() {
+        let fd = stub_code_memfd().expect("stub_code_memfd");
+        // SAFETY: Fresh `MAP_SHARED | PROT_READ | PROT_EXEC` mapping of sealed `code_memfd`.
+        let addr = unsafe {
+            sys::mmap(
+                0,
+                STUB_CODE_SIZE as usize,
+                (PROT_READ | PROT_EXEC) as usize,
+                MAP_SHARED as usize,
+                fd.as_raw_fd(),
+                0,
+            )
+        }
+        .expect("mmap sealed code_memfd RX");
+
+        // `F_SEAL_WRITE` clears `VM_MAYWRITE`, so `mprotect(..., PROT_WRITE)` MUST fail `EACCES`.
+        // SAFETY: `addr` is our private test mapping of length `STUB_CODE_SIZE`.
+        let prot_res = unsafe {
+            sys::mprotect(
+                addr,
+                STUB_CODE_SIZE as usize,
+                (PROT_READ | PROT_WRITE | PROT_EXEC) as usize,
+            )
+        };
+        // SAFETY: Unmap our test mapping regardless of assertion outcome.
+        let _ = unsafe { sys::munmap(addr, STUB_CODE_SIZE as usize) };
+        assert_eq!(
+            prot_res,
+            Err(Errno::EACCES.raw()),
+            "sealed code_memfd must reject mprotect(PROT_WRITE) with EACCES"
         );
     }
 
