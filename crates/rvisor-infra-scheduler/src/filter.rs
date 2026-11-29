@@ -193,10 +193,7 @@ pub const fn compute_placement_score(
         BuiltinPolicy::Spread => (clamped_rem, 65_535 - clamped_active),
     };
 
-    let spot_pref = match tier {
-        JobTier::Spot if reclaimable => 1u64,
-        _ => 0u64,
-    };
+    let spot_pref = (tier.is_reclaimable() && reclaimable) as u64;
     let tie = deterministic_tie_breaker(seed, req_idx, worker_id);
 
     let packed = ((affinity as u64) << 56)
@@ -379,6 +376,7 @@ mod tests {
             policy_id: 0,
             affinity_hint: AffinityHint::default(),
             job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
         }
     }
 
@@ -525,15 +523,70 @@ mod tests {
     }
 
     #[test]
-    fn builtin_filter_refuses_image_build_job_kind() {
+    fn builtin_filter_refuses_image_build_function_and_workflow_job_kinds() {
         let now = Instant::now();
         let probe = base_probe(HostArch::X86_64, false);
-        let mut req = base_request(JobTier::OnDemand, 500, 256);
-        req.kind = JobKind::ImageBuild;
+        for kind in [JobKind::ImageBuild, JobKind::Function, JobKind::Workflow] {
+            let mut req = base_request(JobTier::OnDemand, 500, 256);
+            req.kind = kind;
 
-        let candidate = PlacementCandidate {
-            worker_id: 1,
-            probe: &probe,
+            let candidate = PlacementCandidate {
+                worker_id: 1,
+                probe: &probe,
+                connected: true,
+                draining: false,
+                lease_expires_at: now + Duration::from_secs(30),
+                free_cpu_millis: 4000,
+                free_memory_mib: 8192,
+                active_jobs: 0,
+            };
+            assert_eq!(
+                filter_candidate(&candidate, &req, &HashSet::new(), now),
+                Err(FilterReject::UnsupportedJobKind)
+            );
+            assert_eq!(
+                select_worker(vec![candidate], &req, &HashSet::new(), now),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn batch_tier_scores_reclaimable_workers_like_spot() {
+        let score = |tier, reclaimable| {
+            compute_placement_score(
+                BuiltinPolicy::Pack,
+                AffinityTier::None,
+                tier,
+                reclaimable,
+                2000,
+                4000,
+                4096,
+                8192,
+                1,
+                500,
+                256,
+                7,
+                0xCAFE,
+                0,
+            )
+        };
+        assert_eq!(score(JobTier::Batch, true), score(JobTier::Spot, true));
+        assert_eq!(score(JobTier::Batch, false), score(JobTier::Spot, false));
+        assert!(score(JobTier::Batch, true) > score(JobTier::Batch, false));
+        assert_eq!(
+            score(JobTier::OnDemand, true),
+            score(JobTier::OnDemand, false)
+        );
+    }
+
+    #[test]
+    fn batch_tier_is_placed_like_spot_on_reclaimable_workers() {
+        let now = Instant::now();
+        let reclaimable = base_probe(HostArch::X86_64, true);
+        let candidate = |probe| PlacementCandidate {
+            worker_id: 7,
+            probe,
             connected: true,
             draining: false,
             lease_expires_at: now + Duration::from_secs(30),
@@ -541,13 +594,16 @@ mod tests {
             free_memory_mib: 8192,
             active_jobs: 0,
         };
+        let mut batch = base_request(JobTier::Batch, 500, 256);
+        batch.batch_start_deadline_unix_ms = 1_800_000_000_000;
         assert_eq!(
-            filter_candidate(&candidate, &req, &HashSet::new(), now),
-            Err(FilterReject::UnsupportedJobKind)
+            filter_candidate(&candidate(&reclaimable), &batch, &HashSet::new(), now),
+            Ok(())
         );
+        let on_demand = base_request(JobTier::OnDemand, 500, 256);
         assert_eq!(
-            select_worker(vec![candidate], &req, &HashSet::new(), now),
-            None
+            filter_candidate(&candidate(&reclaimable), &on_demand, &HashSet::new(), now),
+            Err(FilterReject::OnDemandTierExcludesReclaimable)
         );
     }
 }

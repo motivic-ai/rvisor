@@ -191,6 +191,7 @@ fn make_create(req_id: RequestId, tier: JobTier, deadline_unix_ms: u64) -> JobCr
         policy_id: 1,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
     }
 }
 
@@ -949,6 +950,7 @@ fn manifest_resume_drain_and_terminate_forwarding() {
         policy_id: 1,
         affinity_hint: AffinityHint::default(),
         job_id,
+        batch_start_deadline_unix_ms: 0,
     };
     shared_log
         .append_create(None, resume_req, now)
@@ -1398,6 +1400,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
             policy_id: 1,
             affinity_hint: AffinityHint::default(),
             job_id,
+            batch_start_deadline_unix_ms: 0,
         };
         shared_log
             .append_create(None, resume, now)
@@ -1863,4 +1866,66 @@ fn refuses_image_build_job_kind_by_name_without_spawning_or_blocking_sandboxes()
         replay_sched.refused_job_reason(replay_build_job),
         Some(RefusalKind::UnsupportedJobKind(JobKind::ImageBuild))
     );
+}
+
+#[test]
+fn refuses_function_and_workflow_job_kinds_by_name_without_spawning_or_blocking_sandboxes() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+    let (mut w_stream, _w_join) = join_worker(
+        sched.local_addr(),
+        "compute-guard-worker-1",
+        default_probe(HostArch::X86_64, false),
+    );
+    wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+    let now = now_unix_ms();
+
+    let mut refused = Vec::new();
+    for (i, kind) in [JobKind::Function, JobKind::Workflow]
+        .into_iter()
+        .enumerate()
+    {
+        let mut req = make_create([0xE1 + i as u8; 16], JobTier::OnDemand, now + 60_000);
+        req.kind = kind;
+        let job = shared_log
+            .append_create(None, req, now)
+            .expect("append compute create")
+            .job_id;
+        refused.push((kind, job, req));
+    }
+    let sandbox_job = shared_log
+        .append_create(
+            None,
+            make_create([0xE9; 16], JobTier::OnDemand, now + 60_000),
+            now,
+        )
+        .expect("append Sandbox create")
+        .job_id;
+
+    match read_frame(&mut w_stream) {
+        WorkerMessage::SpawnBatch(batch) => {
+            assert_eq!(batch.items.len(), 1);
+            assert_eq!(batch.items[0].job_id, sandbox_job);
+        }
+        other => panic!("expected SpawnBatch for sandbox_job, got {other:?}"),
+    }
+    assert!(try_read_frame(&mut w_stream, Duration::from_millis(120)).is_none());
+    assert_eq!(sched.unsupported_kind_refusals(), 2);
+    for (kind, job, req) in refused {
+        assert!(shared_log.placement(job).is_none());
+        let refusal = sched.refused_job_reason(job).expect("refused by name");
+        assert_eq!(refusal, RefusalKind::UnsupportedJobKind(kind));
+        let name = format!("JobKind::{kind:?}");
+        assert!(
+            refusal.to_string().contains(&name),
+            "{refusal} must name {name}"
+        );
+        let batch_res = sched.place_batch(&[BatchPlacementRequest::new(job, req)]);
+        assert_eq!(batch_res.decisions[0].worker_id, None);
+        assert_eq!(
+            build_spawn_item(job, &req, Attempt(1), PlacementEpoch(1)),
+            Err(UnsupportedJobKind::new(kind))
+        );
+    }
 }
