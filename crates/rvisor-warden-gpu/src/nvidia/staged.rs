@@ -863,7 +863,13 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     ),
                     _ => return self.deny_control(addr, mem, &primary, p.cmd),
                 };
-                check_layout(spec.name(), spec.struct_name(), spec.max_payload, c_name, sz)?;
+                check_layout(
+                    spec.name(),
+                    spec.struct_name(),
+                    spec.max_payload,
+                    c_name,
+                    sz,
+                )?;
                 if size != sz {
                     return Err(invalid(format!(
                         "{}: paramsSize {size} must be {sz}",

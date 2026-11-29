@@ -921,7 +921,11 @@ impl Audit<'_> {
                 None => format!("frontend escape {nr:#x} [not in ABI table]"),
             },
             Key::Control(cmd) => match abi.rm_control(*cmd) {
-                Some(s) => format!("RM_CONTROL {cmd:#010x} {} [{}]", s.name(), kind_text(s.kind)),
+                Some(s) => format!(
+                    "RM_CONTROL {cmd:#010x} {} [{}]",
+                    s.name(),
+                    kind_text(s.kind)
+                ),
                 None => format!("RM_CONTROL {cmd:#010x} [not in ABI table]"),
             },
             Key::Alloc(class) => match abi.rm_alloc(ClassId::new(*class)) {

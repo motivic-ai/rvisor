@@ -310,7 +310,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let deps = dependency_fields(spec).ok_or_else(|| {
             invalid(format!(
                 "{}: ABI table layout {:?}/{} B matches no generated struct",
-                spec.name(), spec.struct_name(), spec.max_payload
+                spec.name(),
+                spec.struct_name(),
+                spec.max_payload
             ))
         })?;
         let size = spec.max_payload as usize;
@@ -384,7 +386,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     if vram && q.size > MAX_GPU_ALLOC_BYTES {
                         return Err(invalid(format!(
                             "{}: size {} exceeds cap {MAX_GPU_ALLOC_BYTES}",
-                            spec.name(), q.size
+                            spec.name(),
+                            q.size
                         )));
                     }
                 }

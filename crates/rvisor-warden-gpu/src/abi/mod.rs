@@ -502,9 +502,13 @@ mod tests {
                 t.rm_control,
                 |s| s.cmd,
             );
-            verify_static_index_invariants(&format!("{profile:?}/uvm"), &t.uvm_idx, &versions::UVM, t.uvm, |s| {
-                s.cmd
-            });
+            verify_static_index_invariants(
+                &format!("{profile:?}/uvm"),
+                &t.uvm_idx,
+                &versions::UVM,
+                t.uvm,
+                |s| s.cmd,
+            );
         }
     }
 }

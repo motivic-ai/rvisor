@@ -97,7 +97,13 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             });
         };
         {
-            check_layout(spec.name(), spec.struct_name(), spec.max_payload, c_name, size)?;
+            check_layout(
+                spec.name(),
+                spec.struct_name(),
+                spec.max_payload,
+                c_name,
+                size,
+            )?;
             if len != size {
                 return Err(invalid(format!(
                     "{}: parameter size {len} must be {size}",
