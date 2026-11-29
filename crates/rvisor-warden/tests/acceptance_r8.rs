@@ -429,7 +429,6 @@ fn r8_cold_boot_raw_sigaction_trampoline_exits_zero() {
     run_fixture_cold_boot_and_sigterm("spinloop-raw-sigaction", None);
 }
 
-#[cfg(target_arch = "x86_64")]
 #[test]
 fn r8_cold_boot_spinloop_sigterm_on_ptrace() {
     run_fixture_cold_boot_and_sigterm("spinloop", Some("ptrace"));

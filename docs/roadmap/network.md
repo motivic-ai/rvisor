@@ -1,12 +1,12 @@
 # Network Swath Handover Roadmap
 
-Crates owned: `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all strictly `#![forbid(unsafe_code)]` across crate roots, tests, and benches). Base checked: `origin/main` at `93b58e8` + PR `#183`.
+Crates owned: `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all strictly `#![forbid(unsafe_code)]` across crate roots, tests, and benches). Base checked: `origin/main` at `9eb231a`.
 
 ---
 
 ## 1. State on `main`
 
-Every network-crate test runs permanently in default `cargo test` (`0` ignored across all 3 crates: `138 + 42 + 74 = 254` tests, plus `11` socket syscall tests merged into `rvisor-kernel-sys` via PR `#183`).
+Every network-crate test runs permanently in default `cargo test` (`0` ignored across all 3 crates: `138 + 42 + 84 = 264` tests, plus `11` socket syscall tests merged into `rvisor-kernel-sys` via PR `#183`).
 
 - **Repo & lint gate (`#![forbid(unsafe_code)]`, DAG, rustfmt, clippy):**
   - Proof: `cargo xtask check`
@@ -28,29 +28,24 @@ Every network-crate test runs permanently in default `cargo test` (`0` ignored a
 - **Issue `#101` / `#105` / `#210` — Shared Pass-Through Proxy Tier, Live `rvisor-infra-api` Client & Production `ServiceRouter` (`rvisor-infra-edge`, PRs `#131`, `#166`, `#169`, `#225`, `#228`):**
   - `ApiIngressDirectory` + `ApiReplicaWakeup` + `AsyncRemoteSignerPool` + `HttpCertFetchClient` + `AcmeHttp01Server` verified live cross-process against real spawned `rvisor-infra-api` (PR `#197`) across all 5 endpoints (`replicated_egress_and_live_api.rs`).
   - First-party per-service tenant-boundary L7 `ServiceRouter` (`src/service_router.rs`, `tokio`/`hyper 1`/`tokio-rustls` `ring`, 0 proc-macros, 0 CMake, zero tenant code): TLS 1.3 local DER + `AsyncRemoteSignerPool` remote signer, PROXY v2 + anti-spoofing XFF/`Forwarded`, constant-time bearer auth gate before pool/scale-from-zero, 4 named policies (`RoundRobin`, `LeastInFlight`, `BoundedConsistentHash`, `LeastLoadedReported`), H2/gRPC/H1.1/SSE/WebSocket `101`, non-blocking `acquire_or_hold_async`, `begin_replica_drain` + `drain_and_shutdown` (`GOAWAY`), `ServiceAutoscalerSignals`, CLI `rvisor-infra-edge service-router`.
-  - Proof: `cargo test -p rvisor-infra-edge` (`74 passed; 0 failed; 0 ignored`) and `cargo bench -p rvisor-infra-edge --bench service_router_bench` (vs same-run `HAProxy 2.8.32 nbthread 1`: warm H2 p50 `341.6 us` vs `358.2 us`; TLS 1.3 CPS `4,524.3` vs `2,454.0` conns/s/core; 1-conn 8-replica skew `1.08x / 7.01 ms p99` vs pass-through `8.00x / 21.30 ms p99`; 50 ms scale-from-zero TTFB `51.67 ms p50`).
+  - Proof: `cargo test -p rvisor-infra-edge` (`84 passed; 0 failed; 0 ignored` at `9eb231a` on x86-64 WSL2, includes the two items below) and `cargo bench -p rvisor-infra-edge --bench service_router_bench` (vs same-run `HAProxy 2.8.32 nbthread 1`: warm H2 p50 `341.6 us` vs `358.2 us`; TLS 1.3 CPS `4,524.3` vs `2,454.0` conns/s/core; 1-conn 8-replica skew `1.08x / 7.01 ms p99` vs pass-through `8.00x / 21.30 ms p99`; 50 ms scale-from-zero TTFB `51.67 ms p50`).
+
+- **Issue `#210` service URLs (`rvisor-infra-edge`, PR `#235`):** single-label generated URLs (`format_service_label`, `<= 56` + `-` + 6 hex of SHA-256), `ServiceDomainRegistry` (TXT ownership proof, dangling-record tombstone), multi-cert SNI + `:authority`/`Host` anti-fronting, `DEFAULT_SERVICE_AUTH_REQUIRED = true` (the owner decided authenticated-by-default on issue `#210`).
+  - Proof: `cargo test -p rvisor-infra-edge --test service_router_e2e` (`9 passed`).
+- **4-layer live guest TCP + 3-column benchmark (`rvisor-infra-edge`, PR `#191`):** `tests/live_guest_4layer_e2e.rs` (static musl guest -> `rvisor-kernel-sys` -> `NetSubsystem` + NAT -> `WardenShmNicPump` -> `Switch` `RVTN` v2 -> `EdgeUdpNode` -> peer), `benches/guest_tcp_3col.rs` (`native veth` | `runsc --network=sandbox` | rvisor Layers 1-4), numbers in `crates/rvisor-infra-edge/BENCHMARKS.md` section 6. In-process harness, not the `rvisor-warden` binary.
+  - Proof: `cargo test -p rvisor-infra-edge --test live_guest_4layer_e2e` (`2 passed`) and `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col`.
 
 ---
 
 ## 2. In flight
 
-No broken or uncommitted WIP exists in any network worktree; all branches below are clean and pushed to `origin`.
+Second network lead, from 2026-11-29. PRs `#191` and `#235` merged (`9eb231a`, `0a18642`). Each branch below has its own worktree beside `lead-network` and is pushed to `origin`; the PR number is filled in when its draft opens.
 
-1. **PR `#191` — branch `net-guest-tcp-3col` (`170b1c7`), worktree `rvisor-worktrees/net-guest-tcp-3col`:**
-   - **What:** Live 4-layer x86-64 musl guest TCP E2E test (`crates/rvisor-infra-edge/tests/live_guest_4layer_e2e.rs`), like-for-like 3-column benchmark (`crates/rvisor-infra-edge/benches/guest_tcp_3col.rs`: `native Linux (veth mtu 1500)` | `runsc --platform=systrap --network=sandbox (veth mtu 1500)` | `rvisor` Layer 1–4 cost attribution ladder under unmodified `TcpConfig::default()` + 4 MiB UDP buffers), and recorded 3-trial numbers at `80a056d` in `crates/rvisor-infra-edge/BENCHMARKS.md` §6. Strictly 5 files (`crates/rvisor-infra-edge/{Cargo.toml,BENCHMARKS.md,benches/guest_tcp_3col.rs,tests/live_guest_4layer_e2e.rs}` + `Cargo.lock`), zero files outside `network` swath.
-   - **Build / test status:** Passes locally (`cargo xtask check` exit `0`; `cargo test -p rvisor-infra-edge` `76 passed; 0 failed; 0 ignored` on x86-64 Linux; `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` ran 3 trials at `80a056d` with exit `0`). On CI: `Linux (arm64)` **PASS** (`6m9s`); `Linux (x86_64)` passed `rvisor-infra-edge` then hit an unrelated `rvisor-kernel-platform` test flake (`k5_vvar_clone_generation_and_odd_seqlock_torn_read_prevention`), failed-job rerun currently running.
-   - **Review status:** Non-author network lead LGTM posted on PR `#191`; **0 open review findings**.
-   - **What is left:** Wait for `Linux (x86_64)` rerun green (rerun `--failed` again if it hits another unrelated workspace flake), then `gh pr merge 191 --squash --delete-branch` and remove worktree `rvisor-worktrees/net-guest-tcp-3col`.
-
-2. **PR `#235` — branch `net-service-urls` (`0c94dfa`), worktree `rvisor-worktrees/net-service-urls`:**
-   - **What:** Issue `#210` follow-up strictly inside 4 files of `crates/rvisor-infra-edge/` (`src/service_domains.rs`, `src/service_router.rs`, `src/lib.rs`, `tests/service_router_e2e.rs`; `Cargo.toml` unchanged, 0 new deps, files 100% disjoint from PR `#191`): single-constant `DEFAULT_SERVICE_AUTH_REQUIRED = true` + fail-closed `BearerTokens(vec![])`, single-DNS-label `<= 63 B` generated URLs (`format_service_label` / `format_service_fqdn`, `<= 56` prefix + `-{6-hex SHA-256}`) under configurable `service_domain`, `ServiceDomainRegistry` (`PendingProof` TXT constant-time check -> `Verified` -> `DanglingTombstone` anti-takeover 404 on `delete_service`), and multi-cert SNI (`ServiceCertResolver`) + HTTP `:authority`/`Host` anti-domain-fronting enforcement.
-   - **Build / test status:** Passes locally (`cargo xtask check` exit `0`; `cargo test -p rvisor-infra-edge` `82 passed; 0 failed; 0 ignored`). On CI: `Linux (arm64)` **PASS**; `Linux (x86_64)` passed all 82 `rvisor-infra-edge` tests then hit unrelated `rvisor-warden` flake tracked in Issue `#227` (`live_x86_64_full_snapshot_pager_lazy_restore_and_blob_profile_warm_preload`).
-   - **Review status:** Non-author network lead LGTM posted on PR `#235`; **0 open review findings**.
-   - **What is left:** Trigger `gh run rerun 46282377153 --failed`, wait for `Linux (x86_64)` green, then `gh pr merge 235 --squash --delete-branch` and remove worktree `rvisor-worktrees/net-service-urls`.
-
-3. **Branch `lead-network` (`250c079`), worktree `rvisor-worktrees/lead-network`:**
-   - **What:** Synced with `origin/main` through PR `#183` + `#225` + `#228` (no unmerged code changes; checked out `net-roadmap-handover` in this worktree to write PR `#239`). `docs/swaths/network.md` on `main` is one pass behind (reflects Pass 2; needs a brief sync once `#191` and `#235` merge).
-   - **Other stale local branches (no worktrees, already superseded/merged on `main`):** `net-t3-t4-unix-netlink`, `net-t6-switch`, `net-t7-t10-edge`, `net-t9-tls-eval` (Pass 1 branches already squash-merged in PRs `#41`, `#42`, `#45`, `#48`; safe to delete).
+1. **`net-tx-order`** — step 2 below (TCP segment reordering between shards and `tx_queue`).
+2. **`net-tunnel-mac`** — step 4 below (per-segment `RVTN` v2 MAC cost).
+3. **`net-nic-wakeup`** — step 5 below (Layer 2 wakeup RTT, idle CPU of 100 pumps).
+4. **`net-warden-attach`** — step 3 below, smallest version: `NetSubsystem` + switch NIC in the `rvisor-warden` binary (`[network][kernel]`, issue `#249`).
+5. **`net-auth-wake-cost`** — issue `#210` ask: cost of an always-up `ServiceRouter` vs a refused replica wake, same run.
 
 ---
 
@@ -58,11 +53,7 @@ No broken or uncommitted WIP exists in any network worktree; all branches below 
 
 Ordered to get real guest workloads running and measured against `runsc` soonest, then down `design-notes/milestones.md` (M6 -> Compute Primitives -> M8 -> M11) in decreasing detail.
 
-1. **Merge PR `#191` and PR `#235`, then sync `docs/swaths/network.md`.**
-   - **Touches:** GitHub PRs `#191` (`net-guest-tcp-3col`), `#235` (`net-service-urls`), and `docs/swaths/network.md`.
-   - **Done when:** `gh pr checks 191` and `gh pr checks 235` both pass `Linux (x86_64)` and `Linux (arm64)` (rerun `--failed` if unrelated flakes hit), both squash-merged to `main`, worktrees removed, and on `main`: `cargo test -p rvisor-infra-edge` reports `84 passed; 0 failed; 0 ignored` (on x86-64 Linux).
-   - **Depends on:** Nothing (both already have non-author lead LGTM and `Linux (arm64)` green).
-   - **Size:** small.
+1. **Done.** PRs `#191` and `#235` merged; `docs/swaths/network.md` synced.
 
 2. **Fix `NetStack` concurrent shard-to-`tx_queue` frame reordering under 4+ Gbps bursts.**
    - **Goal:** Eliminate spurious guest-side fast-retransmits (`272` on L1, `118` on L2, `1,568` on L3 Trial 2 in `guest_tcp_3col`) caused when `NetStack::tcp_send` and `NetStack::process_rx_batch` release the TCP shard lock before draining their thread-local `VecTxSink` into `NetStack::tx_queue`.
@@ -78,12 +69,10 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
    - **Depends on:** Step 1 (PR `#191`), `kernel` M2 rootfs + `rvisor-warden` `NetSubsystem` wiring (Issue `#13`, `#221`), `control` worker-to-switch registration on spawn (Issue `#12`), `devex` `rvisor-bench` hookup (Issue `#192`).
    - **Size:** medium.
 
-4. **Replace pure-Rust per-1,500 B-segment HMAC-SHA256 in `RVTN` v2 with `ring::hmac` + enable GSO (`gso_enabled = true`) / `UDP_SEGMENT` (`L4` throughput hill-climb).**
-   - **Goal:** Close the `3.4×` Layer 3 -> Layer 4 bulk throughput drop (`1,357.7 -> 403.6 Mbps` in `guest_tcp_3col`) where pure-Rust SHA-256 HMAC runs per 1,500 B segment.
-   - **Touches:** `crates/rvisor-worker-switch/src/tunnel.rs`, `crates/rvisor-worker-switch/Cargo.toml` (add workspace `ring`), `crates/rvisor-infra-edge/src/router.rs`, `crates/rvisor-infra-edge/BENCHMARKS.md`.
-   - **Done when:** `cargo test -p rvisor-worker-switch -p rvisor-infra-edge` passes (preserving `canonical_rvtn_wire_format_bit_for_bit_parity`) AND `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` Layer 4 2 MiB echo goodput increases materially above `403.6 Mbps` (target `> 1,200 Mbps` with `0 / 0` retransmits) in a 3-trial run recorded in `BENCHMARKS.md`.
-   - **Depends on:** Step 1 (PR `#191`) and Step 2.
-   - **Size:** medium.
+4. **`RVTN` v2 intra-region MAC moved to `ring::hmac` (landed, branch `net-tunnel-mac`); GSO / `UDP_SEGMENT` across the tunnel still open.**
+   - **Landed:** `hmac_sha256_parts` / `verify_hmac_sha256_parts` in `rvisor-worker-switch` and `rvisor-infra-edge` call `ring::hmac`. Wire format, 32 B tag, keys and `canonical_rvtn_wire_format_bit_for_bit_parity` unchanged; no version bump. Micro-benchmark `cargo bench -p rvisor-worker-switch --bench tunnel_mac_bench`: encode + verify per 1,500 B segment 9.1-11.5 us (pure Rust) -> 1.6-1.8 us (`ring::hmac`), 3 invocations (`crates/rvisor-worker-switch/BENCHMARKS.md`). `guest_tcp_3col` Layer 4 (`SeccompTrapPlatform`) 360.5 -> 1191.3 Mbps 9-trial median, before and after runs alternated; Layer 4 now within Layer 3's spread (`crates/rvisor-infra-edge/BENCHMARKS.md` section 8).
+   - **Still open:** `> 1,200 Mbps` with `0 / 0` retransmits is not met at the median: Layer 3 itself, with no MAC, is the ceiling (spread under host load, plus the step 2 reordering retransmits). Carrying GSO super-frames across the tunnel is not done: `Switch` segments before encapsulation and the edge verifies each datagram, so one MAC per super-frame (about 25% less MAC work per 65 KB in the micro-benchmark) would need > MTU datagrams or reassembly before verification.
+   - **Depends on:** Step 2 for the retransmits.
 
 5. **Cut `+131.91 us` Layer 2 RTT (`WardenShmNicPump` `eventfd` + `Switch` handoff) and optimize in-sandbox loopback MTU.**
    - **Goal:** Reduce `+L2` latency (`61.7%` of L1->L4 added RTT in `guest_tcp_3col`: `67.91 -> 199.82 us`) via adaptive short spin-before-`eventfd` / direct batched wake in `WardenShmNicPump` + switch RX loop, and evaluate 64 KiB `lo` MTU vs 1,500 B `eth0` MTU.
@@ -164,9 +153,10 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 
 ### Open
 
-1. **Cross-worker `RVTN` v2 tunnel transport & MAC algorithm at 10–25 Gbps (HMAC-SHA256 `ring::hmac` + `UDP_SEGMENT`/`UDP_GRO` vs `io_uring` vs `AF_XDP`):**
-   - **Question:** How much of the `-954.1 Mbps` Layer 3 -> Layer 4 drop (`guest_tcp_3col`) is recovered by `ring::hmac` + GSO vs needing `UDP_SEGMENT`/`UDP_GRO` or `io_uring`?
-   - **Measurement that settles it:** Same-run 3-trial `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` (Layer 4) and 2-host real-NIC UDP tunnel benchmark (Issue `#229`) comparing pure-Rust HMAC vs `ring::hmac` vs `ring::hmac` + GSO/`UDP_SEGMENT`.
+1. **Cross-worker `RVTN` v2 tunnel transport & MAC algorithm at 10–25 Gbps (`UDP_SEGMENT`/`UDP_GRO` vs `io_uring` vs `AF_XDP`; AES-128-GCM vs `ring::hmac`):**
+   - **Settled:** the MAC part of the Layer 3 -> Layer 4 drop. `ring::hmac` shipped (step 4); Layer 4 now tracks Layer 3 on this host.
+   - **Question:** At 10–25 Gbps per worker, is `ring::hmac` (1.6-1.8 us per 1,500 B segment, 6.3-7.3 Gbps encode + verify per core here) still enough, or should intra-region traffic move to AES-128-GCM (0.44-0.53 us, and confidential)? That needs `RVTN` v3 (per-datagram nonce, 16 B tag) and a guarantee that no switch or edge repeats a nonce under the region-wide `tunnel_key`, restarts included. And how much do `UDP_SEGMENT`/`UDP_GRO` or `io_uring` add on top?
+   - **Measurement that settles it:** 2-host real-NIC UDP tunnel benchmark (Issue `#229`) comparing `ring::hmac` vs AES-128-GCM vs each with `UDP_SEGMENT`/`UDP_GRO`, plus `tunnel_mac_bench` on arm64.
 2. **`WardenShmNicPump` wakeup strategy (pure blocking `eventfd` vs adaptive short busy-poll spin before `eventfd`):**
    - **Question:** Can adaptive spin cut `+131.91 us` Layer 2 RTT (`guest_tcp_3col`) without burning idle host CPU across 100+ idle sandboxes per worker?
    - **Measurement that settles it:** Same-run `guest_tcp_3col` Layer 2 p50/p99 RTT paired with idle CPU% measurement across 100 idle sandboxes on one worker.
