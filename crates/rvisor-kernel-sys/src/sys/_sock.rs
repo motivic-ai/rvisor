@@ -1000,9 +1000,14 @@ impl SelectTimeout {
 fn read_select_timeout(ctx: &SyscallCtx<'_>, ptr: u64, unit: SelectTimeout) -> Result<u64, Errno> {
     let mut raw = [0u8; 16];
     ctx.copy_in(ptr, &mut raw)?;
-    let sec = i64::from_le_bytes(raw[..8].try_into().unwrap());
-    let frac = i64::from_le_bytes(raw[8..].try_into().unwrap());
+    let mut sec = i64::from_le_bytes(raw[..8].try_into().unwrap());
+    let mut frac = i64::from_le_bytes(raw[8..].try_into().unwrap());
     let per_sec = unit.per_sec();
+    // Linux `kern_select` folds whole seconds out of `tv_usec`; `pselect6` is strict.
+    if let SelectTimeout::Micros = unit {
+        sec = sec.saturating_add(frac / per_sec as i64);
+        frac %= per_sec as i64;
+    }
     let (Ok(sec), Ok(frac)) = (u64::try_from(sec), u64::try_from(frac)) else {
         return Err(Errno::EINVAL);
     };
@@ -1053,10 +1058,7 @@ pub(crate) fn select_impl(
             Err(err) => return fail(ctx, err),
         },
     };
-    let Ok(nfds) = i32::try_from(nfds_raw as i64) else {
-        return fail(ctx, Errno::EINVAL);
-    };
-    let Ok(nfds) = usize::try_from(nfds) else {
+    let Ok(nfds) = usize::try_from(nfds_raw as u32 as i32) else {
         return fail(ctx, Errno::EINVAL);
     };
     let nfds = nfds.min(fd_table.nofile_limit() as usize);
