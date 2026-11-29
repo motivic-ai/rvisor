@@ -48,8 +48,10 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
 ## Device cgroup confinement
 
 `DeviceCgroup::create(parent, name, rules)` makes a fresh cgroup v2 directory and attaches a
-hand-assembled `BPF_PROG_TYPE_CGROUP_DEVICE` allowlist (`BPF_F_ALLOW_MULTI`, so programs on
-ancestors such as systemd's still apply: every program must allow). Default deny; block devices
+hand-assembled `BPF_PROG_TYPE_CGROUP_DEVICE` allowlist with `BPF_F_ALLOW_MULTI`, so ancestor
+programs attached with `ALLOW_MULTI` (systemd, runc, crun) still apply and every program must
+allow. An ancestor attached with `BPF_F_ALLOW_OVERRIDE` would be replaced by ours rather than
+combined, so `create` queries every ancestor and refuses in that case. Default deny; block devices
 are always denied; a request passes a rule only if every access bit it asks for (`ACCESS_READ`,
 `ACCESS_WRITE`, `ACCESS_MKNOD`) is granted. `confine(&mut Command)` joins the child to the cgroup
 in a `pre_exec` hook (one `write(2)` of `0` to `cgroup.procs`), so nothing runs unconfined after
@@ -60,10 +62,14 @@ in a `pre_exec` hook (one `write(2)` of `0` to `cgroup.procs`), so nothing runs 
   hand out GPUs instead of running a broker unconfined.
 - The kernel checks device access at `open(2)` and `mknod(2)` only; descriptors inherited across
   `exec` are not re-checked.
-- Confinement holds only while the confined process cannot write cgroupfs (run the broker as a
-  non-root user or in a cgroup namespace with cgroupfs read-only); root could migrate out.
-- Run the tests as root without building as root (x86-64 host shown):
-  `cargo test -p rvisor-warden-gpuio --test device_cgroup --config 'target.x86_64-unknown-linux-gnu.runner="sudo -n"'`.
+- Confinement holds only if the broker runs as a non-root uid without `CAP_SYS_ADMIN`, `CAP_BPF`
+  or `CAP_NET_ADMIN` (set `Command::uid` / `gid`); a root broker can migrate out of the cgroup or
+  detach the program. Callers must refuse GPU placement when they cannot spawn it that way.
+- Rule lists that would exceed `BPF_MAXINSNS` (4096 instructions, about 800 rules) are rejected
+  with `InvalidInput` before anything is created.
+- Run the tests as root without building as root (x86-64 host shown); `RVISOR_DEVCG_REQUIRE=1`
+  turns a privilege skip into a failure:
+  `cargo test -p rvisor-warden-gpuio --lib --test device_cgroup --config 'target.x86_64-unknown-linux-gnu.runner="sudo -n env RVISOR_DEVCG_REQUIRE=1"'`.
 
 ## Commands
 

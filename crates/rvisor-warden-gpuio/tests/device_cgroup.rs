@@ -2,7 +2,8 @@
 
 //! Spawns probe children inside a confined device cgroup and checks what the kernel lets
 //! them open or `mknod`. Needs root (or a delegated writable cgroup and `CAP_SYS_ADMIN` for
-//! `bpf(2)`); without it each test prints why and returns.
+//! `bpf(2)`); without it each test prints why and returns, unless `RVISOR_DEVCG_REQUIRE=1`
+//! turns that skip into a failure.
 
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
@@ -17,6 +18,7 @@ use rvisor_warden_gpuio::{
 };
 
 const PROBE_ENV: &str = "RVISOR_DEVCG_PROBE";
+const REQUIRE_ENV: &str = "RVISOR_DEVCG_REQUIRE";
 const RW: u32 = ACCESS_READ | ACCESS_WRITE;
 const NULL: (u32, u32) = (1, 3);
 const ZERO: (u32, u32) = (1, 5);
@@ -53,11 +55,18 @@ impl Drop for Reaped {
     }
 }
 
+fn skip(why: String) {
+    if std::env::var_os(REQUIRE_ENV).is_some_and(|v| v == "1") {
+        panic!("{REQUIRE_ENV}=1 but {why}");
+    }
+    eprintln!("skipping: {why}");
+}
+
 fn confined(rules: &[DeviceRule]) -> Option<DeviceCgroup> {
     let parent = match current_cgroup_dir() {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("skipping: cannot find own cgroup v2 directory: {err}");
+            skip(format!("cannot find own cgroup v2 directory: {err}"));
             return None;
         }
     };
@@ -71,11 +80,11 @@ fn confined(rules: &[DeviceRule]) -> Option<DeviceCgroup> {
                     | io::ErrorKind::Unsupported
             ) =>
         {
-            eprintln!(
-                "skipping: device cgroup confinement needs root or cgroup delegation \
+            skip(format!(
+                "device cgroup confinement needs root or cgroup delegation \
                  (creating under {}: {err})",
                 parent.display()
-            );
+            ));
             None
         }
         Err(err) => panic!("DeviceCgroup::create failed: {err}"),
@@ -135,6 +144,15 @@ fn run_op(op: &str) -> io::Result<()> {
         }
         _ => panic!("unknown probe op `{op}`"),
     }
+}
+
+fn on_nodev_mount(path: &Path) -> bool {
+    let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: `cpath` is NUL-terminated and `st` is writable storage for `statvfs`.
+    assert_eq!(unsafe { libc::statvfs(cpath.as_ptr(), st.as_mut_ptr()) }, 0);
+    // SAFETY: `statvfs` succeeded and initialised `st`.
+    unsafe { st.assume_init() }.f_flag & libc::ST_NODEV != 0
 }
 
 #[test]
@@ -251,11 +269,19 @@ fn mknod_needs_the_mknod_bit() {
         &cg,
         &[
             mknod(&dir.0.join("null"), NULL),
-            open("rw", &dir.0.join("null").display().to_string()),
             mknod(&dir.0.join("zero"), ZERO),
         ],
     );
-    assert_eq!(got, [0, 0, libc::EPERM]);
+    assert_eq!(got, [0, libc::EPERM]);
+    if on_nodev_mount(&dir.0) {
+        eprintln!("skipping open of the new node: temp dir is mounted nodev");
+        return;
+    }
+    let got = probe(
+        &cg,
+        &[open("rw", &dir.0.join("null").display().to_string())],
+    );
+    assert_eq!(got, [0]);
 }
 
 #[test]

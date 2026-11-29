@@ -53,10 +53,20 @@ pub struct NvidiaGpu {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GpuReadError {
+    /// Name of the `/proc/driver/nvidia/gpus` entry (the PCI address).
+    pub bus_location: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NvidiaHost {
     pub driver_version: String,
     /// GPUs ordered by device minor.
     pub gpus: Vec<NvidiaGpu>,
+    /// GPUs listed under `/proc/driver/nvidia/gpus` whose `information` could not be read
+    /// (hot-unplugged, or empty when the driver could not wake the GPU); not assignable.
+    pub gpu_errors: Vec<GpuReadError>,
     pub control: DeviceNode,
     pub uvm: Option<DeviceNode>,
     pub uvm_tools: Option<DeviceNode>,
@@ -119,15 +129,21 @@ fn nvidia_host(root: &Path, majors: &BTreeMap<String, u32>) -> io::Result<Option
     }
 
     let mut gpus = Vec::new();
+    let mut gpu_errors = Vec::new();
     let gpus_dir = proc.join("gpus");
     if gpus_dir.exists() {
-        for entry in fs::read_dir(&gpus_dir)? {
-            let info = fs::read_to_string(entry?.path().join("information"))?;
-            let mut gpu = parse_gpu_information(root, &info)?;
-            let pci = root.join("sys/bus/pci/devices").join(&gpu.bus_location);
-            gpu.pci_vendor_id = read_pci_id(&pci.join("vendor"))?;
-            gpu.pci_device_id = read_pci_id(&pci.join("device"))?;
-            gpus.push(gpu);
+        let mut dirs: Vec<PathBuf> = fs::read_dir(&gpus_dir)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<Result<_, _>>()?;
+        dirs.sort();
+        for dir in dirs {
+            match read_gpu(root, &dir) {
+                Ok(gpu) => gpus.push(gpu),
+                Err(err) => gpu_errors.push(GpuReadError {
+                    bus_location: dir.file_name().unwrap_or_default().to_string_lossy().into(),
+                    error: err.to_string(),
+                }),
+            }
         }
     }
     gpus.sort_by_key(|g| g.device.minor);
@@ -142,6 +158,7 @@ fn nvidia_host(root: &Path, majors: &BTreeMap<String, u32>) -> io::Result<Option
     Ok(Some(NvidiaHost {
         driver_version,
         gpus,
+        gpu_errors,
         control: node(root, "dev/nvidiactl", NVIDIA_MAJOR, NVIDIA_CTL_MINOR),
         uvm: uvm_major.map(|m| node(root, "dev/nvidia-uvm", m, 0)),
         uvm_tools: uvm_major.map(|m| node(root, "dev/nvidia-uvm-tools", m, 1)),
@@ -161,6 +178,9 @@ impl NvidiaHost {
                 .iter()
                 .find(|g| g.device.minor == slot.host_minor)
                 .ok_or_else(|| invalid(format!("no GPU with minor {}", slot.host_minor)))?;
+            if gpu.excluded {
+                return Err(invalid(format!("GPU {} is excluded", gpu.bus_location)));
+            }
             push_unique(&mut nodes, &gpu.device);
             let Some(gi) = slot.mig_gi_id else {
                 continue;
@@ -186,6 +206,15 @@ fn push_unique(nodes: &mut Vec<DeviceNode>, node: &DeviceNode) {
     if !nodes.contains(node) {
         nodes.push(node.clone());
     }
+}
+
+fn read_gpu(root: &Path, dir: &Path) -> io::Result<NvidiaGpu> {
+    let info = fs::read_to_string(dir.join("information"))?;
+    let mut gpu = parse_gpu_information(root, &info)?;
+    let pci = root.join("sys/bus/pci/devices").join(&gpu.bus_location);
+    gpu.pci_vendor_id = read_pci_id(&pci.join("vendor"))?;
+    gpu.pci_device_id = read_pci_id(&pci.join("device"))?;
+    Ok(gpu)
 }
 
 fn collect_caps(

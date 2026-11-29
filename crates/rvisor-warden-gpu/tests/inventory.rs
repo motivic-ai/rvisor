@@ -123,6 +123,7 @@ fn parses_two_gpu_mig_host() {
     let inv = host_gpu_inventory(root).unwrap();
     let nv = inv.nvidia.expect("nvidia host");
     assert_eq!(nv.driver_version, "580.105.08");
+    assert!(nv.gpu_errors.is_empty());
     assert_eq!(nv.control, dev(root, "dev/nvidiactl", 195, 255, true));
     assert_eq!(nv.uvm, Some(dev(root, "dev/nvidia-uvm", 234, 0, true)));
     assert_eq!(
@@ -200,13 +201,35 @@ fn empty_root_has_no_gpus() {
 }
 
 #[test]
-fn malformed_information_is_an_error() {
-    let fx = Fixture::new();
-    fx.file("proc/driver/nvidia/version", VERSION).file(
-        "proc/driver/nvidia/gpus/0000:18:00.0/information",
-        "Model: \t\t X\n",
+fn unreadable_gpus_are_recorded_not_fatal() {
+    let fx = two_gpu_host();
+    let nv = "proc/driver/nvidia/gpus";
+    fx.file(&format!("{nv}/0000:5e:00.0/information"), "")
+        .file(&format!("{nv}/0000:86:00.0/information"), "Model: \t\t X\n");
+    fs::create_dir_all(fx.0.join(format!("{nv}/0000:af:00.0"))).unwrap();
+    let inv = host_gpu_inventory(&fx.0).unwrap();
+    let nv = inv.nvidia.unwrap();
+    assert_eq!(nv.gpus.len(), 2);
+    let bad: Vec<_> = nv
+        .gpu_errors
+        .iter()
+        .map(|e| e.bus_location.as_str())
+        .collect();
+    assert_eq!(bad, ["0000:5e:00.0", "0000:86:00.0", "0000:af:00.0"]);
+    assert!(inv.dxg.is_some());
+}
+
+#[test]
+fn excluded_gpu_is_not_assignable() {
+    let fx = two_gpu_host();
+    fx.file(
+        "proc/driver/nvidia/gpus/0000:3b:00.0/information",
+        &information("NVIDIA A100 80GB PCIe", UUID1, "0000:3b:00.0", 1, "Yes"),
     );
-    assert!(host_gpu_inventory(&fx.0).is_err());
+    let nv = host_gpu_inventory(&fx.0).unwrap().nvidia.unwrap();
+    assert!(nv.gpus[1].excluded);
+    let slot = GpuSlotKey::whole_gpu(1, parse_gpu_uuid(UUID1).unwrap());
+    assert!(nv.broker_nodes(&[slot]).is_err());
 }
 
 #[test]

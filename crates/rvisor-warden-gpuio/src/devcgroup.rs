@@ -7,8 +7,10 @@
 //! program on `open(2)` of a device node and on `mknod(2)`; descriptors a process already holds
 //! are not re-checked.
 //!
-//! Confinement only holds while the confined process cannot write to cgroupfs (non-root, or a
-//! cgroup namespace with a read-only cgroupfs); a root process could migrate itself out.
+//! Confinement only holds while the confined process is unprivileged: a non-root uid without
+//! `CAP_SYS_ADMIN`, `CAP_BPF` or `CAP_NET_ADMIN`. A root process can migrate itself out of the
+//! cgroup or detach the program, so callers must drop to such a uid (`Command::uid` / `gid`)
+//! and refuse to place GPUs otherwise.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -31,9 +33,14 @@ const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 
 const BPF_PROG_LOAD: libc::c_long = 5;
 const BPF_PROG_ATTACH: libc::c_long = 8;
+const BPF_PROG_QUERY: libc::c_long = 16;
 const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
 const BPF_CGROUP_DEVICE: u32 = 6;
+const BPF_F_ALLOW_OVERRIDE: u32 = 1;
 const BPF_F_ALLOW_MULTI: u32 = 2;
+/// `BPF_MAXINSNS`; also keeps every jump offset far inside `i16`.
+const MAX_INSNS: usize = 4096;
+const PROLOGUE_EPILOGUE_INSNS: usize = 9;
 const BPF_DEVCG_DEV_CHAR: i32 = 2;
 
 /// One allowed character device: `None` for `major` or `minor` matches any number.
@@ -85,7 +92,7 @@ const EXIT: u8 = 0x95;
 
 /// Assembles the allowlist program over `struct bpf_cgroup_dev_ctx { access_type, major, minor }`
 /// where `access_type = (ACCESS_* << 16) | BPF_DEVCG_DEV_*`. Returns 1 to allow, 0 to deny.
-pub(crate) fn device_filter(rules: &[DeviceRule]) -> Vec<BpfInsn> {
+pub(crate) fn device_filter(rules: &[DeviceRule]) -> io::Result<Vec<BpfInsn>> {
     let mut body = Vec::new();
     for rule in rules {
         let mut checks = Vec::new();
@@ -105,6 +112,15 @@ pub(crate) fn device_filter(rules: &[DeviceRule]) -> Vec<BpfInsn> {
         }
         body.push(insn(ALU64_MOV_K, 0, 0, 0, 1));
         body.push(insn(EXIT, 0, 0, 0, 0));
+        if body.len() + PROLOGUE_EPILOGUE_INSNS > MAX_INSNS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} device rules exceed {MAX_INSNS} BPF instructions",
+                    rules.len()
+                ),
+            ));
+        }
     }
     let mut prog = vec![
         insn(LDX_W, 2, 1, 0, 0),
@@ -118,7 +134,7 @@ pub(crate) fn device_filter(rules: &[DeviceRule]) -> Vec<BpfInsn> {
     prog.extend(body);
     prog.push(insn(ALU64_MOV_K, 0, 0, 0, 0));
     prog.push(insn(EXIT, 0, 0, 0, 0));
-    prog
+    Ok(prog)
 }
 
 #[repr(C)]
@@ -133,6 +149,16 @@ struct ProgLoadAttr {
     kern_version: u32,
     prog_flags: u32,
     prog_name: [u8; 16],
+}
+
+#[repr(C)]
+struct ProgQueryAttr {
+    target_fd: u32,
+    attach_type: u32,
+    query_flags: u32,
+    attach_flags: u32,
+    prog_ids: u64,
+    prog_cnt: u32,
 }
 
 #[repr(C)]
@@ -164,6 +190,7 @@ fn bpf<T>(cmd: libc::c_long, attr: &mut T) -> io::Result<libc::c_long> {
 fn load_program(insns: &[BpfInsn]) -> io::Result<OwnedFd> {
     let license = c"Apache-2.0";
     let mut log = Vec::new();
+    let mut first_err: Option<io::Error> = None;
     loop {
         let mut attr = ProgLoadAttr {
             prog_type: BPF_PROG_TYPE_CGROUP_DEVICE,
@@ -181,31 +208,68 @@ fn load_program(insns: &[BpfInsn]) -> io::Result<OwnedFd> {
             prog_flags: 0,
             prog_name: *b"rvisor_devcg\0\0\0\0",
         };
-        match bpf(BPF_PROG_LOAD, &mut attr) {
+        let err = match bpf(BPF_PROG_LOAD, &mut attr) {
             // SAFETY: a successful `BPF_PROG_LOAD` returns a new descriptor owned by us.
             Ok(fd) => return Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) }),
-            Err(err) if log.is_empty() && err.raw_os_error() != Some(libc::EPERM) => {
-                log = vec![0u8; 64 * 1024];
+            Err(err) => err,
+        };
+        let Some(first) = first_err else {
+            if err.raw_os_error() == Some(libc::EPERM) {
+                return Err(err);
             }
-            Err(err) if log.is_empty() => return Err(err),
-            Err(err) => {
-                let end = log.iter().position(|&b| b == 0).unwrap_or(log.len());
-                let msg = String::from_utf8_lossy(&log[..end]);
-                return Err(io::Error::new(
-                    err.kind(),
-                    format!("BPF_PROG_LOAD(cgroup device): {err}: {msg}"),
-                ));
-            }
-        }
+            first_err = Some(err);
+            log = vec![0u8; 64 * 1024];
+            continue;
+        };
+        let end = log.iter().position(|&b| b == 0).unwrap_or(log.len());
+        let truncated = if err.raw_os_error() == Some(libc::ENOSPC) {
+            " (log truncated)"
+        } else {
+            ""
+        };
+        return Err(io::Error::new(
+            first.kind(),
+            format!(
+                "BPF_PROG_LOAD(cgroup device): {first}; verifier log{truncated}: {}",
+                String::from_utf8_lossy(&log[..end])
+            ),
+        ));
     }
 }
 
-fn attach_program(cgroup: &File, prog: &OwnedFd) -> io::Result<()> {
+/// Refuses parents under an ancestor whose device program was attached with
+/// `BPF_F_ALLOW_OVERRIDE`: ours would replace that policy instead of adding to it.
+fn check_no_override_ancestor(parent: &Path) -> io::Result<()> {
+    for dir in parent.ancestors() {
+        if !is_cgroup2(dir).unwrap_or(false) {
+            break;
+        }
+        let file = File::open(dir)?;
+        let mut attr = ProgQueryAttr {
+            target_fd: file.as_raw_fd() as u32,
+            attach_type: BPF_CGROUP_DEVICE,
+            query_flags: 0,
+            attach_flags: 0,
+            prog_ids: 0,
+            prog_cnt: 0,
+        };
+        bpf(BPF_PROG_QUERY, &mut attr)?;
+        if attr.prog_cnt > 0 && attr.attach_flags & BPF_F_ALLOW_OVERRIDE != 0 {
+            return Err(io::Error::other(format!(
+                "{} has a device program attached with BPF_F_ALLOW_OVERRIDE",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn attach_program(cgroup: &File, prog: &OwnedFd, flags: u32) -> io::Result<()> {
     let mut attr = ProgAttachAttr {
         target_fd: cgroup.as_raw_fd() as u32,
         attach_bpf_fd: prog.as_raw_fd() as u32,
         attach_type: BPF_CGROUP_DEVICE,
-        attach_flags: BPF_F_ALLOW_MULTI,
+        attach_flags: flags,
     };
     bpf(BPF_PROG_ATTACH, &mut attr).map(drop)
 }
@@ -256,12 +320,14 @@ impl DeviceCgroup {
                 format!("{} is not on cgroup v2", parent.display()),
             ));
         }
+        let insns = device_filter(rules)?;
+        check_no_override_ancestor(parent)?;
         let path = parent.join(name);
         fs::create_dir(&path)?;
         let cgroup = Self { path };
         let dir = File::open(&cgroup.path)?;
-        let prog = load_program(&device_filter(rules))?;
-        attach_program(&dir, &prog)?;
+        let prog = load_program(&insns)?;
+        attach_program(&dir, &prog, BPF_F_ALLOW_MULTI)?;
         Ok(cgroup)
     }
 
@@ -279,7 +345,8 @@ impl DeviceCgroup {
         std::mem::take(&mut std::mem::ManuallyDrop::new(self).path)
     }
 
-    /// Makes `cmd`'s child join this cgroup before `exec`.
+    /// Makes `cmd`'s child join this cgroup before `exec`. The child must also run as an
+    /// unprivileged uid (see the module docs) or it can leave the cgroup.
     pub fn confine(&self, cmd: &mut Command) -> io::Result<()> {
         let procs = OpenOptions::new()
             .write(true)
@@ -299,6 +366,11 @@ impl DeviceCgroup {
         Ok(())
     }
 
+    /// Removes the cgroup, reporting failure (Drop does the same but ignores errors).
+    pub fn remove(self) -> io::Result<()> {
+        remove_dir_retrying(&std::mem::ManuallyDrop::new(self).path)
+    }
+
     /// SIGKILLs every process in the cgroup (`cgroup.kill`).
     pub fn kill(&self) -> io::Result<()> {
         fs::write(self.path.join("cgroup.kill"), "1")
@@ -307,16 +379,21 @@ impl DeviceCgroup {
 
 impl Drop for DeviceCgroup {
     fn drop(&mut self) {
-        // Exited tasks can hold the cgroup busy for a moment after they are reaped.
-        for _ in 0..200 {
-            match fs::remove_dir(&self.path) {
-                Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
-                    thread::sleep(Duration::from_millis(5))
-                }
-                _ => return,
+        let _ = remove_dir_retrying(&self.path);
+    }
+}
+
+fn remove_dir_retrying(path: &Path) -> io::Result<()> {
+    // Exited tasks can hold the cgroup busy for a moment after they are reaped.
+    for _ in 0..200 {
+        match fs::remove_dir(path) {
+            Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
+                thread::sleep(Duration::from_millis(5))
             }
+            other => return other,
         }
     }
+    fs::remove_dir(path)
 }
 
 #[cfg(test)]
@@ -354,7 +431,10 @@ mod tests {
     }
 
     fn allowed(rules: &[DeviceRule], kind: u32, access: u32, major: u32, minor: u32) -> bool {
-        run(&device_filter(rules), [(access << 16) | kind, major, minor]) == 1
+        run(
+            &device_filter(rules).unwrap(),
+            [(access << 16) | kind, major, minor],
+        ) == 1
     }
 
     const RW: u32 = ACCESS_READ | ACCESS_WRITE;
@@ -421,5 +501,37 @@ mod tests {
             let err = DeviceCgroup::create(Path::new(CGROUP_ROOT), name, &[]).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn too_many_rules_is_invalid_input_not_a_wrapped_jump() {
+        let rules = vec![DeviceRule::char(1, 3, ACCESS_READ); 13108];
+        let err = device_filter(&rules).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let fits = vec![DeviceRule::char(1, 3, ACCESS_READ); 800];
+        assert!(device_filter(&fits).unwrap().len() <= MAX_INSNS);
+    }
+
+    #[test]
+    fn refuses_parent_under_allow_override_ancestor() {
+        let require = std::env::var_os("RVISOR_DEVCG_REQUIRE").is_some_and(|v| v == "1");
+        let outer = current_cgroup_dir()
+            .unwrap()
+            .join(format!("rvisor-devcg-override-{}", std::process::id()));
+        if let Err(err) = fs::create_dir(&outer) {
+            assert!(
+                !require,
+                "RVISOR_DEVCG_REQUIRE=1 but cannot create cgroup: {err}"
+            );
+            eprintln!("skipping: needs root ({err})");
+            return;
+        }
+        let outer = DeviceCgroup::adopt(outer);
+        let dir = File::open(outer.path()).unwrap();
+        let prog = load_program(&device_filter(&[]).unwrap()).unwrap();
+        attach_program(&dir, &prog, BPF_F_ALLOW_OVERRIDE).unwrap();
+        let err = DeviceCgroup::create(outer.path(), "inner", &[]).unwrap_err();
+        assert!(err.to_string().contains("BPF_F_ALLOW_OVERRIDE"), "{err}");
+        assert!(!outer.path().join("inner").exists());
     }
 }
