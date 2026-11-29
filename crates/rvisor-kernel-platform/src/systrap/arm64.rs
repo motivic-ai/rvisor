@@ -125,7 +125,9 @@ use rvisor_kernel_core::{
 
 use super::SeccompTrapConfig;
 use crate::host::{BackingRegistry, OwnedFd};
-use crate::ptrace::{prot_to_linux, resolve_map_source, validate_guest_range};
+use crate::ptrace::{
+    prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range,
+};
 use crate::sys;
 
 // ---------------------------------------------------------------------------
@@ -5371,7 +5373,7 @@ impl Platform for SeccompTrapPlatform {
             cpu_feature_masking: false,
             native_dirty_tracking: false,
             precise_fault_access: true,
-            device_mapping: false,
+            device_mapping: true,
             vcpu_thread_movable: true,
             fp_state: DEFAULT_FP_LAYOUT,
         }
@@ -5538,13 +5540,19 @@ impl Platform for SeccompTrapPlatform {
         validate_guest_range(&ARM64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
         // Keep `resolved._fd_guard` alive across `sendmsg(SCM_RIGHTS)` and the stub `mmap` RPC.
-        let resolved = resolve_map_source(&self.registry, &ARM64_LAYOUT, at, src)?;
+        // A device descriptor never enters the fd cache: it is passed, mapped and closed.
+        let (resolved, region) = match src {
+            MapSource::Extents(run) => (
+                resolve_map_source(&self.registry, &ARM64_LAYOUT, at, src)?,
+                Some(run.region),
+            ),
+            MapSource::Device(dev) => (
+                resolve_device_range(&self.registry, &ARM64_LAYOUT, at, dev)?,
+                None,
+            ),
+        };
         let linux_prot = prot_to_linux(prot) as u64;
         let linux_flags = resolved.flags as u64;
-        let region = match src {
-            MapSource::Extents(run) => Some(run.region),
-            MapSource::Device(_) => None,
-        };
 
         let mut mm = stub
             .mm_lock
@@ -6601,7 +6609,7 @@ mod tests {
                     SECCOMP_RET_ALLOW
                 );
             }
-            for &forbidden in &[56u32, 63, 64, 137, 139, 167, 206, 211, 220, 221, 277] {
+            for &forbidden in &[29u32, 56, 63, 64, 137, 139, 167, 206, 211, 220, 221, 277] {
                 assert_eq!(
                     eval_bpf(prog, forbidden, AUDIT_ARCH_AARCH64, ip, 0),
                     SECCOMP_RET_KILL_PROCESS

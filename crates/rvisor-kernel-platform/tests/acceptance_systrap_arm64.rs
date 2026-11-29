@@ -296,7 +296,7 @@ fn systrap_arm64_syscall_trap_regs_tls_and_thread_movability() {
         assert!(!caps.cpu_feature_masking);
         assert!(!caps.native_dirty_tracking);
         assert!(caps.precise_fault_access);
-        assert!(!caps.device_mapping);
+        assert!(caps.device_mapping);
         assert!(caps.vcpu_thread_movable);
         assert_eq!(caps.fp_state, DEFAULT_FP_LAYOUT);
         assert_eq!(dyn_plat.layout(), ARM64_LAYOUT);
@@ -1301,7 +1301,7 @@ fn systrap_arm64_rule_h2_layout_sigreturn_trampoline_and_k5_vdso() {
         Err(PlatformError::InvalidArgument)
     );
 
-    // 2. Reject Device mappings.
+    // 2. Reject an unregistered device id.
     assert_eq!(
         plat.map(
             space,
@@ -1314,7 +1314,7 @@ fn systrap_arm64_rule_h2_layout_sigreturn_trampoline_and_k5_vdso() {
             }),
             Prot::READ,
         ),
-        Err(PlatformError::Unsupported)
+        Err(PlatformError::InvalidArgument)
     );
 
     // 3. Reject Rule H2 reserved holes (low_reserved, vdso guard Page 1, stub_reserved, unaligned).
@@ -2146,6 +2146,7 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
         (212, "SYS_RECVMSG", None, 7),
         (57, "SYS_CLOSE", None, 7),
         (68, "SYS_PWRITE64(reply fd 4)", Some((4, 0)), 1),
+        (29, "SYS_IOCTL", None, 7),
         (24, "SYS_DUP3(fd 3 -> cache fd 16)", Some((3, 16)), 0),
         (167, "SYS_PRCTL", None, 7),
         (56, "SYS_OPENAT", None, 7),
