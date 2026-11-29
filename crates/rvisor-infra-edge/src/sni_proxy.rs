@@ -417,6 +417,9 @@ pub enum ProxyV2Error {
     MismatchedAddressFamilies,
 }
 
+/// PROXY protocol v2 TLV type for SNI / authority hostname (`PP2_TYPE_AUTHORITY`).
+pub const PP2_TYPE_AUTHORITY: u8 = 0x02;
+
 impl ProxyV2Header {
     /// Construct a `PROXY` v2 header for a proxied TCP connection.
     pub fn proxy(src_addr: SocketAddr, dst_addr: SocketAddr) -> Result<Self, ProxyV2Error> {
@@ -429,6 +432,60 @@ impl ProxyV2Header {
             dst_addr: Some(dst_addr),
             tlvs: Vec::new(),
         })
+    }
+
+    /// Append a `PP2_TYPE_AUTHORITY` (`0x02`) TLV carrying the SNI / authority hostname.
+    pub fn with_authority(mut self, hostname: &str) -> Self {
+        let bytes = hostname.as_bytes();
+        if bytes.len() <= u16::MAX as usize {
+            self.tlvs.push(PP2_TYPE_AUTHORITY);
+            self.tlvs
+                .extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            self.tlvs.extend_from_slice(bytes);
+        }
+        self
+    }
+
+    /// Extract the first `PP2_TYPE_AUTHORITY` (`0x02`) TLV hostname, if present and valid UTF-8.
+    pub fn authority(&self) -> Option<&str> {
+        let mut pos = 0usize;
+        while pos + 3 <= self.tlvs.len() {
+            let tlv_type = self.tlvs[pos];
+            let tlv_len = u16::from_be_bytes([self.tlvs[pos + 1], self.tlvs[pos + 2]]) as usize;
+            pos += 3;
+            if pos + tlv_len > self.tlvs.len() {
+                return None;
+            }
+            if tlv_type == PP2_TYPE_AUTHORITY {
+                return std::str::from_utf8(&self.tlvs[pos..pos + tlv_len]).ok();
+            }
+            pos += tlv_len;
+        }
+        None
+    }
+
+    /// Read and decode one PROXY protocol v2 header directly from a `Read` stream,
+    /// returning the header and total consumed byte length.
+    pub fn read_from<R: Read>(reader: &mut R) -> io::Result<Self> {
+        let mut fixed = [0u8; 16];
+        reader.read_exact(&mut fixed)?;
+        if fixed[0..12] != PROXY_V2_SIGNATURE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid PROXY v2 signature",
+            ));
+        }
+        let payload_len = u16::from_be_bytes([fixed[14], fixed[15]]) as usize;
+        let mut full = Vec::with_capacity(16 + payload_len);
+        full.extend_from_slice(&fixed);
+        if payload_len > 0 {
+            let mut payload = vec![0u8; payload_len];
+            reader.read_exact(&mut payload)?;
+            full.extend_from_slice(&payload);
+        }
+        Self::decode(&full)
+            .map(|(hdr, _)| hdr)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("PROXY v2: {e:?}")))
     }
 
     /// Encode into compliant PROXY protocol v2 binary bytes.
