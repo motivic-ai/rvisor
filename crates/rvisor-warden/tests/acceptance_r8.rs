@@ -157,10 +157,6 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str) {
             BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             [0x11; 32],
         ),
-        image_blob: BlobId::new(
-            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
-            [0x22; 32],
-        ),
         lease_deadline_ms: 30_000,
     });
     conn.write_all(&start.encode_frame(1).unwrap())

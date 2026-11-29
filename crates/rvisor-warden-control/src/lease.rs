@@ -106,7 +106,6 @@ mod tests {
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
             spec_blob: BlobId::ZERO,
-            image_blob: BlobId::ZERO,
             lease_deadline_ms,
         }
     }
