@@ -25,6 +25,10 @@ use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
 };
 
+/// Followers hold their acks until their WAL write is durable, so an `fdatasync` stall longer than
+/// the 480 ms default makes a healthy leader step down. Killed-leader failover does not depend on it.
+const SLOW_DISK_CHECK_QUORUM_MS: u64 = 5_000;
+
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
@@ -98,6 +102,7 @@ impl RaftDataCluster {
             rcfg.heartbeat_interval_ms = 25;
             rcfg.election_timeout_min_ms = 100;
             rcfg.election_timeout_max_ms = 200;
+            rcfg.check_quorum_timeout_ms = SLOW_DISK_CHECK_QUORUM_MS;
             let node = Arc::new(
                 RaftNode::spawn(rcfg, DataRaftStateMachine::new("us-east", 1), Some(b))
                     .expect("spawn RaftNode"),
@@ -241,6 +246,7 @@ impl RaftDataCluster {
         rcfg.heartbeat_interval_ms = 25;
         rcfg.election_timeout_min_ms = 100;
         rcfg.election_timeout_max_ms = 200;
+        rcfg.check_quorum_timeout_ms = SLOW_DISK_CHECK_QUORUM_MS;
         let raft = Arc::new(
             RaftNode::spawn(rcfg, DataRaftStateMachine::new("us-east", 1), Some(bound))
                 .expect("spawn learner RaftNode"),
@@ -1245,17 +1251,10 @@ fn raft_cli_three_process_leader_kill_failover() {
         }
     }
 
-    let mut tokens = Vec::new();
-    let g1 = cli
-        .call(|c| c.lock_acquire(lock.object_id, "holder-1", LockMode::Exclusive, 30_000, 0))
-        .expect("holder-1 acquires");
-    tokens.push(g1.fencing_token);
-    cli.call(|c| c.lock_release(lock.object_id, "holder-1", g1.fencing_token))
-        .expect("holder-1 releases");
-    let g2 = cli
-        .call(|c| c.lock_acquire(lock.object_id, "holder-2", LockMode::Exclusive, 1_000, 0))
-        .expect("holder-2 acquires");
-    tokens.push(g2.fencing_token);
+    let t1 = acquire_lock(&mut cli, lock.object_id, "holder-1", 30_000, None);
+    release_lock(&mut cli, lock.object_id, "holder-1", t1);
+    let t2 = acquire_lock(&mut cli, lock.object_id, "holder-2", 1_000, None);
+    let mut tokens = vec![t1, t2];
 
     let stop = Arc::new(AtomicBool::new(false));
     let log = Arc::new(std::sync::Mutex::new(WriterLog::default()));
@@ -1339,29 +1338,82 @@ fn raft_cli_three_process_leader_kill_failover() {
     }
 
     // holder-2's lease survives the failover until it expires; the next grant is fenced above it.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let g3 = loop {
-        match cli
-            .call(|c| c.lock_acquire(lock.object_id, "holder-3", LockMode::Exclusive, 30_000, 0))
-        {
-            Ok(g) => break g,
-            Err(DataError::LockContended { current_token, .. }) => {
-                assert_eq!(current_token, g2.fencing_token);
-                assert!(Instant::now() < deadline, "holder-2 lease never expired");
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(err) => panic!("lock acquire after failover: {err}"),
-        }
-    };
-    tokens.push(g3.fencing_token);
+    let t3 = acquire_lock(&mut cli, lock.object_id, "holder-3", 30_000, Some(t2));
+    tokens.push(t3);
     assert!(
         tokens.windows(2).all(|w| w[0] < w[1]),
         "fencing tokens not strictly monotonic: {tokens:?}"
     );
-    let stale = cli
-        .call(|c| c.lock_check(lock.object_id, "holder-2", g2.fencing_token))
-        .unwrap_err();
-    assert!(
-        matches!(stale, DataError::LockTaken { current_token, .. } if current_token == g3.fencing_token)
-    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match cli.call(|c| c.lock_check(lock.object_id, "holder-2", t2)) {
+            Err(DataError::LockTaken { current_token, .. }) => {
+                assert_eq!(current_token, t3);
+                break;
+            }
+            Err(_) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            other => panic!("stale holder-2 check: {other:?}"),
+        }
+    }
+}
+
+/// Acquire `holder`'s exclusive lock, resending only after an ambiguous failure and recognising
+/// a grant that an earlier ambiguous attempt committed. `blocked_by` is the token of a grant
+/// expected to hold the lock until it expires.
+fn acquire_lock(
+    cli: &mut FailoverClient,
+    obj: u64,
+    holder: &str,
+    ttl_ms: u64,
+    blocked_by: Option<u64>,
+) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "{holder} never acquired the lock"
+        );
+        match cli.call(|c| c.lock_acquire(obj, holder, LockMode::Exclusive, ttl_ms, 0)) {
+            Ok(g) => return g.fencing_token,
+            Err(DataError::LockContended { current_token, .. }) => {
+                if cli
+                    .call(|c| c.lock_check(obj, holder, current_token))
+                    .is_ok()
+                {
+                    return current_token;
+                }
+                assert_eq!(
+                    Some(current_token),
+                    blocked_by,
+                    "{holder} contended by an unexpected grant"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+fn release_lock(cli: &mut FailoverClient, obj: u64, holder: &str, token: u64) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut ambiguous = false;
+    loop {
+        match cli.call(|c| c.lock_release(obj, holder, token)) {
+            Ok(_) => return,
+            Err(DataError::LockNotHeld(_) | DataError::LockTaken { .. }) if ambiguous => return,
+            Err(err @ (DataError::LockNotHeld(_) | DataError::LockTaken { .. })) => {
+                panic!("{holder} release rejected: {err}")
+            }
+            Err(err) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "{holder} release kept failing: {err}"
+                );
+                ambiguous = true;
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
 }

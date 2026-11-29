@@ -71,11 +71,7 @@ fn usage() -> &'static str {
        --node-id <u64>                  This node's Raft ID (>= 1); enables Raft mode\n\
        --raft-listen <host:port>        Raft peer listen address (default: 127.0.0.1:0)\n\
        --raft-addr-file <path>          Atomically write the bound Raft address once listening\n\
-       --raft-peer <id>=<raft>[,<client>]\n\
-                                        Another group member (repeatable). <raft> is its Raft\n\
-                                        address; <client> its client address, returned in\n\
-                                        NotLeader redirects. Either may be @<path> to wait up\n\
-                                        to 60s for that member's --raft-addr-file / --addr-file.\n\n\
+       --raft-peer <id>=<raft>[,<client>]  Another member (repeatable); <client> is returned in NotLeader redirects; either address may be @<path> to wait up to 60s for that member's --raft-addr-file / --addr-file\n\n\
      In Raft mode a follower answers writes and non-stale reads with NotLeader carrying the\n\
      leader's client address (empty while no leader is known).\n"
 }
