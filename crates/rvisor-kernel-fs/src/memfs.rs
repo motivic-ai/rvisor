@@ -203,6 +203,9 @@ impl MemFileStore {
     /// Write `src` at `offset` (at EOF for `O_APPEND`), reserving quota for growth.
     /// Returns the end offset of the write.
     fn write_file(&self, ctx: &FileOpContext<'_>, offset: u64, src: &[u8]) -> Result<u64, Errno> {
+        if src.is_empty() {
+            return Ok(offset);
+        }
         let cell = self.cell(ctx.backend_id)?;
         let mut file = cell.write().unwrap();
         let size = match &*file {

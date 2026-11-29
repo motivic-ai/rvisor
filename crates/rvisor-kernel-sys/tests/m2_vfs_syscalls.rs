@@ -184,7 +184,7 @@ struct Env {
     mm: Arc<MmManager<TestPlatform>>,
     vfs: Arc<Vfs>,
     _root: MemFs,
-    _tmp: TmpFs,
+    tmp: TmpFs,
     _dev: (DevFs, DevPtsFs),
     _img: ExtentFs,
     fs_ctx: Handle<FsContext>,
@@ -289,7 +289,7 @@ impl Env {
             mm,
             vfs,
             _root: root,
-            _tmp: tmp,
+            tmp,
             _dev: dev,
             _img: img,
             fs_ctx,
@@ -1974,6 +1974,28 @@ fn tmpfs_sigbus_past_eof_and_truncate_invalidates_every_mapper() {
             env.read(shared + 2 * PAGE, 16).iter().all(|&b| b == 0),
             "regrown page is zero"
         );
+    });
+}
+
+#[test]
+fn tmpfs_empty_write_past_eof_changes_neither_size_nor_quota() {
+    each_arch(|env| {
+        for (path, paged) in [("/tmp/inline", false), ("/tmp/paged", true)] {
+            env.create(path, b"abc");
+            let fd = env.open(path, O_RDWR, 0);
+            if paged {
+                env.vfs
+                    .file_content_for_fd(&env.thread, &env.fds, fd as u32)
+                    .unwrap()
+                    .expect("tmpfs file has a FileContent");
+            }
+            let used = env.tmp.used_bytes();
+            let buf = env.alloc(1);
+            assert_eq!(env.ok("pwrite64", &[fd, buf, 0, 3 * PAGE]), 0);
+            assert_eq!(env.stat_path(path, 0).1, 3, "{path}: size unchanged");
+            assert_eq!(env.tmp.used_bytes(), used, "{path}: quota unchanged");
+            env.ok("close", &[fd]);
+        }
     });
 }
 
