@@ -8,8 +8,10 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
-rvisor-protocol = { workspace = true }
+flate2 = { workspace = true }
 rvisor-blob = { workspace = true }
+rvisor-protocol = { workspace = true }
+tar = { workspace = true }
 
 [lints]
 workspace = true

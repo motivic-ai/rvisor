@@ -6,12 +6,12 @@ Swath crates: `rvisor-blob`, `rvisor-ring`, `rvisor-image`, `rvisor-worker-pager
 
 | Crate | Packages | Status | Notes |
 |---|---|---|---|
-| `rvisor-blob` | B0 (G1), P1a (M2) | Ready (`storage-b0-p1a-blob`) | Leaf-digest hashing (`rotary-sha256`), `IndexEnvelope`, `ColdBootSpec`, `LocalDirStore`, per-leaf LZ4 framing, split rules; all 5 B0 acceptance tests + 10 P1a tests passing |
-| `rvisor-blob` | P1b (M4) | Planned (Wave 2) | `TieredStore`, S3-compatible HTTP/SigV4 backend, BYOB external range store with version/`If-Match` ETag pinning |
-| `rvisor-ring` | P3 (M4), T5 NIC seam | In progress (`storage-p3-ring`) | Lock-free shared-memory SPSC/MPSC rings, `eventfd` + adaptive spin, `SCM_RIGHTS` + `SO_PEERCRED`, safe `MemfdRegion`, `consumer_idx`/standby attach |
-| `rvisor-image` | F4 (M2) | Planned (Wave 2) | Image-local ID format (multi-image safe) + OCI / `docker save` tarball ingestor |
-| `rvisor-worker-pager` | P2, P5, P6 (M4), V8 (M9) | Planned (Wave 2) | Sparse blob cache, pin tracking, restart-safe unit presence, private-copy `put` with freshness rule, external bucket auth, peer range move, volume relay |
-| `rvisor-infra-registry` | C7 (M5), U8 (M8) | Planned (Wave 2) | Manifest registry, envelope-only mark, dedupe-safe GC sweep (`G > F + max_commit + slack`), template schema-upgrade map |
+| `rvisor-blob` | B0 (G1), P1a (M2) | **Merged** (`#32`) | Leaf-digest hashing (`rotary-sha256`), `IndexEnvelope`, `ColdBootSpec`, `LocalDirStore`, per-leaf LZ4 framing, split rules; all 5 B0 acceptance tests + 10 P1a tests passing |
+| `rvisor-blob` | P1b (M4) | In progress (`storage-p1b-s3`) | `TieredStore`, `MemoryStore`, S3-compatible HTTP/SigV4 backend, BYOB external range store with version/`If-Match` ETag pinning, embedded latency-injected `MockS3Server` |
+| `rvisor-ring` | P3 (M4), T5 NIC seam | Ready (`storage-p3-ring`) | Lock-free shared-memory SPSC/MPSC rings, `eventfd` + adaptive spin, `SCM_RIGHTS` + `SO_PEERCRED`, safe `MemfdRegion`, `consumer_idx`/standby attach/`drain_unconsumed_from`/`NicFrameMeta` (24 integration tests + 3 release benchmarks) |
+| `rvisor-image` | F4 (M2) | In progress (`storage-f4-image`) | Image-local ID format (multi-image safe) + OCI / `docker save` tarball ingestor |
+| `rvisor-worker-pager` | P2, P5, P6 (M4), V8 (M9) | Planned (Wave 3) | Sparse blob cache, pin tracking, restart-safe unit presence, private-copy `put` with freshness rule, external bucket auth, peer range move, volume relay |
+| `rvisor-infra-registry` | C7 (M5), U8 (M8) | In progress (`storage-c7-registry`) | Manifest registry, envelope-only mark, dedupe-safe GC sweep (`G > F + max_commit + slack`), template schema-upgrade map |
 | `rvisor-infra-volume` | V1, V3, V4, V5, V6 (M9) | Planned (Wave 3) | Per-volume replicated state machine, CoW `VolumeTreeNode` index blobs, file/dir leases, byte-range locks, compaction, bucket import/export |
 | `rvisor-warden-volume` | V2, V3 (M9) | Planned (Wave 3) | Close-to-open client over `rvisor-ring` relay, local locks under exclusive lease, strict shared-mmap gating, directory lease batching |
 
@@ -106,6 +106,23 @@ Measured on Linux 6.6.87 (`vm.max_map_count = 1,048,576`) mapping an 8 MiB spars
 - Wardens keep **one open read-only fd per mapped blob** so the Linux kernel collapses contiguous fetch units into **1 VMA per blob**.
 - Default runtime fetch unit = **256 KiB** (4 × 64 KiB leaves; configurable runtime multiple of leaf size).
 - Default range verification = **eager on every remote fetch** (98 µs per 256 KiB unit vs ms-scale remote RTT, preventing shared-cache poisoning); lazy and skip-trusted modes remain available as benchmark arms.
+
+### 5. `rvisor-ring` Shared-Memory IPC & `SCM_RIGHTS` Benchmarks
+
+Reproducible benchmark: [`crates/rvisor-ring/tests/bench.rs`](../../crates/rvisor-ring/tests/bench.rs); full raw output and decisions in [`crates/rvisor-ring/BENCHMARKS.md`](../../crates/rvisor-ring/BENCHMARKS.md).
+
+Measured via `cargo test --release -p rvisor-ring --test bench -- --ignored --nocapture --test-threads=1` on `AMD Ryzen 9 9950X3D` (WSL2):
+
+| Benchmark | Linux `6.6.87.2` | Linux `6.18.58.1` (`--test-threads=1`) |
+|---|---:|---:|
+| SPSC throughput (1 MiB ring, 64 B payload) | 17.41 M msgs/s (1.04 GiB/s) | **13.97 M msgs/s** (0.83 GiB/s) |
+| SPSC throughput (1 MiB ring, 1 KiB payload) | 15.17 M msgs/s (14.46 GiB/s) | **12.36 M msgs/s** (11.79 GiB/s) |
+| SPSC throughput (1 MiB ring, 4 KiB payload) | 7.21 M msgs/s (27.49 GiB/s) | **6.97 M msgs/s** (26.57 GiB/s) |
+| SPSC throughput (1 MiB ring, 16 KiB payload) | 0.70 M msgs/s (10.62 GiB/s) | **2.36 M msgs/s** (**36.04 GiB/s**) |
+| Ping-pong RTT (64 B, adaptive spin=4096) | 545 ns p50 / 968 ns p99 | **561 ns p50 / 991 ns p99** (mean 609 ns) |
+| Ping-pong RTT (64 B, `eventfd` wakeup spin=0) | 53.1 µs p50 / 78.7 µs p99 | **50.4 µs p50 / 86.0 µs p99** (mean 52.3 µs) |
+| `SCM_RIGHTS` RTT (1 fd) | 47.9 µs p50 / 105.0 µs p99 | **38.6 µs p50 / 101.8 µs p99** (mean 44.9 µs) |
+| `SCM_RIGHTS` RTT (16 fds) | 56.1 µs p50 / 107.0 µs p99 | **86.3 µs p50 / 158.5 µs p99** (mean 84.7 µs) |
 
 ---
 
