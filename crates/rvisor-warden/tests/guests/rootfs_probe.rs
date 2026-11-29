@@ -4,8 +4,9 @@
 //! Exit codes: 0 ok, 10+n for step n failing. Args: `noroot` skips the root-file
 //! checks, `overlay` writes into the root, `stdin` echoes fd 0 until EOF, `hold`
 //! sleeps 30 s after the `/tmp` write. Before any of that: `redirect` puts
-//! `/dev/null` on fd 2 with `dup3`, `chdir` enters `/tmp`, and `idle` sleeps 30 s
-//! having touched no file.
+//! `/dev/null` on fd 2 with `dup3`, `chdir` enters `/tmp`, `mapgone` maps a new
+//! `/tmp` file and unlinks and closes it, and `idle` sleeps 30 s having touched
+//! no other file.
 
 #![no_main]
 
@@ -20,6 +21,8 @@ mod nr {
     pub const NANOSLEEP: i64 = 35;
     pub const CHDIR: i64 = 80;
     pub const DUP3: i64 = 292;
+    pub const MMAP: i64 = 9;
+    pub const UNLINKAT: i64 = 263;
 }
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -30,11 +33,14 @@ mod nr {
     pub const NANOSLEEP: i64 = 101;
     pub const CHDIR: i64 = 49;
     pub const DUP3: i64 = 24;
+    pub const MMAP: i64 = 222;
+    pub const UNLINKAT: i64 = 35;
 }
 
 const AT_FDCWD: i64 = -100;
 const O_RDONLY: i64 = 0;
 const O_WRONLY: i64 = 1;
+const O_RDWR: i64 = 2;
 const O_CREAT: i64 = 0o100;
 const O_TRUNC: i64 = 0o1000;
 
@@ -114,6 +120,17 @@ fn run(args: &[&[u8]]) -> c_int {
     if args.contains(&b"chdir".as_slice()) && sys(nr::CHDIR, c"/tmp".as_ptr() as i64, 0, 0, 0) != 0
     {
         return 71;
+    }
+    if args.contains(&b"mapgone".as_slice()) {
+        let fd = open("/tmp/mapped", O_RDWR | O_CREAT);
+        let va = unsafe { syscall(nr::MMAP as c_long, 0, 4096, 1, 1, fd, 0) as i64 };
+        let path = c"/tmp/mapped".as_ptr() as i64;
+        if fd < 0 || va < 0 || sys(nr::UNLINKAT, AT_FDCWD, path, 0, 0) != 0 {
+            return 73;
+        }
+        if sys(nr::CLOSE, fd, 0, 0, 0) != 0 {
+            return 74;
+        }
     }
     if args.contains(&b"idle".as_slice()) {
         return if hold() { 0 } else { 72 };
