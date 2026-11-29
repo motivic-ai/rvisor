@@ -630,18 +630,18 @@ mod arm64_live_tests {
         CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
         CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, Timespec,
     };
-    use rvisor_kernel_arch::Regs;
     use rvisor_kernel_arch::arm64::syscall::{
         SYS_CLOCK_GETRES, SYS_CLOCK_GETTIME, SYS_GETPID, SYS_RT_SIGRETURN,
     };
+    use rvisor_kernel_arch::{CpuFeatures, FpState, Regs};
     use rvisor_kernel_core::{
-        Access, BackingId, Exit, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform,
-        Prot, VcpuConfig, VcpuId,
+        Access, Exit, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform, Prot, SpaceId,
+        VcpuConfig, VcpuId,
     };
     use rvisor_kernel_platform::vdso::arm64::{
         install_arm64_vdso, read_cntfrq_el0, read_cntvct_el0,
     };
-    use rvisor_kernel_platform::{LinuxHost, PtraceAddressSpace, PtracePlatform};
+    use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
 
     const SYS_GETTIMEOFDAY: u64 = 169;
 
@@ -696,11 +696,11 @@ mod arm64_live_tests {
     fn map_code(
         host: &LinuxHost,
         platform: &PtracePlatform,
-        space: &PtraceAddressSpace,
+        space: SpaceId,
         guest_addr: u64,
         insns: &[u32],
     ) -> HostRegion {
-        let region = host.alloc_region(4096).expect("alloc code");
+        let region = host.alloc_backing(4096).expect("alloc code");
         let dst = region.base as *mut u32;
         for (i, &w) in insns.iter().enumerate() {
             // SAFETY: `region.base` points to 4096 writable bytes in the warden.
@@ -711,7 +711,7 @@ mod arm64_live_tests {
                 space,
                 GuestRange::new(guest_addr, 4096),
                 MapSource::Extents(ExtentRun {
-                    backing: BackingId(region.id.0),
+                    region: region.id,
                     offset: 0,
                     len: 4096,
                 }),
@@ -724,16 +724,16 @@ mod arm64_live_tests {
     fn map_rw_data(
         host: &LinuxHost,
         platform: &PtracePlatform,
-        space: &PtraceAddressSpace,
+        space: SpaceId,
         guest_addr: u64,
     ) -> HostRegion {
-        let region = host.alloc_region(4096).expect("alloc data");
+        let region = host.alloc_backing(4096).expect("alloc data");
         platform
             .map(
                 space,
                 GuestRange::new(guest_addr, 4096),
                 MapSource::Extents(ExtentRun {
-                    backing: BackingId(region.id.0),
+                    region: region.id,
                     offset: 0,
                     len: 4096,
                 }),
@@ -758,16 +758,16 @@ mod arm64_live_tests {
         let host = LinuxHost::new();
         let platform = PtracePlatform::new().expect("PtracePlatform::new");
         let space = platform.new_address_space().expect("space");
-        let mut vcpu = platform
+        let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(501),
-                cpu_feature_mask: [0; 4],
+                cpu_features: CpuFeatures::default(),
             })
             .expect("vcpu");
 
         // SAFETY: `host` outlives `vdso`, and we tear down via `vdso.uninstall`.
         let vdso =
-            unsafe { install_arm64_vdso(&host, &platform, &space) }.expect("install_arm64_vdso");
+            unsafe { install_arm64_vdso(&host, &platform, space) }.expect("install_arm64_vdso");
         assert_eq!(vdso.vvar_guest_addr(), ARM64_VVAR_PAGE);
         assert_eq!(vdso.vdso_guest_addr(), ARM64_VDSO_PAGE);
         assert_eq!(vdso.vvar_region().len, VDSO_PAGE_SIZE);
@@ -781,23 +781,17 @@ mod arm64_live_tests {
         let fault_code_addr = 0x0000_0000_0051_0000u64;
         let data_addr = 0x0000_0000_0052_0000u64;
 
-        let code = map_code(&host, &platform, &space, code_addr, &HARNESS_MONO_LOOP);
-        let fault_code = map_code(
-            &host,
-            &platform,
-            &space,
-            fault_code_addr,
-            &HARNESS_STR_X1_X0,
-        );
-        let data = map_rw_data(&host, &platform, &space, data_addr);
+        let code = map_code(&host, &platform, space, code_addr, &HARNESS_MONO_LOOP);
+        let fault_code = map_code(&host, &platform, space, fault_code_addr, &HARNESS_STR_X1_X0);
+        let data = map_rw_data(&host, &platform, space, data_addr);
 
         // 1. Verify `vvar` is strictly READ-ONLY to guest code (write must fault!).
         let mut fault_regs = Regs::default();
-        fault_regs.general.pt.pc = fault_code_addr;
-        fault_regs.general.pt.x[0] = ARM64_VVAR_PAGE;
-        fault_regs.general.pt.x[1] = 0xDEAD_BEEF;
+        fault_regs.pt.pc = fault_code_addr;
+        fault_regs.pt.x[0] = ARM64_VVAR_PAGE;
+        fault_regs.pt.x[1] = 0xDEAD_BEEF;
         assert_eq!(
-            platform.run(&mut vcpu, &space, &mut fault_regs),
+            platform.run(vcpu, space, &mut fault_regs),
             Ok(Exit::Fault {
                 addr: ARM64_VVAR_PAGE,
                 access: Access::UNKNOWN,
@@ -807,30 +801,30 @@ mod arm64_live_tests {
         // 2. Run 10,000 guest `__kernel_clock_gettime(CLOCK_MONOTONIC, &ts)` calls in ONE run!
         let host_before_ns = host.monotonic_nanos();
         let mut regs = Regs::default();
-        regs.general.pt.pc = code_addr;
-        regs.general.pt.x[19] = gettime_addr;
-        regs.general.pt.x[20] = data_addr;
-        regs.general.pt.x[21] = 10_000;
-        regs.general.pt.x[22] = 0;
-        regs.general.pt.x[23] = 0;
-        regs.general.pt.x[24] = 1_000_000_000;
+        regs.pt.pc = code_addr;
+        regs.pt.x[19] = gettime_addr;
+        regs.pt.x[20] = data_addr;
+        regs.pt.x[21] = 10_000;
+        regs.pt.x[22] = 0;
+        regs.pt.x[23] = 0;
+        regs.pt.x[24] = 1_000_000_000;
 
-        let exit = platform.run(&mut vcpu, &space, &mut regs).expect("run");
+        let exit = platform.run(vcpu, space, &mut regs).expect("run");
         let host_after_ns = host.monotonic_nanos();
 
         // Exactly ONE sentinel syscall exit after all 10,000 vDSO calls -> ZERO traps!
         assert_eq!(exit, Exit::Syscall);
-        assert_eq!(regs.general.pt.x[8], SYS_GETPID);
-        assert_eq!(regs.general.pt.x[21], 0, "all 10,000 iterations must run");
+        assert_eq!(regs.pt.x[8], SYS_GETPID);
+        assert_eq!(regs.pt.x[21], 0, "all 10,000 iterations must run");
         assert_eq!(
-            regs.general.pt.x[23], 0,
+            regs.pt.x[23], 0,
             "zero non-zero returns, invalid tv_nsec, or backward jumps allowed"
         );
 
         let ts = read_timespec(&data, 0);
         assert!(ts.is_valid(), "invalid timespec: {ts:?}");
         let guest_final_ns = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
-        assert_eq!(guest_final_ns, regs.general.pt.x[22]);
+        assert_eq!(guest_final_ns, regs.pt.x[22]);
 
         // Guest monotonic clock tracks host monotonic clock within a few milliseconds.
         let lower = host_before_ns.saturating_sub(10_000_000);
@@ -841,10 +835,12 @@ mod arm64_live_tests {
         );
 
         // Exercise `InstalledArm64Vdso::uninstall` on a live address space before dropping `space`.
-        vdso.uninstall(&host, &platform, &space)
+        vdso.uninstall(&host, &platform, space)
             .expect("uninstall vdso");
-        drop(vcpu);
-        drop(space);
+        platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        platform
+            .destroy_address_space(space)
+            .expect("destroy_address_space");
         host.release_region(data.id).unwrap();
         host.release_region(fault_code.id).unwrap();
         host.release_region(code.id).unwrap();
@@ -855,16 +851,16 @@ mod arm64_live_tests {
         let host = LinuxHost::new();
         let platform = PtracePlatform::new().expect("PtracePlatform::new");
         let space = platform.new_address_space().expect("space");
-        let mut vcpu = platform
+        let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(502),
-                cpu_feature_mask: [0; 4],
+                cpu_features: CpuFeatures::default(),
             })
             .expect("vcpu");
 
         // SAFETY: `host` outlives `vdso`, and we tear down via `vdso.release` after dropping `space`.
         let mut vdso =
-            unsafe { install_arm64_vdso(&host, &platform, &space) }.expect("install_arm64_vdso");
+            unsafe { install_arm64_vdso(&host, &platform, space) }.expect("install_arm64_vdso");
         let img = build_arm64_vdso_image();
         let sigret_addr =
             vdso.vdso_guest_addr() + lookup_vdso_symbol(&img, SYM_RT_SIGRETURN).unwrap();
@@ -877,16 +873,16 @@ mod arm64_live_tests {
 
         let code_addr = 0x0000_0000_0054_0000u64;
         let data_addr = 0x0000_0000_0055_0000u64;
-        let code = map_code(&host, &platform, &space, code_addr, &HARNESS_CALL_ONCE);
-        let data = map_rw_data(&host, &platform, &space, data_addr);
+        let code = map_code(&host, &platform, space, code_addr, &HARNESS_CALL_ONCE);
+        let data = map_rw_data(&host, &platform, space, data_addr);
 
-        let mut call_vdso = |fn_addr: u64, x0: u64, x1: u64| -> (Exit, Regs) {
+        let call_vdso = |fn_addr: u64, x0: u64, x1: u64| -> (Exit, Regs) {
             let mut regs = Regs::default();
-            regs.general.pt.pc = code_addr;
-            regs.general.pt.x[19] = fn_addr;
-            regs.general.pt.x[0] = x0;
-            regs.general.pt.x[1] = x1;
-            let exit = platform.run(&mut vcpu, &space, &mut regs).expect("run");
+            regs.pt.pc = code_addr;
+            regs.pt.x[19] = fn_addr;
+            regs.pt.x[0] = x0;
+            regs.pt.x[1] = x1;
+            let exit = platform.run(vcpu, space, &mut regs).expect("run");
             (exit, regs)
         };
 
@@ -896,8 +892,8 @@ mod arm64_live_tests {
             let (exit, regs) = call_vdso(gettime_addr, clk as u64, data_addr);
             let h1 = host.realtime_nanos();
             assert_eq!(exit, Exit::Syscall);
-            assert_eq!(regs.general.pt.x[8], SYS_GETPID, "must not trap syscall");
-            assert_eq!(regs.general.pt.x[0], 0);
+            assert_eq!(regs.pt.x[8], SYS_GETPID, "must not trap syscall");
+            assert_eq!(regs.pt.x[0], 0);
             let ts = read_timespec(&data, 0);
             assert!(ts.is_valid());
             let g_ns = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
@@ -913,8 +909,8 @@ mod arm64_live_tests {
             let (exit, regs) = call_vdso(gettime_addr, CLOCK_MONOTONIC_COARSE as u64, data_addr);
             let h1 = host.monotonic_nanos();
             assert_eq!(exit, Exit::Syscall);
-            assert_eq!(regs.general.pt.x[8], SYS_GETPID);
-            assert_eq!(regs.general.pt.x[0], 0);
+            assert_eq!(regs.pt.x[8], SYS_GETPID);
+            assert_eq!(regs.pt.x[0], 0);
             let ts = read_timespec(&data, 0);
             assert!(ts.is_valid());
             let g_ns = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
@@ -930,8 +926,8 @@ mod arm64_live_tests {
         ] {
             let (exit, regs) = call_vdso(getres_addr, clk as u64, data_addr);
             assert_eq!(exit, Exit::Syscall);
-            assert_eq!(regs.general.pt.x[8], SYS_GETPID);
-            assert_eq!(regs.general.pt.x[0], 0);
+            assert_eq!(regs.pt.x[8], SYS_GETPID);
+            assert_eq!(regs.pt.x[0], 0);
             let res = read_timespec(&data, 0);
             assert_eq!(res.tv_sec, 0);
             assert_eq!(res.tv_nsec, expected_nsec);
@@ -939,8 +935,8 @@ mod arm64_live_tests {
         {
             let (exit, regs) = call_vdso(getres_addr, CLOCK_MONOTONIC as u64, 0);
             assert_eq!(exit, Exit::Syscall);
-            assert_eq!(regs.general.pt.x[8], SYS_GETPID);
-            assert_eq!(regs.general.pt.x[0], 0);
+            assert_eq!(regs.pt.x[8], SYS_GETPID);
+            assert_eq!(regs.pt.x[0], 0);
         }
 
         // 4. __kernel_gettimeofday combinations: (tv, tz), (tv, NULL), (NULL, tz), (NULL, NULL).
@@ -953,8 +949,8 @@ mod arm64_live_tests {
             let (exit, regs) = call_vdso(gtod_addr, data_addr, tz_addr);
             let h1_us = host.realtime_nanos() / 1_000;
             assert_eq!(exit, Exit::Syscall);
-            assert_eq!(regs.general.pt.x[8], SYS_GETPID);
-            assert_eq!(regs.general.pt.x[0], 0);
+            assert_eq!(regs.pt.x[8], SYS_GETPID);
+            assert_eq!(regs.pt.x[0], 0);
 
             let tv = read_timespec(&data, 0); // same 2x i64 layout as struct timeval
             assert!(tv.tv_sec > 1_500_000_000);
@@ -972,8 +968,8 @@ mod arm64_live_tests {
             let (exit_tv_only, regs_tv_only) = call_vdso(gtod_addr, data_addr, 0);
             let h1_us2 = host.realtime_nanos() / 1_000;
             assert_eq!(exit_tv_only, Exit::Syscall);
-            assert_eq!(regs_tv_only.general.pt.x[8], SYS_GETPID);
-            assert_eq!(regs_tv_only.general.pt.x[0], 0);
+            assert_eq!(regs_tv_only.pt.x[8], SYS_GETPID);
+            assert_eq!(regs_tv_only.pt.x[0], 0);
             let tv2 = read_timespec(&data, 0);
             let g_us2 = (tv2.tv_sec as u64) * 1_000_000 + (tv2.tv_nsec as u64);
             assert!(
@@ -986,16 +982,16 @@ mod arm64_live_tests {
             }
             let (exit2, regs2) = call_vdso(gtod_addr, 0, tz_addr);
             assert_eq!(exit2, Exit::Syscall);
-            assert_eq!(regs2.general.pt.x[8], SYS_GETPID);
-            assert_eq!(regs2.general.pt.x[0], 0);
+            assert_eq!(regs2.pt.x[8], SYS_GETPID);
+            assert_eq!(regs2.pt.x[0], 0);
             let tz2 = unsafe { ((data.base + 32) as *const [i32; 2]).read_volatile() };
             assert_eq!(tz2, [0, 0]);
 
             // (NULL, NULL) returns 0 with zero traps and no fault.
             let (exit3, regs3) = call_vdso(gtod_addr, 0, 0);
             assert_eq!(exit3, Exit::Syscall);
-            assert_eq!(regs3.general.pt.x[8], SYS_GETPID);
-            assert_eq!(regs3.general.pt.x[0], 0);
+            assert_eq!(regs3.pt.x[8], SYS_GETPID);
+            assert_eq!(regs3.pt.x[0], 0);
         }
 
         // 5. Upper-32-bit garbage in `x0` (AAPCS64 C `int` argument only defines `w0`):
@@ -1007,16 +1003,16 @@ mod arm64_live_tests {
             let (exit_gt, regs_gt) = call_vdso(gettime_addr, dirty_x0, data_addr);
             assert_eq!(exit_gt, Exit::Syscall);
             assert_eq!(
-                regs_gt.general.pt.x[8], SYS_GETPID,
+                regs_gt.pt.x[8], SYS_GETPID,
                 "dirty upper-32 x0={dirty_x0:#x} must take vDSO fast path"
             );
-            assert_eq!(regs_gt.general.pt.x[0], 0);
+            assert_eq!(regs_gt.pt.x[0], 0);
             assert!(read_timespec(&data, 0).is_valid());
 
             let (exit_gr, regs_gr) = call_vdso(getres_addr, dirty_x0, data_addr);
             assert_eq!(exit_gr, Exit::Syscall);
-            assert_eq!(regs_gr.general.pt.x[8], SYS_GETPID);
-            assert_eq!(regs_gr.general.pt.x[0], 0);
+            assert_eq!(regs_gr.pt.x[8], SYS_GETPID);
+            assert_eq!(regs_gr.pt.x[0], 0);
             let res = read_timespec(&data, 0);
             assert_eq!((res.tv_sec, res.tv_nsec), (0, expected_res_ns));
         }
@@ -1031,24 +1027,24 @@ mod arm64_live_tests {
         ] {
             let (exit_gt, regs_gt) = call_vdso(gettime_addr, unsupported_clk, data_addr);
             assert_eq!(exit_gt, Exit::Syscall);
-            assert_eq!(regs_gt.general.pt.x[8], SYS_CLOCK_GETTIME);
-            assert_eq!(regs_gt.general.pt.x[0], unsupported_clk);
-            assert_eq!(regs_gt.general.pt.x[1], data_addr);
+            assert_eq!(regs_gt.pt.x[8], SYS_CLOCK_GETTIME);
+            assert_eq!(regs_gt.pt.x[0], unsupported_clk);
+            assert_eq!(regs_gt.pt.x[1], data_addr);
 
             let (exit_gr, regs_gr) = call_vdso(getres_addr, unsupported_clk, data_addr);
             assert_eq!(exit_gr, Exit::Syscall);
-            assert_eq!(regs_gr.general.pt.x[8], SYS_CLOCK_GETRES);
-            assert_eq!(regs_gr.general.pt.x[0], unsupported_clk);
-            assert_eq!(regs_gr.general.pt.x[1], data_addr);
+            assert_eq!(regs_gr.pt.x[8], SYS_CLOCK_GETRES);
+            assert_eq!(regs_gr.pt.x[0], unsupported_clk);
+            assert_eq!(regs_gr.pt.x[1], data_addr);
         }
 
         // 7. NULL tp in `__kernel_clock_gettime` MUST fall back to SYS_CLOCK_GETTIME (113).
         {
             let (exit, regs) = call_vdso(gettime_addr, CLOCK_MONOTONIC as u64, 0);
             assert_eq!(exit, Exit::Syscall);
-            assert_eq!(regs.general.pt.x[8], SYS_CLOCK_GETTIME);
-            assert_eq!(regs.general.pt.x[0], CLOCK_MONOTONIC as u64);
-            assert_eq!(regs.general.pt.x[1], 0);
+            assert_eq!(regs.pt.x[8], SYS_CLOCK_GETTIME);
+            assert_eq!(regs.pt.x[0], CLOCK_MONOTONIC as u64);
+            assert_eq!(regs.pt.x[1], 0);
         }
 
         // 8. Live 128-bit `mul + umulh` hardware verification:
@@ -1072,8 +1068,8 @@ mod arm64_live_tests {
             let (exit, regs) = call_vdso(gettime_addr, CLOCK_MONOTONIC as u64, data_addr);
             let c_after = read_cntvct_el0();
             assert_eq!(exit, Exit::Syscall);
-            assert_eq!(regs.general.pt.x[8], SYS_GETPID);
-            assert_eq!(regs.general.pt.x[0], 0);
+            assert_eq!(regs.pt.x[8], SYS_GETPID);
+            assert_eq!(regs.pt.x[0], 0);
             let ts = read_timespec(&data, 0);
             assert!(ts.is_valid());
             let guest_ns = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
@@ -1108,8 +1104,8 @@ mod arm64_live_tests {
 
             let (exit_m, regs_m) = call_vdso(gettime_addr, CLOCK_MONOTONIC as u64, data_addr);
             assert_eq!(exit_m, Exit::Syscall);
-            assert_eq!(regs_m.general.pt.x[8], SYS_GETPID);
-            assert_eq!(regs_m.general.pt.x[0], 0);
+            assert_eq!(regs_m.pt.x[8], SYS_GETPID);
+            assert_eq!(regs_m.pt.x[0], 0);
             let ts_m = read_timespec(&data, 0);
             let mono_ns = (ts_m.tv_sec as u64) * 1_000_000_000 + (ts_m.tv_nsec as u64);
             assert_eq!(
@@ -1119,8 +1115,8 @@ mod arm64_live_tests {
 
             let (exit_g, regs_g) = call_vdso(gtod_addr, data_addr, 0);
             assert_eq!(exit_g, Exit::Syscall);
-            assert_eq!(regs_g.general.pt.x[8], SYS_GETPID);
-            assert_eq!(regs_g.general.pt.x[0], 0);
+            assert_eq!(regs_g.pt.x[8], SYS_GETPID);
+            assert_eq!(regs_g.pt.x[0], 0);
             let tv = read_timespec(&data, 0);
             assert_eq!(tv.tv_sec, (earlier_real_ns / 1_000_000_000) as i64);
             assert_eq!(
@@ -1148,15 +1144,15 @@ mod arm64_live_tests {
 
             let (exit_gt, regs_gt) = call_vdso(gettime_addr, CLOCK_MONOTONIC as u64, data_addr);
             assert_eq!(exit_gt, Exit::Syscall);
-            assert_eq!(regs_gt.general.pt.x[8], SYS_CLOCK_GETTIME);
-            assert_eq!(regs_gt.general.pt.x[0], CLOCK_MONOTONIC as u64);
-            assert_eq!(regs_gt.general.pt.x[1], data_addr);
+            assert_eq!(regs_gt.pt.x[8], SYS_CLOCK_GETTIME);
+            assert_eq!(regs_gt.pt.x[0], CLOCK_MONOTONIC as u64);
+            assert_eq!(regs_gt.pt.x[1], data_addr);
 
             let (exit_gtod, regs_gtod) = call_vdso(gtod_addr, data_addr, data_addr + 32);
             assert_eq!(exit_gtod, Exit::Syscall);
-            assert_eq!(regs_gtod.general.pt.x[8], SYS_GETTIMEOFDAY);
-            assert_eq!(regs_gtod.general.pt.x[0], data_addr);
-            assert_eq!(regs_gtod.general.pt.x[1], data_addr + 32);
+            assert_eq!(regs_gtod.pt.x[8], SYS_GETTIMEOFDAY);
+            assert_eq!(regs_gtod.pt.x[0], data_addr);
+            assert_eq!(regs_gtod.pt.x[1], data_addr + 32);
 
             // Re-enable fast path via `calibrate_from_host`.
             vdso.updater_mut()
@@ -1181,55 +1177,65 @@ mod arm64_live_tests {
             ),
         ] {
             let mut regs = Regs::default();
-            regs.general.pt.pc = code_addr;
-            regs.general.pt.sp = 0x0000_0000_0077_FFF0; // non-zero unmapped SP (proves stack-free!)
-            regs.general.pt.x[0] = x0;
-            regs.general.pt.x[1] = x1;
-            regs.general.pt.x[18] = 0x1818_1818_1818_1818;
-            regs.general.pt.x[19] = fn_addr;
-            for (offset, slot) in regs.general.pt.x[20..=29].iter_mut().enumerate() {
+            regs.pt.pc = code_addr;
+            regs.pt.sp = 0x0000_0000_0077_FFF0; // non-zero unmapped SP (proves stack-free!)
+            regs.pt.x[0] = x0;
+            regs.pt.x[1] = x1;
+            regs.pt.x[18] = 0x1818_1818_1818_1818;
+            regs.pt.x[19] = fn_addr;
+            for (offset, slot) in regs.pt.x[20..=29].iter_mut().enumerate() {
                 let r = (20 + offset) as u64;
                 *slot = 0xAA00_0000_0000_0000u64 | (r * 0x0101_0101);
             }
-            for (i, slot) in regs.fp.vregs.iter_mut().enumerate() {
+            let mut expected_fp = FpState::default();
+            for (i, slot) in expected_fp.vregs.iter_mut().enumerate() {
                 *slot = [
                     0x1000_0000_0000_0001u64.wrapping_mul((i + 1) as u64),
                     0x2000_0000_0000_0003u64.wrapping_mul((i + 1) as u64),
                 ];
             }
-            regs.fp.fpsr = 0x0800_0010;
-            regs.fp.fpcr = 0x01C0_0000;
-            let expected_saved_x = regs.general.pt.x;
-            let expected_sp = regs.general.pt.sp;
-            let expected_fp = regs.fp;
+            expected_fp.fpsr = 0x0800_0010;
+            expected_fp.fpcr = 0x01C0_0000;
+            platform
+                .set_fp_state(vcpu, &expected_fp.to_le_bytes())
+                .expect("set_fp_state");
+            let expected_saved_x = regs.pt.x;
+            let expected_sp = regs.pt.sp;
 
             let exit = platform
-                .run(&mut vcpu, &space, &mut regs)
+                .run(vcpu, space, &mut regs)
                 .expect("callee-saved run");
             assert_eq!(exit, Exit::Syscall);
-            assert_eq!(regs.general.pt.x[8], expected_syscall);
-            assert_eq!(regs.general.pt.sp, expected_sp, "sp clobbered");
+            assert_eq!(regs.pt.x[8], expected_syscall);
+            assert_eq!(regs.pt.sp, expected_sp, "sp clobbered");
             for r in 18..=29usize {
                 assert_eq!(
-                    regs.general.pt.x[r], expected_saved_x[r],
+                    regs.pt.x[r], expected_saved_x[r],
                     "callee-saved register x{r} clobbered (fn={fn_addr:#x})"
                 );
             }
-            assert_eq!(regs.fp, expected_fp, "FP/SIMD state clobbered");
+            let mut actual_fp_bytes = [0u8; FpState::SIZE];
+            platform
+                .get_fp_state(vcpu, &mut actual_fp_bytes)
+                .expect("get_fp_state");
+            let actual_fp = FpState::from_le_bytes(&actual_fp_bytes);
+            assert_eq!(actual_fp, expected_fp, "FP/SIMD state clobbered");
         }
 
         // 12. `__kernel_rt_sigreturn` MUST trigger Exit::Syscall with x8 == 139 (SYS_RT_SIGRETURN).
         {
             let mut regs = Regs::default();
-            regs.general.pt.pc = sigret_addr;
-            let exit = platform.run(&mut vcpu, &space, &mut regs).expect("sigret");
+            regs.pt.pc = sigret_addr;
+            let exit = platform.run(vcpu, space, &mut regs).expect("sigret");
             assert_eq!(exit, Exit::Syscall);
-            assert_eq!(regs.general.pt.x[8], SYS_RT_SIGRETURN);
-            assert_eq!(regs.general.pt.pc, sigret_addr + 8);
+            assert_eq!(regs.pt.x[8], SYS_RT_SIGRETURN);
+            assert_eq!(regs.pt.pc, sigret_addr + 8);
         }
 
-        drop(vcpu);
-        drop(space);
+        platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        platform
+            .destroy_address_space(space)
+            .expect("destroy_address_space");
         vdso.release(&host).expect("release vdso");
         host.release_region(data.id).unwrap();
         host.release_region(code.id).unwrap();
@@ -1240,33 +1246,33 @@ mod arm64_live_tests {
         let host = LinuxHost::new();
         let platform = PtracePlatform::new().expect("PtracePlatform::new");
         let space = platform.new_address_space().expect("space");
-        let mut vcpu = platform
+        let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(503),
-                cpu_feature_mask: [0; 4],
+                cpu_features: CpuFeatures::default(),
             })
             .expect("vcpu");
 
         // SAFETY: `host` outlives `vdso`, and we release `vdso` after dropping `space`.
         let mut vdso =
-            unsafe { install_arm64_vdso(&host, &platform, &space) }.expect("install_arm64_vdso");
+            unsafe { install_arm64_vdso(&host, &platform, space) }.expect("install_arm64_vdso");
         let img = build_arm64_vdso_image();
         let gettime_addr =
             vdso.vdso_guest_addr() + lookup_vdso_symbol(&img, SYM_CLOCK_GETTIME).unwrap();
 
         let code_addr = 0x0000_0000_0056_0000u64;
         let data_addr = 0x0000_0000_0057_0000u64;
-        let code = map_code(&host, &platform, &space, code_addr, &HARNESS_MONO_LOOP);
-        let data = map_rw_data(&host, &platform, &space, data_addr);
+        let code = map_code(&host, &platform, space, code_addr, &HARNESS_MONO_LOOP);
+        let data = map_rw_data(&host, &platform, space, data_addr);
 
         let mut regs = Regs::default();
-        regs.general.pt.pc = code_addr;
-        regs.general.pt.x[19] = gettime_addr;
-        regs.general.pt.x[20] = data_addr;
-        regs.general.pt.x[21] = 200_000;
-        regs.general.pt.x[22] = 0;
-        regs.general.pt.x[23] = 0;
-        regs.general.pt.x[24] = 1_000_000_000;
+        regs.pt.pc = code_addr;
+        regs.pt.x[19] = gettime_addr;
+        regs.pt.x[20] = data_addr;
+        regs.pt.x[21] = 200_000;
+        regs.pt.x[22] = 0;
+        regs.pt.x[23] = 0;
+        regs.pt.x[24] = 1_000_000_000;
 
         let done = AtomicBool::new(false);
         let calibrations = AtomicU64::new(0);
@@ -1293,20 +1299,17 @@ mod arm64_live_tests {
                 }
             });
 
-            let res = platform.run(&mut vcpu, &space, &mut regs).expect("run");
+            let res = platform.run(vcpu, space, &mut regs).expect("run");
             done.store(true, Ordering::Relaxed);
             writer.join().expect("writer thread joined");
             res
         });
 
         assert_eq!(exit, Exit::Syscall);
-        assert_eq!(regs.general.pt.x[8], SYS_GETPID);
+        assert_eq!(regs.pt.x[8], SYS_GETPID);
+        assert_eq!(regs.pt.x[21], 0, "all 200,000 guest calls completed");
         assert_eq!(
-            regs.general.pt.x[21], 0,
-            "all 200,000 guest calls completed"
-        );
-        assert_eq!(
-            regs.general.pt.x[23], 0,
+            regs.pt.x[23], 0,
             "ZERO torn reads or backward jumps permitted under concurrent recalibration"
         );
         assert!(
@@ -1318,8 +1321,10 @@ mod arm64_live_tests {
             bumps.load(Ordering::Relaxed)
         );
 
-        drop(vcpu);
-        drop(space);
+        platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        platform
+            .destroy_address_space(space)
+            .expect("destroy_address_space");
         vdso.release(&host).expect("release vdso");
         host.release_region(data.id).unwrap();
         host.release_region(code.id).unwrap();
@@ -1335,16 +1340,16 @@ mod arm64_live_tests {
         let host = LinuxHost::new();
         let platform = PtracePlatform::new().expect("PtracePlatform::new");
         let space = platform.new_address_space().expect("space");
-        let mut vcpu = platform
+        let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(599),
-                cpu_feature_mask: [0; 4],
+                cpu_features: CpuFeatures::default(),
             })
             .expect("vcpu");
 
         // SAFETY: `host` outlives `vdso`, and we tear down via `vdso.release` after dropping `space`.
         let vdso =
-            unsafe { install_arm64_vdso(&host, &platform, &space) }.expect("install_arm64_vdso");
+            unsafe { install_arm64_vdso(&host, &platform, space) }.expect("install_arm64_vdso");
         let img = build_arm64_vdso_image();
         let gettime_addr =
             vdso.vdso_guest_addr() + lookup_vdso_symbol(&img, SYM_CLOCK_GETTIME).unwrap();
@@ -1355,30 +1360,27 @@ mod arm64_live_tests {
         let vdso_code = map_code(
             &host,
             &platform,
-            &space,
+            space,
             vdso_code_addr,
             &HARNESS_BENCH_VDSO_LOOP,
         );
         let trap_code = map_code(
             &host,
             &platform,
-            &space,
+            space,
             trap_code_addr,
             &HARNESS_BENCH_TRAP_LOOP,
         );
-        let data = map_rw_data(&host, &platform, &space, data_addr);
+        let data = map_rw_data(&host, &platform, space, data_addr);
 
         // Warm up runner thread & vDSO caches.
         {
             let mut regs = Regs::default();
-            regs.general.pt.pc = vdso_code_addr;
-            regs.general.pt.x[19] = gettime_addr;
-            regs.general.pt.x[20] = data_addr;
-            regs.general.pt.x[21] = 1_000;
-            assert_eq!(
-                platform.run(&mut vcpu, &space, &mut regs),
-                Ok(Exit::Syscall)
-            );
+            regs.pt.pc = vdso_code_addr;
+            regs.pt.x[19] = gettime_addr;
+            regs.pt.x[20] = data_addr;
+            regs.pt.x[21] = 1_000;
+            assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
         }
 
         // 1. Guest `__kernel_clock_gettime(CLOCK_MONOTONIC)` via arm64 vDSO (100,000 calls x 5 runs).
@@ -1387,18 +1389,16 @@ mod arm64_live_tests {
         let mut vdso_ns_per_call = Vec::with_capacity(ROUNDS);
         for _ in 0..ROUNDS {
             let mut regs = Regs::default();
-            regs.general.pt.pc = vdso_code_addr;
-            regs.general.pt.x[19] = gettime_addr;
-            regs.general.pt.x[20] = data_addr;
-            regs.general.pt.x[21] = VDSO_CALLS;
+            regs.pt.pc = vdso_code_addr;
+            regs.pt.x[19] = gettime_addr;
+            regs.pt.x[20] = data_addr;
+            regs.pt.x[21] = VDSO_CALLS;
             let t0 = Instant::now();
-            let exit = platform
-                .run(&mut vcpu, &space, &mut regs)
-                .expect("vdso run");
+            let exit = platform.run(vcpu, space, &mut regs).expect("vdso run");
             let dt = t0.elapsed();
             assert_eq!(exit, Exit::Syscall);
-            assert_eq!(regs.general.pt.x[8], SYS_GETPID);
-            assert_eq!(regs.general.pt.x[21], 0);
+            assert_eq!(regs.pt.x[8], SYS_GETPID);
+            assert_eq!(regs.pt.x[21], 0);
             vdso_ns_per_call.push(dt.as_nanos() as f64 / VDSO_CALLS as f64);
         }
 
@@ -1406,24 +1406,22 @@ mod arm64_live_tests {
         const TRAP_CALLS: usize = 2_000;
         let mut trap_samples_ns = Vec::with_capacity(TRAP_CALLS);
         let mut trap_regs = Regs::default();
-        trap_regs.general.pt.pc = trap_code_addr;
-        trap_regs.general.pt.x[1] = data_addr;
+        trap_regs.pt.pc = trap_code_addr;
+        trap_regs.pt.x[1] = data_addr;
         for _ in 0..TRAP_CALLS {
-            trap_regs.general.pt.x[0] = CLOCK_MONOTONIC as u64;
+            trap_regs.pt.x[0] = CLOCK_MONOTONIC as u64;
             let t0 = Instant::now();
-            let exit = platform
-                .run(&mut vcpu, &space, &mut trap_regs)
-                .expect("trap run");
+            let exit = platform.run(vcpu, space, &mut trap_regs).expect("trap run");
             debug_assert_eq!(exit, Exit::Syscall);
-            debug_assert_eq!(trap_regs.general.pt.x[8], SYS_CLOCK_GETTIME);
-            debug_assert_eq!(trap_regs.general.pt.x[0], CLOCK_MONOTONIC as u64);
+            debug_assert_eq!(trap_regs.pt.x[8], SYS_CLOCK_GETTIME);
+            debug_assert_eq!(trap_regs.pt.x[0], CLOCK_MONOTONIC as u64);
             let now_ns = host.monotonic_nanos();
             let ts = Timespec::from_nanos(now_ns);
             // SAFETY: `data.base` is mapped RW in the warden.
             unsafe {
                 (data.base as *mut Timespec).write_volatile(ts);
             }
-            trap_regs.general.pt.x[0] = 0;
+            trap_regs.pt.x[0] = 0;
             trap_samples_ns.push(t0.elapsed().as_nanos() as u64);
         }
 
@@ -1491,8 +1489,10 @@ mod arm64_live_tests {
         );
         println!("Speedup (rvisor arm64 vDSO vs ptrace svc #0): {speedup_vs_ptrace:.1}x");
 
-        drop(vcpu);
-        drop(space);
+        platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        platform
+            .destroy_address_space(space)
+            .expect("destroy_address_space");
         vdso.release(&host).expect("release vdso");
         host.release_region(data.id).unwrap();
         host.release_region(trap_code.id).unwrap();

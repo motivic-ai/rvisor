@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_kernel_core::{BackingId, ExtentRun, GuestRange, Prot};
+use rvisor_kernel_core::{ExtentRun, GuestRange, Prot, RegionId};
 use rvisor_warden_gpu::nvidia::{
     GateState, GpuUuid, HostGpuConfig, IoctlCaller, MAX_GPU_ALLOC_BYTES, MigSliceAssignment,
     MockNvidiaBroker, NV_CLASS_COMPUTE_CONTEXT, NV_CLASS_DEVICE_MEMORY, NV_CLASS_GRAPHICS_CONTEXT,
@@ -1217,7 +1217,7 @@ fn broker_standby_commit_rule_transient_mirror_raii_and_poll_latch() {
         Err(PassthroughError::StandbyRoleViolation("take_poll_latch"))
     ));
     let ext = ExtentRun {
-        backing: BackingId(1),
+        region: RegionId(1),
         offset: 0,
         len: 4096,
     };

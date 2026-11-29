@@ -1,16 +1,16 @@
 //! Linux `aarch64` `ptrace` [`Platform`] backend.
 //!
-//! Each [`PtraceAddressSpace`] owns a dedicated stub process whose single code
+//! Each guest address space ([`SpaceId`]) owns a dedicated stub process whose single code
 //! page lives strictly inside [`ARM64_LAYOUT.stub_reserved`](rvisor_kernel_arch::arm64::ARM64_LAYOUT).
 //!
 //! ## Tracer thread ownership & `Send + Sync` soundness
 //!
 //! Linux `ptrace` binds every tracee strictly to the OS thread that attached to
 //! it, and `PTRACE_O_EXITKILL` kills the tracee if that tracer OS thread exits.
-//! Because `Platform::AddressSpace: Send + Sync` and `Platform::Vcpu: Send`
-//! allow callers to move vCPUs across arbitrary Rust threads (including
-//! short-lived `std::thread::scope` workers) and drop address spaces from any
-//! thread:
+//! Because this backend advertises `vcpu_thread_movable = true` and `Platform`
+//! is `Send + Sync`, callers may drive any `VcpuId` from arbitrary Rust threads
+//! (including short-lived `std::thread::scope` workers) and destroy spaces from
+//! any thread:
 //! - One dedicated control OS thread (`CtrlHandle`) creates and owns the stub
 //!   thread-group leader (`stub_pid`) with `PR_SET_PDEATHSIG(SIGKILL)` and
 //!   `PTRACE_O_EXITKILL`, serving synchronous `map`/`protect`/`unmap`/`clone`
@@ -23,7 +23,7 @@
 
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
@@ -35,11 +35,11 @@ use rvisor_kernel_abi::mm::{
 use rvisor_kernel_abi::signal::{
     SIG_SETMASK, SIGBUS, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SigInfo,
 };
-use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, FpState, UserPtRegs, regset};
-use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
+use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64, FpState, UserPtRegs, regset};
+use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs};
 use rvisor_kernel_core::{
     Access, DirtyFrames, Exit, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot,
-    SignalInfo, VcpuConfig, VcpuId,
+    SignalInfo, SpaceId, VcpuConfig, VcpuId,
 };
 
 use crate::host::BackingRegistry;
@@ -495,18 +495,18 @@ fn get_siginfo(tid: i32) -> Result<SigInfo, PlatformError> {
 }
 
 #[inline]
-fn read_all_regs(tid: i32, regs: &mut Regs) -> Result<(), PlatformError> {
-    get_pt_regs(tid, &mut regs.general.pt)?;
-    get_fp_regs(tid, &mut regs.fp)?;
-    regs.general.tpidr_el0 = get_tls_reg(tid)?;
+fn read_all_regs(tid: i32, regs: &mut Regs, fp: &mut FpState) -> Result<(), PlatformError> {
+    get_pt_regs(tid, &mut regs.pt)?;
+    get_fp_regs(tid, fp)?;
+    regs.tpidr_el0 = get_tls_reg(tid)?;
     Ok(())
 }
 
 #[inline]
-fn write_all_regs(tid: i32, regs: &Regs) -> Result<(), PlatformError> {
-    set_pt_regs(tid, &regs.general.pt)?;
-    set_fp_regs(tid, &regs.fp)?;
-    set_tls_reg(tid, regs.general.tpidr_el0)?;
+fn write_all_regs(tid: i32, regs: &Regs, fp: &FpState) -> Result<(), PlatformError> {
+    set_pt_regs(tid, &regs.pt)?;
+    set_fp_regs(tid, fp)?;
+    set_tls_reg(tid, regs.tpidr_el0)?;
     Ok(())
 }
 
@@ -1480,6 +1480,7 @@ enum RunnerPhase {
 struct RunnerSlot {
     phase: RunnerPhase,
     regs: Regs,
+    fp: FpState,
     kick: Option<Arc<VcpuKickState>>,
     workaround: SyscallWorkaroundMode,
     result: Option<Result<Exit, PlatformError>>,
@@ -1502,6 +1503,7 @@ impl ExecRunner {
             state: Mutex::new(RunnerSlot {
                 phase: RunnerPhase::Idle,
                 regs: Regs::default(),
+                fp: FpState::default(),
                 kick: None,
                 workaround: SyscallWorkaroundMode::UnconditionalClearSyscallno,
                 result: None,
@@ -1544,11 +1546,13 @@ impl ExecRunner {
     fn run(
         &mut self,
         regs: &mut Regs,
+        fp: &mut FpState,
         kick: Arc<VcpuKickState>,
         workaround: SyscallWorkaroundMode,
     ) -> Result<Exit, PlatformError> {
         let mut slot = self.chan.state.lock().unwrap_or_else(|e| e.into_inner());
         slot.regs = *regs;
+        slot.fp = *fp;
         slot.kick = Some(kick);
         slot.workaround = workaround;
         slot.result = None;
@@ -1563,6 +1567,7 @@ impl ExecRunner {
                 .unwrap_or_else(|e| e.into_inner());
         }
         *regs = slot.regs;
+        *fp = slot.fp;
         let res = slot.result.take().expect("runner result present");
         slot.phase = RunnerPhase::Idle;
         res
@@ -1618,15 +1623,16 @@ fn exec_runner_main(
     }
 
     loop {
-        let (mut regs, kick, workaround) = {
+        let (mut regs, mut fp, kick, workaround) = {
             let mut slot = chan.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match slot.phase {
                     RunnerPhase::RunReq => {
                         let regs = slot.regs;
+                        let fp = slot.fp;
                         let kick = slot.kick.take().expect("kick state present");
                         let mode = slot.workaround;
-                        break (regs, kick, mode);
+                        break (regs, fp, kick, mode);
                     }
                     RunnerPhase::Shutdown => {
                         drop(slot);
@@ -1646,10 +1652,11 @@ fn exec_runner_main(
             }
         };
 
-        let res = run_guest_once(stub_tgid, exec_tid, &mut regs, &kick, workaround);
+        let res = run_guest_once(stub_tgid, exec_tid, &mut regs, &mut fp, &kick, workaround);
 
         let mut slot = chan.state.lock().unwrap_or_else(|e| e.into_inner());
         slot.regs = regs;
+        slot.fp = fp;
         slot.result = Some(res);
         slot.phase = RunnerPhase::RunDone;
         chan.cv_resp.notify_one();
@@ -1682,11 +1689,12 @@ fn run_guest_once(
     stub_tgid: i32,
     exec_tid: i32,
     regs: &mut Regs,
+    fp: &mut FpState,
     kick: &VcpuKickState,
     workaround: SyscallWorkaroundMode,
 ) -> Result<Exit, PlatformError> {
     // Load guest general, FP/SIMD, and TLS registers before arming kick delivery.
-    write_all_regs(exec_tid, regs)?;
+    write_all_regs(exec_tid, regs, fp)?;
 
     // Arm kick tracking atomically. If a kick arrived before we enter
     // `PTRACE_SYSEMU`, consume it immediately without executing guest code.
@@ -1751,7 +1759,7 @@ fn run_guest_once(
     };
 
     if kicked_by_sig {
-        read_all_regs(exec_tid, regs)?;
+        read_all_regs(exec_tid, regs, fp)?;
         return Ok(Exit::Kicked);
     }
 
@@ -1771,7 +1779,7 @@ fn run_guest_once(
                     SIG_X7_WORKAROUND
                 };
                 drain_pending_signal(exec_tid, expected_sig)?;
-                read_all_regs(exec_tid, regs)?;
+                read_all_regs(exec_tid, regs, fp)?;
             }
             SyscallWorkaroundMode::ConditionalClearSyscallno => {
                 // Benchmark comparison variant: inspect `x0`/`x8` at the syscall stop
@@ -1790,10 +1798,10 @@ fn run_guest_once(
                     SIG_X7_WORKAROUND
                 };
                 drain_pending_signal(exec_tid, expected_sig)?;
-                read_all_regs(exec_tid, regs)?;
+                read_all_regs(exec_tid, regs, fp)?;
             }
             SyscallWorkaroundMode::SkipForBench => {
-                read_all_regs(exec_tid, regs)?;
+                read_all_regs(exec_tid, regs, fp)?;
                 if extra_kick_pending {
                     drain_pending_signal(exec_tid, SIG_KICK)?;
                 }
@@ -1806,7 +1814,7 @@ fn run_guest_once(
     // Synchronous fault or trap: read `siginfo_t` and registers BEFORE draining
     // any concurrent `SIG_KICK` so `siginfo` is not overwritten.
     let siginfo = get_siginfo(exec_tid)?;
-    read_all_regs(exec_tid, regs)?;
+    read_all_regs(exec_tid, regs, fp)?;
     if extra_kick_pending {
         drain_pending_signal(exec_tid, SIG_KICK)?;
     }
@@ -1829,11 +1837,18 @@ fn run_guest_once(
 // Public Platform types
 // ============================================================================
 
+struct PtraceVcpuState {
+    kick: Arc<VcpuKickState>,
+    fp: Mutex<FpState>,
+}
+
 /// Arm64 Linux `ptrace` [`Platform`] backend.
 pub struct PtracePlatform {
     registry: Arc<BackingRegistry>,
     stub: StubPage,
-    vcpus: Arc<RwLock<HashMap<VcpuId, Arc<VcpuKickState>>>>,
+    next_space_id: AtomicU64,
+    spaces: RwLock<HashMap<SpaceId, Arc<PtraceAddressSpace>>>,
+    vcpus: RwLock<HashMap<VcpuId, Arc<PtraceVcpuState>>>,
 }
 
 impl PtracePlatform {
@@ -1853,7 +1868,9 @@ impl PtracePlatform {
         Ok(Self {
             registry,
             stub,
-            vcpus: Arc::new(RwLock::new(HashMap::new())),
+            next_space_id: AtomicU64::new(1),
+            spaces: RwLock::new(HashMap::new()),
+            vcpus: RwLock::new(HashMap::new()),
         })
     }
 
@@ -1867,13 +1884,22 @@ impl PtracePlatform {
         self.stub.start as u64
     }
 
+    /// Return the host PID of the stub process backing `space`, if live.
+    pub fn stub_pid(&self, space: SpaceId) -> Option<i32> {
+        self.spaces
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&space)
+            .map(|s| s.ctrl.stub_pid)
+    }
+
     /// Internal measurement helper for benchmarking raw `PTRACE_SYSEMU` without
     /// the arm64 `x7` workaround to isolate workaround overhead.
     #[doc(hidden)]
     pub fn run_without_x7_workaround_for_bench(
         &self,
-        vcpu: &mut PtraceVcpu,
-        space: &PtraceAddressSpace,
+        vcpu: VcpuId,
+        space: SpaceId,
         regs: &mut Regs,
     ) -> Result<Exit, PlatformError> {
         self.run_inner(vcpu, space, regs, SyscallWorkaroundMode::SkipForBench)
@@ -1884,8 +1910,8 @@ impl PtracePlatform {
     #[doc(hidden)]
     pub fn run_with_conditional_syscallno_clear_for_bench(
         &self,
-        vcpu: &mut PtraceVcpu,
-        space: &PtraceAddressSpace,
+        vcpu: VcpuId,
+        space: SpaceId,
         regs: &mut Regs,
     ) -> Result<Exit, PlatformError> {
         self.run_inner(
@@ -1896,36 +1922,56 @@ impl PtracePlatform {
         )
     }
 
+    fn get_space(&self, space: SpaceId) -> Result<Arc<PtraceAddressSpace>, PlatformError> {
+        self.spaces
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&space)
+            .cloned()
+            .ok_or(PlatformError::InvalidArgument)
+    }
+
+    fn get_vcpu(&self, vcpu: VcpuId) -> Result<Arc<PtraceVcpuState>, PlatformError> {
+        self.vcpus
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&vcpu)
+            .cloned()
+            .ok_or(PlatformError::InvalidArgument)
+    }
+
     fn run_inner(
         &self,
-        vcpu: &mut PtraceVcpu,
-        space: &PtraceAddressSpace,
+        vcpu: VcpuId,
+        space: SpaceId,
         regs: &mut Regs,
         workaround: SyscallWorkaroundMode,
     ) -> Result<Exit, PlatformError> {
-        if vcpu.kick.take_pending() {
+        let vcpu_state = self.get_vcpu(vcpu)?;
+        let space_arc = self.get_space(space)?;
+        if vcpu_state.kick.take_pending() {
             return Ok(Exit::Kicked);
         }
-        let mut checkout = space.checkout_runner()?;
-        checkout
-            .runner_mut()
-            .run(regs, Arc::clone(&vcpu.kick), workaround)
+        let mut fp = *vcpu_state.fp.lock().unwrap_or_else(|e| e.into_inner());
+        let mut checkout = space_arc.checkout_runner()?;
+        let res =
+            checkout
+                .runner_mut()
+                .run(regs, &mut fp, Arc::clone(&vcpu_state.kick), workaround);
+        if res.is_ok() {
+            *vcpu_state.fp.lock().unwrap_or_else(|e| e.into_inner()) = fp;
+        }
+        res
     }
 }
 
 /// Guest address space backed by a dedicated Linux stub process (`mm_struct`).
-pub struct PtraceAddressSpace {
+struct PtraceAddressSpace {
     ctrl: CtrlHandle,
     idle_runners: Mutex<Vec<ExecRunner>>,
 }
 
 impl PtraceAddressSpace {
-    /// Return the host PID of the backing stub process (useful for diagnostics
-    /// and verifying zero-zombie cleanup in tests).
-    pub fn stub_pid(&self) -> i32 {
-        self.ctrl.stub_pid
-    }
-
     fn checkout_runner(&self) -> Result<RunnerCheckout<'_>, PlatformError> {
         let existing = {
             let mut guard = self.idle_runners.lock().unwrap_or_else(|e| e.into_inner());
@@ -1983,44 +2029,16 @@ impl Drop for RunnerCheckout<'_> {
     }
 }
 
-/// Virtual CPU handle for [`PtracePlatform`].
-///
-/// Freely [`Send`] across arbitrary OS threads without losing ptrace ownership.
-pub struct PtraceVcpu {
-    id: VcpuId,
-    kick: Arc<VcpuKickState>,
-    registry: Arc<RwLock<HashMap<VcpuId, Arc<VcpuKickState>>>>,
-}
-
-impl PtraceVcpu {
-    /// Return this vCPU's [`VcpuId`].
-    pub fn id(&self) -> VcpuId {
-        self.id
-    }
-}
-
-impl Drop for PtraceVcpu {
-    fn drop(&mut self) {
-        let mut map = self.registry.write().unwrap_or_else(|e| e.into_inner());
-        if map
-            .get(&self.id)
-            .is_some_and(|existing| Arc::ptr_eq(existing, &self.kick))
-        {
-            map.remove(&self.id);
-        }
-    }
-}
-
 impl Platform for PtracePlatform {
-    type AddressSpace = PtraceAddressSpace;
-    type Vcpu = PtraceVcpu;
-
     fn caps(&self) -> PlatformCaps {
         PlatformCaps {
             arch: ArchKind::Arm64,
             cpu_feature_masking: false,
             native_dirty_tracking: false,
             precise_fault_access: false,
+            device_mapping: false,
+            vcpu_thread_movable: true,
+            fp_state: Arm64::DEFAULT_FP_LAYOUT,
         }
     }
 
@@ -2028,35 +2046,65 @@ impl Platform for PtracePlatform {
         ARM64_LAYOUT
     }
 
-    fn new_address_space(&self) -> Result<Self::AddressSpace, PlatformError> {
+    fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
         let ctrl = CtrlHandle::spawn(self.stub)?;
-        Ok(PtraceAddressSpace {
-            ctrl,
-            idle_runners: Mutex::new(Vec::new()),
-        })
+        let id = SpaceId(self.next_space_id.fetch_add(1, Ordering::Relaxed));
+        self.spaces
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                Arc::new(PtraceAddressSpace {
+                    ctrl,
+                    idle_runners: Mutex::new(Vec::new()),
+                }),
+            );
+        Ok(id)
     }
 
-    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<Self::Vcpu, PlatformError> {
+    fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
+        let removed = self
+            .spaces
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&space)
+            .ok_or(PlatformError::InvalidArgument)?;
+        drop(removed);
+        Ok(())
+    }
+
+    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<VcpuId, PlatformError> {
         let mut map = self.vcpus.write().unwrap_or_else(|e| e.into_inner());
         if map.contains_key(&cfg.id) {
             return Err(PlatformError::InvalidArgument);
         }
-        let kick = Arc::new(VcpuKickState::new());
-        map.insert(cfg.id, Arc::clone(&kick));
-        Ok(PtraceVcpu {
-            id: cfg.id,
-            kick,
-            registry: Arc::clone(&self.vcpus),
-        })
+        map.insert(
+            cfg.id,
+            Arc::new(PtraceVcpuState {
+                kick: Arc::new(VcpuKickState::new()),
+                fp: Mutex::new(FpState::default()),
+            }),
+        );
+        Ok(cfg.id)
+    }
+
+    fn destroy_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+        self.vcpus
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&vcpu)
+            .ok_or(PlatformError::InvalidArgument)?;
+        Ok(())
     }
 
     fn map(
         &self,
-        space: &Self::AddressSpace,
+        space: SpaceId,
         at: GuestRange,
         src: MapSource,
         prot: Prot,
     ) -> Result<(), PlatformError> {
+        let space = self.get_space(space)?;
         validate_guest_range(&ARM64_LAYOUT, at)?;
         let resolved = resolve_map_source(&self.registry, &ARM64_LAYOUT, at, src)?;
         let linux_prot = prot_to_linux(prot);
@@ -2070,27 +2118,19 @@ impl Platform for PtracePlatform {
         )
     }
 
-    fn protect(
-        &self,
-        space: &Self::AddressSpace,
-        at: GuestRange,
-        prot: Prot,
-    ) -> Result<(), PlatformError> {
+    fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError> {
+        let space = self.get_space(space)?;
         validate_guest_range(&ARM64_LAYOUT, at)?;
         space.ctrl.protect(at.start, at.len, prot_to_linux(prot))
     }
 
-    fn unmap(&self, space: &Self::AddressSpace, at: GuestRange) -> Result<(), PlatformError> {
+    fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
+        let space = self.get_space(space)?;
         validate_guest_range(&ARM64_LAYOUT, at)?;
         space.ctrl.unmap(at.start, at.len)
     }
 
-    fn run(
-        &self,
-        vcpu: &mut Self::Vcpu,
-        space: &Self::AddressSpace,
-        regs: &mut Regs,
-    ) -> Result<Exit, PlatformError> {
+    fn run(&self, vcpu: VcpuId, space: SpaceId, regs: &mut Regs) -> Result<Exit, PlatformError> {
         self.run_inner(
             vcpu,
             space,
@@ -2099,15 +2139,37 @@ impl Platform for PtracePlatform {
         )
     }
 
-    fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
-        let state = {
-            let map = self.vcpus.read().unwrap_or_else(|e| e.into_inner());
-            map.get(&vcpu)
-                .cloned()
-                .ok_or(PlatformError::InvalidArgument)?
-        };
-        state.request_kick();
+    fn get_fp_state(&self, vcpu: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
+        if out.len() < FpState::SIZE {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let state = self.get_vcpu(vcpu)?;
+        let fp = *state.fp.lock().unwrap_or_else(|e| e.into_inner());
+        out[..FpState::SIZE].copy_from_slice(&fp.to_le_bytes());
         Ok(())
+    }
+
+    fn set_fp_state(&self, vcpu: VcpuId, data: &[u8]) -> Result<(), PlatformError> {
+        if data.len() < FpState::SIZE {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let state = self.get_vcpu(vcpu)?;
+        let bytes: &[u8; FpState::SIZE] = data[..FpState::SIZE]
+            .try_into()
+            .map_err(|_| PlatformError::InvalidArgument)?;
+        let fp = FpState::from_le_bytes(bytes);
+        *state.fp.lock().unwrap_or_else(|e| e.into_inner()) = fp;
+        Ok(())
+    }
+
+    fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+        let state = self.get_vcpu(vcpu)?;
+        state.kick.request_kick();
+        Ok(())
+    }
+
+    fn set_dirty_tracking(&self, _enabled: bool) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
     }
 
     fn take_dirty(&self) -> Option<DirtyFrames> {

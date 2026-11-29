@@ -39,9 +39,9 @@ mod temp_dir {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod arm64_helpers {
     use rvisor_kernel_core::{
-        BackingId, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform, Prot,
+        ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform, Prot, SpaceId,
     };
-    use rvisor_kernel_platform::{LinuxHost, PtraceAddressSpace, PtracePlatform};
+    use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
 
     // Verified AArch64 instruction encodings (little-endian).
     pub const INSN_SVC0: u32 = 0xD400_0001;
@@ -68,18 +68,18 @@ mod arm64_helpers {
     pub fn map_code_page(
         host: &LinuxHost,
         platform: &PtracePlatform,
-        space: &PtraceAddressSpace,
+        space: SpaceId,
         guest_addr: u64,
         insns: &[u32],
     ) -> HostRegion {
-        let region = host.alloc_region(4096).expect("alloc code page");
+        let region = host.alloc_backing(4096).expect("alloc code page");
         write_insns(&region, insns);
         platform
             .map(
                 space,
                 GuestRange::new(guest_addr, 4096),
                 MapSource::Extents(ExtentRun {
-                    backing: BackingId(region.id.0),
+                    region: region.id,
                     offset: 0,
                     len: 4096,
                 }),
@@ -104,11 +104,11 @@ fn r3_linux_host_alloc_private_map_and_pagemap_dirty_pages() {
     let page_size = host.page_size();
     assert!(page_size >= 4096 && page_size.is_power_of_two());
 
-    // 1. Allocate zero-initialized anonymous region (`memfd_create` + `MAP_SHARED`).
+    // 1. Allocate zero-initialized private anonymous region (`MAP_PRIVATE | MAP_ANONYMOUS`)
+    //    and shareable backing region (`memfd_create` + `MAP_SHARED`), verifying `discard_pages`.
     let anon = host.alloc_region(4096 * 2).expect("alloc_region");
     assert!(anon.len >= 4096 * 2);
     assert_eq!(anon.base % page_size, 0);
-    // Verify zero-initialization and read/write access.
     for i in 0..8192 {
         // SAFETY: `anon.base` is mapped RW for `anon.len` bytes.
         let b = unsafe { *((anon.base as *const u8).add(i)) };
@@ -118,6 +118,28 @@ fn r3_linux_host_alloc_private_map_and_pagemap_dirty_pages() {
         *(anon.base as *mut u64) = 0xDEAD_BEEF_CAFE_BABE;
         assert_eq!(*(anon.base as *const u64), 0xDEAD_BEEF_CAFE_BABE);
     }
+    host.discard_pages(anon.id, 0, page_size / 4096)
+        .expect("discard_pages on private anon");
+    assert_eq!(
+        unsafe { *(anon.base as *const u64) },
+        0,
+        "discarded private anon page must zero-refault"
+    );
+
+    let backing = host.alloc_backing(page_size * 2).expect("alloc_backing");
+    assert!(backing.len >= page_size * 2);
+    assert_eq!(backing.base % page_size, 0);
+    unsafe {
+        *(backing.base as *mut u64) = 0x1122_3344_5566_7788;
+        assert_eq!(*(backing.base as *const u64), 0x1122_3344_5566_7788);
+    }
+    host.discard_pages(backing.id, 0, page_size / 4096)
+        .expect("discard_pages on memfd backing");
+    assert_eq!(
+        unsafe { *(backing.base as *const u64) },
+        0,
+        "discarded memfd backing page must zero-refault"
+    );
 
     // 2. Create a 4-page read-only file in a fresh temp dir and map it privately (CoW).
     let tmp = temp_dir::TempDir::new("r3-pagemap");
@@ -170,8 +192,19 @@ fn r3_linux_host_alloc_private_map_and_pagemap_dirty_pages() {
     let on_disk = fs::read(&file_path).expect("re-read temp file");
     assert_eq!(on_disk[page_size * 2], 0xA2);
 
-    // 3. Monotonic and realtime clocks advance.
+    // Confirm discard_pages on PrivateFile returns Unsupported (even for page_count == 0).
+    assert_eq!(
+        host.discard_pages(priv_region.id, 0, 0),
+        Err(HostError::Unsupported)
+    );
+
+    // 3. Monotonic, boottime, realtime clocks advance and fill_random produces entropy.
+    let mut rnd = [0u8; 32];
+    host.fill_random(&mut rnd).expect("fill_random");
+    assert!(rnd.iter().any(|&b| b != 0), "fill_random must fill entropy");
+
     let m1 = host.monotonic_nanos();
+    let b1 = host.boottime_nanos();
     let r1 = host.realtime_nanos();
     assert!(
         r1 > 1_500_000_000_000_000_000,
@@ -179,8 +212,10 @@ fn r3_linux_host_alloc_private_map_and_pagemap_dirty_pages() {
     );
     thread::sleep(Duration::from_millis(2));
     let m2 = host.monotonic_nanos();
+    let b2 = host.boottime_nanos();
     let r2 = host.realtime_nanos();
     assert!(m2 > m1, "monotonic clock must advance ({m1} -> {m2})");
+    assert!(b2 > b1, "boottime clock must advance ({b1} -> {b2})");
     assert!(r2 >= r1, "realtime clock must advance ({r1} -> {r2})");
 
     // 4. Release regions cleanly and verify double-release returns NotFound.
@@ -190,6 +225,9 @@ fn r3_linux_host_alloc_private_map_and_pagemap_dirty_pages() {
         host.release_region(priv_region.id),
         Err(HostError::NotFound)
     );
+    host.release_region(backing.id)
+        .expect("release backing region");
+    assert_eq!(host.release_region(backing.id), Err(HostError::NotFound));
     host.release_region(anon.id).expect("release anon region");
     assert_eq!(host.release_region(anon.id), Err(HostError::NotFound));
     host.unregister_source(source_id)
@@ -206,10 +244,10 @@ fn r3_ptrace_runs_arm64_guest_traps_syscall_and_preserves_tpidr_el0() {
     let host = LinuxHost::new();
     let platform = PtracePlatform::new().expect("PtracePlatform::new");
     let space = platform.new_address_space().expect("new_address_space");
-    let mut vcpu = platform
+    let vcpu = platform
         .new_vcpu(&VcpuConfig {
             id: VcpuId(1),
-            cpu_feature_mask: [0; 4],
+            cpu_features: Default::default(),
         })
         .expect("new_vcpu");
 
@@ -218,7 +256,7 @@ fn r3_ptrace_runs_arm64_guest_traps_syscall_and_preserves_tpidr_el0() {
     let code_region = arm64_helpers::map_code_page(
         &host,
         &platform,
-        &space,
+        space,
         code_addr,
         &[
             arm64_helpers::INSN_MRS_X9_TPIDR_EL0,
@@ -228,38 +266,37 @@ fn r3_ptrace_runs_arm64_guest_traps_syscall_and_preserves_tpidr_el0() {
 
     let tls_val = 0x0000_1234_5678_9AB0u64;
     let mut regs = Regs::default();
-    regs.general.pt.pc = code_addr;
-    regs.general.pt.sp = 0x0000_0000_0050_0000;
-    regs.general.pt.x[8] = rvisor_kernel_arch::arm64::syscall::SYS_WRITE;
-    regs.general.pt.x[0] = 1;
-    regs.general.pt.x[1] = 0x1111_2222_3333_4444;
-    regs.general.pt.x[2] = 13;
-    regs.general.pt.x[3] = 0x3333;
-    regs.general.pt.x[4] = 0x4444;
-    regs.general.pt.x[5] = 0x5555;
-    regs.general.pt.x[7] = 0x7777_8888_9999_AAAA;
-    regs.general.tpidr_el0 = tls_val;
+    regs.pt.pc = code_addr;
+    regs.pt.sp = 0x0000_0000_0050_0000;
+    regs.pt.x[8] = rvisor_kernel_arch::arm64::syscall::SYS_WRITE;
+    regs.pt.x[0] = 1;
+    regs.pt.x[1] = 0x1111_2222_3333_4444;
+    regs.pt.x[2] = 13;
+    regs.pt.x[3] = 0x3333;
+    regs.pt.x[4] = 0x4444;
+    regs.pt.x[5] = 0x5555;
+    regs.pt.x[7] = 0x7777_8888_9999_AAAA;
+    regs.tpidr_el0 = tls_val;
 
-    let exit = platform
-        .run(&mut vcpu, &space, &mut regs)
-        .expect("Platform::run");
+    let exit = platform.run(vcpu, space, &mut regs).expect("Platform::run");
     assert_eq!(exit, Exit::Syscall);
-    assert_eq!(regs.general.pt.pc, code_addr + 8);
-    assert_eq!(
-        regs.general.pt.x[8],
-        rvisor_kernel_arch::arm64::syscall::SYS_WRITE
-    );
-    assert_eq!(regs.general.pt.x[0], 1);
-    assert_eq!(regs.general.pt.x[1], 0x1111_2222_3333_4444);
-    assert_eq!(regs.general.pt.x[2], 13);
-    assert_eq!(regs.general.pt.x[3], 0x3333);
-    assert_eq!(regs.general.pt.x[4], 0x4444);
-    assert_eq!(regs.general.pt.x[5], 0x5555);
-    assert_eq!(regs.general.pt.x[7], 0x7777_8888_9999_AAAA);
+    assert_eq!(regs.pt.pc, code_addr + 8);
+    assert_eq!(regs.pt.x[8], rvisor_kernel_arch::arm64::syscall::SYS_WRITE);
+    assert_eq!(regs.pt.x[0], 1);
+    assert_eq!(regs.pt.x[1], 0x1111_2222_3333_4444);
+    assert_eq!(regs.pt.x[2], 13);
+    assert_eq!(regs.pt.x[3], 0x3333);
+    assert_eq!(regs.pt.x[4], 0x4444);
+    assert_eq!(regs.pt.x[5], 0x5555);
+    assert_eq!(regs.pt.x[7], 0x7777_8888_9999_AAAA);
     // Guest `mrs x9, tpidr_el0` observed the exact TLS value loaded via NT_ARM_TLS.
-    assert_eq!(regs.general.pt.x[9], tls_val);
-    assert_eq!(regs.general.tpidr_el0, tls_val);
+    assert_eq!(regs.pt.x[9], tls_val);
+    assert_eq!(regs.tpidr_el0, tls_val);
 
+    platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    platform
+        .destroy_address_space(space)
+        .expect("destroy_address_space");
     host.release_region(code_region.id).expect("release code");
 }
 
@@ -267,27 +304,28 @@ fn r3_ptrace_runs_arm64_guest_traps_syscall_and_preserves_tpidr_el0() {
 #[test]
 fn r3_ptrace_preserves_fp_state_across_guest_run() {
     use rvisor_kernel_arch::Regs;
+    use rvisor_kernel_arch::arm64::FpState;
     use rvisor_kernel_core::{Exit, Host, Platform, VcpuConfig, VcpuId};
     use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
 
     let host = LinuxHost::new();
     let platform = PtracePlatform::new().expect("PtracePlatform::new");
     let space = platform.new_address_space().expect("new_address_space");
-    let mut vcpu = platform
+    let vcpu = platform
         .new_vcpu(&VcpuConfig {
             id: VcpuId(2),
-            cpu_feature_mask: [0; 4],
+            cpu_features: Default::default(),
         })
         .expect("new_vcpu");
 
     let code_addr = 0x0000_0000_0041_0000u64;
     // Execute `add v2.2d, v0.2d, v1.2d` then `svc #0`: proves v0/v1 were loaded
     // into hardware NEON registers, v2 was computed and read back, and v3..v31
-    // plus fpsr/fpcr were faithfully preserved via NT_PRFPREG.
+    // plus fpsr/fpcr were faithfully preserved via NT_PRFPREG + get/set_fp_state.
     let code_region = arm64_helpers::map_code_page(
         &host,
         &platform,
-        &space,
+        space,
         code_addr,
         &[
             arm64_helpers::INSN_ADD_V2_V0_V1_2D,
@@ -296,42 +334,56 @@ fn r3_ptrace_preserves_fp_state_across_guest_run() {
     );
 
     let mut regs = Regs::default();
-    regs.general.pt.pc = code_addr;
-    regs.general.pt.x[8] = rvisor_kernel_arch::arm64::syscall::SYS_GETPID;
-    for (i, slot) in regs.fp.vregs.iter_mut().enumerate() {
+    regs.pt.pc = code_addr;
+    regs.pt.x[8] = rvisor_kernel_arch::arm64::syscall::SYS_GETPID;
+
+    let mut initial_fp = FpState::default();
+    for (i, slot) in initial_fp.vregs.iter_mut().enumerate() {
         *slot = [
             0x0100_0000_0000_0001u64.wrapping_mul((i + 1) as u64),
             0x0200_0000_0000_0003u64.wrapping_mul((i + 1) as u64),
         ];
     }
-    regs.fp.vregs[0] = [10, 20];
-    regs.fp.vregs[1] = [30, 40];
+    initial_fp.vregs[0] = [10, 20];
+    initial_fp.vregs[1] = [30, 40];
     // Valid architectural FPSR (QC/IDC/IXC sticky flags) and FPCR (FZ=1, RMode=RZ).
-    regs.fp.fpsr = 0x0800_0010;
-    regs.fp.fpcr = 0x01C0_0000;
-    let initial_fp = regs.fp;
+    initial_fp.fpsr = 0x0800_0010;
+    initial_fp.fpcr = 0x01C0_0000;
 
-    let exit = platform
-        .run(&mut vcpu, &space, &mut regs)
-        .expect("Platform::run");
+    platform
+        .set_fp_state(vcpu, &initial_fp.to_le_bytes())
+        .expect("set_fp_state");
+
+    let exit = platform.run(vcpu, space, &mut regs).expect("Platform::run");
     assert_eq!(exit, Exit::Syscall);
-    assert_eq!(regs.fp.vregs[0], [10, 20]);
-    assert_eq!(regs.fp.vregs[1], [30, 40]);
+
+    let mut out_bytes = [0u8; FpState::SIZE];
+    platform
+        .get_fp_state(vcpu, &mut out_bytes)
+        .expect("get_fp_state");
+    let final_fp = FpState::from_le_bytes(&out_bytes);
+
+    assert_eq!(final_fp.vregs[0], [10, 20]);
+    assert_eq!(final_fp.vregs[1], [30, 40]);
     assert_eq!(
-        regs.fp.vregs[2],
+        final_fp.vregs[2],
         [40, 60],
         "hardware NEON add v2.2d, v0.2d, v1.2d result"
     );
     for i in 3..32 {
         assert_eq!(
-            regs.fp.vregs[i], initial_fp.vregs[i],
+            final_fp.vregs[i], initial_fp.vregs[i],
             "NEON register v{i} must be preserved"
         );
     }
-    assert_eq!(regs.fp.fpsr, initial_fp.fpsr);
-    assert_eq!(regs.fp.fpcr, initial_fp.fpcr);
-    assert_eq!(regs.fp._reserved, [0, 0]);
+    assert_eq!(final_fp.fpsr, initial_fp.fpsr);
+    assert_eq!(final_fp.fpcr, initial_fp.fpcr);
+    assert_eq!(final_fp._reserved, [0, 0]);
 
+    platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    platform
+        .destroy_address_space(space)
+        .expect("destroy_address_space");
     host.release_region(code_region.id).expect("release code");
 }
 
@@ -346,10 +398,10 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
     let host = LinuxHost::new();
     let platform = PtracePlatform::new().expect("PtracePlatform::new");
     let space = platform.new_address_space().expect("new_address_space");
-    let mut vcpu = platform
+    let vcpu = platform
         .new_vcpu(&VcpuConfig {
             id: VcpuId(3),
-            cpu_feature_mask: [0; 4],
+            cpu_features: Default::default(),
         })
         .expect("new_vcpu");
 
@@ -360,7 +412,7 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
     let code_region = arm64_helpers::map_code_page(
         &host,
         &platform,
-        &space,
+        space,
         code_addr,
         &[
             arm64_helpers::INSN_LDR_X1_X0,
@@ -372,12 +424,10 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
     // 1. Unmapped memory dereference -> Exit::Fault with exact faulting address.
     let fault_target = 0x0000_0000_1234_5678u64;
     let mut regs = Regs::default();
-    regs.general.pt.pc = code_addr;
-    regs.general.pt.x[0] = fault_target;
+    regs.pt.pc = code_addr;
+    regs.pt.x[0] = fault_target;
 
-    let exit = platform
-        .run(&mut vcpu, &space, &mut regs)
-        .expect("fault run");
+    let exit = platform.run(vcpu, space, &mut regs).expect("fault run");
     assert_eq!(
         exit,
         Exit::Fault {
@@ -385,11 +435,11 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
             access: Access::UNKNOWN,
         }
     );
-    assert_eq!(regs.general.pt.pc, code_addr);
+    assert_eq!(regs.pt.pc, code_addr);
 
     // 2. Synchronous `brk #0` trap -> Exit::Signal(SIGTRAP) with non-zero kernel si_code and exact pc addr.
-    regs.general.pt.pc = code_addr + 4;
-    let exit = platform.run(&mut vcpu, &space, &mut regs).expect("brk run");
+    regs.pt.pc = code_addr + 4;
+    let exit = platform.run(vcpu, space, &mut regs).expect("brk run");
     match exit {
         Exit::Signal(info) => {
             assert_eq!(info.signo, SIGTRAP);
@@ -404,8 +454,8 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
     }
 
     // 3. Synchronous `udf #0` trap -> Exit::Signal(SIGILL) with exact faulting instruction pc.
-    regs.general.pt.pc = code_addr + 8;
-    let exit = platform.run(&mut vcpu, &space, &mut regs).expect("udf run");
+    regs.pt.pc = code_addr + 8;
+    let exit = platform.run(vcpu, space, &mut regs).expect("udf run");
     match exit {
         Exit::Signal(info) => {
             assert_eq!(info.signo, SIGILL);
@@ -419,6 +469,10 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
         other => panic!("expected Exit::Signal(SIGILL), got {other:?}"),
     }
 
+    platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    platform
+        .destroy_address_space(space)
+        .expect("destroy_address_space");
     host.release_region(code_region.id).expect("release code");
 }
 
@@ -431,22 +485,20 @@ fn r3_ptrace_protect_unmap_kick_and_clean_reap() {
 
     use rvisor_kernel_arch::Regs;
     use rvisor_kernel_core::{
-        Access, BackingId, Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot,
-        VcpuConfig, VcpuId,
+        Access, Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, VcpuConfig, VcpuId,
     };
     use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
 
     let host = LinuxHost::new();
     let platform = PtracePlatform::new().expect("PtracePlatform::new");
     let space = platform.new_address_space().expect("new_address_space");
-    let stub_pid = space.stub_pid();
+    let stub_pid = platform.stub_pid(space).expect("stub_pid");
     assert!(Path::new(&format!("/proc/{stub_pid}")).exists());
 
-    let vcpu_id = VcpuId(4);
-    let mut vcpu = platform
+    let vcpu = platform
         .new_vcpu(&VcpuConfig {
-            id: vcpu_id,
-            cpu_feature_mask: [0; 4],
+            id: VcpuId(4),
+            cpu_features: Default::default(),
         })
         .expect("new_vcpu");
 
@@ -459,7 +511,7 @@ fn r3_ptrace_protect_unmap_kick_and_clean_reap() {
     let code_region = arm64_helpers::map_code_page(
         &host,
         &platform,
-        &space,
+        space,
         code_addr,
         &[
             arm64_helpers::INSN_STR_X1_X0,
@@ -471,13 +523,13 @@ fn r3_ptrace_protect_unmap_kick_and_clean_reap() {
         ],
     );
 
-    let data_region = host.alloc_region(4096).expect("alloc data page");
+    let data_region = host.alloc_backing(4096).expect("alloc data page");
     platform
         .map(
-            &space,
+            space,
             GuestRange::new(data_addr, 4096),
             MapSource::Extents(ExtentRun {
-                backing: BackingId(data_region.id.0),
+                region: data_region.id,
                 offset: 0,
                 len: 4096,
             }),
@@ -487,50 +539,44 @@ fn r3_ptrace_protect_unmap_kick_and_clean_reap() {
 
     // (1a) RW write succeeds and is immediately visible in warden memory.
     let mut regs = Regs::default();
-    regs.general.pt.pc = code_addr;
-    regs.general.pt.x[0] = data_addr + 0x10;
-    regs.general.pt.x[1] = 0xCAFE_F00D_1234_5678;
-    assert_eq!(
-        platform.run(&mut vcpu, &space, &mut regs),
-        Ok(Exit::Syscall)
-    );
+    regs.pt.pc = code_addr;
+    regs.pt.x[0] = data_addr + 0x10;
+    regs.pt.x[1] = 0xCAFE_F00D_1234_5678;
+    assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
     let observed = unsafe { *((data_region.base + 0x10) as *const u64) };
     assert_eq!(observed, 0xCAFE_F00D_1234_5678);
 
     // (1b) Protect to READ-only: write must fault, read must still succeed.
     platform
-        .protect(&space, GuestRange::new(data_addr, 4096), Prot::READ)
+        .protect(space, GuestRange::new(data_addr, 4096), Prot::READ)
         .expect("protect READ");
 
-    regs.general.pt.pc = code_addr;
-    regs.general.pt.x[0] = data_addr + 0x10;
-    regs.general.pt.x[1] = 0x1111_2222_3333_4444;
+    regs.pt.pc = code_addr;
+    regs.pt.x[0] = data_addr + 0x10;
+    regs.pt.x[1] = 0x1111_2222_3333_4444;
     assert_eq!(
-        platform.run(&mut vcpu, &space, &mut regs),
+        platform.run(vcpu, space, &mut regs),
         Ok(Exit::Fault {
             addr: data_addr + 0x10,
             access: Access::UNKNOWN,
         })
     );
 
-    regs.general.pt.pc = code_addr + 8;
-    regs.general.pt.x[0] = data_addr + 0x10;
-    regs.general.pt.x[1] = 0;
-    assert_eq!(
-        platform.run(&mut vcpu, &space, &mut regs),
-        Ok(Exit::Syscall)
-    );
-    assert_eq!(regs.general.pt.x[1], 0xCAFE_F00D_1234_5678);
+    regs.pt.pc = code_addr + 8;
+    regs.pt.x[0] = data_addr + 0x10;
+    regs.pt.x[1] = 0;
+    assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+    assert_eq!(regs.pt.x[1], 0xCAFE_F00D_1234_5678);
 
     // (1c) Unmap data page: even a read must now fault.
     platform
-        .unmap(&space, GuestRange::new(data_addr, 4096))
+        .unmap(space, GuestRange::new(data_addr, 4096))
         .expect("unmap data page");
 
-    regs.general.pt.pc = code_addr + 8;
-    regs.general.pt.x[0] = data_addr + 0x10;
+    regs.pt.pc = code_addr + 8;
+    regs.pt.x[0] = data_addr + 0x10;
     assert_eq!(
-        platform.run(&mut vcpu, &space, &mut regs),
+        platform.run(vcpu, space, &mut regs),
         Ok(Exit::Fault {
             addr: data_addr + 0x10,
             access: Access::UNKNOWN,
@@ -539,13 +585,13 @@ fn r3_ptrace_protect_unmap_kick_and_clean_reap() {
 
     // (2) Run infinite loop on thread A and kick from thread B.
     let mut spin_regs = Regs::default();
-    spin_regs.general.pt.pc = code_addr + 16;
+    spin_regs.pt.pc = code_addr + 16;
 
     let kick_elapsed = thread::scope(|s| {
-        let runner = s.spawn(|| platform.run(&mut vcpu, &space, &mut spin_regs));
+        let runner = s.spawn(|| platform.run(vcpu, space, &mut spin_regs));
         thread::sleep(Duration::from_millis(10));
         let start = Instant::now();
-        platform.kick(vcpu_id).expect("Platform::kick");
+        platform.kick(vcpu).expect("Platform::kick");
         let exit = runner
             .join()
             .expect("runner thread joined")
@@ -558,12 +604,14 @@ fn r3_ptrace_protect_unmap_kick_and_clean_reap() {
         "kick should wake guest promptly (took {kick_elapsed:?})"
     );
 
-    // (3) Drop vCPU and address space; verify stub process is reaped with zero zombies.
-    drop(vcpu);
-    drop(space);
+    // (3) Destroy vCPU and address space; verify stub process is reaped with zero zombies.
+    platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    platform
+        .destroy_address_space(space)
+        .expect("destroy_address_space");
     assert!(
         !Path::new(&format!("/proc/{stub_pid}")).exists(),
-        "stub process /proc/{stub_pid} must be completely reaped after drop"
+        "stub process /proc/{stub_pid} must be completely reaped after destroy"
     );
 
     host.release_region(data_region.id).expect("release data");
@@ -576,7 +624,7 @@ fn r3_ptrace_enforces_rule_h2_address_space_layout() {
     use rvisor_kernel_arch::ArchKind;
     use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
     use rvisor_kernel_core::{
-        BackingId, ExtentRun, GuestRange, Host, MapSource, Platform, PlatformError, Prot,
+        ExtentRun, GuestRange, Host, MapSource, Platform, PlatformError, Prot,
     };
     use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
 
@@ -589,32 +637,52 @@ fn r3_ptrace_enforces_rule_h2_address_space_layout() {
     assert!(!platform.caps().cpu_feature_masking);
     assert!(!platform.caps().native_dirty_tracking);
     assert!(!platform.caps().precise_fault_access);
+    assert!(!platform.caps().device_mapping);
+    assert!(platform.caps().vcpu_thread_movable);
     assert!(
         ARM64_LAYOUT
             .stub_reserved
             .contains(platform.stub_page_addr())
     );
 
-    let region = host.alloc_region(4096 * 2).expect("alloc region");
+    // Private anonymous regions from `alloc_region` MUST be rejected by `Platform::map`.
+    let priv_anon = host.alloc_region(4096).expect("alloc_region");
+    assert_eq!(
+        platform.map(
+            space,
+            GuestRange::new(0x0000_0000_0045_0000, 4096),
+            MapSource::Extents(ExtentRun {
+                region: priv_anon.id,
+                offset: 0,
+                len: 4096,
+            }),
+            Prot::READ,
+        ),
+        Err(PlatformError::InvalidArgument)
+    );
+    host.release_region(priv_anon.id)
+        .expect("release priv_anon");
+
+    let region = host.alloc_backing(4096 * 2).expect("alloc backing");
     let one_page = MapSource::Extents(ExtentRun {
-        backing: BackingId(region.id.0),
+        region: region.id,
         offset: 0,
         len: 4096,
     });
     let two_pages = MapSource::Extents(ExtentRun {
-        backing: BackingId(region.id.0),
+        region: region.id,
         offset: 0,
         len: 8192,
     });
 
     // Reject low_reserved (exact & straddling).
     assert_eq!(
-        platform.map(&space, GuestRange::new(0, 4096), one_page, Prot::READ),
+        platform.map(space, GuestRange::new(0, 4096), one_page, Prot::READ),
         Err(PlatformError::InvalidAddress)
     );
     assert_eq!(
         platform.map(
-            &space,
+            space,
             GuestRange::new(ARM64_LAYOUT.low_reserved.end - 4096, 8192),
             two_pages,
             Prot::READ,
@@ -625,7 +693,7 @@ fn r3_ptrace_enforces_rule_h2_address_space_layout() {
     // Reject stub_reserved.
     assert_eq!(
         platform.map(
-            &space,
+            space,
             GuestRange::new(ARM64_LAYOUT.stub_reserved.start, 4096),
             one_page,
             Prot::READ,
@@ -634,7 +702,7 @@ fn r3_ptrace_enforces_rule_h2_address_space_layout() {
     );
     assert_eq!(
         platform.protect(
-            &space,
+            space,
             GuestRange::new(ARM64_LAYOUT.stub_reserved.start, 4096),
             Prot::READ,
         ),
@@ -642,7 +710,7 @@ fn r3_ptrace_enforces_rule_h2_address_space_layout() {
     );
     assert_eq!(
         platform.unmap(
-            &space,
+            space,
             GuestRange::new(ARM64_LAYOUT.stub_reserved.start, 4096),
         ),
         Err(PlatformError::InvalidAddress)
@@ -651,7 +719,7 @@ fn r3_ptrace_enforces_rule_h2_address_space_layout() {
     // Reject non-trampoline pages inside vdso_reserved.
     assert_eq!(
         platform.map(
-            &space,
+            space,
             GuestRange::new(ARM64_LAYOUT.sigreturn_trampoline_page + 4096, 4096),
             one_page,
             Prot::READ,
@@ -662,14 +730,17 @@ fn r3_ptrace_enforces_rule_h2_address_space_layout() {
     // Permit sigreturn_trampoline_page (map, protect, unmap).
     let tramp = GuestRange::new(ARM64_LAYOUT.sigreturn_trampoline_page, 4096);
     platform
-        .map(&space, tramp, one_page, Prot::READ.union(Prot::EXEC))
+        .map(space, tramp, one_page, Prot::READ.union(Prot::EXEC))
         .expect("sigreturn_trampoline_page must be mappable");
     platform
-        .protect(&space, tramp, Prot::READ)
+        .protect(space, tramp, Prot::READ)
         .expect("sigreturn_trampoline_page must be protectable");
     platform
-        .unmap(&space, tramp)
+        .unmap(space, tramp)
         .expect("sigreturn_trampoline_page must be unmappable");
 
+    platform
+        .destroy_address_space(space)
+        .expect("destroy_address_space");
     host.release_region(region.id).expect("release region");
 }
