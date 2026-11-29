@@ -1,0 +1,3040 @@
+#![forbid(unsafe_code)]
+
+//! Columnar address-space manager (`MmManager<P>`), mapping syscalls, page-fault
+//! resolution, copy-on-write fork, and virtual-address guest copy.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
+
+use rvisor_kernel_abi::mm::{
+    MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, MAP_STACK,
+};
+use rvisor_kernel_arch::AddressSpaceLayout;
+use rvisor_kernel_core::kind::{AddressSpace, Mapping};
+use rvisor_kernel_core::{Access, GuestRange, LockLevel, Platform, Prot, SpaceId};
+use rvisor_kernel_frames::{ExtentPool, ExtentSlice, GuestAccessError, PAGE_SIZE};
+use rvisor_kernel_table::{
+    AtomicColumn, ContainerGuardedColumn, GuardedColumn, Handle, ListHead, ListLinks, LockColumn,
+    OwnerColumn, QuiescenceDomain, RegisteredThread, RowWriteGuard, Table, TableConfig, TableSet,
+    TableSetId, held_lock_count,
+};
+
+use crate::active::{ActiveRun, ActiveState};
+use crate::error::{FaultError, FaultResolution, MmError};
+use crate::platform_ops::PlatformOps;
+use crate::trampoline::{TrampolineConfig, resolve_and_validate_trampoline};
+use crate::types::{
+    AddressSpaceActiveMeta, AddressSpaceMappingMeta, MappingFlags, MappingKind, MappingRow,
+    VmaInfo, align_down, align_up, prot_from_abi,
+};
+use crate::vma::{VmaEntry, VmaIndex, validate_and_align_len, validate_user_range};
+
+const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
+const ZERO_PAGE: [u8; PAGE_SIZE] = [0u8; PAGE_SIZE];
+const MAX_COW_BATCH_PAGES: u32 = 64;
+
+/// Configuration for creating an [`MmManager`].
+#[derive(Clone, Debug)]
+pub struct MmConfig {
+    /// Table configuration for `Table<AddressSpace>`.
+    pub as_table_config: TableConfig,
+    /// Table configuration for `Table<Mapping>`.
+    pub mapping_table_config: TableConfig,
+    /// Signal-return trampoline byte source.
+    pub trampoline: TrampolineConfig,
+}
+
+impl Default for MmConfig {
+    fn default() -> Self {
+        Self {
+            as_table_config: TableConfig::small(),
+            mapping_table_config: TableConfig::default(),
+            trampoline: TrampolineConfig::DefaultForArch,
+        }
+    }
+}
+
+/// Per-address-space side state (platform handle + derived VMA index + active page map).
+///
+/// Lock invariants (verified via `try_read`/`try_write`):
+/// - `vma_index` is accessed ONLY while holding `AddressSpace`'s `mapping_lock` (Level 40).
+/// - `active` is accessed ONLY while holding `AddressSpace`'s `active_lock` (Level 100).
+/// - Neither inner `RwLock` is ever held across external `Platform::*` or `ExtentPool::*` calls.
+struct SpaceSlot {
+    generation: u32,
+    platform_space: SpaceId,
+    vma_index: RwLock<VmaIndex>,
+    active: RwLock<ActiveState>,
+}
+
+/// Manager owning the columnar `AddressSpace` and `Mapping` tables, shared
+/// signal-return trampoline extent, `ExtentPool`, and `Platform` boundary.
+pub struct MmManager<P: Platform> {
+    quiescence: Arc<QuiescenceDomain>,
+    table_set_id: TableSetId,
+
+    as_table: Table<AddressSpace>,
+    mapping_lock: LockColumn<AddressSpace>,
+    active_lock: LockColumn<AddressSpace>,
+    refcount: AtomicColumn<AddressSpace, AtomicU32>,
+    mapping_meta: GuardedColumn<AddressSpace, AddressSpaceMappingMeta>,
+    active_meta: GuardedColumn<AddressSpace, AddressSpaceActiveMeta>,
+
+    mapping_table: Table<Mapping>,
+    mapping_owner: OwnerColumn<Mapping, AddressSpace>,
+    mapping_links: ContainerGuardedColumn<AddressSpace, Mapping, ListLinks<Mapping>>,
+    mapping_row: ContainerGuardedColumn<AddressSpace, Mapping, MappingRow>,
+
+    slots: RwLock<Vec<Option<Arc<SpaceSlot>>>>,
+
+    pool: Arc<ExtentPool>,
+    platform: PlatformOps<P>,
+    layout: AddressSpaceLayout,
+    trampoline_bytes: Vec<u8>,
+    trampoline_slice: ExtentSlice,
+}
+
+impl<P: Platform> MmManager<P> {
+    /// Construct a new [`MmManager`] registering its `Table<AddressSpace>` and
+    /// `Table<Mapping>` inside `table_set`.
+    pub fn new(
+        table_set: &TableSet,
+        pool: Arc<ExtentPool>,
+        platform: Arc<P>,
+        config: MmConfig,
+    ) -> Result<Self, MmError> {
+        let platform_ops = PlatformOps::new(platform);
+        let caps = platform_ops.caps();
+        let layout = platform_ops.layout();
+        if layout.page_size != PAGE_SIZE_U64 {
+            return Err(MmError::InvalidLayout);
+        }
+
+        let (trampoline_bytes, trampoline_offset) =
+            resolve_and_validate_trampoline(caps.arch, &layout, &config.trampoline)?;
+
+        // Allocate the single shared read-only trampoline page backing all address spaces.
+        let trampoline_slice = pool.alloc_extent(1)?;
+        if let Err(_access_err) = pool.copy_to_guest(
+            trampoline_slice.extent,
+            trampoline_offset as u64,
+            &trampoline_bytes,
+        ) {
+            let _ = pool.release_range(trampoline_slice);
+            return Err(MmError::InvalidLayout);
+        }
+
+        let as_table = table_set.create_table::<AddressSpace>(config.as_table_config);
+        let mapping_lock = match as_table.add_padded_lock_column(LockLevel::AddressSpaceMapping) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = pool.release_range(trampoline_slice);
+                return Err(MmError::from(e));
+            }
+        };
+        let active_lock = match as_table.add_padded_lock_column(LockLevel::AddressSpaceActive) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = pool.release_range(trampoline_slice);
+                return Err(MmError::from(e));
+            }
+        };
+        let refcount = match as_table.add_atomic_column::<AtomicU32>() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = pool.release_range(trampoline_slice);
+                return Err(MmError::from(e));
+            }
+        };
+        let mapping_meta =
+            match as_table.add_guarded_column::<AddressSpaceMappingMeta>(mapping_lock.domain()) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = pool.release_range(trampoline_slice);
+                    return Err(MmError::from(e));
+                }
+            };
+        let active_meta =
+            match as_table.add_guarded_column::<AddressSpaceActiveMeta>(active_lock.domain()) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = pool.release_range(trampoline_slice);
+                    return Err(MmError::from(e));
+                }
+            };
+
+        let mapping_table = table_set.create_table::<Mapping>(config.mapping_table_config);
+        let mapping_owner = match mapping_table.add_owner_column(&mapping_lock) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = pool.release_range(trampoline_slice);
+                return Err(MmError::from(e));
+            }
+        };
+        let mapping_links = match mapping_table
+            .add_container_guarded_column::<AddressSpace, ListLinks<Mapping>>(&mapping_lock)
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = pool.release_range(trampoline_slice);
+                return Err(MmError::from(e));
+            }
+        };
+        let mapping_row = match mapping_table
+            .add_container_guarded_column::<AddressSpace, MappingRow>(&mapping_lock)
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = pool.release_range(trampoline_slice);
+                return Err(MmError::from(e));
+            }
+        };
+
+        Ok(Self {
+            quiescence: Arc::clone(table_set.quiescence()),
+            table_set_id: table_set.id(),
+            as_table,
+            mapping_lock,
+            active_lock,
+            refcount,
+            mapping_meta,
+            active_meta,
+            mapping_table,
+            mapping_owner,
+            mapping_links,
+            mapping_row,
+            slots: RwLock::new(Vec::new()),
+            pool,
+            platform: platform_ops,
+            layout,
+            trampoline_bytes,
+            trampoline_slice,
+        })
+    }
+
+    /// Convenience constructor creating a standalone [`QuiescenceDomain`] and [`TableSet`].
+    pub fn new_standalone(pool: Arc<ExtentPool>, platform: Arc<P>) -> Result<Self, MmError> {
+        let quiescence = QuiescenceDomain::new();
+        let table_set = TableSet::new(quiescence);
+        Self::new(&table_set, pool, platform, MmConfig::default())
+    }
+
+    #[inline]
+    pub fn quiescence(&self) -> &Arc<QuiescenceDomain> {
+        &self.quiescence
+    }
+
+    #[inline]
+    pub fn table_set_id(&self) -> TableSetId {
+        self.table_set_id
+    }
+
+    #[inline]
+    pub fn layout(&self) -> AddressSpaceLayout {
+        self.layout
+    }
+
+    #[inline]
+    pub fn platform(&self) -> &Arc<P> {
+        self.platform.inner()
+    }
+
+    #[inline]
+    pub fn pool(&self) -> &Arc<ExtentPool> {
+        &self.pool
+    }
+
+    #[inline]
+    pub fn as_table(&self) -> &Table<AddressSpace> {
+        &self.as_table
+    }
+
+    #[inline]
+    pub fn mapping_table(&self) -> &Table<Mapping> {
+        &self.mapping_table
+    }
+
+    #[inline]
+    pub fn mapping_lock(&self) -> &LockColumn<AddressSpace> {
+        &self.mapping_lock
+    }
+
+    #[inline]
+    pub fn active_lock(&self) -> &LockColumn<AddressSpace> {
+        &self.active_lock
+    }
+
+    #[inline]
+    pub fn trampoline_bytes(&self) -> &[u8] {
+        &self.trampoline_bytes
+    }
+
+    #[inline]
+    pub fn trampoline_slice(&self) -> ExtentSlice {
+        self.trampoline_slice
+    }
+
+    /// Retrieve the platform-side [`SpaceId`] backing a live `Handle<AddressSpace>`.
+    pub fn platform_space(&self, as_handle: Handle<AddressSpace>) -> Result<SpaceId, MmError> {
+        let slot = self.get_slot(as_handle)?;
+        Ok(slot.platform_space)
+    }
+
+    /// Current shared-ownership reference count of `as_handle`, or `None` if stale.
+    pub fn refcount(&self, as_handle: Handle<AddressSpace>) -> Option<u32> {
+        self.refcount
+            .get_guarded(&self.as_table, as_handle)
+            .map(|c| c.load(Ordering::Acquire))
+    }
+
+    /// Increment the shared-ownership reference count of `as_handle` (`CLONE_VM`).
+    pub fn inc_ref(&self, as_handle: Handle<AddressSpace>) -> Result<u32, MmError> {
+        let cell = self
+            .refcount
+            .get_guarded(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let prev = cell.fetch_add(1, Ordering::AcqRel);
+        Ok(prev + 1)
+    }
+
+    /// Decrement the shared-ownership reference count of `as_handle`.
+    ///
+    /// Destroys the address space and returns `Ok(true)` when the final reference drops.
+    pub fn dec_ref(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+    ) -> Result<bool, MmError> {
+        let cell = self
+            .refcount
+            .get_guarded(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let prev = cell.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.destroy_address_space(thread, as_handle)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    // =========================================================================
+    // AddressSpace creation & destruction
+    // =========================================================================
+
+    /// Allocate a fresh [`AddressSpace`] row and platform address space, eagerly
+    /// mapping the immutable Rule H2 signal-return trampoline page `Prot::READ | Prot::EXEC`
+    /// at `layout.sigreturn_trampoline_page`.
+    pub fn create_address_space(
+        &self,
+        thread: &RegisteredThread,
+    ) -> Result<Handle<AddressSpace>, MmError> {
+        let platform_space = self.platform.new_address_space()?;
+
+        // Acquire a dedicated refcount on the shared trampoline extent for this address space.
+        let tramp_slice = match self.pool.share_range(self.trampoline_slice) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = self.platform.destroy_address_space(platform_space);
+                return Err(MmError::from(e));
+            }
+        };
+        let tramp_run = match self.pool.extent_run(tramp_slice) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self.pool.release_range(tramp_slice);
+                let _ = self.platform.destroy_address_space(platform_space);
+                return Err(MmError::from(e));
+            }
+        };
+        let tramp_va = self.layout.sigreturn_trampoline_page;
+        let tramp_range = GuestRange::new(tramp_va, self.layout.page_size);
+        let tramp_prot = Prot::READ.union(Prot::EXEC);
+
+        // Map the trampoline eagerly into the platform backend with no locks held.
+        if let Err(e) = self
+            .platform
+            .map_extent(platform_space, tramp_range, tramp_run, tramp_prot)
+        {
+            let _ = self.pool.release_range(tramp_slice);
+            let _ = self.platform.destroy_address_space(platform_space);
+            return Err(MmError::from(e));
+        }
+
+        // Allocate the AddressSpace table row.
+        let mut draft = match self.as_table.alloc_draft(thread) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = self.platform.unmap(platform_space, tramp_range);
+                let _ = self.platform.destroy_address_space(platform_space);
+                let _ = self.pool.release_range(tramp_slice);
+                return Err(MmError::from(e));
+            }
+        };
+        self.refcount
+            .init(&draft, |c| c.store(1, Ordering::Relaxed));
+        self.mapping_meta.init(
+            &mut draft,
+            AddressSpaceMappingMeta {
+                brk_start: 0,
+                brk_current: 0,
+                brk_mapped_end: 0,
+                mmap_cursor: self.layout.default_mmap_top,
+                mapping_seq: 1,
+                mappings: ListHead::empty(),
+                arch_kind: self.platform.caps().arch as u32,
+                flags: 0,
+            },
+        );
+        self.active_meta.init(
+            &mut draft,
+            AddressSpaceActiveMeta {
+                active_seq: 1,
+                backed_pages: 1,
+                installed_pages: 1,
+                trampoline_extent: tramp_slice.extent.0,
+                trampoline_va: tramp_va,
+            },
+        );
+        let as_handle = draft.publish();
+
+        // Build side slot with the trampoline ActiveRun installed.
+        let tramp_flags = MappingFlags::PRIVATE.union(MappingFlags::IMMUTABLE);
+        let mut active_state = ActiveState::new();
+        active_state.insert(ActiveRun::new(
+            tramp_va,
+            tramp_slice,
+            tramp_prot,
+            Some(tramp_prot),
+            tramp_flags,
+        ));
+        let slot = Arc::new(SpaceSlot {
+            generation: as_handle.generation,
+            platform_space,
+            vma_index: RwLock::new(VmaIndex::new()),
+            active: RwLock::new(active_state),
+        });
+        self.install_slot(as_handle, Arc::clone(&slot));
+
+        // Insert the canonical immutable trampoline VMA row into `Table<Mapping>` + `VmaIndex`.
+        let insert_res = {
+            let mut map_w = self
+                .mapping_lock
+                .write(&self.as_table, as_handle)
+                .ok_or(MmError::InvalidAddressSpace)?;
+            self.insert_vma_locked(
+                thread,
+                &mut map_w,
+                &slot,
+                tramp_va,
+                tramp_va + self.layout.page_size,
+                tramp_prot,
+                MappingKind::Trampoline,
+                tramp_flags,
+            )
+        };
+        if let Err(e) = insert_res {
+            let _ = self.destroy_address_space(thread, as_handle);
+            return Err(e);
+        }
+
+        Ok(as_handle)
+    }
+
+    /// Tear down an [`AddressSpace`]: unmap all installed platform mappings, release
+    /// every `ExtentSlice` reference (including the trampoline ref), free all `Mapping`
+    /// rows, detach its side slot, and free the `AddressSpace` row.
+    pub fn destroy_address_space(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+    ) -> Result<(), MmError> {
+        let slot = self.get_slot(as_handle)?;
+
+        let (removed_runs, platform_space) = {
+            let mut map_w = self
+                .mapping_lock
+                .write(&self.as_table, as_handle)
+                .ok_or(MmError::InvalidAddressSpace)?;
+
+            // Unlink and free every Mapping row belonging to this address space.
+            let entries = {
+                let mut idx = slot
+                    .vma_index
+                    .try_write()
+                    .expect("mapping_lock guarantees exclusivity");
+                idx.drain_all()
+            };
+            let mut head = map_w.read(&self.mapping_meta).mappings;
+            for entry in entries {
+                head.remove_container(
+                    &mut map_w,
+                    &self.mapping_owner,
+                    &self.mapping_table,
+                    &self.mapping_links,
+                    entry.handle,
+                );
+                self.mapping_table.free(thread, entry.handle);
+            }
+            map_w.write(&self.mapping_meta).mappings = head;
+
+            // Acquire AddressSpaceActive exclusive before releasing AddressSpaceMapping.
+            let mut active_w = self
+                .active_lock
+                .write(&self.as_table, as_handle)
+                .ok_or(MmError::InvalidAddressSpace)?;
+            drop(map_w);
+
+            let runs = {
+                let mut active = slot
+                    .active
+                    .try_write()
+                    .expect("active_lock guarantees exclusivity");
+                active.drain_all()
+            };
+            {
+                let meta = active_w.write(&self.active_meta);
+                meta.backed_pages = 0;
+                meta.installed_pages = 0;
+                meta.active_seq = meta.active_seq.wrapping_add(1);
+            }
+            for run in &runs {
+                if run.installed_prot.is_some() {
+                    let _ = self.platform.unmap(slot.platform_space, run.guest_range());
+                }
+            }
+            drop(active_w);
+            (runs, slot.platform_space)
+        };
+
+        // Detach slot and free AddressSpace row, destroy platform space, then release extents with zero locks held.
+        self.remove_slot(as_handle);
+        self.as_table.free(thread, as_handle);
+        let _ = self.platform.destroy_address_space(platform_space);
+        for run in removed_runs {
+            let _ = self.pool.release_range(run.slice);
+        }
+
+        Ok(())
+    }
+
+    // =========================================================================
+    // Program break (brk)
+    // =========================================================================
+
+    /// Initialize the program break (`brk_start` and `brk_current`) for an address space
+    /// (typically called by the ELF loader right after mapping `PT_LOAD` segments).
+    pub fn init_brk(&self, as_handle: Handle<AddressSpace>, brk_start: u64) -> Result<(), MmError> {
+        let _ = validate_user_range(&self.layout, brk_start, self.layout.page_size)?;
+        let mut map_w = self
+            .mapping_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let meta = map_w.write(&self.mapping_meta);
+        meta.brk_start = brk_start;
+        meta.brk_current = brk_start;
+        meta.brk_mapped_end = brk_start;
+        meta.mapping_seq = meta.mapping_seq.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Return the current program break value (`brk(0)`).
+    pub fn current_brk(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        let map_r = self
+            .mapping_lock
+            .read(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        Ok(map_r.read(&self.mapping_meta).brk_current)
+    }
+
+    /// Linux `brk(2)`: adjust the program break to `new_brk`.
+    ///
+    /// Follows Linux failure semantics: returns the **unchanged** current program break
+    /// (`Ok(old_brk)`) on invalid/below-start/overflow/Rule-H2-violating/overlapping/OOM
+    /// requests rather than returning a negative errno.
+    pub fn brk(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        new_brk: u64,
+    ) -> Result<u64, MmError> {
+        let slot = self.get_slot(as_handle)?;
+        let mut map_w = self
+            .mapping_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+
+        let (brk_start, brk_current, old_mapped_end) = {
+            let meta = map_w.read(&self.mapping_meta);
+            (meta.brk_start, meta.brk_current, meta.brk_mapped_end)
+        };
+
+        if brk_start == 0
+            || new_brk == 0
+            || new_brk == brk_current
+            || new_brk < brk_start
+            || !self.layout.user_mappable.contains(new_brk)
+            || self.layout.overlaps_reserved(new_brk, 1)
+        {
+            return Ok(brk_current);
+        }
+
+        let Some(new_mapped_end) = align_up(new_brk, self.layout.page_size) else {
+            return Ok(brk_current);
+        };
+
+        // Enforce Rule H2 across the entire [brk_start, new_mapped_end) span.
+        if new_mapped_end > brk_start {
+            let total_len = new_mapped_end - brk_start;
+            if self.layout.overlaps_reserved(brk_start, total_len)
+                || !self.layout.is_user_mappable(brk_start, total_len)
+            {
+                return Ok(brk_current);
+            }
+        }
+
+        // Case 1: Within the same mapped page — just move exact byte break.
+        if new_mapped_end == old_mapped_end {
+            let meta = map_w.write(&self.mapping_meta);
+            meta.brk_current = new_brk;
+            return Ok(new_brk);
+        }
+
+        // Case 2: Growing the break.
+        if new_mapped_end > old_mapped_end {
+            let brk_prot = Prot::READ.union(Prot::WRITE);
+            let brk_flags = MappingFlags::PRIVATE
+                .union(MappingFlags::ANONYMOUS)
+                .union(MappingFlags::BRK);
+
+            let (has_overlap, extendable_idx) = {
+                let idx = slot
+                    .vma_index
+                    .try_read()
+                    .expect("mapping_lock guarantees exclusivity");
+                if idx.overlaps_any(old_mapped_end, new_mapped_end) {
+                    (true, None)
+                } else {
+                    let ext = idx.index_ending_at(old_mapped_end).filter(|&i| {
+                        let e = idx.entries()[i];
+                        e.kind == MappingKind::Brk && e.prot == brk_prot && e.flags == brk_flags
+                    });
+                    (false, ext)
+                }
+            };
+
+            if has_overlap {
+                return Ok(brk_current);
+            }
+
+            if let Some(ext_i) = extendable_idx {
+                let handle = {
+                    let mut idx = slot
+                        .vma_index
+                        .try_write()
+                        .expect("mapping_lock guarantees exclusivity");
+                    let e = &mut idx.entries_mut()[ext_i];
+                    e.end = new_mapped_end;
+                    (e.handle, e.to_row())
+                };
+                *self.mapping_row.write(
+                    &mut map_w,
+                    &self.mapping_owner,
+                    &self.mapping_table,
+                    handle.0,
+                ) = handle.1;
+            } else if self
+                .insert_vma_locked(
+                    thread,
+                    &mut map_w,
+                    &slot,
+                    old_mapped_end,
+                    new_mapped_end,
+                    brk_prot,
+                    MappingKind::Brk,
+                    brk_flags,
+                )
+                .is_err()
+            {
+                // OOM inserting VMA row -> Linux brk returns unchanged current break.
+                return Ok(brk_current);
+            }
+
+            let meta = map_w.write(&self.mapping_meta);
+            meta.brk_current = new_brk;
+            meta.brk_mapped_end = new_mapped_end;
+            meta.mapping_seq = meta.mapping_seq.wrapping_add(1);
+            return Ok(new_brk);
+        }
+
+        // Case 3: Shrinking the break — unmap [new_mapped_end, old_mapped_end).
+        if self
+            .unmap_vmas_locked(thread, &mut map_w, &slot, new_mapped_end, old_mapped_end)
+            .is_err()
+        {
+            return Ok(brk_current);
+        }
+        {
+            let meta = map_w.write(&self.mapping_meta);
+            meta.brk_current = new_brk;
+            meta.brk_mapped_end = new_mapped_end;
+            meta.mapping_seq = meta.mapping_seq.wrapping_add(1);
+        }
+
+        // Acquire AddressSpaceActive exclusive before dropping AddressSpaceMapping.
+        let active_w = self
+            .active_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        drop(map_w);
+
+        let released_slices =
+            self.unmap_active_range_locked(active_w, &slot, new_mapped_end, old_mapped_end)?;
+        self.release_slices(released_slices);
+        Ok(new_brk)
+    }
+
+    // =========================================================================
+    // Anonymous mmap / munmap / mprotect
+    // =========================================================================
+
+    /// Linux anonymous `mmap(2)` accepting kernel [`Prot`] and UAPI `MAP_*` `flags`.
+    pub fn mmap_anonymous(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot: Prot,
+        flags: u32,
+    ) -> Result<u64, MmError> {
+        let aligned_len = validate_and_align_len(&self.layout, len)?;
+
+        // Validate sharing mode: exactly one of MAP_PRIVATE or MAP_SHARED.
+        let is_private = (flags & MAP_PRIVATE) != 0;
+        let is_shared = (flags & MAP_SHARED) != 0;
+        if is_private == is_shared {
+            return Err(MmError::InvalidArgument);
+        }
+        if (flags & MAP_ANONYMOUS) == 0 {
+            return Err(MmError::Unsupported);
+        }
+        let allowed_flags =
+            MAP_PRIVATE | MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_STACK;
+        if (flags & !allowed_flags) != 0 {
+            return Err(MmError::InvalidArgument);
+        }
+
+        let is_fixed_noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
+        let is_fixed = (flags & MAP_FIXED) != 0;
+
+        let mut vma_flags = MappingFlags::ANONYMOUS;
+        if is_private {
+            vma_flags = vma_flags.union(MappingFlags::PRIVATE);
+        } else {
+            vma_flags = vma_flags.union(MappingFlags::SHARED);
+        }
+        if (flags & MAP_STACK) != 0 {
+            vma_flags = vma_flags.union(MappingFlags::STACK);
+        }
+
+        let slot = self.get_slot(as_handle)?;
+        let mut map_w = self
+            .mapping_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+
+        if is_fixed || is_fixed_noreplace {
+            let range = validate_user_range(&self.layout, addr, aligned_len)?;
+            let start = range.start;
+            let end = start + range.len;
+
+            if is_fixed_noreplace {
+                let overlaps = slot
+                    .vma_index
+                    .try_read()
+                    .expect("mapping_lock guarantees exclusivity")
+                    .overlaps_any(start, end);
+                if overlaps {
+                    return Err(MmError::Exists);
+                }
+                self.insert_vma_locked(
+                    thread,
+                    &mut map_w,
+                    &slot,
+                    start,
+                    end,
+                    prot,
+                    MappingKind::Anonymous,
+                    vma_flags,
+                )?;
+                map_w.write(&self.mapping_meta).mapping_seq =
+                    map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
+                return Ok(start);
+            }
+
+            // MAP_FIXED: atomically replace any overlapping user VMAs, never touching immutable ones.
+            let had_overlap = slot
+                .vma_index
+                .try_read()
+                .expect("mapping_lock guarantees exclusivity")
+                .overlaps_any(start, end);
+            if had_overlap {
+                self.unmap_vmas_locked(thread, &mut map_w, &slot, start, end)?;
+            }
+            self.insert_vma_locked(
+                thread,
+                &mut map_w,
+                &slot,
+                start,
+                end,
+                prot,
+                MappingKind::Anonymous,
+                vma_flags,
+            )?;
+            map_w.write(&self.mapping_meta).mapping_seq =
+                map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
+
+            if had_overlap {
+                let active_w = self
+                    .active_lock
+                    .write(&self.as_table, as_handle)
+                    .ok_or(MmError::InvalidAddressSpace)?;
+                drop(map_w);
+                let released = self.unmap_active_range_locked(active_w, &slot, start, end)?;
+                self.release_slices(released);
+            }
+            return Ok(start);
+        }
+
+        // Non-fixed anonymous mmap: try page-aligned hint first if valid & free, else top-down.
+        let mut used_hint = false;
+        let chosen_start = {
+            let idx = slot
+                .vma_index
+                .try_read()
+                .expect("mapping_lock guarantees exclusivity");
+            let mut found = None;
+            if addr != 0 {
+                let hint = align_down(addr, self.layout.page_size);
+                if let Some(hint_end) = hint.checked_add(aligned_len)
+                    && self.layout.is_user_mappable(hint, aligned_len)
+                    && !self.layout.overlaps_reserved(hint, aligned_len)
+                    && !idx.overlaps_any(hint, hint_end)
+                {
+                    found = Some(hint);
+                    used_hint = true;
+                }
+            }
+            if found.is_none() {
+                let cursor = map_w.read(&self.mapping_meta).mmap_cursor;
+                let floor = self.layout.user_mappable.start;
+                found = idx
+                    .find_top_down_gap(cursor, floor, aligned_len)
+                    .or_else(|| {
+                        if cursor < self.layout.default_mmap_top {
+                            idx.find_top_down_gap(self.layout.default_mmap_top, floor, aligned_len)
+                        } else {
+                            None
+                        }
+                    });
+            }
+            found.ok_or(MmError::OutOfMemory)?
+        };
+
+        let chosen_end = chosen_start + aligned_len;
+        self.insert_vma_locked(
+            thread,
+            &mut map_w,
+            &slot,
+            chosen_start,
+            chosen_end,
+            prot,
+            MappingKind::Anonymous,
+            vma_flags,
+        )?;
+        let meta = map_w.write(&self.mapping_meta);
+        if !used_hint {
+            meta.mmap_cursor = chosen_start;
+        }
+        meta.mapping_seq = meta.mapping_seq.wrapping_add(1);
+        Ok(chosen_start)
+    }
+
+    /// Convenience wrapper over [`Self::mmap_anonymous`] accepting raw Linux `PROT_*` bits.
+    pub fn mmap_anonymous_abi(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+        flags: u32,
+    ) -> Result<u64, MmError> {
+        let prot = prot_from_abi(prot_bits)?;
+        self.mmap_anonymous(thread, as_handle, addr, len, prot, flags)
+    }
+
+    /// Linux `munmap(2)`: unmap `[addr, align_up(addr + len))`, trimming or splitting
+    /// overlapping VMAs, releasing `AddressSpaceMapping` before `Platform::unmap`, and
+    /// freeing reclaimed extent subranges in `ExtentPool` with zero locks held.
+    pub fn munmap(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+    ) -> Result<(), MmError> {
+        let range = validate_user_range(&self.layout, addr, len)?;
+        let start = range.start;
+        let end = start + range.len;
+
+        let slot = self.get_slot(as_handle)?;
+        let mut map_w = self
+            .mapping_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+
+        let changed = self.unmap_vmas_locked(thread, &mut map_w, &slot, start, end)?;
+        if !changed {
+            return Ok(());
+        }
+        map_w.write(&self.mapping_meta).mapping_seq =
+            map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
+
+        // Acquire AddressSpaceActive exclusive, then drop AddressSpaceMapping BEFORE Platform::unmap.
+        let active_w = self
+            .active_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        drop(map_w);
+
+        let released = self.unmap_active_range_locked(active_w, &slot, start, end)?;
+        self.release_slices(released);
+        Ok(())
+    }
+
+    /// Linux `mprotect(2)`: change permissions across `[addr, align_up(addr + len))`,
+    /// splitting boundary VMAs as needed, updating installed platform protections after
+    /// releasing `AddressSpaceMapping`, and NEVER granting `Prot::WRITE` onto a shared
+    /// copy-on-write extent.
+    pub fn mprotect(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        new_prot: Prot,
+    ) -> Result<(), MmError> {
+        if !addr.is_multiple_of(self.layout.page_size) {
+            return Err(MmError::InvalidArgument);
+        }
+        if len == 0 {
+            if self.layout.overlaps_reserved(addr, 1) || !self.layout.user_mappable.contains(addr) {
+                return Err(MmError::RuleH2Violation);
+            }
+            return Ok(());
+        }
+
+        let range = validate_user_range(&self.layout, addr, len)?;
+        let start = range.start;
+        let end = start + range.len;
+
+        let slot = self.get_slot(as_handle)?;
+        let mut map_w = self
+            .mapping_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+
+        self.protect_vmas_locked(thread, &mut map_w, &slot, start, end, new_prot)?;
+        map_w.write(&self.mapping_meta).mapping_seq =
+            map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
+
+        // Acquire AddressSpaceActive exclusive, then drop AddressSpaceMapping BEFORE Platform::protect.
+        let mut active_w = self
+            .active_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        drop(map_w);
+
+        // Split ActiveRun boundaries and compute safe platform protection changes without holding `slot.active`
+        // across `Platform::protect`.
+        let (idx_range, updates): (core::ops::Range<usize>, Vec<(usize, GuestRange, Prot)>) = {
+            let mut active = slot
+                .active
+                .try_write()
+                .expect("active_lock guarantees exclusivity");
+            let range = active.split_boundaries(start, end);
+            let mut ops = Vec::new();
+            for i in range.clone() {
+                let run = active.runs()[i];
+                if let Some(cur_inst) = run.installed_prot {
+                    let safe_prot = self.safe_installed_prot(new_prot, run.flags, run.slice);
+                    if safe_prot != cur_inst {
+                        ops.push((i, run.guest_range(), safe_prot));
+                    }
+                }
+            }
+            (range, ops)
+        };
+
+        // Apply Platform::protect with AddressSpaceMapping already released.
+        for &(_, guest_range, safe_prot) in &updates {
+            self.platform
+                .protect(slot.platform_space, guest_range, safe_prot)?;
+        }
+
+        // Commit updated vma_prot and installed_prot into ActiveState.
+        let (backed, installed) = {
+            let mut active = slot
+                .active
+                .try_write()
+                .expect("active_lock guarantees exclusivity");
+            for (i, _, safe_prot) in updates {
+                active.runs_mut()[i].installed_prot = Some(safe_prot);
+            }
+            for i in idx_range.clone() {
+                active.runs_mut()[i].vma_prot = new_prot;
+            }
+            active.finish_bulk_update(idx_range);
+            (active.backed_pages(), active.installed_pages())
+        };
+
+        let meta = active_w.write(&self.active_meta);
+        meta.backed_pages = backed;
+        meta.installed_pages = installed;
+        meta.active_seq = meta.active_seq.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Convenience wrapper over [`Self::mprotect`] accepting raw Linux `PROT_*` bits.
+    pub fn mprotect_abi(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+    ) -> Result<(), MmError> {
+        let prot = prot_from_abi(prot_bits)?;
+        self.mprotect(thread, as_handle, addr, len, prot)
+    }
+
+    // =========================================================================
+    // ELF segment loading, stack mapping, CoW extent mapping, and fork_cow
+    // =========================================================================
+
+    /// Map an initial ELF `PT_LOAD` segment at page-aligned `[start, align_up(start + mem_len))`,
+    /// allocating zero-filled backing pages (covering BSS automatically), writing `init_bytes`
+    /// starting at `init_offset` inside the segment, and optionally installing the platform
+    /// mapping eagerly (`eager_map == true`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_initial_segment(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        start: u64,
+        mem_len: u64,
+        prot: Prot,
+        init_offset: usize,
+        init_bytes: &[u8],
+        eager_map: bool,
+    ) -> Result<GuestRange, MmError> {
+        let range = validate_user_range(&self.layout, start, mem_len)?;
+        let end = range.start + range.len;
+        let end_init = init_offset
+            .checked_add(init_bytes.len())
+            .ok_or(MmError::InvalidArgument)?;
+        if (end_init as u64) > range.len {
+            return Err(MmError::InvalidArgument);
+        }
+
+        let page_count =
+            u32::try_from(range.len / self.layout.page_size).map_err(|_| MmError::OutOfMemory)?;
+        let slice = self.pool.alloc_extent(page_count)?;
+        if !init_bytes.is_empty()
+            && self
+                .pool
+                .copy_to_guest(slice.extent, init_offset as u64, init_bytes)
+                .is_err()
+        {
+            let _ = self.pool.release_range(slice);
+            return Err(MmError::InvalidArgument);
+        }
+
+        let slot = match self.get_slot(as_handle) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = self.pool.release_range(slice);
+                return Err(e);
+            }
+        };
+
+        let flags = MappingFlags::PRIVATE;
+        let mut map_w = match self.mapping_lock.write(&self.as_table, as_handle) {
+            Some(g) => g,
+            None => {
+                let _ = self.pool.release_range(slice);
+                return Err(MmError::InvalidAddressSpace);
+            }
+        };
+
+        if slot
+            .vma_index
+            .try_read()
+            .expect("mapping_lock guarantees exclusivity")
+            .overlaps_any(start, end)
+        {
+            drop(map_w);
+            let _ = self.pool.release_range(slice);
+            return Err(MmError::Exists);
+        }
+
+        if let Err(e) = self.insert_vma_locked(
+            thread,
+            &mut map_w,
+            &slot,
+            start,
+            end,
+            prot,
+            MappingKind::ElfLoad,
+            flags,
+        ) {
+            drop(map_w);
+            let _ = self.pool.release_range(slice);
+            return Err(e);
+        }
+        map_w.write(&self.mapping_meta).mapping_seq =
+            map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
+
+        let mut active_w = self
+            .active_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        drop(map_w);
+
+        let installed_prot = if eager_map && prot != Prot::NONE {
+            let run = self.pool.extent_run(slice)?;
+            if let Err(e) = self
+                .platform
+                .map_extent(slot.platform_space, range, run, prot)
+            {
+                drop(active_w);
+                let _ = self.munmap(thread, as_handle, start, range.len);
+                let _ = self.pool.release_range(slice);
+                return Err(MmError::from(e));
+            }
+            Some(prot)
+        } else {
+            None
+        };
+
+        let (backed, installed) = {
+            let mut active = slot
+                .active
+                .try_write()
+                .expect("active_lock guarantees exclusivity");
+            active.insert(ActiveRun::new(start, slice, prot, installed_prot, flags));
+            (active.backed_pages(), active.installed_pages())
+        };
+        let meta = active_w.write(&self.active_meta);
+        meta.backed_pages = backed;
+        meta.installed_pages = installed;
+        meta.active_seq = meta.active_seq.wrapping_add(1);
+        Ok(range)
+    }
+
+    /// Map an anonymous read+write stack `[stack_top - align_up(size), stack_top)`.
+    pub fn map_stack(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        stack_top: u64,
+        size: u64,
+    ) -> Result<GuestRange, MmError> {
+        let aligned_len = validate_and_align_len(&self.layout, size)?;
+        if !stack_top.is_multiple_of(self.layout.page_size) {
+            return Err(MmError::InvalidArgument);
+        }
+        let start = stack_top
+            .checked_sub(aligned_len)
+            .ok_or(MmError::RuleH2Violation)?;
+        let range = validate_user_range(&self.layout, start, aligned_len)?;
+        let _ = self.mmap_anonymous(
+            thread,
+            as_handle,
+            range.start,
+            range.len,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_FIXED_NOREPLACE,
+        )?;
+        Ok(range)
+    }
+
+    /// Map an existing [`ExtentSlice`] as a private copy-on-write VMA at `start`,
+    /// incrementing its reference count via `ExtentPool::share_range` so the caller
+    /// retains its own reference (`refcount >= 2`, i.e., shared CoW state).
+    ///
+    /// The mapping starts with `installed_prot = None` so the first guest fault
+    /// resolves through `handle_fault` (mapping `Prot::READ` on read/`Access::UNKNOWN`,
+    /// then breaking CoW on write/`Access::UNKNOWN`).
+    pub fn map_cow_extent(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        start: u64,
+        slice: ExtentSlice,
+        prot: Prot,
+    ) -> Result<GuestRange, MmError> {
+        if slice.page_count == 0 {
+            return Err(MmError::InvalidArgument);
+        }
+        let range = validate_user_range(&self.layout, start, slice.byte_len())?;
+        let end = range.start + range.len;
+        let slot = self.get_slot(as_handle)?;
+
+        let shared_slice = self.pool.share_range(slice)?;
+        let flags = MappingFlags::PRIVATE;
+
+        let mut map_w = match self.mapping_lock.write(&self.as_table, as_handle) {
+            Some(g) => g,
+            None => {
+                let _ = self.pool.release_range(shared_slice);
+                return Err(MmError::InvalidAddressSpace);
+            }
+        };
+
+        if slot
+            .vma_index
+            .try_read()
+            .expect("mapping_lock guarantees exclusivity")
+            .overlaps_any(start, end)
+        {
+            drop(map_w);
+            let _ = self.pool.release_range(shared_slice);
+            return Err(MmError::Exists);
+        }
+
+        if let Err(e) = self.insert_vma_locked(
+            thread,
+            &mut map_w,
+            &slot,
+            start,
+            end,
+            prot,
+            MappingKind::PrivateExtent,
+            flags,
+        ) {
+            drop(map_w);
+            let _ = self.pool.release_range(shared_slice);
+            return Err(e);
+        }
+        map_w.write(&self.mapping_meta).mapping_seq =
+            map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
+
+        let mut active_w = self
+            .active_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        drop(map_w);
+
+        let (backed, installed) = {
+            let mut active = slot
+                .active
+                .try_write()
+                .expect("active_lock guarantees exclusivity");
+            active.insert(ActiveRun::new(start, shared_slice, prot, None, flags));
+            (active.backed_pages(), active.installed_pages())
+        };
+        let meta = active_w.write(&self.active_meta);
+        meta.backed_pages = backed;
+        meta.installed_pages = installed;
+        meta.active_seq = meta.active_seq.wrapping_add(1);
+        Ok(range)
+    }
+
+    /// Fork `parent` into a new copy-on-write child [`AddressSpace`].
+    ///
+    /// Lock ordering and concurrency invariant:
+    /// 1. Reads parent's VMAs under `AddressSpaceMapping` (shared, Level 40).
+    /// 2. Acquires parent's `AddressSpaceActive` **exclusive** (Level 100) so NO
+    ///    concurrent resident `copy_in`/`copy_out`/`zero_user` (which holds
+    ///    `AddressSpaceActive` shared) can interleave mid-copy.
+    /// 3. Releases parent's `AddressSpaceMapping` BEFORE calling `Platform::protect`.
+    /// 4. Materializes any unbacked `MAP_SHARED` ranges, increments `ExtentPool` range
+    ///    refcounts for every user `ActiveRun`, and write-protects every installed
+    ///    writable `MAP_PRIVATE` run in `parent` via `Platform::protect`.
+    /// 5. Populates the child `AddressSpace` with cloned VMAs and shared `ActiveRun`s
+    ///    (uninstalled so child pages fault in lazily).
+    pub fn fork_cow(
+        &self,
+        thread: &RegisteredThread,
+        parent: Handle<AddressSpace>,
+    ) -> Result<Handle<AddressSpace>, MmError> {
+        let parent_slot = self.get_slot(parent)?;
+
+        // Create the child AddressSpace (with its own trampoline) BEFORE touching parent
+        // so an OOM leaves parent completely undisturbed.
+        let child = self.create_address_space(thread)?;
+        let child_slot = self.get_slot(child)?;
+
+        // Step 1: Read parent VMA metadata, then acquire parent AddressSpaceActive exclusive
+        // BEFORE releasing parent AddressSpaceMapping.
+        let (parent_meta_snap, user_vmas, shared_vmas, mut parent_active_w) = {
+            let parent_map_r = match self.mapping_lock.read(&self.as_table, parent) {
+                Some(g) => g,
+                None => {
+                    let _ = self.destroy_address_space(thread, child);
+                    return Err(MmError::InvalidAddressSpace);
+                }
+            };
+            let meta = *parent_map_r.read(&self.mapping_meta);
+            let mut user_vmas = Vec::new();
+            let mut shared_vmas = Vec::new();
+            {
+                let idx = parent_slot
+                    .vma_index
+                    .try_read()
+                    .expect("mapping_lock guarantees reader safety");
+                for &e in idx.entries() {
+                    if !e.flags.is_immutable() {
+                        user_vmas.push(e);
+                        if e.flags.is_shared() {
+                            shared_vmas.push(e);
+                        }
+                    }
+                }
+            }
+            let active_w = match self.active_lock.write(&self.as_table, parent) {
+                Some(g) => g,
+                None => {
+                    drop(parent_map_r);
+                    let _ = self.destroy_address_space(thread, child);
+                    return Err(MmError::InvalidAddressSpace);
+                }
+            };
+            drop(parent_map_r);
+            (meta, user_vmas, shared_vmas, active_w)
+        };
+
+        // Step 2: Under parent AddressSpaceActive EXCLUSIVE (AddressSpaceMapping already released):
+        // 2a. Materialize any unbacked MAP_SHARED demand-zero gaps so parent and child share the same frames.
+        for svma in &shared_vmas {
+            let gaps = {
+                let active = parent_slot
+                    .active
+                    .try_read()
+                    .expect("active_lock guarantees exclusivity");
+                active.unbacked_gaps(svma.start, svma.end)
+            };
+            for (gap_va, page_count) in gaps {
+                let slice = match self.pool.alloc_extent(page_count) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        drop(parent_active_w);
+                        let _ = self.destroy_address_space(thread, child);
+                        return Err(MmError::from(e));
+                    }
+                };
+                let mut active = parent_slot
+                    .active
+                    .try_write()
+                    .expect("active_lock guarantees exclusivity");
+                active.insert(ActiveRun::new(gap_va, slice, svma.prot, None, svma.flags));
+            }
+        }
+
+        // 2b. Collect non-immutable parent runs to share and writable private runs to write-protect.
+        let parent_user_runs: Vec<ActiveRun> = {
+            let active = parent_slot
+                .active
+                .try_read()
+                .expect("active_lock guarantees exclusivity");
+            active
+                .runs()
+                .iter()
+                .copied()
+                .filter(|r| !r.flags.is_immutable())
+                .collect()
+        };
+
+        let mut child_runs: Vec<ActiveRun> = Vec::with_capacity(parent_user_runs.len());
+        let mut protect_ops: Vec<(GuestRange, Prot)> = Vec::new();
+
+        for run in &parent_user_runs {
+            match self.pool.share_range(run.slice) {
+                Ok(shared_slice) => {
+                    child_runs.push(ActiveRun::new(
+                        run.start_va,
+                        shared_slice,
+                        run.vma_prot,
+                        None,
+                        run.flags,
+                    ));
+                    if run.flags.is_private()
+                        && let Some(cur_prot) = run.installed_prot
+                        && cur_prot.write()
+                    {
+                        let ro_prot = Prot(cur_prot.0 & !Prot::WRITE.0);
+                        protect_ops.push((run.guest_range(), ro_prot));
+                    }
+                }
+                Err(e) => {
+                    drop(parent_active_w);
+                    for cr in child_runs {
+                        let _ = self.pool.release_range(cr.slice);
+                    }
+                    let _ = self.destroy_address_space(thread, child);
+                    return Err(MmError::from(e));
+                }
+            }
+        }
+
+        // 2c. Downgrade installed writable private pages on parent BEFORE releasing parent_active_w.
+        for &(guest_range, ro_prot) in &protect_ops {
+            if let Err(e) = self
+                .platform
+                .protect(parent_slot.platform_space, guest_range, ro_prot)
+            {
+                drop(parent_active_w);
+                for cr in child_runs {
+                    let _ = self.pool.release_range(cr.slice);
+                }
+                let _ = self.destroy_address_space(thread, child);
+                return Err(MmError::from(e));
+            }
+        }
+
+        // 2d. Commit downgraded installed_prot on parent ActiveState.
+        let (p_backed, p_installed) = {
+            let mut active = parent_slot
+                .active
+                .try_write()
+                .expect("active_lock guarantees exclusivity");
+            let total = active.runs().len();
+            for run in active.runs_mut() {
+                if !run.flags.is_immutable()
+                    && run.flags.is_private()
+                    && let Some(cur_prot) = run.installed_prot
+                    && cur_prot.write()
+                {
+                    run.installed_prot = Some(Prot(cur_prot.0 & !Prot::WRITE.0));
+                }
+            }
+            active.finish_bulk_update(0..total);
+            (active.backed_pages(), active.installed_pages())
+        };
+        {
+            let pmeta = parent_active_w.write(&self.active_meta);
+            pmeta.backed_pages = p_backed;
+            pmeta.installed_pages = p_installed;
+            pmeta.active_seq = pmeta.active_seq.wrapping_add(1);
+        }
+        drop(parent_active_w);
+
+        // Step 3: Populate child's VMAs and ActiveState (no parent locks held!).
+        {
+            let mut child_map_w = match self.mapping_lock.write(&self.as_table, child) {
+                Some(g) => g,
+                None => {
+                    for cr in child_runs {
+                        let _ = self.pool.release_range(cr.slice);
+                    }
+                    return Err(MmError::InvalidAddressSpace);
+                }
+            };
+            {
+                let cmeta = child_map_w.write(&self.mapping_meta);
+                cmeta.brk_start = parent_meta_snap.brk_start;
+                cmeta.brk_current = parent_meta_snap.brk_current;
+                cmeta.brk_mapped_end = parent_meta_snap.brk_mapped_end;
+                cmeta.mmap_cursor = parent_meta_snap.mmap_cursor;
+            }
+            for e in user_vmas {
+                if let Err(err) = self.insert_vma_locked(
+                    thread,
+                    &mut child_map_w,
+                    &child_slot,
+                    e.start,
+                    e.end,
+                    e.prot,
+                    e.kind,
+                    e.flags,
+                ) {
+                    drop(child_map_w);
+                    for cr in child_runs {
+                        let _ = self.pool.release_range(cr.slice);
+                    }
+                    let _ = self.destroy_address_space(thread, child);
+                    return Err(err);
+                }
+            }
+            child_map_w.write(&self.mapping_meta).mapping_seq = child_map_w
+                .read(&self.mapping_meta)
+                .mapping_seq
+                .wrapping_add(1);
+
+            let mut child_active_w = self
+                .active_lock
+                .write(&self.as_table, child)
+                .ok_or(MmError::InvalidAddressSpace)?;
+            drop(child_map_w);
+
+            let (c_backed, c_installed) = {
+                let mut active = child_slot
+                    .active
+                    .try_write()
+                    .expect("active_lock guarantees exclusivity");
+                for cr in child_runs {
+                    active.insert(cr);
+                }
+                (active.backed_pages(), active.installed_pages())
+            };
+            let cmeta = child_active_w.write(&self.active_meta);
+            cmeta.backed_pages = c_backed;
+            cmeta.installed_pages = c_installed;
+            cmeta.active_seq = cmeta.active_seq.wrapping_add(1);
+        }
+
+        Ok(child)
+    }
+
+    // =========================================================================
+    // Page-fault resolution (including imprecise Access::UNKNOWN from ptrace)
+    // =========================================================================
+
+    /// Resolve a guest page fault `Exit::Fault { addr, access }`.
+    ///
+    /// Lock ordering:
+    /// 1. Acquires `AddressSpaceMapping` (shared, Level 40) to locate the VMA and
+    ///    validate `access` against `vma.prot`.
+    /// 2. Acquires `AddressSpaceActive` (exclusive, Level 100) while holding
+    ///    `AddressSpaceMapping`.
+    /// 3. **Releases `AddressSpaceMapping` BEFORE calling `Platform::map` /
+    ///    `Platform::protect`!**
+    /// 4. Disambiguates imprecise `Access::UNKNOWN` faults (from `ptrace`) using
+    ///    each page's currently installed `Prot`:
+    ///    - Unmapped shared writable private page -> maps `Prot::READ` (or `READ|EXEC`),
+    ///      never breaking sharing on a read!
+    ///    - Already mapped readable without `WRITE` on a writable VMA -> infers a write
+    ///      fault, breaks CoW into a private extent (leaving the original shared extent
+    ///      untouched), upgrades to full `vma.prot`, and releases the old reference after
+    ///      dropping locks.
+    ///    - Already mapped with full `vma.prot` (or violating `vma.prot`) -> returns
+    ///      `Err(FaultError::SigSegv { code: SEGV_ACCERR, addr })`.
+    pub fn handle_fault(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        access: Access,
+    ) -> Result<FaultResolution, FaultError> {
+        let slot = self
+            .get_slot(as_handle)
+            .map_err(|_| FaultError::InvalidAddressSpace)?;
+        let page_va = align_down(addr, self.layout.page_size);
+        let page_range = GuestRange::new(page_va, self.layout.page_size);
+
+        // Step 1: Acquire AddressSpaceMapping (read, Level 40), look up VMA and validate permissions.
+        let (vma, mut active_w) = {
+            let map_r = self
+                .mapping_lock
+                .read(&self.as_table, as_handle)
+                .ok_or(FaultError::InvalidAddressSpace)?;
+            let Some(vma) = slot
+                .vma_index
+                .try_read()
+                .expect("mapping_lock guarantees reader safety")
+                .lookup(addr)
+            else {
+                return Err(FaultError::map_error(addr));
+            };
+
+            if vma.prot == Prot::NONE {
+                return Err(FaultError::access_error(addr));
+            }
+            if access == Access::READ && !vma.prot.read() {
+                return Err(FaultError::access_error(addr));
+            }
+            if access == Access::WRITE && !vma.prot.write() {
+                return Err(FaultError::access_error(addr));
+            }
+            if access == Access::EXEC && !vma.prot.exec() {
+                return Err(FaultError::access_error(addr));
+            }
+
+            // Step 2: Acquire AddressSpaceActive (exclusive, Level 100) strictly AFTER Level 40.
+            let active_w = self
+                .active_lock
+                .write(&self.as_table, as_handle)
+                .ok_or(FaultError::InvalidAddressSpace)?;
+
+            // Step 3: Release AddressSpaceMapping BEFORE any ExtentPool allocation or Platform call!
+            drop(map_r);
+            (vma, active_w)
+        };
+
+        let existing = {
+            let active = slot
+                .active
+                .try_read()
+                .expect("active_lock guarantees exclusivity");
+            active
+                .find(page_va)
+                .map(|r| (r.slice_for_page(page_va), r.installed_prot))
+        };
+
+        let mut slice_to_release: Option<ExtentSlice> = None;
+
+        let resolution = match existing {
+            // Case 1: Demand-zero page — not yet backed in ActiveState.
+            None => {
+                let new_slice = self.pool.alloc_extent(1)?;
+                let extent_run = match self.pool.extent_run(new_slice) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = self.pool.release_range(new_slice);
+                        return Err(FaultError::from(e));
+                    }
+                };
+                let map_prot = vma.prot;
+                if let Err(e) =
+                    self.platform
+                        .map_extent(slot.platform_space, page_range, extent_run, map_prot)
+                {
+                    let _ = self.pool.release_range(new_slice);
+                    return Err(FaultError::from(e));
+                }
+                let (backed, installed) = {
+                    let mut active = slot
+                        .active
+                        .try_write()
+                        .expect("active_lock guarantees exclusivity");
+                    active.insert(ActiveRun::new(
+                        page_va,
+                        new_slice,
+                        vma.prot,
+                        Some(map_prot),
+                        vma.flags,
+                    ));
+                    (active.backed_pages(), active.installed_pages())
+                };
+                self.bump_active_meta(&mut active_w, backed, installed);
+                FaultResolution::Mapped {
+                    page_va,
+                    installed_prot: map_prot,
+                }
+            }
+
+            // Case 2: Backed by an existing ExtentSlice, NOT yet mapped into Platform.
+            Some((page_slice, None)) => {
+                let shared_private = vma.flags.is_private() && self.pool.is_shared(page_slice);
+                if shared_private && vma.prot.write() {
+                    let ro_prot = Prot(vma.prot.0 & !Prot::WRITE.0);
+                    // Break CoW immediately if explicit WRITE fault or write-only VMA.
+                    if access == Access::WRITE || ro_prot == Prot::NONE {
+                        let (new_slice, new_run) = self.alloc_cow_copy(page_slice)?;
+                        if let Err(e) = self.platform.map_extent(
+                            slot.platform_space,
+                            page_range,
+                            new_run,
+                            vma.prot,
+                        ) {
+                            let _ = self.pool.release_range(new_slice);
+                            return Err(FaultError::from(e));
+                        }
+                        let (backed, installed, old) = self.commit_cow_page(
+                            &slot,
+                            page_va,
+                            new_slice,
+                            vma.prot,
+                            Some(vma.prot),
+                            vma.flags,
+                        );
+                        self.bump_active_meta(&mut active_w, backed, installed);
+                        slice_to_release = old;
+                        FaultResolution::CowBroken {
+                            page_va,
+                            installed_prot: vma.prot,
+                        }
+                    } else {
+                        // Read or imprecise Access::UNKNOWN fault on shared writable VMA:
+                        // map WITHOUT WRITE so reads never break sharing!
+                        let extent_run = self.pool.extent_run(page_slice)?;
+                        self.platform.map_extent(
+                            slot.platform_space,
+                            page_range,
+                            extent_run,
+                            ro_prot,
+                        )?;
+                        let (backed, installed) = {
+                            let mut active = slot
+                                .active
+                                .try_write()
+                                .expect("active_lock guarantees exclusivity");
+                            active.set_page_installed_prot(page_va, Some(ro_prot));
+                            (active.backed_pages(), active.installed_pages())
+                        };
+                        self.bump_active_meta(&mut active_w, backed, installed);
+                        FaultResolution::Mapped {
+                            page_va,
+                            installed_prot: ro_prot,
+                        }
+                    }
+                } else {
+                    // Unshared, non-writable, or MAP_SHARED: map directly with full VMA prot.
+                    let extent_run = self.pool.extent_run(page_slice)?;
+                    self.platform.map_extent(
+                        slot.platform_space,
+                        page_range,
+                        extent_run,
+                        vma.prot,
+                    )?;
+                    let (backed, installed) = {
+                        let mut active = slot
+                            .active
+                            .try_write()
+                            .expect("active_lock guarantees exclusivity");
+                        active.set_page_installed_prot(page_va, Some(vma.prot));
+                        (active.backed_pages(), active.installed_pages())
+                    };
+                    self.bump_active_meta(&mut active_w, backed, installed);
+                    FaultResolution::Mapped {
+                        page_va,
+                        installed_prot: vma.prot,
+                    }
+                }
+            }
+
+            // Case 3: ALREADY mapped in Platform with `cur_prot`.
+            Some((page_slice, Some(cur_prot))) => {
+                let wants_write = vma.prot.write()
+                    && !cur_prot.write()
+                    && (access == Access::WRITE || access.is_imprecise());
+
+                if wants_write {
+                    // Infer (or confirm) write fault!
+                    if vma.flags.is_private() && self.pool.is_shared(page_slice) {
+                        let (new_slice, new_run) = self.alloc_cow_copy(page_slice)?;
+                        if let Err(e) = self.platform.map_extent(
+                            slot.platform_space,
+                            page_range,
+                            new_run,
+                            vma.prot,
+                        ) {
+                            let _ = self.pool.release_range(new_slice);
+                            return Err(FaultError::from(e));
+                        }
+                        let (backed, installed, old) = self.commit_cow_page(
+                            &slot,
+                            page_va,
+                            new_slice,
+                            vma.prot,
+                            Some(vma.prot),
+                            vma.flags,
+                        );
+                        self.bump_active_meta(&mut active_w, backed, installed);
+                        slice_to_release = old;
+                        FaultResolution::CowBroken {
+                            page_va,
+                            installed_prot: vma.prot,
+                        }
+                    } else {
+                        // Already unshared (refcount == 1) or MAP_SHARED: upgrade in place!
+                        self.platform
+                            .protect(slot.platform_space, page_range, vma.prot)?;
+                        let (backed, installed) = {
+                            let mut active = slot
+                                .active
+                                .try_write()
+                                .expect("active_lock guarantees exclusivity");
+                            active.set_page_installed_prot(page_va, Some(vma.prot));
+                            (active.backed_pages(), active.installed_pages())
+                        };
+                        self.bump_active_meta(&mut active_w, backed, installed);
+                        FaultResolution::Upgraded {
+                            page_va,
+                            installed_prot: vma.prot,
+                        }
+                    }
+                } else {
+                    let safe_prot = self.safe_installed_prot(vma.prot, vma.flags, page_slice);
+                    if !cur_prot.contains(safe_prot) {
+                        // Upgrade missing non-write permissions (e.g. PROT_NONE -> READ, READ -> READ|EXEC).
+                        self.platform
+                            .protect(slot.platform_space, page_range, safe_prot)?;
+                        let (backed, installed) = {
+                            let mut active = slot
+                                .active
+                                .try_write()
+                                .expect("active_lock guarantees exclusivity");
+                            active.set_page_installed_prot(page_va, Some(safe_prot));
+                            (active.backed_pages(), active.installed_pages())
+                        };
+                        self.bump_active_meta(&mut active_w, backed, installed);
+                        FaultResolution::Upgraded {
+                            page_va,
+                            installed_prot: safe_prot,
+                        }
+                    } else if !access.is_imprecise() && prot_satisfies_access(cur_prot, access) {
+                        // Stale precise fault already satisfied (e.g. concurrent vCPU mapped it).
+                        FaultResolution::AlreadyMapped {
+                            page_va,
+                            installed_prot: cur_prot,
+                        }
+                    } else {
+                        // Page already has maximum permitted protections -> forbidden guest access!
+                        return Err(FaultError::access_error(addr));
+                    }
+                }
+            }
+        };
+
+        // Release old CoW extent reference with ZERO locks held.
+        drop(active_w);
+        if let Some(old_slice) = slice_to_release {
+            let _ = self.pool.release_range(old_slice);
+        }
+        Ok(resolution)
+    }
+
+    // =========================================================================
+    // Virtual-address guest copy (copy_in / copy_out / zero_user)
+    // =========================================================================
+
+    /// Copy bytes from guest virtual memory `[guest_addr, guest_addr + dst.len())`
+    /// into warden slice `dst`.
+    ///
+    /// Holds `AddressSpaceActive` **shared** across resident reads; if any page is
+    /// non-resident (`WouldFault`), drops all locks, faults the page in, and retries.
+    pub fn copy_in(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        guest_addr: u64,
+        dst: &mut [u8],
+    ) -> Result<(), MmError> {
+        if dst.is_empty() {
+            let _ = self.get_slot(as_handle)?;
+            return Ok(());
+        }
+        if guest_addr.checked_add(dst.len() as u64).is_none() {
+            return Err(MmError::Fault {
+                addr: guest_addr,
+                copied: 0,
+            });
+        }
+
+        let slot = self.get_slot(as_handle)?;
+        let mut copied = 0usize;
+
+        while copied < dst.len() {
+            let need_fault_page = {
+                let _active_r = self
+                    .active_lock
+                    .read(&self.as_table, as_handle)
+                    .ok_or(MmError::InvalidAddressSpace)?;
+                let active = slot
+                    .active
+                    .try_read()
+                    .expect("active_lock guarantees reader safety");
+
+                let mut fault_page: Option<u64> = None;
+                while copied < dst.len() {
+                    let cur_va = guest_addr + (copied as u64);
+                    let remaining = dst.len() - copied;
+                    match active.find(cur_va) {
+                        Some(run) => {
+                            if !run.vma_prot.read() {
+                                return Err(MmError::Fault {
+                                    addr: cur_va,
+                                    copied,
+                                });
+                            }
+                            let chunk_len = remaining.min((run.end_va() - cur_va) as usize);
+                            let extent_off = run.slice.byte_offset() + (cur_va - run.start_va);
+                            match self.pool.copy_from_guest(
+                                run.slice.extent,
+                                extent_off,
+                                &mut dst[copied..copied + chunk_len],
+                            ) {
+                                Ok(()) => copied += chunk_len,
+                                Err(GuestAccessError::WouldFault) => {
+                                    fault_page = Some(align_down(cur_va, self.layout.page_size));
+                                    break;
+                                }
+                                Err(GuestAccessError::Misaligned) => {
+                                    unreachable!("copy_from_guest is byte-granular")
+                                }
+                            }
+                        }
+                        None => {
+                            fault_page = Some(align_down(cur_va, self.layout.page_size));
+                            break;
+                        }
+                    }
+                }
+                fault_page
+            };
+
+            if let Some(page_va) = need_fault_page {
+                debug_assert_eq!(
+                    held_lock_count(),
+                    0,
+                    "must hold zero locks before faulting non-resident page"
+                );
+                let cur_va = guest_addr + (copied as u64);
+                self.fault_for_copy(as_handle, page_va, Access::READ, cur_va, copied)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Copy bytes from warden slice `src` into guest virtual memory
+    /// `[guest_addr, guest_addr + src.len())`.
+    ///
+    /// Guarantees:
+    /// 1. Holds `AddressSpaceActive` **shared** across resident unshared writes so a
+    ///    concurrent `fork_cow` (which takes `AddressSpaceActive` **exclusive**) cannot
+    ///    interleave mid-copy.
+    /// 2. Breaks copy-on-write sharing before writing to any shared private extent
+    ///    (leaving the original shared extent untouched), atomically downgrading
+    ///    `AddressSpaceActive` from exclusive to shared to write without a race window.
+    /// 3. Delegates writes through `rvisor-kernel-frames`, marking every touched 4 KiB
+    ///    page in R2's software `DirtyPageSet`.
+    /// 4. Drops all locks before faulting any non-resident page.
+    pub fn copy_out(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        guest_addr: u64,
+        src: &[u8],
+    ) -> Result<(), MmError> {
+        if src.is_empty() {
+            let _ = self.get_slot(as_handle)?;
+            return Ok(());
+        }
+        if guest_addr.checked_add(src.len() as u64).is_none() {
+            return Err(MmError::Fault {
+                addr: guest_addr,
+                copied: 0,
+            });
+        }
+
+        let slot = self.get_slot(as_handle)?;
+        let mut copied = 0usize;
+
+        while copied < src.len() {
+            enum Step {
+                Done,
+                NeedFault(u64),
+                NeedCowBreak {
+                    start_va: u64,
+                    page_count: u32,
+                    chunk_len: usize,
+                },
+            }
+
+            let step = {
+                let _active_r = self
+                    .active_lock
+                    .read(&self.as_table, as_handle)
+                    .ok_or(MmError::InvalidAddressSpace)?;
+                let active = slot
+                    .active
+                    .try_read()
+                    .expect("active_lock guarantees reader safety");
+
+                let mut outcome = Step::Done;
+                while copied < src.len() {
+                    let cur_va = guest_addr + (copied as u64);
+                    let remaining = src.len() - copied;
+                    let Some(first_run) = active.find(cur_va) else {
+                        outcome = Step::NeedFault(align_down(cur_va, self.layout.page_size));
+                        break;
+                    };
+                    if !first_run.vma_prot.write() {
+                        return Err(MmError::Fault {
+                            addr: cur_va,
+                            copied,
+                        });
+                    }
+
+                    // Pre-scan the contiguous resident writable span (up to MAX_COW_BATCH_PAGES)
+                    // BEFORE mutating any bytes so we never partially write an unshared leading
+                    // page and then drop `AddressSpaceActive` to break CoW on a following shared
+                    // page (which would let a concurrent `fork_cow` observe a torn copy!).
+                    let batch_start_va = align_down(cur_va, self.layout.page_size);
+                    let max_batch_end = batch_start_va
+                        .saturating_add((MAX_COW_BATCH_PAGES as u64) * self.layout.page_size);
+                    let target_end = (cur_va + (remaining as u64)).min(max_batch_end);
+
+                    let mut scan_va = cur_va;
+                    let mut any_shared = false;
+                    while scan_va < target_end {
+                        let Some(run) = active.find(scan_va) else {
+                            break;
+                        };
+                        if !run.vma_prot.write() {
+                            break;
+                        }
+                        let sub_end = run.end_va().min(target_end);
+                        let rel_start_page =
+                            ((scan_va - run.start_va) / self.layout.page_size) as u32;
+                        let rel_last_page =
+                            (((sub_end - 1) - run.start_va) / self.layout.page_size) as u32;
+                        let page_count = rel_last_page - rel_start_page + 1;
+                        let target_slice = run
+                            .slice
+                            .subrange(rel_start_page, page_count)
+                            .map_err(MmError::from)?;
+                        if run.flags.is_private() && self.pool.is_shared(target_slice) {
+                            any_shared = true;
+                        }
+                        scan_va = sub_end;
+                    }
+
+                    let span_len = (scan_va - cur_va) as usize;
+                    if any_shared {
+                        let cow_end_va =
+                            align_up(scan_va, self.layout.page_size).unwrap_or(scan_va);
+                        let total_pages =
+                            ((cow_end_va - batch_start_va) / self.layout.page_size) as u32;
+                        outcome = Step::NeedCowBreak {
+                            start_va: batch_start_va,
+                            page_count: total_pages,
+                            chunk_len: span_len,
+                        };
+                        break;
+                    }
+
+                    // Every run in `[cur_va, scan_va)` is resident, writable, and unshared:
+                    // write the entire span atomically under this single shared `AddressSpaceActive`.
+                    let mut write_va = cur_va;
+                    while write_va < scan_va {
+                        let run = active
+                            .find(write_va)
+                            .expect("pre-scanned resident run must still exist under active_r");
+                        let chunk_len =
+                            ((scan_va - write_va) as usize).min((run.end_va() - write_va) as usize);
+                        let extent_off = run.slice.byte_offset() + (write_va - run.start_va);
+                        match self.pool.copy_to_guest(
+                            run.slice.extent,
+                            extent_off,
+                            &src[copied..copied + chunk_len],
+                        ) {
+                            Ok(()) => {
+                                copied += chunk_len;
+                                write_va += chunk_len as u64;
+                            }
+                            Err(GuestAccessError::WouldFault) => {
+                                outcome =
+                                    Step::NeedFault(align_down(write_va, self.layout.page_size));
+                                break;
+                            }
+                            Err(GuestAccessError::Misaligned) => {
+                                unreachable!("copy_to_guest is byte-granular")
+                            }
+                        }
+                    }
+                    if !matches!(outcome, Step::Done) {
+                        break;
+                    }
+                }
+                outcome
+            };
+
+            match step {
+                Step::Done => break,
+                Step::NeedFault(page_va) => {
+                    debug_assert_eq!(
+                        held_lock_count(),
+                        0,
+                        "must hold zero locks before faulting non-resident page"
+                    );
+                    let cur_va = guest_addr + (copied as u64);
+                    self.fault_for_copy(as_handle, page_va, Access::WRITE, cur_va, copied)?;
+                }
+                Step::NeedCowBreak {
+                    start_va,
+                    page_count,
+                    chunk_len,
+                } => {
+                    debug_assert_eq!(
+                        held_lock_count(),
+                        0,
+                        "must hold zero locks before CoW break lock escalation"
+                    );
+                    let cur_va = guest_addr + (copied as u64);
+                    let written = self.break_cow_and_write(
+                        &slot,
+                        as_handle,
+                        start_va,
+                        page_count,
+                        cur_va,
+                        &src[copied..copied + chunk_len],
+                        copied,
+                    )?;
+                    copied += written;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Zero `len` bytes of guest virtual memory starting at `guest_addr`, breaking CoW
+    /// sharing, holding `AddressSpaceActive` shared across resident writes, and marking
+    /// every written 4 KiB page in R2's software `DirtyPageSet`.
+    pub fn zero_user(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        guest_addr: u64,
+        len: usize,
+    ) -> Result<(), MmError> {
+        if len == 0 {
+            let _ = self.get_slot(as_handle)?;
+            return Ok(());
+        }
+        if guest_addr.checked_add(len as u64).is_none() {
+            return Err(MmError::Fault {
+                addr: guest_addr,
+                copied: 0,
+            });
+        }
+        let mut offset = 0usize;
+        while offset < len {
+            let chunk = (len - offset).min(ZERO_PAGE.len());
+            match self.copy_out(as_handle, guest_addr + (offset as u64), &ZERO_PAGE[..chunk]) {
+                Ok(()) => offset += chunk,
+                Err(MmError::Fault { addr, copied }) => {
+                    return Err(MmError::Fault {
+                        addr,
+                        copied: offset + copied,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a little-endian `u32` from guest virtual address `guest_addr`.
+    pub fn read_guest_u32(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        guest_addr: u64,
+    ) -> Result<u32, MmError> {
+        let mut buf = [0u8; 4];
+        self.copy_in(as_handle, guest_addr, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    /// Read a little-endian `u64` from guest virtual address `guest_addr`.
+    pub fn read_guest_u64(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        guest_addr: u64,
+    ) -> Result<u64, MmError> {
+        let mut buf = [0u8; 8];
+        self.copy_in(as_handle, guest_addr, &mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    /// Write a little-endian `u32` to guest virtual address `guest_addr`.
+    pub fn write_guest_u32(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        guest_addr: u64,
+        val: u32,
+    ) -> Result<(), MmError> {
+        self.copy_out(as_handle, guest_addr, &val.to_le_bytes())
+    }
+
+    /// Write a little-endian `u64` to guest virtual address `guest_addr`.
+    pub fn write_guest_u64(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        guest_addr: u64,
+        val: u64,
+    ) -> Result<(), MmError> {
+        self.copy_out(as_handle, guest_addr, &val.to_le_bytes())
+    }
+
+    // =========================================================================
+    // Inspection / diagnostic queries
+    // =========================================================================
+
+    /// Snapshot all VMAs in `as_handle` in ascending virtual-address order.
+    pub fn list_vmas(&self, as_handle: Handle<AddressSpace>) -> Result<Vec<VmaInfo>, MmError> {
+        let slot = self.get_slot(as_handle)?;
+        let _map_r = self
+            .mapping_lock
+            .read(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let idx = slot
+            .vma_index
+            .try_read()
+            .expect("mapping_lock guarantees reader safety");
+        Ok(idx.to_infos())
+    }
+
+    /// Look up the VMA covering `addr`, if any.
+    pub fn lookup_vma(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+    ) -> Result<Option<VmaInfo>, MmError> {
+        let slot = self.get_slot(as_handle)?;
+        let _map_r = self
+            .mapping_lock
+            .read(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let idx = slot
+            .vma_index
+            .try_read()
+            .expect("mapping_lock guarantees reader safety");
+        Ok(idx.lookup(addr).map(VmaEntry::to_info))
+    }
+
+    /// Return the currently installed hardware/platform [`Prot`] at `addr`, or `None`
+    /// if the page is not currently mapped in `Platform`.
+    pub fn installed_prot(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+    ) -> Result<Option<Prot>, MmError> {
+        let slot = self.get_slot(as_handle)?;
+        let _active_r = self
+            .active_lock
+            .read(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let active = slot
+            .active
+            .try_read()
+            .expect("active_lock guarantees reader safety");
+        Ok(active.find(addr).and_then(|r| r.installed_prot))
+    }
+
+    /// Return the 1-page backing [`ExtentSlice`] currently backing `page_va`, if resident.
+    pub fn backing_slice_for_page(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        page_va: u64,
+    ) -> Result<Option<ExtentSlice>, MmError> {
+        if !page_va.is_multiple_of(self.layout.page_size) {
+            return Err(MmError::InvalidArgument);
+        }
+        let slot = self.get_slot(as_handle)?;
+        let _active_r = self
+            .active_lock
+            .read(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let active = slot
+            .active
+            .try_read()
+            .expect("active_lock guarantees reader safety");
+        Ok(active.find(page_va).map(|r| r.slice_for_page(page_va)))
+    }
+
+    /// Return the current active-mapping sequence number of `as_handle`.
+    pub fn active_seq(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        let active_r = self
+            .active_lock
+            .read(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        Ok(active_r.read(&self.active_meta).active_seq)
+    }
+
+    // =========================================================================
+    // Internal helpers
+    // =========================================================================
+
+    fn get_slot(&self, as_handle: Handle<AddressSpace>) -> Result<Arc<SpaceSlot>, MmError> {
+        if !as_handle.is_valid() {
+            return Err(MmError::InvalidAddressSpace);
+        }
+        let slots = self.slots.read().expect("slots lock poisoned");
+        let slot = slots
+            .get(as_handle.index as usize)
+            .and_then(|s| s.as_ref())
+            .ok_or(MmError::InvalidAddressSpace)?;
+        if slot.generation != as_handle.generation {
+            return Err(MmError::InvalidAddressSpace);
+        }
+        Ok(Arc::clone(slot))
+    }
+
+    fn install_slot(&self, as_handle: Handle<AddressSpace>, slot: Arc<SpaceSlot>) {
+        let mut slots = self.slots.write().expect("slots lock poisoned");
+        let idx = as_handle.index as usize;
+        if slots.len() <= idx {
+            slots.resize(idx + 1, None);
+        }
+        slots[idx] = Some(slot);
+    }
+
+    fn remove_slot(&self, as_handle: Handle<AddressSpace>) {
+        let mut slots = self.slots.write().expect("slots lock poisoned");
+        let idx = as_handle.index as usize;
+        if let Some(entry) = slots.get_mut(idx)
+            && entry
+                .as_ref()
+                .is_some_and(|s| s.generation == as_handle.generation)
+        {
+            *entry = None;
+        }
+    }
+
+    #[inline]
+    fn safe_installed_prot(&self, vma_prot: Prot, flags: MappingFlags, slice: ExtentSlice) -> Prot {
+        if vma_prot.write() && flags.is_private() && self.pool.is_shared(slice) {
+            Prot(vma_prot.0 & !Prot::WRITE.0)
+        } else {
+            vma_prot
+        }
+    }
+
+    #[inline]
+    fn bump_active_meta(
+        &self,
+        active_w: &mut RowWriteGuard<'_, AddressSpace>,
+        backed_pages: u64,
+        installed_pages: u64,
+    ) {
+        let meta = active_w.write(&self.active_meta);
+        meta.backed_pages = backed_pages;
+        meta.installed_pages = installed_pages;
+        meta.active_seq = meta.active_seq.wrapping_add(1);
+    }
+
+    fn alloc_cow_copy(
+        &self,
+        page_slice: ExtentSlice,
+    ) -> Result<(ExtentSlice, rvisor_kernel_core::ExtentRun), FaultError> {
+        let new_slice = self.pool.duplicate_slice(page_slice)?;
+        match self.pool.extent_run(new_slice) {
+            Ok(run) => Ok((new_slice, run)),
+            Err(e) => {
+                let _ = self.pool.release_range(new_slice);
+                Err(FaultError::from(e))
+            }
+        }
+    }
+
+    fn commit_cow_page(
+        &self,
+        slot: &SpaceSlot,
+        page_va: u64,
+        new_slice: ExtentSlice,
+        vma_prot: Prot,
+        installed_prot: Option<Prot>,
+        flags: MappingFlags,
+    ) -> (u64, u64, Option<ExtentSlice>) {
+        let mut active = slot
+            .active
+            .try_write()
+            .expect("active_lock guarantees exclusivity");
+        let displaced = active.replace_range(ActiveRun::new(
+            page_va,
+            new_slice,
+            vma_prot,
+            installed_prot,
+            flags,
+        ));
+        debug_assert!(displaced.len() <= 1);
+        let old = displaced.into_iter().next().map(|r| r.slice);
+        (active.backed_pages(), active.installed_pages(), old)
+    }
+
+    fn fault_for_copy(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        page_va: u64,
+        access: Access,
+        fault_addr: u64,
+        copied: usize,
+    ) -> Result<(), MmError> {
+        match self.handle_fault(as_handle, page_va, access) {
+            Ok(_) => Ok(()),
+            Err(FaultError::SigSegv { .. }) => Err(MmError::Fault {
+                addr: fault_addr,
+                copied,
+            }),
+            Err(FaultError::InvalidAddressSpace) => Err(MmError::InvalidAddressSpace),
+            Err(FaultError::OutOfMemory) => Err(MmError::OutOfMemory),
+            Err(FaultError::Frame(e)) => Err(MmError::from(e)),
+            Err(FaultError::Platform(e)) => Err(MmError::from(e)),
+        }
+    }
+
+    /// Break copy-on-write sharing on `[start_va, start_va + page_count * PAGE_SIZE)`
+    /// under `AddressSpaceActive` exclusive, atomically downgrade `AddressSpaceActive`
+    /// to **shared**, and perform the resident write immediately without giving a
+    /// concurrent `fork_cow` any race window.
+    #[allow(clippy::too_many_arguments)]
+    fn break_cow_and_write(
+        &self,
+        slot: &SpaceSlot,
+        as_handle: Handle<AddressSpace>,
+        start_va: u64,
+        page_count: u32,
+        cur_va: u64,
+        chunk: &[u8],
+        copied_so_far: usize,
+    ) -> Result<usize, MmError> {
+        let end_va = start_va + (page_count as u64) * self.layout.page_size;
+
+        // Acquire AddressSpaceMapping (read, Level 40) -> AddressSpaceActive (write, Level 100),
+        // then drop AddressSpaceMapping BEFORE calling Platform::map.
+        let mut active_w = {
+            let map_r = self
+                .mapping_lock
+                .read(&self.as_table, as_handle)
+                .ok_or(MmError::InvalidAddressSpace)?;
+            {
+                let idx = slot
+                    .vma_index
+                    .try_read()
+                    .expect("mapping_lock guarantees reader safety");
+                // Verify target byte range is still covered by writable VMA(s).
+                let mut probe = start_va;
+                while probe < end_va {
+                    let Some(vma) = idx.lookup(probe) else {
+                        return Err(MmError::Fault {
+                            addr: cur_va,
+                            copied: copied_so_far,
+                        });
+                    };
+                    if !vma.prot.write() {
+                        return Err(MmError::Fault {
+                            addr: cur_va,
+                            copied: copied_so_far,
+                        });
+                    }
+                    probe = vma.end;
+                }
+            }
+            let active_w = self
+                .active_lock
+                .write(&self.as_table, as_handle)
+                .ok_or(MmError::InvalidAddressSpace)?;
+            drop(map_r);
+            active_w
+        };
+
+        // Split ActiveRun boundaries and find all private sub-runs still shared.
+        let shared_subs: Vec<ActiveRun> = {
+            let mut active = slot
+                .active
+                .try_write()
+                .expect("active_lock guarantees exclusivity");
+            let range = active.split_boundaries(start_va, end_va);
+            active.runs()[range]
+                .iter()
+                .copied()
+                .filter(|r| r.flags.is_private() && self.pool.is_shared(r.slice))
+                .collect()
+        };
+
+        let mut old_slices_to_release: Vec<ExtentSlice> = Vec::with_capacity(shared_subs.len());
+        for sub in shared_subs {
+            let new_slice = match self.pool.duplicate_slice(sub.slice) {
+                Ok(s) => s,
+                Err(e) => {
+                    drop(active_w);
+                    self.release_slices(old_slices_to_release);
+                    return Err(MmError::from(e));
+                }
+            };
+            let new_installed = match sub.installed_prot {
+                None => None,
+                Some(Prot::NONE) => {
+                    // Unmap the stale PROT_NONE platform mapping that still points at the
+                    // old shared extent before releasing `old_slices_to_release`!
+                    if let Err(e) = self.platform.unmap(slot.platform_space, sub.guest_range()) {
+                        drop(active_w);
+                        let _ = self.pool.release_range(new_slice);
+                        self.release_slices(old_slices_to_release);
+                        return Err(MmError::from(e));
+                    }
+                    None
+                }
+                Some(_) => {
+                    let run = match self.pool.extent_run(new_slice) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            drop(active_w);
+                            let _ = self.pool.release_range(new_slice);
+                            self.release_slices(old_slices_to_release);
+                            return Err(MmError::from(e));
+                        }
+                    };
+                    if let Err(e) = self.platform.map_extent(
+                        slot.platform_space,
+                        sub.guest_range(),
+                        run,
+                        sub.vma_prot,
+                    ) {
+                        drop(active_w);
+                        let _ = self.pool.release_range(new_slice);
+                        self.release_slices(old_slices_to_release);
+                        return Err(MmError::from(e));
+                    }
+                    Some(sub.vma_prot)
+                }
+            };
+
+            let displaced = {
+                let mut active = slot
+                    .active
+                    .try_write()
+                    .expect("active_lock guarantees exclusivity");
+                active.replace_range(ActiveRun::new(
+                    sub.start_va,
+                    new_slice,
+                    sub.vma_prot,
+                    new_installed,
+                    sub.flags,
+                ))
+            };
+            for d in displaced {
+                old_slices_to_release.push(d.slice);
+            }
+        }
+
+        if !old_slices_to_release.is_empty() {
+            let (backed, installed) = {
+                let active = slot
+                    .active
+                    .try_read()
+                    .expect("active_lock guarantees exclusivity");
+                (active.backed_pages(), active.installed_pages())
+            };
+            self.bump_active_meta(&mut active_w, backed, installed);
+        }
+
+        // Atomically downgrade exclusive -> shared so fork_cow CANNOT sneak in before our write!
+        let active_r = active_w.downgrade();
+
+        let write_result = {
+            let active = slot
+                .active
+                .try_read()
+                .expect("active_lock guarantees reader safety");
+            let mut local_written = 0usize;
+            while local_written < chunk.len() {
+                let va = cur_va + (local_written as u64);
+                let rem = chunk.len() - local_written;
+                let Some(run) = active.find(va) else {
+                    break;
+                };
+                if !run.vma_prot.write() {
+                    drop(active);
+                    drop(active_r);
+                    self.release_slices(old_slices_to_release);
+                    return Err(MmError::Fault {
+                        addr: va,
+                        copied: copied_so_far + local_written,
+                    });
+                }
+                let n = rem.min((run.end_va() - va) as usize);
+                let extent_off = run.slice.byte_offset() + (va - run.start_va);
+                match self.pool.copy_to_guest(
+                    run.slice.extent,
+                    extent_off,
+                    &chunk[local_written..local_written + n],
+                ) {
+                    Ok(()) => local_written += n,
+                    Err(GuestAccessError::WouldFault) => break,
+                    Err(GuestAccessError::Misaligned) => {
+                        unreachable!("copy_to_guest is byte-granular")
+                    }
+                }
+            }
+            Ok(local_written)
+        };
+
+        drop(active_r);
+        self.release_slices(old_slices_to_release);
+        write_result
+    }
+
+    /// Unmap all `ActiveRun`s overlapping `[start, end)` while holding `active_w` exclusive
+    /// (with `AddressSpaceMapping` already released!), calling `Platform::unmap` on installed
+    /// runs, dropping `active_w`, and returning displaced `ExtentSlice`s for lock-free release.
+    fn unmap_active_range_locked(
+        &self,
+        mut active_w: RowWriteGuard<'_, AddressSpace>,
+        slot: &SpaceSlot,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<ExtentSlice>, MmError> {
+        let removed = {
+            let mut active = slot
+                .active
+                .try_write()
+                .expect("active_lock guarantees exclusivity");
+            let extracted = active.extract_range(start, end);
+            let backed = active.backed_pages();
+            let installed = active.installed_pages();
+            drop(active);
+            self.bump_active_meta(&mut active_w, backed, installed);
+            extracted
+        };
+
+        let mut slices = Vec::with_capacity(removed.len());
+        let mut first_err = None;
+        for run in removed {
+            if run.installed_prot.is_some()
+                && let Err(e) = self.platform.unmap(slot.platform_space, run.guest_range())
+                && first_err.is_none()
+            {
+                first_err = Some(MmError::from(e));
+            }
+            slices.push(run.slice);
+        }
+        drop(active_w);
+
+        if let Some(err) = first_err {
+            self.release_slices(slices);
+            return Err(err);
+        }
+        Ok(slices)
+    }
+
+    fn release_slices(&self, slices: Vec<ExtentSlice>) {
+        for slice in slices {
+            let _ = self.pool.release_range(slice);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Table<Mapping> <-> VmaIndex synchronized edit primitives (under map_w)
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_vma_locked(
+        &self,
+        thread: &RegisteredThread,
+        map_w: &mut RowWriteGuard<'_, AddressSpace>,
+        slot: &SpaceSlot,
+        start: u64,
+        end: u64,
+        prot: Prot,
+        kind: MappingKind,
+        flags: MappingFlags,
+    ) -> Result<Handle<Mapping>, MmError> {
+        let (pos, prev_handle, next_handle) = {
+            let idx = slot
+                .vma_index
+                .try_read()
+                .expect("mapping_lock guarantees exclusivity");
+            let pos = idx.insert_pos(start);
+            let prev = if pos > 0 {
+                idx.entries()[pos - 1].handle
+            } else {
+                Handle::INVALID
+            };
+            let next = idx.entries().get(pos).map_or(Handle::INVALID, |e| e.handle);
+            (pos, prev, next)
+        };
+
+        let row = MappingRow::new(start, end - start, prot, kind, flags);
+        let mut draft = self.mapping_table.alloc_draft(thread)?;
+        self.mapping_links.init(&mut draft, ListLinks::unlinked());
+        self.mapping_row.init(&mut draft, row);
+        let handle = draft.publish();
+
+        self.mapping_owner
+            .attach(map_w, &self.mapping_table, handle)
+            .expect("freshly allocated Mapping row cannot already have an owner");
+
+        // Splice into sorted intrusive doubly-linked list in O(1) using VmaIndex neighbors.
+        {
+            let links =
+                self.mapping_links
+                    .write(map_w, &self.mapping_owner, &self.mapping_table, handle);
+            links.prev = prev_handle;
+            links.next = next_handle;
+        }
+        let mut head = map_w.read(&self.mapping_meta).mappings;
+        if prev_handle.is_valid() {
+            self.mapping_links
+                .write(map_w, &self.mapping_owner, &self.mapping_table, prev_handle)
+                .next = handle;
+        } else {
+            head.head = handle;
+        }
+        if next_handle.is_valid() {
+            self.mapping_links
+                .write(map_w, &self.mapping_owner, &self.mapping_table, next_handle)
+                .prev = handle;
+        } else {
+            head.tail = handle;
+        }
+        head.len += 1;
+        map_w.write(&self.mapping_meta).mappings = head;
+
+        let mut idx = slot
+            .vma_index
+            .try_write()
+            .expect("mapping_lock guarantees exclusivity");
+        idx.insert_at(pos, VmaEntry::new(start, end, handle, prot, kind, flags));
+        Ok(handle)
+    }
+
+    /// Remove, trim, or split all VMAs overlapping `[start, end)` in both `Table<Mapping>`
+    /// and `VmaIndex`. Returns `Ok(true)` if any VMA was modified or removed.
+    fn unmap_vmas_locked(
+        &self,
+        thread: &RegisteredThread,
+        map_w: &mut RowWriteGuard<'_, AddressSpace>,
+        slot: &SpaceSlot,
+        start: u64,
+        end: u64,
+    ) -> Result<bool, MmError> {
+        let (ov_range, overlaps): (core::ops::Range<usize>, Vec<VmaEntry>) = {
+            let idx = slot
+                .vma_index
+                .try_read()
+                .expect("mapping_lock guarantees exclusivity");
+            if idx.overlaps_immutable(start, end) {
+                return Err(MmError::ImmutableMapping);
+            }
+            let r = idx.overlapping_range(start, end);
+            (r.clone(), idx.entries()[r].to_vec())
+        };
+
+        if overlaps.is_empty() {
+            return Ok(false);
+        }
+
+        // Special case: single VMA strictly encloses `[start, end)` -> split into left + right!
+        if overlaps.len() == 1 && overlaps[0].start < start && overlaps[0].end > end {
+            let orig = overlaps[0];
+            // Pre-allocate right half row before mutating left half so OOM is atomic.
+            let right_row = MappingRow::new(end, orig.end - end, orig.prot, orig.kind, orig.flags);
+            let mut right_draft = self.mapping_table.alloc_draft(thread)?;
+            self.mapping_links
+                .init(&mut right_draft, ListLinks::unlinked());
+            self.mapping_row.init(&mut right_draft, right_row);
+            let right_handle = right_draft.publish();
+            self.mapping_owner
+                .attach(map_w, &self.mapping_table, right_handle)
+                .expect("freshly allocated Mapping row cannot already have an owner");
+
+            // Shrink left half in Table<Mapping>.
+            let left_entry = VmaEntry::new(
+                orig.start,
+                start,
+                orig.handle,
+                orig.prot,
+                orig.kind,
+                orig.flags,
+            );
+            *self
+                .mapping_row
+                .write(map_w, &self.mapping_owner, &self.mapping_table, orig.handle) =
+                left_entry.to_row();
+
+            // Splice `right_handle` directly after `orig.handle` in intrusive list.
+            let orig_next = self
+                .mapping_links
+                .try_read_from_write(map_w, &self.mapping_owner, &self.mapping_table, orig.handle)
+                .expect("orig owned by this AddressSpace")
+                .next;
+            {
+                let rl = self.mapping_links.write(
+                    map_w,
+                    &self.mapping_owner,
+                    &self.mapping_table,
+                    right_handle,
+                );
+                rl.prev = orig.handle;
+                rl.next = orig_next;
+            }
+            self.mapping_links
+                .write(map_w, &self.mapping_owner, &self.mapping_table, orig.handle)
+                .next = right_handle;
+            let mut head = map_w.read(&self.mapping_meta).mappings;
+            if orig_next.is_valid() {
+                self.mapping_links
+                    .write(map_w, &self.mapping_owner, &self.mapping_table, orig_next)
+                    .prev = right_handle;
+            } else {
+                head.tail = right_handle;
+            }
+            head.len += 1;
+            map_w.write(&self.mapping_meta).mappings = head;
+
+            // Update VmaIndex.
+            let right_entry = VmaEntry::new(
+                end,
+                orig.end,
+                right_handle,
+                orig.prot,
+                orig.kind,
+                orig.flags,
+            );
+            let mut idx = slot
+                .vma_index
+                .try_write()
+                .expect("mapping_lock guarantees exclusivity");
+            idx.entries_mut()[ov_range.start] = left_entry;
+            idx.entries_mut().insert(ov_range.start + 1, right_entry);
+            return Ok(true);
+        }
+
+        // General case: 0..=1 left trim, 0..=N full removals, 0..=1 right trim.
+        let mut replacement: Vec<VmaEntry> = Vec::with_capacity(2);
+        let mut head = map_w.read(&self.mapping_meta).mappings;
+
+        for entry in overlaps {
+            if entry.start < start {
+                // Trim right tail of left boundary VMA: keep [entry.start, start).
+                let trimmed = VmaEntry::new(
+                    entry.start,
+                    start,
+                    entry.handle,
+                    entry.prot,
+                    entry.kind,
+                    entry.flags,
+                );
+                *self.mapping_row.write(
+                    map_w,
+                    &self.mapping_owner,
+                    &self.mapping_table,
+                    entry.handle,
+                ) = trimmed.to_row();
+                replacement.push(trimmed);
+            } else if entry.end > end {
+                // Trim left head of right boundary VMA: keep [end, entry.end).
+                let trimmed = VmaEntry::new(
+                    end,
+                    entry.end,
+                    entry.handle,
+                    entry.prot,
+                    entry.kind,
+                    entry.flags,
+                );
+                *self.mapping_row.write(
+                    map_w,
+                    &self.mapping_owner,
+                    &self.mapping_table,
+                    entry.handle,
+                ) = trimmed.to_row();
+                replacement.push(trimmed);
+            } else {
+                // Completely covered: unlink from intrusive list and free row.
+                head.remove_container(
+                    map_w,
+                    &self.mapping_owner,
+                    &self.mapping_table,
+                    &self.mapping_links,
+                    entry.handle,
+                );
+                self.mapping_table.free(thread, entry.handle);
+            }
+        }
+        map_w.write(&self.mapping_meta).mappings = head;
+
+        let mut idx = slot
+            .vma_index
+            .try_write()
+            .expect("mapping_lock guarantees exclusivity");
+        idx.entries_mut().splice(ov_range, replacement);
+        Ok(true)
+    }
+
+    /// Split boundary VMAs as needed and update `prot` to `new_prot` across `[start, end)`.
+    fn protect_vmas_locked(
+        &self,
+        thread: &RegisteredThread,
+        map_w: &mut RowWriteGuard<'_, AddressSpace>,
+        slot: &SpaceSlot,
+        start: u64,
+        end: u64,
+        new_prot: Prot,
+    ) -> Result<(), MmError> {
+        {
+            let idx = slot
+                .vma_index
+                .try_read()
+                .expect("mapping_lock guarantees exclusivity");
+            if idx.overlaps_immutable(start, end) {
+                return Err(MmError::ImmutableMapping);
+            }
+            if !idx.is_fully_covered(start, end) {
+                return Err(MmError::NotMapped);
+            }
+        }
+
+        // Split any VMA strictly straddling `start`, then any VMA strictly straddling `end`.
+        self.split_vma_at_boundary(thread, map_w, slot, start)?;
+        self.split_vma_at_boundary(thread, map_w, slot, end)?;
+
+        // Update prot on every VMA strictly within `[start, end)`.
+        let targets: Vec<VmaEntry> = {
+            let mut idx = slot
+                .vma_index
+                .try_write()
+                .expect("mapping_lock guarantees exclusivity");
+            let r = idx.overlapping_range(start, end);
+            let mut out = Vec::with_capacity(r.len());
+            for entry in &mut idx.entries_mut()[r] {
+                debug_assert!(entry.start >= start && entry.end <= end);
+                entry.prot = new_prot;
+                out.push(*entry);
+            }
+            out
+        };
+
+        for entry in targets {
+            *self.mapping_row.write(
+                map_w,
+                &self.mapping_owner,
+                &self.mapping_table,
+                entry.handle,
+            ) = entry.to_row();
+        }
+        Ok(())
+    }
+
+    /// If an existing VMA strictly contains `boundary` (`vma.start < boundary < vma.end`),
+    /// split it into `[vma.start, boundary)` and `[boundary, vma.end)`.
+    fn split_vma_at_boundary(
+        &self,
+        thread: &RegisteredThread,
+        map_w: &mut RowWriteGuard<'_, AddressSpace>,
+        slot: &SpaceSlot,
+        boundary: u64,
+    ) -> Result<(), MmError> {
+        let hit = {
+            let idx = slot
+                .vma_index
+                .try_read()
+                .expect("mapping_lock guarantees exclusivity");
+            let pos = idx.entries().partition_point(|e| e.end <= boundary);
+            idx.entries().get(pos).copied().and_then(|e| {
+                if e.start < boundary && e.end > boundary {
+                    Some((pos, e))
+                } else {
+                    None
+                }
+            })
+        };
+
+        let Some((pos, orig)) = hit else {
+            return Ok(());
+        };
+
+        let right_row = MappingRow::new(
+            boundary,
+            orig.end - boundary,
+            orig.prot,
+            orig.kind,
+            orig.flags,
+        );
+        let mut right_draft = self.mapping_table.alloc_draft(thread)?;
+        self.mapping_links
+            .init(&mut right_draft, ListLinks::unlinked());
+        self.mapping_row.init(&mut right_draft, right_row);
+        let right_handle = right_draft.publish();
+        self.mapping_owner
+            .attach(map_w, &self.mapping_table, right_handle)
+            .expect("freshly allocated Mapping row cannot already have an owner");
+
+        let left_entry = VmaEntry::new(
+            orig.start,
+            boundary,
+            orig.handle,
+            orig.prot,
+            orig.kind,
+            orig.flags,
+        );
+        *self
+            .mapping_row
+            .write(map_w, &self.mapping_owner, &self.mapping_table, orig.handle) =
+            left_entry.to_row();
+
+        let orig_next = self
+            .mapping_links
+            .try_read_from_write(map_w, &self.mapping_owner, &self.mapping_table, orig.handle)
+            .expect("orig owned by this AddressSpace")
+            .next;
+        {
+            let rl = self.mapping_links.write(
+                map_w,
+                &self.mapping_owner,
+                &self.mapping_table,
+                right_handle,
+            );
+            rl.prev = orig.handle;
+            rl.next = orig_next;
+        }
+        self.mapping_links
+            .write(map_w, &self.mapping_owner, &self.mapping_table, orig.handle)
+            .next = right_handle;
+        let mut head = map_w.read(&self.mapping_meta).mappings;
+        if orig_next.is_valid() {
+            self.mapping_links
+                .write(map_w, &self.mapping_owner, &self.mapping_table, orig_next)
+                .prev = right_handle;
+        } else {
+            head.tail = right_handle;
+        }
+        head.len += 1;
+        map_w.write(&self.mapping_meta).mappings = head;
+
+        let right_entry = VmaEntry::new(
+            boundary,
+            orig.end,
+            right_handle,
+            orig.prot,
+            orig.kind,
+            orig.flags,
+        );
+        let mut idx = slot
+            .vma_index
+            .try_write()
+            .expect("mapping_lock guarantees exclusivity");
+        idx.entries_mut()[pos] = left_entry;
+        idx.entries_mut().insert(pos + 1, right_entry);
+        Ok(())
+    }
+}
+
+impl<P: Platform> Drop for MmManager<P> {
+    fn drop(&mut self) {
+        let slots = match self.slots.get_mut() {
+            Ok(s) => core::mem::take(s),
+            Err(poisoned) => core::mem::take(poisoned.into_inner()),
+        };
+        for slot in slots.into_iter().flatten() {
+            let runs = match slot.active.write() {
+                Ok(mut active) => active.drain_all(),
+                Err(poisoned) => poisoned.into_inner().drain_all(),
+            };
+            for run in runs {
+                if run.installed_prot.is_some() {
+                    let _ = self.platform.unmap(slot.platform_space, run.guest_range());
+                }
+                let _ = self.pool.release_range(run.slice);
+            }
+            let _ = self.platform.destroy_address_space(slot.platform_space);
+        }
+        let _ = self.pool.release_range(self.trampoline_slice);
+    }
+}
+
+#[inline]
+const fn prot_satisfies_access(prot: Prot, access: Access) -> bool {
+    if access.0 == Access::READ.0 {
+        prot.read()
+    } else if access.0 == Access::WRITE.0 {
+        prot.write()
+    } else if access.0 == Access::EXEC.0 {
+        prot.exec()
+    } else {
+        false
+    }
+}

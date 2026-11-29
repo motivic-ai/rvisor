@@ -45,7 +45,11 @@ pub const USER32_CS: u64 = 0x23;
 ///
 /// Matches the canonical glibc/Linux x86-64 signal restorer sequence recognized
 /// by GDB and `libgcc` unwinders.
-pub const SIGRETURN_TRAMPOLINE: &[u8] = &[0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05];
+pub const SIGRETURN_TRAMPOLINE_BYTES: [u8; 9] =
+    [0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05];
+
+/// Slice view of [`SIGRETURN_TRAMPOLINE_BYTES`].
+pub const SIGRETURN_TRAMPOLINE: &[u8] = &SIGRETURN_TRAMPOLINE_BYTES;
 
 /// Returns `true` if `addr` is a canonical 47-bit x86-64 user virtual address
 /// (`addr < 0x0000_8000_0000_0000`).
@@ -556,6 +560,9 @@ impl UserRegs {
         self.rax = syscall::SYS_RESTART_SYSCALL;
     }
 }
+
+/// Default x86-64 FP/SIMD state layout (512-byte FXSAVE area), matching `arm64::DEFAULT_FP_LAYOUT`.
+pub const DEFAULT_FP_LAYOUT: FpStateLayout = FXSAVE_FP_LAYOUT;
 
 /// Zero-sized marker type implementing [`Arch`] for Linux x86-64 (`amd64`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
