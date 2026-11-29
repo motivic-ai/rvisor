@@ -361,6 +361,7 @@ impl Env {
             "clone" => (a64::SYS_CLONE, x64::SYS_CLONE),
             "clone3" => (a64::SYS_CLONE3, x64::SYS_CLONE3),
             "execve" => (a64::SYS_EXECVE, x64::SYS_EXECVE),
+            "execveat" => (281, 322),
             "wait4" => (a64::SYS_WAIT4, x64::SYS_WAIT4),
             "waitid" => (95, x64::SYS_WAITID),
             "getpid" => (a64::SYS_GETPID, 39),
@@ -487,6 +488,102 @@ impl Env {
             bytes.len()
         );
         self.vfs.close(&self.thread, files, fd).unwrap();
+    }
+
+    fn put_mode(&self, t: &NewTask, path: &[u8], bytes: &[u8], mode: u32) {
+        self.put_file(t, path, bytes);
+        self.vfs
+            .chmod(&self.thread, t.fs_ctx.unwrap(), path, mode)
+            .unwrap();
+    }
+
+    fn open(&self, t: &NewTask, path: &[u8], flags: OpenFlags) -> u64 {
+        let files = t.files.as_ref().unwrap();
+        let fd = self
+            .vfs
+            .open(&self.thread, t.fs_ctx.unwrap(), files, path, flags, 0)
+            .unwrap();
+        u64::from(fd)
+    }
+
+    fn c_string(&self, as_handle: Handle<AddressSpace>, addr: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            self.mm
+                .copy_in(as_handle, addr + out.len() as u64, &mut b)
+                .unwrap();
+            if b[0] == 0 {
+                return out;
+            }
+            out.push(b[0]);
+        }
+    }
+
+    /// `execveat(dirfd, path, argv, [], flags)` with the strings in a fresh page of `t`.
+    fn execveat(
+        &mut self,
+        t: &mut NewTask,
+        dirfd: u64,
+        path: &[u8],
+        argv: &[&[u8]],
+        flags: u64,
+    ) -> SyscallOutcome {
+        let page = self.mmap(t.address_space, PAGE, MAP_PRIVATE);
+        let mut at = page + 0x100;
+        let mut put = |env: &Self, s: &[u8]| {
+            let addr = at;
+            env.write(t.address_space, addr, &[s, b"\0"].concat());
+            at += s.len() as u64 + 1;
+            addr
+        };
+        let path = put(self, path);
+        let ptrs: Vec<u64> = argv.iter().map(|a| put(self, a)).collect();
+        for (i, p) in ptrs.iter().chain([&0]).enumerate() {
+            self.write(t.address_space, page + 8 * i as u64, &p.to_le_bytes());
+        }
+        let envp = page + 8 * ptrs.len() as u64;
+        self.sys(t, "execveat", [dirfd, path, page, envp, flags, 0])
+    }
+
+    /// `argv` and `AT_EXECFN` on the initial stack of the image `t` just exec'ed.
+    fn exec_image(&self, t: &NewTask) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let a = t.address_space;
+        let sp = self.tasks.general_regs(&t.owner).sp;
+        let argv = (0..self.word(a, sp))
+            .map(|i| self.c_string(a, self.word(a, sp + 8 + 8 * i)))
+            .collect();
+        let execfn = self.aux(t, 31).expect("AT_EXECFN missing");
+        (argv, self.c_string(a, execfn))
+    }
+
+    fn word(&self, a: Handle<AddressSpace>, addr: u64) -> u64 {
+        let mut b = [0u8; 8];
+        self.mm.copy_in(a, addr, &mut b).unwrap();
+        u64::from_le_bytes(b)
+    }
+
+    /// Value of auxv entry `key` on the initial stack of the image `t` just exec'ed.
+    fn aux(&self, t: &NewTask, key: u64) -> Option<u64> {
+        let a = t.address_space;
+        let sp = self.tasks.general_regs(&t.owner).sp;
+        let mut at = sp + 8 * (self.word(a, sp) + 2);
+        while self.word(a, at) != 0 {
+            at += 8;
+        }
+        at += 8;
+        loop {
+            match self.word(a, at) {
+                0 => return None,
+                k if k == key => return Some(self.word(a, at + 8)),
+                _ => at += 16,
+            }
+        }
+    }
+
+    fn comm(&self, t: &NewTask) -> Vec<u8> {
+        let comm = self.tasks.comm(t.owner.handle());
+        comm.split(|&b| b == 0).next().unwrap().to_vec()
     }
 
     fn teardown(mut self, init: NewTask) {
@@ -864,7 +961,7 @@ fn execve_replaces_image_resets_handlers_and_closes_cloexec() {
         let (mut env, mut init) = Env::new(arch);
         let elf = proc_model_fixture(arch);
         env.put_file(&init, b"/proc-model", &elf);
-        env.put_file(&init, b"/not-elf", b"#!/bin/sh\n");
+        env.put_file(&init, b"/not-elf", b"not an executable\n");
 
         let files = Arc::clone(init.files.as_ref().unwrap());
         let open = |flags: OpenFlags| {
@@ -979,6 +1076,440 @@ fn execve_replaces_image_resets_handlers_and_closes_cloexec() {
         assert!(files.get_fd_flags(keep_fd).is_ok());
         assert_eq!(files.get_fd_flags(cloexec_fd), Err(Errno::EBADF));
         drop(files);
+        env.teardown(init);
+    }
+}
+
+const AT_FDCWD: u64 = -100i64 as u64;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_EMPTY_PATH: u64 = 0x1000;
+
+fn strs(v: &[&[u8]]) -> Vec<Vec<u8>> {
+    v.iter().map(|s| s.to_vec()).collect()
+}
+
+/// gVisor `ExecveatTest.*`, Linux `do_execveat_common` / `do_open_execat`.
+#[test]
+fn execveat_resolves_dirfd_empty_path_and_nofollow() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let elf = proc_model_fixture(arch);
+        let (thread, fs) = (&env.thread, init.fs_ctx.unwrap());
+        env.vfs.mkdir(thread, fs, b"/bin", 0o755).unwrap();
+        env.vfs.mkdir(thread, fs, b"/real", 0o755).unwrap();
+        env.put_file(&init, b"/bin/prog", &elf);
+        env.put_file(&init, b"/real/prog", &elf);
+        env.put_mode(&init, b"/bin/data", &elf, 0o644);
+        env.vfs
+            .symlink(thread, fs, b"/bin/prog", b"/bin/link")
+            .unwrap();
+        env.vfs.symlink(thread, fs, b"/real", b"/dirlink").unwrap();
+        env.vfs
+            .mknod(thread, fs, b"/bin/fifo", 0o1_0755, 0)
+            .unwrap();
+
+        let dir = env.open(&init, b"/bin", OpenFlags::DIRECTORY);
+        let file = env.open(&init, b"/bin/prog", OpenFlags::RDONLY);
+        let opath = env.open(&init, b"/bin/prog", OpenFlags::PATH);
+        let via_link = env.open(&init, b"/bin/link", OpenFlags::RDONLY);
+        let cloexec = env.open(&init, b"/bin/prog", OpenFlags::CLOEXEC);
+        let fifo = env.open(
+            &init,
+            b"/bin/fifo",
+            OpenFlags(OpenFlags::RDWR.0 | OpenFlags::NONBLOCK.0),
+        );
+        let files = Arc::clone(init.files.as_ref().unwrap());
+        env.vfs
+            .write(&env.thread, &files, fifo as u32, b"queued")
+            .unwrap();
+        let old_as = init.address_space;
+
+        for (dirfd, path, flags, want) in [
+            (u64::MAX, &b""[..], 0xffff, Errno::EINVAL),
+            (opath, b"", 0, Errno::ENOENT),
+            (AT_FDCWD, b"", 0, Errno::ENOENT),
+            (AT_FDCWD, b"", AT_EMPTY_PATH, Errno::EACCES),
+            (dir, b"", AT_EMPTY_PATH, Errno::EACCES),
+            (u64::MAX, b"", AT_EMPTY_PATH, Errno::EBADF),
+            (99, b"prog", 0, Errno::EBADF),
+            (file, b"prog", 0, Errno::ENOTDIR),
+            (dir, b"missing", 0, Errno::ENOENT),
+            (dir, b"link", AT_SYMLINK_NOFOLLOW, Errno::ELOOP),
+            (AT_FDCWD, b"/bin/link", AT_SYMLINK_NOFOLLOW, Errno::ELOOP),
+            (dir, b"data", 0, Errno::EACCES),
+            (AT_FDCWD, b"/bin", 0, Errno::EACCES),
+            (AT_FDCWD, b"/bin/fifo", 0, Errno::EACCES),
+            (AT_FDCWD, b"/bin/prog/", 0, Errno::ENOTDIR),
+        ] {
+            assert_eq!(
+                env.execveat(&mut init, dirfd, path, &[b"a0"], flags),
+                SyscallOutcome::Error(want),
+                "{arch:?} dirfd={} path={:?} flags={flags:#x}",
+                dirfd as i64,
+                String::from_utf8_lossy(path)
+            );
+            assert_eq!(init.address_space, old_as, "a failed exec keeps the image");
+        }
+
+        let fd_path = |fd: u64, rest: &str| format!("/dev/fd/{fd}{rest}").into_bytes();
+        for (dirfd, path, flags, execfn, comm) in [
+            (
+                cloexec,
+                &b""[..],
+                AT_EMPTY_PATH,
+                fd_path(cloexec, ""),
+                &b"prog"[..],
+            ),
+            (AT_FDCWD, b"/bin/prog", 0, b"/bin/prog".to_vec(), b"prog"),
+            (dir, b"prog", 0, fd_path(dir, "/prog"), b"prog"),
+            (dir, b"prog", AT_EMPTY_PATH, fd_path(dir, "/prog"), b"prog"),
+            (
+                u64::MAX,
+                b"/bin/prog",
+                AT_EMPTY_PATH,
+                b"/bin/prog".to_vec(),
+                b"prog",
+            ),
+            (opath, b"", AT_EMPTY_PATH, fd_path(opath, ""), b"prog"),
+            (
+                via_link,
+                b"",
+                AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW,
+                fd_path(via_link, ""),
+                b"prog",
+            ),
+            (dir, b"link", 0, fd_path(dir, "/link"), b"link"),
+            (
+                AT_FDCWD,
+                b"/dirlink/prog",
+                AT_SYMLINK_NOFOLLOW,
+                b"/dirlink/prog".to_vec(),
+                b"prog",
+            ),
+        ] {
+            let before = init.address_space;
+            assert_eq!(
+                env.execveat(&mut init, dirfd, path, &[b"a0", b"a1"], flags),
+                SyscallOutcome::NoWriteReturn,
+                "{arch:?} dirfd={} path={:?} flags={flags:#x}",
+                dirfd as i64,
+                String::from_utf8_lossy(path)
+            );
+            assert_eq!(env.mm.refcount(before), None, "old image released");
+            let (argv, got_execfn) = env.exec_image(&init);
+            assert_eq!(argv, strs(&[b"a0", b"a1"]));
+            assert_eq!(got_execfn, execfn);
+            assert_eq!(env.comm(&init), comm);
+        }
+        let mut queued = [0u8; 8];
+        let n = env
+            .vfs
+            .read(&env.thread, &files, fifo as u32, &mut queued)
+            .unwrap();
+        assert_eq!(&queued[..n], b"queued", "exec of a FIFO never opens it");
+        assert_eq!(files.get_fd_flags(cloexec as u32), Err(Errno::EBADF));
+        assert!(files.get_fd_flags(opath as u32).is_ok());
+        drop(files);
+        env.teardown(init);
+    }
+}
+
+/// `(dirfd, path, flags, argv, argv the interpreter gets, comm)`.
+type ScriptCase<'a> = (u64, &'a [u8], u64, &'a [&'a [u8]], Vec<&'a [u8]>, &'a [u8]);
+
+/// gVisor `ExecTest.InterpreterScript*`, Linux `fs/binfmt_script.c`.
+#[test]
+fn interpreter_scripts_rewrite_argv_like_binfmt_script() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let elf = proc_model_fixture(arch);
+        let (thread, fs) = (&env.thread, init.fs_ctx.unwrap());
+        env.vfs.mkdir(thread, fs, b"/bin", 0o755).unwrap();
+        env.put_file(&init, b"/bin/prog", &elf);
+        env.vfs
+            .symlink(thread, fs, b"/bin/prog", b"/interp")
+            .unwrap();
+        for (path, text) in [
+            (&b"/plain"[..], &b"#!/interp"[..]),
+            (b"/arg", b"#!/interp foo bar\n"),
+            (b"/blanks", b"#! \t/interp  \t\necho\n"),
+            (b"/two-blanks", b"#!/interp  foo"),
+            (b"/nul", b"#!/interp foo\0bar"),
+            (b"/trailing-blank", b"#!/interp "),
+            (b"/s1", b"#!/arg a1\n"),
+            (b"/s2", b"#!/s1 a2\n"),
+            (b"/s3", b"#!/s2\n"),
+            (b"/s4", b"#!/s3\n"),
+            (b"/s5", b"#!/s4\n"),
+            (b"/no-path", b"#!\n\n"),
+            (b"/only-blanks", b"#!   \n"),
+            (b"/empty", b""),
+            (b"/text", b"echo hi\n"),
+            (b"/missing-interp", b"#!/nowhere/sh\n"),
+            (b"/dir-interp", b"#!/bin\n"),
+            (b"/noexec-interp", b"#!/data\n"),
+            (b"/bang", b"#!"),
+        ] {
+            env.put_file(&init, path, text);
+        }
+        env.put_mode(&init, b"/data", &elf, 0o644);
+        env.put_mode(&init, b"/noexec-script", b"#!/interp\n", 0o644);
+        let long = [&b"#!/"[..], &[b'p'; 300], b"\n"].concat();
+        env.put_file(&init, b"/long-path", &long);
+        let long = [&b"#!/interp "[..], &[b'A'; 300], b"\n"].concat();
+        env.put_file(&init, b"/long-arg", &long);
+        let files = Arc::clone(init.files.as_ref().unwrap());
+        let old_as = init.address_space;
+
+        for (path, want) in [
+            (&b"/no-path"[..], Errno::ENOEXEC),
+            (b"/only-blanks", Errno::ENOEXEC),
+            (b"/empty", Errno::ENOEXEC),
+            (b"/text", Errno::ENOEXEC),
+            (b"/long-path", Errno::ENOEXEC),
+            (b"/missing-interp", Errno::ENOENT),
+            (b"/dir-interp", Errno::EACCES),
+            (b"/noexec-interp", Errno::EACCES),
+            (b"/noexec-script", Errno::EACCES),
+            (b"/bang", Errno::EACCES),
+            (b"/s5", Errno::ELOOP),
+        ] {
+            assert_eq!(
+                env.execveat(&mut init, AT_FDCWD, path, &[b"a0"], 0),
+                SyscallOutcome::Error(want),
+                "{arch:?} {}",
+                String::from_utf8_lossy(path)
+            );
+            assert_eq!(init.address_space, old_as, "a failed exec keeps the image");
+        }
+
+        // A script reached through a close-on-exec descriptor could not be opened
+        // by its interpreter (`/dev/fd/N` is gone by then): ENOENT.
+        let root = env.open(&init, b"/", OpenFlags::DIRECTORY);
+        let root_cloexec = env.open(
+            &init,
+            b"/",
+            OpenFlags(OpenFlags::DIRECTORY.0 | OpenFlags::CLOEXEC.0),
+        );
+        let script = env.open(&init, b"/arg", OpenFlags::RDONLY);
+        let script_cloexec = env.open(&init, b"/arg", OpenFlags::CLOEXEC);
+        for (dirfd, path, flags) in [
+            (script_cloexec, &b""[..], AT_EMPTY_PATH),
+            (root_cloexec, b"arg", 0),
+        ] {
+            assert_eq!(
+                env.execveat(&mut init, dirfd, path, &[b"a0"], flags),
+                SyscallOutcome::Error(Errno::ENOENT)
+            );
+        }
+
+        let fd_path = |fd: u64, rest: &str| format!("/dev/fd/{fd}{rest}").into_bytes();
+        let script_fd = fd_path(script, "");
+        let root_arg = fd_path(root, "/arg");
+        let long_arg = [b'A'; 245];
+        let cases: Vec<ScriptCase<'_>> = vec![
+            (
+                AT_FDCWD,
+                b"/plain",
+                0,
+                &[b"REPLACED"],
+                vec![b"/interp", b"/plain"],
+                b"plain",
+            ),
+            (
+                AT_FDCWD,
+                b"/plain",
+                0,
+                &[],
+                vec![b"/interp", b"/plain"],
+                b"plain",
+            ),
+            (
+                AT_FDCWD,
+                b"plain",
+                0,
+                &[b"a0", b"x"],
+                vec![b"/interp", b"plain", b"x"],
+                b"plain",
+            ),
+            (
+                AT_FDCWD,
+                b"/arg",
+                0,
+                &[b"a0", b"x", b"y"],
+                vec![b"/interp", b"foo bar", b"/arg", b"x", b"y"],
+                b"arg",
+            ),
+            (
+                AT_FDCWD,
+                b"/blanks",
+                0,
+                &[b"a0"],
+                vec![b"/interp", b"/blanks"],
+                b"blanks",
+            ),
+            (
+                AT_FDCWD,
+                b"/two-blanks",
+                0,
+                &[b"a0"],
+                vec![b"/interp", b"foo", b"/two-blanks"],
+                b"two-blanks",
+            ),
+            (
+                AT_FDCWD,
+                b"/nul",
+                0,
+                &[b"a0"],
+                vec![b"/interp", b"foo", b"/nul"],
+                b"nul",
+            ),
+            (
+                AT_FDCWD,
+                b"/trailing-blank",
+                0,
+                &[b"a0"],
+                vec![b"/interp", b"", b"/trailing-blank"],
+                b"trailing-blank",
+            ),
+            (
+                AT_FDCWD,
+                b"/long-arg",
+                0,
+                &[b"a0"],
+                vec![b"/interp", &long_arg, b"/long-arg"],
+                b"long-arg",
+            ),
+            (
+                AT_FDCWD,
+                b"/s2",
+                0,
+                &[b"a0", b"x"],
+                vec![
+                    b"/interp", b"foo bar", b"/arg", b"a1", b"/s1", b"a2", b"/s2", b"x",
+                ],
+                b"s2",
+            ),
+            (
+                AT_FDCWD,
+                b"/s4",
+                0,
+                &[b"a0"],
+                vec![
+                    b"/interp", b"foo bar", b"/arg", b"a1", b"/s1", b"a2", b"/s2", b"/s3", b"/s4",
+                ],
+                b"s4",
+            ),
+            (
+                script,
+                b"",
+                AT_EMPTY_PATH,
+                &[b"a0", b"x"],
+                vec![b"/interp", b"foo bar", &script_fd, b"x"],
+                b"arg",
+            ),
+            (
+                root,
+                b"arg",
+                0,
+                &[b"a0"],
+                vec![b"/interp", b"foo bar", &root_arg],
+                b"arg",
+            ),
+        ];
+        for (dirfd, path, flags, argv, want_argv, comm) in cases {
+            let before = init.address_space;
+            let name = String::from_utf8_lossy(path).into_owned();
+            assert_eq!(
+                env.execveat(&mut init, dirfd, path, argv, flags),
+                SyscallOutcome::NoWriteReturn,
+                "{arch:?} {name}"
+            );
+            assert_eq!(env.mm.refcount(before), None, "old image released");
+            let (got_argv, execfn) = env.exec_image(&init);
+            assert_eq!(got_argv, strs(&want_argv), "{arch:?} {name}");
+            assert_eq!(
+                execfn,
+                want_argv[want_argv.len() - argv.len().max(1)],
+                "AT_EXECFN is the script as it was named to execve"
+            );
+            assert_eq!(env.comm(&init), comm, "comm is the script's name");
+            assert_eq!(
+                env.tasks.general_regs(&init.owner).pc,
+                elf_entry(&elf),
+                "the interpreter's image runs"
+            );
+        }
+        assert_eq!(files.get_fd_flags(script_cloexec as u32), Err(Errno::EBADF));
+        drop(files);
+        env.teardown(init);
+    }
+}
+
+const DYN_VADDR: u64 = 0x2000_0000;
+
+/// One page of `ET_EXEC` at [`DYN_VADDR`] whose `PT_INTERP` names `interp`.
+fn dynamic_exe(arch: ArchKind, interp: &[u8]) -> Vec<u8> {
+    let mut img = vec![0u8; PAGE as usize];
+    let put = |img: &mut Vec<u8>, at: usize, v: &[u8]| img[at..at + v.len()].copy_from_slice(v);
+    let machine: u16 = if arch == ArchKind::Arm64 { 183 } else { 62 };
+    put(&mut img, 0, b"\x7fELF\x02\x01\x01");
+    put(&mut img, 16, &2u16.to_le_bytes());
+    put(&mut img, 18, &machine.to_le_bytes());
+    put(&mut img, 20, &1u32.to_le_bytes());
+    put(&mut img, 24, &(DYN_VADDR + 0x200).to_le_bytes());
+    put(&mut img, 32, &64u64.to_le_bytes());
+    for (at, v) in [(52, 64u16), (54, 56), (56, 2)] {
+        put(&mut img, at, &v.to_le_bytes());
+    }
+    let interp_len = interp.len() as u64 + 1;
+    for (i, (p_type, flags, off, size, align)) in [
+        (3u32, 4u32, 0x100u64, interp_len, 1u64),
+        (1, 5, 0, PAGE, PAGE),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ph = 64 + 56 * i;
+        put(&mut img, ph, &p_type.to_le_bytes());
+        put(&mut img, ph + 4, &flags.to_le_bytes());
+        for (at, v) in [(8, off), (16, DYN_VADDR + off), (24, DYN_VADDR + off)] {
+            put(&mut img, ph + at, &v.to_le_bytes());
+        }
+        for (at, v) in [(32, size), (40, size), (48, align)] {
+            put(&mut img, ph + at, &v.to_le_bytes());
+        }
+    }
+    put(&mut img, 0x100, interp);
+    img
+}
+
+/// gVisor `exec_binary.cc` `InterpreterScriptTest.*` with an `ELFInterpreter`: a
+/// script's interpreter may itself be dynamically linked; both images load.
+#[test]
+fn script_interpreter_may_be_dynamically_linked() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let ld = proc_model_fixture(arch);
+        env.put_file(&init, b"/ld.so", &ld);
+        env.put_file(&init, b"/dyn", &dynamic_exe(arch, b"/ld.so"));
+        env.put_file(&init, b"/script", b"#!/dyn -x\n");
+        let before = init.address_space;
+        assert_eq!(
+            env.execveat(&mut init, AT_FDCWD, b"/script", &[b"a0", b"y"], 0),
+            SyscallOutcome::NoWriteReturn,
+            "{arch:?}"
+        );
+        assert_eq!(env.mm.refcount(before), None, "old image released");
+        let (argv, execfn) = env.exec_image(&init);
+        assert_eq!(argv, strs(&[b"/dyn", b"-x", b"/script", b"y"]));
+        assert_eq!(execfn, b"/script");
+        assert_eq!(env.aux(&init, 9), Some(DYN_VADDR + 0x200), "AT_ENTRY");
+        assert_eq!(
+            env.tasks.general_regs(&init.owner).pc,
+            elf_entry(&ld),
+            "the dynamic interpreter's own interpreter runs first"
+        );
         env.teardown(init);
     }
 }
@@ -1230,6 +1761,11 @@ fn check_modes<P: Platform + 'static>(make: impl Fn() -> Arc<P>, spinning_siblin
             "target hello K=V\n",
         ),
         ("exec-race", TaskExit::GroupExited(42), "target hello K=V\n"),
+        (
+            "exec-script",
+            TaskExit::GroupExited(0),
+            "target /dev/fd/0/script K=V\nexec-script ok\n",
+        ),
     ] {
         if mode == "exit-group" && !spinning_siblings {
             continue;

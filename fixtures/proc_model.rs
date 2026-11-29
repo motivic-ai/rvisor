@@ -9,6 +9,7 @@
 //! - `exec`: fork, child execs `/bin/proc-model exec-target hello`, parent expects 42.
 //! - `exec-threaded`: a thread blocks in `futex` while the main thread execs `exec-target`.
 //! - `exec-race`: two threads call `execve` at once; exactly one image runs.
+//! - `exec-script`: fork, child `execveat`s a `#!` script relative to a directory descriptor; its interpreter is `exec-target`.
 //! - `exec-target`: prints `target <argv[2]> <envp[0]>` and exits 42.
 //! - `rwx-fork` (x86-64): an RWX private page holding a libc-shaped `getpid` site is
 //!   shared by `fork`, unshared when the child exits, made hot, then `uname` writes into
@@ -29,6 +30,8 @@ unsafe extern "C" {
     fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char)
     -> c_int;
     fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
+    fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+    fn close(fd: c_int) -> c_int;
     fn getpid() -> c_int;
     fn getppid() -> c_int;
     fn pthread_create(
@@ -59,6 +62,17 @@ unsafe extern "C" {
 const SYS_FUTEX: i64 = 202;
 #[cfg(target_arch = "aarch64")]
 const SYS_FUTEX: i64 = 98;
+
+#[cfg(target_arch = "x86_64")]
+const SYS_EXECVEAT: i64 = 322;
+#[cfg(target_arch = "aarch64")]
+const SYS_EXECVEAT: i64 = 281;
+const O_WRONLY_CREAT: c_int = 0o101;
+const O_DIRECTORY: c_int = if cfg!(target_arch = "aarch64") {
+    0o40000
+} else {
+    0o200000
+};
 
 static VALUE: AtomicU32 = AtomicU32::new(1);
 static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -247,24 +261,24 @@ fn call_hot(site: extern "C" fn() -> c_int) -> bool {
 #[cfg(target_arch = "x86_64")]
 fn mode_rwx_fork() -> c_int {
     let Some((page, site)) = getpid_site_page(7) else {
-        return 90;
+        return 100;
     };
     let pid = unsafe { fork() };
     if pid == 0 {
         unsafe { _exit(0) };
     }
     if pid < 0 || wait_code(pid) != 0 {
-        return 91;
+        return 101;
     }
     if !call_hot(site) {
-        return 92;
+        return 102;
     }
     let buf = unsafe { page.add(2048) };
     if unsafe { uname(buf.cast()) } != 0 {
-        return 93;
+        return 103;
     }
     if unsafe { std::slice::from_raw_parts(buf, 6) } != b"Linux\0" {
-        return 94;
+        return 104;
     }
     say(b"rwx-fork ok\n");
     0
@@ -273,13 +287,47 @@ fn mode_rwx_fork() -> c_int {
 #[cfg(target_arch = "x86_64")]
 fn mode_exec_hot() -> c_int {
     let Some((_, site)) = getpid_site_page(5) else {
-        return 95;
+        return 105;
     };
     if !call_hot(site) {
-        return 96;
+        return 106;
     }
     exec_target();
-    97
+    107
+}
+
+fn mode_exec_script() -> c_int {
+    let line = b"#!/bin/proc-model exec-target\n";
+    let fd = unsafe { open(c"/bin/script".as_ptr(), O_WRONLY_CREAT, 0o755) };
+    if fd < 0 || unsafe { write(fd, line.as_ptr().cast(), line.len()) } != line.len() as isize {
+        return 90;
+    }
+    unsafe { close(fd) };
+    let dir = unsafe { open(c"/bin".as_ptr(), O_DIRECTORY) };
+    if dir != fd {
+        return 91;
+    }
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let argv = [c"replaced".as_ptr(), c"ignored".as_ptr(), std::ptr::null()];
+        let envp = [c"K=V".as_ptr(), std::ptr::null()];
+        unsafe {
+            syscall(
+                SYS_EXECVEAT,
+                dir,
+                c"script".as_ptr(),
+                argv.as_ptr(),
+                envp.as_ptr(),
+                0,
+            )
+        };
+        unsafe { _exit(92) };
+    }
+    if pid < 0 || wait_code(pid) != 42 {
+        return 93;
+    }
+    say(b"exec-script ok\n");
+    0
 }
 
 fn mode_exec_target(argv: &[&[u8]], envp: *const *const c_char) -> c_int {
@@ -310,6 +358,7 @@ pub extern "C" fn main(
         Some(b"exec") => mode_exec(),
         Some(b"exec-threaded") => mode_exec_threaded(),
         Some(b"exec-race") => mode_exec_race(),
+        Some(b"exec-script") => mode_exec_script(),
         Some(b"exec-target") => mode_exec_target(&args, envp),
         #[cfg(target_arch = "x86_64")]
         Some(b"rwx-fork") => mode_rwx_fork(),
