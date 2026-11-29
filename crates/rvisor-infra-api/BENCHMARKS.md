@@ -267,7 +267,7 @@ Topology: loopback TCP HTTP/1.1 keep-alive + RVRP binary ApiServer + remote LogS
 ## Arm 6: accept loop, 5 ms poll vs blocking accept (fresh connection per create)
 
 **Command:** `cargo bench -p rvisor-infra-api --bench api_perf -- arm6` (one `POST /v1/sandboxes` per fresh TCP connection, 1 shard, buffered WAL, c=1, n=2,000 after 200 warm-up).
-**Build:** `bench` profile, `rustc 1.100.0 (0ef1bc386 2026-11-09)`. "poll" is the same bench binary built with `src/lib.rs` from `origin/main` at `2a9273a` (non-blocking listener, 5 ms sleep on `WouldBlock`); "blocking" is commit `9449b86` (blocking `accept`, shutdown wakes it with one loopback connect). Both binaries built back to back and run alternately in one session.
+**Build:** `bench` profile, `rustc 1.100.0 (0ef1bc386 2026-11-09)`. "poll" is the same bench binary built with `src/lib.rs` from `origin/main` at `2a9273a` (non-blocking listener, 5 ms sleep on `WouldBlock`); "blocking" is commit `9449b86` (blocking `accept`, shutdown wakes it with one loopback connect). Both binaries built back to back and run alternately in one session. To rebuild "poll": `git checkout 2a9273a -- crates/rvisor-infra-api/src/lib.rs` on this branch, then the same command.
 **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, load average 43–54 during the runs (other swaths' builds), which widens the tails.
 
 | trial | poll p50 | poll p99 | blocking p50 | blocking p99 |
@@ -292,4 +292,4 @@ trial 4 blocking: fresh-conn c=1 n=2000: p50 761.3 us, p95 5095.3 us, p99 12191.
 
 (The first attempt at trial 3 was cut short by the host disk filling; trials 3 and 4 above were rerun after space was freed.)
 
-**Decision:** blocking accept. The poll put a 0–5 ms wait in front of every new connection; with the client arriving right after the loop went to sleep it costs the full 5 ms (p50 5.1 ms vs 0.70–0.76 ms blocking, spread far smaller than the gap). Keep-alive arms 1 and 5 are unaffected by this change. **Reopen if:** the API moves to an event loop that multiplexes the listener with other sources.
+**Decision:** blocking accept. The poll put a 0–5 ms wait in front of every new connection; this client reconnects in lockstep with the loop, so it lands just after the loop went to sleep and pays nearly the full 5 ms; clients arriving independently would pay about 2.5 ms on average. Only the p50 is settled (p99 and mean spreads are wide on this shared host) (p50 5.1 ms vs 0.70–0.76 ms blocking, spread far smaller than the gap). Keep-alive arms 1 and 5 are unaffected by this change. **Reopen if:** the API moves to an event loop that multiplexes the listener with other sources.

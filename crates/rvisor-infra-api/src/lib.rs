@@ -602,14 +602,18 @@ impl ApiServer {
 
 /// Unblock the accept loop by connecting to it once; false if the connect failed.
 fn wake_accept(addr: SocketAddr) -> bool {
-    let mut target = addr;
-    if target.ip().is_unspecified() {
-        target.set_ip(match addr {
-            SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
-            SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
-        });
-    }
-    TcpStream::connect_timeout(&target, ACCEPT_WAKE_TIMEOUT).is_ok()
+    let port = addr.port();
+    let targets: Vec<SocketAddr> = match addr {
+        SocketAddr::V4(a) if a.ip().is_unspecified() => vec![(Ipv4Addr::LOCALHOST, port).into()],
+        SocketAddr::V6(a) if a.ip().is_unspecified() => vec![
+            (Ipv6Addr::LOCALHOST, port).into(),
+            (Ipv4Addr::LOCALHOST, port).into(),
+        ],
+        _ => vec![addr],
+    };
+    targets
+        .iter()
+        .any(|t| TcpStream::connect_timeout(t, ACCEPT_WAKE_TIMEOUT).is_ok())
 }
 
 impl Drop for ApiServer {
@@ -623,6 +627,24 @@ mod tests {
     use super::*;
     use rvisor_infra_log::{ShardLog, SharedShardLog};
     use rvisor_protocol::LeaderTerm;
+
+    #[test]
+    fn shutdown_wakes_blocking_accept_on_unspecified_bind() {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let mut srv = ApiServer::start(ApiConfig::new(
+            "0.0.0.0:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log),
+        ))
+        .expect("start api");
+        let port = srv.local_addr().port();
+        let started = Instant::now();
+        srv.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(2), "shutdown hung");
+        assert!(
+            TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "listener still open"
+        );
+    }
 
     #[test]
     fn start_rejects_rpc_tls_pem_without_rpc_listen_addr() {
