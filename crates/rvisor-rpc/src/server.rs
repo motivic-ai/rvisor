@@ -311,10 +311,10 @@ pub trait RpcHandler: Send + Sync + 'static {
     /// replies, with no hop to another thread. Per-connection state can live in a
     /// `thread_local!`: every inline call and this hook run on the connection's own thread.
     ///
-    /// A chunk is cut into segments, and the hook run, before a `PING(ACK)`, an
-    /// oversize-frame error, a streaming or non-inline `OPEN` and a connection-closing
-    /// protocol error, so nothing overtakes the replies of the calls before it, and when
-    /// the buffered replies reach the reply-buffer cap.
+    /// A chunk is cut into segments, and the hook run, when the buffered replies reach the
+    /// reply-buffer cap and before a `PING(ACK)`, an oversize-frame error, a streaming or
+    /// non-inline `OPEN` and a connection-closing protocol error, so nothing overtakes the
+    /// replies of the calls before it.
     ///
     /// Returning `Err(e)` turns the segment's `Ready` `FLAG_DURABLE` `Ok` replies into
     /// `Err(e)`. Parked calls are not touched: their responders belong to the handler.

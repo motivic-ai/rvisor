@@ -179,13 +179,14 @@ multi-millisecond host stalls (one `1c fdatasync` row in run 1 measured two wave
    --bench parked_durable` there, 12 alternating pairs per case, `hook` handler, `mem`. Three runs
    back to back (load average 15.1 to 109.7). At 1 client skip-wake was lower in 9, 12 and 11 of
    12 pairs (medians 120.6 -> 107.6, 66.2 -> 58.2, 67.9 -> 59.4 us), but the min-max ranges overlap
-   in runs A and C; at 16 clients they overlap in every run. Median gap 8.0-8.5 us in runs B and C,
-   13.0 us in run A. Consistent direction, gap inside the spread: not decided, so the code stays as it was. Worth a re-run on a quiet host.
+   in runs A and C; at 16 clients they overlap in every run. Median gap 8.0-8.5 us in runs B
+   and C, 13.0 us in run A. Consistent direction, gap inside the spread: not decided, so the
+   code stays as it was. Worth a re-run on a quiet host.
 4. **A responder finished on another thread writes straight to the socket (issue 321 ask 2): not
    shipped.** Same experiment branch and runs, `wake` row: direct lower in 11, 12 and 12 of 12
    pairs, medians 75.7 -> 52.2, 52.0 -> 44.3, 50.5 -> 44.9 us, ranges overlapping in every run.
-   Median gap 5.6-7.7 us in runs B and C, 23.5 us in the noisier run A, against a second fd per connection (`try_clone`), no TLS path, and an
-   fd-lifetime hazard: the clone lives in state every outstanding `UnaryResponder` holds, so a
+   Median gap 5.6-7.7 us in runs B and C, 23.5 us in run A (the widest ranges), against a
+   second fd per connection (`try_clone`), no TLS path, and an fd-lifetime hazard: the clone lives in state every outstanding `UnaryResponder` holds, so a
    long-parked responder would keep the socket open after the connection thread drops it and the
    client would not see EOF. Not measured: the data service's `RingFetch` long-poll case with the
    toggle on.
