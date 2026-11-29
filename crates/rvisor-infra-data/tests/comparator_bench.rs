@@ -145,8 +145,6 @@ enum RvisorMode {
     Memory,
     Buffered,
     Fdatasync,
-    /// `fdatasync` on the dedicated committer thread that preceded leader/follower group commit.
-    FdatasyncThread,
 }
 
 impl RvisorMode {
@@ -154,7 +152,7 @@ impl RvisorMode {
         match self {
             Self::Memory => "memory",
             Self::Buffered => "buffered",
-            Self::Fdatasync | Self::FdatasyncThread => "fdatasync",
+            Self::Fdatasync => "fdatasync",
         }
     }
 }
@@ -186,11 +184,6 @@ impl RvisorServerGuard {
             let state_dir = tmp.path().join("state");
             fs::create_dir_all(&state_dir).expect("create rvisor state dir");
             cmd.args(["--state-dir", state_dir.to_str().expect("utf8 state dir")]);
-        }
-        if mode == RvisorMode::FdatasyncThread {
-            cmd.env("RVISOR_DATA_WAL_COMMITTER", "thread");
-        } else {
-            cmd.env_remove("RVISOR_DATA_WAL_COMMITTER");
         }
         cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
 
@@ -3284,15 +3277,15 @@ fn bench_4_ring_and_queue_vs_nats() {
 }
 
 // ============================================================================
-// Benchmark 5: durable write rows only, every local committer against Valkey always
+// Benchmark 5: durable write rows only, rvisor WAL against Valkey appendfsync=always
 // ============================================================================
 
 #[test]
 #[ignore = "benchmark: requires valkey-server"]
-fn bench_5_durable_committers() {
+fn bench_5_durable_writes() {
     let Some(valkey_bin) = find_binary("valkey-server", VALKEY_FALLBACKS) else {
         println!(
-            "SKIP bench_5_durable_committers: comparator binary `valkey-server` not found in PATH or {VALKEY_FALLBACKS:?}"
+            "SKIP bench_5_durable_writes: comparator binary `valkey-server` not found in PATH or {VALKEY_FALLBACKS:?}"
         );
         return;
     };
@@ -3302,12 +3295,8 @@ fn bench_5_durable_committers() {
             RvisorServerGuard::spawn("c5-buf", RvisorMode::Buffered),
         ),
         (
-            "rvisor fsync thread ",
-            RvisorServerGuard::spawn("c5-thread", RvisorMode::FdatasyncThread),
-        ),
-        (
-            "rvisor fsync leader ",
-            RvisorServerGuard::spawn("c5-leader", RvisorMode::Fdatasync),
+            "rvisor WAL fdatasync",
+            RvisorServerGuard::spawn("c5-fsync", RvisorMode::Fdatasync),
         ),
     ];
     let vk = ValkeyServerGuard::spawn(&valkey_bin, "c5-aof", ValkeyMode::AofAlways);
@@ -3328,7 +3317,9 @@ fn bench_5_durable_committers() {
         .collect();
     let vk_label = "valkey appendfsync=always";
 
-    println!("\n=== [5] Durable writes: buffered, thread committer, leader committer, Valkey ===");
+    println!(
+        "\n=== [5] Durable writes: rvisor WAL buffered and fdatasync vs Valkey appendfsync=always ==="
+    );
     for conns in [1usize, 16] {
         let (p1, p16, batches, cycles) = if conns == 1 {
             (2_000, 300, 300, 500)
