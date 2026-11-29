@@ -295,13 +295,6 @@ class BufWriter:
             self._buf += b"\x01"
             self._buf += _I64.pack(int(value))
 
-    def write_opt_u64(self, value: int | None) -> None:
-        if value is None:
-            self._buf += b"\x00"
-        else:
-            self._buf += b"\x01"
-            self.write_u64(value)
-
     def to_bytes(self) -> bytes:
         return bytes(self._buf)
 
@@ -1704,7 +1697,16 @@ class DataClient:
         """`0x0206` QueueStatsV2."""
         w = BufWriter()
         w.write_u64(object_id)
-        resp = self._call(Opcode.QUEUE_STATS_V2, w.to_bytes(), idempotent=True)
+        try:
+            resp = self._call(Opcode.QUEUE_STATS_V2, w.to_bytes(), idempotent=True)
+        except DataError as exc:
+            if exc.status_code == StatusCode.INVALID_FRAME and "unknown opcode" in exc.message:
+                raise DataError(
+                    exc.status_code,
+                    f"the data server is older than this client (no QueueStatsV2): {exc.message}",
+                    status_name=exc.status_name,
+                ) from exc
+            raise
         r = BufReader(resp)
         out = RawQueueStats(
             queued=r.read_u64(),
