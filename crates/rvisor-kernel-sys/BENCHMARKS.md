@@ -7,6 +7,11 @@ cargo bench -p rvisor-kernel-sys --bench f5_dynamic_exec
 ```
 
 - Commit: `89d623e` (branch `kernel-dynamic-elf`, F5 on top of `origin/main` `7e57eda`).
+  At that commit the harness installed the vDSO with the platform's `install_x86_64_vdso`.
+  Since `debfcb0` it maps the same `build_x86_64_vdso_image` page and a single calibrated
+  `vvar` snapshot through pool extents instead, because Rule 4 forbids `unsafe` in test
+  roots. The loader and guest code are unchanged. The re-run at `debfcb0` failed with ENOSPC
+  (host disk full) and has **not** been run.
 - Toolchain: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised), `CARGO_INCREMENTAL=0`.
 - Machine: x86-64 AMD Ryzen 9 9950X3D (16C/32T), Ubuntu 24.04 under WSL2, Linux
   `6.18.58.1-microsoft-standard-WSL2`. Shared host with other builds running, so expect noise.
