@@ -29,8 +29,8 @@ Baseline `origin/main` at handover: `12ef452`. Second lead started at `2a9273a`;
 
 Kept current by the second kernel lead. Each line: PR, branch (same-name worktree beside this one), state.
 
-- **PR #312** `kernel-proc-model`: M2 process model (clone/clone3/fork/vfork/execve/wait4/waitid, `process.rs` `Kernel`/`TaskSpawner`/`VcpuRegistry`, one host thread + vCPU per task in `crates/rvisor-warden/src/tasks.rs`, execve through the F5 loader). Static musl busybox `sh -c 'sleep 1; echo ok'` passes through the warden (M2 first acceptance). Review CHANGES REQUESTED (exec-zap vs SIGKILL, multi-address-space snapshot, kill_all race); all fixed locally, final push after #290's merge. Live snapshot refuses sandboxes with more than one task until M3.
-- **PR #299** `kernel-warden-vfs`: per-sandbox VFS (`crates/rvisor-warden/src/fs_mount.rs`): `RootSource::{Empty, HostDir, Image(Arc<dyn ExtentImageSource>)}` root seam (issue 221), `/dev` `/proc` `/sys` `/sys/fs/cgroup` `/tmp` `/run/rvisor`, console stdio, `--platform`. Stacked on #312; pushed after it merges. Costs +1.6 to +2.1 ms start-up and ~+3 MiB host PSS (same-session alternated runs on a loaded host).
+- **Branch `kernel-conform-exec`**: exec-side conformance causes (`execveat`, `#!`, wait flags, `CLONE_SETTLS` EPERM, mmap flags, `RLIMIT_DATA`).
+- **PR #299** `kernel-warden-vfs`: per-sandbox VFS (`crates/rvisor-warden/src/fs_mount.rs`): `RootSource::{Empty, HostDir, Image(Arc<dyn ExtentImageSource>)}` root seam (issue 221), `/dev` `/proc` `/sys` `/sys/fs/cgroup` `/tmp` `/run/rvisor`, console stdio, `--platform`. Rebasing onto main after #312. Costs +1.6 to +2.1 ms start-up and ~+3 MiB host PSS (same-session alternated runs on a loaded host).
 - **Branch `kernel-table-lazy-alloc`** (with a `[contract]` PR for `Host::alloc_region_zero_filled`): lazy zero-fill of new table chunks, VFS table memory 1848 -> 1216 KiB per sandbox, start-up unchanged (`cargo bench -p rvisor-kernel-table --bench table_setup`).
 - **PR #332** `kernel-mm-fault-followup`: committed capture-cost measurement settling fault-around 16/512 against eager; discard of zero-folded pages after capture. Review CHANGES REQUESTED (discard could wipe a live `pwrite` to a clean private file page); fix: anonymous-private pages only.
 - **PR #307** `[contract]` arm64 `sigaltstack` boundary in `rvisor-kernel-arch`; orchestrator merges.
@@ -38,7 +38,7 @@ Kept current by the second kernel lead. Each line: PR, branch (same-name worktre
 - **Branches `kernel-conform-fs`, `kernel-conform-proc`, `kernel-tmpfs-content`**: conformance fixes from the triage (step 2).
 - **PR #313** `kernel-lead-2`: this roadmap + native arm64 benchmark records.
 
-Merged this stretch: #215, #217 (step 1), #236 (storage's `--snapshot-roundtrip`), #254 (arm64 warden defaults to `SeccompTrapPlatform`), #280 (anonymous fault-around: page fault ~26 -> ~4 us/page on systrap), #283 (deterministic teardown accounting), #294 (F5 dynamic ELF loader + vDSO stand-in), #237 (snapshot hardening, issue 302 fix), #290 (futex, signals, identity, system queries), #281 (file/VFS syscalls), #233 (storage's runsc checkpoint/restore cells).
+Merged this stretch: #215, #217 (step 1), #236 (storage's `--snapshot-roundtrip`), #254 (arm64 warden defaults to `SeccompTrapPlatform`), #280 (anonymous fault-around: page fault ~26 -> ~4 us/page on systrap), #283 (deterministic teardown accounting), #294 (F5 dynamic ELF loader + vDSO stand-in), #237 (snapshot hardening, issue 302 fix), #290 (futex, signals, identity, system queries), #281 (file/VFS syscalls), #233 (storage's runsc checkpoint/restore cells), #312 (M2 process model: clone/fork/vfork/execve/wait4/waitid, one host thread + vCPU per task; live snapshot refuses multi-task sandboxes until M3).
 
 ---
 
@@ -46,7 +46,7 @@ Merged this stretch: #215, #217 (step 1), #236 (storage's `--snapshot-roundtrip`
 
 Ordered by what gets a real guest workload measured against `runsc` soonest.
 
-1. **Land the M2 stack: #281, #312, #299, then #265.**
+1. **Land the rest of the M2 stack: #299, then network's #265 and storage's #273 on top of it.**
    - Done when: on `main`, `cargo test -p rvisor-warden --test m2_busybox_acceptance` passes (busybox `sh -c 'sleep 1; echo ok'` prints `ok`, zero live frames), `cargo test -p rvisor-warden --test m2_rootfs_boot` passes, and `cargo test -p rvisor-kernel-sys --test linux_x86_64_dynamic_elf` runs the glibc dynamic hello un-ignored.
    - Size: small (merge work and CI time; CI queue depth is the constraint, issue 314).
 
