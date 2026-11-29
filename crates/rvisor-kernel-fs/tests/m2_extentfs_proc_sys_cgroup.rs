@@ -18,9 +18,9 @@
 //!   `pids.current`), strict `-EINVAL` write validation, live `CgroupController` enforcement,
 //!   and `memory.events` `AttrNotifier` + `epoll(EPOLLPRI)` wakeup and re-arm.
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Barrier, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,12 +35,14 @@ use rvisor_kernel_core::{
 };
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_fs::{
-    CgroupConfig, CgroupCpuMax, CgroupLimit, EPOLL_CTL_ADD, EPOLLPRI, EpollEvent, EpollWaitOutcome,
-    ExtentFsConfig, FdTable, FileContentHost, FsBudget, ImageBlobId, ImageExtentDesc, MemFs,
+    AttrTree, CgroupConfig, CgroupCpuMax, CgroupLimit, CreateInodeSpec, EPOLL_CTL_ADD, EPOLLPRI,
+    EpollEvent, EpollWaitOutcome, ExtentFsConfig, ExtentImageSource, FdTable, FileContentHost,
+    FsBudget, ImageBlobId, ImageDirEntry, ImageExtentDesc, ImageInodeInfo, MAX_PROC_FD, MemFs,
     MemoryEventKind, MemoryImageBuilder, MemoryPressure, MemoryPressureLine, MountFlags, OpenFlags,
-    ProcArch, ProcFsConfig, ProcLimits, ProcRlimit, ProcVmaInfo, PtyIoctl, S_ALLPERMS, S_IFDIR,
-    S_IFLNK, S_IFMT, S_IFREG, SeekFrom, StandaloneFileContentHost, SysFsConfig, UtimeSpec, Vfs,
-    with_proc_tgid,
+    PollEvents, PollFd, PollOutcome, ProcArch, ProcFsConfig, ProcLimits, ProcMemorySnapshot,
+    ProcRlimit, ProcSystemStats, ProcVmaInfo, PtyIoctl, RENAME_NOREPLACE, ReadOnlyAttr, S_ALLPERMS,
+    S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, SeekFrom, StandaloneFileContentHost, SysFsConfig, UtimeSpec,
+    Vfs, with_proc_tgid,
 };
 use rvisor_kernel_mm::{FaultError, MmConfig, MmManager};
 use rvisor_kernel_table::{
@@ -1961,7 +1963,7 @@ fn sysfs_cpu_topology_1_and_4_vcpus_thp_and_cgroup_mountpoint() {
     assert_eq!(
         env.write_all(b"/sys4/kernel/mm/transparent_hugepage/enabled", b"never\n")
             .unwrap_err(),
-        Errno::EACCES
+        Errno::EROFS
     );
 
     // `/sys/fs/cgroup` mountpoint directory exists and is a directory.
@@ -2829,6 +2831,1640 @@ fn m2_concurrent_stress_extentfs_copyup_and_procfs_pid_churn() {
 
     procfs.reclaim_stale(&mut env.thread);
     assert!(procfs.filesystem().memory_stats().dentry_live_rows <= 64);
+    assert_eq!(held_lock_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Independent audit regression suite (Findings #1 through #18)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_1_extentfs_map_shared_persists_across_munmap_and_dentry_eviction() {
+    let mut env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/mm_evict", 0o755)
+        .unwrap();
+
+    let mm_tables = TableSet::new(Arc::clone(&env.quiescence));
+    let pool = Arc::new(ExtentPool::new());
+    let platform = TestPlatform::new();
+    let mm = Arc::new(
+        MmManager::new(
+            &mm_tables,
+            Arc::clone(&pool),
+            Arc::clone(&platform),
+            MmConfig::default(),
+        )
+        .expect("MmManager"),
+    );
+    let baseline_frames = pool.live_frames();
+
+    let mut initial = vec![0u8; 3 * PAGE_SIZE];
+    initial[..PAGE_SIZE].fill(0x11);
+    initial[PAGE_SIZE..2 * PAGE_SIZE].fill(0x22);
+    initial[2 * PAGE_SIZE..].fill(0x33);
+
+    let mut b = MemoryImageBuilder::new();
+    b.add_file(1, b"shared.bin", 0o644, &initial);
+    for i in 0..8 {
+        b.add_file(1, format!("cold_{i}.bin").as_bytes(), 0o644, b"cold");
+    }
+
+    let efs = env
+        .vfs
+        .mount_extentfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/mm_evict",
+            b.build(),
+            Arc::clone(&mm) as Arc<dyn FileContentHost>,
+            ExtentFsConfig {
+                budget: FsBudget {
+                    max_dentries: Some(2),
+                    max_bytes: None,
+                },
+                ..ExtentFsConfig::default()
+            },
+        )
+        .unwrap();
+
+    // Open `/mm_evict/shared.bin`, map MAP_SHARED, write page 1 ONLY through mmap (never Vfs::write!).
+    let fd = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/mm_evict/shared.bin",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    let fc = env
+        .vfs
+        .file_content_for_fd(&env.thread, &env.fds, fd)
+        .unwrap()
+        .expect("Handle<FileContent>");
+
+    let as_h = mm.create_address_space(&env.thread).unwrap();
+    let rw = Prot(Prot::READ.0 | Prot::WRITE.0);
+    let va = mm
+        .mmap_file(&env.thread, as_h, 0, 3 * PAGE_U64, rw, MAP_SHARED, fc, 0)
+        .unwrap();
+    mm.handle_fault(as_h, va + PAGE_U64, Access::WRITE).unwrap();
+    mm.copy_out(as_h, va + PAGE_U64, &[0xAB; 64]).unwrap();
+
+    // Even after snapshot write-protect (which re-marks extents cow_on_write = true),
+    // sticky dirtiness MUST still protect the file across munmap + dentry eviction!
+    mm.write_protect_file_content(fc).unwrap();
+    assert!(mm.file_content_is_dirty(fc));
+
+    // Close FD and unmap completely so pin count and rmap both drop to 0.
+    env.vfs.close(&env.thread, &env.fds, fd).unwrap();
+    mm.munmap(&env.thread, as_h, va, 3 * PAGE_U64).unwrap();
+    mm.destroy_address_space(&env.thread, as_h).unwrap();
+
+    // Populate extra cold dentries and evict aggressively to budget!
+    for i in 0..8 {
+        let _ = env
+            .vfs
+            .stat(
+                &env.thread,
+                env.fs_ctx,
+                format!("/mm_evict/cold_{i}.bin").as_bytes(),
+            )
+            .unwrap();
+    }
+    let report = efs.filesystem().evict_to_budget(&mut env.thread);
+    assert!(report.evicted_dentries >= 7);
+    assert!(efs.filesystem().memory_stats().dentry_live_rows <= 2);
+
+    // Re-open `/mm_evict/shared.bin` after dentry eviction: MAP_SHARED writes MUST persist!
+    let fd2 = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/mm_evict/shared.bin",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let mut read_back = vec![0u8; 3 * PAGE_SIZE];
+    let n = env
+        .vfs
+        .pread(&env.thread, &env.fds, fd2, 0, &mut read_back)
+        .unwrap();
+    assert_eq!(n, 3 * PAGE_SIZE);
+    assert!(read_back[..PAGE_SIZE].iter().all(|&x| x == 0x11));
+    assert!(
+        read_back[PAGE_SIZE..PAGE_SIZE + 64]
+            .iter()
+            .all(|&x| x == 0xAB)
+    );
+    assert!(
+        read_back[PAGE_SIZE + 64..2 * PAGE_SIZE]
+            .iter()
+            .all(|&x| x == 0x22)
+    );
+    assert!(read_back[2 * PAGE_SIZE..].iter().all(|&x| x == 0x33));
+    env.vfs.close(&env.thread, &env.fds, fd2).unwrap();
+
+    // Cleanly unmount and reclaim shared MmManager FileContents.
+    env.vfs
+        .umount_at(&env.thread, env.fs_ctx, b"/mm_evict")
+        .unwrap();
+    efs.unmount(&env.thread).unwrap();
+    assert_eq!(pool.live_frames(), baseline_frames);
+    drop(efs);
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn audit_2_virtual_fs_namespace_mutation_guards_and_attr_store_isolation() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o555)
+        .unwrap();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/sys", 0o555)
+        .unwrap();
+
+    let _init = env
+        .tasks
+        .spawn_init_process(&env.thread, TaskHandleSet::default())
+        .unwrap();
+    let _procfs = env
+        .vfs
+        .mount_procfs(&env.thread, env.fs_ctx, b"/proc", ProcFsConfig::default())
+        .unwrap();
+    let _sysfs = env
+        .vfs
+        .mount_sysfs(&env.thread, env.fs_ctx, b"/sys", SysFsConfig::default())
+        .unwrap();
+    // Child mount onto RDONLY `/sys/fs/cgroup` MUST still succeed!
+    let _cgroupfs = env
+        .vfs
+        .mount_cgroupfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/sys/fs/cgroup",
+            CgroupConfig::default(),
+        )
+        .unwrap();
+
+    // 1. `/sys` (mounted RDONLY): all guest namespace mutations & writable opens return EROFS.
+    assert_eq!(
+        env.vfs
+            .unlink(&env.thread, env.fs_ctx, b"/sys/devices/system/cpu/online")
+            .unwrap_err(),
+        Errno::EROFS
+    );
+    assert_eq!(
+        env.vfs
+            .mkdir(&env.thread, env.fs_ctx, b"/sys/newdir", 0o755)
+            .unwrap_err(),
+        Errno::EROFS
+    );
+    assert_eq!(
+        env.vfs
+            .rmdir(&env.thread, env.fs_ctx, b"/sys/devices")
+            .unwrap_err(),
+        Errno::EROFS
+    );
+    assert_eq!(
+        env.vfs
+            .symlink(&env.thread, env.fs_ctx, b"/x", b"/sys/sym")
+            .unwrap_err(),
+        Errno::EROFS
+    );
+    assert_eq!(
+        env.vfs
+            .link(
+                &env.thread,
+                env.fs_ctx,
+                b"/sys/devices/system/cpu/online",
+                b"/sys/online_link"
+            )
+            .unwrap_err(),
+        Errno::EROFS
+    );
+    assert_eq!(
+        env.vfs
+            .rename(
+                &env.thread,
+                env.fs_ctx,
+                b"/sys/devices/system/cpu/online",
+                b"/sys/devices/system/cpu/online2",
+                0
+            )
+            .unwrap_err(),
+        Errno::EROFS
+    );
+    assert_eq!(
+        env.vfs
+            .open(
+                &env.thread,
+                env.fs_ctx,
+                &env.fds,
+                b"/sys/created",
+                OpenFlags::RDWR | OpenFlags::CREAT,
+                0o644
+            )
+            .unwrap_err(),
+        Errno::EROFS
+    );
+
+    // 2. `/proc`: all guest namespace mutations return EACCES while virtual files stay intact.
+    assert_eq!(
+        env.vfs
+            .unlink(&env.thread, env.fs_ctx, b"/proc/cpuinfo")
+            .unwrap_err(),
+        Errno::EACCES
+    );
+    assert_eq!(
+        env.vfs
+            .mkdir(&env.thread, env.fs_ctx, b"/proc/newdir", 0o755)
+            .unwrap_err(),
+        Errno::EACCES
+    );
+    assert_eq!(
+        env.vfs
+            .rmdir(&env.thread, env.fs_ctx, b"/proc/1")
+            .unwrap_err(),
+        Errno::EACCES
+    );
+    assert_eq!(
+        env.vfs
+            .symlink(&env.thread, env.fs_ctx, b"/x", b"/proc/sym")
+            .unwrap_err(),
+        Errno::EACCES
+    );
+    assert_eq!(
+        env.vfs
+            .link(&env.thread, env.fs_ctx, b"/proc/cpuinfo", b"/proc/cpu2")
+            .unwrap_err(),
+        Errno::EACCES
+    );
+    assert_eq!(
+        env.vfs
+            .rename(&env.thread, env.fs_ctx, b"/proc/cpuinfo", b"/proc/moved", 0)
+            .unwrap_err(),
+        Errno::EACCES
+    );
+    assert_eq!(
+        env.vfs
+            .open(
+                &env.thread,
+                env.fs_ctx,
+                &env.fds,
+                b"/proc/evil_create",
+                OpenFlags::RDWR | OpenFlags::CREAT,
+                0o644
+            )
+            .unwrap_err(),
+        Errno::EACCES
+    );
+
+    // 3. `/sys/fs/cgroup`: guest namespace mutations return EACCES, while writing existing
+    //    control files (even with O_TRUNC) still succeeds!
+    assert_eq!(
+        env.vfs
+            .unlink(&env.thread, env.fs_ctx, b"/sys/fs/cgroup/memory.max")
+            .unwrap_err(),
+        Errno::EACCES
+    );
+    assert_eq!(
+        env.vfs
+            .mkdir(&env.thread, env.fs_ctx, b"/sys/fs/cgroup/sub", 0o755)
+            .unwrap_err(),
+        Errno::EACCES
+    );
+    assert_eq!(
+        env.vfs
+            .rename(
+                &env.thread,
+                env.fs_ctx,
+                b"/sys/fs/cgroup/memory.max",
+                b"/sys/fs/cgroup/moved",
+                0
+            )
+            .unwrap_err(),
+        Errno::EACCES
+    );
+    assert_eq!(
+        env.vfs
+            .open(
+                &env.thread,
+                env.fs_ctx,
+                &env.fds,
+                b"/sys/fs/cgroup/new_file",
+                OpenFlags::WRONLY | OpenFlags::CREAT,
+                0o644
+            )
+            .unwrap_err(),
+        Errno::EACCES
+    );
+
+    // Verify `/proc/cpuinfo`, `/sys/devices/system/cpu/online`, and `/sys/fs/cgroup/memory.max`
+    // are 100% intact and writable cgroup control files still accept `O_WRONLY | O_TRUNC`.
+    assert!(
+        env.read_to_string(b"/proc/cpuinfo")
+            .unwrap()
+            .contains("processor")
+    );
+    assert_eq!(
+        env.read_to_string(b"/sys/devices/system/cpu/online")
+            .unwrap(),
+        "0\n"
+    );
+    let cg_fd = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/sys/fs/cgroup/memory.max",
+            OpenFlags::WRONLY | OpenFlags::TRUNC,
+            0,
+        )
+        .unwrap();
+    env.vfs
+        .write(&env.thread, &env.fds, cg_fd, b"33554432\n")
+        .unwrap();
+    env.vfs.close(&env.thread, &env.fds, cg_fd).unwrap();
+    assert_eq!(
+        env.read_to_string(b"/sys/fs/cgroup/memory.max").unwrap(),
+        "33554432\n"
+    );
+
+    // 4. Direct AttrFsBacking FileKind isolation check: freeing a non-ATTR (FileKind::REGULAR)
+    //    inode whose backend_id aliases a live AttrFileStore node MUST NOT unregister that node!
+    let isolated_tree = AttrTree::new(
+        Arc::clone(&env.quiescence),
+        &env.thread,
+        "test_attr",
+        Arc::clone(env.vfs.attr_store()),
+    )
+    .unwrap();
+    let (_, attr_inode) = isolated_tree
+        .add_file(
+            &env.thread,
+            b"/keep",
+            ReadOnlyAttr::new(|_ctx, out| {
+                out.extend_from_slice(b"intact\n");
+                Ok(())
+            }),
+        )
+        .unwrap();
+    let live_attr_node_id = isolated_tree
+        .filesystem()
+        .read_inode_meta(attr_inode)
+        .unwrap()
+        .backend_id;
+    assert!(env.vfs.attr_store().get_node(live_attr_node_id).is_some());
+
+    // Internal `create_entry` of a FileKind::REGULAR inode with colliding `backend_id` + unlink:
+    let reg_spec = CreateInodeSpec::regular(0o644, live_attr_node_id);
+    let root_d = isolated_tree.filesystem().root_dentry();
+    let _ = isolated_tree
+        .filesystem()
+        .create_entry(&env.thread, root_d, b"reg_collider", &reg_spec, false)
+        .unwrap();
+    isolated_tree
+        .filesystem()
+        .unlink(&env.thread, root_d, b"reg_collider")
+        .unwrap();
+    // The live ATTR node MUST still be registered!
+    assert!(env.vfs.attr_store().get_node(live_attr_node_id).is_some());
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn audit_3_5_9_extentfs_concurrent_eviction_relookup_rename_unlink_and_hardlinks() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/hl", 0o755)
+        .unwrap();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/race", 0o755)
+        .unwrap();
+
+    // Part A (Finding 9): Concurrent cold lookup of 32 hardlink pairs in different dirs
+    // must ALWAYS deduplicate to a SINGLE live `Handle<Inode>` per base `ino`!
+    const PAIRS: usize = 32;
+    let mut b_hl = MemoryImageBuilder::new();
+    let d1 = b_hl.add_dir(1, b"d1", 0o755);
+    let d2 = b_hl.add_dir(1, b"d2", 0o755);
+    for i in 0..PAIRS {
+        let name = format!("f{i}");
+        let ino = b_hl.add_file(d1, name.as_bytes(), 0o644, format!("pair-{i}").as_bytes());
+        b_hl.add_hardlink(d2, name.as_bytes(), ino);
+    }
+    let efs_hl = env
+        .vfs
+        .mount_extentfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/hl",
+            b_hl.build(),
+            new_standalone_host(),
+            ExtentFsConfig::default(),
+        )
+        .unwrap();
+
+    for i in 0..PAIRS {
+        let barrier = Arc::new(Barrier::new(2));
+        let v1 = Arc::clone(&env.vfs);
+        let q1 = Arc::clone(&env.quiescence);
+        let b1 = Arc::clone(&barrier);
+        let fs_ctx = env.fs_ctx;
+        let p1 = format!("/hl/d1/f{i}").into_bytes();
+        let t1 = thread::spawn(move || {
+            let thr = q1.register();
+            b1.wait();
+            let pp = v1
+                .lookup_path(&thr, fs_ctx, &p1, rvisor_kernel_fs::LookupFlags::EMPTY)
+                .unwrap();
+            let ih = pp.inode;
+            v1.unpin_path(&thr, pp);
+            ih
+        });
+        let p2 = format!("/hl/d2/f{i}").into_bytes();
+        barrier.wait();
+        let pp2 = env
+            .vfs
+            .lookup_path(
+                &env.thread,
+                fs_ctx,
+                &p2,
+                rvisor_kernel_fs::LookupFlags::EMPTY,
+            )
+            .unwrap();
+        let ih2 = pp2.inode;
+        env.vfs.unpin_path(&env.thread, pp2);
+        let ih1 = t1.join().unwrap();
+        assert_eq!(
+            ih1, ih2,
+            "concurrent cold lookup of base hardlinks for pair {i} allocated distinct Handle<Inode>"
+        );
+    }
+    // Root + d1 + d2 + PAIRS unique file inodes (never 2 * PAIRS!).
+    assert_eq!(
+        efs_hl.filesystem().memory_stats().inode_live_rows,
+        3 + PAIRS
+    );
+
+    // Part B (Findings 3 & 5): Concurrent eviction racing with `rename(RENAME_NOREPLACE)`,
+    // `unlink`, and `open/read` re-lookup!
+    let mut b_race = MemoryImageBuilder::new();
+    b_race.add_file(1, b"dest_keep", 0o644, b"MUST_NOT_BE_REPLACED");
+    b_race.add_file(1, b"src_keep", 0o644, b"SRC_DATA");
+    for i in 0..16 {
+        b_race.add_file(
+            1,
+            format!("read_{i}").as_bytes(),
+            0o644,
+            format!("payload-{i:04}").as_bytes(),
+        );
+        b_race.add_file(
+            1,
+            format!("unlink_{i}").as_bytes(),
+            0o644,
+            b"to-be-unlinked",
+        );
+    }
+
+    let efs_race = env
+        .vfs
+        .mount_extentfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/race",
+            b_race.build(),
+            new_standalone_host(),
+            ExtentFsConfig {
+                budget: FsBudget {
+                    max_dentries: Some(4),
+                    max_bytes: None,
+                },
+                ..ExtentFsConfig::default()
+            },
+        )
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_ev = Arc::clone(&stop);
+    let fs_ev = efs_race.filesystem();
+    let q_ev = Arc::clone(&env.quiescence);
+    let evictor = thread::spawn(move || {
+        let thr = q_ev.register();
+        while !stop_ev.load(Ordering::Acquire) {
+            let _ = fs_ev.evict_unpinned(&thr, 32);
+            thread::yield_now();
+        }
+        assert_eq!(held_lock_count(), 0);
+    });
+
+    // Worker 1: repeatedly attempt `rename(RENAME_NOREPLACE)` over `dest_keep` under eviction!
+    let v_ren = Arc::clone(&env.vfs);
+    let q_ren = Arc::clone(&env.quiescence);
+    let ctx_ren = env.fs_ctx;
+    let renamer = thread::spawn(move || {
+        let thr = q_ren.register();
+        for _ in 0..200 {
+            let err = v_ren
+                .rename(
+                    &thr,
+                    ctx_ren,
+                    b"/race/src_keep",
+                    b"/race/dest_keep",
+                    RENAME_NOREPLACE,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err,
+                Errno::EEXIST,
+                "RENAME_NOREPLACE raced with eviction and failed with {err:?}"
+            );
+        }
+        assert_eq!(held_lock_count(), 0);
+    });
+
+    // Worker 2: repeatedly open/read/close base files racing against `evict_unpinned` (Finding 3).
+    let v_rd = Arc::clone(&env.vfs);
+    let q_rd = Arc::clone(&env.quiescence);
+    let ctx_rd = env.fs_ctx;
+    let reader = thread::spawn(move || {
+        let thr = q_rd.register();
+        let fds = FdTable::new(64);
+        let mut buf = [0u8; 32];
+        for round in 0..200 {
+            let idx = round % 16;
+            let path = format!("/race/read_{idx}");
+            let expected = format!("payload-{idx:04}");
+            let fd = v_rd
+                .open(&thr, ctx_rd, &fds, path.as_bytes(), OpenFlags::RDONLY, 0)
+                .unwrap();
+            let n = v_rd.read(&thr, &fds, fd, &mut buf).unwrap();
+            assert_eq!(&buf[..n], expected.as_bytes());
+            v_rd.close(&thr, &fds, fd).unwrap();
+        }
+        assert_eq!(held_lock_count(), 0);
+    });
+
+    // Main thread: unlink all 16 `unlink_*` files while eviction hammers the same mount (Finding 5).
+    for i in 0..16 {
+        let path = format!("/race/unlink_{i}");
+        env.vfs
+            .unlink(&env.thread, env.fs_ctx, path.as_bytes())
+            .unwrap();
+        assert_eq!(
+            env.vfs
+                .stat(&env.thread, env.fs_ctx, path.as_bytes())
+                .unwrap_err(),
+            Errno::ENOENT
+        );
+    }
+
+    renamer.join().unwrap();
+    reader.join().unwrap();
+    stop.store(true, Ordering::Release);
+    evictor.join().unwrap();
+
+    // `dest_keep` and `src_keep` MUST both still exist untouched.
+    assert_eq!(
+        env.read_to_string(b"/race/dest_keep").unwrap(),
+        "MUST_NOT_BE_REPLACED"
+    );
+    assert_eq!(env.read_to_string(b"/race/src_keep").unwrap(), "SRC_DATA");
+
+    // Part C (Finding 10): `O_CREAT` publishes `Handle<FileContent>` atomically and
+    // concurrent writes + truncates keep `stat().size` synchronized with `FileContent::size`.
+    let created_fd = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/race/atomic_new.bin",
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+            0o644,
+        )
+        .unwrap();
+    let created_fc = env
+        .vfs
+        .file_content_for_fd(&env.thread, &env.fds, created_fd)
+        .unwrap();
+    assert!(created_fc.is_some());
+    env.vfs.close(&env.thread, &env.fds, created_fd).unwrap();
+
+    let v_w1 = Arc::clone(&env.vfs);
+    let q_w1 = Arc::clone(&env.quiescence);
+    let ctx_w1 = env.fs_ctx;
+    let t_write = thread::spawn(move || {
+        let thr = q_w1.register();
+        let fds = FdTable::new(16);
+        let fd = v_w1
+            .open(
+                &thr,
+                ctx_w1,
+                &fds,
+                b"/race/atomic_new.bin",
+                OpenFlags::RDWR,
+                0,
+            )
+            .unwrap();
+        for i in 1..=64u64 {
+            let payload = vec![0x5A; (i * 64) as usize];
+            let _ = v_w1.pwrite(&thr, &fds, fd, 0, &payload).unwrap();
+        }
+        v_w1.close(&thr, &fds, fd).unwrap();
+    });
+    for i in 1..=64u64 {
+        env.vfs
+            .truncate(&env.thread, env.fs_ctx, b"/race/atomic_new.bin", i * 32)
+            .unwrap();
+    }
+    t_write.join().unwrap();
+
+    let st_final = env
+        .vfs
+        .stat(&env.thread, env.fs_ctx, b"/race/atomic_new.bin")
+        .unwrap();
+    let fd_chk = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/race/atomic_new.bin",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let seek_end = env
+        .vfs
+        .lseek(&env.thread, &env.fds, fd_chk, SeekFrom::End(0))
+        .unwrap();
+    env.vfs.close(&env.thread, &env.fds, fd_chk).unwrap();
+    assert_eq!(st_final.size, seek_end);
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn audit_4_procfs_static_pid_attr_nodes_bounded_o1() {
+    let mut env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o555)
+        .unwrap();
+
+    let init = env
+        .tasks
+        .spawn_init_process(&env.thread, TaskHandleSet::default())
+        .unwrap();
+    let procfs = env
+        .vfs
+        .mount_procfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/proc",
+            ProcFsConfig {
+                max_cached_dentries: 48,
+                ..ProcFsConfig::default()
+            },
+        )
+        .unwrap();
+
+    let baseline_attr_nodes = env.vfs.attr_store().active_node_count();
+    assert_eq!(procfs.dynamic_attr_node_count(), 0);
+
+    let mut deferred = DeferredList::new();
+    for _ in 0..40 {
+        let child = env
+            .tasks
+            .fork_process(&init.owner, ForkOptions::default(), &env.thread)
+            .unwrap();
+        let pid = child.tgid;
+        for file in [
+            "stat",
+            "status",
+            "comm",
+            "cmdline",
+            "maps",
+            "limits",
+            "mounts",
+            "cgroup",
+            "oom_score_adj",
+        ] {
+            let path = format!("/proc/{pid}/{file}");
+            let _ = env.read_to_string(path.as_bytes()).unwrap();
+        }
+        env.write_all(format!("/proc/{pid}/comm").as_bytes(), b"worker\n")
+            .unwrap();
+        assert_eq!(
+            env.read_to_string(format!("/proc/{pid}/comm").as_bytes())
+                .unwrap(),
+            "worker\n"
+        );
+        env.write_all(format!("/proc/{pid}/oom_score_adj").as_bytes(), b"42\n")
+            .unwrap();
+        assert_eq!(
+            env.read_to_string(format!("/proc/{pid}/oom_score_adj").as_bytes())
+                .unwrap(),
+            "42\n"
+        );
+
+        let _ = env
+            .tasks
+            .exit_task_with_status(child.owner, ExitStatus::Normal(0), &env.thread);
+        let _ = env
+            .tasks
+            .wait_for_child(
+                &init.owner,
+                pid as i32,
+                WNOHANG,
+                &mut env.thread,
+                &mut deferred,
+            )
+            .unwrap();
+    }
+
+    procfs.reclaim_stale(&mut env.thread);
+    assert_eq!(procfs.dynamic_attr_node_count(), 0);
+    assert_eq!(
+        env.vfs.attr_store().active_node_count(),
+        baseline_attr_nodes,
+        "AttrFileStore node count must remain strictly O(1) across process churn"
+    );
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn audit_6_standalone_host_mid_page_truncate_shrink_and_grow_zeroes_tail() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/trunc", 0o755)
+        .unwrap();
+
+    let mut b = MemoryImageBuilder::new();
+    let payload = vec![0xAA; 2 * PAGE_SIZE];
+    b.add_file(1, b"data.bin", 0o644, &payload);
+
+    let _efs = env
+        .vfs
+        .mount_extentfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/trunc",
+            b.build(),
+            new_standalone_host(),
+            ExtentFsConfig::default(),
+        )
+        .unwrap();
+
+    // Do NOT read page 0 beforehand (remains uncached in StandaloneFileContentHost!).
+    // Shrink mid-page to 100 bytes, then grow back to 2 full pages.
+    env.vfs
+        .truncate(&env.thread, env.fs_ctx, b"/trunc/data.bin", 100)
+        .unwrap();
+    env.vfs
+        .truncate(&env.thread, env.fs_ctx, b"/trunc/data.bin", 2 * PAGE_U64)
+        .unwrap();
+
+    let fd = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/trunc/data.bin",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    let mut out = vec![0xFFu8; 2 * PAGE_SIZE];
+    let n = env
+        .vfs
+        .pread(&env.thread, &env.fds, fd, 0, &mut out)
+        .unwrap();
+    assert_eq!(n, 2 * PAGE_SIZE);
+    assert!(out[..100].iter().all(|&x| x == 0xAA));
+    assert!(
+        out[100..].iter().all(|&x| x == 0x00),
+        "bytes past mid-page shrink point must read as zero, never resurrected base bytes"
+    );
+
+    // Subsequent write within `[0..10]` must also keep `[100..]` zeroed.
+    env.vfs
+        .pwrite(&env.thread, &env.fds, fd, 0, &[0xBB; 10])
+        .unwrap();
+    let n2 = env
+        .vfs
+        .pread(&env.thread, &env.fds, fd, 0, &mut out)
+        .unwrap();
+    assert_eq!(n2, 2 * PAGE_SIZE);
+    assert!(out[..10].iter().all(|&x| x == 0xBB));
+    assert!(out[10..100].iter().all(|&x| x == 0xAA));
+    assert!(out[100..].iter().all(|&x| x == 0x00));
+    env.vfs.close(&env.thread, &env.fds, fd).unwrap();
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn audit_7_extentfs_unlink_modified_base_reclaims_frames_and_unmount_cleans_mm() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/reclaim", 0o755)
+        .unwrap();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/reclaim_mm", 0o755)
+        .unwrap();
+
+    // Part A: Unlinking a modified/copied-up base file (`nlink == 0`) immediately reclaims
+    // its `FileContent`, `ExtentFileStore` handle, and `ExtentPool` frames (`live_frames == 0`).
+    let pool = Arc::new(ExtentPool::new());
+    let host = StandaloneFileContentHost::new(Arc::clone(&pool));
+    let mut b = MemoryImageBuilder::new();
+    let ino = b.add_file(1, b"big.bin", 0o644, &vec![0x33; 4 * PAGE_SIZE]);
+
+    let efs = env
+        .vfs
+        .mount_extentfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/reclaim",
+            b.build(),
+            host,
+            ExtentFsConfig::default(),
+        )
+        .unwrap();
+
+    env.write_all(b"/reclaim/big.bin", b"modified-base-data")
+        .unwrap();
+    assert!(pool.live_frames() > 0);
+    assert!(efs.file_content_for_ino(ino).is_some());
+    assert!(env.vfs.extent_store().active_file_count() > 0);
+
+    env.vfs
+        .unlink(&env.thread, env.fs_ctx, b"/reclaim/big.bin")
+        .unwrap();
+    assert_eq!(
+        pool.live_frames(),
+        0,
+        "unlinking a modified base file (nlink == 0) must reclaim all ExtentPool frames"
+    );
+    assert!(efs.file_content_for_ino(ino).is_none());
+    assert_eq!(env.vfs.extent_store().active_file_count(), 0);
+
+    // Part B: `ExtentFs::unmount(&thread)` cleans up all remaining `FileContent` rows in a
+    // shared `MmManager` when a mount with dirty base/overlay files is unmounted.
+    let mm_tables = TableSet::new(Arc::clone(&env.quiescence));
+    let mm_pool = Arc::new(ExtentPool::new());
+    let platform = TestPlatform::new();
+    let mm = Arc::new(
+        MmManager::new(
+            &mm_tables,
+            Arc::clone(&mm_pool),
+            Arc::clone(&platform),
+            MmConfig::default(),
+        )
+        .expect("MmManager"),
+    );
+    let mm_baseline_frames = mm_pool.live_frames();
+
+    let mut b2 = MemoryImageBuilder::new();
+    b2.add_file(1, b"stay.bin", 0o644, &vec![0x77; 2 * PAGE_SIZE]);
+    let efs_mm = env
+        .vfs
+        .mount_extentfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/reclaim_mm",
+            b2.build(),
+            Arc::clone(&mm) as Arc<dyn FileContentHost>,
+            ExtentFsConfig::default(),
+        )
+        .unwrap();
+    env.write_all(b"/reclaim_mm/stay.bin", b"dirty-on-mm")
+        .unwrap();
+    assert!(mm_pool.live_frames() > mm_baseline_frames);
+
+    env.vfs
+        .umount_at(&env.thread, env.fs_ctx, b"/reclaim_mm")
+        .unwrap();
+    efs_mm.unmount(&env.thread).unwrap();
+    assert_eq!(mm_pool.live_frames(), mm_baseline_frames);
+    drop(efs_mm);
+    drop(mm);
+    assert_eq!(mm_pool.live_frames(), 0);
+    assert_eq!(env.vfs.extent_store().active_file_count(), 0);
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn audit_8_extentfs_write_preserves_concurrent_map_shared_page_in_same_unit() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/copyup_mm", 0o755)
+        .unwrap();
+
+    let mm_tables = TableSet::new(Arc::clone(&env.quiescence));
+    let pool = Arc::new(ExtentPool::new());
+    let platform = TestPlatform::new();
+    let mm = Arc::new(
+        MmManager::new(
+            &mm_tables,
+            Arc::clone(&pool),
+            Arc::clone(&platform),
+            MmConfig::default(),
+        )
+        .expect("MmManager"),
+    );
+    let baseline_frames = pool.live_frames();
+
+    // 4-page single extent (`16 KiB`): pages 0..4 have distinct base bytes.
+    let mut initial = vec![0u8; 4 * PAGE_SIZE];
+    initial[..PAGE_SIZE].fill(0x11);
+    initial[PAGE_SIZE..2 * PAGE_SIZE].fill(0x22);
+    initial[2 * PAGE_SIZE..3 * PAGE_SIZE].fill(0x33);
+    initial[3 * PAGE_SIZE..].fill(0x44);
+
+    let mut b = MemoryImageBuilder::new();
+    b.add_file(1, b"unit.bin", 0o644, &initial);
+
+    let efs = env
+        .vfs
+        .mount_extentfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/copyup_mm",
+            b.build(),
+            Arc::clone(&mm) as Arc<dyn FileContentHost>,
+            ExtentFsConfig::default(),
+        )
+        .unwrap();
+
+    let fd = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/copyup_mm/unit.bin",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    let fc = env
+        .vfs
+        .file_content_for_fd(&env.thread, &env.fds, fd)
+        .unwrap()
+        .expect("FileContent");
+
+    let as_h = mm.create_address_space(&env.thread).unwrap();
+    let rw = Prot(Prot::READ.0 | Prot::WRITE.0);
+    let va = mm
+        .mmap_file(&env.thread, as_h, 0, 4 * PAGE_U64, rw, MAP_SHARED, fc, 0)
+        .unwrap();
+
+    // Dirty page 2 via MAP_SHARED BEFORE any Vfs::pwrite on the unit.
+    mm.handle_fault(as_h, va + 2 * PAGE_U64, Access::WRITE)
+        .unwrap();
+    mm.copy_out(as_h, va + 2 * PAGE_U64, &1u64.to_le_bytes())
+        .unwrap();
+
+    // Concurrently hammer monotonic u64 stores onto already-writable MAP_SHARED page 2
+    // while the main thread triggers copy-up of the same CopyUpUnit via pwrite to page 0!
+    let barrier = Arc::new(Barrier::new(2));
+    let b_bg = Arc::clone(&barrier);
+    let mm_bg = Arc::clone(&mm);
+    let bg = thread::spawn(move || {
+        b_bg.wait();
+        for seq in 2u64..=2000 {
+            mm_bg
+                .copy_out(as_h, va + 2 * PAGE_U64, &seq.to_le_bytes())
+                .unwrap();
+        }
+    });
+
+    barrier.wait();
+    env.vfs
+        .pwrite(&env.thread, &env.fds, fd, 0, &[0x99; 32])
+        .unwrap();
+    bg.join().unwrap();
+
+    // Page 2 MUST hold final sequence `2000` (never clobbered by copy-up of page 0!),
+    // while pages 0, 1, 3 hold expected pwrite/base bytes!
+    let mut seq_bytes = [0u8; 8];
+    env.vfs
+        .pread(&env.thread, &env.fds, fd, 2 * PAGE_U64, &mut seq_bytes)
+        .unwrap();
+    assert_eq!(u64::from_le_bytes(seq_bytes), 2000);
+
+    let mut page0 = [0u8; 32];
+    env.vfs
+        .pread(&env.thread, &env.fds, fd, 0, &mut page0)
+        .unwrap();
+    assert!(page0.iter().all(|&x| x == 0x99));
+
+    let mut page1 = [0u8; 16];
+    env.vfs
+        .pread(&env.thread, &env.fds, fd, PAGE_U64, &mut page1)
+        .unwrap();
+    assert!(page1.iter().all(|&x| x == 0x22));
+
+    let mut page3 = [0u8; 16];
+    env.vfs
+        .pread(&env.thread, &env.fds, fd, 3 * PAGE_U64, &mut page3)
+        .unwrap();
+    assert!(page3.iter().all(|&x| x == 0x44));
+
+    // Only the 3 non-writable pages (0, 1, 3) were copied up — page 2 was skipped!
+    assert_eq!(efs.stats().data_extents_copied_up, 1);
+    assert_eq!(efs.stats().data_bytes_copied_up, 3 * PAGE_U64);
+
+    env.vfs.close(&env.thread, &env.fds, fd).unwrap();
+    mm.munmap(&env.thread, as_h, va, 4 * PAGE_U64).unwrap();
+    mm.destroy_address_space(&env.thread, as_h).unwrap();
+    env.vfs
+        .umount_at(&env.thread, env.fs_ctx, b"/copyup_mm")
+        .unwrap();
+    efs.unmount(&env.thread).unwrap();
+    assert_eq!(pool.live_frames(), baseline_frames);
+    drop(efs);
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn audit_12_18_cgroupfs_multi_watcher_memory_events_pri_and_atomic_cpu_max() {
+    let mut env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/sys", 0o555)
+        .unwrap();
+    let _sysfs = env
+        .vfs
+        .mount_sysfs(&env.thread, env.fs_ctx, b"/sys", SysFsConfig::default())
+        .unwrap();
+    let cgroupfs = env
+        .vfs
+        .mount_cgroupfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/sys/fs/cgroup",
+            CgroupConfig::default(),
+        )
+        .unwrap();
+    let ctrl = Arc::clone(cgroupfs.controller());
+
+    let task = env
+        .tasks
+        .spawn_init_process(&env.thread, TaskHandleSet::default())
+        .unwrap();
+
+    // Open TWO independent FDs watching `/sys/fs/cgroup/memory.events`!
+    let ev_fd1 = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/sys/fs/cgroup/memory.events",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let ev_fd2 = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/sys/fs/cgroup/memory.events",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+
+    let ep1 = env.vfs.epoll_create1(&env.thread, &env.fds, 0).unwrap();
+    let ep2 = env.vfs.epoll_create1(&env.thread, &env.fds, 0).unwrap();
+    env.vfs
+        .epoll_ctl(
+            &env.thread,
+            &env.fds,
+            ep1,
+            EPOLL_CTL_ADD,
+            ev_fd1,
+            Some(EpollEvent {
+                events: EPOLLPRI,
+                data: 1,
+            }),
+        )
+        .unwrap();
+    env.vfs
+        .epoll_ctl(
+            &env.thread,
+            &env.fds,
+            ep2,
+            EPOLL_CTL_ADD,
+            ev_fd2,
+            Some(EpollEvent {
+                events: EPOLLPRI,
+                data: 2,
+            }),
+        )
+        .unwrap();
+
+    // Neither watcher sees PRI before any event fires.
+    assert!(
+        !env.vfs
+            .poll_readiness(&env.thread, &env.fds, ev_fd1)
+            .unwrap()
+            .contains(PollEvents::PRI)
+    );
+    assert!(
+        !env.vfs
+            .poll_readiness(&env.thread, &env.fds, ev_fd2)
+            .unwrap()
+            .contains(PollEvents::PRI)
+    );
+
+    // Fire a single memory event -> BOTH independent watchers MUST observe EPOLLPRI/POLLPRI!
+    let _ = ctrl.record_memory_event(MemoryEventKind::Max);
+    let now_dl = env.tasks.clock_rebase().now_nanos(ClockId::Monotonic);
+    let mut out = [EpollEvent::default(); 2];
+    assert_eq!(
+        env.vfs
+            .epoll_wait(
+                &env.fds,
+                ep1,
+                &mut out,
+                Some(Deadline::new(ClockId::Monotonic, now_dl)),
+                &task.owner,
+                &mut env.thread,
+            )
+            .unwrap(),
+        EpollWaitOutcome::Ready(1)
+    );
+    assert_ne!(out[0].events & EPOLLPRI, 0);
+
+    // Watcher 1 reads at offset 0 -> re-arms ONLY watcher 1!
+    let mut buf = [0u8; 256];
+    let n1 = env
+        .vfs
+        .read(&env.thread, &env.fds, ev_fd1, &mut buf)
+        .unwrap();
+    assert!(
+        core::str::from_utf8(&buf[..n1])
+            .unwrap()
+            .contains("max 1\n")
+    );
+    assert!(
+        !env.vfs
+            .poll_readiness(&env.thread, &env.fds, ev_fd1)
+            .unwrap()
+            .contains(PollEvents::PRI)
+    );
+
+    // Watcher 2 has NOT read yet -> MUST STILL observe BOTH `poll(POLLPRI)` and `epoll(EPOLLPRI)`!
+    let mut pfds = [PollFd {
+        fd: ev_fd2 as i32,
+        events: PollEvents::PRI.bits() as u16,
+        revents: 0,
+    }];
+    assert_eq!(
+        env.vfs
+            .poll_fds(
+                &env.fds,
+                &mut pfds,
+                Some(Deadline::new(ClockId::Monotonic, now_dl)),
+                &task.owner,
+                &mut env.thread,
+            )
+            .unwrap(),
+        PollOutcome::Ready(1)
+    );
+    assert_ne!(pfds[0].revents & (PollEvents::PRI.bits() as u16), 0);
+
+    assert_eq!(
+        env.vfs
+            .epoll_wait(
+                &env.fds,
+                ep2,
+                &mut out,
+                Some(Deadline::new(ClockId::Monotonic, now_dl)),
+                &task.owner,
+                &mut env.thread,
+            )
+            .unwrap(),
+        EpollWaitOutcome::Ready(1)
+    );
+    assert_ne!(out[0].events & EPOLLPRI, 0);
+
+    // Once watcher 2 reads at offset 0, watcher 2 is re-armed too!
+    let n2 = env
+        .vfs
+        .read(&env.thread, &env.fds, ev_fd2, &mut buf)
+        .unwrap();
+    assert!(
+        core::str::from_utf8(&buf[..n2])
+            .unwrap()
+            .contains("max 1\n")
+    );
+    assert!(
+        !env.vfs
+            .poll_readiness(&env.thread, &env.fds, ev_fd2)
+            .unwrap()
+            .contains(PollEvents::PRI)
+    );
+
+    env.vfs.close(&env.thread, &env.fds, ep1).unwrap();
+    env.vfs.close(&env.thread, &env.fds, ep2).unwrap();
+    env.vfs.close(&env.thread, &env.fds, ev_fd1).unwrap();
+    env.vfs.close(&env.thread, &env.fds, ev_fd2).unwrap();
+
+    // Finding 18: atomic single-token vs two-token `cpu.max` writes under single lock.
+    env.write_all(b"/sys/fs/cgroup/cpu.max", b"50000 200000\n")
+        .unwrap();
+    assert_eq!(
+        ctrl.cpu_max(),
+        CgroupCpuMax {
+            quota_us: CgroupLimit::Value(50_000),
+            period_us: 200_000,
+        }
+    );
+    env.write_all(b"/sys/fs/cgroup/cpu.max", b"max\n").unwrap();
+    assert_eq!(
+        ctrl.cpu_max(),
+        CgroupCpuMax {
+            quota_us: CgroupLimit::Max,
+            period_us: 200_000,
+        }
+    );
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn audit_13_14_15_16_17_procfs_comm_fd_deleted_meminfo_and_extentfs_validation() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o555)
+        .unwrap();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/tmp", 0o755)
+        .unwrap();
+
+    // Finding 13: extreme/saturating memory stats never overflow `/proc/meminfo`.
+    struct SaturatingStats;
+    impl ProcSystemStats for SaturatingStats {
+        fn memory_snapshot(&self) -> ProcMemorySnapshot {
+            ProcMemorySnapshot {
+                total_bytes: u64::MAX,
+                free_bytes: 0,
+                available_bytes: u64::MAX,
+                buffers_bytes: u64::MAX,
+                cached_bytes: u64::MAX,
+                slab_bytes: u64::MAX,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+            }
+        }
+    }
+
+    let _init = env
+        .tasks
+        .spawn_init_process(&env.thread, TaskHandleSet::default())
+        .unwrap();
+    let procfs = env
+        .vfs
+        .mount_procfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/proc",
+            ProcFsConfig {
+                system_stats: Some(Arc::new(SaturatingStats)),
+                ..ProcFsConfig::default()
+            },
+        )
+        .unwrap();
+    let reg = procfs.process_registry().expect("default registry");
+
+    let meminfo = env.read_to_string(b"/proc/meminfo").unwrap();
+    assert!(meminfo.contains("AnonPages:"));
+
+    // Finding 14: embedded `\n`, `\r`, `\0` in `/proc/<pid>/comm` are sanitized (truncated)
+    // so `/proc/<pid>/stat` and `/proc/<pid>/status` cannot be injected!
+    for (raw, expected) in [
+        (&b"evil\nState:\tZ\n"[..], "evil"),
+        (&b"cr_name\rInjected"[..], "cr_name"),
+        (&b"nul_name\0Extra"[..], "nul_name"),
+        (&b"\nonly_newline"[..], "rvisor"),
+    ] {
+        env.write_all(b"/proc/1/comm", raw).unwrap();
+        assert_eq!(
+            env.read_to_string(b"/proc/1/comm").unwrap(),
+            format!("{expected}\n")
+        );
+        let status = env.read_to_string(b"/proc/1/status").unwrap();
+        assert!(status.starts_with(&format!("Name:\t{expected}\n")));
+        assert_eq!(
+            status.lines().filter(|l| l.starts_with("State:")).count(),
+            1,
+            "status must not contain injected State: lines: {status}"
+        );
+        let stat_line = env.read_to_string(b"/proc/1/stat").unwrap();
+        assert_eq!(stat_line.lines().count(), 1);
+        assert!(stat_line.contains(&format!("({expected})")));
+    }
+
+    // Finding 15: `set_custom_fd` rejects `fd >= (1 << 24)` so inode encoding cannot alias.
+    assert_eq!(
+        reg.set_custom_fd(1, 1 << 24, "pipe:[99]").unwrap_err(),
+        Errno::EINVAL
+    );
+    assert!(reg.set_custom_fd(1, MAX_PROC_FD, "pipe:[77]").is_ok());
+    assert_eq!(
+        env.vfs
+            .readlink(
+                &env.thread,
+                env.fs_ctx,
+                format!("/proc/1/fd/{MAX_PROC_FD}").as_bytes()
+            )
+            .unwrap(),
+        b"pipe:[77]"
+    );
+
+    // Finding 16: `readlink("/proc/<pid>/fd/<n>")` appends `" (deleted)"` for unlinked open files!
+    let proc_fds = Arc::new(FdTable::new(32));
+    reg.set_fd_table(1, Arc::clone(&proc_fds));
+    let open_fd = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &proc_fds,
+            b"/tmp/del_target.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    assert_eq!(
+        env.vfs
+            .readlink(
+                &env.thread,
+                env.fs_ctx,
+                format!("/proc/1/fd/{open_fd}").as_bytes()
+            )
+            .unwrap(),
+        b"/tmp/del_target.txt"
+    );
+    env.vfs
+        .unlink(&env.thread, env.fs_ctx, b"/tmp/del_target.txt")
+        .unwrap();
+    assert_eq!(
+        env.vfs
+            .readlink(
+                &env.thread,
+                env.fs_ctx,
+                format!("/proc/1/fd/{open_fd}").as_bytes()
+            )
+            .unwrap(),
+        b"/tmp/del_target.txt (deleted)"
+    );
+    env.vfs.close(&env.thread, &proc_fds, open_fd).unwrap();
+
+    // Finding 17: Defensive ExtentImageSource validation (unsorted extents sorted cleanly;
+    // overlapping extents and out-of-range image inode IDs rejected with EIO!).
+    struct CustomImage {
+        root_id: u64,
+        child_id: u64,
+        extents: Vec<ImageExtentDesc>,
+        blob: Vec<u8>,
+    }
+    impl ExtentImageSource for CustomImage {
+        fn root_inode(&self) -> u64 {
+            self.root_id
+        }
+        fn lookup_child(&self, parent_id: u64, name: &[u8]) -> Result<Option<u64>, Errno> {
+            if parent_id == self.root_id && name == b"f" {
+                Ok(Some(self.child_id))
+            } else {
+                Ok(None)
+            }
+        }
+        fn readdir(&self, dir_id: u64) -> Result<Vec<ImageDirEntry>, Errno> {
+            if dir_id == self.root_id {
+                Ok(vec![ImageDirEntry {
+                    name: b"f".to_vec(),
+                    inode_id: self.child_id,
+                    d_type: 8,
+                }])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn inode_info(&self, id: u64) -> Result<Option<ImageInodeInfo>, Errno> {
+            if id == self.root_id {
+                Ok(Some(ImageInodeInfo {
+                    id,
+                    mode: S_IFDIR | 0o755,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    mtime_ns: 0,
+                    nlink: 2,
+                    rdev: 0,
+                }))
+            } else if id == self.child_id {
+                Ok(Some(ImageInodeInfo {
+                    id,
+                    mode: S_IFREG | 0o644,
+                    uid: 0,
+                    gid: 0,
+                    size: 2 * PAGE_U64,
+                    mtime_ns: 0,
+                    nlink: 1,
+                    rdev: 0,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        fn read_symlink(&self, _id: u64) -> Result<Vec<u8>, Errno> {
+            Err(Errno::EINVAL)
+        }
+        fn file_extents(&self, _id: u64) -> Result<Vec<ImageExtentDesc>, Errno> {
+            Ok(self.extents.clone())
+        }
+        fn read_blob_range(
+            &self,
+            _blob_id: ImageBlobId,
+            offset: u64,
+            dst: &mut [u8],
+        ) -> Result<usize, Errno> {
+            let off = offset as usize;
+            if off >= self.blob.len() {
+                return Ok(0);
+            }
+            let n = (self.blob.len() - off).min(dst.len());
+            dst[..n].copy_from_slice(&self.blob[off..off + n]);
+            Ok(n)
+        }
+    }
+
+    // 17a. Unsorted non-overlapping extents work cleanly after defensive sort!
+    let mut blob = vec![0x11u8; PAGE_SIZE];
+    blob.extend(vec![0x22u8; PAGE_SIZE]);
+    let unsorted_img = Arc::new(CustomImage {
+        root_id: 1,
+        child_id: 2,
+        extents: vec![
+            ImageExtentDesc {
+                file_offset: PAGE_U64,
+                len: PAGE_U64,
+                blob_id: ImageBlobId::from_u64(1),
+                blob_offset: PAGE_U64,
+            },
+            ImageExtentDesc {
+                file_offset: 0,
+                len: PAGE_U64,
+                blob_id: ImageBlobId::from_u64(1),
+                blob_offset: 0,
+            },
+        ],
+        blob: blob.clone(),
+    });
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/img_unsorted", 0o755)
+        .unwrap();
+    let _efs_u = env
+        .vfs
+        .mount_extentfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/img_unsorted",
+            unsorted_img,
+            new_standalone_host(),
+            ExtentFsConfig::default(),
+        )
+        .unwrap();
+    let fd_u = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/img_unsorted/f",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let mut u_buf = vec![0u8; 2 * PAGE_SIZE];
+    assert_eq!(
+        env.vfs
+            .pread(&env.thread, &env.fds, fd_u, 0, &mut u_buf)
+            .unwrap(),
+        2 * PAGE_SIZE
+    );
+    assert!(u_buf[..PAGE_SIZE].iter().all(|&x| x == 0x11));
+    assert!(u_buf[PAGE_SIZE..].iter().all(|&x| x == 0x22));
+    env.vfs.close(&env.thread, &env.fds, fd_u).unwrap();
+
+    // 17b. Overlapping extents rejected with EIO!
+    let overlap_img = Arc::new(CustomImage {
+        root_id: 1,
+        child_id: 2,
+        extents: vec![
+            ImageExtentDesc {
+                file_offset: 0,
+                len: PAGE_U64,
+                blob_id: ImageBlobId::from_u64(1),
+                blob_offset: 0,
+            },
+            ImageExtentDesc {
+                file_offset: PAGE_U64 / 2,
+                len: PAGE_U64,
+                blob_id: ImageBlobId::from_u64(1),
+                blob_offset: 0,
+            },
+        ],
+        blob: blob.clone(),
+    });
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/img_overlap", 0o755)
+        .unwrap();
+    let _efs_o = env
+        .vfs
+        .mount_extentfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/img_overlap",
+            overlap_img,
+            new_standalone_host(),
+            ExtentFsConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        env.vfs
+            .stat(&env.thread, env.fs_ctx, b"/img_overlap/f")
+            .unwrap_err(),
+        Errno::EIO
+    );
+
+    // 17c. Out-of-range base inode IDs (`>= OVERLAY_INO_BASE = 1 << 48`) rejected with EIO!
+    let bad_root_img = Arc::new(CustomImage {
+        root_id: 1u64 << 48,
+        child_id: 2,
+        extents: Vec::new(),
+        blob: Vec::new(),
+    });
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/img_badroot", 0o755)
+        .unwrap();
+    assert!(
+        env.vfs
+            .mount_extentfs(
+                &env.thread,
+                env.fs_ctx,
+                b"/img_badroot",
+                bad_root_img,
+                new_standalone_host(),
+                ExtentFsConfig::default(),
+            )
+            .is_err()
+    );
+
+    let bad_child_img = Arc::new(CustomImage {
+        root_id: 1,
+        child_id: 1u64 << 48,
+        extents: Vec::new(),
+        blob,
+    });
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/img_badchild", 0o755)
+        .unwrap();
+    let _efs_bc = env
+        .vfs
+        .mount_extentfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/img_badchild",
+            bad_child_img,
+            new_standalone_host(),
+            ExtentFsConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        env.vfs
+            .stat(&env.thread, env.fs_ctx, b"/img_badchild/f")
+            .unwrap_err(),
+        Errno::EIO
+    );
     assert_eq!(held_lock_count(), 0);
 }
 

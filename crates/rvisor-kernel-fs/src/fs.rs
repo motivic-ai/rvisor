@@ -207,6 +207,16 @@ pub trait FsBacking: Send + Sync {
         false
     }
 
+    /// Returns `true` if guest VFS namespace mutations (`mkdir`, `rmdir`, `unlink`,
+    /// `symlink`, `link`, `rename`, `open(O_CREAT)`) are allowed on this filesystem.
+    ///
+    /// Synthetic kernel virtual filesystems (`procfs`, `sysfs`, `cgroupfs`, `AttrTree`)
+    /// return `false` while internal builders calling `Filesystem::create_entry` directly
+    /// continue to work.
+    fn allows_namespace_mutations(&self) -> bool {
+        true
+    }
+
     /// Returns `true` if cached dentries must be revalidated via [`Self::revalidate`]
     /// on lookup (used by dynamic virtual filesystems like `procfs`).
     fn needs_revalidate(&self) -> bool {
@@ -253,8 +263,25 @@ pub trait FsBacking: Send + Sync {
             .map(|e| (e, BackingMetaExtra::default())))
     }
 
+    /// Atomically publish `candidate` as the canonical live `Handle<Inode>` for `ino`, or
+    /// return `Some(existing)` (already pinned via `fs.try_pin_inode`) if a concurrent
+    /// cold lookup already materialized `ino` (prevents duplicate inodes for base hardlinks).
+    fn register_or_get_inode(
+        &self,
+        _pin: &OnlinePin<'_>,
+        _fs: &Filesystem,
+        _ino: u64,
+        _candidate: Handle<Inode>,
+    ) -> Option<Handle<Inode>> {
+        None
+    }
+
     /// Notification invoked after a newly materialized inode row is published for `ino`.
     fn on_inode_materialized(&self, _ino: u64, _inode: Handle<Inode>) {}
+
+    /// Notification invoked strictly after [`Filesystem::lookup_child_pinned`] releases all
+    /// kernel locks (`DentryRow`), whether the cold lookup succeeded, raced, or aborted.
+    fn on_lookup_complete(&self, _thread: &RegisteredThread, _ino: u64, _file_kind: FileKind) {}
 
     /// Optional directory enumeration override invoked strictly outside `DentryRow` locks.
     /// Return `Ok(Some(entries))` to replace the child list (excluding `.` and `..`), or
@@ -364,8 +391,18 @@ pub trait FsBacking: Send + Sync {
     /// Optional notification invoked after an inode row is permanently freed from `Table<Inode>`.
     fn on_inode_free(&self, _ino: u64, _backend_id: u64) {}
 
-    /// Extended inode-free notification carrying `thread` (defaults to [`Self::on_inode_free`]).
-    fn on_inode_free_with_thread(&self, _thread: &RegisteredThread, ino: u64, backend_id: u64) {
+    /// Extended inode-free notification carrying `thread`, freed `inode` handle,
+    /// `file_kind`, `backend_id`, and final `nlink` (`0` for permanently unlinked
+    /// inodes, `> 0` for evicted backing inodes). Defaults to [`Self::on_inode_free`].
+    fn on_inode_free_with_thread(
+        &self,
+        _thread: &RegisteredThread,
+        ino: u64,
+        _inode: Handle<Inode>,
+        _file_kind: FileKind,
+        backend_id: u64,
+        _nlink: u32,
+    ) {
         self.on_inode_free(ino, backend_id);
     }
 
@@ -567,6 +604,8 @@ pub struct CreateInodeSpec {
     pub symlink_target: Option<Vec<u8>>,
     pub evictable: Option<bool>,
     pub explicit_ino: Option<u64>,
+    /// Optional `rvisor-kernel-mm` `FileContent` published atomically on inode allocation.
+    pub content: Handle<FileContent>,
 }
 
 impl CreateInodeSpec {
@@ -582,6 +621,7 @@ impl CreateInodeSpec {
             symlink_target: None,
             evictable: None,
             explicit_ino: None,
+            content: Handle::INVALID,
         }
     }
 
@@ -597,6 +637,7 @@ impl CreateInodeSpec {
             symlink_target: None,
             evictable: None,
             explicit_ino: None,
+            content: Handle::INVALID,
         }
     }
 
@@ -613,6 +654,7 @@ impl CreateInodeSpec {
             symlink_target: Some(target),
             evictable: None,
             explicit_ino: None,
+            content: Handle::INVALID,
         }
     }
 
@@ -628,6 +670,7 @@ impl CreateInodeSpec {
             symlink_target: None,
             evictable: Some(false),
             explicit_ino: None,
+            content: Handle::INVALID,
         }
     }
 }
@@ -667,6 +710,7 @@ pub struct Filesystem {
     evict_cursor: AtomicU32,
     backing: Option<Arc<dyn FsBacking>>,
     supports_lookup_miss: bool,
+    allows_namespace_mutations: bool,
     needs_revalidate: bool,
     has_dynamic_symlinks: bool,
 
@@ -818,6 +862,9 @@ impl Filesystem {
         let root_dentry = root_dentry_draft.publish();
 
         let supports_lookup_miss = backing.as_ref().is_some_and(|b| b.supports_lookup_miss());
+        let allows_namespace_mutations = backing
+            .as_ref()
+            .is_none_or(|b| b.allows_namespace_mutations());
         let needs_revalidate = backing.as_ref().is_some_and(|b| b.needs_revalidate());
         let has_dynamic_symlinks = backing.as_ref().is_some_and(|b| b.has_dynamic_symlinks());
 
@@ -831,6 +878,7 @@ impl Filesystem {
             evict_cursor: AtomicU32::new(0),
             backing,
             supports_lookup_miss,
+            allows_namespace_mutations,
             needs_revalidate,
             has_dynamic_symlinks,
             dentries,
@@ -908,6 +956,13 @@ impl Filesystem {
     #[inline]
     pub fn supports_lookup_miss(&self) -> bool {
         self.supports_lookup_miss
+    }
+
+    /// Returns `true` if guest VFS namespace mutations (`mkdir`, `rmdir`, `unlink`,
+    /// `symlink`, `link`, `rename`, `open(O_CREAT)`) are permitted on this filesystem.
+    #[inline]
+    pub fn allows_namespace_mutations(&self) -> bool {
+        self.allows_namespace_mutations
     }
 
     /// Returns `true` if cached dentries require backing revalidation on lookup (`procfs`).
@@ -1326,7 +1381,7 @@ impl Filesystem {
                 atime_ns: now,
                 mtime_ns: now,
                 ctime_ns: now,
-                content: Handle::INVALID,
+                content: spec.content,
                 symlink_target: symlink_h,
                 backend_id: spec.backend_id,
                 mode: spec.mode,
@@ -1346,8 +1401,27 @@ impl Filesystem {
             k.store(spec.file_kind.raw() as u32, Ordering::Relaxed)
         });
         self.inode_fast_content
-            .init(&draft, |c| c.store(Handle::INVALID, Ordering::Relaxed));
+            .init(&draft, |c| c.store(spec.content, Ordering::Relaxed));
         Ok(draft.publish())
+    }
+
+    /// Free an unpublished candidate inode row that lost a concurrent hardlink
+    /// materialization race without firing `FsBacking::on_inode_free_with_thread`.
+    fn discard_unpublished_inode(&self, thread: &RegisteredThread, inode: Handle<Inode>) {
+        if !inode.is_valid() {
+            return;
+        }
+        let symlink_h = self
+            .read_inode_meta(inode)
+            .map_or(Handle::INVALID, |m| m.symlink_target);
+        if let Some(word) = self.inode_pin.get_guarded(&self.inodes, inode) {
+            word.fetch_or(INODE_FLAG_DEAD, Ordering::AcqRel);
+        }
+        self.strings.free(thread, symlink_h);
+        let _ = self.inodes.free(thread, inode);
+        if let Some(backing) = &self.backing {
+            backing.release_inode_reservation();
+        }
     }
 
     /// Increment the pin count of `inode` (used by hard links and cache pins).
@@ -1417,17 +1491,25 @@ impl Filesystem {
                 }
                 let next = cur | INODE_FLAG_DEAD;
                 match word.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => break Some((meta.ino, meta.backend_id, meta.symlink_target)),
+                    Ok(_) => {
+                        break Some((
+                            meta.ino,
+                            FileKind::from_raw(meta.file_kind),
+                            meta.backend_id,
+                            meta.nlink,
+                            meta.symlink_target,
+                        ));
+                    }
                     Err(actual) => cur = actual,
                 }
             }
         };
 
-        if let Some((ino, backend_id, symlink_h)) = free_info {
+        if let Some((ino, file_kind, backend_id, nlink, symlink_h)) = free_info {
             self.strings.free(thread, symlink_h);
             let _ = self.inodes.free(thread, inode);
             if let Some(backing) = &self.backing {
-                backing.on_inode_free_with_thread(thread, ino, backend_id);
+                backing.on_inode_free_with_thread(thread, ino, inode, file_kind, backend_id, nlink);
             }
         }
     }
@@ -1746,6 +1828,27 @@ impl Filesystem {
             return Err(Errno::ENOENT);
         };
 
+        // Ensure `on_lookup_complete` ALWAYS runs strictly AFTER `parent_guard` is dropped,
+        // even on early error returns or duplicate-lookup races.
+        struct LookupCompleteGuard<'a> {
+            backing: &'a dyn FsBacking,
+            thread: &'a RegisteredThread,
+            ino: u64,
+            file_kind: FileKind,
+        }
+        impl Drop for LookupCompleteGuard<'_> {
+            fn drop(&mut self) {
+                self.backing
+                    .on_lookup_complete(self.thread, self.ino, self.file_kind);
+            }
+        }
+        let _lookup_complete = LookupCompleteGuard {
+            backing: backing.as_ref(),
+            thread,
+            ino: entry.ino,
+            file_kind: entry.file_kind,
+        };
+
         let mut parent_guard = self
             .dentry_lock
             .write(&self.dentries, parent)
@@ -1770,6 +1873,7 @@ impl Filesystem {
             let pin = thread.pin();
             self.try_pin_inode(&pin, ih).then_some(ih)
         });
+        let mut discarded_candidate: Option<Handle<Inode>> = None;
         let (inode_h, allocated_new) = match reused_inode {
             Some(ih) => (ih, false),
             None => {
@@ -1784,9 +1888,10 @@ impl Filesystem {
                     symlink_target: entry.symlink_target,
                     evictable: Some(evictable),
                     explicit_ino: Some(entry.ino),
+                    content: extra.content,
                 };
-                let ih = self.alloc_inode(thread, &spec)?;
-                let _ = self.update_inode_meta(ih, |m| {
+                let candidate = self.alloc_inode(thread, &spec)?;
+                let _ = self.update_inode_meta(candidate, |m| {
                     m.nlink = entry.nlink;
                     if let Some(ts) = extra.atime_ns {
                         m.atime_ns = ts;
@@ -1797,11 +1902,18 @@ impl Filesystem {
                     if let Some(ts) = extra.ctime_ns {
                         m.ctime_ns = ts;
                     }
-                    if extra.content.is_valid() {
-                        m.content = extra.content;
-                    }
                 });
-                (ih, true)
+                let existing = {
+                    let pin = thread.pin();
+                    backing.register_or_get_inode(&pin, self, entry.ino, candidate)
+                };
+                match existing {
+                    Some(existing_h) => {
+                        discarded_candidate = Some(candidate);
+                        (existing_h, false)
+                    }
+                    None => (candidate, true),
+                }
             }
         };
 
@@ -1816,14 +1928,27 @@ impl Filesystem {
             Ok(c) => c,
             Err(e) => {
                 drop(parent_guard);
+                if let Some(cand) = discarded_candidate {
+                    self.discard_unpublished_inode(thread, cand);
+                }
                 if allocated_new {
-                    let _ = self.update_inode_meta(inode_h, |m| m.nlink = 0);
+                    // Mark evictable without zeroing `m.nlink` so `unpin_inode` reclaims
+                    // the failed materialization without falsely reporting an unlink.
+                    if let Some(word) = self.inode_pin.get_guarded(&self.inodes, inode_h) {
+                        word.fetch_or(INODE_FLAG_EVICTABLE, Ordering::AcqRel);
+                    }
                 }
                 self.unpin_inode(thread, inode_h);
                 return Err(e);
             }
         };
         drop(parent_guard);
+
+        if let Some(cand) = discarded_candidate {
+            self.discard_unpublished_inode(thread, cand);
+        }
+        // Complete lookup bookkeeping before triggering any budget eviction pass.
+        drop(_lookup_complete);
 
         if allocated_new {
             backing.on_inode_materialized(entry.ino, inode_h);
@@ -2353,11 +2478,33 @@ impl Filesystem {
         let name_hash = hash_name(name);
         let key_hash = hash_parent_name(parent, name_hash);
 
+        // Keep materialized backing target pinned across the locked mutation so a
+        // concurrent eviction pass cannot evict it between materialization and lock
+        // acquisition; release the pin strictly AFTER all DentryRow locks drop.
+        struct DentryPinGuard<'a> {
+            fs: &'a Filesystem,
+            thread: &'a RegisteredThread,
+            dentry: Option<Handle<Dentry>>,
+        }
+        impl Drop for DentryPinGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(d) = self.dentry.take() {
+                    self.fs.unpin_dentry(self.thread, d);
+                }
+            }
+        }
+        let mut _pinned_child = DentryPinGuard {
+            fs: self,
+            thread,
+            dentry: None,
+        };
+
         // For read-through / overlay filesystems, ensure an uncached backing target is
         // materialized (and its base-child list prepared for `rmdir`) outside `DentryRow` lock.
         if self.supports_lookup_miss
             && let Ok(ch) = self.lookup_child_pinned(thread, parent, name)
         {
+            _pinned_child.dentry = Some(ch);
             if expect_dir && let Some(backing) = &self.backing {
                 let ch_ino_h = {
                     let pin = thread.pin();
@@ -2369,14 +2516,8 @@ impl Filesystem {
                     && let Ok(meta) = self.read_inode_meta(ih)
                     && is_dir(meta.mode)
                 {
-                    let prep = backing.prepare_dir_emptiness(meta.ino);
-                    self.unpin_dentry(thread, ch);
-                    prep?;
-                } else {
-                    self.unpin_dentry(thread, ch);
+                    backing.prepare_dir_emptiness(meta.ino)?;
                 }
-            } else {
-                self.unpin_dentry(thread, ch);
             }
         }
 
@@ -2573,14 +2714,41 @@ impl Filesystem {
         let old_key_hash = hash_parent_name(old_dir, old_name_hash);
         let new_key_hash = hash_parent_name(new_dir, new_name_hash);
 
+        // Keep materialized source & destination dentries pinned across `rename_inner`
+        // so concurrent eviction cannot race with `FsRename` / `RENAME_NOREPLACE`; drop
+        // these guards strictly AFTER `rename_inner` releases all locks.
+        struct DentryPinGuard<'a> {
+            fs: &'a Filesystem,
+            thread: &'a RegisteredThread,
+            dentry: Option<Handle<Dentry>>,
+        }
+        impl Drop for DentryPinGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(d) = self.dentry.take() {
+                    self.fs.unpin_dentry(self.thread, d);
+                }
+            }
+        }
+        let mut _pinned_src = DentryPinGuard {
+            fs: self,
+            thread,
+            dentry: None,
+        };
+        let mut _pinned_dst = DentryPinGuard {
+            fs: self,
+            thread,
+            dentry: None,
+        };
+
         // For read-through / overlay filesystems, materialize uncached source and
         // destination entries (and prepare base-dir emptiness check for dest if dir)
         // strictly outside `FsRename` and `DentryRow` locks.
         if self.supports_lookup_miss {
             if let Ok(src_ch) = self.lookup_child_pinned(thread, old_dir, old_name) {
-                self.unpin_dentry(thread, src_ch);
+                _pinned_src.dentry = Some(src_ch);
             }
             if let Ok(dst_ch) = self.lookup_child_pinned(thread, new_dir, new_name) {
+                _pinned_dst.dentry = Some(dst_ch);
                 if let Some(backing) = &self.backing {
                     let dst_ino_h = {
                         let pin = thread.pin();
@@ -2592,14 +2760,8 @@ impl Filesystem {
                         && let Ok(meta) = self.read_inode_meta(ih)
                         && is_dir(meta.mode)
                     {
-                        let prep = backing.prepare_dir_emptiness(meta.ino);
-                        self.unpin_dentry(thread, dst_ch);
-                        prep?;
-                    } else {
-                        self.unpin_dentry(thread, dst_ch);
+                        backing.prepare_dir_emptiness(meta.ino)?;
                     }
-                } else {
-                    self.unpin_dentry(thread, dst_ch);
                 }
             }
         }

@@ -523,7 +523,7 @@ impl Vfs {
             fs_ctx,
             mountpoint_path,
             sysfs.filesystem(),
-            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
         )?;
         Ok(sysfs)
     }
@@ -640,11 +640,11 @@ impl Vfs {
         let rp = rp?;
 
         let res = (|| {
-            self.check_mount_writable(thread, rp.parent.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
             let spec = CreateInodeSpec::directory(mode_perms & !umask);
             let _ = fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, false)?;
             Ok(())
@@ -675,11 +675,11 @@ impl Vfs {
         let rp = rp?;
 
         let res = (|| {
-            self.check_mount_writable(thread, rp.parent.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
             fs.rmdir(thread, rp.parent.dentry, &rp.name)
         })();
         self.unpin_path(thread, rp.parent);
@@ -711,11 +711,11 @@ impl Vfs {
             if rp.trailing_slash {
                 return Err(Errno::EISDIR);
             }
-            self.check_mount_writable(thread, rp.parent.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
             fs.unlink(thread, rp.parent.dentry, &rp.name)
         })();
         self.unpin_path(thread, rp.parent);
@@ -751,11 +751,11 @@ impl Vfs {
             if rp.trailing_slash {
                 return Err(Errno::EEXIST);
             }
-            self.check_mount_writable(thread, rp.parent.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
             let spec = CreateInodeSpec::symlink(target.to_vec());
             let _ = fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, false)?;
             Ok(())
@@ -834,11 +834,11 @@ impl Vfs {
             if target.mount != rp.parent.mount {
                 return Err(Errno::EXDEV);
             }
-            self.check_mount_writable(thread, rp.parent.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
             let _ = fs.link_inode(thread, rp.parent.dentry, &rp.name, target.inode, false)?;
             Ok(())
         })();
@@ -894,11 +894,11 @@ impl Vfs {
             if old_rp.parent.mount != new_rp.parent.mount {
                 return Err(Errno::EXDEV);
             }
-            self.check_mount_writable(thread, old_rp.parent.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, old_rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            self.check_namespace_mutable(thread, old_rp.parent.mount, &fs)?;
             fs.rename_with_slash(
                 thread,
                 old_rp.parent.dentry,
@@ -1289,17 +1289,12 @@ impl Vfs {
             }
 
             let create_res = (|| {
-                self.check_mount_writable(thread, rp.parent.mount)?;
+                self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
                 let (child_dentry, child_inode) = if let Some((spec, fc)) =
                     fs.prepare_regular_file(thread, mode_perms & !umask)?
                 {
                     match fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, true) {
-                        Ok((d, ih)) => {
-                            if fc.is_valid() {
-                                let _ = fs.attach_file_content(ih, fc);
-                            }
-                            (d, ih)
-                        }
+                        Ok(pair) => pair,
                         Err(e) => {
                             fs.abort_regular_file(thread, &spec, fc);
                             return Err(e);
@@ -2370,6 +2365,19 @@ impl Vfs {
             .ok_or(Errno::ENOENT)?;
         if MountFlags(meta.flags).contains(MountFlags::RDONLY) {
             return Err(Errno::EROFS);
+        }
+        Ok(())
+    }
+
+    fn check_namespace_mutable(
+        &self,
+        thread: &RegisteredThread,
+        mount: Handle<Mount>,
+        fs: &Filesystem,
+    ) -> Result<(), Errno> {
+        self.check_mount_writable(thread, mount)?;
+        if !fs.allows_namespace_mutations() {
+            return Err(Errno::EACCES);
         }
         Ok(())
     }

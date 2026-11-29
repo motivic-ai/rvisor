@@ -1074,8 +1074,20 @@ impl FsBacking for AttrFsBacking {
         false
     }
 
-    fn on_inode_free(&self, _ino: u64, backend_id: u64) {
-        if backend_id != 0 {
+    fn allows_namespace_mutations(&self) -> bool {
+        false
+    }
+
+    fn on_inode_free_with_thread(
+        &self,
+        _thread: &RegisteredThread,
+        _ino: u64,
+        _inode: Handle<Inode>,
+        file_kind: FileKind,
+        backend_id: u64,
+        _nlink: u32,
+    ) {
+        if file_kind == FileKind::ATTR && backend_id != 0 {
             self.store.unregister_node(backend_id);
         }
     }
@@ -1160,6 +1172,7 @@ impl AttrTree {
             symlink_target: None,
             evictable: Some(false),
             explicit_ino: None,
+            content: Handle::INVALID,
         };
         match self.fs.create_entry(thread, parent, name, &spec, false) {
             Ok(pair) => Ok(pair),

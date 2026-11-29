@@ -121,10 +121,10 @@ pub use pipe::{
 };
 pub use procfs::{
     CurrentTgidFn, DEFAULT_PROC_VERSION, DEFAULT_PROCFS_MAX_CACHED_DENTRIES,
-    DefaultProcSystemStats, ProcArch, ProcFs, ProcFsConfig, ProcLimits, ProcMemorySnapshot,
-    ProcMountsProvider, ProcProcessInfo, ProcProcessProvider, ProcProcessRegistry, ProcRlimit,
-    ProcSystemStats, ProcTgidGuard, ProcVmaInfo, VfsMountsProvider, current_proc_tgid,
-    enter_proc_tgid, with_proc_tgid,
+    DefaultProcSystemStats, MAX_PROC_FD, ProcArch, ProcFs, ProcFsConfig, ProcLimits,
+    ProcMemorySnapshot, ProcMountsProvider, ProcProcessInfo, ProcProcessProvider,
+    ProcProcessRegistry, ProcRlimit, ProcSystemStats, ProcTgidGuard, ProcVmaInfo,
+    VfsMountsProvider, current_proc_tgid, enter_proc_tgid, with_proc_tgid,
 };
 pub use pty::{
     B38400, CREAD, CS8, DevPtsFs, ECHO, ECHOCTL, ECHOE, ECHOK, ECHOKE, ECHONL, FIONREAD, HUPCL,

@@ -27,15 +27,15 @@ use rvisor_kernel_core::host;
 use rvisor_kernel_core::kind::ThreadGroup;
 use rvisor_kernel_frames::PAGE_SIZE;
 use rvisor_kernel_mm::VmaInfo;
-use rvisor_kernel_table::{QuiescenceDomain, RegisteredThread};
+use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
 use crate::abi::{DT_DIR, DT_LNK, DT_REG, Dirent, MountFlags, S_IFDIR, S_IFLNK, S_IFREG};
 use crate::attr::{AttrContext, AttrFileStore, AttrOps, AttrReadMode, ReadOnlyAttr};
 use crate::fd_table::FdTable;
 use crate::fs::{
-    BackingEntry, BackingMetaExtra, CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking,
-    FsBudget, TableMemoryTracker,
+    BackingEntry, BackingMetaExtra, CreateInodeSpec, DENTRY_FLAG_DEAD, DENTRY_FLAG_UNLINKED,
+    Filesystem, FilesystemConfig, FsBacking, FsBudget, TableMemoryTracker,
 };
 use crate::mount::MountInfo;
 use crate::name::host_to_errno;
@@ -60,6 +60,9 @@ const TAG_PID_DIR: u8 = 1;
 const TAG_PID_FILE: u8 = 2;
 const TAG_PID_FD_LINK: u8 = 3;
 
+/// Maximum FD number representable without aliasing in `/proc/<pid>/fd/<n>` inode encoding.
+pub const MAX_PROC_FD: u32 = (1 << 24) - 1;
+
 const PID_FILE_STAT: u16 = 1;
 const PID_FILE_STATUS: u16 = 2;
 const PID_FILE_COMM: u16 = 3;
@@ -71,6 +74,7 @@ const PID_FILE_LIMITS: u16 = 8;
 const PID_FILE_MOUNTS: u16 = 9;
 const PID_FILE_CGROUP: u16 = 10;
 const PID_FILE_OOM_SCORE_ADJ: u16 = 11;
+const PID_FILE_KIND_COUNT: usize = 12;
 
 #[inline]
 const fn encode_pid_dir(pid: u32) -> u64 {
@@ -84,6 +88,7 @@ const fn encode_pid_file(pid: u32, kind: u16) -> u64 {
 
 #[inline]
 const fn encode_pid_fd_link(pid: u32, fd: u32) -> u64 {
+    debug_assert!(fd <= MAX_PROC_FD);
     ((TAG_PID_FD_LINK as u64) << INO_TAG_SHIFT) | ((pid as u64) << 24) | ((fd as u64) & 0xFF_FFFF)
 }
 
@@ -562,10 +567,14 @@ impl ProcProcessRegistry {
         self.update(pid, |e| e.fd_table = Some(fd_table));
     }
 
-    pub fn set_custom_fd(&self, pid: u32, fd: u32, target: impl Into<String>) {
+    pub fn set_custom_fd(&self, pid: u32, fd: u32, target: impl Into<String>) -> Result<(), Errno> {
+        if fd > MAX_PROC_FD {
+            return Err(Errno::EINVAL);
+        }
         self.update(pid, |e| {
             e.custom_fds.insert(fd, target.into());
         });
+        Ok(())
     }
 
     pub fn remove_custom_fd(&self, pid: u32, fd: u32) {
@@ -635,9 +644,11 @@ impl ProcProcessProvider for ProcProcessRegistry {
 }
 
 fn truncate_comm(raw: &str) -> String {
-    let trimmed = raw.trim_end_matches(['\n', '\r', '\0']);
+    // Truncate at any embedded newline/CR/NUL so `/proc/<pid>/stat` and `/proc/<pid>/status`
+    // can never be injected with forged lines or fields.
+    let first_line = raw.split(['\n', '\r', '\0']).next().unwrap_or("");
     let mut out = String::new();
-    for ch in trimmed.chars() {
+    for ch in first_line.chars() {
         if out.len() + ch.len_utf8() > 15 {
             break;
         }
@@ -783,6 +794,9 @@ impl ProcContext {
         if let Some(fd_table) = &info.fd_table {
             let vfs_opt = self.vfs.as_ref().and_then(Weak::upgrade);
             for (fd, file_h) in fd_table.list_open_fds() {
+                if fd > MAX_PROC_FD {
+                    continue;
+                }
                 let target = match &vfs_opt {
                     Some(vfs) => describe_file_description(vfs, thread, file_h)
                         .unwrap_or_else(|| format!("anon_inode:[fd-{fd}]")),
@@ -792,12 +806,17 @@ impl ProcContext {
             }
         }
         for (fd, target) in info.custom_fds {
-            map.insert(fd, target);
+            if fd <= MAX_PROC_FD {
+                map.insert(fd, target);
+            }
         }
         map.into_iter().collect()
     }
 
     fn resolve_fd_target(&self, thread: &RegisteredThread, pid: u32, fd: u32) -> Option<String> {
+        if fd > MAX_PROC_FD {
+            return None;
+        }
         let info = self.proc_info(pid);
         if let Some(custom) = info.custom_fds.get(&fd) {
             return Some(custom.clone());
@@ -928,7 +947,7 @@ impl ProcContext {
         let _ = writeln!(
             out,
             "AnonPages:      {:>8} kB",
-            active.saturating_sub(cached + buffers + slab)
+            active.saturating_sub(cached.saturating_add(buffers).saturating_add(slab))
         );
         let _ = writeln!(out, "Mapped:         {:>8} kB", 0);
         let _ = writeln!(out, "Shmem:          {:>8} kB", 0);
@@ -1182,10 +1201,21 @@ fn describe_file_description(
     }
     if meta.mount.is_valid()
         && meta.dentry.is_valid()
-        && let Some(path) = vfs
+        && let Some(mut path) = vfs
             .mounts()
             .resolve_dentry_path(thread, meta.mount, meta.dentry)
     {
+        let is_deleted = vfs
+            .mounts()
+            .get_fs_for_thread(thread, meta.mount)
+            .is_some_and(|fs| {
+                let pin = thread.pin();
+                fs.dentry_pin_word(&pin, meta.dentry)
+                    .is_some_and(|w| (w & (DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD)) != 0)
+            });
+        if is_deleted {
+            path.push_str(" (deleted)");
+        }
         return Some(path);
     }
     Some(match kind {
@@ -1253,7 +1283,6 @@ where
 
 struct PidAttrNode {
     ctx: Arc<ProcContext>,
-    pid: u32,
     kind: u16,
 }
 
@@ -1272,30 +1301,34 @@ impl AttrOps for PidAttrNode {
     fn show_with_thread(
         &self,
         thread: &RegisteredThread,
-        _attr_ctx: &AttrContext,
+        attr_ctx: &AttrContext,
         out: &mut Vec<u8>,
     ) -> Result<(), Errno> {
-        if !self.ctx.is_pid_live(self.pid) {
+        let DecodedProcIno::PidFile(pid, kind) = decode_proc_ino(attr_ctx.ino) else {
+            return Err(Errno::ENOENT);
+        };
+        debug_assert_eq!(kind, self.kind);
+        if !self.ctx.is_pid_live(pid) {
             return Err(Errno::ESRCH);
         }
         match self.kind {
-            PID_FILE_STAT => self.ctx.format_pid_stat(thread, self.pid, out),
-            PID_FILE_STATUS => self.ctx.format_pid_status(thread, self.pid, out),
+            PID_FILE_STAT => self.ctx.format_pid_stat(thread, pid, out),
+            PID_FILE_STATUS => self.ctx.format_pid_status(thread, pid, out),
             PID_FILE_COMM => {
-                let comm = truncate_comm(&self.ctx.proc_info(self.pid).comm);
+                let comm = truncate_comm(&self.ctx.proc_info(pid).comm);
                 let _ = writeln!(out, "{comm}");
                 Ok(())
             }
             PID_FILE_CMDLINE => {
-                let cmdline = self.ctx.proc_info(self.pid).cmdline;
+                let cmdline = self.ctx.proc_info(pid).cmdline;
                 for arg in cmdline {
                     out.extend_from_slice(arg.as_bytes());
                     out.push(0);
                 }
                 Ok(())
             }
-            PID_FILE_MAPS => self.ctx.format_pid_maps(self.pid, out),
-            PID_FILE_LIMITS => self.ctx.format_pid_limits(self.pid, out),
+            PID_FILE_MAPS => self.ctx.format_pid_maps(pid, out),
+            PID_FILE_LIMITS => self.ctx.format_pid_limits(pid, out),
             PID_FILE_MOUNTS => {
                 self.ctx.format_mounts(thread, out);
                 Ok(())
@@ -1305,7 +1338,7 @@ impl AttrOps for PidAttrNode {
                 Ok(())
             }
             PID_FILE_OOM_SCORE_ADJ => {
-                let adj = self.ctx.proc_info(self.pid).oom_score_adj;
+                let adj = self.ctx.proc_info(pid).oom_score_adj;
                 let _ = writeln!(out, "{adj}");
                 Ok(())
             }
@@ -1313,14 +1346,18 @@ impl AttrOps for PidAttrNode {
         }
     }
 
-    fn store(&self, _attr_ctx: &AttrContext, data: &[u8]) -> Result<usize, Errno> {
-        if !self.ctx.is_pid_live(self.pid) {
+    fn store(&self, attr_ctx: &AttrContext, data: &[u8]) -> Result<usize, Errno> {
+        let DecodedProcIno::PidFile(pid, kind) = decode_proc_ino(attr_ctx.ino) else {
+            return Err(Errno::ENOENT);
+        };
+        debug_assert_eq!(kind, self.kind);
+        if !self.ctx.is_pid_live(pid) {
             return Err(Errno::ESRCH);
         }
         match self.kind {
             PID_FILE_COMM => {
                 let s = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
-                self.ctx.processes.set_comm(self.pid, truncate_comm(s))?;
+                self.ctx.processes.set_comm(pid, truncate_comm(s))?;
                 Ok(data.len())
             }
             PID_FILE_OOM_SCORE_ADJ => {
@@ -1331,7 +1368,7 @@ impl AttrOps for PidAttrNode {
                 if !(-1000..=1000).contains(&val) {
                     return Err(Errno::EINVAL);
                 }
-                self.ctx.processes.set_oom_score_adj(self.pid, val)?;
+                self.ctx.processes.set_oom_score_adj(pid, val)?;
                 Ok(data.len())
             }
             _ => Err(Errno::EACCES),
@@ -1346,8 +1383,12 @@ impl AttrOps for PidAttrNode {
 struct ProcFsBacking {
     ctx: Arc<ProcContext>,
     store: Arc<AttrFileStore>,
-    /// Deduplicated `AttrFileStore` node IDs keyed by dynamic `ino`, plus static node IDs for Drop cleanup.
-    dynamic_nodes: Mutex<HashMap<u64, u64>>,
+    /// Static per-kind `AttrFileStore` node IDs registered ONCE for the 9 `/proc/<pid>/*`
+    /// attribute files (indexed by `PID_FILE_*`), bounding `AttrFileStore` to O(1) and
+    /// eliminating dynamic node registration races and leaks by construction.
+    pid_attr_node_ids: [u64; PID_FILE_KIND_COUNT],
+    /// All static `AttrFileStore` node IDs owned by this `ProcFs` (system-wide + 9 per-PID
+    /// kind handlers) for clean unregistration on `Drop`.
     static_nodes: Mutex<Vec<u64>>,
 }
 
@@ -1357,41 +1398,28 @@ impl ProcFsBacking {
         self.static_nodes.lock().unwrap().push(id);
         id
     }
-
-    fn get_or_register_pid_attr(&self, ino: u64, pid: u32, kind: u16) -> u64 {
-        let mut map = self.dynamic_nodes.lock().unwrap();
-        if let Some(&existing) = map.get(&ino) {
-            return existing;
-        }
-        let node: Arc<dyn AttrOps> = Arc::new(PidAttrNode {
-            ctx: Arc::clone(&self.ctx),
-            pid,
-            kind,
-        });
-        let id = self.store.register_node(node);
-        map.insert(ino, id);
-        id
-    }
 }
 
 impl Drop for ProcFsBacking {
     fn drop(&mut self) {
-        let dyn_ids: Vec<u64> = self
-            .dynamic_nodes
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, id)| id)
-            .collect();
-        for id in dyn_ids {
-            self.store.unregister_node(id);
-        }
         let static_ids: Vec<u64> = core::mem::take(&mut *self.static_nodes.lock().unwrap());
         for id in static_ids {
             self.store.unregister_node(id);
         }
     }
 }
+
+const PID_ATTR_KINDS: &[u16] = &[
+    PID_FILE_STAT,
+    PID_FILE_STATUS,
+    PID_FILE_COMM,
+    PID_FILE_CMDLINE,
+    PID_FILE_MAPS,
+    PID_FILE_LIMITS,
+    PID_FILE_MOUNTS,
+    PID_FILE_CGROUP,
+    PID_FILE_OOM_SCORE_ADJ,
+];
 
 const PID_DIR_ENTRIES: &[(&[u8], u16, u8)] = &[
     (b"stat", PID_FILE_STAT, DT_REG),
@@ -1410,6 +1438,10 @@ const PID_DIR_ENTRIES: &[(&[u8], u16, u8)] = &[
 impl FsBacking for ProcFsBacking {
     fn supports_lookup_miss(&self) -> bool {
         true
+    }
+
+    fn allows_namespace_mutations(&self) -> bool {
+        false
     }
 
     fn needs_revalidate(&self) -> bool {
@@ -1546,7 +1578,14 @@ impl FsBacking for ProcFsBacking {
                         }
                     }
                     _ => {
-                        let node_id = self.get_or_register_pid_attr(ino, pid, kind);
+                        let node_id = self
+                            .pid_attr_node_ids
+                            .get(kind as usize)
+                            .copied()
+                            .unwrap_or(0);
+                        if node_id == 0 {
+                            return Ok(None);
+                        }
                         let perms = match kind {
                             PID_FILE_COMM | PID_FILE_OOM_SCORE_ADJ => 0o644,
                             _ => 0o444,
@@ -1581,6 +1620,9 @@ impl FsBacking for ProcFsBacking {
                 let Some(fd) = parse_decimal_u32(name) else {
                     return Ok(None);
                 };
+                if fd > MAX_PROC_FD {
+                    return Ok(None);
+                }
                 let Some(target) = self.ctx.resolve_fd_target(thread, pid, fd) else {
                     return Ok(None);
                 };
@@ -1669,23 +1711,6 @@ impl FsBacking for ProcFsBacking {
             _ => Ok(None),
         }
     }
-
-    fn on_inode_free(&self, ino: u64, backend_id: u64) {
-        if backend_id != 0 {
-            let removed = {
-                let mut map = self.dynamic_nodes.lock().unwrap();
-                if map.get(&ino) == Some(&backend_id) {
-                    map.remove(&ino);
-                    true
-                } else {
-                    false
-                }
-            };
-            if removed {
-                self.store.unregister_node(backend_id);
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1695,7 +1720,6 @@ impl FsBacking for ProcFsBacking {
 /// Mountable `procfs` (`/proc`) virtual filesystem.
 pub struct ProcFs {
     fs: Arc<Filesystem>,
-    backing: Arc<ProcFsBacking>,
     default_stats: Option<Arc<DefaultProcSystemStats>>,
     default_registry: Option<Arc<ProcProcessRegistry>>,
 }
@@ -1760,11 +1784,23 @@ impl ProcFs {
             current_tgid_fn: config.current_tgid_fn,
         });
 
+        let mut pid_attr_node_ids = [0u64; PID_FILE_KIND_COUNT];
+        let mut initial_static_nodes = Vec::with_capacity(PID_ATTR_KINDS.len() + 8);
+        for &kind in PID_ATTR_KINDS {
+            let node: Arc<dyn AttrOps> = Arc::new(PidAttrNode {
+                ctx: Arc::clone(&ctx),
+                kind,
+            });
+            let id = store.register_node(node);
+            pid_attr_node_ids[kind as usize] = id;
+            initial_static_nodes.push(id);
+        }
+
         let backing = Arc::new(ProcFsBacking {
             ctx: Arc::clone(&ctx),
             store,
-            dynamic_nodes: Mutex::new(HashMap::new()),
-            static_nodes: Mutex::new(Vec::new()),
+            pid_attr_node_ids,
+            static_nodes: Mutex::new(initial_static_nodes),
         });
 
         let mut fs_cfg = FilesystemConfig::compact("proc");
@@ -1797,6 +1833,7 @@ impl ProcFs {
             symlink_target: Some(b"1".to_vec()),
             evictable: Some(false),
             explicit_ino: Some(PROC_SELF_INO),
+            content: Handle::INVALID,
         };
         let _ = fs.create_entry(thread, root, b"self", &self_spec, false)?;
 
@@ -1814,6 +1851,7 @@ impl ProcFs {
                 symlink_target: None,
                 evictable: Some(false),
                 explicit_ino: None,
+                content: Handle::INVALID,
             };
             let _ = fs.create_entry(thread, root, name, &spec, false)?;
             Ok(())
@@ -1908,7 +1946,6 @@ impl ProcFs {
 
         Ok(Self {
             fs,
-            backing,
             default_stats,
             default_registry,
         })
@@ -1932,9 +1969,12 @@ impl ProcFs {
         self.default_registry.as_ref()
     }
 
-    /// Number of currently registered dynamic per-PID `AttrFileStore` nodes (for leak tests).
+    /// Number of currently registered dynamic per-PID `AttrFileStore` nodes (always `0`,
+    /// since the 9 per-PID attribute kinds are statically registered once per `ProcFs`
+    /// and decode `pid` from `AttrContext::ino`).
+    #[inline]
     pub fn dynamic_attr_node_count(&self) -> usize {
-        self.backing.dynamic_nodes.lock().unwrap().len()
+        0
     }
 
     /// Explicitly run dentry eviction and memory reclamation on `procfs`.

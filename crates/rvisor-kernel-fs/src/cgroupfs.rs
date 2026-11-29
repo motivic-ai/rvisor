@@ -12,6 +12,7 @@
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, RwLock};
 
@@ -334,9 +335,7 @@ impl CgroupController {
     pub fn apply_subtree_control(&self, raw: &str) -> Result<(), Errno> {
         let mut guard = self.limits.write().unwrap();
         let mut next = guard.subtree_control.clone();
-        let mut saw_token = false;
         for tok in raw.split_ascii_whitespace() {
-            saw_token = true;
             let (enable, name) = if let Some(n) = tok.strip_prefix('+') {
                 (true, n)
             } else if let Some(n) = tok.strip_prefix('-') {
@@ -354,9 +353,6 @@ impl CgroupController {
             } else {
                 next.retain(|c| c != name);
             }
-        }
-        if !saw_token && !raw.trim().is_empty() {
-            return Err(Errno::EINVAL);
         }
         // Keep canonical controller order.
         let ordered: Vec<String> = self
@@ -432,6 +428,15 @@ impl CgroupController {
         let validated = CgroupCpuMax::new(cpu_max.quota_us, cpu_max.period_us)?;
         self.limits.write().unwrap().cpu_max = validated;
         Ok(())
+    }
+
+    /// Atomically parse and apply a `cpu.max` write payload under a single write lock so
+    /// a single-token quota update never races with a concurrent period update.
+    pub fn apply_cpu_max(&self, raw: &str) -> Result<CgroupCpuMax, Errno> {
+        let mut guard = self.limits.write().unwrap();
+        let parsed = CgroupCpuMax::parse(raw, guard.cpu_max.period_us)?;
+        guard.cpu_max = parsed;
+        Ok(parsed)
     }
 
     // --- PIDs limit & usage ---
@@ -573,6 +578,19 @@ impl CgroupController {
 
 struct MemoryEventsAttr {
     ctrl: Arc<CgroupController>,
+    /// Per-open last-seen `memory_events_notifier` sequence keyed by `AttrContext::open_id`
+    /// (matches Linux `kernfs` per-open `of->event` tracking so multiple watchers each
+    /// independently receive `POLLPRI`/`EPOLLPRI` until *their* offset-0 read).
+    seen_seq: RwLock<HashMap<u64, u64>>,
+}
+
+impl MemoryEventsAttr {
+    fn new(ctrl: Arc<CgroupController>) -> Arc<Self> {
+        Arc::new(Self {
+            ctrl,
+            seen_seq: RwLock::new(HashMap::new()),
+        })
+    }
 }
 
 impl AttrOps for MemoryEventsAttr {
@@ -584,12 +602,27 @@ impl AttrOps for MemoryEventsAttr {
         AttrReadMode::FreshOnOffsetZero
     }
 
+    fn on_open(&self, ctx: &AttrContext) -> Result<(), Errno> {
+        let cur = self.ctrl.memory_events_notifier.sequence();
+        self.seen_seq.write().unwrap().insert(ctx.open_id, cur);
+        Ok(())
+    }
+
+    fn on_close(&self, ctx: &AttrContext) {
+        self.seen_seq.write().unwrap().remove(&ctx.open_id);
+    }
+
     fn show(&self, ctx: &AttrContext, out: &mut Vec<u8>) -> Result<(), Errno> {
-        if ctx.offset == 0 {
-            // Re-arm `POLLPRI`/`EPOLLPRI` on offset-0 read (matches Linux kernfs semantics).
-            self.ctrl.memory_events_notifier.clear(PollEvents::PRI);
-        }
+        // Sample `seq` BEFORE reading the atomic event counters so any concurrent
+        // `record_memory_event` that increments after `seq` leaves `sequence() > seq`
+        // and never drops a `POLLPRI`/`EPOLLPRI` wakeup.
+        let seq = self.ctrl.memory_events_notifier.sequence();
         let ev = self.ctrl.memory_events();
+        if ctx.offset == 0 {
+            let mut map = self.seen_seq.write().unwrap();
+            let entry = map.entry(ctx.open_id).or_insert(0);
+            *entry = (*entry).max(seq);
+        }
         let _ = writeln!(out, "low {}", ev.low);
         let _ = writeln!(out, "high {}", ev.high);
         let _ = writeln!(out, "max {}", ev.max);
@@ -597,6 +630,22 @@ impl AttrOps for MemoryEventsAttr {
         let _ = writeln!(out, "oom_kill {}", ev.oom_kill);
         let _ = writeln!(out, "oom_group_kill {}", ev.oom_group_kill);
         Ok(())
+    }
+
+    fn poll_readiness(&self, ctx: &AttrContext) -> PollEvents {
+        let cur = self.ctrl.memory_events_notifier.sequence();
+        let seen = self
+            .seen_seq
+            .read()
+            .unwrap()
+            .get(&ctx.open_id)
+            .copied()
+            .unwrap_or(cur);
+        if cur > seen {
+            PollEvents::IN | PollEvents::PRI
+        } else {
+            PollEvents::IN
+        }
     }
 
     fn notifier(&self) -> Option<&AttrNotifier> {
@@ -776,9 +825,7 @@ impl CgroupFs {
         tree.add_file(
             thread,
             b"memory.events",
-            Arc::new(MemoryEventsAttr {
-                ctrl: Arc::clone(&controller),
-            }),
+            MemoryEventsAttr::new(Arc::clone(&controller)),
         )?;
 
         // 7. `memory.pressure` (PSI read-only)
@@ -822,9 +869,7 @@ impl CgroupFs {
                             return Err(Errno::EACCES);
                         }
                         let raw = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
-                        let cur_period = ctrl_w.cpu_max().period_us;
-                        let parsed = CgroupCpuMax::parse(raw, cur_period)?;
-                        ctrl_w.set_cpu_max(parsed)?;
+                        let _ = ctrl_w.apply_cpu_max(raw)?;
                         Ok(data.len())
                     },
                 ),
