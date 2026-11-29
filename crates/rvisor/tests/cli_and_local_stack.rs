@@ -107,6 +107,7 @@ fn run_cli(url: &str, api_key: Option<&str>, args: &[&str]) -> Output {
         .env_remove("RVISOR_GATEWAY_URL")
         .env_remove("RVISOR_PLATFORM_GATEWAY_URL")
         .env_remove("RVISOR_API_KEY")
+        .env_remove("RVISOR_RPC_URL")
         .env("RVISOR_API_URL", url);
     if let Some(key) = api_key {
         cmd.env("RVISOR_API_KEY", key);
@@ -1010,4 +1011,135 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
     drop(stack.inner_mut().stdin.take());
     let status = stack.inner_mut().wait().expect("wait real local up");
     assert!(status.success());
+}
+
+fn real_bin_dir() -> Option<PathBuf> {
+    let dir = Path::new(rvisor_bin()).parent()?.to_path_buf();
+    ["rvisor-infra-scheduler", "rvisor-infra-api", "rvisor-bench"]
+        .iter()
+        .all(|b| dir.join(b).is_file())
+        .then_some(dir)
+}
+
+fn json_str(out: &Output, key: &str) -> String {
+    assert!(
+        out.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_json(std::str::from_utf8(&out.stdout).unwrap())
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get(key)
+        .and_then(JsonValue::as_str)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing `{key}` in {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+        .to_owned()
+}
+
+#[test]
+fn local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp() {
+    let Some(bin_dir) = real_bin_dir() else {
+        eprintln!("skipping: build the local-stack binaries first (cargo xtask e2e)");
+        return;
+    };
+    let tmp = TempDir::new("rvrp-real-cli");
+    let env_file = tmp.path().join("stack.env");
+    let admin_key = "rvk_test_rvrp_cli_admin_key";
+    let mut stack = ChildGuard::new(
+        Command::new(rvisor_bin())
+            .args([
+                "local", "up", "--mode", "real", "--worker", "null", "--port", "0",
+            ])
+            .arg("--state-dir")
+            .arg(tmp.path().join("state"))
+            .arg("--bin-dir")
+            .arg(&bin_dir)
+            .arg("--env-file")
+            .arg(&env_file)
+            .args(["--api-key", admin_key, "--startup-timeout-ms", "15000"])
+            .arg("--exit-on-stdin-eof")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn real local up"),
+    );
+    let env_text = wait_for_nonempty_file(&env_file, Duration::from_secs(15));
+    let var = |k: &str| {
+        env_text
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .unwrap_or_else(|| panic!("missing {k} in env file:\n{env_text}"))
+            .to_owned()
+    };
+    let api_url = var("RVISOR_API_URL");
+    let rpc_url = var("RVISOR_RPC_URL");
+    assert!(rpc_url.starts_with("rvrp://127.0.0.1:"), "{rpc_url}");
+
+    // `--url rvrp://...` has no HTTP endpoint at all, so these calls can only succeed over RVRP.
+    let rpc = |args: &[&str]| run_cli(&rpc_url, Some(admin_key), args);
+    let job = json_str(&rpc(&["--json", "create", "--tier", "spot"]), "job_id");
+    assert_eq!(json_str(&rpc(&["--json", "get", &job]), "job_id"), job);
+    let ls = rpc(&["--json", "ls"]);
+    assert!(String::from_utf8_lossy(&ls.stdout).contains(&job));
+    assert!(rpc(&["health"]).status.success());
+    assert_eq!(
+        rpc(&["get", "0:999999999"]).status.code(),
+        Some(3),
+        "RVRP NotFound maps to exit code 3"
+    );
+    assert_eq!(rpc(&["workers"]).status.code(), Some(2), "HTTP-only call");
+    let term = json_str(&rpc(&["--json", "terminate", &job]), "status");
+    assert_eq!(term, "delivered");
+    let waited = rpc(&["--json", "wait", &job, "--timeout-ms", "10000"]);
+    assert!(waited.status.success());
+    assert!(String::from_utf8_lossy(&waited.stdout).contains("\"exit_code\":0"));
+
+    // RVISOR_API_URL + RVISOR_RPC_URL together: lifecycle over RVRP, workers over HTTP.
+    let both = Command::new(rvisor_bin())
+        .env("RVISOR_API_URL", &api_url)
+        .env("RVISOR_RPC_URL", &rpc_url)
+        .env("RVISOR_API_KEY", admin_key)
+        .args(["--json", "create"])
+        .output()
+        .unwrap();
+    let job2 = json_str(&both, "job_id");
+    assert_eq!(
+        json_str(
+            &run_cli(&api_url, Some(admin_key), &["--json", "get", &job2]),
+            "job_id"
+        ),
+        job2
+    );
+    assert!(
+        run_cli(&api_url, Some(admin_key), &["workers"])
+            .status
+            .success()
+    );
+
+    drop(stack.inner_mut().stdin.take());
+    assert!(stack.inner_mut().wait().unwrap().success());
+}
+
+#[test]
+fn local_smoke_real_reports_rvrp_endpoint() {
+    let Some(bin_dir) = real_bin_dir() else {
+        return;
+    };
+    let out = Command::new(rvisor_bin())
+        .args([
+            "--json", "local", "smoke", "--mode", "real", "--worker", "null",
+        ])
+        .arg("--bin-dir")
+        .arg(&bin_dir)
+        .args(["--startup-timeout-ms", "15000"])
+        .output()
+        .unwrap();
+    assert!(json_str(&out, "rpc_url").starts_with("rvrp://"));
 }

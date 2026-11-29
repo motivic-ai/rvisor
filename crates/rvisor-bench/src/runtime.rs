@@ -8,10 +8,12 @@
 //!
 //! Covers all required dimensions:
 //! - Start-up latency (`startup_ms`)
-//! - Syscall cost (`getpid` tight loop, `syscall_ns`)
+//! - Syscall cost (`getpid` tight loop, `syscall_ns`; and through a libc-shaped
+//!   `mov $nr, %eax; syscall` site that syscall-patching runtimes rewrite, `syscall_libc_ns`)
 //! - Page-fault cost (`mmap` anonymous + touch 4 KiB pages, `page_fault_us`)
 //! - Memory per sandbox (`VmRSS` KiB inside guest + host-side sandbox footprint note)
 //! - Snapshot and restore (`snapshot_ms`, `restore_ms` — empty/N/A for native, explicit reason when unavailable)
+//! - In-sandbox loopback TCP (`tcp_rtt_us` 64 B ping-pong p50, `tcp_bulk_mbps` 16 MiB one way)
 
 use std::env;
 use std::fs;
@@ -30,7 +32,8 @@ use crate::drain::{
 /// Uses ONLY Gate-G1 raw Linux syscalls on its hot paths (`write`, `mmap`, `munmap`,
 /// `getpid`, `clock_gettime`, `nanosleep`, `exit_group`), with optional best-effort
 /// `/proc/self/status` inspection (`openat`/`read`/`close`, returning `-1` cleanly
-/// on `-ENOSYS`). Zero libc startup noise (~9.5 KiB static binary), so the exact
+/// on `-ENOSYS`). The `tcp` mode adds sockets and epoll and prints `tcp_error=<stage> errno=<n>`
+/// and exits 4 when the runner lacks them. Zero libc startup noise (~15 KiB static binary), so the exact
 /// same binary runs across native Linux, gVisor `runsc`, and `rvisor-warden --run`.
 const PROBE_WORKLOAD_FREESTANDING_C: &str = r#"
 typedef __UINT64_TYPE__ uint64_t;
@@ -49,6 +52,18 @@ typedef __UINTPTR_TYPE__ uintptr_t;
 #define SYS_CLOCK_GETTIME 228L
 #define SYS_EXIT_GROUP    231L
 #define SYS_OPENAT        257L
+#define SYS_SOCKET        41L
+#define SYS_CONNECT       42L
+#define SYS_BIND          49L
+#define SYS_LISTEN        50L
+#define SYS_GETSOCKNAME   51L
+#define SYS_SETSOCKOPT    54L
+#define SYS_GETSOCKOPT    55L
+#define SYS_EPOLL_CTL     233L
+#define SYS_EPOLL_PWAIT   281L
+#define SYS_ACCEPT4       288L
+#define SYS_EPOLL_CREATE1 291L
+#define EPOLL_PACKED __attribute__((packed))
 
 static inline int64_t raw_syscall0(int64_t nr) {
     int64_t ret;
@@ -122,6 +137,13 @@ static inline int64_t raw_syscall6(
     return ret;
 }
 
+/* `getpid` at a site shaped like the glibc/musl wrappers' `mov $nr, %eax; syscall`. */
+static inline int64_t getpid_libc_site(void) {
+    int64_t ret;
+    __asm__ volatile("mov $39, %%eax\n\tsyscall" : "=a"(ret) : : "rcx", "r11", "memory");
+    return ret;
+}
+
 #elif defined(__linux__) && defined(__aarch64__)
 #define SYS_OPENAT        56L
 #define SYS_CLOSE         57L
@@ -133,6 +155,18 @@ static inline int64_t raw_syscall6(
 #define SYS_GETPID        172L
 #define SYS_MUNMAP        215L
 #define SYS_MMAP          222L
+#define SYS_EPOLL_CREATE1 20L
+#define SYS_EPOLL_CTL     21L
+#define SYS_EPOLL_PWAIT   22L
+#define SYS_SOCKET        198L
+#define SYS_BIND          200L
+#define SYS_LISTEN        201L
+#define SYS_CONNECT       203L
+#define SYS_GETSOCKNAME   204L
+#define SYS_SETSOCKOPT    208L
+#define SYS_GETSOCKOPT    209L
+#define SYS_ACCEPT4       242L
+#define EPOLL_PACKED
 
 static inline int64_t raw_syscall0(int64_t nr) {
     register int64_t x8 __asm__("x8") = nr;
@@ -192,6 +226,10 @@ static inline int64_t raw_syscall6(
         : "memory"
     );
     return x0;
+}
+
+static inline int64_t getpid_libc_site(void) {
+    return raw_syscall0(SYS_GETPID);
 }
 
 #else
@@ -335,6 +373,223 @@ static int64_t read_vmrss_kib(void) {
     return -1;
 }
 
+#define AF_INET       2L
+#define SOCK_STREAM   1L
+#define SOCK_NONBLOCK 0x800L
+#define SOCK_CLOEXEC  0x80000L
+#define SOL_SOCKET    1L
+#define SO_ERROR      4L
+#define IPPROTO_TCP   6L
+#define TCP_NODELAY   1L
+#define EINTR         4L
+#define EAGAIN        11L
+#define EINPROGRESS   115L
+#define EPOLL_CTL_ADD 1L
+#define EPOLL_CTL_DEL 2L
+#define EPOLL_CTL_MOD 3L
+#define EPOLLIN       1U
+#define EPOLLOUT      4U
+#define TCP_MAX_ITERS 4096ULL
+#define TCP_CHUNK     16384ULL
+
+struct sockaddr_in_k {
+    unsigned short family;
+    unsigned short port;
+    uint8_t addr[4];
+    uint8_t zero[8];
+};
+
+struct epoll_event_k {
+    unsigned int events;
+    uint64_t data;
+} EPOLL_PACKED;
+
+static uint64_t tcp_samples[TCP_MAX_ITERS];
+static uint8_t tcp_tx[TCP_CHUNK];
+static uint8_t tcp_rx[TCP_CHUNK];
+
+static int tcp_fail(const char *stage, int64_t ret) {
+    char out[96];
+    char *p = append_str(out, "tcp_error=");
+    p = append_str(p, stage);
+    p = append_str(p, " errno=");
+    p = append_i64(p, -ret);
+    *p++ = '\n';
+    write_stdout(out, (uint64_t)(p - out));
+    return 4;
+}
+
+static int64_t tcp_wait(int64_t epfd, struct epoll_event_k *ev) {
+    for (;;) {
+        int64_t n = raw_syscall6(SYS_EPOLL_PWAIT, epfd, (int64_t)ev, 4, 5000, 0, 8);
+        if (n != -EINTR) return n == 0 ? -EAGAIN : n;
+    }
+}
+
+static int64_t tcp_ctl(int64_t epfd, int64_t op, int64_t fd, unsigned int events, uint64_t tag) {
+    struct epoll_event_k ev;
+    ev.events = events;
+    ev.data = tag;
+    return raw_syscall4(SYS_EPOLL_CTL, epfd, op, fd, (int64_t)&ev);
+}
+
+static int64_t tcp_nodelay(int64_t fd) {
+    int one = 1;
+    return raw_syscall6(SYS_SETSOCKOPT, fd, IPPROTO_TCP, TCP_NODELAY, (int64_t)&one, 4, 0);
+}
+
+static int64_t tcp_read_full(int64_t epfd, int64_t fd, uint8_t *buf, uint64_t len) {
+    struct epoll_event_k ev[4];
+    uint64_t got = 0;
+    while (got < len) {
+        int64_t n = tcp_wait(epfd, ev);
+        if (n < 0) return n;
+        int64_t r = raw_syscall3(SYS_READ, fd, (int64_t)(buf + got), (int64_t)(len - got));
+        if (r == -EAGAIN || r == -EINTR) continue;
+        if (r <= 0) return r == 0 ? -1 : r;
+        got += (uint64_t)r;
+    }
+    return 0;
+}
+
+/* Single-threaded loopback pair over nonblocking sockets and epoll, the same syscall
+   pattern as the network swath's `guest_tcp_3col` loopback guest. */
+static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
+    if (iters == 0 || iters > TCP_MAX_ITERS) return 3;
+    int64_t lfd = raw_syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (lfd < 0) return tcp_fail("socket", lfd);
+    struct sockaddr_in_k addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.family = AF_INET;
+    addr.addr[0] = 127;
+    addr.addr[3] = 1;
+    int64_t r = raw_syscall3(SYS_BIND, lfd, (int64_t)&addr, sizeof(addr));
+    if (r < 0) return tcp_fail("bind", r);
+    unsigned int alen = sizeof(addr);
+    r = raw_syscall3(SYS_GETSOCKNAME, lfd, (int64_t)&addr, (int64_t)&alen);
+    if (r < 0) return tcp_fail("getsockname", r);
+    r = raw_syscall2(SYS_LISTEN, lfd, 16);
+    if (r < 0) return tcp_fail("listen", r);
+    int64_t cfd = raw_syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (cfd < 0) return tcp_fail("socket", cfd);
+    r = tcp_nodelay(cfd);
+    if (r < 0) return tcp_fail("setsockopt", r);
+    r = raw_syscall3(SYS_CONNECT, cfd, (int64_t)&addr, sizeof(addr));
+    if (r < 0 && r != -EINPROGRESS) return tcp_fail("connect", r);
+    int connected = r == 0;
+    int64_t epfd = raw_syscall1(SYS_EPOLL_CREATE1, 0);
+    if (epfd < 0) return tcp_fail("epoll_create1", epfd);
+    r = tcp_ctl(epfd, EPOLL_CTL_ADD, lfd, EPOLLIN, 1);
+    if (r == 0) r = tcp_ctl(epfd, EPOLL_CTL_ADD, cfd, connected ? EPOLLIN : EPOLLOUT, 2);
+    if (r < 0) return tcp_fail("epoll_ctl", r);
+
+    struct epoll_event_k ev[4];
+    int64_t sfd = -1;
+    while (sfd < 0 || !connected) {
+        if (sfd < 0) {
+            sfd = raw_syscall4(SYS_ACCEPT4, lfd, 0, 0, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (sfd < 0 && sfd != -EAGAIN) return tcp_fail("accept4", sfd);
+            if (sfd >= 0 && connected) break;
+        }
+        int64_t n = tcp_wait(epfd, ev);
+        if (n < 0) return tcp_fail("epoll_pwait", n);
+        for (int64_t i = 0; i < n; i++) {
+            if (ev[i].data != 2 || connected) continue;
+            int err = -1;
+            unsigned int elen = 4;
+            r = raw_syscall6(SYS_GETSOCKOPT, cfd, SOL_SOCKET, SO_ERROR, (int64_t)&err, (int64_t)&elen, 0);
+            if (r < 0 || err != 0) return tcp_fail("connect", r < 0 ? r : -err);
+            r = tcp_ctl(epfd, EPOLL_CTL_MOD, cfd, EPOLLIN, 2);
+            if (r < 0) return tcp_fail("epoll_ctl", r);
+            connected = 1;
+        }
+    }
+    r = tcp_nodelay(sfd);
+    if (r == 0) r = tcp_ctl(epfd, EPOLL_CTL_DEL, lfd, 0, 0);
+    if (r == 0) r = tcp_ctl(epfd, EPOLL_CTL_ADD, sfd, EPOLLIN, 3);
+    if (r < 0) return tcp_fail("epoll_ctl", r);
+
+    uint8_t ping[64], srv[64], cli[64];
+    memset(ping, 0xA5, sizeof(ping));
+    for (uint64_t i = 0; i < warmup + iters; i++) {
+        ping[0] = (uint8_t)i;
+        uint64_t t0 = mono_ns();
+        r = raw_syscall3(SYS_WRITE, cfd, (int64_t)ping, 64);
+        if (r != 64) return tcp_fail("write", r < 0 ? r : -5);
+        r = tcp_read_full(epfd, sfd, srv, 64);
+        if (r < 0) return tcp_fail("read", r);
+        r = raw_syscall3(SYS_WRITE, sfd, (int64_t)srv, 64);
+        if (r != 64) return tcp_fail("write", r < 0 ? r : -5);
+        r = tcp_read_full(epfd, cfd, cli, 64);
+        if (r < 0) return tcp_fail("read", r);
+        uint64_t dt = mono_ns() - t0;
+        if (cli[0] != ping[0] || cli[63] != 0xA5) return tcp_fail("echo", -5);
+        if (i >= warmup) tcp_samples[i - warmup] = dt;
+    }
+    for (uint64_t i = 1; i < iters; i++) {
+        uint64_t v = tcp_samples[i];
+        uint64_t j = i;
+        while (j > 0 && tcp_samples[j - 1] > v) {
+            tcp_samples[j] = tcp_samples[j - 1];
+            j--;
+        }
+        tcp_samples[j] = v;
+    }
+
+    for (uint64_t i = 0; i < TCP_CHUNK; i++) tcp_tx[i] = (uint8_t)(i * 131U + 17U);
+    r = tcp_ctl(epfd, EPOLL_CTL_MOD, cfd, EPOLLOUT, 2);
+    if (r < 0) return tcp_fail("epoll_ctl", r);
+    uint64_t sent = 0, recvd = 0;
+    uint64_t t0 = mono_ns();
+    while (recvd < bulk_bytes) {
+        int64_t n = tcp_wait(epfd, ev);
+        if (n < 0) return tcp_fail("epoll_pwait", n);
+        for (int64_t i = 0; i < n; i++) {
+            if (ev[i].data == 3) {
+                while (recvd < bulk_bytes) {
+                    r = raw_syscall3(SYS_READ, sfd, (int64_t)tcp_rx, TCP_CHUNK);
+                    if (r == -EAGAIN) break;
+                    if (r == -EINTR) continue;
+                    if (r <= 0) return tcp_fail("read", r == 0 ? -5 : r);
+                    recvd += (uint64_t)r;
+                }
+            } else if (ev[i].data == 2 && sent < bulk_bytes) {
+                while (sent < bulk_bytes) {
+                    uint64_t off = sent % TCP_CHUNK;
+                    uint64_t want = TCP_CHUNK - off;
+                    if (want > bulk_bytes - sent) want = bulk_bytes - sent;
+                    r = raw_syscall3(SYS_WRITE, cfd, (int64_t)(tcp_tx + off), (int64_t)want);
+                    if (r == -EAGAIN) break;
+                    if (r == -EINTR) continue;
+                    if (r <= 0) return tcp_fail("write", r == 0 ? -5 : r);
+                    sent += (uint64_t)r;
+                }
+                if (sent >= bulk_bytes) tcp_ctl(epfd, EPOLL_CTL_DEL, cfd, 0, 0);
+            }
+        }
+    }
+    uint64_t bulk_ns = mono_ns() - t0;
+    raw_syscall1(SYS_CLOSE, sfd);
+    raw_syscall1(SYS_CLOSE, cfd);
+    raw_syscall1(SYS_CLOSE, lfd);
+    raw_syscall1(SYS_CLOSE, epfd);
+
+    char out[192];
+    char *p = append_str(out, "tcp_rtt_p50_ns=");
+    p = append_u64(p, tcp_samples[iters / 2]);
+    p = append_str(p, " tcp_rtt_p99_ns=");
+    p = append_u64(p, tcp_samples[(iters * 99ULL) / 100ULL]);
+    p = append_str(p, " iters=");
+    p = append_u64(p, iters);
+    p = append_str(p, " bulk_bytes=");
+    p = append_u64(p, bulk_bytes);
+    p = append_str(p, " bulk_ns=");
+    p = append_u64(p, bulk_ns);
+    *p++ = '\n';
+    write_stdout(out, (uint64_t)(p - out));
+    return 0;
+}
+
 static int run_main(int argc, char **argv) {
     char out[256];
     char *p = out;
@@ -348,15 +603,27 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
-    if (str_eq(argv[1], "syscall")) {
+    int libc_site = str_eq(argv[1], "syscall-libc");
+    if (str_eq(argv[1], "syscall") || libc_site) {
         uint64_t iters = (argc >= 3) ? parse_u64(argv[2], 200000ULL) : 200000ULL;
         uint64_t sink = 0;
-        for (uint64_t i = 0; i < 500ULL; i++) {
-            sink += (uint64_t)raw_syscall0(SYS_GETPID);
-        }
-        uint64_t t0 = mono_ns();
-        for (uint64_t i = 0; i < iters; i++) {
-            sink += (uint64_t)raw_syscall0(SYS_GETPID);
+        uint64_t t0 = 0;
+        if (libc_site) {
+            for (uint64_t i = 0; i < 500ULL; i++) {
+                sink += (uint64_t)getpid_libc_site();
+            }
+            t0 = mono_ns();
+            for (uint64_t i = 0; i < iters; i++) {
+                sink += (uint64_t)getpid_libc_site();
+            }
+        } else {
+            for (uint64_t i = 0; i < 500ULL; i++) {
+                sink += (uint64_t)raw_syscall0(SYS_GETPID);
+            }
+            t0 = mono_ns();
+            for (uint64_t i = 0; i < iters; i++) {
+                sink += (uint64_t)raw_syscall0(SYS_GETPID);
+            }
         }
         uint64_t dt = mono_ns() - t0;
         if (sink == 0xffffffffffffffffULL) return 99;
@@ -409,6 +676,13 @@ static int run_main(int argc, char **argv) {
         *p++ = '\n';
         write_stdout(out, (uint64_t)(p - out));
         return 0;
+    }
+
+    if (str_eq(argv[1], "tcp")) {
+        uint64_t warmup = (argc >= 3) ? parse_u64(argv[2], 50ULL) : 50ULL;
+        uint64_t iters = (argc >= 4) ? parse_u64(argv[3], 1000ULL) : 1000ULL;
+        uint64_t bulk = (argc >= 5) ? parse_u64(argv[4], 16777216ULL) : 16777216ULL;
+        return run_tcp(warmup, iters, bulk);
     }
 
     if (str_eq(argv[1], "memory")) {
@@ -558,13 +832,14 @@ int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "noop") == 0) {
         return 0;
     }
-    if (strcmp(argv[1], "syscall") == 0) {
+    int libc_site = strcmp(argv[1], "syscall-libc") == 0;
+    if (strcmp(argv[1], "syscall") == 0 || libc_site) {
         long iters = (argc >= 3) ? strtol(argv[2], NULL, 10) : 200000;
         if (iters < 1) iters = 1;
         volatile long sink = 0;
         uint64_t t0 = now_ns();
         for (long i = 0; i < iters; i++) {
-            sink += syscall(SYS_getpid);
+            sink += libc_site ? getpid() : syscall(SYS_getpid);
         }
         uint64_t dt = now_ns() - t0;
         (void)sink;
@@ -751,10 +1026,14 @@ pub struct RuntimeColumn {
     pub platform: Option<String>,
     pub startup_ms: MetricCell,
     pub syscall_ns: MetricCell,
+    /// `getpid` through a `mov $nr, %eax; syscall` site, the shape libc wrappers emit.
+    pub syscall_libc_ns: MetricCell,
     pub page_fault_us: MetricCell,
     pub memory_kib: MetricCell,
     pub snapshot_ms: MetricCell,
     pub restore_ms: MetricCell,
+    pub tcp_rtt_us: MetricCell,
+    pub tcp_bulk_mbps: MetricCell,
 }
 
 impl RuntimeColumn {
@@ -771,10 +1050,13 @@ impl RuntimeColumn {
             platform,
             startup_ms: MetricCell::empty(r.clone()),
             syscall_ns: MetricCell::empty(r.clone()),
+            syscall_libc_ns: MetricCell::empty(r.clone()),
             page_fault_us: MetricCell::empty(r.clone()),
             memory_kib: MetricCell::empty(r.clone()),
             snapshot_ms: MetricCell::empty(r.clone()),
-            restore_ms: MetricCell::empty(r),
+            restore_ms: MetricCell::empty(r.clone()),
+            tcp_rtt_us: MetricCell::empty(r.clone()),
+            tcp_bulk_mbps: MetricCell::empty(r),
         }
     }
 
@@ -796,14 +1078,17 @@ impl RuntimeColumn {
             None => "null".to_owned(),
         };
         format!(
-            "{{\"name\":\"{}\",\"release\":{rel},\"platform\":{plat},\"startup_ms\":{},\"syscall_ns\":{},\"page_fault_us\":{},\"memory_kib\":{},\"snapshot_ms\":{},\"restore_ms\":{}}}",
+            "{{\"name\":\"{}\",\"release\":{rel},\"platform\":{plat},\"startup_ms\":{},\"syscall_ns\":{},\"syscall_libc_ns\":{},\"page_fault_us\":{},\"memory_kib\":{},\"snapshot_ms\":{},\"restore_ms\":{},\"tcp_rtt_us\":{},\"tcp_bulk_mbps\":{}}}",
             self.name,
             self.startup_ms.json_value(),
             self.syscall_ns.json_value(),
+            self.syscall_libc_ns.json_value(),
             self.page_fault_us.json_value(),
             self.memory_kib.json_value(),
             self.snapshot_ms.json_value(),
             self.restore_ms.json_value(),
+            self.tcp_rtt_us.json_value(),
+            self.tcp_bulk_mbps.json_value(),
         )
     }
 }
@@ -855,13 +1140,23 @@ impl RuntimeBenchReport {
             rule.push_str("---|");
         }
         out.push_str(&format!("{header}\n{rule}\n"));
-        let rows: [(&str, CellOf); 6] = [
+        let rows: [(&str, CellOf); 9] = [
             ("Start-up (p50)", |c| &c.startup_ms),
             ("Syscall (`getpid`)", |c| &c.syscall_ns),
+            ("Syscall (`getpid`, libc-shaped site)", |c| {
+                &c.syscall_libc_ns
+            }),
             ("Page fault (4 KiB anon)", |c| &c.page_fault_us),
             ("Memory per sandbox (host PSS)", |c| &c.memory_kib),
             ("Snapshot", |c| &c.snapshot_ms),
             ("Restore", |c| &c.restore_ms),
+            (
+                "Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback)",
+                |c| &c.tcp_rtt_us,
+            ),
+            ("Loopback TCP bulk (16 MiB one way, in-sandbox)", |c| {
+                &c.tcp_bulk_mbps
+            }),
         ];
         for (label, cell) in rows {
             let mut line = format!(
@@ -925,10 +1220,13 @@ impl RuntimeBenchReport {
             for (field, current_cell, unit) in [
                 ("startup_ms", &col.startup_ms, "ms"),
                 ("syscall_ns", &col.syscall_ns, "ns"),
+                ("syscall_libc_ns", &col.syscall_libc_ns, "ns"),
                 ("page_fault_us", &col.page_fault_us, "us"),
                 ("memory_kib", &col.memory_kib, "KiB"),
                 ("snapshot_ms", &col.snapshot_ms, "ms"),
                 ("restore_ms", &col.restore_ms, "ms"),
+                ("tcp_rtt_us", &col.tcp_rtt_us, "us"),
+                ("tcp_bulk_mbps", &col.tcp_bulk_mbps, "Mbps"),
             ] {
                 let field_key = format!("\"{field}\":");
                 let Some(metric_obj) = extract_json_object(col_obj, &field_key) else {
@@ -1003,7 +1301,7 @@ pub fn run_runtime_scoreboard(cfg: &RuntimeBenchConfig) -> Result<RuntimeBenchRe
     let workload_kind = match &probe {
         ProbeArtifact::FullStatic {
             freestanding: true, ..
-        } => "freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS)"
+        } => "freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP)"
             .to_owned(),
         ProbeArtifact::FullStatic {
             freestanding: false,
@@ -1338,7 +1636,13 @@ fn run_cmd_capture(mut cmd: Command, timeout: Duration) -> Result<(String, Durat
     let stderr_bytes = err_handle.join().unwrap_or_default();
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
-        return Err(format!("exited with {status}: {}", stderr.trim()));
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let why = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        return Err(format!("exited with {status}: {}", why.trim()));
     }
     Ok((String::from_utf8_lossy(&stdout_bytes).into_owned(), elapsed))
 }
@@ -1612,25 +1916,28 @@ where
         MetricCell::measured(p50, "ms", Some(format!("min={min:.2}, max={max:.2}")))
     };
 
-    let (syscall_ns, page_fault_us, memory_kib) = if !has_full_probe {
+    let (syscall_ns, syscall_libc_ns, page_fault_us, memory_kib) = if !has_full_probe {
         let reason = "requires static C compiler (`gcc`/`cc`) to build micro-probe";
         (
+            MetricCell::empty(reason),
             MetricCell::empty(reason),
             MetricCell::empty(reason),
             MetricCell::empty(reason),
         )
     } else {
         let iters_s = cfg.syscall_iters.to_string();
-        let syscall_cell = match run_cmd_capture(
-            make_cmd(bin_path, &["syscall", &iters_s]),
-            Duration::from_secs(30),
-        ) {
-            Ok((out, _)) => match parse_kv_f64(&out, "syscall_ns=") {
-                Some(v) => MetricCell::measured(v, "ns/call", None),
-                None => MetricCell::empty(format!("unexpected probe output: {}", out.trim())),
-            },
-            Err(e) => MetricCell::empty(e),
-        };
+        let [syscall_cell, syscall_libc_cell] = ["syscall", "syscall-libc"].map(|mode| {
+            match run_cmd_capture(
+                make_cmd(bin_path, &[mode, &iters_s]),
+                Duration::from_secs(30),
+            ) {
+                Ok((out, _)) => match parse_kv_f64(&out, "syscall_ns=") {
+                    Some(v) => MetricCell::measured(v, "ns/call", None),
+                    None => MetricCell::empty(format!("unexpected probe output: {}", out.trim())),
+                },
+                Err(e) => MetricCell::empty(e),
+            }
+        });
 
         let pages_s = cfg.pagefault_pages.to_string();
         let pf_cell = match run_cmd_capture(
@@ -1662,7 +1969,7 @@ where
             }
         };
 
-        (syscall_cell, pf_cell, mem_cell)
+        (syscall_cell, syscall_libc_cell, pf_cell, mem_cell)
     };
 
     let (snapshot_ms, restore_ms) = if name == "native" {
@@ -1677,16 +1984,80 @@ where
         )
     };
 
+    let (tcp_rtt_us, tcp_bulk_mbps) = if has_full_probe {
+        measure_tcp(bin_path, &make_cmd)
+    } else {
+        let reason = "requires static C compiler (`gcc`/`cc`) to build micro-probe";
+        (MetricCell::empty(reason), MetricCell::empty(reason))
+    };
+
     RuntimeColumn {
         name,
         release,
         platform,
         startup_ms,
         syscall_ns,
+        syscall_libc_ns,
         page_fault_us,
         memory_kib,
         snapshot_ms,
         restore_ms,
+        tcp_rtt_us,
+        tcp_bulk_mbps,
+    }
+}
+
+const TCP_RTT_WARMUP: usize = 50;
+const TCP_RTT_ITERS: usize = 1_000;
+const TCP_BULK_BYTES: usize = 16 << 20;
+
+/// In-sandbox loopback TCP: 64 B ping-pong RTT and one-way bulk over one connected pair.
+fn measure_tcp<F>(bin_path: &Path, make_cmd: &F) -> (MetricCell, MetricCell)
+where
+    F: Fn(&Path, &[&str]) -> Command,
+{
+    let (warmup, iters, bulk) = (
+        TCP_RTT_WARMUP.to_string(),
+        TCP_RTT_ITERS.to_string(),
+        TCP_BULK_BYTES.to_string(),
+    );
+    let out = match run_cmd_capture(
+        make_cmd(bin_path, &["tcp", &warmup, &iters, &bulk]),
+        Duration::from_secs(60),
+    ) {
+        Ok((out, _)) => out,
+        Err(e) => {
+            let e = if e.contains("tcp_error=") {
+                e
+            } else {
+                format!("probe `tcp` mode failed: {e}")
+            };
+            return (MetricCell::empty(e.clone()), MetricCell::empty(e));
+        }
+    };
+    let kv = |k| parse_kv_f64(&out, k);
+    match (
+        kv("tcp_rtt_p50_ns="),
+        kv("tcp_rtt_p99_ns="),
+        kv("bulk_bytes="),
+        kv("bulk_ns="),
+    ) {
+        (Some(p50), Some(p99), Some(bytes), Some(ns)) if ns > 0.0 => (
+            MetricCell::measured(
+                p50 / 1000.0,
+                "us",
+                Some(format!("p99={:.2} us, n={iters}", p99 / 1000.0)),
+            ),
+            MetricCell::measured(
+                bytes * 8.0 * 1000.0 / ns,
+                "Mbps",
+                Some(format!("{:.2} ms", ns / 1e6)),
+            ),
+        ),
+        _ => {
+            let msg = format!("unexpected probe output: {}", out.trim());
+            (MetricCell::empty(msg.clone()), MetricCell::empty(msg))
+        }
     }
 }
 
@@ -2054,5 +2425,41 @@ mod tests {
         assert_eq!(parse_kv_f64("syscall_ns=NaN\n", "syscall_ns="), None);
         assert_eq!(parse_kv_f64("syscall_ns=inf\n", "syscall_ns="), None);
         assert_eq!(parse_kv_f64("syscall_ns=-inf\n", "syscall_ns="), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measure_tcp_parses_probe_output_and_keeps_the_probe_reason_for_empty_cells() {
+        let run = |script: &'static str| {
+            measure_tcp(Path::new("unused"), &move |_: &Path, _: &[&str]| {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", script]);
+                cmd
+            })
+        };
+        let reason = |cell: &MetricCell| match cell {
+            MetricCell::Empty { reason } => reason.clone(),
+            other => panic!("expected an empty cell, got {other:?}"),
+        };
+
+        let (rtt, bulk) = run(
+            "echo tcp_rtt_p50_ns=11000 tcp_rtt_p99_ns=29000 iters=1000 bulk_bytes=16777216 bulk_ns=8000000",
+        );
+        assert_eq!(
+            rtt,
+            MetricCell::measured(11.0, "us", Some("p99=29.00 us, n=1000".to_owned()))
+        );
+        assert_eq!(
+            bulk,
+            MetricCell::measured(16777.216, "Mbps", Some("8.00 ms".to_owned()))
+        );
+
+        let (rtt, bulk) = run("echo tcp_error=socket errno=38; exit 4");
+        assert!(reason(&rtt).ends_with("tcp_error=socket errno=38"));
+        assert_eq!(reason(&rtt), reason(&bulk));
+
+        let (rtt, bulk) = run("exit 1");
+        assert!(reason(&rtt).starts_with("probe `tcp` mode failed: "));
+        assert_eq!(reason(&rtt), reason(&bulk));
     }
 }

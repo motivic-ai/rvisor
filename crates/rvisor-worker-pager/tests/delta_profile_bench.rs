@@ -266,13 +266,15 @@ fn blob_profile_survives_repack_inherits_to_child_and_isolates_tenants() {
         &profile,
         4 * 1024 * 1024,
     )
-    .unwrap();
+    .unwrap()
+    .expect("non-empty hot set");
     let loaded_hint = HotSetHintIndex::load_from(store.as_ref(), &hint_id).unwrap();
 
     let worker2_cache = PagerCache::open(
         CacheConfig {
             cache_dir: tmp.path().join("worker2-cache"),
             max_cache_bytes: 32 * 1024 * 1024,
+            max_job_bytes: None,
             fetch_unit_bytes: DEFAULT_FETCH_UNIT,
             verify_mode: VerifyMode::Eager,
             boot_id_override: None,
@@ -356,7 +358,8 @@ fn blob_profile_survives_repack_inherits_to_child_and_isolates_tenants() {
         &ov_prof,
         64 * 1024,
     )
-    .unwrap();
+    .unwrap()
+    .expect("non-empty hot set");
     assert_eq!(
         ov_hint.total_hint_bytes, 12288,
         "overlapping intervals must be deduplicated without duplicating bytes"
@@ -592,7 +595,8 @@ fn bench_2_restore_depth_1_10_100_vs_full_and_blob_profile() {
         &profile,
         4 * 1024 * 1024,
     )
-    .unwrap();
+    .unwrap()
+    .expect("non-empty hot set");
     let _ = depth100_hint_id;
 
     // Mirror all blobs into MockS3 (with RTT temporarily zero? No, only ~120 blobs so mirror directly!).
@@ -685,6 +689,7 @@ fn bench_2_restore_depth_1_10_100_vs_full_and_blob_profile() {
                         CacheConfig {
                             cache_dir: warm_dir.path().to_path_buf(),
                             max_cache_bytes: 64 * 1024 * 1024,
+                            max_job_bytes: None,
                             fetch_unit_bytes: DEFAULT_FETCH_UNIT,
                             verify_mode: VerifyMode::Eager,
                             boot_id_override: None,
@@ -754,6 +759,7 @@ fn bench_2_restore_depth_1_10_100_vs_full_and_blob_profile() {
                                 CacheConfig {
                                     cache_dir: cdir.path().to_path_buf(),
                                     max_cache_bytes: 64 * 1024 * 1024,
+                                    max_job_bytes: None,
                                     fetch_unit_bytes: DEFAULT_FETCH_UNIT,
                                     verify_mode: VerifyMode::Eager,
                                     boot_id_override: None,
@@ -901,7 +907,8 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
         &profile,
         8 * 1024 * 1024,
     )
-    .unwrap();
+    .unwrap()
+    .expect("non-empty hot set");
 
     // Worker 2 (brand-new cold host!) launches instance #2 under three modes, fetching BOTH
     // metadata (BlobProfile / HotSetHintIndex) AND data through Worker 2's 2ms RTT counted S3 client:
@@ -946,6 +953,7 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
                     CacheConfig {
                         cache_dir: w2_dir.path().to_path_buf(),
                         max_cache_bytes: 64 * 1024 * 1024,
+                        max_job_bytes: None,
                         fetch_unit_bytes: DEFAULT_FETCH_UNIT,
                         verify_mode: VerifyMode::Eager,
                         boot_id_override: None,
