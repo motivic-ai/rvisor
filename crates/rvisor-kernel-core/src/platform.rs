@@ -243,6 +243,10 @@ pub trait Platform: Send + Sync {
     ) -> Result<Exit, PlatformError>;
 
     /// Force an in-flight [`Self::run`] on `vcpu` to return [`Exit::Kicked`].
+    ///
+    /// Backends MUST latch a kick that arrives before the target vCPU enters
+    /// [`Self::run`] so the next `run` returns [`Exit::Kicked`] promptly rather
+    /// than losing the wakeup across a stop-the-world or signal-delivery race.
     fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError>;
 
     /// Drain platform-native dirty frame logs (VM-wide), or return `None` when
