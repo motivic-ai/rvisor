@@ -1970,6 +1970,13 @@ impl TcpEngine {
             .map(|i| self.lock_shard(i).live_count())
             .sum()
     }
+
+    /// Segments dropped by the RFC 7323 PAWS check since this engine was created.
+    pub fn paws_drops(&self) -> u64 {
+        (0..self.shards.len())
+            .map(|i| self.lock_shard(i).paws_drops)
+            .sum()
+    }
 }
 
 // ============================================================================

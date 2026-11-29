@@ -6,17 +6,19 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use mio::unix::SourceFd;
+use mio::{Events, Interest, Poll, Registry, Token, Waker};
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
 
 use crate::address::{AddressConfig, TransportMeta, parse_ip_packet_with_gso};
 use crate::dns::{AliasDirectory, DnsProxy, TcpDnsTable, UpstreamResolver, build_udp_dns_reply};
 use crate::gso::{GroTable, segment_tcp_gso};
 use crate::location::{LocationCache, LocationEntry, LocationLookup};
-use crate::nic::{NicFrame, NicFrameFlags, NicPort, VirtNicFrameHeader};
+use crate::nic::{NicFrame, NicFrameFlags, NicPort, TxWake, VirtNicFrameHeader};
 use crate::policy::{
     DedicatedIngressIp, EgressBlock, EgressDecision, EgressPolicy, ExportedSandboxState,
     SandboxPolicyEngine, StateTokenError, seal_sandbox_state, unseal_sandbox_state,
@@ -199,6 +201,8 @@ pub struct SwitchConfig {
     pub tx_batch_size: usize,
     /// Maximum UDP tunnel datagrams processed per poll cycle.
     pub rx_batch_size: usize,
+    /// How long [`Switch::run`] keeps polling after its last frame before it blocks in epoll.
+    pub idle_spin: Duration,
     /// Region-id -> edge UDP tunnel address for outbound internet egress.
     pub edge_addrs: HashMap<u16, SocketAddr>,
     /// Fallback edge address when a region has no dedicated mapping.
@@ -230,6 +234,7 @@ impl SwitchConfig {
             target_move_buffer_cap: 4096,
             tx_batch_size: 64,
             rx_batch_size: 256,
+            idle_spin: Duration::ZERO,
             edge_addrs: HashMap::new(),
             default_edge_addr: None,
             authenticated_edges: HashSet::new(),
@@ -280,6 +285,7 @@ pub enum SwitchError {
     MoveInMismatch(&'static str),
     InvalidStateToken(StateTokenError),
     Tunnel(TunnelError),
+    Io(std::io::Error),
 }
 
 impl core::fmt::Display for SwitchError {
@@ -309,6 +315,7 @@ impl core::fmt::Display for SwitchError {
             Self::MoveInMismatch(msg) => write!(f, "move-in registration mismatch: {msg}"),
             Self::InvalidStateToken(e) => write!(f, "invalid policy state token: {e}"),
             Self::Tunnel(e) => write!(f, "tunnel error: {e}"),
+            Self::Io(e) => write!(f, "switch event loop: {e}"),
         }
     }
 }
@@ -356,12 +363,16 @@ pub struct SwitchStats {
     pub lease_fenced_drops: u64,
     pub rate_limited_drops: u64,
     pub crypto_auth_drops: u64,
+    /// Tunnel socket receive errors other than would-block.
+    pub tunnel_recv_errors: u64,
     pub moved_control_sent: u64,
     pub moved_control_received: u64,
     pub move_out_drained_frames: u64,
     pub move_out_stragglers_forwarded: u64,
     pub move_in_buffered_frames: u64,
     pub move_in_delivered_frames: u64,
+    /// Passes through [`Switch::run`]'s loop; flat while the switch is idle.
+    pub loop_passes: u64,
 }
 
 // ============================================================================
@@ -383,6 +394,10 @@ struct LocalSandbox {
     gro: GroTable,
     tcp_dns: TcpDnsTable,
     nic: Arc<dyn NicPort>,
+    /// Event-loop token of `nic`'s TX wake fd; `None` when the port has no fd and is polled.
+    token: Option<Token>,
+    /// Queued on [`Switch::run`]'s ready list.
+    scheduled: bool,
 }
 
 struct MovingOutEntry {
@@ -408,7 +423,19 @@ struct SwitchState {
     pending_move_in: HashMap<JobId, PendingMoveIn>,
     location_cache: LocationCache,
     stats: SwitchStats,
+    tokens: HashMap<Token, JobId>,
+    /// Sandboxes registered since the event loop last looked; their TX rings are not armed yet.
+    kicked: HashSet<JobId>,
+    /// Sandboxes whose port has no wake fd, served on every loop pass.
+    polled: HashSet<JobId>,
 }
+
+const WAKER_TOKEN: Token = Token(0);
+const TUNNEL_TOKEN: Token = Token(1);
+const FIRST_SANDBOX_TOKEN: usize = 2;
+
+/// Idle wait of [`Switch::run`] while any port or the transport has no wake fd.
+const POLLED_PORT_INTERVAL: Duration = Duration::from_millis(1);
 
 // ============================================================================
 // Switch Public Engine
@@ -426,6 +453,12 @@ pub struct Switch {
     egress_uplink: OnceLock<Arc<dyn EgressUplink>>,
     nonce_gen: NonceGenerator,
     state: Mutex<SwitchState>,
+    poll: Mutex<Poll>,
+    registry: Registry,
+    waker: Waker,
+    stop: AtomicBool,
+    next_token: AtomicUsize,
+    tunnel_polled: bool,
 }
 
 impl Switch {
@@ -447,6 +480,15 @@ impl Switch {
             .map_err(SwitchError::InvalidConfig)?;
         let ttl = config.location_cache_ttl_ms;
         let nonce_gen = NonceGenerator::new();
+        let poll = Poll::new().map_err(SwitchError::Io)?;
+        let registry = poll.registry().try_clone().map_err(SwitchError::Io)?;
+        let waker = Waker::new(&registry, WAKER_TOKEN).map_err(SwitchError::Io)?;
+        let tunnel_fd = transport.recv_fd();
+        if let Some(fd) = tunnel_fd {
+            registry
+                .register(&mut SourceFd(&fd), TUNNEL_TOKEN, Interest::READABLE)
+                .map_err(SwitchError::Io)?;
+        }
         Ok(Self {
             config,
             transport,
@@ -463,7 +505,16 @@ impl Switch {
                 pending_move_in: HashMap::new(),
                 location_cache: LocationCache::new(ttl),
                 stats: SwitchStats::default(),
+                tokens: HashMap::new(),
+                kicked: HashSet::new(),
+                polled: HashSet::new(),
             }),
+            poll: Mutex::new(poll),
+            registry,
+            waker,
+            stop: AtomicBool::new(false),
+            next_token: AtomicUsize::new(FIRST_SANDBOX_TOKEN),
+            tunnel_polled: tunnel_fd.is_none(),
         })
     }
 
@@ -606,23 +657,69 @@ impl Switch {
             gro: GroTable::default(),
             tcp_dns: TcpDnsTable::new(),
             nic: reg.nic,
+            token: None,
+            scheduled: false,
         };
 
         let mut st = self.state.lock().unwrap();
         if st.sandboxes.contains_key(&reg.job_id) {
             return Err(SwitchError::SandboxAlreadyRegistered(reg.job_id));
         }
+        if st.pending_move_in.contains_key(&reg.job_id) {
+            return Err(SwitchError::MoveInMismatch(
+                "sandbox has a prepared move-in; attach it with attach_moved_sandbox",
+            ));
+        }
         st.moving_out.remove(&reg.job_id);
-        st.sandboxes.insert(reg.job_id, sb);
+        self.insert_sandbox(&mut st, sb)?;
         Ok(ipv6)
+    }
+
+    /// Insert `sb` and hand its TX wake fd to the event loop, which arms it on its next pass.
+    fn insert_sandbox(
+        &self,
+        st: &mut SwitchState,
+        mut sb: LocalSandbox,
+    ) -> Result<(), SwitchError> {
+        let id = sb.job_id;
+        if st.sandboxes.contains_key(&id) {
+            return Err(SwitchError::SandboxAlreadyRegistered(id));
+        }
+        if let Some(fd) = sb.nic.tx_wake_fd() {
+            let token = Token(self.next_token.fetch_add(1, Ordering::Relaxed));
+            self.registry
+                .register(&mut SourceFd(&fd), token, Interest::READABLE)
+                .map_err(SwitchError::Io)?;
+            sb.token = Some(token);
+            st.tokens.insert(token, id);
+            st.kicked.insert(id);
+        } else {
+            st.polled.insert(id);
+        }
+        st.sandboxes.insert(id, sb);
+        let _ = self.waker.wake();
+        Ok(())
+    }
+
+    fn remove_sandbox(&self, st: &mut SwitchState, id: JobId) -> Option<LocalSandbox> {
+        let sb = st.sandboxes.remove(&id)?;
+        self.uplink_sandbox_removed(id);
+        if let Some(token) = sb.token {
+            st.tokens.remove(&token);
+            if let Some(fd) = sb.nic.tx_wake_fd() {
+                let _ = self.registry.deregister(&mut SourceFd(&fd));
+            }
+        }
+        st.kicked.remove(&id);
+        st.polled.remove(&id);
+        Some(sb)
     }
 
     /// Unregister a sandbox from this switch, returning its exported learned state.
     pub fn unregister_sandbox(&self, job_id: JobId) -> Option<ExportedSandboxState> {
         let now = self.clock.now_ms();
         let mut st = self.state.lock().unwrap();
-        let sb = st.sandboxes.remove(&job_id)?;
-        self.uplink_sandbox_removed(job_id);
+        let sb = self.remove_sandbox(&mut st, job_id)?;
         drop(st);
         Some(
             sb.policy_engine
@@ -762,8 +859,7 @@ impl Switch {
                 });
             }
 
-            let mut sb = st.sandboxes.remove(&job_id).unwrap();
-            self.uplink_sandbox_removed(job_id);
+            let mut sb = self.remove_sandbox(&mut st, job_id).unwrap();
 
             // Flush any pending GRO buckets into the RX ring first so they receive
             // sequence numbers >= rx_consumer_idx and are not lost.
@@ -920,6 +1016,9 @@ impl Switch {
         }
 
         let mut st = self.state.lock().unwrap();
+        if st.sandboxes.contains_key(&job_id) {
+            return Err(SwitchError::SandboxAlreadyRegistered(job_id));
+        }
         let pending = st
             .pending_move_in
             .get(&job_id)
@@ -963,8 +1062,10 @@ impl Switch {
             gro: GroTable::default(),
             tcp_dns: TcpDnsTable::new(),
             nic: reg.nic,
+            token: None,
+            scheduled: false,
         };
-        st.sandboxes.insert(job_id, sb);
+        self.insert_sandbox(&mut st, sb)?;
 
         Ok(MoveInSummary {
             sandbox_ipv6: ipv6,
@@ -985,13 +1086,113 @@ impl Switch {
         tx + rx
     }
 
-    /// Run the switch dataplane loop until `stop` becomes `true`.
-    pub fn run_until(&self, stop: &AtomicBool, idle_sleep: Duration) {
-        while !stop.load(Ordering::Relaxed) {
-            if self.poll_once() == 0 && !idle_sleep.is_zero() {
-                std::thread::sleep(idle_sleep);
+    /// Run the dataplane until [`Self::stop`], blocking in `epoll` while there is no work.
+    ///
+    /// One epoll set holds every sandbox's TX ring wake fd, the tunnel socket, and a waker for
+    /// registration changes and stop. Ports or transports without a wake fd are polled every
+    /// [`POLLED_PORT_INTERVAL`] while idle, and [`SwitchConfig::idle_spin`] keeps it polling for
+    /// a while after the last frame. The switch has no timers of its own: lease fences, TTLs and
+    /// straggler grace are checked against the clock on the packet path.
+    /// Concurrent callers serialize; after [`Self::stop`] it returns immediately.
+    pub fn run(&self) {
+        let mut poll = self.poll.lock().unwrap_or_else(|e| e.into_inner());
+        let mut events = Events::with_capacity(256);
+        let mut ready: Vec<JobId> = Vec::new();
+        let mut woken: Vec<Token> = Vec::new();
+        let mut tunnel_ready = true;
+        let idle_spin = self.config.idle_spin;
+        let mut has_polled = true;
+        let mut polled_full = false;
+        let mut spin_until: Option<Instant> = None;
+
+        while !self.stop.load(Ordering::Acquire) {
+            let idle = ready.is_empty()
+                && !tunnel_ready
+                && !polled_full
+                && !spin_until.is_some_and(|t| Instant::now() < t);
+            let timeout = match (idle, has_polled) {
+                (false, _) => Some(Duration::ZERO),
+                (true, true) => Some(POLLED_PORT_INTERVAL),
+                (true, false) => None,
+            };
+            if let Err(e) = poll.poll(&mut events, timeout)
+                && e.kind() != std::io::ErrorKind::Interrupted
+            {
+                return;
+            }
+            woken.clear();
+            for ev in &events {
+                match ev.token() {
+                    WAKER_TOKEN => {}
+                    TUNNEL_TOKEN => tunnel_ready = true,
+                    t => woken.push(t),
+                }
+            }
+            {
+                let mut guard = self.state.lock().unwrap();
+                let st = &mut *guard;
+                st.stats.loop_passes += 1;
+                for id in std::mem::take(&mut st.kicked) {
+                    schedule(st, id, &mut ready);
+                }
+                for t in &woken {
+                    if let Some(&id) = st.tokens.get(t)
+                        && let Some(sb) = st.sandboxes.get(&id)
+                    {
+                        sb.nic.disarm_tx_wakeup();
+                        schedule(st, id, &mut ready);
+                    }
+                }
+                has_polled = self.tunnel_polled || !st.polled.is_empty();
+            }
+            let (mut work, full) = self.service_tx(&mut ready);
+            polled_full = full;
+            if tunnel_ready || self.tunnel_polled {
+                let (rx, drained) = self.drain_tunnel_rx();
+                tunnel_ready = !drained;
+                work += rx;
+            }
+            if work > 0 && !idle_spin.is_zero() {
+                spin_until = Some(Instant::now() + idle_spin);
             }
         }
+    }
+
+    /// Make [`Self::run`] return.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.waker.wake();
+    }
+
+    /// Drain one TX batch from each ready sandbox and each polled port, arming every ring that
+    /// comes up empty. Rings still holding frames stay on `ready`. Also returns whether a polled
+    /// port filled its batch, i.e. may hold more.
+    fn service_tx(&self, ready: &mut Vec<JobId>) -> (usize, bool) {
+        let now = self.clock.now_ms();
+        let max = self.config.tx_batch_size.max(1);
+        let mut drained = Vec::new();
+        let mut polled_full = false;
+        {
+            let mut guard = self.state.lock().unwrap();
+            let st = &mut *guard;
+            st.moving_out.retain(|_, m| now < m.grace_until_ms);
+            let mut fenced = 0u64;
+            ready.retain(|id| {
+                let Some(sb) = st.sandboxes.get_mut(id) else {
+                    return false;
+                };
+                let n = dequeue_tx(sb, max, now, &mut fenced, &mut drained);
+                sb.scheduled = n >= max || sb.nic.arm_tx_wakeup() == TxWake::Pending;
+                sb.scheduled
+            });
+            for id in &st.polled {
+                if let Some(sb) = st.sandboxes.get(id) {
+                    polled_full |= dequeue_tx(sb, max, now, &mut fenced, &mut drained) >= max;
+                }
+            }
+            st.stats.lease_fenced_drops += fenced;
+        }
+        (self.process_tx_batches(drained, now), polled_full)
     }
 
     /// Drain and process TX batches from all registered local sandboxes.
@@ -999,8 +1200,7 @@ impl Switch {
         let now = self.clock.now_ms();
         let tx_batch_size = self.config.tx_batch_size;
 
-        // Collect (job_id, nic) handles to drain without holding the switch lock
-        // across NIC ring operations, or drain directly while checking inline lease deadline.
+        // Drain under the switch lock with the inline lease check; process after releasing it.
         let mut drained_batches: Vec<(JobId, Vec<NicFrame>)> = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
@@ -1008,24 +1208,23 @@ impl Switch {
             st.moving_out.retain(|_, m| now < m.grace_until_ms);
 
             let mut fenced_drops = 0u64;
-            for (&id, sb) in &st.sandboxes {
-                let mut batch = Vec::new();
-                let n = sb.nic.tx_dequeue_batch(&mut batch, tx_batch_size);
-                if n == 0 {
-                    continue;
-                }
-                // Inline monotonic lease-deadline check per batch!
-                if now >= sb.lease_deadline_ms {
-                    fenced_drops += n as u64;
-                    continue;
-                }
-                drained_batches.push((id, batch));
+            for sb in st.sandboxes.values() {
+                dequeue_tx(
+                    sb,
+                    tx_batch_size,
+                    now,
+                    &mut fenced_drops,
+                    &mut drained_batches,
+                );
             }
             st.stats.lease_fenced_drops += fenced_drops;
         }
+        self.process_tx_batches(drained_batches, now)
+    }
 
+    fn process_tx_batches(&self, drained: Vec<(JobId, Vec<NicFrame>)>, now: u64) -> usize {
         let mut processed = 0usize;
-        for (src_id, batch) in drained_batches {
+        for (src_id, batch) in drained {
             for frame in batch {
                 processed += 1;
                 self.process_sandbox_tx_frame(src_id, frame, now);
@@ -1521,14 +1720,28 @@ impl Switch {
     /// destination cross-tenant & epoch & lease checks, handle `Moved` control
     /// frames, buffer move-in traffic, forward stragglers, and coalesce TCP RX via GRO.
     pub fn poll_tunnel_rx(&self) -> usize {
+        self.drain_tunnel_rx().0
+    }
+
+    /// [`Self::poll_tunnel_rx`], also returning whether the socket reported it would block.
+    fn drain_tunnel_rx(&self) -> (usize, bool) {
         let now = self.clock.now_ms();
         let mut buf = vec![0u8; 65_536];
         let mut received = 0usize;
         let mut gro_touched: Vec<JobId> = Vec::new();
+        let mut drained = false;
 
         for _ in 0..self.config.rx_batch_size {
-            let Ok(Some((len, peer_addr))) = self.transport.try_recv_from(&mut buf) else {
-                break;
+            let (len, peer_addr) = match self.transport.try_recv_from(&mut buf) {
+                Ok(Some(got)) => got,
+                Ok(None) => {
+                    drained = true;
+                    break;
+                }
+                Err(_) => {
+                    self.state.lock().unwrap().stats.tunnel_recv_errors += 1;
+                    break;
+                }
             };
             received += 1;
             self.process_tunnel_datagram(&buf[..len], peer_addr, now, &mut gro_touched);
@@ -1560,7 +1773,7 @@ impl Switch {
             }
         }
 
-        received
+        (received, drained)
     }
 
     fn process_tunnel_datagram(
@@ -1853,4 +2066,34 @@ impl EgressReturn for Switch {
     fn deliver(&self, job_id: JobId, frame: NicFrame) -> Result<(), ReturnError> {
         self.deliver_egress_return(job_id, frame)
     }
+}
+
+fn schedule(st: &mut SwitchState, id: JobId, ready: &mut Vec<JobId>) {
+    if let Some(sb) = st.sandboxes.get_mut(&id)
+        && !sb.scheduled
+    {
+        sb.scheduled = true;
+        ready.push(id);
+    }
+}
+
+/// Dequeue up to `max` TX frames from `sb`, dropping them if its lease has expired.
+fn dequeue_tx(
+    sb: &LocalSandbox,
+    max: usize,
+    now: u64,
+    fenced: &mut u64,
+    out: &mut Vec<(JobId, Vec<NicFrame>)>,
+) -> usize {
+    let mut batch = Vec::new();
+    let n = sb.nic.tx_dequeue_batch(&mut batch, max);
+    if n == 0 {
+        return 0;
+    }
+    if now >= sb.lease_deadline_ms {
+        *fenced += n as u64;
+    } else {
+        out.push((sb.job_id, batch));
+    }
+    n
 }

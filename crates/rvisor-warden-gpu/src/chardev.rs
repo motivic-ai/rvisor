@@ -170,15 +170,23 @@ impl<B: BrokerTransport> FileOps for NvidiaDeviceFile<B> {
             ((cmd >> 16) & 0x3FFF) as usize
         };
         let guest_fd = GuestFd(ctx.backend_id as u32);
+        // A descriptor number embedded in the parameter block names a file in the caller's
+        // table; only an opened (not `O_PATH`) NVIDIA file of this proxy resolves.
+        let embedded_fd = |fd: i32| {
+            let file = mem.pin_fd(u32::try_from(fd).ok()?).ok()?;
+            (file.kind == NVIDIA_FILE_KIND && !file.flags.contains(OpenFlags::PATH))
+                .then_some(GuestFd(file.backend_id as u32))
+        };
         let ret = self
             .proxy
-            .ioctl(
+            .ioctl_with_fds(
                 IoctlCaller::Guest,
                 guest_fd,
                 cmd,
                 arg,
                 param_len,
                 &SeamMemory(mem),
+                &embedded_fd,
             )
             .map_err(|e| passthrough_errno(&e))?;
         ioctl_result(ret)
