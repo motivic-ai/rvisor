@@ -30,7 +30,7 @@
 //!   maps it `MAP_SHARED | PROT_READ | PROT_EXEC` (`VM_MAYWRITE` cleared).
 //!   The per-space [`MmReqPage`] (`mm_seq`, `mm_cmd`, `spin_ticks`, `mm_arg0..4`,
 //!   spawn request, stub pid, no-clone filter) and the per-slot [`SlotRo`]
-//!   (`USER_NOTIF` handoff `run_gen`/`notif_gen`/`notif_x0`/`notif_pc`, verified tid)
+//!   (`USER_NOTIF` handoff `run_gen`/`notif_gen`/`notif_x0`/`notif_pc`)
 //!   are likewise mapped `PROT_READ` only in the stub via an `O_RDONLY`
 //!   `/proc/self/fd/<fd>` (`VM_MAYWRITE` cleared) and RW in the warden.
 //! - Trust: every vCPU of a space can run guest code while the warden waits on any other
@@ -40,8 +40,10 @@
 //!   reads its inputs only from stub-RO memory and its received fd number is fixed, and
 //!   vCPU process identities come from `pidfd_open` plus `/proc/<tid>/status` (`PPid`,
 //!   `Tgid`). RW exit reports (`state`, `regs`, `sig_*`) remain guest-forgeable: a
-//!   `run()` return does not prove that guest code of the space has stopped, which only
-//!   affects the guest itself.
+//!   `run()` return does not prove that guest code of the space has stopped, and the
+//!   handler's slot (derived from `sp`) can be steered onto a sibling slot. Both only
+//!   affect the guest's own vCPUs in that space; confirming either from the kernel costs a
+//!   syscall or more per trap.
 //! - The PIC stub text is partitioned into three strictly ordered regions, each
 //!   terminated with `udf #0` (`0x0000_0000`):
 //!   1. Bootstrap-only (`[__rvisor_arm64_stub_code_start .. __rvisor_arm64_stub_mm_start)`):
@@ -439,7 +441,6 @@ const VCPU_ALLOWED_SYSCALLS: &[u32] = &[
     sys::SYS_RT_SIGTIMEDWAIT as u32, // 137 (drain raced KICK_SIG)
     sys::SYS_EXIT_GROUP as u32,      // 94
     sys::SYS_GETPPID as u32,         // 173 (fresh vCPU thread checks its spawner is alive)
-    sys::SYS_GETTID as u32,          // 178 (handler checks the slot it derived from `sp`)
 ];
 
 /// Minimal syscall allowlist for the dedicated MM thread (all signals blocked,
@@ -582,9 +583,7 @@ struct SlotRo {
     notif_gen: AtomicU64,
     notif_x0: u64,
     notif_pc: u64,
-    /// Kernel-verified tid of the slot's vCPU thread; the handler checks it with `gettid`.
-    tid: u32,
-    _pad: [u8; 0x5c],
+    _pad: [u8; 0x60],
 }
 
 /// Command/handshake header shared by the global [`ShmControl`] and every [`VcpuShm`].
@@ -709,7 +708,6 @@ const _: () = {
     assert!(offset_of!(SlotRo, notif_gen) == 0x08);
     assert!(offset_of!(SlotRo, notif_x0) == 0x10);
     assert!(offset_of!(SlotRo, notif_pc) == 0x18);
-    assert!(offset_of!(SlotRo, tid) == 0x20);
 
     assert!(core::mem::size_of::<ShmHeader>() == 0x28);
     assert!(offset_of!(ShmHeader, state) == 0x000);
@@ -1289,7 +1287,7 @@ global_asm!(
     // SECTION 3: vCPU-thread runtime (`__rvisor_arm64_stub_vcpu_start .. __rvisor_arm64_stub_code_end`)
     // Executed by the spawner thread and every vCPU thread under `vcpu_bpf_filters`.
     // Allowed syscalls ONLY: rt_sigreturn(139), futex(98), rt_sigtimedwait(137),
-    // exit_group(94), getppid(173), gettid(178), plus `clone(CLONE_VCPU_FLAGS)`,
+    // exit_group(94), getppid(173), plus `clone(CLONE_VCPU_FLAGS)`,
     // `prctl(PR_SET_PDEATHSIG, SIGKILL)` and `seccomp(SET_MODE_FILTER, 0)`, which every
     // vCPU thread revokes for itself with the no-clone filter.
     // ZERO mmap/mprotect/munmap/recvmsg/close syscalls.
@@ -1311,8 +1309,9 @@ global_asm!(
     // __rvisor_arm64_stub_sighandler(x0 = signo, x1 = siginfo*, x2 = ucontext*)
     // Always executes on the vCPU thread's own slot `sigaltstack` with all maskable
     // signals blocked by `sa_mask = -1`, so `ucontext_t*` is always valid and
-    // `KICK_SIG` can never interrupt stub execution. The slot index comes from `sp` and is
-    // checked against the kernel's `gettid`.
+    // `KICK_SIG` can never interrupt stub execution. The slot index comes from `sp`; a
+    // guest can steer it onto another slot of the same space with a hand-built
+    // `rt_sigreturn` frame, which cross-wires only that space's own vCPUs.
     // -----------------------------------------------------------------------
     ".balign 16",
     "__rvisor_arm64_stub_sighandler:",
@@ -1338,13 +1337,6 @@ global_asm!(
     "mov x22, x2",                             // x22 = ucontext_t*
     "mov x23, x1",                             // x23 = siginfo_t*
     "mov w24, w0",                             // w24 = signo
-    // A guest can steer this thread's altstack (and so `sp`) onto another slot with a
-    // hand-built `rt_sigreturn` frame: only run the slot this thread was adopted for.
-    "mov x8, #178",                            // SYS_GETTID
-    "svc #0",
-    "ldr w9, [x21, #{OFF_SLOT_TID}]",
-    "cmp w0, w9",
-    "b.ne .Lst_arm64_sig_bad_slot",
     "b .Lst_arm64_sig_guest_trap",
 
     ".Lst_arm64_sig_bad_slot:",
@@ -2225,7 +2217,6 @@ global_asm!(
     OFF_MM_NOCLONE_FPROG = const offset_of!(MmReqPage, noclone_fprog),
     OFF_SLOT_RUN_GEN = const offset_of!(SlotRo, run_gen),
     OFF_SLOT_NOTIF_GEN = const offset_of!(SlotRo, notif_gen),
-    OFF_SLOT_TID = const offset_of!(SlotRo, tid),
 
     OFF_STUB_SLEEPING = const offset_of!(ShmHeader, stub_sleeping),
     OFF_WARDEN_SLEEPING = const offset_of!(ShmHeader, warden_sleeping),
@@ -4712,8 +4703,6 @@ impl StubProcess {
             .filter(|&t| t > 0)
             .ok_or(eio)?;
         let pidfd = self.verify_vcpu_process(tid).ok_or(eio)?;
-        // SAFETY: `slot_ro` is our RW view of the stub-RO page.
-        unsafe { core::ptr::write_volatile(&raw mut (*self.slot_ro(index)).tid, tid as u32) };
         let slot = Arc::new(Slot {
             index,
             tid,

@@ -3196,7 +3196,7 @@ const H_OFF_LOAD: u64 = 0x0c0;
 const H_OFF_SPIN: u64 = 0x100;
 const H_OFF_SPRAY: u64 = 0x140;
 const H_OFF_JUMP_SP: u64 = 0x180;
-const H_OFF_TRAP: u64 = 0x1c0;
+const H_OFF_MARK_SPIN: u64 = 0x1c0;
 
 /// One space with the hostile payloads at `H_CODE`, a stack, and two RW frame pages at
 /// `H_FRAME` for hand-built `rt_sigreturn` frames. Returns the host views of the stack
@@ -3212,7 +3212,7 @@ fn hostile_space(plat: &SeccompTrapPlatform, host: &LinuxHost) -> (SpaceId, usiz
         (H_OFF_SPIN, &[INSN_B_SELF][..]),
         (H_OFF_SPRAY, &PAYLOAD_SPRAY_W[..]),
         (H_OFF_JUMP_SP, &PAYLOAD_JUMP_SP[..]),
-        (H_OFF_TRAP, &[INSN_MOV_X8_GETPID, INSN_SVC0][..]),
+        (H_OFF_MARK_SPIN, &[INSN_STR_X1_X0, INSN_B_SELF][..]),
     ] {
         write_region_insns(mem.base, off as usize, insns);
     }
@@ -3275,18 +3275,17 @@ fn join_within<T>(h: std::thread::JoinHandle<T>, secs: u64, what: &str) -> T {
     h.join().expect("vCPU thread panicked")
 }
 
-/// Write a minimal arm64 `rt_sigframe` at host address `frame`: `pc`, `sp`, `sigmask`, and
-/// `uc_stack = (ss_sp, ss_size)`, with the FPSIMD record `rt_sigreturn` requires.
-fn write_sigframe(frame: usize, pc: u64, sp: u64, sigmask: u64, ss_sp: u64, ss_size: u64) {
+/// Write a minimal arm64 `rt_sigframe` at host address `frame` resuming at `pc`/`sp` with
+/// `x0`/`x1` and signal mask `sigmask`, with the FPSIMD record `rt_sigreturn` requires.
+fn write_sigframe(frame: usize, pc: u64, sp: u64, x: [u64; 2], sigmask: u64) {
     write_region_bytes(frame, 0, &[0u8; 2 * PAGE_SIZE as usize]);
     let uc = 128usize;
     let put = |off: usize, v: u64| write_region_bytes(frame, off, &v.to_le_bytes());
-    put(uc + 16, ss_sp);
-    put(uc + 32, ss_size);
     put(uc + 40, sigmask);
+    put(uc + 184, x[0]);
+    put(uc + 184 + 8, x[1]);
     put(uc + 184 + 31 * 8, sp);
     put(uc + 184 + 32 * 8, pc);
-    put(uc + 184 + 33 * 8, 0); // pstate: EL0t
     write_region_bytes(frame, uc + 464, &0x4650_8001u32.to_le_bytes());
     write_region_bytes(frame, uc + 468, &528u32.to_le_bytes());
 }
@@ -3524,16 +3523,15 @@ fn systrap_arm64_overwritten_mm_recv_fd_never_misassociates_a_map() {
 fn systrap_arm64_guest_blocking_kick_signal_fails_closed() {
     let host = LinuxHost::new();
     let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
-    let (space, _, frame_host) = hostile_space(&plat, &host);
+    let (space, stack_host, frame_host) = hostile_space(&plat, &host);
     let lay = plat.debug_stub_layout(space).expect("layout");
     let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
     write_sigframe(
         frame_host,
-        H_CODE + H_OFF_SPIN,
+        H_CODE + H_OFF_MARK_SPIN,
         H_STACK + PAGE_SIZE,
+        [H_STACK + 0x800, 1],
         u64::MAX,
-        0,
-        0,
     );
     let h = start_vcpu(
         &plat,
@@ -3542,11 +3540,14 @@ fn systrap_arm64_guest_blocking_kick_signal_fails_closed() {
         H_CODE + H_OFF_JUMP_SP,
         [H_FRAME, lay.vcpu_code_start, 0],
     );
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        !h.is_finished(),
-        "vCPU must be spinning with KICK_SIG blocked"
-    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while read_region_u64_acquire(stack_host, 0x800) != 1 {
+        assert!(
+            Instant::now() < deadline && !h.is_finished(),
+            "guest never reached the frame"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let t = Instant::now();
     plat.kick(vcpu).expect("kick");
     let exit = join_within(h, 15, "unkickable vCPU");
@@ -3555,45 +3556,5 @@ fn systrap_arm64_guest_blocking_kick_signal_fails_closed() {
         "{exit:?}"
     );
     assert!(t.elapsed() >= Duration::from_secs(1), "{:?}", t.elapsed());
-    let _ = plat.destroy_address_space(space);
-}
-
-/// Review m1: vCPU B moves its altstack onto vCPU A's slot with a hand-built frame and then
-/// traps. The handler must not run A's slot on B's thread: B dies and the space fails closed.
-#[test]
-fn systrap_arm64_altstack_steered_onto_another_slot_fails_closed() {
-    let host = LinuxHost::new();
-    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
-    let (space, _, frame_host) = hostile_space(&plat, &host);
-    let lay = plat.debug_stub_layout(space).expect("layout");
-    let a = plat.new_vcpu(&VcpuConfig::default()).expect("a");
-    let b = plat.new_vcpu(&VcpuConfig::default()).expect("b");
-    for v in [a, b] {
-        assert_eq!(
-            run_at(&plat, v, space, H_CODE + H_OFF_LOAD, [H_STACK, 0]).0,
-            Ok(Exit::Syscall)
-        );
-    }
-    let sa = plat.debug_vcpu_slot(space, a).expect("slot a");
-    write_sigframe(
-        frame_host,
-        H_CODE + H_OFF_TRAP,
-        H_STACK + PAGE_SIZE,
-        0,
-        sa.altstack_lo,
-        sa.altstack_hi - sa.altstack_lo,
-    );
-    let h = start_vcpu(
-        &plat,
-        b,
-        space,
-        H_CODE + H_OFF_JUMP_SP,
-        [H_FRAME, lay.vcpu_code_start, 0],
-    );
-    let exit = join_within(h, 15, "steered vCPU");
-    assert!(
-        matches!(exit, Err(PlatformError::Backend(e)) if e == Errno::ESRCH.raw()),
-        "{exit:?}"
-    );
     let _ = plat.destroy_address_space(space);
 }
