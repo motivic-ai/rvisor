@@ -1,13 +1,28 @@
 //! arm64 (`aarch64`) Linux architecture definitions.
 //!
-//! Step 0 defines the contract types (`Regs`, `GeneralRegs`, `FpState`,
-//! `UserPtRegs`, verified Linux arm64 syscall numbers, and the Rule H2
-//! [`ARM64_LAYOUT`]). Package A1 builds out signal-frame construction/parsing
-//! with FP records, ELF/auxv stack setup, and the signal-return trampoline bytes.
+//! Defines the arm64 register containers (`Regs`, `GeneralRegs`, `FpState`,
+//! `UserPtRegs`), verified Linux arm64 syscall numbers, the Rule H2
+//! [`ARM64_LAYOUT`], the fixed signal-return trampoline (`trampoline`), and
+//! Linux 6.12 `rt_sigframe` build/parse helpers (`signal`).
 
 use crate::layout::{AddressRange, AddressSpaceLayout};
 use crate::{Arch, ArchKind};
 use rvisor_kernel_abi::elf::EM_AARCH64;
+
+pub mod signal;
+pub mod trampoline;
+
+pub use signal::{
+    FPSIMD_CONTEXT_SIZE, FPSIMD_MAGIC, RT_SIGFRAME_ALIGN, RT_SIGFRAME_INFO_OFFSET,
+    RT_SIGFRAME_SIZE, RT_SIGFRAME_UC_OFFSET, SIGCONTEXT_SIZE, SIGINFO_SIZE, UC_MCONTEXT_OFFSET,
+    UCONTEXT_SIZE, build_rt_sigframe, build_rt_sigframe_into, parse_rt_sigframe,
+    parse_rt_sigframe_at, parse_ucontext, restore_rt_sigframe, sanitize_user_pstate,
+    validate_frame_addr, validate_user_pstate,
+};
+pub use trampoline::{
+    MOV_X8_RT_SIGRETURN_INSN, SIGRETURN_TRAMPOLINE_BYTES, SIGRETURN_TRAMPOLINE_INSNS,
+    SIGRETURN_TRAMPOLINE_LEN, SIGRETURN_TRAMPOLINE_OFFSET, SVC_0_INSN, sigreturn_trampoline_page,
+};
 
 /// Guest page size on arm64 (4 KiB).
 pub const PAGE_SIZE: u64 = 4096;
@@ -24,9 +39,16 @@ pub mod pstate {
     pub const I_BIT: u64 = 0x0000_0080;
     pub const A_BIT: u64 = 0x0000_0100;
     pub const D_BIT: u64 = 0x0000_0200;
+    pub const DAIF_MASK: u64 = F_BIT | I_BIT | A_BIT | D_BIT;
+    /// Speculative Store Bypass Safe (`SSBS`, ARMv8.5-A+) user-accessible flag.
+    pub const SSBS_BIT: u64 = 0x0000_1000;
+    /// Privileged Software Step (`DBG_SPSR_SS`, bit 21); must not be forged by EL0.
+    pub const SS_BIT: u64 = 0x0020_0000;
     pub const NZCV_MASK: u64 = 0xF000_0000;
     /// Architectural RES0 bits in `SPSR_EL1` for AArch64 user mode.
     pub const RES0_MASK: u64 = 0xFFFF_FFFF_0CDF_E020;
+    /// Bits forbidden in EL0t AArch64 user-mode `PSTATE` during `rt_sigreturn`.
+    pub const FORBIDDEN_MASK: u64 = MODE_MASK | MODE32_BIT | DAIF_MASK | SS_BIT | RES0_MASK;
 }
 
 /// Linux `NT_*` ptrace regset identifiers on arm64 (`uapi/linux/elf.h`).
@@ -134,13 +156,24 @@ pub struct Arm64;
 
 impl Arch for Arm64 {
     const KIND: ArchKind = ArchKind::Arm64;
+    const PLATFORM_NAME: &'static str = "aarch64";
     const ELF_MACHINE: u16 = EM_AARCH64;
     const PAGE_SIZE: u64 = PAGE_SIZE;
     const SYSCALL_INSN_LEN: u64 = SYSCALL_INSN_LEN;
+    const RED_ZONE_SIZE: u64 = 0;
+    const SIGRETURN_TRAMPOLINE: &'static [u8] = &trampoline::SIGRETURN_TRAMPOLINE_BYTES;
     const LAYOUT: AddressSpaceLayout = ARM64_LAYOUT;
 
     type Regs = Regs;
     type FpState = FpState;
+
+    fn init_user_regs(entry: u64, sp: u64) -> Self::Regs {
+        let mut regs = Regs::default();
+        regs.general.pt.pc = entry;
+        regs.general.pt.sp = sp;
+        regs.general.pt.pstate = pstate::MODE_EL0T;
+        regs
+    }
 
     fn syscall_nr(regs: &Self::Regs) -> u64 {
         regs.general.pt.x[8]
@@ -165,6 +198,18 @@ impl Arch for Arm64 {
         regs.general.pt.x[0] = value;
     }
 
+    fn save_syscall_restart_state(regs: &mut Self::Regs) {
+        regs.save_orig_x0();
+    }
+
+    fn prepare_syscall_restart(regs: &mut Self::Regs) {
+        regs.prepare_syscall_restart();
+    }
+
+    fn prepare_restart_syscall_block(regs: &mut Self::Regs) {
+        regs.prepare_restart_syscall_block();
+    }
+
     fn ip(regs: &Self::Regs) -> u64 {
         regs.general.pt.pc
     }
@@ -187,6 +232,14 @@ impl Arch for Arm64 {
 
     fn set_tls(regs: &mut Self::Regs, value: u64) {
         regs.general.tpidr_el0 = value;
+    }
+
+    fn fp_state(regs: &Self::Regs) -> &Self::FpState {
+        &regs.fp
+    }
+
+    fn fp_state_mut(regs: &mut Self::Regs) -> &mut Self::FpState {
+        &mut regs.fp
     }
 }
 
