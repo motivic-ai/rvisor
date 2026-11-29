@@ -146,6 +146,8 @@ impl Rig {
                 mig_uuid: GpuUuid(MIG_UUID),
                 memory_bytes: 1 << 33,
             }),
+            guest_uuid: None,
+            guest_pci: None,
         };
         let proxy = NvidiaProxy::with_driver_version_str(
             FakeDriver::new(),

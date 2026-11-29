@@ -60,6 +60,8 @@ fn host_gpu(host_gpu_id: u32, host_minor: u32, pci_device_id: u16) -> HostGpuCon
         uuid: GpuUuid::from_bytes([host_minor as u8; 16]),
         total_vram_bytes: 32 << 30,
         mig_slice: None,
+        guest_uuid: None,
+        guest_pci: None,
     }
 }
 

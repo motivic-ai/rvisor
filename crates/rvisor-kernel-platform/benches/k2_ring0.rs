@@ -3187,7 +3187,7 @@ mod x86_64_k2 {
             println!("runsc: {ver}");
         }
         println!(
-            "NOTE: All KVM rows (runsc --platform=kvm, K1, K2a, K2b) reflect this host's KVM (nested AMD-V under WSL2/Hyper-V if virtualized)."
+            "NOTE: All KVM rows (runsc --platform=kvm, K1, K2a, K2b) reflect this host's KVM ({kvm_env})."
         );
         println!();
         println!(

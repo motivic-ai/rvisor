@@ -121,3 +121,35 @@ fn unmap_memory_is_forwarded_at_its_exact_size() {
     assert!(rig.ioctl(&rig.ctl, short, size - 8).is_err());
     assert_eq!(rig.dispatched(), before);
 }
+
+/// What isolates the broker's own memory from GPU work: every UVM VA space is in
+/// multi-process sharing mode, so the driver binds no mm to it
+/// (`uvm_va_space_mm_enabled`) and pageable memory access is off
+/// (`uvm_va_space_pageable_mem_access_supported`).
+#[test]
+fn every_uvm_va_space_is_in_sharing_mode_so_no_mm_is_bound() {
+    use rvisor_warden_gpu::abi::structs::{UvmInitializeParams, UvmMmInitializeParams};
+    use rvisor_warden_gpu::nvidia::UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE as SHARING;
+    let rig = Rig::new();
+    let flags_at = offset_of!(UvmInitializeParams, flags);
+    for flags in [0u64, !SHARING] {
+        let mut p = vec![0u8; UvmInitializeParams::SIZE];
+        p[flags_at..flags_at + 8].copy_from_slice(&flags.to_le_bytes());
+        uvm(&rig, c::UVM_INITIALIZE, &p).unwrap();
+        let seen = rig.last_seen().block;
+        let sent = u64::from_le_bytes(seen[flags_at..flags_at + 8].try_into().unwrap());
+        assert_ne!(sent & SHARING, 0, "guest flags 0x{flags:x}");
+        // The guest reads back what it asked for.
+        assert_eq!(rig.get(A, 8), flags.to_le_bytes());
+    }
+
+    // UVM_MM_INITIALIZE names a UVM descriptor of this proxy, whose VA space it opened.
+    let before = rig.dispatched();
+    let fd_at = offset_of!(UvmMmInitializeParams, uvm_fd);
+    for fd in [rig.ctl.guest_fd.0 as i32, 4242] {
+        let mut p = vec![0u8; UvmMmInitializeParams::SIZE];
+        p[fd_at..fd_at + 4].copy_from_slice(&fd.to_le_bytes());
+        assert!(uvm(&rig, c::UVM_MM_INITIALIZE, &p).is_err());
+    }
+    assert_eq!(rig.dispatched(), before);
+}

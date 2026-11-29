@@ -1950,6 +1950,8 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
         uuid: GpuUuid([tag; 16]),
         total_vram_bytes: 32 * 1024 * 1024 * 1024,
         mig_slice: None,
+        guest_uuid: None,
+        guest_pci: None,
     };
 
     // Host has 2 GPUs; sandbox is assigned ONLY host GPU 1 (minor=1, id=0x200).
@@ -2411,6 +2413,8 @@ fn nvidia_proxy_wired_to_generated_driver_abi_versions() {
         uuid: GpuUuid([0x59; 16]),
         total_vram_bytes: 32 * 1024 * 1024 * 1024,
         mig_slice: None,
+        guest_uuid: None,
+        guest_pci: None,
     };
 
     // 1. Qualification enforcement: unqualified 570.172.08 fails unless opted in; unknown fails.
@@ -2625,6 +2629,8 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
             mig_uuid,
             memory_bytes: 16 * 1024 * 1024 * 1024,
         }),
+        guest_uuid: None,
+        guest_pci: None,
     };
 
     let proxy = NvidiaProxy::with_driver_version_str(
