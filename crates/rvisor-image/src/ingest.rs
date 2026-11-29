@@ -291,6 +291,21 @@ pub fn ingest_oci_dir<S: BlobStore + ?Sized>(
     ingest_oci_source(store, &source, opts)
 }
 
+/// Ingest one root filesystem tarball (raw `.tar` or gzip-compressed) as a single-layer image
+/// into `store`, keeping the owners, modes and device nodes the archive records. Names of the
+/// form `.wh.<name>` are read as whiteouts, as in an image layer.
+pub fn ingest_rootfs_tar<S: BlobStore + ?Sized>(
+    store: &S,
+    tar_reader: impl Read,
+    config: ImageConfig,
+    opts: &IngestOptions,
+) -> Result<IngestResult, ImageError> {
+    opts.validate()?;
+    let mut tree = TreeState::new();
+    tree.apply_tar_layer(store, tar_reader, 1, opts)?;
+    tree.finalize(store, config, 1, opts)
+}
+
 /// Ingest a local host directory tree as a single-layer image into `store`.
 pub fn ingest_dir<S: BlobStore + ?Sized>(
     store: &S,
