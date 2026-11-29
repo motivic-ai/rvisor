@@ -17,7 +17,8 @@
 //! - `trickle`: one on-demand create at a time (`TRICKLE` of them, each waited for) on a fleet
 //!   pre-filled to 20%, with no backlog, and with 100,000 batch jobs that fit the fleet's room but
 //!   no worker (a shape class no worker has), so every fill pass offers a full window to the
-//!   plugin and places nothing. Reports create-to-spawn latency percentiles.
+//!   plugin and places nothing; and, as the control, with 100,000 placed on-demand jobs. Reports
+//!   create-to-spawn latency percentiles.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -281,7 +282,7 @@ fn fill_arm() -> f64 {
 
 /// Create-to-spawn latency percentiles (p50, p99, max) in microseconds for `TRICKLE` sequential
 /// on-demand creates.
-fn trickle_arm(fragmented_backlog: bool) -> (u64, u64, u64) {
+fn trickle_arm(before: Before) -> (u64, u64, u64) {
     let (sched, log, spawned, _workers) = fleet();
     let mut seq = 0u64;
     append(
@@ -293,17 +294,28 @@ fn trickle_arm(fragmented_backlog: bool) -> (u64, u64, u64) {
         WORKER_MEM / 5,
     );
     wait_count(&spawned, WORKERS as u64, Duration::from_secs(30));
-    if fragmented_backlog {
-        let now = now_unix_ms();
-        for _ in 0..BACKLOG {
-            seq += 1;
-            log.append_create(None, request(seq, JobTier::Batch, 1, 1, 2), now)
-                .expect("append create");
+    match before {
+        Before::Nothing => {}
+        Before::BatchWaiting => {
+            let now = now_unix_ms();
+            for _ in 0..BACKLOG {
+                seq += 1;
+                log.append_create(None, request(seq, JobTier::Batch, 1, 1, 2), now)
+                    .expect("append create");
+            }
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while sched.deferred_batch_jobs().len() < BACKLOG {
+                assert!(Instant::now() < deadline, "backlog not ingested");
+                thread::sleep(Duration::from_millis(20));
+            }
         }
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while sched.deferred_batch_jobs().len() < BACKLOG {
-            assert!(Instant::now() < deadline, "backlog not ingested");
-            thread::sleep(Duration::from_millis(20));
+        Before::OnDemandPlaced => {
+            append(&log, &mut seq, BACKLOG, JobTier::OnDemand, 1, 1);
+            wait_count(
+                &spawned,
+                (WORKERS + BACKLOG) as u64,
+                Duration::from_secs(300),
+            );
         }
     }
     let mut lat = Vec::with_capacity(TRICKLE);
@@ -320,7 +332,7 @@ fn trickle_arm(fragmented_backlog: bool) -> (u64, u64, u64) {
         }
         lat.push(t0.elapsed().as_micros() as u64);
     }
-    if fragmented_backlog {
+    if before == Before::BatchWaiting {
         assert_eq!(
             sched.deferred_batch_jobs().len(),
             BACKLOG,
@@ -355,11 +367,16 @@ fn main() {
         for (row, v) in rows.iter_mut().zip(r) {
             row.1.push(v);
         }
-        let (a50, a99, amax) = trickle_arm(false);
-        let (b50, b99, bmax) = trickle_arm(true);
-        println!(
-            "trial {trial}: trickle no backlog p50 {a50} us p99 {a99} us max {amax} us | trickle 100k unplaceable batch p50 {b50} us p99 {b99} us max {bmax} us"
-        );
+        for (name, before) in [
+            ("no backlog", Before::Nothing),
+            ("100k unplaceable batch waiting", Before::BatchWaiting),
+            ("100k placed", Before::OnDemandPlaced),
+        ] {
+            let (p50, p99, max) = trickle_arm(before);
+            println!(
+                "trial {trial}: trickle, {name:<31} create-to-spawn p50 {p50:>6} us p99 {p99:>6} us max {max:>6} us"
+            );
+        }
     }
     for (name, v) in &rows {
         let min = v.iter().copied().fold(f64::INFINITY, f64::min);
