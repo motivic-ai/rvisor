@@ -75,7 +75,7 @@ Command: `timeout 900 cargo bench -p rvisor-kernel-task --bench signal_lock`
 
 What it shows: at 4 threads on a shared `CLONE_SIGHAND` group, Option B (nested locks, the chosen design) is 2.76x-2.80x faster than Option A, and 1.47x on disjoint groups, consistent with x86-64. At 1 thread Option B costs 2.3x more than Option A on this core (about 250 ns vs 108 ns per delivery). The decision stands because signal delivery is not a single-thread hot path, but the single-thread cost of the nested path is worth trimming. Not measured: more than 4 cores.
 
-Raw output:
+Raw output (as posted on issue 252; checkout path replaced with `<checkout>`):
 
 ```text
    Compiling rvisor-kernel-task v0.1.0 (<checkout>/crates/rvisor-kernel-task)

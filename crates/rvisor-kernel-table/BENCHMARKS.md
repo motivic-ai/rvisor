@@ -329,7 +329,7 @@ What it settles:
 - Columnar tables beat `Arc<RwLock>` on arm64 as on x86-64 (fork of a process tree 59x-380x; shared-FD lookup 10x-12x at 8+ threads). Padded hot pin columns win under contention (BENCH 5A: 6.7x at 8 threads) and cost 4x-16x more pages dirtied on a read-mostly clone (BENCH 5B), the same trade as on x86-64; the decision stands.
 - Not settled: 128-byte cache lines (this core reports 64-byte lines) and scaling past 4 cores; rows above 4 threads are oversubscribed on 4 vCPUs.
 
-Raw output (cargo manifest warnings removed; otherwise unedited):
+Raw output as posted on issue 252, which starts in the middle of BENCH 3 (BENCH 1, 2A, 2B and the disjoint-FD rows are not in the post). Hostname and checkout path replaced with `<host>` and `<checkout>`; cargo manifest warnings removed except the last two lines:
 
 ```text
 commit 7e57eda44bc23081de9fb93505517a44a8771140
