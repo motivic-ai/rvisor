@@ -175,6 +175,8 @@ correct() {
     esac
 }
 
+redact() { sed -E 's/[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]/<pci>/g; s/GPU-[0-9a-fA-F-]{36}/<uuid>/g'; }
+
 # shown WORKLOAD OUT: the output with identifiers replaced by whether they equal native's.
 shown() {
     if [ "$1" = nvidia-smi ]; then
@@ -183,7 +185,7 @@ shown() {
                       ($4 == h[4] ? "as-native" : "differs"); next } { print }' "$2"
     else
         head -n 5 "$2"
-    fi | sed -E 's/[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]/<pci>/g; s/GPU-[0-9a-fA-F-]{36}/<uuid>/g'
+    fi | redact
 }
 
 # bundle PROGRAM_ARGV STATS_DIR: an OCI bundle over the read-only host root.
@@ -254,7 +256,7 @@ cell() {
         shown "$w" "$dir/out" | sed 's/^/    out: /'
         cat "$dir"/st.* 2>/dev/null | grep -v '^K ' | sed -E 's/pid=[0-9]+/pid=N/; s/^/    stat: /'
         cat "$dir"/st.* 2>/dev/null | grep '^K ' | sort -t= -k3 -n -r | head -n 8 | sed 's/^/    stat: /'
-        [ -f "$dir/log" ] && grep -E 'refused|errno|failed|denied' "$dir/log" | head -n 8 | sed -E 's/^[0-9]+ /    log: /'
+        [ -f "$dir/log" ] && grep -E 'refused|errno|failed|denied' "$dir/log" | head -n 8 | redact | sed -E 's/^[0-9]+ /    log: /'
     fi
     cat "$dir"/st.* 2>/dev/null | sed -n "s/^K /K column=$col workload=$w run=$i /p" >> "$WORK/kinds"
     echo "column=$col workload=$w run=$i correct=$ok wall_ms=$(((t1 - t0) / 1000000)) ioctls=$ioctls ioctl_us=$((ns / 1000))" >> "$WORK/cells.txt"
