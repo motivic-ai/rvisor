@@ -13,9 +13,10 @@ use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThre
 use rvisor_kernel_task::{Deadline, TaskTables, WaitTable};
 
 use crate::abi::{
-    Dirent, MAXSYMLINKS, MountFlags, O_NONBLOCK, O_RDONLY, O_WRONLY, OpenFlags, PollEvents,
-    S_ALLPERMS, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, SeekFrom,
-    Stat, UtimeSpec, is_blk, is_chr, is_dir, is_fifo, is_reg, is_sock, is_symlink,
+    Dirent, MAXSYMLINKS, MountFlags, O_ACCMODE, O_APPEND, O_NONBLOCK, O_RDONLY, O_WRONLY,
+    OpenFlags, PollEvents, S_ALLPERMS, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT,
+    S_IFREG, S_IFSOCK, SeekFrom, Stat, UtimeSpec, is_blk, is_chr, is_dir, is_fifo, is_reg, is_sock,
+    is_symlink,
 };
 use crate::attr::AttrFileStore;
 use crate::cgroupfs::{CgroupConfig, CgroupFs};
@@ -67,6 +68,14 @@ pub struct Vfs {
     proc_memory: RwLock<Option<Arc<dyn ProcMemory>>>,
     proc_processes: Arc<ProcProcessRegistry>,
     proc_files: RwLock<HashMap<u32, Weak<FdTable>>>,
+}
+
+/// What [`Vfs::open_target`] prepared: a path to open (with the description to allocate,
+/// the inode number and the partner counter a blocking FIFO open waits on), or a
+/// description already made by reopening a pathless file through a magic link.
+enum OpenTarget {
+    Path(PinnedPath, FileDescSpec, u64, Option<u64>),
+    Reopened(PinnedFile),
 }
 
 impl Vfs {
@@ -1195,14 +1204,39 @@ impl Vfs {
 
     /// `open` of a magic link to a file without a path (`/proc/self/fd/<n>` of a pipe,
     /// socket or anonymous inode). Sockets and anonymous inodes cannot be reopened (`ENXIO`).
+    /// A pipe gets a new description of the end the access mode asks for; a custom kind
+    /// (the warden console) goes through its [`FileOps::on_open`].
     fn reopen_pathless(
         &self,
         thread: &RegisteredThread,
         file: Handle<FileDescription>,
-        _flags: OpenFlags,
+        flags: OpenFlags,
     ) -> Result<PinnedFile, Errno> {
-        let pin = thread.pin();
-        self.files.meta_lockfree(&pin, file).ok_or(Errno::ENOENT)?;
+        let meta = {
+            let pin = thread.pin();
+            self.files.meta_lockfree(&pin, file).ok_or(Errno::ENOENT)?
+        };
+        let kind = FileKind(meta.kind);
+        let status = OpenFlags::from_bits(flags.bits() & (O_ACCMODE | O_NONBLOCK | O_APPEND));
+        if kind == FileKind::PIPE {
+            let end = match flags.bits() & O_ACCMODE {
+                O_RDONLY => PIPE_END_READ,
+                O_WRONLY => PIPE_END_WRITE,
+                _ => PIPE_END_BOTH,
+            };
+            self.pipes.open_end(meta.backend_id, end, thread)?;
+            return self
+                .create_anon_file(thread, kind, status, meta.backend_id, end)
+                .inspect_err(|_| self.pipes.release_end(meta.backend_id, end, thread));
+        }
+        if kind.raw() >= FileKind::CUSTOM_BASE
+            && let Some(ops) = self.ops.get(kind)
+        {
+            let (id, aux) = ops.on_open(thread, meta.backend_id, status)?;
+            return self
+                .create_anon_file(thread, kind, status, id, aux)
+                .inspect_err(|_| ops.abort_open(thread, id, aux));
+        }
         Err(Errno::ENXIO)
     }
 
@@ -1221,7 +1255,12 @@ impl Vfs {
         mode_perms: u32,
     ) -> Result<u32, Errno> {
         let (target, spec, ino, fifo_wait) =
-            self.open_target(thread, fs_ctx, path, flags, mode_perms)?;
+            match self.open_target(thread, fs_ctx, path, flags, mode_perms)? {
+                OpenTarget::Path(target, spec, ino, fifo_wait) => (target, spec, ino, fifo_wait),
+                OpenTarget::Reopened(file) => {
+                    return self.install_opened(thread, fd_table, file, flags);
+                }
+            };
         if let Some(seen) = fifo_wait
             && let Err(e) =
                 self.pipes
@@ -1231,6 +1270,16 @@ impl Vfs {
             return Err(e);
         }
         let file = self.alloc_opened(thread, target, spec, ino)?;
+        self.install_opened(thread, fd_table, file, flags)
+    }
+
+    fn install_opened(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        file: PinnedFile,
+        flags: OpenFlags,
+    ) -> Result<u32, Errno> {
         match fd_table.alloc_fd(file.handle(), flags.contains(OpenFlags::CLOEXEC)) {
             Ok(fd) => Ok(fd),
             Err(e) => {
@@ -1250,13 +1299,14 @@ impl Vfs {
         flags: OpenFlags,
         mode_perms: u32,
     ) -> Result<PinnedFile, Errno> {
-        let (target, spec, ino, _) = self.open_target(thread, fs_ctx, path, flags, mode_perms)?;
-        self.alloc_opened(thread, target, spec, ino)
+        match self.open_target(thread, fs_ctx, path, flags, mode_perms)? {
+            OpenTarget::Path(target, spec, ino, _) => self.alloc_opened(thread, target, spec, ino),
+            OpenTarget::Reopened(file) => Ok(file),
+        }
     }
 
     /// Resolve, check and prepare an open: the pinned target, the description to allocate,
     /// the inode number, and the partner counter a blocking FIFO open must wait on.
-    #[allow(clippy::type_complexity)]
     fn open_target(
         &self,
         thread: &RegisteredThread,
@@ -1264,7 +1314,7 @@ impl Vfs {
         path: &[u8],
         flags: OpenFlags,
         mode_perms: u32,
-    ) -> Result<(PinnedPath, FileDescSpec, u64, Option<u64>), Errno> {
+    ) -> Result<OpenTarget, Errno> {
         let nofollow = flags.contains(OpenFlags::NOFOLLOW);
         let follow_flags = if nofollow {
             LookupFlags::EMPTY
@@ -1356,7 +1406,9 @@ impl Vfs {
             && let Some(MagicLink::File(file)) = fs.magic_link(thread, target.inode)
         {
             self.unpin_path(thread, target);
-            return self.reopen_pathless(thread, file, flags);
+            return self
+                .reopen_pathless(thread, file, flags)
+                .map(OpenTarget::Reopened);
         }
         if (flags.is_writable() || (truncates && is_reg(meta.mode)))
             && !is_chr(meta.mode)
@@ -1493,7 +1545,7 @@ impl Vfs {
             backend_id,
             backend_aux,
         };
-        Ok((target, spec, meta.ino, fifo_wait))
+        Ok(OpenTarget::Path(target, spec, meta.ino, fifo_wait))
     }
 
     /// Allocate the description prepared by [`Self::open_target`], transferring

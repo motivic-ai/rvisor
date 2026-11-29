@@ -638,16 +638,22 @@ impl Pipe {
     /// Count a FIFO open of `end` and wake blocked openers of the other end. Returns the
     /// description's `backend_aux` and the partner counter to wait on when a blocking
     /// open found no partner.
+    /// `reopen` counts one more end of a pipe that must still have one: once its
+    /// last end closed it is being destroyed (`ENOENT`).
     fn fifo_open(
         &self,
         end: u64,
         nonblock: bool,
+        reopen: bool,
         thread: &RegisteredThread,
         tasks: &TaskTables,
         deferred: &mut DeferredList,
     ) -> Result<(u64, Option<u64>), Errno> {
         let _guard = self.lock.write();
         let mut inner = self.inner.lock().unwrap();
+        if reopen && inner.readers == 0 && inner.writers == 0 {
+            return Err(Errno::ENOENT);
+        }
         if end == PIPE_END_WRITE && nonblock && inner.readers == 0 {
             return Err(Errno::ENXIO);
         }
@@ -702,6 +708,13 @@ impl Pipe {
             inner.writers -= 1;
         }
         (false, inner.readers == 0 && inner.writers == 0)
+    }
+}
+
+/// Forget FIFO `key` only while it still names `pipe_id`, not a newer pipe of the same inode.
+fn remove_fifo(fifos: &mut HashMap<FifoKey, u64>, key: FifoKey, pipe_id: u64) {
+    if fifos.get(&key) == Some(&pipe_id) {
+        fifos.remove(&key);
     }
 }
 
@@ -788,7 +801,7 @@ impl PipeStore {
                     p
                 }
             };
-            pipe.fifo_open(end, nonblock, thread, &self.tasks, &mut deferred)
+            pipe.fifo_open(end, nonblock, false, thread, &self.tasks, &mut deferred)
                 .map(|(backend_aux, wait_for_partner)| FifoOpen {
                     pipe_id: pipe.id,
                     backend_aux,
@@ -858,7 +871,7 @@ impl PipeStore {
                 return Ok(());
             }
             if unused && let Some(key) = pipe.fifo {
-                fifos.remove(&key);
+                remove_fifo(&mut fifos, key, pipe_id);
             }
             unused
         };
@@ -875,7 +888,7 @@ impl PipeStore {
         let mut deferred = DeferredList::new();
         let res = {
             let _fifos = pipe.fifo.map(|_| self.fifos.lock().unwrap());
-            pipe.fifo_open(end, false, thread, &self.tasks, &mut deferred)
+            pipe.fifo_open(end, false, true, thread, &self.tasks, &mut deferred)
                 .map(|_| ())
         };
         self.epoll.drain_deferred(thread, &mut deferred);
@@ -894,7 +907,7 @@ impl PipeStore {
                 let mut fifos = self.fifos.lock().unwrap();
                 let destroy = pipe.close_end(end, thread, &self.tasks, &mut deferred);
                 if destroy {
-                    fifos.remove(&key);
+                    remove_fifo(&mut fifos, key, pipe_id);
                 }
                 destroy
             }
@@ -1073,5 +1086,120 @@ impl FileOps for PipeStore {
 
     fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU8;
+
+    use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, enter_scoped_host};
+    use rvisor_kernel_table::QuiescenceDomain;
+
+    use super::*;
+
+    #[repr(C, align(4096))]
+    struct Page([AtomicU8; 4096]);
+
+    #[derive(Default)]
+    struct UnitHost {
+        next: AtomicU64,
+        regions: Mutex<HashMap<RegionId, Vec<Page>>>,
+    }
+
+    impl Host for UnitHost {
+        fn page_size(&self) -> usize {
+            4096
+        }
+        fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+            let pages: Vec<Page> = (0..len.div_ceil(4096))
+                .map(|_| Page([const { AtomicU8::new(0) }; 4096]))
+                .collect();
+            let (base, len) = (pages.as_ptr().expose_provenance(), pages.len() * 4096);
+            let id = RegionId(self.next.fetch_add(1, Ordering::Relaxed) + 1);
+            self.regions.lock().unwrap().insert(id, pages);
+            Ok(HostRegion { id, base, len })
+        }
+        fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+            self.alloc_region(len)
+        }
+        fn map_readonly_private(&self, _: u64, _: u64, _: usize) -> Result<HostRegion, HostError> {
+            Err(HostError::Unsupported)
+        }
+        fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+            self.regions.lock().unwrap().remove(&region);
+            Ok(())
+        }
+        fn discard_pages(&self, _: RegionId, _: usize, _: usize) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn dirty_pages(
+            &self,
+            _: RegionId,
+            _: usize,
+            _: usize,
+            b: &mut [u64],
+        ) -> Result<usize, HostError> {
+            b.fill(0);
+            Ok(0)
+        }
+        fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+            buf.fill(0x5A);
+            Ok(())
+        }
+        fn monotonic_nanos(&self) -> u64 {
+            1_000
+        }
+        fn boottime_nanos(&self) -> u64 {
+            1_000
+        }
+        fn realtime_nanos(&self) -> u64 {
+            1_000
+        }
+        fn write_console(&self, _: &[u8]) {}
+    }
+
+    fn store() -> (Arc<PipeStore>, RegisteredThread) {
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let epoll = EpollRegistry::new(Arc::clone(&tasks));
+        (PipeStore::new(tasks, epoll), quiescence.register())
+    }
+
+    /// An `open_end` between the last close deciding to destroy the pipe and the
+    /// destruction must not count an end on it.
+    #[test]
+    fn open_end_refuses_a_pipe_whose_last_end_closed() {
+        static HOST: OnceLock<UnitHost> = OnceLock::new();
+        let _host = enter_scoped_host(HOST.get_or_init(UnitHost::default));
+        let (store, thread) = store();
+        let id = store.create_pipe(&thread).unwrap();
+        store.open_end(id, PIPE_END_READ, &thread).unwrap();
+        let pipe = store.get(id).unwrap();
+        let mut deferred = DeferredList::new();
+        for end in [PIPE_END_READ, PIPE_END_READ, PIPE_END_WRITE] {
+            pipe.close_end(end, &thread, &store.tasks, &mut deferred);
+        }
+        store.epoll.drain_deferred(&thread, &mut deferred);
+        assert_eq!(
+            store.open_end(id, PIPE_END_WRITE, &thread),
+            Err(Errno::ENOENT)
+        );
+        store.destroy_pipe(id, &thread);
+        assert_eq!(
+            store.open_end(id, PIPE_END_WRITE, &thread),
+            Err(Errno::ENOENT)
+        );
+    }
+
+    #[test]
+    fn fifo_entry_is_removed_only_for_its_own_pipe() {
+        let key = (7, 42);
+        let mut fifos = HashMap::from([(key, 2u64)]);
+        remove_fifo(&mut fifos, key, 1);
+        assert_eq!(fifos.get(&key), Some(&2), "newer pipe of the inode kept");
+        remove_fifo(&mut fifos, key, 2);
+        assert!(fifos.is_empty());
     }
 }

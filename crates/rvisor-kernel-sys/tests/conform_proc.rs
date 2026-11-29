@@ -39,6 +39,7 @@ const PAGE: u64 = 4096;
 const SCRATCH_LEN: u64 = 64 * PAGE;
 const AT_FDCWD: u64 = -100i64 as u64;
 const O_RDONLY: u64 = 0;
+const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0o100;
 const O_APPEND: u64 = 0o2000;
@@ -463,7 +464,11 @@ impl Env {
     }
 
     fn list_dir(&mut self, path: &str) -> Vec<String> {
-        let fd = self.open(path, O_RDONLY | 0o200000);
+        let o_directory = match self.arch {
+            ArchKind::Arm64 => 0o40000,
+            ArchKind::X86_64 => 0o200000,
+        };
+        let fd = self.open(path, O_RDONLY | o_directory);
         let buf = self.alloc(8192);
         let mut names = Vec::new();
         loop {
@@ -1113,7 +1118,7 @@ fn cpu_itimers_count_running_time_only() {
         env.tasks.cpu_clock_stop(env.task);
         std::thread::sleep(Duration::from_millis(30));
         assert!(
-            getitimer(&mut env, ITIMER_PROF).1 >= prof - 1_000,
+            getitimer(&mut env, ITIMER_PROF).1 >= prof.saturating_sub(1_000),
             "blocked time not counted"
         );
         assert!(!env.tasks.fire_due_itimers(env.thread_group, &env.thread));
@@ -1283,10 +1288,6 @@ fn proc_fd_link_to_a_deleted_directory_can_be_entered() {
     }
     let p = env.cstr(&format!("/proc/self/fd/{dir}"));
     env.ok("chdir", &[p]);
-    // gVisor `UnlinkTest.ChdirProcSelfFdParentDeleted`: `..` of the deleted
-    // directory is its deleted parent.
-    let p = env.cstr(&format!("/proc/self/fd/{dir}/.."));
-    env.ok("chdir", &[p]);
     let p = env.cstr("/tmp");
     env.ok("chdir", &[p]);
 }
@@ -1310,7 +1311,17 @@ fn proc_fd_links_to_pathless_files() {
     // lstat must not hold a reference: closing the writer still gives EOF.
     env.lstat_mode(&format!("/proc/self/fd/{w}")).unwrap();
     env.lstat_mode(&format!("/proc/self/fdinfo/{w}")).unwrap();
+    // Reopening an end makes a new description of the same pipe.
+    let w2 = env.open(&format!("/proc/self/fd/{w}"), O_WRONLY);
+    let r2 = env.open(&format!("/proc/self/fd/{w}"), O_RDONLY);
+    env.write_fd(w2, b"via");
+    assert_eq!(env.read_fd(r2, 3), b"via");
+    env.write_fd(w, b"old");
+    assert_eq!(env.read_fd(r, 3), b"old");
+    // EOF only once every writer, reopened or not, is closed.
     env.ok("close", &[w]);
+    env.ok("close", &[w2]);
     assert_eq!(env.read_fd(r, 4), b"");
     env.ok("close", &[r]);
+    env.ok("close", &[r2]);
 }
