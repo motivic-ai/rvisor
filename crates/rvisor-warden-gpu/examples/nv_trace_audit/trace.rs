@@ -60,6 +60,8 @@ pub enum Event {
     Poll {
         timeout_ms: i64,
         ret: i64,
+        /// Size of the whole poll set.
+        nfds: usize,
         /// `(fd, events, revents)` of the recorded descriptors only.
         fds: Vec<(i32, u32, u32)>,
     },
@@ -160,6 +162,7 @@ pub fn parse_line(line: &str) -> Option<Record> {
         "P" => Event::Poll {
             timeout_ms: num(0)?,
             ret: num(1)?,
+            nfds: num(2)? as usize,
             fds: f[3..]
                 .iter()
                 .map(|s| {

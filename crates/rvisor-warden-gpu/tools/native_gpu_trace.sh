@@ -27,6 +27,7 @@ SELF_TEST=0
 TRACE_DIR=${TRACE_DIR:-$ROOT/target/native_gpu_trace/$(date -u +%Y%m%dT%H%M%SZ)-$$}
 [ "$SELF_TEST" = 1 ] && TRACE_DIR="$WORK/traces"
 mkdir -p "$TRACE_DIR" || exit 1
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples"
 SUMMARY=()
 STATUS=0
 
@@ -46,6 +47,7 @@ run() {
     local shown="$*"
     shown=${shown//"$WORK"/\$WORK}
     shown=${shown//"$TRACE_DIR"/\$TRACE_DIR}
+    shown=${shown//"$BIN"/\$BIN}
     shown=${shown//"$ROOT"/.}
     [ -n "${NVIDIA_USERSPACE_ROOT:-}" ] && shown=${shown//"$NVIDIA_USERSPACE_ROOT"/\$NVIDIA_USERSPACE_ROOT}
     printf -- '--- %s\n$ %s\n' "$label" "$shown"
@@ -122,8 +124,7 @@ section "build"
 EXAMPLES=(-p rvisor-warden-gpu --example nv_trace_audit)
 [ "$SELF_TEST" = 1 ] && EXAMPLES+=(-p rvisor-warden-gpuio --example nv_trace_selftest)
 run "cargo build nv_trace_audit" 900 \
-    cargo build --release --manifest-path "$ROOT/Cargo.toml" "${EXAMPLES[@]}" || STATUS=1
-BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples"
+    cargo build --quiet --release --manifest-path "$ROOT/Cargo.toml" "${EXAMPLES[@]}" || STATUS=1
 AUDIT="$BIN/nv_trace_audit"
 # Without a driver the self-test uses the newest profile in the version tree.
 [ -z "$DRIVER" ] && DRIVER=$("$AUDIT" --newest-profile 2>/dev/null)

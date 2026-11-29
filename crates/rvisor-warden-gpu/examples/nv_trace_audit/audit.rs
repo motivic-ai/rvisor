@@ -495,6 +495,8 @@ struct Audit<'a> {
     raw_syscalls: usize,
     orphans: usize,
     seeded: usize,
+    /// `(client, object) -> class` as the driver created them, `u32::MAX` when not an allocation.
+    classes: BTreeMap<(u32, u32), u32>,
     return_mismatch: usize,
     /// `(pid, mapping fd, length)` of `NV_ESC_RM_MAP_MEMORY` calls not yet matched to an mmap.
     pending_maps: Vec<(i32, i32, u64)>,
@@ -559,10 +561,20 @@ impl Audit<'_> {
         };
         let d = decode(&entry.node, request, regions);
         bump(&mut self.by_node, entry.node.label());
-        let verdict = match entry.guest {
+        let mut verdict = match entry.guest {
             Some(guest) => self.replay(pid, guest, &entry.node, request, ret, errno, regions, &d),
             None => ("NO PROXY DEVICE".to_string(), None),
         };
+        if let Some(freed) = d.freed
+            && !verdict.0.starts_with("handled")
+        {
+            verdict.0 += &match self.classes.get(&freed) {
+                Some(&u32::MAX) => " [object made by a dup or heap call]".to_string(),
+                Some(class) if freed.0 == freed.1 => format!(" [client, class {class:#06x}]"),
+                Some(class) => format!(" [object of class {class:#06x}]"),
+                None => " [object the trace never shows created]".to_string(),
+            };
+        }
         let native_ok = ret >= 0 && d.status.is_none_or(|s| s == 0);
         if native_ok {
             self.follow_driver(pid, &d);
@@ -681,6 +693,8 @@ impl Audit<'_> {
     fn follow_driver(&mut self, pid: i32, d: &Decoded) {
         if let Some(o) = &d.created {
             let client = RmClientHandle(o.client);
+            let owner = if o.client == 0 { o.object } else { o.client };
+            self.classes.insert((owner, o.object), o.class);
             let root = [
                 c::NV01_ROOT.raw(),
                 c::NV01_ROOT_NON_PRIV.raw(),
@@ -702,6 +716,7 @@ impl Audit<'_> {
             self.seeded += usize::from(seeded);
         }
         if let Some((client, object)) = d.freed {
+            self.classes.remove(&(client, object));
             let client = RmClientHandle(client);
             self.proxy.with_object_tree_mut(|t| {
                 if client.0 == object {
@@ -778,7 +793,7 @@ impl Audit<'_> {
         );
     }
 
-    fn poll(&mut self, pid: i32, timeout_ms: i64, ret: i64, fds: &[(i32, u32, u32)]) {
+    fn poll(&mut self, pid: i32, timeout_ms: i64, ret: i64, nfds: usize, fds: &[(i32, u32, u32)]) {
         let table = self.procs.get(&pid);
         let label = |fd: i32| {
             table
@@ -788,9 +803,16 @@ impl Audit<'_> {
         let nodes: BTreeSet<String> = fds.iter().map(|f| label(f.0)).collect();
         let events = fds.iter().fold(0, |a, f| a | f.1);
         let wait = match timeout_ms {
-            0 => "non-blocking (timeout 0)".to_string(),
-            t if t < 0 => "blocking (no timeout)".to_string(),
-            t => format!("blocking (timeout {t} ms)"),
+            0 => "non-blocking (timeout 0)",
+            t if t < 0 => "blocking (no timeout)",
+            t if t <= 10 => "blocking (timeout 1..10 ms)",
+            t if t <= 100 => "blocking (timeout 11..100 ms)",
+            _ => "blocking (timeout over 100 ms)",
+        };
+        let others = if fds.len() < nfds {
+            " with other descriptors"
+        } else {
+            ""
         };
         let outcome = match ret {
             r if r < 0 => "error",
@@ -800,7 +822,10 @@ impl Audit<'_> {
         };
         bump(
             &mut self.polls,
-            format!("poll {} events={events:#x} {wait}: {outcome}", list(nodes)),
+            format!(
+                "poll {}{others} events={events:#x} {wait}: {outcome}",
+                list(nodes)
+            ),
         );
     }
 
@@ -1043,6 +1068,7 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
         raw_syscalls: 0,
         orphans: 0,
         seeded: 0,
+        classes: BTreeMap::new(),
         return_mismatch: 0,
         pending_maps: Vec::new(),
         mmaps: BTreeMap::new(),
@@ -1126,8 +1152,9 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
             Event::Poll {
                 timeout_ms,
                 ret,
+                nfds,
                 fds,
-            } => a.poll(pid, *timeout_ms, *ret, fds),
+            } => a.poll(pid, *timeout_ms, *ret, *nfds, fds),
             Event::EpollCtl { fd, op, events } => {
                 let label = a
                     .procs
