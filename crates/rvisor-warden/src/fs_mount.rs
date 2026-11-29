@@ -18,7 +18,7 @@ use rvisor_kernel_fs::{
     CgroupConfig, CreateInodeSpec, DevFs, DevPtsFs, EpollRegistry, ExtentFs, ExtentFsConfig,
     ExtentFsStats, ExtentImageSource, FdTable, FileContentHost, FileKind, FileOpContext, FileOps,
     MountFlags, OpenFlags, PollEvents, ProcFsConfig, ProcProcessInfo, ProcProcessRegistry, S_IFCHR,
-    Stat, SysFsConfig, TmpFs, TmpFsConfig, Vfs, makedev,
+    Stat, SysFsConfig, TmpFs, TmpFsConfig, UtimeSpec, Vfs, makedev,
 };
 use rvisor_kernel_mm::{FileBacking, MmManager};
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
@@ -298,6 +298,7 @@ impl SandboxFs {
             source,
         };
         let mut chmods = Vec::new();
+        let mut times = Vec::new();
         let mut stack = vec![(dir.to_path_buf(), b"/".to_vec())];
         while let Some((host_dir, guest_dir)) = stack.pop() {
             for entry in fs::read_dir(&host_dir).map_err(io_err)? {
@@ -310,6 +311,9 @@ impl SandboxFs {
                 guest.extend_from_slice(&os_bytes(&entry.file_name()));
                 let mode = file_mode(&meta);
                 let kind = meta.file_type();
+                if kind.is_dir() || kind.is_symlink() || kind.is_file() {
+                    times.push((guest.clone(), mtime_ns(&meta)));
+                }
                 if kind.is_dir() {
                     self.vfs
                         .mkdir(thread, self.fs_ctx, &guest, mode | 0o700)
@@ -337,6 +341,12 @@ impl SandboxFs {
             self.vfs
                 .chmod(thread, self.fs_ctx, guest, *mode)
                 .map_err(|e| fs_error(format!("chmod {}", show(guest)), e))?;
+        }
+        for (guest, mtime) in times.iter().rev() {
+            let at = UtimeSpec::Set(*mtime);
+            self.vfs
+                .utimens(thread, self.fs_ctx, guest, at, at, false)
+                .map_err(|e| fs_error(format!("utimens {}", show(guest)), e))?;
         }
         Ok(())
     }
@@ -601,6 +611,13 @@ fn file_mode(meta: &fs::Metadata) -> u32 {
 #[cfg(not(unix))]
 fn file_mode(meta: &fs::Metadata) -> u32 {
     if meta.is_dir() { 0o755 } else { 0o644 }
+}
+
+fn mtime_ns(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64)
 }
 
 /// [`FileContentHost`] over a sandbox's `MmManager` that does not keep it alive,

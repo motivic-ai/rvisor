@@ -15,7 +15,7 @@ use rvisor_kernel_arch::arm64::Regs as Arm64Regs;
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
-use rvisor_kernel_fs::{FdTable, OpenFlags, Vfs};
+use rvisor_kernel_fs::{FdTable, OpenFlags, S_IFMT, S_IFREG, Vfs};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
@@ -934,12 +934,20 @@ impl ExecFile {
             content: None,
             bytes: Vec::new(),
         };
-        let res = match vfs.file_content_for_fd(thread, &file.scratch, fd) {
-            Ok(Some(fc)) => {
-                file.content = Some(fc);
-                Ok(())
+        // Linux `open_exec` for uid 0: a regular file with at least one `x` bit.
+        let executable = vfs
+            .fstat(thread, &file.scratch, fd)
+            .is_ok_and(|st| st.mode & S_IFMT == S_IFREG && st.mode & 0o111 != 0);
+        let res = if !executable {
+            Err(Errno::EACCES)
+        } else {
+            match vfs.file_content_for_fd(thread, &file.scratch, fd) {
+                Ok(Some(fc)) => {
+                    file.content = Some(fc);
+                    Ok(())
+                }
+                _ => file.read_all(vfs, thread, fd),
             }
-            _ => file.read_all(vfs, thread, fd),
         };
         match res {
             Ok(()) => Ok(file),

@@ -14,7 +14,7 @@ use rvisor_kernel_core::kind::{Dentry, Inode};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 
 use crate::abi::{S_ALLPERMS, S_IFDIR};
-use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking};
+use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking, FsUsage};
 use crate::memfs::MemFileStore;
 use crate::name::host_to_errno;
 use crate::ops::FileKind;
@@ -110,6 +110,21 @@ impl TmpFsBacking {
 impl FsBacking for TmpFsBacking {
     fn supports_lookup_miss(&self) -> bool {
         false
+    }
+
+    fn usage(&self) -> FsUsage {
+        let left = |max: Option<u64>, used: &AtomicU64| {
+            let max = max.unwrap_or(0);
+            (max, max.saturating_sub(used.load(Ordering::Acquire)))
+        };
+        let (total_bytes, free_bytes) = left(self.max_bytes, &self.used_bytes);
+        let (total_inodes, free_inodes) = left(self.max_inodes, &self.used_inodes);
+        FsUsage {
+            total_bytes,
+            free_bytes,
+            total_inodes,
+            free_inodes,
+        }
     }
 
     fn try_reserve_inode(&self) -> Result<(), Errno> {

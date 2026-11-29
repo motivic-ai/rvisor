@@ -97,7 +97,7 @@ impl FileOps for CharDevFileOps {
 }
 
 /// Mountable `/dev` filesystem populated with standard Linux character devices,
-/// standard-stream symlinks (`/proc/self/fd/{0,1,2}`), and a `/pts` mountpoint directory.
+/// standard-stream symlinks (`/proc/self/fd/{0,1,2}`), `/dev/fd`, and a `/pts` mountpoint directory.
 pub struct DevFs {
     fs: Arc<Filesystem>,
 }
@@ -131,6 +131,7 @@ impl DevFs {
             (b"stdin", b"/proc/self/fd/0"),
             (b"stdout", b"/proc/self/fd/1"),
             (b"stderr", b"/proc/self/fd/2"),
+            (b"fd", b"/proc/self/fd"),
         ];
         for &(name, target) in symlinks {
             let spec = CreateInodeSpec::symlink(target.to_vec());

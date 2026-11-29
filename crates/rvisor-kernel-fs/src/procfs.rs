@@ -1818,6 +1818,7 @@ impl ProcFs {
         )
         .map_err(host_to_errno)?;
         fs.ensure_next_ino_at_least(STATIC_INO_FIRST);
+        let _ = fs.update_inode_meta(fs.root_inode(), |m| m.mode = S_IFDIR | 0o555);
 
         let root = fs.root_dentry();
 
