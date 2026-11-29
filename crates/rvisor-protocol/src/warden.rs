@@ -6,10 +6,13 @@
 
 use crate::ids::{Attempt, BlobId, JobId, PlacementEpoch, WorkerId};
 use crate::records::ExitRecord;
-use crate::worker::{Cursor, FrameHeader, put_str, put_u32, put_u64};
-use crate::{PROTOCOL_VERSION, WireError};
+use crate::worker::{Cursor, FrameHeader, put_str, put_u16, put_u32, put_u64};
+use crate::{MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version};
 
 /// Cold-boot start instruction sent from the worker to a newly spawned warden.
+///
+/// Cold boot names only the spec index blob; the warden resolves the image data
+/// blob from the spec index envelope without the scheduler reading blobs.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct WardenStartColdBoot {
     pub job_id: JobId,
@@ -17,7 +20,6 @@ pub struct WardenStartColdBoot {
     pub attempt: Attempt,
     pub epoch: PlacementEpoch,
     pub spec_blob: BlobId,
-    pub image_blob: BlobId,
     /// Monotonic lease fence deadline relative to receipt, in milliseconds.
     pub lease_deadline_ms: u64,
 }
@@ -40,16 +42,29 @@ pub enum WardenStatus {
 /// Framed messages spoken over the warden's control listening socket.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WardenControlMessage {
+    /// Optional client handshake negotiating the wire protocol version (`N` or `N - 1`).
+    Hello {
+        min_protocol_version: u16,
+        max_protocol_version: u16,
+    },
+    /// Server reply to [`Self::Hello`] naming the negotiated wire protocol version.
+    HelloAck {
+        negotiated_protocol_version: u16,
+    },
     StartColdBoot(WardenStartColdBoot),
     Ready,
     Terminate(WardenTerminate),
     QueryStatus,
     Status(WardenStatus),
     Exited(ExitRecord),
-    Error { code: i32, message: String },
+    Error {
+        code: i32,
+        message: String,
+    },
 }
 
 impl WardenControlMessage {
+    const MSG_HELLO: u16 = 100;
     const MSG_START_COLD_BOOT: u16 = 101;
     const MSG_READY: u16 = 102;
     const MSG_TERMINATE: u16 = 103;
@@ -57,17 +72,44 @@ impl WardenControlMessage {
     const MSG_STATUS: u16 = 105;
     const MSG_EXITED: u16 = 106;
     const MSG_ERROR: u16 = 107;
+    const MSG_HELLO_ACK: u16 = 108;
 
+    /// Encode this message at [`PROTOCOL_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
+        self.encode_frame_with_version(PROTOCOL_VERSION, correlation_id)
+    }
+
+    /// Encode this message at an explicit supported wire protocol `version`.
+    pub fn encode_frame_with_version(
+        &self,
+        version: u16,
+        correlation_id: u64,
+    ) -> Result<Vec<u8>, WireError> {
+        if !is_supported_version(version) {
+            return Err(WireError::UnsupportedVersion(version));
+        }
         let mut payload = Vec::new();
         let msg_type = match self {
+            Self::Hello {
+                min_protocol_version,
+                max_protocol_version,
+            } => {
+                put_u16(&mut payload, *min_protocol_version);
+                put_u16(&mut payload, *max_protocol_version);
+                Self::MSG_HELLO
+            }
+            Self::HelloAck {
+                negotiated_protocol_version,
+            } => {
+                put_u16(&mut payload, *negotiated_protocol_version);
+                Self::MSG_HELLO_ACK
+            }
             Self::StartColdBoot(m) => {
                 payload.extend_from_slice(&m.job_id.to_le_bytes());
                 put_u64(&mut payload, m.worker_id);
                 put_u32(&mut payload, m.attempt.0);
                 put_u64(&mut payload, m.epoch.0);
                 payload.extend_from_slice(&m.spec_blob.to_bytes());
-                payload.extend_from_slice(&m.image_blob.to_bytes());
                 put_u64(&mut payload, m.lease_deadline_ms);
                 Self::MSG_START_COLD_BOOT
             }
@@ -94,8 +136,14 @@ impl WardenControlMessage {
 
         let payload_len =
             u32::try_from(payload.len()).map_err(|_| WireError::InvalidField("payload_len"))?;
+        if payload_len > MAX_FRAME_PAYLOAD_LEN {
+            return Err(WireError::FrameTooLarge {
+                len: payload_len,
+                max: MAX_FRAME_PAYLOAD_LEN,
+            });
+        }
         let header = FrameHeader {
-            version: PROTOCOL_VERSION,
+            version,
             msg_type,
             payload_len,
             correlation_id,
@@ -116,15 +164,30 @@ impl WardenControlMessage {
             });
         }
         let payload = &bytes[FrameHeader::WIRE_LEN..expected_total];
+        let msg = Self::decode_payload(header.version, header.msg_type, payload)?;
+        Ok((header, msg))
+    }
+
+    /// Decode a message body given a parsed [`FrameHeader`]'s wire `version` and `msg_type`.
+    pub fn decode_payload(version: u16, msg_type: u16, payload: &[u8]) -> Result<Self, WireError> {
+        if !is_supported_version(version) {
+            return Err(WireError::UnsupportedVersion(version));
+        }
         let mut cur = Cursor::new(payload);
-        let msg = match header.msg_type {
+        let msg = match msg_type {
+            Self::MSG_HELLO => Self::Hello {
+                min_protocol_version: cur.get_u16()?,
+                max_protocol_version: cur.get_u16()?,
+            },
+            Self::MSG_HELLO_ACK => Self::HelloAck {
+                negotiated_protocol_version: cur.get_u16()?,
+            },
             Self::MSG_START_COLD_BOOT => Self::StartColdBoot(WardenStartColdBoot {
                 job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
                 worker_id: cur.get_u64()?,
                 attempt: Attempt(cur.get_u32()?),
                 epoch: PlacementEpoch(cur.get_u64()?),
                 spec_blob: BlobId::from_bytes(cur.get_array::<33>()?),
-                image_blob: BlobId::from_bytes(cur.get_array::<33>()?),
                 lease_deadline_ms: cur.get_u64()?,
             }),
             Self::MSG_READY => Self::Ready,
@@ -164,6 +227,6 @@ impl WardenControlMessage {
         if cur.remaining() != 0 {
             return Err(WireError::TrailingBytes(cur.remaining()));
         }
-        Ok((header, msg))
+        Ok(msg)
     }
 }

@@ -1,0 +1,897 @@
+#![forbid(unsafe_code)]
+
+//! Integration tests for `rvisor-warden-control` over real Unix domain sockets
+//! and temporary filesystem directories.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::Write;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_protocol::{
+    Attempt, BlobClass, BlobId, BlobTag, HashAlgorithm, JobId, PROTOCOL_VERSION, PlacementEpoch,
+    RECORD_VERSION,
+};
+use rvisor_warden_control::{
+    ControlCommand, ControlError, DEFAULT_MAX_FRAME_PAYLOAD_LEN, ExitJournal, ExitReason,
+    ExitRecord, FrameHeader, LeaseFence, WardenControlConfig, WardenControlMessage,
+    WardenControlServer, WardenStartColdBoot, WardenStatus, WardenTerminate, error_codes,
+    read_frame, write_frame,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn connect_client(sock: &Path) -> UnixStream {
+    let stream = UnixStream::connect(sock).expect("connect to warden control socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .expect("set write timeout");
+    stream
+}
+
+fn sample_start(lease_deadline_ms: u64) -> WardenStartColdBoot {
+    WardenStartColdBoot {
+        job_id: JobId::new(1, 7),
+        worker_id: 42,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(3),
+        spec_blob: BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0x11; 32],
+        ),
+        lease_deadline_ms,
+    }
+}
+
+fn sample_exit(exit_code: i32, reason: ExitReason) -> ExitRecord {
+    ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: JobId::new(1, 7),
+        reason,
+        worker_id: 42,
+        epoch: PlacementEpoch(3),
+        attempt: Attempt(1),
+        exit_code,
+        exited_at_unix_ms: 1_800_000_000_123,
+    }
+}
+
+fn recv_msg(stream: &mut UnixStream) -> (u64, WardenControlMessage) {
+    let (hdr, msg) = read_frame(stream, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
+        .expect("read frame from server")
+        .expect("expected frame, got EOF");
+    (hdr.correlation_id, msg)
+}
+
+#[test]
+fn cold_boot_handshake_status_terminate_exited_and_journal() {
+    let tmp = TempDir::new("rvisor-wc-handshake");
+    let sock_path = tmp.0.join("warden.sock");
+    let journal_path = tmp.0.join("exit.journal");
+
+    let server = WardenControlServer::bind(&sock_path).expect("bind control server");
+    assert!(sock_path.exists());
+    assert_eq!(server.socket_path(), sock_path.as_path());
+    assert_eq!(server.status(), WardenStatus::Idle);
+    assert_eq!(server.exit_record(), None);
+    assert_eq!(server.lease_fence(), None);
+
+    let mut conn = connect_client(&sock_path);
+
+    // 1. QueryStatus before boot -> Idle.
+    write_frame(&mut conn, 10, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut conn),
+        (10, WardenControlMessage::Status(WardenStatus::Idle))
+    );
+
+    // 2. StartColdBoot -> Ready (preserving correlation_id = 11).
+    let start = sample_start(30_000);
+    write_frame(&mut conn, 11, &WardenControlMessage::StartColdBoot(start)).unwrap();
+
+    let cmd = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .expect("expected StartColdBoot command");
+    assert_eq!(cmd, ControlCommand::StartColdBoot(start));
+
+    let fence = server.lease_fence().expect("lease fence recorded on start");
+    assert_eq!(fence.duration(), Duration::from_secs(30));
+    assert!(!fence.is_expired());
+    assert!(fence.remaining() > Duration::from_secs(20));
+
+    // Also verify standalone LeaseFence helper from StartColdBoot.
+    let standalone = LeaseFence::from_start(&start);
+    assert_eq!(standalone.duration(), Duration::from_secs(30));
+    assert!(!standalone.is_expired());
+
+    server.notify_ready().unwrap();
+    assert_eq!(server.status(), WardenStatus::Running);
+    assert_eq!(recv_msg(&mut conn), (11, WardenControlMessage::Ready));
+
+    // 3. QueryStatus while running -> Running (preserving correlation_id = 12).
+    write_frame(&mut conn, 12, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut conn),
+        (12, WardenControlMessage::Status(WardenStatus::Running))
+    );
+
+    // 4. Terminate -> Exited (preserving correlation_id = 13) + atomic exit journal.
+    write_frame(
+        &mut conn,
+        13,
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 }),
+    )
+    .unwrap();
+    let term_cmd = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .expect("expected Terminate command");
+    assert_eq!(
+        term_cmd,
+        ControlCommand::Terminate(WardenTerminate { grace_ms: 5_000 })
+    );
+
+    let exit_rec = sample_exit(0, ExitReason::Exited);
+    let journal = ExitJournal::new(&journal_path);
+    journal.write(&exit_rec).unwrap();
+    server.notify_exited(exit_rec).unwrap();
+
+    assert_eq!(server.status(), WardenStatus::Exited);
+    assert_eq!(server.exit_record(), Some(exit_rec));
+    assert_eq!(
+        recv_msg(&mut conn),
+        (13, WardenControlMessage::Exited(exit_rec))
+    );
+
+    // Verify atomic journal contents and zero leftover temp files.
+    assert_eq!(journal.read().unwrap(), exit_rec);
+    drop(conn);
+    drop(server);
+
+    assert!(!sock_path.exists(), "socket file must be removed on drop");
+    let remaining: Vec<OsString> = fs::read_dir(&tmp.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(remaining, vec![OsString::from("exit.journal")]);
+}
+
+#[test]
+fn worker_disconnect_and_reconnect_while_running_and_after_exit() {
+    let tmp = TempDir::new("rvisor-wc-reconnect");
+    let sock_path = tmp.0.join("warden.sock");
+    let server = WardenControlServer::bind(&sock_path).unwrap();
+
+    // Worker 1 boots the sandbox and disconnects cleanly.
+    {
+        let mut conn1 = connect_client(&sock_path);
+        write_frame(
+            &mut conn1,
+            1,
+            &WardenControlMessage::StartColdBoot(sample_start(60_000)),
+        )
+        .unwrap();
+        let _ = server
+            .recv_command_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        server.notify_ready().unwrap();
+        assert_eq!(recv_msg(&mut conn1), (1, WardenControlMessage::Ready));
+    }
+
+    // Worker 2 reconnects while running and queries status.
+    {
+        let mut conn2 = connect_client(&sock_path);
+        write_frame(&mut conn2, 20, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv_msg(&mut conn2),
+            (20, WardenControlMessage::Status(WardenStatus::Running))
+        );
+    }
+
+    // Wait until disconnect is observed so notify_exited runs with 0 clients connected.
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while server.connected_clients() > 0 && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.connected_clients(), 0);
+
+    // Sandbox exits while worker is disconnected.
+    let exit_rec = sample_exit(15, ExitReason::Signaled);
+    server.notify_exited(exit_rec).unwrap();
+    assert_eq!(server.status(), WardenStatus::Exited);
+    assert_eq!(server.exit_record(), Some(exit_rec));
+
+    // Worker 3 reconnects after exit: QueryStatus reports Exited and delivers ExitRecord.
+    {
+        let mut conn3 = connect_client(&sock_path);
+        write_frame(&mut conn3, 30, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv_msg(&mut conn3),
+            (30, WardenControlMessage::Status(WardenStatus::Exited))
+        );
+        assert_eq!(
+            recv_msg(&mut conn3),
+            (30, WardenControlMessage::Exited(exit_rec))
+        );
+
+        // Subsequent QueryStatus on the same connection returns only Status(Exited).
+        write_frame(&mut conn3, 31, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv_msg(&mut conn3),
+            (31, WardenControlMessage::Status(WardenStatus::Exited))
+        );
+    }
+
+    // Worker 4 reconnects after exit and sends Terminate -> immediately gets Exited(record).
+    {
+        let mut conn4 = connect_client(&sock_path);
+        write_frame(
+            &mut conn4,
+            40,
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 1_000 }),
+        )
+        .unwrap();
+        assert_eq!(
+            recv_msg(&mut conn4),
+            (40, WardenControlMessage::Exited(exit_rec))
+        );
+    }
+
+    // Worker 5 reconnects after exit and sends StartColdBoot -> rejected cleanly with Error.
+    {
+        let mut conn5 = connect_client(&sock_path);
+        write_frame(
+            &mut conn5,
+            50,
+            &WardenControlMessage::StartColdBoot(sample_start(10_000)),
+        )
+        .unwrap();
+        let (corr, msg) = recv_msg(&mut conn5);
+        assert_eq!(corr, 50);
+        assert!(matches!(
+            msg,
+            WardenControlMessage::Error {
+                code: error_codes::INVALID_STATE,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn worker_disconnect_during_startup_before_ready() {
+    let tmp = TempDir::new("rvisor-wc-drop-boot");
+    let sock_path = tmp.0.join("warden.sock");
+    let server = WardenControlServer::bind(&sock_path).unwrap();
+
+    {
+        let mut conn1 = connect_client(&sock_path);
+        write_frame(
+            &mut conn1,
+            1,
+            &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        )
+        .unwrap();
+        // Receive the StartColdBoot command on the runtime side, then drop conn1 before Ready.
+        let _ = server
+            .recv_command_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+    }
+
+    // Wait for server to notice conn1 disconnected.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.connected_clients() > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // notify_ready must succeed cleanly even though the originating client disconnected.
+    server.notify_ready().unwrap();
+    assert_eq!(server.status(), WardenStatus::Running);
+
+    let mut conn2 = connect_client(&sock_path);
+    write_frame(&mut conn2, 2, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut conn2),
+        (2, WardenControlMessage::Status(WardenStatus::Running))
+    );
+}
+
+#[test]
+fn spontaneous_exit_broadcasts_to_multiple_connected_clients_once() {
+    let tmp = TempDir::new("rvisor-wc-broadcast");
+    let sock_path = tmp.0.join("warden.sock");
+    let server = WardenControlServer::bind(&sock_path).unwrap();
+
+    let mut client_a = connect_client(&sock_path);
+    write_frame(
+        &mut client_a,
+        1,
+        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+    )
+    .unwrap();
+    let _ = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut client_a), (1, WardenControlMessage::Ready));
+
+    let mut client_b = connect_client(&sock_path);
+    write_frame(&mut client_b, 2, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut client_b),
+        (2, WardenControlMessage::Status(WardenStatus::Running))
+    );
+    assert_eq!(server.connected_clients(), 2);
+
+    // Spontaneous exit (no Terminate sent) broadcasts with correlation_id = 0 to all clients.
+    let rec1 = sample_exit(0, ExitReason::Exited);
+    server.notify_exited(rec1).unwrap();
+
+    // Second notify_exited call is an idempotent no-op preserving rec1.
+    let rec2 = sample_exit(99, ExitReason::Killed);
+    server.notify_exited(rec2).unwrap();
+    assert_eq!(server.exit_record(), Some(rec1));
+
+    assert_eq!(
+        recv_msg(&mut client_a),
+        (0, WardenControlMessage::Exited(rec1))
+    );
+    assert_eq!(
+        recv_msg(&mut client_b),
+        (0, WardenControlMessage::Exited(rec1))
+    );
+}
+
+#[test]
+fn exited_frame_survives_immediate_server_drop() {
+    let tmp = TempDir::new("rvisor-wc-drop-after-exit");
+    let sock_path = tmp.0.join("warden.sock");
+    let server = WardenControlServer::bind(&sock_path).unwrap();
+
+    let mut conn = connect_client(&sock_path);
+    write_frame(
+        &mut conn,
+        1,
+        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+    )
+    .unwrap();
+    let _ = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut conn), (1, WardenControlMessage::Ready));
+
+    write_frame(
+        &mut conn,
+        77,
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 500 }),
+    )
+    .unwrap();
+    let _ = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+
+    let rec = sample_exit(0, ExitReason::Exited);
+    server.notify_exited(rec).unwrap();
+    // Immediately drop the server before the client reads Exited.
+    drop(server);
+    assert!(!sock_path.exists());
+
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(recv_msg(&mut conn), (77, WardenControlMessage::Exited(rec)));
+}
+
+#[test]
+fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
+    let tmp = TempDir::new("rvisor-wc-malformed");
+    let sock_path = tmp.0.join("warden.sock");
+    let cfg = WardenControlConfig {
+        max_payload_len: 1024,
+        frame_read_timeout: Duration::from_millis(120),
+        write_timeout: Duration::from_secs(2),
+        max_clients: 16,
+    };
+    let server = WardenControlServer::bind_with_config(&sock_path, cfg).unwrap();
+
+    // 1. Invalid magic bytes.
+    {
+        let mut conn = connect_client(&sock_path);
+        conn.write_all(&[0xFF; FrameHeader::WIRE_LEN]).unwrap();
+        let (corr, msg) = recv_msg(&mut conn);
+        assert_eq!(corr, 0);
+        assert!(matches!(
+            msg,
+            WardenControlMessage::Error {
+                code: error_codes::MALFORMED_FRAME,
+                ..
+            }
+        ));
+        assert!(
+            read_frame(&mut conn, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 2. Unsupported protocol version (preserves correlation_id).
+    {
+        let mut conn = connect_client(&sock_path);
+        let hdr = FrameHeader {
+            version: PROTOCOL_VERSION + 42,
+            msg_type: 104,
+            payload_len: 0,
+            correlation_id: 501,
+        };
+        conn.write_all(&hdr.encode()).unwrap();
+        let (corr, msg) = recv_msg(&mut conn);
+        assert_eq!(corr, 501);
+        assert!(matches!(
+            msg,
+            WardenControlMessage::Error {
+                code: error_codes::MALFORMED_FRAME,
+                ..
+            }
+        ));
+    }
+
+    // 3. Oversized payload (u32::MAX) rejected without allocating payload.
+    {
+        let mut conn = connect_client(&sock_path);
+        let hdr = FrameHeader {
+            version: PROTOCOL_VERSION,
+            msg_type: 104,
+            payload_len: u32::MAX,
+            correlation_id: 502,
+        };
+        conn.write_all(&hdr.encode()).unwrap();
+        let (corr, msg) = recv_msg(&mut conn);
+        assert_eq!(corr, 502);
+        assert!(matches!(
+            msg,
+            WardenControlMessage::Error {
+                code: error_codes::PAYLOAD_TOO_LARGE,
+                ..
+            }
+        ));
+    }
+
+    // 4. Oversized payload just above configured max_payload_len (1025 > 1024).
+    {
+        let mut conn = connect_client(&sock_path);
+        let hdr = FrameHeader {
+            version: PROTOCOL_VERSION,
+            msg_type: 104,
+            payload_len: 1025,
+            correlation_id: 503,
+        };
+        conn.write_all(&hdr.encode()).unwrap();
+        let (corr, msg) = recv_msg(&mut conn);
+        assert_eq!(corr, 503);
+        assert!(matches!(
+            msg,
+            WardenControlMessage::Error {
+                code: error_codes::PAYLOAD_TOO_LARGE,
+                ..
+            }
+        ));
+    }
+
+    // 5. Truncated header followed by half-close.
+    {
+        let mut conn = connect_client(&sock_path);
+        conn.write_all(&[b'R', b'V', b'S', b'P', 1, 0, 0]).unwrap();
+        conn.shutdown(Shutdown::Write).unwrap();
+        let (corr, msg) = recv_msg(&mut conn);
+        assert_eq!(corr, 0);
+        assert!(matches!(
+            msg,
+            WardenControlMessage::Error {
+                code: error_codes::MALFORMED_FRAME,
+                ..
+            }
+        ));
+    }
+
+    // 6. Truncated payload followed by half-close (preserves correlation_id).
+    {
+        let mut conn = connect_client(&sock_path);
+        let hdr = FrameHeader {
+            version: PROTOCOL_VERSION,
+            msg_type: 103, // Terminate expects 4 bytes
+            payload_len: 4,
+            correlation_id: 504,
+        };
+        conn.write_all(&hdr.encode()).unwrap();
+        conn.write_all(&[1, 2]).unwrap();
+        conn.shutdown(Shutdown::Write).unwrap();
+        let (corr, msg) = recv_msg(&mut conn);
+        assert_eq!(corr, 504);
+        assert!(matches!(
+            msg,
+            WardenControlMessage::Error {
+                code: error_codes::MALFORMED_FRAME,
+                ..
+            }
+        ));
+    }
+
+    // 7. Stalled partial header times out cleanly without hanging the server.
+    {
+        let mut conn = connect_client(&sock_path);
+        conn.write_all(&[b'R', b'V', b'S', b'P', 1]).unwrap();
+        let (corr, msg) = recv_msg(&mut conn);
+        assert_eq!(corr, 0);
+        assert!(matches!(
+            msg,
+            WardenControlMessage::Error {
+                code: error_codes::READ_TIMEOUT,
+                ..
+            }
+        ));
+    }
+
+    // 8. Valid frame boundary with unknown msg_type keeps connection synchronized.
+    {
+        let mut conn = connect_client(&sock_path);
+        let bad_hdr = FrameHeader {
+            version: PROTOCOL_VERSION,
+            msg_type: 999,
+            payload_len: 3,
+            correlation_id: 505,
+        };
+        conn.write_all(&bad_hdr.encode()).unwrap();
+        conn.write_all(&[1, 2, 3]).unwrap();
+        write_frame(&mut conn, 506, &WardenControlMessage::QueryStatus).unwrap();
+
+        let (c1, m1) = recv_msg(&mut conn);
+        assert_eq!(c1, 505);
+        assert!(matches!(
+            m1,
+            WardenControlMessage::Error {
+                code: error_codes::MALFORMED_FRAME,
+                ..
+            }
+        ));
+        assert_eq!(
+            recv_msg(&mut conn),
+            (506, WardenControlMessage::Status(WardenStatus::Idle))
+        );
+    }
+
+    // 9. Unexpected server-only message from client returns UNEXPECTED_MESSAGE and stays open.
+    {
+        let mut conn = connect_client(&sock_path);
+        write_frame(&mut conn, 507, &WardenControlMessage::Ready).unwrap();
+        write_frame(&mut conn, 508, &WardenControlMessage::QueryStatus).unwrap();
+
+        let (c1, m1) = recv_msg(&mut conn);
+        assert_eq!(c1, 507);
+        assert!(matches!(
+            m1,
+            WardenControlMessage::Error {
+                code: error_codes::UNEXPECTED_MESSAGE,
+                ..
+            }
+        ));
+        assert_eq!(
+            recv_msg(&mut conn),
+            (508, WardenControlMessage::Status(WardenStatus::Idle))
+        );
+    }
+
+    // 10. Server is still completely healthy for a normal cold-boot cycle.
+    let mut good = connect_client(&sock_path);
+    write_frame(
+        &mut good,
+        600,
+        &WardenControlMessage::StartColdBoot(sample_start(10_000)),
+    )
+    .unwrap();
+    let _ = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut good), (600, WardenControlMessage::Ready));
+}
+
+#[test]
+fn duplicate_start_and_start_failed_recovery() {
+    let tmp = TempDir::new("rvisor-wc-start-fail");
+    let sock_path = tmp.0.join("warden.sock");
+    let server = WardenControlServer::bind(&sock_path).unwrap();
+
+    let mut conn = connect_client(&sock_path);
+    write_frame(
+        &mut conn,
+        1,
+        &WardenControlMessage::StartColdBoot(sample_start(15_000)),
+    )
+    .unwrap();
+    let _ = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+
+    // Duplicate StartColdBoot while Starting is rejected.
+    write_frame(
+        &mut conn,
+        2,
+        &WardenControlMessage::StartColdBoot(sample_start(15_000)),
+    )
+    .unwrap();
+    let (corr2, msg2) = recv_msg(&mut conn);
+    assert_eq!(corr2, 2);
+    assert!(matches!(
+        msg2,
+        WardenControlMessage::Error {
+            code: error_codes::INVALID_STATE,
+            ..
+        }
+    ));
+
+    // Runtime reports startup failure -> Error reply with corr=1, state returns to Idle.
+    server.notify_start_failed(-42, "missing ELF blob").unwrap();
+    assert_eq!(
+        recv_msg(&mut conn),
+        (
+            1,
+            WardenControlMessage::Error {
+                code: -42,
+                message: "missing ELF blob".into(),
+            }
+        )
+    );
+    assert_eq!(server.status(), WardenStatus::Idle);
+    assert_eq!(server.lease_fence(), None);
+
+    // Retry StartColdBoot succeeds cleanly.
+    write_frame(
+        &mut conn,
+        3,
+        &WardenControlMessage::StartColdBoot(sample_start(20_000)),
+    )
+    .unwrap();
+    let _ = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut conn), (3, WardenControlMessage::Ready));
+
+    // Duplicate notify_ready while Running fails with InvalidState.
+    assert!(matches!(
+        server.notify_ready(),
+        Err(ControlError::InvalidState {
+            actual: WardenStatus::Running,
+            ..
+        })
+    ));
+
+    // Duplicate StartColdBoot while Running returns INVALID_STATE error.
+    write_frame(
+        &mut conn,
+        4,
+        &WardenControlMessage::StartColdBoot(sample_start(20_000)),
+    )
+    .unwrap();
+    let (corr4, msg4) = recv_msg(&mut conn);
+    assert_eq!(corr4, 4);
+    assert!(matches!(
+        msg4,
+        WardenControlMessage::Error {
+            code: error_codes::INVALID_STATE,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn socket_cleanup_on_drop_and_duplicate_bind_preserves_live_socket() {
+    let tmp = TempDir::new("rvisor-wc-cleanup");
+    let sock_path = tmp.0.join("warden.sock");
+
+    let server1 = WardenControlServer::bind(&sock_path).unwrap();
+    assert!(sock_path.exists());
+
+    // Binding the same path while server1 is live fails without deleting server1's socket.
+    assert!(WardenControlServer::bind(&sock_path).is_err());
+    assert!(sock_path.exists());
+
+    let mut conn = connect_client(&sock_path);
+    write_frame(&mut conn, 1, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut conn),
+        (1, WardenControlMessage::Status(WardenStatus::Idle))
+    );
+    drop(conn);
+
+    // Drop removes the socket path cleanly.
+    drop(server1);
+    assert!(!sock_path.exists());
+
+    // Rebinding works immediately; explicit shutdown removes socket and drop is idempotent.
+    let server2 = WardenControlServer::bind(&sock_path).unwrap();
+    assert!(sock_path.exists());
+    server2.shutdown();
+    assert!(!sock_path.exists());
+    drop(server2);
+    assert!(!sock_path.exists());
+}
+
+#[test]
+fn atomic_exit_journal_concurrent_readers_never_observe_truncation() {
+    let tmp = TempDir::new("rvisor-wc-atomic-journal");
+    let journal_path = tmp.0.join("exit.journal");
+    let done = Arc::new(AtomicBool::new(false));
+
+    let reader_path = journal_path.clone();
+    let reader_done = Arc::clone(&done);
+    let reader = thread::spawn(move || {
+        let mut observed_valid = 0usize;
+        while !reader_done.load(Ordering::Acquire) {
+            match ExitJournal::try_read_file(&reader_path) {
+                Ok(None) => {}
+                Ok(Some(rec)) => {
+                    assert_eq!(rec.record_version, RECORD_VERSION);
+                    assert_eq!(rec.job_id, JobId::new(1, 7));
+                    observed_valid += 1;
+                }
+                Err(err) => panic!("concurrent reader observed invalid/truncated journal: {err}"),
+            }
+        }
+        observed_valid
+    });
+
+    for code in 0..64 {
+        let rec = sample_exit(code, ExitReason::Exited);
+        ExitJournal::write_atomic(&journal_path, &rec).unwrap();
+    }
+    done.store(true, Ordering::Release);
+    let _ = reader.join().expect("reader thread panicked");
+
+    let final_rec = ExitJournal::read_file(&journal_path).unwrap();
+    assert_eq!(final_rec.exit_code, 63);
+
+    // Zero leftover temporary files in the directory.
+    let entries: Vec<OsString> = fs::read_dir(&tmp.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![OsString::from("exit.journal")]);
+}
+
+#[test]
+fn max_clients_limit_rejects_excess_connections_cleanly() {
+    let tmp = TempDir::new("rvisor-wc-max-clients");
+    let sock_path = tmp.0.join("warden.sock");
+    let cfg = WardenControlConfig {
+        max_clients: 2,
+        ..WardenControlConfig::default()
+    };
+    let server = WardenControlServer::bind_with_config(&sock_path, cfg).unwrap();
+
+    let mut c1 = connect_client(&sock_path);
+    write_frame(&mut c1, 1, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut c1),
+        (1, WardenControlMessage::Status(WardenStatus::Idle))
+    );
+
+    let mut c2 = connect_client(&sock_path);
+    write_frame(&mut c2, 2, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut c2),
+        (2, WardenControlMessage::Status(WardenStatus::Idle))
+    );
+
+    // Third concurrent client is rejected with TOO_MANY_CLIENTS.
+    let mut c3 = connect_client(&sock_path);
+    let (corr3, msg3) = recv_msg(&mut c3);
+    assert_eq!(corr3, 0);
+    assert!(matches!(
+        msg3,
+        WardenControlMessage::Error {
+            code: error_codes::TOO_MANY_CLIENTS,
+            ..
+        }
+    ));
+    drop(c3);
+
+    // Once c1 disconnects, a new client can connect and query status.
+    drop(c1);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.connected_clients() >= 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut c4 = connect_client(&sock_path);
+    write_frame(&mut c4, 4, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut c4),
+        (4, WardenControlMessage::Status(WardenStatus::Idle))
+    );
+}
+
+#[test]
+fn shutdown_unblocks_recv_command_and_handle_works_across_threads() {
+    let tmp = TempDir::new("rvisor-wc-shutdown-recv");
+    let sock_path = tmp.0.join("warden.sock");
+    let server = Arc::new(WardenControlServer::bind(&sock_path).unwrap());
+
+    assert_eq!(server.try_recv_command().unwrap(), None);
+    assert_eq!(
+        server
+            .recv_command_timeout(Duration::from_millis(15))
+            .unwrap(),
+        None
+    );
+
+    // Verify ControlHandle works from a background runtime thread.
+    let handle = server.handle();
+    let mut conn = connect_client(&sock_path);
+    write_frame(
+        &mut conn,
+        9,
+        &WardenControlMessage::StartColdBoot(sample_start(10_000)),
+    )
+    .unwrap();
+    let _ = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+
+    let notifier = thread::spawn(move || {
+        handle.notify_ready().unwrap();
+        assert_eq!(handle.status(), WardenStatus::Running);
+    });
+    notifier.join().unwrap();
+    assert_eq!(recv_msg(&mut conn), (9, WardenControlMessage::Ready));
+    drop(conn);
+
+    // Verify shutdown unblocks a thread blocked in recv_command().
+    let recv_server = Arc::clone(&server);
+    let waiter = thread::spawn(move || recv_server.recv_command());
+    thread::sleep(Duration::from_millis(20));
+    server.shutdown();
+
+    assert!(matches!(
+        waiter.join().unwrap(),
+        Err(ControlError::Shutdown)
+    ));
+    assert!(matches!(
+        server.try_recv_command(),
+        Err(ControlError::Shutdown)
+    ));
+}

@@ -1,0 +1,868 @@
+//! Listening Unix domain socket control server for `rvisor-warden`.
+//!
+//! A warden binds one listening Unix socket and **never** connects out; the
+//! worker (and future M2 exec/PTY clients) connects to it and speaks framed
+//! [`WardenControlMessage`] messages.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Write};
+use std::net::Shutdown;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use rvisor_protocol::{
+    ExitRecord, FrameHeader, WardenControlMessage, WardenStartColdBoot, WardenStatus,
+    WardenTerminate,
+};
+
+use crate::error::{ControlError, FrameError, error_codes};
+use crate::frame::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame_cancellable};
+use crate::lease::LeaseFence;
+
+const DEFAULT_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_MAX_CLIENTS: usize = 16;
+const MAX_READ_POLL_SLICE: Duration = Duration::from_millis(100);
+
+/// Configuration options for [`WardenControlServer`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WardenControlConfig {
+    /// Maximum payload length (in bytes) accepted for incoming frames.
+    pub max_payload_len: usize,
+    /// Maximum duration to finish reading a frame once its first byte has arrived.
+    ///
+    /// Idle connections between frames do not time out.
+    pub frame_read_timeout: Duration,
+    /// Write timeout applied to outgoing frames so a stalled client cannot block the warden.
+    pub write_timeout: Duration,
+    /// Maximum number of concurrently connected control clients.
+    pub max_clients: usize,
+}
+
+impl Default for WardenControlConfig {
+    fn default() -> Self {
+        Self {
+            max_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+            frame_read_timeout: DEFAULT_FRAME_READ_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            max_clients: DEFAULT_MAX_CLIENTS,
+        }
+    }
+}
+
+/// Lifecycle commands delivered from connected control clients to the warden runtime.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ControlCommand {
+    /// Cold-boot the sandbox using the provided spec/image blobs and lease fence.
+    StartColdBoot(WardenStartColdBoot),
+    /// Terminate the sandbox (SIGTERM, followed by hard kill after `grace_ms`).
+    Terminate(WardenTerminate),
+}
+
+/// Cloneable handle for reporting warden lifecycle transitions from any runtime thread.
+#[derive(Clone)]
+pub struct ControlHandle {
+    shared: Arc<Shared>,
+}
+
+impl ControlHandle {
+    /// Return the current [`WardenStatus`] (`Idle`, `Running`, or `Exited`).
+    pub fn status(&self) -> WardenStatus {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.lifecycle.status()
+    }
+
+    /// Return the recorded [`ExitRecord`] once [`Self::notify_exited`] has been called.
+    pub fn exit_record(&self) -> Option<ExitRecord> {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        match state.lifecycle {
+            LifecycleState::Exited { record } => Some(record),
+            _ => None,
+        }
+    }
+
+    /// Return the monotonic [`LeaseFence`] anchored when `StartColdBoot` was received.
+    pub fn lease_fence(&self) -> Option<LeaseFence> {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.lease_fence
+    }
+
+    /// Return the number of currently connected control clients.
+    pub fn connected_clients(&self) -> usize {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.clients.len()
+    }
+
+    /// Transition the warden from cold-boot startup to [`WardenStatus::Running`] and
+    /// reply [`WardenControlMessage::Ready`] to the client that sent `StartColdBoot`
+    /// (preserving its `correlation_id`).
+    pub fn notify_ready(&self) -> Result<(), ControlError> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (start_client_id, start_correlation_id) = match state.lifecycle {
+            LifecycleState::Starting {
+                start_client_id,
+                start_correlation_id,
+            } => (start_client_id, start_correlation_id),
+            _ => {
+                return Err(ControlError::InvalidState {
+                    expected: "Starting",
+                    actual: state.lifecycle.status(),
+                });
+            }
+        };
+
+        let frame = WardenControlMessage::Ready.encode_frame(start_correlation_id)?;
+        state.lifecycle = LifecycleState::Running;
+
+        // Write `Ready` while holding `state` so no later `Status` or `Exited` frame can
+        // overtake `Ready` on the starting client's socket.
+        if let Some(entry) = state.clients.get(&start_client_id) {
+            let _ = entry.conn.send_frame(&frame);
+        }
+
+        Ok(())
+    }
+
+    /// Report that cold-boot startup failed before reaching [`WardenStatus::Running`],
+    /// replying [`WardenControlMessage::Error`] to the client that sent `StartColdBoot`
+    /// (preserving its `correlation_id`) and returning to [`WardenStatus::Idle`].
+    pub fn notify_start_failed(
+        &self,
+        code: i32,
+        message: impl Into<String>,
+    ) -> Result<(), ControlError> {
+        let message = message.into();
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (start_client_id, start_correlation_id) = match state.lifecycle {
+            LifecycleState::Starting {
+                start_client_id,
+                start_correlation_id,
+                ..
+            } => (start_client_id, start_correlation_id),
+            _ => {
+                return Err(ControlError::InvalidState {
+                    expected: "Starting",
+                    actual: state.lifecycle.status(),
+                });
+            }
+        };
+
+        // Encode before mutating state so an invalid error message cannot leave state broken.
+        let frame =
+            WardenControlMessage::Error { code, message }.encode_frame(start_correlation_id)?;
+        state.lifecycle = LifecycleState::Idle;
+        state.lease_fence = None;
+
+        if let Some(entry) = state.clients.get(&start_client_id) {
+            let _ = entry.conn.send_frame(&frame);
+        }
+
+        Ok(())
+    }
+
+    /// Record the terminal [`ExitRecord`], transition to [`WardenStatus::Exited`], and
+    /// broadcast [`WardenControlMessage::Exited`] to all currently connected clients.
+    ///
+    /// Calling `notify_exited` after the warden has already exited is an idempotent no-op
+    /// that preserves the first recorded [`ExitRecord`].
+    pub fn notify_exited(&self, record: ExitRecord) -> Result<(), ControlError> {
+        // Validate record encoding before touching shared state.
+        let _ = record.encode()?;
+
+        let (frame, targets) = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(state.lifecycle, LifecycleState::Exited { .. }) {
+                return Ok(());
+            }
+
+            let corr_id = state.last_terminate_corr_id.unwrap_or(0);
+            let frame = WardenControlMessage::Exited(record).encode_frame(corr_id)?;
+            state.lifecycle = LifecycleState::Exited { record };
+
+            let mut targets = Vec::with_capacity(state.clients.len());
+            for entry in state.clients.values_mut() {
+                if !entry.exited_sent {
+                    entry.exited_sent = true;
+                    targets.push(Arc::clone(&entry.conn));
+                }
+            }
+            (frame, targets)
+        };
+
+        // Broadcast outside `state` so one stalled client cannot block state queries.
+        for conn in targets {
+            let _ = conn.send_frame(&frame);
+        }
+
+        Ok(())
+    }
+}
+
+/// Listening Unix domain socket control server for `rvisor-warden`.
+///
+/// Binds `--control-socket <path>` cleanly (never connecting out), serves
+/// framed [`WardenControlMessage`] requests across worker disconnects and
+/// reconnections, delivers runtime commands over a channel, and removes the
+/// socket path cleanly on drop.
+pub struct WardenControlServer {
+    socket_path: PathBuf,
+    shared: Arc<Shared>,
+    cmd_rx: Mutex<mpsc::Receiver<ControlCommand>>,
+    accept_thread: Mutex<Option<JoinHandle<()>>>,
+    socket_removed: AtomicBool,
+}
+
+impl WardenControlServer {
+    /// Bind a new listening Unix domain socket at `socket_path` with default settings.
+    pub fn bind(socket_path: impl AsRef<Path>) -> Result<Self, ControlError> {
+        Self::bind_with_config(socket_path, WardenControlConfig::default())
+    }
+
+    /// Bind a new listening Unix domain socket at `socket_path` with explicit configuration.
+    pub fn bind_with_config(
+        socket_path: impl AsRef<Path>,
+        config: WardenControlConfig,
+    ) -> Result<Self, ControlError> {
+        if config.max_clients == 0 {
+            return Err(ControlError::InvalidArgument(
+                "max_clients must be at least 1",
+            ));
+        }
+
+        let socket_path = socket_path.as_ref().to_path_buf();
+        let listener = UnixListener::bind(&socket_path)?;
+
+        if let Err(err) = listener.set_nonblocking(true) {
+            drop(listener);
+            let _ = fs::remove_file(&socket_path);
+            return Err(ControlError::Io(err));
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            config,
+            state: Mutex::new(ServerState {
+                shutdown: false,
+                lifecycle: LifecycleState::Idle,
+                last_terminate_corr_id: None,
+                lease_fence: None,
+                next_client_id: 1,
+                clients: HashMap::new(),
+                cmd_tx: Some(cmd_tx),
+            }),
+            shutdown_mu: Mutex::new(false),
+            shutdown_cvar: Condvar::new(),
+            threads: Mutex::new(Vec::new()),
+        });
+
+        let accept_shared = Arc::clone(&shared);
+        let accept_handle = match thread::Builder::new()
+            .name("warden-ctrl-accept".into())
+            .spawn(move || accept_loop(listener, accept_shared))
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = fs::remove_file(&socket_path);
+                return Err(ControlError::Io(err));
+            }
+        };
+
+        Ok(Self {
+            socket_path,
+            shared,
+            cmd_rx: Mutex::new(cmd_rx),
+            accept_thread: Mutex::new(Some(accept_handle)),
+            socket_removed: AtomicBool::new(false),
+        })
+    }
+
+    /// Return the bound listening Unix socket path.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Return a cloneable [`ControlHandle`] for reporting lifecycle events from another thread.
+    pub fn handle(&self) -> ControlHandle {
+        ControlHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Return the current [`WardenStatus`] (`Idle`, `Running`, or `Exited`).
+    pub fn status(&self) -> WardenStatus {
+        self.handle().status()
+    }
+
+    /// Return the recorded [`ExitRecord`] once [`Self::notify_exited`] has been called.
+    pub fn exit_record(&self) -> Option<ExitRecord> {
+        self.handle().exit_record()
+    }
+
+    /// Return the monotonic [`LeaseFence`] anchored when `StartColdBoot` was received.
+    pub fn lease_fence(&self) -> Option<LeaseFence> {
+        self.handle().lease_fence()
+    }
+
+    /// Return the number of currently connected control clients.
+    pub fn connected_clients(&self) -> usize {
+        self.handle().connected_clients()
+    }
+
+    /// Block until the next [`ControlCommand`] arrives from a client, or return
+    /// [`ControlError::Shutdown`] if the server shuts down.
+    pub fn recv_command(&self) -> Result<ControlCommand, ControlError> {
+        let rx = self.cmd_rx.lock().unwrap_or_else(|e| e.into_inner());
+        rx.recv().map_err(|_| ControlError::Shutdown)
+    }
+
+    /// Block for up to `timeout` waiting for the next [`ControlCommand`].
+    ///
+    /// Returns `Ok(None)` if `timeout` elapses with no command, or
+    /// [`ControlError::Shutdown`] if the server shuts down.
+    pub fn recv_command_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<ControlCommand>, ControlError> {
+        let rx = self.cmd_rx.lock().unwrap_or_else(|e| e.into_inner());
+        match rx.recv_timeout(timeout) {
+            Ok(cmd) => Ok(Some(cmd)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(ControlError::Shutdown),
+        }
+    }
+
+    /// Non-blockingly poll for the next [`ControlCommand`].
+    pub fn try_recv_command(&self) -> Result<Option<ControlCommand>, ControlError> {
+        let rx = self.cmd_rx.lock().unwrap_or_else(|e| e.into_inner());
+        match rx.try_recv() {
+            Ok(cmd) => Ok(Some(cmd)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(ControlError::Shutdown),
+        }
+    }
+
+    /// Signal that the sandbox is live and reply [`WardenControlMessage::Ready`].
+    pub fn notify_ready(&self) -> Result<(), ControlError> {
+        self.handle().notify_ready()
+    }
+
+    /// Signal that cold-boot startup failed before reaching [`WardenStatus::Running`].
+    pub fn notify_start_failed(
+        &self,
+        code: i32,
+        message: impl Into<String>,
+    ) -> Result<(), ControlError> {
+        self.handle().notify_start_failed(code, message)
+    }
+
+    /// Record the terminal [`ExitRecord`] and broadcast [`WardenControlMessage::Exited`]
+    /// to all currently connected clients.
+    pub fn notify_exited(&self, record: ExitRecord) -> Result<(), ControlError> {
+        self.handle().notify_exited(record)
+    }
+
+    /// Stop accepting new clients, close active client connections, join all
+    /// background threads, and remove the bound Unix socket path.
+    ///
+    /// Idempotent; also invoked automatically on [`Drop`].
+    pub fn shutdown(&self) {
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            state.cmd_tx = None;
+            for entry in state.clients.values() {
+                entry.conn.shutdown();
+            }
+        }
+
+        {
+            let mut flag = self
+                .shared
+                .shutdown_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *flag = true;
+            self.shared.shutdown_cvar.notify_all();
+        }
+
+        // Join accept thread first so no additional connection threads can be spawned.
+        let accept_handle = self
+            .accept_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = accept_handle {
+            let _ = handle.join();
+        }
+
+        // Join all connection threads without holding any lock.
+        let conn_handles = {
+            let mut threads = self
+                .shared
+                .threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *threads)
+        };
+        for handle in conn_handles {
+            let _ = handle.join();
+        }
+
+        if !self.socket_removed.swap(true, Ordering::AcqRel) {
+            let _ = fs::remove_file(&self.socket_path);
+        }
+    }
+}
+
+impl Drop for WardenControlServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct Shared {
+    config: WardenControlConfig,
+    state: Mutex<ServerState>,
+    shutdown_mu: Mutex<bool>,
+    shutdown_cvar: Condvar,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Shared {
+    fn is_shutdown(&self) -> bool {
+        *self.shutdown_mu.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct ServerState {
+    shutdown: bool,
+    lifecycle: LifecycleState,
+    last_terminate_corr_id: Option<u64>,
+    lease_fence: Option<LeaseFence>,
+    next_client_id: u64,
+    clients: HashMap<u64, ClientEntry>,
+    cmd_tx: Option<mpsc::Sender<ControlCommand>>,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum LifecycleState {
+    Idle,
+    Starting {
+        start_client_id: u64,
+        start_correlation_id: u64,
+    },
+    Running,
+    Exited {
+        record: ExitRecord,
+    },
+}
+
+impl LifecycleState {
+    const fn status(&self) -> WardenStatus {
+        match self {
+            Self::Idle | Self::Starting { .. } => WardenStatus::Idle,
+            Self::Running => WardenStatus::Running,
+            Self::Exited { .. } => WardenStatus::Exited,
+        }
+    }
+}
+
+struct ClientEntry {
+    conn: Arc<ClientConn>,
+    exited_sent: bool,
+}
+
+struct ClientConn {
+    stream: UnixStream,
+    write_lock: Mutex<()>,
+}
+
+impl ClientConn {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    fn send_frame(&self, frame: &[u8]) -> io::Result<()> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer = &self.stream;
+        writer.write_all(frame)?;
+        writer.flush()
+    }
+
+    fn send_error(
+        &self,
+        correlation_id: u64,
+        code: i32,
+        message: impl Into<String>,
+    ) -> io::Result<()> {
+        let msg = WardenControlMessage::Error {
+            code,
+            message: message.into(),
+        };
+        if let Ok(frame) = msg.encode_frame(correlation_id) {
+            self.send_frame(&frame)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn shutdown(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+struct ClientGuard {
+    client_id: u64,
+    shared: Arc<Shared>,
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.clients.remove(&self.client_id);
+    }
+}
+
+fn accept_loop(listener: UnixListener, shared: Arc<Shared>) {
+    let mut idle_polls: u32 = 0;
+
+    loop {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                idle_polls = 0;
+                reap_finished_threads(&shared);
+                handle_accepted_stream(stream, &shared);
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if idle_polls.is_multiple_of(16) {
+                    reap_finished_threads(&shared);
+                }
+
+                let guard = shared.shutdown_mu.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    break;
+                }
+
+                // Poll quickly during initial cold boot or right after activity, then
+                // back off to 10ms while quiescent. Wakes immediately on shutdown.
+                let wait = if idle_polls < 50 {
+                    idle_polls += 1;
+                    Duration::from_millis(1)
+                } else {
+                    Duration::from_millis(10)
+                };
+
+                let (guard, _) = shared
+                    .shutdown_cvar
+                    .wait_timeout(guard, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let guard = shared.shutdown_mu.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    break;
+                }
+                let (guard, _) = shared
+                    .shutdown_cvar
+                    .wait_timeout(guard, Duration::from_millis(10))
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn reap_finished_threads(shared: &Shared) {
+    let finished: Vec<JoinHandle<()>> = {
+        let mut threads = shared.threads.lock().unwrap_or_else(|e| e.into_inner());
+        let mut done = Vec::new();
+        let mut i = 0;
+        while i < threads.len() {
+            if threads[i].is_finished() {
+                done.push(threads.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        done
+    };
+
+    for handle in finished {
+        let _ = handle.join();
+    }
+}
+
+fn handle_accepted_stream(stream: UnixStream, shared: &Arc<Shared>) {
+    // Ensure blocking mode (accepted sockets inherit O_NONBLOCK on some Unix platforms).
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
+
+    let read_slice = shared
+        .config
+        .frame_read_timeout
+        .min(MAX_READ_POLL_SLICE)
+        .max(Duration::from_millis(1));
+    let write_timeout = shared.config.write_timeout.max(Duration::from_millis(1));
+
+    if stream.set_read_timeout(Some(read_slice)).is_err() {
+        return;
+    }
+    if stream.set_write_timeout(Some(write_timeout)).is_err() {
+        return;
+    }
+
+    let Ok(write_stream) = stream.try_clone() else {
+        return;
+    };
+
+    let (client_id, conn) = {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutdown {
+            return;
+        }
+        if state.clients.len() >= shared.config.max_clients {
+            drop(state);
+            let conn = ClientConn::new(write_stream);
+            let _ = conn.send_error(
+                0,
+                error_codes::TOO_MANY_CLIENTS,
+                "too many concurrent control clients",
+            );
+            conn.shutdown();
+            return;
+        }
+
+        let client_id = state.next_client_id;
+        state.next_client_id += 1;
+        let conn = Arc::new(ClientConn::new(write_stream));
+        state.clients.insert(
+            client_id,
+            ClientEntry {
+                conn: Arc::clone(&conn),
+                exited_sent: false,
+            },
+        );
+        (client_id, conn)
+    };
+
+    let thread_shared = Arc::clone(shared);
+    let thread_conn = Arc::clone(&conn);
+    match thread::Builder::new()
+        .name(format!("warden-ctrl-c{client_id}"))
+        .spawn(move || connection_loop(client_id, stream, thread_conn, thread_shared))
+    {
+        Ok(handle) => {
+            let mut threads = shared.threads.lock().unwrap_or_else(|e| e.into_inner());
+            threads.push(handle);
+        }
+        Err(_) => {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.clients.remove(&client_id);
+        }
+    }
+}
+
+fn connection_loop(
+    client_id: u64,
+    mut read_stream: UnixStream,
+    conn: Arc<ClientConn>,
+    shared: Arc<Shared>,
+) {
+    let _guard = ClientGuard {
+        client_id,
+        shared: Arc::clone(&shared),
+    };
+
+    loop {
+        match read_frame_cancellable(
+            &mut read_stream,
+            shared.config.max_payload_len,
+            shared.config.frame_read_timeout,
+            || shared.is_shutdown(),
+        ) {
+            Ok(None) => break,
+            Ok(Some((header, msg))) => {
+                if !handle_client_message(client_id, header, msg, &conn, &shared) {
+                    break;
+                }
+            }
+            Err(FrameError::Io(_)) => break,
+            Err(err) => {
+                let send_ok = conn
+                    .send_error(err.correlation_id(), err.protocol_code(), err.to_string())
+                    .is_ok();
+                if !send_ok || !err.framing_intact() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Handle one decoded client message. Returns `true` to keep the connection open,
+/// or `false` if writing a reply failed and the connection should close.
+fn handle_client_message(
+    client_id: u64,
+    header: FrameHeader,
+    msg: WardenControlMessage,
+    conn: &ClientConn,
+    shared: &Shared,
+) -> bool {
+    let corr_id = header.correlation_id;
+    match msg {
+        WardenControlMessage::QueryStatus => {
+            let (status_frame, exited_frame) = {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let status = state.lifecycle.status();
+                let Ok(status_frame) = WardenControlMessage::Status(status).encode_frame(corr_id)
+                else {
+                    return false;
+                };
+
+                // If the warden already exited, also deliver the recorded ExitRecord once on
+                // this connection so a reconnecting worker receives it cleanly without polling.
+                let exited_frame = if let LifecycleState::Exited { record } = state.lifecycle
+                    && let Some(entry) = state.clients.get_mut(&client_id)
+                    && !entry.exited_sent
+                {
+                    entry.exited_sent = true;
+                    WardenControlMessage::Exited(record)
+                        .encode_frame(corr_id)
+                        .ok()
+                } else {
+                    None
+                };
+                (status_frame, exited_frame)
+            };
+
+            if conn.send_frame(&status_frame).is_err() {
+                return false;
+            }
+            if let Some(frame) = exited_frame
+                && conn.send_frame(&frame).is_err()
+            {
+                return false;
+            }
+            true
+        }
+        WardenControlMessage::StartColdBoot(start) => {
+            let err_msg: Option<&'static str> = {
+                let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let state = &mut *guard;
+                match state.lifecycle {
+                    LifecycleState::Idle => {
+                        if let Some(tx) = state.cmd_tx.as_ref() {
+                            let fence = LeaseFence::from_start(&start);
+                            state.lifecycle = LifecycleState::Starting {
+                                start_client_id: client_id,
+                                start_correlation_id: corr_id,
+                            };
+                            state.lease_fence = Some(fence);
+
+                            if tx.send(ControlCommand::StartColdBoot(start)).is_err() {
+                                state.lifecycle = LifecycleState::Idle;
+                                state.lease_fence = None;
+                                Some("warden runtime command receiver closed")
+                            } else {
+                                None
+                            }
+                        } else {
+                            Some("warden control server is shutting down")
+                        }
+                    }
+                    LifecycleState::Starting { .. } | LifecycleState::Running => {
+                        Some("warden already started")
+                    }
+                    LifecycleState::Exited { .. } => Some("warden already exited"),
+                }
+            };
+            match err_msg {
+                None => true,
+                Some(msg) => conn
+                    .send_error(corr_id, error_codes::INVALID_STATE, msg)
+                    .is_ok(),
+            }
+        }
+        WardenControlMessage::Terminate(term) => {
+            let already_exited = {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                match state.lifecycle {
+                    LifecycleState::Exited { record } => {
+                        if let Some(entry) = state.clients.get_mut(&client_id) {
+                            entry.exited_sent = true;
+                        }
+                        Some(record)
+                    }
+                    LifecycleState::Idle
+                    | LifecycleState::Starting { .. }
+                    | LifecycleState::Running => {
+                        state.last_terminate_corr_id = Some(corr_id);
+                        if let Some(tx) = state.cmd_tx.as_ref() {
+                            let _ = tx.send(ControlCommand::Terminate(term));
+                        }
+                        None
+                    }
+                }
+            };
+            match already_exited {
+                None => true,
+                Some(record) => match WardenControlMessage::Exited(record).encode_frame(corr_id) {
+                    Ok(frame) => conn.send_frame(&frame).is_ok(),
+                    Err(_) => false,
+                },
+            }
+        }
+        WardenControlMessage::Hello {
+            min_protocol_version,
+            max_protocol_version,
+        } => match rvisor_protocol::negotiate_protocol_version(
+            min_protocol_version,
+            max_protocol_version,
+        ) {
+            Some(negotiated_protocol_version) => {
+                let ack = WardenControlMessage::HelloAck {
+                    negotiated_protocol_version,
+                };
+                match ack.encode_frame_with_version(negotiated_protocol_version, corr_id) {
+                    Ok(frame) => conn.send_frame(&frame).is_ok(),
+                    Err(_) => false,
+                }
+            }
+            None => conn
+                .send_error(
+                    corr_id,
+                    error_codes::UNEXPECTED_MESSAGE,
+                    "no mutually supported protocol version",
+                )
+                .is_ok(),
+        },
+        WardenControlMessage::HelloAck { .. }
+        | WardenControlMessage::Ready
+        | WardenControlMessage::Status(_)
+        | WardenControlMessage::Exited(_)
+        | WardenControlMessage::Error { .. } => conn
+            .send_error(
+                corr_id,
+                error_codes::UNEXPECTED_MESSAGE,
+                "unexpected server-only control message from client",
+            )
+            .is_ok(),
+    }
+}
