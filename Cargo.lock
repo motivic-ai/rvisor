@@ -419,9 +419,8 @@ dependencies = [
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
  "rvisor-kernel-frames",
- "rvisor-kernel-fs",
  "rvisor-kernel-mm",
- "rvisor-kernel-net",
+ "rvisor-kernel-platform",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
 ]
