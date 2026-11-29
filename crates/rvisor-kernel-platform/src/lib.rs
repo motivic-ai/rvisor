@@ -14,7 +14,7 @@ pub use host::{BackingEntry, BackingRegistry, ConsoleSink, PortableHost, RegionK
 pub use host::LinuxHost;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use ptrace::{PtraceAddressSpace, PtracePlatform, PtraceVcpu};
+pub use ptrace::PtracePlatform;
 
 pub use vdso::arm64::{
     ARM64_VDSO_PAGE, ARM64_VDSO_SONAME, ARM64_VDSO_VERSION, ARM64_VVAR_PAGE, InstalledArm64Vdso,

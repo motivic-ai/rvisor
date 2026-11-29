@@ -89,13 +89,34 @@ fn portable_host_alloc_private_dirty_clocks_and_console() {
         Err(HostError::InvalidArgument)
     );
 
-    // Console sink + clocks.
+    // Console sink + clocks + random + discard_pages.
     host.write_console(b"hello portable");
     assert_eq!(&*captured.lock().unwrap(), b"hello portable");
     let m1 = host.monotonic_nanos();
     let m2 = host.monotonic_nanos();
     assert!(m2 >= m1);
+    assert!(host.boottime_nanos() >= m1);
     assert!(host.realtime_nanos() > 1_500_000_000_000_000_000);
+
+    let mut rnd = [0u8; 32];
+    host.fill_random(&mut rnd).expect("portable fill_random");
+    assert!(rnd.iter().any(|&b| b != 0));
+
+    host.discard_pages(anon.id, 0, 1)
+        .expect("portable discard_pages");
+    assert_eq!(host.dirty_pages(anon.id, 0, 1, &mut bm), Ok(0));
+    assert_eq!(
+        host.discard_pages(priv_r.id, 0, 0),
+        Err(HostError::Unsupported)
+    );
+
+    let backing = host.alloc_backing(4096).expect("portable alloc_backing");
+    unsafe { *(backing.base as *mut u8) = 0x77 };
+    assert_eq!(host.dirty_pages(backing.id, 0, 1, &mut bm), Ok(1));
+    host.discard_pages(backing.id, 0, 1)
+        .expect("portable discard backing");
+    assert_eq!(host.dirty_pages(backing.id, 0, 1, &mut bm), Ok(0));
+    host.release_region(backing.id).expect("release backing");
 
     host.release_region(priv_r.id).expect("release priv");
     host.release_region(anon.id).expect("release anon");
@@ -118,7 +139,6 @@ fn backing_registry_ids_are_globally_unique_across_hosts() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_host_validation_multiword_bitmap_console_and_drop_cleanup() {
-    use rvisor_kernel_core::BackingId;
     use rvisor_kernel_platform::LinuxHost;
 
     let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -137,6 +157,7 @@ fn linux_host_validation_multiword_bitmap_console_and_drop_cleanup() {
 
         // Zero-length rejection.
         assert_eq!(host.alloc_region(0), Err(HostError::InvalidArgument));
+        assert_eq!(host.alloc_backing(0), Err(HostError::InvalidArgument));
 
         // Multi-word bitmap (> 64 pages = 70 pages) on a private file mapping.
         let tmp = TempDir::new("linux-multiword");
@@ -151,7 +172,7 @@ fn linux_host_validation_multiword_bitmap_console_and_drop_cleanup() {
             .map_readonly_private(src, 0, ps * num_host_pages)
             .expect("map big private");
         region_id = reg.id;
-        assert!(registry.get(BackingId(reg.id.0)).is_some());
+        assert!(registry.get(reg.id).is_some());
 
         // Dirty host pages 0, 63, and 69.
         for hp in [0usize, 63, 69] {
@@ -194,7 +215,7 @@ fn linux_host_validation_multiword_bitmap_console_and_drop_cleanup() {
     }
 
     assert!(
-        registry.get(BackingId(region_id.0)).is_none(),
+        registry.get(region_id).is_none(),
         "LinuxHost::drop must deregister all owned regions"
     );
     assert!(registry.is_empty());
@@ -210,10 +231,10 @@ mod arm64_ptrace_tests {
     use rvisor_kernel_arch::Regs;
     use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
     use rvisor_kernel_core::{
-        Access, BackingId, Exit, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform,
-        Prot, VcpuConfig, VcpuId,
+        Access, Exit, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform, Prot, RegionId,
+        SpaceId, VcpuConfig, VcpuId,
     };
-    use rvisor_kernel_platform::{LinuxHost, PtraceAddressSpace, PtracePlatform};
+    use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
 
     const INSN_SVC0: u32 = 0xD400_0001;
     const INSN_NOP: u32 = 0xD503_201F;
@@ -235,18 +256,18 @@ mod arm64_ptrace_tests {
     fn map_code(
         host: &LinuxHost,
         platform: &PtracePlatform,
-        space: &PtraceAddressSpace,
+        space: SpaceId,
         addr: u64,
         insns: &[u32],
     ) -> HostRegion {
-        let region = host.alloc_region(4096).expect("alloc code");
+        let region = host.alloc_backing(4096).expect("alloc code");
         write_insns(&region, insns);
         platform
             .map(
                 space,
                 GuestRange::new(addr, 4096),
                 MapSource::Extents(ExtentRun {
-                    backing: BackingId(region.id.0),
+                    region: region.id,
                     offset: 0,
                     len: 4096,
                 }),
@@ -261,36 +282,38 @@ mod arm64_ptrace_tests {
         let host = LinuxHost::new();
         let platform = PtracePlatform::new().expect("PtracePlatform::new");
         let space = platform.new_address_space().expect("space");
-        let mut vcpu = platform
+        let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(100),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .expect("vcpu");
 
         let code_addr = 0x0000_0000_0100_0000u64;
-        let code = map_code(&host, &platform, &space, code_addr, &[INSN_SVC0, INSN_SVC0]);
+        let code = map_code(&host, &platform, space, code_addr, &[INSN_SVC0, INSN_SVC0]);
 
         let mut regs = Regs::default();
-        regs.general.pt.pc = code_addr;
-        regs.general.pt.x[8] = 172; // getpid
-        regs.general.pt.x[7] = 0x7777_7777_7777_7777;
+        regs.pt.pc = code_addr;
+        regs.pt.x[8] = 172; // getpid
+        regs.pt.x[7] = 0x7777_7777_7777_7777;
 
-        let exit = platform.run(&mut vcpu, &space, &mut regs).expect("run 1");
+        let exit = platform.run(vcpu, space, &mut regs).expect("run 1");
         assert_eq!(exit, Exit::Syscall);
-        assert_eq!(regs.general.pt.pc, code_addr + 4);
+        assert_eq!(regs.pt.pc, code_addr + 4);
         assert_eq!(
-            regs.general.pt.x[7], 0x7777_7777_7777_7777,
+            regs.pt.x[7], 0x7777_7777_7777_7777,
             "arm64 PTRACE_SYSEMU must preserve x7 via signal-delivery workaround"
         );
 
         // Also check resuming into a second `svc #0` keeps x7 intact.
-        regs.general.pt.x[7] = 0xAABB_CCDD_EEFF_0011;
-        let exit2 = platform.run(&mut vcpu, &space, &mut regs).expect("run 2");
+        regs.pt.x[7] = 0xAABB_CCDD_EEFF_0011;
+        let exit2 = platform.run(vcpu, space, &mut regs).expect("run 2");
         assert_eq!(exit2, Exit::Syscall);
-        assert_eq!(regs.general.pt.pc, code_addr + 8);
-        assert_eq!(regs.general.pt.x[7], 0xAABB_CCDD_EEFF_0011);
+        assert_eq!(regs.pt.pc, code_addr + 8);
+        assert_eq!(regs.pt.x[7], 0xAABB_CCDD_EEFF_0011);
 
+        platform.destroy_vcpu(vcpu).unwrap();
+        platform.destroy_address_space(space).unwrap();
         host.release_region(code.id).unwrap();
     }
 
@@ -299,10 +322,10 @@ mod arm64_ptrace_tests {
         let host = LinuxHost::new();
         let platform = PtracePlatform::new().expect("PtracePlatform::new");
         let space = platform.new_address_space().expect("space");
-        let mut vcpu = platform
+        let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(101),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .expect("vcpu");
 
@@ -311,7 +334,7 @@ mod arm64_ptrace_tests {
         let code = map_code(
             &host,
             &platform,
-            &space,
+            space,
             code_addr,
             &[INSN_SVC0, INSN_NOP, INSN_SVC0],
         );
@@ -326,33 +349,33 @@ mod arm64_ptrace_tests {
 
         for (idx, &x0_val) in restart_values.iter().enumerate() {
             let mut regs = Regs::default();
-            regs.general.pt.pc = code_addr;
-            regs.general.pt.x[8] = 172; // non-negative syscall number
-            regs.general.pt.x[0] = x0_val;
-            regs.general.pt.x[7] = 0x1234_5678_9ABC_DEF0;
+            regs.pt.pc = code_addr;
+            regs.pt.x[8] = 172; // non-negative syscall number
+            regs.pt.x[0] = x0_val;
+            regs.pt.x[7] = 0x1234_5678_9ABC_DEF0;
 
-            let exit = platform.run(&mut vcpu, &space, &mut regs).expect("run 1");
+            let exit = platform.run(vcpu, space, &mut regs).expect("run 1");
             assert_eq!(exit, Exit::Syscall);
             assert_eq!(
-                regs.general.pt.pc,
+                regs.pt.pc,
                 code_addr + 4,
                 "case {idx} (x0={x0_val:#x}): pc must remain right after svc #0, not rewound!"
             );
-            assert_eq!(regs.general.pt.x[0], x0_val);
-            assert_eq!(regs.general.pt.x[7], 0x1234_5678_9ABC_DEF0);
-            assert_eq!(regs.general.pt.x[8], 172);
+            assert_eq!(regs.pt.x[0], x0_val);
+            assert_eq!(regs.pt.x[7], 0x1234_5678_9ABC_DEF0);
+            assert_eq!(regs.pt.x[8], 172);
 
             // Emulate syscall returning 0 and resume to the second `svc #0` at +8.
-            regs.general.pt.x[0] = 0;
-            let exit2 = platform.run(&mut vcpu, &space, &mut regs).expect("run 2");
+            regs.pt.x[0] = 0;
+            let exit2 = platform.run(vcpu, space, &mut regs).expect("run 2");
             assert_eq!(exit2, Exit::Syscall);
             assert_eq!(
-                regs.general.pt.pc,
+                regs.pt.pc,
                 code_addr + 12,
                 "case {idx}: resuming after restart-code syscall must advance to second svc #0"
             );
             assert_eq!(
-                regs.general.pt.x[8], 172,
+                regs.pt.x[8], 172,
                 "case {idx}: x8 must not be overwritten on subsequent run"
             );
         }
@@ -365,23 +388,20 @@ mod arm64_ptrace_tests {
             let neg_x8 = (-2i64) as u64;
             let erestartsys = (-Errno::ERESTARTSYS.raw() as i64) as u64;
             let mut regs = Regs::default();
-            regs.general.pt.pc = code_addr;
-            regs.general.pt.x[8] = neg_x8;
-            regs.general.pt.x[0] = erestartsys;
-            regs.general.pt.x[7] = 0x5555_6666_7777_8888;
+            regs.pt.pc = code_addr;
+            regs.pt.x[8] = neg_x8;
+            regs.pt.x[0] = erestartsys;
+            regs.pt.x[7] = 0x5555_6666_7777_8888;
 
+            assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
             assert_eq!(
-                platform.run(&mut vcpu, &space, &mut regs),
-                Ok(Exit::Syscall)
-            );
-            assert_eq!(
-                regs.general.pt.pc,
+                regs.pt.pc,
                 code_addr + 4,
                 "negative x8=-2 with x0=-512 must not suffer false PC rewind"
             );
-            assert_eq!(regs.general.pt.x[8], neg_x8);
-            assert_eq!(regs.general.pt.x[0], erestartsys);
-            assert_eq!(regs.general.pt.x[7], 0x5555_6666_7777_8888);
+            assert_eq!(regs.pt.x[8], neg_x8);
+            assert_eq!(regs.pt.x[0], erestartsys);
+            assert_eq!(regs.pt.x[7], 0x5555_6666_7777_8888);
         }
 
         // Regression (M3b): `x8 = 172`, `x0 = -ERESTART_RESTARTBLOCK (-516)` followed by
@@ -391,38 +411,34 @@ mod arm64_ptrace_tests {
         {
             let restartblock = (-Errno::ERESTART_RESTARTBLOCK.raw() as i64) as u64;
             let mut regs = Regs::default();
-            regs.general.pt.pc = code_addr;
-            regs.general.pt.x[8] = 172;
-            regs.general.pt.x[0] = restartblock;
-            regs.general.pt.x[7] = 0x9999_AAAA_BBBB_CCCC;
+            regs.pt.pc = code_addr;
+            regs.pt.x[8] = 172;
+            regs.pt.x[0] = restartblock;
+            regs.pt.x[7] = 0x9999_AAAA_BBBB_CCCC;
 
-            assert_eq!(
-                platform.run(&mut vcpu, &space, &mut regs),
-                Ok(Exit::Syscall)
-            );
-            assert_eq!(regs.general.pt.pc, code_addr + 4);
-            assert_eq!(regs.general.pt.x[8], 172);
-            assert_eq!(regs.general.pt.x[0], restartblock);
-            assert_eq!(regs.general.orig_x0, restartblock);
+            assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+            assert_eq!(regs.pt.pc, code_addr + 4);
+            assert_eq!(regs.pt.x[8], 172);
+            assert_eq!(regs.pt.x[0], restartblock);
+            assert_eq!(regs.orig_x0, restartblock);
 
             regs.prepare_syscall_restart();
-            assert_eq!(regs.general.pt.pc, code_addr);
-            assert_eq!(regs.general.pt.x[0], restartblock);
-            assert_eq!(regs.general.pt.x[8], 172);
+            assert_eq!(regs.pt.pc, code_addr);
+            assert_eq!(regs.pt.x[0], restartblock);
+            assert_eq!(regs.pt.x[8], 172);
 
+            assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+            assert_eq!(regs.pt.pc, code_addr + 4);
             assert_eq!(
-                platform.run(&mut vcpu, &space, &mut regs),
-                Ok(Exit::Syscall)
-            );
-            assert_eq!(regs.general.pt.pc, code_addr + 4);
-            assert_eq!(
-                regs.general.pt.x[8], 172,
+                regs.pt.x[8], 172,
                 "x8 must remain 172 (NOT clobbered to SYS_RESTART_SYSCALL=128)"
             );
-            assert_eq!(regs.general.pt.x[0], restartblock);
-            assert_eq!(regs.general.pt.x[7], 0x9999_AAAA_BBBB_CCCC);
+            assert_eq!(regs.pt.x[0], restartblock);
+            assert_eq!(regs.pt.x[7], 0x9999_AAAA_BBBB_CCCC);
         }
 
+        platform.destroy_vcpu(vcpu).unwrap();
+        platform.destroy_address_space(space).unwrap();
         host.release_region(code.id).unwrap();
     }
 
@@ -432,16 +448,16 @@ mod arm64_ptrace_tests {
         let platform = PtracePlatform::new().expect("PtracePlatform::new");
         let space = platform.new_address_space().expect("space");
 
-        let mut vcpu1 = platform
+        let vcpu1 = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(110),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .expect("vcpu1");
-        let mut vcpu2 = platform
+        let vcpu2 = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(111),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .expect("vcpu2");
 
@@ -454,7 +470,7 @@ mod arm64_ptrace_tests {
         let code = map_code(
             &host,
             &platform,
-            &space,
+            space,
             code_addr,
             &[
                 INSN_STR_X1_X0,
@@ -465,14 +481,14 @@ mod arm64_ptrace_tests {
             ],
         );
 
-        let data = host.alloc_region(4096).expect("alloc data");
-        let obs = host.alloc_region(4096).expect("alloc obs");
+        let data = host.alloc_backing(4096).expect("alloc data");
+        let obs = host.alloc_backing(4096).expect("alloc obs");
         platform
             .map(
-                &space,
+                space,
                 GuestRange::new(data_addr, 4096),
                 MapSource::Extents(ExtentRun {
-                    backing: BackingId(data.id.0),
+                    region: data.id,
                     offset: 0,
                     len: 4096,
                 }),
@@ -481,10 +497,10 @@ mod arm64_ptrace_tests {
             .expect("map data RW");
         platform
             .map(
-                &space,
+                space,
                 GuestRange::new(obs_addr, 4096),
                 MapSource::Extents(ExtentRun {
-                    backing: BackingId(obs.id.0),
+                    region: obs.id,
                     offset: 0,
                     len: 4096,
                 }),
@@ -493,22 +509,22 @@ mod arm64_ptrace_tests {
             .expect("map obs RW");
 
         let mut regs1 = Regs::default();
-        regs1.general.pt.pc = code_addr;
-        regs1.general.pt.x[0] = data_addr;
-        regs1.general.pt.x[1] = 0xBEEF_CAFE;
+        regs1.pt.pc = code_addr;
+        regs1.pt.x[0] = data_addr;
+        regs1.pt.x[1] = 0xBEEF_CAFE;
 
         let mut regs2 = Regs::default();
-        regs2.general.pt.pc = code_addr + 8;
-        regs2.general.pt.x[0] = data_addr;
-        regs2.general.pt.x[2] = obs_addr;
+        regs2.pt.pc = code_addr + 8;
+        regs2.pt.x[0] = data_addr;
+        regs2.pt.x[2] = obs_addr;
 
         // Run vcpu1 (writer) and vcpu2 (reader) CONCURRENTLY in the same AddressSpace.
         // Wait until BOTH vcpu1 has written `data_addr` AND vcpu2 has observed it via
         // `obs_addr`; then downgrade `data_addr` to READ -> vcpu1 MUST fault while
         // vcpu2 keeps reading; then unmap `data_addr` -> vcpu2 MUST fault!
         thread::scope(|s| {
-            let t1 = s.spawn(|| platform.run(&mut vcpu1, &space, &mut regs1));
-            let t2 = s.spawn(|| platform.run(&mut vcpu2, &space, &mut regs2));
+            let t1 = s.spawn(|| platform.run(vcpu1, space, &mut regs1));
+            let t2 = s.spawn(|| platform.run(vcpu2, space, &mut regs2));
 
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
@@ -527,7 +543,7 @@ mod arm64_ptrace_tests {
 
             // Downgrade to READ-only: vcpu1 (writer) must fault immediately.
             platform
-                .protect(&space, GuestRange::new(data_addr, 4096), Prot::READ)
+                .protect(space, GuestRange::new(data_addr, 4096), Prot::READ)
                 .expect("protect READ");
             let e1 = t1.join().expect("t1 join").expect("vcpu1 run");
             assert_eq!(
@@ -540,7 +556,7 @@ mod arm64_ptrace_tests {
 
             // Now unmap: vcpu2 (reader) must fault immediately.
             platform
-                .unmap(&space, GuestRange::new(data_addr, 4096))
+                .unmap(space, GuestRange::new(data_addr, 4096))
                 .expect("unmap");
             let e2 = t2.join().expect("t2 join").expect("vcpu2 run");
             assert_eq!(
@@ -551,8 +567,11 @@ mod arm64_ptrace_tests {
                 }
             );
         });
-        assert_eq!(regs2.general.pt.x[1], 0xBEEF_CAFE);
+        assert_eq!(regs2.pt.x[1], 0xBEEF_CAFE);
 
+        platform.destroy_vcpu(vcpu1).unwrap();
+        platform.destroy_vcpu(vcpu2).unwrap();
+        platform.destroy_address_space(space).unwrap();
         host.release_region(obs.id).unwrap();
         host.release_region(data.id).unwrap();
         host.release_region(code.id).unwrap();
@@ -563,13 +582,12 @@ mod arm64_ptrace_tests {
         let host = LinuxHost::new();
         let platform = PtracePlatform::new().expect("PtracePlatform::new");
         let space = platform.new_address_space().expect("space");
-        let stub_pid = space.stub_pid();
+        let stub_pid = platform.stub_pid(space).expect("stub_pid");
 
-        let vcpu_id = VcpuId(120);
-        let mut vcpu = platform
+        let vcpu = platform
             .new_vcpu(&VcpuConfig {
-                id: vcpu_id,
-                cpu_feature_mask: [0; 4],
+                id: VcpuId(120),
+                cpu_features: Default::default(),
             })
             .expect("vcpu");
 
@@ -579,53 +597,52 @@ mod arm64_ptrace_tests {
         let code = map_code(
             &host,
             &platform,
-            &space,
+            space,
             code_addr,
             &[INSN_ADD_X0_1, INSN_B_BACK1, INSN_SVC0],
         );
 
         // 1. Pre-kick before `run()` starts: must return `Exit::Kicked` immediately.
-        platform.kick(vcpu_id).expect("pre-kick");
+        platform.kick(vcpu).expect("pre-kick");
         let mut regs = Regs::default();
-        regs.general.pt.pc = code_addr + 8;
-        assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Kicked));
-        assert_eq!(regs.general.pt.pc, code_addr + 8);
+        regs.pt.pc = code_addr + 8;
+        assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Kicked));
+        assert_eq!(regs.pt.pc, code_addr + 8);
 
-        // 2. Move `vcpu` into a scoped worker thread (which exits after scope!),
+        // 2. Drive `vcpu` from a scoped worker thread (which exits after scope!),
         //    kick it from the main thread, then verify it keeps working on main thread.
-        regs.general.pt.pc = code_addr;
-        regs.general.pt.x[0] = 0;
+        regs.pt.pc = code_addr;
+        regs.pt.x[0] = 0;
 
         thread::scope(|s| {
-            let worker = s.spawn(|| platform.run(&mut vcpu, &space, &mut regs));
+            let worker = s.spawn(|| platform.run(vcpu, space, &mut regs));
             thread::sleep(Duration::from_millis(10));
-            platform.kick(vcpu_id).expect("kick worker");
+            platform.kick(vcpu).expect("kick worker");
             let res = worker.join().expect("worker join").expect("worker run");
             assert_eq!(res, Exit::Kicked);
         });
         assert!(
-            regs.general.pt.x[0] > 0,
+            regs.pt.x[0] > 0,
             "guest loop must have made progress before kick"
         );
 
         // 3. Reuse the exact same `vcpu` back on the main thread AFTER the scoped
         //    worker OS thread has already exited! (Proves no PTRACE_O_EXITKILL death.)
-        regs.general.pt.pc = code_addr + 8;
-        regs.general.pt.x[8] = 172;
-        regs.general.pt.x[7] = 0x4242_4242;
-        assert_eq!(
-            platform.run(&mut vcpu, &space, &mut regs),
-            Ok(Exit::Syscall)
-        );
-        assert_eq!(regs.general.pt.pc, code_addr + 12);
-        assert_eq!(regs.general.pt.x[7], 0x4242_4242);
+        regs.pt.pc = code_addr + 8;
+        regs.pt.x[8] = 172;
+        regs.pt.x[7] = 0x4242_4242;
+        assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.pt.pc, code_addr + 12);
+        assert_eq!(regs.pt.x[7], 0x4242_4242);
 
-        // 4. Drop `space` and `vcpu` and verify `/proc/<stub_pid>` is gone.
-        drop(vcpu);
-        drop(space);
+        // 4. Destroy `vcpu` and `space` and verify `/proc/<stub_pid>` is gone.
+        platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        platform
+            .destroy_address_space(space)
+            .expect("destroy_address_space");
         assert!(
             !Path::new(&format!("/proc/{stub_pid}")).exists(),
-            "/proc/{stub_pid} must disappear immediately after drop"
+            "/proc/{stub_pid} must disappear immediately after destroy"
         );
 
         host.release_region(code.id).unwrap();
@@ -639,11 +656,10 @@ mod arm64_ptrace_tests {
         let platform = PtracePlatform::new().expect("PtracePlatform::new");
         let space = platform.new_address_space().expect("space");
 
-        let vcpu_id = VcpuId(125);
-        let mut vcpu = platform
+        let vcpu = platform
             .new_vcpu(&VcpuConfig {
-                id: vcpu_id,
-                cpu_feature_mask: [0; 4],
+                id: VcpuId(125),
+                cpu_features: Default::default(),
             })
             .expect("vcpu");
 
@@ -652,29 +668,26 @@ mod arm64_ptrace_tests {
         let code = map_code(
             &host,
             &platform,
-            &space,
+            space,
             code_addr,
             &[INSN_SVC0, INSN_B_BACK1],
         );
 
         let mut regs = Regs::default();
-        regs.general.pt.pc = code_addr;
-        regs.general.pt.x[8] = 172;
-        regs.general.pt.x[7] = 0x1357_2468;
+        regs.pt.pc = code_addr;
+        regs.pt.x[8] = 172;
+        regs.pt.x[7] = 0x1357_2468;
 
         // 1. Multiple pre-run kicks coalesce into one latched Exit::Kicked on the next run.
-        platform.kick(vcpu_id).expect("pre-kick 1");
-        platform.kick(vcpu_id).expect("pre-kick 2");
-        assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Kicked));
-        assert_eq!(regs.general.pt.pc, code_addr);
+        platform.kick(vcpu).expect("pre-kick 1");
+        platform.kick(vcpu).expect("pre-kick 2");
+        assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Kicked));
+        assert_eq!(regs.pt.pc, code_addr);
 
         // 2. Subsequent run executes normally (latch was cleared after consumption).
-        assert_eq!(
-            platform.run(&mut vcpu, &space, &mut regs),
-            Ok(Exit::Syscall)
-        );
-        assert_eq!(regs.general.pt.pc, code_addr + 4);
-        assert_eq!(regs.general.pt.x[7], 0x1357_2468);
+        assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.pt.pc, code_addr + 4);
+        assert_eq!(regs.pt.x[7], 0x1357_2468);
 
         // 3. Concurrent kick storm while guest runs syscalls: verify zero hangs,
         //    zero corrupted x7, and zero stale signals left behind.
@@ -685,21 +698,18 @@ mod arm64_ptrace_tests {
         thread::scope(|s| {
             let kicker = s.spawn(|| {
                 while !stop.load(AtomicOrdering::Relaxed) {
-                    platform.kick(vcpu_id).expect("storm kick");
+                    platform.kick(vcpu).expect("storm kick");
                     thread::yield_now();
                 }
             });
 
             for _ in 0..200 {
-                regs.general.pt.pc = code_addr;
-                regs.general.pt.x[7] = 0xDEAD_BEEF_1234_5678;
-                match platform
-                    .run(&mut vcpu, &space, &mut regs)
-                    .expect("storm run")
-                {
+                regs.pt.pc = code_addr;
+                regs.pt.x[7] = 0xDEAD_BEEF_1234_5678;
+                match platform.run(vcpu, space, &mut regs).expect("storm run") {
                     Exit::Kicked => kicked_count += 1,
                     Exit::Syscall => {
-                        assert_eq!(regs.general.pt.x[7], 0xDEAD_BEEF_1234_5678);
+                        assert_eq!(regs.pt.x[7], 0xDEAD_BEEF_1234_5678);
                         syscall_count += 1;
                     }
                     other => panic!("unexpected exit during kick storm: {other:?}"),
@@ -717,21 +727,16 @@ mod arm64_ptrace_tests {
 
         // Consume at most one final latched kick from the tail of the storm,
         // then verify clean un-kicked syscall execution with zero stale signals.
-        regs.general.pt.pc = code_addr;
-        regs.general.pt.x[7] = 0xABCD_EF01;
-        if platform
-            .run(&mut vcpu, &space, &mut regs)
-            .expect("post-storm 1")
-            == Exit::Kicked
-        {
-            regs.general.pt.pc = code_addr;
-            assert_eq!(
-                platform.run(&mut vcpu, &space, &mut regs),
-                Ok(Exit::Syscall)
-            );
+        regs.pt.pc = code_addr;
+        regs.pt.x[7] = 0xABCD_EF01;
+        if platform.run(vcpu, space, &mut regs).expect("post-storm 1") == Exit::Kicked {
+            regs.pt.pc = code_addr;
+            assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
         }
-        assert_eq!(regs.general.pt.x[7], 0xABCD_EF01);
+        assert_eq!(regs.pt.x[7], 0xABCD_EF01);
 
+        platform.destroy_vcpu(vcpu).unwrap();
+        platform.destroy_address_space(space).unwrap();
         host.release_region(code.id).unwrap();
     }
 
@@ -740,10 +745,10 @@ mod arm64_ptrace_tests {
         let host = LinuxHost::new();
         let platform = PtracePlatform::new().expect("PtracePlatform::new");
         let space = platform.new_address_space().expect("space");
-        let mut vcpu = platform
+        let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(130),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .expect("vcpu");
 
@@ -763,42 +768,36 @@ mod arm64_ptrace_tests {
         let code = map_code(
             &host,
             &platform,
-            &space,
+            space,
             code_addr,
             &[INSN_LDR_X1_X0, INSN_STR_X1_X0, INSN_SVC0],
         );
 
-        // Map the registered read-only source via BackingId(source_id) as RW (MAP_PRIVATE):
+        // Map the registered read-only source via RegionId(source_id) as RW (MAP_PRIVATE):
         // guest reads initial file bytes and writes privately without modifying the file!
         platform
             .map(
-                &space,
+                space,
                 GuestRange::new(ro_addr, 4096),
                 MapSource::Extents(ExtentRun {
-                    backing: BackingId(source_id),
+                    region: RegionId(source_id),
                     offset: 0,
                     len: 4096,
                 }),
                 Prot::READ.union(Prot::WRITE),
             )
-            .expect("map readonly source via BackingId");
+            .expect("map readonly source via RegionId");
 
         let mut regs = Regs::default();
-        regs.general.pt.pc = code_addr;
-        regs.general.pt.x[0] = ro_addr;
-        assert_eq!(
-            platform.run(&mut vcpu, &space, &mut regs),
-            Ok(Exit::Syscall)
-        );
-        assert_eq!(regs.general.pt.x[1], 0x1122_3344_5566_7788);
+        regs.pt.pc = code_addr;
+        regs.pt.x[0] = ro_addr;
+        assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.pt.x[1], 0x1122_3344_5566_7788);
 
         // Overwrite privately with a new value, then verify on-disk file is untouched.
-        regs.general.pt.pc = code_addr + 4; // `str x1, [x0]; svc #0`
-        regs.general.pt.x[1] = 0x9999_8888_7777_6666;
-        assert_eq!(
-            platform.run(&mut vcpu, &space, &mut regs),
-            Ok(Exit::Syscall)
-        );
+        regs.pt.pc = code_addr + 4; // `str x1, [x0]; svc #0`
+        regs.pt.x[1] = 0x9999_8888_7777_6666;
+        assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
 
         let on_disk = fs::read(&file_path).expect("re-read ro file");
         assert_eq!(
@@ -807,6 +806,8 @@ mod arm64_ptrace_tests {
             "registered readonly source file must NEVER be modified by guest writes"
         );
 
+        platform.destroy_vcpu(vcpu).unwrap();
+        platform.destroy_address_space(space).unwrap();
         host.release_region(code.id).unwrap();
         host.unregister_source(source_id).unwrap();
     }
@@ -815,7 +816,7 @@ mod arm64_ptrace_tests {
     fn arm64_ptrace_stub_address_space_is_strictly_rule_h2_clean() {
         let platform = PtracePlatform::new().expect("PtracePlatform::new");
         let space = platform.new_address_space().expect("space");
-        let stub_pid = space.stub_pid();
+        let stub_pid = platform.stub_pid(space).expect("stub_pid");
 
         let maps = fs::read_to_string(format!("/proc/{stub_pid}/maps"))
             .expect("read /proc/<stub_pid>/maps");
@@ -841,6 +842,8 @@ mod arm64_ptrace_tests {
             count, 1,
             "stub should have exactly 1 mapping (the RX stub code page), got:\n{maps}"
         );
+
+        platform.destroy_address_space(space).unwrap();
     }
 
     #[test]
@@ -849,10 +852,10 @@ mod arm64_ptrace_tests {
         let host = LinuxHost::new();
         let platform = PtracePlatform::new().expect("PtracePlatform::new");
         let space = platform.new_address_space().expect("space");
-        let mut vcpu = platform
+        let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(900),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .expect("vcpu");
 
@@ -863,32 +866,29 @@ mod arm64_ptrace_tests {
         let code = map_code(
             &host,
             &platform,
-            &space,
+            space,
             code_addr,
             &[INSN_SVC0, INSN_B_BACK1, INSN_B_SELF],
         );
 
         let mut regs = Regs::default();
-        regs.general.pt.pc = code_addr;
-        regs.general.pt.x[8] = 172;
-        regs.general.pt.x[7] = 0x7777;
+        regs.pt.pc = code_addr;
+        regs.pt.x[8] = 172;
+        regs.pt.x[7] = 0x7777;
 
         // Warm up runner thread & stub caches.
         for _ in 0..50 {
-            regs.general.pt.pc = code_addr;
-            assert_eq!(
-                platform.run(&mut vcpu, &space, &mut regs),
-                Ok(Exit::Syscall)
-            );
+            regs.pt.pc = code_addr;
+            assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
         }
 
         // 1. Syscall round-trip WITH x7 workaround + unconditional NT_ARM_SYSTEM_CALL=-1 (production).
         let syscall_iters = 2_000usize;
         let mut samples_with = Vec::with_capacity(syscall_iters);
         for _ in 0..syscall_iters {
-            regs.general.pt.pc = code_addr;
+            regs.pt.pc = code_addr;
             let t0 = Instant::now();
-            let exit = platform.run(&mut vcpu, &space, &mut regs).expect("run");
+            let exit = platform.run(vcpu, space, &mut regs).expect("run");
             samples_with.push(t0.elapsed().as_nanos() as u64);
             debug_assert_eq!(exit, Exit::Syscall);
         }
@@ -896,10 +896,10 @@ mod arm64_ptrace_tests {
         // 2. Syscall round-trip WITH x7 workaround + conditional NT_ARM_SYSTEM_CALL=-1 (pre-read NT_PRSTATUS).
         let mut samples_cond = Vec::with_capacity(syscall_iters);
         for _ in 0..syscall_iters {
-            regs.general.pt.pc = code_addr;
+            regs.pt.pc = code_addr;
             let t0 = Instant::now();
             let exit = platform
-                .run_with_conditional_syscallno_clear_for_bench(&mut vcpu, &space, &mut regs)
+                .run_with_conditional_syscallno_clear_for_bench(vcpu, space, &mut regs)
                 .expect("run conditional");
             samples_cond.push(t0.elapsed().as_nanos() as u64);
             debug_assert_eq!(exit, Exit::Syscall);
@@ -908,19 +908,19 @@ mod arm64_ptrace_tests {
         // 3. Syscall round-trip WITHOUT x7 workaround (raw PTRACE_SYSEMU baseline).
         let mut samples_without = Vec::with_capacity(syscall_iters);
         for _ in 0..syscall_iters {
-            regs.general.pt.pc = code_addr;
+            regs.pt.pc = code_addr;
             let t0 = Instant::now();
             let exit = platform
-                .run_without_x7_workaround_for_bench(&mut vcpu, &space, &mut regs)
+                .run_without_x7_workaround_for_bench(vcpu, space, &mut regs)
                 .expect("run without x7");
             samples_without.push(t0.elapsed().as_nanos() as u64);
             debug_assert_eq!(exit, Exit::Syscall);
         }
 
         // 3. Platform::map, protect, unmap latencies.
-        let data = host.alloc_region(4096).expect("alloc data");
+        let data = host.alloc_backing(4096).expect("alloc data");
         let extent = MapSource::Extents(ExtentRun {
-            backing: BackingId(data.id.0),
+            region: data.id,
             offset: 0,
             len: 4096,
         });
@@ -932,7 +932,7 @@ mod arm64_ptrace_tests {
             let t0 = Instant::now();
             platform
                 .map(
-                    &space,
+                    space,
                     GuestRange::new(data_addr, 4096),
                     extent,
                     Prot::READ.union(Prot::WRITE),
@@ -942,13 +942,13 @@ mod arm64_ptrace_tests {
 
             let t1 = Instant::now();
             platform
-                .protect(&space, GuestRange::new(data_addr, 4096), Prot::READ)
+                .protect(space, GuestRange::new(data_addr, 4096), Prot::READ)
                 .expect("protect");
             prot_ns.push(t1.elapsed().as_nanos() as u64);
 
             let t2 = Instant::now();
             platform
-                .unmap(&space, GuestRange::new(data_addr, 4096))
+                .unmap(space, GuestRange::new(data_addr, 4096))
                 .expect("unmap");
             unmap_ns.push(t2.elapsed().as_nanos() as u64);
         }
@@ -958,12 +958,12 @@ mod arm64_ptrace_tests {
         let mut kick_ns = Vec::with_capacity(kick_iters);
         for _ in 0..kick_iters {
             let mut spin_regs = Regs::default();
-            spin_regs.general.pt.pc = code_addr + 8; // `b .`
+            spin_regs.pt.pc = code_addr + 8; // `b .`
             let elapsed = thread::scope(|s| {
-                let h = s.spawn(|| platform.run(&mut vcpu, &space, &mut spin_regs));
+                let h = s.spawn(|| platform.run(vcpu, space, &mut spin_regs));
                 thread::sleep(Duration::from_millis(1));
                 let t0 = Instant::now();
-                platform.kick(VcpuId(900)).expect("kick");
+                platform.kick(vcpu).expect("kick");
                 let exit = h.join().expect("join").expect("run");
                 let dt = t0.elapsed().as_nanos() as u64;
                 assert_eq!(exit, Exit::Kicked);
@@ -1053,6 +1053,8 @@ mod arm64_ptrace_tests {
             "LinuxHost::dirty_pages (16 MiB / {num_pages} pages, {last_dirty} dirty, n={dirty_iters}): avg={pm_per_scan_us:.2} us/scan ({pm_mib_per_s:.1} MiB/s)"
         );
 
+        platform.destroy_vcpu(vcpu).unwrap();
+        platform.destroy_address_space(space).unwrap();
         host.release_region(priv_reg.id).unwrap();
         host.unregister_source(src_id).unwrap();
         host.release_region(data.id).unwrap();

@@ -4,7 +4,7 @@
 //! # Architecture
 //!
 //! - **Rule H1 (host boundary):** All backing memory is allocated and released
-//!   exclusively via [`rvisor_kernel_core::host()`] (`alloc_region`,
+//!   exclusively via [`rvisor_kernel_core::host()`] (`alloc_backing`,
 //!   `map_readonly_private`, `release_region`). Resident slices convert directly
 //!   into plain [`rvisor_kernel_core::ExtentRun`] descriptors for `Platform::map`.
 //! - **Range-based reference counting:** [`RangeRefCounts`] tracks references at

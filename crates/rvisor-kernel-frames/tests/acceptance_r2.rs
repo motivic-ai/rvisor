@@ -6,7 +6,7 @@ mod common;
 
 use std::sync::atomic::Ordering;
 
-use rvisor_kernel_core::{BackingId, DirtyFrames, ExtentRun, RegionId};
+use rvisor_kernel_core::{DirtyFrames, DirtyRange, ExtentRun, RegionId};
 use rvisor_kernel_frames::{
     DirtyPage, ExtentPool, FrameError, GuestAccessError, PAGE_SIZE, PageRange,
 };
@@ -33,14 +33,14 @@ fn r2_extent_allocation_via_host_and_extent_run_conversion() {
     // Produce plain rvisor_kernel_core::ExtentRun descriptors for Platform::map
     // (both whole extent and interior subrange).
     let full_run: ExtentRun = pool.extent_run(slice).expect("extent_run on full slice");
-    let region_id = RegionId(full_run.backing.0);
+    let region_id = full_run.region;
     assert!(host.is_region_live(region_id));
     assert_eq!(full_run.offset, 0);
     assert_eq!(full_run.len, (4 * PAGE_SIZE) as u64);
 
     let sub = slice.subrange(1, 2).expect("subrange(1, 2)");
     let sub_run: ExtentRun = pool.extent_run(sub).expect("extent_run on subrange");
-    assert_eq!(sub_run.backing, full_run.backing);
+    assert_eq!(sub_run.region, full_run.region);
     assert_eq!(sub_run.offset, PAGE_SIZE as u64);
     assert_eq!(sub_run.len, (2 * PAGE_SIZE) as u64);
 
@@ -80,7 +80,7 @@ fn r2_extent_allocation_via_host_and_extent_run_conversion() {
     assert!(host.map_ro_calls() > map_ro_before);
 
     let ro_run = pool.extent_run(ro_slice).expect("extent_run on ro slice");
-    let ro_region_id = RegionId(ro_run.backing.0);
+    let ro_region_id = ro_run.region;
     assert!(host.is_region_live(ro_region_id));
     assert_eq!(ro_run.offset, 0);
     assert_eq!(ro_run.len, (2 * PAGE_SIZE) as u64);
@@ -115,7 +115,7 @@ fn r2_range_refcount_frees_unmapped_subrange() {
     // Allocate a 16-page extent and stamp every page with unique deterministic bytes.
     let holder1 = pool.alloc_extent(16).expect("alloc 16 pages");
     let base_run = pool.extent_run(holder1).unwrap();
-    let region_id = RegionId(base_run.backing.0);
+    let region_id = base_run.region;
 
     let make_page_pattern = |p: u32| -> Vec<u8> {
         (0..PAGE_SIZE)
@@ -183,7 +183,7 @@ fn r2_range_refcount_frees_unmapped_subrange() {
 
     // Surviving page 7 retains its exact bytes and valid ExtentRun.
     let survivor_run = pool.extent_run(survivor).unwrap();
-    assert_eq!(survivor_run.backing, base_run.backing);
+    assert_eq!(survivor_run.region, base_run.region);
     assert_eq!(survivor_run.offset, (7 * PAGE_SIZE) as u64);
     assert_eq!(survivor_run.len, PAGE_SIZE as u64);
 
@@ -222,7 +222,7 @@ fn r2_range_refcount_frees_unmapped_subrange() {
     // Also exercise the 16 MiB (4096-page) shared -> unmap 4095 pages case.
     let big1 = pool.alloc_extent(4096).expect("alloc 16 MiB");
     let big_run = pool.extent_run(big1).unwrap();
-    let big_rid = RegionId(big_run.backing.0);
+    let big_rid = big_run.region;
     let sentinel = 0x1122_3344_5566_7788u64;
     pool.write_u64(big1.extent, 2048 * (PAGE_SIZE as u64) + 64, sentinel)
         .unwrap();
@@ -348,23 +348,32 @@ fn r2_extent_copy_and_software_dirty_set() {
     let dst_p5 = pool.dirty_page_for(dst.extent, 5).unwrap();
 
     // Merge with a simulated Platform::take_dirty() log reporting an extra platform-dirtied page.
-    let platform_dirty = DirtyFrames { frames: vec![1, 5] };
-    let mut pass2 = pool.drain_dirty_with_platform(Some(&platform_dirty), |frame| match frame {
-        1 => Some(dst_p1), // overlaps software dirty -> must deduplicate cleanly
-        5 => Some(dst_p5), // platform-only dirty page
-        _ => None,
-    });
+    let platform_dirty = DirtyFrames {
+        ranges: vec![
+            DirtyRange {
+                region: dst_p1.region,
+                page_offset: dst_p1.page as u64, // overlaps software dirty -> must deduplicate cleanly
+                page_count: 1,
+            },
+            DirtyRange {
+                region: dst_p5.region,
+                page_offset: dst_p5.page as u64, // platform-only dirty page
+                page_count: 1,
+            },
+        ],
+    };
+    let mut pass2 = pool.drain_dirty_with_platform(Some(&platform_dirty));
 
     // Also test merging a Host::dirty_pages bitmap format.
-    let host_bitmap = [1u64 << 0]; // marks BackingId(999), page 10
-    pass2.merge_host_bitmap(BackingId(999), 10, 64, &host_bitmap);
+    let host_bitmap = [1u64 << 0]; // marks RegionId(999), page 10
+    pass2.merge_host_bitmap(RegionId(999), 10, 64, &host_bitmap);
 
     assert_eq!(pass2.len(), 5);
     assert!(pass2.contains(dst_p1));
     assert!(pass2.contains(dst_p2));
     assert!(pass2.contains(dst_p3));
     assert!(pass2.contains(dst_p5));
-    assert!(pass2.contains(DirtyPage::new(BackingId(999), 10)));
+    assert!(pass2.contains(DirtyPage::new(RegionId(999), 10)));
     assert!(!pass2.contains(dst_p0));
     assert!(!pass2.contains(dst_p4));
     assert!(!pass2.contains(src_p0));
