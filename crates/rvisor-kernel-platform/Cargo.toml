@@ -36,6 +36,10 @@ name = "k2_ring0"
 harness = false
 
 [[bench]]
+name = "systrap_smp"
+harness = false
+
+[[bench]]
 name = "k3_patch_and_k4"
 harness = false
 
@@ -45,4 +49,8 @@ harness = false
 
 [[bench]]
 name = "trap_split"
+harness = false
+
+[[bench]]
+name = "cpu_features"
 harness = false
