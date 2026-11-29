@@ -1275,7 +1275,31 @@ impl Vfs {
         } else {
             self.lookup_path(thread, fs_ctx, path, follow_flags)?
         };
+        self.open_target_pinned(thread, fs_ctx, target, flags)
+    }
 
+    /// Open the file at an already resolved `target`, whose pins move into the new
+    /// [`FileDescription`] (`execveat` of an `O_PATH` descriptor). Like
+    /// [`Self::open_file_description`], a blocking FIFO open does not wait.
+    pub fn open_pinned_path(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        target: PinnedPath,
+        flags: OpenFlags,
+    ) -> Result<PinnedFile, Errno> {
+        let (target, spec, ino, _) = self.open_target_pinned(thread, fs_ctx, target, flags)?;
+        self.alloc_opened(thread, target, spec, ino)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn open_target_pinned(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        target: PinnedPath,
+        flags: OpenFlags,
+    ) -> Result<(PinnedPath, FileDescSpec, u64, Option<u64>), Errno> {
         let fs = match self.mounts.get_fs_for_thread(thread, target.mount) {
             Some(f) => f,
             None => {

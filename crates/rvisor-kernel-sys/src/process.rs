@@ -11,10 +11,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::fcntl::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
-use rvisor_kernel_fs::{FdTable, OpenFlags, PtySignalEvent, PtySignalSink, Vfs};
+use rvisor_kernel_fs::abi::{FD_CLOEXEC, is_reg, is_symlink};
+use rvisor_kernel_fs::{
+    FdTable, LookupFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath, PtySignalEvent,
+    PtySignalSink, Vfs,
+};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
@@ -24,6 +29,8 @@ use rvisor_kernel_task::{
 
 use crate::elf::{ElfImage, ElfLoadSpec, InterpResolver, load_elf64};
 use crate::runloop::{RunLoopServices, sync_fp_from_platform};
+use crate::script::{self, BINPRM_BUF_SIZE, Shebang};
+use crate::sys::_fs::with_at;
 use crate::{
     GuestMm, NoopHooks, RunLoopError, RunLoopStats, SyscallCtx, SyscallOutcome, TaskExit,
     run_task_loop_with_services,
@@ -893,9 +900,13 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
 
 /// Upper bound on the bytes of `argv` + `envp` strings (Linux `ARG_MAX` default).
 const ARG_MAX: usize = 2 * 1024 * 1024;
+/// Longest single `argv` / `envp` string with its NUL (Linux `MAX_ARG_STRLEN`).
+const MAX_ARG_STRLEN: usize = 32 * 4096;
 /// Upper bound on an executable image read into memory.
 const MAX_EXEC_IMAGE: usize = 256 * 1024 * 1024;
 const PATH_MAX: usize = 4096;
+/// `#!` scripts one `execve` may chain through (Linux `exec_binprm` allows five rewrites).
+const MAX_SCRIPT_DEPTH: usize = 5;
 
 fn read_string_array(
     ctx: &SyscallCtx<'_>,
@@ -913,7 +924,12 @@ fn read_string_array(
         if p == 0 {
             break;
         }
-        let s = ctx.read_c_string(p, ARG_MAX)?;
+        let s = ctx
+            .read_c_string(p, MAX_ARG_STRLEN - 1)
+            .map_err(|e| match e {
+                Errno::ENAMETOOLONG => Errno::E2BIG,
+                e => e,
+            })?;
         *total = total.saturating_add(s.len() + 1 + 8);
         if *total > ARG_MAX {
             return Err(Errno::E2BIG);
@@ -923,10 +939,12 @@ fn read_string_array(
     Ok(out)
 }
 
-/// An executable (or interpreter) opened for loading: mapped from its
-/// `FileContent` when the filesystem has one, else read whole through the VFS.
+/// An executable (or interpreter) opened for loading: a `#!` script keeps only
+/// its first line; an ELF image is mapped from its `FileContent` when the
+/// filesystem has one, else read whole through the VFS.
 struct ExecFile {
     scratch: Arc<FdTable>,
+    head: [u8; BINPRM_BUF_SIZE],
     content: Option<Handle<FileContent>>,
     bytes: Vec<u8>,
 }
@@ -937,27 +955,121 @@ impl ExecFile {
         thread: &RegisteredThread,
         fs_ctx: Handle<FsContext>,
         path: &[u8],
+        nofollow: bool,
     ) -> Result<Self, Errno> {
+        let flags = if nofollow {
+            LookupFlags::EMPTY
+        } else {
+            LookupFlags::FOLLOW_LAST_SYMLINK
+        };
+        let target = vfs.lookup_path(thread, fs_ctx, path, flags)?;
+        Self::from_path(vfs, thread, fs_ctx, target)
+    }
+
+    /// Linux `may_open` + `do_open_execat`: only a regular file with an execute
+    /// bit (the guest is root) is opened, so a FIFO or device is never opened.
+    fn from_path(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        target: PinnedPath,
+    ) -> Result<Self, Errno> {
+        let mode = vfs
+            .mounts()
+            .get_fs_for_thread(thread, target.mount)
+            .ok_or(Errno::ENOENT)
+            .and_then(|fs| fs.stat_inode(target.inode))
+            .map(|st| st.mode);
+        let refused = match mode {
+            Err(e) => Some(e),
+            Ok(m) if is_symlink(m) => Some(Errno::ELOOP),
+            Ok(m) if !is_reg(m) || m & 0o111 == 0 => Some(Errno::EACCES),
+            Ok(_) => None,
+        };
+        if let Some(e) = refused {
+            vfs.unpin_path(thread, target);
+            return Err(e);
+        }
+        let file = vfs.open_pinned_path(thread, fs_ctx, target, OpenFlags::RDONLY)?;
+        Self::from_file(vfs, thread, file)
+    }
+
+    /// Open the file descriptor `fd` refers to afresh (`AT_EMPTY_PATH`), so an
+    /// `O_PATH` or write-only descriptor can be executed.
+    fn reopen(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        fd_table: &FdTable,
+        fd: i32,
+    ) -> Result<Self, Errno> {
+        let fd = u32::try_from(fd).map_err(|_| Errno::EBADF)?;
+        let pinned = fd_table.get_and_pin(thread, vfs.file_table(), fd)?;
+        let meta = {
+            let pin = thread.pin();
+            vfs.file_table().meta_lockfree(&pin, pinned.handle())
+        };
+        // The file pin keeps the dentry alive until `pin_path` takes its own pins.
+        let path = match meta {
+            None => Err(Errno::EBADF),
+            Some(m) if !m.mount.is_valid() => Err(Errno::EACCES),
+            Some(m) => vfs
+                .mounts()
+                .pin_path(
+                    thread,
+                    PathHandle {
+                        mount: m.mount,
+                        dentry: m.dentry,
+                        inode: m.inode,
+                    },
+                )
+                .ok_or(Errno::ENOENT),
+        };
+        vfs.unpin_file(thread, pinned);
+        Self::from_path(vfs, thread, fs_ctx, path?)
+    }
+
+    fn from_file(vfs: &Vfs, thread: &RegisteredThread, file: PinnedFile) -> Result<Self, Errno> {
         let scratch = FdTable::new(4);
-        let fd = vfs.open(thread, fs_ctx, &scratch, path, OpenFlags::RDONLY, 0)?;
-        let mut file = Self {
+        let fd = match scratch.alloc_fd(file.handle(), false) {
+            Ok(fd) => fd,
+            Err(e) => {
+                vfs.unpin_file(thread, file);
+                return Err(e);
+            }
+        };
+        let mut exe = Self {
             scratch,
+            head: [0; BINPRM_BUF_SIZE],
             content: None,
             bytes: Vec::new(),
         };
-        let res = match vfs.file_content_for_fd(thread, &file.scratch, fd) {
-            Ok(Some(fc)) => {
-                file.content = Some(fc);
-                Ok(())
-            }
-            _ => file.read_all(vfs, thread, fd),
-        };
-        match res {
-            Ok(()) => Ok(file),
+        match exe.load(vfs, thread, fd) {
+            Ok(()) => Ok(exe),
             Err(e) => {
-                file.close(vfs, thread);
+                exe.close(vfs, thread);
                 Err(e)
             }
+        }
+    }
+
+    fn load(&mut self, vfs: &Vfs, thread: &RegisteredThread, fd: u32) -> Result<(), Errno> {
+        let mut n = 0;
+        while n < self.head.len() {
+            match vfs.pread(thread, &self.scratch, fd, n as u64, &mut self.head[n..])? {
+                0 => break,
+                read => n += read,
+            }
+        }
+        if self.script().is_some() {
+            return Ok(());
+        }
+        match vfs.file_content_for_fd(thread, &self.scratch, fd) {
+            Ok(Some(fc)) => {
+                self.content = Some(fc);
+                Ok(())
+            }
+            _ => self.read_all(vfs, thread, fd),
         }
     }
 
@@ -970,18 +1082,33 @@ impl ExecFile {
                 fd,
                 self.bytes.len() as u64,
                 &mut chunk,
-            ) {
-                Ok(0) => return Ok(()),
-                Ok(n) => {
+            )? {
+                0 => return Ok(()),
+                n => {
                     self.bytes.extend_from_slice(&chunk[..n]);
                     if self.bytes.len() > MAX_EXEC_IMAGE {
                         return Err(Errno::ENOMEM);
                     }
                 }
-                Err(Errno::EISDIR) => return Err(Errno::EACCES),
-                Err(e) => return Err(e),
             }
         }
+    }
+
+    fn script(&self) -> Option<Result<Shebang<'_>, Errno>> {
+        script::parse(&self.head)
+    }
+
+    /// Name of the opened file's directory entry.
+    fn name(&self, vfs: &Vfs, thread: &RegisteredThread) -> Option<Vec<u8>> {
+        let (_, file) = *self.scratch.list_open_fds().first()?;
+        let meta = {
+            let pin = thread.pin();
+            vfs.file_table().meta_lockfree(&pin, file)?
+        };
+        let path = vfs
+            .mounts()
+            .resolve_dentry_path(thread, meta.mount, meta.dentry)?;
+        Some(path.rsplit('/').next()?.as_bytes().to_vec())
     }
 
     fn image(&self) -> ElfImage<'_> {
@@ -1009,19 +1136,42 @@ impl InterpResolver for VfsInterp<'_> {
         if let Some(old) = self.file.take() {
             old.close(self.vfs, self.thread);
         }
-        let file = ExecFile::open(self.vfs, self.thread, self.fs_ctx, path)?;
+        let file = ExecFile::open(self.vfs, self.thread, self.fs_ctx, path, false)?;
         Ok(self.file.insert(file).image())
     }
 }
 
-/// `execve(path, argv, envp)` for static executables.
+/// What `execveat` was asked to run.
+#[derive(Copy, Clone)]
+pub struct ExecTarget {
+    pub dirfd: i32,
+    pub path_ptr: u64,
+    pub flags: u32,
+}
+
+/// `execve(path, argv, envp)`.
 pub fn do_execve(
     ctx: &mut SyscallCtx<'_>,
     path_ptr: u64,
     argv_ptr: u64,
     envp_ptr: u64,
 ) -> SyscallOutcome {
-    match execve_inner(ctx, path_ptr, argv_ptr, envp_ptr) {
+    let target = ExecTarget {
+        dirfd: AT_FDCWD,
+        path_ptr,
+        flags: 0,
+    };
+    do_execveat(ctx, target, argv_ptr, envp_ptr)
+}
+
+/// `execveat(dirfd, path, argv, envp, flags)`.
+pub fn do_execveat(
+    ctx: &mut SyscallCtx<'_>,
+    target: ExecTarget,
+    argv_ptr: u64,
+    envp_ptr: u64,
+) -> SyscallOutcome {
+    match execve_inner(ctx, target, argv_ptr, envp_ptr) {
         Ok(()) => {
             ctx.fp_restored = true;
             SyscallOutcome::NoWriteReturn
@@ -1030,26 +1180,147 @@ pub fn do_execve(
     }
 }
 
+/// The opened executable and the names Linux keeps in `struct linux_binprm`.
+struct ExecImage {
+    exe: ExecFile,
+    /// `bprm->filename`: `AT_EXECFN`, and what a `#!` interpreter is handed.
+    filename: Vec<u8>,
+    comm: Vec<u8>,
+    /// `filename` names a close-on-exec descriptor, which no interpreter could open.
+    inaccessible: bool,
+}
+
+/// Linux `alloc_bprm` + `do_open_execat`: resolve and open the `execveat` target.
+fn open_exec_target(
+    ctx: &SyscallCtx<'_>,
+    vfs: &Vfs,
+    fs_ctx: Handle<FsContext>,
+    target: ExecTarget,
+) -> Result<ExecImage, Errno> {
+    let ExecTarget {
+        dirfd,
+        path_ptr,
+        flags,
+    } = target;
+    let path = ctx.read_c_string(path_ptr, PATH_MAX)?;
+    if path.is_empty() && flags & AT_EMPTY_PATH == 0 {
+        return Err(Errno::ENOENT);
+    }
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let thread: &RegisteredThread = ctx.thread;
+    let by_fd = dirfd != AT_FDCWD && path.first() != Some(&b'/');
+    let exe = match (by_fd, path.is_empty()) {
+        (true, true) => {
+            let fd_table = ctx.fd_table.ok_or(Errno::EBADF)?;
+            ExecFile::reopen(vfs, thread, fs_ctx, fd_table, dirfd)?
+        }
+        (false, true) => ExecFile::open(vfs, thread, fs_ctx, b".", false)?,
+        _ => with_at(ctx, dirfd, &path, |vfs, at| {
+            let nofollow = flags & AT_SYMLINK_NOFOLLOW != 0;
+            ExecFile::open(vfs, thread, at, &path, nofollow)
+        })?,
+    };
+    if !by_fd {
+        return Ok(ExecImage {
+            exe,
+            comm: path.rsplit(|&b| b == b'/').next().unwrap_or(&path).to_vec(),
+            filename: path,
+            inaccessible: false,
+        });
+    }
+    let mut filename = format!("/dev/fd/{dirfd}").into_bytes();
+    let comm = if path.is_empty() {
+        exe.name(vfs, thread).unwrap_or_default()
+    } else {
+        filename.push(b'/');
+        filename.extend_from_slice(&path);
+        path.rsplit(|&b| b == b'/').next().unwrap_or(&path).to_vec()
+    };
+    let cloexec = ctx
+        .fd_table
+        .and_then(|t| t.get_fd_flags(dirfd as u32).ok())
+        .is_some_and(|f| f & FD_CLOEXEC != 0);
+    Ok(ExecImage {
+        exe,
+        filename,
+        comm,
+        inaccessible: cloexec,
+    })
+}
+
+/// Linux `binfmt_script`: while `exe` is a `#!` script, open its interpreter in
+/// its place and rewrite `argv` to `interp [arg] script argv[1..]`.
+fn resolve_scripts(
+    vfs: &Vfs,
+    thread: &RegisteredThread,
+    fs_ctx: Handle<FsContext>,
+    image: ExecImage,
+    argv: &mut Vec<Vec<u8>>,
+) -> Result<ExecFile, Errno> {
+    let ExecImage {
+        mut exe,
+        filename: mut script,
+        inaccessible,
+        ..
+    } = image;
+    for depth in 0.. {
+        let line = match exe.script() {
+            None => break,
+            Some(Ok(_)) if inaccessible => Err(Errno::ENOENT),
+            Some(line) => line.map(|l| (l.interp.to_vec(), l.arg.map(<[u8]>::to_vec))),
+        };
+        let next = line.and_then(|(interp, arg)| {
+            // Linux opens an empty name as the working directory, which is EACCES.
+            let path = if interp.is_empty() { b"." } else { &interp[..] };
+            let file = ExecFile::open(vfs, thread, fs_ctx, path, false)?;
+            Ok((interp, arg, file))
+        });
+        exe.close(vfs, thread);
+        let (interp, arg, file) = next?;
+        if depth == MAX_SCRIPT_DEPTH {
+            file.close(vfs, thread);
+            return Err(Errno::ELOOP);
+        }
+        *argv = [interp.clone()]
+            .into_iter()
+            .chain(arg)
+            .chain([std::mem::replace(&mut script, interp)])
+            .chain(argv.drain(..).skip(1))
+            .collect();
+        exe = file;
+    }
+    Ok(exe)
+}
+
 fn execve_inner(
     ctx: &mut SyscallCtx<'_>,
-    path_ptr: u64,
+    target: ExecTarget,
     argv_ptr: u64,
     envp_ptr: u64,
 ) -> Result<(), Errno> {
     let kernel = ctx.kernel.ok_or(Errno::ENOSYS)?;
-    let path = ctx.read_c_string(path_ptr, PATH_MAX)?;
-    if path.is_empty() {
-        return Err(Errno::ENOENT);
-    }
-    let mut total = 0usize;
-    let argv = read_string_array(ctx, argv_ptr, &mut total)?;
-    let envp = read_string_array(ctx, envp_ptr, &mut total)?;
-
     let (vfs, fs_ctx) = match (kernel.vfs.as_ref(), ctx.fs_ctx) {
         (Some(v), Some(f)) => (v, f),
         _ => return Err(Errno::ENOENT),
     };
-    let exe = ExecFile::open(vfs, ctx.thread, fs_ctx, &path)?;
+    let image = open_exec_target(ctx, vfs, fs_ctx, target)?;
+    let mut total = 0usize;
+    let strings = read_string_array(ctx, argv_ptr, &mut total)
+        .and_then(|argv| Ok((argv, read_string_array(ctx, envp_ptr, &mut total)?)));
+    let (mut argv, envp) = match strings {
+        Ok(s) => s,
+        Err(e) => {
+            image.exe.close(vfs, ctx.thread);
+            return Err(e);
+        }
+    };
+    if argv.is_empty() {
+        argv.push(Vec::new());
+    }
+    let (path, comm) = (image.filename.clone(), image.comm.clone());
+    let exe = resolve_scripts(vfs, ctx.thread, fs_ctx, image, &mut argv)?;
     let Some(elf_mm) = ctx.mm.elf_mm() else {
         exe.close(vfs, ctx.thread);
         return Err(Errno::ENOSYS);
@@ -1132,7 +1403,7 @@ fn execve_inner(
     if let Some(ft) = ctx.fd_table {
         vfs.close_on_exec(ctx.thread, ft);
     }
-    tasks.set_comm_from_exec_path(me, &path);
+    tasks.set_comm(me, &comm);
     tasks.restart_record_mut(ctx.owner).clear();
     loaded.install_into_task(tasks, ctx.owner);
     Ok(())
