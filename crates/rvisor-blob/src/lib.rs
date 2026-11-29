@@ -13,6 +13,7 @@ pub mod hash;
 pub mod key;
 pub mod split;
 pub mod store;
+pub mod tiered;
 
 pub use rvisor_protocol::{BlobClass, BlobId, BlobTag, Digest, HashAlgorithm};
 
@@ -32,6 +33,7 @@ pub use hash::{
 pub use key::{format_key, hex_decode_32, hex_encode, parse_key};
 pub use split::{BlobSlice, ExtentPacker, split_fixed};
 pub use store::{BlobMeta, BlobStore, LocalDirStore};
+pub use tiered::{MemoryStore, Tier, TieredStore};
 
 /// Default verification leaf size (64 KiB).
 pub const DEFAULT_LEAF_SIZE: u32 = 64 * 1024;
