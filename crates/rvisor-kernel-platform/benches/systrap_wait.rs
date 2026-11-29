@@ -43,7 +43,6 @@ fn main() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod bench {
-    use core::arch::asm;
     use std::fs;
     use std::io::Read;
     use std::path::{Path, PathBuf};
@@ -52,13 +51,87 @@ mod bench {
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
-    use rvisor_kernel_arch::Arch;
-    use rvisor_kernel_arch::x86_64::{UserRegs, X86_64};
+    use rvisor_kernel_arch::Arch as _;
     use rvisor_kernel_core::{
         Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, RegionId, SpaceId,
         VcpuConfig, VcpuId,
     };
     use rvisor_kernel_platform::{LinuxHost, SeccompTrapConfig, SeccompTrapPlatform};
+
+    use arch::{A, Regs, syscall3};
+
+    /// Everything architecture-specific: host syscalls, guest code and registers, and the
+    /// patched-exit counters. Another architecture adds its own `arch` module and enables
+    /// `main` for itself; the rest of the harness stays as it is.
+    #[cfg(target_arch = "x86_64")]
+    mod arch {
+        use core::arch::asm;
+
+        use rvisor_kernel_core::SpaceId;
+        use rvisor_kernel_platform::SeccompTrapPlatform;
+
+        pub use rvisor_kernel_arch::x86_64::{UserRegs as Regs, X86_64 as A};
+
+        pub const SYS_GETRUSAGE: usize = 98;
+        pub const SYS_SCHED_SETAFFINITY: usize = 203;
+        pub const SYS_SCHED_GETAFFINITY: usize = 204;
+        pub const SYS_CLOCK_GETTIME: usize = 228;
+
+        pub fn syscall3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
+            let ret: isize;
+            // SAFETY: Callers pass pointers to live local buffers of the size the syscall expects.
+            unsafe {
+                asm!(
+                    "syscall",
+                    inlateout("rax") nr as isize => ret,
+                    in("rdi") a0,
+                    in("rsi") a1,
+                    in("rdx") a2,
+                    out("rcx") _,
+                    out("r11") _,
+                    options(nostack)
+                );
+            }
+            ret
+        }
+
+        /// `.s: mov ecx, compute; .c: dec rcx; jnz .c; mov ebx, burst; .b: mov eax, 39;
+        /// syscall; dec rbx; jnz .b; jmp .s`
+        pub fn syscall_loop(compute: u32, burst: u32) -> Vec<u8> {
+            let mut code = vec![0xb9];
+            code.extend_from_slice(&compute.to_le_bytes());
+            code.extend_from_slice(&[0x48, 0xff, 0xc9, 0x75, 0xfb, 0xbb]);
+            code.extend_from_slice(&burst.to_le_bytes());
+            code.extend_from_slice(&[0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05]);
+            code.extend_from_slice(&[0x48, 0xff, 0xcb, 0x75, 0xf4, 0xeb, 0xe3]);
+            code
+        }
+
+        /// With `rdi` = `rdx` = start and `rsi` = end (see [`fault_regs`]):
+        /// `.l: mov byte [rdi], 1; add rdi, 4096; cmp rdi, rsi; jb .l; mov rdi, rdx;
+        /// mov eax, 39; syscall; jmp .l`
+        pub fn fault_loop() -> Vec<u8> {
+            vec![
+                0xc6, 0x07, 0x01, 0x48, 0x81, 0xc7, 0x00, 0x10, 0x00, 0x00, 0x48, 0x39, 0xf7, 0x72,
+                0xf1, 0x48, 0x89, 0xd7, 0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xeb, 0xe5,
+            ]
+        }
+
+        pub fn fault_regs(regs: &mut Regs, start: u64, end: u64) {
+            regs.rdi = start;
+            regs.rsi = end;
+            regs.rdx = start;
+        }
+
+        /// Syscall exits through a patched site, and all syscall exits, of `space`.
+        pub fn patched_exits(plat: &SeccompTrapPlatform, space: SpaceId) -> (u64, u64) {
+            let ut = plat.debug_usertrap_stats(space).unwrap_or_default();
+            (
+                ut.patched_exits,
+                ut.patched_exits + ut.sigsys_exits + ut.ud_exits,
+            )
+        }
+    }
 
     const PAGE: u64 = 4096;
     const CODE_VA: u64 = 0x40_0000;
@@ -110,36 +183,14 @@ mod bench {
     // Raw host facilities (the crate has no libc)
     // -----------------------------------------------------------------------
 
-    const SYS_GETRUSAGE: usize = 98;
-    const SYS_SCHED_SETAFFINITY: usize = 203;
-    const SYS_SCHED_GETAFFINITY: usize = 204;
-    const SYS_CLOCK_GETTIME: usize = 228;
     const CLOCK_THREAD_CPUTIME_ID: usize = 3;
     const RUSAGE_CHILDREN: usize = -1isize as usize;
     const CPU_MASK_WORDS: usize = 16;
 
-    fn syscall3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
-        let ret: isize;
-        // SAFETY: Callers pass pointers to live local buffers of the size the syscall expects.
-        unsafe {
-            asm!(
-                "syscall",
-                inlateout("rax") nr as isize => ret,
-                in("rdi") a0,
-                in("rsi") a1,
-                in("rdx") a2,
-                out("rcx") _,
-                out("r11") _,
-                options(nostack)
-            );
-        }
-        ret
-    }
-
     fn allowed_cpus() -> Vec<usize> {
         let mut mask = [0u64; CPU_MASK_WORDS];
         let ret = syscall3(
-            SYS_SCHED_GETAFFINITY,
+            arch::SYS_SCHED_GETAFFINITY,
             0,
             core::mem::size_of_val(&mask),
             mask.as_mut_ptr() as usize,
@@ -161,7 +212,7 @@ mod bench {
             mask[c / 64] |= 1 << (c % 64);
         }
         let ret = syscall3(
-            SYS_SCHED_SETAFFINITY,
+            arch::SYS_SCHED_SETAFFINITY,
             tid as usize,
             core::mem::size_of_val(&mask),
             mask.as_ptr() as usize,
@@ -172,7 +223,7 @@ mod bench {
     fn thread_cpu_ns() -> u64 {
         let mut ts = [0i64; 2];
         let ret = syscall3(
-            SYS_CLOCK_GETTIME,
+            arch::SYS_CLOCK_GETTIME,
             CLOCK_THREAD_CPUTIME_ID,
             ts.as_mut_ptr() as usize,
             0,
@@ -184,7 +235,12 @@ mod bench {
     /// User plus system CPU time of every child this process has waited for.
     fn children_cpu_ns() -> u64 {
         let mut ru = [0i64; 18];
-        let ret = syscall3(SYS_GETRUSAGE, RUSAGE_CHILDREN, ru.as_mut_ptr() as usize, 0);
+        let ret = syscall3(
+            arch::SYS_GETRUSAGE,
+            RUSAGE_CHILDREN,
+            ru.as_mut_ptr() as usize,
+            0,
+        );
         assert_eq!(ret, 0, "getrusage");
         ((ru[0] + ru[2]) * 1_000_000_000 + (ru[1] + ru[3]) * 1_000) as u64
     }
@@ -233,30 +289,16 @@ mod bench {
             }
         }
 
-        /// `.s: mov ecx, C; .c: dec rcx; jnz .c; mov ebx, B; .b: mov eax, 39; syscall;
-        /// dec rbx; jnz .b; jmp .s`, or for `Fault` (the warden unmaps the window at the
-        /// `getpid`) `.l: mov byte [rdi], 1; add rdi, 4096; cmp rdi, rsi; jb .l;
-        /// mov rdi, rdx; mov eax, 39; syscall; jmp .l`
+        /// Guest code: `compute` loop iterations, then `burst` `getpid`s, forever; or for
+        /// `Fault` a store to each page of the window, then a `getpid` at which the warden
+        /// unmaps it.
         fn code(self) -> Vec<u8> {
-            let (compute, burst) = match self {
-                Workload::Tight | Workload::WardenBlock | Workload::Mm => (1, 1),
-                Workload::Compute => (COMPUTE_ITERS, 1),
-                Workload::Burst => (BURST_COMPUTE_ITERS, BURST_LEN),
-                Workload::Fault => {
-                    return vec![
-                        0xc6, 0x07, 0x01, 0x48, 0x81, 0xc7, 0x00, 0x10, 0x00, 0x00, 0x48, 0x39,
-                        0xf7, 0x72, 0xf1, 0x48, 0x89, 0xd7, 0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f,
-                        0x05, 0xeb, 0xe5,
-                    ];
-                }
-            };
-            let mut code = vec![0xb9];
-            code.extend_from_slice(&compute.to_le_bytes());
-            code.extend_from_slice(&[0x48, 0xff, 0xc9, 0x75, 0xfb, 0xbb]);
-            code.extend_from_slice(&burst.to_le_bytes());
-            code.extend_from_slice(&[0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05]);
-            code.extend_from_slice(&[0x48, 0xff, 0xcb, 0x75, 0xf4, 0xeb, 0xe3]);
-            code
+            match self {
+                Workload::Tight | Workload::WardenBlock | Workload::Mm => arch::syscall_loop(1, 1),
+                Workload::Compute => arch::syscall_loop(COMPUTE_ITERS, 1),
+                Workload::Burst => arch::syscall_loop(BURST_COMPUTE_ITERS, BURST_LEN),
+                Workload::Fault => arch::fault_loop(),
+            }
         }
     }
 
@@ -342,7 +384,7 @@ mod bench {
         plat: &SeccompTrapPlatform,
         space: SpaceId,
         vcpu: VcpuId,
-        regs: &mut UserRegs,
+        regs: &mut Regs,
         workload: Workload,
         data: RegionId,
         n: u64,
@@ -370,13 +412,13 @@ mod bench {
                 Ok(Exit::Syscall) => {
                     plat.unmap(space, GuestRange::new(FAULT_VA, FAULT_PAGES * PAGE))
                         .expect("unmap fault window");
-                    regs.rax = 1;
+                    A::set_syscall_ret(regs, 1);
                 }
                 other => panic!("fault loop: {other:?}"),
             },
             _ => {
                 assert_eq!(plat.run(vcpu, space, regs), Ok(Exit::Syscall));
-                regs.rax = 1;
+                A::set_syscall_ret(regs, 1);
             }
         }
     }
@@ -399,10 +441,8 @@ mod bench {
         .expect("map code");
         let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
         let stub = plat.stub_pid(space).expect("stub pid");
-        let mut regs = X86_64::init_user_regs(CODE_VA, STACK_TOP);
-        regs.rdi = FAULT_VA;
-        regs.rsi = FAULT_VA + FAULT_PAGES * PAGE;
-        regs.rdx = FAULT_VA;
+        let mut regs = A::init_user_regs(CODE_VA, STACK_TOP);
+        arch::fault_regs(&mut regs, FAULT_VA, FAULT_VA + FAULT_PAGES * PAGE);
         let block = |n: u64| {
             if workload == Workload::WardenBlock && n.is_multiple_of(u64::from(BURST_LEN)) {
                 std::thread::sleep(WARDEN_BLOCK);
@@ -444,11 +484,7 @@ mod bench {
         }
         let warden_cpu_ns = thread_cpu_ns() - warden0;
         let stub_cpu_ns = process_cpu_ns(stub) - stub0;
-        let ut = plat.debug_usertrap_stats(space).unwrap_or_default();
-        let patched = (
-            ut.patched_exits,
-            ut.patched_exits + ut.sigsys_exits + ut.ud_exits,
-        );
+        let patched = arch::patched_exits(plat, space);
 
         plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
         plat.destroy_address_space(space)
