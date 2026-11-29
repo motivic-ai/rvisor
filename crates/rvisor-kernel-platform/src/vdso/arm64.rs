@@ -17,8 +17,8 @@ use rvisor_kernel_abi::elf::{
 };
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, MOV_X8_RT_SIGRETURN_INSN, SVC_0_INSN};
 use rvisor_kernel_core::{
-    BackingId, ExtentRun, GuestRange, Host, HostError, HostRegion, MapSource, Platform,
-    PlatformError, Prot,
+    ExtentRun, GuestRange, Host, HostError, HostRegion, MapSource, Platform, PlatformError, Prot,
+    SpaceId,
 };
 
 use super::{
@@ -953,11 +953,11 @@ impl InstalledArm64Vdso {
 
     /// Unmap both `vdso` and `vvar` pages from a still-live `space`, consume `updater`,
     /// and release both backing [`HostRegion`]s back to `host`.
-    pub fn uninstall<H: Host, P: Platform>(
+    pub fn uninstall<H: Host + ?Sized, P: Platform + ?Sized>(
         self,
         host: &H,
         platform: &P,
-        space: &P::AddressSpace,
+        space: SpaceId,
     ) -> Result<(), VdsoInstallError> {
         let Self {
             vvar_region,
@@ -1010,13 +1010,13 @@ impl InstalledArm64Vdso {
 /// - `host.release_region(vdso.vvar_region().id)` is NOT called (and the `vvar` region is
 ///   not mutated via another writer) while [`InstalledArm64Vdso`] is alive; tear down via
 ///   [`InstalledArm64Vdso::uninstall`] or [`InstalledArm64Vdso::release`].
-pub unsafe fn install_arm64_vdso<H: Host, P: Platform>(
+pub unsafe fn install_arm64_vdso<H: Host, P: Platform + ?Sized>(
     host: &H,
     platform: &P,
-    space: &P::AddressSpace,
+    space: SpaceId,
 ) -> Result<InstalledArm64Vdso, VdsoInstallError> {
-    let vvar_region = host.alloc_region(VDSO_PAGE_SIZE)?;
-    let vdso_region = match host.alloc_region(VDSO_PAGE_SIZE) {
+    let vvar_region = host.alloc_backing(VDSO_PAGE_SIZE)?;
+    let vdso_region = match host.alloc_backing(VDSO_PAGE_SIZE) {
         Ok(r) => r,
         Err(e) => {
             let _ = host.release_region(vvar_region.id);
@@ -1066,7 +1066,7 @@ pub unsafe fn install_arm64_vdso<H: Host, P: Platform>(
         space,
         GuestRange::new(ARM64_VVAR_PAGE, VDSO_PAGE_SIZE as u64),
         MapSource::Extents(ExtentRun {
-            backing: BackingId(vvar_region.id.0),
+            region: vvar_region.id,
             offset: 0,
             len: VDSO_PAGE_SIZE as u64,
         }),
@@ -1082,7 +1082,7 @@ pub unsafe fn install_arm64_vdso<H: Host, P: Platform>(
         space,
         GuestRange::new(ARM64_VDSO_PAGE, VDSO_PAGE_SIZE as u64),
         MapSource::Extents(ExtentRun {
-            backing: BackingId(vdso_region.id.0),
+            region: vdso_region.id,
             offset: 0,
             len: VDSO_PAGE_SIZE as u64,
         }),

@@ -7,7 +7,9 @@ use core::arch::asm;
 
 // Linux arm64 (`uapi/asm-generic/unistd.h`) syscall numbers.
 pub const SYS_FCNTL: usize = 25;
+pub const SYS_IOCTL: usize = 29;
 pub const SYS_FTRUNCATE: usize = 46;
+pub const SYS_FALLOCATE: usize = 47;
 pub const SYS_OPENAT: usize = 56;
 pub const SYS_CLOSE: usize = 57;
 pub const SYS_READ: usize = 63;
@@ -32,7 +34,9 @@ pub const SYS_MUNMAP: usize = 215;
 pub const SYS_CLONE: usize = 220;
 pub const SYS_MMAP: usize = 222;
 pub const SYS_MPROTECT: usize = 226;
+pub const SYS_MADVISE: usize = 233;
 pub const SYS_WAIT4: usize = 260;
+pub const SYS_GETRANDOM: usize = 278;
 pub const SYS_MEMFD_CREATE: usize = 279;
 
 /// Raw 0-argument Linux syscall on `aarch64`.

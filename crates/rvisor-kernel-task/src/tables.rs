@@ -1396,21 +1396,21 @@ impl TaskTables {
         self.task_fp_state.get_mut(owner)
     }
 
-    /// Assemble combined `rvisor_kernel_arch::arm64::Regs` from separate
+    /// Load architecture `(Regs, FpState)` values from the separate
     /// general-register and FP-state columns.
     #[inline]
-    pub fn load_regs(&self, owner: &PrivateOwner<Task>) -> Regs {
+    pub fn load_regs(&self, owner: &PrivateOwner<Task>) -> (Regs, FpState) {
         combine_regs(
             *self.task_general_regs.get(owner),
             *self.task_fp_state.get(owner),
         )
     }
 
-    /// Store combined `rvisor_kernel_arch::arm64::Regs` into the separate
+    /// Store architecture `(Regs, FpState)` values into the separate
     /// general-register and FP-state columns.
     #[inline]
-    pub fn store_regs(&self, owner: &mut PrivateOwner<Task>, regs: Regs) {
-        let (general, fp) = split_regs(regs);
+    pub fn store_regs(&self, owner: &mut PrivateOwner<Task>, regs: Regs, fp: FpState) {
+        let (general, fp) = split_regs(regs, fp);
         *self.task_general_regs.get_mut(owner) = general;
         *self.task_fp_state.get_mut(owner) = fp;
     }
