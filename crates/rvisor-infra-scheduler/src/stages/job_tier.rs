@@ -10,8 +10,10 @@ pub const STAGE_NAME: &str = "job_tier";
 
 pub fn check(ctx: &StageContext<'_>) -> Result<(), FilterReject> {
     let tier = ctx.request_tier.map_err(|()| FilterReject::InvalidRequestTier)?;
-    if tier == JobTier::OnDemand && ctx.worker.is_reclaimable() {
-        return Err(FilterReject::OnDemandTierExcludesReclaimable);
+    match tier {
+        JobTier::OnDemand if ctx.worker.is_reclaimable() => {
+            Err(FilterReject::OnDemandTierExcludesReclaimable)
+        }
+        JobTier::OnDemand | JobTier::Spot | JobTier::Batch => Ok(()),
     }
-    Ok(())
 }

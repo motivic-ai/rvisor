@@ -799,6 +799,125 @@ test m6_regression_4mib_full_duplex_tcp_burst_zero_udp_drops_and_retransmits ...
 
 ---
 
+## Native arm64 Run of `m6_e2e_bench` (Issue `#373`)
+
+The first arm64 numbers for this crate: one invocation, run by the orchestrator on a rented
+machine and posted on issue `#373`. The x86-64 column repeats the latest `m6_e2e_bench` record
+above (`## Pass 2 Follow-up`, its three runs) so both can be read in one place. It is a
+different host and kernel, and a commit from before `ring::hmac` replaced the pure-Rust tunnel
+MAC, so the two HMAC rows do not even run the same code. It is not a comparison, and a gap
+between the columns decides nothing.
+
+- **Command**: `cargo bench -q -p rvisor-infra-edge --bench m6_e2e_bench` under `timeout 1500`,
+  from a clean clone of `main`, after `sysctl -w net.core.rmem_max=4194304
+  net.core.wmem_max=4194304`. Exit `0`.
+- **Commit**: `3cd2f55`
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: rented native arm64, Neoverse-V1 (Graviton3), 8 vCPUs, 30 GiB, 4 KiB pages, Linux
+  `7.0.0-1018-aws`, Ubuntu 24.04.5. CPU flags include `aes pmull sha1 sha2 sha3 sha512`. Nothing
+  else ran on it. Loopback only.
+- **Repetitions**: one, so there is no spread.
+
+| Case | arm64, this run | x86-64 runs 1 / 2 / 3 above (`61b8e8a`; different host, not a comparison) |
+|---|---:|---:|
+| Same-worker 64 KiB GSO, offloaded csum, Gbps | 16.14 | 36.92 / 39.55 / 38.81 |
+| Same-worker 64 KiB GSO, software csum, Gbps | 14.57 | 35.00 / 35.13 / 34.60 |
+| Cross-worker UDP `RVTN` v2 plain, Gbps | 2.46 | 2.45 / 2.44 / 2.50 |
+| Cross-worker UDP `RVTN` v2 HMAC-SHA256, Gbps | 1.65 (`ring::hmac`) | 0.91 / 0.91 / 0.92 (pure-Rust HMAC) |
+| In-proc 3-crate 64 B RTT p50, us | 6.18 | 2.58 / 2.58 / 2.58 |
+| Live UDP `RVTN` v2 HMAC (`EdgeUdpNode` loopback) 64 B RTT p50, us | 38.12 | 102.47 / 104.01 / 97.92 |
+| Cutover pause, 1 TCP + 1 TLS conn, 16 queued RX, p50 us | 16.60 | 6.39 / 6.26 / 6.41 |
+| Cutover pause, 64 TCP + 64 TLS conns, 64 queued RX, p50 us | 80.74 | 34.89 / 33.85 / 34.30 |
+
+### What It Decides
+
+Each statement compares rows of the same invocation on the arm64 machine.
+
+1. **It chooses nothing between alternatives.** This is a baseline for the end-to-end dataplane
+   on arm64.
+2. **The cutover pause stays in microseconds.** 80.74 us p50 / 144.71 us p99 at 64 TCP + 64 TLS
+   connections (snapshot 16.61, drain 16.25, restore 47.73 us), so Wave 3B's decision 3 holds in
+   substance. Its "under 40 us" figure does not hold on this machine.
+3. **With `ring::hmac` the tunnel MAC costs a third of cross-worker bulk throughput in this
+   bench**: 1.65 Gbps against 2.46 Gbps plain. One run, no spread.
+4. **The live path costs about 32 us more per 64 B round trip than in-process**: 38.12 us p50
+   through `EdgeUdpNode` on loopback against 6.18 us in-process. The live row adds loopback UDP
+   sockets, the `EdgeUdpNode` threads and the RVTN HMAC (the in-process row has no tunnel key), so
+   the gap is not the sockets' alone.
+
+### What Was Not Run
+
+- A second invocation.
+- Any other edge benchmark on arm64: `multihost_tunnel`, `guest_tcp_3col`, `edge_tunnel_rx`,
+  `auth_wake_bench`, the `ServiceRouter` and proxy-tier benchmarks.
+- A real NIC or two machines. Everything here is loopback on one machine.
+- 64 KiB pages (the machine has 4 KiB pages).
+- An x86-64 run beside it. The x86-64 column is from another day and another commit.
+
+### Raw Output
+
+<details>
+<summary>Machine facts printed by the setup step (verbatim from issue 373)</summary>
+
+```text
+net.core.rmem_max = 4194304
+net.core.wmem_max = 4194304
+step=sysctl exit=0
+7.0.0-1018-aws
+4096
+CPU(s):                                  8
+Model name:                              Neoverse-V1
+Flags:                                   fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm paca pacg dcpodp svei8mm svebf16 i8mm bf16 dgh rng
+               total        used        free      shared  buff/cache   available
+Mem:              30           1          26           0           3          29
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+```
+
+</details>
+
+<details>
+<summary><code>m6_e2e_bench</code> on native arm64 at <code>3cd2f55</code> (verbatim from issue 373)</summary>
+
+```text
+=== rvisor-infra-edge m6_e2e_bench ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+=== Wave 3B: Full 3-Crate M6 End-to-End Dataplane Benchmark ===
+
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   16.14 Gbps |   16.63 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   14.57 Gbps |   18.42 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.46 Gbps |   27.24 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    1.65 Gbps |   40.70 ms | gso=  205 segs=  5915 gro=  195
+
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   6.18 us | p99=  10.21 us | mean=   6.46 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50=  38.12 us | p99=  47.20 us | mean=  38.77 us
+
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50= 16.60 us p99= 24.81 us | snap= 2.81 drain= 4.04 restore= 9.76 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 80.74 us p99=144.71 us | snap=16.61 drain=16.25 restore=47.73 us
+step=m6_e2e_bench exit=0
+```
+
+</details>
+
+---
+
 ## 6. End-to-End 3-Column Live Guest TCP Comparison (`native Linux` | `gVisor runsc` | `rvisor`) — Like-for-Like `veth` + Layer-by-Layer Attribution
 
 Same-run, 3-trial interleaved end-to-end execution of one compiled `#![no_main]` musl-static x86-64 guest ELF binary (`guest_tcp_bench`) measuring real guest `socket` / `setsockopt(TCP_NODELAY)` / `connect` / `accept4` / `epoll_pwait` / `write` / `read` / `getsockopt(TCP_INFO)` / `clock_gettime(CLOCK_MONOTONIC)` across **native Linux**, **gVisor `runsc`**, and **rvisor** (`SeccompTrapPlatform`, `KvmPlatform`, and `PtracePlatform`), including a **like-for-like 2-netns `veth mtu 1500`** comparison (`native Linux` vs `runsc --network=sandbox` over gVisor's real Go userspace netstack `AF_PACKET`) and a **4-layer rvisor cost attribution ladder** under unmodified `TcpConfig::default()` (`mtu = 1500`, `256 KiB -> 4 MiB` receive autotuning) and PR #218's `4 MiB` `SO_RCVBUF`/`SO_SNDBUF` UDP socket buffers.
@@ -4134,4 +4253,1103 @@ help: consider removing the workspace dependency `rvisor-warden-guestfs`
 role=switch waiting up to 900s for the edge
 role=switch done
 step=switch exit=0
+
+---
+
+## 11. Edge Tunnel Receive Ceiling (`edge_tunnel_rx`, plus `multihost_tunnel` before/after)
+
+Section 10's first runs (at `ecc468f`) found every tunnel bulk datagram leaving the switch and 62-68% never reaching the peer: the edge's one tunnel reactor (blocking `recv_from`, router lock, HMAC verify, `send_to`, one datagram at a time) topped out near 37k datagrams/s. This section finds where that time went, compares candidate fixes in the same run, and records what shipped.
+
+### Where the time went (instrumentation, not committed)
+
+An uncommitted timing patch on the reactor during `multihost_tunnel` bulk, on top of section 10's bench (`ecc468f`, old pure-Rust HMAC) (per datagram, averaged over 50,000): `recv_from` 2.9-3.6 us, router lock + `handle_worker_frame` (old pure-Rust HMAC) 4.7-5.0 us, `send_to` to the peer 21.5-22.3 us. With the peer receiver switched to a non-blocking spin, `send_to` fell to 3.8-4.1 us and native UDP in the same run rose from 1.05 to 3.1 Gbit/s. `/proc/<pid>/task/*/stat` showed the reactor at 100% of a core, about 80% of it system time. So most of the cost was the loopback send waking the sleeping peer thread on another vCPU (WSL2), paid synchronously by the sender, once per datagram. These figures come from code that was never committed; they explain the attribution and decide nothing.
+
+### Candidates (all in `EdgeUdpNode`'s tunnel reactor; `EdgeRouter`'s routing logic unchanged)
+
+- **Batch** (`EdgeRouterConfig::tunnel_rx_batch`): one blocking `recv`, then `recv(MSG_DONTWAIT)` (via `rustix`) until the socket is empty or the batch is full, then route all of them, then send all of them back to back, so one peer wake-up covers many sends.
+- **`sendmmsg`** for the batch's internet-bound packets (one syscall per batch).
+- **Several reactors** (`tunnel_rx_threads`): N sockets in one `SO_REUSEPORT` group on the tunnel port, one thread each. The kernel hashes each worker's flow (one 4-tuple) to one socket, so every flow keeps its order; a single worker still lands on one reactor. The first socket binds without the option and sets it after `bind`, so an ephemeral bind never joins another group; the extra sockets are `SOCK_CLOEXEC`.
+- **MAC verified before the router lock**: `handle_worker_frame` is split into `verify_worker_frame` (stateless decode + HMAC check) and the locked rest; the reactor verifies first, then takes the lock only for the routing state. Behaviour, drop reasons and the public `handle_worker_frame` are unchanged.
+
+### Bench
+
+`crates/rvisor-infra-edge/benches/edge_tunnel_rx.rs`: `RVISOR_EDGE_WORKERS` (default 8) worker threads, each with its own UDP socket, blast pre-built RVTN v2 HMAC `Data` frames (1,352 B payload, 1,380 B inner packet, 1,488 B on the wire: the sizes section 10's bench used up to `ecc468f`) unpaced at a real `EdgeUdpNode` for 2 s; it verifies each frame and emits the inner packet to one internet peer (a blocking UDP socket, 4 MiB buffers). `received` counts packets at the peer, datagrams/s and goodput are over first-to-last arrival, `loss` is `(sent - received) / sent`, and `host_rcvbuf_errors` is the host-wide `Udp: RcvbufErrors` delta (other processes count too). The workers send far faster than any variant can take, so `loss` mostly measures how far the workers overdrive the edge; what matters is the received rate. Variants run in the same invocation with trials interleaved. Everything is on `127.0.0.1` with port 0.
+
+```sh
+cargo bench -p rvisor-infra-edge --bench edge_tunnel_rx                          # 1x1,32x1,32x4, 8 workers
+RVISOR_EDGE_WORKERS=1 cargo bench -p rvisor-infra-edge --bench edge_tunnel_rx    # one worker (one flow)
+# end to end, before vs after, back to back at one commit:
+RVISOR_EDGE_TUNNEL_RX_BATCH=1 RVISOR_EDGE_TUNNEL_RX_THREADS=1 cargo bench -p rvisor-infra-edge --bench multihost_tunnel
+RVISOR_EDGE_TUNNEL_RX_BATCH=32 RVISOR_EDGE_TUNNEL_RX_THREADS=1 cargo bench -p rvisor-infra-edge --bench multihost_tunnel
+```
+
+Variant names are `<tunnel_rx_batch>x<tunnel_rx_threads>`; `1x1` is the pre-change reactor (one receive, verify and send at a time on one thread). At the candidate commits the names were `<batch>[m][u][t<threads>]`: `m` = `sendmmsg`, `u` = verify before the lock, no `u` = verify inside the lock as before. Those candidate variants exist only at `c3baf5e` and `05a209e`; after a squash merge they can be re-run from `refs/pull/348/head`'s history (`git fetch origin pull/348/head`).
+
+### Environment
+
+- **Commits:** candidates at `c3baf5e` (batch, `sendmmsg`, reactors with verify inside the lock) and `05a209e` (adds verify-before-lock); the code after review at `7d3a55b` (`472de54` merged with `origin/main`, which brought PR `#311`'s `ring::hmac`); and the shipped code at `a0cfd0a` (review fixes: one exclusive reactor by default, hairpin frames sent as soon as they are routed, `SOCK_CLOEXEC`), where `multihost_tunnel` is PR `#318`'s final revision (1,264 B bulk payload, 1,400 B on the wire) rather than the `ecc468f` one (1,352 B) used at `7d3a55b`.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under WSL2, kernel `6.18.58.1-microsoft-standard-WSL2`, `net.core.rmem_max = wmem_max = 4194304`. Shared with other agents' builds: load average 19-48 on 32 threads during these runs (each raw block starts and ends with `uptime`, except the `c3baf5e` blocks, which only end with it).
+- **Not measured:** a real NIC (every number here is loopback, where a send also pays for the receiver's wake-up), arm64, more than 8 workers or 4 reactors, `UDP_GRO` / `UDP_SEGMENT`.
+
+### Summary (median [min-max] datagrams/s at the peer, 3 trials per invocation)
+
+Old pure-Rust HMAC (`c3baf5e`, 4 workers):
+
+| Invocation | `1` | `32` | `32m` | `32t2` | `32t4` (lock held over verify) |
+|---|---:|---:|---:|---:|---:|
+| 1 | 37,877 [34,998-41,839] | 60,175 [60,090-62,640] | 63,805 [62,459-65,062] | 106,231 [90,823-109,435] | 106,085 [99,740-113,613] |
+| 2 | 39,216 [36,503-40,709] | 56,243 [56,164-56,392] | 60,701 [53,986-60,971] | 113,115 [103,306-123,585] | 114,344 [113,274-122,260] |
+| 3 | 37,823 [36,235-38,259] | 56,183 [46,475-65,881] | 58,792 [49,744-67,488] | 109,612 [58,094-124,019] | 130,748 [82,819-131,282] |
+| 1 worker | 38,453 [32,326-42,869] | 52,949 [49,393-62,885] | 65,079 [63,868-70,505] | 60,844 [60,157-64,231] | 61,280 [61,007-64,283] |
+
+Old pure-Rust HMAC (`05a209e`, 8 workers):
+
+| Invocation | `1` | `32` | `32m` | `32t4` (verify in lock) | `32ut2` | `32ut4` (verify before lock) |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 37,216 [35,313-45,530] | 58,158 [54,742-58,888] | 54,606 [52,312-57,467] | 108,063 [91,052-112,138] | 122,529 [107,461-131,291] | 258,632 [171,658-283,246] |
+| 2 | 36,084 [34,678-38,040] | 58,029 [57,820-60,107] | 61,041 [57,619-64,904] | 120,661 [107,034-130,269] | 128,445 [123,364-144,504] | 252,117 [169,435-262,013] |
+| 3 | 42,657 [41,167-51,279] | 58,215 [50,145-58,913] | 59,340 [56,301-59,679] | 121,360 [107,336-121,591] | 132,677 [123,726-139,938] | 219,549 [209,908-293,333] |
+
+Code before review (`7d3a55b`, `ring::hmac`, 4 reactors by default then), 8 workers unless noted:
+
+| Invocation | `1x1` (before) | `32x1` | `32x4` |
+|---|---:|---:|---:|
+| 1 | 65,907 [56,327-76,678] | 72,233 [53,020-82,076] | 243,779 [55,603-391,095] |
+| 2 | 53,146 [48,381-65,082] | 73,685 [68,088-74,759] | 411,532 [298,461-430,972] |
+| 3 | 47,564 [44,768-51,158] | 72,288 [70,026-73,027] | 311,242 [198,227-431,841] |
+| 1 worker | 57,824 [51,524-82,905] | 81,902 [77,062-83,243] | 75,377 [73,668-80,884] |
+
+Goodput is datagrams/s x 1,352 B x 8: for the 8-worker medians at `7d3a55b`, `1x1` 0.51-0.71 Gbit/s, `32x4` 2.64-4.45 Gbit/s.
+
+End to end, `multihost_tunnel` single-host at `7d3a55b`, one worker, before (`RVISOR_EDGE_TUNNEL_RX_BATCH=1 RVISOR_EDGE_TUNNEL_RX_THREADS=1`) and after (`RVISOR_EDGE_TUNNEL_RX_BATCH=32`, 4 reactors, of which one worker uses one) alternated, 3 trials each:
+
+| Pass | Tunnel bulk before | Tunnel bulk after | Loss before | Loss after |
+|---|---:|---:|---:|---:|
+| 1 | 0.58 [0.58-0.61] Gbit/s | 0.82 [0.80-0.87] Gbit/s | 70.16-70.87% | 51.99-62.44% |
+| 2 | 0.58 [0.56-0.59] Gbit/s | 0.79 [0.76-0.84] Gbit/s | 69.33-70.35% | 55.01-58.94% |
+| 3 | 0.65 [0.57-0.67] Gbit/s | 0.84 [0.78-1.09] Gbit/s | 67.48-70.76% | 48.63-60.18% |
+
+Native UDP in the same runs: 0.95-1.10 Gbit/s medians. `on_wire == sent` in every trial, so the remaining loss is still on the edge side.
+
+Shipped defaults (`a0cfd0a`: `tunnel_rx_batch = 32`, `tunnel_rx_threads = 1`), `ring::hmac`:
+
+| `edge_tunnel_rx` invocation | `1x1` (before) | `32x1` (shipped default) | `32x4` (opt-in) |
+|---|---:|---:|---:|
+| 1 (8 workers) | 64,349 [52,120-82,741] | 79,895 [76,145-90,190] | 401,686 [288,351-448,379] |
+| 2 (8 workers) | 69,514 [55,397-74,763] | 86,697 [80,979-89,372] | 234,588 [216,597-285,351] |
+| 3 (8 workers) | 79,320 [63,876-83,752] | 80,364 [76,302-87,588] | 395,353 [273,411-405,456] |
+| 1 worker | 58,077 [50,326-66,876] | 78,860 [71,801-92,290] | 80,163 [70,656-91,591] |
+
+| `multihost_tunnel` pass (one worker) | Tunnel bulk before | Tunnel bulk after (`32x1`) | Loss before | Loss after |
+|---|---:|---:|---:|---:|
+| 1 | 0.61 [0.59-0.62] Gbit/s | 0.80 [0.76-0.87] Gbit/s | 64.28-65.74% | 50.84-61.15% |
+| 2 | 0.60 [0.53-0.87] Gbit/s | 0.77 [0.72-0.79] Gbit/s | 41.53-72.97% | 55.83-61.05% |
+| 3 | 0.53 [0.48-0.56] Gbit/s | 0.84 [0.65-0.86] Gbit/s | 72.03-75.16% | 60.34-69.50% |
+
+Native UDP in the same runs: 0.88-0.99 Gbit/s medians. In pass 2 the one fast `before` trial (0.874 Gbit/s, 41.53% loss) is the one where the switch sent least (301,698 datagrams vs 344,269-399,548 in the others).
+
+### What these numbers decide
+
+1. **Batching ships, `tunnel_rx_batch = 32`.** `32` beats `1` with no overlap in all four `c3baf5e` invocations and in two of three at `05a209e` (old HMAC: 56-60k vs 36-43k medians). With `ring::hmac` the gap is smaller: no overlap in two of four invocations at `7d3a55b` and two of four at `a0cfd0a`, overlapping in the rest, with the `32x1` median ahead in all eight (by 1-52%). End to end with one worker it raises tunnel goodput in every alternated pass (0.53-0.65 -> 0.77-0.84 Gbit/s medians), with no overlap in five of six passes (all three at `7d3a55b`, passes 1 and 3 at `a0cfd0a`). Sizes 8, 32 and 128 were tried in earlier uncommitted runs and their spreads overlapped, so 32 is a middle pick, not a measured optimum.
+2. **`sendmmsg` is dropped.** `32m` vs `32` overlaps in six of the seven invocations above (it is ahead with no overlap only in the `c3baf5e` one-worker run), and in an earlier uncommitted run, so nothing was decided and the simpler per-datagram `send_to` stays. With `ring::hmac` the send is a larger share of each datagram, so it could be worth measuring again.
+3. **The MAC is verified before the router lock (always, no knob).** With 4 reactors and 8 workers, the lock held over the HMAC capped the edge near 108-121k datagrams/s, with no reactor saturating its core (60-70% CPU each from `/proc/<pid>/task/*/stat`, consistent with waiting on the lock). Verifying first gave 220-259k (`32ut4` vs `32t4`, no overlap in all three invocations). That win was measured only with `tunnel_rx_threads > 1`; with the default single reactor nothing here measures it. The split is kept there anyway: it costs nothing and shortens how long the internet, inter-region and holds threads wait for the lock.
+4. **Several reactors are opt-in (`tunnel_rx_threads`, default `1`).** `32ut4` beats `32ut2` with no overlap in all three `05a209e` invocations, and `32x4` beats `32x1` with no overlap in five of six 8-worker invocations at `7d3a55b` and `a0cfd0a` (the exception has one trial at 55,603, consistent with several flows hashing onto one socket). With one worker the reactor count makes no difference, as expected. It is still not the default, because with `SO_REUSEPORT` any other process under the same effective uid can bind the tunnel address, join the group and take a hash share of worker flows (the review reproduced this with a second process). So the default keeps the tunnel port exclusive, and `tunnel_rx_threads = 4` is for an edge that runs under a uid of its own. Locking the group with a `SO_ATTACH_REUSEPORT_CBPF` program would remove that condition, but it needs a raw `setsockopt` this crate does not have. More than 4 reactors was not measured.
+5. **Single-flow ceiling still open.** One worker still loses 49-70% in `multihost_tunnel` bulk on this host. Per datagram, what remains is the loopback send that wakes the peer. Next candidates: `sendmmsg` re-measured with `ring::hmac`, `UDP_SEGMENT` on the egress side, and the same batching on the internet-ingress reactor. All of them need a real NIC to judge (section 10's rented-machine run).
+6. **Hairpin frames go out as soon as they are routed.** Only internet-bound packets wait for the end of a batch. A frame that carries a hairpin `seq` (`HairpinToOriginRegion`, and the `ForwardToWorker` / `HairpinToRegion` actions a `Moved` releases) is sent right after its lock is dropped, as before batching, so a `seq` cannot sit behind up to 31 other frames while another reactor sends newer ones past the receiver's replay window. None of the benches here carry hairpin traffic, so this changes none of the numbers above.
+
+### Raw output
+
+`c3baf5e`, 4 workers, invocation 1:
+```text
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=4 variants=["1", "32", "32m", "32t2", "32t4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1          37877 datagrams/s  goodput= 0.410 Gbit/s  sent=2095360  received=78932  loss=96.23%  host_rcvbuf_errors=2016428
+  32         62640 datagrams/s  goodput= 0.678 Gbit/s  sent=2038272  received=128043  loss=93.72%  host_rcvbuf_errors=1910229
+  32m        63805 datagrams/s  goodput= 0.690 Gbit/s  sent=1999680  received=130607  loss=93.47%  host_rcvbuf_errors=1869073
+  32t2      106231 datagrams/s  goodput= 1.149 Gbit/s  sent=1821120  received=219543  loss=87.94%  host_rcvbuf_errors=1601577
+  32t4      106085 datagrams/s  goodput= 1.147 Gbit/s  sent=1941376  received=219719  loss=88.68%  host_rcvbuf_errors=1721657
+--- trial 2/3 ---
+  1          41839 datagrams/s  goodput= 0.453 Gbit/s  sent=1711744  received=87531  loss=94.89%  host_rcvbuf_errors=1624213
+  32         60175 datagrams/s  goodput= 0.651 Gbit/s  sent=1961216  received=123057  loss=93.73%  host_rcvbuf_errors=1838159
+  32m        62459 datagrams/s  goodput= 0.676 Gbit/s  sent=1828864  received=128070  loss=93.00%  host_rcvbuf_errors=1700794
+  32t2      109435 datagrams/s  goodput= 1.184 Gbit/s  sent=1878144  received=225470  loss=88.00%  host_rcvbuf_errors=1652674
+  32t4      113613 datagrams/s  goodput= 1.229 Gbit/s  sent=1969856  received=233976  loss=88.12%  host_rcvbuf_errors=1735880
+--- trial 3/3 ---
+  1          34998 datagrams/s  goodput= 0.379 Gbit/s  sent=2034048  received=72742  loss=96.42%  host_rcvbuf_errors=1961306
+  32         60090 datagrams/s  goodput= 0.650 Gbit/s  sent=2124992  received=123416  loss=94.19%  host_rcvbuf_errors=2001576
+  32m        65062 datagrams/s  goodput= 0.704 Gbit/s  sent=2010048  received=133336  loss=93.37%  host_rcvbuf_errors=1876712
+  32t2       90823 datagrams/s  goodput= 0.982 Gbit/s  sent=1710848  received=187344  loss=89.05%  host_rcvbuf_errors=1523504
+  32t4       99740 datagrams/s  goodput= 1.079 Gbit/s  sent=1710656  received=206878  loss=87.91%  host_rcvbuf_errors=1503778
+=== summary over 3 trials: median [min-max] ===
+  1      datagrams/s 37877 [34998-41839]  goodput 0.410 [0.379-0.453] Gbit/s  loss 96.23 [94.89-96.42] %
+  32     datagrams/s 60175 [60090-62640]  goodput 0.651 [0.650-0.678] Gbit/s  loss 93.73 [93.72-94.19] %
+  32m    datagrams/s 63805 [62459-65062]  goodput 0.690 [0.676-0.704] Gbit/s  loss 93.37 [93.00-93.47] %
+  32t2   datagrams/s 106231 [90823-109435]  goodput 1.149 [0.982-1.184] Gbit/s  loss 88.00 [87.94-89.05] %
+  32t4   datagrams/s 106085 [99740-113613]  goodput 1.147 [1.079-1.229] Gbit/s  loss 88.12 [87.91-88.68] %
+ 13:06:11 up 14:52,  1 user,  load average: 26.55, 23.44, 20.76
+```
+
+`c3baf5e`, 4 workers, invocation 2:
+```text
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=4 variants=["1", "32", "32m", "32t2", "32t4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1          40709 datagrams/s  goodput= 0.440 Gbit/s  sent=1969664  received=84758  loss=95.70%  host_rcvbuf_errors=1884906
+  32         56164 datagrams/s  goodput= 0.607 Gbit/s  sent=2128832  received=115380  loss=94.58%  host_rcvbuf_errors=2013452
+  32m        60971 datagrams/s  goodput= 0.659 Gbit/s  sent=2152256  received=124470  loss=94.22%  host_rcvbuf_errors=2027786
+  32t2      113115 datagrams/s  goodput= 1.223 Gbit/s  sent=1930176  received=233514  loss=87.90%  host_rcvbuf_errors=1696662
+  32t4      114344 datagrams/s  goodput= 1.237 Gbit/s  sent=1859840  received=235779  loss=87.32%  host_rcvbuf_errors=1624061
+--- trial 2/3 ---
+  1          36503 datagrams/s  goodput= 0.395 Gbit/s  sent=1844864  received=76039  loss=95.88%  host_rcvbuf_errors=1768825
+  32         56392 datagrams/s  goodput= 0.610 Gbit/s  sent=2006592  received=115609  loss=94.24%  host_rcvbuf_errors=1890983
+  32m        53986 datagrams/s  goodput= 0.584 Gbit/s  sent=1760192  received=110644  loss=93.71%  host_rcvbuf_errors=1649548
+  32t2      103306 datagrams/s  goodput= 1.117 Gbit/s  sent=1906496  received=216453  loss=88.65%  host_rcvbuf_errors=1690043
+  32t4      113274 datagrams/s  goodput= 1.225 Gbit/s  sent=1831936  received=234323  loss=87.21%  host_rcvbuf_errors=1597613
+--- trial 3/3 ---
+  1          39216 datagrams/s  goodput= 0.424 Gbit/s  sent=1743680  received=82071  loss=95.29%  host_rcvbuf_errors=1661609
+  32         56243 datagrams/s  goodput= 0.608 Gbit/s  sent=1976768  received=115767  loss=94.14%  host_rcvbuf_errors=1861001
+  32m        60701 datagrams/s  goodput= 0.657 Gbit/s  sent=2101824  received=124010  loss=94.10%  host_rcvbuf_errors=1977814
+  32t2      123585 datagrams/s  goodput= 1.337 Gbit/s  sent=2139456  received=254114  loss=88.12%  host_rcvbuf_errors=1885342
+  32t4      122260 datagrams/s  goodput= 1.322 Gbit/s  sent=2127872  received=250988  loss=88.20%  host_rcvbuf_errors=1876884
+=== summary over 3 trials: median [min-max] ===
+  1      datagrams/s 39216 [36503-40709]  goodput 0.424 [0.395-0.440] Gbit/s  loss 95.70 [95.29-95.88] %
+  32     datagrams/s 56243 [56164-56392]  goodput 0.608 [0.607-0.610] Gbit/s  loss 94.24 [94.14-94.58] %
+  32m    datagrams/s 60701 [53986-60971]  goodput 0.657 [0.584-0.659] Gbit/s  loss 94.10 [93.71-94.22] %
+  32t2   datagrams/s 113115 [103306-123585]  goodput 1.223 [1.117-1.337] Gbit/s  loss 88.12 [87.90-88.65] %
+  32t4   datagrams/s 114344 [113274-122260]  goodput 1.237 [1.225-1.322] Gbit/s  loss 87.32 [87.21-88.20] %
+ 13:06:44 up 14:52,  1 user,  load average: 23.68, 23.02, 20.72
+```
+
+`c3baf5e`, 4 workers, invocation 3:
+```text
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=4 variants=["1", "32", "32m", "32t2", "32t4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1          36235 datagrams/s  goodput= 0.392 Gbit/s  sent=2137344  received=75724  loss=96.46%  host_rcvbuf_errors=2061620
+  32         56183 datagrams/s  goodput= 0.608 Gbit/s  sent=1823296  received=115216  loss=93.68%  host_rcvbuf_errors=1708080
+  32m        58792 datagrams/s  goodput= 0.636 Gbit/s  sent=1736576  received=120737  loss=93.05%  host_rcvbuf_errors=1615839
+  32t2      109612 datagrams/s  goodput= 1.186 Gbit/s  sent=1937472  received=225552  loss=88.36%  host_rcvbuf_errors=1711920
+  32t4      131282 datagrams/s  goodput= 1.420 Gbit/s  sent=2070208  received=271726  loss=86.87%  host_rcvbuf_errors=1798482
+--- trial 2/3 ---
+  1          38259 datagrams/s  goodput= 0.414 Gbit/s  sent=2231872  received=79842  loss=96.42%  host_rcvbuf_errors=2152030
+  32         65881 datagrams/s  goodput= 0.713 Gbit/s  sent=2179200  received=135073  loss=93.80%  host_rcvbuf_errors=2044127
+  32m        67488 datagrams/s  goodput= 0.730 Gbit/s  sent=2150784  received=137361  loss=93.61%  host_rcvbuf_errors=2013423
+  32t2      124019 datagrams/s  goodput= 1.341 Gbit/s  sent=2114496  received=254932  loss=87.94%  host_rcvbuf_errors=1859564
+  32t4      130748 datagrams/s  goodput= 1.414 Gbit/s  sent=2107584  received=271377  loss=87.12%  host_rcvbuf_errors=1836207
+--- trial 3/3 ---
+  1          37823 datagrams/s  goodput= 0.409 Gbit/s  sent=2011520  received=78835  loss=96.08%  host_rcvbuf_errors=1932685
+  32         46475 datagrams/s  goodput= 0.503 Gbit/s  sent=1389760  received=100363  loss=92.78%  host_rcvbuf_errors=1289397
+  32m        49744 datagrams/s  goodput= 0.538 Gbit/s  sent=897216  received=101502  loss=88.69%  host_rcvbuf_errors=795714
+  32t2       58094 datagrams/s  goodput= 0.628 Gbit/s  sent=1656896  received=119007  loss=92.82%  host_rcvbuf_errors=1537889
+  32t4       82819 datagrams/s  goodput= 0.896 Gbit/s  sent=1582912  received=177412  loss=88.79%  host_rcvbuf_errors=1405500
+=== summary over 3 trials: median [min-max] ===
+  1      datagrams/s 37823 [36235-38259]  goodput 0.409 [0.392-0.414] Gbit/s  loss 96.42 [96.08-96.46] %
+  32     datagrams/s 56183 [46475-65881]  goodput 0.608 [0.503-0.713] Gbit/s  loss 93.68 [92.78-93.80] %
+  32m    datagrams/s 58792 [49744-67488]  goodput 0.636 [0.538-0.730] Gbit/s  loss 93.05 [88.69-93.61] %
+  32t2   datagrams/s 109612 [58094-124019]  goodput 1.186 [0.628-1.341] Gbit/s  loss 88.36 [87.94-92.82] %
+  32t4   datagrams/s 130748 [82819-131282]  goodput 1.414 [0.896-1.420] Gbit/s  loss 87.12 [86.87-88.79] %
+ 13:07:17 up 14:53,  1 user,  load average: 24.40, 23.21, 20.85
+```
+
+`c3baf5e`, `RVISOR_EDGE_WORKERS=1`:
+```text
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=1 variants=["1", "32", "32m", "32t2", "32t4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1          32326 datagrams/s  goodput= 0.350 Gbit/s  sent=483136  received=67826  loss=85.96%  host_rcvbuf_errors=415310
+  32         49393 datagrams/s  goodput= 0.534 Gbit/s  sent=538944  received=101290  loss=81.21%  host_rcvbuf_errors=437654
+  32m        65079 datagrams/s  goodput= 0.704 Gbit/s  sent=523456  received=132669  loss=74.66%  host_rcvbuf_errors=390787
+  32t2       60844 datagrams/s  goodput= 0.658 Gbit/s  sent=542016  received=124333  loss=77.06%  host_rcvbuf_errors=417683
+  32t4       64283 datagrams/s  goodput= 0.695 Gbit/s  sent=530304  received=131448  loss=75.21%  host_rcvbuf_errors=398856
+--- trial 2/3 ---
+  1          42869 datagrams/s  goodput= 0.464 Gbit/s  sent=448640  received=89871  loss=79.97%  host_rcvbuf_errors=358769
+  32         52949 datagrams/s  goodput= 0.573 Gbit/s  sent=484608  received=108874  loss=77.53%  host_rcvbuf_errors=375734
+  32m        63868 datagrams/s  goodput= 0.691 Gbit/s  sent=501952  received=131876  loss=73.73%  host_rcvbuf_errors=370076
+  32t2       64231 datagrams/s  goodput= 0.695 Gbit/s  sent=528000  received=131131  loss=75.16%  host_rcvbuf_errors=396869
+  32t4       61007 datagrams/s  goodput= 0.660 Gbit/s  sent=426240  received=124546  loss=70.78%  host_rcvbuf_errors=301694
+--- trial 3/3 ---
+  1          38453 datagrams/s  goodput= 0.416 Gbit/s  sent=511168  received=81971  loss=83.96%  host_rcvbuf_errors=429197
+  32         62885 datagrams/s  goodput= 0.680 Gbit/s  sent=526912  received=128951  loss=75.53%  host_rcvbuf_errors=397961
+  32m        70505 datagrams/s  goodput= 0.763 Gbit/s  sent=558784  received=144483  loss=74.14%  host_rcvbuf_errors=414301
+  32t2       60157 datagrams/s  goodput= 0.651 Gbit/s  sent=521984  received=124525  loss=76.14%  host_rcvbuf_errors=397459
+  32t4       61280 datagrams/s  goodput= 0.663 Gbit/s  sent=535104  received=125582  loss=76.53%  host_rcvbuf_errors=409522
+=== summary over 3 trials: median [min-max] ===
+  1      datagrams/s 38453 [32326-42869]  goodput 0.416 [0.350-0.464] Gbit/s  loss 83.96 [79.97-85.96] %
+  32     datagrams/s 52949 [49393-62885]  goodput 0.573 [0.534-0.680] Gbit/s  loss 77.53 [75.53-81.21] %
+  32m    datagrams/s 65079 [63868-70505]  goodput 0.704 [0.691-0.763] Gbit/s  loss 74.14 [73.73-74.66] %
+  32t2   datagrams/s 60844 [60157-64231]  goodput 0.658 [0.651-0.695] Gbit/s  loss 76.14 [75.16-77.06] %
+  32t4   datagrams/s 61280 [61007-64283]  goodput 0.663 [0.660-0.695] Gbit/s  loss 75.21 [70.78-76.53] %
+ 13:07:49 up 14:53,  1 user,  load average: 22.83, 22.99, 20.87
+```
+
+`05a209e`, 8 workers, invocation 1:
+```text
+ 13:11:44 up 14:57,  1 user,  load average: 19.22, 19.26, 19.69
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=8 variants=["1", "32", "32m", "32t4", "32ut2", "32ut4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1          35313 datagrams/s  goodput= 0.382 Gbit/s  sent=3944640  received=74712  loss=98.11%  host_rcvbuf_errors=3869928
+  32         58888 datagrams/s  goodput= 0.637 Gbit/s  sent=4013888  received=121718  loss=96.97%  host_rcvbuf_errors=3892170
+  32m        52312 datagrams/s  goodput= 0.566 Gbit/s  sent=3545216  received=107494  loss=96.97%  host_rcvbuf_errors=3437722
+  32t4      108063 datagrams/s  goodput= 1.169 Gbit/s  sent=3643392  received=225192  loss=93.82%  host_rcvbuf_errors=3418200
+  32ut2     131291 datagrams/s  goodput= 1.420 Gbit/s  sent=3973760  received=269255  loss=93.22%  host_rcvbuf_errors=3704505
+  32ut4     283246 datagrams/s  goodput= 3.064 Gbit/s  sent=3873792  received=580359  loss=85.02%  host_rcvbuf_errors=3293433
+--- trial 2/3 ---
+  1          45530 datagrams/s  goodput= 0.492 Gbit/s  sent=3596928  received=94740  loss=97.37%  host_rcvbuf_errors=3502188
+  32         58158 datagrams/s  goodput= 0.629 Gbit/s  sent=3741952  received=119337  loss=96.81%  host_rcvbuf_errors=3622615
+  32m        57467 datagrams/s  goodput= 0.622 Gbit/s  sent=3279552  received=117515  loss=96.42%  host_rcvbuf_errors=3162037
+  32t4       91052 datagrams/s  goodput= 0.985 Gbit/s  sent=3286464  received=190778  loss=94.20%  host_rcvbuf_errors=3095686
+  32ut2     107461 datagrams/s  goodput= 1.162 Gbit/s  sent=3291712  received=222757  loss=93.23%  host_rcvbuf_errors=3068955
+  32ut4     171658 datagrams/s  goodput= 1.857 Gbit/s  sent=2639104  received=352177  loss=86.66%  host_rcvbuf_errors=2286927
+--- trial 3/3 ---
+  1          37216 datagrams/s  goodput= 0.403 Gbit/s  sent=3958336  received=79256  loss=98.00%  host_rcvbuf_errors=3879080
+  32         54742 datagrams/s  goodput= 0.592 Gbit/s  sent=4194624  received=113136  loss=97.30%  host_rcvbuf_errors=4081488
+  32m        54606 datagrams/s  goodput= 0.591 Gbit/s  sent=3633024  received=111889  loss=96.92%  host_rcvbuf_errors=3521135
+  32t4      112138 datagrams/s  goodput= 1.213 Gbit/s  sent=3771328  received=234949  loss=93.77%  host_rcvbuf_errors=3536379
+  32ut2     122529 datagrams/s  goodput= 1.325 Gbit/s  sent=3616768  received=251027  loss=93.06%  host_rcvbuf_errors=3365741
+  32ut4     258632 datagrams/s  goodput= 2.797 Gbit/s  sent=3710400  received=532626  loss=85.65%  host_rcvbuf_errors=3177774
+=== summary over 3 trials: median [min-max] ===
+  1      datagrams/s 37216 [35313-45530]  goodput 0.403 [0.382-0.492] Gbit/s  loss 98.00 [97.37-98.11] %
+  32     datagrams/s 58158 [54742-58888]  goodput 0.629 [0.592-0.637] Gbit/s  loss 96.97 [96.81-97.30] %
+  32m    datagrams/s 54606 [52312-57467]  goodput 0.591 [0.566-0.622] Gbit/s  loss 96.92 [96.42-96.97] %
+  32t4   datagrams/s 108063 [91052-112138]  goodput 1.169 [0.985-1.213] Gbit/s  loss 93.82 [93.77-94.20] %
+  32ut2  datagrams/s 122529 [107461-131291]  goodput 1.325 [1.162-1.420] Gbit/s  loss 93.22 [93.06-93.23] %
+  32ut4  datagrams/s 258632 [171658-283246]  goodput 2.797 [1.857-3.064] Gbit/s  loss 85.65 [85.02-86.66] %
+ 13:12:24 up 14:58,  1 user,  load average: 26.24, 21.02, 20.26
+```
+
+`05a209e`, 8 workers, invocation 2:
+```text
+ 13:12:24 up 14:58,  1 user,  load average: 26.24, 21.02, 20.26
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=8 variants=["1", "32", "32m", "32t4", "32ut2", "32ut4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1          38040 datagrams/s  goodput= 0.411 Gbit/s  sent=3835840  received=79391  loss=97.93%  host_rcvbuf_errors=3756449
+  32         57820 datagrams/s  goodput= 0.625 Gbit/s  sent=3639360  received=119232  loss=96.72%  host_rcvbuf_errors=3520128
+  32m        57619 datagrams/s  goodput= 0.623 Gbit/s  sent=4125376  received=118472  loss=97.13%  host_rcvbuf_errors=4006904
+  32t4      130269 datagrams/s  goodput= 1.409 Gbit/s  sent=4005056  received=272647  loss=93.19%  host_rcvbuf_errors=3732409
+  32ut2     123364 datagrams/s  goodput= 1.334 Gbit/s  sent=3397312  received=253524  loss=92.54%  host_rcvbuf_errors=3143788
+  32ut4     252117 datagrams/s  goodput= 2.727 Gbit/s  sent=3517696  received=516770  loss=85.31%  host_rcvbuf_errors=3000926
+--- trial 2/3 ---
+  1          34678 datagrams/s  goodput= 0.375 Gbit/s  sent=4076800  received=71991  loss=98.23%  host_rcvbuf_errors=4004809
+  32         60107 datagrams/s  goodput= 0.650 Gbit/s  sent=4252160  received=123136  loss=97.10%  host_rcvbuf_errors=4129024
+  32m        64904 datagrams/s  goodput= 0.702 Gbit/s  sent=3700160  received=133552  loss=96.39%  host_rcvbuf_errors=3566608
+  32t4      107034 datagrams/s  goodput= 1.158 Gbit/s  sent=3742400  received=225699  loss=93.97%  host_rcvbuf_errors=3516701
+  32ut2     128445 datagrams/s  goodput= 1.389 Gbit/s  sent=4004224  received=263943  loss=93.41%  host_rcvbuf_errors=3740281
+  32ut4     262013 datagrams/s  goodput= 2.834 Gbit/s  sent=3602752  received=537639  loss=85.08%  host_rcvbuf_errors=3065113
+--- trial 3/3 ---
+  1          36084 datagrams/s  goodput= 0.390 Gbit/s  sent=4077120  received=75636  loss=98.14%  host_rcvbuf_errors=4001484
+  32         58029 datagrams/s  goodput= 0.628 Gbit/s  sent=4372480  received=119091  loss=97.28%  host_rcvbuf_errors=4253389
+  32m        61041 datagrams/s  goodput= 0.660 Gbit/s  sent=4431360  received=125416  loss=97.17%  host_rcvbuf_errors=4305944
+  32t4      120661 datagrams/s  goodput= 1.305 Gbit/s  sent=4184640  received=254223  loss=93.92%  host_rcvbuf_errors=3930417
+  32ut2     144504 datagrams/s  goodput= 1.563 Gbit/s  sent=4172736  received=295021  loss=92.93%  host_rcvbuf_errors=3877715
+  32ut4     169435 datagrams/s  goodput= 1.833 Gbit/s  sent=3051264  received=349981  loss=88.53%  host_rcvbuf_errors=2701283
+=== summary over 3 trials: median [min-max] ===
+  1      datagrams/s 36084 [34678-38040]  goodput 0.390 [0.375-0.411] Gbit/s  loss 98.14 [97.93-98.23] %
+  32     datagrams/s 58029 [57820-60107]  goodput 0.628 [0.625-0.650] Gbit/s  loss 97.10 [96.72-97.28] %
+  32m    datagrams/s 61041 [57619-64904]  goodput 0.660 [0.623-0.702] Gbit/s  loss 97.13 [96.39-97.17] %
+  32t4   datagrams/s 120661 [107034-130269]  goodput 1.305 [1.158-1.409] Gbit/s  loss 93.92 [93.19-93.97] %
+  32ut2  datagrams/s 128445 [123364-144504]  goodput 1.389 [1.334-1.563] Gbit/s  loss 92.93 [92.54-93.41] %
+  32ut4  datagrams/s 252117 [169435-262013]  goodput 2.727 [1.833-2.834] Gbit/s  loss 85.31 [85.08-88.53] %
+ 13:13:03 up 14:59,  1 user,  load average: 24.42, 21.15, 20.33
+```
+
+`05a209e`, 8 workers, invocation 3:
+```text
+ 13:13:03 up 14:59,  1 user,  load average: 24.42, 21.15, 20.33
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=8 variants=["1", "32", "32m", "32t4", "32ut2", "32ut4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1          42657 datagrams/s  goodput= 0.461 Gbit/s  sent=3551104  received=88503  loss=97.51%  host_rcvbuf_errors=3462601
+  32         58215 datagrams/s  goodput= 0.630 Gbit/s  sent=3510528  received=119337  loss=96.60%  host_rcvbuf_errors=3391191
+  32m        56301 datagrams/s  goodput= 0.609 Gbit/s  sent=3616384  received=115693  loss=96.80%  host_rcvbuf_errors=3500691
+  32t4      121591 datagrams/s  goodput= 1.315 Gbit/s  sent=4123648  received=255516  loss=93.80%  host_rcvbuf_errors=3868132
+  32ut2     132677 datagrams/s  goodput= 1.435 Gbit/s  sent=4089152  received=271351  loss=93.36%  host_rcvbuf_errors=3817801
+  32ut4     209908 datagrams/s  goodput= 2.270 Gbit/s  sent=4067520  received=429347  loss=89.44%  host_rcvbuf_errors=3638173
+--- trial 2/3 ---
+  1          41167 datagrams/s  goodput= 0.445 Gbit/s  sent=4040960  received=84644  loss=97.91%  host_rcvbuf_errors=3956316
+  32         50145 datagrams/s  goodput= 0.542 Gbit/s  sent=3168256  received=103153  loss=96.74%  host_rcvbuf_errors=3065103
+  32m        59679 datagrams/s  goodput= 0.645 Gbit/s  sent=3756480  received=123205  loss=96.72%  host_rcvbuf_errors=3633275
+  32t4      107336 datagrams/s  goodput= 1.161 Gbit/s  sent=3554880  received=223096  loss=93.72%  host_rcvbuf_errors=3331784
+  32ut2     123726 datagrams/s  goodput= 1.338 Gbit/s  sent=3369536  received=252746  loss=92.50%  host_rcvbuf_errors=3116790
+  32ut4     219549 datagrams/s  goodput= 2.375 Gbit/s  sent=3186688  received=451831  loss=85.82%  host_rcvbuf_errors=2734857
+--- trial 3/3 ---
+  1          51279 datagrams/s  goodput= 0.555 Gbit/s  sent=3130368  received=106583  loss=96.60%  host_rcvbuf_errors=3023785
+  32         58913 datagrams/s  goodput= 0.637 Gbit/s  sent=4203840  received=121042  loss=97.12%  host_rcvbuf_errors=4082798
+  32m        59340 datagrams/s  goodput= 0.642 Gbit/s  sent=4126208  received=121572  loss=97.05%  host_rcvbuf_errors=4004636
+  32t4      121360 datagrams/s  goodput= 1.313 Gbit/s  sent=4113408  received=254873  loss=93.80%  host_rcvbuf_errors=3858535
+  32ut2     139938 datagrams/s  goodput= 1.514 Gbit/s  sent=4185856  received=286342  loss=93.16%  host_rcvbuf_errors=3899514
+  32ut4     293333 datagrams/s  goodput= 3.173 Gbit/s  sent=4145280  received=602728  loss=85.46%  host_rcvbuf_errors=3542552
+=== summary over 3 trials: median [min-max] ===
+  1      datagrams/s 42657 [41167-51279]  goodput 0.461 [0.445-0.555] Gbit/s  loss 97.51 [96.60-97.91] %
+  32     datagrams/s 58215 [50145-58913]  goodput 0.630 [0.542-0.637] Gbit/s  loss 96.74 [96.60-97.12] %
+  32m    datagrams/s 59340 [56301-59679]  goodput 0.642 [0.609-0.645] Gbit/s  loss 96.80 [96.72-97.05] %
+  32t4   datagrams/s 121360 [107336-121591]  goodput 1.313 [1.161-1.315] Gbit/s  loss 93.80 [93.72-93.80] %
+  32ut2  datagrams/s 132677 [123726-139938]  goodput 1.435 [1.338-1.514] Gbit/s  loss 93.16 [92.50-93.36] %
+  32ut4  datagrams/s 219549 [209908-293333]  goodput 2.375 [2.270-3.173] Gbit/s  loss 85.82 [85.46-89.44] %
+ 13:13:43 up 14:59,  1 user,  load average: 27.72, 22.50, 20.82
+```
+
+`7d3a55b`, 8 workers, invocation 1:
+```text
+ 13:22:21 up 15:08,  1 user,  load average: 34.25, 32.90, 26.37
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=8 variants=["1x1", "32x1", "32x4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1x1        65907 datagrams/s  goodput= 0.713 Gbit/s  sent=3782208  received=136687  loss=96.39%  host_rcvbuf_errors=3645521
+  32x1       82076 datagrams/s  goodput= 0.888 Gbit/s  sent=3012992  received=170077  loss=94.36%  host_rcvbuf_errors=2842915
+  32x4       55603 datagrams/s  goodput= 0.601 Gbit/s  sent=1467840  received=123691  loss=91.57%  host_rcvbuf_errors=1344149
+--- trial 2/3 ---
+  1x1        76678 datagrams/s  goodput= 0.829 Gbit/s  sent=1146752  received=155440  loss=86.45%  host_rcvbuf_errors=991312
+  32x1       53020 datagrams/s  goodput= 0.573 Gbit/s  sent=1278528  received=111138  loss=91.31%  host_rcvbuf_errors=1167390
+  32x4      243779 datagrams/s  goodput= 2.637 Gbit/s  sent=2492672  received=502164  loss=79.85%  host_rcvbuf_errors=1990508
+--- trial 3/3 ---
+  1x1        56327 datagrams/s  goodput= 0.609 Gbit/s  sent=2075008  received=114782  loss=94.47%  host_rcvbuf_errors=1960226
+  32x1       72233 datagrams/s  goodput= 0.781 Gbit/s  sent=2391552  received=147578  loss=93.83%  host_rcvbuf_errors=2243974
+  32x4      391095 datagrams/s  goodput= 4.230 Gbit/s  sent=3308416  received=792021  loss=76.06%  host_rcvbuf_errors=2516395
+=== summary over 3 trials: median [min-max] ===
+  1x1    datagrams/s 65907 [56327-76678]  goodput 0.713 [0.609-0.829] Gbit/s  loss 94.47 [86.45-96.39] %
+  32x1   datagrams/s 72233 [53020-82076]  goodput 0.781 [0.573-0.888] Gbit/s  loss 93.83 [91.31-94.36] %
+  32x4   datagrams/s 243779 [55603-391095]  goodput 2.637 [0.601-4.230] Gbit/s  loss 79.85 [76.06-91.57] %
+exit=0
+ 13:22:41 up 15:08,  1 user,  load average: 40.99, 34.58, 27.06
+```
+
+`7d3a55b`, 8 workers, invocation 2:
+```text
+ 13:22:41 up 15:08,  1 user,  load average: 40.99, 34.58, 27.06
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=8 variants=["1x1", "32x1", "32x4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1x1        53146 datagrams/s  goodput= 0.575 Gbit/s  sent=4185984  received=109437  loss=97.39%  host_rcvbuf_errors=4076547
+  32x1       74759 datagrams/s  goodput= 0.809 Gbit/s  sent=4426112  received=153843  loss=96.52%  host_rcvbuf_errors=4272269
+  32x4      411532 datagrams/s  goodput= 4.451 Gbit/s  sent=4264256  received=835526  loss=80.41%  host_rcvbuf_errors=3428730
+--- trial 2/3 ---
+  1x1        48381 datagrams/s  goodput= 0.523 Gbit/s  sent=4467264  received=99884  loss=97.76%  host_rcvbuf_errors=4367380
+  32x1       68088 datagrams/s  goodput= 0.736 Gbit/s  sent=4453568  received=139461  loss=96.87%  host_rcvbuf_errors=4314107
+  32x4      298461 datagrams/s  goodput= 3.228 Gbit/s  sent=4304512  received=605819  loss=85.93%  host_rcvbuf_errors=3698693
+--- trial 3/3 ---
+  1x1        65082 datagrams/s  goodput= 0.704 Gbit/s  sent=3763968  received=132979  loss=96.47%  host_rcvbuf_errors=3630989
+  32x1       73685 datagrams/s  goodput= 0.797 Gbit/s  sent=4149120  received=150459  loss=96.37%  host_rcvbuf_errors=3998661
+  32x4      430972 datagrams/s  goodput= 4.661 Gbit/s  sent=4344832  received=875895  loss=79.84%  host_rcvbuf_errors=3468937
+=== summary over 3 trials: median [min-max] ===
+  1x1    datagrams/s 53146 [48381-65082]  goodput 0.575 [0.523-0.704] Gbit/s  loss 97.39 [96.47-97.76] %
+  32x1   datagrams/s 73685 [68088-74759]  goodput 0.797 [0.736-0.809] Gbit/s  loss 96.52 [96.37-96.87] %
+  32x4   datagrams/s 411532 [298461-430972]  goodput 4.451 [3.228-4.661] Gbit/s  loss 80.41 [79.84-85.93] %
+exit=0
+ 13:23:00 up 15:09,  1 user,  load average: 34.34, 33.48, 26.86
+```
+
+`7d3a55b`, 8 workers, invocation 3:
+```text
+ 13:23:00 up 15:09,  1 user,  load average: 34.34, 33.48, 26.86
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=8 variants=["1x1", "32x1", "32x4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1x1        44768 datagrams/s  goodput= 0.484 Gbit/s  sent=4528128  received=93065  loss=97.94%  host_rcvbuf_errors=4435063
+  32x1       70026 datagrams/s  goodput= 0.757 Gbit/s  sent=4504320  received=143023  loss=96.82%  host_rcvbuf_errors=4361297
+  32x4      431841 datagrams/s  goodput= 4.671 Gbit/s  sent=4242816  received=878137  loss=79.30%  host_rcvbuf_errors=3364679
+--- trial 2/3 ---
+  1x1        47564 datagrams/s  goodput= 0.514 Gbit/s  sent=4408832  received=97903  loss=97.78%  host_rcvbuf_errors=4310929
+  32x1       73027 datagrams/s  goodput= 0.790 Gbit/s  sent=4383168  received=148669  loss=96.61%  host_rcvbuf_errors=4234499
+  32x4      311242 datagrams/s  goodput= 3.366 Gbit/s  sent=3990080  received=633486  loss=84.12%  host_rcvbuf_errors=3356594
+--- trial 3/3 ---
+  1x1        51158 datagrams/s  goodput= 0.553 Gbit/s  sent=4346496  received=105731  loss=97.57%  host_rcvbuf_errors=4240765
+  32x1       72288 datagrams/s  goodput= 0.782 Gbit/s  sent=4470976  received=147702  loss=96.70%  host_rcvbuf_errors=4323274
+  32x4      198227 datagrams/s  goodput= 2.144 Gbit/s  sent=4388928  received=403972  loss=90.80%  host_rcvbuf_errors=3984956
+=== summary over 3 trials: median [min-max] ===
+  1x1    datagrams/s 47564 [44768-51158]  goodput 0.514 [0.484-0.553] Gbit/s  loss 97.78 [97.57-97.94] %
+  32x1   datagrams/s 72288 [70026-73027]  goodput 0.782 [0.757-0.790] Gbit/s  loss 96.70 [96.61-96.82] %
+  32x4   datagrams/s 311242 [198227-431841]  goodput 3.366 [2.144-4.671] Gbit/s  loss 84.12 [79.30-90.80] %
+exit=0
+ 13:23:20 up 15:09,  1 user,  load average: 29.43, 32.40, 26.65
+```
+
+`7d3a55b`, `RVISOR_EDGE_WORKERS=1`:
+```text
+ 13:23:20 up 15:09,  1 user,  load average: 29.43, 32.40, 26.65
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=1 variants=["1x1", "32x1", "32x4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1x1        57824 datagrams/s  goodput= 0.625 Gbit/s  sent=581568  received=118717  loss=79.59%  host_rcvbuf_errors=462851
+  32x1       81902 datagrams/s  goodput= 0.886 Gbit/s  sent=601472  received=166590  loss=72.30%  host_rcvbuf_errors=434882
+  32x4       80884 datagrams/s  goodput= 0.875 Gbit/s  sent=584448  received=164752  loss=71.81%  host_rcvbuf_errors=419696
+--- trial 2/3 ---
+  1x1        51524 datagrams/s  goodput= 0.557 Gbit/s  sent=597760  received=105960  loss=82.27%  host_rcvbuf_errors=491800
+  32x1       77062 datagrams/s  goodput= 0.834 Gbit/s  sent=568192  received=157746  loss=72.24%  host_rcvbuf_errors=410446
+  32x4       75377 datagrams/s  goodput= 0.815 Gbit/s  sent=504256  received=154078  loss=69.44%  host_rcvbuf_errors=350178
+--- trial 3/3 ---
+  1x1        82905 datagrams/s  goodput= 0.897 Gbit/s  sent=447488  received=168836  loss=62.27%  host_rcvbuf_errors=278652
+  32x1       83243 datagrams/s  goodput= 0.900 Gbit/s  sent=452864  received=169589  loss=62.55%  host_rcvbuf_errors=283275
+  32x4       73668 datagrams/s  goodput= 0.797 Gbit/s  sent=474880  received=150431  loss=68.32%  host_rcvbuf_errors=324449
+=== summary over 3 trials: median [min-max] ===
+  1x1    datagrams/s 57824 [51524-82905]  goodput 0.625 [0.557-0.897] Gbit/s  loss 79.59 [62.27-82.27] %
+  32x1   datagrams/s 81902 [77062-83243]  goodput 0.886 [0.834-0.900] Gbit/s  loss 72.24 [62.55-72.30] %
+  32x4   datagrams/s 75377 [73668-80884]  goodput 0.815 [0.797-0.875] Gbit/s  loss 69.44 [68.32-71.81] %
+exit=0
+ 13:23:39 up 15:09,  1 user,  load average: 30.41, 32.36, 26.75
+```
+
+`7d3a55b`, `multihost_tunnel` pass 1 before (`RVISOR_EDGE_TUNNEL_RX_BATCH=1 RVISOR_EDGE_TUNNEL_RX_THREADS=1`):
+```text
+ 13:23:39 up 15:09,  1 user,  load average: 30.41, 32.36, 26.75
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1352B cpus=32
+role=edge connecting to the switch (deadline 600s)
+edge tunnel_rx_batch=1 tunnel_rx_threads=1
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   13.73 us  p99=  108.57 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  107.14 us  p99= 1494.09 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   17.23 us  p99=  128.15 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.989 Gbit/s  sent=182528  on_wire=182528  received=182528  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.584 Gbit/s  sent=372468  on_wire=372468  received=111161  loss=70.16%
+  bulk switch->edge  native TCP             goodput= 16.231 Gbit/s
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   91.31 us  p99=  146.42 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  166.60 us  p99=  255.24 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   98.00 us  p99=  156.44 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.997 Gbit/s  sent=184384  on_wire=184384  received=184384  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.611 Gbit/s  sent=390708  on_wire=390708  received=115997  loss=70.31%
+  bulk switch->edge  native TCP             goodput= 17.143 Gbit/s
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   73.35 us  p99=  135.28 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=   71.85 us  p99= 2669.45 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   17.38 us  p99=   52.42 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.149 Gbit/s  sent=212544  on_wire=212544  received=212544  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.584 Gbit/s  sent=388020  on_wire=388020  received=113038  loss=70.87%
+  bulk switch->edge  native TCP             goodput= 16.833 Gbit/s
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 73.35 [13.73-91.31] us  p99 135.28 [108.57-146.42] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 107.14 [71.85-166.60] us  p99 1494.09 [255.24-2669.45] us
+  rtt 64 B  native TCP             p50 17.38 [17.23-98.00] us  p99 128.15 [52.42-156.44] us
+  bulk switch->edge  native UDP             goodput 1.00 [0.99-1.15] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.58 [0.58-0.61] Gbit/s
+  bulk switch->edge  native TCP             goodput 16.83 [16.23-17.14] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+exit=0
+ 13:24:07 up 15:10,  1 user,  load average: 24.20, 30.74, 26.37
+```
+
+`7d3a55b`, `multihost_tunnel` pass 1 after (`RVISOR_EDGE_TUNNEL_RX_BATCH=32`):
+```text
+ 13:24:07 up 15:10,  1 user,  load average: 24.20, 30.74, 26.37
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1352B cpus=32
+role=edge connecting to the switch (deadline 600s)
+edge tunnel_rx_batch=32 tunnel_rx_threads=4
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   83.58 us  p99=  146.49 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  155.27 us  p99=  230.55 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   93.56 us  p99=  153.51 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.049 Gbit/s  sent=193984  on_wire=193984  received=193984  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.871 Gbit/s  sent=388788  on_wire=388788  received=164363  loss=57.72%
+  bulk switch->edge  native TCP             goodput= 16.100 Gbit/s
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   89.04 us  p99=  141.67 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  163.29 us  p99=  262.73 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   97.46 us  p99=  156.05 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.052 Gbit/s  sent=194368  on_wire=194368  received=194368  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.821 Gbit/s  sent=321824  on_wire=321824  received=154512  loss=51.99%
+  bulk switch->edge  native TCP             goodput= 16.863 Gbit/s
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   16.60 us  p99=  133.94 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  151.78 us  p99=  245.38 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   80.64 us  p99=  141.71 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.998 Gbit/s  sent=184512  on_wire=184512  received=184512  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.796 Gbit/s  sent=398836  on_wire=398836  received=149808  loss=62.44%
+  bulk switch->edge  native TCP             goodput= 19.232 Gbit/s
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 83.58 [16.60-89.04] us  p99 141.67 [133.94-146.49] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 155.27 [151.78-163.29] us  p99 245.38 [230.55-262.73] us
+  rtt 64 B  native TCP             p50 93.56 [80.64-97.46] us  p99 153.51 [141.71-156.05] us
+  bulk switch->edge  native UDP             goodput 1.05 [1.00-1.05] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.82 [0.80-0.87] Gbit/s
+  bulk switch->edge  native TCP             goodput 16.86 [16.10-19.23] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+exit=0
+ 13:24:36 up 15:10,  1 user,  load average: 19.67, 29.02, 25.93
+```
+
+`7d3a55b`, `multihost_tunnel` pass 2 before (`RVISOR_EDGE_TUNNEL_RX_BATCH=1 RVISOR_EDGE_TUNNEL_RX_THREADS=1`):
+```text
+ 13:24:36 up 15:10,  1 user,  load average: 19.67, 29.02, 25.93
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1352B cpus=32
+role=edge connecting to the switch (deadline 600s)
+edge tunnel_rx_batch=1 tunnel_rx_threads=1
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   85.70 us  p99=  145.87 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  172.87 us  p99=  303.29 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   98.36 us  p99=  159.78 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.020 Gbit/s  sent=188672  on_wire=188672  received=188672  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.585 Gbit/s  sent=373300  on_wire=373300  received=110686  loss=70.35%
+  bulk switch->edge  native TCP             goodput= 19.894 Gbit/s
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   79.44 us  p99=  138.20 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  142.85 us  p99=  227.58 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   84.36 us  p99=  154.22 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.100 Gbit/s  sent=203392  on_wire=203392  received=203392  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.560 Gbit/s  sent=350184  on_wire=350184  received=107406  loss=69.33%
+  bulk switch->edge  native TCP             goodput= 15.825 Gbit/s
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   76.75 us  p99=  137.61 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  157.30 us  p99= 2919.64 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   97.39 us  p99=  157.35 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.100 Gbit/s  sent=203520  on_wire=203520  received=203520  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.577 Gbit/s  sent=367284  on_wire=367284  received=110443  loss=69.93%
+  bulk switch->edge  native TCP             goodput= 13.088 Gbit/s
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 79.44 [76.75-85.70] us  p99 138.20 [137.61-145.87] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 157.30 [142.85-172.87] us  p99 303.29 [227.58-2919.64] us
+  rtt 64 B  native TCP             p50 97.39 [84.36-98.36] us  p99 157.35 [154.22-159.78] us
+  bulk switch->edge  native UDP             goodput 1.10 [1.02-1.10] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.58 [0.56-0.59] Gbit/s
+  bulk switch->edge  native TCP             goodput 15.82 [13.09-19.89] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+exit=0
+ 13:25:07 up 15:11,  1 user,  load average: 19.20, 27.94, 25.67
+```
+
+`7d3a55b`, `multihost_tunnel` pass 2 after (`RVISOR_EDGE_TUNNEL_RX_BATCH=32`):
+```text
+ 13:25:07 up 15:11,  1 user,  load average: 19.20, 27.94, 25.67
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1352B cpus=32
+role=edge connecting to the switch (deadline 600s)
+edge tunnel_rx_batch=32 tunnel_rx_threads=4
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   78.16 us  p99=  138.35 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  137.44 us  p99=  277.20 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   17.02 us  p99=   49.55 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.285 Gbit/s  sent=237696  on_wire=237696  received=237696  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.835 Gbit/s  sent=360372  on_wire=360372  received=157784  loss=56.22%
+  bulk switch->edge  native TCP             goodput= 20.070 Gbit/s
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   14.93 us  p99=  128.81 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=   48.49 us  p99= 3686.75 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   98.80 us  p99=  164.89 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.024 Gbit/s  sent=189440  on_wire=189440  received=189440  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.791 Gbit/s  sent=331508  on_wire=331508  received=149150  loss=55.01%
+  bulk switch->edge  native TCP             goodput= 15.426 Gbit/s
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   91.85 us  p99=  139.00 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  170.46 us  p99=  283.15 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   90.10 us  p99=  147.61 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.016 Gbit/s  sent=187904  on_wire=187904  received=187834  loss=0.04%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.760 Gbit/s  sent=350004  on_wire=350004  received=143703  loss=58.94%
+  bulk switch->edge  native TCP             goodput= 16.705 Gbit/s
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 78.16 [14.93-91.85] us  p99 138.35 [128.81-139.00] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 137.44 [48.49-170.46] us  p99 283.15 [277.20-3686.75] us
+  rtt 64 B  native TCP             p50 90.10 [17.02-98.80] us  p99 147.61 [49.55-164.89] us
+  bulk switch->edge  native UDP             goodput 1.02 [1.02-1.29] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.79 [0.76-0.84] Gbit/s
+  bulk switch->edge  native TCP             goodput 16.71 [15.43-20.07] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+exit=0
+ 13:25:36 up 15:11,  1 user,  load average: 18.59, 26.92, 25.39
+```
+
+`7d3a55b`, `multihost_tunnel` pass 3 before (`RVISOR_EDGE_TUNNEL_RX_BATCH=1 RVISOR_EDGE_TUNNEL_RX_THREADS=1`):
+```text
+ 13:25:36 up 15:11,  1 user,  load average: 18.59, 26.92, 25.39
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1352B cpus=32
+role=edge connecting to the switch (deadline 600s)
+edge tunnel_rx_batch=1 tunnel_rx_threads=1
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   75.57 us  p99=  130.67 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=   92.99 us  p99=  745.66 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   17.63 us  p99=  142.07 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.044 Gbit/s  sent=193024  on_wire=193024  received=193024  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.669 Gbit/s  sent=389748  on_wire=389748  received=126738  loss=67.48%
+  bulk switch->edge  native TCP             goodput= 18.744 Gbit/s
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   87.54 us  p99=  131.96 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  147.93 us  p99=  219.70 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   80.39 us  p99=  130.28 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.987 Gbit/s  sent=182464  on_wire=182464  received=182464  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.572 Gbit/s  sent=369908  on_wire=369908  received=108167  loss=70.76%
+  bulk switch->edge  native TCP             goodput= 17.355 Gbit/s
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   98.88 us  p99=  148.38 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  173.74 us  p99=  868.10 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=  103.36 us  p99=  158.81 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.008 Gbit/s  sent=186496  on_wire=186496  received=186496  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.650 Gbit/s  sent=405300  on_wire=405300  received=123404  loss=69.55%
+  bulk switch->edge  native TCP             goodput= 20.028 Gbit/s
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 87.54 [75.57-98.88] us  p99 131.96 [130.67-148.38] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 147.93 [92.99-173.74] us  p99 745.66 [219.70-868.10] us
+  rtt 64 B  native TCP             p50 80.39 [17.63-103.36] us  p99 142.07 [130.28-158.81] us
+  bulk switch->edge  native UDP             goodput 1.01 [0.99-1.04] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.65 [0.57-0.67] Gbit/s
+  bulk switch->edge  native TCP             goodput 18.74 [17.36-20.03] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+exit=0
+ 13:26:05 up 15:12,  1 user,  load average: 16.25, 25.58, 25.00
+```
+
+`7d3a55b`, `multihost_tunnel` pass 3 after (`RVISOR_EDGE_TUNNEL_RX_BATCH=32`):
+```text
+ 13:26:05 up 15:12,  1 user,  load average: 16.25, 25.58, 25.00
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1352B cpus=32
+role=edge connecting to the switch (deadline 600s)
+edge tunnel_rx_batch=32 tunnel_rx_threads=4
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   76.58 us  p99=  130.56 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  139.17 us  p99=  214.11 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   81.66 us  p99=  139.60 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.952 Gbit/s  sent=176192  on_wire=176192  received=176192  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.843 Gbit/s  sent=400244  on_wire=400244  received=159380  loss=60.18%
+  bulk switch->edge  native TCP             goodput= 18.842 Gbit/s
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   78.45 us  p99=  132.18 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  142.44 us  p99=  219.81 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   79.63 us  p99=  134.10 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.846 Gbit/s  sent=156480  on_wire=156480  received=156480  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.776 Gbit/s  sent=350004  on_wire=350004  received=146627  loss=58.11%
+  bulk switch->edge  native TCP             goodput= 19.008 Gbit/s
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   86.62 us  p99=  142.65 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  153.96 us  p99=  225.28 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   96.00 us  p99=  144.67 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.423 Gbit/s  sent=263104  on_wire=263104  received=263104  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  1.088 Gbit/s  sent=398580  on_wire=398580  received=204745  loss=48.63%
+  bulk switch->edge  native TCP             goodput= 21.081 Gbit/s
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 78.45 [76.58-86.62] us  p99 132.18 [130.56-142.65] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 142.44 [139.17-153.96] us  p99 219.81 [214.11-225.28] us
+  rtt 64 B  native TCP             p50 81.66 [79.63-96.00] us  p99 139.60 [134.10-144.67] us
+  bulk switch->edge  native UDP             goodput 0.95 [0.85-1.42] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.84 [0.78-1.09] Gbit/s
+  bulk switch->edge  native TCP             goodput 19.01 [18.84-21.08] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+exit=0
+ 13:26:35 up 15:12,  1 user,  load average: 15.36, 24.42, 24.63
+```
+
+`a0cfd0a`, 8 workers, invocation 1:
+```text
+ 13:44:17 up 15:30,  1 user,  load average: 27.95, 23.21, 23.39
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=8 variants=["1x1", "32x1", "32x4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1x1        52120 datagrams/s  goodput= 0.564 Gbit/s  sent=2323776  received=107717  loss=95.36%  host_rcvbuf_errors=2216059
+  32x1       76145 datagrams/s  goodput= 0.824 Gbit/s  sent=2832192  received=153955  loss=94.56%  host_rcvbuf_errors=2678237
+  32x4      448379 datagrams/s  goodput= 4.850 Gbit/s  sent=2875968  received=911360  loss=68.31%  host_rcvbuf_errors=1964608
+--- trial 2/3 ---
+  1x1        64349 datagrams/s  goodput= 0.696 Gbit/s  sent=3766656  received=132091  loss=96.49%  host_rcvbuf_errors=3634565
+  32x1       79895 datagrams/s  goodput= 0.864 Gbit/s  sent=4179264  received=163951  loss=96.08%  host_rcvbuf_errors=4015313
+  32x4      288351 datagrams/s  goodput= 3.119 Gbit/s  sent=4000640  received=588667  loss=85.29%  host_rcvbuf_errors=3411973
+--- trial 3/3 ---
+  1x1        82741 datagrams/s  goodput= 0.895 Gbit/s  sent=3556928  received=168531  loss=95.26%  host_rcvbuf_errors=3388397
+  32x1       90190 datagrams/s  goodput= 0.975 Gbit/s  sent=3856768  received=183378  loss=95.25%  host_rcvbuf_errors=3673390
+  32x4      401686 datagrams/s  goodput= 4.345 Gbit/s  sent=3594368  received=818212  loss=77.24%  host_rcvbuf_errors=2776156
+=== summary over 3 trials: median [min-max] ===
+  1x1    datagrams/s 64349 [52120-82741]  goodput 0.696 [0.564-0.895] Gbit/s  loss 95.36 [95.26-96.49] %
+  32x1   datagrams/s 79895 [76145-90190]  goodput 0.864 [0.824-0.975] Gbit/s  loss 95.25 [94.56-96.08] %
+  32x4   datagrams/s 401686 [288351-448379]  goodput 4.345 [3.119-4.850] Gbit/s  loss 77.24 [68.31-85.29] %
+exit=0
+ 13:44:37 up 15:30,  1 user,  load average: 29.97, 24.07, 23.68
+
+```
+
+`a0cfd0a`, 8 workers, invocation 2:
+```text
+ 13:44:37 up 15:30,  1 user,  load average: 29.97, 24.07, 23.68
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=8 variants=["1x1", "32x1", "32x4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1x1        55397 datagrams/s  goodput= 0.599 Gbit/s  sent=4154624  received=113979  loss=97.26%  host_rcvbuf_errors=4040645
+  32x1       80979 datagrams/s  goodput= 0.876 Gbit/s  sent=2687360  received=164419  loss=93.88%  host_rcvbuf_errors=2522941
+  32x4      234588 datagrams/s  goodput= 2.537 Gbit/s  sent=1711040  received=472894  loss=72.36%  host_rcvbuf_errors=1238146
+--- trial 2/3 ---
+  1x1        69514 datagrams/s  goodput= 0.752 Gbit/s  sent=2380032  received=140971  loss=94.08%  host_rcvbuf_errors=2239061
+  32x1       86697 datagrams/s  goodput= 0.938 Gbit/s  sent=2398976  received=175819  loss=92.67%  host_rcvbuf_errors=2223157
+  32x4      216597 datagrams/s  goodput= 2.343 Gbit/s  sent=1950144  received=439266  loss=77.48%  host_rcvbuf_errors=1510878
+--- trial 3/3 ---
+  1x1        74763 datagrams/s  goodput= 0.809 Gbit/s  sent=2576064  received=152133  loss=94.09%  host_rcvbuf_errors=2423931
+  32x1       89372 datagrams/s  goodput= 0.967 Gbit/s  sent=3292608  received=181285  loss=94.49%  host_rcvbuf_errors=3111323
+  32x4      285351 datagrams/s  goodput= 3.086 Gbit/s  sent=3353472  received=580978  loss=82.68%  host_rcvbuf_errors=2772494
+=== summary over 3 trials: median [min-max] ===
+  1x1    datagrams/s 69514 [55397-74763]  goodput 0.752 [0.599-0.809] Gbit/s  loss 94.09 [94.08-97.26] %
+  32x1   datagrams/s 86697 [80979-89372]  goodput 0.938 [0.876-0.967] Gbit/s  loss 93.88 [92.67-94.49] %
+  32x4   datagrams/s 234588 [216597-285351]  goodput 2.537 [2.343-3.086] Gbit/s  loss 77.48 [72.36-82.68] %
+exit=0
+ 13:44:56 up 15:31,  1 user,  load average: 38.00, 26.32, 24.43
+
+```
+
+`a0cfd0a`, 8 workers, invocation 3:
+```text
+ 13:44:56 up 15:31,  1 user,  load average: 38.00, 26.32, 24.43
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=8 variants=["1x1", "32x1", "32x4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1x1        79320 datagrams/s  goodput= 0.858 Gbit/s  sent=3590720  received=163569  loss=95.44%  host_rcvbuf_errors=3427151
+  32x1       76302 datagrams/s  goodput= 0.825 Gbit/s  sent=4080000  received=155777  loss=96.18%  host_rcvbuf_errors=3924223
+  32x4      273411 datagrams/s  goodput= 2.957 Gbit/s  sent=3741632  received=557879  loss=85.09%  host_rcvbuf_errors=3183753
+--- trial 2/3 ---
+  1x1        63876 datagrams/s  goodput= 0.691 Gbit/s  sent=3805248  received=130490  loss=96.57%  host_rcvbuf_errors=3674758
+  32x1       80364 datagrams/s  goodput= 0.869 Gbit/s  sent=2914880  received=163104  loss=94.40%  host_rcvbuf_errors=2751776
+  32x4      405456 datagrams/s  goodput= 4.385 Gbit/s  sent=2803712  received=824870  loss=70.58%  host_rcvbuf_errors=1978842
+--- trial 3/3 ---
+  1x1        83752 datagrams/s  goodput= 0.906 Gbit/s  sent=3509184  received=171264  loss=95.12%  host_rcvbuf_errors=3337920
+  32x1       87588 datagrams/s  goodput= 0.947 Gbit/s  sent=3281024  received=178552  loss=94.56%  host_rcvbuf_errors=3102472
+  32x4      395353 datagrams/s  goodput= 4.276 Gbit/s  sent=3409664  received=806251  loss=76.35%  host_rcvbuf_errors=2603413
+=== summary over 3 trials: median [min-max] ===
+  1x1    datagrams/s 79320 [63876-83752]  goodput 0.858 [0.691-0.906] Gbit/s  loss 95.44 [95.12-96.57] %
+  32x1   datagrams/s 80364 [76302-87588]  goodput 0.869 [0.825-0.947] Gbit/s  loss 94.56 [94.40-96.18] %
+  32x4   datagrams/s 395353 [273411-405456]  goodput 4.276 [2.957-4.385] Gbit/s  loss 76.35 [70.58-85.09] %
+exit=0
+ 13:45:16 up 15:31,  1 user,  load average: 37.49, 26.95, 24.67
+
+```
+
+`a0cfd0a`, `RVISOR_EDGE_WORKERS=1`:
+```text
+ 13:45:16 up 15:31,  1 user,  load average: 37.49, 26.95, 24.67
+=== edge_tunnel_rx: worker -> EdgeUdpNode tunnel (RVTN v2 HMAC) -> internet peer ===
+trials=3 secs=2 workers=1 variants=["1x1", "32x1", "32x4"] payload=1352B cpus=32
+--- trial 1/3 ---
+  1x1        58077 datagrams/s  goodput= 0.628 Gbit/s  sent=535744  received=121126  loss=77.39%  host_rcvbuf_errors=414618
+  32x1       78860 datagrams/s  goodput= 0.853 Gbit/s  sent=572416  received=161852  loss=71.72%  host_rcvbuf_errors=410564
+  32x4       70656 datagrams/s  goodput= 0.764 Gbit/s  sent=499840  received=143964  loss=71.20%  host_rcvbuf_errors=355876
+--- trial 2/3 ---
+  1x1        50326 datagrams/s  goodput= 0.544 Gbit/s  sent=554368  received=103321  loss=81.36%  host_rcvbuf_errors=451047
+  32x1       71801 datagrams/s  goodput= 0.777 Gbit/s  sent=598400  received=146353  loss=75.54%  host_rcvbuf_errors=452047
+  32x4       80163 datagrams/s  goodput= 0.867 Gbit/s  sent=596992  received=163250  loss=72.65%  host_rcvbuf_errors=433742
+--- trial 3/3 ---
+  1x1        66876 datagrams/s  goodput= 0.723 Gbit/s  sent=531392  received=136412  loss=74.33%  host_rcvbuf_errors=394980
+  32x1       92290 datagrams/s  goodput= 0.998 Gbit/s  sent=422592  received=187254  loss=55.69%  host_rcvbuf_errors=235338
+  32x4       91591 datagrams/s  goodput= 0.991 Gbit/s  sent=376640  received=185776  loss=50.68%  host_rcvbuf_errors=190864
+=== summary over 3 trials: median [min-max] ===
+  1x1    datagrams/s 58077 [50326-66876]  goodput 0.628 [0.544-0.723] Gbit/s  loss 77.39 [74.33-81.36] %
+  32x1   datagrams/s 78860 [71801-92290]  goodput 0.853 [0.777-0.998] Gbit/s  loss 71.72 [55.69-75.54] %
+  32x4   datagrams/s 80163 [70656-91591]  goodput 0.867 [0.764-0.991] Gbit/s  loss 71.20 [50.68-72.65] %
+exit=0
+ 13:45:36 up 15:31,  1 user,  load average: 35.19, 27.00, 24.74
+
+```
+
+`a0cfd0a`, `multihost_tunnel` pass 1 before (`RVISOR_EDGE_TUNNEL_RX_BATCH=1 RVISOR_EDGE_TUNNEL_RX_THREADS=1`):
+```text
+ 13:45:36 up 15:31,  1 user,  load average: 35.19, 27.00, 24.74
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1264B tunnel_outer=1400B cpus=32
+role=edge connecting to the switch (deadline 600s)
+edge tunnel_rx_batch=1 tunnel_rx_threads=1
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+mtu: edge host 65536, switch host 65536 (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram 1400 B, native UDP bulk datagram 1292 B
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   54.21 us  p99=   84.71 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  161.00 us  p99=  272.40 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   60.73 us  p99=   89.96 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.928 Gbit/s  sent=183552  on_wire=183552  received=183552  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.606 Gbit/s  sent=357805  on_wire=357805  received=122872  loss=65.66%
+  bulk switch->edge  native TCP             goodput= 16.017 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 234933, tunnel peer socket 0
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   51.34 us  p99=   88.58 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  145.95 us  p99= 1011.96 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   18.18 us  p99=  132.09 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.256 Gbit/s  sent=248448  on_wire=248448  received=248448  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.593 Gbit/s  sent=336986  on_wire=336986  received=120386  loss=64.28%
+  bulk switch->edge  native TCP             goodput= 14.903 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 216600, tunnel peer socket 0
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   19.70 us  p99=   82.17 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  176.05 us  p99=  284.69 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   63.84 us  p99=   99.04 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.884 Gbit/s  sent=174848  on_wire=174848  received=174848  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.622 Gbit/s  sent=370125  on_wire=370125  received=126792  loss=65.74%
+  bulk switch->edge  native TCP             goodput= 18.725 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 243333, tunnel peer socket 0
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 51.34 [19.70-54.21] us  p99 84.71 [82.17-88.58] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 161.00 [145.95-176.05] us  p99 284.69 [272.40-1011.96] us
+  rtt 64 B  native TCP             p50 60.73 [18.18-63.84] us  p99 99.04 [89.96-132.09] us
+  bulk switch->edge  native UDP             goodput 0.93 [0.88-1.26] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.61 [0.59-0.62] Gbit/s
+  bulk switch->edge  native TCP             goodput 16.02 [14.90-18.73] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+exit=0
+ 13:46:04 up 15:32,  1 user,  load average: 31.69, 26.82, 24.73
+
+```
+
+`a0cfd0a`, `multihost_tunnel` pass 1 after (`RVISOR_EDGE_TUNNEL_RX_BATCH=32 RVISOR_EDGE_TUNNEL_RX_THREADS=1`):
+```text
+ 13:46:04 up 15:32,  1 user,  load average: 31.69, 26.82, 24.73
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1264B tunnel_outer=1400B cpus=32
+role=edge connecting to the switch (deadline 600s)
+edge tunnel_rx_batch=32 tunnel_rx_threads=1
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+mtu: edge host 65536, switch host 65536 (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram 1400 B, native UDP bulk datagram 1292 B
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   48.57 us  p99=   74.30 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  149.86 us  p99=  222.55 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   55.25 us  p99=   86.20 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.957 Gbit/s  sent=189376  on_wire=189376  received=189376  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.758 Gbit/s  sent=390221  on_wire=390221  received=154025  loss=60.53%
+  bulk switch->edge  native TCP             goodput= 19.214 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 236196, tunnel peer socket 0
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   14.91 us  p99=   74.05 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=   41.24 us  p99= 3923.99 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   17.74 us  p99=   86.87 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.947 Gbit/s  sent=187456  on_wire=187456  received=187456  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.870 Gbit/s  sent=356085  on_wire=356085  received=175066  loss=50.84%
+  bulk switch->edge  native TCP             goodput= 18.670 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 181019, tunnel peer socket 0
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   53.16 us  p99=   84.58 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  159.04 us  p99=  239.90 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   53.93 us  p99=   93.11 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.996 Gbit/s  sent=196992  on_wire=196992  received=196992  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.798 Gbit/s  sent=416909  on_wire=416909  received=161963  loss=61.15%
+  bulk switch->edge  native TCP             goodput= 15.173 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 254946, tunnel peer socket 0
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 48.57 [14.91-53.16] us  p99 74.30 [74.05-84.58] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 149.86 [41.24-159.04] us  p99 239.90 [222.55-3923.99] us
+  rtt 64 B  native TCP             p50 53.93 [17.74-55.25] us  p99 86.87 [86.20-93.11] us
+  bulk switch->edge  native UDP             goodput 0.96 [0.95-1.00] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.80 [0.76-0.87] Gbit/s
+  bulk switch->edge  native TCP             goodput 18.67 [15.17-19.21] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+exit=0
+ 13:46:31 up 15:32,  1 user,  load average: 27.62, 26.31, 24.63
+
+```
+
+`a0cfd0a`, `multihost_tunnel` pass 2 before (`RVISOR_EDGE_TUNNEL_RX_BATCH=1 RVISOR_EDGE_TUNNEL_RX_THREADS=1`):
+```text
+ 13:46:31 up 15:32,  1 user,  load average: 27.62, 26.31, 24.63
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1264B tunnel_outer=1400B cpus=32
+role=edge connecting to the switch (deadline 600s)
+edge tunnel_rx_batch=1 tunnel_rx_threads=1
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+mtu: edge host 65536, switch host 65536 (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram 1400 B, native UDP bulk datagram 1292 B
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   51.95 us  p99=   86.67 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  147.39 us  p99=  272.38 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   17.92 us  p99=  202.14 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.981 Gbit/s  sent=194048  on_wire=194048  received=194048  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.874 Gbit/s  sent=301698  on_wire=301698  received=176392  loss=41.53%
+  bulk switch->edge  native TCP             goodput= 15.632 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 125306, tunnel peer socket 0
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   53.23 us  p99=   89.98 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  145.01 us  p99=  237.78 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   52.26 us  p99=   82.70 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.848 Gbit/s  sent=167872  on_wire=167872  received=167872  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.528 Gbit/s  sent=399548  on_wire=399548  received=108000  loss=72.97%
+  bulk switch->edge  native TCP             goodput= 18.329 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 291548, tunnel peer socket 0
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   57.86 us  p99=   96.61 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  175.55 us  p99=  279.53 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   65.90 us  p99=  104.82 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.020 Gbit/s  sent=201728  on_wire=201728  received=201728  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.597 Gbit/s  sent=344269  on_wire=344269  received=121891  loss=64.59%
+  bulk switch->edge  native TCP             goodput= 17.995 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 222378, tunnel peer socket 0
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 53.23 [51.95-57.86] us  p99 89.98 [86.67-96.61] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 147.39 [145.01-175.55] us  p99 272.38 [237.78-279.53] us
+  rtt 64 B  native TCP             p50 52.26 [17.92-65.90] us  p99 104.82 [82.70-202.14] us
+  bulk switch->edge  native UDP             goodput 0.98 [0.85-1.02] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.60 [0.53-0.87] Gbit/s
+  bulk switch->edge  native TCP             goodput 17.99 [15.63-18.33] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+exit=0
+ 13:46:59 up 15:33,  1 user,  load average: 24.59, 25.64, 24.45
+
+```
+
+`a0cfd0a`, `multihost_tunnel` pass 2 after (`RVISOR_EDGE_TUNNEL_RX_BATCH=32 RVISOR_EDGE_TUNNEL_RX_THREADS=1`):
+```text
+ 13:46:59 up 15:33,  1 user,  load average: 24.59, 25.64, 24.45
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1264B tunnel_outer=1400B cpus=32
+role=edge connecting to the switch (deadline 600s)
+edge tunnel_rx_batch=32 tunnel_rx_threads=1
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+mtu: edge host 65536, switch host 65536 (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram 1400 B, native UDP bulk datagram 1292 B
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   56.46 us  p99=   94.41 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=   72.35 us  p99= 1446.86 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   51.22 us  p99=  105.26 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.957 Gbit/s  sent=189248  on_wire=189248  received=189248  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.724 Gbit/s  sent=332045  on_wire=332045  received=146672  loss=55.83%
+  bulk switch->edge  native TCP             goodput= 16.784 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 185373, tunnel peer socket 0
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   55.56 us  p99=   85.13 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  162.11 us  p99=  278.97 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   58.62 us  p99=   94.06 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.978 Gbit/s  sent=193088  on_wire=193088  received=193088  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.774 Gbit/s  sent=369997  on_wire=369997  received=155869  loss=57.87%
+  bulk switch->edge  native TCP             goodput= 18.606 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 214128, tunnel peer socket 0
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   57.20 us  p99=   91.04 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  160.27 us  p99=  221.97 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   58.87 us  p99=   94.48 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.861 Gbit/s  sent=170304  on_wire=170304  received=170304  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.787 Gbit/s  sent=406029  on_wire=406029  received=158131  loss=61.05%
+  bulk switch->edge  native TCP             goodput= 16.989 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 247898, tunnel peer socket 0
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 56.46 [55.56-57.20] us  p99 91.04 [85.13-94.41] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 160.27 [72.35-162.11] us  p99 278.97 [221.97-1446.86] us
+  rtt 64 B  native TCP             p50 58.62 [51.22-58.87] us  p99 94.48 [94.06-105.26] us
+  bulk switch->edge  native UDP             goodput 0.96 [0.86-0.98] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.77 [0.72-0.79] Gbit/s
+  bulk switch->edge  native TCP             goodput 16.99 [16.78-18.61] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+exit=0
+ 13:47:27 up 15:33,  1 user,  load average: 22.84, 25.19, 24.34
+
+```
+
+`a0cfd0a`, `multihost_tunnel` pass 3 before (`RVISOR_EDGE_TUNNEL_RX_BATCH=1 RVISOR_EDGE_TUNNEL_RX_THREADS=1`):
+```text
+ 13:47:27 up 15:33,  1 user,  load average: 22.84, 25.19, 24.34
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1264B tunnel_outer=1400B cpus=32
+role=edge connecting to the switch (deadline 600s)
+edge tunnel_rx_batch=1 tunnel_rx_threads=1
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+mtu: edge host 65536, switch host 65536 (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram 1400 B, native UDP bulk datagram 1292 B
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   45.36 us  p99=   72.56 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  150.11 us  p99=  220.59 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   54.95 us  p99=   85.56 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.807 Gbit/s  sent=159680  on_wire=159680  received=159680  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.530 Gbit/s  sent=381837  on_wire=381837  received=106786  loss=72.03%
+  bulk switch->edge  native TCP             goodput= 16.141 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 275051, tunnel peer socket 0
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   48.07 us  p99=   72.89 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  149.46 us  p99=  239.22 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   54.37 us  p99=   90.27 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.877 Gbit/s  sent=173504  on_wire=173504  received=173504  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.480 Gbit/s  sent=394829  on_wire=394829  received=98073  loss=75.16%
+  bulk switch->edge  native TCP             goodput= 17.456 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 296756, tunnel peer socket 0
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   45.95 us  p99=   72.08 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  145.33 us  p99=  220.50 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   51.15 us  p99=   83.37 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.929 Gbit/s  sent=183808  on_wire=183808  received=183808  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.558 Gbit/s  sent=432525  on_wire=432525  received=113443  loss=73.77%
+  bulk switch->edge  native TCP             goodput= 20.134 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 319082, tunnel peer socket 0
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 45.95 [45.36-48.07] us  p99 72.56 [72.08-72.89] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 149.46 [145.33-150.11] us  p99 220.59 [220.50-239.22] us
+  rtt 64 B  native TCP             p50 54.37 [51.15-54.95] us  p99 85.56 [83.37-90.27] us
+  bulk switch->edge  native UDP             goodput 0.88 [0.81-0.93] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.53 [0.48-0.56] Gbit/s
+  bulk switch->edge  native TCP             goodput 17.46 [16.14-20.13] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+exit=0
+ 13:47:54 up 15:33,  1 user,  load average: 20.81, 24.57, 24.16
+
+```
+
+`a0cfd0a`, `multihost_tunnel` pass 3 after (`RVISOR_EDGE_TUNNEL_RX_BATCH=32 RVISOR_EDGE_TUNNEL_RX_THREADS=1`):
+```text
+ 13:47:54 up 15:33,  1 user,  load average: 20.81, 24.57, 24.16
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+role=switch waiting up to 900s for the edge
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1264B tunnel_outer=1400B cpus=32
+role=edge connecting to the switch (deadline 600s)
+edge tunnel_rx_batch=32 tunnel_rx_threads=1
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+mtu: edge host 65536, switch host 65536 (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram 1400 B, native UDP bulk datagram 1292 B
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=   44.76 us  p99=   66.30 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  129.86 us  p99=  207.01 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   50.57 us  p99=   77.49 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.942 Gbit/s  sent=186368  on_wire=186368  received=186368  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.837 Gbit/s  sent=452941  on_wire=452941  received=168580  loss=62.78%
+  bulk switch->edge  native TCP             goodput= 18.761 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 284361, tunnel peer socket 0
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=   49.27 us  p99=   75.90 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  137.99 us  p99=  216.15 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   51.50 us  p99=   97.88 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  1.235 Gbit/s  sent=244352  on_wire=244352  received=244352  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.653 Gbit/s  sent=432781  on_wire=432781  received=132018  loss=69.50%
+  bulk switch->edge  native TCP             goodput= 16.948 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 300763, tunnel peer socket 0
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=   48.94 us  p99=   87.74 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  132.69 us  p99=  206.52 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   48.44 us  p99=   82.44 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  0.985 Gbit/s  sent=194880  on_wire=194880  received=194880  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  0.861 Gbit/s  sent=438669  on_wire=438669  received=173981  loss=60.34%
+  bulk switch->edge  native TCP             goodput= 19.245 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 264688, tunnel peer socket 0
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 48.94 [44.76-49.27] us  p99 75.90 [66.30-87.74] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 132.69 [129.86-137.99] us  p99 207.01 [206.52-216.15] us
+  rtt 64 B  native TCP             p50 50.57 [48.44-51.50] us  p99 82.44 [77.49-97.88] us
+  bulk switch->edge  native UDP             goodput 0.99 [0.94-1.24] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 0.84 [0.65-0.86] Gbit/s
+  bulk switch->edge  native TCP             goodput 18.76 [16.95-19.25] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+exit=0
+ 13:48:21 up 15:34,  1 user,  load average: 16.25, 23.11, 23.69
+
 ```

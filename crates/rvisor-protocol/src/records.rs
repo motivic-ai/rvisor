@@ -20,6 +20,12 @@ pub enum JobKind {
     Sandbox = 0,
     /// A job that builds a content-addressed image from an `ImageBuildSpec` (`RVBS`) spec blob.
     ImageBuild = 1,
+    /// One replica of a function's pool: started from the function's template, serves calls taken
+    /// from the pool's queue, and is scaled by the autoscaler. A workflow step runs as a call here.
+    Function = 2,
+    /// One run of a workflow: its body awaits steps, journals their results, and is paused,
+    /// resumed and forked as one job.
+    Workflow = 3,
 }
 
 impl JobKind {
@@ -31,6 +37,8 @@ impl JobKind {
         match value {
             0 => Ok(Self::Sandbox),
             1 => Ok(Self::ImageBuild),
+            2 => Ok(Self::Function),
+            3 => Ok(Self::Workflow),
             _ => Err(WireError::InvalidDiscriminant {
                 field: "create_record.kind",
                 value: value as u64,
@@ -41,25 +49,55 @@ impl JobKind {
 
 /// What isolates a job on its worker. One byte of the create record.
 ///
-/// Only `Rvisor` exists: one sandbox under one warden. The byte is reserved so that other runtimes
-/// (a virtual machine, a plain supervised process) can be added without changing the record's
-/// layout. Until one exists the struct has no field for it: encoding writes `0` and decoding
-/// refuses anything else.
+/// # Rollout rule for a new value
+///
+/// A new value is written under the unchanged [`crate::RECORD_VERSION`], and a build that does
+/// not know it refuses the whole record on decode. Nothing negotiates a record, so the order of
+/// the upgrade is the operator's to keep:
+///
+/// - **Log first, and no way back.** Every voter of every log group runs a build that knows the
+///   value before the first create that carries it, and no write-ahead log holding such a record
+///   is afterwards opened by an older build. An older replica does not stop: it answers the
+///   committed record with an item error while the others create the job, so job tables and
+///   sequence counters differ between replicas, and an older leader later hands out a `JobId`
+///   that is already taken.
+/// - **Then the API** that admits the value, which is what writes the first such record.
+/// - **Workers in any order.** The runtime reaches a worker as a spawn source that exists only
+///   from a wire version ([`crate::SPAWN_BARE_PROTOCOL_VERSION`] for `Bare`), and the scheduler
+///   places such a job only on a worker whose session negotiated that version. Until one with
+///   room has joined, the job stays pending.
+///
+/// `Bare` (value 1) is the first value added this way.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum JobRuntime {
+    /// One sandbox under one warden.
     #[default]
     Rvisor = 0,
+    /// A plain process the worker supervises directly, with no isolation: for the fleet
+    /// operator's own services only. The API admits it for the admin key alone. Its spec blob
+    /// is a cold-boot spec whose image is a data blob holding the executable. It has no
+    /// snapshot, so it never names a manifest and is never resumed.
+    Bare = 1,
 }
 
 impl JobRuntime {
     pub const fn from_u8(value: u8) -> Result<Self, WireError> {
         match value {
             0 => Ok(Self::Rvisor),
+            1 => Ok(Self::Bare),
             _ => Err(WireError::InvalidDiscriminant {
                 field: "create_record.runtime",
                 value: value as u64,
             }),
+        }
+    }
+
+    /// Text form used by the HTTP API, the SDK and the CLI.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rvisor => "rvisor",
+            Self::Bare => "bare",
         }
     }
 }
@@ -86,9 +124,22 @@ pub enum JobTier {
     OnDemand = 0,
     /// May run on any worker (reclaimable preferred) with the chosen [`PreemptionOutcome`].
     Spot = 1,
+    /// Spot that may wait for low fleet utilization to start, and starts as spot no later than
+    /// [`JobCreateRequest::batch_start_deadline_unix_ms`].
+    Batch = 2,
 }
 
-/// Behaviour requested by a [`JobTier::Spot`] job on reclaim or preemption.
+impl JobTier {
+    /// Whether jobs of this tier may run on reclaimable workers and be preempted for capacity.
+    pub const fn is_reclaimable(self) -> bool {
+        match self {
+            Self::OnDemand => false,
+            Self::Spot | Self::Batch => true,
+        }
+    }
+}
+
+/// Behaviour requested by a reclaimable-tier ([`JobTier::is_reclaimable`]) job on reclaim or preemption.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum PreemptionOutcome {
@@ -167,6 +218,7 @@ impl CreateFlags {
         match ((self.0 & Self::TIER_MASK) >> Self::TIER_SHIFT) as u8 {
             0 => Ok(JobTier::OnDemand),
             1 => Ok(JobTier::Spot),
+            2 => Ok(JobTier::Batch),
             v => Err(WireError::InvalidDiscriminant {
                 field: "create_flags.tier",
                 value: v as u64,
@@ -251,13 +303,16 @@ impl AffinityHint {
 /// - `116..120`: `policy_id: u32`
 /// - `120..136`: `affinity_hint: [u8; 16]` ([`AffinityHint`])
 /// - `136..146`: `job_id: [u8; 10]` (zero for Create; existing target ID for Resume)
-/// - `146..147`: `runtime: u8` ([`JobRuntime`]; only `0` today, so the struct has no field for it)
-/// - `147..192`: `reserved: [u8; 45]` (must be zero)
+/// - `146..147`: `runtime: u8` ([`JobRuntime`])
+/// - `147..152`: `reserved: [u8; 5]` (must be zero)
+/// - `152..160`: `batch_start_deadline_unix_ms: u64` (non-zero iff the tier is [`JobTier::Batch`])
+/// - `160..192`: `reserved: [u8; 32]` (must be zero)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct JobCreateRequest {
     pub record_version: u16,
     pub blob_tag: BlobTag,
     pub kind: JobKind,
+    pub runtime: JobRuntime,
     pub shape_class: ShapeClassId,
     pub tenant_id: TenantId,
     pub request_id: RequestId,
@@ -270,6 +325,11 @@ pub struct JobCreateRequest {
     pub policy_id: PolicyId,
     pub affinity_hint: AffinityHint,
     pub job_id: JobId,
+    /// Wall-clock Unix ms by which a [`JobTier::Batch`] job starts, as spot if the fleet is still
+    /// busy. The API sets it once from the caller's relative `within`, so replays and failovers see
+    /// one value. Zero for every other tier. Unrelated to `deadline_unix_ms`, which bounds when the
+    /// log still accepts this request.
+    pub batch_start_deadline_unix_ms: u64,
 }
 
 impl JobCreateRequest {
@@ -283,6 +343,7 @@ impl JobCreateRequest {
         }
         validate_create_blob_tag(self.blob_tag, &self.manifest_digest, &self.spec_digest)?;
         self.flags.validate()?;
+        validate_batch_start_deadline(self.flags, self.batch_start_deadline_unix_ms)?;
         match self.flags.mode() {
             CreateMode::Create if !self.job_id.is_zero() => {
                 return Err(WireError::InvalidField(
@@ -296,6 +357,7 @@ impl JobCreateRequest {
             }
             _ => {}
         }
+        validate_runtime(self.runtime, self.flags.mode(), &self.manifest_digest)?;
 
         let mut buf = [0u8; Self::WIRE_LEN];
         buf[0..2].copy_from_slice(&self.record_version.to_le_bytes());
@@ -313,8 +375,8 @@ impl JobCreateRequest {
         buf[116..120].copy_from_slice(&self.policy_id.to_le_bytes());
         buf[120..136].copy_from_slice(&self.affinity_hint.to_le_bytes());
         buf[136..146].copy_from_slice(&self.job_id.to_le_bytes());
-        buf[146] = JobRuntime::Rvisor as u8;
-        // buf[147..192] stays zeroed.
+        buf[146] = self.runtime as u8;
+        buf[152..160].copy_from_slice(&self.batch_start_deadline_unix_ms.to_le_bytes());
         Ok(buf)
     }
 
@@ -332,9 +394,12 @@ impl JobCreateRequest {
         }
         let blob_tag = BlobTag(bytes[2]);
         let kind = JobKind::from_u8(bytes[3])?;
-        // Stops compiling when a second runtime exists, which is when the struct needs the field.
-        let JobRuntime::Rvisor = JobRuntime::from_u8(bytes[146])?;
-        if bytes[147..192].iter().any(|&b| b != 0) {
+        let runtime = JobRuntime::from_u8(bytes[146])?;
+        if bytes[147..152]
+            .iter()
+            .chain(&bytes[160..192])
+            .any(|&b| b != 0)
+        {
             return Err(WireError::NonZeroReserved("create_record.reserved"));
         }
 
@@ -344,6 +409,8 @@ impl JobCreateRequest {
 
         let flags = CreateFlags(u32::from_le_bytes(bytes[112..116].try_into().unwrap()));
         flags.validate()?;
+        let batch_start_deadline_unix_ms = u64::from_le_bytes(bytes[152..160].try_into().unwrap());
+        validate_batch_start_deadline(flags, batch_start_deadline_unix_ms)?;
 
         let job_id = JobId::from_le_bytes(bytes[136..146].try_into().unwrap());
         match flags.mode() {
@@ -359,11 +426,13 @@ impl JobCreateRequest {
             }
             _ => {}
         }
+        validate_runtime(runtime, flags.mode(), &manifest_digest)?;
 
         Ok(Self {
             record_version,
             blob_tag,
             kind,
+            runtime,
             shape_class: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
             tenant_id: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
             request_id: bytes[16..32].try_into().unwrap(),
@@ -376,7 +445,20 @@ impl JobCreateRequest {
             policy_id: u32::from_le_bytes(bytes[116..120].try_into().unwrap()),
             affinity_hint: AffinityHint::from_le_bytes(bytes[120..136].try_into().unwrap()),
             job_id,
+            batch_start_deadline_unix_ms,
         })
+    }
+}
+
+fn validate_batch_start_deadline(flags: CreateFlags, deadline: u64) -> Result<(), WireError> {
+    match (flags.tier()?, deadline) {
+        (JobTier::Batch, 0) => Err(WireError::InvalidField(
+            "batch_start_deadline_unix_ms must be non-zero for JobTier::Batch",
+        )),
+        (JobTier::Batch, _) | (JobTier::OnDemand | JobTier::Spot, 0) => Ok(()),
+        (JobTier::OnDemand | JobTier::Spot, _) => Err(WireError::InvalidField(
+            "batch_start_deadline_unix_ms must be zero unless the tier is JobTier::Batch",
+        )),
     }
 }
 
@@ -396,6 +478,23 @@ fn validate_create_blob_tag(
         ));
     }
     Ok(())
+}
+
+fn validate_runtime(
+    runtime: JobRuntime,
+    mode: CreateMode,
+    manifest_digest: &Digest,
+) -> Result<(), WireError> {
+    match runtime {
+        JobRuntime::Rvisor => Ok(()),
+        JobRuntime::Bare if mode == CreateMode::Resume => Err(WireError::InvalidField(
+            "a bare job has no snapshot and cannot be resumed",
+        )),
+        JobRuntime::Bare if *manifest_digest != [0u8; 32] => Err(WireError::InvalidField(
+            "a bare job starts from a spec blob, never a manifest",
+        )),
+        JobRuntime::Bare => Ok(()),
+    }
 }
 
 /// Kind of a [`PlacementRecord`] committed to the shard log.
