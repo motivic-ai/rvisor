@@ -234,6 +234,8 @@ pub enum AllocatorError {
         expected_worker_id: WorkerId,
     },
     InvalidConfig,
+    /// A replicated request id was already used for a different command.
+    RequestIdReused,
 }
 
 impl fmt::Display for AllocatorError {
@@ -255,6 +257,7 @@ impl fmt::Display for AllocatorError {
                 "port block ({ip}, {block_index}) is not in worker {expected_worker_id}'s leased chunk"
             ),
             Self::InvalidConfig => write!(f, "invalid port-block pool configuration"),
+            Self::RequestIdReused => write!(f, "request id already used for another command"),
         }
     }
 }
@@ -346,31 +349,52 @@ struct PoolState {
 /// How many recent replicated requests [`PortBlockStateMachine`] remembers for retry dedupe.
 ///
 /// A retry of a request whose first attempt committed is answered from this window as long
-/// as fewer than this many other requests committed in between.
+/// as fewer than this many other requests committed in between (see also
+/// [`RECENT_REQUEST_BYTES`]).
 pub const RECENT_REQUEST_WINDOW: usize = 4096;
 
-/// `(request id, fingerprint of the command without its timestamp)`.
-type RequestKey = (RequestId, u32);
+/// Cap on the command and reply bytes held by the retry window; the oldest requests are
+/// dropped first, and the newest one is always kept.
+pub const RECENT_REQUEST_BYTES: usize = 1 << 20;
 
-/// FIFO window of the replies to the most recent replicated requests.
+/// The command a request id was first used for (encoded without version and timestamp)
+/// and its reply.
+struct RecentRequest {
+    command: Vec<u8>,
+    reply: Vec<u8>,
+}
+
+impl RecentRequest {
+    fn bytes(&self) -> usize {
+        self.command.len() + self.reply.len()
+    }
+}
+
+/// FIFO window of the most recent replicated requests, bounded by count and bytes.
 #[derive(Default)]
 struct RecentRequests {
-    order: VecDeque<RequestKey>,
-    replies: HashMap<RequestKey, Vec<u8>>,
+    order: VecDeque<RequestId>,
+    entries: HashMap<RequestId, RecentRequest>,
+    bytes: usize,
 }
 
 impl RecentRequests {
-    fn get(&self, key: &RequestKey) -> Option<&Vec<u8>> {
-        self.replies.get(key)
+    fn get(&self, id: &RequestId) -> Option<&RecentRequest> {
+        self.entries.get(id)
     }
 
-    fn insert(&mut self, key: RequestKey, reply: Vec<u8>) {
-        if self.replies.insert(key, reply).is_none() {
-            self.order.push_back(key);
+    fn insert(&mut self, id: RequestId, entry: RecentRequest) {
+        self.bytes += entry.bytes();
+        if let Some(old) = self.entries.insert(id, entry) {
+            self.bytes -= old.bytes();
+        } else {
+            self.order.push_back(id);
         }
-        while self.order.len() > RECENT_REQUEST_WINDOW {
-            if let Some(old) = self.order.pop_front() {
-                self.replies.remove(&old);
+        while self.order.len() > 1
+            && (self.order.len() > RECENT_REQUEST_WINDOW || self.bytes > RECENT_REQUEST_BYTES)
+        {
+            if let Some(old) = self.order.pop_front().and_then(|o| self.entries.remove(&o)) {
+                self.bytes -= old.bytes();
             }
         }
     }
@@ -1174,17 +1198,18 @@ impl PortBlockAllocator {
             }
         }
 
-        // v2: recent request replies, oldest first.
+        // v2: recent requests, oldest first: id, command, reply.
         let recent = &self.recent_requests;
         out.extend_from_slice(&(recent.order.len() as u32).to_le_bytes());
-        for key in &recent.order {
-            let reply = &recent.replies[key];
-            let len = u32::try_from(reply.len())
-                .map_err(|_| "recent request reply exceeds u32::MAX".to_owned())?;
-            out.extend_from_slice(&key.0);
-            out.extend_from_slice(&key.1.to_le_bytes());
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(reply);
+        for id in &recent.order {
+            let entry = &recent.entries[id];
+            out.extend_from_slice(id);
+            for bytes in [&entry.command, &entry.reply] {
+                let len = u32::try_from(bytes.len())
+                    .map_err(|_| "recent request entry exceeds u32::MAX".to_owned())?;
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
         }
 
         let crc = crc32_ieee(&out[SNAP_HEADER_LEN..]);
@@ -1428,13 +1453,14 @@ impl PortBlockAllocator {
             }
             for _ in 0..count {
                 let id: RequestId = r.read_slice(16)?.try_into().unwrap();
-                let fingerprint = r.read_u32()?;
+                let len = r.read_u32()? as usize;
+                let command = r.read_slice(len)?.to_vec();
                 let len = r.read_u32()? as usize;
                 let reply = r.read_slice(len)?.to_vec();
-                if recent_requests.get(&(id, fingerprint)).is_some() {
+                if recent_requests.get(&id).is_some() {
                     return Err("duplicate recent request in port-block snapshot".into());
                 }
-                recent_requests.insert((id, fingerprint), reply);
+                recent_requests.insert(id, RecentRequest { command, reply });
             }
         }
 
@@ -1530,6 +1556,7 @@ const ERR_TAG_BLOCK_NOT_FOUND: u8 = 4;
 const ERR_TAG_BLOCK_NOT_ASSIGNED: u8 = 5;
 const ERR_TAG_BLOCK_NOT_IN_WORKER_CHUNK: u8 = 6;
 const ERR_TAG_INVALID_CONFIG: u8 = 7;
+const ERR_TAG_REQUEST_ID_REUSED: u8 = 8;
 
 const SNAP_MAGIC: [u8; 4] = *b"RVPB";
 const SNAP_VERSION: u16 = 2;
@@ -1538,7 +1565,11 @@ const SNAP_HEADER_LEN: usize = 16;
 impl AllocatorCommand {
     /// Encode the Raft entry for `self` at `now_ms` tagged with `request_id`: once the entry
     /// commits, re-proposing the same command with the same id (at any `now_ms`) returns the
-    /// original reply instead of applying again.
+    /// original reply instead of applying again; the same id on a different command gets
+    /// [`AllocatorError::RequestIdReused`].
+    ///
+    /// Replicas older than this format decode such an entry as a codec error and skip it, so
+    /// every replica must run a binary that reads it before the first one is proposed.
     pub fn encode_request(&self, now_ms: u64, request_id: RequestId) -> Result<Vec<u8>, String> {
         let cmd = self.encode(now_ms)?;
         let mut out = Vec::with_capacity(REQUEST_HEADER_LEN + cmd.len());
@@ -1885,6 +1916,9 @@ fn encode_apply_reply(res: Result<AllocatorEvent, AllocatorError>) -> Vec<u8> {
                 AllocatorError::InvalidConfig => {
                     out.push(ERR_TAG_INVALID_CONFIG);
                 }
+                AllocatorError::RequestIdReused => {
+                    out.push(ERR_TAG_REQUEST_ID_REUSED);
+                }
             }
         }
     }
@@ -2035,6 +2069,7 @@ fn decode_apply_reply(bytes: &[u8]) -> Result<AllocatorEvent, ReplicatedAllocato
                     }
                 }
                 ERR_TAG_INVALID_CONFIG => AllocatorError::InvalidConfig,
+                ERR_TAG_REQUEST_ID_REUSED => AllocatorError::RequestIdReused,
                 other => {
                     return Err(ReplicatedAllocatorError::Codec(format!(
                         "unknown allocator error tag: {other}"
@@ -2269,15 +2304,22 @@ impl StateMachine for PortBlockStateMachine {
             Ok(decoded) => decoded,
             Err(msg) => return encode_codec_err_reply(&msg),
         };
-        // The fingerprint skips the wire version and timestamp so a retry may carry a new `now_ms`.
-        let key = request_id.map(|id| (id, crc32_ieee(&cmd_bytes[9..])));
+        // A retry may carry a new `now_ms`, so the stored command skips version and timestamp.
+        let command = &cmd_bytes[9..];
         let mut guard = self.shared.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(reply) = key.as_ref().and_then(|k| guard.recent_requests.get(k)) {
-            return reply.clone();
+        if let Some(seen) = request_id.and_then(|id| guard.recent_requests.get(&id)) {
+            if seen.command == command {
+                return seen.reply.clone();
+            }
+            return encode_apply_reply(Err(AllocatorError::RequestIdReused));
         }
         let reply = encode_apply_reply(guard.apply(cmd, now_ms));
-        if let Some(key) = key {
-            guard.recent_requests.insert(key, reply.clone());
+        if let Some(id) = request_id {
+            let entry = RecentRequest {
+                command: command.to_vec(),
+                reply: reply.clone(),
+            };
+            guard.recent_requests.insert(id, entry);
         }
         reply
     }
@@ -2447,8 +2489,8 @@ impl ReplicatedPortBlockGroup {
     ///
     /// A `Timeout` or `NotLeader` error does not mean the command was not applied. Pick one
     /// `request_id` per logical operation and pass the same one on every retry: the group
-    /// applies it at most once and answers retries with the original reply, as long as fewer
-    /// than [`RECENT_REQUEST_WINDOW`] other requests committed in between.
+    /// applies it at most once and answers retries with the original reply while the request
+    /// is still in the window ([`RECENT_REQUEST_WINDOW`] requests, [`RECENT_REQUEST_BYTES`]).
     pub fn propose_command(
         &self,
         request_id: RequestId,
@@ -3646,7 +3688,7 @@ mod tests {
         assert_eq!(stats.leased_chunk_blocks, 4);
         assert_eq!(stats.free_blocks, 4);
 
-        // A new id, or the same id on a different command, is a new request.
+        // A new id is a new request; the same id on a different command is refused.
         let other = sm.apply(
             5,
             LeaderTerm(3),
@@ -3665,7 +3707,7 @@ mod tests {
                 &reused.encode_request(1_400, [2; 16]).unwrap()
             )),
             Err(ReplicatedAllocatorError::Allocator(
-                AllocatorError::PoolExhausted(PoolId::Shared)
+                AllocatorError::RequestIdReused
             ))
         );
 
@@ -3735,7 +3777,7 @@ mod tests {
         let restored = PortBlockAllocator::from_snapshot(&restored.snapshot().unwrap()).unwrap();
         assert_eq!(restored.recent_requests.order.len(), RECENT_REQUEST_WINDOW);
         assert_eq!(
-            restored.recent_requests.replies.len(),
+            restored.recent_requests.entries.len(),
             RECENT_REQUEST_WINDOW
         );
         assert!(
@@ -3743,8 +3785,123 @@ mod tests {
                 .recent_requests
                 .order
                 .iter()
-                .all(|k| k.0 != [1; 16] && k.0 != [2; 16])
+                .all(|id| *id != [1; 16] && *id != [2; 16])
         );
+    }
+
+    #[test]
+    fn reused_request_id_with_crc_colliding_command_is_refused() {
+        // Two commands whose dedupe-relevant bytes share a CRC-32 (0xa6994e01).
+        let a = AllocatorCommand::AllocateChunk {
+            worker_id: 101,
+            pool: PoolId::Shared,
+            chunk_size: 4,
+        };
+        let b = AllocatorCommand::AllocateChunk {
+            worker_id: 7_976_584_740,
+            pool: PoolId::Shared,
+            chunk_size: 4,
+        };
+        let (ea, eb) = (a.encode(0).unwrap(), b.encode(0).unwrap());
+        assert_eq!(crc32_ieee(&ea[9..]), crc32_ieee(&eb[9..]));
+        assert_eq!(crc32_ieee(&ea[9..]), 0xa699_4e01);
+
+        let mut sm = PortBlockStateMachine::new(eight_block_config()).unwrap();
+        let add = AllocatorCommand::RegisterAddress {
+            pool: PoolId::Shared,
+            ip: Ipv4Addr::new(198, 51, 100, 10),
+            region_id: 1,
+        };
+        sm.apply(1, LeaderTerm(1), &add.encode_request(0, [8; 16]).unwrap());
+        assert!(matches!(
+            decode_apply_reply(&sm.apply(
+                2,
+                LeaderTerm(1),
+                &a.encode_request(1_000, [9; 16]).unwrap()
+            )),
+            Ok(AllocatorEvent::ChunkAllocated { worker_id: 101, .. })
+        ));
+        assert_eq!(
+            decode_apply_reply(&sm.apply(
+                3,
+                LeaderTerm(1),
+                &b.encode_request(1_000, [9; 16]).unwrap()
+            )),
+            Err(ReplicatedAllocatorError::Allocator(
+                AllocatorError::RequestIdReused
+            ))
+        );
+        let alloc = sm.shared_handle();
+        let alloc = alloc.read().unwrap();
+        assert_eq!(alloc.worker_chunk_blocks(101).len(), 4);
+        assert!(alloc.worker_chunk_blocks(7_976_584_740).is_empty());
+    }
+
+    #[test]
+    fn recent_requests_are_bounded_by_bytes_and_keep_the_newest() {
+        let mut sm = PortBlockStateMachine::new(PoolConfig {
+            port_start: 1024,
+            port_end: 65_536,
+            block_size: 1,
+            quarantine_ms: 0,
+        })
+        .unwrap();
+        let ip = Ipv4Addr::new(198, 51, 100, 10);
+        let add = AllocatorCommand::RegisterAddress {
+            pool: PoolId::Shared,
+            ip,
+            region_id: 1,
+        };
+        sm.apply(1, LeaderTerm(1), &add.encode_request(0, [0; 16]).unwrap());
+
+        // Each 4,000-block chunk reply is about 52 KB; lease and release 40 of them.
+        let mut index = 2;
+        let mut last = Vec::new();
+        for n in 0..40u8 {
+            let lease = AllocatorCommand::AllocateChunk {
+                worker_id: 1,
+                pool: PoolId::Shared,
+                chunk_size: 4_000,
+            };
+            let release = AllocatorCommand::ReleaseWorkerChunk {
+                worker_id: 1,
+                pool: PoolId::Shared,
+                chunk_blocks: Vec::new(),
+                was_used: false,
+            };
+            last = sm.apply(
+                index,
+                LeaderTerm(1),
+                &lease.encode_request(1, [n + 1; 16]).unwrap(),
+            );
+            assert!(decode_apply_reply(&last).is_ok());
+            sm.apply(
+                index + 1,
+                LeaderTerm(1),
+                &release.encode_request(1, [n + 101; 16]).unwrap(),
+            );
+            index += 2;
+        }
+        let snap = sm.snapshot().unwrap();
+        let alloc = PortBlockAllocator::from_snapshot(&snap).unwrap();
+        let recent = &alloc.recent_requests;
+        let held: usize = recent.entries.values().map(RecentRequest::bytes).sum();
+        assert_eq!(held, recent.bytes);
+        assert!(held <= RECENT_REQUEST_BYTES, "window holds {held} bytes");
+        assert!(recent.order.len() < 80, "oldest requests were not dropped");
+        assert!(recent.get(&[1; 16]).is_none());
+        assert_eq!(recent.get(&[40; 16]).unwrap().reply, last);
+
+        // A single request above the byte cap is still remembered.
+        let mut window = RecentRequests::default();
+        let big = || RecentRequest {
+            command: Vec::new(),
+            reply: vec![0; RECENT_REQUEST_BYTES + 1],
+        };
+        window.insert([1; 16], big());
+        window.insert([2; 16], big());
+        assert_eq!(window.order, [[2; 16]]);
+        assert_eq!(window.bytes, RECENT_REQUEST_BYTES + 1);
     }
 
     #[test]
