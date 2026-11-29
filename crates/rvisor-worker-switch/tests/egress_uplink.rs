@@ -560,7 +560,7 @@ fn bulk_both_ways_holds_backpressure_against_a_slow_reader() {
             let n = conn.read(&mut buf).unwrap();
             assert!(n > 0, "end of stream after {got} bytes");
             for (i, &b) in buf[..n].iter().enumerate() {
-                assert_eq!(b, pattern(got + i), "upload byte {}", got + i);
+                assert_eq!(b, pattern((got + i) % (1 << 20)), "upload byte {}", got + i);
             }
             got += n;
         }

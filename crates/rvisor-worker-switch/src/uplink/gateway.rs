@@ -186,6 +186,7 @@ impl Gateway {
             {
                 return;
             }
+            self.count(|c| &c.loop_passes);
             let now = Instant::now();
             self.drain_inbox(now);
             for ev in &events {
