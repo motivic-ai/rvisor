@@ -24,6 +24,7 @@
 ### 1. Repository Tooling (`cargo xtask`)
 - `cargo xtask check`: enforces Rule 1 strict kernel DAG + Rule H1 boundary, Rule 4 `#![forbid(unsafe_code)]` allowlist (zero exemptions), Rule 5 `[workspace.dependencies]`, `rust-toolchain.toml` / CI / Dockerfile alignment, `cargo fmt --check`, `cargo check --workspace --all-targets`, and `cargo clippy --workspace --all-targets -- -D warnings`.
 - `cargo xtask fixtures [--arch arm64|x86_64|all]`: atomically and incrementally builds static musl gate fixtures (`aarch64-linux-musl/spinloop`, `spinloop-raw-sigaction`, `x86_64-linux-musl/spinloop`, with deterministic `ready\n` emission).
+- `cargo xtask fixtures` also fetches static musl `busybox` 1.37.0 into `target/fixtures/{aarch64,x86_64}-linux-musl/busybox` (Alpine v3.21 `busybox-static-1.37.0-r14`, sha256-pinned, cached in `target/fixtures/downloads/`, verified ELF64 with no `PT_INTERP`/`PT_DYNAMIC`), so M2 tests find it under `RVISOR_FIXTURES_DIR` / `RVISOR_X86_64_FIXTURES_DIR`; choice and costs in [`crates/xtask/BENCHMARKS.md`](../../crates/xtask/BENCHMARKS.md).
 - `cargo xtask test <crate> [filter...]` / `cargo xtask linux-test <crate> [filter...]`: auto-builds fixtures, sets `RVISOR_FIXTURES_DIR` and `RVISOR_X86_64_FIXTURES_DIR`, and runs `-- --include-ignored`.
 - `cargo xtask bench <name> [args...]`: always builds and runs `rvisor-bench` in `--release` mode (`runtime`, `join --live`, `drain --sim`, `null-worker`, `loadgen`).
 - `cargo xtask conform [args...]`: builds and runs `rvisor-conformance` in `--release` mode.

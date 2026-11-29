@@ -61,6 +61,7 @@ fn print_runtime_usage() {
          \x20 --runsc-platform <name>   runsc --platform value (default: systrap)\n\
          \x20 --skip-runsc              Skip runsc column\n\
          \x20 --warden-bin <path>       Path to rvisor-warden binary (--run <elf>)\n\
+         \x20 --rvisor-platforms <list> Comma-separated RVISOR_PLATFORM values, one rvisor column each\n\
          \x20 --probe-bin <path>        Prebuilt static probe binary\n\
          \x20 --json                    Emit compact JSON report\n\
          \x20 --save <path>             Save JSON report to path\n\
@@ -311,6 +312,15 @@ fn cmd_runtime(args: &[String]) {
             "--skip-runsc" => cfg.skip_runsc = true,
             "--warden-bin" => {
                 cfg.warden_bin = Some(PathBuf::from(next_arg(args, &mut i, "--warden-bin")));
+            }
+            "--rvisor-platforms" => {
+                cfg.rvisor_platforms.clear();
+                for p in next_arg(args, &mut i, "--rvisor-platforms").split(',') {
+                    let p = p.trim().to_ascii_lowercase();
+                    if !p.is_empty() && p != "auto" && !cfg.rvisor_platforms.contains(&p) {
+                        cfg.rvisor_platforms.push(p);
+                    }
+                }
             }
             "--probe-bin" => {
                 cfg.probe_bin = Some(PathBuf::from(next_arg(args, &mut i, "--probe-bin")));

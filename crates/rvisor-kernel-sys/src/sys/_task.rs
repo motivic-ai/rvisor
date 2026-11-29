@@ -1,0 +1,197 @@
+//! Shared helpers for the futex, signal, identity, resource and system-query syscalls.
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::signal::SigInfo;
+use rvisor_kernel_core::kind::ThreadGroup;
+use rvisor_kernel_table::Handle;
+use rvisor_kernel_task::{RLIMIT_NOFILE, RLimit, WaitKind, WaitResult};
+
+use crate::signal::restart_record_matches;
+use crate::sys::_sock::arm_stw_deadline_restart;
+use crate::{RestartKind, SyscallCtx, SyscallOutcome};
+
+/// CPUs visible to the guest (`sched_getaffinity`, `sysinfo`, `getcpu`); matches
+/// the `ProcFsConfig` default until the warden plumbs a configured count.
+pub(crate) const SANDBOX_NR_CPUS: u32 = 1;
+
+/// Guest memory reported by `sysinfo`; matches the `ProcFsConfig` default.
+pub(crate) const SANDBOX_TOTAL_RAM: u64 = 512 * 1024 * 1024;
+
+/// `USER_HZ`, the unit of `clock_t` in `times(2)`.
+pub(crate) const USER_HZ: u64 = 100;
+
+/// Caller's thread-group ID (`getpid`).
+pub(crate) fn self_tgid(ctx: &SyscallCtx<'_>) -> u32 {
+    ctx.tasks
+        .task_meta(ctx.thread, ctx.owner.handle())
+        .map_or(0, |m| m.tgid)
+}
+
+/// Caller's thread ID (`gettid`).
+pub(crate) fn self_tid(ctx: &SyscallCtx<'_>) -> u32 {
+    ctx.tasks
+        .task_meta(ctx.thread, ctx.owner.handle())
+        .map_or(0, |m| m.tid)
+}
+
+/// Resolve `pid` (`0` = caller) to a live thread group. As on Linux, the TID of
+/// a non-leader thread names that thread's process.
+pub(crate) fn target_thread_group(
+    ctx: &SyscallCtx<'_>,
+    pid: i32,
+) -> Result<Handle<ThreadGroup>, Errno> {
+    match pid {
+        0 => Ok(ctx.thread_group),
+        p if p < 0 => Err(Errno::ESRCH),
+        p => ctx
+            .tasks
+            .find_thread_group_by_pid(p as u32)
+            .or_else(|| {
+                let task = ctx.tasks.find_task_by_tid(p as u32)?;
+                Some(ctx.tasks.task_meta(ctx.thread, task)?.thread_group)
+            })
+            .ok_or(Errno::ESRCH),
+    }
+}
+
+/// `siginfo_t` for a user-sent signal: `si_pid` = caller tgid, `si_uid` = 0 (`_sifields._kill`).
+pub(crate) fn user_siginfo(ctx: &SyscallCtx<'_>, signo: i32, code: i32) -> SigInfo {
+    let mut info = SigInfo {
+        signo,
+        code,
+        ..SigInfo::default()
+    };
+    info.fields[0..4].copy_from_slice(&self_tgid(ctx).to_le_bytes());
+    info
+}
+
+/// Read a 128-byte `siginfo_t` from guest memory.
+pub(crate) fn read_siginfo(ctx: &SyscallCtx<'_>, ptr: u64) -> Result<SigInfo, Errno> {
+    let mut buf = [0u8; SigInfo::SIZE];
+    ctx.copy_in(ptr, &mut buf)?;
+    let mut info = SigInfo {
+        signo: i32::from_le_bytes(buf[0..4].try_into().unwrap()),
+        errno: i32::from_le_bytes(buf[4..8].try_into().unwrap()),
+        code: i32::from_le_bytes(buf[8..12].try_into().unwrap()),
+        ..SigInfo::default()
+    };
+    info.fields.copy_from_slice(&buf[16..]);
+    Ok(info)
+}
+
+/// Write a 128-byte `siginfo_t` to guest memory.
+pub(crate) fn write_siginfo(ctx: &SyscallCtx<'_>, ptr: u64, info: &SigInfo) -> Result<(), Errno> {
+    let mut buf = [0u8; SigInfo::SIZE];
+    buf[0..4].copy_from_slice(&info.signo.to_le_bytes());
+    buf[4..8].copy_from_slice(&info.errno.to_le_bytes());
+    buf[8..12].copy_from_slice(&info.code.to_le_bytes());
+    buf[16..].copy_from_slice(&info.fields);
+    ctx.copy_out(ptr, &buf)
+}
+
+/// Encode a 16-byte `struct timeval` from nanoseconds.
+pub(crate) fn timeval_bytes(nanos: u64) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    buf[0..8].copy_from_slice(&(nanos / 1_000_000_000).to_le_bytes());
+    buf[8..16].copy_from_slice(&((nanos % 1_000_000_000) / 1_000).to_le_bytes());
+    buf
+}
+
+/// Map a signal-queueing result to the syscall return (`0` whether queued or coalesced).
+pub(crate) fn signal_sent(res: Result<bool, Errno>) -> SyscallOutcome {
+    match res {
+        Ok(_) => SyscallOutcome::Return(0),
+        Err(err) => err.into(),
+    }
+}
+
+/// Read a 16-byte `struct rlimit` / `struct rlimit64` from guest memory.
+pub(crate) fn read_rlimit(ctx: &SyscallCtx<'_>, ptr: u64) -> Result<RLimit, Errno> {
+    let mut buf = [0u8; 16];
+    ctx.copy_in(ptr, &mut buf)?;
+    Ok(RLimit {
+        cur: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+        max: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+    })
+}
+
+/// Write a 16-byte `struct rlimit` / `struct rlimit64` to guest memory.
+pub(crate) fn write_rlimit(ctx: &SyscallCtx<'_>, ptr: u64, lim: RLimit) -> Result<(), Errno> {
+    let mut buf = [0u8; 16];
+    buf[0..8].copy_from_slice(&lim.cur.to_le_bytes());
+    buf[8..16].copy_from_slice(&lim.max.to_le_bytes());
+    ctx.copy_out(ptr, &buf)
+}
+
+/// Shared `prlimit64` / `getrlimit` / `setrlimit`: read the old limit and, if
+/// `new` is set, replace it. A new `RLIMIT_NOFILE` soft limit on the caller's
+/// own process is pushed into its `FdTable`.
+pub(crate) fn do_prlimit(
+    ctx: &SyscallCtx<'_>,
+    tg: Handle<ThreadGroup>,
+    resource: u32,
+    new: Option<RLimit>,
+) -> Result<RLimit, Errno> {
+    let Some(new) = new else {
+        return ctx.tasks.rlimit(tg, resource);
+    };
+    let old = ctx.tasks.set_rlimit(tg, resource, new)?;
+    if resource == RLIMIT_NOFILE
+        && tg == ctx.thread_group
+        && let Some(fd_table) = ctx.fd_table
+    {
+        let cur = new.cur.clamp(1, u64::from(rvisor_kernel_fs::MAX_FD_LIMIT)) as u32;
+        let _ = fd_table.set_nofile_limit(cur);
+    }
+    Ok(old)
+}
+
+/// Fixed root identity: an id argument may only keep the identity (`0`) or be `-1`.
+#[inline]
+pub(crate) const fn is_root_or_unchanged(id: u32) -> bool {
+    id == 0 || id == u32::MAX
+}
+
+/// Block interruptibly until a signal is deliverable (`rt_sigsuspend`, `pause`).
+///
+/// Returns `ERESTARTNOHAND` semantics on a signal (handler -> `-EINTR`, ignored
+/// or stop -> restart) and a transparent restart on stop-the-world. Persists
+/// `arg0` (a decoded argument, for example the `rt_sigsuspend` mask) in the
+/// `RestartRecord` so a stop-the-world restart never re-reads guest memory.
+pub(crate) fn block_until_signal(
+    ctx: &mut SyscallCtx<'_>,
+    current_pc: u64,
+    arg0: u64,
+) -> SyscallOutcome {
+    let task = ctx.owner.handle();
+    loop {
+        let ticket = ctx.tasks.prepare_wait(task);
+        match ctx.tasks.wait_with_ticket(
+            ctx.owner,
+            ctx.thread,
+            ticket,
+            WaitKind::Interruptible,
+            None,
+        ) {
+            WaitResult::Woken | WaitResult::TimedOut => continue,
+            WaitResult::InterruptedBySignal => {
+                return SyscallOutcome::Restart(RestartKind::NoHand);
+            }
+            WaitResult::InterruptedByStop => {
+                let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
+                arm_stw_deadline_restart(ctx, current_pc, None);
+                ctx.tasks.restart_record_mut(ctx.owner).args[0] = arg0;
+                return SyscallOutcome::Restart(RestartKind::StopTheWorld);
+            }
+        }
+    }
+}
+
+/// If this call re-enters after a stop-the-world unwind at the same call site,
+/// return the decoded `arg0` that [`block_until_signal`] persisted.
+pub(crate) fn resumed_stw_arg0(ctx: &SyscallCtx<'_>, current_pc: u64) -> Option<u64> {
+    let rec = ctx.tasks.restart_record(ctx.owner);
+    (restart_record_matches(rec, ctx.syscall_nr, current_pc)
+        && rec.kind() == rvisor_kernel_task::RestartKind::StopTheWorld)
+        .then_some(rec.args[0])
+}
