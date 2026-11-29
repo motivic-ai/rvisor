@@ -1,0 +1,813 @@
+# `rvisor-kernel-net` Benchmarks — Package T1 Stack Evaluation
+
+This file records the reproducible empirical benchmarks used to decide the TCP/IP network stack architecture for `rvisor-kernel-net` (Package T1). Analysis, feature-coverage tables, and the Package T2 architectural design live in [docs/t1-stack-evaluation.md](docs/t1-stack-evaluation.md).
+
+## Benchmark Provenance
+
+- **Benchmark harness:** `crates/rvisor-kernel-net/eval/t1-bench/` (standalone isolated Cargo workspace, `#![forbid(unsafe_code)]`)
+- **Commit measured:** `f663b51b22b6cb15643e56f20b369b61175847ac` (`f663b51`) on branch `net-t1-eval`
+- **Candidates compared in the same invocation:**
+  - `smoltcp 0.14.0` (single-lock `SocketSet` and 32-shard RSS-steered `SocketSet`)
+  - `netstack3-core 0.1.0` (`metaphorics/fuchsia-standalone` portable Fuchsia Netstack3 core, upstream Fuchsia commit `46328feaa31879ebd98c07f02051449688d3fc12`, shared `Arc<StackState>` and 32 sharded `StackState`s)
+  - Custom columnar plain-data, 4 KiB CoW extent-buffered, 32-shard Rust TCP/IP prototype (`table_stack.rs`)
+- **Toolchain & build profile:**
+  - `rustc 1.100.0 (0ef1bc386 2026-11-09)`
+  - `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+  - Profile `[profile.release]`: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`
+- **Machine & environment (virtualised host — repeated 3x back-to-back):**
+  - OS / Kernel: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 GNU/Linux` (`#1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026`)
+  - Virtualisation: Microsoft WSL2 (AMD-V full virtualisation, single NUMA node)
+  - CPU: `AMD Ryzen 9 9950X3D 16-Core Processor` (16 physical cores, 32 hardware threads; L1d 768 KiB / 16x48 KiB, L2 16 MiB / 16x1 MiB, L3 96 MiB shared; 64-byte cache lines, 4 KiB pages)
+  - Memory: 78 GiB RAM (69 GiB free / 74 GiB available), 16 GiB swap (0 B used)
+
+## Exact Commands Run
+
+```bash
+cd crates/rvisor-kernel-net/eval/t1-bench
+cargo test --all-targets
+cargo build --release
+for i in 1 2 3; do
+  cargo run --release --quiet > "run${i}.md"
+done
+```
+
+Unit tests (`cargo test --all-targets`): **5 passed, 0 failed, 0 ignored** (0.13s).
+Release benchmark runs: **3 back-to-back invocations, all exited 0**.
+
+## Summary: Median and Min–Max Spread Across 3 Runs
+
+Values are reported as `median [min–max]` (a single value means all 3 runs matched identically).
+
+### Kill Criterion 6: Single-Flow Loopback Throughput & RTT Latency
+
+#### Bulk Transfer (64 MiB, 256 KiB socket buffers)
+
+| Candidate | MTU | Checksum | Elapsed (s) | Throughput (Gbps) | Packet Rate (Mpps) | Packets |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 | 1500 B | Software | 0.0102 [0.0100–0.0103] | 52.70 [52.35–53.42] | 4.589 [4.558–4.652] | 46748 |
+| Custom Table Stack | 1500 B | Software | 0.0164 [0.0160–0.0165] | 32.81 [32.45–33.53] | 2.877 [2.845–2.940] | 47082 |
+| smoltcp 0.14 | 1500 B | Offloaded | 0.0066 [0.0064–0.0066] | 81.56 [81.18–84.35] | 7.102 [7.069–7.345] | 46748 |
+| Custom Table Stack | 1500 B | Offloaded | 0.0077 [0.0075–0.0078] | 69.65 [68.57–71.99] | 6.108 [6.013–6.313] | 47082 |
+| netstack3-core 0.1 | 1500 B | Software (native) | 0.1190 [0.1184–0.1200] | 4.51 [4.47–4.53] | 0.792 [0.785–0.796] | 94208 |
+| smoltcp 0.14 | 64 KiB GSO | Software | 0.0053 [0.0052–0.0053] | 101.31 [100.48–103.59] | 0.339 [0.336–0.347] | 1796 |
+| Custom Table Stack | 64 KiB GSO | Software | 0.0139 [0.0136–0.0144] | 38.59 [37.35–39.38] | 0.129 [0.125–0.131] | 1792 |
+| smoltcp 0.14 | 64 KiB GSO | Offloaded | 0.0021 [0.0020–0.0021] | 258.64 [256.09–273.97] | 0.865 [0.857–0.917] | 1796 |
+| Custom Table Stack | 64 KiB GSO | Offloaded | 0.0055 [0.0053–0.0058] | 97.57 [93.16–100.56] | 0.326 [0.311–0.336] | 1792 |
+| netstack3-core 0.1 | 64 KiB GSO | Software (native) | 0.0081 [0.0081–0.0082] | 66.06 [65.08–66.26] | 0.504 [0.497–0.505] | 4096 |
+
+#### Single-Flow 64-Byte Ping-Pong RTT Latency (5,000 rounds)
+
+| Candidate | MTU | Checksum | p50 (us) | p99 (us) | max (us) |
+|---|---|---|---|---|---|
+| smoltcp 0.14 | 1500 B | Software | 0.47 [0.46–0.47] | 0.51 [0.49–0.81] | 12.56 [4.74–33.44] |
+| Custom Table Stack | 1500 B | Software | 0.33 [0.33–0.34] | 0.35 [0.35–0.36] | 11.65 [8.35–11.70] |
+| smoltcp 0.14 | 1500 B | Offloaded | 0.41 [0.41–0.42] | 0.45 | 13.34 [13.28–26.09] |
+| Custom Table Stack | 1500 B | Offloaded | 0.26 [0.26–0.27] | 0.30 [0.29–0.36] | 12.24 [0.32–12.31] |
+| netstack3-core 0.1 | 1500 B | Software (native) | 5.15 [5.12–5.20] | 6.47 [5.68–7.64] | 38.59 [35.59–49.85] |
+
+### Kill Criterion 4: 4 KiB CoW Extent Buffers vs Contiguous & Heap Buffers
+
+(50% occupied per connection; steady-state R/W throughput over 128 MiB in 16 KiB chunks)
+
+| Buf Size | Conns | Extent CoW Snap (ms) | Contig Occupied Copy (ms) | Contig Full Copy (ms) | Heap Deep Copy (ms) | CoW 1-page (us) | CoW 10% (us) | CoW 100% (us) | Extent R/W (Gbps) | Contig R/W (Gbps) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 256 KiB | 256 | 0.248 [0.202–0.340] | 12.691 [12.529–13.688] | 28.682 [27.692–30.912] | 12.037 [11.947–13.791] | 3.02 [2.80–3.10] | 6.66 [5.67–7.78] | 41.18 [40.25–72.49] | 540.84 [538.20–541.47] | 631.66 [620.23–641.52] |
+| 1024 KiB | 256 | 1.026 [0.953–2.425] | 44.371 [42.891–108.646] | 106.665 [94.871–217.378] | 84.527 [59.935–95.909] | 1.70 [1.48–1.82] | 49.55 [42.36–57.80] | 364.88 [357.99–379.26] | 600.25 [590.99–603.22] | 452.46 [364.74–458.84] |
+| 4096 KiB | 100 | 1.240 [1.005–1.341] | 58.369 [57.756–86.644] | 251.733 [240.899–272.883] | 138.153 [135.606–144.528] | 1.73 [1.66–1.93] | 154.58 [138.83–165.59] | 1448.51 [1403.85–1479.95] | 476.14 [473.98–566.53] | 207.22 [200.01–218.70] |
+
+### Kill Criterion 3: M8 Versioned Columnar Schema Upgrades
+
+| Connections | v1->v2 Additive Col (us) | v2->v3 Add-Then-Switch Layout (ms) | Pre-Activation Rollback (us) | New v3 Col Size (KiB) |
+|---|---|---|---|---|
+| 1000 | 0.02 | 0.001 [0.001–0.002] | 0.02 [0.02–0.03] | 93 |
+| 10000 | 0.02 | 0.020 [0.016–0.020] | 0.04 | 937 |
+| 50000 | 0.04 [0.02–0.06] | 0.220 [0.189–0.268] | 0.20 [0.08–0.26] | 4687 |
+
+### Kill Criterion 2: Snapshot Pause & Memory Footprint (1k / 10k / 50k Established TCP Connections)
+
+Each row was executed in an isolated child process (`--snapshot-only`) so Linux `VmRSS` deltas are unpolluted by heap free-lists from earlier candidates.
+`smoltcp::iface::SocketStorage` = 592 B, `smoltcp::socket::tcp::Socket` = 552 B, Custom Table plain-data columns = 356 B/conn.
+
+| Candidate / Regime | Connections | Buf Cap/Dir | RSS Delta (KiB) | Est. Bytes/Conn | Snapshot Bytes Copied (KiB) | p50 (ms) | p99 (ms) | max (ms) |
+|---|---|---|---|---|---|---|---|---|
+| smoltcp 0.14 (export lower bound, 0 B queued) | 1000 | 16 KiB | 33396 [33396–33460] | 33360 | 250 | 0.006 [0.006–0.007] | 0.084 [0.082–0.153] | 0.084 [0.082–0.153] |
+| smoltcp 0.14 (export lower bound, 1 KiB queued) | 1000 | 16 KiB | 33520 [33460–33520] | 33360 | 1250 | 0.014 [0.014–0.015] | 0.377 [0.336–0.420] | 0.377 [0.336–0.420] |
+| netstack3-core 0.1 (get_tcp_info walk lower bound) | 1000 | 16 KiB | 77740 [77672–77748] | 79605 [79536–79613] | 125 | 0.017 | 0.136 [0.129–0.177] | 0.136 [0.129–0.177] |
+| Custom Table (1% active, hot col only) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 4 | 0.002 | 0.009 [0.009–0.017] | 0.009 [0.009–0.017] |
+| Custom Table (10% active, hot col only) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 8 | 0.002 | 0.004 [0.004–0.007] | 0.004 [0.004–0.007] |
+| Custom Table (100% dirty, cold full table) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 356 | 0.005 [0.005–0.006] | 0.120 [0.117–0.187] | 0.120 [0.117–0.187] |
+| Custom Table (1% active, scattered worst-case) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 40 | 0.002 [0.002–0.003] | 0.003 [0.002–0.003] | 0.003 [0.002–0.003] |
+| smoltcp 0.14 (export lower bound, 0 B queued) | 10000 | 16 KiB | 319728 [319728–319732] | 33360 | 2500 | 0.071 [0.067–0.095] | 1.482 [0.843–11.543] | 1.482 [0.843–11.543] |
+| smoltcp 0.14 (export lower bound, 1 KiB queued) | 10000 | 16 KiB | 319728 [319664–319728] | 33360 | 12500 | 0.163 [0.159–0.163] | 6.533 [3.561–8.608] | 6.533 [3.561–8.608] |
+| netstack3-core 0.1 (get_tcp_info walk lower bound) | 10000 | 16 KiB | 777252 [777236–777344] | 79590 [79588–79600] | 1250 | 0.183 [0.181–0.218] | 2.017 [1.979–2.203] | 2.017 [1.979–2.203] |
+| Custom Table (1% active, hot col only) | 10000 | 256 KiB (lazy extents) | 11080 [11016–11144] | 356 | 8 | 0.021 [0.020–0.022] | 0.073 [0.068–0.090] | 0.073 [0.068–0.090] |
+| Custom Table (10% active, hot col only) | 10000 | 256 KiB (lazy extents) | 11080 [11016–11144] | 356 | 64 | 0.021 [0.021–0.023] | 0.049 [0.042–0.049] | 0.049 [0.042–0.049] |
+| Custom Table (100% dirty, cold full table) | 10000 | 256 KiB (lazy extents) | 11080 [11016–11144] | 356 | 3496 | 0.075 [0.074–0.098] | 1.358 [1.266–1.384] | 1.358 [1.266–1.384] |
+| Custom Table (1% active, scattered worst-case) | 10000 | 256 KiB (lazy extents) | 11080 [11016–11144] | 356 | 400 | 0.026 [0.026–0.028] | 0.040 [0.039–0.045] | 0.040 [0.039–0.045] |
+| smoltcp 0.14 (export lower bound, 0 B queued) | 50000 | 4 KiB | 431748 [431688–431752] | 8784 | 12500 | 0.895 [0.876–0.923] | 6.420 [4.408–9.324] | 6.420 [4.408–9.324] |
+| smoltcp 0.14 (export lower bound, 1 KiB queued) | 50000 | 4 KiB | 431688 [431624–431752] | 8784 | 62500 | 3.375 [3.374–3.499] | 42.694 [39.511–43.350] | 42.694 [39.511–43.350] |
+| netstack3-core 0.1 (get_tcp_info walk lower bound) | 50000 | 4 KiB | 3420964 [3420848–3420968] | 70061 [70058–70061] | 6250 | 4.014 [3.969–4.384] | 10.060 [9.362–10.067] | 10.060 [9.362–10.067] |
+| Custom Table (1% active, hot col only) | 50000 | 256 KiB (lazy extents) | 52676 [52676–52740] | 356 | 32 | 0.112 [0.109–0.171] | 0.367 [0.284–0.381] | 0.367 [0.284–0.381] |
+| Custom Table (10% active, hot col only) | 50000 | 256 KiB (lazy extents) | 52676 [52676–52740] | 356 | 316 | 0.120 [0.115–0.173] | 0.226 [0.222–0.335] | 0.226 [0.222–0.335] |
+| Custom Table (100% dirty, cold full table) | 50000 | 256 KiB (lazy extents) | 52676 [52676–52740] | 356 | 17396 | 0.766 [0.692–0.770] | 6.840 [6.020–8.935] | 6.840 [6.020–8.935] |
+| Custom Table (1% active, scattered worst-case) | 50000 | 256 KiB (lazy extents) | 52676 [52676–52740] | 356 | 2000 | 0.147 [0.138–0.147] | 0.211 [0.204–0.211] | 0.211 [0.204–0.211] |
+
+### Kill Criterion 5: Multi-Core Scaling (1, 2, 4, 8, 16, 32 Threads; 1400 B Payload, Checksum Offloaded)
+
+#### 64 Independent TCP Flows
+
+| Candidate | Threads | Throughput (Mpps) | Goodput (Gbps) | Scaling vs 1T |
+|---|---|---|---|---|
+| smoltcp 0.14 (single-lock SocketSet) | 1 | 2.409 [2.350–2.507] | 23.99 [23.39–24.96] | 1.00x |
+| smoltcp 0.14 (single-lock SocketSet) | 2 | 1.070 [1.060–1.084] | 10.65 [10.56–10.79] | 0.45 [0.43–0.45]x |
+| smoltcp 0.14 (single-lock SocketSet) | 4 | 1.107 [1.092–1.194] | 11.02 [10.88–11.88] | 0.46 [0.46–0.48]x |
+| smoltcp 0.14 (single-lock SocketSet) | 8 | 1.204 [1.154–1.215] | 11.99 [11.49–12.10] | 0.49 [0.48–0.50]x |
+| smoltcp 0.14 (single-lock SocketSet) | 16 | 1.160 [1.151–1.238] | 11.55 [11.46–12.32] | 0.49 [0.48–0.49]x |
+| smoltcp 0.14 (single-lock SocketSet) | 32 | 1.235 [1.189–1.267] | 12.29 [11.84–12.61] | 0.51x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 1 | 5.148 [4.817–5.659] | 51.25 [47.95–56.34] | 1.00x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 2 | 11.206 [10.709–11.218] | 111.56 [106.61–111.68] | 2.18 [1.98–2.22]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 4 | 18.637 [16.565–20.135] | 185.54 [164.91–200.45] | 3.29 [3.22–4.18]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 8 | 32.183 [30.696–33.253] | 320.40 [305.59–331.06] | 6.37 [5.69–6.46]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 16 | 28.499 [25.515–29.053] | 283.73 [254.02–289.24] | 5.30 [5.13–5.54]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 32 | 17.791 [17.341–17.972] | 177.12 [172.64–178.92] | 3.37 [3.18–3.69]x |
+| netstack3-core 0.1 (shared StackState) | 1 | 0.656 [0.625–0.666] | 3.67 [3.50–3.73] | 1.00x |
+| netstack3-core 0.1 (shared StackState) | 2 | 0.485 [0.426–0.527] | 2.72 [2.39–2.95] | 0.74 [0.64–0.84]x |
+| netstack3-core 0.1 (shared StackState) | 4 | 0.151 [0.151–0.167] | 0.85 [0.84–0.94] | 0.24 [0.23–0.26]x |
+| netstack3-core 0.1 (shared StackState) | 8 | 0.177 [0.176–0.180] | 0.99 [0.98–1.01] | 0.27 [0.26–0.28]x |
+| netstack3-core 0.1 (shared StackState) | 16 | 0.177 [0.163–0.179] | 0.99 [0.92–1.00] | 0.27 [0.25–0.28]x |
+| netstack3-core 0.1 (shared StackState) | 32 | 0.176 [0.174–0.184] | 0.99 [0.97–1.03] | 0.28 [0.26–0.28]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 1 | 0.626 [0.598–0.656] | 3.50 [3.35–3.67] | 1.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 2 | 1.305 [1.214–1.396] | 7.31 [6.80–7.82] | 1.99 [1.94–2.33]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 4 | 2.617 [2.591–2.776] | 14.65 [14.51–15.54] | 4.14 [3.99–4.64]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 8 | 5.167 [4.859–5.511] | 28.94 [27.21–30.86] | 7.88 [7.76–9.21]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 16 | 8.221 [6.380–8.431] | 46.04 [35.73–47.21] | 12.54 [10.20–14.09]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 32 | 13.888 [11.095–14.904] | 77.77 [62.13–83.46] | 22.73 [17.73–23.22]x |
+| Custom Table Stack (32 shards, O(1) demux) | 1 | 5.142 [4.767–5.430] | 51.20 [47.45–54.06] | 1.00x |
+| Custom Table Stack (32 shards, O(1) demux) | 2 | 11.432 [11.406–11.451] | 113.81 [113.55–114.00] | 2.22 [2.11–2.40]x |
+| Custom Table Stack (32 shards, O(1) demux) | 4 | 24.225 [23.011–24.996] | 241.18 [229.09–248.85] | 4.83 [4.46–4.86]x |
+| Custom Table Stack (32 shards, O(1) demux) | 8 | 40.551 [8.721–43.264] | 403.71 [86.82–430.72] | 7.47 [1.83–8.41]x |
+| Custom Table Stack (32 shards, O(1) demux) | 16 | 54.228 [15.624–56.673] | 539.87 [155.55–564.21] | 9.99 [3.28–11.02]x |
+| Custom Table Stack (32 shards, O(1) demux) | 32 | 37.156 [31.778–38.709] | 369.91 [316.37–385.37] | 6.84 [6.18–8.12]x |
+
+#### 256 Independent TCP Flows
+
+| Candidate | Threads | Throughput (Mpps) | Goodput (Gbps) | Scaling vs 1T |
+|---|---|---|---|---|
+| smoltcp 0.14 (single-lock SocketSet) | 1 | 0.846 [0.825–0.851] | 8.42 [8.21–8.47] | 1.00x |
+| smoltcp 0.14 (single-lock SocketSet) | 2 | 0.429 [0.408–0.459] | 4.27 [4.06–4.57] | 0.50 [0.49–0.54]x |
+| smoltcp 0.14 (single-lock SocketSet) | 4 | 0.440 [0.438–0.470] | 4.38 [4.36–4.68] | 0.53 [0.52–0.55]x |
+| smoltcp 0.14 (single-lock SocketSet) | 8 | 0.446 [0.446–0.473] | 4.44 [4.44–4.71] | 0.54 [0.53–0.56]x |
+| smoltcp 0.14 (single-lock SocketSet) | 16 | 0.453 [0.448–0.464] | 4.51 [4.46–4.62] | 0.53 [0.53–0.56]x |
+| smoltcp 0.14 (single-lock SocketSet) | 32 | 0.478 [0.470–0.481] | 4.76 [4.68–4.78] | 0.56 [0.56–0.58]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 1 | 2.866 [2.627–3.018] | 28.53 [26.16–30.04] | 1.00x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 2 | 6.192 [5.643–6.596] | 61.64 [56.18–65.67] | 2.30 [1.87–2.36]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 4 | 12.331 [12.114–13.477] | 122.76 [120.60–134.17] | 4.61 [4.09–4.70]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 8 | 20.751 [20.595–22.157] | 206.59 [205.04–220.59] | 7.34 [7.24–7.84]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 16 | 18.017 [17.005–19.018] | 179.37 [169.30–189.34] | 6.30 [6.29–6.47]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 32 | 17.451 [17.217–17.744] | 173.73 [171.41–176.65] | 6.01 [5.88–6.64]x |
+| netstack3-core 0.1 (shared StackState) | 1 | 0.512 [0.507–0.528] | 2.87 [2.84–2.95] | 1.00x |
+| netstack3-core 0.1 (shared StackState) | 2 | 0.464 [0.387–0.556] | 2.60 [2.17–3.12] | 0.91 [0.76–1.05]x |
+| netstack3-core 0.1 (shared StackState) | 4 | 0.130 [0.127–0.140] | 0.73 [0.71–0.79] | 0.25 [0.25–0.27]x |
+| netstack3-core 0.1 (shared StackState) | 8 | 0.143 [0.140–0.153] | 0.80 [0.78–0.86] | 0.28 [0.27–0.29]x |
+| netstack3-core 0.1 (shared StackState) | 16 | 0.152 [0.148–0.158] | 0.85 [0.83–0.89] | 0.30 [0.29–0.30]x |
+| netstack3-core 0.1 (shared StackState) | 32 | 0.156 [0.149–0.157] | 0.88 [0.84–0.88] | 0.30 [0.29–0.31]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 1 | 0.642 [0.637–0.679] | 3.60 [3.57–3.80] | 1.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 2 | 1.344 [1.320–1.351] | 7.52 [7.39–7.57] | 2.10 [1.94–2.11]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 4 | 2.694 [2.692–2.721] | 15.09 [15.07–15.24] | 4.19 [3.97–4.27]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 8 | 5.268 [4.752–5.475] | 29.50 [26.61–30.66] | 7.76 [7.46–8.52]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 16 | 8.444 [7.729–9.118] | 47.28 [43.28–51.06] | 12.44 [12.03–14.31]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 32 | 13.989 [13.557–16.012] | 78.34 [75.92–89.67] | 21.28 [20.61–24.92]x |
+| Custom Table Stack (32 shards, O(1) demux) | 1 | 3.326 [3.284–3.390] | 33.11 [32.69–33.75] | 1.00x |
+| Custom Table Stack (32 shards, O(1) demux) | 2 | 8.582 [8.364–8.758] | 85.44 [83.27–87.20] | 2.53 [2.52–2.67]x |
+| Custom Table Stack (32 shards, O(1) demux) | 4 | 19.250 [18.030–19.988] | 191.65 [179.50–198.99] | 5.68 [5.42–6.09]x |
+| Custom Table Stack (32 shards, O(1) demux) | 8 | 31.294 [30.908–35.673] | 311.55 [307.70–355.15] | 9.53 [9.29–10.52]x |
+| Custom Table Stack (32 shards, O(1) demux) | 16 | 48.171 [47.644–51.833] | 479.57 [474.33–516.03] | 14.67 [14.05–15.59]x |
+| Custom Table Stack (32 shards, O(1) demux) | 32 | 46.670 [45.027–48.513] | 464.63 [448.27–482.98] | 14.21 [13.28–14.59]x |
+
+#### 1,024 Independent TCP Flows
+
+| Candidate | Threads | Throughput (Mpps) | Goodput (Gbps) | Scaling vs 1T |
+|---|---|---|---|---|
+| smoltcp 0.14 (single-lock SocketSet) | 1 | 0.261 [0.253–0.265] | 2.60 [2.52–2.64] | 1.00x |
+| smoltcp 0.14 (single-lock SocketSet) | 2 | 0.187 [0.164–0.200] | 1.87 [1.63–1.99] | 0.72 [0.65–0.75]x |
+| smoltcp 0.14 (single-lock SocketSet) | 4 | 0.182 [0.181–0.192] | 1.81 [1.80–1.91] | 0.72 [0.68–0.73]x |
+| smoltcp 0.14 (single-lock SocketSet) | 8 | 0.169 [0.166–0.178] | 1.68 [1.65–1.77] | 0.66 [0.65–0.67]x |
+| smoltcp 0.14 (single-lock SocketSet) | 16 | 0.168 [0.166–0.171] | 1.67 [1.66–1.70] | 0.64 [0.64–0.66]x |
+| smoltcp 0.14 (single-lock SocketSet) | 32 | 0.168 [0.166–0.169] | 1.67 [1.66–1.69] | 0.65 [0.63–0.66]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 1 | 1.631 [1.487–1.802] | 16.24 [14.80–17.94] | 1.00x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 2 | 2.961 [2.908–2.963] | 29.47 [28.95–29.50] | 1.82 [1.61–1.99]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 4 | 5.171 [4.816–5.895] | 51.48 [47.94–58.69] | 3.24 [3.17–3.27]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 8 | 8.000 [7.303–8.824] | 79.65 [72.71–87.85] | 4.91 [4.90–4.91]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 16 | 10.228 [8.957–10.628] | 101.82 [89.17–105.81] | 6.02 [5.68–6.52]x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 32 | 10.697 [10.451–11.149] | 106.50 [104.04–110.99] | 6.56 [6.19–7.03]x |
+| netstack3-core 0.1 (shared StackState) | 1 | 0.323 [0.286–0.324] | 1.81 [1.60–1.81] | 1.00x |
+| netstack3-core 0.1 (shared StackState) | 2 | 0.103 [0.090–0.104] | 0.58 [0.51–0.58] | 0.32 [0.28–0.36]x |
+| netstack3-core 0.1 (shared StackState) | 4 | 0.095 [0.095–0.102] | 0.53 [0.53–0.57] | 0.32 [0.29–0.33]x |
+| netstack3-core 0.1 (shared StackState) | 8 | 0.098 [0.096–0.101] | 0.55 [0.54–0.56] | 0.30 [0.30–0.35]x |
+| netstack3-core 0.1 (shared StackState) | 16 | 0.097 [0.096–0.098] | 0.54 [0.54–0.55] | 0.30 [0.30–0.34]x |
+| netstack3-core 0.1 (shared StackState) | 32 | 0.099 [0.082–0.102] | 0.56 [0.46–0.57] | 0.31 [0.29–0.31]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 1 | 0.623 [0.568–0.627] | 3.49 [3.18–3.51] | 1.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 2 | 1.256 [1.135–1.258] | 7.03 [6.36–7.04] | 2.00 [2.00–2.02]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 4 | 2.425 [2.328–2.530] | 13.58 [13.03–14.17] | 4.03 [3.89–4.10]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 8 | 4.525 [4.464–4.722] | 25.34 [25.00–26.44] | 7.53 [7.17–7.97]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 16 | 7.074 [7.023–7.950] | 39.62 [39.33–44.52] | 12.37 [11.36–12.67]x |
+| netstack3-core 0.1 (32 sharded StackStates) | 32 | 9.419 [5.934–12.462] | 52.75 [33.23–69.79] | 15.13 [10.45–19.87]x |
+| Custom Table Stack (32 shards, O(1) demux) | 1 | 1.252 [0.881–1.276] | 12.46 [8.77–12.70] | 1.00x |
+| Custom Table Stack (32 shards, O(1) demux) | 2 | 3.579 [3.158–3.625] | 35.63 [31.44–36.09] | 2.86 [2.84–3.59]x |
+| Custom Table Stack (32 shards, O(1) demux) | 4 | 7.686 [7.123–8.762] | 76.52 [70.91–87.23] | 6.87 [6.14–8.09]x |
+| Custom Table Stack (32 shards, O(1) demux) | 8 | 18.608 [15.553–18.715] | 185.25 [154.84–186.32] | 14.58 [12.42–21.25]x |
+| Custom Table Stack (32 shards, O(1) demux) | 16 | 25.843 [21.795–26.876] | 257.28 [216.98–267.57] | 20.65 [17.08–30.52]x |
+| Custom Table Stack (32 shards, O(1) demux) | 32 | 25.141 [24.445–27.362] | 250.29 [243.36–272.40] | 19.70 [19.53–31.07]x |
+
+## Decision From These Measurements
+
+**Decision (Package T1 settled):** Build our own columnar plain-data, 4 KiB CoW extent-buffered, flow-hash-sharded Rust TCP/IP stack inside `rvisor-kernel-net` (Package T2).
+
+- Every gap separating the custom table-backed stack from `smoltcp 0.14` and `netstack3-core 0.1` is far wider than the 3-run WSL2 spread:
+  - **Snapshot pause & memory at 50,000 connections (KC2):** 0.112–0.147 ms p50 / 0.211–0.367 ms p99 incremental pause and 52.7 MiB RSS (with 256 KiB lazy extent capacity per direction) vs `smoltcp` 3.375 ms p50 / 42.694 ms p99 (431.7 MiB RSS at 4 KiB buffers, lower-bound only—no native export API) and `netstack3-core` 4.014 ms p50 / 10.060 ms p99 (3.42 GiB RSS at 4 KiB buffers, `get_tcp_info` lower-bound only—no native export API).
+  - **4 KiB CoW extent buffers (KC4):** 43x–51x faster snapshot than contiguous occupied copy (104x–203x faster than full contiguous copy) at 256 KiB–4 MiB, and 1.33x–2.30x higher steady-state R/W throughput at 1–4 MiB due to L1/L2 extent reuse.
+  - **Multi-core scaling at 1,024 flows (KC5):** 25.843 Mpps (257.28 Gbps) at 16T / 25.141 Mpps (250.29 Gbps) at 32T vs sharded `smoltcp` 10.697 Mpps (106.50 Gbps), single-lock `smoltcp` 0.168 Mpps (1.67 Gbps), sharded `netstack3-core` 9.419 Mpps (52.75 Gbps), and shared-`StackState` `netstack3-core` 0.099 Mpps (0.56 Gbps).
+  - **Single-flow RTT latency (KC6):** 0.26–0.33 us p50 vs `smoltcp` 0.41–0.47 us and `netstack3-core` 5.15 us.
+  - **Single-flow bulk trade-off (KC6, recorded transparently):** `smoltcp` leads single-flow bulk (81.56 vs 69.65 Gbps at 1500 B offloaded; 258.64 vs 97.57 Gbps at 64 KiB GSO offloaded) because this T1 prototype allocates a `Vec` clone per emitted frame and stages 64 KiB payloads through an intermediate scratch buffer; T2 writes scatter-gather extent slices directly into `rvisor-ring` TX descriptors.
+  - **M8 schema upgrades (KC3):** 0.02–0.04 us O(1) additive column upgrade and 0.220 ms layout migration at 50,000 connections, with 0.20 us pre-activation canary rollback; neither `smoltcp` nor `netstack3-core` can participate in M8's versioned table-schema registry.
+
+## What Was Not Run / Cannot Be Verified Here
+
+- **Bare-metal Linux & NUMA:** Runs executed under WSL2 (single-socket 16-core/32-thread VM); bare-metal Linux scheduling jitter is lower (note the single-run WSL2 scheduling dip on 64-flow Custom Table 8T/16T Run 1, reflected honestly in the `[min–max]` bounds).
+- **arm64 hardware:** Not run on arm64 (128-byte cache lines, 16 KiB pages, weaker memory ordering).
+- **End-to-end guest / `runsc` comparison:** This is a crate-level stack evaluation; end-to-end sandbox-to-sandbox TCP throughput against native Linux and gVisor `runsc` will be measured in `rvisor-bench` once M6 (T2 + T5 + T6) is wired up.
+
+## Raw Output (3 Back-to-Back Runs at `f663b51`)
+
+<details>
+<summary>Run 1 raw output</summary>
+
+```text
+# rvisor Package T1 — Empirical Network Stack Evaluation Results
+
+Process baseline VmRSS: 2816 KiB
+
+## Kill Criterion 6: Single-Flow Loopback Throughput & RTT Latency
+
+### Bulk Transfer (64 MiB, 256 KiB socket buffers)
+
+| Candidate | MTU | Checksum | Elapsed (s) | Throughput (Gbps) | Packet Rate (Mpps) | Packets |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 | 1500 B | Software | 0.0100 | 53.42 | 4.652 | 46748 |
+| Custom Table Stack | 1500 B | Software | 0.0160 | 33.53 | 2.940 | 47082 |
+| smoltcp 0.14 | 1500 B | Offloaded | 0.0064 | 84.35 | 7.345 | 46748 |
+| Custom Table Stack | 1500 B | Offloaded | 0.0075 | 71.99 | 6.313 | 47082 |
+| netstack3-core 0.1 | 1500 B | Software (native) | 0.1190 | 4.51 | 0.792 | 94208 |
+| smoltcp 0.14 | 64 KiB GSO | Software | 0.0052 | 103.59 | 0.347 | 1796 |
+| Custom Table Stack | 64 KiB GSO | Software | 0.0136 | 39.38 | 0.131 | 1792 |
+| smoltcp 0.14 | 64 KiB GSO | Offloaded | 0.0020 | 273.97 | 0.917 | 1796 |
+| Custom Table Stack | 64 KiB GSO | Offloaded | 0.0053 | 100.56 | 0.336 | 1792 |
+| netstack3-core 0.1 | 64 KiB GSO | Software (native) | 0.0081 | 66.06 | 0.504 | 4096 |
+
+### Single-Flow 64-Byte Ping-Pong RTT Latency (5000 rounds)
+
+| Candidate | MTU | Checksum | p50 (us) | p99 (us) | max (us) |
+|---|---|---|---|---|---|
+| smoltcp 0.14 | 1500 B | Software | 0.47 | 0.81 | 33.44 |
+| Custom Table Stack | 1500 B | Software | 0.33 | 0.35 | 8.35 |
+| smoltcp 0.14 | 1500 B | Offloaded | 0.41 | 0.45 | 26.09 |
+| Custom Table Stack | 1500 B | Offloaded | 0.26 | 0.29 | 0.32 |
+| netstack3-core 0.1 | 1500 B | Software (native) | 5.12 | 6.47 | 49.85 |
+
+## Kill Criterion 4: 4 KiB CoW Extent Buffers vs Contiguous & Heap Buffers
+
+(100 connections per size, each 50% occupied; R/W throughput over 128 MiB in 16 KiB chunks)
+
+| Buf Size | Conns | Extent CoW Snap (ms) | Contig Occupied Copy (ms) | Contig Full Copy (ms) | Heap Deep Copy (ms) | CoW 1-page (us) | CoW 10% (us) | CoW 100% (us) | Extent R/W (Gbps) | Contig R/W (Gbps) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 256 KiB | 256 | 0.248 | 12.691 | 27.692 | 11.947 | 3.10 | 7.78 | 40.25 | 541.47 | 620.23 |
+| 1024 KiB | 256 | 1.026 | 42.891 | 106.665 | 84.527 | 1.48 | 42.36 | 357.99 | 603.22 | 452.46 |
+| 4096 KiB | 100 | 1.240 | 86.644 | 272.883 | 135.606 | 1.66 | 154.58 | 1403.85 | 476.14 | 218.70 |
+
+## Kill Criterion 3: M8 Versioned Columnar Schema Upgrades
+
+| Connections | v1->v2 Additive Col (us) | v2->v3 Add-Then-Switch Layout (ms) | Pre-Activation Rollback (us) | New v3 Col Size (KiB) |
+|---|---|---|---|---|
+| 1000 | 0.02 | 0.001 | 0.02 | 93 |
+| 10000 | 0.02 | 0.020 | 0.04 | 937 |
+| 50000 | 0.06 | 0.220 | 0.20 | 4687 |
+
+## Kill Criterion 2: Snapshot Pause & Memory Footprint (1k / 10k / 50k Established TCP Connections)
+
+smoltcp::iface::SocketStorage size_of = 592 B, smoltcp::socket::tcp::Socket size_of = 552 B, Custom Table plain-data bytes/conn = 356 B
+
+| Candidate / Regime | Connections | Buf Cap/Dir | RSS Delta (KiB) | Est. Bytes/Conn | Snapshot Bytes Copied (KiB) | p50 (ms) | p99 (ms) | max (ms) |
+|---|---|---|---|---|---|---|---|---|
+| smoltcp 0.14 (export lower bound, 0 B queued) | 1000 | 16 KiB | 33396 | 33360 | 250 | 0.006 | 0.082 | 0.082 |
+| smoltcp 0.14 (export lower bound, 1 KiB queued) | 1000 | 16 KiB | 33460 | 33360 | 1250 | 0.014 | 0.377 | 0.377 |
+| netstack3-core 0.1 (get_tcp_info walk lower bound) | 1000 | 16 KiB | 77748 | 79613 | 125 | 0.017 | 0.129 | 0.129 |
+| Custom Table (1% active (hot col only)) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 4 | 0.002 | 0.009 | 0.009 |
+| Custom Table (10% active (hot col only)) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 8 | 0.002 | 0.004 | 0.004 |
+| Custom Table (100% dirty (cold full table)) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 356 | 0.005 | 0.117 | 0.117 |
+| Custom Table (1% active (scattered worst-case)) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 40 | 0.002 | 0.002 | 0.002 |
+| smoltcp 0.14 (export lower bound, 0 B queued) | 10000 | 16 KiB | 319728 | 33360 | 2500 | 0.067 | 0.843 | 0.843 |
+| smoltcp 0.14 (export lower bound, 1 KiB queued) | 10000 | 16 KiB | 319664 | 33360 | 12500 | 0.159 | 3.561 | 3.561 |
+| netstack3-core 0.1 (get_tcp_info walk lower bound) | 10000 | 16 KiB | 777344 | 79600 | 1250 | 0.181 | 1.979 | 1.979 |
+| Custom Table (1% active (hot col only)) | 10000 | 256 KiB (lazy extents) | 11016 | 356 | 8 | 0.020 | 0.068 | 0.068 |
+| Custom Table (10% active (hot col only)) | 10000 | 256 KiB (lazy extents) | 11016 | 356 | 64 | 0.021 | 0.042 | 0.042 |
+| Custom Table (100% dirty (cold full table)) | 10000 | 256 KiB (lazy extents) | 11016 | 356 | 3496 | 0.075 | 1.384 | 1.384 |
+| Custom Table (1% active (scattered worst-case)) | 10000 | 256 KiB (lazy extents) | 11016 | 356 | 400 | 0.026 | 0.040 | 0.040 |
+| smoltcp 0.14 (export lower bound, 0 B queued) | 50000 | 4 KiB | 431688 | 8784 | 12500 | 0.876 | 6.420 | 6.420 |
+| smoltcp 0.14 (export lower bound, 1 KiB queued) | 50000 | 4 KiB | 431624 | 8784 | 62500 | 3.375 | 39.511 | 39.511 |
+| netstack3-core 0.1 (get_tcp_info walk lower bound) | 50000 | 4 KiB | 3420968 | 70061 | 6250 | 4.014 | 10.060 | 10.060 |
+| Custom Table (1% active (hot col only)) | 50000 | 256 KiB (lazy extents) | 52676 | 356 | 32 | 0.109 | 0.284 | 0.284 |
+| Custom Table (10% active (hot col only)) | 50000 | 256 KiB (lazy extents) | 52676 | 356 | 316 | 0.115 | 0.226 | 0.226 |
+| Custom Table (100% dirty (cold full table)) | 50000 | 256 KiB (lazy extents) | 52676 | 356 | 17396 | 0.692 | 6.020 | 6.020 |
+| Custom Table (1% active (scattered worst-case)) | 50000 | 256 KiB (lazy extents) | 52676 | 356 | 2000 | 0.138 | 0.211 | 0.211 |
+
+## Kill Criterion 5: Multi-Core Scaling (1, 2, 4, 8, 16, 32 Threads)
+
+### 64 Independent TCP Flows (1400 B payload, Checksum Offloaded)
+
+| Candidate | Threads | Flows | Throughput (Mpps) | Goodput (Gbps) | Elapsed (s) | Scaling vs 1T |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 (single-lock SocketSet) | 1 | 64 | 2.409 | 23.99 | 0.004 | 1.00x |
+| smoltcp 0.14 (single-lock SocketSet) | 2 | 64 | 1.084 | 10.79 | 0.009 | 0.45x |
+| smoltcp 0.14 (single-lock SocketSet) | 4 | 64 | 1.107 | 11.02 | 0.009 | 0.46x |
+| smoltcp 0.14 (single-lock SocketSet) | 8 | 64 | 1.204 | 11.99 | 0.017 | 0.50x |
+| smoltcp 0.14 (single-lock SocketSet) | 16 | 64 | 1.151 | 11.46 | 0.035 | 0.48x |
+| smoltcp 0.14 (single-lock SocketSet) | 32 | 64 | 1.235 | 12.29 | 0.065 | 0.51x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 1 | 64 | 5.148 | 51.25 | 0.004 | 1.00x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 2 | 64 | 11.206 | 111.56 | 0.004 | 2.18x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 4 | 64 | 16.565 | 164.91 | 0.005 | 3.22x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 8 | 64 | 33.253 | 331.06 | 0.005 | 6.46x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 16 | 64 | 28.499 | 283.73 | 0.011 | 5.54x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 32 | 64 | 17.341 | 172.64 | 0.037 | 3.37x |
+| netstack3-core 0.1 (shared StackState) | 1 | 64 | 0.625 | 3.50 | 0.013 | 1.00x |
+| netstack3-core 0.1 (shared StackState) | 2 | 64 | 0.527 | 2.95 | 0.015 | 0.84x |
+| netstack3-core 0.1 (shared StackState) | 4 | 64 | 0.151 | 0.84 | 0.053 | 0.24x |
+| netstack3-core 0.1 (shared StackState) | 8 | 64 | 0.177 | 0.99 | 0.090 | 0.28x |
+| netstack3-core 0.1 (shared StackState) | 16 | 64 | 0.177 | 0.99 | 0.181 | 0.28x |
+| netstack3-core 0.1 (shared StackState) | 32 | 64 | 0.176 | 0.99 | 0.363 | 0.28x |
+| netstack3-core 0.1 (32 sharded StackStates) | 1 | 64 | 0.656 | 3.67 | 0.018 | 1.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 2 | 64 | 1.305 | 7.31 | 0.018 | 1.99x |
+| netstack3-core 0.1 (32 sharded StackStates) | 4 | 64 | 2.617 | 14.65 | 0.018 | 3.99x |
+| netstack3-core 0.1 (32 sharded StackStates) | 8 | 64 | 5.167 | 28.94 | 0.019 | 7.88x |
+| netstack3-core 0.1 (32 sharded StackStates) | 16 | 64 | 8.221 | 46.04 | 0.023 | 12.54x |
+| netstack3-core 0.1 (32 sharded StackStates) | 32 | 64 | 14.904 | 83.46 | 0.026 | 22.73x |
+| Custom Table Stack (32 shards, O(1) demux) | 1 | 64 | 4.767 | 47.45 | 0.008 | 1.00x |
+| Custom Table Stack (32 shards, O(1) demux) | 2 | 64 | 11.432 | 113.81 | 0.007 | 2.40x |
+| Custom Table Stack (32 shards, O(1) demux) | 4 | 64 | 23.011 | 229.09 | 0.007 | 4.83x |
+| Custom Table Stack (32 shards, O(1) demux) | 8 | 64 | 8.721 | 86.82 | 0.037 | 1.83x |
+| Custom Table Stack (32 shards, O(1) demux) | 16 | 64 | 15.624 | 155.55 | 0.041 | 3.28x |
+| Custom Table Stack (32 shards, O(1) demux) | 32 | 64 | 38.709 | 385.37 | 0.033 | 8.12x |
+
+### 256 Independent TCP Flows (1400 B payload, Checksum Offloaded)
+
+| Candidate | Threads | Flows | Throughput (Mpps) | Goodput (Gbps) | Elapsed (s) | Scaling vs 1T |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 (single-lock SocketSet) | 1 | 256 | 0.825 | 8.21 | 0.012 | 1.00x |
+| smoltcp 0.14 (single-lock SocketSet) | 2 | 256 | 0.408 | 4.06 | 0.025 | 0.49x |
+| smoltcp 0.14 (single-lock SocketSet) | 4 | 256 | 0.438 | 4.36 | 0.023 | 0.53x |
+| smoltcp 0.14 (single-lock SocketSet) | 8 | 256 | 0.446 | 4.44 | 0.045 | 0.54x |
+| smoltcp 0.14 (single-lock SocketSet) | 16 | 256 | 0.464 | 4.62 | 0.086 | 0.56x |
+| smoltcp 0.14 (single-lock SocketSet) | 32 | 256 | 0.478 | 4.76 | 0.168 | 0.58x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 1 | 256 | 2.866 | 28.53 | 0.007 | 1.00x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 2 | 256 | 6.596 | 65.67 | 0.006 | 2.30x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 4 | 256 | 13.477 | 134.17 | 0.006 | 4.70x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 8 | 256 | 20.751 | 206.59 | 0.008 | 7.24x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 16 | 256 | 18.017 | 179.37 | 0.018 | 6.29x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 32 | 256 | 17.217 | 171.41 | 0.037 | 6.01x |
+| netstack3-core 0.1 (shared StackState) | 1 | 256 | 0.528 | 2.95 | 0.015 | 1.00x |
+| netstack3-core 0.1 (shared StackState) | 2 | 256 | 0.556 | 3.12 | 0.014 | 1.05x |
+| netstack3-core 0.1 (shared StackState) | 4 | 256 | 0.140 | 0.79 | 0.057 | 0.27x |
+| netstack3-core 0.1 (shared StackState) | 8 | 256 | 0.153 | 0.86 | 0.104 | 0.29x |
+| netstack3-core 0.1 (shared StackState) | 16 | 256 | 0.158 | 0.89 | 0.202 | 0.30x |
+| netstack3-core 0.1 (shared StackState) | 32 | 256 | 0.156 | 0.88 | 0.410 | 0.30x |
+| netstack3-core 0.1 (32 sharded StackStates) | 1 | 256 | 0.642 | 3.60 | 0.019 | 1.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 2 | 256 | 1.351 | 7.57 | 0.018 | 2.10x |
+| netstack3-core 0.1 (32 sharded StackStates) | 4 | 256 | 2.694 | 15.09 | 0.018 | 4.19x |
+| netstack3-core 0.1 (32 sharded StackStates) | 8 | 256 | 5.475 | 30.66 | 0.018 | 8.52x |
+| netstack3-core 0.1 (32 sharded StackStates) | 16 | 256 | 7.729 | 43.28 | 0.025 | 12.03x |
+| netstack3-core 0.1 (32 sharded StackStates) | 32 | 256 | 16.012 | 89.67 | 0.024 | 24.92x |
+| Custom Table Stack (32 shards, O(1) demux) | 1 | 256 | 3.284 | 32.69 | 0.012 | 1.00x |
+| Custom Table Stack (32 shards, O(1) demux) | 2 | 256 | 8.758 | 87.20 | 0.009 | 2.67x |
+| Custom Table Stack (32 shards, O(1) demux) | 4 | 256 | 19.988 | 198.99 | 0.008 | 6.09x |
+| Custom Table Stack (32 shards, O(1) demux) | 8 | 256 | 31.294 | 311.55 | 0.010 | 9.53x |
+| Custom Table Stack (32 shards, O(1) demux) | 16 | 256 | 48.171 | 479.57 | 0.013 | 14.67x |
+| Custom Table Stack (32 shards, O(1) demux) | 32 | 256 | 46.670 | 464.63 | 0.027 | 14.21x |
+
+### 1024 Independent TCP Flows (1400 B payload, Checksum Offloaded)
+
+| Candidate | Threads | Flows | Throughput (Mpps) | Goodput (Gbps) | Elapsed (s) | Scaling vs 1T |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 (single-lock SocketSet) | 1 | 1024 | 0.261 | 2.60 | 0.015 | 1.00x |
+| smoltcp 0.14 (single-lock SocketSet) | 2 | 1024 | 0.187 | 1.87 | 0.021 | 0.72x |
+| smoltcp 0.14 (single-lock SocketSet) | 4 | 1024 | 0.192 | 1.91 | 0.021 | 0.73x |
+| smoltcp 0.14 (single-lock SocketSet) | 8 | 1024 | 0.169 | 1.68 | 0.048 | 0.65x |
+| smoltcp 0.14 (single-lock SocketSet) | 16 | 1024 | 0.168 | 1.67 | 0.096 | 0.64x |
+| smoltcp 0.14 (single-lock SocketSet) | 32 | 1024 | 0.169 | 1.69 | 0.190 | 0.65x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 1 | 1024 | 1.802 | 17.94 | 0.007 | 1.00x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 2 | 1024 | 2.908 | 28.95 | 0.008 | 1.61x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 4 | 1024 | 5.895 | 58.69 | 0.008 | 3.27x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 8 | 1024 | 8.824 | 87.85 | 0.011 | 4.90x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 16 | 1024 | 10.228 | 101.82 | 0.019 | 5.68x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 32 | 1024 | 11.149 | 110.99 | 0.034 | 6.19x |
+| netstack3-core 0.1 (shared StackState) | 1 | 1024 | 0.323 | 1.81 | 0.025 | 1.00x |
+| netstack3-core 0.1 (shared StackState) | 2 | 1024 | 0.103 | 0.58 | 0.078 | 0.32x |
+| netstack3-core 0.1 (shared StackState) | 4 | 1024 | 0.102 | 0.57 | 0.078 | 0.32x |
+| netstack3-core 0.1 (shared StackState) | 8 | 1024 | 0.096 | 0.54 | 0.167 | 0.30x |
+| netstack3-core 0.1 (shared StackState) | 16 | 1024 | 0.097 | 0.54 | 0.331 | 0.30x |
+| netstack3-core 0.1 (shared StackState) | 32 | 1024 | 0.099 | 0.56 | 0.645 | 0.31x |
+| netstack3-core 0.1 (32 sharded StackStates) | 1 | 1024 | 0.623 | 3.49 | 0.019 | 1.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 2 | 1024 | 1.258 | 7.04 | 0.019 | 2.02x |
+| netstack3-core 0.1 (32 sharded StackStates) | 4 | 1024 | 2.425 | 13.58 | 0.020 | 3.89x |
+| netstack3-core 0.1 (32 sharded StackStates) | 8 | 1024 | 4.464 | 25.00 | 0.022 | 7.17x |
+| netstack3-core 0.1 (32 sharded StackStates) | 16 | 1024 | 7.074 | 39.62 | 0.027 | 11.36x |
+| netstack3-core 0.1 (32 sharded StackStates) | 32 | 1024 | 9.419 | 52.75 | 0.041 | 15.13x |
+| Custom Table Stack (32 shards, O(1) demux) | 1 | 1024 | 1.276 | 12.70 | 0.031 | 1.00x |
+| Custom Table Stack (32 shards, O(1) demux) | 2 | 1024 | 3.625 | 36.09 | 0.022 | 2.84x |
+| Custom Table Stack (32 shards, O(1) demux) | 4 | 1024 | 8.762 | 87.23 | 0.018 | 6.87x |
+| Custom Table Stack (32 shards, O(1) demux) | 8 | 1024 | 18.608 | 185.25 | 0.017 | 14.58x |
+| Custom Table Stack (32 shards, O(1) demux) | 16 | 1024 | 21.795 | 216.98 | 0.029 | 17.08x |
+| Custom Table Stack (32 shards, O(1) demux) | 32 | 1024 | 25.141 | 250.29 | 0.051 | 19.70x |
+```
+
+</details>
+
+<details>
+<summary>Run 2 raw output</summary>
+
+```text
+# rvisor Package T1 — Empirical Network Stack Evaluation Results
+
+Process baseline VmRSS: 2724 KiB
+
+## Kill Criterion 6: Single-Flow Loopback Throughput & RTT Latency
+
+### Bulk Transfer (64 MiB, 256 KiB socket buffers)
+
+| Candidate | MTU | Checksum | Elapsed (s) | Throughput (Gbps) | Packet Rate (Mpps) | Packets |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 | 1500 B | Software | 0.0103 | 52.35 | 4.558 | 46748 |
+| Custom Table Stack | 1500 B | Software | 0.0164 | 32.81 | 2.877 | 47082 |
+| smoltcp 0.14 | 1500 B | Offloaded | 0.0066 | 81.56 | 7.102 | 46748 |
+| Custom Table Stack | 1500 B | Offloaded | 0.0078 | 68.57 | 6.013 | 47082 |
+| netstack3-core 0.1 | 1500 B | Software (native) | 0.1184 | 4.53 | 0.796 | 94208 |
+| smoltcp 0.14 | 64 KiB GSO | Software | 0.0053 | 101.31 | 0.339 | 1796 |
+| Custom Table Stack | 64 KiB GSO | Software | 0.0144 | 37.35 | 0.125 | 1792 |
+| smoltcp 0.14 | 64 KiB GSO | Offloaded | 0.0021 | 256.09 | 0.857 | 1796 |
+| Custom Table Stack | 64 KiB GSO | Offloaded | 0.0058 | 93.16 | 0.311 | 1792 |
+| netstack3-core 0.1 | 64 KiB GSO | Software (native) | 0.0081 | 66.26 | 0.505 | 4096 |
+
+### Single-Flow 64-Byte Ping-Pong RTT Latency (5000 rounds)
+
+| Candidate | MTU | Checksum | p50 (us) | p99 (us) | max (us) |
+|---|---|---|---|---|---|
+| smoltcp 0.14 | 1500 B | Software | 0.46 | 0.49 | 12.56 |
+| Custom Table Stack | 1500 B | Software | 0.33 | 0.35 | 11.65 |
+| smoltcp 0.14 | 1500 B | Offloaded | 0.41 | 0.45 | 13.34 |
+| Custom Table Stack | 1500 B | Offloaded | 0.26 | 0.36 | 12.24 |
+| netstack3-core 0.1 | 1500 B | Software (native) | 5.15 | 5.68 | 35.59 |
+
+## Kill Criterion 4: 4 KiB CoW Extent Buffers vs Contiguous & Heap Buffers
+
+(100 connections per size, each 50% occupied; R/W throughput over 128 MiB in 16 KiB chunks)
+
+| Buf Size | Conns | Extent CoW Snap (ms) | Contig Occupied Copy (ms) | Contig Full Copy (ms) | Heap Deep Copy (ms) | CoW 1-page (us) | CoW 10% (us) | CoW 100% (us) | Extent R/W (Gbps) | Contig R/W (Gbps) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 256 KiB | 256 | 0.202 | 12.529 | 28.682 | 12.037 | 3.02 | 5.67 | 41.18 | 540.84 | 641.52 |
+| 1024 KiB | 256 | 0.953 | 44.371 | 94.871 | 59.935 | 1.70 | 57.80 | 364.88 | 600.25 | 458.84 |
+| 4096 KiB | 100 | 1.005 | 58.369 | 251.733 | 138.153 | 1.93 | 165.59 | 1448.51 | 473.98 | 200.01 |
+
+## Kill Criterion 3: M8 Versioned Columnar Schema Upgrades
+
+| Connections | v1->v2 Additive Col (us) | v2->v3 Add-Then-Switch Layout (ms) | Pre-Activation Rollback (us) | New v3 Col Size (KiB) |
+|---|---|---|---|---|
+| 1000 | 0.02 | 0.002 | 0.02 | 93 |
+| 10000 | 0.02 | 0.020 | 0.04 | 937 |
+| 50000 | 0.02 | 0.189 | 0.08 | 4687 |
+
+## Kill Criterion 2: Snapshot Pause & Memory Footprint (1k / 10k / 50k Established TCP Connections)
+
+smoltcp::iface::SocketStorage size_of = 592 B, smoltcp::socket::tcp::Socket size_of = 552 B, Custom Table plain-data bytes/conn = 356 B
+
+| Candidate / Regime | Connections | Buf Cap/Dir | RSS Delta (KiB) | Est. Bytes/Conn | Snapshot Bytes Copied (KiB) | p50 (ms) | p99 (ms) | max (ms) |
+|---|---|---|---|---|---|---|---|---|
+| smoltcp 0.14 (export lower bound, 0 B queued) | 1000 | 16 KiB | 33396 | 33360 | 250 | 0.007 | 0.153 | 0.153 |
+| smoltcp 0.14 (export lower bound, 1 KiB queued) | 1000 | 16 KiB | 33520 | 33360 | 1250 | 0.014 | 0.336 | 0.336 |
+| netstack3-core 0.1 (get_tcp_info walk lower bound) | 1000 | 16 KiB | 77672 | 79536 | 125 | 0.017 | 0.136 | 0.136 |
+| Custom Table (1% active (hot col only)) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 4 | 0.002 | 0.009 | 0.009 |
+| Custom Table (10% active (hot col only)) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 8 | 0.002 | 0.004 | 0.004 |
+| Custom Table (100% dirty (cold full table)) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 356 | 0.005 | 0.120 | 0.120 |
+| Custom Table (1% active (scattered worst-case)) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 40 | 0.002 | 0.003 | 0.003 |
+| smoltcp 0.14 (export lower bound, 0 B queued) | 10000 | 16 KiB | 319728 | 33360 | 2500 | 0.071 | 11.543 | 11.543 |
+| smoltcp 0.14 (export lower bound, 1 KiB queued) | 10000 | 16 KiB | 319728 | 33360 | 12500 | 0.163 | 8.608 | 8.608 |
+| netstack3-core 0.1 (get_tcp_info walk lower bound) | 10000 | 16 KiB | 777236 | 79588 | 1250 | 0.183 | 2.017 | 2.017 |
+| Custom Table (1% active (hot col only)) | 10000 | 256 KiB (lazy extents) | 11144 | 356 | 8 | 0.021 | 0.073 | 0.073 |
+| Custom Table (10% active (hot col only)) | 10000 | 256 KiB (lazy extents) | 11144 | 356 | 64 | 0.021 | 0.049 | 0.049 |
+| Custom Table (100% dirty (cold full table)) | 10000 | 256 KiB (lazy extents) | 11144 | 356 | 3496 | 0.074 | 1.266 | 1.266 |
+| Custom Table (1% active (scattered worst-case)) | 10000 | 256 KiB (lazy extents) | 11144 | 356 | 400 | 0.026 | 0.039 | 0.039 |
+| smoltcp 0.14 (export lower bound, 0 B queued) | 50000 | 4 KiB | 431748 | 8784 | 12500 | 0.895 | 4.408 | 4.408 |
+| smoltcp 0.14 (export lower bound, 1 KiB queued) | 50000 | 4 KiB | 431752 | 8784 | 62500 | 3.374 | 42.694 | 42.694 |
+| netstack3-core 0.1 (get_tcp_info walk lower bound) | 50000 | 4 KiB | 3420964 | 70061 | 6250 | 4.384 | 10.067 | 10.067 |
+| Custom Table (1% active (hot col only)) | 50000 | 256 KiB (lazy extents) | 52740 | 356 | 32 | 0.112 | 0.381 | 0.381 |
+| Custom Table (10% active (hot col only)) | 50000 | 256 KiB (lazy extents) | 52740 | 356 | 316 | 0.120 | 0.222 | 0.222 |
+| Custom Table (100% dirty (cold full table)) | 50000 | 256 KiB (lazy extents) | 52740 | 356 | 17396 | 0.770 | 6.840 | 6.840 |
+| Custom Table (1% active (scattered worst-case)) | 50000 | 256 KiB (lazy extents) | 52740 | 356 | 2000 | 0.147 | 0.204 | 0.204 |
+
+## Kill Criterion 5: Multi-Core Scaling (1, 2, 4, 8, 16, 32 Threads)
+
+### 64 Independent TCP Flows (1400 B payload, Checksum Offloaded)
+
+| Candidate | Threads | Flows | Throughput (Mpps) | Goodput (Gbps) | Elapsed (s) | Scaling vs 1T |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 (single-lock SocketSet) | 1 | 64 | 2.507 | 24.96 | 0.004 | 1.00x |
+| smoltcp 0.14 (single-lock SocketSet) | 2 | 64 | 1.070 | 10.65 | 0.009 | 0.43x |
+| smoltcp 0.14 (single-lock SocketSet) | 4 | 64 | 1.194 | 11.88 | 0.008 | 0.48x |
+| smoltcp 0.14 (single-lock SocketSet) | 8 | 64 | 1.215 | 12.10 | 0.016 | 0.48x |
+| smoltcp 0.14 (single-lock SocketSet) | 16 | 64 | 1.238 | 12.32 | 0.032 | 0.49x |
+| smoltcp 0.14 (single-lock SocketSet) | 32 | 64 | 1.267 | 12.61 | 0.063 | 0.51x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 1 | 64 | 5.659 | 56.34 | 0.004 | 1.00x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 2 | 64 | 11.218 | 111.68 | 0.004 | 1.98x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 4 | 64 | 18.637 | 185.54 | 0.004 | 3.29x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 8 | 64 | 32.183 | 320.40 | 0.005 | 5.69x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 16 | 64 | 29.053 | 289.24 | 0.011 | 5.13x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 32 | 64 | 17.972 | 178.92 | 0.036 | 3.18x |
+| netstack3-core 0.1 (shared StackState) | 1 | 64 | 0.656 | 3.67 | 0.012 | 1.00x |
+| netstack3-core 0.1 (shared StackState) | 2 | 64 | 0.485 | 2.72 | 0.016 | 0.74x |
+| netstack3-core 0.1 (shared StackState) | 4 | 64 | 0.167 | 0.94 | 0.048 | 0.26x |
+| netstack3-core 0.1 (shared StackState) | 8 | 64 | 0.180 | 1.01 | 0.089 | 0.27x |
+| netstack3-core 0.1 (shared StackState) | 16 | 64 | 0.179 | 1.00 | 0.179 | 0.27x |
+| netstack3-core 0.1 (shared StackState) | 32 | 64 | 0.184 | 1.03 | 0.348 | 0.28x |
+| netstack3-core 0.1 (32 sharded StackStates) | 1 | 64 | 0.598 | 3.35 | 0.020 | 1.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 2 | 64 | 1.396 | 7.82 | 0.017 | 2.33x |
+| netstack3-core 0.1 (32 sharded StackStates) | 4 | 64 | 2.776 | 15.54 | 0.017 | 4.64x |
+| netstack3-core 0.1 (32 sharded StackStates) | 8 | 64 | 5.511 | 30.86 | 0.017 | 9.21x |
+| netstack3-core 0.1 (32 sharded StackStates) | 16 | 64 | 8.431 | 47.21 | 0.023 | 14.09x |
+| netstack3-core 0.1 (32 sharded StackStates) | 32 | 64 | 13.888 | 77.77 | 0.028 | 23.22x |
+| Custom Table Stack (32 shards, O(1) demux) | 1 | 64 | 5.430 | 54.06 | 0.007 | 1.00x |
+| Custom Table Stack (32 shards, O(1) demux) | 2 | 64 | 11.451 | 114.00 | 0.007 | 2.11x |
+| Custom Table Stack (32 shards, O(1) demux) | 4 | 64 | 24.225 | 241.18 | 0.007 | 4.46x |
+| Custom Table Stack (32 shards, O(1) demux) | 8 | 64 | 40.551 | 403.71 | 0.008 | 7.47x |
+| Custom Table Stack (32 shards, O(1) demux) | 16 | 64 | 54.228 | 539.87 | 0.012 | 9.99x |
+| Custom Table Stack (32 shards, O(1) demux) | 32 | 64 | 37.156 | 369.91 | 0.034 | 6.84x |
+
+### 256 Independent TCP Flows (1400 B payload, Checksum Offloaded)
+
+| Candidate | Threads | Flows | Throughput (Mpps) | Goodput (Gbps) | Elapsed (s) | Scaling vs 1T |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 (single-lock SocketSet) | 1 | 256 | 0.851 | 8.47 | 0.012 | 1.00x |
+| smoltcp 0.14 (single-lock SocketSet) | 2 | 256 | 0.429 | 4.27 | 0.023 | 0.50x |
+| smoltcp 0.14 (single-lock SocketSet) | 4 | 256 | 0.470 | 4.68 | 0.021 | 0.55x |
+| smoltcp 0.14 (single-lock SocketSet) | 8 | 256 | 0.473 | 4.71 | 0.042 | 0.56x |
+| smoltcp 0.14 (single-lock SocketSet) | 16 | 256 | 0.453 | 4.51 | 0.088 | 0.53x |
+| smoltcp 0.14 (single-lock SocketSet) | 32 | 256 | 0.481 | 4.78 | 0.167 | 0.56x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 1 | 256 | 3.018 | 30.04 | 0.007 | 1.00x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 2 | 256 | 5.643 | 56.18 | 0.007 | 1.87x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 4 | 256 | 12.331 | 122.76 | 0.006 | 4.09x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 8 | 256 | 22.157 | 220.59 | 0.007 | 7.34x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 16 | 256 | 19.018 | 189.34 | 0.017 | 6.30x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 32 | 256 | 17.744 | 176.65 | 0.036 | 5.88x |
+| netstack3-core 0.1 (shared StackState) | 1 | 256 | 0.512 | 2.87 | 0.016 | 1.00x |
+| netstack3-core 0.1 (shared StackState) | 2 | 256 | 0.464 | 2.60 | 0.017 | 0.91x |
+| netstack3-core 0.1 (shared StackState) | 4 | 256 | 0.130 | 0.73 | 0.061 | 0.25x |
+| netstack3-core 0.1 (shared StackState) | 8 | 256 | 0.140 | 0.78 | 0.115 | 0.27x |
+| netstack3-core 0.1 (shared StackState) | 16 | 256 | 0.152 | 0.85 | 0.211 | 0.30x |
+| netstack3-core 0.1 (shared StackState) | 32 | 256 | 0.157 | 0.88 | 0.407 | 0.31x |
+| netstack3-core 0.1 (32 sharded StackStates) | 1 | 256 | 0.679 | 3.80 | 0.018 | 1.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 2 | 256 | 1.320 | 7.39 | 0.018 | 1.94x |
+| netstack3-core 0.1 (32 sharded StackStates) | 4 | 256 | 2.692 | 15.07 | 0.018 | 3.97x |
+| netstack3-core 0.1 (32 sharded StackStates) | 8 | 256 | 5.268 | 29.50 | 0.018 | 7.76x |
+| netstack3-core 0.1 (32 sharded StackStates) | 16 | 256 | 8.444 | 47.28 | 0.023 | 12.44x |
+| netstack3-core 0.1 (32 sharded StackStates) | 32 | 256 | 13.989 | 78.34 | 0.027 | 20.61x |
+| Custom Table Stack (32 shards, O(1) demux) | 1 | 256 | 3.326 | 33.11 | 0.012 | 1.00x |
+| Custom Table Stack (32 shards, O(1) demux) | 2 | 256 | 8.364 | 83.27 | 0.010 | 2.52x |
+| Custom Table Stack (32 shards, O(1) demux) | 4 | 256 | 18.030 | 179.50 | 0.009 | 5.42x |
+| Custom Table Stack (32 shards, O(1) demux) | 8 | 256 | 30.908 | 307.70 | 0.010 | 9.29x |
+| Custom Table Stack (32 shards, O(1) demux) | 16 | 256 | 51.833 | 516.03 | 0.012 | 15.59x |
+| Custom Table Stack (32 shards, O(1) demux) | 32 | 256 | 48.513 | 482.98 | 0.026 | 14.59x |
+
+### 1024 Independent TCP Flows (1400 B payload, Checksum Offloaded)
+
+| Candidate | Threads | Flows | Throughput (Mpps) | Goodput (Gbps) | Elapsed (s) | Scaling vs 1T |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 (single-lock SocketSet) | 1 | 1024 | 0.265 | 2.64 | 0.015 | 1.00x |
+| smoltcp 0.14 (single-lock SocketSet) | 2 | 1024 | 0.200 | 1.99 | 0.020 | 0.75x |
+| smoltcp 0.14 (single-lock SocketSet) | 4 | 1024 | 0.181 | 1.80 | 0.022 | 0.68x |
+| smoltcp 0.14 (single-lock SocketSet) | 8 | 1024 | 0.178 | 1.77 | 0.045 | 0.67x |
+| smoltcp 0.14 (single-lock SocketSet) | 16 | 1024 | 0.171 | 1.70 | 0.094 | 0.64x |
+| smoltcp 0.14 (single-lock SocketSet) | 32 | 1024 | 0.168 | 1.67 | 0.192 | 0.63x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 1 | 1024 | 1.487 | 14.80 | 0.008 | 1.00x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 2 | 1024 | 2.963 | 29.50 | 0.008 | 1.99x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 4 | 1024 | 4.816 | 47.94 | 0.010 | 3.24x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 8 | 1024 | 7.303 | 72.71 | 0.013 | 4.91x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 16 | 1024 | 8.957 | 89.17 | 0.021 | 6.02x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 32 | 1024 | 10.451 | 104.04 | 0.037 | 7.03x |
+| netstack3-core 0.1 (shared StackState) | 1 | 1024 | 0.286 | 1.60 | 0.028 | 1.00x |
+| netstack3-core 0.1 (shared StackState) | 2 | 1024 | 0.104 | 0.58 | 0.077 | 0.36x |
+| netstack3-core 0.1 (shared StackState) | 4 | 1024 | 0.095 | 0.53 | 0.084 | 0.33x |
+| netstack3-core 0.1 (shared StackState) | 8 | 1024 | 0.101 | 0.56 | 0.159 | 0.35x |
+| netstack3-core 0.1 (shared StackState) | 16 | 1024 | 0.096 | 0.54 | 0.333 | 0.34x |
+| netstack3-core 0.1 (shared StackState) | 32 | 1024 | 0.082 | 0.46 | 0.782 | 0.29x |
+| netstack3-core 0.1 (32 sharded StackStates) | 1 | 1024 | 0.568 | 3.18 | 0.021 | 1.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 2 | 1024 | 1.135 | 6.36 | 0.021 | 2.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 4 | 1024 | 2.328 | 13.03 | 0.021 | 4.10x |
+| netstack3-core 0.1 (32 sharded StackStates) | 8 | 1024 | 4.525 | 25.34 | 0.021 | 7.97x |
+| netstack3-core 0.1 (32 sharded StackStates) | 16 | 1024 | 7.023 | 39.33 | 0.027 | 12.37x |
+| netstack3-core 0.1 (32 sharded StackStates) | 32 | 1024 | 5.934 | 33.23 | 0.065 | 10.45x |
+| Custom Table Stack (32 shards, O(1) demux) | 1 | 1024 | 0.881 | 8.77 | 0.045 | 1.00x |
+| Custom Table Stack (32 shards, O(1) demux) | 2 | 1024 | 3.158 | 31.44 | 0.025 | 3.59x |
+| Custom Table Stack (32 shards, O(1) demux) | 4 | 1024 | 7.123 | 70.91 | 0.022 | 8.09x |
+| Custom Table Stack (32 shards, O(1) demux) | 8 | 1024 | 18.715 | 186.32 | 0.017 | 21.25x |
+| Custom Table Stack (32 shards, O(1) demux) | 16 | 1024 | 26.876 | 267.57 | 0.024 | 30.52x |
+| Custom Table Stack (32 shards, O(1) demux) | 32 | 1024 | 27.362 | 272.40 | 0.047 | 31.07x |
+```
+
+</details>
+
+<details>
+<summary>Run 3 raw output</summary>
+
+```text
+# rvisor Package T1 — Empirical Network Stack Evaluation Results
+
+Process baseline VmRSS: 2852 KiB
+
+## Kill Criterion 6: Single-Flow Loopback Throughput & RTT Latency
+
+### Bulk Transfer (64 MiB, 256 KiB socket buffers)
+
+| Candidate | MTU | Checksum | Elapsed (s) | Throughput (Gbps) | Packet Rate (Mpps) | Packets |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 | 1500 B | Software | 0.0102 | 52.70 | 4.589 | 46748 |
+| Custom Table Stack | 1500 B | Software | 0.0165 | 32.45 | 2.845 | 47082 |
+| smoltcp 0.14 | 1500 B | Offloaded | 0.0066 | 81.18 | 7.069 | 46748 |
+| Custom Table Stack | 1500 B | Offloaded | 0.0077 | 69.65 | 6.108 | 47082 |
+| netstack3-core 0.1 | 1500 B | Software (native) | 0.1200 | 4.47 | 0.785 | 94208 |
+| smoltcp 0.14 | 64 KiB GSO | Software | 0.0053 | 100.48 | 0.336 | 1796 |
+| Custom Table Stack | 64 KiB GSO | Software | 0.0139 | 38.59 | 0.129 | 1792 |
+| smoltcp 0.14 | 64 KiB GSO | Offloaded | 0.0021 | 258.64 | 0.865 | 1796 |
+| Custom Table Stack | 64 KiB GSO | Offloaded | 0.0055 | 97.57 | 0.326 | 1792 |
+| netstack3-core 0.1 | 64 KiB GSO | Software (native) | 0.0082 | 65.08 | 0.497 | 4096 |
+
+### Single-Flow 64-Byte Ping-Pong RTT Latency (5000 rounds)
+
+| Candidate | MTU | Checksum | p50 (us) | p99 (us) | max (us) |
+|---|---|---|---|---|---|
+| smoltcp 0.14 | 1500 B | Software | 0.47 | 0.51 | 4.74 |
+| Custom Table Stack | 1500 B | Software | 0.34 | 0.36 | 11.70 |
+| smoltcp 0.14 | 1500 B | Offloaded | 0.42 | 0.45 | 13.28 |
+| Custom Table Stack | 1500 B | Offloaded | 0.27 | 0.30 | 12.31 |
+| netstack3-core 0.1 | 1500 B | Software (native) | 5.20 | 7.64 | 38.59 |
+
+## Kill Criterion 4: 4 KiB CoW Extent Buffers vs Contiguous & Heap Buffers
+
+(100 connections per size, each 50% occupied; R/W throughput over 128 MiB in 16 KiB chunks)
+
+| Buf Size | Conns | Extent CoW Snap (ms) | Contig Occupied Copy (ms) | Contig Full Copy (ms) | Heap Deep Copy (ms) | CoW 1-page (us) | CoW 10% (us) | CoW 100% (us) | Extent R/W (Gbps) | Contig R/W (Gbps) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 256 KiB | 256 | 0.340 | 13.688 | 30.912 | 13.791 | 2.80 | 6.66 | 72.49 | 538.20 | 631.66 |
+| 1024 KiB | 256 | 2.425 | 108.646 | 217.378 | 95.909 | 1.82 | 49.55 | 379.26 | 590.99 | 364.74 |
+| 4096 KiB | 100 | 1.341 | 57.756 | 240.899 | 144.528 | 1.73 | 138.83 | 1479.95 | 566.53 | 207.22 |
+
+## Kill Criterion 3: M8 Versioned Columnar Schema Upgrades
+
+| Connections | v1->v2 Additive Col (us) | v2->v3 Add-Then-Switch Layout (ms) | Pre-Activation Rollback (us) | New v3 Col Size (KiB) |
+|---|---|---|---|---|
+| 1000 | 0.02 | 0.001 | 0.03 | 93 |
+| 10000 | 0.02 | 0.016 | 0.04 | 937 |
+| 50000 | 0.04 | 0.268 | 0.26 | 4687 |
+
+## Kill Criterion 2: Snapshot Pause & Memory Footprint (1k / 10k / 50k Established TCP Connections)
+
+smoltcp::iface::SocketStorage size_of = 592 B, smoltcp::socket::tcp::Socket size_of = 552 B, Custom Table plain-data bytes/conn = 356 B
+
+| Candidate / Regime | Connections | Buf Cap/Dir | RSS Delta (KiB) | Est. Bytes/Conn | Snapshot Bytes Copied (KiB) | p50 (ms) | p99 (ms) | max (ms) |
+|---|---|---|---|---|---|---|---|---|
+| smoltcp 0.14 (export lower bound, 0 B queued) | 1000 | 16 KiB | 33460 | 33360 | 250 | 0.006 | 0.084 | 0.084 |
+| smoltcp 0.14 (export lower bound, 1 KiB queued) | 1000 | 16 KiB | 33520 | 33360 | 1250 | 0.015 | 0.420 | 0.420 |
+| netstack3-core 0.1 (get_tcp_info walk lower bound) | 1000 | 16 KiB | 77740 | 79605 | 125 | 0.017 | 0.177 | 0.177 |
+| Custom Table (1% active (hot col only)) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 4 | 0.002 | 0.017 | 0.017 |
+| Custom Table (10% active (hot col only)) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 8 | 0.002 | 0.007 | 0.007 |
+| Custom Table (100% dirty (cold full table)) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 356 | 0.006 | 0.187 | 0.187 |
+| Custom Table (1% active (scattered worst-case)) | 1000 | 256 KiB (lazy extents) | 1296 | 356 | 40 | 0.003 | 0.003 | 0.003 |
+| smoltcp 0.14 (export lower bound, 0 B queued) | 10000 | 16 KiB | 319732 | 33360 | 2500 | 0.095 | 1.482 | 1.482 |
+| smoltcp 0.14 (export lower bound, 1 KiB queued) | 10000 | 16 KiB | 319728 | 33360 | 12500 | 0.163 | 6.533 | 6.533 |
+| netstack3-core 0.1 (get_tcp_info walk lower bound) | 10000 | 16 KiB | 777252 | 79590 | 1250 | 0.218 | 2.203 | 2.203 |
+| Custom Table (1% active (hot col only)) | 10000 | 256 KiB (lazy extents) | 11080 | 356 | 8 | 0.022 | 0.090 | 0.090 |
+| Custom Table (10% active (hot col only)) | 10000 | 256 KiB (lazy extents) | 11080 | 356 | 64 | 0.023 | 0.049 | 0.049 |
+| Custom Table (100% dirty (cold full table)) | 10000 | 256 KiB (lazy extents) | 11080 | 356 | 3496 | 0.098 | 1.358 | 1.358 |
+| Custom Table (1% active (scattered worst-case)) | 10000 | 256 KiB (lazy extents) | 11080 | 356 | 400 | 0.028 | 0.045 | 0.045 |
+| smoltcp 0.14 (export lower bound, 0 B queued) | 50000 | 4 KiB | 431752 | 8784 | 12500 | 0.923 | 9.324 | 9.324 |
+| smoltcp 0.14 (export lower bound, 1 KiB queued) | 50000 | 4 KiB | 431688 | 8784 | 62500 | 3.499 | 43.350 | 43.350 |
+| netstack3-core 0.1 (get_tcp_info walk lower bound) | 50000 | 4 KiB | 3420848 | 70058 | 6250 | 3.969 | 9.362 | 9.362 |
+| Custom Table (1% active (hot col only)) | 50000 | 256 KiB (lazy extents) | 52676 | 356 | 32 | 0.171 | 0.367 | 0.367 |
+| Custom Table (10% active (hot col only)) | 50000 | 256 KiB (lazy extents) | 52676 | 356 | 316 | 0.173 | 0.335 | 0.335 |
+| Custom Table (100% dirty (cold full table)) | 50000 | 256 KiB (lazy extents) | 52676 | 356 | 17396 | 0.766 | 8.935 | 8.935 |
+| Custom Table (1% active (scattered worst-case)) | 50000 | 256 KiB (lazy extents) | 52676 | 356 | 2000 | 0.147 | 0.211 | 0.211 |
+
+## Kill Criterion 5: Multi-Core Scaling (1, 2, 4, 8, 16, 32 Threads)
+
+### 64 Independent TCP Flows (1400 B payload, Checksum Offloaded)
+
+| Candidate | Threads | Flows | Throughput (Mpps) | Goodput (Gbps) | Elapsed (s) | Scaling vs 1T |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 (single-lock SocketSet) | 1 | 64 | 2.350 | 23.39 | 0.004 | 1.00x |
+| smoltcp 0.14 (single-lock SocketSet) | 2 | 64 | 1.060 | 10.56 | 0.009 | 0.45x |
+| smoltcp 0.14 (single-lock SocketSet) | 4 | 64 | 1.092 | 10.88 | 0.009 | 0.46x |
+| smoltcp 0.14 (single-lock SocketSet) | 8 | 64 | 1.154 | 11.49 | 0.017 | 0.49x |
+| smoltcp 0.14 (single-lock SocketSet) | 16 | 64 | 1.160 | 11.55 | 0.035 | 0.49x |
+| smoltcp 0.14 (single-lock SocketSet) | 32 | 64 | 1.189 | 11.84 | 0.067 | 0.51x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 1 | 64 | 4.817 | 47.95 | 0.004 | 1.00x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 2 | 64 | 10.709 | 106.61 | 0.004 | 2.22x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 4 | 64 | 20.135 | 200.45 | 0.004 | 4.18x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 8 | 64 | 30.696 | 305.59 | 0.005 | 6.37x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 16 | 64 | 25.515 | 254.02 | 0.013 | 5.30x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 32 | 64 | 17.791 | 177.12 | 0.036 | 3.69x |
+| netstack3-core 0.1 (shared StackState) | 1 | 64 | 0.666 | 3.73 | 0.012 | 1.00x |
+| netstack3-core 0.1 (shared StackState) | 2 | 64 | 0.426 | 2.39 | 0.019 | 0.64x |
+| netstack3-core 0.1 (shared StackState) | 4 | 64 | 0.151 | 0.85 | 0.053 | 0.23x |
+| netstack3-core 0.1 (shared StackState) | 8 | 64 | 0.176 | 0.98 | 0.091 | 0.26x |
+| netstack3-core 0.1 (shared StackState) | 16 | 64 | 0.163 | 0.92 | 0.196 | 0.25x |
+| netstack3-core 0.1 (shared StackState) | 32 | 64 | 0.174 | 0.97 | 0.369 | 0.26x |
+| netstack3-core 0.1 (32 sharded StackStates) | 1 | 64 | 0.626 | 3.50 | 0.019 | 1.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 2 | 64 | 1.214 | 6.80 | 0.020 | 1.94x |
+| netstack3-core 0.1 (32 sharded StackStates) | 4 | 64 | 2.591 | 14.51 | 0.019 | 4.14x |
+| netstack3-core 0.1 (32 sharded StackStates) | 8 | 64 | 4.859 | 27.21 | 0.020 | 7.76x |
+| netstack3-core 0.1 (32 sharded StackStates) | 16 | 64 | 6.380 | 35.73 | 0.030 | 10.20x |
+| netstack3-core 0.1 (32 sharded StackStates) | 32 | 64 | 11.095 | 62.13 | 0.035 | 17.73x |
+| Custom Table Stack (32 shards, O(1) demux) | 1 | 64 | 5.142 | 51.20 | 0.008 | 1.00x |
+| Custom Table Stack (32 shards, O(1) demux) | 2 | 64 | 11.406 | 113.55 | 0.007 | 2.22x |
+| Custom Table Stack (32 shards, O(1) demux) | 4 | 64 | 24.996 | 248.85 | 0.006 | 4.86x |
+| Custom Table Stack (32 shards, O(1) demux) | 8 | 64 | 43.264 | 430.72 | 0.007 | 8.41x |
+| Custom Table Stack (32 shards, O(1) demux) | 16 | 64 | 56.673 | 564.21 | 0.011 | 11.02x |
+| Custom Table Stack (32 shards, O(1) demux) | 32 | 64 | 31.778 | 316.37 | 0.040 | 6.18x |
+
+### 256 Independent TCP Flows (1400 B payload, Checksum Offloaded)
+
+| Candidate | Threads | Flows | Throughput (Mpps) | Goodput (Gbps) | Elapsed (s) | Scaling vs 1T |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 (single-lock SocketSet) | 1 | 256 | 0.846 | 8.42 | 0.012 | 1.00x |
+| smoltcp 0.14 (single-lock SocketSet) | 2 | 256 | 0.459 | 4.57 | 0.022 | 0.54x |
+| smoltcp 0.14 (single-lock SocketSet) | 4 | 256 | 0.440 | 4.38 | 0.023 | 0.52x |
+| smoltcp 0.14 (single-lock SocketSet) | 8 | 256 | 0.446 | 4.44 | 0.045 | 0.53x |
+| smoltcp 0.14 (single-lock SocketSet) | 16 | 256 | 0.448 | 4.46 | 0.089 | 0.53x |
+| smoltcp 0.14 (single-lock SocketSet) | 32 | 256 | 0.470 | 4.68 | 0.170 | 0.56x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 1 | 256 | 2.627 | 26.16 | 0.008 | 1.00x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 2 | 256 | 6.192 | 61.64 | 0.006 | 2.36x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 4 | 256 | 12.114 | 120.60 | 0.007 | 4.61x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 8 | 256 | 20.595 | 205.04 | 0.008 | 7.84x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 16 | 256 | 17.005 | 169.30 | 0.019 | 6.47x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 32 | 256 | 17.451 | 173.73 | 0.037 | 6.64x |
+| netstack3-core 0.1 (shared StackState) | 1 | 256 | 0.507 | 2.84 | 0.016 | 1.00x |
+| netstack3-core 0.1 (shared StackState) | 2 | 256 | 0.387 | 2.17 | 0.021 | 0.76x |
+| netstack3-core 0.1 (shared StackState) | 4 | 256 | 0.127 | 0.71 | 0.063 | 0.25x |
+| netstack3-core 0.1 (shared StackState) | 8 | 256 | 0.143 | 0.80 | 0.112 | 0.28x |
+| netstack3-core 0.1 (shared StackState) | 16 | 256 | 0.148 | 0.83 | 0.216 | 0.29x |
+| netstack3-core 0.1 (shared StackState) | 32 | 256 | 0.149 | 0.84 | 0.429 | 0.29x |
+| netstack3-core 0.1 (32 sharded StackStates) | 1 | 256 | 0.637 | 3.57 | 0.019 | 1.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 2 | 256 | 1.344 | 7.52 | 0.018 | 2.11x |
+| netstack3-core 0.1 (32 sharded StackStates) | 4 | 256 | 2.721 | 15.24 | 0.018 | 4.27x |
+| netstack3-core 0.1 (32 sharded StackStates) | 8 | 256 | 4.752 | 26.61 | 0.020 | 7.46x |
+| netstack3-core 0.1 (32 sharded StackStates) | 16 | 256 | 9.118 | 51.06 | 0.021 | 14.31x |
+| netstack3-core 0.1 (32 sharded StackStates) | 32 | 256 | 13.557 | 75.92 | 0.028 | 21.28x |
+| Custom Table Stack (32 shards, O(1) demux) | 1 | 256 | 3.390 | 33.75 | 0.012 | 1.00x |
+| Custom Table Stack (32 shards, O(1) demux) | 2 | 256 | 8.582 | 85.44 | 0.009 | 2.53x |
+| Custom Table Stack (32 shards, O(1) demux) | 4 | 256 | 19.250 | 191.65 | 0.008 | 5.68x |
+| Custom Table Stack (32 shards, O(1) demux) | 8 | 256 | 35.673 | 355.15 | 0.009 | 10.52x |
+| Custom Table Stack (32 shards, O(1) demux) | 16 | 256 | 47.644 | 474.33 | 0.013 | 14.05x |
+| Custom Table Stack (32 shards, O(1) demux) | 32 | 256 | 45.027 | 448.27 | 0.028 | 13.28x |
+
+### 1024 Independent TCP Flows (1400 B payload, Checksum Offloaded)
+
+| Candidate | Threads | Flows | Throughput (Mpps) | Goodput (Gbps) | Elapsed (s) | Scaling vs 1T |
+|---|---|---|---|---|---|---|
+| smoltcp 0.14 (single-lock SocketSet) | 1 | 1024 | 0.253 | 2.52 | 0.016 | 1.00x |
+| smoltcp 0.14 (single-lock SocketSet) | 2 | 1024 | 0.164 | 1.63 | 0.025 | 0.65x |
+| smoltcp 0.14 (single-lock SocketSet) | 4 | 1024 | 0.182 | 1.81 | 0.022 | 0.72x |
+| smoltcp 0.14 (single-lock SocketSet) | 8 | 1024 | 0.166 | 1.65 | 0.049 | 0.66x |
+| smoltcp 0.14 (single-lock SocketSet) | 16 | 1024 | 0.166 | 1.66 | 0.097 | 0.66x |
+| smoltcp 0.14 (single-lock SocketSet) | 32 | 1024 | 0.166 | 1.66 | 0.194 | 0.66x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 1 | 1024 | 1.631 | 16.24 | 0.007 | 1.00x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 2 | 1024 | 2.961 | 29.47 | 0.008 | 1.82x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 4 | 1024 | 5.171 | 51.48 | 0.009 | 3.17x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 8 | 1024 | 8.000 | 79.65 | 0.012 | 4.91x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 16 | 1024 | 10.628 | 105.81 | 0.018 | 6.52x |
+| smoltcp 0.14 (32 shards, RSS-steered) | 32 | 1024 | 10.697 | 106.50 | 0.036 | 6.56x |
+| netstack3-core 0.1 (shared StackState) | 1 | 1024 | 0.324 | 1.81 | 0.025 | 1.00x |
+| netstack3-core 0.1 (shared StackState) | 2 | 1024 | 0.090 | 0.51 | 0.089 | 0.28x |
+| netstack3-core 0.1 (shared StackState) | 4 | 1024 | 0.095 | 0.53 | 0.084 | 0.29x |
+| netstack3-core 0.1 (shared StackState) | 8 | 1024 | 0.098 | 0.55 | 0.162 | 0.30x |
+| netstack3-core 0.1 (shared StackState) | 16 | 1024 | 0.098 | 0.55 | 0.325 | 0.30x |
+| netstack3-core 0.1 (shared StackState) | 32 | 1024 | 0.102 | 0.57 | 0.629 | 0.31x |
+| netstack3-core 0.1 (32 sharded StackStates) | 1 | 1024 | 0.627 | 3.51 | 0.019 | 1.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 2 | 1024 | 1.256 | 7.03 | 0.019 | 2.00x |
+| netstack3-core 0.1 (32 sharded StackStates) | 4 | 1024 | 2.530 | 14.17 | 0.019 | 4.03x |
+| netstack3-core 0.1 (32 sharded StackStates) | 8 | 1024 | 4.722 | 26.44 | 0.020 | 7.53x |
+| netstack3-core 0.1 (32 sharded StackStates) | 16 | 1024 | 7.950 | 44.52 | 0.024 | 12.67x |
+| netstack3-core 0.1 (32 sharded StackStates) | 32 | 1024 | 12.462 | 69.79 | 0.031 | 19.87x |
+| Custom Table Stack (32 shards, O(1) demux) | 1 | 1024 | 1.252 | 12.46 | 0.032 | 1.00x |
+| Custom Table Stack (32 shards, O(1) demux) | 2 | 1024 | 3.579 | 35.63 | 0.022 | 2.86x |
+| Custom Table Stack (32 shards, O(1) demux) | 4 | 1024 | 7.686 | 76.52 | 0.021 | 6.14x |
+| Custom Table Stack (32 shards, O(1) demux) | 8 | 1024 | 15.553 | 154.84 | 0.021 | 12.42x |
+| Custom Table Stack (32 shards, O(1) demux) | 16 | 1024 | 25.843 | 257.28 | 0.025 | 20.65x |
+| Custom Table Stack (32 shards, O(1) demux) | 32 | 1024 | 24.445 | 243.36 | 0.052 | 19.53x |
+```
+
+</details>
