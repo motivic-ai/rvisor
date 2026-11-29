@@ -9,6 +9,7 @@
 
 pub mod error;
 pub mod format;
+pub mod ingest;
 pub mod json;
 pub mod reader;
 
@@ -17,6 +18,10 @@ pub use format::{
     DIRENT_RECORD_LEN, EXTENT_RECORD_LEN, IMAGE_HEADER_LEN, IMAGE_MAGIC, IMAGE_VERSION,
     INODE_RECORD_LEN, ImageConfig, ImageDirent, ImageExtent, ImageIndex, ImageInode, ImageInodeId,
     InodeKind, MIN_IMAGE_VERSION, MODE_PERM_MASK, ROOT_INODE_ID,
+};
+pub use ingest::{
+    DEFAULT_SMALL_FILE_THRESHOLD, IngestOptions, IngestResult, IngestStats, ingest_dir,
+    ingest_docker_save, ingest_oci_dir, ingest_oci_tar, ingest_single_binary,
 };
 pub use reader::{DirEntryRef, ImageReader, MAX_SYMLINK_DEPTH, ResolvedExtent};
 
