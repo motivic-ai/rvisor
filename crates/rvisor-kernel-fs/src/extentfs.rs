@@ -1,0 +1,2197 @@
+//! Read-only image filesystem with writable extent-level copy-up overlay (`ExtentFs`, Package F2).
+//!
+//! # Architecture
+//! - **Image-local inode IDs (Hazard A:F7.1):** [`ExtentImageSource`] uses image-local `u64`
+//!   inode IDs (`1` = root). Each mounted [`ExtentFs`] owns its own per-FS [`Filesystem`]
+//!   `TableSet`, so mounting multiple images side-by-side in one [`crate::Vfs`] never collides.
+//! - **Lazy dentry materialization & eviction:** Integrates with [`Filesystem`] via [`FsBacking`].
+//!   Clean base dentries are materialized lazily on cold cache misses with `DENTRY_FLAG_EVICTABLE`
+//!   so `walk::lookup_path` walks lock-free once warm and `Filesystem::evict_to_budget` reclaims
+//!   cold base entries safely.
+//! - **Metadata-only copy-up:** `chmod`, `chown`, and `utimensat` mutate ONLY the overlay inode
+//!   metadata — zero data extents and zero data bytes are copied.
+//! - **Extent-level data copy-up:** Writing to a read-only base file copies up **only** the
+//!   single touched logical extent (never the whole file!), keeping all untouched extents shared
+//!   read-only from [`ExtentImageSource`].
+//! - **F3 `FileContent` integration:** Every regular file exposes a real `Handle<FileContent>`
+//!   attached via `InodeMeta::content` / `Filesystem::file_content_of`, bridged cleanly to
+//!   `rvisor-kernel-mm`'s [`MmManager`] (via [`FileContentHost`]) for `MAP_SHARED`/`MAP_PRIVATE`
+//!   `mmap`, `write` coherence, and synchronous `truncate` invalidation (`SIGBUS`).
+
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::kind::{Dentry, FileContent, Inode};
+use rvisor_kernel_core::{Platform, host};
+use rvisor_kernel_frames::{ExtentPool, ExtentSlice, PAGE_SIZE};
+use rvisor_kernel_mm::{FileBacking, MmError, MmManager, PageInExtent};
+use rvisor_kernel_table::{
+    Handle, QuiescenceDomain, RegisteredThread, TableConfig, held_lock_count,
+};
+
+use crate::abi::{
+    Dirent, OpenFlags, PollEvents, S_IFDIR, S_IFLNK, S_IFREG, SeekFrom, Stat, is_dir, is_reg,
+    is_symlink, mode_to_dtype,
+};
+use crate::fs::{
+    BackingEntry, BackingMetaExtra, CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking,
+    FsBudget, InodeMeta,
+};
+use crate::name::host_to_errno;
+use crate::ops::{FileKind, FileOpContext, FileOps};
+
+/// Conventional root directory image-local inode ID (`1`).
+pub const EXTENT_ROOT_INO: u64 = 1;
+
+/// Default maximum extent copy-up unit size (`2 MiB`).
+pub const DEFAULT_MAX_COPYUP_EXTENT_SIZE: u64 = 2 * 1024 * 1024;
+
+/// Default lazy read-ahead page count per base-image page-in (`16` pages = `64 KiB`).
+pub const DEFAULT_READAHEAD_PAGES: u32 = 16;
+
+/// Base inode number for newly created overlay inodes (strictly disjoint from image-local IDs).
+const OVERLAY_INO_BASE: u64 = 1u64 << 48;
+
+/// Sub-range inside overlay inodes reserved for `prepare_regular_file` allocations.
+const OVERLAY_PREPARED_INO_BASE: u64 = OVERLAY_INO_BASE + (1u64 << 32);
+
+const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
+
+// ---------------------------------------------------------------------------
+// Image source seam (`ExtentImageSource` + plain descriptors)
+// ---------------------------------------------------------------------------
+
+/// Opaque 32-byte blob identifier compatible with content-addressed `rvisor-blob` digests
+/// or synthetic IDs in tests / in-memory images.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct ImageBlobId(pub [u8; 32]);
+
+impl ImageBlobId {
+    /// Construct from raw 32-byte digest.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Construct a deterministic synthetic blob ID from a `u64` (useful for tests/memory images).
+    #[inline]
+    pub const fn from_u64(id: u64) -> Self {
+        let b = id.to_le_bytes();
+        let mut out = [0u8; 32];
+        out[0] = b[0];
+        out[1] = b[1];
+        out[2] = b[2];
+        out[3] = b[3];
+        out[4] = b[4];
+        out[5] = b[5];
+        out[6] = b[6];
+        out[7] = b[7];
+        Self(out)
+    }
+
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// Immutable inode metadata from a read-only base image.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ImageInodeInfo {
+    /// Image-local inode ID (root is `1`).
+    pub id: u64,
+    /// Full POSIX mode including `S_IFMT` (`S_IFREG`, `S_IFDIR`, `S_IFLNK`, `S_IFCHR`, ...).
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub mtime_ns: u64,
+    pub nlink: u32,
+    pub rdev: u64,
+}
+
+/// Single directory entry from a read-only base image.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageDirEntry {
+    pub name: Vec<u8>,
+    pub inode_id: u64,
+    pub d_type: u8,
+}
+
+/// Single contiguous non-hole data extent inside a base image regular file.
+///
+/// Uncovered intervals within `[0, ImageInodeInfo::size)` are sparse holes that read as zeroes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ImageExtentDesc {
+    /// Starting byte offset inside the file (sorted, non-overlapping).
+    pub file_offset: u64,
+    /// Byte length of this extent (`> 0`).
+    pub len: u64,
+    /// Opaque blob identifier containing the backing bytes.
+    pub blob_id: ImageBlobId,
+    /// Starting byte offset inside `blob_id`.
+    pub blob_offset: u64,
+}
+
+/// Clean trait seam decoupling `rvisor-kernel-fs` from `rvisor-image` and `rvisor-blob`
+/// (Rule 1 strict kernel DAG). `rvisor-warden` implements this over `ImageReader` + `BlobStore`.
+pub trait ExtentImageSource: Send + Sync + 'static {
+    /// Root directory image-local inode ID (conventionally `1`).
+    fn root_inode(&self) -> u64 {
+        EXTENT_ROOT_INO
+    }
+
+    /// Look up direct child `name` inside directory `parent_id`.
+    fn lookup_child(&self, parent_id: u64, name: &[u8]) -> Result<Option<u64>, Errno>;
+
+    /// Enumerate direct children of directory `dir_id` (excluding `.` and `..`).
+    fn readdir(&self, dir_id: u64) -> Result<Vec<ImageDirEntry>, Errno>;
+
+    /// Fetch immutable metadata for image-local inode `id`.
+    fn inode_info(&self, id: u64) -> Result<Option<ImageInodeInfo>, Errno>;
+
+    /// Read target path bytes of symlink `id`.
+    fn read_symlink(&self, id: u64) -> Result<Vec<u8>, Errno>;
+
+    /// Return sorted, non-overlapping data extents for regular file `id`.
+    fn file_extents(&self, id: u64) -> Result<Vec<ImageExtentDesc>, Errno>;
+
+    /// Read bytes from `blob_id` at `offset` into `dst`, returning bytes read.
+    fn read_blob_range(
+        &self,
+        blob_id: ImageBlobId,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, Errno>;
+}
+
+// ---------------------------------------------------------------------------
+// In-memory `MemoryImageSource` & `MemoryImageBuilder`
+// ---------------------------------------------------------------------------
+
+struct MemoryInodeRecord {
+    info: ImageInodeInfo,
+    children: BTreeMap<Vec<u8>, u64>,
+    symlink_target: Option<Vec<u8>>,
+    extents: Vec<ImageExtentDesc>,
+}
+
+/// In-memory [`ExtentImageSource`] supporting multi-extent sparse/dense files,
+/// directories, symlinks, and hardlinks without disk blobs.
+pub struct MemoryImageSource {
+    inodes: HashMap<u64, MemoryInodeRecord>,
+    blobs: HashMap<ImageBlobId, Arc<[u8]>>,
+}
+
+impl MemoryImageSource {
+    /// Start building a new [`MemoryImageSource`] with root directory inode `1`.
+    pub fn builder() -> MemoryImageBuilder {
+        MemoryImageBuilder::new()
+    }
+}
+
+impl ExtentImageSource for MemoryImageSource {
+    fn root_inode(&self) -> u64 {
+        EXTENT_ROOT_INO
+    }
+
+    fn lookup_child(&self, parent_id: u64, name: &[u8]) -> Result<Option<u64>, Errno> {
+        let Some(rec) = self.inodes.get(&parent_id) else {
+            return Ok(None);
+        };
+        if !is_dir(rec.info.mode) {
+            return Err(Errno::ENOTDIR);
+        }
+        Ok(rec.children.get(name).copied())
+    }
+
+    fn readdir(&self, dir_id: u64) -> Result<Vec<ImageDirEntry>, Errno> {
+        let rec = self.inodes.get(&dir_id).ok_or(Errno::ENOENT)?;
+        if !is_dir(rec.info.mode) {
+            return Err(Errno::ENOTDIR);
+        }
+        let mut out = Vec::with_capacity(rec.children.len());
+        for (name, &child_id) in &rec.children {
+            let d_type = self
+                .inodes
+                .get(&child_id)
+                .map_or(0, |c| mode_to_dtype(c.info.mode));
+            out.push(ImageDirEntry {
+                name: name.clone(),
+                inode_id: child_id,
+                d_type,
+            });
+        }
+        Ok(out)
+    }
+
+    fn inode_info(&self, id: u64) -> Result<Option<ImageInodeInfo>, Errno> {
+        Ok(self.inodes.get(&id).map(|r| r.info))
+    }
+
+    fn read_symlink(&self, id: u64) -> Result<Vec<u8>, Errno> {
+        let rec = self.inodes.get(&id).ok_or(Errno::ENOENT)?;
+        if !is_symlink(rec.info.mode) {
+            return Err(Errno::EINVAL);
+        }
+        rec.symlink_target.clone().ok_or(Errno::EIO)
+    }
+
+    fn file_extents(&self, id: u64) -> Result<Vec<ImageExtentDesc>, Errno> {
+        let rec = self.inodes.get(&id).ok_or(Errno::ENOENT)?;
+        if !is_reg(rec.info.mode) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(rec.extents.clone())
+    }
+
+    fn read_blob_range(
+        &self,
+        blob_id: ImageBlobId,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, Errno> {
+        let blob = self.blobs.get(&blob_id).ok_or(Errno::EIO)?;
+        let off = usize::try_from(offset).map_err(|_| Errno::EINVAL)?;
+        if off >= blob.len() || dst.is_empty() {
+            return Ok(0);
+        }
+        let n = (blob.len() - off).min(dst.len());
+        dst[..n].copy_from_slice(&blob[off..off + n]);
+        Ok(n)
+    }
+}
+
+/// Builder for [`MemoryImageSource`].
+pub struct MemoryImageBuilder {
+    next_ino: u64,
+    next_blob_id: u64,
+    inodes: HashMap<u64, MemoryInodeRecord>,
+    blobs: HashMap<ImageBlobId, Arc<[u8]>>,
+}
+
+impl MemoryImageBuilder {
+    pub fn new() -> Self {
+        let mut inodes = HashMap::new();
+        inodes.insert(
+            EXTENT_ROOT_INO,
+            MemoryInodeRecord {
+                info: ImageInodeInfo {
+                    id: EXTENT_ROOT_INO,
+                    mode: S_IFDIR | 0o755,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    mtime_ns: 0,
+                    nlink: 2,
+                    rdev: 0,
+                },
+                children: BTreeMap::new(),
+                symlink_target: None,
+                extents: Vec::new(),
+            },
+        );
+        Self {
+            next_ino: EXTENT_ROOT_INO + 1,
+            next_blob_id: 1,
+            inodes,
+            blobs: HashMap::new(),
+        }
+    }
+
+    /// Store an immutable byte blob and return its [`ImageBlobId`].
+    pub fn add_blob(&mut self, data: impl Into<Vec<u8>>) -> ImageBlobId {
+        let id = ImageBlobId::from_u64(self.next_blob_id);
+        self.next_blob_id += 1;
+        let arc: Arc<[u8]> = data.into().into();
+        self.blobs.insert(id, arc);
+        id
+    }
+
+    /// Add a directory under `parent_id` and return its image-local inode ID.
+    pub fn add_dir(&mut self, parent_id: u64, name: &[u8], mode_perms: u32) -> u64 {
+        let id = self.next_ino;
+        self.next_ino += 1;
+        self.inodes.insert(
+            id,
+            MemoryInodeRecord {
+                info: ImageInodeInfo {
+                    id,
+                    mode: S_IFDIR | (mode_perms & 0o7777),
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    mtime_ns: 0,
+                    nlink: 2,
+                    rdev: 0,
+                },
+                children: BTreeMap::new(),
+                symlink_target: None,
+                extents: Vec::new(),
+            },
+        );
+        let parent = self
+            .inodes
+            .get_mut(&parent_id)
+            .expect("parent_id must exist in MemoryImageBuilder");
+        assert!(is_dir(parent.info.mode), "parent_id must be a directory");
+        parent.children.insert(name.to_vec(), id);
+        parent.info.nlink += 1;
+        id
+    }
+
+    /// Add a regular file backed by a single blob (or empty if `data.is_empty()`).
+    pub fn add_file(&mut self, parent_id: u64, name: &[u8], mode_perms: u32, data: &[u8]) -> u64 {
+        let extents = if data.is_empty() {
+            Vec::new()
+        } else {
+            let blob_id = self.add_blob(data.to_vec());
+            vec![ImageExtentDesc {
+                file_offset: 0,
+                len: data.len() as u64,
+                blob_id,
+                blob_offset: 0,
+            }]
+        };
+        self.add_file_with_extents(parent_id, name, mode_perms, data.len() as u64, extents)
+    }
+
+    /// Add a regular file chunked into multiple distinct extents of `chunk_size` bytes.
+    pub fn add_file_chunked(
+        &mut self,
+        parent_id: u64,
+        name: &[u8],
+        mode_perms: u32,
+        data: &[u8],
+        chunk_size: usize,
+    ) -> u64 {
+        assert!(chunk_size > 0, "chunk_size must be > 0");
+        let mut extents = Vec::new();
+        let mut off = 0usize;
+        while off < data.len() {
+            let end = (off + chunk_size).min(data.len());
+            let blob_id = self.add_blob(data[off..end].to_vec());
+            extents.push(ImageExtentDesc {
+                file_offset: off as u64,
+                len: (end - off) as u64,
+                blob_id,
+                blob_offset: 0,
+            });
+            off = end;
+        }
+        self.add_file_with_extents(parent_id, name, mode_perms, data.len() as u64, extents)
+    }
+
+    /// Add a regular file with explicit total `size` and sparse/multi-extent descriptors.
+    pub fn add_file_with_extents(
+        &mut self,
+        parent_id: u64,
+        name: &[u8],
+        mode_perms: u32,
+        size: u64,
+        mut extents: Vec<ImageExtentDesc>,
+    ) -> u64 {
+        extents.sort_by_key(|e| e.file_offset);
+        let id = self.next_ino;
+        self.next_ino += 1;
+        self.inodes.insert(
+            id,
+            MemoryInodeRecord {
+                info: ImageInodeInfo {
+                    id,
+                    mode: S_IFREG | (mode_perms & 0o7777),
+                    uid: 0,
+                    gid: 0,
+                    size,
+                    mtime_ns: 0,
+                    nlink: 1,
+                    rdev: 0,
+                },
+                children: BTreeMap::new(),
+                symlink_target: None,
+                extents,
+            },
+        );
+        let parent = self
+            .inodes
+            .get_mut(&parent_id)
+            .expect("parent_id must exist in MemoryImageBuilder");
+        assert!(is_dir(parent.info.mode), "parent_id must be a directory");
+        parent.children.insert(name.to_vec(), id);
+        id
+    }
+
+    /// Add a symlink under `parent_id` pointing to `target`.
+    pub fn add_symlink(&mut self, parent_id: u64, name: &[u8], target: &[u8]) -> u64 {
+        let id = self.next_ino;
+        self.next_ino += 1;
+        self.inodes.insert(
+            id,
+            MemoryInodeRecord {
+                info: ImageInodeInfo {
+                    id,
+                    mode: S_IFLNK | 0o777,
+                    uid: 0,
+                    gid: 0,
+                    size: target.len() as u64,
+                    mtime_ns: 0,
+                    nlink: 1,
+                    rdev: 0,
+                },
+                children: BTreeMap::new(),
+                symlink_target: Some(target.to_vec()),
+                extents: Vec::new(),
+            },
+        );
+        let parent = self
+            .inodes
+            .get_mut(&parent_id)
+            .expect("parent_id must exist in MemoryImageBuilder");
+        assert!(is_dir(parent.info.mode), "parent_id must be a directory");
+        parent.children.insert(name.to_vec(), id);
+        id
+    }
+
+    /// Add a hard link `(parent_id, name)` pointing to an existing non-directory `target_id`.
+    pub fn add_hardlink(&mut self, parent_id: u64, name: &[u8], target_id: u64) {
+        {
+            let target = self
+                .inodes
+                .get_mut(&target_id)
+                .expect("target_id must exist in MemoryImageBuilder");
+            assert!(!is_dir(target.info.mode), "cannot hardlink a directory");
+            target.info.nlink += 1;
+        }
+        let parent = self
+            .inodes
+            .get_mut(&parent_id)
+            .expect("parent_id must exist in MemoryImageBuilder");
+        assert!(is_dir(parent.info.mode), "parent_id must be a directory");
+        parent.children.insert(name.to_vec(), target_id);
+    }
+
+    /// Customize `uid`, `gid`, and `mtime_ns` on an existing inode in this builder.
+    pub fn set_inode_attrs(&mut self, id: u64, uid: u32, gid: u32, mtime_ns: u64) {
+        if let Some(rec) = self.inodes.get_mut(&id) {
+            rec.info.uid = uid;
+            rec.info.gid = gid;
+            rec.info.mtime_ns = mtime_ns;
+        }
+    }
+
+    /// Finalize into an immutable `Arc<MemoryImageSource>`.
+    pub fn build(self) -> Arc<MemoryImageSource> {
+        Arc::new(MemoryImageSource {
+            inodes: self.inodes,
+            blobs: self.blobs,
+        })
+    }
+}
+
+impl Default for MemoryImageBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object-safe `FileContentHost` seam to `rvisor-kernel-mm::MmManager<P>`
+// ---------------------------------------------------------------------------
+
+fn mm_err_to_errno(e: MmError) -> Errno {
+    match e {
+        MmError::OutOfMemory => Errno::ENOMEM,
+        MmError::InvalidArgument => Errno::EINVAL,
+        MmError::Busy => Errno::EBUSY,
+        MmError::InvalidFileContent => Errno::ENOENT,
+        MmError::BackingIo => Errno::EIO,
+        _ => Errno::EIO,
+    }
+}
+
+/// Object-safe seam bridging [`ExtentFs`] to `rvisor-kernel-mm`'s `FileContent` page cache,
+/// reverse map, and synchronous invalidation without making [`ExtentFs`] or [`crate::Vfs`]
+/// generic over `Platform`.
+///
+/// Implemented automatically for [`MmManager<P>`] (any `P: Platform + 'static`) as well as
+/// [`StandaloneFileContentHost`] (backed directly by `ExtentPool` for platform-free tests).
+pub trait FileContentHost: Send + Sync + 'static {
+    fn create_file_content(
+        &self,
+        thread: &RegisteredThread,
+        size: u64,
+        backing: Option<Arc<dyn FileBacking>>,
+    ) -> Result<Handle<FileContent>, Errno>;
+
+    fn read_file(
+        &self,
+        fc: Handle<FileContent>,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, Errno>;
+
+    fn write_file(&self, fc: Handle<FileContent>, offset: u64, src: &[u8]) -> Result<usize, Errno>;
+
+    fn truncate_file(&self, fc: Handle<FileContent>, new_size: u64) -> Result<(), Errno>;
+
+    fn file_size(&self, fc: Handle<FileContent>) -> Result<u64, Errno>;
+
+    /// Returns `true` if `file_page` is currently resident in `fc`'s page cache as a writable
+    /// (non-CoW) page (e.g. previously dirtied through a `MAP_SHARED` mapping).
+    fn is_page_dirty_writable(&self, fc: Handle<FileContent>, file_page: u64) -> bool;
+
+    fn destroy_file_content(
+        &self,
+        thread: &RegisteredThread,
+        fc: Handle<FileContent>,
+    ) -> Result<(), Errno>;
+}
+
+impl<P: Platform + 'static> FileContentHost for MmManager<P> {
+    fn create_file_content(
+        &self,
+        thread: &RegisteredThread,
+        size: u64,
+        backing: Option<Arc<dyn FileBacking>>,
+    ) -> Result<Handle<FileContent>, Errno> {
+        match backing {
+            Some(b) => self
+                .create_file_content_with_backing(thread, size, b)
+                .map_err(mm_err_to_errno),
+            None => self
+                .create_file_content_with_size(thread, size)
+                .map_err(mm_err_to_errno),
+        }
+    }
+
+    fn read_file(
+        &self,
+        fc: Handle<FileContent>,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, Errno> {
+        MmManager::read_file(self, fc, offset, dst).map_err(mm_err_to_errno)
+    }
+
+    fn write_file(&self, fc: Handle<FileContent>, offset: u64, src: &[u8]) -> Result<usize, Errno> {
+        MmManager::write_file(self, fc, offset, src).map_err(mm_err_to_errno)
+    }
+
+    fn truncate_file(&self, fc: Handle<FileContent>, new_size: u64) -> Result<(), Errno> {
+        MmManager::truncate_file(self, fc, new_size).map_err(mm_err_to_errno)
+    }
+
+    fn file_size(&self, fc: Handle<FileContent>) -> Result<u64, Errno> {
+        self.file_content_size(fc).map_err(mm_err_to_errno)
+    }
+
+    fn is_page_dirty_writable(&self, fc: Handle<FileContent>, file_page: u64) -> bool {
+        matches!(
+            self.file_content_extent_for_page(fc, file_page),
+            Ok(Some((_, false)))
+        )
+    }
+
+    fn destroy_file_content(
+        &self,
+        thread: &RegisteredThread,
+        fc: Handle<FileContent>,
+    ) -> Result<(), Errno> {
+        MmManager::destroy_file_content(self, thread, fc).map_err(mm_err_to_errno)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone `ExtentPool`-backed `FileContentHost` (no `Platform` required)
+// ---------------------------------------------------------------------------
+
+struct StandaloneFcSlot {
+    backing: Option<Arc<dyn FileBacking>>,
+    state: RwLock<StandaloneFcState>,
+}
+
+struct StandaloneFcState {
+    size: u64,
+    backing_valid_bytes: u64,
+    /// Per-page resident `(ExtentSlice (1 page), cow_on_write)` cache in `ExtentPool`.
+    pages: BTreeMap<u64, (ExtentSlice, bool)>,
+}
+
+/// Lightweight [`FileContentHost`] backed directly by `rvisor-kernel-frames::ExtentPool`
+/// for callers / tests that mount [`ExtentFs`] without an `MmManager<Platform>`.
+pub struct StandaloneFileContentHost {
+    pool: Arc<ExtentPool>,
+    next_id: AtomicU64,
+    slots: RwLock<HashMap<Handle<FileContent>, Arc<StandaloneFcSlot>>>,
+}
+
+impl StandaloneFileContentHost {
+    pub fn new(pool: Arc<ExtentPool>) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            next_id: AtomicU64::new(1),
+            slots: RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub fn pool(&self) -> &Arc<ExtentPool> {
+        &self.pool
+    }
+
+    fn get_slot(&self, fc: Handle<FileContent>) -> Result<Arc<StandaloneFcSlot>, Errno> {
+        self.slots
+            .read()
+            .unwrap()
+            .get(&fc)
+            .cloned()
+            .ok_or(Errno::ENOENT)
+    }
+
+    fn page_in_unlocked(&self, slot: &StandaloneFcSlot, file_page: u64) -> Result<bool, Errno> {
+        let Some(backing) = &slot.backing else {
+            return Ok(false);
+        };
+        let Some(ext) = backing
+            .page_in(file_page, &self.pool)
+            .map_err(mm_err_to_errno)?
+        else {
+            return Ok(false);
+        };
+
+        let mut discarded = Vec::new();
+        {
+            let mut st = slot.state.write().unwrap();
+            let valid_pages = st.backing_valid_bytes.div_ceil(PAGE_SIZE_U64);
+            for rel in 0..ext.slice.page_count {
+                let p = ext.file_page_start + rel as u64;
+                let sub = ext.slice.subrange(rel, 1).expect("page subrange in bounds");
+                if p < valid_pages && !st.pages.contains_key(&p) {
+                    st.pages.insert(p, (sub, ext.cow_on_write));
+                } else {
+                    discarded.push(sub);
+                }
+            }
+        }
+        for s in discarded {
+            let _ = self.pool.release_range(s);
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for StandaloneFileContentHost {
+    fn drop(&mut self) {
+        let slots = core::mem::take(self.slots.get_mut().unwrap());
+        for (_, slot) in slots {
+            let pages = core::mem::take(&mut slot.state.write().unwrap().pages);
+            for (_, (slice, _)) in pages {
+                let _ = self.pool.release_range(slice);
+            }
+        }
+    }
+}
+
+impl FileContentHost for StandaloneFileContentHost {
+    fn create_file_content(
+        &self,
+        _thread: &RegisteredThread,
+        size: u64,
+        backing: Option<Arc<dyn FileBacking>>,
+    ) -> Result<Handle<FileContent>, Errno> {
+        let raw = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let handle = Handle::<FileContent>::from_u64((1u64 << 32) | (raw & 0xFFFF_FFFF));
+        let backing_valid_bytes = if backing.is_some() { size } else { 0 };
+        let slot = Arc::new(StandaloneFcSlot {
+            backing,
+            state: RwLock::new(StandaloneFcState {
+                size,
+                backing_valid_bytes,
+                pages: BTreeMap::new(),
+            }),
+        });
+        self.slots.write().unwrap().insert(handle, slot);
+        Ok(handle)
+    }
+
+    fn read_file(
+        &self,
+        fc: Handle<FileContent>,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, Errno> {
+        let slot = self.get_slot(fc)?;
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let mut done = 0usize;
+        while done < dst.len() {
+            let cur_off = offset.saturating_add(done as u64);
+            let file_page = cur_off / PAGE_SIZE_U64;
+            let page_off = cur_off % PAGE_SIZE_U64;
+
+            enum Step {
+                Eof,
+                Copied(usize),
+                PageIn,
+            }
+
+            let step = {
+                let st = slot.state.read().unwrap();
+                if cur_off >= st.size {
+                    Step::Eof
+                } else {
+                    let avail = (st.size - cur_off)
+                        .min((dst.len() - done) as u64)
+                        .min(PAGE_SIZE_U64 - page_off) as usize;
+                    if let Some(&(slice, _)) = st.pages.get(&file_page) {
+                        self.pool
+                            .copy_from_guest(
+                                slice.extent,
+                                slice.byte_offset() + page_off,
+                                &mut dst[done..done + avail],
+                            )
+                            .map_err(|_| Errno::EIO)?;
+                        Step::Copied(avail)
+                    } else if slot.backing.is_some()
+                        && file_page < st.backing_valid_bytes.div_ceil(PAGE_SIZE_U64)
+                    {
+                        Step::PageIn
+                    } else {
+                        dst[done..done + avail].fill(0);
+                        Step::Copied(avail)
+                    }
+                }
+            };
+
+            match step {
+                Step::Eof => break,
+                Step::Copied(n) => done += n,
+                Step::PageIn => {
+                    if !self.page_in_unlocked(&slot, file_page)? {
+                        let st = slot.state.read().unwrap();
+                        if cur_off >= st.size {
+                            break;
+                        }
+                        if !st.pages.contains_key(&file_page) {
+                            let avail = (st.size - cur_off)
+                                .min((dst.len() - done) as u64)
+                                .min(PAGE_SIZE_U64 - page_off)
+                                as usize;
+                            dst[done..done + avail].fill(0);
+                            done += avail;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    fn write_file(&self, fc: Handle<FileContent>, offset: u64, src: &[u8]) -> Result<usize, Errno> {
+        let slot = self.get_slot(fc)?;
+        if src.is_empty() {
+            return Ok(0);
+        }
+        offset.checked_add(src.len() as u64).ok_or(Errno::EFBIG)?;
+
+        let mut written = 0usize;
+        while written < src.len() {
+            let cur_off = offset + written as u64;
+            let file_page = cur_off / PAGE_SIZE_U64;
+            let page_off = (cur_off % PAGE_SIZE_U64) as usize;
+            let n = (src.len() - written).min(PAGE_SIZE - page_off);
+
+            let needs_page_in = {
+                let st = slot.state.read().unwrap();
+                let is_partial = page_off != 0 || n < PAGE_SIZE;
+                !st.pages.contains_key(&file_page)
+                    && is_partial
+                    && slot.backing.is_some()
+                    && file_page < st.backing_valid_bytes.div_ceil(PAGE_SIZE_U64)
+            };
+            if needs_page_in {
+                let _ = self.page_in_unlocked(&slot, file_page)?;
+            }
+
+            let displaced = {
+                let mut st = slot.state.write().unwrap();
+                let (slice, displaced) = match st.pages.get(&file_page).copied() {
+                    Some((existing, false)) => (existing, None),
+                    Some((existing, true)) => {
+                        let fresh = if page_off == 0 && n == PAGE_SIZE {
+                            self.pool.alloc_extent(1).map_err(|_| Errno::ENOMEM)?
+                        } else {
+                            self.pool
+                                .duplicate_slice(existing)
+                                .map_err(|_| Errno::ENOMEM)?
+                        };
+                        st.pages.insert(file_page, (fresh, false));
+                        (fresh, Some(existing))
+                    }
+                    None => {
+                        let fresh = self.pool.alloc_extent(1).map_err(|_| Errno::ENOMEM)?;
+                        st.pages.insert(file_page, (fresh, false));
+                        (fresh, None)
+                    }
+                };
+                self.pool
+                    .copy_to_guest(
+                        slice.extent,
+                        slice.byte_offset() + page_off as u64,
+                        &src[written..written + n],
+                    )
+                    .map_err(|_| Errno::EIO)?;
+                let new_end = cur_off + n as u64;
+                if new_end > st.size {
+                    st.size = new_end;
+                }
+                displaced
+            };
+            if let Some(old) = displaced {
+                let _ = self.pool.release_range(old);
+            }
+            written += n;
+        }
+        Ok(written)
+    }
+
+    fn truncate_file(&self, fc: Handle<FileContent>, new_size: u64) -> Result<(), Errno> {
+        let slot = self.get_slot(fc)?;
+        let mut to_release = Vec::new();
+        {
+            let mut st = slot.state.write().unwrap();
+            let old_size = st.size;
+            if new_size < old_size {
+                let keep_pages = new_size.div_ceil(PAGE_SIZE_U64);
+                let tail: Vec<u64> = st.pages.range(keep_pages..).map(|(&k, _)| k).collect();
+                for k in tail {
+                    if let Some((s, _)) = st.pages.remove(&k) {
+                        to_release.push(s);
+                    }
+                }
+                if !new_size.is_multiple_of(PAGE_SIZE_U64) {
+                    let last_p = new_size / PAGE_SIZE_U64;
+                    let off = (new_size % PAGE_SIZE_U64) as usize;
+                    if let Some((existing, cow)) = st.pages.get(&last_p).copied() {
+                        let target = if cow {
+                            let fresh = self
+                                .pool
+                                .duplicate_slice(existing)
+                                .map_err(|_| Errno::ENOMEM)?;
+                            st.pages.insert(last_p, (fresh, false));
+                            to_release.push(existing);
+                            fresh
+                        } else {
+                            existing
+                        };
+                        let zeros = vec![0u8; PAGE_SIZE - off];
+                        let _ = self.pool.copy_to_guest(
+                            target.extent,
+                            target.byte_offset() + off as u64,
+                            &zeros,
+                        );
+                    }
+                }
+                st.backing_valid_bytes = st.backing_valid_bytes.min(new_size);
+            }
+            st.size = new_size;
+        }
+        for s in to_release {
+            let _ = self.pool.release_range(s);
+        }
+        Ok(())
+    }
+
+    fn file_size(&self, fc: Handle<FileContent>) -> Result<u64, Errno> {
+        let slot = self.get_slot(fc)?;
+        Ok(slot.state.read().unwrap().size)
+    }
+
+    fn is_page_dirty_writable(&self, fc: Handle<FileContent>, file_page: u64) -> bool {
+        let Ok(slot) = self.get_slot(fc) else {
+            return false;
+        };
+        matches!(
+            slot.state.read().unwrap().pages.get(&file_page),
+            Some((_, false))
+        )
+    }
+
+    fn destroy_file_content(
+        &self,
+        _thread: &RegisteredThread,
+        fc: Handle<FileContent>,
+    ) -> Result<(), Errno> {
+        let Some(slot) = self.slots.write().unwrap().remove(&fc) else {
+            return Ok(());
+        };
+        let pages = core::mem::take(&mut slot.state.write().unwrap().pages);
+        for (_, (s, _)) in pages {
+            let _ = self.pool.release_range(s);
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration, Stats, and Extent Copy-Up Engine
+// ---------------------------------------------------------------------------
+
+/// Configuration knobs for constructing an [`ExtentFs`].
+#[derive(Clone, Debug)]
+pub struct ExtentFsConfig {
+    /// Maximum byte length of a single extent copy-up unit (default `2 MiB`).
+    /// Base image extents longer than this are sliced along `max_copyup_extent_size`
+    /// boundaries; shorter base extents are copied up at their exact native boundary.
+    pub max_copyup_extent_size: u64,
+    /// Maximum contiguous 4 KiB pages fetched per lazy read page-in (default `16` = 64 KiB).
+    pub readahead_pages: u32,
+    /// Per-FS dentry/memory cache budget for `Filesystem::evict_to_budget`.
+    pub budget: FsBudget,
+    /// Optional custom `TableConfig` for the per-FS columnar tables.
+    pub table_config: Option<TableConfig>,
+}
+
+impl Default for ExtentFsConfig {
+    fn default() -> Self {
+        Self {
+            max_copyup_extent_size: DEFAULT_MAX_COPYUP_EXTENT_SIZE,
+            readahead_pages: DEFAULT_READAHEAD_PAGES,
+            budget: FsBudget::default(),
+            table_config: None,
+        }
+    }
+}
+
+/// Exact copy-up, read, and whiteout counters for an [`ExtentFs`] mount.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExtentFsStats {
+    /// Base inodes that underwent metadata-only copy-up (`chmod`/`chown`/`utimens`).
+    pub metadata_copyups: u64,
+    /// Base data extents copied up into writable overlay extents on first write.
+    pub data_extents_copied_up: u64,
+    /// Total bytes copied up from base extents into writable overlay extents.
+    pub data_bytes_copied_up: u64,
+    /// Total bytes read from the underlying read-only [`ExtentImageSource`].
+    pub base_bytes_read: u64,
+    /// Total whiteout entries created when unlinking/renaming base image entries.
+    pub whiteouts_created: u64,
+}
+
+struct ExtentFsCounters {
+    metadata_copyups: AtomicU64,
+    data_extents_copied_up: AtomicU64,
+    data_bytes_copied_up: AtomicU64,
+    base_bytes_read: AtomicU64,
+    whiteouts_created: AtomicU64,
+}
+
+impl ExtentFsCounters {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            metadata_copyups: AtomicU64::new(0),
+            data_extents_copied_up: AtomicU64::new(0),
+            data_bytes_copied_up: AtomicU64::new(0),
+            base_bytes_read: AtomicU64::new(0),
+            whiteouts_created: AtomicU64::new(0),
+        })
+    }
+
+    fn snapshot(&self) -> ExtentFsStats {
+        ExtentFsStats {
+            metadata_copyups: self.metadata_copyups.load(Ordering::Acquire),
+            data_extents_copied_up: self.data_extents_copied_up.load(Ordering::Acquire),
+            data_bytes_copied_up: self.data_bytes_copied_up.load(Ordering::Acquire),
+            base_bytes_read: self.base_bytes_read.load(Ordering::Acquire),
+            whiteouts_created: self.whiteouts_created.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Normalized logical extent unit for extent-level copy-up.
+#[derive(Copy, Clone, Debug)]
+struct CopyUpUnit {
+    unit_id: u64,
+    file_offset: u64,
+    len: u64,
+    blob_id: ImageBlobId,
+    blob_offset: u64,
+}
+
+fn normalize_copyup_units(extents: &[ImageExtentDesc], max_unit_size: u64) -> Arc<[CopyUpUnit]> {
+    let cap = max_unit_size.max(PAGE_SIZE_U64);
+    let mut out = Vec::with_capacity(extents.len());
+    let mut next_id = 0u64;
+    for ext in extents {
+        if ext.len == 0 {
+            continue;
+        }
+        let mut cursor = 0u64;
+        while cursor < ext.len {
+            let chunk = (ext.len - cursor).min(cap);
+            out.push(CopyUpUnit {
+                unit_id: next_id,
+                file_offset: ext.file_offset + cursor,
+                len: chunk,
+                blob_id: ext.blob_id,
+                blob_offset: ext.blob_offset + cursor,
+            });
+            next_id += 1;
+            cursor += chunk;
+        }
+    }
+    out.into()
+}
+
+/// Lazy F3 [`FileBacking`] implementation reading untouched base image pages on demand
+/// into `ExtentPool` with `cow_on_write = true` (zero copy-up on read!).
+struct ExtentFileBacking {
+    image: Arc<dyn ExtentImageSource>,
+    counters: Arc<ExtentFsCounters>,
+    base_size: u64,
+    base_extents: Arc<[ImageExtentDesc]>,
+    readahead_pages: u32,
+}
+
+impl ExtentFileBacking {
+    fn page_overlaps_any_extent(&self, file_page: u64) -> bool {
+        let p_start = file_page.saturating_mul(PAGE_SIZE_U64);
+        let p_end = p_start.saturating_add(PAGE_SIZE_U64);
+        let idx = self
+            .base_extents
+            .partition_point(|e| e.file_offset.saturating_add(e.len) <= p_start);
+        self.base_extents
+            .get(idx)
+            .is_some_and(|e| e.file_offset < p_end)
+    }
+}
+
+impl FileBacking for ExtentFileBacking {
+    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<Option<PageInExtent>, MmError> {
+        debug_assert_eq!(
+            held_lock_count(),
+            0,
+            "ExtentFileBacking::page_in must run with zero kernel locks held"
+        );
+        let total_pages = self.base_size.div_ceil(PAGE_SIZE_U64);
+        if file_page >= total_pages || !self.page_overlaps_any_extent(file_page) {
+            // Sparse zero hole: return None so neither read() nor mmap allocates a frame unnecessarily.
+            return Ok(None);
+        }
+
+        // Compute contiguous non-hole read-ahead window clamped to file size.
+        let max_ra = self.readahead_pages.max(1) as u64;
+        let max_pages = (total_pages - file_page).min(max_ra) as u32;
+        let mut count = 1u32;
+        while count < max_pages {
+            if !self.page_overlaps_any_extent(file_page + count as u64) {
+                break;
+            }
+            count += 1;
+        }
+
+        let slice = pool.alloc_extent(count)?;
+        let win_start = file_page * PAGE_SIZE_U64;
+        let win_end = (win_start + (count as u64) * PAGE_SIZE_U64).min(self.base_size);
+
+        let first_idx = self
+            .base_extents
+            .partition_point(|e| e.file_offset.saturating_add(e.len) <= win_start);
+        let mut scratch = Vec::new();
+        for ext in &self.base_extents[first_idx..] {
+            if ext.file_offset >= win_end {
+                break;
+            }
+            let ext_end = ext.file_offset.saturating_add(ext.len);
+            let ov_start = win_start.max(ext.file_offset);
+            let ov_end = win_end.min(ext_end);
+            if ov_start >= ov_end {
+                continue;
+            }
+            let read_len = (ov_end - ov_start) as usize;
+            scratch.resize(read_len, 0);
+            let blob_off = ext.blob_offset + (ov_start - ext.file_offset);
+            let n = match self
+                .image
+                .read_blob_range(ext.blob_id, blob_off, &mut scratch)
+            {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = pool.release_range(slice);
+                    return Err(MmError::BackingIo);
+                }
+            };
+            self.counters
+                .base_bytes_read
+                .fetch_add(n as u64, Ordering::Relaxed);
+            if n < read_len {
+                scratch[n..].fill(0);
+            }
+            let dst_off = ov_start - win_start;
+            if pool.copy_to_guest(slice.extent, dst_off, &scratch).is_err() {
+                let _ = pool.release_range(slice);
+                return Err(MmError::BackingIo);
+            }
+        }
+
+        Ok(Some(PageInExtent {
+            file_page_start: file_page,
+            slice,
+            cow_on_write: true,
+        }))
+    }
+}
+
+struct ExtentFileWriteState {
+    copied_up_units: BTreeSet<u64>,
+    base_valid_bytes: u64,
+    dirty: bool,
+}
+
+struct ExtentFileHandle {
+    is_base_file: bool,
+    fc: Handle<FileContent>,
+    content_host: Arc<dyn FileContentHost>,
+    image: Arc<dyn ExtentImageSource>,
+    counters: Arc<ExtentFsCounters>,
+    units: Arc<[CopyUpUnit]>,
+    write_state: Mutex<ExtentFileWriteState>,
+}
+
+impl ExtentFileHandle {
+    fn is_dirty(&self) -> bool {
+        self.write_state.lock().unwrap().dirty
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, Errno> {
+        self.content_host.read_file(self.fc, offset, dst)
+    }
+
+    fn file_size(&self) -> Result<u64, Errno> {
+        self.content_host.file_size(self.fc)
+    }
+
+    /// Perform extent-level copy-up for any untouched base [`CopyUpUnit`]s overlapping
+    /// `[offset, offset + src.len())`, then apply the write into `self.fc` (synchronously
+    /// invalidating any `MAP_SHARED` mappers when replacing a read-only extent).
+    fn write_at(&self, offset: u64, src: &[u8]) -> Result<(usize, u64), Errno> {
+        if src.is_empty() {
+            return Ok((0, self.file_size()?));
+        }
+        let mut st = self.write_state.lock().unwrap();
+        self.write_at_locked(&mut st, offset, src)
+    }
+
+    fn write_at_locked(
+        &self,
+        st: &mut ExtentFileWriteState,
+        offset: u64,
+        src: &[u8],
+    ) -> Result<(usize, u64), Errno> {
+        if src.is_empty() {
+            return Ok((0, self.content_host.file_size(self.fc)?));
+        }
+        let write_end = offset.checked_add(src.len() as u64).ok_or(Errno::EFBIG)?;
+
+        if !self.is_base_file || self.units.is_empty() {
+            let n = self.content_host.write_file(self.fc, offset, src)?;
+            st.dirty = true;
+            let sz = self.content_host.file_size(self.fc)?;
+            return Ok((n, sz));
+        }
+
+        let valid_base = st.base_valid_bytes;
+        // Track sub-intervals of `[offset, write_end)` already applied while copying up base units.
+        let mut applied_ranges: Vec<(u64, u64)> = Vec::new();
+
+        if offset < valid_base {
+            let first_idx = self
+                .units
+                .partition_point(|u| u.file_offset.saturating_add(u.len) <= offset);
+            for unit in &self.units[first_idx..] {
+                if unit.file_offset >= write_end || unit.file_offset >= valid_base {
+                    break;
+                }
+                if st.copied_up_units.contains(&unit.unit_id) {
+                    continue;
+                }
+                let unit_end = unit.file_offset.saturating_add(unit.len).min(valid_base);
+                if unit_end <= unit.file_offset {
+                    continue;
+                }
+                let unit_len =
+                    usize::try_from(unit_end - unit.file_offset).map_err(|_| Errno::EFBIG)?;
+
+                // 1. Read ONLY this single untouched base extent from the read-only image source.
+                let mut buf = vec![0u8; unit_len];
+                let base_n =
+                    self.image
+                        .read_blob_range(unit.blob_id, unit.blob_offset, &mut buf)?;
+                self.counters
+                    .base_bytes_read
+                    .fetch_add(base_n as u64, Ordering::Relaxed);
+
+                // 2. Preserve any page inside this extent already dirtied via MAP_SHARED store!
+                let first_page = unit.file_offset / PAGE_SIZE_U64;
+                let last_page = (unit_end - 1) / PAGE_SIZE_U64;
+                for p in first_page..=last_page {
+                    if self.content_host.is_page_dirty_writable(self.fc, p) {
+                        let p_start = (p * PAGE_SIZE_U64).max(unit.file_offset);
+                        let p_end = ((p + 1) * PAGE_SIZE_U64).min(unit_end);
+                        let rel_s = (p_start - unit.file_offset) as usize;
+                        let rel_e = (p_end - unit.file_offset) as usize;
+                        let _ = self.content_host.read_file(
+                            self.fc,
+                            p_start,
+                            &mut buf[rel_s..rel_e],
+                        )?;
+                    }
+                }
+
+                // 3. Splice overlapping portion of caller's write `src` directly into `buf`.
+                let ov_start = offset.max(unit.file_offset);
+                let ov_end = write_end.min(unit_end);
+                if ov_start < ov_end {
+                    let dst_s = (ov_start - unit.file_offset) as usize;
+                    let dst_e = (ov_end - unit.file_offset) as usize;
+                    let src_s = (ov_start - offset) as usize;
+                    let src_e = (ov_end - offset) as usize;
+                    buf[dst_s..dst_e].copy_from_slice(&src[src_s..src_e]);
+                    applied_ranges.push((ov_start, ov_end));
+                }
+
+                // 4. Commit the single copied-up writable extent into FileContent (synchronously
+                //    invalidates overlapping MAP_SHARED PTEs in rvisor-kernel-mm!).
+                self.content_host
+                    .write_file(self.fc, unit.file_offset, &buf)?;
+
+                st.copied_up_units.insert(unit.unit_id);
+                st.dirty = true;
+                self.counters
+                    .data_extents_copied_up
+                    .fetch_add(1, Ordering::AcqRel);
+                self.counters
+                    .data_bytes_copied_up
+                    .fetch_add(unit_len as u64, Ordering::AcqRel);
+            }
+        }
+
+        // Apply any remaining portions of `src` (already-copied-up extents, sparse holes, or append).
+        let mut cursor = offset;
+        for (ap_start, ap_end) in applied_ranges {
+            if cursor < ap_start {
+                let s = (cursor - offset) as usize;
+                let e = (ap_start - offset) as usize;
+                self.content_host.write_file(self.fc, cursor, &src[s..e])?;
+                st.dirty = true;
+            }
+            cursor = cursor.max(ap_end);
+        }
+        if cursor < write_end {
+            let s = (cursor - offset) as usize;
+            self.content_host.write_file(self.fc, cursor, &src[s..])?;
+            st.dirty = true;
+        }
+
+        let new_size = self.content_host.file_size(self.fc)?;
+        Ok((src.len(), new_size))
+    }
+
+    fn write_append(&self, src: &[u8]) -> Result<(u64, usize, u64), Errno> {
+        let mut st = self.write_state.lock().unwrap();
+        let append_off = self.content_host.file_size(self.fc)?;
+        let (n, new_size) = self.write_at_locked(&mut st, append_off, src)?;
+        Ok((append_off, n, new_size))
+    }
+
+    fn truncate(&self, new_len: u64) -> Result<(), Errno> {
+        let mut st = self.write_state.lock().unwrap();
+        self.content_host.truncate_file(self.fc, new_len)?;
+        st.base_valid_bytes = st.base_valid_bytes.min(new_len);
+        st.dirty = true;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared `ExtentFileStore` (`FileOps` for `FileKind::EXTENT_FILE`)
+// ---------------------------------------------------------------------------
+
+/// Shared file-operations dispatch store for all mounted [`ExtentFs`] instances in a [`crate::Vfs`],
+/// registered under [`FileKind::EXTENT_FILE`].
+pub struct ExtentFileStore {
+    next_id: AtomicU64,
+    files: RwLock<HashMap<u64, Arc<ExtentFileHandle>>>,
+}
+
+impl ExtentFileStore {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            next_id: AtomicU64::new(1),
+            files: RwLock::new(HashMap::new()),
+        })
+    }
+
+    fn register(&self, handle: Arc<ExtentFileHandle>) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.files.write().unwrap().insert(id, handle);
+        id
+    }
+
+    fn unregister(&self, backend_id: u64) -> Option<Arc<ExtentFileHandle>> {
+        if backend_id == 0 {
+            return None;
+        }
+        self.files.write().unwrap().remove(&backend_id)
+    }
+
+    fn get(&self, backend_id: u64) -> Option<Arc<ExtentFileHandle>> {
+        self.files.read().unwrap().get(&backend_id).cloned()
+    }
+
+    /// Number of currently registered extent-file handles (for leak diagnostics).
+    pub fn active_file_count(&self) -> usize {
+        self.files.read().unwrap().len()
+    }
+}
+
+impl Default for ExtentFileStore {
+    fn default() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            files: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl FileOps for ExtentFileStore {
+    fn read(&self, ctx: &FileOpContext<'_>, dst: &mut [u8]) -> Result<usize, Errno> {
+        if !ctx.flags.is_readable() {
+            return Err(Errno::EBADF);
+        }
+        let offset = ctx.offset.load(Ordering::Acquire);
+        let n = self.pread(ctx, offset, dst)?;
+        ctx.offset
+            .store(offset.saturating_add(n as u64), Ordering::Release);
+        Ok(n)
+    }
+
+    fn pread(&self, ctx: &FileOpContext<'_>, offset: u64, dst: &mut [u8]) -> Result<usize, Errno> {
+        if !ctx.flags.is_readable() {
+            return Err(Errno::EBADF);
+        }
+        let fh = self.get(ctx.backend_id).ok_or(Errno::EIO)?;
+        fh.read_at(offset, dst)
+    }
+
+    fn write(&self, ctx: &FileOpContext<'_>, src: &[u8]) -> Result<usize, Errno> {
+        if !ctx.flags.is_writable() {
+            return Err(Errno::EBADF);
+        }
+        let fh = self.get(ctx.backend_id).ok_or(Errno::EIO)?;
+        let (end_off, written, new_size) = if ctx.flags.contains(OpenFlags::APPEND) {
+            let (app_off, n, sz) = fh.write_append(src)?;
+            (app_off.saturating_add(n as u64), n, sz)
+        } else {
+            let off = ctx.offset.load(Ordering::Acquire);
+            let (n, sz) = fh.write_at(off, src)?;
+            (off.saturating_add(n as u64), n, sz)
+        };
+        ctx.offset.store(end_off, Ordering::Release);
+        if let Some(fs) = ctx.fs {
+            let now = host().realtime_nanos();
+            let _ = fs.update_inode_meta(ctx.inode, |m| {
+                m.size = new_size;
+                m.mtime_ns = now;
+                m.ctime_ns = now;
+            });
+            fs.set_dentry_evictable(ctx.thread, ctx.dentry, false);
+        }
+        Ok(written)
+    }
+
+    fn pwrite(&self, ctx: &FileOpContext<'_>, offset: u64, src: &[u8]) -> Result<usize, Errno> {
+        if !ctx.flags.is_writable() {
+            return Err(Errno::EBADF);
+        }
+        let fh = self.get(ctx.backend_id).ok_or(Errno::EIO)?;
+        let (written, new_size) = fh.write_at(offset, src)?;
+        if let Some(fs) = ctx.fs {
+            let now = host().realtime_nanos();
+            let _ = fs.update_inode_meta(ctx.inode, |m| {
+                m.size = new_size;
+                m.mtime_ns = now;
+                m.ctime_ns = now;
+            });
+            fs.set_dentry_evictable(ctx.thread, ctx.dentry, false);
+        }
+        Ok(written)
+    }
+
+    fn lseek(&self, ctx: &FileOpContext<'_>, whence: SeekFrom) -> Result<u64, Errno> {
+        if ctx.flags.contains(OpenFlags::PATH) {
+            return Err(Errno::EBADF);
+        }
+        let cur = ctx.offset.load(Ordering::Acquire);
+        let next = match whence {
+            SeekFrom::Start(pos) => pos,
+            SeekFrom::Current(delta) => cur.checked_add_signed(delta).ok_or(Errno::EINVAL)?,
+            SeekFrom::End(delta) => {
+                let len = self
+                    .get(ctx.backend_id)
+                    .and_then(|fh| fh.file_size().ok())
+                    .unwrap_or(0);
+                len.checked_add_signed(delta).ok_or(Errno::EINVAL)?
+            }
+        };
+        ctx.offset.store(next, Ordering::Release);
+        Ok(next)
+    }
+
+    fn readdir(&self, ctx: &FileOpContext<'_>, _max_entries: usize) -> Result<Vec<Dirent>, Errno> {
+        if ctx.flags.contains(OpenFlags::PATH) {
+            return Err(Errno::EBADF);
+        }
+        Err(Errno::ENOTDIR)
+    }
+
+    fn poll_readiness(&self, _ctx: &FileOpContext<'_>) -> PollEvents {
+        PollEvents::IN | PollEvents::OUT
+    }
+
+    fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
+        let fs = ctx.fs.ok_or(Errno::EBADF)?;
+        fs.stat_inode(ctx.inode)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-FS overlay state & `FsBacking` implementation
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug)]
+struct OverlayInodeMeta {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    atime_ns: u64,
+    mtime_ns: u64,
+    ctime_ns: u64,
+    meta_copied_up: bool,
+}
+
+#[derive(Default)]
+struct OverlayState {
+    /// Whiteouts per directory `dir_ino`: child names hidden from the base image.
+    whiteouts: HashMap<u64, HashSet<Vec<u8>>>,
+    /// Known base `(dir_ino, name)` entries discovered outside kernel locks so
+    /// `on_entry_removed` / `on_entry_renamed` can check base presence with zero I/O.
+    known_base_entries: HashSet<(u64, Vec<u8>)>,
+    /// Cached base child names per base directory `dir_ino` (populated outside `DentryRow` lock).
+    base_dir_names: HashMap<u64, Arc<Vec<Vec<u8>>>>,
+    /// Live `Handle<Inode>` map for base inodes (preserves hardlink sharing).
+    base_inode_handles: HashMap<u64, Handle<Inode>>,
+    /// Copied-up overlay metadata keyed by `ino`.
+    overlay_meta: HashMap<u64, OverlayInodeMeta>,
+    /// Live regular-file handles keyed by `ino`: `(backend_id, Arc<ExtentFileHandle>)`.
+    live_files: HashMap<u64, (u64, Arc<ExtentFileHandle>)>,
+}
+
+struct ExtentFsBacking {
+    image: Arc<dyn ExtentImageSource>,
+    store: Arc<ExtentFileStore>,
+    content_host: Arc<dyn FileContentHost>,
+    counters: Arc<ExtentFsCounters>,
+    config: ExtentFsConfig,
+    next_prepared_ino: AtomicU64,
+    overlay: RwLock<OverlayState>,
+}
+
+impl ExtentFsBacking {
+    #[inline]
+    fn is_base_ino(ino: u64) -> bool {
+        ino < OVERLAY_INO_BASE
+    }
+
+    fn is_whiteout(&self, dir_ino: u64, name: &[u8]) -> bool {
+        self.overlay
+            .read()
+            .unwrap()
+            .whiteouts
+            .get(&dir_ino)
+            .is_some_and(|s| s.contains(name))
+    }
+
+    fn ensure_base_dir_names(&self, dir_ino: u64) -> Result<Arc<Vec<Vec<u8>>>, Errno> {
+        if !Self::is_base_ino(dir_ino) {
+            return Ok(Arc::new(Vec::new()));
+        }
+        if let Some(cached) = self.overlay.read().unwrap().base_dir_names.get(&dir_ino) {
+            return Ok(Arc::clone(cached));
+        }
+        let entries = self.image.readdir(dir_ino)?;
+        let names: Vec<Vec<u8>> = entries.iter().map(|e| e.name.clone()).collect();
+        let arc = Arc::new(names);
+        let mut ov = self.overlay.write().unwrap();
+        for e in &entries {
+            ov.known_base_entries.insert((dir_ino, e.name.clone()));
+        }
+        ov.base_dir_names.insert(dir_ino, Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    fn get_or_create_base_file(
+        &self,
+        thread: &RegisteredThread,
+        ino: u64,
+        base_size: u64,
+    ) -> Result<(u64, Handle<FileContent>), Errno> {
+        if let Some((backend_id, fh)) = self.overlay.read().unwrap().live_files.get(&ino) {
+            return Ok((*backend_id, fh.fc));
+        }
+
+        // Load base extents and construct FileContent strictly outside `overlay` lock!
+        let base_extents = self.image.file_extents(ino)?;
+        let units = normalize_copyup_units(&base_extents, self.config.max_copyup_extent_size);
+        let backing: Arc<dyn FileBacking> = Arc::new(ExtentFileBacking {
+            image: Arc::clone(&self.image),
+            counters: Arc::clone(&self.counters),
+            base_size,
+            base_extents: base_extents.into(),
+            readahead_pages: self.config.readahead_pages,
+        });
+        let fc = self
+            .content_host
+            .create_file_content(thread, base_size, Some(backing))?;
+
+        let fh = Arc::new(ExtentFileHandle {
+            is_base_file: true,
+            fc,
+            content_host: Arc::clone(&self.content_host),
+            image: Arc::clone(&self.image),
+            counters: Arc::clone(&self.counters),
+            units,
+            write_state: Mutex::new(ExtentFileWriteState {
+                copied_up_units: BTreeSet::new(),
+                base_valid_bytes: base_size,
+                dirty: false,
+            }),
+        });
+
+        let mut ov = self.overlay.write().unwrap();
+        if let Some((existing_bid, existing_fh)) = ov.live_files.get(&ino) {
+            let res = (*existing_bid, existing_fh.fc);
+            drop(ov);
+            let _ = self.content_host.destroy_file_content(thread, fc);
+            return Ok(res);
+        }
+        let backend_id = self.store.register(Arc::clone(&fh));
+        ov.live_files.insert(ino, (backend_id, fh));
+        Ok((backend_id, fc))
+    }
+
+    fn cleanup_all_registered(&self) {
+        let drained: Vec<(u64, Arc<ExtentFileHandle>)> = {
+            let mut ov = self.overlay.write().unwrap();
+            ov.live_files.drain().map(|(_, v)| v).collect()
+        };
+        for (bid, _fh) in drained {
+            let _ = self.store.unregister(bid);
+        }
+    }
+}
+
+impl FsBacking for ExtentFsBacking {
+    fn supports_lookup_miss(&self) -> bool {
+        true
+    }
+
+    fn lookup_with_thread(
+        &self,
+        thread: &RegisteredThread,
+        parent_ino: u64,
+        name: &[u8],
+    ) -> Result<Option<(BackingEntry, BackingMetaExtra)>, Errno> {
+        if !Self::is_base_ino(parent_ino) || self.is_whiteout(parent_ino, name) {
+            return Ok(None);
+        }
+
+        let Some(child_id) = self.image.lookup_child(parent_ino, name)? else {
+            return Ok(None);
+        };
+        self.overlay
+            .write()
+            .unwrap()
+            .known_base_entries
+            .insert((parent_ino, name.to_vec()));
+
+        let Some(info) = self.image.inode_info(child_id)? else {
+            return Ok(None);
+        };
+
+        let existing_inode = self
+            .overlay
+            .read()
+            .unwrap()
+            .base_inode_handles
+            .get(&child_id)
+            .copied();
+        let meta_override = self
+            .overlay
+            .read()
+            .unwrap()
+            .overlay_meta
+            .get(&child_id)
+            .copied();
+
+        let (file_kind, backend_id, content, symlink_target) = if is_reg(info.mode) {
+            let (bid, fc) = self.get_or_create_base_file(thread, child_id, info.size)?;
+            (FileKind::EXTENT_FILE, bid, fc, None)
+        } else if is_dir(info.mode) {
+            (FileKind::DIRECTORY, 0, Handle::INVALID, None)
+        } else if is_symlink(info.mode) {
+            let target = self.image.read_symlink(child_id)?;
+            (FileKind::SYMLINK, 0, Handle::INVALID, Some(target))
+        } else {
+            (FileKind::CHAR_DEV, 0, Handle::INVALID, None)
+        };
+
+        let (mode, uid, gid, size, atime_ns, mtime_ns, ctime_ns, evictable) = match meta_override {
+            Some(om) => {
+                let cur_size = if is_reg(info.mode) && content.is_valid() {
+                    self.content_host.file_size(content).unwrap_or(om.size)
+                } else {
+                    om.size
+                };
+                (
+                    om.mode,
+                    om.uid,
+                    om.gid,
+                    cur_size,
+                    Some(om.atime_ns),
+                    Some(om.mtime_ns),
+                    Some(om.ctime_ns),
+                    Some(false),
+                )
+            }
+            None => {
+                let ts = if info.mtime_ns != 0 {
+                    Some(info.mtime_ns)
+                } else {
+                    None
+                };
+                // If the file already has dirty data in `live_files`, keep it non-evictable.
+                let is_dirty_file = self
+                    .overlay
+                    .read()
+                    .unwrap()
+                    .live_files
+                    .get(&child_id)
+                    .is_some_and(|(_, fh)| fh.is_dirty());
+                let cur_size = if is_reg(info.mode) && content.is_valid() {
+                    self.content_host.file_size(content).unwrap_or(info.size)
+                } else {
+                    info.size
+                };
+                (
+                    info.mode,
+                    info.uid,
+                    info.gid,
+                    cur_size,
+                    ts,
+                    ts,
+                    ts,
+                    Some(!is_dirty_file),
+                )
+            }
+        };
+
+        let entry = BackingEntry {
+            ino: child_id,
+            mode,
+            uid,
+            gid,
+            nlink: info.nlink.max(1),
+            size,
+            rdev: info.rdev,
+            file_kind,
+            backend_id,
+            symlink_target,
+        };
+        let extra = BackingMetaExtra {
+            atime_ns,
+            mtime_ns,
+            ctime_ns,
+            content,
+            existing_inode,
+            evictable,
+        };
+        Ok(Some((entry, extra)))
+    }
+
+    fn on_inode_materialized(&self, ino: u64, inode: Handle<Inode>) {
+        if Self::is_base_ino(ino) {
+            self.overlay
+                .write()
+                .unwrap()
+                .base_inode_handles
+                .insert(ino, inode);
+        }
+    }
+
+    fn readdir_entries(
+        &self,
+        _thread: &RegisteredThread,
+        dir_ino: u64,
+        cached: &[Dirent],
+    ) -> Result<Option<Vec<Dirent>>, Errno> {
+        if !Self::is_base_ino(dir_ino) {
+            return Ok(None);
+        }
+        let base_entries = self.image.readdir(dir_ino)?;
+        let mut seen: HashSet<Vec<u8>> = cached.iter().map(|d| d.name.clone()).collect();
+        let mut merged: Vec<Dirent> = cached.to_vec();
+
+        let whiteouts_copy: HashSet<Vec<u8>> = {
+            let mut ov = self.overlay.write().unwrap();
+            let names: Vec<Vec<u8>> = base_entries.iter().map(|e| e.name.clone()).collect();
+            for e in &base_entries {
+                ov.known_base_entries.insert((dir_ino, e.name.clone()));
+            }
+            ov.base_dir_names.insert(dir_ino, Arc::new(names));
+            ov.whiteouts.get(&dir_ino).cloned().unwrap_or_default()
+        };
+
+        for entry in base_entries {
+            if whiteouts_copy.contains(&entry.name) || !seen.insert(entry.name.clone()) {
+                continue;
+            }
+            merged.push(Dirent {
+                ino: entry.inode_id,
+                d_type: entry.d_type,
+                name: entry.name,
+            });
+        }
+        Ok(Some(merged))
+    }
+
+    fn prepare_regular_file(
+        &self,
+        thread: &RegisteredThread,
+        mode_perms: u32,
+    ) -> Result<Option<(CreateInodeSpec, Handle<FileContent>)>, Errno> {
+        let ino = self.next_prepared_ino.fetch_add(1, Ordering::Relaxed);
+        let fc = self.content_host.create_file_content(thread, 0, None)?;
+        let fh = Arc::new(ExtentFileHandle {
+            is_base_file: false,
+            fc,
+            content_host: Arc::clone(&self.content_host),
+            image: Arc::clone(&self.image),
+            counters: Arc::clone(&self.counters),
+            units: Arc::from([]),
+            write_state: Mutex::new(ExtentFileWriteState {
+                copied_up_units: BTreeSet::new(),
+                base_valid_bytes: 0,
+                dirty: true,
+            }),
+        });
+        let backend_id = self.store.register(Arc::clone(&fh));
+        self.overlay
+            .write()
+            .unwrap()
+            .live_files
+            .insert(ino, (backend_id, fh));
+
+        let spec = CreateInodeSpec {
+            mode: S_IFREG | (mode_perms & 0o7777),
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            file_kind: FileKind::EXTENT_FILE,
+            backend_id,
+            size: 0,
+            symlink_target: None,
+            evictable: Some(false),
+            explicit_ino: Some(ino),
+        };
+        Ok(Some((spec, fc)))
+    }
+
+    fn abort_regular_file(
+        &self,
+        thread: &RegisteredThread,
+        spec: &CreateInodeSpec,
+        content: Handle<FileContent>,
+    ) {
+        if let Some(ino) = spec.explicit_ino {
+            self.overlay.write().unwrap().live_files.remove(&ino);
+        }
+        let _ = self.store.unregister(spec.backend_id);
+        if content.is_valid() {
+            let _ = self.content_host.destroy_file_content(thread, content);
+        }
+    }
+
+    fn exists_in_backing(&self, parent_ino: u64, name: &[u8]) -> Result<bool, Errno> {
+        if !Self::is_base_ino(parent_ino) || self.is_whiteout(parent_ino, name) {
+            return Ok(false);
+        }
+        let found = self.image.lookup_child(parent_ino, name)?.is_some();
+        if found {
+            self.overlay
+                .write()
+                .unwrap()
+                .known_base_entries
+                .insert((parent_ino, name.to_vec()));
+        }
+        Ok(found)
+    }
+
+    fn prepare_dir_emptiness(&self, dir_ino: u64) -> Result<(), Errno> {
+        if Self::is_base_ino(dir_ino) {
+            let _ = self.ensure_base_dir_names(dir_ino)?;
+        }
+        Ok(())
+    }
+
+    fn dir_has_live_backing_children(&self, dir_ino: u64) -> Result<bool, Errno> {
+        if !Self::is_base_ino(dir_ino) {
+            return Ok(false);
+        }
+        let ov = self.overlay.read().unwrap();
+        let Some(names) = ov.base_dir_names.get(&dir_ino) else {
+            return Ok(false);
+        };
+        let whiteouts = ov.whiteouts.get(&dir_ino);
+        for name in names.iter() {
+            if !whiteouts.is_some_and(|w| w.contains(name)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn on_entry_created(
+        &self,
+        parent_ino: u64,
+        name: &[u8],
+        _child_ino: u64,
+        _child_inode: Handle<Inode>,
+        _mode: u32,
+        _backend_id: u64,
+    ) {
+        let mut ov = self.overlay.write().unwrap();
+        if let Some(wset) = ov.whiteouts.get_mut(&parent_ino) {
+            wset.remove(name);
+            if wset.is_empty() {
+                ov.whiteouts.remove(&parent_ino);
+            }
+        }
+    }
+
+    fn on_entry_removed(&self, parent_ino: u64, name: &[u8], _child_ino: u64, _is_dir: bool) {
+        if !Self::is_base_ino(parent_ino) {
+            return;
+        }
+        let mut ov = self.overlay.write().unwrap();
+        if ov.known_base_entries.contains(&(parent_ino, name.to_vec())) {
+            let inserted = ov
+                .whiteouts
+                .entry(parent_ino)
+                .or_default()
+                .insert(name.to_vec());
+            if inserted {
+                self.counters
+                    .whiteouts_created
+                    .fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn on_entry_renamed(
+        &self,
+        old_parent_ino: u64,
+        old_name: &[u8],
+        new_parent_ino: u64,
+        new_name: &[u8],
+        _moved_ino: u64,
+        _replaced_ino: Option<u64>,
+        _is_dir: bool,
+    ) {
+        let mut ov = self.overlay.write().unwrap();
+        // Record whiteout at source if `(old_parent_ino, old_name)` belongs to the base image.
+        if Self::is_base_ino(old_parent_ino)
+            && ov
+                .known_base_entries
+                .contains(&(old_parent_ino, old_name.to_vec()))
+        {
+            let inserted = ov
+                .whiteouts
+                .entry(old_parent_ino)
+                .or_default()
+                .insert(old_name.to_vec());
+            if inserted {
+                self.counters
+                    .whiteouts_created
+                    .fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        // Clear any whiteout at destination since a live non-evictable dentry now sits there.
+        if let Some(wset) = ov.whiteouts.get_mut(&new_parent_ino) {
+            wset.remove(new_name);
+            if wset.is_empty() {
+                ov.whiteouts.remove(&new_parent_ino);
+            }
+        }
+    }
+
+    fn on_metadata_changed(
+        &self,
+        thread: &RegisteredThread,
+        fs: &Filesystem,
+        ino: u64,
+        dentry: Option<Handle<Dentry>>,
+        meta: &InodeMeta,
+    ) {
+        let mut ov = self.overlay.write().unwrap();
+        let entry = ov.overlay_meta.entry(ino).or_insert(OverlayInodeMeta {
+            mode: meta.mode,
+            uid: meta.uid,
+            gid: meta.gid,
+            size: meta.size,
+            atime_ns: meta.atime_ns,
+            mtime_ns: meta.mtime_ns,
+            ctime_ns: meta.ctime_ns,
+            meta_copied_up: false,
+        });
+        entry.mode = meta.mode;
+        entry.uid = meta.uid;
+        entry.gid = meta.gid;
+        entry.size = meta.size;
+        entry.atime_ns = meta.atime_ns;
+        entry.mtime_ns = meta.mtime_ns;
+        entry.ctime_ns = meta.ctime_ns;
+        if Self::is_base_ino(ino) && !entry.meta_copied_up {
+            entry.meta_copied_up = true;
+            self.counters
+                .metadata_copyups
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        drop(ov);
+
+        if let Some(d) = dentry {
+            fs.set_dentry_evictable(thread, d, false);
+        }
+    }
+
+    fn truncate_inode(
+        &self,
+        _thread: &RegisteredThread,
+        fs: &Filesystem,
+        inode: Handle<Inode>,
+        ino: u64,
+        backend_id: u64,
+        new_len: u64,
+    ) -> Result<bool, Errno> {
+        let Some(fh) = self.store.get(backend_id) else {
+            return Ok(false);
+        };
+        fh.truncate(new_len)?;
+        let now = host().realtime_nanos();
+        let meta = fs.update_inode_meta(inode, |m| {
+            m.size = new_len;
+            m.mtime_ns = now;
+            m.ctime_ns = now;
+            *m
+        })?;
+        let mut ov = self.overlay.write().unwrap();
+        let entry = ov.overlay_meta.entry(ino).or_insert(OverlayInodeMeta {
+            mode: meta.mode,
+            uid: meta.uid,
+            gid: meta.gid,
+            size: new_len,
+            atime_ns: meta.atime_ns,
+            mtime_ns: meta.mtime_ns,
+            ctime_ns: meta.ctime_ns,
+            meta_copied_up: false,
+        });
+        entry.size = new_len;
+        entry.mtime_ns = now;
+        entry.ctime_ns = now;
+        Ok(true)
+    }
+
+    fn on_inode_free_with_thread(&self, thread: &RegisteredThread, ino: u64, backend_id: u64) {
+        let maybe_destroy = {
+            let mut ov = self.overlay.write().unwrap();
+            ov.base_inode_handles.remove(&ino);
+            if !Self::is_base_ino(ino) {
+                ov.overlay_meta.remove(&ino);
+            }
+            // If this is a clean base inode being evicted OR an unlinked overlay file,
+            // try releasing its FileContent (if still mmap'd, keep it alive for coherence!).
+            let should_reclaim = if Self::is_base_ino(ino) {
+                let is_dirty = ov.live_files.get(&ino).is_some_and(|(_, fh)| fh.is_dirty());
+                !is_dirty
+            } else {
+                true
+            };
+            if should_reclaim {
+                ov.live_files.get(&ino).cloned()
+            } else {
+                None
+            }
+        };
+
+        if let Some((bid, fh)) = maybe_destroy {
+            match self.content_host.destroy_file_content(thread, fh.fc) {
+                Ok(()) => {
+                    let mut ov = self.overlay.write().unwrap();
+                    if ov
+                        .live_files
+                        .get(&ino)
+                        .is_some_and(|(cur_bid, _)| *cur_bid == bid)
+                    {
+                        ov.live_files.remove(&ino);
+                    }
+                    drop(ov);
+                    let _ = self.store.unregister(bid);
+                    if backend_id != 0 && backend_id != bid {
+                        let _ = self.store.unregister(backend_id);
+                    }
+                }
+                Err(Errno::EBUSY) => {
+                    // Still actively mapped via `mmap` in an AddressSpace: keep `live_files`
+                    // entry alive so re-opening the file shares the same `FileContent`!
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public `ExtentFs` mountable filesystem façade
+// ---------------------------------------------------------------------------
+
+/// Mountable read-only base image with writable extent-level copy-up overlay (`ExtentFs`).
+pub struct ExtentFs {
+    fs: Arc<Filesystem>,
+    backing: Arc<ExtentFsBacking>,
+}
+
+impl ExtentFs {
+    /// Construct a new [`ExtentFs`] wired into an `rvisor-kernel-mm` [`FileContentHost`]
+    /// (typically `Arc<MmManager<P>>`) and [`ExtentFileStore`] (typically `vfs.extent_store()`).
+    pub fn new(
+        quiescence: Arc<QuiescenceDomain>,
+        thread: &RegisteredThread,
+        image: Arc<dyn ExtentImageSource>,
+        store: Arc<ExtentFileStore>,
+        content_host: Arc<dyn FileContentHost>,
+        config: ExtentFsConfig,
+    ) -> Result<Self, Errno> {
+        let counters = ExtentFsCounters::new();
+        let backing = Arc::new(ExtentFsBacking {
+            image: Arc::clone(&image),
+            store,
+            content_host,
+            counters,
+            config: config.clone(),
+            next_prepared_ino: AtomicU64::new(OVERLAY_PREPARED_INO_BASE),
+            overlay: RwLock::new(OverlayState::default()),
+        });
+
+        let table_cfg = config.table_config.unwrap_or_default();
+        let fs_cfg = FilesystemConfig {
+            fs_type: "extentfs",
+            dentry_table: table_cfg,
+            inode_table: table_cfg,
+            string_table: table_cfg,
+            budget: config.budget,
+            // Newly created overlay entries default to non-evictable; clean materialized
+            // base entries explicitly set `evictable = true` in `lookup_with_thread`.
+            default_evictable: false,
+            ..FilesystemConfig::default()
+        };
+        let fs = Filesystem::new(
+            quiescence,
+            thread,
+            fs_cfg,
+            Some(Arc::clone(&backing) as Arc<dyn FsBacking>),
+        )
+        .map_err(host_to_errno)?;
+
+        // Ensure overlay `mkdir`/`symlink` auto-allocated inodes never collide with image-local IDs.
+        fs.ensure_next_ino_at_least(OVERLAY_INO_BASE);
+
+        // Apply base image root directory attributes onto `fs.root_inode()`.
+        if let Some(root_info) = image.inode_info(image.root_inode())? {
+            let _ = fs.update_inode_meta(fs.root_inode(), |m| {
+                m.ino = root_info.id;
+                m.mode = S_IFDIR | (root_info.mode & 0o7777);
+                m.uid = root_info.uid;
+                m.gid = root_info.gid;
+                m.nlink = root_info.nlink.max(2);
+                if root_info.mtime_ns != 0 {
+                    m.atime_ns = root_info.mtime_ns;
+                    m.mtime_ns = root_info.mtime_ns;
+                    m.ctime_ns = root_info.mtime_ns;
+                }
+            });
+        }
+
+        Ok(Self { fs, backing })
+    }
+
+    /// Convenience constructor using a standalone [`ExtentPool`]-backed [`StandaloneFileContentHost`]
+    /// (for callers without an `MmManager<Platform>`).
+    pub fn new_standalone(
+        quiescence: Arc<QuiescenceDomain>,
+        thread: &RegisteredThread,
+        image: Arc<dyn ExtentImageSource>,
+        store: Arc<ExtentFileStore>,
+        pool: Arc<ExtentPool>,
+        config: ExtentFsConfig,
+    ) -> Result<Self, Errno> {
+        let host = StandaloneFileContentHost::new(pool);
+        Self::new(quiescence, thread, image, store, host, config)
+    }
+
+    /// Underlying per-FS [`Filesystem`] to mount in [`crate::Vfs`].
+    #[inline]
+    pub fn filesystem(&self) -> Arc<Filesystem> {
+        Arc::clone(&self.fs)
+    }
+
+    /// Exact copy-up, base-read, and whiteout statistics snapshot.
+    #[inline]
+    pub fn stats(&self) -> ExtentFsStats {
+        self.backing.counters.snapshot()
+    }
+
+    /// Returns `true` if `(parent_ino, name)` currently has a whiteout installed in the overlay.
+    pub fn has_whiteout(&self, parent_ino: u64, name: &[u8]) -> bool {
+        self.backing.is_whiteout(parent_ino, name)
+    }
+
+    /// Return the `Handle<FileContent>` currently attached to image/overlay inode `ino`, if any.
+    pub fn file_content_for_ino(&self, ino: u64) -> Option<Handle<FileContent>> {
+        self.backing
+            .overlay
+            .read()
+            .unwrap()
+            .live_files
+            .get(&ino)
+            .map(|(_, fh)| fh.fc)
+    }
+}
+
+impl Drop for ExtentFsBacking {
+    fn drop(&mut self) {
+        self.cleanup_all_registered();
+    }
+}

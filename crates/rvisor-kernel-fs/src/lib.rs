@@ -37,9 +37,11 @@
 
 pub mod abi;
 pub mod attr;
+pub mod cgroupfs;
 pub mod devfs;
 pub mod epoll;
 pub mod eventfd;
+pub mod extentfs;
 pub mod fd_table;
 pub mod file;
 pub mod fs;
@@ -49,7 +51,9 @@ pub mod mount;
 pub mod name;
 pub mod ops;
 pub mod pipe;
+pub mod procfs;
 pub mod pty;
+pub mod sysfs;
 pub mod tmpfs;
 pub mod vfs;
 pub mod walk;
@@ -67,6 +71,11 @@ pub use attr::{
     AttrContext, AttrFileStore, AttrNotifier, AttrOps, AttrReadMode, AttrTree, DeferredAttrNotify,
     EventCounterAttr, ReadOnlyAttr, ReadWriteAttr, TransactionAttr,
 };
+pub use cgroupfs::{
+    CgroupConfig, CgroupController, CgroupCpuMax, CgroupFs, CgroupLimit, DEFAULT_CONTROLLERS,
+    DEFAULT_CPU_PERIOD_US, MemoryEventKind, MemoryEventsSnapshot, MemoryPressure,
+    MemoryPressureLine,
+};
 pub use devfs::{
     CHAR_DEV_FULL, CHAR_DEV_NULL, CHAR_DEV_PTMX, CHAR_DEV_RANDOM, CHAR_DEV_TTY, CHAR_DEV_URANDOM,
     CHAR_DEV_ZERO, CharDevFileOps, DevFs,
@@ -81,20 +90,27 @@ pub use epoll::{
 pub use eventfd::{
     EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, EVENTFD_MAX_COUNTER, EventFd, EventFdStore,
 };
+pub use extentfs::{
+    DEFAULT_MAX_COPYUP_EXTENT_SIZE, DEFAULT_READAHEAD_PAGES, EXTENT_ROOT_INO, ExtentFileStore,
+    ExtentFs, ExtentFsConfig, ExtentFsStats, ExtentImageSource, FileContentHost, ImageBlobId,
+    ImageDirEntry, ImageExtentDesc, ImageInodeInfo, MemoryImageBuilder, MemoryImageSource,
+    StandaloneFileContentHost,
+};
 pub use fd_table::{AtomicFdSlot, DEFAULT_NOFILE_LIMIT, FdTable, MAX_FD_LIMIT};
 pub use file::{
     FileDescDropAction, FileDescHot, FileDescMeta, FileDescPins, FileDescSpec,
     FileDescriptionTable, FileReleaseHook, PinnedFile,
 };
 pub use fs::{
-    BackingEntry, CreateInodeSpec, DENTRY_FLAG_CACHED, DENTRY_FLAG_DEAD, DENTRY_FLAG_EVICTABLE,
-    DENTRY_FLAG_LRU_REF, DENTRY_FLAG_MOUNTPOINT, DENTRY_FLAG_PINNED_ROOT, DENTRY_FLAG_UNLINKED,
-    DENTRY_PIN_MASK, DentryCold, DentryDirState, EvictionReport, Filesystem, FilesystemConfig,
-    FsBacking, FsBudget, FsId, FsMemoryStats, InodeMeta, LockfreeChildLookup, TableMemoryTracker,
+    BackingEntry, BackingMetaExtra, CreateInodeSpec, DENTRY_FLAG_CACHED, DENTRY_FLAG_DEAD,
+    DENTRY_FLAG_EVICTABLE, DENTRY_FLAG_LRU_REF, DENTRY_FLAG_MOUNTPOINT, DENTRY_FLAG_PINNED_ROOT,
+    DENTRY_FLAG_UNLINKED, DENTRY_PIN_MASK, DentryCold, DentryDirState, EvictionReport, Filesystem,
+    FilesystemConfig, FsBacking, FsBudget, FsId, FsMemoryStats, InodeMeta, LockfreeChildLookup,
+    TableMemoryTracker,
 };
 pub use fs_context::{FsContextState, FsContextTable};
 pub use memfs::{DirectoryFileOps, MemFileStore, MemFs, SymlinkFileOps};
-pub use mount::{MountMeta, MountTable, PathHandle, PinnedPath};
+pub use mount::{MountInfo, MountMeta, MountTable, PathHandle, PinnedPath};
 pub use name::{FROZEN_CHUNK_INLINE, FrozenStrChunk, FrozenStrTable, hash_name, hash_parent_name};
 pub use ops::{
     FileKind, FileOpContext, FileOps, FileOpsRegistry, MAX_FILE_KINDS, ReadinessListener,
@@ -102,6 +118,13 @@ pub use ops::{
 pub use pipe::{
     DEFAULT_PIPE_CAPACITY, F_GETPIPE_SZ, F_SETPIPE_SZ, MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY,
     PIPE_BUF, PIPE_END_READ, PIPE_END_WRITE, Pipe, PipeStore,
+};
+pub use procfs::{
+    CurrentTgidFn, DEFAULT_PROC_VERSION, DEFAULT_PROCFS_MAX_CACHED_DENTRIES,
+    DefaultProcSystemStats, ProcArch, ProcFs, ProcFsConfig, ProcLimits, ProcMemorySnapshot,
+    ProcMountsProvider, ProcProcessInfo, ProcProcessProvider, ProcProcessRegistry, ProcRlimit,
+    ProcSystemStats, ProcTgidGuard, ProcVmaInfo, VfsMountsProvider, current_proc_tgid,
+    enter_proc_tgid, with_proc_tgid,
 };
 pub use pty::{
     B38400, CREAD, CS8, DevPtsFs, ECHO, ECHOCTL, ECHOE, ECHOK, ECHOKE, ECHONL, FIONREAD, HUPCL,
@@ -113,6 +136,7 @@ pub use pty::{
     VDISCARD, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT, VREPRINT, VSTART,
     VSTOP, VSUSP, VSWTC, VTIME, VWERASE, Winsize,
 };
+pub use sysfs::{SysFs, SysFsConfig, format_cpu_list};
 pub use tmpfs::{
     DEFAULT_TMPFS_MAX_BYTES, DEFAULT_TMPFS_MAX_INODES, TmpFs, TmpFsConfig, TmpFsStats,
 };

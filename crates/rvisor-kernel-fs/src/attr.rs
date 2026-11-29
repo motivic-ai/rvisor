@@ -294,6 +294,19 @@ pub trait AttrOps: Send + Sync {
         Ok(())
     }
 
+    /// Thread-aware variant of [`Self::show`] (default: delegates to [`Self::show`]).
+    ///
+    /// Used by virtual filesystems that inspect lock-free columnar tables (`TaskTables`,
+    /// `MountTable`) during attribute reads (`/proc/mounts`, `/proc/<pid>/*`, `cgroup.procs`).
+    fn show_with_thread(
+        &self,
+        _thread: &RegisteredThread,
+        ctx: &AttrContext,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Errno> {
+        self.show(ctx, out)
+    }
+
     /// Streaming read override (used when `read_mode() == AttrReadMode::Streaming`).
     fn show_chunk(&self, ctx: &AttrContext, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
         let mut full = Vec::new();
@@ -735,8 +748,14 @@ impl AttrFileStore {
         self.opens.read().unwrap().len()
     }
 
+    /// Number of currently registered attribute node handlers (for diagnostics / leak tests).
+    pub fn active_node_count(&self) -> usize {
+        self.nodes.read().unwrap().len()
+    }
+
     fn read_snapshot_on_open(
         &self,
+        thread: &RegisteredThread,
         open_arc: &Mutex<AttrOpenState>,
         node: &dyn AttrOps,
         attr_ctx: &AttrContext,
@@ -750,9 +769,9 @@ impl AttrFileStore {
                 return Ok(copy_slice_at(data, offset, buf));
             }
         }
-        // Slow path: invoke `node.show(...)` strictly OUTSIDE `open_arc.lock()`.
+        // Slow path: invoke `node.show_with_thread(...)` strictly OUTSIDE `open_arc.lock()`.
         let mut generated = Vec::new();
-        node.show(attr_ctx, &mut generated)?;
+        node.show_with_thread(thread, attr_ctx, &mut generated)?;
         // Populate ONLY if still `None` (immutable once populated, even at offset 0).
         let mut st = open_arc.lock().unwrap();
         let data = st.buffer.get_or_insert(generated);
@@ -805,7 +824,14 @@ impl FileOps for AttrFileStore {
             AttrReadMode::Streaming => node.show_chunk(&attr_ctx, offset, buf)?,
             AttrReadMode::SnapshotOnOpen => {
                 let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
-                self.read_snapshot_on_open(&open_arc, node.as_ref(), &attr_ctx, offset, buf)?
+                self.read_snapshot_on_open(
+                    ctx.thread,
+                    &open_arc,
+                    node.as_ref(),
+                    &attr_ctx,
+                    offset,
+                    buf,
+                )?
             }
             AttrReadMode::FreshOnOffsetZero => {
                 if buf.is_empty() {
@@ -823,7 +849,7 @@ impl FileOps for AttrFileStore {
                 } else {
                     // Generate strictly OUTSIDE `open_arc.lock()`.
                     let mut generated = Vec::new();
-                    node.show(&attr_ctx, &mut generated)?;
+                    node.show_with_thread(ctx.thread, &attr_ctx, &mut generated)?;
                     let mut st = open_arc.lock().unwrap();
                     let data = if offset == 0 {
                         st.buffer = Some(generated);
@@ -875,7 +901,14 @@ impl FileOps for AttrFileStore {
             }
             AttrReadMode::SnapshotOnOpen => {
                 let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
-                self.read_snapshot_on_open(&open_arc, node.as_ref(), &attr_ctx, offset, buf)
+                self.read_snapshot_on_open(
+                    ctx.thread,
+                    &open_arc,
+                    node.as_ref(),
+                    &attr_ctx,
+                    offset,
+                    buf,
+                )
             }
             AttrReadMode::FreshOnOffsetZero => {
                 if buf.is_empty() {
@@ -889,7 +922,7 @@ impl FileOps for AttrFileStore {
                     }
                 }
                 let mut generated = Vec::new();
-                node.show(&attr_ctx, &mut generated)?;
+                node.show_with_thread(ctx.thread, &attr_ctx, &mut generated)?;
                 let mut st = open_arc.lock().unwrap();
                 let data = if offset == 0 {
                     st.buffer = Some(generated);
