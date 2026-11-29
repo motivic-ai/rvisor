@@ -1028,7 +1028,7 @@ impl VvarUpdater {
             real_ns,
             counter,
             freq_hz,
-            arm64::read_cntvct_el0,
+            arm64::read_cntvct_el0_after_stores,
             raise_syscall_clock,
         )
     }
@@ -1036,7 +1036,7 @@ impl VvarUpdater {
     /// [`Self::fall_back_with`] on `CNTVCT_EL0`.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub fn fall_back_from_host(&mut self, raise_syscall_clock: impl FnOnce(u64)) -> VvarData {
-        self.fall_back_with(arm64::read_cntvct_el0, raise_syscall_clock)
+        self.fall_back_with(arm64::read_cntvct_el0_after_stores, raise_syscall_clock)
     }
 
     /// Track caller-supplied `(monotonic_ns, realtime_ns)` clocks via

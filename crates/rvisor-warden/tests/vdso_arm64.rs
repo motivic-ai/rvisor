@@ -63,9 +63,14 @@ fn wait_ready(guard: &ConsoleGuard, sb: &mut RunningSandbox) {
     }
 }
 
-/// Wait for a `watch` guest to finish and return its `max_gap_ns`, asserting it
-/// stayed on the vDSO fast path (`reads` far above the syscall count).
-fn finish_watch(guard: &ConsoleGuard, mut sb: RunningSandbox) -> u64 {
+/// Far above the 10 ms a vDSO clock may run ahead of or behind the syscall clock
+/// before tracking falls back, far below the 1.5 s the snapshot spends dead.
+const MAX_SKEW_NS: u64 = 100_000_000;
+
+/// Wait for a `watch` guest to finish and return its result line, asserting it stayed
+/// on the vDSO fast path (`reads` far above the syscall count) and that its vDSO clock
+/// is its syscall clock.
+fn finish_watch(guard: &ConsoleGuard, mut sb: RunningSandbox) -> String {
     let comp = sb.recv_completion_timeout(WAIT).expect("guest exits");
     let out = guard.console.text();
     assert_eq!(comp.result, Ok(TaskExit::GroupExited(0)), "{out:?}");
@@ -79,7 +84,16 @@ fn finish_watch(guard: &ConsoleGuard, mut sb: RunningSandbox) -> u64 {
         field(line, "reads") > 100 * syscalls.max(1),
         "guest is trapping clock reads: {line} with {syscalls} syscalls"
     );
-    field(line, "max_gap_ns")
+    let (before, fast, after) = (
+        field(line, "sys_before"),
+        field(line, "fast"),
+        field(line, "sys_after"),
+    );
+    assert!(
+        before <= fast + MAX_SKEW_NS && fast <= after + MAX_SKEW_NS,
+        "vDSO clock {fast} is not the syscall clock {before}..{after}"
+    );
+    line.to_owned()
 }
 
 #[test]
@@ -103,9 +117,11 @@ fn vdso_clock_stays_monotonic_across_snapshot_restore_and_clone() {
         .expect("snapshot");
 
     // The source keeps running on the fast path after the snapshot.
-    let src_gap = finish_watch(&guard, orig);
+    let src = finish_watch(&guard, orig);
+    let src_gap = field(&src, "max_gap_ns");
     eprintln!("source: max gap {src_gap} ns");
     assert!(src_gap < 1_000_000_000, "source gap {src_gap} ns");
+    let src_epoch = field(&src, "clone_gen");
 
     // Dead for 1.5 s: guest CLOCK_MONOTONIC must neither go backward (the guest
     // exits 3 if it does) nor include the time it was not running.
@@ -118,14 +134,22 @@ fn vdso_clock_stays_monotonic_across_snapshot_restore_and_clone() {
         ),
     ] {
         guard.console.clear();
-        let (restored, _) =
+        let (restored, info) =
             RunningSandbox::restore_native(&store, &snap.manifest_id, opts).expect("restore");
-        let gap = finish_watch(&guard, restored);
+        let line = finish_watch(&guard, restored);
+        let gap = field(&line, "max_gap_ns");
         eprintln!("{opts_name}: max gap {gap} ns");
         assert!(
             gap < 1_000_000_000,
             "restored clock jumped {gap} ns: the vDSO is not following the rebased clock"
         );
+        let epoch = field(&line, "clone_gen");
+        assert_eq!(epoch, info.sandbox_epoch, "{opts_name}");
+        if opts_name == "clone" {
+            assert!(epoch > src_epoch, "clone kept epoch {epoch}");
+        } else {
+            assert_eq!(epoch, src_epoch, "resume changed the epoch");
+        }
     }
 }
 
