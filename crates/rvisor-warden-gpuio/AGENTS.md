@@ -30,7 +30,8 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
   - `arena` — size-sealed `memfd` fixed-address shared parameter arena (`SharedArena`, `ArenaLease`).
   - `ring` — per-epoch lock-free Vyukov submission ring + 64-bit completion bitmap + cross-process
     `SYS_futex` wakeup (`IoctlRing`, `IoctlJobRequest`).
-  - `poll` — generation-tokened edge-triggered `epoll` poll monitor (`PollMonitor`).
+  - `poll` — generation-tokened edge-triggered `epoll` poll monitor (`PollMonitor`); writes a
+    byte to the `Active` warden's `PollNotifier` pipe (protocol 4 and later) per latch.
   - `server` — multi-threaded broker server, bounded ioctl worker pool, `IoctlExecutor`,
     `RealIoctlExecutor`, and two-phase `Standby`/`CommitActive` upgrade state (`BrokerServer`,
     `BrokerShutdownHandle`).
@@ -44,6 +45,8 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
     non-Linux stub exits `1`).
   - `examples/dxg_bench` — live `/dev/dxg` direct vs. broker benchmark (`examples/dxg_bench/linux.rs`;
     non-Linux stub exits `1`).
+  - `examples/wake_bench` — cross-process pipe vs. `eventfd` vs. futex wakeup latency
+    (`examples/wake_bench/linux.rs`; non-Linux stub exits `1`).
   - `examples/patch_bench` — real `BrokerServer` child + `BrokerClient` ioctl latency with and without
     struct-embedded descriptor patches (`examples/patch_bench/linux.rs`; non-Linux stub exits `1`).
   - `examples/native_gpu_probe` — native NVIDIA confirmation probe (broker hop on a real RM control,
@@ -91,8 +94,12 @@ cargo xtask test rvisor-warden-gpuio
 # Cross-process IPC transport benchmark (Linux, see BENCHMARKS.md):
 cargo run --release -p rvisor-warden-gpuio --example ipc_bench
 
+# Readiness-notification wakeup primitives (Linux, see BENCHMARKS.md):
+cargo run --release -p rvisor-warden-gpuio --example wake_bench
+
 # Real-broker ioctl latency with/without descriptor patches (Linux, see BENCHMARKS.md):
 cargo run --release -p rvisor-warden-gpuio --example patch_bench -- --rounds 3
+
 # Native NVIDIA probe self-test (no GPU needed) and the full probe report:
 cargo run --release -p rvisor-warden-gpuio --example native_gpu_probe -- --self-test
 crates/rvisor-warden-gpu/tools/native_gpu_probe.sh --self-test
