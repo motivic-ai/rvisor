@@ -194,7 +194,9 @@ struct TraceHooks<'a> {
 
 impl RunLoopHooks for TraceHooks<'_> {
     fn on_syscall_enter(&mut self, _nr: u64, args: &SyscallArgs, _regs: &Arm64Regs, _bypass: bool) {
-        self.args = *args;
+        if self.trace.is_some() {
+            self.args = *args;
+        }
     }
 
     fn on_syscall_exit(&mut self, nr: u64, outcome: SyscallOutcome) {
@@ -1141,7 +1143,7 @@ pub struct ExecTarget {
 }
 
 /// An executable opened through a task's VFS view, ready to load (the warden's
-/// cold boot; `#!` scripts are resolved only by `execve`).
+/// cold boot), `#!` scripts resolved as `execve` resolves them.
 pub struct Executable<'a> {
     vfs: &'a Vfs,
     thread: &'a RegisteredThread,
@@ -1155,12 +1157,22 @@ impl<'a> Executable<'a> {
         thread: &'a RegisteredThread,
         fs_ctx: Handle<FsContext>,
         path: &[u8],
+        argv: &mut Vec<Vec<u8>>,
     ) -> Result<Self, Errno> {
+        let image = ExecImage {
+            exe: ExecFile::open(vfs, thread, fs_ctx, path, false)?,
+            filename: path.to_vec(),
+            comm: Vec::new(),
+            inaccessible: false,
+        };
+        if argv.is_empty() {
+            argv.push(path.to_vec());
+        }
         Ok(Self {
             vfs,
             thread,
             fs_ctx,
-            file: Some(ExecFile::open(vfs, thread, fs_ctx, path, false)?),
+            file: Some(resolve_scripts(vfs, thread, fs_ctx, image, argv)?),
         })
     }
 

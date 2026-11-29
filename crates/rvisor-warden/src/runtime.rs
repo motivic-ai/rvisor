@@ -568,35 +568,49 @@ impl RunningSandbox {
             }
         };
 
-        let argv_slices: Vec<&[u8]> = boot.argv.iter().map(Vec::as_slice).collect();
-        let envp_slices: Vec<&[u8]> = boot.envp.iter().map(Vec::as_slice).collect();
-        let mut elf_spec = ElfLoadSpec::new(&argv_slices, &envp_slices);
-        elf_spec.execfn = Some(&boot.execfn);
-        if let Some(h) = try_host() {
-            let mut random = [0u8; 16];
-            if h.fill_random(&mut random).is_ok() {
-                elf_spec.random = random;
+        let loaded = {
+            let mut argv = boot.argv.clone();
+            let vfs = fs.vfs();
+            let exe = if boot.elf_bytes.is_empty() {
+                Some(Executable::open(
+                    vfs,
+                    &setup_thread,
+                    fs.fs_ctx(),
+                    &boot.execfn,
+                    &mut argv,
+                ))
+            } else {
+                None
+            };
+            let argv_slices: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+            let envp_slices: Vec<&[u8]> = boot.envp.iter().map(Vec::as_slice).collect();
+            let mut elf_spec = ElfLoadSpec::new(&argv_slices, &envp_slices);
+            elf_spec.execfn = Some(&boot.execfn);
+            if let Some(h) = try_host() {
+                let mut random = [0u8; 16];
+                if h.fill_random(&mut random).is_ok() {
+                    elf_spec.random = random;
+                }
             }
-        }
 
-        let loaded = if boot.elf_bytes.is_empty() {
-            Executable::open(fs.vfs(), &setup_thread, fs.fs_ctx(), &boot.execfn)
-                .and_then(|exe| exe.load(mm.as_ref(), as_handle, &elf_spec))
-                .map_err(|errno| {
-                    WardenError::ImageResolve(format!(
-                        "cannot load `{}` from the sandbox root: {errno:?}",
-                        String::from_utf8_lossy(&boot.execfn)
-                    ))
-                })
-        } else {
-            load_static_elf64(
-                mm.as_ref(),
-                &setup_thread,
-                as_handle,
-                &boot.elf_bytes,
-                &elf_spec,
-            )
-            .map_err(WardenError::Elf)
+            match exe {
+                Some(exe) => exe
+                    .and_then(|exe| exe.load(mm.as_ref(), as_handle, &elf_spec))
+                    .map_err(|errno| {
+                        WardenError::ImageResolve(format!(
+                            "cannot load `{}` from the sandbox root: {errno:?}",
+                            String::from_utf8_lossy(&boot.execfn)
+                        ))
+                    }),
+                None => load_static_elf64(
+                    mm.as_ref(),
+                    &setup_thread,
+                    as_handle,
+                    &boot.elf_bytes,
+                    &elf_spec,
+                )
+                .map_err(WardenError::Elf),
+            }
         };
         let loaded = match loaded {
             Ok(loaded) => loaded,
