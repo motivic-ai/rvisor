@@ -15,10 +15,10 @@ use std::time::Duration;
 
 use crate::hash::sha256_single;
 use crate::key::hex_encode;
-use crate::s3::{normalize_etag, xml_escape};
+use crate::s3::{normalize_etag, parse_xml_tag, xml_escape};
 use crate::sigv4::{
-    S3Credentials, format_http_date, format_iso8601_utc_ms, parse_authorization_header, uri_decode,
-    verify_request_signature,
+    S3Credentials, base64_encode, format_http_date, format_iso8601_utc_ms, md5,
+    parse_authorization_header, uri_decode, verify_request_signature,
 };
 use crate::tiered::now_unix_ms_with_offset;
 
@@ -33,6 +33,7 @@ struct MockObjectVersion {
 #[derive(Debug)]
 struct MockBucket {
     versioned: bool,
+    lifecycle_xml: Option<String>,
     /// Map from object key to chronological list of versions (last entry is latest).
     objects: HashMap<String, Vec<MockObjectVersion>>,
 }
@@ -127,9 +128,20 @@ impl MockS3Server {
                 name.into(),
                 MockBucket {
                     versioned,
+                    lifecycle_xml: None,
                     objects: HashMap::new(),
                 },
             );
+    }
+
+    /// Return whether `bucket` currently has versioning enabled (`None` if bucket does not exist).
+    pub fn is_bucket_versioned(&self, bucket: &str) -> Option<bool> {
+        self.state
+            .buckets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(bucket)
+            .map(|b| b.versioned)
     }
 
     /// Configure artificial per-request latency injected before responding.
@@ -490,6 +502,31 @@ fn dispatch_request(req: &ParsedHttpRequest, state: &MockS3State) -> MockHttpRes
         return err_resp;
     }
 
+    // Handle `PUT /<bucket>` bucket creation before checking whether the bucket already exists.
+    if req.method == "PUT"
+        && req.query.is_empty()
+        && req_header(&req.headers, "x-amz-copy-source").is_none()
+    {
+        let trimmed = req.raw_path.trim_start_matches('/').trim_end_matches('/');
+        if !trimmed.is_empty() && !trimmed.contains('/') {
+            let mut buckets = state.buckets.write().unwrap_or_else(|e| e.into_inner());
+            buckets
+                .entry(trimmed.to_owned())
+                .or_insert_with(|| MockBucket {
+                    versioned: false,
+                    lifecycle_xml: None,
+                    objects: HashMap::new(),
+                });
+            return MockHttpResponse {
+                status: 200,
+                reason: "OK",
+                headers: vec![("Location".into(), format!("/{trimmed}"))],
+                body: Vec::new(),
+                suppress_body: false,
+            };
+        }
+    }
+
     let Some((bucket_name, key)) = resolve_bucket_and_key(req, state) else {
         return MockHttpResponse::xml_error(
             404,
@@ -500,7 +537,20 @@ fn dispatch_request(req: &ParsedHttpRequest, state: &MockS3State) -> MockHttpRes
     };
 
     match req.method.as_str() {
-        "PUT" => handle_put(&bucket_name, &key, req, state),
+        "PUT" => {
+            if key.is_empty() {
+                if req.query.iter().any(|(k, _)| k == "versioning") {
+                    return handle_put_bucket_versioning(&bucket_name, req, state);
+                }
+                if req.query.iter().any(|(k, _)| k == "lifecycle") {
+                    return handle_put_bucket_lifecycle(&bucket_name, req, state);
+                }
+            }
+            if req_header(&req.headers, "x-amz-copy-source").is_some() {
+                return handle_copy_object(&bucket_name, &key, req, state);
+            }
+            handle_put(&bucket_name, &key, req, state)
+        }
         "GET" => {
             if key.is_empty() {
                 if query_param(&req.query, "list-type") == Some("2") {
@@ -508,6 +558,9 @@ fn dispatch_request(req: &ParsedHttpRequest, state: &MockS3State) -> MockHttpRes
                 }
                 if req.query.iter().any(|(k, _)| k == "versions") {
                     return handle_list_versions(&bucket_name, req, state);
+                }
+                if req.query.iter().any(|(k, _)| k == "lifecycle") {
+                    return handle_get_bucket_lifecycle(&bucket_name, state);
                 }
             }
             handle_get_or_head(&bucket_name, &key, req, state, false)
@@ -604,6 +657,236 @@ fn resolve_bucket_and_key(
         }
     }
     None
+}
+
+fn handle_put_bucket_versioning(
+    bucket_name: &str,
+    req: &ParsedHttpRequest,
+    state: &MockS3State,
+) -> MockHttpResponse {
+    let Ok(xml) = std::str::from_utf8(&req.body) else {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "MalformedXML",
+            "VersioningConfiguration body is not valid UTF-8",
+        );
+    };
+    let enabled = match parse_xml_tag(xml, "Status").as_deref() {
+        Some("Enabled") => true,
+        Some("Suspended") => false,
+        _ => {
+            return MockHttpResponse::xml_error(
+                400,
+                "Bad Request",
+                "MalformedXML",
+                "VersioningConfiguration requires <Status>Enabled|Suspended</Status>",
+            );
+        }
+    };
+    let mut buckets = state.buckets.write().unwrap_or_else(|e| e.into_inner());
+    let Some(bucket) = buckets.get_mut(bucket_name) else {
+        return MockHttpResponse::xml_error(404, "Not Found", "NoSuchBucket", "Bucket not found");
+    };
+    bucket.versioned = enabled;
+    MockHttpResponse::simple(200, "OK", Vec::new())
+}
+
+fn handle_put_bucket_lifecycle(
+    bucket_name: &str,
+    req: &ParsedHttpRequest,
+    state: &MockS3State,
+) -> MockHttpResponse {
+    if let Some(sent_md5) = req_header(&req.headers, "content-md5") {
+        let expected_md5 = base64_encode(&md5(&req.body));
+        if sent_md5.trim() != expected_md5 {
+            return MockHttpResponse::xml_error(
+                400,
+                "Bad Request",
+                "BadDigest",
+                "The Content-MD5 you specified did not match what we received.",
+            );
+        }
+    }
+    let Ok(xml) = std::str::from_utf8(&req.body) else {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "MalformedXML",
+            "LifecycleConfiguration body is not valid UTF-8",
+        );
+    };
+    if !xml.contains("LifecycleConfiguration") {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "MalformedXML",
+            "Expected <LifecycleConfiguration> root element",
+        );
+    }
+    let mut buckets = state.buckets.write().unwrap_or_else(|e| e.into_inner());
+    let Some(bucket) = buckets.get_mut(bucket_name) else {
+        return MockHttpResponse::xml_error(404, "Not Found", "NoSuchBucket", "Bucket not found");
+    };
+    bucket.lifecycle_xml = Some(xml.to_owned());
+    MockHttpResponse::simple(200, "OK", Vec::new())
+}
+
+fn handle_get_bucket_lifecycle(bucket_name: &str, state: &MockS3State) -> MockHttpResponse {
+    let buckets = state.buckets.read().unwrap_or_else(|e| e.into_inner());
+    let Some(bucket) = buckets.get(bucket_name) else {
+        return MockHttpResponse::xml_error(404, "Not Found", "NoSuchBucket", "Bucket not found");
+    };
+    let Some(xml) = &bucket.lifecycle_xml else {
+        return MockHttpResponse::xml_error(
+            404,
+            "Not Found",
+            "NoSuchLifecycleConfiguration",
+            "The lifecycle configuration does not exist.",
+        );
+    };
+    MockHttpResponse {
+        status: 200,
+        reason: "OK",
+        headers: vec![("Content-Type".into(), "application/xml".into())],
+        body: xml.as_bytes().to_vec(),
+        suppress_body: false,
+    }
+}
+
+fn handle_copy_object(
+    dst_bucket_name: &str,
+    dst_key: &str,
+    req: &ParsedHttpRequest,
+    state: &MockS3State,
+) -> MockHttpResponse {
+    if dst_key.is_empty() {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "InvalidRequest",
+            "CopyObject requires a non-empty destination key",
+        );
+    }
+    let Some(raw_source) = req_header(&req.headers, "x-amz-copy-source") else {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "InvalidArgument",
+            "Missing x-amz-copy-source header",
+        );
+    };
+
+    let (source_path, source_query) = match raw_source.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_source, None),
+    };
+    let trimmed = source_path.trim_start_matches('/');
+    let Some((enc_src_bucket, enc_src_key)) = trimmed.split_once('/') else {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "InvalidArgument",
+            "x-amz-copy-source must be formatted as /<bucket>/<key>",
+        );
+    };
+    let src_bucket_name = uri_decode(enc_src_bucket).unwrap_or_else(|_| enc_src_bucket.to_owned());
+    let src_key = uri_decode(enc_src_key).unwrap_or_else(|_| enc_src_key.to_owned());
+    let requested_src_vid = source_query.and_then(|q| {
+        q.split('&')
+            .filter_map(|p| p.split_once('='))
+            .find(|(k, _)| *k == "versionId")
+            .map(|(_, v)| uri_decode(v).unwrap_or_else(|_| v.to_owned()))
+    });
+
+    let mut buckets = state.buckets.write().unwrap_or_else(|e| e.into_inner());
+    let (copied_data, copied_etag, src_version_id) = {
+        let Some(src_bucket) = buckets.get(&src_bucket_name) else {
+            return MockHttpResponse::xml_error(
+                404,
+                "Not Found",
+                "NoSuchBucket",
+                "Source bucket does not exist",
+            );
+        };
+        let Some(versions) = src_bucket.objects.get(&src_key) else {
+            return MockHttpResponse::xml_error(
+                404,
+                "Not Found",
+                "NoSuchKey",
+                "The specified source key does not exist",
+            );
+        };
+        let obj = if let Some(ref vid) = requested_src_vid {
+            versions
+                .iter()
+                .find(|v| v.version_id.as_deref() == Some(vid.as_str()))
+        } else {
+            versions.last()
+        };
+        let Some(obj) = obj else {
+            return MockHttpResponse::xml_error(
+                404,
+                "Not Found",
+                "NoSuchVersion",
+                "The specified source version does not exist",
+            );
+        };
+        (obj.data.clone(), obj.etag.clone(), obj.version_id.clone())
+    };
+
+    let Some(dst_bucket) = buckets.get_mut(dst_bucket_name) else {
+        return MockHttpResponse::xml_error(
+            404,
+            "Not Found",
+            "NoSuchBucket",
+            "Destination bucket does not exist",
+        );
+    };
+    let ts_ms = now_unix_ms_with_offset(state.clock_offset_ms.load(Ordering::Relaxed));
+    let dst_version_id = if dst_bucket.versioned {
+        let v = state.next_version.fetch_add(1, Ordering::Relaxed);
+        Some(format!("v{v}"))
+    } else {
+        None
+    };
+    let entry = MockObjectVersion {
+        version_id: dst_version_id.clone(),
+        etag: copied_etag.clone(),
+        data: copied_data,
+        last_modified_unix_ms: ts_ms,
+    };
+    let dst_versions = dst_bucket.objects.entry(dst_key.to_owned()).or_default();
+    if dst_bucket.versioned {
+        dst_versions.push(entry);
+    } else {
+        dst_versions.clear();
+        dst_versions.push(entry);
+    }
+
+    let iso_ts = format_iso8601_utc_ms(ts_ms);
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><ETag>{}</ETag><LastModified>{}</LastModified></CopyObjectResult>",
+        xml_escape(&copied_etag),
+        iso_ts
+    );
+    let mut headers = vec![
+        ("Content-Type".into(), "application/xml".into()),
+        ("Date".into(), format_http_date(ts_ms / 1_000)),
+    ];
+    if let Some(sv) = src_version_id {
+        headers.push(("x-amz-copy-source-version-id".into(), sv));
+    }
+    if let Some(dv) = dst_version_id {
+        headers.push(("x-amz-version-id".into(), dv));
+    }
+    MockHttpResponse {
+        status: 200,
+        reason: "OK",
+        headers,
+        body: xml.into_bytes(),
+        suppress_body: false,
+    }
 }
 
 fn handle_put(

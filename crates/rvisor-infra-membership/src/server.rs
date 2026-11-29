@@ -608,8 +608,15 @@ fn dispatch_rpc(node: &MembershipNode, msg: MembershipMessage) -> MembershipMess
                 error: Some(RpcErrorInfo::from_error(&err)),
             },
         },
-        MembershipMessage::MarkCloudTerminated { worker_id } => {
-            match node.mark_cloud_terminated(worker_id) {
+        MembershipMessage::MarkCloudTerminated {
+            worker_id,
+            expected_lease_term,
+        } => {
+            let res = match expected_lease_term {
+                Some(lt) => node.mark_cloud_terminated_fenced(worker_id, lt),
+                None => node.mark_cloud_terminated(worker_id),
+            };
+            match res {
                 Ok(record) => MembershipMessage::MarkCloudTerminatedReply {
                     record: Some(record),
                     error: None,
