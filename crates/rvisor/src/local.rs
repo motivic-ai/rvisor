@@ -597,17 +597,21 @@ impl LocalStack {
                 self.api_url
             );
         }
-        println!("RVISOR_API_URL={}", self.api_url);
+        let mut lines = format!("RVISOR_API_URL={}\n", self.api_url);
         if let Some(ref path) = self.api_key_file {
-            println!("RVISOR_API_KEY_FILE={}", path.display());
+            lines.push_str(&format!("RVISOR_API_KEY_FILE={}\n", path.display()));
         }
         if let Some(ref data_url) = self.data_url {
-            println!("RVISOR_DATA_URL={data_url}");
+            lines.push_str(&format!("RVISOR_DATA_URL={data_url}\n"));
         }
         if let Some(ref guest) = self.guest {
-            print!("{}", guest.env_lines());
+            lines.push_str(&guest.env_lines());
         }
-        let _ = io::Write::flush(&mut io::stdout());
+        // A reader that stops after the line it wanted must not take the stack down (EPIPE).
+        let mut stdout = io::stdout().lock();
+        let _ = stdout
+            .write_all(lines.as_bytes())
+            .and_then(|()| stdout.flush());
     }
 
     /// Block until a termination signal (`SIGTERM`/`SIGINT`), an unexpected child exit,
