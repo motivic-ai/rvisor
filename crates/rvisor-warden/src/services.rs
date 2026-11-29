@@ -32,7 +32,8 @@ pub enum NicSource {
     /// `--run`: connect here; the peer sends the NIC.
     Connect(PathBuf),
     /// `--control-socket`: the warden never connects out, so the worker connects here
-    /// and sends the NIC before its start message.
+    /// and sends the NIC before its start message. Only a connection from the warden's
+    /// parent (the worker that started it) is taken; any other is dropped unread.
     Accept(Arc<UnixListener>),
 }
 
@@ -54,9 +55,15 @@ impl NicSource {
                 UnixStream::connect(path).map_err(io("failed to connect --nic-socket"))?
             }
             Self::Accept(listener) => {
-                let (sock, _) = listener.accept().map_err(io(
-                    "no NIC was handed over on --nic-socket before the start",
-                ))?;
+                let worker = std::os::unix::process::parent_id();
+                let sock = loop {
+                    let (sock, _) = listener.accept().map_err(io(
+                        "the worker handed over no NIC on --nic-socket before the start",
+                    ))?;
+                    if rvisor_ring::peer_cred(&sock).is_ok_and(|c| c.pid as u32 == worker) {
+                        break sock;
+                    }
+                };
                 sock.set_nonblocking(false)
                     .map_err(io("failed to configure --nic-socket"))?;
                 sock

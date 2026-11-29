@@ -10,6 +10,7 @@
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -22,10 +23,10 @@ use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
     JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PlacementEpoch, ReadyOutcome,
     SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode,
-    SpawnSource, TerminateRequest, WorkerMessage,
+    SpawnSource, TerminateRequest, WardenControlMessage, WardenStartColdBoot, WorkerMessage,
 };
 use rvisor_worker::{NetConfig, WorkerConfig};
-use rvisor_worker_switch::format_sandbox_internal_name;
+use rvisor_worker_switch::{SharedMemNicPort, format_sandbox_internal_name};
 
 const PORT: &str = "9090";
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -358,6 +359,8 @@ struct ControlPlane {
     conn: TcpStream,
     lease_term: LeaseTerm,
     backlog: Vec<WorkerMessage>,
+    /// Spawned jobs not yet seen to exit or fail, terminated when the test ends.
+    live: Vec<JobId>,
 }
 
 impl ControlPlane {
@@ -380,6 +383,7 @@ impl ControlPlane {
             conn,
             lease_term: LeaseTerm(1),
             backlog: Vec::new(),
+            live: Vec::new(),
         };
         let (corr, msg) = cp.read();
         assert!(matches!(msg, WorkerMessage::JoinRequest(_)), "{msg:?}");
@@ -404,16 +408,68 @@ impl ControlPlane {
     }
 
     fn read(&mut self) -> (u64, WorkerMessage) {
+        self.try_read().expect("read from worker")
+    }
+
+    fn try_read(&mut self) -> std::io::Result<(u64, WorkerMessage)> {
+        let bad = |e| std::io::Error::other(format!("{e:?}"));
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
-        self.conn.read_exact(&mut hdr).expect("read worker header");
-        let h = FrameHeader::decode(&hdr).expect("decode worker header");
+        self.conn.read_exact(&mut hdr)?;
+        let h = FrameHeader::decode(&hdr).map_err(bad)?;
         let mut frame = hdr.to_vec();
         frame.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
-        self.conn
-            .read_exact(&mut frame[FrameHeader::WIRE_LEN..])
-            .expect("read worker payload");
-        let (h, msg) = WorkerMessage::decode_frame(&frame).expect("decode worker frame");
-        (h.correlation_id, msg)
+        self.conn.read_exact(&mut frame[FrameHeader::WIRE_LEN..])?;
+        let (h, msg) = WorkerMessage::decode_frame(&frame).map_err(bad)?;
+        let gone = match &msg {
+            WorkerMessage::ExitReport(rep) => Some(rep.record.job_id),
+            WorkerMessage::SpawnReadyEvent(ev)
+                if matches!(ev.outcome, ReadyOutcome::Failed { .. }) =>
+            {
+                Some(ev.job_id)
+            }
+            _ => None,
+        };
+        self.live.retain(|j| Some(*j) != gone);
+        Ok((h.correlation_id, msg))
+    }
+
+    /// Terminate every job still running and answer the worker until they have exited, so a
+    /// failed test leaves no warden behind (the worker keeps wardens alive across its exit).
+    fn stop_live(&mut self) {
+        for job_id in self.live.clone() {
+            self.terminate(job_id);
+        }
+        let _ = self.conn.set_read_timeout(Some(Duration::from_secs(1)));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !self.live.is_empty() && Instant::now() < deadline {
+            match self.try_read() {
+                Ok((corr, WorkerMessage::LeaseRenewRequest(req))) => {
+                    let resp = WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                        worker_id: req.worker_id,
+                        lease_term: self.lease_term,
+                        lease_duration_ms: 120_000,
+                        fence_margin_ms: 5_000,
+                        accepted: true,
+                    });
+                    let _ = self
+                        .conn
+                        .write_all(&resp.encode_frame_with_version(2, corr).unwrap());
+                }
+                Ok((_, WorkerMessage::ExitReport(rep))) => {
+                    let ack = WorkerMessage::ExitAck {
+                        job_id: rep.record.job_id,
+                        attempt: rep.record.attempt,
+                        epoch: rep.record.epoch,
+                    };
+                    let _ = self
+                        .conn
+                        .write_all(&ack.encode_frame_with_version(2, 0).unwrap());
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return,
+                Err(_) => {}
+            }
+        }
     }
 
     fn wait_for<T>(&mut self, mut pick: impl FnMut(&WorkerMessage) -> Option<T>) -> T {
@@ -484,6 +540,7 @@ impl ControlPlane {
             items: vec![item],
         });
         self.send(&batch, job_id.sequence);
+        self.live.push(job_id);
         let admitted = self.wait_for(|m| match m {
             WorkerMessage::SpawnAdmitReply(r) if r.request_id == request_id => Some(r.decision),
             _ => None,
@@ -550,6 +607,10 @@ struct Worker {
 
 impl Worker {
     fn start(label: &str, net: Option<NetConfig>) -> Self {
+        Self::start_with_pool(label, net, 0)
+    }
+
+    fn start_with_pool(label: &str, net: Option<NetConfig>, warden_pool_size: usize) -> Self {
         let tmp = TempDir::new(label);
         let journal_dir = tmp.0.join("journal");
         fs::create_dir_all(&journal_dir).unwrap();
@@ -569,7 +630,7 @@ impl Worker {
             vpc_id: 0,
             imds_endpoint: None,
             imds_poll_interval_ms: rvisor_worker::DEFAULT_IMDS_POLL_INTERVAL_MS,
-            warden_pool_size: 0,
+            warden_pool_size,
             exposure_reserve_ms: None,
             initial_drain_rate_bps: None,
             pass_interval_ms: 0,
@@ -596,18 +657,22 @@ impl Worker {
         self.tmp.0.join("blobs")
     }
 
+    /// `.nic` files of sandboxes (`s-*`); idle pooled wardens (`p-*`) keep theirs.
     fn leftover_nic_sockets(&self) -> Vec<PathBuf> {
         fs::read_dir(self.tmp.0.join("journal"))
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().is_some_and(|x| x == "nic"))
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("s-"))
             .collect()
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        drop(self.cp.take());
+        if let Some(mut cp) = self.cp.take() {
+            cp.stop_live();
+        }
         if let Some(t) = self.thread.take() {
             let res = t.join();
             if !thread::panicking() {
@@ -660,9 +725,18 @@ fn assert_exit_ok(rec: &ExitRecord, what: &str) {
 
 #[test]
 fn two_sandboxes_resolve_and_talk_tcp_over_the_worker_switch() {
+    run_pair("rvisor-worker-net-pair", 0, 5);
+}
+
+#[test]
+fn pooled_wardens_get_their_nic_at_start() {
+    run_pair("rvisor-worker-net-pooled", 2, 11);
+}
+
+fn run_pair(label: &str, pool: usize, shard: u16) {
     let _serial = serial();
-    let mut w = Worker::start("rvisor-worker-net-pair", Some(net_config()));
-    let (server, client) = (JobId::new(5, 1), JobId::new(5, 2));
+    let mut w = Worker::start_with_pool(label, Some(net_config()), pool);
+    let (server, client) = (JobId::new(shard, 1), JobId::new(shard, 2));
     let server_spec = put_spec(&w.blob_dir(), &["serve", PORT]);
     let name = format_sandbox_internal_name(server);
     let client_spec = put_spec(&w.blob_dir(), &["dial", &name, PORT]);
@@ -688,6 +762,9 @@ fn two_sandboxes_resolve_and_talk_tcp_over_the_worker_switch() {
     );
     assert_exit_ok(&s, "server");
     assert_eq!(w.leftover_nic_sockets(), Vec::<PathBuf>::new());
+    if pool > 0 {
+        return;
+    }
     let fds_after = wait_fds(fds_before);
     assert!(
         fds_after <= fds_before,
@@ -773,6 +850,11 @@ fn a_full_egress_block_pool_fails_the_start_and_frees_nothing_it_did_not_take() 
     );
     assert!(matches!(cp.ready(third), ReadyOutcome::Ready { .. }));
     assert_exit_ok(&cp.exit_of(third), "third");
+    assert_eq!(
+        w.leftover_nic_sockets(),
+        Vec::<PathBuf>::new(),
+        "the failed start must not leave its .nic file"
+    );
 }
 
 fn create_to_ready(w: &mut Worker, spec: BlobId, job_id: JobId) -> Duration {
@@ -863,4 +945,126 @@ fn bench_create_to_ready_with_and_without_nic() {
             );
         }
     }
+}
+
+const IMPOSTOR_ENV: &str = "RVISOR_WORKER_NET_IMPOSTOR_SOCKET";
+
+/// Not a test on its own: re-executed by `the_warden_takes_a_nic_only_from_its_parent` as a
+/// second process that offers the warden a NIC of its own and reports whether it was taken.
+#[test]
+fn nic_impostor_helper() {
+    let Some(path) = std::env::var_os(IMPOSTOR_ENV) else {
+        return;
+    };
+    let mut sock = UnixStream::connect(&path).expect("impostor connect");
+    let _port = SharedMemNicPort::send_to_peer_default(&sock).expect("impostor send NIC");
+    println!("IMPOSTOR_SENT");
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    // A warden that drops the connection unread resets it; one that took the NIC keeps it open.
+    match sock.read(&mut [0u8; 8]) {
+        Ok(0) => println!("IMPOSTOR_REJECTED"),
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => println!("IMPOSTOR_REJECTED"),
+        other => println!("IMPOSTOR_TAKEN {other:?}"),
+    }
+}
+
+#[test]
+fn the_warden_takes_a_nic_only_from_its_parent() {
+    let _serial = serial();
+    let tmp = TempDir::new("rvisor-worker-net-impostor");
+    let blob_dir = tmp.0.join("blobs");
+    let spec = put_spec(&blob_dir, &["serve", PORT]);
+    let (control, nic) = (tmp.0.join("w.sock"), tmp.0.join("w.nic"));
+    let mut warden = ChildGuard(Some(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--control-socket")
+            .arg(&control)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--exit-journal")
+            .arg(tmp.0.join("w.exit"))
+            .arg("--nic-socket")
+            .arg(&nic)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn rvisor-warden"),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut conn = loop {
+        match UnixStream::connect(&control) {
+            Ok(s) => break s,
+            Err(e) => {
+                assert!(Instant::now() < deadline, "warden never bound: {e}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    conn.set_read_timeout(Some(WAIT_TIMEOUT)).unwrap();
+
+    let mut impostor = ChildGuard(Some(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "nic_impostor_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(IMPOSTOR_ENV, &nic)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn impostor"),
+    ));
+    let mut out = std::io::BufReader::new(impostor.0.as_mut().unwrap().stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("IMPOSTOR_SENT") {
+        line.clear();
+        assert!(
+            std::io::BufRead::read_line(&mut out, &mut line).unwrap() > 0,
+            "impostor ended before offering its NIC"
+        );
+    }
+
+    let worker_side = UnixStream::connect(&nic).expect("connect NIC socket");
+    let _port = SharedMemNicPort::send_to_peer_default(&worker_side).expect("send NIC");
+    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        job_id: JobId::new(12, 1),
+        worker_id: 41,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        spec_blob: spec,
+        lease_deadline_ms: 60_000,
+    });
+    conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
+    loop {
+        let mut hdr = [0u8; FrameHeader::WIRE_LEN];
+        conn.read_exact(&mut hdr).expect("warden reply");
+        let h = FrameHeader::decode(&hdr).unwrap();
+        let mut frame = hdr.to_vec();
+        frame.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
+        conn.read_exact(&mut frame[FrameHeader::WIRE_LEN..])
+            .unwrap();
+        match WardenControlMessage::decode_frame(&frame).unwrap().1 {
+            WardenControlMessage::Ready => break,
+            WardenControlMessage::Error { message, .. } => panic!("start failed: {message}"),
+            _ => {}
+        }
+    }
+
+    let mut verdict = String::new();
+    while !verdict.contains("IMPOSTOR_") || verdict.contains("IMPOSTOR_SENT") {
+        verdict.clear();
+        assert!(std::io::BufRead::read_line(&mut out, &mut verdict).unwrap() > 0);
+    }
+    assert!(
+        verdict.contains("IMPOSTOR_REJECTED"),
+        "the warden took a NIC from a process that is not its parent: {verdict}"
+    );
+    drop(warden.0.take().map(|mut c| {
+        let _ = c.kill();
+        c.wait()
+    }));
 }

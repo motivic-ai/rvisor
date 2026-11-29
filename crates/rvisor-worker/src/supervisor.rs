@@ -846,16 +846,16 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             cmd.args(["--personality", "bare", "--job-dir"]).arg(dir);
         }
         let mut child = match cmd
+            .args(net::warden_nic_args(
+                job_net(&shared, &spec).is_some(),
+                &spec.socket_path,
+            ))
             .arg("--control-socket")
             .arg(&spec.socket_path)
             .arg("--blob-dir")
             .arg(&spec.blob_dir)
             .arg("--exit-journal")
             .arg(&spec.exit_journal_path)
-            .args(net::warden_nic_args(
-                job_net(&shared, &spec).is_some(),
-                &spec.socket_path,
-            ))
             .stdin(console::warden_stdin(shared.consoles()))
             .stdout(console::warden_stdout(
                 shared.consoles(),
@@ -925,7 +925,13 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             .unwrap_or_else(|| Instant::now() + Duration::from_millis(effective_lease_ms));
         let nic_socket = net::nic_socket_path(&spec.socket_path);
         stage_trace::emit("nic_attach", spec.item.job_id);
-        if let Err(msg) = net.attach(spec.item.job_id, spec.item.epoch, lease, &nic_socket) {
+        if let Err(msg) = net.attach(
+            spec.item.job_id,
+            spec.item.epoch,
+            lease,
+            &nic_socket,
+            child.id(),
+        ) {
             fail_startup(&shared, &spec, Some(child), -1, msg);
             return;
         }
@@ -1165,11 +1171,6 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     );
 }
 
-/// The worker's switch, for a job that gets a NIC: every warden job, no bare job.
-fn job_net<'a>(shared: &'a WorkerShared, spec: &FreshLaunchSpec) -> Option<&'a net::WorkerNet> {
-    shared.net().filter(|_| spec.bare_job_dir.is_none())
-}
-
 fn connect_warden_socket(
     socket_path: &Path,
     child: &mut Child,
@@ -1211,6 +1212,11 @@ fn connect_warden_socket(
     }
 }
 
+/// The worker's switch, for a job that gets a NIC: every warden job, no bare job.
+fn job_net<'a>(shared: &'a WorkerShared, spec: &FreshLaunchSpec) -> Option<&'a net::WorkerNet> {
+    shared.net().filter(|_| spec.bare_job_dir.is_none())
+}
+
 fn fail_startup(
     shared: &WorkerShared,
     spec: &FreshLaunchSpec,
@@ -1226,6 +1232,7 @@ fn fail_startup(
     kill_supervised(&spec.control, runtime, child);
     spec.control.mark_closed();
     let _ = fs::remove_file(&spec.socket_path);
+    let _ = fs::remove_file(net::nic_socket_path(&spec.socket_path));
     let _ = fs::remove_file(&spec.exit_journal_path);
     if let Some(ref dir) = spec.bare_job_dir {
         let _ = fs::remove_dir_all(dir);

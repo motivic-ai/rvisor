@@ -803,6 +803,7 @@ impl WorkerShared {
         crate::stage_trace::emit("exit_recorded", record.job_id);
         // Before the exit reaches the outbox, so no exit report precedes the unregistration.
         self.detach_net(record.job_id);
+        let _ = fs::remove_file(crate::net::nic_socket_path(socket_path));
         let persisted = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             control.finalize_exit(&mut record);

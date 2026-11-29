@@ -441,16 +441,16 @@ fn launch_idle_warden(shared: &PoolShared) -> io::Result<Option<PrestartedWarden
     let _ = fs::remove_file(&exit_journal_path);
 
     let mut child = Command::new(&shared.config.warden_bin)
+        .args(crate::net::warden_nic_args(
+            shared.config.nic_socket,
+            &socket_path,
+        ))
         .arg("--control-socket")
         .arg(&socket_path)
         .arg("--blob-dir")
         .arg(&shared.config.blob_dir)
         .arg("--exit-journal")
         .arg(&exit_journal_path)
-        .args(crate::net::warden_nic_args(
-            shared.config.nic_socket,
-            &socket_path,
-        ))
         .stdin(console::warden_stdin(shared.consoles.as_ref()))
         .stdout(console::warden_stdout(
             shared.consoles.as_ref(),

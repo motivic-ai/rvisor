@@ -53,7 +53,6 @@ pub fn warden_nic_args(enabled: bool, control_socket: &Path) -> Vec<OsString> {
 struct Attached {
     port: Arc<SharedMemNicPort>,
     block: Option<EgressBlock>,
-    socket: PathBuf,
 }
 
 pub struct WorkerNet {
@@ -127,20 +126,29 @@ impl WorkerNet {
         self.tenant_id
     }
 
-    /// Register `job_id` and send its NIC to the warden listening on `nic_socket`.
-    /// Must run before the start message, which is when the warden takes the NIC.
+    /// Register `job_id` and send its NIC to the warden (process `warden_pid`) listening on
+    /// `nic_socket`. Must run before the start message, which is when the warden takes the NIC.
     pub fn attach(
         &self,
         job_id: JobId,
         epoch: PlacementEpoch,
         lease_deadline: Instant,
         nic_socket: &Path,
+        warden_pid: u32,
     ) -> Result<(), String> {
         let block = self.take_block()?;
         let tenant_id = self.tenant_of(job_id);
         let registered = (|| {
             let sock = UnixStream::connect(nic_socket)
                 .map_err(|e| format!("connect warden NIC socket: {e}"))?;
+            let peer = rvisor_ring::peer_cred(&sock)
+                .map_err(|e| format!("warden NIC socket peer credentials: {e}"))?;
+            if peer.pid as u32 != warden_pid {
+                return Err(format!(
+                    "warden NIC socket is held by pid {}, not by the warden (pid {warden_pid})",
+                    peer.pid
+                ));
+            }
             let _ = sock.set_write_timeout(Some(NIC_HANDOVER_TIMEOUT));
             let port = Arc::new(
                 SharedMemNicPort::send_to_peer_default(&sock)
@@ -165,12 +173,8 @@ impl WorkerNet {
         })();
         match registered {
             Ok(port) => {
-                let attached = Attached {
-                    port,
-                    block,
-                    socket: nic_socket.to_path_buf(),
-                };
-                self.lock_attached().insert(job_id, attached);
+                self.lock_attached()
+                    .insert(job_id, Attached { port, block });
                 Ok(())
             }
             Err(err) => {
@@ -187,7 +191,6 @@ impl WorkerNet {
         };
         self.switch.unregister_sandbox(job_id);
         a.port.close();
-        let _ = std::fs::remove_file(&a.socket);
         self.return_block(a.block);
     }
 
@@ -248,5 +251,66 @@ struct NoUpstream;
 impl UpstreamResolver for NoUpstream {
     fn resolve(&self, _query: &[u8], _qname: &str, _qtype: u16) -> Result<Vec<u8>, DnsError> {
         Err(DnsError::UpstreamFailure("no upstream resolver".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    use rvisor_worker_switch::WardenShmNicHandle;
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(label: &str) -> TempDir {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-worker-net-{label}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    #[test]
+    fn the_nic_goes_only_to_the_warden_pid_the_worker_started() {
+        let tmp = temp_dir("peer");
+        let net = WorkerNet::start(&NetConfig::default(), 1, 0, [7; 32]).unwrap();
+        let path = tmp.0.join("w.nic");
+        let listener = UnixListener::bind(&path).unwrap();
+        let lease = Instant::now() + Duration::from_secs(60);
+        let me = std::process::id();
+
+        let err = net
+            .attach(JobId::new(1, 1), PlacementEpoch(1), lease, &path, me + 1)
+            .unwrap_err();
+        assert!(err.contains("not by the warden"), "{err}");
+        let (mut impostor, _) = listener.accept().unwrap();
+        impostor
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(
+            impostor.read(&mut [0u8; 64]).unwrap(),
+            0,
+            "no NIC to an impostor"
+        );
+
+        net.attach(JobId::new(1, 2), PlacementEpoch(1), lease, &path, me)
+            .unwrap();
+        let (warden, _) = listener.accept().unwrap();
+        WardenShmNicHandle::attach_from_peer_default(&warden).expect("NIC for the warden");
+        net.detach(JobId::new(1, 2));
+        net.stop();
     }
 }
