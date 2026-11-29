@@ -3546,7 +3546,7 @@ What this shows:
 
 1. **The libc-shaped `getpid` row on systrap is below `runsc` in 3 of 3 runs** (747-866 ns against 7,366-27,006 ns), and about 5x below systrap's own unpatchable row in the same runs (3,506-4,703 ns). The ranges do not overlap. That is the roadmap's "done when" check for #350 (`runsc` beaten on the libc-shaped row in 3 of 3 runs). Under this load the margin over `runsc` says little about its size, because `runsc`'s libc-shaped cell moved by 3.7x between runs.
 2. **The patched path is on in the shipped warden**: same binary, default environment, and the libc-shaped row is far below the trap-path row. Only systrap patches. KVM's two `getpid` rows overlap. ptrace's libc-shaped row is lower than its other row in every run (14,880-18,269 against 19,924-29,711 ns); that is not patching, and nothing here explains it.
-3. **Nothing else is decided here.** Page fault, start-up, snapshot and restore spread by up to 2.8x within a cell across three runs at the same load. They are recorded so later runs on a calmer host have a same-command reference, and are not to be compared with the `c708cbd` section (load 9-16 there).
+3. **Nothing else is decided here.** Page fault, start-up, snapshot and restore spread by up to 2.8x within an rvisor cell, and 6.1x in `runsc`'s snapshot cell, across three runs at the same load. They are recorded so later runs on a calmer host have a same-command reference, and are not to be compared with the `c708cbd` section (load 9-16 there).
 
 Raw output, with the `uptime` line taken before and after each run. The capture filter dropped cargo's build lines and the `=== rvisor 3-column runtime scoreboard ===` banner line of each run; nothing else was removed:
 
