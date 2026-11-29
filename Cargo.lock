@@ -937,6 +937,7 @@ dependencies = [
 name = "rvisor"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
  "rvisor-protocol",
  "rvisor-sdk",
  "signal-hook",
