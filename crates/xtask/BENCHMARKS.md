@@ -103,7 +103,16 @@ Canonical's `ubuntu-base` tarball from `cdimage.ubuntu.com`, release 24.04.5.
 - 24.04.5 is the last point release of 24.04, so no later release can displace it. On 2026-11-29 the
   directory lists 24.04.3, 24.04.4 and 24.04.5 and no longer lists 24.04, 24.04.1 or 24.04.2 (the
   22.04 directory still lists all six of its releases), which is why the pin is not on an earlier
-  one. If the URL goes away, the digest still identifies the bytes and any copy of the file works.
+  one.
+- cdimage drops old point releases, so this URL can go away too. When it does, a machine without the
+  tarball cached fails at the download, before anything is unpacked: curl prints
+  `curl: (22) The requested URL returned error: 404` and the command ends with
+  ``error: `download https://cdimage.ubuntu.com/.../ubuntu-base-24.04.5-base-amd64.tar.gz` failed (exit status: 22)``
+  (the same error a removed point release gives today, for example 24.04.1). A machine that has
+  the tarball keeps working: it is checked against the pinned digest on every run and never
+  downloaded again. That is also the offline path: copy the file, from any source, to
+  `target/fixtures/<arch>-linux-gnu/ubuntu-base.tar.gz` and the digest decides whether it is used.
+  Moving the pin is two digests and the file name in `fetch_ubuntu`.
 - Not chosen, an OCI layer pulled by digest (`docker.io/library/ubuntu`): content-addressed, but it
   needs a token exchange and anonymous pulls are limited per address, which CI runners share.
   `rvisor-image pull ubuntu:24.04` (storage) covers the registry path where a test wants it.

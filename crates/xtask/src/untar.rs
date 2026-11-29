@@ -217,7 +217,7 @@ fn read_pax(mut body: &[u8], pax: &mut Pax) -> Result<(), String> {
             key if key.contains("xattr.") => pax.xattrs.push(key.to_owned()),
             _ => {}
         }
-        body = &body[len..];
+        body = body.get(len..).ok_or("bad pax record")?;
     }
     Ok(())
 }
