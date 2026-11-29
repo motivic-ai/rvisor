@@ -405,7 +405,10 @@ fn extentfs_image_root_boots_probe_and_copies_up_writes() {
     );
     assert_probe_output(&out, "hello-image", "3:9");
     assert!(out.lines().any(|l| l == "overlay=overlay-ok"), "{out}");
-    assert!(out.lines().any(|l| l == "net=lo"), "/proc/net/dev over an image root: {out}");
+    assert!(
+        out.lines().any(|l| l == "net=lo"),
+        "/proc/net/dev over an image root: {out}"
+    );
 }
 
 #[test]
