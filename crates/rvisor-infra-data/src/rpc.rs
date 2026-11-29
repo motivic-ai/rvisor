@@ -1,4 +1,5 @@
 //! [`DataService`] behind `rvisor_rpc::RvrpServer` (`RVRP` v2, method `0x1000 | opcode`).
+//! Not served by the binary yet: see `BENCHMARKS.md` (`RVDT` v1 vs `RVRP` v2).
 //!
 //! Hot calls run inline on the connection's event loop. Calls that may block (long-poll,
 //! durable, lock, future, catalog) are parked and run in arrival order on one worker thread

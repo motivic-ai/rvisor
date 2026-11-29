@@ -197,3 +197,13 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `0x0703` `ReplicateLogBatch`:
   - Req: `leader_term: u64, prev_log_index: u64, commit_index: u64, entry_count: u32` + `entry_count * (index: u64, term: u64, payload: bytes)`
   - Resp: `success: u8, match_index: u64, current_term: u64`
+
+## 6. `RVRP` v2 mapping (`src/rpc.rs`, not served by the binary yet)
+
+`DataRpcServer` serves the same payloads over `rvisor_rpc::RvrpServer`; the binary still speaks `RVDT` v1 (see `BENCHMARKS.md`, decision 4 of `docs/roadmap/data.md`).
+
+- Transport: `RVRP` v2 `HELLO` handshake, then one unary call per stream: `OPEN | FLAG_HALF_CLOSE | FLAG_NO_META` carrying the request payload of section 5, answered by `DATA | FLAG_END_STREAM` (status `0`) carrying the response payload, or `END_STREAM` with an error.
+- Method id: `0x1000 | opcode` (`rvisor_rpc::data_method_id`).
+- Flags: `FLAG_DURABLE` → `RVRP` `0x08`, `FLAG_STALE_OK` → `RVRP` `0x10`. `FLAG_CANCEL` has no equivalent, and an `RVRP` `CANCEL` frame only stops a parked call that has not started yet. `CancelStream` (`target_stream_id` = the `RVRP` stream id) always runs inline and wakes the target once it is waiting; a cancel that overtakes a still-queued call is lost (open gap).
+- Errors: `END_STREAM.aux` carries the `RVRP` status (`InvalidFrame`/`InvalidArgument` → `InvalidArgument`, `Unauthorized` → `PermissionDenied`, `Timeout` → `DeadlineExceeded`, `InternalError` → `Internal`, the others by name, domain codes `256..=266`); `details` carries the section 3 error payload unchanged.
+- Ordering: a connection executes its calls in order. Calls that may block run on a per-connection worker; once one is queued, later calls on that connection queue behind it, so replies also arrive in order.

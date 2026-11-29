@@ -1,5 +1,60 @@
 # `rvisor-infra-data` Benchmarks
 
+## `RVDT` v1 server vs `RVRP` v2 (`rvisor_rpc::RvrpServer`) — roadmap decision 4
+
+**Decision: do not move the data service onto `RVRP` v2 yet.** On the same host, in the same run,
+`RvrpServer` with the hooks of PR #231 loses on pipelined durable writes and on long-poll wakeups,
+and both losses come from the same place: a call that may block has to be parked and finished from
+another thread. Everything else is level. The `RVDT` server stays the served protocol; the `RVRP`
+handler (`src/rpc.rs`, `DataRpcServer`) stays in the crate, tested (`tests/rvrp.rs`), so the move is
+one server swap once `rvisor-rpc` has the hook below.
+
+- **Command:**
+  ```sh
+  cargo test --release -p rvisor-infra-data --test rvrp_bench -- --ignored --nocapture --test-threads=1
+  ```
+  (`RVRP_BENCH_TRIALS=<n>` and `RVRP_BENCH_CASE=<substring>` narrow a run.)
+- **Commit:** `794bc906d1e0814937b86afd2416412acb38d48f` (branch `data-rvrp`: PR #248 at `fbdce1a` merged with PR #231 at `b42017a`).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0`, `--release` test profile.
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D 16C/32T, 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. `fdatasync` goes to the WSL2 VHDX, not real NVMe. Shared host: seven other agents were building and benchmarking; 1-minute load average 15–25 at the start and end of the recorded runs (32 logical CPUs).
+- **What runs:** both servers in-process over identical fresh `DataService`s (in-memory, or `LocalWalDataLog` `WalFdatasyncGroupCommit` for the durable cases) on `127.0.0.1:0`. Both clients have the same shape (blocking socket, `BufWriter` pipelining, one reused receive buffer), so the difference is server runtime + framing. Each trial runs every variant back to back and rotates their order; 6 trials per run, two runs.
+  - `RVDT`: the current `DataServer` (thread per connection, complete-frame-gated pipelined flush, in-connection durable bursts).
+  - `RVRP`: `RvrpServer` + `DataRpcHandler`. Hot calls run inline in `handle_unary_async`; calls that may block (durable, long-poll, lock, future, catalog) are parked and run in order on one worker thread per connection, which coalesces consecutive durable writes into one group-commit wait (`dispatch_durable_burst`) and finishes the responders.
+  - `RVRP-inline` (durable cases only): same, but burst-eligible durable writes run inline on the event loop, blocking it for their own group-commit wait (no parking, no hop, no burst).
+
+### Summary (two runs × 6 trials; ratio = variant / `RVDT` within the same trial)
+
+| Workload | `RVDT` | `RVRP` | `RVRP` / `RVDT` per trial | `RVRP-inline` / `RVDT` |
+|---|---:|---:|---|---|
+| `DictGet` 64 B, 16c, B=64, mem (keys/s) | 8.46–23.05 M | 7.74–20.78 M | 0.78–1.83 (med 0.93); 0.52–1.29 (med 0.92) | — |
+| `DictGet` 64 B, 1c, P=1, mem (ops/s) | 10,960–40,881 | 10,103–42,883 | 0.87–1.05 (med 0.98); 0.91–0.97 (med 0.92) | — |
+| `RingAppend` 64 B, 1c, B=1024, pipe=8, mem (msgs/s) | 14.94–19.73 M | 13.99–19.18 M | 0.90–1.01 (med 1.00); 0.88–1.00 (med 0.95) | — |
+| `CounterAdd` 16c, P=16, WAL `fdatasync` (ops/s) | 77,698–143,090 | 47,643–129,827 | **0.53–0.91 (med 0.88)**; 0.77–1.30 (med 0.85) | 0.05–0.09; 0.04–0.08 |
+| `CounterAdd` 16c, P=1, WAL `fdatasync` (ops/s) | 3,046–8,862 | 3,593–8,350 | 0.60–1.22 (med 1.09); 0.83–0.99 (med 0.94) | 1.00–1.56 (med 1.09); 0.73–1.02 (med 0.97) |
+| `RingFetch` long-poll wake, 1c (wakes/s) | 5,033–7,555 | 4,768–5,923 | **0.71–0.93 (med 0.85); 0.84–0.96 (med 0.87)** | — |
+
+Reading it:
+
+- **Level:** `RingAppend pipe=8` (median 1.00 / 0.95), `DictGet` 16c B=64 (0.93 / 0.92, spread 0.52–1.83, far wider than the gap), `CounterAdd` P=1 durable (1.09 / 0.94). Nothing decided there.
+- **Long-poll wake loses in every one of the 12 trials** (ratio 0.71–0.96), p50 wake latency `RVDT` 80.5–181.6 µs vs `RVRP` 157.9–200.6 µs. The waiting worker thread finishes the parked responder, which wakes the event loop to write the reply: one cross-thread hop that the `RVDT` connection thread, which writes its own reply, does not pay.
+- **`CounterAdd` 16c P=16 durable loses in all 6 trials of run 1 (0.53–0.91) and in 5 of 6 of run 2** (median 0.88 / 0.85). The absolute ranges overlap because the host swings 2×, but the same-trial pairs point one way. Earlier runs of the same bench during this work, at heavier load (commits `145fad7` and `3891741`, 54 paired trials of this case), printed medians 0.73–1.00, never above 1. Cause: the parked path costs two thread hops per wave (event loop → worker, worker → event loop).
+- **Parking is not optional with today's hooks:** `RVRP-inline` keeps P=1 durable level with `RVDT` (median 1.09 / 0.97), so the event loop itself costs nothing there, but it loses the burst and falls to 0.04–0.09× at P=16. The only way to get the burst is to see the whole read chunk before committing, and `rvisor-rpc` calls `flush_durable_batch` only when a durable call in the chunk returned `Ready`; a parked durable call never triggers it, and `flush_staged_unary_replies` returns before the hook when nothing is staged.
+- **What would settle it:** call the end-of-chunk hook (`flush_durable_batch`, or a new `end_of_read_chunk`) whenever the chunk contained a `FLAG_DURABLE` call, parked or not. The data handler can then collect parked durable writes for the chunk and commit them as one burst on the connection thread inside the hook, finishing the responders there: zero hops, the same shape as the `RVDT` server. Re-run this command once that lands; move if `CounterAdd` P=16 and the long-poll pairs come out level.
+- **Not explained:** one earlier run (commit `c6931dc`, before the harness was made panic-safe) hung in `CounterAdd` P=16 on the `RVRP` side: all 16 client threads had exited and the harness waited on its barrier, so some client failed but its message was lost. 42 soak trials of that case plus the 12 recorded here did not reproduce it. Treat it as an open question for the migration branch.
+- **Not verified here:** bare-metal NVMe `fdatasync`, an idle host, arm64, TLS, Unix sockets (TCP loopback only), more than 16 connections.
+
+### Raw output, run 1 (`794bc90`)
+
+```text
+
+```
+
+### Raw output, run 2 (`794bc90`, back to back)
+
+```text
+
+```
+
 ## Environment
 
 - **Commit:** `222bcdfa7e2574645fad32706144f04cc676b11d`
