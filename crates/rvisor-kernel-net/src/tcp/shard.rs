@@ -3873,6 +3873,14 @@ impl TcpShard {
         Some(TcpHotRow::decode(self.hot.row_bytes(h.index as usize)).tcp_state())
     }
 
+    /// Number of unread bytes currently buffered in this connection's receive queue (`FIONREAD`).
+    pub fn unread_bytes(&self, h: ConnHandle) -> Option<usize> {
+        if !self.is_handle_live(h) {
+            return None;
+        }
+        Some(self.rx_bufs[h.index as usize].len())
+    }
+
     pub fn tuple(&self, h: ConnHandle) -> Option<ConnTupleRow> {
         if !self.is_handle_live(h) {
             return None;

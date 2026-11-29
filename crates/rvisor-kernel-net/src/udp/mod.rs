@@ -669,6 +669,50 @@ impl UdpTable {
         Some(SocketAddr::new(row.local_addr(), row.local_port))
     }
 
+    /// Return the local bound address of `id` (`getsockname(2)`), mapping dual-stack
+    /// IPv4 addresses on `AF_INET6` sockets to RFC 4291 IPv4-mapped IPv6 addresses.
+    pub fn getsockname(&self, id: UdpSocketId) -> Result<SocketAddr, Errno> {
+        if !self.is_live(id) {
+            return Err(Errno::EBADF);
+        }
+        let row = UdpRow::decode(self.rows.row_bytes(id.index as usize));
+        let ip = row.local_addr();
+        let ip = if row.domain == AF_INET6 as u8 && ip.version == 4 {
+            IpAddrBytes::to_ipv6_mapped(Ipv4Addr::from(ip.v4_octets()))
+        } else {
+            ip
+        };
+        Ok(SocketAddr::new(ip, row.local_port))
+    }
+
+    /// Return the connected peer address of `id` (`getpeername(2)`).
+    pub fn getpeername(&self, id: UdpSocketId) -> Result<SocketAddr, Errno> {
+        if !self.is_live(id) {
+            return Err(Errno::EBADF);
+        }
+        let row = UdpRow::decode(self.rows.row_bytes(id.index as usize));
+        if (row.flags & UDP_FLAG_CONNECTED) == 0 {
+            return Err(net_errno::ENOTCONN);
+        }
+        let ip = row.remote_addr();
+        let ip = if row.domain == AF_INET6 as u8 && ip.version == 4 {
+            IpAddrBytes::to_ipv6_mapped(Ipv4Addr::from(ip.v4_octets()))
+        } else {
+            ip
+        };
+        Ok(SocketAddr::new(ip, row.remote_port))
+    }
+
+    /// Return the size in bytes of the next pending datagram (`FIONREAD`/`SIOCINQ`).
+    pub fn unread_bytes(&self, id: UdpSocketId) -> Result<usize, Errno> {
+        if !self.is_live(id) {
+            return Err(Errno::EBADF);
+        }
+        Ok(self.rx_queues[id.index as usize]
+            .front()
+            .map_or(0, |d| d.payload.len()))
+    }
+
     pub fn pmtu(&self, id: UdpSocketId) -> Option<u16> {
         if !self.is_live(id) {
             return None;

@@ -13,6 +13,7 @@ pub mod presence;
 pub mod profile;
 pub mod proto;
 pub mod relay;
+pub mod store_adapter;
 pub mod upload;
 pub mod workingset;
 
@@ -44,6 +45,9 @@ pub use proto::{
     encode_response, is_supported_proto_version, negotiate_version, negotiate_version_range,
 };
 pub use relay::{SocketVolumeRelayBackend, VolumeRelay, VolumeRelayBackend, VolumeRelayEndpoint};
+pub use store_adapter::{
+    DEFAULT_MAX_CACHED_FDS, PagerCacheBlobStore, PagerClientBlobStore, PagerStoreStats,
+};
 pub use upload::{
     ClockFn, DEFAULT_FRESHNESS_WINDOW_F_MS, DEFAULT_MAX_EXISTENCE_ENTRIES, ExistenceCache,
     PagerUploader, UploadConfig, UploadStats, is_within_freshness_window, system_now_unix_ms,

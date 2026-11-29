@@ -7,8 +7,11 @@
 //! 4. [`SeccompTrapPlatform`] default spin-then-futex (`spin_ns = 50_000`).
 //! 5. [`KvmPlatform`] (`LSTAR` + `KVM_SYNC_X86_REGS`), skipped cleanly if `/dev/kvm` is absent.
 //!
-//! Also measures `Platform::map`, `Platform::protect`, and `Platform::unmap` (4 KiB)
-//! across every available backend.
+//! Also measures the full 4 KiB page-fault round trip
+//! (`#PF -> Platform::map 4 KiB -> Platform::run resume -> next #PF`) and
+//! `Platform::map`, `Platform::protect`, and `Platform::unmap` (4 KiB)
+//! across every available backend, plus `KvmPlatform` bulk MM (256 MiB and 4 GiB)
+//! comparing 4 KiB leaf PTEs against 2 MiB leaf PDEs (`PDE_PS`).
 //!
 //! Run in an optimized build with:
 //! `cargo bench -p rvisor-kernel-platform --bench trap_cost`
@@ -32,8 +35,8 @@ mod x86_64_bench {
     use rvisor_kernel_arch::Arch;
     use rvisor_kernel_arch::x86_64::{CpuFeatures, X86_64};
     use rvisor_kernel_core::{
-        Exit, ExtentRun, GuestRange, Host, MapSource, Platform, PlatformError, Prot, VcpuConfig,
-        VcpuId,
+        Access, Exit, ExtentRun, GuestRange, Host, MapSource, Platform, PlatformError, Prot,
+        VcpuConfig, VcpuId,
     };
     use rvisor_kernel_platform::{
         KvmPlatform, LinuxHost, PtracePlatform, SeccompTrapConfig, SeccompTrapPlatform,
@@ -41,13 +44,22 @@ mod x86_64_bench {
 
     const PAGE: usize = 4096;
     const PAGE_U64: u64 = 4096;
+    const HUGE_2M: usize = 2 * 1024 * 1024;
+    const HUGE_2M_U64: u64 = HUGE_2M as u64;
     const SYS_GETPID: u64 = 39;
+    const SYS_EXIT: u64 = 60;
 
     const NATIVE_ITERS: usize = 100_000;
     const TRAP_WARMUP: usize = 500;
     const TRAP_ITERS: usize = 10_000;
+    const FAULT_PAGES: usize = 513;
+    const FAULT_MEASURED_PER_ROUND: usize = FAULT_PAGES - 1;
+    const FAULT_WARMUP_ROUNDS: usize = 1;
+    const FAULT_ROUNDS: usize = 5;
     const MM_WARMUP: usize = 50;
     const MM_ITERS: usize = 500;
+    const BULK_WARMUP: usize = 3;
+    const BULK_ITERS: usize = 15;
 
     /// Guest x86-64 machine code loop:
     /// ```asm
@@ -57,6 +69,26 @@ mod x86_64_bench {
     ///     jmp .loop       ; eb f7           (rel8 = -9)
     /// ```
     const GUEST_GETPID_LOOP: [u8; 9] = [0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xeb, 0xf7];
+
+    /// Guest x86-64 demand-fault loop:
+    /// Inputs: `rdi = base_va` (page-aligned unmapped window), `rcx = page_count`.
+    /// ```asm
+    /// .loop:
+    ///     mov byte ptr [rdi], 1       ; c6 07 01                (3B) -> #PF(WRITE)
+    ///     add rdi, 4096               ; 48 81 c7 00 10 00 00    (7B)
+    ///     dec rcx                     ; 48 ff c9                (3B)
+    ///     jnz .loop                   ; 75 f1                   (2B, rel8 = -15)
+    ///     mov eax, 60                 ; b8 3c 00 00 00          (5B, SYS_exit)
+    ///     syscall                     ; 0f 05                   (2B)
+    /// ```
+    const GUEST_PAGE_FAULT_LOOP: [u8; 22] = [
+        0xc6, 0x07, 0x01, // mov byte ptr [rdi], 1
+        0x48, 0x81, 0xc7, 0x00, 0x10, 0x00, 0x00, // add rdi, 4096
+        0x48, 0xff, 0xc9, // dec rcx
+        0x75, 0xf1, // jnz -15
+        0xb8, 0x3c, 0x00, 0x00, 0x00, // mov eax, 60 (SYS_exit)
+        0x0f, 0x05, // syscall
+    ];
 
     #[inline(always)]
     fn native_sys_getpid() -> i64 {
@@ -171,6 +203,143 @@ mod x86_64_bench {
         platform
             .destroy_address_space(space)
             .expect("destroy_address_space");
+        host.release_region(code_reg.id).expect("release code");
+
+        summarize(&mut samples)
+    }
+
+    /// Measure the full guest page-fault round trip:
+    ///   guest store -> `#PF(WRITE)` exit -> warden `Platform::map(4 KiB)` -> `Platform::run` resume
+    ///   -> store completes -> advance to next page -> next `#PF(WRITE)`.
+    ///
+    /// Backing pages are pre-zeroed/resident so this isolates pure `Platform` fault delivery +
+    /// 4 KiB mapping + resume overhead (complemented by `runsc_scoreboard`, which measures
+    /// full anonymous `mmap` + zero-fill demand paging end-to-end against native Linux & `runsc`).
+    fn bench_platform_page_faults(
+        name: &str,
+        host: &LinuxHost,
+        platform: &dyn Platform,
+        vcpu_id: u32,
+    ) -> Stats {
+        let code_reg = host.alloc_backing(PAGE).expect("alloc fault code backing");
+        let data_len = FAULT_PAGES * PAGE;
+        let data_reg = host
+            .alloc_backing(data_len)
+            .expect("alloc fault data backing");
+
+        // SAFETY: `code_reg.base` and `data_reg.base` point to freshly allocated writable regions.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                GUEST_PAGE_FAULT_LOOP.as_ptr(),
+                code_reg.base as *mut u8,
+                GUEST_PAGE_FAULT_LOOP.len(),
+            );
+            // Pre-fault the host memfd backing pages so measurements isolate Platform fault+map+resume.
+            for p in 0..FAULT_PAGES {
+                core::ptr::write_volatile((data_reg.base + p * PAGE) as *mut u8, 0);
+            }
+        }
+
+        let space = platform.new_address_space().expect("new_address_space");
+        let code_va = 0x0000_0000_0040_0000u64;
+        let fault_base_va = 0x0000_0000_0080_0000u64;
+        let fault_len_u64 = data_len as u64;
+
+        platform
+            .map(
+                space,
+                GuestRange::new(code_va, PAGE_U64),
+                MapSource::Extents(ExtentRun {
+                    region: code_reg.id,
+                    offset: 0,
+                    len: PAGE_U64,
+                }),
+                Prot::READ.union(Prot::EXEC),
+            )
+            .expect("map fault loop code");
+
+        let vcpu = platform
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(vcpu_id),
+                cpu_features: CpuFeatures::default(),
+            })
+            .expect("new_vcpu");
+
+        let expected_access = if platform.caps().precise_fault_access {
+            Access::WRITE
+        } else {
+            Access::UNKNOWN
+        };
+
+        let mut samples = Vec::with_capacity(FAULT_ROUNDS * FAULT_MEASURED_PER_ROUND);
+
+        for round in 0..(FAULT_WARMUP_ROUNDS + FAULT_ROUNDS) {
+            let measure = round >= FAULT_WARMUP_ROUNDS;
+            let mut regs = X86_64::init_user_regs(code_va, 0x0000_0000_0050_0000);
+            regs.rdi = fault_base_va;
+            regs.rcx = FAULT_PAGES as u64;
+
+            // Enter guest and observe the first `#PF(WRITE)` at `fault_base_va`.
+            let mut exit = platform.run(vcpu, space, &mut regs).expect("initial fault");
+            for page_idx in 0..FAULT_PAGES {
+                let expected_va = fault_base_va + (page_idx as u64) * PAGE_U64;
+                assert_eq!(
+                    exit,
+                    Exit::Fault {
+                        addr: expected_va,
+                        access: expected_access,
+                    },
+                    "{name}: expected #PF({expected_access:?}) at {expected_va:#x}"
+                );
+                let t0 = Instant::now();
+                platform
+                    .map(
+                        space,
+                        GuestRange::new(expected_va, PAGE_U64),
+                        MapSource::Extents(ExtentRun {
+                            region: data_reg.id,
+                            offset: (page_idx as u64) * PAGE_U64,
+                            len: PAGE_U64,
+                        }),
+                        Prot::READ.union(Prot::WRITE),
+                    )
+                    .expect("demand-map faulting page");
+                exit = platform
+                    .run(vcpu, space, &mut regs)
+                    .expect("resume after map");
+                let dt = t0.elapsed().as_nanos() as u64;
+                // Record only pure `#PF -> map -> resume -> next #PF` samples (exclude the
+                // final page whose resume exits via `SYS_exit` rather than a subsequent `#PF`).
+                if measure && page_idx + 1 < FAULT_PAGES {
+                    samples.push(dt);
+                }
+            }
+            assert_eq!(exit, Exit::Syscall, "{name}: expected final SYS_exit");
+            assert_eq!(regs.orig_rax, SYS_EXIT, "{name}: expected SYS_exit");
+
+            // Verify every single page received the guest store, then reset + unmap for next round.
+            // SAFETY: `data_reg.base` owns `FAULT_PAGES * PAGE` readable/writable bytes.
+            unsafe {
+                for p in 0..FAULT_PAGES {
+                    let ptr = (data_reg.base + p * PAGE) as *mut u8;
+                    assert_eq!(
+                        core::ptr::read_volatile(ptr),
+                        1,
+                        "{name}: guest store missing on page {p}"
+                    );
+                    core::ptr::write_volatile(ptr, 0);
+                }
+            }
+            platform
+                .unmap(space, GuestRange::new(fault_base_va, fault_len_u64))
+                .expect("unmap fault window between rounds");
+        }
+
+        platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        platform
+            .destroy_address_space(space)
+            .expect("destroy_address_space");
+        host.release_region(data_reg.id).expect("release data");
         host.release_region(code_reg.id).expect("release code");
 
         summarize(&mut samples)
@@ -291,6 +460,40 @@ mod x86_64_bench {
         }
 
         println!();
+        println!(
+            "=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup={FAULT_WARMUP_ROUNDS}x{FAULT_MEASURED_PER_ROUND}, n={} faults) ===",
+            FAULT_ROUNDS * FAULT_MEASURED_PER_ROUND
+        );
+        let ptrace_pf = bench_platform_page_faults("ptrace-pf", &host, &ptrace, 11);
+        print_trap_row("PtracePlatform (fault+map+resume)", &ptrace_pf);
+
+        let st_futex_pf = bench_platform_page_faults("systrap-futex-pf", &host, &systrap_futex, 12);
+        print_trap_row("SeccompTrapPlatform (spin_ns=0)", &st_futex_pf);
+
+        let st_spin_pf = bench_platform_page_faults("systrap-spin-pf", &host, &systrap_spin, 13);
+        print_trap_row("SeccompTrapPlatform (spin_ns=50us)", &st_spin_pf);
+
+        if let Some(ref kvm) = kvm_opt {
+            let kvm_pf = bench_platform_page_faults("kvm-pf", &host, kvm, 14);
+            let nested = std::fs::read_to_string("/proc/cpuinfo")
+                .map(|s| {
+                    s.lines().any(|l| {
+                        l.starts_with("flags")
+                            && l.split_whitespace().any(|tok| tok == "hypervisor")
+                    })
+                })
+                .unwrap_or(false);
+            let kvm_label = if nested {
+                "KvmPlatform (nested virt)"
+            } else {
+                "KvmPlatform (bare-metal)"
+            };
+            print_trap_row(kvm_label, &kvm_pf);
+        } else {
+            println!("{:<36} | skipped (/dev/kvm unavailable)", "KvmPlatform");
+        }
+
+        println!();
         println!("=== x86-64 Platform MM Operations (4 KiB, warmup={MM_WARMUP}, n={MM_ITERS}) ===");
         let (pm, pp, pu) = bench_platform_mm(&host, &ptrace);
         print_mm_row("PtracePlatform", &pm, &pp, &pu);
@@ -304,8 +507,111 @@ mod x86_64_bench {
         if let Some(ref kvm) = kvm_opt {
             let (km, kp, ku) = bench_platform_mm(&host, kvm);
             print_mm_row("KvmPlatform", &km, &kp, &ku);
+
+            println!();
+            println!(
+                "=== x86-64 KvmPlatform Bulk MM: 4 KiB PTE vs 2 MiB Huge PDE (warmup={BULK_WARMUP}, n={BULK_ITERS}) ==="
+            );
+            for (label, size_bytes) in [
+                ("256 MiB", 256usize * 1024 * 1024),
+                ("4 GiB", 4usize * 1024 * 1024 * 1024),
+            ] {
+                bench_kvm_bulk_mm(&host, kvm, label, size_bytes);
+            }
         } else {
             println!("{:<36} | skipped (/dev/kvm unavailable)", "KvmPlatform");
         }
+    }
+
+    fn bench_kvm_bulk_mm(host: &LinuxHost, kvm: &KvmPlatform, label: &str, size_bytes: usize) {
+        let len_u64 = size_bytes as u64;
+        // Single sparse `memfd` backing (zero pages touched -> negligible host RSS).
+        let backing = match host.alloc_backing(size_bytes) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("{label:<22} | skipped (alloc_backing failed: {e:?})");
+                return;
+            }
+        };
+        let src = MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: len_u64,
+        });
+
+        // Unaligned (+4 KiB) VA forces the 4 KiB PTE path; 2 MiB-aligned VA uses 2 MiB leaf PDEs.
+        let va_4k = 0x0000_0001_0000_1000u64;
+        let va_2m = 0x0000_0002_0000_0000u64;
+
+        for (mode, va, expected_huge) in [("4 KiB PTEs", va_4k, false), ("2 MiB PDEs", va_2m, true)]
+        {
+            // Dedicated address space per mode so `pt_pages` reflects exact isolated PT usage.
+            let space = kvm.new_address_space().expect("new_address_space");
+            let range = GuestRange::new(va, len_u64);
+            let mut pt_pages_after_map = 0usize;
+            let mut huge_pdes_after_map = 0usize;
+            let mut small_ptes_after_map = 0usize;
+
+            for _ in 0..BULK_WARMUP {
+                kvm.map(space, range, src, Prot::READ.union(Prot::WRITE))
+                    .expect("warmup bulk map");
+                kvm.protect(space, range, Prot::READ)
+                    .expect("warmup bulk protect");
+                kvm.unmap(space, range).expect("warmup bulk unmap");
+            }
+
+            let mut map_samples = Vec::with_capacity(BULK_ITERS);
+            let mut prot_samples = Vec::with_capacity(BULK_ITERS);
+            let mut unmap_samples = Vec::with_capacity(BULK_ITERS);
+
+            for iter in 0..BULK_ITERS {
+                let t0 = Instant::now();
+                kvm.map(space, range, src, Prot::READ.union(Prot::WRITE))
+                    .expect("bulk map");
+                map_samples.push(t0.elapsed().as_nanos() as u64);
+
+                if iter == 0 {
+                    let st = kvm.page_table_stats(space).expect("page_table_stats");
+                    pt_pages_after_map = st.pt_pages;
+                    huge_pdes_after_map = st.huge_pdes;
+                    small_ptes_after_map = st.small_ptes;
+                    if expected_huge {
+                        assert_eq!(st.huge_pdes, (len_u64 / HUGE_2M_U64) as usize);
+                        assert_eq!(st.small_ptes, 0);
+                    } else {
+                        assert_eq!(st.huge_pdes, 0);
+                        assert_eq!(st.small_ptes, (len_u64 / PAGE_U64) as usize);
+                    }
+                }
+
+                let t1 = Instant::now();
+                kvm.protect(space, range, Prot::READ).expect("bulk protect");
+                prot_samples.push(t1.elapsed().as_nanos() as u64);
+
+                let t2 = Instant::now();
+                kvm.unmap(space, range).expect("bulk unmap");
+                unmap_samples.push(t2.elapsed().as_nanos() as u64);
+            }
+
+            let sm = summarize(&mut map_samples);
+            let sp = summarize(&mut prot_samples);
+            let su = summarize(&mut unmap_samples);
+            println!(
+                "{:<22} | map p50={:8.2} us | wp-protect p50={:8.2} us | unmap p50={:8.2} us | pt_pages={:<5} ({} KiB, huge={}, small={})",
+                format!("{label} ({mode})"),
+                sm.p50_ns / 1_000.0,
+                sp.p50_ns / 1_000.0,
+                su.p50_ns / 1_000.0,
+                pt_pages_after_map,
+                pt_pages_after_map * 4,
+                huge_pdes_after_map,
+                small_ptes_after_map,
+            );
+            kvm.destroy_address_space(space)
+                .expect("destroy_address_space");
+        }
+
+        host.release_region(backing.id)
+            .expect("release sparse backing");
     }
 }

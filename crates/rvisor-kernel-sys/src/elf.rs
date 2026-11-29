@@ -1,10 +1,11 @@
-//! Static arm64 ELF64 executable loader and initial guest stack builder.
+//! Multi-architecture static ELF64 executable loader (`arm64` and `x86_64`)
+//! and initial guest stack builder.
 //!
 //! Uses `rvisor-kernel-arch` (`parse_elf64`, `build_initial_stack`) and
 //! `rvisor-kernel-mm` (`map_initial_segment`, `init_brk`, `map_stack`,
 //! `copy_out`) to map `ET_EXEC` and static `ET_DYN` (PIE) binaries into a
 //! guest address space while verifying the fixed Rule H2 signal-return
-//! trampoline page.
+//! trampoline page for the target architecture.
 
 use core::fmt;
 
@@ -12,16 +13,20 @@ use rvisor_kernel_abi::elf::{
     AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_GID, AT_HWCAP, AT_PAGESZ, AT_PHDR, AT_PHENT,
     AT_PHNUM, AT_SECURE, AT_UID, PF_R, PF_W, PF_X, PT_INTERP,
 };
-use rvisor_kernel_arch::Arch;
-use rvisor_kernel_arch::arm64::{Arm64, Regs};
+use rvisor_kernel_arch::arm64::{Arm64, FpState as Arm64FpState, Regs as Arm64Regs};
 use rvisor_kernel_arch::stack::{
     AT_RANDOM_SIZE, AuxvEntry, ElfError, InitialStackImage, InitialStackSpec, StackError,
     build_initial_stack, parse_elf64,
 };
-use rvisor_kernel_core::kind::AddressSpace;
+use rvisor_kernel_arch::x86_64::{FpState as X86_64FpState, Regs as X86_64Regs, X86_64};
+use rvisor_kernel_arch::{Arch, ArchKind};
+use rvisor_kernel_core::kind::{AddressSpace, Task};
 use rvisor_kernel_core::{GuestRange, Platform, Prot};
 use rvisor_kernel_mm::{MappingKind, MmError, MmManager, align_down, align_up};
-use rvisor_kernel_table::{Handle, RegisteredThread};
+use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
+use rvisor_kernel_task::TaskTables;
+
+use crate::arch_regs::{store_x86_64_regs, x86_64_to_task_general_regs};
 
 /// Default initial guest main-thread stack size (2 MiB).
 pub const DEFAULT_STACK_SIZE: u64 = 2 * 1024 * 1024;
@@ -34,6 +39,11 @@ const DEFAULT_ARGV: &[&[u8]] = &[b"/bin/guest"];
 pub enum ElfLoadError {
     /// ELF64 header or program header table validation failed.
     Elf(ElfError),
+    /// Requested architecture does not match the platform/address-space architecture.
+    ArchMismatch {
+        expected: ArchKind,
+        actual: ArchKind,
+    },
     /// Executable requires a dynamic linker (`PT_INTERP`), unsupported in G1.
     DynamicLinkerUnsupported,
     /// Executable contains no non-empty `PT_LOAD` segments.
@@ -56,6 +66,12 @@ impl fmt::Display for ElfLoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Elf(e) => write!(f, "invalid ELF64 image: {e}"),
+            Self::ArchMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "ELF load architecture mismatch: expected {expected:?}, platform is {actual:?}"
+                )
+            }
             Self::DynamicLinkerUnsupported => {
                 write!(f, "dynamically linked ELF (PT_INTERP) is unsupported in G1")
             }
@@ -102,7 +118,7 @@ impl From<MmError> for ElfLoadError {
     }
 }
 
-/// Configuration for loading a static arm64 ELF64 binary into a guest address space.
+/// Configuration for loading a static ELF64 binary into a guest address space.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ElfLoadSpec<'a> {
     /// Guest `argv` strings (`argv[0..argc]`).
@@ -166,12 +182,14 @@ impl<'a> ElfLoadSpec<'a> {
     }
 }
 
-/// Output of loading a static arm64 ELF64 binary into a guest address space.
+/// Output of loading a static ELF64 binary into a guest address space.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoadedElf {
+    /// Target guest architecture of the loaded ELF64 image.
+    pub arch: ArchKind,
     /// Runtime entry point virtual address (`e_entry + load_bias`).
     pub entry_point: u64,
-    /// Initial 16-byte-aligned guest stack pointer (`sp`).
+    /// Initial 16-byte-aligned guest stack pointer (`sp` / `rsp`).
     pub initial_sp: u64,
     /// Mapped guest stack virtual address range.
     pub stack_range: GuestRange,
@@ -183,14 +201,37 @@ pub struct LoadedElf {
     pub phdr_vaddr: Option<u64>,
     /// Constructed initial guest stack image (copied into guest memory at `initial_sp`).
     pub stack_image: InitialStackImage,
-    /// Initial guest CPU registers ready for [`Platform::run`].
-    pub initial_regs: Regs,
+    /// Initial guest CPU registers ready for `TaskTables::store_general_regs`
+    /// (`arm64::Regs` directly on arm64, or encoded x86-64 `TaskGeneralRegs` on x86-64).
+    pub initial_regs: Arm64Regs,
+    /// Native x86-64 initial user registers when `arch == ArchKind::X86_64`.
+    pub initial_x86_64_regs: Option<X86_64Regs>,
 }
 
-/// Load a static arm64 ELF64 executable (`ET_EXEC` or static `ET_DYN` PIE) into
-/// `as_handle`, map all `PT_LOAD` segments with zero-filled BSS, initialize `brk`,
-/// map and populate the 16-byte-aligned initial stack (`argc`, `argv`, `envp`, `auxv`),
-/// and verify the fixed Rule H2 signal-return trampoline page.
+impl LoadedElf {
+    /// Install the loaded image's initial general registers and architectural
+    /// default FP/SIMD state into `owner`.
+    pub fn install_into_task(&self, tasks: &TaskTables, owner: &mut PrivateOwner<Task>) {
+        match self.arch {
+            ArchKind::Arm64 => {
+                tasks.store_regs(owner, self.initial_regs, Arm64FpState::default());
+            }
+            ArchKind::X86_64 => {
+                let x86_regs = self
+                    .initial_x86_64_regs
+                    .unwrap_or_else(|| X86_64::init_user_regs(self.entry_point, self.initial_sp));
+                store_x86_64_regs(tasks, owner, x86_regs, X86_64FpState::default_user());
+            }
+        }
+    }
+}
+
+/// Load a static ELF64 executable (`ET_EXEC` or static `ET_DYN` PIE) for the
+/// platform's target architecture (`ArchKind::Arm64` or `ArchKind::X86_64`),
+/// mapping all `PT_LOAD` segments with zero-filled BSS, initializing `brk`,
+/// mapping and populating the 16-byte-aligned initial stack (`argc`, `argv`,
+/// `envp`, `auxv` with `AT_PLATFORM`), and verifying the fixed Rule H2
+/// signal-return trampoline page.
 ///
 /// # Error Cleanup
 /// Callers should pass a freshly created `AddressSpace` and destroy it via
@@ -204,17 +245,51 @@ pub fn load_static_elf64<P: Platform>(
     image: &[u8],
     spec: &ElfLoadSpec<'_>,
 ) -> Result<LoadedElf, ElfLoadError> {
+    match mm.platform().caps().arch {
+        ArchKind::Arm64 => {
+            load_static_elf64_for_arch::<Arm64, P>(mm, thread, as_handle, image, spec)
+        }
+        ArchKind::X86_64 => {
+            load_static_elf64_for_arch::<X86_64, P>(mm, thread, as_handle, image, spec)
+        }
+    }
+}
+
+/// Load a static ELF64 executable explicitly validated against target ISA `A`
+/// (`Arm64` or `X86_64`) and its Rule H2 [`AddressSpaceLayout`](rvisor_kernel_arch::AddressSpaceLayout).
+pub fn load_static_elf64_for_arch<A: Arch, P: Platform>(
+    mm: &MmManager<P>,
+    thread: &RegisteredThread,
+    as_handle: Handle<AddressSpace>,
+    image: &[u8],
+    spec: &ElfLoadSpec<'_>,
+) -> Result<LoadedElf, ElfLoadError> {
+    let platform_arch = mm.platform().caps().arch;
+    if platform_arch != A::KIND {
+        return Err(ElfLoadError::ArchMismatch {
+            expected: A::KIND,
+            actual: platform_arch,
+        });
+    }
+
     let layout = mm.layout();
     let page_size = layout.page_size;
 
-    // 1. Parse and validate ELF64 header and program headers for Arm64.
-    let parsed = parse_elf64::<Arm64>(image)?;
+    // 1. Parse and validate ELF64 header and program headers for `A`.
+    let parsed = parse_elf64::<A>(image)?;
 
     if parsed.phdrs.iter().any(|p| p.p_type == PT_INTERP) {
         return Err(ElfLoadError::DynamicLinkerUnsupported);
     }
 
-    // 2. Verify the fixed Rule H2 signal-return trampoline page is already mapped RX.
+    // 2. Verify the fixed Rule H2 signal-return trampoline page matches `A::LAYOUT`
+    //    and is already mapped RX.
+    if layout.sigreturn_trampoline_page != A::LAYOUT.sigreturn_trampoline_page
+        || layout.sigreturn_trampoline_addr != A::LAYOUT.sigreturn_trampoline_addr
+        || layout.guest_max_addr != A::LAYOUT.guest_max_addr
+    {
+        return Err(ElfLoadError::MissingTrampoline);
+    }
     let tramp_vma = mm
         .lookup_vma(as_handle, layout.sigreturn_trampoline_page)?
         .ok_or(ElfLoadError::MissingTrampoline)?;
@@ -323,7 +398,7 @@ pub fn load_static_elf64<P: Platform>(
     auxv.push(AuxvEntry::new(AT_HWCAP, 0));
 
     let execfn = spec.execfn.or_else(|| spec.argv.first().copied());
-    let stack_image = build_initial_stack::<Arm64>(&InitialStackSpec {
+    let stack_image = build_initial_stack::<A>(&InitialStackSpec {
         stack_top: layout.default_stack_top,
         argv: spec.argv,
         envp: spec.envp,
@@ -339,9 +414,16 @@ pub fn load_static_elf64<P: Platform>(
     mm.copy_out(as_handle, stack_image.sp, &stack_image.bytes)?;
 
     let initial_sp = stack_image.sp;
-    let initial_regs = Arm64::init_user_regs(entry_point, initial_sp);
+    let (initial_regs, initial_x86_64_regs) = match A::KIND {
+        ArchKind::Arm64 => (Arm64::init_user_regs(entry_point, initial_sp), None),
+        ArchKind::X86_64 => {
+            let x86 = X86_64::init_user_regs(entry_point, initial_sp);
+            (x86_64_to_task_general_regs(x86).to_arch(), Some(x86))
+        }
+    };
 
     Ok(LoadedElf {
+        arch: A::KIND,
         entry_point,
         initial_sp,
         stack_range,
@@ -350,6 +432,7 @@ pub fn load_static_elf64<P: Platform>(
         phdr_vaddr,
         stack_image,
         initial_regs,
+        initial_x86_64_regs,
     })
 }
 

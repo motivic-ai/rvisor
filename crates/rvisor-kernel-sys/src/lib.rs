@@ -11,18 +11,31 @@
 
 use rvisor_kernel_abi::errno::Errno;
 
+pub mod arch_regs;
 pub mod ctx;
 pub mod elf;
 pub mod runloop;
 pub mod signal;
 
+pub use arch_regs::{
+    load_x86_64_fp_state, load_x86_64_general_regs, load_x86_64_regs, set_x86_64_fs_base,
+    set_x86_64_gs_base, store_x86_64_fp_state, store_x86_64_general_regs, store_x86_64_regs,
+    syscall_insn_len, task_fp_to_x86_64_fp, task_general_regs_to_x86_64, x86_64_fp_to_task_fp,
+    x86_64_fs_base, x86_64_gs_base, x86_64_to_task_general_regs,
+};
 pub use ctx::{GuestMm, SyscallCtx};
-pub use elf::{DEFAULT_STACK_SIZE, ElfLoadError, ElfLoadSpec, LoadedElf, load_static_elf64};
+pub use elf::{
+    DEFAULT_STACK_SIZE, ElfLoadError, ElfLoadSpec, LoadedElf, load_static_elf64,
+    load_static_elf64_for_arch,
+};
 pub use runloop::{
     NoopHooks, RunLoopError, RunLoopHooks, RunLoopOutcome, RunLoopStats, TaskControl, TaskExit,
     run_task_loop, run_task_loop_with_hooks,
 };
-pub use signal::{SignalDeliveryResult, deliver_pending_signals, handle_rt_sigreturn};
+pub use signal::{
+    SignalDeliveryResult, arm_syscall_restart_for_arch, deliver_pending_signals,
+    handle_rt_sigreturn,
+};
 
 /// Upper bound (exclusive) for direct-indexed Linux syscall numbers.
 pub const MAX_SYSCALL_NR: usize = 512;
