@@ -3935,7 +3935,7 @@ impl SpinBackoff {
 
     /// Whether the stub should spin for the request that follows this one.
     fn peer_spins(&self, spin_ticks: u64) -> bool {
-        self.skip.load(Ordering::Relaxed) == 0
+        self.skip.load(Ordering::Relaxed) <= 1
             && read_cntvct().wrapping_sub(self.done_ticks.load(Ordering::Relaxed)) < spin_ticks
     }
 
