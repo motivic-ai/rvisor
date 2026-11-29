@@ -9,6 +9,12 @@
 //! Architecture-specific implementations live beside one another (`x86_64.rs`
 //! and `arm64.rs`) while sharing [`SeccompTrapConfig`].
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub mod arm64;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use arm64::SeccompTrapPlatform;
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod x86_64;
 
