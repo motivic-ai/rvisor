@@ -145,7 +145,7 @@ if [ "$HAVE_NV" = 1 ]; then
     TORCH=0
     if [ -z "${TORCH_PYTHON:-}" ]; then
         echo "TORCH_PYTHON not set: torch_work not recorded"
-    elif env "${NVENV[@]}" timeout 120 "$TORCH_PYTHON" -c \
+    elif env "${NVENV[@]}" timeout 120 "$TORCH_PYTHON" -W ignore -c \
         'import torch, sys; print("torch", torch.__version__, "cuda runtime", torch.version.cuda); sys.exit(not torch.cuda.is_available())'; then
         TORCH=1
         # The runsc sandbox cannot read the checkout or the venv in place: copy the
