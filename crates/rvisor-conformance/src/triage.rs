@@ -104,27 +104,31 @@ struct Traced {
     name: String,
     used: BTreeSet<String>,
     timed_out: bool,
+    error: Option<String>,
 }
 
 fn trace_native(binary: &Path, name: &str, bins_dir: &Path, timeout: Duration) -> Traced {
-    let fail = || Traced {
+    trace_native_inner(binary, name, bins_dir, timeout).unwrap_or_else(|e| Traced {
         name: name.to_owned(),
         used: BTreeSet::new(),
         timed_out: false,
-    };
-    let Ok(tmp) = TempDir::new("rvisor-triage") else {
-        return fail();
-    };
+        error: Some(e),
+    })
+}
+
+fn trace_native_inner(
+    binary: &Path,
+    name: &str,
+    bins_dir: &Path,
+    timeout: Duration,
+) -> Result<Traced, String> {
+    let tmp = TempDir::new("rvisor-triage")?;
     let test_tmpdir = tmp.path().join("tmpdir");
     let summary = tmp.path().join("strace.txt");
-    if fs::create_dir_all(&test_tmpdir).is_err() {
-        return fail();
-    }
-    let Ok(devnull) = File::create(tmp.path().join("out.log")) else {
-        return fail();
-    };
-    let spawned = Command::new("strace")
-        .args(["-f", "-qq", "-c", "-o"])
+    fs::create_dir_all(&test_tmpdir).map_err(|e| format!("create TEST_TMPDIR: {e}"))?;
+    let out = File::create(tmp.path().join("out.log")).map_err(|e| format!("create log: {e}"))?;
+    let child = Command::new("strace")
+        .args(["-f", "-qq", "--kill-on-exit", "-c", "-o"])
         .arg(&summary)
         .arg(binary)
         .current_dir(&test_tmpdir)
@@ -133,22 +137,42 @@ fn trace_native(binary: &Path, name: &str, bins_dir: &Path, timeout: Duration) -
         .env("RVISOR_RUNFILES_DIR", bins_dir)
         .env("TEST_SRCDIR", bins_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(devnull))
+        .stdout(Stdio::from(out))
         .stderr(Stdio::null())
-        .spawn();
-    let Ok(child) = spawned else {
-        return fail();
-    };
+        .spawn()
+        .map_err(|e| format!("spawn strace: {e}"))?;
     let mut guard = ChildGuard::new(child);
-    let timed_out = guard
-        .wait_descendants_first(timeout, Duration::from_secs(5))
-        .unwrap_or(true);
+    let timed_out = guard.wait_descendants_first(timeout, Duration::from_secs(5))?;
     drop(guard);
-    Traced {
+    Ok(Traced {
         name: name.to_owned(),
         used: parse_strace_summary(&fs::read_to_string(&summary).unwrap_or_default()),
         timed_out,
+        error: None,
+    })
+}
+
+/// Fail fast when `strace` is missing or cannot trace on this host (ptrace denied).
+fn probe_strace() -> Result<(), String> {
+    let tmp = TempDir::new("rvisor-triage-probe")?;
+    let summary = tmp.path().join("probe.txt");
+    let out = Command::new("strace")
+        .args(["-f", "-qq", "--kill-on-exit", "-c", "-o"])
+        .arg(&summary)
+        .arg("true")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("`strace` is required for triage: {e}"))?;
+    if !out.status.success()
+        || parse_strace_summary(&fs::read_to_string(&summary).unwrap_or_default()).is_empty()
+    {
+        return Err(format!(
+            "`strace -f -c true` traced nothing ({}): is ptrace denied on this host? {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
+    Ok(())
 }
 
 fn load_rvisor_matrix(path: &Path) -> Result<PassMatrix, String> {
@@ -167,11 +191,7 @@ fn load_rvisor_matrix(path: &Path) -> Result<PassMatrix, String> {
 
 /// Run the census and return the report text.
 pub fn run_triage(cfg: &TriageConfig) -> Result<String, String> {
-    Command::new("strace")
-        .arg("-V")
-        .stdout(Stdio::null())
-        .status()
-        .map_err(|e| format!("`strace` is required for triage: {e}"))?;
+    probe_strace()?;
 
     let rvisor = cfg
         .rvisor_json
@@ -220,12 +240,12 @@ pub fn run_triage(cfg: &TriageConfig) -> Result<String, String> {
                 while let Some(b) = binaries.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let path = fs::canonicalize(&b.path).unwrap_or_else(|_| b.path.clone());
                     let t = trace_native(&path, &b.name, &bins_dir, cfg.timeout);
-                    traced.lock().unwrap().push(t);
+                    traced.lock().unwrap_or_else(|e| e.into_inner()).push(t);
                 }
             });
         }
     });
-    let mut traced = traced.into_inner().unwrap();
+    let mut traced = traced.into_inner().unwrap_or_else(|e| e.into_inner());
     traced.sort_by(|a, b| a.name.cmp(&b.name));
 
     let registered = registered_syscalls();
@@ -243,9 +263,19 @@ pub fn run_triage(cfg: &TriageConfig) -> Result<String, String> {
 
     let untraced: Vec<&str> = traced
         .iter()
-        .filter(|t| t.used.is_empty())
+        .filter(|t| t.used.is_empty() && t.error.is_none())
         .map(|t| t.name.as_str())
         .collect();
+    let errors: Vec<String> = traced
+        .iter()
+        .filter_map(|t| t.error.as_ref().map(|e| format!("{}: {e}", t.name)))
+        .collect();
+    if untraced.len() + errors.len() == traced.len() {
+        return Err(format!(
+            "no binary produced a trace; harness errors: [{}]",
+            errors.join("; ")
+        ));
+    }
     let timed_out = traced.iter().filter(|t| t.timed_out).count();
     let semantic = traced
         .iter()
@@ -255,7 +285,7 @@ pub fn run_triage(cfg: &TriageConfig) -> Result<String, String> {
 
     let mut out = format!(
         "Conformance triage ({} binaries{}; native `strace -f -c` census vs {} syscalls registered in rvisor-kernel-sys for {}):\n\
-         \x20 traced: {} ({} hit the {}s timeout, partial census; no trace from: [{}])\n\
+         \x20 traced: {} ({} hit the {}s timeout, partial census; no trace from: [{}]; harness errors: [{}])\n\
          \x20 failing although every syscall they use natively is registered: {semantic}\n",
         traced.len(),
         if failing.is_some() {
@@ -265,10 +295,11 @@ pub fn run_triage(cfg: &TriageConfig) -> Result<String, String> {
         },
         registered.len(),
         std::env::consts::ARCH,
-        traced.len() - untraced.len(),
+        traced.len() - untraced.len() - errors.len(),
         timed_out,
         cfg.timeout.as_secs(),
         untraced.join(", "),
+        errors.join("; "),
     );
     if let Some(f) = &failing {
         let mut sigs: BTreeMap<&str, usize> = BTreeMap::new();

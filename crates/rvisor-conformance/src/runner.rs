@@ -111,7 +111,7 @@ impl RunnerKind {
             Self::Native => Some("host".into()),
             Self::Rvisor { mode, platform, .. } => Some(format!(
                 "{}, warden-mode={mode}",
-                rvisor_platform_name(platform.as_deref())
+                resolve_rvisor_platform(platform.as_deref()).unwrap_or("unresolved")
             )),
             Self::Runsc { platform, .. } => {
                 Some(platform.clone().unwrap_or_else(|| "systrap".into()))
@@ -129,20 +129,25 @@ impl RunnerKind {
     }
 }
 
-/// Backend the warden resolves for `RVISOR_PLATFORM` (explicit value, else the
-/// inherited environment, else the host default), mirroring `rvisor-warden`.
-pub fn rvisor_platform_name(explicit: Option<&str>) -> String {
+/// Backend `rvisor-warden` resolves for `RVISOR_PLATFORM` (explicit value, else the
+/// inherited environment, else `auto`), matching its `resolve_auto_backend` per arch.
+pub fn resolve_rvisor_platform(explicit: Option<&str>) -> Result<&'static str, String> {
     let raw = explicit
         .map(str::to_owned)
         .or_else(|| std::env::var("RVISOR_PLATFORM").ok())
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    match raw.as_str() {
-        "" | "auto" if cfg!(target_arch = "x86_64") => "systrap".into(),
-        "" | "auto" => "ptrace".into(),
-        "seccomp-trap" => "systrap".into(),
-        _ => raw,
+    let arch = std::env::consts::ARCH;
+    match (arch, raw.as_str()) {
+        ("x86_64" | "aarch64", "" | "auto" | "systrap" | "seccomp-trap") => Ok("systrap"),
+        ("x86_64", "kvm") => Ok("kvm"),
+        ("x86_64" | "aarch64", "ptrace") => Ok("ptrace"),
+        ("x86_64" | "aarch64", other) => Err(format!(
+            "unsupported rvisor platform `{other}` on {arch} (expected auto, systrap, {}ptrace)",
+            if arch == "x86_64" { "kvm, " } else { "" }
+        )),
+        _ => Ok("ptrace"),
     }
 }
 
@@ -672,7 +677,12 @@ fn detect_binary_version(bin: &Path) -> Option<String> {
 pub fn validate_runner(runner: &RunnerKind) -> Result<(), String> {
     match runner {
         RunnerKind::Native => Ok(()),
-        RunnerKind::Rvisor { warden_bin, .. } => {
+        RunnerKind::Rvisor {
+            warden_bin,
+            platform,
+            ..
+        } => {
+            resolve_rvisor_platform(platform.as_deref())?;
             if !warden_bin.is_file() {
                 return Err(format!(
                     "rvisor runner: warden binary not found at {}",

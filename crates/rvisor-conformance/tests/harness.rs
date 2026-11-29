@@ -23,7 +23,7 @@ use rvisor_conformance::matrix::{
 };
 use rvisor_conformance::runner::{
     BinaryRunResult, BinaryStatus, RunConfig, RunnerKind, TempDir, WardenMode, discover_binaries,
-    run_suite, validate_runner,
+    resolve_rvisor_platform, run_suite, validate_runner,
 };
 
 /// Construct a minimal synthetic ELF64 binary in memory with given machine and
@@ -786,8 +786,8 @@ if [ "$1" != "--run" ]; then
   echo "expected --run as first arg, got: $1" >&2
   exit 2
 fi
-if [ "${RVISOR_PLATFORM:-}" != "kvm" ]; then
-  echo "expected RVISOR_PLATFORM=kvm, got: ${RVISOR_PLATFORM:-}" >&2
+if [ "${RVISOR_PLATFORM:-}" != "ptrace" ]; then
+  echo "expected RVISOR_PLATFORM=ptrace, got: ${RVISOR_PLATFORM:-}" >&2
   exit 4
 fi
 BIN="$2"
@@ -831,7 +831,7 @@ exit 139
         runner: RunnerKind::Rvisor {
             warden_bin: mock_warden.clone(),
             mode: WardenMode::Direct,
-            platform: Some("kvm".into()),
+            platform: Some("ptrace".into()),
         },
         jobs: 2,
         timeout: Duration::from_secs(5),
@@ -846,8 +846,42 @@ exit 139
 
     assert_eq!(
         cfg.runner.platform_label().as_deref(),
-        Some("kvm, warden-mode=direct")
+        Some("ptrace, warden-mode=direct")
     );
+    assert_eq!(
+        resolve_rvisor_platform(Some(" Seccomp-Trap ")),
+        Ok("systrap")
+    );
+    assert_eq!(resolve_rvisor_platform(Some("auto")), Ok("systrap"));
+    assert!(resolve_rvisor_platform(Some("bogus")).is_err());
+    assert_eq!(
+        resolve_rvisor_platform(Some("kvm")).is_ok(),
+        cfg!(target_arch = "x86_64")
+    );
+    let bogus = RunnerKind::Rvisor {
+        warden_bin: mock_warden.clone(),
+        mode: WardenMode::Direct,
+        platform: Some("bogus".into()),
+    };
+    assert!(validate_runner(&bogus).is_err());
+    let cli = |extra: &[&str]| {
+        let mut args: Vec<String> = ["run", "--bins-dir"].map(String::from).to_vec();
+        args.push(bins.display().to_string());
+        args.extend(extra.iter().map(|s| s.to_string()));
+        run_cli(&args)
+    };
+    let err = cli(&["--rvisor-platform", "ptrace"]).unwrap_err();
+    assert!(err.contains("only applies to the rvisor runner"), "{err}");
+    let err = cli(&[
+        "--runner",
+        "rvisor",
+        "--warden-bin",
+        "/x",
+        "--rvisor-platform",
+        "bogus",
+    ])
+    .unwrap_err();
+    assert!(err.contains("unsupported rvisor platform"), "{err}");
     let (results, _wall_ms) = run_suite(&cfg).expect("run direct warden suite");
     assert_eq!(results.len(), 2);
 

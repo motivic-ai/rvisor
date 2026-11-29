@@ -11,7 +11,9 @@ use crate::builder::{BuildConfig, BuildStatus, build_suite, format_duration_ms};
 use crate::catalog::{Catalog, Category, Preset, Tier};
 use crate::elf::{Arch, verify_static_elf};
 use crate::matrix::{ComparisonMatrix, HostMetadata, MatrixDiff, PassMatrix, RunnerColumn};
-use crate::runner::{RunConfig, RunnerKind, WardenMode, run_suite, validate_runner};
+use crate::runner::{
+    RunConfig, RunnerKind, WardenMode, resolve_rvisor_platform, run_suite, validate_runner,
+};
 use crate::triage::{TriageConfig, run_triage};
 
 /// Execute `rvisor-conformance` CLI arguments (excluding argv[0]).
@@ -405,6 +407,17 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
 
     let timeout = Duration::from_secs(timeout_secs.max(1));
+
+    if let Some(p) = &rvisor_platform {
+        let wants_rvisor = match &compare_runners {
+            Some(spec) => parse_runner_list(spec)?.iter().any(|r| r == "rvisor"),
+            None => runner_name == "rvisor",
+        };
+        if !wants_rvisor {
+            return Err("`--rvisor-platform` only applies to the rvisor runner".into());
+        }
+        resolve_rvisor_platform(Some(p))?;
+    }
 
     if let Some(spec) = compare_runners {
         let wanted = parse_runner_list(&spec)?;
