@@ -2419,11 +2419,8 @@ fn m1_inflight_streams_scoped_by_conn_id() {
     // cancel or clobber either one!
     let wait_registered = |n: usize| {
         let by = Instant::now() + Duration::from_secs(30);
-        while svc.inflight_streams_with_id(1) < n {
-            assert!(
-                Instant::now() < by,
-                "{n} streams with id 1 never registered"
-            );
+        while svc.inflight_streams_with_id(1) != n {
+            assert!(Instant::now() < by, "never exactly {n} streams with id 1");
             thread::sleep(Duration::from_millis(1));
         }
     };
@@ -2463,6 +2460,8 @@ fn m1_inflight_streams_scoped_by_conn_id() {
     req.write_u32(30_000);
     let req_bytes = req.into_vec();
 
+    // The finished fetches above may still be unregistering.
+    wait_registered(0);
     let svc_b = Arc::clone(&svc);
     let p_b = req_bytes.clone();
     let t_b = thread::spawn(move || {
@@ -2488,7 +2487,12 @@ fn m1_inflight_streams_scoped_by_conn_id() {
         t_a.join().unwrap().unwrap_err().status_code(),
         StatusCode::Cancelled
     );
-    // conn 200 MUST still be alive until woken by append!
+    // conn 200 MUST still be alive until woken by append! The cancel woke it too; give a wrongly
+    // cancelled fetch time to return before data could satisfy it.
+    let grace = Instant::now() + Duration::from_millis(100);
+    while !t_b.is_finished() && Instant::now() < grace {
+        thread::sleep(Duration::from_millis(1));
+    }
     setup.ring_append_batch(oid, &[b"for-200"], false).unwrap();
     let (res_b, waited_b) = t_b.join().unwrap();
     assert!(res_b.is_ok());
