@@ -11,15 +11,15 @@ use rvisor_kernel_core::kind::{FileDescription, FsContext, Mount};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, TableSet};
 
 use crate::abi::{
-    Dirent, MountFlags, OpenFlags, PollEvents, S_IFDIR, S_IFLNK, S_IFREG, SeekFrom, Stat, is_dir,
-    is_reg, is_symlink,
+    Dirent, MAXSYMLINKS, MountFlags, OpenFlags, PollEvents, S_IFDIR, S_IFLNK, S_IFREG, SeekFrom,
+    Stat, is_dir, is_reg, is_symlink,
 };
 use crate::attr::AttrFileStore;
 use crate::fd_table::FdTable;
 use crate::file::{FileDescSpec, FileDescriptionTable, PinnedFile};
 use crate::fs::{CreateInodeSpec, Filesystem, FsBudget, TableMemoryTracker};
 use crate::fs_context::FsContextTable;
-use crate::memfs::{DirectoryFileOps, MemFileStore};
+use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{FileKind, FileOpContext, FileOps, FileOpsRegistry, ReadinessListener};
 use crate::walk::{LookupFlags, WalkStats, lookup_parent, lookup_path};
@@ -55,6 +55,7 @@ impl Vfs {
             Arc::clone(&mem_store) as Arc<dyn FileOps>,
         );
         ops.register(FileKind::DIRECTORY, Arc::new(DirectoryFileOps));
+        ops.register(FileKind::SYMLINK, Arc::new(SymlinkFileOps));
         ops.register(FileKind::ATTR, Arc::clone(&attr_store) as Arc<dyn FileOps>);
 
         Ok(Arc::new(Self {
@@ -191,7 +192,7 @@ impl Vfs {
             let pin = thread.pin();
             self.mounts
                 .meta_lockfree(&pin, mount_h)
-                .is_some_and(|m| m.root_dentry == dentry_h && m.parent_mount.is_valid())
+                .is_some_and(|m| m.root_dentry == dentry_h)
         };
         self.unpin_path(thread, target);
         if !is_mount_root {
@@ -544,6 +545,9 @@ impl Vfs {
         };
 
         let res = (|| {
+            if rp.trailing_slash {
+                return Err(Errno::ENOTDIR);
+            }
             if target.mount != rp.parent.mount {
                 return Err(Errno::EXDEV);
             }
@@ -612,13 +616,15 @@ impl Vfs {
                 .mounts
                 .get_fs_for_thread(thread, old_rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
-            fs.rename(
+            fs.rename_with_slash(
                 thread,
                 old_rp.parent.dentry,
                 &old_rp.name,
                 new_rp.parent.dentry,
                 &new_rp.name,
                 flags,
+                old_rp.trailing_slash,
+                new_rp.trailing_slash,
             )
         })();
         self.unpin_path(thread, new_rp.parent);
@@ -695,22 +701,49 @@ impl Vfs {
         flags: OpenFlags,
         mode_perms: u32,
     ) -> Result<PinnedFile, Errno> {
-        let follow_flags = if flags.contains(OpenFlags::NOFOLLOW) {
+        let nofollow = flags.contains(OpenFlags::NOFOLLOW);
+        let follow_flags = if nofollow {
             LookupFlags::EMPTY
         } else {
             LookupFlags::FOLLOW_LAST_SYMLINK
         };
 
-        let target = if flags.contains(OpenFlags::CREAT) {
+        let target = if flags.contains(OpenFlags::CREAT) && !flags.contains(OpenFlags::PATH) {
             let excl = flags.contains(OpenFlags::EXCL);
-            if !excl {
-                match self.lookup_path(thread, fs_ctx, path, follow_flags) {
-                    Ok(existing) => existing,
-                    Err(Errno::ENOENT) => self.create_for_open(thread, fs_ctx, path, mode_perms)?,
-                    Err(e) => return Err(e),
-                }
+            if excl {
+                self.create_for_open(thread, fs_ctx, path, mode_perms, true, nofollow)?
             } else {
-                self.create_for_open(thread, fs_ctx, path, mode_perms)?
+                const MAX_CREAT_RETRIES: usize = 64;
+                let mut resolved = None;
+                for _ in 0..MAX_CREAT_RETRIES {
+                    match self.lookup_path(thread, fs_ctx, path, follow_flags) {
+                        Ok(existing) => {
+                            resolved = Some(existing);
+                            break;
+                        }
+                        Err(Errno::ENOENT) => {
+                            match self
+                                .create_for_open(thread, fs_ctx, path, mode_perms, false, nofollow)
+                            {
+                                Ok(created) => {
+                                    resolved = Some(created);
+                                    break;
+                                }
+                                Err(Errno::EEXIST) => {
+                                    // Concurrent creator won (or dangling-symlink target appeared):
+                                    // retry lookup/open cleanly.
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                match resolved {
+                    Some(p) => p,
+                    None => self.lookup_path(thread, fs_ctx, path, follow_flags)?,
+                }
             }
         } else {
             self.lookup_path(thread, fs_ctx, path, follow_flags)?
@@ -790,7 +823,7 @@ impl Vfs {
             Err(e) => {
                 if kind == FileKind::ATTR {
                     // Clean up allocated attr open state on OOM.
-                    let _ = self.attr_store.get_node(backend_aux);
+                    self.attr_store.release_open(backend_id);
                 }
                 self.unpin_path(thread, target);
                 Err(e)
@@ -804,57 +837,129 @@ impl Vfs {
         fs_ctx: Handle<FsContext>,
         path: &[u8],
         mode_perms: u32,
+        excl: bool,
+        nofollow: bool,
     ) -> Result<PinnedPath, Errno> {
         let umask = self.fs_contexts.umask(fs_ctx)?;
-        let (root, cwd) = self
-            .fs_contexts
-            .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
-        let rp = lookup_parent(
-            &self.mounts,
-            thread,
-            root.as_handle(),
-            cwd.as_handle(),
-            path,
-            Some(&self.walk_stats),
-        );
-        self.mounts.unpin_path(thread, root);
-        self.mounts.unpin_path(thread, cwd);
-        let rp = rp?;
+        let (root, mut cur_start) =
+            self.fs_contexts
+                .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
+        let mut cur_path = path.to_vec();
+        let mut symlink_depth = 0usize;
 
-        let res = (|| {
-            if rp.trailing_slash {
-                return Err(Errno::EISDIR);
-            }
-            self.check_mount_writable(thread, rp.parent.mount)?;
-            let fs = self
-                .mounts
-                .get_fs_for_thread(thread, rp.parent.mount)
-                .ok_or(Errno::ENOENT)?;
-            let backend_id = self.mem_store.alloc_buffer();
-            let spec = CreateInodeSpec::regular(mode_perms & !umask, backend_id);
-            let (child_dentry, child_inode) =
-                match fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, true) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        self.mem_store.remove_buffer(backend_id);
-                        return Err(e);
-                    }
-                };
-            let pin_ok = {
-                let pin = thread.pin();
-                self.mounts.try_pin_mount(&pin, rp.parent.mount)
+        let res = loop {
+            let rp = match lookup_parent(
+                &self.mounts,
+                thread,
+                root.as_handle(),
+                cur_start.as_handle(),
+                &cur_path,
+                Some(&self.walk_stats),
+            ) {
+                Ok(r) => r,
+                Err(e) => break Err(e),
             };
-            if !pin_ok {
-                fs.unpin_dentry(thread, child_dentry);
-                return Err(Errno::ENOENT);
+
+            if rp.trailing_slash {
+                self.unpin_path(thread, rp.parent);
+                break Err(Errno::EISDIR);
             }
-            Ok(PinnedPath {
-                mount: rp.parent.mount,
-                dentry: child_dentry,
-                inode: child_inode,
-            })
-        })();
-        self.unpin_path(thread, rp.parent);
+
+            let Some(fs) = self.mounts.get_fs_for_thread(thread, rp.parent.mount) else {
+                self.unpin_path(thread, rp.parent);
+                break Err(Errno::ENOENT);
+            };
+
+            // For `O_CREAT` without `O_EXCL` and without `O_NOFOLLOW`, follow a dangling
+            // symlink chain and create the final target instead of returning `EEXIST`.
+            if !excl && !nofollow {
+                match fs.lookup_child_pinned(thread, rp.parent.dentry, &rp.name) {
+                    Ok(existing_dentry) => {
+                        let (is_sym, sym_target) = {
+                            let pin = thread.pin();
+                            let inode_h = fs
+                                .dentry_cold
+                                .get(&pin, &fs.dentries, existing_dentry)
+                                .map_or(Handle::INVALID, |c| c.inode.load(Ordering::Acquire));
+                            let sym = fs
+                                .inode_mode_lockfree(&pin, inode_h)
+                                .is_some_and(is_symlink);
+                            let tgt = if sym {
+                                fs.readlink_lockfree(&pin, inode_h)
+                            } else {
+                                None
+                            };
+                            (sym, tgt)
+                        };
+                        fs.unpin_dentry(thread, existing_dentry);
+                        if is_sym {
+                            symlink_depth += 1;
+                            if symlink_depth > MAXSYMLINKS {
+                                self.unpin_path(thread, rp.parent);
+                                break Err(Errno::ELOOP);
+                            }
+                            let Some(target) = sym_target else {
+                                self.unpin_path(thread, rp.parent);
+                                break Err(Errno::ENOENT);
+                            };
+                            if target.is_empty() {
+                                self.unpin_path(thread, rp.parent);
+                                break Err(Errno::ENOENT);
+                            }
+                            if target[0] == b'/' {
+                                self.unpin_path(thread, rp.parent);
+                            } else {
+                                let old_start = core::mem::replace(&mut cur_start, rp.parent);
+                                self.unpin_path(thread, old_start);
+                            }
+                            cur_path = target;
+                            continue;
+                        }
+                        // Target now exists as a non-symlink (concurrent creator won): signal
+                        // `EEXIST` so the outer `O_CREAT` loop retries `lookup_path`.
+                        self.unpin_path(thread, rp.parent);
+                        break Err(Errno::EEXIST);
+                    }
+                    Err(Errno::ENOENT) => {}
+                    Err(e) => {
+                        self.unpin_path(thread, rp.parent);
+                        break Err(e);
+                    }
+                }
+            }
+
+            let create_res = (|| {
+                self.check_mount_writable(thread, rp.parent.mount)?;
+                let backend_id = self.mem_store.alloc_buffer();
+                let spec = CreateInodeSpec::regular(mode_perms & !umask, backend_id);
+                let (child_dentry, child_inode) =
+                    match fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, true) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            self.mem_store.remove_buffer(backend_id);
+                            return Err(e);
+                        }
+                    };
+                let pin_ok = {
+                    let pin = thread.pin();
+                    self.mounts.try_pin_mount(&pin, rp.parent.mount)
+                };
+                if !pin_ok {
+                    fs.unpin_dentry(thread, child_dentry);
+                    return Err(Errno::ENOENT);
+                }
+                Ok(PinnedPath {
+                    mount: rp.parent.mount,
+                    dentry: child_dentry,
+                    inode: child_inode,
+                })
+            })();
+            self.unpin_path(thread, rp.parent);
+            break create_res;
+        };
+
+        self.mounts.unpin_path(thread, cur_start);
+        self.mounts.unpin_path(thread, root);
         res
     }
 
@@ -970,7 +1075,12 @@ impl Vfs {
         fd: u32,
         buf: &mut [u8],
     ) -> Result<usize, Errno> {
-        self.with_file_ops(thread, fd_table, fd, |ops, ctx| ops.read(ctx, buf))
+        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            ops.read(ctx, buf)
+        })
     }
 
     pub fn pread(
@@ -981,7 +1091,12 @@ impl Vfs {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, Errno> {
-        self.with_file_ops(thread, fd_table, fd, |ops, ctx| ops.pread(ctx, offset, buf))
+        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            ops.pread(ctx, offset, buf)
+        })
     }
 
     pub fn write(
@@ -991,7 +1106,12 @@ impl Vfs {
         fd: u32,
         data: &[u8],
     ) -> Result<usize, Errno> {
-        self.with_file_ops(thread, fd_table, fd, |ops, ctx| ops.write(ctx, data))
+        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            ops.write(ctx, data)
+        })
     }
 
     pub fn pwrite(
@@ -1003,6 +1123,9 @@ impl Vfs {
         data: &[u8],
     ) -> Result<usize, Errno> {
         self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
             ops.pwrite(ctx, offset, data)
         })
     }
@@ -1014,7 +1137,12 @@ impl Vfs {
         fd: u32,
         whence: SeekFrom,
     ) -> Result<u64, Errno> {
-        self.with_file_ops(thread, fd_table, fd, |ops, ctx| ops.lseek(ctx, whence))
+        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            ops.lseek(ctx, whence)
+        })
     }
 
     pub fn fstat(
@@ -1034,6 +1162,9 @@ impl Vfs {
         max_entries: usize,
     ) -> Result<Vec<Dirent>, Errno> {
         self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
             ops.readdir(ctx, max_entries)
         })
     }
@@ -1055,7 +1186,12 @@ impl Vfs {
         cmd: u64,
         arg: u64,
     ) -> Result<u64, Errno> {
-        self.with_file_ops(thread, fd_table, fd, |ops, ctx| ops.ioctl(ctx, cmd, arg))
+        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            ops.ioctl(ctx, cmd, arg)
+        })
     }
 
     pub fn register_waiter(

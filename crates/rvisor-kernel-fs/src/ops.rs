@@ -1,6 +1,6 @@
 //! Cross-swath file operations seam (`FileKind`, `FileOps`, `FileOpsRegistry`, and `ReadinessListener`).
 //!
-//! Per the object-model seam (`design-notes/object-model.md`) and Issue #13
+//! Per the cross-swath object-model seam and Issue #13
 //! (network swath), `FileDescription` rows hold only a compact [`FileKind`] tag
 //! and plain handles/IDs — never boxed closures inside table rows. Each owning
 //! subsystem (`rvisor-kernel-fs`, `rvisor-kernel-net`, `rvisor-kernel-sys`)

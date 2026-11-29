@@ -13,6 +13,7 @@
 //!   contention on path walks while dropping `Arc<Filesystem>` immediately on `umount`.
 
 use core::sync::atomic::{AtomicU32, Ordering};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -24,7 +25,7 @@ use rvisor_kernel_table::{
 };
 
 use crate::abi::MountFlags;
-use crate::fs::{DENTRY_PIN_MASK, Filesystem};
+use crate::fs::Filesystem;
 use crate::name::host_to_errno;
 
 const MOUNT_PIN_MASK: u32 = 0x3FFF_FFFF;
@@ -126,13 +127,30 @@ pub struct MountTable {
 
     /// Sharded zero-contention read mirrors of `fs_slot -> Arc<Filesystem>`.
     fs_mirrors: Box<[FsMirrorShard]>,
-    /// Free `fs_slot` allocator (mutated only under `self.lock.write()`).
+    /// Quiescence-gated `fs_slot` allocator preventing ABA reuse while online walkers
+    /// may still hold an old `MountMeta::fs_slot`.
     fs_slot_alloc: Mutex<FsSlotAllocator>,
 }
 
 struct FsSlotAllocator {
     next_slot: u32,
     free_slots: Vec<u32>,
+    /// `(retire_epoch, slot)` queue: a slot whose mirror entries were cleared on `umount`
+    /// is moved to `free_slots` ONLY once `quiescence.safe_epoch() >= retire_epoch`.
+    retired_slots: VecDeque<(u64, u32)>,
+}
+
+impl FsSlotAllocator {
+    fn drain_ready(&mut self, safe_epoch: u64) {
+        while let Some(&(retire_epoch, _)) = self.retired_slots.front() {
+            if retire_epoch <= safe_epoch {
+                let (_, slot) = self.retired_slots.pop_front().unwrap();
+                self.free_slots.push(slot);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 impl MountTable {
@@ -164,6 +182,7 @@ impl MountTable {
             fs_slot_alloc: Mutex::new(FsSlotAllocator {
                 next_slot: 0,
                 free_slots: Vec::new(),
+                retired_slots: VecDeque::new(),
             }),
         })
     }
@@ -318,8 +337,12 @@ impl MountTable {
     }
 
     /// Unmount `mount`, rejecting with `EBUSY` if `mount` is the root mount, has
-    /// active child mounts, has active external pins, or has busy pinned dentries on
-    /// its root.
+    /// active child mounts, or has active mount-level external pins (open files,
+    /// `cwd`/`chroot`, or in-flight pinned walks referencing this specific `Mount`).
+    ///
+    /// Mounting the same `Arc<Filesystem>` at multiple mountpoints tracks pins
+    /// independently per `Mount`, so unmounting an idle mountpoint succeeds even
+    /// while another mount of the same filesystem remains busy.
     pub fn umount(&self, thread: &RegisteredThread, mount: Handle<Mount>) -> Result<(), Errno> {
         // Read immutable MountMeta before taking locks.
         let (meta, parent_fs, child_fs) = {
@@ -356,17 +379,11 @@ impl MountTable {
             {
                 return Err(Errno::EBUSY);
             }
-            // Check whether mounted filesystem root has pins beyond the mount's own pin.
-            {
-                let pin = thread.pin();
-                if let Some(w) = child_fs.dentry_pin_word(&pin, meta.root_dentry)
-                    && (w & DENTRY_PIN_MASK) > 1
-                {
-                    return Err(Errno::EBUSY);
-                }
-            }
 
             // Atomic single-word CAS: pin_count == 0 && !ROOT && !DEAD -> DEAD (Hazard O:D2.2).
+            // Covers every mount-level active open FD, cwd/root FsContext, child mount, and
+            // pinned path walk referencing `mount` without conflating multiple mounts of the
+            // same underlying `Arc<Filesystem>`.
             if !self.try_kill_mount_if_unpinned(mount) {
                 return Err(Errno::EBUSY);
             }
@@ -558,9 +575,19 @@ impl MountTable {
         guard.get(fs_slot as usize).and_then(Option::clone)
     }
 
+    /// Advance quiescence and reclaim retired `Mount` rows and `fs_slot`s whose
+    /// retirement epoch has passed.
+    pub fn poll_reclaim(&self) {
+        let safe_epoch = self.mounts.quiescence().try_advance();
+        self.mounts.poll_reclaim();
+        self.fs_slot_alloc.lock().unwrap().drain_ready(safe_epoch);
+    }
+
     fn install_fs_mirror(&self, fs: Arc<Filesystem>) -> u32 {
+        let safe_epoch = self.mounts.quiescence().try_advance();
         let slot = {
             let mut alloc = self.fs_slot_alloc.lock().unwrap();
+            alloc.drain_ready(safe_epoch);
             if let Some(reused) = alloc.free_slots.pop() {
                 reused
             } else {
@@ -588,6 +615,14 @@ impl MountTable {
                 guard[idx] = None;
             }
         }
-        self.fs_slot_alloc.lock().unwrap().free_slots.push(slot);
+        // Retire `slot` behind a quiescence epoch rather than recycling it immediately,
+        // guaranteeing no online walker holding a stale `MountMeta::fs_slot` can ever
+        // observe a recycled slot pointing to a different `Filesystem` (ABA protection).
+        let quiescence = self.mounts.quiescence();
+        let retire_epoch = quiescence.capture_retire_epoch();
+        let safe_epoch = quiescence.safe_epoch();
+        let mut alloc = self.fs_slot_alloc.lock().unwrap();
+        alloc.drain_ready(safe_epoch);
+        alloc.retired_slots.push_back((retire_epoch, slot));
     }
 }

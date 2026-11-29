@@ -1,6 +1,6 @@
 //! Lock-free path walk (`lookup_path`) and pinned fallback walk across mounts and symlinks.
 //!
-//! # Contract (`design-notes/object-model.md`, Hazards O:D2.1, O:D2.2, O:D2.3, O:D2.5)
+//! # Contract (Hazards O:D2.1, O:D2.2, O:D2.3, O:D2.5)
 //! - Returns ONLY what a pinned walk taking a pin on every component could have returned.
 //! - **Zero writes to intermediate directory cache lines:** only the final resolved leaf
 //!   dentry (and its mount) is pinned on the lock-free fast path.
@@ -196,9 +196,10 @@ pub fn lookup_parent(
         )?,
         None => {
             let pinned = mounts.pin_path(thread, start).ok_or(Errno::ENOENT)?;
-            let fs = mounts
-                .get_fs_for_thread(thread, pinned.mount)
-                .ok_or(Errno::ENOENT)?;
+            let Some(fs) = mounts.get_fs_for_thread(thread, pinned.mount) else {
+                mounts.unpin_path(thread, pinned);
+                return Err(Errno::ENOENT);
+            };
             let is_directory = {
                 let pin = thread.pin();
                 fs.inode_mode_lockfree(&pin, pinned.inode)
@@ -333,9 +334,13 @@ fn load_lockfree_cursor(
     pin: &OnlinePin<'_>,
     mount: Handle<Mount>,
     dentry: Handle<Dentry>,
+    mount_stamp: SeqStamp,
 ) -> Option<LockfreeCursor> {
     let mount_meta = mounts.meta_lockfree(pin, mount)?;
     let fs = mounts.get_fs_by_slot(thread, mount_meta.fs_slot)?;
+    if !mounts.mount_seq.read_validate(mount_stamp) {
+        return None;
+    }
     let rename_stamp = fs.rename_seq.try_read_begin()?;
     let slot = fs.dentries.resolve(pin, dentry)?;
     let dentry_seq = fs.dentry_seq.get_slot(slot).try_read_begin()?;
@@ -354,13 +359,84 @@ fn load_lockfree_cursor(
     })
 }
 
+/// Validate `cur.dentry_seq`, `cur.rename_stamp`, `mounts.mount_seq`, and every
+/// previously visited filesystem's `rename_stamp` (from mount crossings).
+#[inline]
+fn validate_all_stamps(
+    mounts: &MountTable,
+    pin: &OnlinePin<'_>,
+    cur: &LockfreeCursor,
+    mount_stamp: SeqStamp,
+    extra_fs_stamps: &[(Arc<Filesystem>, SeqStamp)],
+) -> bool {
+    validate_cursor_seq(cur, pin)
+        && cur.fs.rename_seq.read_validate(cur.rename_stamp)
+        && mounts.mount_seq.read_validate(mount_stamp)
+        && extra_fs_stamps
+            .iter()
+            .all(|(f, st)| f.rename_seq.read_validate(*st))
+}
+
+/// Validate all seqlocks before returning ANY error from `lookup_path_lockfree`,
+/// converting stale/cross-FS race errors into `LockfreeWalkOutcome::Retry`.
+#[inline]
+fn validate_before_error(
+    mounts: &MountTable,
+    pin: &OnlinePin<'_>,
+    cur: &LockfreeCursor,
+    mount_stamp: SeqStamp,
+    extra_fs_stamps: &[(Arc<Filesystem>, SeqStamp)],
+    err: Errno,
+) -> LockfreeWalkOutcome {
+    if !validate_all_stamps(mounts, pin, cur, mount_stamp, extra_fs_stamps) {
+        return LockfreeWalkOutcome::Retry;
+    }
+    LockfreeWalkOutcome::Done(Err(err))
+}
+
+/// Record `(fs, stamp)` in `extra_fs_stamps` before switching away from `fs`,
+/// or validate an existing stamp for `fs`. Returns `false` if any rename raced.
+fn record_or_validate_fs(
+    extra_fs_stamps: &mut Vec<(Arc<Filesystem>, SeqStamp)>,
+    fs: &Arc<Filesystem>,
+    stamp: SeqStamp,
+) -> bool {
+    if !fs.rename_seq.read_validate(stamp) {
+        return false;
+    }
+    if let Some((prev_fs, prev_stamp)) = extra_fs_stamps.iter().find(|(f, _)| f.id() == fs.id()) {
+        return prev_fs.rename_seq.read_validate(*prev_stamp);
+    }
+    extra_fs_stamps.push((Arc::clone(fs), stamp));
+    true
+}
+
+/// If `next_cur.fs` was already visited earlier in this walk, adopt and validate
+/// its original `rename_stamp` so a concurrent rename while in another mount is
+/// never silently masked.
+fn adopt_existing_fs_stamp(
+    extra_fs_stamps: &[(Arc<Filesystem>, SeqStamp)],
+    next_cur: &mut LockfreeCursor,
+) -> bool {
+    if let Some((_, prev_stamp)) = extra_fs_stamps
+        .iter()
+        .find(|(f, _)| f.id() == next_cur.fs.id())
+    {
+        if !next_cur.fs.rename_seq.read_validate(*prev_stamp) {
+            return false;
+        }
+        next_cur.rename_stamp = *prev_stamp;
+    }
+    true
+}
+
 fn lookup_path_lockfree(
     mounts: &MountTable,
     thread: &RegisteredThread,
     root: PathHandle,
     start: PathHandle,
     path: &[u8],
-    flags: LookupFlags,
+    mut flags: LookupFlags,
 ) -> LockfreeWalkOutcome {
     let pin = thread.pin();
 
@@ -375,12 +451,28 @@ fn lookup_path_lockfree(
     }
     let init = if is_abs { root } else { start };
 
-    let Some(mut cur) = load_lockfree_cursor(mounts, thread, &pin, init.mount, init.dentry) else {
+    let Some(mut cur) =
+        load_lockfree_cursor(mounts, thread, &pin, init.mount, init.dentry, mount_stamp)
+    else {
         return LockfreeWalkOutcome::Retry;
     };
+    // Zero-allocation on single-FS walks; populated only if the walk crosses a mount boundary.
+    let mut extra_fs_stamps: Vec<(Arc<Filesystem>, SeqStamp)> = Vec::new();
 
-    // Descend across any mount stacked directly on the starting dentry if absolute root.
-    if let Err(outcome) = follow_mounts_lockfree(mounts, thread, &pin, &mut cur, mount_stamp) {
+    // Descend across mounts at walk entry ONLY when starting at absolute `/` (and not
+    // `SCOPED_IN_ROOT` where `/` is anchored to `start`), never on a relative `start`/`cwd`
+    // (matching Linux semantics when a directory is overmounted after `chdir`).
+    if is_abs
+        && !flags.contains(LookupFlags::SCOPED_IN_ROOT)
+        && let Err(outcome) = follow_mounts_lockfree(
+            mounts,
+            thread,
+            &pin,
+            &mut cur,
+            mount_stamp,
+            &mut extra_fs_stamps,
+        )
+    {
         return outcome;
     }
 
@@ -389,7 +481,14 @@ fn lookup_path_lockfree(
 
     while let Some((comp, has_more_or_slash)) = stack.next_component() {
         if comp.len() > NAME_MAX {
-            return LockfreeWalkOutcome::Done(Err(Errno::ENAMETOOLONG));
+            return validate_before_error(
+                mounts,
+                &pin,
+                &cur,
+                mount_stamp,
+                &extra_fs_stamps,
+                Errno::ENAMETOOLONG,
+            );
         }
 
         // Verify current position is a directory before traversing into comp.
@@ -400,7 +499,14 @@ fn lookup_path_lockfree(
             return LockfreeWalkOutcome::Retry;
         }
         if !is_dir(cur_mode) {
-            return LockfreeWalkOutcome::Done(Err(Errno::ENOTDIR));
+            return validate_before_error(
+                mounts,
+                &pin,
+                &cur,
+                mount_stamp,
+                &extra_fs_stamps,
+                Errno::ENOTDIR,
+            );
         }
 
         if comp == b"." {
@@ -417,6 +523,7 @@ fn lookup_path_lockfree(
                 flags,
                 &mut cur,
                 mount_stamp,
+                &mut extra_fs_stamps,
             ) {
                 return outcome;
             }
@@ -431,14 +538,13 @@ fn lookup_path_lockfree(
             LockfreeChildLookup::Found { dentry, seq_stamp } => (dentry, seq_stamp),
             LockfreeChildLookup::Retry => return LockfreeWalkOutcome::Retry,
             LockfreeChildLookup::NotFound => {
-                // Re-validate parent_seq and rename_seq before trusting ENOENT.
-                if !validate_cursor_seq(&cur, &pin)
-                    || !cur.fs.rename_seq.read_validate(cur.rename_stamp)
-                {
+                // Re-validate parent_seq, rename_seq, and mount_seq before trusting ENOENT
+                // or requesting a backing-store fallback!
+                if !validate_all_stamps(mounts, &pin, &cur, mount_stamp, &extra_fs_stamps) {
                     return LockfreeWalkOutcome::Retry;
                 }
-                if cur.fs.has_backing() {
-                    // Backing store might materialize this entry under lock.
+                if cur.fs.supports_lookup_miss() {
+                    // Lazy read-through backing store might materialize this entry under lock.
                     return LockfreeWalkOutcome::NeedFallback;
                 }
                 return LockfreeWalkOutcome::Done(Err(Errno::ENOENT));
@@ -478,9 +584,12 @@ fn lookup_path_lockfree(
             return LockfreeWalkOutcome::Retry;
         }
 
-        // Save parent position in case `child` is a relative symlink.
+        // Save parent position & seqlock stamps in case `child` is a relative symlink.
         let parent_mount = cur.mount;
         let parent_dentry = cur.dentry;
+        let parent_inode = cur.inode;
+        let parent_dentry_seq = cur.dentry_seq;
+        let parent_rename_stamp = cur.rename_stamp;
 
         // Advance cursor to child.
         cur.dentry = child_dentry;
@@ -489,8 +598,14 @@ fn lookup_path_lockfree(
 
         // Cross forward into any mounted filesystem(s) attached on `child`.
         if (child_pin_word & DENTRY_FLAG_MOUNTPOINT) != 0
-            && let Err(outcome) =
-                follow_mounts_lockfree(mounts, thread, &pin, &mut cur, mount_stamp)
+            && let Err(outcome) = follow_mounts_lockfree(
+                mounts,
+                thread,
+                &pin,
+                &mut cur,
+                mount_stamp,
+                &mut extra_fs_stamps,
+            )
         {
             return outcome;
         }
@@ -504,40 +619,132 @@ fn lookup_path_lockfree(
             if is_symlink(mode) {
                 symlink_depth += 1;
                 if symlink_depth > MAXSYMLINKS {
-                    return LockfreeWalkOutcome::Done(Err(Errno::ELOOP));
+                    return validate_before_error(
+                        mounts,
+                        &pin,
+                        &cur,
+                        mount_stamp,
+                        &extra_fs_stamps,
+                        Errno::ELOOP,
+                    );
                 }
                 let Some(target) = cur.fs.readlink_lockfree(&pin, cur.inode) else {
                     return LockfreeWalkOutcome::Retry;
                 };
-                if !validate_cursor_seq(&cur, &pin) {
+                // Validate cursor, rename_seq, and mount_seq BEFORE acting on symlink target
+                // or calling `load_lockfree_cursor` so concurrent renames are never masked!
+                if !validate_all_stamps(mounts, &pin, &cur, mount_stamp, &extra_fs_stamps) {
                     return LockfreeWalkOutcome::Retry;
                 }
                 if target.is_empty() {
                     return LockfreeWalkOutcome::Done(Err(Errno::ENOENT));
                 }
+                // If this final symlink's target ends with `/`, the resolved target MUST be
+                // a directory (and any trailing symlink must be followed).
+                if target.ends_with(b"/") && !stack.has_more_components() {
+                    flags |= LookupFlags::MUST_BE_DIR | LookupFlags::FOLLOW_LAST_SYMLINK;
+                }
                 if target[0] == b'/' {
                     if flags.contains(LookupFlags::SCOPED_BENEATH) {
                         return LockfreeWalkOutcome::Done(Err(Errno::EXDEV));
                     }
-                    let Some(next_cur) =
-                        load_lockfree_cursor(mounts, thread, &pin, root.mount, root.dentry)
-                    else {
+                    let prev_fs_id = cur.fs.id();
+                    let prev_rename_stamp = cur.rename_stamp;
+                    if root.mount != cur.mount
+                        && !record_or_validate_fs(&mut extra_fs_stamps, &cur.fs, cur.rename_stamp)
+                    {
+                        return LockfreeWalkOutcome::Retry;
+                    }
+                    let Some(mut next_cur) = load_lockfree_cursor(
+                        mounts,
+                        thread,
+                        &pin,
+                        root.mount,
+                        root.dentry,
+                        mount_stamp,
+                    ) else {
                         return LockfreeWalkOutcome::Retry;
                     };
+                    if next_cur.fs.id() == prev_fs_id {
+                        if !next_cur.fs.rename_seq.read_validate(prev_rename_stamp) {
+                            return LockfreeWalkOutcome::Retry;
+                        }
+                        next_cur.rename_stamp = prev_rename_stamp;
+                    } else if !adopt_existing_fs_stamp(&extra_fs_stamps, &mut next_cur) {
+                        return LockfreeWalkOutcome::Retry;
+                    }
                     cur = next_cur;
-                    if let Err(outcome) =
-                        follow_mounts_lockfree(mounts, thread, &pin, &mut cur, mount_stamp)
+                    if !flags.contains(LookupFlags::SCOPED_IN_ROOT)
+                        && let Err(outcome) = follow_mounts_lockfree(
+                            mounts,
+                            thread,
+                            &pin,
+                            &mut cur,
+                            mount_stamp,
+                            &mut extra_fs_stamps,
+                        )
                     {
                         return outcome;
                     }
                 } else {
                     // Relative symlink resolves from its parent directory.
-                    let Some(next_cur) =
-                        load_lockfree_cursor(mounts, thread, &pin, parent_mount, parent_dentry)
-                    else {
-                        return LockfreeWalkOutcome::Retry;
-                    };
-                    cur = next_cur;
+                    // Validate `parent_dentry` seqlock & `rename_seq` BEFORE resuming from parent!
+                    if parent_mount == cur.mount {
+                        let parent_ok =
+                            cur.fs
+                                .dentries
+                                .resolve(&pin, parent_dentry)
+                                .is_some_and(|slot| {
+                                    cur.fs
+                                        .dentry_seq
+                                        .get_slot(slot)
+                                        .read_validate(parent_dentry_seq)
+                                });
+                        if !parent_ok
+                            || !cur.fs.rename_seq.read_validate(parent_rename_stamp)
+                            || !mounts.mount_seq.read_validate(mount_stamp)
+                        {
+                            return LockfreeWalkOutcome::Retry;
+                        }
+                        cur.dentry = parent_dentry;
+                        cur.inode = parent_inode;
+                        cur.dentry_seq = parent_dentry_seq;
+                        cur.rename_stamp = parent_rename_stamp;
+                    } else {
+                        if !record_or_validate_fs(&mut extra_fs_stamps, &cur.fs, cur.rename_stamp) {
+                            return LockfreeWalkOutcome::Retry;
+                        }
+                        let Some(mut next_cur) = load_lockfree_cursor(
+                            mounts,
+                            thread,
+                            &pin,
+                            parent_mount,
+                            parent_dentry,
+                            mount_stamp,
+                        ) else {
+                            return LockfreeWalkOutcome::Retry;
+                        };
+                        let parent_ok = next_cur
+                            .fs
+                            .dentries
+                            .resolve(&pin, parent_dentry)
+                            .is_some_and(|slot| {
+                                next_cur
+                                    .fs
+                                    .dentry_seq
+                                    .get_slot(slot)
+                                    .read_validate(parent_dentry_seq)
+                            });
+                        if !parent_ok
+                            || !next_cur.fs.rename_seq.read_validate(parent_rename_stamp)
+                            || !adopt_existing_fs_stamp(&extra_fs_stamps, &mut next_cur)
+                        {
+                            return LockfreeWalkOutcome::Retry;
+                        }
+                        next_cur.dentry_seq = parent_dentry_seq;
+                        next_cur.rename_stamp = parent_rename_stamp;
+                        cur = next_cur;
+                    }
                 }
                 stack.push_symlink(target);
             }
@@ -545,10 +752,7 @@ fn lookup_path_lockfree(
     }
 
     // Final leaf checks & leaf-only atomic pin (ZERO writes to intermediate directories!).
-    if !validate_cursor_seq(&cur, &pin)
-        || !cur.fs.rename_seq.read_validate(cur.rename_stamp)
-        || !mounts.mount_seq.read_validate(mount_stamp)
-    {
+    if !validate_all_stamps(mounts, &pin, &cur, mount_stamp, &extra_fs_stamps) {
         return LockfreeWalkOutcome::Retry;
     }
 
@@ -556,11 +760,18 @@ fn lookup_path_lockfree(
         let Some(mode) = cur.fs.inode_mode_lockfree(&pin, cur.inode) else {
             return LockfreeWalkOutcome::Retry;
         };
-        if !validate_cursor_seq(&cur, &pin) {
-            return LockfreeWalkOutcome::Retry;
-        }
         if !is_dir(mode) {
-            return LockfreeWalkOutcome::Done(Err(Errno::ENOTDIR));
+            return validate_before_error(
+                mounts,
+                &pin,
+                &cur,
+                mount_stamp,
+                &extra_fs_stamps,
+                Errno::ENOTDIR,
+            );
+        }
+        if !validate_all_stamps(mounts, &pin, &cur, mount_stamp, &extra_fs_stamps) {
+            return LockfreeWalkOutcome::Retry;
         }
     }
 
@@ -573,10 +784,7 @@ fn lookup_path_lockfree(
         return LockfreeWalkOutcome::Retry;
     }
 
-    if !mounts.mount_seq.read_validate(mount_stamp)
-        || !validate_cursor_seq(&cur, &pin)
-        || !cur.fs.rename_seq.read_validate(cur.rename_stamp)
-    {
+    if !validate_all_stamps(mounts, &pin, &cur, mount_stamp, &extra_fs_stamps) {
         let mount_h = cur.mount;
         let dentry_h = cur.dentry;
         let fs = cur.fs;
@@ -611,6 +819,7 @@ fn follow_mounts_lockfree(
     pin: &OnlinePin<'_>,
     cur: &mut LockfreeCursor,
     mount_stamp: SeqStamp,
+    extra_fs_stamps: &mut Vec<(Arc<Filesystem>, SeqStamp)>,
 ) -> Result<(), LockfreeWalkOutcome> {
     // Handle arbitrarily stacked overmounts at the same mountpoint.
     for _ in 0..64 {
@@ -628,17 +837,82 @@ fn follow_mounts_lockfree(
             }
             return Ok(());
         };
-        if !mounts.mount_seq.read_validate(mount_stamp) {
+        if !validate_cursor_seq(cur, pin)
+            || !mounts.mount_seq.read_validate(mount_stamp)
+            || !record_or_validate_fs(extra_fs_stamps, &cur.fs, cur.rename_stamp)
+        {
             return Err(LockfreeWalkOutcome::Retry);
         }
-        let Some(next_cur) =
-            load_lockfree_cursor(mounts, thread, pin, child_mount, child_meta.root_dentry)
-        else {
+        let Some(mut next_cur) = load_lockfree_cursor(
+            mounts,
+            thread,
+            pin,
+            child_mount,
+            child_meta.root_dentry,
+            mount_stamp,
+        ) else {
             return Err(LockfreeWalkOutcome::Retry);
         };
+        if !adopt_existing_fs_stamp(extra_fs_stamps, &mut next_cur) {
+            return Err(LockfreeWalkOutcome::Retry);
+        }
         *cur = next_cur;
     }
     Err(LockfreeWalkOutcome::Retry)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_dotdot_boundary_lockfree(
+    mounts: &MountTable,
+    pin: &OnlinePin<'_>,
+    root: PathHandle,
+    start: PathHandle,
+    flags: LookupFlags,
+    cur: &LockfreeCursor,
+    mount_stamp: SeqStamp,
+    extra_fs_stamps: &[(Arc<Filesystem>, SeqStamp)],
+) -> Result<bool, LockfreeWalkOutcome> {
+    // Always check SCOPED_BENEATH BEFORE root clamping so stepping above `start`
+    // returns EXDEV even when `start == root` or `start` is a mountpoint!
+    if flags.contains(LookupFlags::SCOPED_BENEATH)
+        && cur.mount == start.mount
+        && cur.dentry == start.dentry
+    {
+        return Err(validate_before_error(
+            mounts,
+            pin,
+            cur,
+            mount_stamp,
+            extra_fs_stamps,
+            Errno::EXDEV,
+        ));
+    }
+    if flags.contains(LookupFlags::SCOPED_IN_ROOT)
+        && cur.mount == start.mount
+        && cur.dentry == start.dentry
+    {
+        if !validate_all_stamps(mounts, pin, cur, mount_stamp, extra_fs_stamps) {
+            return Err(LockfreeWalkOutcome::Retry);
+        }
+        return Ok(true);
+    }
+    if cur.mount == root.mount && cur.dentry == root.dentry {
+        if flags.contains(LookupFlags::SCOPED_BENEATH) {
+            return Err(validate_before_error(
+                mounts,
+                pin,
+                cur,
+                mount_stamp,
+                extra_fs_stamps,
+                Errno::EXDEV,
+            ));
+        }
+        if !validate_all_stamps(mounts, pin, cur, mount_stamp, extra_fs_stamps) {
+            return Err(LockfreeWalkOutcome::Retry);
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -651,45 +925,66 @@ fn step_dotdot_lockfree(
     flags: LookupFlags,
     cur: &mut LockfreeCursor,
     mount_stamp: SeqStamp,
+    extra_fs_stamps: &mut Vec<(Arc<Filesystem>, SeqStamp)>,
 ) -> Result<(), LockfreeWalkOutcome> {
-    if cur.mount == root.mount && cur.dentry == root.dentry {
-        if flags.contains(LookupFlags::SCOPED_BENEATH) {
-            return Err(LockfreeWalkOutcome::Done(Err(Errno::EXDEV)));
-        }
+    if check_dotdot_boundary_lockfree(
+        mounts,
+        pin,
+        root,
+        start,
+        flags,
+        cur,
+        mount_stamp,
+        extra_fs_stamps,
+    )? {
         return Ok(());
-    }
-    if flags.contains(LookupFlags::SCOPED_BENEATH)
-        && cur.mount == start.mount
-        && cur.dentry == start.dentry
-    {
-        return Err(LockfreeWalkOutcome::Done(Err(Errno::EXDEV)));
     }
 
     // Cross backwards out of mount root(s) to parent mountpoint (handling stacked mounts).
     while cur.dentry == cur.mount_meta.root_dentry && cur.mount_meta.parent_mount.is_valid() {
-        if cur.mount == root.mount && cur.dentry == root.dentry {
+        if check_dotdot_boundary_lockfree(
+            mounts,
+            pin,
+            root,
+            start,
+            flags,
+            cur,
+            mount_stamp,
+            extra_fs_stamps,
+        )? {
             return Ok(());
-        }
-        if flags.contains(LookupFlags::SCOPED_BENEATH)
-            && cur.mount == start.mount
-            && cur.dentry == start.dentry
-        {
-            return Err(LockfreeWalkOutcome::Done(Err(Errno::EXDEV)));
         }
         let parent_mount = cur.mount_meta.parent_mount;
         let mp_dentry = cur.mount_meta.mountpoint_dentry;
-        if !mounts.mount_seq.read_validate(mount_stamp) {
+        if !validate_cursor_seq(cur, pin)
+            || !mounts.mount_seq.read_validate(mount_stamp)
+            || !record_or_validate_fs(extra_fs_stamps, &cur.fs, cur.rename_stamp)
+        {
             return Err(LockfreeWalkOutcome::Retry);
         }
-        let Some(next_cur) = load_lockfree_cursor(mounts, thread, pin, parent_mount, mp_dentry)
+        let Some(mut next_cur) =
+            load_lockfree_cursor(mounts, thread, pin, parent_mount, mp_dentry, mount_stamp)
         else {
             return Err(LockfreeWalkOutcome::Retry);
         };
+        if !adopt_existing_fs_stamp(extra_fs_stamps, &mut next_cur) {
+            return Err(LockfreeWalkOutcome::Retry);
+        }
         *cur = next_cur;
     }
 
-    // Re-check root clamp after crossing mount root.
-    if cur.mount == root.mount && cur.dentry == root.dentry {
+    // ALWAYS re-check SCOPED_BENEATH, SCOPED_IN_ROOT, and root clamp AFTER climbing
+    // out of mount root(s) so landing on a mountpoint `start` cannot escape via `..`!
+    if check_dotdot_boundary_lockfree(
+        mounts,
+        pin,
+        root,
+        start,
+        flags,
+        cur,
+        mount_stamp,
+        extra_fs_stamps,
+    )? {
         return Ok(());
     }
 
@@ -704,15 +999,12 @@ fn step_dotdot_lockfree(
         .parent
         .load(Ordering::Relaxed);
     if !parent_h.is_valid() {
-        // At filesystem root with no parent mount -> stay put.
-        if !cur
-            .fs
-            .dentry_seq
-            .get_slot(cur_slot)
-            .read_validate(cur.dentry_seq)
-            || !cur.fs.rename_seq.read_validate(cur.rename_stamp)
-        {
+        // At filesystem root with no parent mount -> validate all stamps first.
+        if !validate_all_stamps(mounts, pin, cur, mount_stamp, extra_fs_stamps) {
             return Err(LockfreeWalkOutcome::Retry);
+        }
+        if flags.contains(LookupFlags::SCOPED_BENEATH) {
+            return Err(LockfreeWalkOutcome::Done(Err(Errno::EXDEV)));
         }
         return Ok(());
     }
@@ -741,6 +1033,10 @@ fn step_dotdot_lockfree(
             .get_slot(parent_slot)
             .read_validate(parent_seq)
         || !cur.fs.rename_seq.read_validate(cur.rename_stamp)
+        || !mounts.mount_seq.read_validate(mount_stamp)
+        || !extra_fs_stamps
+            .iter()
+            .all(|(f, st)| f.rename_seq.read_validate(*st))
     {
         return Err(LockfreeWalkOutcome::Retry);
     }
@@ -821,12 +1117,76 @@ fn pin_cursor(
     })
 }
 
+/// Tracks `mount_seq` and every visited filesystem's `rename_seq` across a scoped
+/// pinned walk (`SCOPED_BENEATH` / `SCOPED_IN_ROOT`). Any concurrent mount mutation
+/// or rename causes the walk to fail with `Errno::EAGAIN` so a concurrent rename of
+/// a traversed directory outside `start` can never let `..` escape `start`.
+struct ScopedRaceGuard {
+    mount_stamp: SeqStamp,
+    fs_stamps: Vec<(Arc<Filesystem>, SeqStamp)>,
+}
+
+impl ScopedRaceGuard {
+    fn begin(mounts: &MountTable) -> Result<Self, Errno> {
+        let mount_stamp = mounts.mount_seq.try_read_begin().ok_or(Errno::EAGAIN)?;
+        Ok(Self {
+            mount_stamp,
+            fs_stamps: Vec::new(),
+        })
+    }
+
+    fn track_fs(&mut self, fs: &Arc<Filesystem>) -> Result<(), Errno> {
+        if let Some((prev_fs, prev_stamp)) = self.fs_stamps.iter().find(|(f, _)| f.id() == fs.id())
+        {
+            if !prev_fs.rename_seq.read_validate(*prev_stamp) {
+                return Err(Errno::EAGAIN);
+            }
+            return Ok(());
+        }
+        let stamp = fs.rename_seq.try_read_begin().ok_or(Errno::EAGAIN)?;
+        self.fs_stamps.push((Arc::clone(fs), stamp));
+        Ok(())
+    }
+
+    fn validate(&self, mounts: &MountTable) -> Result<(), Errno> {
+        if !mounts.mount_seq.read_validate(self.mount_stamp) {
+            return Err(Errno::EAGAIN);
+        }
+        for (fs, stamp) in &self.fs_stamps {
+            if !fs.rename_seq.read_validate(*stamp) {
+                return Err(Errno::EAGAIN);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn finish_pinned_err(
+    mounts: &MountTable,
+    thread: &RegisteredThread,
+    cur: PinnedCursor,
+    scoped: Option<&ScopedRaceGuard>,
+    err: Errno,
+) -> Errno {
+    cur.release(mounts, thread);
+    if let Some(sc) = scoped
+        && sc.validate(mounts).is_err()
+    {
+        return Errno::EAGAIN;
+    }
+    err
+}
+
 fn follow_mounts_pinned(
     mounts: &MountTable,
     thread: &RegisteredThread,
     cur: &mut PinnedCursor,
+    mut scoped: Option<&mut ScopedRaceGuard>,
 ) -> Result<(), Errno> {
     for _ in 0..64 {
+        if let Some(sc) = scoped.as_deref() {
+            sc.validate(mounts)?;
+        }
         let is_mp = {
             let pin = thread.pin();
             cur.fs
@@ -864,13 +1224,58 @@ fn follow_mounts_pinned(
         };
         match next_opt {
             Some(next) => {
+                if let Some(sc) = scoped.as_deref_mut()
+                    && let Err(e) = sc.validate(mounts).and_then(|()| sc.track_fs(&next.fs))
+                {
+                    next.release(mounts, thread);
+                    return Err(e);
+                }
                 let old = core::mem::replace(cur, next);
                 old.release(mounts, thread);
             }
-            None => return Ok(()),
+            None => {
+                if let Some(sc) = scoped.as_deref() {
+                    sc.validate(mounts)?;
+                }
+                return Ok(());
+            }
         }
     }
     Err(Errno::ELOOP)
+}
+
+fn check_dotdot_boundary_pinned(
+    mounts: &MountTable,
+    root: PathHandle,
+    start: PathHandle,
+    flags: LookupFlags,
+    cur: &PinnedCursor,
+    scoped: Option<&ScopedRaceGuard>,
+) -> Result<bool, Errno> {
+    if let Some(sc) = scoped {
+        sc.validate(mounts)?;
+    }
+    // Always check SCOPED_BENEATH BEFORE root clamping so stepping above `start`
+    // returns EXDEV even when `start == root` or `start` is a mountpoint!
+    if flags.contains(LookupFlags::SCOPED_BENEATH)
+        && cur.mount == start.mount
+        && cur.dentry == start.dentry
+    {
+        return Err(Errno::EXDEV);
+    }
+    if flags.contains(LookupFlags::SCOPED_IN_ROOT)
+        && cur.mount == start.mount
+        && cur.dentry == start.dentry
+    {
+        return Ok(true);
+    }
+    if cur.mount == root.mount && cur.dentry == root.dentry {
+        if flags.contains(LookupFlags::SCOPED_BENEATH) {
+            return Err(Errno::EXDEV);
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn step_dotdot_pinned(
@@ -880,30 +1285,16 @@ fn step_dotdot_pinned(
     start: PathHandle,
     flags: LookupFlags,
     cur: &mut PinnedCursor,
+    mut scoped: Option<&mut ScopedRaceGuard>,
 ) -> Result<(), Errno> {
-    if cur.mount == root.mount && cur.dentry == root.dentry {
-        if flags.contains(LookupFlags::SCOPED_BENEATH) {
-            return Err(Errno::EXDEV);
-        }
+    if check_dotdot_boundary_pinned(mounts, root, start, flags, cur, scoped.as_deref())? {
         return Ok(());
-    }
-    if flags.contains(LookupFlags::SCOPED_BENEATH)
-        && cur.mount == start.mount
-        && cur.dentry == start.dentry
-    {
-        return Err(Errno::EXDEV);
     }
 
     // Climb out of mount roots under MountTable read lock (never holding DentryRow lock).
     loop {
-        if cur.mount == root.mount && cur.dentry == root.dentry {
+        if check_dotdot_boundary_pinned(mounts, root, start, flags, cur, scoped.as_deref())? {
             return Ok(());
-        }
-        if flags.contains(LookupFlags::SCOPED_BENEATH)
-            && cur.mount == start.mount
-            && cur.dentry == start.dentry
-        {
-            return Err(Errno::EXDEV);
         }
         let parent_mp = {
             let _mt_guard = mounts.lock.read();
@@ -938,6 +1329,12 @@ fn step_dotdot_pinned(
         };
         match parent_mp {
             Some(next) => {
+                if let Some(sc) = scoped.as_deref_mut()
+                    && let Err(e) = sc.validate(mounts).and_then(|()| sc.track_fs(&next.fs))
+                {
+                    next.release(mounts, thread);
+                    return Err(e);
+                }
                 let old = core::mem::replace(cur, next);
                 old.release(mounts, thread);
             }
@@ -945,13 +1342,18 @@ fn step_dotdot_pinned(
         }
     }
 
-    if cur.mount == root.mount && cur.dentry == root.dentry {
+    // ALWAYS re-check SCOPED_BENEATH, SCOPED_IN_ROOT, and root clamp AFTER climbing
+    // out of mount root(s) so landing on a mountpoint `start` cannot escape via `..`!
+    if check_dotdot_boundary_pinned(mounts, root, start, flags, cur, scoped.as_deref())? {
         return Ok(());
     }
 
     // Step to parent within `cur.fs` under shared `FsRename` lock so parent pointer is stable.
     let parent_opt = {
         let _rguard = cur.fs.rename_lock.read();
+        if let Some(sc) = scoped.as_deref() {
+            sc.validate(mounts)?;
+        }
         let pin = thread.pin();
         let parent_h = cur
             .fs
@@ -961,6 +1363,9 @@ fn step_dotdot_pinned(
             .parent
             .load(Ordering::Acquire);
         if !parent_h.is_valid() {
+            if flags.contains(LookupFlags::SCOPED_BENEATH) {
+                return Err(Errno::EXDEV);
+            }
             None
         } else {
             if !cur.fs.try_pin_dentry(&pin, parent_h) {
@@ -985,6 +1390,9 @@ fn step_dotdot_pinned(
         cur.inode = parent_ino;
         cur.fs.unpin_dentry(thread, old_dentry);
     }
+    if let Some(sc) = scoped.as_deref() {
+        sc.validate(mounts)?;
+    }
     Ok(())
 }
 
@@ -994,17 +1402,43 @@ fn lookup_path_pinned(
     root: PathHandle,
     start: PathHandle,
     path: &[u8],
-    flags: LookupFlags,
+    mut flags: LookupFlags,
 ) -> Result<PinnedPath, Errno> {
+    let mut scoped = if flags.is_scoped() {
+        Some(ScopedRaceGuard::begin(mounts)?)
+    } else {
+        None
+    };
+
     let is_abs = path[0] == b'/';
     if is_abs && flags.contains(LookupFlags::SCOPED_BENEATH) {
         return Err(Errno::EXDEV);
     }
     let init = if is_abs { root } else { start };
-    let mut cur = pin_cursor(mounts, thread, init.mount, init.dentry)?;
-    if let Err(e) = follow_mounts_pinned(mounts, thread, &mut cur) {
+    let mut cur = match pin_cursor(mounts, thread, init.mount, init.dentry) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(sc) = scoped.as_ref()
+                && sc.validate(mounts).is_err()
+            {
+                return Err(Errno::EAGAIN);
+            }
+            return Err(e);
+        }
+    };
+    if let Some(sc) = scoped.as_mut()
+        && let Err(e) = sc.track_fs(&cur.fs)
+    {
         cur.release(mounts, thread);
         return Err(e);
+    }
+    // Only follow mounts at walk entry for absolute `/` (not relative `start`/`cwd`
+    // or `SCOPED_IN_ROOT`), matching Linux overmounted-chdir semantics.
+    if is_abs
+        && !flags.contains(LookupFlags::SCOPED_IN_ROOT)
+        && let Err(e) = follow_mounts_pinned(mounts, thread, &mut cur, scoped.as_mut())
+    {
+        return Err(finish_pinned_err(mounts, thread, cur, scoped.as_ref(), e));
     }
 
     let mut stack = PathStack::new(path);
@@ -1012,8 +1446,13 @@ fn lookup_path_pinned(
 
     while let Some((comp, has_more_or_slash)) = stack.next_component() {
         if comp.len() > NAME_MAX {
-            cur.release(mounts, thread);
-            return Err(Errno::ENAMETOOLONG);
+            return Err(finish_pinned_err(
+                mounts,
+                thread,
+                cur,
+                scoped.as_ref(),
+                Errno::ENAMETOOLONG,
+            ));
         }
 
         let is_cur_dir = {
@@ -1023,17 +1462,29 @@ fn lookup_path_pinned(
                 .is_some_and(is_dir)
         };
         if !is_cur_dir {
-            cur.release(mounts, thread);
-            return Err(Errno::ENOTDIR);
+            return Err(finish_pinned_err(
+                mounts,
+                thread,
+                cur,
+                scoped.as_ref(),
+                Errno::ENOTDIR,
+            ));
         }
 
         if comp == b"." {
             continue;
         }
         if comp == b".." {
-            if let Err(e) = step_dotdot_pinned(mounts, thread, root, start, flags, &mut cur) {
-                cur.release(mounts, thread);
-                return Err(e);
+            if let Err(e) = step_dotdot_pinned(
+                mounts,
+                thread,
+                root,
+                start,
+                flags,
+                &mut cur,
+                scoped.as_mut(),
+            ) {
+                return Err(finish_pinned_err(mounts, thread, cur, scoped.as_ref(), e));
             }
             continue;
         }
@@ -1042,10 +1493,16 @@ fn lookup_path_pinned(
         let child_dentry = match cur.fs.lookup_child_pinned(thread, cur.dentry, &comp) {
             Ok(h) => h,
             Err(e) => {
-                cur.release(mounts, thread);
-                return Err(e);
+                return Err(finish_pinned_err(mounts, thread, cur, scoped.as_ref(), e));
             }
         };
+        if let Some(sc) = scoped.as_ref()
+            && let Err(e) = sc.validate(mounts)
+        {
+            cur.fs.unpin_dentry(thread, child_dentry);
+            cur.release(mounts, thread);
+            return Err(e);
+        }
         let child_inode = {
             let pin = thread.pin();
             cur.fs
@@ -1059,8 +1516,7 @@ fn lookup_path_pinned(
             Ok(p) => p,
             Err(e) => {
                 cur.fs.unpin_dentry(thread, child_dentry);
-                cur.release(mounts, thread);
-                return Err(e);
+                return Err(finish_pinned_err(mounts, thread, cur, scoped.as_ref(), e));
             }
         };
 
@@ -1068,10 +1524,9 @@ fn lookup_path_pinned(
         cur.inode = child_inode;
         cur.fs.unpin_dentry(thread, old_dentry);
 
-        if let Err(e) = follow_mounts_pinned(mounts, thread, &mut cur) {
+        if let Err(e) = follow_mounts_pinned(mounts, thread, &mut cur, scoped.as_mut()) {
             parent_saved.release(mounts, thread);
-            cur.release(mounts, thread);
-            return Err(e);
+            return Err(finish_pinned_err(mounts, thread, cur, scoped.as_ref(), e));
         }
 
         let should_follow = has_more_or_slash || flags.contains(LookupFlags::FOLLOW_LAST_SYMLINK);
@@ -1091,39 +1546,79 @@ fn lookup_path_pinned(
         };
 
         if let Some(target) = sym_target {
+            if let Some(sc) = scoped.as_ref()
+                && let Err(e) = sc.validate(mounts)
+            {
+                parent_saved.release(mounts, thread);
+                cur.release(mounts, thread);
+                return Err(e);
+            }
             symlink_depth += 1;
             if symlink_depth > MAXSYMLINKS {
                 parent_saved.release(mounts, thread);
-                cur.release(mounts, thread);
-                return Err(Errno::ELOOP);
+                return Err(finish_pinned_err(
+                    mounts,
+                    thread,
+                    cur,
+                    scoped.as_ref(),
+                    Errno::ELOOP,
+                ));
             }
             if target.is_empty() {
                 parent_saved.release(mounts, thread);
-                cur.release(mounts, thread);
-                return Err(Errno::ENOENT);
+                return Err(finish_pinned_err(
+                    mounts,
+                    thread,
+                    cur,
+                    scoped.as_ref(),
+                    Errno::ENOENT,
+                ));
+            }
+            // If this final symlink's target ends with `/`, the resolved target MUST be
+            // a directory (and any trailing symlink must be followed).
+            if target.ends_with(b"/") && !stack.has_more_components() {
+                flags |= LookupFlags::MUST_BE_DIR | LookupFlags::FOLLOW_LAST_SYMLINK;
             }
             if target[0] == b'/' {
                 parent_saved.release(mounts, thread);
                 if flags.contains(LookupFlags::SCOPED_BENEATH) {
-                    cur.release(mounts, thread);
-                    return Err(Errno::EXDEV);
+                    return Err(finish_pinned_err(
+                        mounts,
+                        thread,
+                        cur,
+                        scoped.as_ref(),
+                        Errno::EXDEV,
+                    ));
                 }
                 let next = match pin_cursor(mounts, thread, root.mount, root.dentry) {
                     Ok(c) => c,
                     Err(e) => {
-                        cur.release(mounts, thread);
-                        return Err(e);
+                        return Err(finish_pinned_err(mounts, thread, cur, scoped.as_ref(), e));
                     }
                 };
-                let old = core::mem::replace(&mut cur, next);
-                old.release(mounts, thread);
-                if let Err(e) = follow_mounts_pinned(mounts, thread, &mut cur) {
+                if let Some(sc) = scoped.as_mut()
+                    && let Err(e) = sc.validate(mounts).and_then(|()| sc.track_fs(&next.fs))
+                {
+                    next.release(mounts, thread);
                     cur.release(mounts, thread);
                     return Err(e);
+                }
+                let old = core::mem::replace(&mut cur, next);
+                old.release(mounts, thread);
+                if !flags.contains(LookupFlags::SCOPED_IN_ROOT)
+                    && let Err(e) = follow_mounts_pinned(mounts, thread, &mut cur, scoped.as_mut())
+                {
+                    return Err(finish_pinned_err(mounts, thread, cur, scoped.as_ref(), e));
                 }
             } else {
                 let old = core::mem::replace(&mut cur, parent_saved);
                 old.release(mounts, thread);
+                if let Some(sc) = scoped.as_mut()
+                    && let Err(e) = sc.validate(mounts).and_then(|()| sc.track_fs(&cur.fs))
+                {
+                    cur.release(mounts, thread);
+                    return Err(e);
+                }
             }
             stack.push_symlink(target);
         } else {
@@ -1139,9 +1634,21 @@ fn lookup_path_pinned(
                 .is_some_and(is_dir)
         };
         if !ok {
-            cur.release(mounts, thread);
-            return Err(Errno::ENOTDIR);
+            return Err(finish_pinned_err(
+                mounts,
+                thread,
+                cur,
+                scoped.as_ref(),
+                Errno::ENOTDIR,
+            ));
         }
+    }
+
+    if let Some(sc) = scoped.as_ref()
+        && let Err(e) = sc.validate(mounts)
+    {
+        cur.release(mounts, thread);
+        return Err(e);
     }
 
     Ok(PinnedPath {

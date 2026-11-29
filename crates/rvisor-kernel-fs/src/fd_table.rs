@@ -15,7 +15,7 @@
 //!   and `clone_table` (`fork`) touch only populated chunks even after `dup2(3, 1_000_000)`.
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -55,9 +55,10 @@ struct FdTableMeta {
     nofile_limit: u32,
     min_free_hint: u32,
     open_count: usize,
-    /// Set of chunk indices that currently contain (or recently contained) open FDs,
-    /// keeping `close_on_exec` and `fork` O(populated_chunks) even with sparse high FDs.
-    active_chunks: BTreeSet<u32>,
+    /// Map from populated chunk index -> live FD count inside that chunk, keeping
+    /// `close_on_exec` and `fork` O(populated_chunks) and allowing O(1) pruning in
+    /// `remove_fd` when the last FD in a chunk closes.
+    active_chunks: BTreeMap<u32, u16>,
 }
 
 /// Shareable (`Arc<FdTable>` for `CLONE_FILES`) process file descriptor table.
@@ -78,7 +79,7 @@ impl FdTable {
                 nofile_limit: limit,
                 min_free_hint: 0,
                 open_count: 0,
-                active_chunks: BTreeSet::new(),
+                active_chunks: BTreeMap::new(),
             }),
         })
     }
@@ -106,6 +107,11 @@ impl FdTable {
     /// Number of currently open descriptors in this table.
     pub fn open_count(&self) -> usize {
         self.meta.lock().unwrap().open_count
+    }
+
+    /// Number of sparse chunks currently containing at least one open descriptor.
+    pub fn active_chunk_count(&self) -> usize {
+        self.meta.lock().unwrap().active_chunks.len()
     }
 
     /// Total `Host`-allocated bytes backing this table's sparse radix array.
@@ -199,7 +205,7 @@ impl FdTable {
         slot.file.store(file, Ordering::Release);
 
         meta.open_count += 1;
-        meta.active_chunks.insert(fd >> FD_CHUNK_SHIFT);
+        *meta.active_chunks.entry(fd >> FD_CHUNK_SHIFT).or_insert(0) += 1;
         if min_fd == 0 && fd == meta.min_free_hint {
             meta.min_free_hint = fd.saturating_add(1);
         }
@@ -231,7 +237,10 @@ impl FdTable {
             Some(prev)
         } else {
             meta.open_count += 1;
-            meta.active_chunks.insert(target_fd >> FD_CHUNK_SHIFT);
+            *meta
+                .active_chunks
+                .entry(target_fd >> FD_CHUNK_SHIFT)
+                .or_insert(0) += 1;
             None
         };
         Ok(replaced)
@@ -279,7 +288,10 @@ impl FdTable {
         new_slot.file.store(file, Ordering::Release);
 
         meta.open_count += 1;
-        meta.active_chunks.insert(new_fd >> FD_CHUNK_SHIFT);
+        *meta
+            .active_chunks
+            .entry(new_fd >> FD_CHUNK_SHIFT)
+            .or_insert(0) += 1;
         if min_fd == 0 && new_fd == meta.min_free_hint {
             meta.min_free_hint = new_fd.saturating_add(1);
         }
@@ -379,7 +391,10 @@ impl FdTable {
             Some(prev)
         } else {
             meta.open_count += 1;
-            meta.active_chunks.insert(new_fd >> FD_CHUNK_SHIFT);
+            *meta
+                .active_chunks
+                .entry(new_fd >> FD_CHUNK_SHIFT)
+                .or_insert(0) += 1;
             None
         };
         Ok((new_fd, replaced))
@@ -387,6 +402,8 @@ impl FdTable {
 
     /// Remove `fd` from the table and return its [`Handle<FileDescription>`] so the
     /// caller can flush and unpin it **outside** `LockLevel::FdTable`.
+    ///
+    /// Automatically prunes empty sparse chunks from `active_chunks` in O(1).
     pub fn remove_fd(&self, fd: u32) -> Result<Handle<FileDescription>, Errno> {
         let _guard = self.lock.write();
         let mut meta = self.meta.lock().unwrap();
@@ -399,6 +416,13 @@ impl FdTable {
         meta.open_count = meta.open_count.saturating_sub(1);
         if fd < meta.min_free_hint {
             meta.min_free_hint = fd;
+        }
+        let chunk_idx = fd >> FD_CHUNK_SHIFT;
+        if let Some(count) = meta.active_chunks.get_mut(&chunk_idx) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                meta.active_chunks.remove(&chunk_idx);
+            }
         }
         Ok(prev)
     }
@@ -417,9 +441,9 @@ impl FdTable {
         let mut closed = Vec::new();
         let mut empty_chunks = Vec::new();
 
-        for &chunk_idx in active_chunks.iter() {
+        for (&chunk_idx, chunk_live) in active_chunks.iter_mut() {
             let base = chunk_idx << FD_CHUNK_SHIFT;
-            let mut any_live = false;
+            let mut remaining = 0u16;
             for offset in 0..FD_CHUNK_LEN {
                 let fd = base + offset;
                 let Some(slot) = self.slots.get(fd) else {
@@ -438,10 +462,11 @@ impl FdTable {
                     }
                     closed.push(h);
                 } else {
-                    any_live = true;
+                    remaining += 1;
                 }
             }
-            if !any_live {
+            *chunk_live = remaining;
+            if remaining == 0 {
                 empty_chunks.push(chunk_idx);
             }
         }
@@ -457,7 +482,7 @@ impl FdTable {
         let _guard = self.lock.write();
         let mut meta = self.meta.lock().unwrap();
         let mut closed = Vec::with_capacity(meta.open_count);
-        for &chunk_idx in &meta.active_chunks {
+        for &chunk_idx in meta.active_chunks.keys() {
             let base = chunk_idx << FD_CHUNK_SHIFT;
             for offset in 0..FD_CHUNK_LEN {
                 let fd = base + offset;
@@ -493,9 +518,9 @@ impl FdTable {
 
         let mut pinned_so_far: Vec<Handle<FileDescription>> =
             Vec::with_capacity(src_meta.open_count);
-        for &chunk_idx in &src_meta.active_chunks {
+        for &chunk_idx in src_meta.active_chunks.keys() {
             let base = chunk_idx << FD_CHUNK_SHIFT;
-            let mut chunk_has_live = false;
+            let mut chunk_live_count = 0u16;
             for offset in 0..FD_CHUNK_LEN {
                 let fd = base + offset;
                 let Some(src_slot) = self.slots.get(fd) else {
@@ -528,10 +553,10 @@ impl FdTable {
                 dst_slot.file.store(h, Ordering::Release);
                 pinned_so_far.push(h);
                 child_meta.open_count += 1;
-                chunk_has_live = true;
+                chunk_live_count += 1;
             }
-            if chunk_has_live {
-                child_meta.active_chunks.insert(chunk_idx);
+            if chunk_live_count > 0 {
+                child_meta.active_chunks.insert(chunk_idx, chunk_live_count);
             }
         }
         drop(child_meta);

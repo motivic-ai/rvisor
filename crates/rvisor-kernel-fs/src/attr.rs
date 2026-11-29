@@ -9,11 +9,12 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::host;
 use rvisor_kernel_core::kind::{Dentry, FileDescription, Inode};
-use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
+use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
 
 use crate::abi::{OpenFlags, PollEvents, S_IFREG, SeekFrom, Stat};
 use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking};
@@ -34,8 +35,9 @@ pub struct AttrContext {
 /// Read / transaction lifecycle semantics for an attribute file.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum AttrReadMode {
-    /// Generate content on first read (or after `lseek(0)`), caching the snapshot across
-    /// continuation reads so multi-chunk reads never observe torn state.
+    /// Generate content once on first `read` or `pread`, caching that immutable snapshot
+    /// for the lifetime of the open file description (even across `lseek(0)` and repeated
+    /// `read`/`pread` calls at offset 0).
     SnapshotOnOpen,
     /// Regenerate fresh content on every read at `offset == 0`, serving continuation
     /// chunks (`offset > 0`) from the buffer captured at `offset == 0` until EOF.
@@ -44,9 +46,11 @@ pub enum AttrReadMode {
     /// Delegate directly to [`AttrOps::show_chunk`] at arbitrary offsets without buffering.
     Streaming,
     /// Per-open single-shot transaction file (M3 `/run/rvisor/{snapshot,fork}` knobs):
-    /// `write()` executes `transact()` at most once per open `FileDescription` and stores
-    /// the single response; subsequent `read()` calls stream that response without
-    /// re-executing the transaction even across unwind/restore.
+    /// `write()` executes `transact()` at most once per open `FileDescription` using an
+    /// `Idle -> InProgress -> Done(Vec<u8>)` state machine (dropping the per-open lock
+    /// while `transact()` runs, returning `EBUSY` to concurrent or subsequent writes, and
+    /// reverting `InProgress -> Idle` if `transact()` returns an error). Subsequent
+    /// `read()` / `pread()` calls stream the committed response without re-executing.
     Transaction,
 }
 
@@ -54,12 +58,50 @@ pub enum AttrReadMode {
 // Lock-order-safe readiness / event notification hook (`AttrNotifier`)
 // ---------------------------------------------------------------------------
 
+/// Deferred listener notifications captured by [`AttrNotifier::notify_deferred`] while
+/// holding kernel locks. Call [`Self::dispatch`] strictly after dropping all kernel
+/// locks (`held_lock_count() == 0`).
+#[must_use = "call DeferredAttrNotify::dispatch() after dropping all kernel locks"]
+pub struct DeferredAttrNotify {
+    events: PollEvents,
+    listeners: Vec<Arc<dyn ReadinessListener>>,
+}
+
+impl DeferredAttrNotify {
+    /// Deliver all snapshotted [`ReadinessListener::on_ready`] callbacks.
+    ///
+    /// # Panics
+    /// Panics if the calling thread currently holds any kernel lock guard
+    /// (`held_lock_count() != 0`), enforcing Hazard O:D6.2 lock-order safety.
+    pub fn dispatch(self) {
+        assert_eq!(
+            held_lock_count(),
+            0,
+            "DeferredAttrNotify::dispatch must be called with zero kernel locks held (holding {})",
+            held_lock_count()
+        );
+        for listener in self.listeners {
+            listener.on_ready(self.events);
+        }
+    }
+
+    /// Number of snapshotted listeners awaiting dispatch.
+    #[inline]
+    pub fn listener_count(&self) -> usize {
+        self.listeners.len()
+    }
+}
+
 /// Wait-queue / readiness notifier for pollable attribute files and event counters
 /// (such as `/run/rvisor/events`).
 ///
-/// Delivers [`ReadinessListener::on_ready`] callbacks strictly **outside** its internal
-/// lock so calling [`Self::notify`] from inside any subsystem lock never deadlocks
-/// (Hazard O:D6.2).
+/// # Lock-order contract (Hazard O:D6.2)
+/// [`ReadinessListener::on_ready`] callbacks may acquire wait-queue / epoll locks,
+/// so synchronous [`Self::notify`] asserts `held_lock_count() == 0`. Callers holding
+/// any kernel lock MUST instead use [`Self::notify_deferred`] (and call
+/// [`DeferredAttrNotify::dispatch`] after releasing all kernel locks) or call
+/// [`Self::record_event`] under lock and [`Self::dispatch_listeners`] from a
+/// `DeferredList::drain` pass once `held_lock_count() == 0`.
 pub struct AttrNotifier {
     sequence: AtomicU64,
     ready: AtomicU32,
@@ -81,19 +123,69 @@ impl AttrNotifier {
         }
     }
 
-    /// Record readiness `events`, bump the monotonic event sequence, and wake all
-    /// subscribed listeners and blocked waiters outside all internal locks.
+    /// Record readiness `events`, bump the monotonic event sequence, wake blocked
+    /// `wait_since` waiters, and synchronously deliver [`ReadinessListener::on_ready`]
+    /// to all subscribed listeners outside all internal locks.
+    ///
+    /// # Panics
+    /// Panics if the calling thread holds any kernel lock (`held_lock_count() != 0`).
+    /// Use [`Self::notify_deferred`] when notifying from inside a kernel lock.
     pub fn notify(&self, events: PollEvents) -> u64 {
+        assert_eq!(
+            held_lock_count(),
+            0,
+            "AttrNotifier::notify must be called with zero kernel locks held (holding {}); use notify_deferred() when holding locks",
+            held_lock_count()
+        );
+        let (new_seq, deferred) = self.notify_deferred(events);
+        deferred.dispatch();
+        new_seq
+    }
+
+    /// Record readiness `events`, bump the monotonic event sequence, wake blocked
+    /// `wait_since` waiters, and return a [`DeferredAttrNotify`] handle so callers
+    /// holding kernel locks can invoke [`DeferredAttrNotify::dispatch`] strictly
+    /// after dropping all kernel locks (`held_lock_count() == 0`).
+    pub fn notify_deferred(&self, events: PollEvents) -> (u64, DeferredAttrNotify) {
+        let new_seq = self.record_event(events);
+        let listeners: Vec<Arc<dyn ReadinessListener>> = {
+            let guard = self.listeners.lock().unwrap();
+            guard.iter().map(|(_, l)| Arc::clone(l)).collect()
+        };
+        (new_seq, DeferredAttrNotify { events, listeners })
+    }
+
+    /// Record readiness `events`, bump the monotonic sequence, and wake `wait_since`
+    /// waiters without invoking [`ReadinessListener::on_ready`] synchronously.
+    ///
+    /// Pair with a `DeferredList` push under lock and [`Self::dispatch_listeners`]
+    /// during `DeferredList::drain` once `held_lock_count() == 0`.
+    pub fn record_event(&self, events: PollEvents) -> u64 {
         self.ready.fetch_or(events.bits(), Ordering::AcqRel);
         let new_seq = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
 
         {
             let mut seq_guard = self.wait_mu.lock().unwrap();
-            *seq_guard = new_seq;
+            // Monotonic max: out-of-order concurrent notify() calls must NEVER
+            // regress `*seq_guard` or drop wakeups for `wait_since` waiters.
+            *seq_guard = (*seq_guard).max(new_seq);
             self.wait_cv.notify_all();
         }
+        new_seq
+    }
 
-        // Snapshot listeners, DROP mutex, then deliver callbacks (Hazard O:D6.2).
+    /// Snapshot and invoke [`ReadinessListener::on_ready`] for all currently subscribed
+    /// listeners.
+    ///
+    /// # Panics
+    /// Panics if the calling thread holds any kernel lock (`held_lock_count() != 0`).
+    pub fn dispatch_listeners(&self, events: PollEvents) {
+        assert_eq!(
+            held_lock_count(),
+            0,
+            "AttrNotifier::dispatch_listeners must be called with zero kernel locks held (holding {})",
+            held_lock_count()
+        );
         let snapshot: Vec<Arc<dyn ReadinessListener>> = {
             let guard = self.listeners.lock().unwrap();
             guard.iter().map(|(_, l)| Arc::clone(l)).collect()
@@ -101,7 +193,6 @@ impl AttrNotifier {
         for listener in snapshot {
             listener.on_ready(events);
         }
-        new_seq
     }
 
     /// Clear level-triggered readiness bits (for example after consuming an event).
@@ -135,33 +226,37 @@ impl AttrNotifier {
     }
 
     /// Block until `sequence() > seen_seq` (returning `Some(new_seq)`) or until `timeout`
-    /// elapses (`None`).
+    /// elapses (`None`). Uses `Host::monotonic_nanos()` (Rule H1).
     pub fn wait_since(&self, seen_seq: u64, timeout: Option<Duration>) -> Option<u64> {
         let mut guard = self.wait_mu.lock().unwrap();
-        if *guard > seen_seq {
-            return Some(*guard);
+        let cur_seq = (*guard).max(self.sequence.load(Ordering::Acquire));
+        if cur_seq > seen_seq {
+            return Some(cur_seq);
         }
         match timeout {
-            None => {
-                while *guard <= seen_seq {
-                    guard = self.wait_cv.wait(guard).unwrap();
+            None => loop {
+                let seq = (*guard).max(self.sequence.load(Ordering::Acquire));
+                if seq > seen_seq {
+                    return Some(seq);
                 }
-                Some(*guard)
-            }
+                guard = self.wait_cv.wait(guard).unwrap();
+            },
             Some(dur) => {
-                let deadline = Instant::now() + dur;
-                while *guard <= seen_seq {
-                    let now = Instant::now();
-                    if now >= deadline {
+                let dur_ns = u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX);
+                let deadline_ns = host().monotonic_nanos().saturating_add(dur_ns);
+                loop {
+                    let seq = (*guard).max(self.sequence.load(Ordering::Acquire));
+                    if seq > seen_seq {
+                        return Some(seq);
+                    }
+                    let now_ns = host().monotonic_nanos();
+                    if now_ns >= deadline_ns {
                         return None;
                     }
-                    let (new_guard, _) = self
-                        .wait_cv
-                        .wait_timeout(guard, deadline.saturating_duration_since(now))
-                        .unwrap();
+                    let rem = Duration::from_nanos(deadline_ns - now_ns);
+                    let (new_guard, _) = self.wait_cv.wait_timeout(guard, rem).unwrap();
                     guard = new_guard;
                 }
-                Some(*guard)
             }
         }
     }
@@ -464,21 +559,47 @@ impl AttrOps for EventCounterAttr {
 // Per-open state store & `FileOps` implementation for `FileKind::ATTR`
 // ---------------------------------------------------------------------------
 
+/// Three-state per-open transaction machine so `open_arc` is NEVER held across `node.transact`.
+enum TxState {
+    /// No transaction has committed or is currently running on this open file description.
+    Idle,
+    /// A `write()` is currently executing `AttrOps::transact(...)` outside `open_arc.lock()`.
+    /// Any concurrent `write()` immediately observes `EBUSY` without blocking.
+    InProgress,
+    /// Transaction succeeded and committed its response bytes permanently for this open FD.
+    Done(Vec<u8>),
+}
+
+/// RAII rollback guard ensuring `TxState::InProgress` reverts to `TxState::Idle` if
+/// `AttrOps::transact` returns an `Err(...)` (e.g. `EINVAL` validation error) or unwinds.
+struct TxRollbackGuard<'a> {
+    open_arc: &'a Mutex<AttrOpenState>,
+    committed: bool,
+}
+
+impl Drop for TxRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed
+            && let Ok(mut st) = self.open_arc.lock()
+            && matches!(st.tx_state, TxState::InProgress)
+        {
+            st.tx_state = TxState::Idle;
+        }
+    }
+}
+
 struct AttrOpenState {
     /// Cached formatted payload for `SnapshotOnOpen` / `FreshOnOffsetZero`.
     buffer: Option<Vec<u8>>,
-    /// Whether `Transaction` mode has already executed on this open file description.
-    tx_done: bool,
-    /// Stored response bytes for `Transaction` mode.
-    tx_response: Vec<u8>,
+    /// Per-open single-shot transaction state (`Idle | InProgress | Done(Vec<u8>)`).
+    tx_state: TxState,
 }
 
 impl AttrOpenState {
     fn new() -> Self {
         Self {
             buffer: None,
-            tx_done: false,
-            tx_response: Vec::new(),
+            tx_state: TxState::Idle,
         }
     }
 }
@@ -535,8 +656,38 @@ impl AttrFileStore {
         self.opens.read().unwrap().get(&open_id).cloned()
     }
 
-    fn release_open(&self, open_id: u64) {
+    /// Release per-open attribute state for `open_id` (used by `FileOps::release` and OOM rollback).
+    pub fn release_open(&self, open_id: u64) {
         self.opens.write().unwrap().remove(&open_id);
+    }
+
+    /// Number of currently live per-open attribute state entries (for diagnostics / leak tests).
+    pub fn active_open_count(&self) -> usize {
+        self.opens.read().unwrap().len()
+    }
+
+    fn read_snapshot_on_open(
+        &self,
+        open_arc: &Mutex<AttrOpenState>,
+        node: &dyn AttrOps,
+        attr_ctx: &AttrContext,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, Errno> {
+        // Fast path: already snapshotted for this open file description.
+        {
+            let st = open_arc.lock().unwrap();
+            if let Some(data) = st.buffer.as_deref() {
+                return Ok(copy_slice_at(data, offset, buf));
+            }
+        }
+        // Slow path: invoke `node.show(...)` strictly OUTSIDE `open_arc.lock()`.
+        let mut generated = Vec::new();
+        node.show(attr_ctx, &mut generated)?;
+        // Populate ONLY if still `None` (immutable once populated, even at offset 0).
+        let mut st = open_arc.lock().unwrap();
+        let data = st.buffer.get_or_insert(generated);
+        Ok(copy_slice_at(data, offset, buf))
     }
 
     fn build_attr_ctx(&self, ctx: &FileOpContext<'_>) -> AttrContext {
@@ -579,33 +730,38 @@ impl FileOps for AttrFileStore {
             AttrReadMode::Streaming => node.show_chunk(&attr_ctx, offset, buf)?,
             AttrReadMode::SnapshotOnOpen => {
                 let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
-                let mut st = open_arc.lock().unwrap();
-                if st.buffer.is_none() || offset == 0 {
-                    let mut generated = Vec::new();
-                    node.show(&attr_ctx, &mut generated)?;
-                    st.buffer = Some(generated);
-                }
-                let data = st.buffer.as_deref().unwrap_or(&[]);
-                copy_slice_at(data, offset, buf)
+                self.read_snapshot_on_open(&open_arc, node.as_ref(), &attr_ctx, offset, buf)?
             }
             AttrReadMode::FreshOnOffsetZero => {
                 let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
-                let mut st = open_arc.lock().unwrap();
-                if offset == 0 || st.buffer.is_none() {
+                let cached = if offset > 0 {
+                    let st = open_arc.lock().unwrap();
+                    st.buffer.as_deref().map(|d| copy_slice_at(d, offset, buf))
+                } else {
+                    None
+                };
+                if let Some(n) = cached {
+                    n
+                } else {
+                    // Generate strictly OUTSIDE `open_arc.lock()`.
                     let mut generated = Vec::new();
                     node.show(&attr_ctx, &mut generated)?;
-                    st.buffer = Some(generated);
+                    let mut st = open_arc.lock().unwrap();
+                    let data = if offset == 0 {
+                        st.buffer = Some(generated);
+                        st.buffer.as_deref().unwrap_or(&[])
+                    } else {
+                        st.buffer.get_or_insert(generated).as_slice()
+                    };
+                    copy_slice_at(data, offset, buf)
                 }
-                let data = st.buffer.as_deref().unwrap_or(&[]);
-                copy_slice_at(data, offset, buf)
             }
             AttrReadMode::Transaction => {
                 let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
                 let st = open_arc.lock().unwrap();
-                if !st.tx_done {
-                    0
-                } else {
-                    copy_slice_at(&st.tx_response, offset, buf)
+                match &st.tx_state {
+                    TxState::Done(resp) => copy_slice_at(resp, offset, buf),
+                    TxState::Idle | TxState::InProgress => 0,
                 }
             }
         };
@@ -626,13 +782,16 @@ impl FileOps for AttrFileStore {
             AttrReadMode::Transaction => {
                 let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
                 let st = open_arc.lock().unwrap();
-                if !st.tx_done {
-                    Ok(0)
-                } else {
-                    Ok(copy_slice_at(&st.tx_response, offset, buf))
+                match &st.tx_state {
+                    TxState::Done(resp) => Ok(copy_slice_at(resp, offset, buf)),
+                    TxState::Idle | TxState::InProgress => Ok(0),
                 }
             }
-            AttrReadMode::SnapshotOnOpen | AttrReadMode::FreshOnOffsetZero => {
+            AttrReadMode::SnapshotOnOpen => {
+                let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
+                self.read_snapshot_on_open(&open_arc, node.as_ref(), &attr_ctx, offset, buf)
+            }
+            AttrReadMode::FreshOnOffsetZero => {
                 let mut generated = Vec::new();
                 node.show(&attr_ctx, &mut generated)?;
                 Ok(copy_slice_at(&generated, offset, buf))
@@ -649,13 +808,26 @@ impl FileOps for AttrFileStore {
 
         if node.read_mode() == AttrReadMode::Transaction {
             let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
-            let mut st = open_arc.lock().unwrap();
-            if st.tx_done {
-                return Err(Errno::EBUSY);
+            {
+                let mut st = open_arc.lock().unwrap();
+                match st.tx_state {
+                    TxState::Idle => st.tx_state = TxState::InProgress,
+                    TxState::InProgress | TxState::Done(_) => return Err(Errno::EBUSY),
+                }
             }
+            // `open_arc` lock is DROPPED before invoking `node.transact(...)`.
+            // If `transact` returns `Err` (e.g. validation error) or unwinds, `rollback`
+            // reverts `InProgress -> Idle` so a subsequent valid write can proceed.
+            let mut rollback = TxRollbackGuard {
+                open_arc: &open_arc,
+                committed: false,
+            };
             let response = node.transact(&attr_ctx, data)?;
-            st.tx_response = response;
-            st.tx_done = true;
+            {
+                let mut st = open_arc.lock().unwrap();
+                st.tx_state = TxState::Done(response);
+                rollback.committed = true;
+            }
             ctx.offset.store(0, Ordering::Release);
             return Ok(data.len());
         }
@@ -664,6 +836,9 @@ impl FileOps for AttrFileStore {
     }
 
     fn lseek(&self, ctx: &FileOpContext<'_>, whence: SeekFrom) -> Result<u64, Errno> {
+        if ctx.flags.contains(OpenFlags::PATH) {
+            return Err(Errno::EBADF);
+        }
         let cur = ctx.offset.load(Ordering::Acquire);
         let next = match whence {
             SeekFrom::Start(pos) => pos,
@@ -671,10 +846,11 @@ impl FileOps for AttrFileStore {
             SeekFrom::End(delta) => {
                 let end_len = if let Some(open_arc) = self.get_open(ctx.backend_id) {
                     let st = open_arc.lock().unwrap();
-                    if st.tx_done {
-                        st.tx_response.len() as u64
-                    } else {
-                        st.buffer.as_ref().map_or(0, |b| b.len() as u64)
+                    match &st.tx_state {
+                        TxState::Done(resp) => resp.len() as u64,
+                        TxState::Idle | TxState::InProgress => {
+                            st.buffer.as_ref().map_or(0, |b| b.len() as u64)
+                        }
                     }
                 } else {
                     0
@@ -742,12 +918,8 @@ struct AttrFsBacking {
 }
 
 impl FsBacking for AttrFsBacking {
-    fn lookup(
-        &self,
-        _parent_ino: u64,
-        _name: &[u8],
-    ) -> Result<Option<crate::fs::BackingEntry>, Errno> {
-        Ok(None)
+    fn supports_lookup_miss(&self) -> bool {
+        false
     }
 
     fn on_inode_free(&self, _ino: u64, backend_id: u64) {

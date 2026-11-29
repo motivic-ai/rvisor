@@ -180,11 +180,23 @@ pub struct BackingEntry {
     pub symlink_target: Option<Vec<u8>>,
 }
 
-/// Optional read-through backing store hook (used by `F2` extentfs / image mounts
-/// and evictable-cache tests) allowing evicted dentries to be re-materialized on lookup.
+/// Optional read-through backing store / inode-cleanup hook (used by `F2`
+/// extentfs / image mounts, `MemFs`, `AttrTree`, and evictable-cache tests).
 pub trait FsBacking: Send + Sync {
+    /// Returns `true` if [`Self::lookup`] can materialize entries absent from the
+    /// in-memory dentry cache (e.g., lazy read-through image / extent filesystems).
+    ///
+    /// Pure in-memory filesystems (`MemFs`, `AttrTree`) that only use
+    /// [`Self::on_inode_free`] leave this `false` so cache misses (`ENOENT`) stay
+    /// on the lock-free path walk fast path.
+    fn supports_lookup_miss(&self) -> bool {
+        false
+    }
+
     /// Look up child `name` inside directory `parent_ino`.
-    fn lookup(&self, parent_ino: u64, name: &[u8]) -> Result<Option<BackingEntry>, Errno>;
+    fn lookup(&self, _parent_ino: u64, _name: &[u8]) -> Result<Option<BackingEntry>, Errno> {
+        Ok(None)
+    }
 
     /// Optional notification invoked after an inode row is permanently freed from `Table<Inode>`.
     fn on_inode_free(&self, _ino: u64, _backend_id: u64) {}
@@ -455,6 +467,7 @@ pub struct Filesystem {
     budget: RwLock<FsBudget>,
     evict_cursor: AtomicU32,
     backing: Option<Arc<dyn FsBacking>>,
+    supports_lookup_miss: bool,
 
     // --- Table<Dentry> and its columns ---
     pub(crate) dentries: Table<Dentry>,
@@ -603,6 +616,8 @@ impl Filesystem {
         sibling_links.init(&mut root_dentry_draft, ListLinks::unlinked());
         let root_dentry = root_dentry_draft.publish();
 
+        let supports_lookup_miss = backing.as_ref().is_some_and(|b| b.supports_lookup_miss());
+
         Ok(Arc::new(Self {
             id: FsId::next(),
             fs_type: config.fs_type,
@@ -612,6 +627,7 @@ impl Filesystem {
             budget: RwLock::new(config.budget),
             evict_cursor: AtomicU32::new(0),
             backing,
+            supports_lookup_miss,
             dentries,
             dentry_cold,
             dentry_pin,
@@ -666,6 +682,13 @@ impl Filesystem {
     #[inline]
     pub fn has_backing(&self) -> bool {
         self.backing.is_some()
+    }
+
+    /// Returns `true` if this filesystem's backing store can materialize entries
+    /// missing from the dentry cache (requiring fallback from lock-free lookup on miss).
+    #[inline]
+    pub fn supports_lookup_miss(&self) -> bool {
+        self.supports_lookup_miss
     }
 
     pub fn budget(&self) -> FsBudget {
@@ -1344,7 +1367,10 @@ impl Filesystem {
             }
         }
 
-        // If no backing store, authoritatively ENOENT.
+        // If no read-through backing store, authoritatively ENOENT.
+        if !self.supports_lookup_miss {
+            return Err(Errno::ENOENT);
+        }
         let Some(backing) = &self.backing else {
             return Err(Errno::ENOENT);
         };
@@ -1876,6 +1902,25 @@ impl Filesystem {
         new_name: &[u8],
         flags: u32,
     ) -> Result<(), Errno> {
+        self.rename_with_slash(
+            thread, old_dir, old_name, new_dir, new_name, flags, false, false,
+        )
+    }
+
+    /// Rename entry with explicit trailing-slash indicators from path parsing
+    /// (`old_trailing_slash` / `new_trailing_slash` require the source entry to be a directory).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rename_with_slash(
+        &self,
+        thread: &RegisteredThread,
+        old_dir: Handle<Dentry>,
+        old_name: &[u8],
+        new_dir: Handle<Dentry>,
+        new_name: &[u8],
+        flags: u32,
+        old_trailing_slash: bool,
+        new_trailing_slash: bool,
+    ) -> Result<(), Errno> {
         if (flags & !RENAME_NOREPLACE) != 0 {
             return Err(Errno::EINVAL);
         }
@@ -1906,6 +1951,8 @@ impl Filesystem {
             new_key_hash,
             new_frozen_name,
             flags,
+            old_trailing_slash,
+            new_trailing_slash,
         );
 
         match result {
@@ -1939,6 +1986,8 @@ impl Filesystem {
         new_key_hash: u64,
         new_frozen_name: Handle<FrozenStr>,
         flags: u32,
+        old_trailing_slash: bool,
+        new_trailing_slash: bool,
     ) -> Result<RenameCleanup, Errno> {
         // Step 1: Acquire per-FS FsRename lock (level 10) to serialize cross-directory
         // ancestry checks and rename_seq updates.
@@ -1984,12 +2033,25 @@ impl Filesystem {
                 (d_ino, src, dst)
             };
 
-            if dst_opt == Some(src_h) {
-                // POSIX: renaming a file to itself is a successful no-op.
-                return Ok((Some(new_frozen_name), None));
-            }
             if dst_opt.is_some() && (flags & RENAME_NOREPLACE) != 0 {
                 return Err(Errno::EEXIST);
+            }
+            if dst_opt == Some(src_h) {
+                if old_trailing_slash || new_trailing_slash {
+                    let pin = thread.pin();
+                    let s_ino = self
+                        .dentry_cold
+                        .get(&pin, &self.dentries, src_h)
+                        .ok_or(Errno::ENOENT)?
+                        .inode
+                        .load(Ordering::Acquire);
+                    let smode = self.inode_mode_lockfree(&pin, s_ino).ok_or(Errno::ENOENT)?;
+                    if !is_dir(smode) {
+                        return Err(Errno::ENOTDIR);
+                    }
+                }
+                // POSIX: renaming a file to itself is a successful no-op.
+                return Ok((Some(new_frozen_name), None));
             }
 
             // Lock src and optional dst via parent-before-child (ascending index if both).
@@ -2042,7 +2104,16 @@ impl Filesystem {
                 new_key_hash,
                 new_name_hash,
                 new_frozen_name,
+                old_trailing_slash,
+                new_trailing_slash,
             );
+        }
+
+        // Distinct handles sharing the same table slot index means at least one
+        // carries a stale generation (already freed/recycled). Reject cleanly
+        // BEFORE attempting to acquire a pair of row locks on the same index.
+        if old_dir.index == new_dir.index {
+            return Err(Errno::ENOENT);
         }
 
         // Cross-directory rename: determine ancestry relationship under FsRename so
@@ -2174,6 +2245,8 @@ impl Filesystem {
             new_key_hash,
             new_name_hash,
             new_frozen_name,
+            old_trailing_slash,
+            new_trailing_slash,
         )
     }
 
@@ -2191,6 +2264,8 @@ impl Filesystem {
         new_key_hash: u64,
         new_name_hash: u64,
         new_frozen_name: Handle<FrozenStr>,
+        old_trailing_slash: bool,
+        new_trailing_slash: bool,
     ) -> Result<RenameCleanup, Errno> {
         let old_dir = old_guard.handle();
         let new_dir = new_guard_opt.as_ref().map_or(old_dir, |ng| ng.handle());
@@ -2212,6 +2287,12 @@ impl Filesystem {
             (ino, old_nm, is_dir(mode))
         };
 
+        // POSIX: a trailing slash on either oldpath or newpath requires the source
+        // entry to be a directory.
+        if (old_trailing_slash || new_trailing_slash) && !src_is_dir {
+            return Err(Errno::ENOTDIR);
+        }
+
         // Validate optional destination replacement.
         let dst_info = if let Some(dst_guard) = dst_guard_opt.as_ref() {
             let dst_h = dst_guard.handle();
@@ -2229,6 +2310,11 @@ impl Filesystem {
                 let mode = self.inode_mode_lockfree(&pin, ino).ok_or(Errno::ENOENT)?;
                 (ino, dnm, is_dir(mode))
             };
+            if src_inode == dst_inode {
+                // POSIX: renaming between two hard links to the same inode is a
+                // no-op returning Ok(()) without unlinking either link or modifying nlink.
+                return Ok((Some(new_frozen_name), None));
+            }
             if src_is_dir && !dst_is_dir {
                 return Err(Errno::ENOTDIR);
             }
@@ -2309,6 +2395,23 @@ impl Filesystem {
             }
 
             // 2. Move src out of old bucket, update parent/children/name, insert into new bucket.
+            //
+            // RCU invariant (`ChainedHashTable` + `rename_seq` + `MAX_LOCKFREE_CHAIN_STEPS`):
+            // Unlike an unlink, an in-place rename removes `src_h` from `old_key_hash` and
+            // immediately re-inserts the SAME live handle into `new_key_hash` (overwriting
+            // `hash_next[src_h]`) without waiting for a quiescence period so `src_h`'s handle,
+            // pins, and open FDs remain intact. This is sound for concurrent lock-free readers
+            // (`lookup_child_lockfree` and `find_child_under_parent_lock`) because:
+            //   1. `Table<Dentry>` retains all slot/column memory for the entire `OnlinePin`
+            //      epoch, so traversing an overwritten `hash_next` pointer is always memory-safe.
+            //   2. This remove -> mutate -> insert sequence is strictly bracketed by
+            //      `self.rename_seq.write_begin()` (`_rseq`), and every `child_hash.lookup`
+            //      caller samples `rename_seq` before scanning, validates `rename_seq` on every
+            //      live node AND after the scan, and caps iterations at `MAX_LOCKFREE_CHAIN_STEPS`.
+            //   3. Because `src_h` is live, any reader deflected onto `new_key_hash`'s chain (or
+            //      into a transient back-and-forth rename cycle) MUST visit a live node and
+            //      immediately abort on `rename_seq` mismatch / step cap -> Retry, never
+            //      returning a false `NotFound`, a wrong child, or looping forever.
             self.child_hash
                 .remove(&self.dentries, &self.hash_next, old_key_hash, src_h);
 
@@ -2581,6 +2684,7 @@ impl Filesystem {
         let n = live.len();
         let start = (self.evict_cursor.load(Ordering::Relaxed) as usize) % n;
         let mut candidates: Vec<(Handle<Dentry>, Handle<Dentry>)> = Vec::new();
+        let mut scanned = 0usize;
 
         // Two clock sweeps: first sweep gives recently-referenced entries a second chance
         // by clearing `DENTRY_FLAG_LRU_REF`; second sweep collects remaining unpinned leaves.
@@ -2591,6 +2695,7 @@ impl Filesystem {
                     if candidates.len() >= max_evict {
                         break;
                     }
+                    scanned += 1;
                     let idx = (start + offset) % n;
                     let h = live[idx];
                     let Some(word) = self.dentry_pin.get(&pin, &self.dentries, h) else {
@@ -2630,22 +2735,32 @@ impl Filesystem {
                 }
             }
         }
-        self.evict_cursor.store(
-            ((start + candidates.len()) % n.max(1)) as u32,
-            Ordering::Relaxed,
-        );
+        self.evict_cursor
+            .store(((start + scanned) % n.max(1)) as u32, Ordering::Relaxed);
 
         // Phase 2: Acquire parent -> child DentryRow locks per candidate, re-verify
-        // parent link, leaf emptiness, and atomic unpinned CAS before evicting.
+        // parent link BEFORE locking child (prevents AB-BA deadlock against concurrent
+        // rename/rmdir), leaf emptiness, and atomic unpinned CAS before evicting.
         let mut to_free: Vec<(Handle<Dentry>, Handle<FrozenStr>, Handle<Inode>)> = Vec::new();
         for (parent, child) in candidates {
             if to_free.len() >= max_evict {
                 break;
             }
+            if child == parent {
+                continue;
+            }
             let evicted = {
                 let Some(mut parent_guard) = self.dentry_lock.write(&self.dentries, parent) else {
                     continue;
                 };
+                // CRITICAL lock-order validation: while holding `parent_guard`, verify
+                // `child` is STILL directly owned by `parent` BEFORE locking `child`.
+                // Because moving/detaching `child` from `parent` requires `parent_guard`,
+                // this guarantees `parent -> child` strictly obeys global parent-before-child
+                // tree ordering and cannot AB-BA deadlock with concurrent `rename`/`rmdir`.
+                if self.parent_owner.owner_of(&self.dentries, child) != Some(parent) {
+                    continue;
+                }
                 let Some(mut child_guard) = self
                     .dentry_lock
                     .try_write_child_checked(&self.dentries, &parent_guard, child)

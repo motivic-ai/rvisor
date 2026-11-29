@@ -51,8 +51,8 @@ pub use abi::{
     S_IFSOCK, S_ISGID, S_ISUID, S_ISVTX, SEEK_CUR, SEEK_END, SEEK_SET, SeekFrom, Stat,
 };
 pub use attr::{
-    AttrContext, AttrFileStore, AttrNotifier, AttrOps, AttrReadMode, AttrTree, EventCounterAttr,
-    ReadOnlyAttr, ReadWriteAttr, TransactionAttr,
+    AttrContext, AttrFileStore, AttrNotifier, AttrOps, AttrReadMode, AttrTree, DeferredAttrNotify,
+    EventCounterAttr, ReadOnlyAttr, ReadWriteAttr, TransactionAttr,
 };
 pub use fd_table::{AtomicFdSlot, DEFAULT_NOFILE_LIMIT, FdTable, MAX_FD_LIMIT};
 pub use file::{
@@ -66,7 +66,7 @@ pub use fs::{
     FsBacking, FsBudget, FsId, FsMemoryStats, InodeMeta, LockfreeChildLookup, TableMemoryTracker,
 };
 pub use fs_context::{FsContextState, FsContextTable};
-pub use memfs::{DirectoryFileOps, MemFileStore, MemFs};
+pub use memfs::{DirectoryFileOps, MemFileStore, MemFs, SymlinkFileOps};
 pub use mount::{MountMeta, MountTable, PathHandle, PinnedPath};
 pub use name::{FROZEN_CHUNK_INLINE, FrozenStrChunk, FrozenStrTable, hash_name, hash_parent_name};
 pub use ops::{

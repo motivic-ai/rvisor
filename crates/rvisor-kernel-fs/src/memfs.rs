@@ -16,7 +16,7 @@ use rvisor_kernel_core::kind::{Dentry, Inode};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 
 use crate::abi::{Dirent, OpenFlags, PollEvents, SeekFrom, Stat};
-use crate::fs::{BackingEntry, CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking};
+use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking};
 use crate::name::host_to_errno;
 use crate::ops::{FileOpContext, FileOps};
 
@@ -161,6 +161,9 @@ impl FileOps for MemFileStore {
     }
 
     fn lseek(&self, ctx: &FileOpContext<'_>, whence: SeekFrom) -> Result<u64, Errno> {
+        if ctx.flags.contains(OpenFlags::PATH) {
+            return Err(Errno::EBADF);
+        }
         let cur = ctx.offset.load(Ordering::Acquire);
         let next = match whence {
             SeekFrom::Start(pos) => pos,
@@ -174,6 +177,13 @@ impl FileOps for MemFileStore {
         };
         ctx.offset.store(next, Ordering::Release);
         Ok(next)
+    }
+
+    fn readdir(&self, ctx: &FileOpContext<'_>, _max_entries: usize) -> Result<Vec<Dirent>, Errno> {
+        if ctx.flags.contains(OpenFlags::PATH) {
+            return Err(Errno::EBADF);
+        }
+        Err(Errno::ENOTDIR)
     }
 
     fn poll_readiness(&self, _ctx: &FileOpContext<'_>) -> PollEvents {
@@ -190,7 +200,10 @@ impl FileOps for MemFileStore {
 pub struct DirectoryFileOps;
 
 impl FileOps for DirectoryFileOps {
-    fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+    fn read(&self, ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+        if ctx.flags.contains(OpenFlags::PATH) {
+            return Err(Errno::EBADF);
+        }
         Err(Errno::EISDIR)
     }
 
@@ -199,6 +212,9 @@ impl FileOps for DirectoryFileOps {
     }
 
     fn lseek(&self, ctx: &FileOpContext<'_>, whence: SeekFrom) -> Result<u64, Errno> {
+        if ctx.flags.contains(OpenFlags::PATH) {
+            return Err(Errno::EBADF);
+        }
         let cur = ctx.offset.load(Ordering::Acquire);
         let next = match whence {
             SeekFrom::Start(pos) => pos,
@@ -215,6 +231,9 @@ impl FileOps for DirectoryFileOps {
     }
 
     fn readdir(&self, ctx: &FileOpContext<'_>, max_entries: usize) -> Result<Vec<Dirent>, Errno> {
+        if ctx.flags.contains(OpenFlags::PATH) {
+            return Err(Errno::EBADF);
+        }
         let fs = ctx.fs.ok_or(Errno::EBADF)?;
         let all = fs.readdir(ctx.thread, ctx.dentry)?;
         let cur = ctx.offset.load(Ordering::Acquire) as usize;
@@ -227,13 +246,57 @@ impl FileOps for DirectoryFileOps {
     }
 }
 
+/// Built-in [`FileOps`] handler for [`crate::ops::FileKind::SYMLINK`] (e.g. symlinks
+/// opened with `O_PATH | O_NOFOLLOW`). Supports `fstat`, rejecting I/O ops with `EBADF`.
+pub struct SymlinkFileOps;
+
+impl FileOps for SymlinkFileOps {
+    fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+        Err(Errno::EBADF)
+    }
+
+    fn pread(
+        &self,
+        _ctx: &FileOpContext<'_>,
+        _offset: u64,
+        _buf: &mut [u8],
+    ) -> Result<usize, Errno> {
+        Err(Errno::EBADF)
+    }
+
+    fn write(&self, _ctx: &FileOpContext<'_>, _data: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::EBADF)
+    }
+
+    fn pwrite(&self, _ctx: &FileOpContext<'_>, _offset: u64, _data: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::EBADF)
+    }
+
+    fn lseek(&self, _ctx: &FileOpContext<'_>, _whence: SeekFrom) -> Result<u64, Errno> {
+        Err(Errno::EBADF)
+    }
+
+    fn readdir(&self, _ctx: &FileOpContext<'_>, _max_entries: usize) -> Result<Vec<Dirent>, Errno> {
+        Err(Errno::EBADF)
+    }
+
+    fn ioctl(&self, _ctx: &FileOpContext<'_>, _cmd: u64, _arg: u64) -> Result<u64, Errno> {
+        Err(Errno::EBADF)
+    }
+
+    fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
+        let fs = ctx.fs.ok_or(Errno::EBADF)?;
+        fs.stat_inode(ctx.inode)
+    }
+}
+
 struct MemFsBacking {
     store: Arc<MemFileStore>,
 }
 
 impl FsBacking for MemFsBacking {
-    fn lookup(&self, _parent_ino: u64, _name: &[u8]) -> Result<Option<BackingEntry>, Errno> {
-        Ok(None)
+    fn supports_lookup_miss(&self) -> bool {
+        false
     }
 
     fn on_inode_free(&self, _ino: u64, backend_id: u64) {

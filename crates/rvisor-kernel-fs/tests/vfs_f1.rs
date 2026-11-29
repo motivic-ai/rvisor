@@ -19,15 +19,16 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{Dentry, FileContent};
-use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
+use rvisor_kernel_core::{Host, HostError, HostRegion, LockLevel, RegionId, init_host};
 use rvisor_kernel_fs::{
-    AttrContext, AttrReadMode, AttrTree, BackingEntry, CreateInodeSpec, EventCounterAttr,
-    FD_CLOEXEC, FdTable, FileDescDropAction, FileKind, FileOpContext, FileOps, Filesystem,
-    FilesystemConfig, FsBacking, FsBudget, LookupFlags, MemFs, MountFlags, NAME_MAX, O_CLOEXEC,
-    OpenFlags, PollEvents, RENAME_NOREPLACE, ReadOnlyAttr, ReadWriteAttr, ReadinessListener,
-    S_IFREG, SeekFrom, TableMemoryTracker, TransactionAttr, Vfs,
+    AttrContext, AttrNotifier, AttrReadMode, AttrTree, BackingEntry, CreateInodeSpec,
+    EventCounterAttr, FD_CLOEXEC, FdTable, FileDescDropAction, FileDescSpec, FileKind,
+    FileOpContext, FileOps, Filesystem, FilesystemConfig, FsBacking, FsBudget, LookupFlags, MemFs,
+    MountFlags, NAME_MAX, O_CLOEXEC, OpenFlags, PollEvents, RENAME_NOREPLACE, ReadOnlyAttr,
+    ReadWriteAttr, ReadinessListener, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, SeekFrom,
+    TableMemoryTracker, TransactionAttr, Vfs,
 };
-use rvisor_kernel_table::{Handle, QuiescenceDomain, TableConfig};
+use rvisor_kernel_table::{GlobalLock, Handle, QuiescenceDomain, TableConfig};
 
 // ---------------------------------------------------------------------------
 // 100% safe `#![forbid(unsafe_code)]` Rule-H1 TestHost with poison-byte fill
@@ -944,6 +945,10 @@ struct MapBacking {
 }
 
 impl FsBacking for MapBacking {
+    fn supports_lookup_miss(&self) -> bool {
+        true
+    }
+
     fn lookup(&self, parent_ino: u64, name: &[u8]) -> Result<Option<BackingEntry>, Errno> {
         Ok(self
             .entries
@@ -2111,4 +2116,1435 @@ fn evictor_concurrent_pin_vs_kill_race_hazard_o_d2_5() {
         "expected nested evictable tree reclaimed <= 16 dentries, got {} (rep={rep:?})",
         after.dentry_live_rows
     );
+}
+
+// ---------------------------------------------------------------------------
+// 11. Audit #1 regression: evict_unpinned vs concurrent rename & rmdir (no AB-BA deadlock)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_1_evict_unpinned_vs_concurrent_rename_and_rmdir_no_deadlock() {
+    let _ = test_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+
+    let mut cfg = FilesystemConfig::compact("evict-rename");
+    cfg.default_evictable = true;
+    let fs = Filesystem::new(Arc::clone(&domain), &thread, cfg, None).unwrap();
+
+    // Build /a, /b and nested evictable subdirs /a/d1, /b/d2 plus leaves.
+    let (dir_a, _) = fs
+        .create_entry(
+            &thread,
+            fs.root_dentry(),
+            b"a",
+            &CreateInodeSpec::directory(0o755),
+            true,
+        )
+        .unwrap();
+    let (dir_b, _) = fs
+        .create_entry(
+            &thread,
+            fs.root_dentry(),
+            b"b",
+            &CreateInodeSpec::directory(0o755),
+            true,
+        )
+        .unwrap();
+    let (dir_d1, _) = fs
+        .create_entry(
+            &thread,
+            dir_a,
+            b"d1",
+            &CreateInodeSpec::directory(0o755),
+            false,
+        )
+        .unwrap();
+    let (dir_d2, _) = fs
+        .create_entry(
+            &thread,
+            dir_b,
+            b"d2",
+            &CreateInodeSpec::directory(0o755),
+            false,
+        )
+        .unwrap();
+    let _ = fs.create_entry(
+        &thread,
+        dir_d1,
+        b"leaf1",
+        &CreateInodeSpec::regular(0o644, 0),
+        false,
+    );
+    let _ = fs.create_entry(
+        &thread,
+        dir_d2,
+        b"leaf2",
+        &CreateInodeSpec::regular(0o644, 0),
+        false,
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let bar = Arc::new(Barrier::new(6)); // 2 evictors + 2 renamers + 1 churner + main
+    let mut joins = Vec::new();
+
+    // 2 evictor threads hammering `evict_unpinned`.
+    for _ in 0..2 {
+        let dom = Arc::clone(&domain);
+        let f = Arc::clone(&fs);
+        let s = Arc::clone(&stop);
+        let b = Arc::clone(&bar);
+        joins.push(thread::spawn(move || {
+            let mut rt = dom.register();
+            b.wait();
+            let mut passes = 0usize;
+            while !s.load(Ordering::Relaxed) {
+                let _ = f.evict_unpinned(&rt, 8);
+                passes += 1;
+                if (passes & 15) == 0 {
+                    rt.quiesce();
+                }
+            }
+            rt.quiesce();
+            passes
+        }));
+    }
+
+    // 2 renamer threads flipping d1/d2 across a and b (including parent-child inversions!).
+    for tid in 0..2 {
+        let dom = Arc::clone(&domain);
+        let f = Arc::clone(&fs);
+        let s = Arc::clone(&stop);
+        let b = Arc::clone(&bar);
+        joins.push(thread::spawn(move || {
+            let mut rt = dom.register();
+            b.wait();
+            let mut ops = 0usize;
+            while !s.load(Ordering::Relaxed) {
+                if tid == 0 {
+                    let _ = f.rename(&rt, dir_a, b"d1", dir_b, b"d1", 0);
+                    let _ = f.rename(&rt, dir_b, b"d1", dir_a, b"d1", 0);
+                } else {
+                    let _ = f.rename(&rt, dir_b, b"d2", dir_a, b"d2", 0);
+                    let _ = f.rename(&rt, dir_a, b"d2", dir_b, b"d2", 0);
+                }
+                ops += 1;
+                if (ops & 31) == 0 {
+                    rt.quiesce();
+                }
+            }
+            rt.quiesce();
+            ops
+        }));
+    }
+
+    // 1 churner recreating evictable children & rmdiring empty subdirs.
+    {
+        let dom = Arc::clone(&domain);
+        let f = Arc::clone(&fs);
+        let s = Arc::clone(&stop);
+        let b = Arc::clone(&bar);
+        joins.push(thread::spawn(move || {
+            let mut rt = dom.register();
+            b.wait();
+            let mut i = 0usize;
+            while !s.load(Ordering::Relaxed) {
+                let name = format!("ephemeral_{}", i & 15);
+                let _ = f.create_entry(
+                    &rt,
+                    if (i & 1) == 0 { dir_a } else { dir_b },
+                    name.as_bytes(),
+                    &CreateInodeSpec::directory(0o755),
+                    false,
+                );
+                let _ = f.rmdir(
+                    &rt,
+                    if (i & 1) == 0 { dir_b } else { dir_a },
+                    name.as_bytes(),
+                );
+                i += 1;
+                if (i & 31) == 0 {
+                    rt.quiesce();
+                }
+            }
+            rt.quiesce();
+            i
+        }));
+    }
+
+    bar.wait();
+    thread.while_offline(|| {
+        thread::sleep(Duration::from_millis(200));
+    });
+    stop.store(true, Ordering::Relaxed);
+    let total: usize = joins.into_iter().map(|j| j.join().unwrap()).sum();
+    assert!(total > 100);
+
+    // Verify zero cycles and clean unpin.
+    assert!(fs.walk_to_root(&thread, dir_a).is_ok());
+    assert!(fs.walk_to_root(&thread, dir_b).is_ok());
+    fs.unpin_dentry(&thread, dir_a);
+    fs.unpin_dentry(&thread, dir_b);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Audit #2 regression: FileDescriptionTable at-most-once ReleaseNow
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_2_file_desc_gc_kill_and_remove_inflight_releases_exactly_once() {
+    let (_domain, vfs, root_mem, thread, ctx) = setup_vfs();
+    let root_fs = root_mem.filesystem();
+
+    // Register a custom tracking FileOps so we can verify `FileOps::release` count
+    // alongside real `(mount, dentry)` pin counts!
+    let custom_kind = FileKind::from_raw(FileKind::CUSTOM_BASE + 1);
+    let tracking_ops = MockUnixSocketOps::new();
+    vfs.register_file_ops(custom_kind, Arc::clone(&tracking_ops) as Arc<dyn FileOps>);
+
+    // Create a backing file so our FileDescription owns a real (mount, dentry) pin!
+    let (file_dentry, file_inode) = root_mem
+        .create_file_with_bytes(&thread, root_fs.root_dentry(), b"gc_target", 0o644, b"x")
+        .unwrap();
+    let root_mount = vfs.mounts().root_mount();
+
+    // Helper: allocate a FileDescription pinned to (root_mount, file_dentry).
+    let alloc_backed = || {
+        let pp = vfs
+            .mounts()
+            .pin_path(
+                &thread,
+                rvisor_kernel_fs::PathHandle {
+                    mount: root_mount,
+                    dentry: file_dentry,
+                    inode: file_inode,
+                },
+            )
+            .unwrap();
+        vfs.file_table()
+            .alloc(
+                &thread,
+                FileDescSpec {
+                    kind: custom_kind,
+                    flags: OpenFlags::RDWR,
+                    mount: pp.mount,
+                    dentry: pp.dentry,
+                    inode: pp.inode,
+                    backend_id: 77,
+                    backend_aux: 0,
+                },
+            )
+            .unwrap()
+    };
+
+    // Case A: `try_gc_kill` claims teardown BEFORE `remove_inflight` drains inflight 2 -> 1 -> 0.
+    // `remove_inflight` MUST NOT return `ReleaseNow` a second time, and `finish_release` /
+    // `FileOps::release` / `unpin_dentry` MUST run EXACTLY ONCE!
+    let mnt_pins_before = vfs.mounts().mount_pin_count(&thread, root_mount).unwrap();
+    let h1 = alloc_backed();
+    assert_eq!(root_fs.dentry_pin_count(&thread, file_dentry), Some(1));
+    assert_eq!(
+        vfs.mounts().mount_pin_count(&thread, root_mount),
+        Some(mnt_pins_before + 1)
+    );
+
+    {
+        let pin = thread.pin();
+        assert!(vfs.file_table().add_inflight(&pin, h1));
+        assert!(vfs.file_table().add_inflight(&pin, h1));
+        assert_eq!(
+            vfs.file_table().unpin_external(&pin, h1),
+            FileDescDropAction::BecameGcCandidate
+        );
+        // GC claims ownership of teardown by setting FILE_DESC_DEAD_BIT (0 -> 1).
+        assert!(vfs.file_table().try_gc_kill(&pin, h1));
+        // Second GC kill attempt must fail.
+        assert!(!vfs.file_table().try_gc_kill(&pin, h1));
+        // Draining both inflight refs while FILE_DESC_DEAD_BIT is already set MUST return Alive!
+        assert_eq!(
+            vfs.file_table().remove_inflight(&pin, h1),
+            FileDescDropAction::Alive
+        );
+        assert_eq!(
+            vfs.file_table().remove_inflight(&pin, h1),
+            FileDescDropAction::Alive
+        );
+        let counts = vfs.file_table().pin_counts(&pin, h1).unwrap();
+        assert!(counts.dead);
+        assert_eq!(counts.external_pins, 0);
+        assert_eq!(counts.inflight_count, 0);
+    }
+
+    // Only the GC winner runs `finish_release` -> runs EXACTLY ONCE!
+    vfs.file_table()
+        .finish_release(&thread, vfs.mounts(), vfs.ops_registry(), h1);
+    assert_eq!(tracking_ops.released.load(Ordering::Acquire), 1);
+    assert_eq!(root_fs.dentry_pin_count(&thread, file_dentry), Some(0));
+    assert_eq!(
+        vfs.mounts().mount_pin_count(&thread, root_mount),
+        Some(mnt_pins_before)
+    );
+
+    // Case B: `try_gc_kill` -> `finish_release` BEFORE `remove_inflight` -> still releases ONCE!
+    let h2 = alloc_backed();
+    {
+        let pin = thread.pin();
+        assert!(vfs.file_table().add_inflight(&pin, h2));
+        assert_eq!(
+            vfs.file_table().unpin_external(&pin, h2),
+            FileDescDropAction::BecameGcCandidate
+        );
+        assert!(vfs.file_table().try_gc_kill(&pin, h2));
+    }
+    vfs.file_table()
+        .finish_release(&thread, vfs.mounts(), vfs.ops_registry(), h2);
+    {
+        let pin = thread.pin();
+        assert_eq!(
+            vfs.file_table().remove_inflight(&pin, h2),
+            FileDescDropAction::Alive
+        );
+    }
+    assert_eq!(tracking_ops.released.load(Ordering::Acquire), 2);
+    assert_eq!(root_fs.dentry_pin_count(&thread, file_dentry), Some(0));
+
+    // Case C: Non-GC teardown via `remove_inflight` still returns `ReleaseNow` cleanly once!
+    let h3 = alloc_backed();
+    {
+        let pin = thread.pin();
+        assert!(vfs.file_table().add_inflight(&pin, h3));
+        assert_eq!(
+            vfs.file_table().unpin_external(&pin, h3),
+            FileDescDropAction::BecameGcCandidate
+        );
+        assert_eq!(
+            vfs.file_table().remove_inflight(&pin, h3),
+            FileDescDropAction::ReleaseNow
+        );
+    }
+    vfs.file_table()
+        .finish_release(&thread, vfs.mounts(), vfs.ops_registry(), h3);
+    assert_eq!(tracking_ops.released.load(Ordering::Acquire), 3);
+    assert_eq!(root_fs.dentry_pin_count(&thread, file_dentry), Some(0));
+    assert_eq!(
+        vfs.mounts().mount_pin_count(&thread, root_mount),
+        Some(mnt_pins_before)
+    );
+
+    vfs.unpin_fs_context(&thread, ctx);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Audit #3 regression: quiesced fs_slot reuse & concurrent mount/umount walks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_3_mount_fs_slot_quiescence_prevents_aba_and_reclaims_after_quiesce() {
+    let (domain, vfs, _root_mem, mut thread, ctx) = setup_vfs();
+    vfs.mkdir(&thread, ctx, b"/mnt", 0o755).unwrap();
+
+    // Register a second online thread that simulates a lock-free walker staying online
+    // across unmount + remount without passing a quiescent point yet.
+    let mut online_walker = domain.register();
+
+    let fs1 = MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+    let m1 = vfs
+        .mount_at(&thread, ctx, b"/mnt", fs1.filesystem(), MountFlags::EMPTY)
+        .unwrap();
+    let slot1 = {
+        let pin = online_walker.pin();
+        vfs.mounts().meta_lockfree(&pin, m1).unwrap().fs_slot
+    };
+
+    // Unmount `fs1` and immediately mount `fs2` while `online_walker` is still online!
+    vfs.umount_at(&thread, ctx, b"/mnt").unwrap();
+    let fs2 = MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+    let m2 = vfs
+        .mount_at(&thread, ctx, b"/mnt", fs2.filesystem(), MountFlags::EMPTY)
+        .unwrap();
+    let slot2 = {
+        let pin = thread.pin();
+        vfs.mounts().meta_lockfree(&pin, m2).unwrap().fs_slot
+    };
+
+    // CRITICAL (Audit #3): `slot1` MUST NOT be immediately recycled while `online_walker`
+    // is still online at the pre-retirement epoch!
+    assert_ne!(
+        slot1, slot2,
+        "fs_slot was recycled before quiescence while an online walker was active!"
+    );
+    assert!(
+        vfs.mounts().get_fs_for_thread(&online_walker, m1).is_none(),
+        "stale mount handle must never resolve to a newly mounted filesystem"
+    );
+
+    // Once EVERY registered thread passes quiescence and `poll_reclaim()` runs, `slot1`
+    // becomes safe to recycle cleanly!
+    online_walker.quiesce();
+    thread.quiesce_and_advance();
+    online_walker.quiesce();
+    thread.quiesce_and_advance();
+    vfs.mounts().poll_reclaim();
+
+    vfs.mkdir(&thread, ctx, b"/mnt2", 0o755).unwrap();
+    let fs3 = MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+    let m3 = vfs
+        .mount_at(&thread, ctx, b"/mnt2", fs3.filesystem(), MountFlags::EMPTY)
+        .unwrap();
+    let slot3 = {
+        let pin = thread.pin();
+        vfs.mounts().meta_lockfree(&pin, m3).unwrap().fs_slot
+    };
+    assert_eq!(
+        slot3, slot1,
+        "quiesced fs_slot should be recycled after all online threads pass quiescence"
+    );
+
+    // Stress concurrent mount/umount vs lock-free walkers verifying no stale cross-FS errors.
+    vfs.umount_at(&thread, ctx, b"/mnt2").unwrap();
+    vfs.umount_at(&thread, ctx, b"/mnt").unwrap();
+
+    let fs_alpha = MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+    fs_alpha
+        .create_file_with_bytes(
+            &thread,
+            fs_alpha.filesystem().root_dentry(),
+            b"probe",
+            0o644,
+            b"alpha",
+        )
+        .unwrap();
+    let fs_beta = MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+    fs_beta
+        .create_file_with_bytes(
+            &thread,
+            fs_beta.filesystem().root_dentry(),
+            b"other",
+            0o644,
+            b"beta",
+        )
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let bar = Arc::new(Barrier::new(5)); // 3 walkers + 1 mounter + main
+    let mut joins = Vec::new();
+    for _ in 0..3 {
+        let dom = Arc::clone(&domain);
+        let v = Arc::clone(&vfs);
+        let s = Arc::clone(&stop);
+        let b = Arc::clone(&bar);
+        joins.push(thread::spawn(move || {
+            let mut rt = dom.register();
+            let my_ctx = v.create_root_fs_context(&rt, 0).unwrap();
+            b.wait();
+            let mut walks = 0usize;
+            while !s.load(Ordering::Relaxed) {
+                match v.lookup_path(&rt, my_ctx, b"/mnt/probe", LookupFlags::FOLLOW_LAST_SYMLINK) {
+                    Ok(p) => v.unpin_path(&rt, p),
+                    Err(Errno::ENOENT) => {}
+                    Err(other) => panic!("unexpected mount-race lookup error: {other:?}"),
+                }
+                walks += 1;
+                if (walks & 31) == 0 {
+                    rt.quiesce();
+                }
+            }
+            v.unpin_fs_context(&rt, my_ctx);
+            rt.quiesce();
+            walks
+        }));
+    }
+    {
+        let dom = Arc::clone(&domain);
+        let v = Arc::clone(&vfs);
+        let s = Arc::clone(&stop);
+        let b = Arc::clone(&bar);
+        let fa = fs_alpha.filesystem();
+        let fb = fs_beta.filesystem();
+        joins.push(thread::spawn(move || {
+            let mut rt = dom.register();
+            let my_ctx = v.create_root_fs_context(&rt, 0).unwrap();
+            b.wait();
+            let mut toggles = 0usize;
+            let mut mounted = false;
+            while !s.load(Ordering::Relaxed) {
+                if !mounted {
+                    let target_fs = if (toggles & 1) == 0 {
+                        Arc::clone(&fa)
+                    } else {
+                        Arc::clone(&fb)
+                    };
+                    if v.mount_at(&rt, my_ctx, b"/mnt", target_fs, MountFlags::EMPTY)
+                        .is_ok()
+                    {
+                        mounted = true;
+                    }
+                } else if v.umount_at(&rt, my_ctx, b"/mnt").is_ok() {
+                    mounted = false;
+                    toggles += 1;
+                }
+                if (toggles & 15) == 0 {
+                    rt.quiesce();
+                }
+            }
+            while mounted {
+                if v.umount_at(&rt, my_ctx, b"/mnt").is_ok() {
+                    mounted = false;
+                } else {
+                    thread::yield_now();
+                }
+            }
+            v.unpin_fs_context(&rt, my_ctx);
+            rt.quiesce();
+            toggles
+        }));
+    }
+
+    drop(online_walker);
+    bar.wait();
+    thread.while_offline(|| {
+        thread::sleep(Duration::from_millis(150));
+    });
+    stop.store(true, Ordering::Relaxed);
+    let ops: usize = joins.into_iter().map(|j| j.join().unwrap()).sum();
+    assert!(ops > 200);
+    let _ = vfs.umount_at(&thread, ctx, b"/mnt");
+    vfs.unpin_fs_context(&thread, ctx);
+}
+
+// ---------------------------------------------------------------------------
+// 14. Audit #4 regression: SCOPED_BENEATH & SCOPED_IN_ROOT bypasses closed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_4_scoped_beneath_and_in_root_mountpoint_overmount_and_rename_race() {
+    let (domain, vfs, root_mem, mut thread, ctx) = setup_vfs();
+    vfs.mkdir(&thread, ctx, b"/mnt", 0o755).unwrap();
+    vfs.mkdir(&thread, ctx, b"/mnt/sub", 0o755).unwrap();
+    let fds = FdTable::with_default_limit();
+    // Create a file INSIDE `/mnt/sub` on root_fs BEFORE overmounting it.
+    let under_fd = vfs
+        .open(
+            &thread,
+            ctx,
+            &fds,
+            b"/mnt/sub/under.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    vfs.close(&thread, &fds, under_fd).unwrap();
+
+    // Capture a handle to `/mnt/sub` BEFORE mounting over it (simulates `chdir` before overmount).
+    let overmounted_start = vfs
+        .lookup_path(&thread, ctx, b"/mnt/sub", LookupFlags::EMPTY)
+        .unwrap();
+
+    // Build and mount `sub_fs` on `/mnt/sub`, plus a nested mount `nested_fs` on `/mnt/sub/nested`!
+    let sub_fs = MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+    sub_fs
+        .create_dir(&thread, sub_fs.filesystem().root_dentry(), b"child", 0o755)
+        .unwrap();
+    sub_fs
+        .create_dir(&thread, sub_fs.filesystem().root_dentry(), b"nested", 0o755)
+        .unwrap();
+    sub_fs
+        .create_file_with_bytes(
+            &thread,
+            sub_fs.filesystem().root_dentry(),
+            b"over.txt",
+            0o644,
+            b"over",
+        )
+        .unwrap();
+    vfs.mount_at(
+        &thread,
+        ctx,
+        b"/mnt/sub",
+        sub_fs.filesystem(),
+        MountFlags::EMPTY,
+    )
+    .unwrap();
+
+    let nested_fs = MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+    vfs.mount_at(
+        &thread,
+        ctx,
+        b"/mnt/sub/nested",
+        nested_fs.filesystem(),
+        MountFlags::EMPTY,
+    )
+    .unwrap();
+
+    let root_h = vfs.fs_contexts().snapshot(ctx).unwrap().root();
+
+    // 1. Overmounted relative `start` does NOT follow mounts at walk entry (Linux chdir semantics)!
+    let under_resolved = vfs
+        .lookup_path_from(
+            &thread,
+            root_h,
+            overmounted_start.as_handle(),
+            b"under.txt",
+            LookupFlags::EMPTY,
+        )
+        .unwrap();
+    assert_eq!(under_resolved.mount, vfs.mounts().root_mount());
+    vfs.unpin_path(&thread, under_resolved);
+    // And `..` with `SCOPED_BENEATH` from overmounted `start` MUST return `EXDEV`!
+    assert_eq!(
+        vfs.lookup_path_from(
+            &thread,
+            root_h,
+            overmounted_start.as_handle(),
+            b"..",
+            LookupFlags::SCOPED_BENEATH,
+        )
+        .unwrap_err(),
+        Errno::EXDEV
+    );
+    vfs.unpin_path(&thread, overmounted_start);
+
+    // 2. `SCOPED_BENEATH` from mounted root `start` (`/mnt/sub`):
+    //    - `..` -> `EXDEV`
+    //    - `nested/..` -> lands on `/mnt/sub`, succeeds!
+    //    - `nested/../..` -> climbs out of `nested` onto `start`, then tries to go above `start` -> `EXDEV`!
+    let mp_start = vfs
+        .lookup_path(&thread, ctx, b"/mnt/sub", LookupFlags::EMPTY)
+        .unwrap();
+    assert_eq!(
+        vfs.lookup_path_from(
+            &thread,
+            root_h,
+            mp_start.as_handle(),
+            b"..",
+            LookupFlags::SCOPED_BENEATH,
+        )
+        .unwrap_err(),
+        Errno::EXDEV
+    );
+    let back_to_mp = vfs
+        .lookup_path_from(
+            &thread,
+            root_h,
+            mp_start.as_handle(),
+            b"nested/..",
+            LookupFlags::SCOPED_BENEATH,
+        )
+        .unwrap();
+    assert_eq!(back_to_mp.as_handle(), mp_start.as_handle());
+    vfs.unpin_path(&thread, back_to_mp);
+
+    assert_eq!(
+        vfs.lookup_path_from(
+            &thread,
+            root_h,
+            mp_start.as_handle(),
+            b"nested/../..",
+            LookupFlags::SCOPED_BENEATH,
+        )
+        .unwrap_err(),
+        Errno::EXDEV
+    );
+
+    // 3. `SCOPED_BENEATH` when `start == root`: `..` MUST still return `EXDEV` (not clamp)!
+    assert_eq!(
+        vfs.lookup_path_from(&thread, root_h, root_h, b"..", LookupFlags::SCOPED_BENEATH,)
+            .unwrap_err(),
+        Errno::EXDEV
+    );
+
+    // 4. `SCOPED_IN_ROOT` on mountpoint `start`: clamps `..` and `/` cleanly to `start`!
+    let clamped_mp = vfs
+        .lookup_path_from(
+            &thread,
+            root_h,
+            mp_start.as_handle(),
+            b"nested/../../..",
+            LookupFlags::SCOPED_IN_ROOT,
+        )
+        .unwrap();
+    assert_eq!(clamped_mp.as_handle(), mp_start.as_handle());
+    vfs.unpin_path(&thread, clamped_mp);
+
+    let via_in_root_abs = vfs
+        .lookup_path_from(
+            &thread,
+            root_h,
+            mp_start.as_handle(),
+            b"/../../over.txt",
+            LookupFlags::SCOPED_IN_ROOT,
+        )
+        .unwrap();
+    assert_eq!(via_in_root_abs.mount, mp_start.mount);
+    vfs.unpin_path(&thread, via_in_root_abs);
+    vfs.unpin_path(&thread, mp_start);
+
+    // 5. Pinned fallback path (`MapBacking` with `supports_lookup_miss() == true`) enforces
+    //    `SCOPED_BENEATH` and `SCOPED_IN_ROOT` mountpoint checks identically!
+    let mut backing_map = HashMap::new();
+    backing_map.insert(
+        (1u64, b"lazy_dir".to_vec()),
+        BackingEntry {
+            ino: 10,
+            mode: S_IFDIR | 0o755,
+            uid: 0,
+            gid: 0,
+            nlink: 2,
+            size: 0,
+            rdev: 0,
+            file_kind: FileKind::DIRECTORY,
+            backend_id: 0,
+            symlink_target: None,
+        },
+    );
+    let lazy_fs = Filesystem::new(
+        Arc::clone(&domain),
+        &thread,
+        FilesystemConfig::compact("lazy-scoped"),
+        Some(Arc::new(MapBacking {
+            entries: RwLock::new(backing_map),
+        })),
+    )
+    .unwrap();
+    vfs.mkdir(&thread, ctx, b"/lazy", 0o755).unwrap();
+    vfs.mount_at(&thread, ctx, b"/lazy", lazy_fs, MountFlags::EMPTY)
+        .unwrap();
+    let lazy_start = vfs
+        .lookup_path(&thread, ctx, b"/lazy", LookupFlags::EMPTY)
+        .unwrap();
+    // `lazy_dir` is uncached so lockfree returns `NeedFallback` -> exercises `lookup_path_pinned`!
+    let (_, fb_before) = vfs.walk_stats().snapshot();
+    assert_eq!(
+        vfs.lookup_path_from(
+            &thread,
+            root_h,
+            lazy_start.as_handle(),
+            b"lazy_dir/../..",
+            LookupFlags::SCOPED_BENEATH,
+        )
+        .unwrap_err(),
+        Errno::EXDEV
+    );
+    let (_, fb_after) = vfs.walk_stats().snapshot();
+    assert!(
+        fb_after > fb_before,
+        "expected pinned fallback walk for lazy-backed SCOPED_BENEATH test"
+    );
+    vfs.unpin_path(&thread, lazy_start);
+
+    // 6. Concurrent scoped walk (`SCOPED_BENEATH` + `SCOPED_IN_ROOT`) racing with rename
+    //    moving a traversed subdirectory outside `start`: MUST NEVER escape `start`!
+    vfs.mkdir(&thread, ctx, b"/jail", 0o755).unwrap();
+    vfs.mkdir(&thread, ctx, b"/jail/inner", 0o755).unwrap();
+    vfs.mkdir(&thread, ctx, b"/jail/inner/deep", 0o755).unwrap();
+    vfs.mkdir(&thread, ctx, b"/outside", 0o755).unwrap();
+    let sec_fd = vfs
+        .open(
+            &thread,
+            ctx,
+            &fds,
+            b"/outside/secret",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o600,
+        )
+        .unwrap();
+    let secret_ino = vfs.fstat(&thread, &fds, sec_fd).unwrap().ino;
+    vfs.close(&thread, &fds, sec_fd).unwrap();
+
+    let jail_start = vfs
+        .lookup_path(&thread, ctx, b"/jail", LookupFlags::EMPTY)
+        .unwrap();
+    let jail_handle = jail_start.as_handle();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let bar = Arc::new(Barrier::new(5)); // 3 scoped walkers + 1 adversarial renamer + main
+    let eagain_seen = Arc::new(AtomicUsize::new(0));
+    let mut joins = Vec::new();
+
+    for tid in 0..3 {
+        let dom = Arc::clone(&domain);
+        let v = Arc::clone(&vfs);
+        let s = Arc::clone(&stop);
+        let b = Arc::clone(&bar);
+        let ea = Arc::clone(&eagain_seen);
+        let rfs = root_mem.filesystem();
+        joins.push(thread::spawn(move || {
+            let mut rt = dom.register();
+            b.wait();
+            let flags = if tid == 0 {
+                LookupFlags::SCOPED_BENEATH
+            } else {
+                LookupFlags::SCOPED_IN_ROOT
+            };
+            let mut iters = 0usize;
+            while !s.load(Ordering::Relaxed) {
+                match v.lookup_path_from(&rt, root_h, jail_handle, b"inner/deep/../../secret", flags)
+                {
+                    Ok(p) => {
+                        let st = rfs.stat_inode(p.inode).unwrap();
+                        v.unpin_path(&rt, p);
+                        assert_ne!(
+                            st.ino, secret_ino,
+                            "SANDBOX ESCAPE: scoped walk reached /outside/secret during concurrent rename!"
+                        );
+                    }
+                    Err(Errno::EAGAIN) => {
+                        ea.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(Errno::ENOENT | Errno::EXDEV) => {}
+                    Err(other) => panic!("unexpected scoped race error: {other:?}"),
+                }
+                iters += 1;
+                if (iters & 31) == 0 {
+                    rt.quiesce();
+                }
+            }
+            rt.quiesce();
+            iters
+        }));
+    }
+
+    // Adversarial renamer moving `/jail/inner/deep` <-> `/outside/deep` continuously!
+    {
+        let dom = Arc::clone(&domain);
+        let v = Arc::clone(&vfs);
+        let s = Arc::clone(&stop);
+        let b = Arc::clone(&bar);
+        joins.push(thread::spawn(move || {
+            let mut rt = dom.register();
+            let my_ctx = v.create_root_fs_context(&rt, 0).unwrap();
+            b.wait();
+            let mut n = 0usize;
+            while !s.load(Ordering::Relaxed) {
+                let _ = v.rename(&rt, my_ctx, b"/jail/inner/deep", b"/outside/deep", 0);
+                let _ = v.rename(&rt, my_ctx, b"/outside/deep", b"/jail/inner/deep", 0);
+                n += 1;
+                if (n & 31) == 0 {
+                    rt.quiesce();
+                }
+            }
+            v.unpin_fs_context(&rt, my_ctx);
+            rt.quiesce();
+            n
+        }));
+    }
+
+    bar.wait();
+    thread.while_offline(|| {
+        thread::sleep(Duration::from_millis(150));
+    });
+    stop.store(true, Ordering::Relaxed);
+    let total_iters: usize = joins.into_iter().map(|j| j.join().unwrap()).sum();
+    assert!(total_iters > 500);
+    // Clean up.
+    vfs.unpin_path(&thread, jail_start);
+    vfs.umount_at(&thread, ctx, b"/lazy").unwrap();
+    vfs.umount_at(&thread, ctx, b"/mnt/sub/nested").unwrap();
+    vfs.umount_at(&thread, ctx, b"/mnt/sub").unwrap();
+    vfs.unpin_fs_context(&thread, ctx);
+}
+
+// ---------------------------------------------------------------------------
+// 15. Audit #5 regression: SnapshotOnOpen immutability & TransactionAttr lock drop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_5_attr_snapshot_on_open_and_transaction_drops_lock_during_transact() {
+    let (domain, vfs, _root_mem, thread, ctx) = setup_vfs();
+    vfs.mkdir(&thread, ctx, b"/attr", 0o755).unwrap();
+    let tree = AttrTree::new(
+        Arc::clone(&domain),
+        &thread,
+        "attrfs",
+        Arc::clone(vfs.attr_store()),
+    )
+    .unwrap();
+
+    // 1. SnapshotOnOpen: captured ONCE per open FD, NEVER regenerated on lseek(0)/read/pread!
+    let live_val = Arc::new(AtomicU64::new(10));
+    let val_ref = Arc::clone(&live_val);
+    let snap_attr =
+        ReadOnlyAttr::with_mode(0o444, AttrReadMode::SnapshotOnOpen, move |_ctx, out| {
+            out.extend_from_slice(format!("snap={}\n", val_ref.load(Ordering::Acquire)).as_bytes());
+            Ok(())
+        });
+    tree.add_file(&thread, b"/snap", snap_attr).unwrap();
+
+    // 2. TransactionAttr that pauses mid-`transact` on barriers so another thread can prove
+    //    `open_arc` lock is DROPPED during `transact` (concurrent write gets EBUSY immediately!).
+    let entered_tx = Arc::new(Barrier::new(2));
+    let release_tx = Arc::new(Barrier::new(2));
+    let b_enter = Arc::clone(&entered_tx);
+    let b_release = Arc::clone(&release_tx);
+    let tx_calls = Arc::new(AtomicUsize::new(0));
+    let tx_ctr = Arc::clone(&tx_calls);
+    let slow_tx = TransactionAttr::new(0o600, move |_ctx, data| {
+        tx_ctr.fetch_add(1, Ordering::AcqRel);
+        b_enter.wait();
+        b_release.wait();
+        let mut resp = b"tx:".to_vec();
+        resp.extend_from_slice(data);
+        Ok(resp)
+    });
+    tree.add_file(&thread, b"/slow_tx", slow_tx).unwrap();
+
+    vfs.mount_at(&thread, ctx, b"/attr", tree.filesystem(), MountFlags::EMPTY)
+        .unwrap();
+    let fds = FdTable::with_default_limit();
+
+    // Test SnapshotOnOpen via read -> mutate -> lseek(0) + read -> pread(0).
+    let fd1 = vfs
+        .open(&thread, ctx, &fds, b"/attr/snap", OpenFlags::RDONLY, 0)
+        .unwrap();
+    let mut buf = [0u8; 32];
+    let n = vfs.read(&thread, &fds, fd1, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"snap=10\n");
+
+    // Mutate underlying value AFTER first read.
+    live_val.store(999, Ordering::Release);
+
+    // Seeking to 0 and reading again MUST return the original snapshot `snap=10\n`!
+    assert_eq!(
+        vfs.lseek(&thread, &fds, fd1, SeekFrom::Start(0)).unwrap(),
+        0
+    );
+    let n = vfs.read(&thread, &fds, fd1, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"snap=10\n");
+
+    // `pread` at offset 0 AND non-zero offset MUST ALSO return the original snapshot!
+    let n = vfs.pread(&thread, &fds, fd1, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"snap=10\n");
+    let n = vfs.pread(&thread, &fds, fd1, 5, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"10\n");
+    vfs.close(&thread, &fds, fd1).unwrap();
+
+    // Second open FD starting with `pread(0)` caches `snap=999\n` once, ignoring later mutation!
+    let fd2 = vfs
+        .open(&thread, ctx, &fds, b"/attr/snap", OpenFlags::RDONLY, 0)
+        .unwrap();
+    let n = vfs.pread(&thread, &fds, fd2, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"snap=999\n");
+    live_val.store(1234, Ordering::Release);
+    let n = vfs.read(&thread, &fds, fd2, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"snap=999\n");
+    let n = vfs.pread(&thread, &fds, fd2, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"snap=999\n");
+    vfs.close(&thread, &fds, fd2).unwrap();
+
+    // Test TransactionAttr non-blocking concurrent EBUSY while `transact` is InProgress!
+    let tx_fd = vfs
+        .open(&thread, ctx, &fds, b"/attr/slow_tx", OpenFlags::RDWR, 0)
+        .unwrap();
+    let dom1 = Arc::clone(&domain);
+    let v1 = Arc::clone(&vfs);
+    let fds1 = Arc::clone(&fds);
+    let t_writer = thread::spawn(move || {
+        let rt = dom1.register();
+        v1.write(&rt, &fds1, tx_fd, b"first")
+    });
+
+    // Wait until `t_writer` is INSIDE `node.transact(...)`.
+    entered_tx.wait();
+    // If `open_arc` were still locked across `transact`, either of these calls would DEADLOCK!
+    assert_eq!(
+        vfs.write(&thread, &fds, tx_fd, b"second").unwrap_err(),
+        Errno::EBUSY
+    );
+    assert_eq!(vfs.read(&thread, &fds, tx_fd, &mut buf).unwrap(), 0);
+
+    // Release `t_writer` to finish committing.
+    release_tx.wait();
+    assert_eq!(t_writer.join().unwrap().unwrap(), 5);
+    assert_eq!(tx_calls.load(Ordering::Acquire), 1);
+
+    let n = vfs.read(&thread, &fds, tx_fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"tx:first");
+    assert_eq!(
+        vfs.write(&thread, &fds, tx_fd, b"third").unwrap_err(),
+        Errno::EBUSY
+    );
+    vfs.close(&thread, &fds, tx_fd).unwrap();
+
+    // Verify all per-open attribute states were cleanly released (no leak!).
+    assert_eq!(vfs.attr_store().active_open_count(), 0);
+    vfs.unpin_fs_context(&thread, ctx);
+}
+
+// ---------------------------------------------------------------------------
+// 16. Audit #6 regression: AttrNotifier lock-order enforcement & no lost wakeups
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_6_attr_notifier_lock_order_and_monotonic_wakeups() {
+    let _ = test_host();
+    let notifier = Arc::new(AttrNotifier::new(PollEvents::EMPTY));
+    let listener = Arc::new(RecordingListener {
+        notified: AtomicU32::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let _tok = notifier.subscribe(Arc::clone(&listener) as Arc<dyn ReadinessListener>);
+
+    // 1. Synchronous `notify()` while holding ANY kernel lock MUST panic (Hazard O:D6.2)!
+    let test_lock = GlobalLock::new(LockLevel::FdTable);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = test_lock.write();
+        let _ = notifier.notify(PollEvents::IN);
+    }));
+    assert!(
+        panicked.is_err(),
+        "AttrNotifier::notify must panic when called while holding a kernel lock"
+    );
+
+    // 2. `notify_deferred()` is safe under a kernel lock; `dispatch()` runs after dropping it!
+    let deferred = {
+        let _guard = test_lock.write();
+        let (seq, deferred) = notifier.notify_deferred(PollEvents::IN | PollEvents::PRI);
+        assert_eq!(seq, 1);
+        assert_eq!(listener.calls.load(Ordering::Acquire), 0);
+        deferred
+    };
+    deferred.dispatch();
+    assert_eq!(listener.calls.load(Ordering::Acquire), 1);
+
+    // 3. Concurrent out-of-order `notify()` stress vs `wait_since()` (zero lost wakeups,
+    //    and Rule H1 `Host::monotonic_nanos()` timeout works cleanly!).
+    assert_eq!(
+        notifier.wait_since(notifier.sequence(), Some(Duration::from_millis(5))),
+        None
+    );
+
+    let bar = Arc::new(Barrier::new(5)); // 4 notifiers + 1 waiter
+    let mut joins = Vec::new();
+    for _ in 0..4 {
+        let n = Arc::clone(&notifier);
+        let b = Arc::clone(&bar);
+        joins.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..50 {
+                let _ = n.notify(PollEvents::IN);
+            }
+        }));
+    }
+
+    let base_seq = notifier.sequence();
+    bar.wait();
+    let mut seen = base_seq;
+    let target = base_seq + 200;
+    while seen < target {
+        let next = notifier
+            .wait_since(seen, Some(Duration::from_secs(2)))
+            .expect("AttrNotifier::wait_since lost a wakeup under concurrent notify!");
+        assert!(next > seen);
+        seen = next;
+    }
+    for j in joins {
+        j.join().unwrap();
+    }
+    assert_eq!(notifier.sequence(), target);
+}
+
+// ---------------------------------------------------------------------------
+// 17. Audit #7 & #8 regressions: POSIX semantics, multi-mount, O_PATH, cleanups
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_7_8_posix_semantics_multimount_o_path_and_cleanups() {
+    let (domain, vfs, root_mem, mut thread, ctx) = setup_vfs();
+    let root_fs = root_mem.filesystem();
+    let fds = FdTable::with_default_limit();
+
+    // 1. Symlink target trailing slash: `/link_reg_slash -> "dir/regfile/"` -> ENOTDIR!
+    vfs.mkdir(&thread, ctx, b"/dir", 0o755).unwrap();
+    let fd = vfs
+        .open(
+            &thread,
+            ctx,
+            &fds,
+            b"/dir/regfile",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    assert_eq!(vfs.write(&thread, &fds, fd, b"payload").unwrap(), 7);
+    vfs.close(&thread, &fds, fd).unwrap();
+
+    vfs.symlink(&thread, ctx, b"dir/regfile/", b"/link_reg_slash")
+        .unwrap();
+    vfs.symlink(&thread, ctx, b"dir/", b"/link_dir_slash")
+        .unwrap();
+    assert_eq!(
+        vfs.lookup_path(
+            &thread,
+            ctx,
+            b"/link_reg_slash",
+            LookupFlags::FOLLOW_LAST_SYMLINK,
+        )
+        .unwrap_err(),
+        Errno::ENOTDIR
+    );
+    // `lstat` (no follow) still inspects the symlink itself.
+    assert_eq!(
+        vfs.lstat(&thread, ctx, b"/link_reg_slash").unwrap().mode & S_IFMT,
+        S_IFLNK
+    );
+    // Symlink to directory with trailing slash works BOTH standalone and as intermediate!
+    let p_dir = vfs
+        .lookup_path(
+            &thread,
+            ctx,
+            b"/link_dir_slash",
+            LookupFlags::FOLLOW_LAST_SYMLINK,
+        )
+        .unwrap();
+    vfs.unpin_path(&thread, p_dir);
+    let p_file = vfs
+        .lookup_path(
+            &thread,
+            ctx,
+            b"/link_dir_slash/regfile",
+            LookupFlags::FOLLOW_LAST_SYMLINK,
+        )
+        .unwrap();
+    assert_eq!(root_fs.stat_inode(p_file.inode).unwrap().size, 7);
+    vfs.unpin_path(&thread, p_file);
+
+    // 2. Hard-link self-rename is a POSIX no-op returning Ok(()) without changing nlink!
+    vfs.link(&thread, ctx, b"/dir/regfile", b"/dir/hard1")
+        .unwrap();
+    vfs.mkdir(&thread, ctx, b"/dir2", 0o755).unwrap();
+    vfs.link(&thread, ctx, b"/dir/regfile", b"/dir2/hard2")
+        .unwrap();
+    let ino_before = vfs.stat(&thread, ctx, b"/dir/regfile").unwrap().ino;
+    assert_eq!(vfs.stat(&thread, ctx, b"/dir/regfile").unwrap().nlink, 3);
+    // Same-dir hard-link rename -> no-op.
+    vfs.rename(&thread, ctx, b"/dir/regfile", b"/dir/hard1", 0)
+        .unwrap();
+    // Cross-dir hard-link rename -> no-op.
+    vfs.rename(&thread, ctx, b"/dir/regfile", b"/dir2/hard2", 0)
+        .unwrap();
+    assert_eq!(vfs.stat(&thread, ctx, b"/dir/regfile").unwrap().nlink, 3);
+    assert_eq!(
+        vfs.stat(&thread, ctx, b"/dir/hard1").unwrap().ino,
+        ino_before
+    );
+    assert_eq!(
+        vfs.stat(&thread, ctx, b"/dir2/hard2").unwrap().ino,
+        ino_before
+    );
+    // RENAME_NOREPLACE still rejects overwriting existing hard link with EEXIST.
+    assert_eq!(
+        vfs.rename(
+            &thread,
+            ctx,
+            b"/dir/regfile",
+            b"/dir/hard1",
+            RENAME_NOREPLACE,
+        )
+        .unwrap_err(),
+        Errno::EEXIST
+    );
+
+    // 3. Trailing slash rejected in `Vfs::link` and on non-dir in `Vfs::rename`!
+    assert_eq!(
+        vfs.link(&thread, ctx, b"/dir/regfile", b"/dir/badlink/")
+            .unwrap_err(),
+        Errno::ENOTDIR
+    );
+    assert_eq!(
+        vfs.rename(&thread, ctx, b"/dir/regfile/", b"/dir/other", 0)
+            .unwrap_err(),
+        Errno::ENOTDIR
+    );
+    assert_eq!(
+        vfs.rename(&thread, ctx, b"/dir/regfile", b"/dir/other/", 0)
+            .unwrap_err(),
+        Errno::ENOTDIR
+    );
+    assert_eq!(
+        vfs.rename(&thread, ctx, b"/dir/regfile/", b"/dir/regfile", 0)
+            .unwrap_err(),
+        Errno::ENOTDIR
+    );
+    // Renaming a directory with trailing slash IS valid.
+    vfs.mkdir(&thread, ctx, b"/moveme", 0o755).unwrap();
+    vfs.rename(&thread, ctx, b"/moveme/", b"/moved_dir/", 0)
+        .unwrap();
+    assert_eq!(
+        vfs.stat(&thread, ctx, b"/moved_dir").unwrap().mode & S_IFMT,
+        S_IFDIR
+    );
+
+    // 4. Stale same-index dirs in `Filesystem::rename` return ENOENT cleanly (no panic!).
+    let live_dir = vfs
+        .lookup_path(&thread, ctx, b"/moved_dir", LookupFlags::EMPTY)
+        .unwrap();
+    let stale_same_idx = Handle::<Dentry>::from_raw_parts(
+        live_dir.dentry.index,
+        live_dir.dentry.generation.wrapping_add(2),
+    );
+    assert_ne!(stale_same_idx, live_dir.dentry);
+    assert_eq!(stale_same_idx.index, live_dir.dentry.index);
+    assert_eq!(
+        root_fs
+            .rename(&thread, stale_same_idx, b"a", live_dir.dentry, b"b", 0)
+            .unwrap_err(),
+        Errno::ENOENT
+    );
+    assert_eq!(
+        root_fs
+            .rename(&thread, live_dir.dentry, b"a", stale_same_idx, b"b", 0)
+            .unwrap_err(),
+        Errno::ENOENT
+    );
+    vfs.unpin_path(&thread, live_dir);
+
+    // 5. `Vfs::umount_at("/")` returns `EBUSY` (not `EINVAL`); non-mount subdir returns `EINVAL`.
+    assert_eq!(vfs.umount_at(&thread, ctx, b"/").unwrap_err(), Errno::EBUSY);
+    assert_eq!(
+        vfs.umount_at(&thread, ctx, b"/dir").unwrap_err(),
+        Errno::EINVAL
+    );
+
+    // 6. Multi-mount `MountTable::umount`: same `Arc<Filesystem>` mounted at `/m1` and `/m2`!
+    vfs.mkdir(&thread, ctx, b"/m1", 0o755).unwrap();
+    vfs.mkdir(&thread, ctx, b"/m2", 0o755).unwrap();
+    let shared_mem = MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+    shared_mem
+        .create_file_with_bytes(
+            &thread,
+            shared_mem.filesystem().root_dentry(),
+            b"data.txt",
+            0o644,
+            b"shared-fs",
+        )
+        .unwrap();
+    let shared_arc = shared_mem.filesystem();
+    vfs.mount_at(
+        &thread,
+        ctx,
+        b"/m1",
+        Arc::clone(&shared_arc),
+        MountFlags::EMPTY,
+    )
+    .unwrap();
+    vfs.mount_at(
+        &thread,
+        ctx,
+        b"/m2",
+        Arc::clone(&shared_arc),
+        MountFlags::EMPTY,
+    )
+    .unwrap();
+
+    // Open a file via `/m1`: `/m1` is EBUSY, but `/m2` MUST unmount cleanly!
+    let m1_fd = vfs
+        .open(&thread, ctx, &fds, b"/m1/data.txt", OpenFlags::RDONLY, 0)
+        .unwrap();
+    assert_eq!(
+        vfs.umount_at(&thread, ctx, b"/m1").unwrap_err(),
+        Errno::EBUSY
+    );
+    vfs.umount_at(&thread, ctx, b"/m2").unwrap();
+    // `/m1/data.txt` still works after `/m2` is unmounted.
+    let mut buf = [0u8; 32];
+    let n = vfs.read(&thread, &fds, m1_fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"shared-fs");
+    vfs.close(&thread, &fds, m1_fd).unwrap();
+    // Now `/m1` unmounts cleanly too!
+    vfs.umount_at(&thread, ctx, b"/m1").unwrap();
+
+    // 7. `O_CREAT` on dangling symlink (with/without O_EXCL/O_NOFOLLOW) + concurrent O_CREAT race!
+    vfs.symlink(&thread, ctx, b"created_via_sym.txt", b"/dangling_sym")
+        .unwrap();
+    assert_eq!(
+        vfs.open(
+            &thread,
+            ctx,
+            &fds,
+            b"/dangling_sym",
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+            0o644,
+        )
+        .unwrap_err(),
+        Errno::EEXIST
+    );
+    assert_eq!(
+        vfs.open(
+            &thread,
+            ctx,
+            &fds,
+            b"/dangling_sym",
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::NOFOLLOW,
+            0o644,
+        )
+        .unwrap_err(),
+        Errno::ELOOP
+    );
+    let sym_created_fd = vfs
+        .open(
+            &thread,
+            ctx,
+            &fds,
+            b"/dangling_sym",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    assert_eq!(
+        vfs.write(&thread, &fds, sym_created_fd, b"born").unwrap(),
+        4
+    );
+    vfs.close(&thread, &fds, sym_created_fd).unwrap();
+    assert_eq!(
+        vfs.stat(&thread, ctx, b"/created_via_sym.txt")
+            .unwrap()
+            .size,
+        4
+    );
+
+    // Concurrent `O_CREAT` race across 8 threads -> ALL succeed with the exact same inode!
+    let race_bar = Arc::new(Barrier::new(8));
+    let mut race_joins = Vec::new();
+    for _ in 0..8 {
+        let dom = Arc::clone(&domain);
+        let v = Arc::clone(&vfs);
+        let b = Arc::clone(&race_bar);
+        race_joins.push(thread::spawn(move || {
+            let rt = dom.register();
+            let my_ctx = v.create_root_fs_context(&rt, 0o022).unwrap();
+            let my_fds = FdTable::with_default_limit();
+            b.wait();
+            let fd = v
+                .open(
+                    &rt,
+                    my_ctx,
+                    &my_fds,
+                    b"/raced_creat.txt",
+                    OpenFlags::RDWR | OpenFlags::CREAT,
+                    0o644,
+                )
+                .expect("concurrent O_CREAT without O_EXCL must never fail with EEXIST");
+            let ino = v.fstat(&rt, &my_fds, fd).unwrap().ino;
+            v.close(&rt, &my_fds, fd).unwrap();
+            v.unpin_fs_context(&rt, my_ctx);
+            ino
+        }));
+    }
+    let race_inos: Vec<u64> = race_joins.into_iter().map(|j| j.join().unwrap()).collect();
+    assert!(race_inos.iter().all(|&ino| ino == race_inos[0]));
+
+    // 8. `O_PATH` FD dispatch on symlink, regular file, and directory!
+    let path_sym_fd = vfs
+        .open(
+            &thread,
+            ctx,
+            &fds,
+            b"/dangling_sym",
+            OpenFlags::PATH | OpenFlags::NOFOLLOW,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        vfs.fstat(&thread, &fds, path_sym_fd).unwrap().mode & S_IFMT,
+        S_IFLNK
+    );
+    assert_eq!(
+        vfs.read(&thread, &fds, path_sym_fd, &mut buf).unwrap_err(),
+        Errno::EBADF
+    );
+    assert_eq!(
+        vfs.write(&thread, &fds, path_sym_fd, b"x").unwrap_err(),
+        Errno::EBADF
+    );
+    assert_eq!(
+        vfs.lseek(&thread, &fds, path_sym_fd, SeekFrom::Start(0))
+            .unwrap_err(),
+        Errno::EBADF
+    );
+    assert_eq!(
+        vfs.readdir(&thread, &fds, path_sym_fd, 8).unwrap_err(),
+        Errno::EBADF
+    );
+    vfs.close(&thread, &fds, path_sym_fd).unwrap();
+
+    let path_reg_fd = vfs
+        .open(&thread, ctx, &fds, b"/dir/regfile", OpenFlags::PATH, 0)
+        .unwrap();
+    assert_eq!(
+        vfs.fstat(&thread, &fds, path_reg_fd).unwrap().mode & S_IFMT,
+        S_IFREG
+    );
+    assert_eq!(
+        vfs.read(&thread, &fds, path_reg_fd, &mut buf).unwrap_err(),
+        Errno::EBADF
+    );
+    assert_eq!(
+        vfs.write(&thread, &fds, path_reg_fd, b"x").unwrap_err(),
+        Errno::EBADF
+    );
+    assert_eq!(
+        vfs.lseek(&thread, &fds, path_reg_fd, SeekFrom::Start(0))
+            .unwrap_err(),
+        Errno::EBADF
+    );
+    assert_eq!(
+        vfs.readdir(&thread, &fds, path_reg_fd, 8).unwrap_err(),
+        Errno::EBADF
+    );
+    vfs.close(&thread, &fds, path_reg_fd).unwrap();
+
+    let path_dir_fd = vfs
+        .open(&thread, ctx, &fds, b"/dir", OpenFlags::PATH, 0)
+        .unwrap();
+    assert_eq!(
+        vfs.fstat(&thread, &fds, path_dir_fd).unwrap().mode & S_IFMT,
+        S_IFDIR
+    );
+    assert_eq!(
+        vfs.lseek(&thread, &fds, path_dir_fd, SeekFrom::Start(0))
+            .unwrap_err(),
+        Errno::EBADF
+    );
+    assert_eq!(
+        vfs.readdir(&thread, &fds, path_dir_fd, 8).unwrap_err(),
+        Errno::EBADF
+    );
+    vfs.close(&thread, &fds, path_dir_fd).unwrap();
+
+    // 9. Audit #8: MemFs & AttrTree ENOENT stay on lock-free fast path (zero fallback)!
+    let (lf0, fb0) = vfs.walk_stats().snapshot();
+    assert_eq!(
+        vfs.lookup_path(&thread, ctx, b"/dir/does_not_exist", LookupFlags::EMPTY)
+            .unwrap_err(),
+        Errno::ENOENT
+    );
+    let (lf1, fb1) = vfs.walk_stats().snapshot();
+    assert!(lf1 > lf0, "MemFs ENOENT must stay on lock-free fast path");
+    assert_eq!(fb1, fb0, "MemFs ENOENT must NOT trigger pinned fallback");
+
+    // 10. Audit #8: `FdTable::remove_fd` prunes empty sparse chunks immediately!
+    let sparse_fds = FdTable::new(65_536);
+    let low_fd = vfs
+        .open(
+            &thread,
+            ctx,
+            &sparse_fds,
+            b"/dir/regfile",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let _high_fd = vfs.dup2(&thread, &sparse_fds, low_fd, 50_000).unwrap();
+    assert_eq!(sparse_fds.active_chunk_count(), 2);
+    vfs.close(&thread, &sparse_fds, 50_000).unwrap();
+    assert_eq!(
+        sparse_fds.active_chunk_count(),
+        1,
+        "closing the last FD in a sparse chunk must prune active_chunks"
+    );
+    vfs.close(&thread, &sparse_fds, low_fd).unwrap();
+    assert_eq!(sparse_fds.active_chunk_count(), 0);
+
+    thread.quiesce();
+    vfs.unpin_fs_context(&thread, ctx);
 }

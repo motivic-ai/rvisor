@@ -300,8 +300,9 @@ impl FileDescriptionTable {
     }
 
     /// Decrement `external_pins` atomically. Returns [`FileDescDropAction::ReleaseNow`]
-    /// if both `external_pins` and `inflight_count` hit zero, or
-    /// [`FileDescDropAction::BecameGcCandidate`] if `external_pins == 0 && inflight_count > 0`.
+    /// **at most once** — only when this call transitions `FILE_DESC_DEAD` from `0 -> 1`
+    /// because both `external_pins` and `inflight_count` hit zero — or
+    /// [`FileDescDropAction::BecameGcCandidate`] if `!dead && external_pins == 0 && inflight_count > 0`.
     pub fn unpin_external(
         &self,
         pin: &OnlinePin<'_>,
@@ -317,9 +318,11 @@ impl FileDescriptionTable {
             if ext == 0 {
                 return FileDescDropAction::Alive;
             }
+            let was_dead = (cur & FILE_DESC_DEAD_BIT) != 0;
             let new_ext = ext - 1;
             let inflight = cur >> INFLIGHT_SHIFT;
-            let next = if new_ext == 0 && inflight == 0 {
+            let claim_release = !was_dead && new_ext == 0 && inflight == 0;
+            let next = if claim_release {
                 (cur - 1) | FILE_DESC_DEAD_BIT
             } else {
                 cur - 1
@@ -329,10 +332,10 @@ impl FileDescriptionTable {
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(_) => {
-                    if new_ext == 0 && inflight == 0 {
+                    if claim_release {
                         return FileDescDropAction::ReleaseNow;
                     }
-                    if new_ext == 0 && inflight > 0 {
+                    if !was_dead && new_ext == 0 && inflight > 0 {
                         return FileDescDropAction::BecameGcCandidate;
                     }
                     return FileDescDropAction::Alive;
@@ -370,7 +373,9 @@ impl FileDescriptionTable {
     }
 
     /// Decrement `inflight_count` (e.g., when dropping a queued `SCM_RIGHTS` message).
-    /// Returns [`FileDescDropAction::ReleaseNow`] if total references hit zero.
+    /// Returns [`FileDescDropAction::ReleaseNow`] **at most once** — only when
+    /// `FILE_DESC_DEAD` was not already set (e.g. by [`Self::try_gc_kill`]) and
+    /// total references hit zero.
     pub fn remove_inflight(
         &self,
         pin: &OnlinePin<'_>,
@@ -386,9 +391,11 @@ impl FileDescriptionTable {
             if inflight == 0 {
                 return FileDescDropAction::Alive;
             }
+            let was_dead = (cur & FILE_DESC_DEAD_BIT) != 0;
             let new_inflight = inflight - 1;
             let ext = cur & EXT_PIN_MASK;
-            let next = if ext == 0 && new_inflight == 0 {
+            let claim_release = !was_dead && ext == 0 && new_inflight == 0;
+            let next = if claim_release {
                 (cur - INFLIGHT_ONE) | FILE_DESC_DEAD_BIT
             } else {
                 cur - INFLIGHT_ONE
@@ -398,7 +405,7 @@ impl FileDescriptionTable {
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(_) => {
-                    if ext == 0 && new_inflight == 0 {
+                    if claim_release {
                         return FileDescDropAction::ReleaseNow;
                     }
                     return FileDescDropAction::Alive;
