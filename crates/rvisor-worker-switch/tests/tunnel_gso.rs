@@ -155,7 +155,10 @@ fn gso_switch_and_plain_switch_interoperate_in_order_with_mixed_sizes() {
     send_and_check(&mut b, &mut a, ip_b, ip_a, 400);
     assert_eq!(gso.stats().tunnel_tx_datagrams, 400);
     assert_eq!(plain.stats().tunnel_tx_datagrams, 400);
-    assert!(gso.stats().tunnel_tx_batched_sends > 0, "no datagrams were batched");
+    assert!(
+        gso.stats().tunnel_tx_batched_sends > 0,
+        "no datagrams were batched"
+    );
     assert_eq!(plain.stats().tunnel_tx_batched_sends, 0);
 }
 

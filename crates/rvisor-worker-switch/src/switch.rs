@@ -179,7 +179,8 @@ pub struct SwitchConfig {
     /// Hand consecutive tunnel `Data` datagrams to one destination to the transport together
     /// ([`TunnelTransport::send_segments`]: one `UDP_SEGMENT` send on `UdpTunnelTransport`).
     /// They are queued only within one TX batch, tunnel RX batch or move-out, and sent at its
-    /// end, so nothing waits for later traffic.
+    /// end, so nothing waits for later traffic. Default on (`rvisor-infra-edge`
+    /// `BENCHMARKS.md` section 13).
     pub tunnel_tx_gso: bool,
 }
 
@@ -210,7 +211,7 @@ impl SwitchConfig {
             edge_addrs: HashMap::new(),
             default_edge_addr: None,
             authenticated_edges: HashSet::new(),
-            tunnel_tx_gso: false,
+            tunnel_tx_gso: true,
         }
     }
 }

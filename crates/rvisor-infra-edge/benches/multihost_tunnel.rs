@@ -227,9 +227,10 @@ fn host_busy_ms() -> u64 {
     (total - idle) * TICK_MS
 }
 
-fn env_flag(name: &str) -> Res<bool> {
+fn env_flag(name: &str, default: bool) -> Res<bool> {
     match env::var(name).as_deref() {
-        Err(_) | Ok("0") => Ok(false),
+        Err(_) => Ok(default),
+        Ok("0") => Ok(false),
         Ok("1") => Ok(true),
         Ok(v) => Err(format!("{name} must be 0 or 1, got `{v}`")),
     }
@@ -695,7 +696,10 @@ impl Params {
             rounds,
             warmup: rounds / 10,
             bulk_secs,
-            tunnel_gso: env_flag("RVISOR_NET_TUNNEL_GSO")?,
+            tunnel_gso: env_flag(
+                "RVISOR_NET_TUNNEL_GSO",
+                SwitchConfig::new(0, 0, [0; 32], [0; 32]).tunnel_tx_gso,
+            )?,
             switch_run: match env::var("RVISOR_NET_SWITCH_LOOP").as_deref() {
                 Err(_) | Ok("spin") => false,
                 Ok("run") => true,
@@ -705,8 +709,14 @@ impl Params {
                     ));
                 }
             },
-            tunnel_rx_gro: env_flag("RVISOR_EDGE_TUNNEL_RX_GRO")?,
-            internet_tx_gso: env_flag("RVISOR_EDGE_INTERNET_TX_GSO")?,
+            tunnel_rx_gro: env_flag(
+                "RVISOR_EDGE_TUNNEL_RX_GRO",
+                EdgeRouterConfig::default().tunnel_rx_gro,
+            )?,
+            internet_tx_gso: env_flag(
+                "RVISOR_EDGE_INTERNET_TX_GSO",
+                EdgeRouterConfig::default().internet_tx_gso,
+            )?,
         })
     }
 }
