@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use rvisor_infra_log::raft::{
     BoundRaftNode, NodeId, RaftConfig, RaftError, RaftNode, ReplicatedLog, StateMachine,
 };
-use rvisor_protocol::{JobId, LeaderTerm, TenantId, WorkerId};
+use rvisor_protocol::{JobId, LeaderTerm, RequestId, TenantId, WorkerId};
 
 use crate::router::{LookupResult, PortBlockLookup};
 
@@ -343,6 +343,39 @@ struct PoolState {
     quarantine_queue: VecDeque<QuarantineEntry>,
 }
 
+/// How many recent replicated requests [`PortBlockStateMachine`] remembers for retry dedupe.
+///
+/// A retry of a request whose first attempt committed is answered from this window as long
+/// as fewer than this many other requests committed in between.
+pub const RECENT_REQUEST_WINDOW: usize = 4096;
+
+/// `(request id, fingerprint of the command without its timestamp)`.
+type RequestKey = (RequestId, u32);
+
+/// FIFO window of the replies to the most recent replicated requests.
+#[derive(Default)]
+struct RecentRequests {
+    order: VecDeque<RequestKey>,
+    replies: HashMap<RequestKey, Vec<u8>>,
+}
+
+impl RecentRequests {
+    fn get(&self, key: &RequestKey) -> Option<&Vec<u8>> {
+        self.replies.get(key)
+    }
+
+    fn insert(&mut self, key: RequestKey, reply: Vec<u8>) {
+        if self.replies.insert(key, reply).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > RECENT_REQUEST_WINDOW {
+            if let Some(old) = self.order.pop_front() {
+                self.replies.remove(&old);
+            }
+        }
+    }
+}
+
 /// Deterministic replicated-group state machine owning public IPv4 egress port blocks.
 ///
 /// Key invariants:
@@ -367,6 +400,7 @@ pub struct PortBlockAllocator {
     pools: HashMap<PoolId, PoolState>,
     sandbox_blocks: HashMap<JobId, Vec<SlotRef>>,
     worker_chunks: HashMap<WorkerId, Vec<SlotRef>>,
+    recent_requests: RecentRequests,
 }
 
 impl PortBlockAllocator {
@@ -385,6 +419,7 @@ impl PortBlockAllocator {
             pools: HashMap::new(),
             sandbox_blocks: HashMap::new(),
             worker_chunks: HashMap::new(),
+            recent_requests: RecentRequests::default(),
         })
     }
 
@@ -1060,7 +1095,7 @@ impl PortBlockAllocator {
     }
 
     /// Serialize the full allocator state into a deterministic, CRC-32-protected binary snapshot
-    /// (`RVPB` v1) suitable for Raft log compaction and `InstallSnapshot`.
+    /// (`RVPB` v2) suitable for Raft log compaction and `InstallSnapshot`.
     pub fn encode_snapshot(&self) -> Result<Vec<u8>, String> {
         let addr_count = u32::try_from(self.addresses.len())
             .map_err(|_| "registered address count exceeds u32::MAX".to_owned())?;
@@ -1139,6 +1174,19 @@ impl PortBlockAllocator {
             }
         }
 
+        // v2: recent request replies, oldest first.
+        let recent = &self.recent_requests;
+        out.extend_from_slice(&(recent.order.len() as u32).to_le_bytes());
+        for key in &recent.order {
+            let reply = &recent.replies[key];
+            let len = u32::try_from(reply.len())
+                .map_err(|_| "recent request reply exceeds u32::MAX".to_owned())?;
+            out.extend_from_slice(&key.0);
+            out.extend_from_slice(&key.1.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(reply);
+        }
+
         let crc = crc32_ieee(&out[SNAP_HEADER_LEN..]);
         out[0..4].copy_from_slice(&SNAP_MAGIC);
         out[4..6].copy_from_slice(&SNAP_VERSION.to_le_bytes());
@@ -1164,7 +1212,7 @@ impl PortBlockAllocator {
             ));
         }
         let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
-        if version != SNAP_VERSION {
+        if version != 1 && version != SNAP_VERSION {
             return Err(format!(
                 "unsupported port-block snapshot version: {version}"
             ));
@@ -1370,6 +1418,26 @@ impl PortBlockAllocator {
             }
         }
 
+        let mut recent_requests = RecentRequests::default();
+        if version >= 2 {
+            let count = r.read_u32()? as usize;
+            if count > r.remaining() / 24 {
+                return Err(
+                    "port-block snapshot recent request count exceeds remaining bytes".into(),
+                );
+            }
+            for _ in 0..count {
+                let id: RequestId = r.read_slice(16)?.try_into().unwrap();
+                let fingerprint = r.read_u32()?;
+                let len = r.read_u32()? as usize;
+                let reply = r.read_slice(len)?.to_vec();
+                if recent_requests.get(&(id, fingerprint)).is_some() {
+                    return Err("duplicate recent request in port-block snapshot".into());
+                }
+                recent_requests.insert((id, fingerprint), reply);
+            }
+        }
+
         r.finish()?;
 
         Ok(Self {
@@ -1381,6 +1449,7 @@ impl PortBlockAllocator {
             pools,
             sandbox_blocks,
             worker_chunks,
+            recent_requests,
         })
     }
 
@@ -1416,10 +1485,13 @@ impl PortBlockLookup for AllocatorPortBlockLookup {
 }
 
 // ===========================================================================
-// Deterministic Binary Codec (Commands, Replies, and `RVPB` v1 Snapshots)
+// Deterministic Binary Codec (Commands, Replies, and `RVPB` Snapshots)
 // ===========================================================================
 
 const CMD_WIRE_VERSION: u8 = 1;
+/// A Raft entry `[REQUEST_WIRE_VERSION][request id: 16][command encoded at CMD_WIRE_VERSION]`.
+const REQUEST_WIRE_VERSION: u8 = 2;
+const REQUEST_HEADER_LEN: usize = 17;
 const CMD_TAG_REGISTER_ADDRESS: u8 = 1;
 const CMD_TAG_REGISTER_ADDRESSES: u8 = 2;
 const CMD_TAG_ALLOCATE_INITIAL: u8 = 3;
@@ -1460,10 +1532,22 @@ const ERR_TAG_BLOCK_NOT_IN_WORKER_CHUNK: u8 = 6;
 const ERR_TAG_INVALID_CONFIG: u8 = 7;
 
 const SNAP_MAGIC: [u8; 4] = *b"RVPB";
-const SNAP_VERSION: u16 = 1;
+const SNAP_VERSION: u16 = 2;
 const SNAP_HEADER_LEN: usize = 16;
 
 impl AllocatorCommand {
+    /// Encode the Raft entry for `self` at `now_ms` tagged with `request_id`: once the entry
+    /// commits, re-proposing the same command with the same id (at any `now_ms`) returns the
+    /// original reply instead of applying again.
+    pub fn encode_request(&self, now_ms: u64, request_id: RequestId) -> Result<Vec<u8>, String> {
+        let cmd = self.encode(now_ms)?;
+        let mut out = Vec::with_capacity(REQUEST_HEADER_LEN + cmd.len());
+        out.push(REQUEST_WIRE_VERSION);
+        out.extend_from_slice(&request_id);
+        out.extend_from_slice(&cmd);
+        Ok(out)
+    }
+
     /// Encode `(now_ms, self)` into a compact, deterministic little-endian binary Raft entry payload.
     pub fn encode(&self, now_ms: u64) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(48);
@@ -2078,7 +2162,7 @@ impl<'a> BinReader<'a> {
     }
 }
 
-/// Pure-Rust IEEE 802.3 CRC-32 checksum used to protect `RVPB` v1 snapshots.
+/// Pure-Rust IEEE 802.3 CRC-32 checksum used to protect `RVPB` snapshots.
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
@@ -2174,13 +2258,28 @@ impl StateMachine for PortBlockStateMachine {
         }
         self.last_applied_raft_index = index;
 
-        let (now_ms, cmd) = match AllocatorCommand::decode(payload) {
+        let (request_id, cmd_bytes) = match payload.first() {
+            Some(&REQUEST_WIRE_VERSION) if payload.len() >= REQUEST_HEADER_LEN => (
+                Some(RequestId::try_from(&payload[1..REQUEST_HEADER_LEN]).unwrap()),
+                &payload[REQUEST_HEADER_LEN..],
+            ),
+            _ => (None, payload),
+        };
+        let (now_ms, cmd) = match AllocatorCommand::decode(cmd_bytes) {
             Ok(decoded) => decoded,
             Err(msg) => return encode_codec_err_reply(&msg),
         };
+        // The fingerprint skips the wire version and timestamp so a retry may carry a new `now_ms`.
+        let key = request_id.map(|id| (id, crc32_ieee(&cmd_bytes[9..])));
         let mut guard = self.shared.write().unwrap_or_else(|e| e.into_inner());
-        let res = guard.apply(cmd, now_ms);
-        encode_apply_reply(res)
+        if let Some(reply) = key.as_ref().and_then(|k| guard.recent_requests.get(k)) {
+            return reply.clone();
+        }
+        let reply = encode_apply_reply(guard.apply(cmd, now_ms));
+        if let Some(key) = key {
+            guard.recent_requests.insert(key, reply.clone());
+        }
+        reply
     }
 
     fn encode_snapshot(&self) -> Result<Vec<u8>, String> {
@@ -2345,13 +2444,19 @@ impl ReplicatedPortBlockGroup {
     }
 
     /// Propose any [`AllocatorCommand`] at timestamp `now_ms` through Raft and wait for commit.
+    ///
+    /// A `Timeout` or `NotLeader` error does not mean the command was not applied. Pick one
+    /// `request_id` per logical operation and pass the same one on every retry: the group
+    /// applies it at most once and answers retries with the original reply, as long as fewer
+    /// than [`RECENT_REQUEST_WINDOW`] other requests committed in between.
     pub fn propose_command(
         &self,
+        request_id: RequestId,
         cmd: AllocatorCommand,
         now_ms: u64,
     ) -> Result<AllocatorEvent, ReplicatedAllocatorError> {
         let payload = cmd
-            .encode(now_ms)
+            .encode_request(now_ms, request_id)
             .map_err(ReplicatedAllocatorError::Codec)?;
         let receipt = self.node.propose(payload)?;
         decode_apply_reply(&receipt.response)
@@ -2360,11 +2465,13 @@ impl ReplicatedPortBlockGroup {
     /// Register a single public IPv4 address into `pool` (`PoolId::Shared` or `PoolId::Tenant(id)`).
     pub fn register_address(
         &self,
+        request_id: RequestId,
         pool: PoolId,
         ip: Ipv4Addr,
         region_id: u16,
     ) -> Result<usize, ReplicatedAllocatorError> {
         match self.propose_command(
+            request_id,
             AllocatorCommand::RegisterAddress {
                 pool,
                 ip,
@@ -2383,11 +2490,13 @@ impl ReplicatedPortBlockGroup {
     /// `PoolId::Tenant(tenant_id)`).
     pub fn add_pool(
         &self,
+        request_id: RequestId,
         pool: PoolId,
         ips: &[Ipv4Addr],
         region_id: u16,
     ) -> Result<usize, ReplicatedAllocatorError> {
         match self.propose_command(
+            request_id,
             AllocatorCommand::RegisterAddresses {
                 pool,
                 ips: ips.to_vec(),
@@ -2405,11 +2514,16 @@ impl ReplicatedPortBlockGroup {
     /// Assign an initial egress port block to `job_id` from `pool` at `now_ms`.
     pub fn assign_placement(
         &self,
+        request_id: RequestId,
         job_id: JobId,
         pool: PoolId,
         now_ms: u64,
     ) -> Result<EgressBlock, ReplicatedAllocatorError> {
-        match self.propose_command(AllocatorCommand::AllocateInitial { pool, job_id }, now_ms)? {
+        match self.propose_command(
+            request_id,
+            AllocatorCommand::AllocateInitial { pool, job_id },
+            now_ms,
+        )? {
             AllocatorEvent::BlockAllocated(block) => Ok(block),
             other => Err(ReplicatedAllocatorError::Codec(format!(
                 "unexpected event for AllocateInitial: {other:?}"
@@ -2420,11 +2534,16 @@ impl ReplicatedPortBlockGroup {
     /// Allocate an additional growth port block for `job_id` on port exhaustion at `now_ms`.
     pub fn grow_block(
         &self,
+        request_id: RequestId,
         job_id: JobId,
         pool: PoolId,
         now_ms: u64,
     ) -> Result<EgressBlock, ReplicatedAllocatorError> {
-        match self.propose_command(AllocatorCommand::AllocateGrowth { pool, job_id }, now_ms)? {
+        match self.propose_command(
+            request_id,
+            AllocatorCommand::AllocateGrowth { pool, job_id },
+            now_ms,
+        )? {
             AllocatorEvent::BlockAllocated(block) => Ok(block),
             other => Err(ReplicatedAllocatorError::Codec(format!(
                 "unexpected event for AllocateGrowth: {other:?}"
@@ -2435,12 +2554,14 @@ impl ReplicatedPortBlockGroup {
     /// Lease a chunk of `chunk_size` blocks from `pool` to `worker_id` (Decision 7 `Leased-Chunk+Detach`).
     pub fn allocate_chunk(
         &self,
+        request_id: RequestId,
         worker_id: WorkerId,
         pool: PoolId,
         chunk_size: u16,
         now_ms: u64,
     ) -> Result<Vec<EgressBlock>, ReplicatedAllocatorError> {
         match self.propose_command(
+            request_id,
             AllocatorCommand::AllocateChunk {
                 worker_id,
                 pool,
@@ -2459,12 +2580,14 @@ impl ReplicatedPortBlockGroup {
     /// when `job_id` moves off `worker_id`.
     pub fn detach_block(
         &self,
+        request_id: RequestId,
         job_id: JobId,
         block: EgressBlock,
         worker_id: WorkerId,
         now_ms: u64,
     ) -> Result<EgressBlock, ReplicatedAllocatorError> {
         match self.propose_command(
+            request_id,
             AllocatorCommand::DetachBlock {
                 job_id,
                 ip: block.public_ip,
@@ -2484,6 +2607,7 @@ impl ReplicatedPortBlockGroup {
     /// preserving any blocks previously detached to live moved sandboxes.
     pub fn release_worker_chunk(
         &self,
+        request_id: RequestId,
         worker_id: WorkerId,
         pool: PoolId,
         chunk_blocks: &[(Ipv4Addr, u16)],
@@ -2491,6 +2615,7 @@ impl ReplicatedPortBlockGroup {
         now_ms: u64,
     ) -> Result<Vec<EgressBlock>, ReplicatedAllocatorError> {
         match self.propose_command(
+            request_id,
             AllocatorCommand::ReleaseWorkerChunk {
                 worker_id,
                 pool,
@@ -2509,11 +2634,13 @@ impl ReplicatedPortBlockGroup {
     /// Release all port blocks owned by `job_id` on exit (`was_used == true` enters `TIME_WAIT` quarantine).
     pub fn release_sandbox(
         &self,
+        request_id: RequestId,
         job_id: JobId,
         was_used: bool,
         now_ms: u64,
     ) -> Result<Vec<EgressBlock>, ReplicatedAllocatorError> {
         match self.propose_command(
+            request_id,
             AllocatorCommand::ReleaseSandbox { job_id, was_used },
             now_ms,
         )? {
@@ -2527,12 +2654,14 @@ impl ReplicatedPortBlockGroup {
     /// Release a single assigned port block.
     pub fn release_block(
         &self,
+        request_id: RequestId,
         ip: Ipv4Addr,
         block_index: u16,
         was_used: bool,
         now_ms: u64,
     ) -> Result<EgressBlock, ReplicatedAllocatorError> {
         match self.propose_command(
+            request_id,
             AllocatorCommand::ReleaseBlock {
                 ip,
                 block_index,
@@ -2553,8 +2682,12 @@ impl ReplicatedPortBlockGroup {
 
     /// Deterministically advance logical allocator time in the Raft log and reap all
     /// expired `TIME_WAIT` quarantines across every pool.
-    pub fn advance_time(&self, now_ms: u64) -> Result<usize, ReplicatedAllocatorError> {
-        match self.propose_command(AllocatorCommand::ReapExpiredQuarantine, now_ms)? {
+    pub fn advance_time(
+        &self,
+        request_id: RequestId,
+        now_ms: u64,
+    ) -> Result<usize, ReplicatedAllocatorError> {
+        match self.propose_command(request_id, AllocatorCommand::ReapExpiredQuarantine, now_ms)? {
             AllocatorEvent::QuarantineReaped { reclaimed_blocks } => Ok(reclaimed_blocks),
             other => Err(ReplicatedAllocatorError::Codec(format!(
                 "unexpected event for ReapExpiredQuarantine: {other:?}"
@@ -2621,7 +2754,7 @@ impl ReplicatedPortBlockGroup {
             .snapshot_state()
     }
 
-    /// Encode the full committed allocator state into `RVPB` v1 binary snapshot bytes.
+    /// Encode the full committed allocator state into `RVPB` binary snapshot bytes.
     pub fn encode_snapshot(&self) -> Result<Vec<u8>, String> {
         self.shared
             .read()
@@ -3451,5 +3584,190 @@ mod tests {
         let mut bad_magic = snap_bytes;
         bad_magic[0] = b'X';
         assert!(PortBlockAllocator::from_snapshot(&bad_magic).is_err());
+    }
+
+    fn eight_block_config() -> PoolConfig {
+        PoolConfig {
+            port_start: 1024,
+            port_end: 1536,
+            block_size: 64,
+            quarantine_ms: 60_000,
+        }
+    }
+
+    #[test]
+    fn retried_request_whose_first_attempt_committed_applies_once() {
+        let ip = Ipv4Addr::new(198, 51, 100, 10);
+        let mut sm = PortBlockStateMachine::new(eight_block_config()).unwrap();
+        let add = AllocatorCommand::RegisterAddresses {
+            pool: PoolId::Shared,
+            ips: vec![ip],
+            region_id: 1,
+        };
+        let chunk = AllocatorCommand::AllocateChunk {
+            worker_id: 101,
+            pool: PoolId::Shared,
+            chunk_size: 4,
+        };
+
+        // A proposal that timed out after committing is proposed again: the same entry
+        // commits a second time at a later index.
+        let first = sm.apply(1, LeaderTerm(1), &add.encode_request(0, [1; 16]).unwrap());
+        let again = sm.apply(2, LeaderTerm(2), &add.encode_request(0, [1; 16]).unwrap());
+        assert_eq!(again, first);
+        assert!(matches!(
+            decode_apply_reply(&again),
+            Ok(AllocatorEvent::AddressesRegistered {
+                blocks_added: 8,
+                ..
+            })
+        ));
+
+        let first = sm.apply(
+            3,
+            LeaderTerm(2),
+            &chunk.encode_request(1_000, [2; 16]).unwrap(),
+        );
+        let again = sm.apply(
+            4,
+            LeaderTerm(3),
+            &chunk.encode_request(1_250, [2; 16]).unwrap(),
+        );
+        assert_eq!(
+            again, first,
+            "a retry with a fresh now_ms is still the same request"
+        );
+        let stats = sm
+            .shared_handle()
+            .read()
+            .unwrap()
+            .pool_stats(PoolId::Shared)
+            .unwrap();
+        assert_eq!(stats.leased_chunk_blocks, 4);
+        assert_eq!(stats.free_blocks, 4);
+
+        // A new id, or the same id on a different command, is a new request.
+        let other = sm.apply(
+            5,
+            LeaderTerm(3),
+            &chunk.encode_request(1_300, [3; 16]).unwrap(),
+        );
+        assert_ne!(other, first);
+        let reused = AllocatorCommand::AllocateChunk {
+            worker_id: 102,
+            pool: PoolId::Shared,
+            chunk_size: 4,
+        };
+        assert_eq!(
+            decode_apply_reply(&sm.apply(
+                6,
+                LeaderTerm(3),
+                &reused.encode_request(1_400, [2; 16]).unwrap()
+            )),
+            Err(ReplicatedAllocatorError::Allocator(
+                AllocatorError::PoolExhausted(PoolId::Shared)
+            ))
+        );
+
+        // Entries without a request id (the pre-dedupe wire format) still apply every time;
+        // this is the double apply the flaky cluster test hit.
+        let mut legacy = PortBlockStateMachine::new(eight_block_config()).unwrap();
+        let bytes = add.encode(0).unwrap();
+        assert!(decode_apply_reply(&legacy.apply(1, LeaderTerm(1), &bytes)).is_ok());
+        assert_eq!(
+            decode_apply_reply(&legacy.apply(2, LeaderTerm(2), &bytes)),
+            Err(ReplicatedAllocatorError::Allocator(
+                AllocatorError::AddressAlreadyRegistered(ip)
+            ))
+        );
+    }
+
+    #[test]
+    fn recent_requests_survive_snapshot_roundtrip_and_stay_bounded() {
+        let mut sm = PortBlockStateMachine::new(eight_block_config()).unwrap();
+        let add = AllocatorCommand::RegisterAddress {
+            pool: PoolId::Shared,
+            ip: Ipv4Addr::new(198, 51, 100, 10),
+            region_id: 1,
+        };
+        let assign = AllocatorCommand::AllocateInitial {
+            pool: PoolId::Shared,
+            job_id: JobId::new(1, 1),
+        };
+        let add_reply = sm.apply(1, LeaderTerm(1), &add.encode_request(0, [1; 16]).unwrap());
+        let assign_reply = sm.apply(
+            2,
+            LeaderTerm(1),
+            &assign.encode_request(10, [2; 16]).unwrap(),
+        );
+
+        let snap = sm.snapshot().unwrap();
+        let mut restored = PortBlockStateMachine::new(PoolConfig::default()).unwrap();
+        restored.restore(&snap).unwrap();
+        assert_eq!(restored.snapshot().unwrap(), snap);
+        assert_eq!(
+            restored.apply(
+                3,
+                LeaderTerm(2),
+                &assign.encode_request(10, [2; 16]).unwrap()
+            ),
+            assign_reply
+        );
+        assert_eq!(
+            restored.apply(4, LeaderTerm(2), &add.encode_request(0, [1; 16]).unwrap()),
+            add_reply
+        );
+        let stats = restored
+            .shared_handle()
+            .read()
+            .unwrap()
+            .pool_stats(PoolId::Shared)
+            .unwrap();
+        assert_eq!(stats.assigned_blocks, 1);
+
+        // The window keeps the newest RECENT_REQUEST_WINDOW requests, in a snapshot too.
+        let reap = AllocatorCommand::ReapExpiredQuarantine;
+        for n in 0..RECENT_REQUEST_WINDOW as u64 {
+            let mut id = [0xAA; 16];
+            id[..8].copy_from_slice(&n.to_le_bytes());
+            restored.apply(5 + n, LeaderTerm(2), &reap.encode_request(20, id).unwrap());
+        }
+        let restored = PortBlockAllocator::from_snapshot(&restored.snapshot().unwrap()).unwrap();
+        assert_eq!(restored.recent_requests.order.len(), RECENT_REQUEST_WINDOW);
+        assert_eq!(
+            restored.recent_requests.replies.len(),
+            RECENT_REQUEST_WINDOW
+        );
+        assert!(
+            restored
+                .recent_requests
+                .order
+                .iter()
+                .all(|k| k.0 != [1; 16] && k.0 != [2; 16])
+        );
+    }
+
+    #[test]
+    fn rvpb_v1_snapshot_still_loads() {
+        // Encoded by the v1 encoder: one shared IP, one assigned block, one quarantined block.
+        const V1: &str = "52565042010000004726c6c600000000000400060000400060ea000000000000b80b00000000000001000000c633640a0001000230f20000000000000101000600000000000000b80b0000000000000000000000000100000000060000000000000002000000000003000000000004000000000005000000000006000000000007000100000030f2000000000000000000000000";
+        let bytes: Vec<u8> = (0..V1.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&V1[i..i + 2], 16).unwrap())
+            .collect();
+        let alloc = PortBlockAllocator::from_snapshot(&bytes).unwrap();
+        assert_eq!(
+            alloc.lookup_owner(Ipv4Addr::new(198, 51, 100, 10), 1088),
+            Some(JobId::new(1, 6))
+        );
+        let stats = alloc.pool_stats(PoolId::Shared).unwrap();
+        assert_eq!((stats.assigned_blocks, stats.quarantined_blocks), (1, 1));
+        assert!(alloc.recent_requests.order.is_empty());
+        let v2 = alloc.encode_snapshot().unwrap();
+        assert_eq!(u16::from_le_bytes([v2[4], v2[5]]), SNAP_VERSION);
+        assert_eq!(
+            &v2[SNAP_HEADER_LEN..v2.len() - 4],
+            &bytes[SNAP_HEADER_LEN..]
+        );
     }
 }
