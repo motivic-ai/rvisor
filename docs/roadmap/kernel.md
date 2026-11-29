@@ -1,7 +1,7 @@
 # Kernel Swath Roadmap for Handover
 
 Owns: `rvisor-kernel-table`, `rvisor-kernel-frames`, `rvisor-kernel-task`, `rvisor-kernel-mm`, `rvisor-kernel-fs`, `rvisor-kernel-sys`, `rvisor-warden`, `rvisor-warden-control`, `rvisor-warden-guestfs`, `rvisor-warden-snapshot`.
-Baseline `origin/main` at handover: `12ef452`.
+Baseline `origin/main` at handover: `12ef452`. Second lead started at `2a9273a`; this file is kept current by it.
 
 ---
 
@@ -18,6 +18,9 @@ Baseline `origin/main` at handover: `12ef452`.
 - **S8 (`rvisor-warden-guestfs`, PR #143):** `/run/rvisor` attribute files (`job_id`, `tier`, `deadline`, `events`, `notify`, `ready`) over F1 `AttrFileStore`. Proved by `cargo test -p rvisor-warden-guestfs` (all pass, 0 failed).
 - **R8 + Live M3 Warden (`rvisor-warden`, PR #163, #187):** `--control-socket`/`--blob-dir`/`--exit-journal` + `--run <elf>` CLI, Gate G1 **PASSED on arm64 Linux `PtracePlatform`** (CI run `46275590769` at `278e32c`: `cargo test --workspace` runs `acceptance_r8` 2/2 and `cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture` runs 2/2), live x86-64 `PlatformBackend::{Auto, Ptrace, Kvm, SeccompTrap}`, 2 MiB `ExtentPool` slabs, live STW `Full`/`Delta` snapshot + lazy/`BlobProfile`/`Clone` restore over `LocalDirStore`, `FamilyArenaStore`, and `PagerClientBlobStore`. Proved by `cargo test -p rvisor-warden` (18 passed, 1 ignored manual bench on x86-64; note `acceptance_r8` is `aarch64`-only on `main` until PR #217 merges) and `cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1` (`crates/rvisor-warden/BENCHMARKS.md`).
 - **S1 + S4 + S5 + S9 (`rvisor-warden-snapshot`, PR #187):** Full/Delta STW snapshot engine, persistent CoW `ExtentTree` (Issue #100 parent-independent GC: `parent_manifest` inline outside `IndexEnvelope::refs`), distinct `RVWT`/`RVWP` magics, `BlobProfile` + contiguous `WarmPageCache` batching, `RestoreMode::{Resume, Clone}`, `SchemaRegistry`, `PassScheduler`. Proved by `cargo test -p rvisor-warden-snapshot` (13 passed on `main`; 18 in PR #237) and `cargo bench -p rvisor-warden-snapshot --bench snapshot_delta_bench` (`crates/rvisor-warden-snapshot/BENCHMARKS.md`).
+- **M2 `rvisor-kernel-fs` complete (PR #215, merged):** `ExtentFs` (F2), `ProcFs` + `SysFs` (W2), `CgroupFs` (W5). Proved by `cargo test -p rvisor-kernel-fs`.
+- **x86-64 Gate G1 through the warden (PR #217, merged):** `SeccompTrapPlatform` default on x86-64, `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`. Proved by `cargo test -p rvisor-warden --test acceptance_r8` (4 passed) and `cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture` (2 passed), both re-run at `d5c963a` on the x86-64 WSL2 host. `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` fills all four runtime rows (numbers on issue 172).
+- **arm64 `SeccompTrapPlatform` (platform PR #77, merged):** not yet wired into the warden's arm64 default (still `PtracePlatform`).
 - **Docs (`docs/swaths/kernel.md`, PR #220):** Up to date through `#187`.
 
 ---
