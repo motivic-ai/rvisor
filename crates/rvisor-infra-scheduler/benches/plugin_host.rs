@@ -9,10 +9,11 @@
 //!
 //! Measures in `--release` on the exact production `WorkerTable`, `ReservationTracker`,
 //! `BUILTIN_STAGES`, and Wasmtime `PluginHost` (fuel metering ON, 4 MiB `StoreLimits`):
-//! 1. Copy-per-call cost into Wasm linear memory for 1,000 and 20,000 workers (`1.28 MiB`, `A:F17.3`).
+//! 1. Copy-per-call cost into Wasm linear memory for 1,000 and 20,000 workers (`1.28 MiB`).
 //! 2. Batch placement latency & throughput for batch sizes `B ∈ {1, 64, 512}` over
 //!    `W ∈ {1_000, 20_000}` workers: Native Rust vs Wasmtime `pack` vs Wasmtime `spread`
-//!    (in both production sampled `k=32` mode and exact full-scan `k=0` mode).
+//!    (in both production sampled `k=32` mode and exact full-scan `k=0` mode), plus an
+//!    `OnDemand` reclaimable-scrubbing arm (`W=20_000, B=64, k=32`).
 //! 3. Live atomic swap latency (`pack` <-> `spread`), cold module compilation, and
 //!    first-batch post-swap latency (verifying pre-touch eliminates minor page-fault spikes).
 //! 4. Adversarial `OutOfFuel` trap containment latency (`infinite_loop.wasm`).
@@ -72,7 +73,11 @@ fn build_fleet(worker_count: usize, now: Instant) -> (WorkerTable, ReservationTr
     (table, reservations)
 }
 
-fn build_requests(batch_size: usize, worker_count: usize) -> Vec<BatchPlacementRequest> {
+fn build_requests(
+    batch_size: usize,
+    worker_count: usize,
+    tier: JobTier,
+) -> Vec<BatchPlacementRequest> {
     let mut reqs = Vec::with_capacity(batch_size);
     for i in 0..batch_size {
         let mut req_id = [0u8; 16];
@@ -99,12 +104,7 @@ fn build_requests(batch_size: usize, worker_count: usize) -> Vec<BatchPlacementR
             cpu_millis: 500,
             memory_mib: 512,
             deadline_unix_ms: 9_999_999_999_999,
-            flags: CreateFlags::new(
-                CreateMode::Create,
-                JobTier::Spot,
-                PreemptionOutcome::Move,
-                false,
-            ),
+            flags: CreateFlags::new(CreateMode::Create, tier, PreemptionOutcome::Move, false),
             policy_id: 1,
             affinity_hint,
             job_id: JobId::ZERO,
@@ -152,7 +152,7 @@ fn main() {
     // 0. Bit-exact determinism verification before timing.
     {
         let (t1k, r1k) = build_fleet(1_000, now);
-        let reqs64 = build_requests(64, 1_000);
+        let reqs64 = build_requests(64, 1_000, JobTier::Spot);
         for (policy, compiled) in [
             (BuiltinPolicy::Pack, builtin_pack_plugin()),
             (BuiltinPolicy::Spread, builtin_spread_plugin()),
@@ -188,8 +188,8 @@ fn main() {
         );
     }
 
-    // 1. Copy-per-call cost into Wasmtime linear memory (A:F17.3).
-    println!("\n[1] Linear-Memory Worker-Table Copy Cost (64 B/worker SoA, A:F17.3)");
+    // 1. Copy-per-call cost into Wasmtime linear memory.
+    println!("\n[1] Linear-Memory Worker-Table Copy Cost (64 B/worker SoA)");
     for &w in &[1_000usize, 20_000] {
         let (table, _) = build_fleet(w, now);
         let mut inst = PluginInstance::instantiate(
@@ -222,7 +222,7 @@ fn main() {
     for &w in &[1_000usize, 20_000] {
         let (table, reservations) = build_fleet(w, now);
         for &b in &[1usize, 64, 512] {
-            let reqs = build_requests(b, w);
+            let reqs = build_requests(b, w, JobTier::Spot);
             let iters = match (w, b) {
                 (20_000, 512) => 200,
                 (20_000, _) => 400,
@@ -280,6 +280,78 @@ fn main() {
         }
     }
 
+    // 2b. OnDemand reclaimable-scrubbing overhead (33% of 20k workers = 6,667 reclaimable scrubbed/call).
+    println!(
+        "\n[2b] OnDemand Reclaimable-Scrubbing Overhead (W=20000, B=64, k=32, 6667 reclaimable scrubbed/call)"
+    );
+    {
+        let (table, reservations) = build_fleet(20_000, now);
+        let od_reqs = build_requests(64, 20_000, JobTier::OnDemand);
+        let cfg_pack = PluginHostConfig {
+            sample_k: 32,
+            fallback_policy: BuiltinPolicy::Pack,
+            trace_enabled: true,
+            recording_enabled: false,
+            ..Default::default()
+        };
+        let cfg_spread = PluginHostConfig {
+            sample_k: 32,
+            fallback_policy: BuiltinPolicy::Spread,
+            trace_enabled: true,
+            recording_enabled: false,
+            ..Default::default()
+        };
+        let host_pack = PluginHost::with_builtin_pack(cfg_pack).expect("pack host");
+        let host_spread = PluginHost::with_builtin_spread(cfg_spread).expect("spread host");
+
+        // Verify zero OnDemand placements land on reclaimable workers.
+        let check = host_pack.place_batch(&table, &reservations, &od_reqs, seed, now);
+        for d in &check.decisions {
+            if let Some(wid) = d.worker_id {
+                assert!(
+                    !table.row_by_id(wid).unwrap().is_reclaimable(),
+                    "OnDemand placed onto reclaimable worker {wid}"
+                );
+            }
+        }
+
+        let (nat_p50, _) = measure_samples(30, 400, || {
+            let res = place_batch_native(
+                &table,
+                &reservations,
+                &od_reqs,
+                seed,
+                1,
+                now,
+                BuiltinPolicy::Pack,
+                32,
+                true,
+                FallbackReason::None,
+            );
+            black_box(res.trace.placed_count);
+        });
+        let (wtp_p50, _) = measure_samples(30, 400, || {
+            let res = host_pack.place_batch(&table, &reservations, &od_reqs, seed, now);
+            black_box(res.trace.placed_count);
+        });
+        let (wts_p50, _) = measure_samples(30, 400, || {
+            let res = host_spread.place_batch(&table, &reservations, &od_reqs, seed, now);
+            black_box(res.trace.placed_count);
+        });
+        let nat_kps = 64.0 / (nat_p50 * 1e-3);
+        let wtp_kps = 64.0 / (wtp_p50 * 1e-3);
+        let wts_kps = 64.0 / (wts_p50 * 1e-3);
+        let ratio = wtp_p50 / nat_p50;
+        println!(
+            "  {:>6} {:>4} | {:>18} | {:>20} | {:>20} | {:>9}",
+            "W", "B", "Native pack", "Wasmtime pack", "Wasmtime spread", "WT/Native"
+        );
+        println!(
+            "  {:>6} {:>4} | {nat_p50:>7.2} us ({nat_kps:>6.1}k/s) | {wtp_p50:>7.2} us ({wtp_kps:>6.1}k/s) | {wts_p50:>7.2} us ({wts_kps:>6.1}k/s) | {ratio:>8.2}x",
+            20_000, 64
+        );
+    }
+
     // 3. End-to-end batch placement: Exact Full Scan (k=0).
     println!("\n[3] Batch Placement — Exact Full Scan (k=0, Fuel ON, full copy + host verify)");
     println!(
@@ -294,7 +366,7 @@ fn main() {
         (20_000, 64, 20),
     ] {
         let (table, reservations) = build_fleet(w, now);
-        let reqs = build_requests(b, w);
+        let reqs = build_requests(b, w, JobTier::Spot);
         let cfg_pack = PluginHostConfig {
             sample_k: 0,
             fuel_budget: 200_000_000,
@@ -365,12 +437,15 @@ fn main() {
     );
 
     let (table20k, res20k) = build_fleet(20_000, now);
-    let reqs64 = build_requests(64, 20_000);
+    let reqs64 = build_requests(64, 20_000, JobTier::Spot);
     let swap_host = PluginHost::with_builtin_pack(PluginHostConfig {
         sample_k: 32,
         ..Default::default()
     })
     .expect("swap host");
+    // Prime the host's high-water working-set size (W=20k, B=64) so live swap pre-grows and
+    // pre-touches the full 20k-worker linear memory footprint off the hot path.
+    let _ = swap_host.place_batch(&table20k, &res20k, &reqs64, seed, now);
     let mut toggle = false;
     let (swap_p50, swap_p99) = measure_samples(10, 100, || {
         toggle = !toggle;
@@ -382,7 +457,7 @@ fn main() {
         black_box(v);
     });
     println!(
-        "  Pre-compiled live swap (instantiate + pre-touch + atomic flip): p50={swap_p50:>7.2} us | p99={swap_p99:>7.2} us"
+        "  Pre-compiled live swap (instantiate + pre-grow 20k + pre-touch + atomic flip): p50={swap_p50:>7.2} us | p99={swap_p99:>7.2} us"
     );
 
     // Measure first batch immediately after pre-touched swap (confirming zero page-fault spike).
@@ -398,7 +473,7 @@ fn main() {
     // 5. Adversarial OutOfFuel trap containment latency.
     println!("\n[5] Adversarial Infinite-Loop Containment (`OutOfFuel` Trap + Fallback)");
     let (t1k, r1k) = build_fleet(1_000, now);
-    let req1 = build_requests(1, 1_000);
+    let req1 = build_requests(1, 1_000, JobTier::Spot);
     let loop_plugin = CompiledPlugin::compile("infinite_loop", &build_infinite_loop_wasm())
         .expect("compile loop");
     for &fuel in &[100_000u64, 1_000_000] {

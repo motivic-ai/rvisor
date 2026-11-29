@@ -1,6 +1,6 @@
 //! Versioned linear-memory batch ABI for `rvisor-infra-scheduler` WebAssembly plugins (`M5 C4`).
 //!
-//! Exported plugin signature (`contracts.md` §7):
+//! Exported plugin signature:
 //! ```wat
 //! (func (export "place")
 //!   (param $requests i32)
@@ -47,8 +47,11 @@ pub const ABI_TRACE_LEN: usize = 32;
 /// Sentinel `worker_idx` indicating "none / unplaced".
 pub const NO_WORKER_IDX: u32 = u32::MAX;
 
-/// Initial Wasm linear memory pages for built-in plugins (`40 * 64 KiB = 2.5 MiB`).
-pub const PLUGIN_INITIAL_MEMORY_PAGES: u32 = 40;
+/// Initial Wasm linear memory pages for built-in plugins (`2 * 64 KiB = 128 KiB`).
+/// The host grows linear memory dynamically up to [`MAX_PLUGIN_MEMORY_BYTES`] (`4 MiB`)
+/// and pre-grows/pre-touches standby swap instances to the shard's high-water size off
+/// the hot path so tail zeroing stays bounded to at most one 64 KiB page.
+pub const PLUGIN_INITIAL_MEMORY_PAGES: u32 = 2;
 
 /// Maximum Wasm linear memory pages for built-in plugins (`64 * 64 KiB = 4.0 MiB`).
 pub const PLUGIN_MAX_MEMORY_PAGES: u32 = 64;

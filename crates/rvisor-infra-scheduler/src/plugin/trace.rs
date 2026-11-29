@@ -24,6 +24,7 @@ pub enum TraceDecodeError {
     UnsupportedVersion(u32),
     InvalidDiscriminant(&'static str, u8),
     InvalidUtf8,
+    TrailingBytes(usize),
 }
 
 impl fmt::Display for TraceDecodeError {
@@ -36,6 +37,12 @@ impl fmt::Display for TraceDecodeError {
                 write!(f, "invalid discriminant {v} for {field}")
             }
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 in decision trace"),
+            Self::TrailingBytes(n) => {
+                write!(
+                    f,
+                    "decision trace buffer contains {n} unexpected trailing bytes"
+                )
+            }
         }
     }
 }
@@ -381,7 +388,9 @@ impl BatchDecisionTrace {
                 }
             };
             let aff_raw = cur.read_u8()?;
-            let affinity_tier = AffinityTier::from_u32(aff_raw as u32);
+            let affinity_tier = AffinityTier::try_from_u8(aff_raw).ok_or(
+                TraceDecodeError::InvalidDiscriminant("affinity_tier", aff_raw),
+            )?;
             let score = cur.read_i64()?;
             let r_tag = cur.read_u8()?;
             let r_sub = cur.read_u8()?;
@@ -397,6 +406,10 @@ impl BatchDecisionTrace {
                 score,
                 fallback_reason,
             });
+        }
+        let trailing = cur.remaining();
+        if trailing != 0 {
+            return Err(TraceDecodeError::TrailingBytes(trailing));
         }
         Ok(Self {
             schema_version,
@@ -444,6 +457,10 @@ struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
     }
 
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], TraceDecodeError> {
@@ -529,5 +546,24 @@ mod tests {
         assert!(json.contains("\"affinity_tier\":\"vpc\""));
         assert!(json.contains("\"job_tier\":1"));
         assert!(json.contains("\"chosen_worker_id\":42"));
+
+        // Trailing bytes rejected.
+        let mut with_trailing = bin.clone();
+        with_trailing.extend_from_slice(&[0xAA, 0xBB]);
+        assert_eq!(
+            BatchDecisionTrace::decode(&with_trailing),
+            Err(TraceDecodeError::TrailingBytes(2))
+        );
+
+        // Invalid AffinityTier discriminant (>= 5) rejected.
+        // In the single request record, affinity_tier sits 11 bytes before the end:
+        // affinity_tier (1 B) + score (8 B) + fallback (2 B) = 11 bytes.
+        let aff_pos = bin.len() - 11;
+        let mut bad_aff = bin;
+        bad_aff[aff_pos] = 5;
+        assert_eq!(
+            BatchDecisionTrace::decode(&bad_aff),
+            Err(TraceDecodeError::InvalidDiscriminant("affinity_tier", 5))
+        );
     }
 }

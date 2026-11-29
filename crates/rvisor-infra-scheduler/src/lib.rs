@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Scheduler host, Repo Rule 6 generated built-in filter stages, 64-byte/worker columnar SoA
-//! table, per-shard watermark-reconciled reservations (`A:F17.2`), sticky restore affinity,
+//! table, per-shard watermark-reconciled reservations, sticky restore affinity,
 //! and Wasmtime WebAssembly plugin host (`M5 C3 + C4`).
 //!
 //! Supports both:
@@ -46,7 +46,8 @@ pub use scheduler::{
     MAX_SPAWN_BATCH_ITEMS, SchedulerConfig, SchedulerServer,
 };
 pub use table::{
-    DEFAULT_JOIN_SHAPE_CLASS, REGION_FLAG_DRAINING, REGION_FLAG_HOST_ELIGIBLE,
-    REGION_FLAG_RECLAIMABLE, SoaColumnOffsets, WORKER_SOA_MUTABLE_STRIDE_BYTES,
-    WORKER_SOA_STRIDE_BYTES, WorkerHostMeta, WorkerLocality, WorkerRow, WorkerTable,
+    DEFAULT_JOIN_SHAPE_CLASS, MAX_REMEMBERED_LOCALITIES, REGION_FLAG_DRAINING,
+    REGION_FLAG_HOST_ELIGIBLE, REGION_FLAG_RECLAIMABLE, SoaColumnOffsets,
+    WORKER_SOA_MUTABLE_STRIDE_BYTES, WORKER_SOA_STRIDE_BYTES, WorkerHostMeta, WorkerLocality,
+    WorkerRow, WorkerTable,
 };

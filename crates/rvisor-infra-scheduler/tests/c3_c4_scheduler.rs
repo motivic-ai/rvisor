@@ -3,7 +3,7 @@
 //! Comprehensive integration tests for M5 Packages C3 & C4 (`rvisor-infra-scheduler`):
 //! - All 6 Repo Rule 6 generated built-in filter stages (`page_size`, `va_width`, `draining`,
 //!   `shape_class`, `job_tier`, `capacity`) + mixed-tier `OnDemand` non-visibility
-//! - `A:F17.2` per-shard watermark reservation reconciliation under out-of-order telemetry
+//! - Per-shard watermark reservation reconciliation under out-of-order telemetry
 //! - Sticky restore affinity cascade (`worker -> VPC -> AZ -> region`, M5 Demo 5) + region pin + seeded tie-breaking
 //! - Live atomic `pack` <-> `spread` plugin swap on `SchedulerServer` and under concurrent load
 //! - Parallel shadow mode agreement/diff metrics & hostile-shadow isolation
@@ -25,12 +25,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_scheduler::{
     AffinityTier, BUILTIN_STAGES, BatchDecisionTrace, BatchPlacementRequest, BuiltinPolicy,
-    DEFAULT_FUEL_BUDGET, FallbackReason, FilterReject, PluginHost, PluginHostConfig, RecordedBatch,
-    ReservationTracker, SchedulerConfig, SchedulerServer, ShardWatermark,
-    TelemetryReconcileOutcome, WorkerHostMeta, WorkerLocality, WorkerRow, WorkerTable,
-    WorkerTelemetryBatch, build_hostile_bypass_wasm, build_infinite_loop_wasm,
-    build_oom_plugin_wasm, build_pack_plugin_wasm, build_spread_plugin_wasm, builtin_pack_plugin,
-    builtin_spread_plugin, compare_replay, place_batch_native, replay_batch_with_plugin,
+    CompiledPlugin, DEFAULT_FUEL_BUDGET, FallbackReason, FilterReject, MAX_PLUGIN_MEMORY_BYTES,
+    PluginError, PluginHost, PluginHostConfig, PluginInstance, RecordedBatch, ReservationTracker,
+    SchedulerConfig, SchedulerServer, ShardWatermark, TelemetryReconcileOutcome, WorkerHostMeta,
+    WorkerLocality, WorkerRow, WorkerTable, WorkerTelemetryBatch, build_hostile_bypass_wasm,
+    build_infinite_loop_wasm, build_oom_plugin_wasm, build_pack_plugin_wasm,
+    build_spread_plugin_wasm, builtin_pack_plugin, builtin_spread_plugin, compare_replay,
+    place_batch_native, replay_batch_with_plugin,
 };
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, FrameHeader,
@@ -303,7 +304,7 @@ fn c3_all_six_builtin_stages_and_mixed_tier_isolation() {
 }
 
 #[test]
-fn c3_a_f17_2_out_of_order_telemetry_watermarks_end_to_end() {
+fn c3_out_of_order_telemetry_watermarks_end_to_end() {
     let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
         .expect("start scheduler");
     let shared_log = sched.shared_log().expect("embedded log").clone();
@@ -518,14 +519,15 @@ fn c3_sticky_restore_affinity_worker_vpc_az_region_and_seeded_ties() {
     let mut table = WorkerTable::with_capacity(5);
     // W1: (region=1, az=100, vpc=10) - remembered restore home
     table.upsert(make_worker_row(1, 1, 1, 100, 10, false, 4000, 8192), meta);
-    // W2: (region=1, az=100, vpc=10) - same VPC
-    table.upsert(make_worker_row(2, 1, 1, 100, 10, false, 4000, 8192), meta);
+    // W2: (region=1, az=200, vpc=10) - cross-AZ, same VPC (must outrank same-AZ different-VPC!)
+    table.upsert(make_worker_row(2, 1, 1, 200, 10, false, 4000, 8192), meta);
     // W3: (region=1, az=100, vpc=20) - same AZ, different VPC
     table.upsert(make_worker_row(3, 1, 1, 100, 20, false, 4000, 8192), meta);
     // W4: (region=1, az=200, vpc=30) - same region, different AZ
     table.upsert(make_worker_row(4, 1, 1, 200, 30, false, 4000, 8192), meta);
     // W5: (region=2, az=300, vpc=40) - other region
     table.upsert(make_worker_row(5, 1, 2, 300, 40, false, 4000, 8192), meta);
+    table.refresh_host_eligibility(now);
     table.sync_soa_bytes();
 
     let reservations = ReservationTracker::new(0);
@@ -1206,4 +1208,728 @@ fn c3_worker_row_is_fixed_64_bytes() {
     let _: RequestId = [0u8; 16];
     assert_eq!(core::mem::size_of::<WorkerRow>(), 64);
     assert_eq!(core::mem::align_of::<WorkerRow>(), 8);
+}
+
+// =========================================================================
+// Minimal pure-Rust Wasm binary builders for adversarial isolation tests
+// =========================================================================
+
+fn push_uleb(out: &mut Vec<u8>, mut val: u32) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn push_sleb(out: &mut Vec<u8>, mut val: i32) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+        if !done {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if done {
+            break;
+        }
+    }
+}
+
+fn push_wasm_sec(module: &mut Vec<u8>, id: u8, payload: &[u8]) {
+    module.push(id);
+    push_uleb(module, payload.len() as u32);
+    module.extend_from_slice(payload);
+}
+
+fn push_wasm_name(out: &mut Vec<u8>, s: &str) {
+    push_uleb(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn assemble_test_wasm(
+    table_sec: Option<&[u8]>,
+    mem_sec: &[u8],
+    global_sec: Option<&[u8]>,
+    local_groups: &[(u32, u8)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut m = Vec::new();
+    m.extend_from_slice(b"\0asm\x01\x00\x00\x00");
+    // Type 0: (i32, i32, i32, i32, i64, i32, i32) -> (i32)
+    push_wasm_sec(
+        &mut m,
+        1,
+        &[
+            1, 0x60, 7, 0x7F, 0x7F, 0x7F, 0x7F, 0x7E, 0x7F, 0x7F, 1, 0x7F,
+        ],
+    );
+    // Func 0 -> type 0
+    push_wasm_sec(&mut m, 3, &[1, 0]);
+    if let Some(t) = table_sec {
+        push_wasm_sec(&mut m, 4, t);
+    }
+    push_wasm_sec(&mut m, 5, mem_sec);
+    if let Some(g) = global_sec {
+        push_wasm_sec(&mut m, 6, g);
+    }
+    let mut exp = Vec::new();
+    push_uleb(&mut exp, 2);
+    push_wasm_name(&mut exp, "memory");
+    exp.push(0x02);
+    push_uleb(&mut exp, 0);
+    push_wasm_name(&mut exp, "place");
+    exp.push(0x00);
+    push_uleb(&mut exp, 0);
+    push_wasm_sec(&mut m, 7, &exp);
+
+    let mut fn_body = Vec::new();
+    push_uleb(&mut fn_body, local_groups.len() as u32);
+    for &(cnt, ty) in local_groups {
+        push_uleb(&mut fn_body, cnt);
+        fn_body.push(ty);
+    }
+    fn_body.extend_from_slice(body);
+    fn_body.push(0x0B);
+    let mut code = Vec::new();
+    push_uleb(&mut code, 1);
+    push_uleb(&mut code, fn_body.len() as u32);
+    code.extend_from_slice(&fn_body);
+    push_wasm_sec(&mut m, 10, &code);
+    m
+}
+
+/// Adversarial module declaring TWO linear memories (testing `wasm_multi_memory(false)` and
+/// `ResourceLimiter::memories()` forwarding).
+fn build_multi_memory_wasm() -> Vec<u8> {
+    // 2 memories: mem0 (min=1), mem1 (min=1)
+    let mem_sec = [2, 0x00, 1, 0x00, 1];
+    assemble_test_wasm(None, &mem_sec, None, &[], &[0x41, 0x00])
+}
+
+/// Adversarial module declaring an oversized table (`initial_elems > 1024`).
+fn build_oversized_table_init_wasm(initial_elems: u32) -> Vec<u8> {
+    let mut table_sec = vec![1, 0x70, 0x00]; // 1 funcref table, min only
+    push_uleb(&mut table_sec, initial_elems);
+    let mem_sec = [1, 0x00, 2];
+    assemble_test_wasm(Some(&table_sec), &mem_sec, None, &[], &[0x41, 0x00])
+}
+
+/// Adversarial module with a small initial table (1 elem) that attempts `table.grow(delta)`
+/// at runtime and returns `Ok(0)` without trapping!
+fn build_table_grow_oom_wasm(delta_elems: i32) -> Vec<u8> {
+    let table_sec = [1, 0x70, 0x00, 1]; // 1 funcref table, min=1
+    let mem_sec = [1, 0x00, 2];
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0xD0, 0x70]); // ref.null funcref
+    body.push(0x41); // i32.const delta_elems
+    push_sleb(&mut body, delta_elems);
+    body.extend_from_slice(&[0xFC, 0x0F, 0x00]); // table.grow 0
+    body.push(0x1A); // drop
+    body.extend_from_slice(&[0x41, 0x00]); // i32.const 0 (returns Ok(0) without trapping)
+    assemble_test_wasm(Some(&table_sec), &mem_sec, None, &[], &body)
+}
+
+/// Emit instructions that write `out[0] = { worker_idx: local wi, status: 1, worker_id: wid[wi] }`
+/// and return `1`. Assumes `local 5` is `$out`, `local 7` holds `wi`, `local 8` is i32 scratch,
+/// and `local 9` is i64 scratch.
+fn emit_write_out0_from_local_wi(body: &mut Vec<u8>) {
+    // local 7 = local 7 % worker_count (at PlaceHeader + 4 = 0x1004)
+    body.extend_from_slice(&[0x20, 7]); // local.get 7
+    body.push(0x41);
+    push_sleb(body, 0x1004);
+    body.extend_from_slice(&[0x28, 2, 0]); // i32.load align=2 offset=0
+    body.push(0x70); // i32.rem_u
+    body.extend_from_slice(&[0x21, 7]); // local.set 7
+
+    // local 9 (i64) = i64.load(col_wid + wi * 8), where col_wid is at PlaceHeader + 72 = 0x1048
+    body.push(0x41);
+    push_sleb(body, 0x1048);
+    body.extend_from_slice(&[0x28, 2, 0]); // col_wid
+    body.extend_from_slice(&[0x20, 7]); // wi
+    body.extend_from_slice(&[0x41, 3, 0x74, 0x6A]); // << 3, i32.add
+    body.extend_from_slice(&[0x29, 3, 0]); // i64.load align=3 offset=0
+    body.extend_from_slice(&[0x21, 9]); // local.set 9
+
+    // out[0].worker_idx = wi
+    body.extend_from_slice(&[0x20, 5, 0x20, 7, 0x36, 2, 0]);
+    // out[0].status = 1
+    body.extend_from_slice(&[0x20, 5, 0x41, 1, 0x36, 2, 4]);
+    // out[0].worker_id = wid
+    body.extend_from_slice(&[0x20, 5, 0x20, 9, 0x37, 3, 8]);
+    // return 1
+    body.extend_from_slice(&[0x41, 1]);
+}
+
+/// Stateful module storing counters in `mem[0]` (`0..PLACE_HEADER_OFFSET`) and in tail memory
+/// (`tail_offset` beyond `layout.end_off`). If either region leaks across calls, `wi` increments.
+fn build_stateful_memory_poison_wasm(tail_offset: i32) -> Vec<u8> {
+    let mem_sec = [1, 0x00, 2]; // 2 pages = 128 KiB
+    let mut body = Vec::new();
+
+    // local 7 = i32.load(0); i32.store(0, local 7 + 1)
+    body.extend_from_slice(&[0x41, 0, 0x28, 2, 0, 0x21, 7]);
+    body.extend_from_slice(&[0x41, 0, 0x20, 7, 0x41, 1, 0x6A, 0x36, 2, 0]);
+
+    // local 8 = i32.load(tail_offset); i32.store(tail_offset, local 8 + 1)
+    body.push(0x41);
+    push_sleb(&mut body, tail_offset);
+    body.extend_from_slice(&[0x28, 2, 0, 0x21, 8]);
+    body.push(0x41);
+    push_sleb(&mut body, tail_offset);
+    body.extend_from_slice(&[0x20, 8, 0x41, 1, 0x6A, 0x36, 2, 0]);
+
+    // local 7 = local 7 + local 8
+    body.extend_from_slice(&[0x20, 7, 0x20, 8, 0x6A, 0x21, 7]);
+    emit_write_out0_from_local_wi(&mut body);
+
+    assemble_test_wasm(None, &mem_sec, None, &[(2, 0x7F), (1, 0x7E)], &body)
+}
+
+/// Stateful module storing a counter in `(global (mut i32) (i32.const 0))`.
+fn build_stateful_mutable_global_wasm() -> Vec<u8> {
+    let mem_sec = [1, 0x00, 2];
+    // Global section: 1 global, i32 (0x7F), mut (0x01), i32.const 0 (0x41 0x00), end (0x0B)
+    let global_sec = [1, 0x7F, 0x01, 0x41, 0x00, 0x0B];
+    let mut body = Vec::new();
+    // local 7 = global.get 0; global.set 0 (local 7 + 1)
+    body.extend_from_slice(&[0x23, 0, 0x21, 7]);
+    body.extend_from_slice(&[0x20, 7, 0x41, 1, 0x6A, 0x24, 0]);
+    emit_write_out0_from_local_wi(&mut body);
+
+    assemble_test_wasm(
+        None,
+        &mem_sec,
+        Some(&global_sec),
+        &[(2, 0x7F), (1, 0x7E)],
+        &body,
+    )
+}
+
+#[test]
+fn c4_multi_memory_table_limits_and_fail_closed_fuel() {
+    let now = Instant::now();
+    let exp = now + Duration::from_secs(60);
+    let meta = WorkerHostMeta::compliant(HostArch::X86_64, exp);
+
+    let mut table = WorkerTable::with_capacity(2);
+    table.upsert(make_worker_row(1, 1, 1, 10, 100, false, 4000, 8192), meta);
+    table.refresh_host_eligibility(now);
+    table.sync_soa_bytes();
+    let reservations = ReservationTracker::new(0);
+    let reqs = vec![BatchPlacementRequest::new(
+        JobId::new(0, 1),
+        make_request(1, JobTier::OnDemand, 500, 512, 1),
+    )];
+
+    // 1. Multi-memory Wasm module rejected at compile time by `wasm_multi_memory(false)`.
+    let multi_mem = build_multi_memory_wasm();
+    assert!(
+        matches!(
+            CompiledPlugin::compile("multi_mem", &multi_mem),
+            Err(PluginError::CompileFailed(_))
+        ),
+        "shared engine must reject multi-memory modules"
+    );
+
+    // 2. Even on a custom engine with `wasm_multi_memory(true)`, forwarded
+    //    `ResourceLimiter::memories()` (limit=1) rejects multi-memory instantiation!
+    {
+        let mut cfg = wasmtime::Config::new();
+        cfg.consume_fuel(true);
+        cfg.wasm_multi_memory(true);
+        let engine = wasmtime::Engine::new(&cfg).expect("custom engine");
+        let compiled = CompiledPlugin::compile_on_engine(engine, "multi_mem_custom", 1, &multi_mem)
+            .expect("compiles on multi-memory engine");
+        assert!(
+            matches!(
+                PluginInstance::instantiate(compiled, MAX_PLUGIN_MEMORY_BYTES, false),
+                Err(PluginError::InstantiateFailed(_))
+            ),
+            "forwarded ResourceLimiter::memories() must reject 2-memory module"
+        );
+    }
+
+    // 3. Oversized initial table (> 1024 elements) rejected at instantiation by `.table_elements(1024)`.
+    let big_table = build_oversized_table_init_wasm(2048);
+    let big_compiled = CompiledPlugin::compile("big_table", &big_table).expect("valid wasm");
+    assert!(
+        matches!(
+            PluginInstance::instantiate(big_compiled, MAX_PLUGIN_MEMORY_BYTES, false),
+            Err(PluginError::InstantiateFailed(_))
+        ),
+        "oversized table must fail instantiation under StoreLimits table_elements(1024)"
+    );
+
+    // 4. Runtime `table.grow(2048)` that returns `Ok(0)` without trapping is STILL caught via
+    //    `table_growing` setting `memory_limit_denied = true` and falls back cleanly!
+    let grow_table = build_table_grow_oom_wasm(2048);
+    let host = PluginHost::with_compiled(
+        PluginHostConfig::default(),
+        CompiledPlugin::compile("table_grow_oom", &grow_table).expect("compile table_grow"),
+    )
+    .expect("instantiate small initial table");
+    let res = host.place_batch(&table, &reservations, &reqs, 0, now);
+    assert_eq!(
+        res.trace.batch_fallback_reason,
+        FallbackReason::MemoryLimitExceeded
+    );
+    assert_eq!(res.decisions[0].worker_id, Some(1));
+
+    // 5. Fail-closed fuel metering: engine with `consume_fuel(false)` must fail instantiation!
+    {
+        let mut cfg = wasmtime::Config::new();
+        cfg.consume_fuel(false);
+        let no_fuel_engine = wasmtime::Engine::new(&cfg).expect("no-fuel engine");
+        let compiled = CompiledPlugin::compile_on_engine(
+            no_fuel_engine,
+            "pack_no_fuel",
+            1,
+            &build_pack_plugin_wasm(),
+        )
+        .expect("compile");
+        assert!(
+            matches!(
+                PluginInstance::instantiate(compiled, MAX_PLUGIN_MEMORY_BYTES, false),
+                Err(PluginError::EngineInit(_))
+            ),
+            "PluginInstance::instantiate must fail closed when engine lacks fuel metering"
+        );
+    }
+}
+
+#[test]
+fn c4_pure_function_isolation_blocks_cross_call_memory_and_global_poisoning() {
+    let now = Instant::now();
+    let exp = now + Duration::from_secs(60);
+    let meta = WorkerHostMeta::compliant(HostArch::X86_64, exp);
+
+    let mut table = WorkerTable::with_capacity(3);
+    table.upsert(make_worker_row(10, 1, 1, 10, 100, false, 4000, 8192), meta);
+    table.upsert(make_worker_row(20, 1, 1, 10, 100, false, 4000, 8192), meta);
+    table.upsert(make_worker_row(30, 1, 1, 10, 100, false, 4000, 8192), meta);
+    table.refresh_host_eligibility(now);
+    table.sync_soa_bytes();
+    let reservations = ReservationTracker::new(0);
+    let reqs = vec![BatchPlacementRequest::new(
+        JobId::new(0, 1),
+        make_request(1, JobTier::OnDemand, 500, 512, 1),
+    )];
+
+    // 1. Linear-memory poisoning in BOTH `0..PLACE_HEADER_OFFSET` (`mem[0]`) and tail past `end_off`
+    //    (`0x1F000`, inside 2-page 128 KiB memory) must be zeroed between calls!
+    let mem_poison =
+        CompiledPlugin::compile("stateful_mem", &build_stateful_memory_poison_wasm(0x1F000))
+            .expect("compile stateful_mem");
+    assert!(!mem_poison.has_mutable_state());
+    let host_mem =
+        PluginHost::with_compiled(PluginHostConfig::default(), mem_poison).expect("host");
+    for call in 0..5 {
+        let res = host_mem.place_batch(&table, &reservations, &reqs, 0, now);
+        assert_eq!(
+            res.decisions[0].worker_id,
+            Some(10),
+            "call {call} leaked cross-call linear-memory state!"
+        );
+        assert_eq!(res.decisions[0].fallback_reason, FallbackReason::None);
+    }
+
+    // 2. Mutable Wasm global poisoning must be detected (`has_mutable_state() == true`) and
+    //    reset cleanly across calls so pure-function isolation still holds!
+    let global_poison =
+        CompiledPlugin::compile("stateful_global", &build_stateful_mutable_global_wasm())
+            .expect("compile stateful_global");
+    assert!(
+        global_poison.has_mutable_state(),
+        "module with mutable global must be flagged as stateful"
+    );
+    let host_glob =
+        PluginHost::with_compiled(PluginHostConfig::default(), global_poison).expect("host");
+    for call in 0..5 {
+        let res = host_glob.place_batch(&table, &reservations, &reqs, 0, now);
+        assert_eq!(
+            res.decisions[0].worker_id,
+            Some(10),
+            "call {call} leaked cross-call mutable global state!"
+        );
+        assert_eq!(res.decisions[0].fallback_reason, FallbackReason::None);
+    }
+
+    // 3. Hostile module returning `Ok(_)` with an invalid/draining worker triggers post-validation
+    //    rejection AND resets the reused instance cleanly.
+    table.set_draining(10, true);
+    table.refresh_host_eligibility(now);
+    table.sync_soa_bytes();
+    let bypass = CompiledPlugin::compile("bypass_drain", &build_hostile_bypass_wasm(0, 10))
+        .expect("compile");
+    let host_bypass = PluginHost::with_compiled(PluginHostConfig::default(), bypass).expect("host");
+    let res_b = host_bypass.place_batch(&table, &reservations, &reqs, 0, now);
+    assert_eq!(res_b.trace.fallback_count, 1);
+    assert_eq!(
+        res_b.decisions[0].fallback_reason,
+        FallbackReason::HostValidationRejected(FilterReject::Draining)
+    );
+    assert!(matches!(res_b.decisions[0].worker_id, Some(20 | 30)));
+}
+
+#[test]
+fn c3_worker_rejoin_resets_telemetry_seq_and_eligibility_dirty_uncordon() {
+    // Part A: Live SchedulerServer worker rejoin resets `telemetry_seq` under higher LeaseTerm.
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+
+    let (w_stream1, join1) =
+        join_mock_worker(sched.local_addr(), "rejoin-telem-worker", false, 4000, 8192);
+    wait_for_workers(&sched, 1);
+    assert_eq!(join1.lease_term, LeaseTerm(1));
+
+    // Telemetry seq=50 accepted under LeaseTerm(1).
+    let b1 = WorkerTelemetryBatch {
+        worker_id: join1.worker_id,
+        lease_term: join1.lease_term,
+        telemetry_seq: 50,
+        observed_at_ms: 1000,
+        free_cpu_millis: 4000,
+        free_memory_mib: 8192,
+        active_jobs: 0,
+        draining: false,
+        reclaim_notice_ms: 0,
+        shard_watermarks: Vec::new(),
+    };
+    assert!(matches!(
+        sched.apply_telemetry(b1.clone()),
+        TelemetryReconcileOutcome::Applied { .. }
+    ));
+    // Duplicate seq=50 rejected.
+    assert_eq!(
+        sched.apply_telemetry(b1.clone()),
+        TelemetryReconcileOutcome::IgnoredStaleTelemetrySeq
+    );
+    // Mismatched future lease_term=2 rejected while active lease is 1.
+    assert_eq!(
+        sched.apply_telemetry(WorkerTelemetryBatch {
+            lease_term: LeaseTerm(2),
+            telemetry_seq: 1,
+            ..b1.clone()
+        }),
+        TelemetryReconcileOutcome::IgnoredStaleLease
+    );
+
+    // Worker rejoins with same identity -> strictly newer LeaseTerm(2).
+    let (_w_stream2, join2) =
+        join_mock_worker(sched.local_addr(), "rejoin-telem-worker", false, 4000, 8192);
+    assert_eq!(join2.worker_id, join1.worker_id);
+    assert!(join2.lease_term > join1.lease_term);
+    // Wait until the server commits the superseding JoinRequest into WorkerTable.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if sched
+            .worker_table_rows()
+            .iter()
+            .any(|r| r.worker_id == join2.worker_id && r.lease_term == join2.lease_term.0)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(w_stream1);
+
+    // Fresh worker process restarts telemetry_seq at 1 under LeaseTerm(2) -> MUST NOT be blackholed!
+    let b2 = WorkerTelemetryBatch {
+        worker_id: join2.worker_id,
+        lease_term: join2.lease_term,
+        telemetry_seq: 1,
+        observed_at_ms: 2000,
+        free_cpu_millis: 3500,
+        free_memory_mib: 7168,
+        active_jobs: 1,
+        draining: false,
+        reclaim_notice_ms: 0,
+        shard_watermarks: Vec::new(),
+    };
+    assert!(matches!(
+        sched.apply_telemetry(b2),
+        TelemetryReconcileOutcome::Applied { .. }
+    ));
+    assert_eq!(sched.workers()[0].free_cpu_millis, 3500);
+
+    // Part B: `eligibility_dirty` ensures uncordon / lease renewal / telemetry uncordon followed
+    // by `sync_soa_bytes()` (WITHOUT `refresh_host_eligibility`) never leaves Wasm blind!
+    let now = Instant::now();
+    let exp = now + Duration::from_secs(60);
+    let meta = WorkerHostMeta::compliant(HostArch::X86_64, exp);
+    let mut table = WorkerTable::with_capacity(1);
+    table.upsert(make_worker_row(1, 1, 1, 10, 100, false, 4000, 8192), meta);
+    table.refresh_host_eligibility(now);
+    table.sync_soa_bytes();
+
+    let host = PluginHost::with_builtin_pack(PluginHostConfig::default()).expect("host");
+    let reservations = ReservationTracker::new(0);
+    let reqs = vec![BatchPlacementRequest::new(
+        JobId::new(0, 1),
+        make_request(1, JobTier::OnDemand, 500, 512, 1),
+    )];
+
+    // 1. Drain -> refresh -> sync -> unplaceable; uncordon -> sync ONLY -> immediately placeable!
+    table.set_draining(1, true);
+    table.refresh_host_eligibility(now);
+    table.sync_soa_bytes();
+    assert_eq!(
+        host.place_batch(&table, &reservations, &reqs, 0, now)
+            .decisions[0]
+            .worker_id,
+        None
+    );
+    table.set_draining(1, false);
+    table.sync_soa_bytes(); // Intentionally skip refresh_host_eligibility!
+    assert_eq!(
+        host.place_batch(&table, &reservations, &reqs, 0, now)
+            .decisions[0]
+            .worker_id,
+        Some(1)
+    );
+
+    // 2. Expire lease -> refresh -> sync -> unplaceable; renew lease -> sync ONLY -> immediately placeable!
+    table.set_lease_expires_at(1, now);
+    table.refresh_host_eligibility(now);
+    table.sync_soa_bytes();
+    assert_eq!(
+        host.place_batch(&table, &reservations, &reqs, 0, now)
+            .decisions[0]
+            .worker_id,
+        None
+    );
+    table.set_lease_expires_at(1, now + Duration::from_secs(60));
+    table.sync_soa_bytes();
+    assert_eq!(
+        host.place_batch(&table, &reservations, &reqs, 0, now)
+            .decisions[0]
+            .worker_id,
+        Some(1)
+    );
+
+    // 3. Telemetry drain -> refresh -> sync -> unplaceable; telemetry uncordon -> sync ONLY -> placeable!
+    table.apply_telemetry_snapshot(1, 100, 4000, 8192, 0, true, 0);
+    table.refresh_host_eligibility(now);
+    table.sync_soa_bytes();
+    assert_eq!(
+        host.place_batch(&table, &reservations, &reqs, 0, now)
+            .decisions[0]
+            .worker_id,
+        None
+    );
+    table.apply_telemetry_snapshot(1, 200, 4000, 8192, 0, false, 0);
+    table.sync_soa_bytes();
+    assert_eq!(
+        host.place_batch(&table, &reservations, &reqs, 0, now)
+            .decisions[0]
+            .worker_id,
+        Some(1)
+    );
+}
+
+#[test]
+fn c3_c4_region_pinned_parity_authoritative_affinity_and_mixed_tier_parity() {
+    let now = Instant::now();
+    let exp = now + Duration::from_secs(60);
+    let meta = WorkerHostMeta::compliant(HostArch::X86_64, exp);
+
+    // 1. `region_pinned == true` with `affinity_hint.region_id == 0` and remembered offline worker
+    //    in region 1: Native, Wasm, AND host post-validation must ALL reject region-2 worker!
+    let mut pin_table = WorkerTable::with_capacity(2);
+    pin_table.remember_locality(
+        1,
+        WorkerLocality {
+            region_id: 1,
+            az_id: 100,
+            vpc_id: 10,
+        },
+    );
+    pin_table.upsert(make_worker_row(2, 1, 2, 200, 20, false, 4000, 8192), meta);
+    pin_table.refresh_host_eligibility(now);
+    pin_table.sync_soa_bytes();
+
+    let mut pinned_req = make_request(1, JobTier::OnDemand, 500, 512, 1);
+    pinned_req.flags = CreateFlags::new(
+        CreateMode::Resume,
+        JobTier::OnDemand,
+        PreemptionOutcome::Move,
+        true, // region_pinned = true
+    );
+    pinned_req.affinity_hint = AffinityHint {
+        worker_id: 1,
+        az_id: 0,
+        region_id: 0, // must resolve to region 1 from remembered worker 1!
+        flags: 0,
+    };
+    let pin_batch = vec![BatchPlacementRequest::new(JobId::new(0, 1), pinned_req)];
+    let empty_res = ReservationTracker::new(0);
+
+    let nat_pin = place_batch_native(
+        &pin_table,
+        &empty_res,
+        &pin_batch,
+        0,
+        1,
+        now,
+        BuiltinPolicy::Spread,
+        0,
+        true,
+        FallbackReason::None,
+    );
+    let wasm_host = PluginHost::with_builtin_spread(PluginHostConfig::default()).expect("host");
+    let wasm_pin = wasm_host.place_batch(&pin_table, &empty_res, &pin_batch, 0, now);
+    assert_eq!(nat_pin.decisions[0].worker_id, None);
+    assert_eq!(wasm_pin.decisions[0].worker_id, None);
+    assert_eq!(nat_pin.trace.requests[0].stage_rejections.region_pinned, 1);
+    assert_eq!(wasm_pin.trace.requests[0].stage_rejections.region_pinned, 1);
+
+    // Hostile bypass plugin attempting to place pinned job onto region-2 worker 2 must be rejected
+    // by host post-validation with `RegionPinnedMismatch`!
+    let hostile_pin = PluginHost::with_compiled(
+        PluginHostConfig::default(),
+        CompiledPlugin::compile("bypass_pin", &build_hostile_bypass_wasm(0, 2)).expect("compile"),
+    )
+    .expect("host");
+    let hostile_pin_res = hostile_pin.place_batch(&pin_table, &empty_res, &pin_batch, 0, now);
+    assert_eq!(hostile_pin_res.decisions[0].worker_id, None);
+    assert_eq!(
+        hostile_pin_res.decisions[0].fallback_reason,
+        FallbackReason::HostValidationRejected(FilterReject::RegionPinnedMismatch)
+    );
+
+    // 2. Authoritative `PlacementDecision.affinity_tier` when `trace_enabled == false`.
+    let mut aff_table = WorkerTable::with_capacity(2);
+    aff_table.upsert(make_worker_row(1, 1, 1, 100, 10, false, 4000, 8192), meta);
+    aff_table.upsert(make_worker_row(2, 1, 1, 200, 10, false, 4000, 8192), meta);
+    aff_table.refresh_host_eligibility(now);
+    aff_table.sync_soa_bytes();
+    let no_trace_host = PluginHost::with_builtin_spread(PluginHostConfig {
+        trace_enabled: false,
+        ..Default::default()
+    })
+    .expect("host");
+    let mut aff_req = make_request(2, JobTier::OnDemand, 500, 512, 1);
+    aff_req.affinity_hint = AffinityHint {
+        worker_id: 1,
+        az_id: 0,
+        region_id: 0,
+        flags: 0,
+    };
+    let aff_res = no_trace_host.place_batch(
+        &aff_table,
+        &empty_res,
+        &[BatchPlacementRequest::new(JobId::new(0, 2), aff_req)],
+        0,
+        now,
+    );
+    assert_eq!(aff_res.decisions[0].worker_id, Some(1));
+    assert_eq!(aff_res.decisions[0].affinity_tier, AffinityTier::Worker);
+    assert!(aff_res.trace.requests.is_empty());
+
+    // 3. Mixed-tier (`Spot` + `OnDemand`) bucket ordering matches bit-for-bit between Native
+    //    and Wasm (`pack` & `spread`) under both `sample_k = 0` and `sample_k = 32`.
+    let mut mix_table = WorkerTable::with_capacity(8);
+    for i in 0..8u64 {
+        let wid = i + 1;
+        let reclaimable = i % 2 == 0;
+        mix_table.upsert(
+            make_worker_row(wid, 1, 1, 10, 100, reclaimable, 2000, 4096),
+            meta,
+        );
+    }
+    mix_table.refresh_host_eligibility(now);
+    mix_table.sync_soa_bytes();
+    let mix_reqs = vec![
+        BatchPlacementRequest::new(
+            JobId::new(0, 1),
+            make_request(1, JobTier::Spot, 1500, 2048, 1),
+        ),
+        BatchPlacementRequest::new(
+            JobId::new(0, 2),
+            make_request(2, JobTier::OnDemand, 1500, 2048, 1),
+        ),
+        BatchPlacementRequest::new(
+            JobId::new(0, 3),
+            make_request(3, JobTier::Spot, 1500, 2048, 1),
+        ),
+        BatchPlacementRequest::new(
+            JobId::new(0, 4),
+            make_request(4, JobTier::OnDemand, 1500, 2048, 1),
+        ),
+        BatchPlacementRequest::new(
+            JobId::new(0, 5),
+            make_request(5, JobTier::Spot, 1500, 2048, 1),
+        ),
+        BatchPlacementRequest::new(
+            JobId::new(0, 6),
+            make_request(6, JobTier::OnDemand, 1500, 2048, 1),
+        ),
+    ];
+    for sample_k in [0u32, 4] {
+        for (policy, compiled) in [
+            (BuiltinPolicy::Pack, builtin_pack_plugin()),
+            (BuiltinPolicy::Spread, builtin_spread_plugin()),
+        ] {
+            let host = PluginHost::with_compiled(
+                PluginHostConfig {
+                    sample_k,
+                    fallback_policy: policy,
+                    trace_enabled: true,
+                    ..Default::default()
+                },
+                compiled.clone(),
+            )
+            .expect("host");
+            let w_res = host.place_batch(&mix_table, &empty_res, &mix_reqs, 0xCAFE_BABE, now);
+            let n_res = place_batch_native(
+                &mix_table,
+                &empty_res,
+                &mix_reqs,
+                0xCAFE_BABE,
+                1,
+                now,
+                policy,
+                sample_k,
+                true,
+                FallbackReason::None,
+            );
+            assert_eq!(
+                w_res.decisions, n_res.decisions,
+                "mixed-tier Native vs Wasm mismatch for {policy:?}, sample_k={sample_k}"
+            );
+        }
+    }
+
+    // 4. Sampled unplaced batch with tracing enabled does NOT amplify into a full O(W) host scan.
+    let mut big_unplaceable = WorkerTable::with_capacity(500);
+    for i in 0..500u64 {
+        big_unplaceable.upsert(make_worker_row(i + 1, 1, 1, 10, 100, false, 500, 512), meta);
+    }
+    big_unplaceable.refresh_host_eligibility(now);
+    big_unplaceable.sync_soa_bytes();
+    let sampled_host = PluginHost::with_builtin_pack(PluginHostConfig {
+        sample_k: 32,
+        trace_enabled: true,
+        ..Default::default()
+    })
+    .expect("host");
+    let huge_req = vec![BatchPlacementRequest::new(
+        JobId::new(0, 99),
+        make_request(99, JobTier::OnDemand, 99_000, 99_000, 1),
+    )];
+    let unplaced_res = sampled_host.place_batch(&big_unplaceable, &empty_res, &huge_req, 7, now);
+    assert_eq!(unplaced_res.decisions[0].worker_id, None);
+    assert!(
+        unplaced_res.trace.requests[0].candidates_evaluated <= 33,
+        "sampled unplaced trace must not scan all 500 workers (got {})",
+        unplaced_res.trace.requests[0].candidates_evaluated
+    );
 }

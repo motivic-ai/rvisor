@@ -38,6 +38,18 @@ impl AffinityTier {
         }
     }
 
+    /// Strict discriminant decoder for binary envelopes; rejects any value `>= 5`.
+    pub const fn try_from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Region),
+            2 => Some(Self::Az),
+            3 => Some(Self::Vpc),
+            4 => Some(Self::Worker),
+            _ => None,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -233,6 +245,7 @@ pub fn filter_candidate(
         request,
         request_tier: request.flags.tier().map_err(|_| ()),
         excluded: excluded_workers.contains(&candidate.worker_id),
+        resolved_pinned_region: request.affinity_hint.region_id,
     };
     run_builtin_stages(&ctx)
 }

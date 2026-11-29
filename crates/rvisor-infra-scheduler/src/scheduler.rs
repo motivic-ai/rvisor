@@ -1327,7 +1327,7 @@ impl SchedulerServer {
     }
 
     /// Apply a worker telemetry batch, updating the columnar worker table and reconciling
-    /// ONLY reservations with `shard_seq <= last_applied_sequence` (`A:F17.2`).
+    /// ONLY reservations with `shard_seq <= last_applied_sequence`.
     pub fn apply_telemetry(&self, batch: WorkerTelemetryBatch) -> TelemetryReconcileOutcome {
         let (outcome, updated_summary) = {
             let mut state = self.shared.lock_state();
@@ -2165,6 +2165,7 @@ fn handle_worker_connection(
             );
             let host_meta = WorkerHostMeta::from_probe(&join_req.probe, lease_expires_at);
             state.worker_table.upsert(row, host_meta);
+            state.reservations.advance_lease_term(worker_id, lease_term);
 
             let entry = WorkerEntry {
                 worker_id,

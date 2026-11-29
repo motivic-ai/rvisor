@@ -339,7 +339,7 @@ fn build_policy_plugin_wasm(policy: BuiltinPolicy) -> Vec<u8> {
     const P_OUT: u32 = 5;
     const P_TRACE: u32 = 6;
 
-    // Additional i32 locals (7..=47): 41 i32 locals
+    // Additional i32 locals (7..=54): 48 i32 locals
     const L_W: u32 = 7;
     const L_B: u32 = 8;
     const L_R: u32 = 9;

@@ -107,6 +107,9 @@ pub struct StageContext<'a> {
     pub request: &'a JobCreateRequest,
     pub request_tier: Result<JobTier, ()>,
     pub excluded: bool,
+    /// Effective pinned region ID (`0` if unpinned or no target region resolved).
+    /// Resolved once from `request.affinity_hint.region_id` or remembered sticky worker locality.
+    pub resolved_pinned_region: u16,
 }
 
 /// Metadata and function pointer for one generated built-in filter stage.
@@ -151,8 +154,8 @@ pub fn run_builtin_stages(ctx: &StageContext<'_>) -> Result<(), FilterReject> {
         (stage.check)(ctx)?;
     }
     if ctx.request.flags.region_pinned()
-        && ctx.request.affinity_hint.region_id != 0
-        && ctx.worker.region_id != ctx.request.affinity_hint.region_id
+        && ctx.resolved_pinned_region != 0
+        && ctx.worker.region_id != ctx.resolved_pinned_region
     {
         return Err(FilterReject::RegionPinnedMismatch);
     }

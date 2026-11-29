@@ -26,6 +26,7 @@ pub enum ReplayDecodeError {
     UnsupportedVersion(u32),
     InvalidDiscriminant(&'static str, u8),
     InvalidRecord(String),
+    TrailingBytes(usize),
 }
 
 impl fmt::Display for ReplayDecodeError {
@@ -38,6 +39,12 @@ impl fmt::Display for ReplayDecodeError {
                 write!(f, "invalid discriminant {v} for {field}")
             }
             Self::InvalidRecord(msg) => write!(f, "invalid recorded request: {msg}"),
+            Self::TrailingBytes(n) => {
+                write!(
+                    f,
+                    "recorded batch buffer contains {n} unexpected trailing bytes"
+                )
+            }
         }
     }
 }
@@ -377,7 +384,10 @@ impl RecordedBatch {
                 1 => Some(wid),
                 other => return Err(ReplayDecodeError::InvalidDiscriminant("has_worker", other)),
             };
-            let affinity_tier = AffinityTier::from_u32(cur.read_u8()? as u32);
+            let aff_raw = cur.read_u8()?;
+            let affinity_tier = AffinityTier::try_from_u8(aff_raw).ok_or(
+                ReplayDecodeError::InvalidDiscriminant("affinity_tier", aff_raw),
+            )?;
             let score = cur.read_i64()?;
             let tag = cur.read_u8()?;
             let sub = cur.read_u8()?;
@@ -390,6 +400,11 @@ impl RecordedBatch {
                 score,
                 fallback_reason,
             });
+        }
+
+        let trailing = cur.remaining();
+        if trailing != 0 {
+            return Err(ReplayDecodeError::TrailingBytes(trailing));
         }
 
         Ok(Self {
@@ -531,6 +546,10 @@ impl<'a> ReplayCursor<'a> {
         Self { bytes, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
     fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], ReplayDecodeError> {
         let end = self
             .pos
@@ -563,5 +582,50 @@ impl<'a> ReplayCursor<'a> {
 
     fn read_i64(&mut self) -> Result<i64, ReplayDecodeError> {
         Ok(i64::from_le_bytes(self.read_exact::<8>()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_decode_rejects_invalid_affinity_tier_and_trailing_bytes() {
+        let batch = RecordedBatch {
+            batch_id: 7,
+            shard_id: 1,
+            seed: 42,
+            sample_k: 0,
+            workers: Vec::new(),
+            remembered_localities: Vec::new(),
+            requests: Vec::new(),
+            reservations: Vec::new(),
+            live_outcomes: vec![PlacementDecision {
+                job_id: JobId::new(1, 9),
+                worker_id: Some(12),
+                affinity_tier: AffinityTier::Az,
+                score: 100,
+                fallback_reason: FallbackReason::None,
+            }],
+        };
+        let bin = batch.encode();
+        assert_eq!(RecordedBatch::decode(&bin).expect("decode valid"), batch);
+
+        let mut with_trailing = bin.clone();
+        with_trailing.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            RecordedBatch::decode(&with_trailing),
+            Err(ReplayDecodeError::TrailingBytes(3))
+        );
+
+        // In live_outcomes, affinity_tier sits 11 bytes before the end:
+        // affinity_tier (1 B) + score (8 B) + fallback (2 B) = 11 bytes.
+        let aff_pos = bin.len() - 11;
+        let mut bad_aff = bin;
+        bad_aff[aff_pos] = 5;
+        assert_eq!(
+            RecordedBatch::decode(&bad_aff),
+            Err(ReplayDecodeError::InvalidDiscriminant("affinity_tier", 5))
+        );
     }
 }

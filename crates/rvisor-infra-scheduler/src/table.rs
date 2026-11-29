@@ -1,4 +1,4 @@
-//! Columnar 64-byte/worker Structure-of-Arrays (SoA) worker table (`M5 C3`, `A:F17.3`).
+//! Columnar 64-byte/worker Structure-of-Arrays (SoA) worker table (`M5 C3`).
 //!
 //! Each worker's placement state fits in a fixed 64-byte [`WorkerRow`] and is stored
 //! in 13 parallel typed SoA columns backed by a contiguous `64 * W`-byte SoA buffer
@@ -20,7 +20,7 @@
 //! - `48 * W .. 56 * W`: `lease_term: [u64; W]`
 //! - `56 * W .. 64 * W`: `last_telemetry_ms: [u64; W]`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use rvisor_protocol::{HostArch, HostProbe, LeaseTerm, ShapeClassId, WorkerId};
@@ -30,6 +30,10 @@ use crate::stages::{REQUIRED_PAGE_SIZE_BYTES, min_va_bits_for_arch};
 /// Default shape class assigned to G1 `JoinRequest` workers whose wire probe
 /// does not yet carry an explicit shape class identifier.
 pub const DEFAULT_JOIN_SHAPE_CLASS: ShapeClassId = 1;
+
+/// Maximum offline/historical worker localities retained for sticky restore fallback
+/// so ephemeral worker churn cannot grow memory unboundedly.
+pub const MAX_REMEMBERED_LOCALITIES: usize = 16_384;
 
 /// Fixed per-worker byte stride in the columnar SoA buffer (`64` bytes/worker).
 pub const WORKER_SOA_STRIDE_BYTES: usize = 64;
@@ -312,12 +316,16 @@ pub struct WorkerTable {
     pub host_meta: Vec<WorkerHostMeta>,
     // O(1) lookup by worker_id
     id_to_index: HashMap<WorkerId, usize>,
-    // Sticky restore locality memory surviving worker drain/eviction (M5 Demo 5)
+    // Bounded offline/historical locality memory surviving worker drain/eviction (M5 Demo 5)
     remembered_locality: HashMap<WorkerId, WorkerLocality>,
-    // Pre-packed contiguous `64 * W` SoA buffer for single-memcpy Wasm refresh (A:F17.3)
+    remembered_order: VecDeque<WorkerId>,
+    // Pre-packed contiguous `64 * W` SoA buffer for single-memcpy Wasm refresh
     soa_bytes: Vec<u8>,
     soa_dirty: bool,
     mutable_dirty: bool,
+    // Set whenever host eligibility inputs change (`upsert`, `set_draining`, `set_lease_expires_at`,
+    // `apply_telemetry_snapshot`) and cleared ONLY by `refresh_host_eligibility`.
+    eligibility_dirty: bool,
     // Earliest active lease expiration among host-eligible workers (O(1) fast-path check).
     earliest_eligible_lease_expiry: Option<Instant>,
     // Dense indices of reclaimable workers (for fast O(reclaimable) OnDemand scrubbing).
@@ -348,10 +356,12 @@ impl WorkerTable {
             last_telemetry_ms: Vec::with_capacity(cap),
             host_meta: Vec::with_capacity(cap),
             id_to_index: HashMap::with_capacity(cap),
-            remembered_locality: HashMap::with_capacity(cap),
+            remembered_locality: HashMap::new(),
+            remembered_order: VecDeque::new(),
             soa_bytes: Vec::with_capacity(cap * WORKER_SOA_STRIDE_BYTES),
             soa_dirty: false,
             mutable_dirty: false,
+            eligibility_dirty: false,
             earliest_eligible_lease_expiry: None,
             reclaimable_indices: Vec::new(),
         }
@@ -383,14 +393,40 @@ impl WorkerTable {
     /// (supporting sticky restore `worker -> VPC -> AZ -> region` fallback).
     #[inline]
     pub fn locality_of(&self, worker_id: WorkerId) -> Option<WorkerLocality> {
+        if let Some(idx) = self.id_to_index.get(&worker_id).copied() {
+            return Some(WorkerLocality {
+                region_id: (self.region_flags[idx] & 0xFFFF) as u16,
+                az_id: self.az_id[idx],
+                vpc_id: self.vpc_id[idx],
+            });
+        }
         self.remembered_locality.get(&worker_id).copied()
     }
 
-    /// Remember locality coordinates for an offline/historical worker ID.
+    /// Number of offline/historical worker localities currently retained in the bounded cache.
+    #[inline]
+    pub fn remembered_locality_len(&self) -> usize {
+        self.remembered_locality.len()
+    }
+
+    /// Remember locality coordinates for an offline/historical worker ID (bounded to
+    /// [`MAX_REMEMBERED_LOCALITIES`] with FIFO eviction).
     pub fn remember_locality(&mut self, worker_id: WorkerId, locality: WorkerLocality) {
-        if worker_id != 0 {
-            self.remembered_locality.insert(worker_id, locality);
+        if worker_id == 0 {
+            return;
         }
+        if let Some(existing) = self.remembered_locality.get_mut(&worker_id) {
+            *existing = locality;
+            return;
+        }
+        while self.remembered_locality.len() >= MAX_REMEMBERED_LOCALITIES {
+            let Some(evicted) = self.remembered_order.pop_front() else {
+                break;
+            };
+            self.remembered_locality.remove(&evicted);
+        }
+        self.remembered_locality.insert(worker_id, locality);
+        self.remembered_order.push_back(worker_id);
     }
 
     /// Insert or update a worker row and its host metadata in O(1).
@@ -398,8 +434,6 @@ impl WorkerTable {
         let now = Instant::now();
         let eligible = meta.passes_host_liveness_and_guardrails(row.is_draining(), now);
         let packed_flags = row.pack_region_flags(eligible);
-        self.remembered_locality
-            .insert(row.worker_id, row.locality());
 
         if let Some(&idx) = self.id_to_index.get(&row.worker_id) {
             self.free_cpu_millis[idx] = row.free_cpu_millis;
@@ -417,6 +451,7 @@ impl WorkerTable {
             self.last_telemetry_ms[idx] = row.last_telemetry_ms;
             self.host_meta[idx] = meta;
             self.soa_dirty = true;
+            self.eligibility_dirty = true;
             return idx;
         }
 
@@ -437,6 +472,7 @@ impl WorkerTable {
         self.host_meta.push(meta);
         self.id_to_index.insert(row.worker_id, idx);
         self.soa_dirty = true;
+        self.eligibility_dirty = true;
         idx
     }
 
@@ -444,6 +480,7 @@ impl WorkerTable {
     pub fn remove(&mut self, worker_id: WorkerId) -> Option<WorkerRow> {
         let idx = self.id_to_index.remove(&worker_id)?;
         let removed = self.row(idx);
+        self.remember_locality(worker_id, removed.locality());
         let last = self.worker_id.len() - 1;
 
         self.free_cpu_millis.swap_remove(idx);
@@ -515,6 +552,7 @@ impl WorkerTable {
             self.region_flags[idx] &= !REGION_FLAG_DRAINING;
         }
         self.soa_dirty = true;
+        self.eligibility_dirty = true;
         true
     }
 
@@ -525,6 +563,7 @@ impl WorkerTable {
         };
         self.host_meta[idx].lease_expires_at = lease_expires_at;
         self.soa_dirty = true;
+        self.eligibility_dirty = true;
         true
     }
 
@@ -542,7 +581,9 @@ impl WorkerTable {
         self.vpc_id[idx] = locality.vpc_id;
         self.az_id[idx] = locality.az_id;
         self.region_flags[idx] = (self.region_flags[idx] & !0xFFFF) | (locality.region_id as u32);
-        self.remembered_locality.insert(worker_id, locality);
+        if let Some(existing) = self.remembered_locality.get_mut(&worker_id) {
+            *existing = locality;
+        }
         self.soa_dirty = true;
         true
     }
@@ -581,15 +622,18 @@ impl WorkerTable {
             // so `last_telemetry_ms` and `reclaim_notice_ms` stay exact.
             self.soa_dirty = true;
         }
+        self.eligibility_dirty = true;
         self.mutable_dirty = true;
         true
     }
 
     /// Returns `true` if any currently eligible worker's monotonic lease may have expired
-    /// by `now` (or if the SoA cache has not yet been synchronized).
+    /// by `now`, if eligibility inputs changed since the last [`Self::refresh_host_eligibility`],
+    /// or if the SoA cache has not yet been synchronized.
     #[inline]
     pub fn needs_eligibility_rescan(&self, now: Instant) -> bool {
         self.soa_dirty
+            || self.eligibility_dirty
             || self
                 .earliest_eligible_lease_expiry
                 .is_some_and(|exp| now >= exp)
@@ -625,6 +669,7 @@ impl WorkerTable {
             }
         }
         self.earliest_eligible_lease_expiry = earliest;
+        self.eligibility_dirty = false;
         if changed {
             self.soa_dirty = true;
         }
@@ -833,7 +878,7 @@ mod tests {
         let soa = table.sync_soa_bytes();
         assert_eq!(soa.len(), 128);
 
-        // Verify 20k-worker SoA size matches A:F17.3 (1,280,000 bytes).
+        // Verify 20k-worker SoA size is exact (20,000 * 64 = 1,280,000 bytes).
         assert_eq!(SoaColumnOffsets::for_count(20_000).total_bytes, 1_280_000);
         assert_eq!(SoaColumnOffsets::for_count(1).worker_id % 8, 0);
         assert_eq!(SoaColumnOffsets::for_count(3).worker_id % 8, 0);
@@ -849,6 +894,93 @@ mod tests {
                 region_id: 1,
                 az_id: 100,
                 vpc_id: 1000,
+            })
+        );
+    }
+
+    #[test]
+    fn eligibility_dirty_survives_sync_soa_bytes_and_remembered_locality_is_bounded() {
+        let now = Instant::now();
+        let exp = now + Duration::from_secs(30);
+        let meta = WorkerHostMeta::compliant(HostArch::X86_64, exp);
+        let mut table = WorkerTable::with_capacity(4);
+        table.upsert(
+            WorkerRow {
+                worker_id: 1,
+                lease_term: 1,
+                shape_class: 1,
+                region_id: 1,
+                az_id: 10,
+                vpc_id: 100,
+                free_cpu_millis: 4000,
+                free_memory_mib: 8192,
+                total_cpu_millis: 4000,
+                total_memory_mib: 8192,
+                ..Default::default()
+            },
+            meta,
+        );
+        assert!(table.needs_eligibility_rescan(now));
+        table.refresh_host_eligibility(now);
+        table.sync_soa_bytes();
+        assert!(!table.needs_eligibility_rescan(now));
+
+        // Draining -> uncordon -> sync_soa_bytes WITHOUT refresh_host_eligibility must stay dirty!
+        assert!(table.set_draining(1, true));
+        table.refresh_host_eligibility(now);
+        table.sync_soa_bytes();
+        assert!(!table.needs_eligibility_rescan(now));
+
+        assert!(table.set_draining(1, false));
+        table.sync_soa_bytes();
+        assert!(table.needs_eligibility_rescan(now));
+        table.refresh_host_eligibility(now);
+        table.sync_soa_bytes();
+        assert!(!table.needs_eligibility_rescan(now));
+
+        // Lease renewal -> sync_soa_bytes WITHOUT refresh_host_eligibility must stay dirty!
+        assert!(table.set_lease_expires_at(1, now + Duration::from_secs(120)));
+        table.sync_soa_bytes();
+        assert!(table.needs_eligibility_rescan(now));
+        table.refresh_host_eligibility(now);
+        table.sync_soa_bytes();
+        assert!(!table.needs_eligibility_rescan(now));
+
+        // Telemetry snapshot -> sync_soa_bytes WITHOUT refresh_host_eligibility must stay dirty!
+        assert!(table.apply_telemetry_snapshot(1, 500, 3500, 7168, 1, false, 0));
+        table.sync_soa_bytes();
+        assert!(table.needs_eligibility_rescan(now));
+        table.refresh_host_eligibility(now);
+        table.sync_soa_bytes();
+        assert!(!table.needs_eligibility_rescan(now));
+
+        // Bounded remembered_locality under ephemeral worker churn.
+        let total_churn = MAX_REMEMBERED_LOCALITIES + 500;
+        for i in 0..total_churn {
+            let wid = 10_000 + i as u64;
+            table.remember_locality(
+                wid,
+                WorkerLocality {
+                    region_id: 2,
+                    az_id: i as u32,
+                    vpc_id: i as u32,
+                },
+            );
+        }
+        assert_eq!(table.remembered_locality_len(), MAX_REMEMBERED_LOCALITIES);
+        // Oldest evicted, newest retained, and live worker 1 still resolves via active columns.
+        assert_eq!(table.locality_of(10_000), None);
+        assert!(
+            table
+                .locality_of(10_000 + (total_churn as u64 - 1))
+                .is_some()
+        );
+        assert_eq!(
+            table.locality_of(1),
+            Some(WorkerLocality {
+                region_id: 1,
+                az_id: 10,
+                vpc_id: 100,
             })
         );
     }
