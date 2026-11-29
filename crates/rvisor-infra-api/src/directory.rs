@@ -602,33 +602,28 @@ pub const MAX_RELEASED_LABELS_PER_TENANT: usize = 1024;
 /// tokens to the host cannot hand them to a tenant that claims it next.
 #[derive(Default)]
 struct ReleasedLabels {
+    /// `host -> (last owner, when it was freed)`.
     by_host: HashMap<String, (TenantId, Instant)>,
     by_tenant: HashMap<TenantId, VecDeque<String>>,
-    hold: Option<Duration>,
 }
 
 impl ReleasedLabels {
-    fn hold(&self) -> Duration {
-        self.hold.unwrap_or(RELEASED_LABEL_HOLD)
-    }
-
     /// The tenant `host` is held for, if the hold is still running.
     fn holder(&self, host: &str, now: Instant) -> Option<TenantId> {
         self.by_host
             .get(host)
-            .filter(|(_, until)| *until > now)
+            .filter(|(_, at)| now.saturating_duration_since(*at) < RELEASED_LABEL_HOLD)
             .map(|(tid, _)| *tid)
     }
 
     fn release(&mut self, host: String, tenant_id: TenantId, now: Instant) {
         self.forget(&host);
-        let until = now + self.hold();
         let queue = self.by_tenant.entry(tenant_id).or_default();
         queue.push_back(host.clone());
         let evicted = (queue.len() > MAX_RELEASED_LABELS_PER_TENANT)
             .then(|| queue.pop_front())
             .flatten();
-        self.by_host.insert(host, (tenant_id, until));
+        self.by_host.insert(host, (tenant_id, now));
         if let Some(old) = evicted {
             self.by_host.remove(&old);
         }
@@ -1073,9 +1068,30 @@ impl IngressDirectory {
         is_admin: bool,
         raw_host: &str,
         exposure_mode: ExposureMode,
-        mut target: IngressTarget,
+        target: IngressTarget,
         cert_id: Option<u64>,
     ) -> Result<IngressRouteRecord, DirectoryError> {
+        self.upsert_route_replacing(
+            tenant_id,
+            is_admin,
+            raw_host,
+            exposure_mode,
+            target,
+            cert_id,
+        )
+        .map(|(rec, _)| rec)
+    }
+
+    /// [`Self::upsert_route`], also returning the route it replaced, taken under the same lock.
+    pub fn upsert_route_replacing(
+        &self,
+        tenant_id: TenantId,
+        is_admin: bool,
+        raw_host: &str,
+        exposure_mode: ExposureMode,
+        mut target: IngressTarget,
+        cert_id: Option<u64>,
+    ) -> Result<(IngressRouteRecord, Option<IngressRouteRecord>), DirectoryError> {
         let host = normalize_hostname(raw_host)?;
         if let IngressTarget::ReplicaPool {
             tenant_id: pool_tid,
@@ -1196,24 +1212,12 @@ impl IngressDirectory {
         };
         let inner = &mut *guard;
         inner.released.forget(&host);
-        if let Some(old) = inner.routes.insert(host, rec.clone()) {
-            index_route(&mut inner.service_hosts, &old, false);
+        let replaced = inner.routes.insert(host, rec.clone());
+        if let Some(old) = &replaced {
+            index_route(&mut inner.service_hosts, old, false);
         }
         index_route(&mut inner.service_hosts, &rec, true);
-        Ok(rec)
-    }
-
-    /// The route currently bound to `raw_host`, if any.
-    pub fn get_route(&self, raw_host: &str) -> Option<IngressRouteRecord> {
-        let host = normalize_hostname(raw_host).ok()?;
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        guard.routes.get(&host).cloned()
-    }
-
-    /// Hold freed platform labels for `hold` instead of [`RELEASED_LABEL_HOLD`] (tests, local stacks).
-    pub fn set_released_label_hold(&self, hold: Duration) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        guard.released.hold = Some(hold);
+        Ok((rec, replaced))
     }
 
     /// Delete an ingress route owned by `tenant_id` (or any route if `is_admin`).
@@ -2503,6 +2507,17 @@ mod tests {
             .unwrap();
         assert_eq!(mat_rb.cert_id, 1);
         assert_eq!(mat_rb.private_key.as_bytes(), b"KEY-V1");
+    }
+
+    #[test]
+    fn released_label_hold_expires() {
+        let mut held = ReleasedLabels::default();
+        let t0 = Instant::now();
+        held.release("a.apps.rvisor.local".into(), 1, t0);
+        let at = |d: Duration| held.holder("a.apps.rvisor.local", t0 + d);
+        assert_eq!(at(Duration::ZERO), Some(1));
+        assert_eq!(at(RELEASED_LABEL_HOLD - Duration::from_secs(1)), Some(1));
+        assert_eq!(at(RELEASED_LABEL_HOLD), None);
     }
 
     #[test]

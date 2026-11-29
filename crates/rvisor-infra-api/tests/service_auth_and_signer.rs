@@ -844,7 +844,7 @@ fn mixed_route_auth_modes_fail_closed() {
     );
     assert_eq!(json_str(&look.body, "auth_mode").as_deref(), Some("public"));
 
-    // A single-job exposure records its mode too, defaulting to the constant.
+    // A single job's mode is recorded but not enforced yet, so lookup does not advertise it.
     api.ingress()
         .upsert_route(
             10,
@@ -868,10 +868,8 @@ fn mixed_route_auth_modes_fail_closed() {
         Some(ADMIN),
         "",
     );
-    assert_eq!(
-        json_str(&look.body, "auth_mode").as_deref(),
-        Some("bearer_token")
-    );
+    assert_eq!(look.status, 200, "body={}", look.body);
+    assert!(!look.body.contains("auth_mode"), "body={}", look.body);
 }
 
 #[test]
@@ -922,24 +920,18 @@ fn freed_platform_label_is_held_for_its_last_owner() {
         201
     );
 
-    // Once the hold runs out the label is free again.
-    api.ingress()
-        .set_released_label_hold(Duration::from_millis(30));
-    http(
+    // Deleting it again starts a fresh hold (expiry is a unit test with an injected clock).
+    let r = http(
         addr,
         "DELETE",
         "/v1/ingress/routes?host=shop.apps.rvisor.local",
         Some(&ka),
         "",
     );
+    assert_eq!(r.status, 200, "body={}", r.body);
     assert_eq!(
         http(addr, "POST", "/v1/ingress/routes", Some(&kb), steal).status,
         409
-    );
-    thread::sleep(Duration::from_millis(60));
-    assert_eq!(
-        http(addr, "POST", "/v1/ingress/routes", Some(&kb), steal).status,
-        201
     );
 }
 

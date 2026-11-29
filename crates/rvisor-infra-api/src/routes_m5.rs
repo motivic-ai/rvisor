@@ -1375,13 +1375,16 @@ fn handle_ingress_upsert_route(
         }
     }
 
-    let previous = state.ingress.get_route(host);
-    match state
-        .ingress
-        .upsert_route(tenant_id, is_admin, host, exposure_mode, target, cert_id)
-    {
-        Ok(rec) => {
-            if let Some(old) = previous {
+    match state.ingress.upsert_route_replacing(
+        tenant_id,
+        is_admin,
+        host,
+        exposure_mode,
+        target,
+        cert_id,
+    ) {
+        Ok((rec, replaced)) => {
+            if let Some(old) = replaced {
                 drop_tokens_if_service_gone(state, &old);
             }
             HttpResponse::json(201, "Created", &ingress_route_to_json(&rec))
@@ -2218,7 +2221,12 @@ fn ingress_lookup_to_json(rec: &IngressLookupRecord) -> JsonValue {
         "exposure_mode".into(),
         JsonValue::from(rec.exposure_mode.as_str()),
     );
-    obj.insert("target".into(), ingress_target_to_json(&rec.target));
+    let mut target = ingress_target_to_json(&rec.target);
+    // A single job's mode is declared but not enforced until the warden check lands.
+    if let (IngressTarget::SingleJob { .. }, JsonValue::Object(t)) = (&rec.target, &mut target) {
+        t.remove("auth_mode");
+    }
+    obj.insert("target".into(), target);
     obj.insert("cert_id".into(), JsonValue::from(rec.cert_id));
     obj.insert("cert_tenant_id".into(), JsonValue::from(rec.cert_tenant_id));
     if let Some(ref own) = rec.ownership {
