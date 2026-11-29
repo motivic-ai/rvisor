@@ -50,3 +50,7 @@ cargo xtask test rvisor-worker acceptance_n4
 - A bare job runs under `rvisor-worker --personality bare` (`src/bare.rs`) in place of a warden. It speaks the warden control protocol, so spawn, `RenewLease`, terminate, re-attach after a worker restart and the exit journal are the warden paths unchanged. Do not add a second supervision path in `supervisor.rs`.
 - The job's executable is the data-class image of its cold-boot spec, copied into the job directory `<journal-dir>/s-<tag>.d/` (also its cwd, environment cleared to the spec's), which is removed once the exit is journalled.
 - The job is started through `--personality bare --exec`, which sets `PR_SET_PDEATHSIG(SIGKILL)` before `exec`: when the worker SIGKILLs the supervisor (self-fence, hard-kill deadline), the job dies with it. If the worker itself dies, the supervisor's own lease fence kills the job.
+- The job leads its own process group. TERM and KILL go to the group, and the group is killed when the leader exits (before it is reaped). PDEATHSIG reaches only the leader, so when the supervisor itself is SIGKILLed, descendants of the job survive: a bare service must not leave long-lived helpers behind.
+- `cpu_millis` and `memory_mib` are counted against worker capacity but not enforced on a bare job (no rlimit or cgroup).
+- The worker journal (v3) records each active job's runtime; v2 journals load as all `rvisor`.
+- Inbound `--listen` peers are unauthenticated and may only send `TerminateRequest`; every other control message is accepted only on the outbound control-plane session.

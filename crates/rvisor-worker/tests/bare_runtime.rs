@@ -21,8 +21,10 @@ use rvisor_protocol::{
 };
 use rvisor_warden_control::ExitJournal;
 
-/// Traps SIGTERM to exit 42, so an `Exited(42)` record proves SIGTERM reached the job.
-const SCRIPT: &str = "echo $$ > pid; trap 'exit 42' TERM; while :; do sleep 0.02; done";
+/// Traps SIGTERM to exit 42, so an `Exited(42)` record proves SIGTERM reached the job. Leaves a
+/// helper that ignores SIGTERM, which only the kill of the job's process group can stop.
+const SCRIPT: &str = "(trap '' TERM; exec sleep 5) & echo $! > helper; echo $$ > pid; \
+                      trap 'exit 42' TERM; while :; do sleep 0.02; done";
 
 struct TempDir(PathBuf);
 
@@ -89,6 +91,8 @@ impl Stack {
             .arg(self.journal_dir())
             .arg("--warden-bin")
             .arg(self.tmp.0.join("no-warden"))
+            .arg("--addr-file")
+            .arg(self.tmp.0.join("worker.addr"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -190,16 +194,20 @@ impl Stack {
             "{:?}",
             ready.outcome
         );
-        let pid_file = self.paths(&item).0.join("pid");
-        let pid = wait_until(Duration::from_secs(5), || {
-            fs::read_to_string(&pid_file)
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-        })
-        .expect("job wrote its pid into its job directory");
+        let pid = read_pid(&self.paths(&item).0.join("pid"));
         assert!(alive(pid));
         pid
     }
+}
+
+/// Wait for the job to write a pid into `path` (relative paths land in its job directory).
+fn read_pid(path: &std::path::Path) -> u32 {
+    wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+    })
+    .expect("job wrote a pid into its job directory")
 }
 
 fn send(conn: &mut TcpStream, msg: &WorkerMessage, corr: u64) {
@@ -314,6 +322,8 @@ fn bare_job_runs_without_warden_and_terminate_delivers_sigterm_with_one_exit() {
     let pid = stack.spawn_ready(&mut conn, item, 1);
     let (job_dir, _, _) = stack.paths(&item);
     assert!(job_dir.join(".rvisor-bare-exe").is_file());
+    let helper = read_pid(&job_dir.join("helper"));
+    assert!(alive(helper));
 
     terminate(&mut conn, &item, 1, 10_000);
     let rec = expect_exit(&mut conn);
@@ -325,6 +335,10 @@ fn bare_job_runs_without_warden_and_terminate_delivers_sigterm_with_one_exit() {
     );
     ack(&mut conn, &rec);
     assert!(wait_dead(pid, Duration::from_secs(2)));
+    assert!(
+        wait_dead(helper, Duration::from_secs(1)),
+        "a descendant that ignores SIGTERM survived the job"
+    );
 
     // Exactly once: nothing else is reported for the job after the ack.
     conn.set_read_timeout(Some(Duration::from_millis(100)))
@@ -436,4 +450,53 @@ fn restarted_worker_reattaches_bare_job_and_terminates_it() {
     assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 42));
     ack(&mut conn, &rec);
     assert!(wait_dead(pid, Duration::from_secs(2)));
+}
+
+#[test]
+fn inbound_listen_peer_cannot_spawn_cold_boot_or_bare_jobs() {
+    let stack = Stack::new("rvisor-bare-inbound");
+    let _worker = stack.start_worker();
+    let mut conn = stack.join(1, 30_000, 5_000);
+    let addr = wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(stack.tmp.0.join("worker.addr"))
+            .ok()
+            .and_then(|s| s.trim().parse::<std::net::SocketAddr>().ok())
+    })
+    .expect("worker wrote its --listen address");
+
+    let bare = stack.item(6);
+    let mut cold = stack.item(7);
+    cold.source = SpawnSource::ColdBoot { spec: stack.spec };
+    let mut peer = TcpStream::connect(addr).expect("connect to worker --listen");
+    peer.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    send(
+        &mut peer,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![bare, cold],
+        }),
+        41,
+    );
+
+    // Neither item is admitted, refused with a hint, or launched.
+    let quiet_until = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < quiet_until {
+        if let Some((_, msg)) = read_msg(&mut peer) {
+            panic!("inbound peer got a reply to SpawnBatch: {msg:?}");
+        }
+    }
+    assert!(
+        !stack.paths(&bare).0.exists(),
+        "bare job launched from an inbound peer"
+    );
+    assert!(
+        !stack.paths(&cold).2.exists(),
+        "warden launched from an inbound peer"
+    );
+
+    // The same batch on the worker's own control-plane session is admitted.
+    let pid = stack.spawn_ready(&mut conn, bare, 1);
+    assert!(alive(pid));
 }

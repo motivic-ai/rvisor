@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
-    DrainResponse, ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JoinRequest, LeaderTerm,
-    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
+    DrainResponse, ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JobRuntime, JoinRequest,
+    LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
     PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId,
     SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
     SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, SpawnSource, TerminateRequest,
@@ -811,10 +811,9 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                 used_cpu_millis = used_cpu_millis.saturating_add(active.limits.cpu_millis);
                 used_memory_mib = used_memory_mib.saturating_add(active.limits.memory_mib);
                 let initial_bytes = u64::from(active.limits.memory_mib).saturating_mul(1024 * 1024);
-                let outcome = if bare::job_dir(&active.exit_journal_path).is_dir() {
-                    PreemptionOutcome::Terminate
-                } else {
-                    PreemptionOutcome::Move
+                let outcome = match active.runtime {
+                    JobRuntime::Bare => PreemptionOutcome::Terminate,
+                    JobRuntime::Rvisor => PreemptionOutcome::Move,
                 };
                 exposure.register_job(active.job_id, initial_bytes, outcome, Instant::now());
                 let endpoint = active.control_socket_path.to_string_lossy().into_owned();
@@ -1390,6 +1389,12 @@ fn run_connection_loop(
         };
 
         let (hdr, msg) = frame;
+        // An inbound `--listen` peer is unauthenticated: it may only deliver a direct
+        // `TerminateRequest` (the API's path). Everything else arrives on the outbound
+        // control-plane session the worker opened itself.
+        if is_inbound_peer && !matches!(msg, WorkerMessage::TerminateRequest(_)) {
+            continue;
+        }
         match msg {
             WorkerMessage::SpawnBatch(batch) => {
                 if let Err(err) = handle_spawn_batch(&shared, &writer, hdr.correlation_id, batch) {
@@ -1426,9 +1431,7 @@ fn run_connection_loop(
                 handle_exit_ack(&shared, job_id, attempt, epoch);
             }
             WorkerMessage::LeaseRenewResponse(resp) => {
-                // Accept lease renewal replies ONLY from the outbound control-plane
-                // session; inbound `--listen` peers must never extend or revoke the lease.
-                if !is_inbound_peer && shared.negotiated_protocol_version >= 2 {
+                if shared.negotiated_protocol_version >= 2 {
                     handle_lease_renew_response(&shared, hdr.correlation_id, resp);
                 }
             }
@@ -1820,6 +1823,11 @@ fn admit_fresh_item(
         deadline_unix_ms: item.deadline_unix_ms,
         control_socket_path: socket_path.clone(),
         exit_journal_path: exit_journal_path.clone(),
+        runtime: if bare {
+            JobRuntime::Bare
+        } else {
+            JobRuntime::Rvisor
+        },
     };
 
     if leader_term_advanced {
@@ -3266,6 +3274,7 @@ mod tests {
                     deadline_unix_ms: 4_000_000_000_000,
                     control_socket_path: tmp.0.join("s.sock"),
                     exit_journal_path: tmp.0.join("s.exit"),
+                    runtime: JobRuntime::Rvisor,
                 },
                 control: Arc::clone(&control),
             },
@@ -3372,6 +3381,7 @@ mod tests {
                     deadline_unix_ms: 4_000_000_000_000,
                     control_socket_path: tmp.0.join("s.sock"),
                     exit_journal_path: tmp.0.join("s.exit"),
+                    runtime: JobRuntime::Rvisor,
                 },
                 control: Arc::clone(&control),
             },
@@ -3460,6 +3470,7 @@ mod tests {
                         deadline_unix_ms: 4_000_000_000_000,
                         control_socket_path: tmp.0.join("s.sock"),
                         exit_journal_path: tmp.0.join("s.exit"),
+                        runtime: JobRuntime::Rvisor,
                     },
                     control: Arc::clone(&control),
                 },
@@ -3624,6 +3635,7 @@ mod tests {
                         deadline_unix_ms: 4_000_000_000_000,
                         control_socket_path: tmp.0.join("s.sock"),
                         exit_journal_path: tmp.0.join("s.exit"),
+                        runtime: JobRuntime::Rvisor,
                     },
                     control: Arc::clone(&control),
                 },

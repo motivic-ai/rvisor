@@ -15,11 +15,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
-    Attempt, ExitRecord, JobId, JobLimits, LeaderTerm, PlacementEpoch, RequestId, WorkerId,
+    Attempt, ExitRecord, JobId, JobLimits, JobRuntime, LeaderTerm, PlacementEpoch, RequestId,
+    WorkerId,
 };
 
 const JOURNAL_MAGIC: [u8; 4] = *b"RVWJ";
-const JOURNAL_VERSION: u16 = 2;
+const JOURNAL_VERSION: u16 = 3;
+/// Version 2 lacks the runtime byte of an active job; its jobs are all `rvisor`.
+const JOURNAL_VERSION_NO_RUNTIME: u16 = 2;
 const JOURNAL_FILENAME: &str = "worker-journal.bin";
 
 /// Terminal outcome of a completed spawn request persisted until its request
@@ -65,6 +68,7 @@ pub struct ActiveSandboxRecord {
     pub deadline_unix_ms: u64,
     pub control_socket_path: PathBuf,
     pub exit_journal_path: PathBuf,
+    pub runtime: JobRuntime,
 }
 
 /// Complete durable worker state snapshot stored in `worker-journal.bin`.
@@ -199,6 +203,7 @@ fn encode_journal(data: &JournalData) -> io::Result<Vec<u8>> {
         payload.extend_from_slice(&s.deadline_unix_ms.to_le_bytes());
         put_path(&mut payload, &s.control_socket_path)?;
         put_path(&mut payload, &s.exit_journal_path)?;
+        payload.push(s.runtime as u8);
     }
 
     let completed_len = u32::try_from(data.completed_requests.len())
@@ -249,7 +254,7 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
         ));
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != JOURNAL_VERSION {
+    if version != JOURNAL_VERSION && version != JOURNAL_VERSION_NO_RUNTIME {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("unsupported worker journal version {version}"),
@@ -302,6 +307,12 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
         let deadline_unix_ms = cur.get_u64()?;
         let control_socket_path = cur.get_path()?;
         let exit_journal_path = cur.get_path()?;
+        let runtime = if version == JOURNAL_VERSION_NO_RUNTIME {
+            JobRuntime::Rvisor
+        } else {
+            JobRuntime::from_u8(cur.get_u8()?)
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?
+        };
         active_jobs.push(ActiveSandboxRecord {
             job_id,
             request_id,
@@ -315,6 +326,7 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
             deadline_unix_ms,
             control_socket_path,
             exit_journal_path,
+            runtime,
         });
     }
 
@@ -515,6 +527,7 @@ mod tests {
                 deadline_unix_ms: 8_888_888_888,
                 control_socket_path: tmp.0.join("s-3-64-5.sock"),
                 exit_journal_path: tmp.0.join("s-3-64-5.exit"),
+                runtime: JobRuntime::Bare,
             }],
             completed_requests: vec![
                 CompletedRequestRecord {

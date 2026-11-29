@@ -10,18 +10,29 @@ use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::{JobId, JobRuntime, LeaderTerm};
+use rvisor_protocol::{JobId, JobRuntime, LeaderTerm, PreemptionOutcome};
 
 const SPEC: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
 fn post(addr: SocketAddr, auth: Option<&str>, content_type: &str, body: &str) -> (u16, String) {
+    send(addr, "POST", "/v1/sandboxes", auth, content_type, body)
+}
+
+fn send(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    content_type: &str,
+    body: &str,
+) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect to API");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let auth = auth.map_or(String::new(), |a| format!("Authorization: Bearer {a}\r\n"));
     let req = format!(
-        "POST /v1/sandboxes HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: {content_type}\r\n\
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: {content_type}\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -111,6 +122,31 @@ fn bare_runtime_is_refused_for_tenant_keys_and_accepted_for_the_admin_key() {
     assert_eq!(rec.runtime, JobRuntime::Bare);
     assert_eq!(rec.spec_digest, [0x22; 32]);
     assert_eq!(rec.manifest_digest, [0; 32]);
+    assert_eq!(rec.tenant_id, 0, "bare jobs belong to the operator");
+    assert_eq!(
+        rec.flags.preemption_outcome().unwrap(),
+        PreemptionOutcome::Terminate
+    );
+
+    // The operator's job is invisible to every tenant key.
+    let path = format!("/v1/sandboxes/{}:{}", bare_job.shard, bare_job.sequence);
+    let (status, body) = send(addr, "GET", &path, tenant, "application/json", "");
+    assert_eq!(status, 404, "body={body}");
+    let (status, body) = send(addr, "GET", "/v1/sandboxes", tenant, "application/json", "");
+    assert_eq!(status, 200, "body={body}");
+    assert!(
+        !body.contains(&format!("\"{}:{}\"", bare_job.shard, bare_job.sequence)),
+        "body={body}"
+    );
+    let (status, body) = send(
+        addr,
+        "POST",
+        &format!("{path}/terminate"),
+        tenant,
+        "application/json",
+        "{}",
+    );
+    assert_eq!(status, 404, "body={body}");
 }
 
 #[test]
@@ -138,8 +174,18 @@ fn bare_runtime_validates_its_shape_and_unknown_runtimes_are_refused() {
         r#"{"runtime":"vm"}"#.to_owned(),
         r#"{"runtime":""}"#.to_owned(),
         r#"{"runtime":1}"#.to_owned(),
+        format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}","tenant_id":0}}"#),
+        format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}","tenant_id":1}}"#),
+        format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}","preemption_outcome":"move"}}"#),
+        format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}","preemption_outcome":"stop"}}"#),
     ] {
         let (status, resp) = post_json(addr, admin, &body);
         assert_eq!(status, 400, "request={body} body={resp}");
     }
+    let (status, body) = post_json(
+        addr,
+        admin,
+        &format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}","preemption_outcome":"terminate"}}"#),
+    );
+    assert_eq!(status, 201, "body={body}");
 }

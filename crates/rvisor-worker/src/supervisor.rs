@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    BlobId, ExitReason, ExitRecord, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    BlobId, ExitReason, ExitRecord, JobRuntime, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
     RECORD_VERSION, ReadyOutcome, SpawnItem, SpawnReadyEvent, WorkerId, WorkerMessage,
     is_supported_version,
 };
@@ -907,6 +907,11 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         deadline_unix_ms: spec.item.deadline_unix_ms,
         control_socket_path: spec.socket_path,
         exit_journal_path: spec.exit_journal_path,
+        runtime: if spec.bare_job_dir.is_some() {
+            JobRuntime::Bare
+        } else {
+            JobRuntime::Rvisor
+        },
     };
 
     monitor_warden_until_exit(
@@ -1258,6 +1263,7 @@ mod tests {
             deadline_unix_ms: 4_000_000_000_000,
             control_socket_path: dir.join(format!("s-1-{seq:x}-3.sock")),
             exit_journal_path: dir.join(format!("s-1-{seq:x}-3.exit")),
+            runtime: JobRuntime::Rvisor,
         }
     }
 

@@ -16,7 +16,10 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, getppid, kill_process, set_parent_process_death_signal};
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, getppid, kill_process_group,
+    set_parent_process_death_signal, waitid,
+};
 use rvisor_blob::{BlobStore, LocalDirStore};
 use rvisor_protocol::{BlobClass, ExitReason, ExitRecord, RECORD_VERSION, WardenStartColdBoot};
 use rvisor_warden_control::{ControlCommand, ExitJournal, WardenControlServer, WardenTerminate};
@@ -117,18 +120,25 @@ fn run_supervisor(args: &[String]) -> Result<(), String> {
 }
 
 /// Wait for the job to exit, delivering `Terminate` (SIGTERM, then SIGKILL after the grace) and
-/// killing it once the lease fence passes. Returns the status and whether it was killed.
+/// killing it once the lease fence passes. Signals go to the job's process group, and the group
+/// is killed once its leader exits, before the leader is reaped so its pid still names the
+/// group. Returns the status and whether the job was killed.
 fn supervise(
     server: &WardenControlServer,
     child: &mut Child,
 ) -> std::io::Result<(ExitStatus, bool)> {
-    let pid = Pid::from_child(child);
+    let group = Pid::from_child(child);
+    let signal = |sig| {
+        let _ = kill_process_group(group, sig);
+    };
     let mut sigterm_sent = false;
     let mut kill_at: Option<Instant> = None;
     let mut forced = false;
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok((status, forced));
+        let exited = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        if waitid(WaitId::Pid(group), exited)?.is_some() {
+            signal(Signal::KILL);
+            return Ok((child.wait()?, forced));
         }
         let now = Instant::now();
         if !forced
@@ -136,17 +146,17 @@ fn supervise(
                 || server.lease_fence().is_some_and(|f| f.is_expired_at(now)))
         {
             forced = true;
-            let _ = child.kill();
+            signal(Signal::KILL);
         }
         match server.recv_command_timeout(POLL) {
             Ok(Some(ControlCommand::Terminate(WardenTerminate { grace_ms }))) if !forced => {
                 if grace_ms == 0 {
                     forced = true;
-                    let _ = child.kill();
+                    signal(Signal::KILL);
                 } else {
                     if !sigterm_sent {
                         sigterm_sent = true;
-                        let _ = kill_process(pid, Signal::TERM);
+                        signal(Signal::TERM);
                     }
                     let at = Instant::now() + Duration::from_millis(u64::from(grace_ms));
                     kill_at = Some(kill_at.map_or(at, |old| old.min(at)));
@@ -214,6 +224,7 @@ fn launch(args: &SupervisorArgs, start: &WardenStartColdBoot) -> Result<Child, S
         .env_clear()
         .envs(env)
         .current_dir(&args.job_dir)
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())

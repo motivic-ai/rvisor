@@ -34,6 +34,8 @@ use crate::tenancy::{
 use crate::worker_rpc::send_terminate_request;
 
 pub(crate) const DEFAULT_TENANT_ID: u64 = 1;
+/// Owner of every `bare` job: the fleet operator. `create_tenant` refuses 0, so no key holds it.
+pub(crate) const OPERATOR_TENANT_ID: u64 = 0;
 pub(crate) const DEFAULT_CPU_MILLIS: u32 = 1000;
 pub(crate) const DEFAULT_MEMORY_MIB: u32 = 512;
 const DEFAULT_MAX_PIDS: u32 = 256;
@@ -357,6 +359,7 @@ struct ParsedCreate {
     manifest_digest: Digest,
     tier: JobTier,
     preemption_outcome: PreemptionOutcome,
+    explicit_preemption_outcome: bool,
     cpu_millis: u32,
     memory_mib: u32,
     shape_class: u32,
@@ -380,6 +383,7 @@ impl Default for ParsedCreate {
             manifest_digest: [0u8; 32],
             tier: JobTier::OnDemand,
             preemption_outcome: PreemptionOutcome::Move,
+            explicit_preemption_outcome: false,
             cpu_millis: DEFAULT_CPU_MILLIS,
             memory_mib: DEFAULT_MEMORY_MIB,
             shape_class: 0,
@@ -474,24 +478,40 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
         }
     }
 
-    match out.runtime {
+    Ok(out)
+}
+
+/// Shape of a `bare` create, checked once the caller is known to be the admin: a spec and nothing
+/// that names a snapshot, owned by the operator, and terminated rather than moved on preemption.
+fn validate_bare_create(parsed: &mut ParsedCreate) -> Result<(), String> {
+    match parsed.runtime {
         JobRuntime::Rvisor => {}
         JobRuntime::Bare => {
-            if out.mode == CreateMode::Resume || out.manifest_digest != [0u8; 32] {
-                return Err(CreateParseError::InvalidRequest(
+            if parsed.mode == CreateMode::Resume || parsed.manifest_digest != [0u8; 32] {
+                return Err(
                     "a `bare` job has no snapshot: it cannot be resumed or start from a manifest"
                         .to_owned(),
-                ));
+                );
             }
-            if out.spec_digest == [0u8; 32] {
-                return Err(CreateParseError::InvalidRequest(
-                    "a `bare` job needs `spec_digest` naming its cold-boot spec".to_owned(),
-                ));
+            if parsed.spec_digest == [0u8; 32] {
+                return Err("a `bare` job needs `spec_digest` naming its cold-boot spec".to_owned());
             }
+            if parsed.explicit_tenant_id {
+                return Err("a `bare` job belongs to the operator: omit `tenant_id`".to_owned());
+            }
+            if parsed.explicit_preemption_outcome
+                && parsed.preemption_outcome != PreemptionOutcome::Terminate
+            {
+                return Err(
+                    "a `bare` job cannot be moved or stopped: `preemption_outcome` is `terminate`"
+                        .to_owned(),
+                );
+            }
+            parsed.preemption_outcome = PreemptionOutcome::Terminate;
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParseError> {
@@ -577,6 +597,7 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             .as_str()
             .ok_or_else(|| "`preemption_outcome` must be a string".to_owned())?;
         out.preemption_outcome = parse_preemption_outcome(s)?;
+        out.explicit_preemption_outcome = true;
     }
     if let Some(v) = get_non_null(obj, "cpu_millis") {
         out.cpu_millis = parse_json_u32(v, "cpu_millis")?;
@@ -662,6 +683,7 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
         .or_else(|| kv.get("preemption"))
     {
         out.preemption_outcome = parse_preemption_outcome(s)?;
+        out.explicit_preemption_outcome = true;
     }
     if let Some(s) = kv.get("cpu_millis") {
         out.cpu_millis = s
@@ -731,7 +753,7 @@ fn handle_create_sandbox(
     state: &ApiState,
     wants_json: bool,
 ) -> HttpResponse {
-    let parsed = match parse_create_request(req) {
+    let mut parsed = match parse_create_request(req) {
         Ok(p) => p,
         Err(CreateParseError::InvalidRequest(msg)) => {
             return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
@@ -762,9 +784,13 @@ fn handle_create_sandbox(
             );
         }
     }
+    if let Err(msg) = validate_bare_create(&mut parsed) {
+        return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
+    }
 
-    let effective_tenant_id = match auth {
-        AuthIdentity::Tenant(auth_tid) => {
+    let effective_tenant_id = match (parsed.runtime, auth) {
+        (JobRuntime::Bare, _) => OPERATOR_TENANT_ID,
+        (JobRuntime::Rvisor, AuthIdentity::Tenant(auth_tid)) => {
             if parsed.explicit_tenant_id && parsed.tenant_id != auth_tid {
                 return HttpResponse::error(
                     wants_json,
@@ -776,7 +802,9 @@ fn handle_create_sandbox(
             }
             auth_tid
         }
-        AuthIdentity::Admin | AuthIdentity::Unauthenticated => parsed.tenant_id,
+        (JobRuntime::Rvisor, AuthIdentity::Admin | AuthIdentity::Unauthenticated) => {
+            parsed.tenant_id
+        }
     };
 
     // Enforce fail-closed tenant isolation on resume before hitting the shard log (B5).
