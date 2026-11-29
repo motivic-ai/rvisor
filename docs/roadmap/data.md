@@ -27,10 +27,9 @@
 
 ## 2. In Flight
 
-- **PR #248 (`data-wave3-lease-raft-hillclimb`): Wave 3.** `LeaseEngine` locks, `rvisor_infra_log::raft` binding (`src/raft_log.rs`, in-process tests only), pipelined durable bursts, disk-backed WAL, slice-by-16 CRC32C, Valkey/NATS comparator suite (`tests/comparator_bench.rs`, `COMPARATOR_BENCHMARKS.md`).
-  - Verify: `cargo xtask check` -> exit 0; `cargo test -p rvisor-infra-data` -> 5 unit + 1 bench smoke + 33 integration + 3 raft = 42 passed.
-  - Review (non-author, 2026-11-29): 1 blocking + 2 non-blocking, all fixed in the PR: (1) a burst of mixed-sign `CounterAdd` deltas was logged as one summed record, so a regional counter's per-region positive/negative totals differed after WAL replay (regression test `pipelined_durable_burst_mixed_sign_regional_counter_survives_restart`); (2) after a failed fsync, burst runs whose own token was already durable were reported as errors (a client retry would double-apply); (3) a compaction failing after `rename` resumed the WAL on the unlinked file instead of poisoning it.
-  - Comparator numbers in the PR are the previous lead's at `222bcdf`, not re-run since the fixes.
+- **PR #248 (Wave 3):** merged to `main` as `1a7dca9` (squash). Move it into section 1 at the next refresh.
+- **PR #296 (`data-raft-cli`): step 4, CLI half.** Raft mode from the binary (`--node-id`, `--raft-listen`, `--raft-addr-file`, `--raft-peer`), with every write proposed regardless of `FLAG_DURABLE`, ReadIndex leader reads, and ambiguous proposal failures reported as `Timeout`. The hand-rolled `ReplicateLogBatch` path is removed (decision 7). Multi-process failover test `raft_cli_three_process_leader_kill_failover`. Approved after one review round.
+- **PR #329 (`data-raft-reads`, stacked on #296):** replicated sessions, reaping only by a leader that has synced its term, leadership confirmation for answers made from local state, local WAL v2, and a ReadIndex coalescer that was measured and dropped (decision 8). In review.
 - **PR #174:** closed, superseded by #248.
 - **Merged clean worktrees still on disk (safe to prune):** `contract-data-swath` (`edfed53`, #108), `data-lease` (`a84e902`, #132), `data-local-shm` (`467fa22`, #136), `data-python-sdk-e2e` (`0ad7927`, #144), `fix-sigterm-data-child` (`cddc79a`, #168), `data-infra-core` (`a1b8225`, #138), `data-docs-update` (`3e9eb02`, #213), `lead-data` (`485df73`, untouched coordination worktree). No uncommitted changes in any worktree.
 
@@ -65,6 +64,7 @@
    - **Done when:** `cargo test -p rvisor-infra-data --test raft_integration` passes a multi-process 3-node CLI cluster failover test and a blob-GC pinning test showing a 128 KiB spilled value survives registry sweep.
    - **Depends on:** Step 1; `storage` PR #234 (`CompositeLiveRootSource`).
    - **Size:** Small.
+   - **Status:** the CLI half and its failover test are in PR #296. The blob-GC pinning half is not started.
 
 5. **Benchmark real NVMe `fdatasync` and multi-host 3-node Raft on rented Linux machines (Issue #229).**
    - **Goal:** Obtain non-WSL2 NVMe `fdatasync` numbers and real cross-host NIC numbers (single-node vs Valkey 7.2 / NATS 2.10, and 3-node Raft vs Valkey / NATS JetStream R3).
@@ -123,6 +123,14 @@
 6. **Multi-threaded per-connection server + per-object `RwLock` + zero-copy `Arc<Vec<u8>>` batch spans.**
    - **Settled by:** `crates/rvisor-infra-data/BENCHMARKS.md` (`f387bf0`) and `COMPARATOR_BENCHMARKS.md` (`5ac67e1`/`222bcdf`): `DictGet 16c B=64` `8.05–8.37 M keys/s` (4.38× Valkey 7.2), `CounterAdd 16c P=16` mem `2.16–2.95 M ops/s` (4.94× Valkey), `BoundedCounter 16c P=1` `6.51×` Valkey Lua `EVAL`.
    - **Reopen if:** >1,024 concurrent connections per node show thread-per-connection stack/scheduler bottlenecks vs `mio` event loops.
+
+7. **Regional replication is `rvisor_infra_log::raft` only; the hand-rolled `ReplicateLogBatch` path is removed (PR #296).**
+   - **Settled by:** `crates/rvisor-infra-data/BENCHMARKS.md` ("Regional Replication", same run at `7aab07c`). With 16 clients Raft wins outside the spread: durable `CounterAdd` 1485-2425 vs 149-256 ops/s, `RingAppend` 360-2120 vs 61-244 ops/s. With 1 client the spreads overlap. Raft also gives election and failover.
+   - **Reopen if:** Real NVMe (step 5) shows the hand-rolled path ahead outside the spread.
+
+8. **Linearizable Raft reads pay one `ReadIndex` round per read; `FLAG_STALE_OK` keeps the leader-local read (PRs #296, #329).**
+   - **Settled by:** `crates/rvisor-infra-data/BENCHMARKS.md` ("Raft Leader Reads", `41c1f36` and `7eed393`). The leader-local read is unsound, because a deposed leader keeps serving until `check_quorum`. A coalescer that shares one round among concurrent reads lost outside the spread at 16 clients: 11006-16590 vs 24650-25839 ops/s.
+   - **Reopen if:** `rvisor-infra-log` offers a sound leader lease (ack dated from heartbeat send time, step-down before `election_timeout_min`) or cheaper rounds.
 
 ### Open
 

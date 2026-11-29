@@ -530,6 +530,12 @@ fn lookup_path_lockfree(
             continue;
         }
 
+        // Dynamic virtual filesystems (e.g. `procfs`) must revalidate cached dentries
+        // via pinned lookup so exited PIDs / closed FDs immediately return `ENOENT`.
+        if cur.fs.needs_revalidate() {
+            return LockfreeWalkOutcome::NeedFallback;
+        }
+
         // Normal component lookup via per-FS ChainedHashTable.
         let child_res = cur
             .fs
@@ -617,6 +623,9 @@ fn lookup_path_lockfree(
                 return LockfreeWalkOutcome::Retry;
             };
             if is_symlink(mode) {
+                if cur.fs.has_dynamic_symlinks() {
+                    return LockfreeWalkOutcome::NeedFallback;
+                }
                 symlink_depth += 1;
                 if symlink_depth > MAXSYMLINKS {
                     return validate_before_error(
@@ -1531,13 +1540,20 @@ fn lookup_path_pinned(
 
         let should_follow = has_more_or_slash || flags.contains(LookupFlags::FOLLOW_LAST_SYMLINK);
         let sym_target = if should_follow {
-            let pin = thread.pin();
-            if cur
-                .fs
-                .inode_mode_lockfree(&pin, cur.inode)
-                .is_some_and(is_symlink)
-            {
-                cur.fs.readlink_lockfree(&pin, cur.inode)
+            let is_sym = {
+                let pin = thread.pin();
+                cur.fs
+                    .inode_mode_lockfree(&pin, cur.inode)
+                    .is_some_and(is_symlink)
+            };
+            if is_sym {
+                match cur.fs.readlink_inode(thread, cur.inode) {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        parent_saved.release(mounts, thread);
+                        return Err(finish_pinned_err(mounts, thread, cur, scoped.as_ref(), e));
+                    }
+                }
             } else {
                 None
             }

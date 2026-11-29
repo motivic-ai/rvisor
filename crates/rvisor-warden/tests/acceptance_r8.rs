@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
-#![cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 
 //! Black-box acceptance tests for Package R8 (`rvisor-warden` binary).
 //!
 //! Launches the `rvisor-warden` binary with fresh temporary directories and
 //! speaks `rvisor_protocol::WardenControlMessage` over its listening Unix socket.
-//! Runs live on Linux arm64 (`PtracePlatform` + `LinuxHost`).
+//! Runs live on Linux `aarch64` (`PtracePlatform` + `LinuxHost`) and Linux
+//! `x86_64` (default `SeccompTrapPlatform`, plus explicit `PtracePlatform` and
+//! `KvmPlatform` coverage).
 
 use std::fs;
 use std::io::{Read, Write};
@@ -96,8 +101,28 @@ impl Drop for ChildGuard {
     }
 }
 
-fn load_arm64_fixture(name: &str) -> Vec<u8> {
-    if let Some(dir) = std::env::var_os("RVISOR_FIXTURES_DIR") {
+fn fixture_arch_config() -> (&'static str, &'static str, &'static str) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        (
+            "RVISOR_FIXTURES_DIR",
+            "aarch64-linux-musl",
+            "aarch64-unknown-linux-musl",
+        )
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        (
+            "RVISOR_X86_64_FIXTURES_DIR",
+            "x86_64-linux-musl",
+            "x86_64-unknown-linux-musl",
+        )
+    }
+}
+
+fn load_fixture(name: &str) -> Vec<u8> {
+    let (env_var, subdir, target_triple) = fixture_arch_config();
+    if let Some(dir) = std::env::var_os(env_var) {
         let p = PathBuf::from(dir).join(name);
         if p.is_file() {
             return fs::read(&p)
@@ -113,13 +138,13 @@ fn load_arm64_fixture(name: &str) -> Vec<u8> {
     let fallback = workspace_root
         .join("target")
         .join("fixtures")
-        .join("aarch64-linux-musl")
+        .join(subdir)
         .join(name);
     let src_rel = match name {
         "spinloop" => "fixtures/spinloop.rs",
         "spinloop-raw-sigaction" => "fixtures/spinloop_raw_sigaction.rs",
         other => panic!(
-            "unknown arm64 fixture `{other}` and {} does not exist (run `cargo xtask fixtures`)",
+            "unknown fixture `{other}` and {} does not exist (run `cargo xtask fixtures`)",
             fallback.display()
         ),
     };
@@ -136,7 +161,7 @@ fn load_arm64_fixture(name: &str) -> Vec<u8> {
     if fallback_fresh {
         return fs::read(&fallback).unwrap_or_else(|e| {
             panic!(
-                "failed to read arm64 fixture `{name}` from {}: {e}",
+                "failed to read fixture `{name}` from {}: {e}",
                 fallback.display()
             )
         });
@@ -152,7 +177,7 @@ fn load_arm64_fixture(name: &str) -> Vec<u8> {
         .args([
             "--edition=2024",
             "--target",
-            "aarch64-unknown-linux-musl",
+            target_triple,
             "-C",
             "linker=rust-lld",
             "-C",
@@ -167,12 +192,12 @@ fn load_arm64_fixture(name: &str) -> Vec<u8> {
         .status()
         .unwrap_or_else(|e| {
             panic!(
-                "failed to invoke rustc to build arm64 fixture `{name}` (run `cargo xtask fixtures`): {e}"
+                "failed to invoke rustc to build {target_triple} fixture `{name}` (run `cargo xtask fixtures`): {e}"
             )
         });
     assert!(
         status.success(),
-        "arm64 fixture `{name}` missing/stale at {} and on-demand rustc build exited with {status} (run `cargo xtask fixtures`)",
+        "{target_triple} fixture `{name}` missing/stale at {} and on-demand rustc build exited with {status} (run `cargo xtask fixtures`)",
         fallback.display()
     );
     fs::read(&tmp_out).unwrap_or_else(|e| panic!("failed to read compiled fixture `{name}`: {e}"))
@@ -286,8 +311,8 @@ impl PipeCapture {
     }
 }
 
-fn run_fixture_cold_boot_and_sigterm(fixture_name: &str) {
-    let fixture_bytes = load_arm64_fixture(fixture_name);
+fn run_fixture_cold_boot_and_sigterm(fixture_name: &str, platform_override: Option<&str>) {
+    let fixture_bytes = load_fixture(fixture_name);
 
     let tmp = TempDir::new("rvisor-r8");
     let sock_path = tmp.0.join("warden.sock");
@@ -308,15 +333,19 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str) {
         .put_cold_boot_spec(&spec)
         .expect("store ColdBootSpec index blob");
 
-    let mut warden = ChildGuard::spawn(
-        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
-            .arg("--control-socket")
-            .arg(&sock_path)
-            .arg("--blob-dir")
-            .arg(&blob_dir)
-            .arg("--exit-journal")
-            .arg(&journal_path),
-    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
+    cmd.arg("--control-socket")
+        .arg(&sock_path)
+        .arg("--blob-dir")
+        .arg(&blob_dir)
+        .arg("--exit-journal")
+        .arg(&journal_path);
+    if let Some(plat) = platform_override {
+        cmd.env("RVISOR_PLATFORM", plat);
+    } else {
+        cmd.env_remove("RVISOR_PLATFORM");
+    }
+    let mut warden = ChildGuard::spawn(&mut cmd);
     let stdout_cap = PipeCapture::spawn(warden.take_stdout());
     let stderr_cap = PipeCapture::spawn(warden.take_stderr());
 
@@ -392,10 +421,29 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str) {
 
 #[test]
 fn r8_cold_boot_spinloop_sigterm_exits_zero_and_journals() {
-    run_fixture_cold_boot_and_sigterm("spinloop");
+    run_fixture_cold_boot_and_sigterm("spinloop", None);
 }
 
 #[test]
 fn r8_cold_boot_raw_sigaction_trampoline_exits_zero() {
-    run_fixture_cold_boot_and_sigterm("spinloop-raw-sigaction");
+    run_fixture_cold_boot_and_sigterm("spinloop-raw-sigaction", None);
+}
+
+#[test]
+fn r8_cold_boot_spinloop_sigterm_on_ptrace() {
+    run_fixture_cold_boot_and_sigterm("spinloop", Some("ptrace"));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn r8_cold_boot_spinloop_sigterm_on_kvm() {
+    match rvisor_kernel_platform::KvmPlatform::new() {
+        Ok(plat) => drop(plat),
+        Err(rvisor_kernel_core::PlatformError::Unsupported) => {
+            eprintln!("skipping r8_cold_boot_spinloop_sigterm_on_kvm: KvmPlatform unsupported");
+            return;
+        }
+        Err(err) => panic!("unexpected KvmPlatform probe failure: {err}"),
+    }
+    run_fixture_cold_boot_and_sigterm("spinloop", Some("kvm"));
 }

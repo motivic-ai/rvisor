@@ -1,21 +1,230 @@
-# `rvisor-kernel-platform` Benchmarks (Package R3)
+# `rvisor-kernel-platform` Benchmarks
 
-Recorded per Issue #51 to document measured latency/throughput baselines and the implementation decisions they drove for `LinuxHost` and the arm64 Linux `PtracePlatform`.
+Recorded per Issue #51 and root `AGENTS.md` to document reproducible latency/throughput measurements and the implementation decisions they drove for `LinuxHost`, the arm64 Linux `PtracePlatform` (Package R3), and the arm64 Linux `SeccompTrapPlatform` (Package K3).
 
-## Environment
+---
 
-- **Host hardware:** Apple M3 Pro (arm64)
+## Native arm64 Linux: `trap_cost` and `dirty_pages` incl. `UFFD_FEATURE_WP_ASYNC` (rented VM, not Docker)
+
+Run by the orchestrator on request (issue #14), raw output posted there unedited.
+
+### Environment
+
+- **Machine:** rented arm64 virtual machine, 4 vCPUs (Arm Neoverse-V1, one thread per core), 16 GiB, network block storage. Not bare metal, not in a container; nothing else running.
+- **OS / kernel:** Ubuntu 24.04, `Linux 7.0.0-1018-aws aarch64`, 4 KiB pages, THP `madvise`, `vm.unprivileged_userfaultfd=1`, shell with `Seccomp: 0`, `Seccomp_filters: 0` (no outer filter, so the `USER_NOTIF` preemption trap does not apply).
+- **Commit / toolchain:** `main` at `7e57eda`, `rustc 1.100.0`, `bench` profile, unprivileged user.
+
+### Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --no-run
+for i in 1 2 3 4 5; do
+  echo "=== RUN $i ==="
+  timeout 600 cargo bench -p rvisor-kernel-platform --bench dirty_pages
+  timeout 600 cargo bench -p rvisor-kernel-platform --bench trap_cost
+done
+```
+
+### Five-run summary (median, min–max)
+
+Syscall trap round trip (`SYS_getpid`, 10,000 traps per run; native: 100,000 raw `svc #0`):
+
+| Backend | p50 µs | p99 µs |
+|---|---:|---:|
+| native Linux `svc #0` | 0.228 (0.227–0.230) mean | — |
+| `PtracePlatform` | 35.62 (34.38–36.94) | 41.82 (41.26–43.29) |
+| `SeccompTrapPlatform` `spin_ns=0` | 9.93 (9.84–10.14) | 12.72 (12.53–13.47) |
+| `SeccompTrapPlatform` `spin_ns=50us` (default) | 2.36 (2.30–2.39) | 2.71 (2.66–2.75) |
+
+Page-fault round trip (`#PF -> Platform::map 4 KiB -> resume`, 2,560 faults per run):
+
+| Backend | p50 µs | p99 µs |
+|---|---:|---:|
+| `PtracePlatform` (noisy: p50 spread 39–61 µs) | 53.89 (39.29–61.49) | 63.88 (53.22–74.62) |
+| `SeccompTrapPlatform` `spin_ns=0` | 24.03 (23.98–24.24) | 30.03 (29.37–30.66) |
+| `SeccompTrapPlatform` `spin_ns=50us` | 8.50 (8.28–8.69) | 12.55 (11.99–12.91) |
+
+4 KiB MM operations, p50 µs (`map` / `protect` / `unmap`): `PtracePlatform` 18.66 / 18.01 / 18.48; `SeccompTrapPlatform` `spin_ns=0` 12.79 / 8.27 / 8.71; `spin_ns=50us` 5.08 / 0.99 / 1.40 (each 5-run range within ±4 %).
+
+Non-destructive dirty scan, 64 MiB, µs (`pread64` vs `PAGEMAP_SCAN`): `PrivateAnon` clean 64.5 vs 0.8, 1 % sparse 106.4 vs 26.1, 100 % dense 161.6 vs 106.7; `SharedMemfd` clean 62.0 vs 1.3, 100 % dense 158.2 vs 106.6; `PrivateFile` clean 221.1 (177.7–279.4) vs 138.3 (103.3–187.6), 100 % dense 160.7 vs 153.8.
+
+`UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` incremental scan (first measurement on arm64):
+
+| Region | Backing | 1 % dirty | Clean scan µs | 1 % dirty scan+rearm µs | First-write WP fault ns/page |
+|---|---|---:|---:|---:|---:|
+| 16 MiB | `PrivateAnon` | 41 | 5.8 (5.8–5.8) | 661.2 (660.1–663.4) | 1077.9 (1013.6–1151.9) |
+| 64 MiB | `PrivateAnon` | 164 | 20.9 (20.9–21.0) | 2824.6 (2817.4–2828.3) | 1121.7 (1079.9–1140.5) |
+| 16 MiB | `SharedMemfd` | 41 | 5.8 (5.8–5.9) | 665.9 (660.9–666.3) | 1164.3 (1142.7–1308.8) |
+| 64 MiB | `SharedMemfd` | 164 | 21.0 (20.9–21.1) | 2843.0 (2822.6–2947.7) | 1190.3 (1137.6–1251.3) |
+
+### Representative raw output (run 1 of 5, cargo warnings removed)
+
+```text
+=== RUN 1 ===
+     Running benches/dirty_pages.rs (target/release/build/rvisor-kernel-platform/0d03c9e69fa9e0e0/out/dirty_pages-0d03c9e69fa9e0e0)
+=== Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     44.1 us (  92.9 Mp/s) | scan:     26.2 us ( 156.2 Mp/s) |  1.68x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     43.3 us (  94.6 Mp/s) | scan:     26.1 us ( 156.7 Mp/s) |  1.66x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     43.8 us (  93.6 Mp/s) | scan:     36.2 us ( 113.2 Mp/s) |  1.21x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     45.7 us (  89.7 Mp/s) | scan:     32.1 us ( 127.6 Mp/s) |  1.42x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     43.0 us (  95.3 Mp/s) | scan:     42.1 us (  97.3 Mp/s) |  1.02x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     16.2 us ( 253.1 Mp/s) | scan:      0.7 us (5816.1 Mp/s) | 22.98x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     26.7 us ( 153.4 Mp/s) | scan:      7.0 us ( 585.8 Mp/s) |  3.82x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     27.9 us ( 147.0 Mp/s) | scan:     17.2 us ( 238.1 Mp/s) |  1.62x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     22.9 us ( 179.0 Mp/s) | scan:      7.4 us ( 554.4 Mp/s) |  3.10x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     43.9 us (  93.4 Mp/s) | scan:     27.2 us ( 150.8 Mp/s) |  1.62x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     15.8 us ( 259.8 Mp/s) | scan:      0.9 us (4413.6 Mp/s) | 16.99x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     26.0 us ( 157.5 Mp/s) | scan:      7.0 us ( 581.3 Mp/s) |  3.69x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     27.1 us ( 150.9 Mp/s) | scan:     17.3 us ( 237.1 Mp/s) |  1.57x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     27.2 us ( 150.4 Mp/s) | scan:      8.1 us ( 504.7 Mp/s) |  3.36x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     42.6 us (  96.2 Mp/s) | scan:     27.3 us ( 150.2 Mp/s) |  1.56x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:    279.4 us (  58.6 Mp/s) | scan:    187.6 us (  87.4 Mp/s) |  1.49x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:    210.5 us (  77.8 Mp/s) | scan:    132.8 us ( 123.4 Mp/s) |  1.59x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:    172.0 us (  95.3 Mp/s) | scan:    148.3 us ( 110.5 Mp/s) |  1.16x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:    167.5 us (  97.8 Mp/s) | scan:    111.0 us ( 147.5 Mp/s) |  1.51x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:    162.6 us ( 100.8 Mp/s) | scan:    153.8 us ( 106.5 Mp/s) |  1.06x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     64.6 us ( 253.6 Mp/s) | scan:      0.8 us (19903.5 Mp/s) | 78.48x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:    106.5 us ( 153.8 Mp/s) | scan:     26.1 us ( 628.6 Mp/s) |  4.09x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:    110.4 us ( 148.4 Mp/s) | scan:     69.6 us ( 235.5 Mp/s) |  1.59x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     88.3 us ( 185.6 Mp/s) | scan:     27.3 us ( 600.1 Mp/s) |  3.23x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:    161.6 us ( 101.4 Mp/s) | scan:    106.7 us ( 153.6 Mp/s) |  1.52x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     61.6 us ( 266.2 Mp/s) | scan:      1.1 us (15565.3 Mp/s) | 58.47x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:    103.8 us ( 157.8 Mp/s) | scan:     26.0 us ( 630.1 Mp/s) |  3.99x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:    107.5 us ( 152.4 Mp/s) | scan:     69.4 us ( 236.1 Mp/s) |  1.55x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     86.8 us ( 188.8 Mp/s) | scan:     28.1 us ( 583.7 Mp/s) |  3.09x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:    158.7 us ( 103.2 Mp/s) | scan:    106.7 us ( 153.5 Mp/s) |  1.49x
+=== Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
+16 MiB | PrivateAnon | clean_scan:     5.8 us | 1%_dirty( 41p) scan+rearm:   661.6 us | wp_fault:  1077.9 ns/page
+64 MiB | PrivateAnon | clean_scan:    20.9 us | 1%_dirty(164p) scan+rearm:  2826.5 us | wp_fault:  1121.7 ns/page
+16 MiB | SharedMemfd | clean_scan:     5.8 us | 1%_dirty( 41p) scan+rearm:   665.2 us | wp_fault:  1142.7 ns/page
+64 MiB | SharedMemfd | clean_scan:    21.1 us | 1%_dirty(164p) scan+rearm:  2843.0 us | wp_fault:  1190.3 ns/page
+     Running benches/trap_cost.rs (target/release/build/rvisor-kernel-platform/c93fce79987b362e/out/trap_cost-c93fce79987b362e)
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (227.9 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   32.15 us | p50=   34.38 us | p95=   37.23 us | p99=   41.26 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   10.25 us | p50=   10.14 us | p95=   10.51 us | p99=   13.47 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.32 us | p50=    2.30 us | p95=    2.35 us | p99=    2.66 us
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   54.49 us | p50=   61.49 us | p95=   67.75 us | p99=   74.62 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   24.26 us | p50=   24.02 us | p95=   25.10 us | p99=   30.66 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    8.62 us | p50=    8.38 us | p95=    9.20 us | p99=   12.55 us
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.93 us (mean   19.21) | protect p50=  18.26 us (mean   18.52) | unmap p50=  18.76 us (mean   19.03)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  12.79 us (mean   12.95) | protect p50=   8.27 us (mean    8.32) | unmap p50=   8.71 us (mean    8.89)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   5.08 us (mean    5.13) | protect p50=   1.02 us (mean    1.04) | unmap p50=   1.40 us (mean    1.51)
+```
+
+### Decisions
+
+1. **Spin-then-futex default stands on native arm64:** `spin_ns=50us` is 4.2× faster than `spin_ns=0` on syscalls (2.36 vs 9.93 µs) and 2.8× on page faults (8.50 vs 24.03 µs), and 15× faster than `PtracePlatform` on syscalls. The spin burns a host core while a vCPU waits; this VM had spare cores, so the result says nothing yet about vCPUs outnumbering host cores (open decision in the roadmap).
+2. **`LinuxHost::dirty_pages` stays non-destructive `PAGEMAP_SCAN` on arm64:** it wins every `PrivateAnon`/`SharedMemfd` row. Unlike the x86-64 WSL run below, `PrivateFile` leans towards `PAGEMAP_SCAN` here (per-run ratios 1.02×–1.76×), but several rows overlap within the 5-run spread (64 MiB 100 % dense: `pread64` 159.9–168.5 µs vs scan 152.9–160.5 µs), so nothing is decided for `PrivateFile`; `pread64` is kept there on simplicity (one path on both arches).
+3. **`UFFD_FEATURE_WP_ASYNC` re-arm is expensive on this arm64 VM:** re-protecting only the written pages (`PM_SCAN_WP_MATCHING`) costs about 16–17 µs per dirty page (661 µs for 41 pages; 2,825 µs for 164), against 43.9 µs (19.4–69.6) for 164 pages on the x86-64 WSL2 VM below (kernel 6.18 vs 7.0 here), a gap of roughly 40–150× that survives both spreads; the first write after re-arm costs about 1.1 µs per page. Both machines are VMs, so virtualization alone does not explain the gap; the cause is not established and bare metal was not measured. Incremental snapshot passes on arm64 should not assume a cheap re-arm.
+
+---
+
+## Package K3: Hardened Arm64 `trap_cost` (`native` vs. `PtracePlatform` vs. `SeccompTrapPlatform`)
+
+Recorded per Issue #51 and root `AGENTS.md` after Package K3 parity & security hardening (Issue #20 object-safe `Platform` API, two-thread MM/vCPU split with dual `SECCOMP_RET_KILL_PROCESS` BPF filters, sealed `code_memfd`, read-only `MmReqPage`, lazy FPSIMD transfer, and hybrid `SECCOMP_RET_TRAP | tag` + `SECCOMP_RET_USER_NOTIF` `-514`/`-516` recovery).
+
+### Environment
+
+- **Host hardware:** Apple M3 Pro (arm64, 128-byte cache lines)
 - **Host OS:** macOS `25.1.0` (`Darwin 25.1.0 RELEASE_ARM64_T6030 arm64`)
-- **Container:** Docker Desktop `rvisor-dev:arm64` (default Docker seccomp profile; no `--unconfined` or `--privileged`)
-- **Guest Linux kernel:** `6.12.54-linuxkit #1 SMP aarch64 GNU/Linux` (11 vCPUs, 4 KiB host pages)
-- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`
-- **Measured commit:** `74bf2d4` (branch `platform-arm64-r3`)
+- **Container:** Docker Desktop `rvisor-dev:arm64` (`--platform linux/arm64`, default Docker seccomp profile; no `--unconfined` or `--privileged`)
+- **Guest Linux kernel:** `Linux 6.12.54-linuxkit #1 SMP aarch64 GNU/Linux` (11 vCPUs, 4 KiB host pages)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release` optimized)
+- **Measured commit:** `8ff9608` (branch `platform-arm64-k3`, 5 back-to-back runs in one shell loop)
 
-> Note: All Linux measurements below were taken inside Docker Desktop's virtualized `6.12.54-linuxkit` arm64 VM on macOS, not bare-metal Linux. Absolute ptrace/futex stop-resume latencies include hypervisor scheduling jitter and cannot be extrapolated to bare-metal Linux or 64-thread scaling.
+> Note: All Linux arm64 measurements below were taken inside Docker Desktop's virtualized `6.12.54-linuxkit` VM on macOS, not bare-metal Linux. Five back-to-back invocations were run at commit `8ff9608` and reported as median with min–max spread. Bare-metal arm64 Linux, 64-thread scaling, and arm64 `KvmPlatform` (not yet implemented) were not measured on this machine.
 
-## Reproducible Command
+### Reproducible Command
 
-From the workspace root on macOS (or drop the `docker run ...` prefix on native arm64 Linux):
+On native arm64 Linux:
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench trap_cost
+```
+
+From macOS inside `rvisor-dev:arm64`:
+
+```sh
+docker run --rm --init --platform linux/arm64 \
+  -v "$(pwd):/work" -w /work \
+  -e CARGO_TARGET_DIR=/work/target/linux-arm64 \
+  rvisor-dev:arm64 \
+  timeout 180 cargo bench -p rvisor-kernel-platform --bench trap_cost
+```
+
+### Five-Run Summary (`8ff9608`, `--release`, 11-vCPU LinuxKit Arm64 VM)
+
+#### Syscall trap round-trip (`SYS_getpid`, 500 warmup + 10,000 measured traps per run; native: 100,000 raw `svc #0` calls)
+
+| Backend | Mean µs median (min–max) | p50 µs median (min–max) | p95 µs median (min–max) | p99 µs median (min–max) |
+|---|---:|---:|---:|---:|
+| **Native Linux `SYS_getpid` (raw `svc #0`)** | **0.194** (0.194–0.199) | — | — | — |
+| **`SeccompTrapPlatform` (`spin_ns = 50_000`, default)** | **1.22** (1.21–1.27) | **1.21** (1.17–1.21) | **1.29** (1.25–1.33) | **1.50** (1.46–1.62) |
+| **`SeccompTrapPlatform` (`spin_ns = 0`, pure futex)** | **37.66** (37.20–38.13) | **37.58** (37.04–37.83) | **41.75** (41.58–42.00) | **47.33** (47.12–47.62) |
+| **`PtracePlatform` (`PTRACE_SYSEMU` + `x7` workaround)** | **108.76** (104.31–110.37) | **107.92** (106.96–109.00) | **119.17** (117.75–119.79) | **125.83** (124.42–130.12) |
+
+#### Page-fault round trip (`#PF(WRITE) -> Platform::map 4 KiB -> resume -> next #PF`, `1 × 512` warmup + `5 × 512 = 2,560` pure fault samples per run)
+
+| Backend | Mean µs median (min–max) | p50 µs median (min–max) | p95 µs median (min–max) | p99 µs median (min–max) |
+|---|---:|---:|---:|---:|
+| **`SeccompTrapPlatform` (`spin_ns = 50_000`, default)** | **4.92** (4.92–5.35) | **4.83** (4.79–4.83) | **5.08** (5.04–6.50) | **6.17** (6.08–17.46) |
+| **`SeccompTrapPlatform` (`spin_ns = 0`, pure futex)** | **81.41** (80.60–87.31) | **80.29** (79.96–86.62) | **88.71** (88.29–96.92) | **95.92** (95.12–103.62) |
+| **`PtracePlatform` (`SIGSEGV` + `map` + resume)** | **152.64** (144.04–155.49) | **153.00** (150.79–155.08) | **163.29** (162.75–169.54) | **172.38** (169.92–177.46) |
+
+#### 4 KiB Address-Space MM Operations (50 warmup + 500 measured iterations per run)
+
+| Backend | `map` p50 µs median (min–max) | `protect` p50 µs median (min–max) | `unmap` p50 µs median (min–max) |
+|---|---:|---:|---:|
+| **`SeccompTrapPlatform` (`spin_ns = 50_000`, default)** | **2.96** (2.92–2.96) | **0.54** (0.54–0.54) | **0.75** (0.75–0.75) |
+| **`SeccompTrapPlatform` (`spin_ns = 0`, pure futex)** | **41.21** (40.83–43.88) | **36.42** (36.00–38.88) | **37.00** (36.67–40.04) |
+| **`PtracePlatform` (raw control thread)** | **77.96** (77.50–78.88) | **76.08** (75.08–77.04) | **77.04** (75.58–77.83) |
+
+Headline speedups of hardened `SeccompTrapPlatform` (`spin_ns = 50_000`) across the 5 runs:
+- **Syscall trap (`SYS_getpid`):** **89.2× faster p50** (`1.21 µs` vs. `107.92 µs`) than `PtracePlatform` and **31.1× faster p50** than pure-futex (`37.58 µs`), with strictly non-overlapping spreads.
+- **4 KiB demand page-fault round trip (`#PF -> map -> resume -> next #PF`):** **31.7× faster p50** (`4.83 µs` vs. `153.00 µs`) than `PtracePlatform` and **16.6× faster p50** than pure-futex (`80.29 µs`), while reporting exact `ESR_MAGIC` `Access::READ`/`WRITE`/`EXEC` (vs. `Access::UNKNOWN` under `ptrace`).
+- **4 KiB `Platform::map` / `protect` / `unmap`:** **26.3×** (`map`), **140.9×** (`protect`), and **102.7×** (`unmap`) faster p50 than `PtracePlatform`.
+
+### Representative Raw Output (Run 1 of 5, `8ff9608`, `--release`)
+
+```text
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.199 us (199.4 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=  107.85 us | p50=  108.04 us | p95=  119.79 us | p99=  130.12 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   37.66 us | p50=   37.08 us | p95=   41.58 us | p99=   47.33 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    1.23 us | p50=    1.21 us | p95=    1.25 us | p99=    1.50 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  155.49 us | p50=  155.08 us | p95=  166.21 us | p99=  174.04 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   81.45 us | p50=   80.29 us | p95=   88.71 us | p99=   95.33 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    4.92 us | p50=    4.83 us | p95=    5.08 us | p99=    6.17 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  78.62 us (mean   77.66) | protect p50=  76.71 us (mean   75.17) | unmap p50=  77.62 us (mean   76.27)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  41.08 us (mean   41.75) | protect p50=  36.42 us (mean   36.96) | unmap p50=  37.00 us (mean   37.43)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.92 us (mean    3.10) | protect p50=   0.54 us (mean    0.55) | unmap p50=   0.75 us (mean    0.95)
+```
+
+### Decisions Driven by Post-Hardening K3 Measurements
+
+1. **Lazy FPSIMD transfer (`CMD_GET_FP` / `CMD_SET_FP`) makes hardened traps faster than pre-hardening (`1.21 µs` vs. `1.38–1.42 µs` p50):**
+   Leaving live NEON/FPSIMD state untouched inside `ucontext.__reserved` on hot `run()` traps — and transferring the 528-byte `FpState` only on explicit `get_fp_state`/`set_fp_state` or vCPU/space migration — drops steady-state `svc #0` latency to **`1.21 µs` p50** (`1.17–1.21 µs`, `1.50 µs` p99) even with full PR #180/#201 hardening enabled.
+2. **Two-thread MM/vCPU isolation, sealed `code_memfd`, and read-only `MmReqPage` preserve sub-microsecond `protect`/`unmap` (`0.54 / 0.75 µs` p50) and `4.83 µs` demand page faults:**
+   Splitting Thread 0 (MM-only, all signals blocked, dedicated MM BPF filter) from Thread 1 (vCPU-only, zero MM/fd syscalls allowed) and mapping both sealed `code_memfd` (populated via `sys::write_all`, `F_SEAL_WRITE`) and `MmReqPage` (`O_RDONLY` fd) with `VM_MAYWRITE` cleared keeps `protect` (`0.54 µs` p50) and `unmap` (`0.75 µs` p50) unchanged while paying only `2.96 µs` p50 on `map` (which passes each backing fd over `SCM_RIGHTS` and closes it immediately so zero backing fds linger in the stub). Combining a `#PF` exit, 4 KiB `map`, and guest resume completes in **`4.83 µs` p50**.
+3. **Keep `spin_ns = 50_000` (50 µs) as multi-core default and `SeccompTrapConfig::pure_futex()` (`spin_ns = 0`) for 1-CPU / oversubscribed hosts:**
+   Bounded `cntvct_el0` spinning with Dekker `warden_sleeping`/`stub_sleeping` suppression eliminates cross-process `FUTEX_WAIT`/`FUTEX_WAKE` on active workloads (**31.1×** faster traps and **16.6×** faster demand faults than `spin_ns = 0`), while `pure_futex()` remains exposed for single-core or heavily oversubscribed machines where spinning cannot overlap.
+4. **Hybrid `SECCOMP_RET_TRAP | tag` + `SECCOMP_RET_USER_NOTIF` preserves exact 64-bit `x0` without regressing the hot path or losing to container seccomp profiles:**
+   Normal guest `svc #0` traps exit the vCPU BPF filter in 4 instructions (`SECCOMP_RET_TRAP | 0`), keeping hot-path trap latency at `1.21 µs` p50. Sign-extended and zero-extended `-514`/`-516` (`args[0]_hi in {0, 0xFFFF_FFFF}`) stay on `SECCOMP_RET_TRAP | tag` (decoded from `si_errno`), keeping them on the fast path AND beating outer container `SECCOMP_RET_ERRNO` profiles (`0x0003_0000 < 0x0005_0000`) even on negative/unknown syscall numbers. Only non-trivial upper 32 bits (`args[0]_hi != 0 && args[0]_hi != 0xFFFF_FFFF`) with `args[0]_lo in {-514, -516}` take the `SECCOMP_RET_USER_NOTIF` slow path handled by the monotonic-token-keyed `NotifWatcher`.
+
+---
+
+## Package R3: Arm64 `PtracePlatform` & `LinuxHost` Baselines
+
+Recorded at commit `74bf2d4` (branch `platform-arm64-r3`) on the same Apple M3 Pro / Docker Desktop `6.12.54-linuxkit` environment (`rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`).
+
+### Reproducible Command
 
 ```sh
 docker run --rm --platform linux/arm64 \
@@ -27,7 +236,7 @@ docker run --rm --platform linux/arm64 \
     -- --ignored --nocapture
 ```
 
-## Raw Output (`74bf2d4`, `--release`)
+### Raw Output (`74bf2d4`, `--release`)
 
 ```text
 === R3 arm64 Linux PtracePlatform & LinuxHost Benchmarks ===
@@ -43,7 +252,7 @@ Platform::kick    (cross-thread, n=50):              avg=78.17 us, p50=72.46 us,
 LinuxHost::dirty_pages (16 MiB / 4096 pages, 256 dirty, n=100): avg=17.12 us/scan (934647.7 MiB/s)
 ```
 
-## Summary Table
+### Summary Table
 
 | Operation | Sample Size | Avg | p50 | p95 | Notes |
 |---|---:|---:|---:|---:|---|
@@ -56,12 +265,12 @@ LinuxHost::dirty_pages (16 MiB / 4096 pages, 256 dirty, n=100): avg=17.12 us/sca
 | `Platform::kick` (cross-thread wake) | 50 | 78.17 µs | 72.46 µs | 112.08 µs | `tgkill(SIGCHLD)` interrupting spinning guest `b .` |
 | `LinuxHost::dirty_pages` (16 MiB / 4,096 pages, 256 dirty) | 100 | 17.12 µs/scan | — | — | 934,647.7 MiB/s (~912.7 GiB/s) via 1024-entry (8 KiB) `pread64` batches |
 
-## Decisions Driven by These Measurements
+### Decisions Driven by R3 Measurements
 
 1. **Unconditional vs. conditional `NT_ARM_SYSTEM_CALL = -1` (keep unconditional):**
    To inspect `x0`/`x8` before triggering the `x7` signal-delivery-stop, the conditional path must issue an extra 272-byte `PTRACE_GETREGSET(NT_PRSTATUS)` at the `SIGTRAP | 0x80` stop (before the post-workaround `GETREGSET`), whereas the unconditional path issues a single 4-byte `PTRACE_SETREGSET(NT_ARM_SYSTEM_CALL, &-1)` and reads `NT_PRSTATUS` only once afterward. Measured latency favors the unconditional path (`avg = -4.94 us`, `p50 = -0.17 us`), and unconditional clearing is strictly simpler with zero restart-errno branching or kernel-version edge cases (covering both `w8 < -1` and `-ERESTART_RESTARTBLOCK`).
 2. **Arm64 `x7` workaround cost documented (~30.6 µs avg / ~34.2 µs p50):**
-   Recovering the kernel-clobbered `x7` register requires one additional `tgkill` + `PTRACE_SYSEMU` + `wait4` stop/resume cycle (~34 µs on LinuxKit VM). Reading `NT_PRSTATUS`/`NT_PRFPREG`/`NT_ARM_TLS` once after the workaround stop (rather than twice, before and after) avoids redundant regset reads on every guest syscall. This baseline also establishes why future KVM / `seccomp-trap` backends will be a large win over `ptrace` for syscall-heavy workloads.
+   Recovering the kernel-clobbered `x7` register requires one additional `tgkill` + `PTRACE_SYSEMU` + `wait4` stop/resume cycle (~34 µs on LinuxKit VM). Reading `NT_PRSTATUS`/`NT_PRFPREG`/`NT_ARM_TLS` once after the workaround stop (rather than twice, before and after) avoids redundant regset reads on every guest syscall. This baseline motivated Package K3 (`SeccompTrapPlatform`).
 3. **Single-stop syscall injection (`PTRACE_CONT` into `svc #0; brk #0`):**
    `map`, `protect`, and `unmap` complete in a single ptrace stop (~78–84 µs avg, ~73–80 µs p50) instead of two stops (`PTRACE_SYSCALL` enter + exit), over a raw `clone` + `SYS_FUTEX` control thread with zero heap allocations per call.
 4. **Batched `/proc/self/pagemap` scanning (1,024 entries / 8 KiB stack buffer):**
@@ -454,3 +663,157 @@ rvisor PtracePlatform                | syscall= 17860.20 ns (17.860 us) | lazy_p
    On demand-paged 4 KiB traps (`lazy_pf`), `SeccompTrapPlatform` pays `6.92 µs` p50 per pure `#PF -> map -> resume -> next #PF` round trip (`8.751 µs/page` end-to-end including host zero-fill), whereas installing a sparse `memfd` backing eagerly at `SYS_mmap` time drops `mmap`+fault to **`1.979 µs/page`** (`4.4×` faster, strictly non-overlapping `1.901–2.291` vs `8.544–9.469`) because host Linux zero-fills touched pages inside the stub without trapping back to the warden — while untouched pages remain uncommitted in the sparse `memfd`. On `PtracePlatform`, the same optimization drops `mmap`+fault from `106.542 µs/page` to **`1.950 µs/page`** (`55×` faster). This directly informs `rvisor-kernel-mm`'s anonymous mapping policy for non-KVM platforms (similar in effect to how `runsc` avoids per-4 KiB platform traps on sequential anonymous touches).
 4. **Why `runsc --platform=kvm` beats host-warden `KvmPlatform` on nested syscalls (`0.694 µs` vs `7.965 µs`):**
    gVisor's KVM Sentry runs inside guest Ring 0 (`bluepill`), avoiding VMEXIT on guest syscalls even under nested virtualization; rvisor's host-warden `KvmPlatform` pays one nested AMD-V VMEXIT per syscall (`~7.7 µs`) and one nested `#PF` VMEXIT per lazy fault (`~9.2 µs`). On eager anonymous `mmap`+touch under nested virtualization, `rvisor KvmPlatform` (`9.318 µs/page`, `8.932–10.387`) and `runsc --platform=kvm` (`8.417 µs/page`, `8.191–9.093`) have overlapping 5-run spreads. Bare-metal KVM numbers remain to be measured on non-nested Linux hardware.
+
+---
+
+# Package K2: Ring-0 KVM Prototypes (`K1` vs `K2(a)` vs `K2(b)` vs `runsc` vs Native)
+
+Recorded to evaluate the two Package K2 Ring-0 KVM designs in `docs/designs/k2-ring0-kvm.md` using minimal working prototypes of **both** arrangements running the **exact same freestanding static x86-64 ELF64 binary** (`benches/guests/scoreboard_guest.c`, `9,760` bytes) in one run on the same machine:
+
+- **`rvisor K1` (`KvmPlatform`, host warden):** Existing K1 backend — every guest syscall, `#PF`, and host I/O call exits to host userspace.
+- **`rvisor K2(a)` (hosted Rust in KVM guest Ring 0, `bluepill`-style):** Maps the hosted Rust benchmark binary's own `/proc/self/exe` `.text`/`.rodata` segments and a 48 MiB RW arena **1:1 (`Guest VA == Host VA`)** into KVM; `MSR_LSTAR` and `IDT[14]` (`#PF`) point directly to hosted Rust functions (`k2a_lstar_trampoline` / `k2a_handle_syscall` / `k2a_handle_pagefault`) with full 16-XMM (`xmm0`–`xmm15`, 256 B) save/restore so compiler-emitted SSE/SSE2 instructions in Ring 0 never corrupt Ring-3 guest SIMD state. Pure syscalls (`getpid`, `clock_gettime`, `mmap`, `munmap`) and demand `#PF` run in guest Ring 0 (**0 VMEXITs**); host-crossing `SYS_write` triggers a `bluepill` VMEXIT (`out 0x81, al`) to the host thread and resumes.
+- **`rvisor K2(b)` (freestanding Ring-0 kernel + lock-free shared-memory Host I/O Ring):** Compiles standalone freestanding `benches/guests/k2b_kernel.c` (`-ffreestanding -nostdlib -fno-builtin -mcmodel=kernel -mno-sse -mno-sse2`, `2,815` bytes) linked strictly in the high canonical kernel half (`0xffff_ffff_8020_0000`) with zero host `.text` mapped and zero FPU/SSE instructions in Ring 0. Pure syscalls and demand `#PF` run in Ring 0 (**0 VMEXITs**), AND host-crossing `SYS_write` crosses over a cache-line-padded SPSC shared-memory Host I/O Ring served by a dedicated host I/O poller thread (**0 VMEXITs**).
+
+## Environment
+
+- **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads), 80 GiB RAM
+- **Host environment:** Ubuntu 24.04 (`x86_64`) under WSL 3.0.5 (Hyper-V guest VM, **nested AMD-V virtualization**, not bare-metal Linux)
+- **Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 GNU/Linux` (4 KiB host pages, 64-byte cache lines, `/dev/kvm` via nested AMD-V, `KVM_GET_TSC_KHZ = 4,291,834 kHz`)
+- **Comparator:** `/usr/local/bin/runsc` — **`runsc version release-20261123.2; spec: 1.2.1`** (`--rootless --network=none --platform=<kvm|systrap> do`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cc (Ubuntu 13.3.0-6ubuntu2~24.04.1)`, `bench` profile (`--release` optimized)
+- **Measured commit:** `e10260e` (branch `platform-x86-k2-ring0`, 5 back-to-back runs in one shell loop)
+
+> **Nested KVM Caveat & Prototype Scope (What This Measurement Can and Cannot Settle):**
+> All KVM rows (`runsc --platform=kvm`, `K1`, `K2(a)`, `K2(b)`) ran under **nested AMD-V** (Hyper-V L0 -> WSL2 L1 -> KVM L2). Nested virtualization inflates L1<->L2 VMEXIT cost by ~7–15× (~5.8–8.6 µs nested vs ~0.5–1.2 µs bare metal) and inflates lazy nested NPT faults (~5.6 µs nested vs ~0.4–0.8 µs bare metal). In addition, K2(a) and K2(b) here are **minimal 6-syscall prototypes** without `rvisor-kernel-sys` dispatch, scheduler locking, or full signal/Sentry bookkeeping (`runsc --platform=kvm` runs the full gVisor Go Sentry); therefore these numbers measure the **platform Ring-3 <-> Ring-0 transition and VMEXIT-avoidance floor**, not a full-warden vs full-Sentry comparison.
+> - **Settled here:** Ring 3 <-> Ring 0 `syscall`/`sysretq` transition & handler floor in hosted Rust with full 16-XMM save/restore (**26.9 ns**, verified directly against host `Instant::now()` over 500k iterations: `12.79–15.76 ms` wall clock vs `12.55–15.39 ms` guest TSC) vs freestanding `-mno-sse` Ring 0 (**24.2 ns**, 500k wall clock `12.09–15.20 ms` vs `11.84–14.90 ms` guest TSC — showing XMM save/restore adds ~2.7 ns), 0-VMEXIT mechanics of both K2(a) and K2(b) on pure syscalls and demand `#PF`, and 0-VMEXIT shared-memory Host I/O Ring latency (**337.4 ns** cross-core round trip including host `write(/dev/null)`).
+> - **NOT settled here (requires bare-metal KVM):** Exact production latency ratio between K2(a)'s host-crossing VMEXIT and K2(b)'s shared-memory Host I/O Ring (on bare metal, K2(a)'s VMEXIT drops from ~6.2 µs toward ~0.6–1.2 µs, narrowing the gap with K2(b)'s ~337 ns ring + polling CPU cost), bare-metal EPT/NPT demand-fault cost, and multi-vCPU LAPIC IPI TLB shootdown cost.
+
+## Reproducible Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench k2_ring0
+```
+
+## Five-Run Summary (`e10260e`, `--release`, Unpinned 32-Thread Host)
+
+Workloads executed by `scoreboard_guest`:
+- **`syscall`:** 500 warmup + 20,000 measured `SYS_getpid` calls.
+- **`pagefault`:** `mmap(NULL, 4 MiB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)` + 1,024 × 4 KiB write touches (demand-faulted 4 KiB pages).
+- **`writeio`:** 500 warmup + 20,000 measured `SYS_write(2, payload, 16)` calls to `/dev/null` (host-crossing I/O).
+
+| Runtime / Backend | `getpid` ns/call median (min–max) | Demand `#PF` µs/4KiB median (min–max) | Host `write(2, 16B)` ns/call median (min–max) | VMEXITs (`sys` / `#PF` / `io`) |
+|---|---:|---:|---:|---:|
+| **native Linux** | **87.6** (86.4–109.5) | **1.27** (1.21–1.31) | **146.8** (143.1–165.3) | — |
+| **`runsc --platform=kvm` (nested)** | **770.0** (748.9–871.2) | **9.23** (9.06–12.46) | **9,400.8** (8,230.7–9,918.3) | — |
+| **`runsc --platform=systrap`** | **2,390.7** (2,315.2–2,452.3) | **2.28** (2.22–2.35) | **3,133.3** (2,915.7–4,173.2) | — |
+| **`rvisor K1` (`KvmPlatform`, host warden, nested)** | **8,638.5** (8,067.6–9,454.0) | **21.25** (19.93–26.80) | **8,638.2** (8,369.2–10,745.7) | 20,504 / 1,031 / 20,504 |
+| **`rvisor K2(a)` (hosted Rust Ring-0 + 16-XMM save, nested)** | **26.9** (25.1–27.4) | **6.87** (6.55–7.69)* | **6,218.5** (5,764.1–7,878.2) | 2 / 2 / 20,502 |
+| **`rvisor K2(b)` (freestanding Ring-0 `-mno-sse` + shm ring, nested)** | **24.2** (22.2–24.8) | **6.83** (6.38–7.21)* | **337.4** (322.1–719.3) | **1 / 1 / 1** |
+
+\* Even with pre-touched host RAM slabs (warm-slab sub-measurement: K2(a) median `5.66 µs` [`5.25–6.03`], K2(b) median `5.66 µs` [`5.38–13.21`]), KVM lazily populates L1->L2 nested NPT entries on first guest write to each new GPA, so ~5.6 µs of the ~6.8 µs demand `#PF` latency is nested NPT overhead rather than Ring-0 page-table installation.
+
+## Representative Raw Output (Run 5 of 5, `e10260e`, `--release`)
+
+```text
+=== Package K2 Same-Run Comparison (K1 vs K2(a) vs K2(b) vs runsc vs native) ===
+guest: freestanding scoreboard_guest.c (9760 B) | syscall_iters=20000 | pagefault_pages=1024 | writeio_iters=20000
+runsc: runsc version release-20261123.2; spec: 1.2.1
+NOTE: All KVM rows (runsc --platform=kvm, K1, K2a, K2b) reflect this host's KVM (nested AMD-V under WSL2/Hyper-V if virtualized).
+
+| Runtime / Backend | `getpid` (ns/call) | Demand `#PF` (us/4KiB) | Host `write(2,16B)` (ns/call) | VMEXITs (sys / #PF / io) | Notes |
+|---|---:|---:|---:|---:|---|
+| native Linux | 86.8 ns | 1.27 us | 146.8 ns | - / - / - | host kernel directly |
+| runsc --platform=kvm | 748.9 ns | 9.23 us | 9400.8 ns | - / - / - | gVisor Ring-0 Sentry (nested KVM); runsc version release-20261123.2; spec: 1.2.1 |
+| runsc --platform=systrap | 2377.1 ns | 2.31 us | 3031.2 ns | - / - / - | gVisor systrap (non-KVM comparator); runsc version release-20261123.2; spec: 1.2.1 |
+| rvisor K1 (KvmPlatform, host warden) | 8661.1 ns | 22.16 us | 8439.4 ns | 20504 / 1031 / 20504 | nested KVM; 1 VMEXIT per syscall, #PF, and write |
+| rvisor K2(a) (hosted Rust Ring-0, bluepill) | 25.4 ns | 6.66 us | 5764.1 ns | 2 / 2 / 20502 | nested KVM; Ring-0 Rust (+XMM save) syscalls=20504/7/20504, #PFs=1024 (warm-slab #PF=5.25us), 500k-wall=12.79ms/guest=12.55ms |
+| rvisor K2(b) (freestanding Ring-0 + shm ring) | 22.2 ns | 6.38 us | 328.4 ns | 1 / 1 / 1 | nested KVM; Ring-0 (-mno-sse) syscalls=20504/7/20504, #PFs=1024 (warm-slab #PF=5.55us), ring-IOs=20501, k2b=2815B, 500k-wall=12.50ms/guest=12.18ms |
+```
+
+## Decisions & Engineering Takeaways Driven by These Measurements
+
+1. **Moving pure syscalls into KVM guest Ring 0 delivers a ~320–357× win over K1 (`24.2–26.9 ns` vs `8,638.5 ns`) and lowers the platform Ring-3 <-> Ring-0 transition floor to ~25 ns:**
+   Both K2(a) and K2(b) execute hardware `syscall` -> `MSR_LSTAR` -> `sysretq` with 0 VMEXITs, no KPTI page-table switch, and no Go runtime/scheduler switch overhead (`~100–115` cycles on AMD Zen 5, cross-checked against host `Instant::now()` over 500k iterations: `12.09–15.76 ms` wall clock). Saving and restoring all 16 XMM registers in hosted-Rust K2(a) costs only **~2.7 ns** (`26.9 ns` vs K2(b)'s `-mno-sse` `24.2 ns`), proving hosted Rust in Ring 0 does not need to sacrifice XMM safety for speed. While a full warden dispatch table (`rvisor-kernel-sys`) will sit above this ~25 ns floor (whereas `runsc --platform=kvm` at `770.0 ns` runs the full Go Sentry), this settles the case for K2 over K1 unconditionally.
+2. **Demand `#PF` in guest Ring 0 beats K1 by `3.1×` (`6.83–6.87 µs` vs `21.25 µs`) and beats `runsc --platform=kvm` (`9.23 µs`) by `1.34×` even under nested NPT:**
+   Both K2(a) and K2(b) resolve all 1,024 demand page faults with **0 VMEXITs**, proving that once `ExtentPool` backs anonymous mappings from pre-registered KVM slabs (instead of 1 memslot per 4 KiB page), Ring-0 demand paging eliminates the entire `#PF` VMEXIT tax.
+3. **K2(a) vs K2(b) is nearly identical on pure syscalls (`26.9 ns` vs `24.2 ns`) and `#PF` (`6.87 µs` vs `6.83 µs`), and diverges sharply on host-crossing I/O (`6,218.5 ns` vs `337.4 ns` nested — interim, NOT settled for bare metal):**
+   `runsc --platform=kvm` (`9,400.8 ns` on `write(2, 16B)`) confirms Arrangement (a)'s fundamental behavior: every host-crossing syscall pays a VMEXIT round trip. K2(b)'s lock-free shared-memory Host I/O Ring eliminates VMEXITs on steady-state host I/O completely (`1` total VMEXIT for the entire run, `337.4 ns/write`, only `2.30×` native Linux `146.8 ns`). However, because nested AMD-V inflates K2(a)'s VMEXIT cost by ~7–15×, **selecting Arrangement (a) vs Arrangement (b) for production K2 remains interim** until `cargo bench -p rvisor-kernel-platform --bench k2_ring0` is re-run on a bare-metal Linux KVM host and weighed against K2(b)'s `no_std` + green-thread scheduler + polling-CPU cost (`docs/designs/k2-ring0-kvm.md`).
+
+---
+
+# Without KVM: K3 Syscall-Site Patching (`usertrap`) & K4 (In-Process MPK/PKU)
+
+Recorded to evaluate the two non-KVM syscall-acceleration mechanisms in `docs/designs/k3-patching-and-k4-mpk.md` running the **exact same freestanding static x86-64 ELF64 binary** (`benches/guests/scoreboard_guest.c`, `9,728` bytes, 500 warmup + 20,000 measured `SYS_getpid` calls) in one invocation on the same machine:
+
+- **`rvisor K3 unpatched` (`SeccompTrapPlatform`):** Existing hardened `SECCOMP_RET_TRAP` backend (`SIGSYS` + `rt_sigreturn` + cross-process shared-memory spin loop).
+- **`rvisor K3 + syscall-site patching` (`usertrap`), prototype:** a hand-built stand-in, not the production design: forked stub, forward-relocation `jmp rel32` patching, trampoline at `0x80_0000`, unbounded spin on both sides. Limits are listed in `docs/designs/k3-patching-and-k4-mpk.md` section 2.
+- **`rvisor K4 (in-process + hardware WRPKRU)`:** Hardware probe of `CPUID(7,0).ECX` (`PKU` bit 3, `OSPKE` bit 4) and Linux `SYS_pkey_alloc(0, 0)` (syscall 330). Auto-enables real `WRPKRU` domain switching on bare-metal hosts with `OSPKE=1`; left explicitly empty with reason on hosts where the hypervisor masks PKU.
+- **`rvisor K4 lower bound (in-process, NO WRPKRU)`:** Executes the exact same guest binary in-process with every `syscall` site patched (12 at `931ae5a`, 16 at the current guest) to a direct Rust handler (saving all 16 guest XMM registers + `cld` + private trampoline stack, **without** `WRPKRU` and **without** memory isolation) to establish the hard lower bound for K4.
+
+## Environment
+
+- **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, dual-CCD Zen 5), 80 GiB RAM
+- **Host environment:** Ubuntu 24.04 (`x86_64`) under WSL 3.0.5 (Hyper-V guest VM)
+- **Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 GNU/Linux` (4 KiB host pages, 64-byte cache lines)
+- **Hardware PKU/MPK probe:** `CPUID(7,0).ECX PKU=0 OSPKE=0 | SYS_pkey_alloc(0,0)=-1 (errno=28 ENOSPC) | usable=false` (Hyper-V masks PKU/OSPKE off)
+- **Comparator:** `/usr/local/bin/runsc` — **`runsc version release-20261123.2; spec: 1.2.1`** (`--rootless --network=none --platform=systrap do`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cc (Ubuntu 13.3.0-6ubuntu2~24.04.1)`, `bench` profile (`--release` optimized)
+- **Measured commit:** `931ae5a` (branch `platform-x86-k3-patch-and-k4`, 5 quiet back-to-back runs in one shell loop)
+
+> **Scope & Caveats (Read Alongside the Table):**
+> 1. **Not like-for-like.** The unpatched row runs the full `SeccompTrapPlatform::run` path; the patched and K4 rows dispatch six handlers that return constants, and there is no control run of the prototype with patching off. `runsc --platform=systrap` runs the full gVisor Sentry, unpatched (the guest's hot site shape is one gVisor does not patch). The ratios below are an upper bound on what patching buys, not a measured gain.
+> 2. **Spinning hides cost.** Both sides of the patched prototype spin without limit, so each vCPU occupies two cores. In review runs under heavy host load (load average 31 on 32 threads) the patched row measured 213, 636 and 1,036 ns. Thread placement across CCDs was not recorded, so the 48.6-89.5 ns spread is not attributed to anything.
+> 3. **Hardware `WRPKRU` not measurable on this host** (Hyper-V masks PKU); the cell stays empty until a bare-metal `OSPKE=1` run.
+> 4. **Stale guest.** `scoreboard_guest.c` changed on `main` after `931ae5a` (now 9,760 B); these figures are at the old guest.
+
+## Reproducible Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench k3_patch_and_k4
+```
+
+## Five-Run Summary (`931ae5a`, `--release`, Quiet Unpinned 32-Thread Host)
+
+| Runtime / Mechanism | `getpid` ns/call median (min–max) | Trust Boundary | Notes |
+|---|---:|---|---|
+| **native Linux** | **78.8** (78.2–79.8) | host kernel | host kernel directly |
+| **`runsc --platform=systrap`** | **2,246.7** (2,140.3–2,285.6) | separate stub process | `runsc version release-20261123.2; spec: 1.2.1` |
+| **`rvisor K3 unpatched`** (`SeccompTrapPlatform`) | **1,513.8** (1,456.0–1,539.7) | separate stub process | `SECCOMP_RET_TRAP` (`SIGSYS` + `rt_sigreturn` + shm spin) |
+| **`rvisor K3 + syscall-site patching`** (`usertrap`) | **78.6** (48.6–89.5) | prototype stub (forked, weaker than production) | `patched_sites=2`, `sigsys_traps=12`, `patched_calls=20,492`, `MAP_PRIVATE` CoW backing unmutated (`verified=true`), 100k wall `5.00–10.53 ms` / guest `4.80–10.33 ms` |
+| **`rvisor K4` (in-process + hardware `WRPKRU`)** | *(empty — unavailable)* | **SINGLE process (guest+warden shared)** | `CPUID(7,0).ECX PKU=0 OSPKE=0`, `SYS_pkey_alloc(0,0)=-1` (`ENOSPC`, errno 28); Hyper-V masks PKU |
+| **`rvisor K4` lower bound (in-process, NO `WRPKRU`)** | **3.6** (3.6–3.6) | **SINGLE process (NO memory isolation)** | 16-XMM save/restore + direct call WITHOUT `WRPKRU` (`patched_sites=12`, `calls=20,504`, `used_wrpkru=false`), 500k wall `1.90–2.04 ms` / guest `1.79–1.85 ms` |
+
+> **Plain Security Trade-Off of K4 (`B:F7.1`, `B:F7.3`):**
+> - `WRPKRU` (`0f 01 ef`) is an **unprivileged Ring-3 instruction**: any guest JIT compiler (V8, PyPy, JVM, Wasm/Cranelift), native C/Python extension, or ROP gadget can execute `wrpkru` with `EAX = 0` and immediately gain full read/write access to warden memory.
+> - Guest and warden share **one OS process and one virtual address space**: a single compromised guest thread compromises the entire sandbox kernel (`rvisor-kernel-table`, open host fds, control credentials), and M8 live warden upgrades must replace code inside every running guest process.
+> - **K4 is NOT suitable for multi-tenant hosts without an outer VM boundary.**
+
+## Representative Raw Output (Run 1 of 5, `931ae5a`, `--release`)
+
+```text
+=== Without-KVM Syscall Comparison: K3 Patching vs K4 (MPK/PKU) vs runsc ===
+guest: freestanding scoreboard_guest.c (9728 B) | workload: SYS_getpid (20000 iters, 500 warmup)
+runsc: runsc version release-20261123.2; spec: 1.2.1
+PKU/MPK hardware probe: CPUID(7,0).ECX PKU=0 OSPKE=0 | SYS_pkey_alloc(0,0)=-1 (errno=28) | usable=false
+
+| Runtime / Mechanism | `getpid` latency | Trust Boundary | Notes |
+|---|---:|---|---|
+| native Linux | 79.8 ns (0.080 us) | host kernel | host kernel directly |
+| runsc --platform=systrap | 2246.7 ns (2.247 us) | separate stub process | runsc version release-20261123.2; spec: 1.2.1 |
+| rvisor K3 unpatched (`SeccompTrapPlatform`) | 1456.0 ns (1.456 us) | separate stub process | SECCOMP_RET_TRAP (SIGSYS + rt_sigreturn + shm spin) |
+| rvisor K3 + syscall-site patching (`usertrap`) | 78.6 ns (0.079 us) | **separate stub process (preserved)** | isolated seccomp stub; patched_sites=2, sigsys_traps=12, patched_calls=20492, MAP_PRIVATE CoW verified=true, 100k-wall=10.53ms/guest=10.33ms |
+| rvisor K4 (in-process + hardware WRPKRU) | *(empty — unavailable)* | **SINGLE process (guest+warden shared)** | CPUID PKU=0 OSPKE=0, SYS_pkey_alloc=-1 (errno=28 ENOSPC); hypervisor masks PKU |
+| rvisor K4 lower bound (in-process, NO WRPKRU) | 3.6 ns (0.004 us) | **SINGLE process (NO memory isolation)** | lower bound WITHOUT WRPKRU (hardware PKU unavailable); patched_sites=12, calls=20504, used_wrpkru=false, 500k-wall=1.95ms/guest=1.84ms |
+
+K4 Security Trade-Off (B:F7.1, B:F7.3):
+  - WRPKRU (0f 01 ef) is an unprivileged Ring-3 instruction; any guest JIT, native extension,
+    or ROP gadget can execute WRPKRU(0) and gain full R/W access to warden memory.
+  - Guest and warden share one OS process/address space: one compromised thread compromises
+    the whole sandbox kernel, and M8 live upgrades must replace warden code inside every guest.
+  - Not suitable for multi-tenant hosts without an outer VM boundary.
+```
+
+## Decisions & Engineering Takeaways Driven by These Measurements
+
+1. **Interim: build production K3 syscall-site patching for non-KVM hosts.** Removing `SIGSYS` + `rt_sigreturn` takes the platform floor from microseconds to tens or hundreds of nanoseconds on this host, but the prototype is not a like-for-like comparison (caveat 1), so the size of the win in the warden is unsettled. The production design (gVisor-style `mov $nr, %eax; syscall` -> `jmp *abs32` via `USERTRAP_TABLE`, staged `0x06` patching, stub-private text copies, bounded spin) is in `docs/designs/k3-patching-and-k4-mpk.md` section 3. Settled when it lands and `cargo xtask bench runtime` measures it against `runsc` in one run.
+2. **Do not build K4 for multi-tenant hosts.** Its no-`WRPKRU`, no-isolation lower bound (3.6 ns) leaves little to gain over patched K3, and it gives up the process boundary (`WRPKRU` is unprivileged; one process holds guest and warden). Real `WRPKRU` cost is pending a bare-metal `OSPKE=1` host.

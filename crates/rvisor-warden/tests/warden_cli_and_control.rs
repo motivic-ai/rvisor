@@ -720,8 +720,10 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
         }
     ));
 
-    // 7. On non-Linux (or unsupported arch) hosts, a valid ColdBootSpec returns structured
-    //    Error(UNSUPPORTED_PLATFORM) explaining no native platform backend exists, without crashing.
+    // 7. On hosts without a native guest platform backend (i.e. anything other than
+    //    linux/aarch64 or linux/x86_64), a valid ColdBootSpec returns structured
+    //    Error(UNSUPPORTED_PLATFORM) explaining no native platform backend exists
+    //    for this host arch, without crashing.
     #[cfg(not(all(
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "x86_64")
@@ -1360,6 +1362,7 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
     let code = run_direct_with_launcher(
         &DirectRunArgs {
             elf_path: elf_path.clone(),
+            snapshot_roundtrip_dir: None,
             guest_args: vec![OsString::from("--flag"), OsString::from("val")],
         },
         move |boot| {
@@ -1385,6 +1388,7 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
     let sig_code = run_direct_with_launcher(
         &DirectRunArgs {
             elf_path: elf_path.clone(),
+            snapshot_roundtrip_dir: None,
             guest_args: vec![],
         },
         move |boot| RunningSandbox::launch_with_platform(Arc::clone(&plat_segv), boot),
@@ -1400,6 +1404,7 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
     let panic_res = run_direct_with_launcher(
         &DirectRunArgs {
             elf_path,
+            snapshot_roundtrip_dir: None,
             guest_args: vec![],
         },
         move |boot| RunningSandbox::launch_with_platform(Arc::clone(&plat_panic), boot),

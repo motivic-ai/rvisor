@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
-#![cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 
 //! Black-box Gate G1 end-to-end integration tests for Package I1 (`rvisor-conformance`).
 //!
-//! Exercises the full control plane + worker bundle + warden + arm64 Linux guest:
+//! Exercises the full control plane + worker bundle + warden + Linux guest:
 //! 1. Populates a fresh temporary `rvisor-blob` [`LocalDirStore`] with the static
-//!    musl arm64 `spinloop` (and `spinloop-raw-sigaction`) fixture and its
-//!    [`ColdBootSpec`] index blob.
+//!    musl `spinloop` (and `spinloop-raw-sigaction`) fixture for the host
+//!    architecture and its [`ColdBootSpec`] index blob.
 //! 2. Boots `rvisor-infra-scheduler`, `rvisor-infra-api`, and `rvisor-worker`
 //!    on ephemeral ports and unique temp directories.
 //! 3. Reports the join scoreboard phases (tracked, not a pass condition).
@@ -16,10 +19,8 @@
 //!    log exactly once (`exit_count=1`) with zero lingering worker child
 //!    processes or temporary Unix sockets.
 //!
-//! Runs live on arm64 Linux in default `cargo test --workspace` and via
+//! Runs live on `aarch64` and `x86_64` Linux (default `SeccompTrapPlatform`) in default `cargo test --workspace` and via
 //! `cargo xtask linux-test rvisor-conformance acceptance_i1`.
-//! (Gated to `linux` + `aarch64` matching `rvisor-warden/tests/acceptance_r8.rs`
-//! until x86-64 `rvisor-warden` lands.)
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -274,8 +275,28 @@ fn workspace_bin(name: &str) -> PathBuf {
     candidate
 }
 
-fn load_arm64_fixture(name: &str) -> Vec<u8> {
-    if let Some(dir) = std::env::var_os("RVISOR_FIXTURES_DIR") {
+fn fixture_arch_config() -> (&'static str, &'static str, &'static str) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        (
+            "RVISOR_FIXTURES_DIR",
+            "aarch64-linux-musl",
+            "aarch64-unknown-linux-musl",
+        )
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        (
+            "RVISOR_X86_64_FIXTURES_DIR",
+            "x86_64-linux-musl",
+            "x86_64-unknown-linux-musl",
+        )
+    }
+}
+
+fn load_fixture(name: &str) -> Vec<u8> {
+    let (env_var, subdir, target_triple) = fixture_arch_config();
+    if let Some(dir) = std::env::var_os(env_var) {
         let p = PathBuf::from(dir).join(name);
         if p.is_file() {
             return fs::read(&p)
@@ -284,16 +305,12 @@ fn load_arm64_fixture(name: &str) -> Vec<u8> {
     }
 
     let root = workspace_root();
-    let fallback = root
-        .join("target")
-        .join("fixtures")
-        .join("aarch64-linux-musl")
-        .join(name);
+    let fallback = root.join("target").join("fixtures").join(subdir).join(name);
     let src_rel = match name {
         "spinloop" => "fixtures/spinloop.rs",
         "spinloop-raw-sigaction" => "fixtures/spinloop_raw_sigaction.rs",
         other => panic!(
-            "unknown arm64 fixture `{other}` and {} does not exist (run `cargo xtask fixtures`)",
+            "unknown fixture `{other}` and {} does not exist (run `cargo xtask fixtures`)",
             fallback.display()
         ),
     };
@@ -309,7 +326,7 @@ fn load_arm64_fixture(name: &str) -> Vec<u8> {
     if fallback_fresh {
         return fs::read(&fallback).unwrap_or_else(|e| {
             panic!(
-                "failed to read arm64 fixture `{name}` from {}: {e}",
+                "failed to read fixture `{name}` from {}: {e}",
                 fallback.display()
             )
         });
@@ -324,7 +341,7 @@ fn load_arm64_fixture(name: &str) -> Vec<u8> {
         .args([
             "--edition=2024",
             "--target",
-            "aarch64-unknown-linux-musl",
+            target_triple,
             "-C",
             "linker=rust-lld",
             "-C",
@@ -337,10 +354,12 @@ fn load_arm64_fixture(name: &str) -> Vec<u8> {
         .arg(&tmp_out)
         .arg(&src)
         .status()
-        .unwrap_or_else(|e| panic!("failed to invoke rustc to build arm64 fixture `{name}`: {e}"));
+        .unwrap_or_else(|e| {
+            panic!("failed to invoke rustc to build {target_triple} fixture `{name}`: {e}")
+        });
     assert!(
         status.success(),
-        "arm64 fixture `{name}` missing/stale at {} and on-demand rustc build exited with {status}",
+        "{target_triple} fixture `{name}` missing/stale at {} and on-demand rustc build exited with {status}",
         fallback.display()
     );
     fs::read(&tmp_out).unwrap_or_else(|e| panic!("failed to read compiled fixture `{name}`: {e}"))
@@ -437,7 +456,7 @@ fn body_indicates_exited(body: &str) -> bool {
 }
 
 fn run_gate_g1_end_to_end(fixture_name: &str, request_id_hex: &str) {
-    let fixture_bytes = load_arm64_fixture(fixture_name);
+    let fixture_bytes = load_fixture(fixture_name);
 
     let tmp = TempDir::new(&format!("rvisor-i1-{fixture_name}"));
     let sched_state = tmp.0.join("sched-state");

@@ -418,3 +418,27 @@ fn error_handling_zero_length_oom_and_invalid_host_region() {
     assert_eq!(pool.live_regions(), 0);
     assert_eq!(host.live_region_count(), 0);
 }
+
+#[test]
+fn reuse_straddling_never_used_tail_reads_zero() {
+    let host = common::mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = ExtentPool::with_min_slab_pages(8);
+    let keep = pool.alloc_extent(1).unwrap();
+    let used = pool.alloc_extent(2).unwrap();
+    pool.copy_to_guest(used.extent, 0, &[0xFF; 2 * PAGE_SIZE])
+        .unwrap();
+    pool.release_range(used).unwrap();
+
+    // Carves [1, 5): two previously used pages plus two never handed out.
+    let reused = pool.alloc_extent(4).unwrap();
+    assert_eq!(pool.stats().host_allocs, 1);
+    let mut bytes = vec![0xAAu8; 4 * PAGE_SIZE];
+    pool.copy_from_guest(reused.extent, 0, &mut bytes).unwrap();
+    assert!(bytes.iter().all(|&b| b == 0));
+
+    pool.release_range(reused).unwrap();
+    pool.release_range(keep).unwrap();
+    assert_eq!(pool.live_regions(), 0);
+}
