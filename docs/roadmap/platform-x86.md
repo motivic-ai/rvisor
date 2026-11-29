@@ -121,7 +121,7 @@ Steps 1 to 5 are the pieces above; each is done when its pull request is merged 
 ### Waiting on other swaths and the orchestrator
 
 - **kernel:** review of PR #297 (issue 316) and where the restore clock offset lives; review of the `rvisor-kernel-sys` part of the issue 384 pull request, and how the extended FP state of a task should be stored for snapshots and `fork` (asked on issue 384); the kernel-mm seam for writes into patched pages (issue 360).
-- **platform-arm64:** consent to landing #305 through #297 (asked on PR #305). To be told: the wait-policy result (shared `SeccompTrapConfig`), and that a host with SVE has the arm64 analogue of issue 384 if the platform carries FPSIMD only (not checked by us).
+- **platform-arm64:** consent to landing #305 through #297 (asked on PR #305). Told on issue 407: the wait-policy finding (shared `SeccompTrapConfig`; the result follows there), and that a host with SVE may have the arm64 analogue of issue 384 (not checked by us).
 - **gpu:** say on issue 365 when PR #364 is on `main`; the systrap half follows.
 - **devex:** real-workload rows in the runtime scoreboard (issue 353); a fork loop is the row that would have shown the fork cost.
 - **orchestrator:** the second nested-Intel run (issue 261, command posted there once the test bound is on `main`); bare metal when it can be rented.
