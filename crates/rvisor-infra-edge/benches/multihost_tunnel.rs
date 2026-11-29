@@ -342,7 +342,12 @@ fn serve_switch(listener: TcpListener) -> Res<()> {
     thread::scope(|s| {
         let stop = &stop;
         let switch = &switch;
-        s.spawn(move || switch.run_until(stop, Duration::ZERO));
+        // Busy poll, as `run_until(stop, Duration::ZERO)` did when these numbers were recorded.
+        s.spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                switch.poll_once();
+            }
+        });
         s.spawn(move || guest_loop(guest_nic, port_base, guest_rx, stop));
         s.spawn(|| udp_echo_loop(&udp_echo, stop));
         s.spawn(|| tcp_loop(&tcp, stop));
