@@ -152,11 +152,11 @@ Benchmark source: [`tests/overlay_executor_bench.rs`](tests/overlay_executor_ben
 
 ## Environment & Metadata
 
-- **Measured commit:** `a5ad534381b854a6317bf0f6b12f72fe8048d6f1` (`storage-image-overlay-executor`, after the PR #232 review fixes)
+- **Measured commit:** `6fd99a8b00f319e3d552c574e8055ee97c56a25a` (`storage-image-overlay-executor`, after the PR #232 round-2 review fixes: `ImageOverlay` is an ordered op log replayed on commit)
 - **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`optimized`) profile
 - **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D` (16 cores / 32 threads), ~78 GiB RAM, shared host
 - **OS / Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
-- **Load:** the host was shared with other builds; `uptime` right after the runs reported a load average of `67.28, 60.12, 43.92` on 32 threads. Absolute timings are roughly 2x the earlier recording at `3a6fb16` (quieter host, different day) and are not comparable with it.
+- **Load:** the host was shared with other builds; `uptime` right after the runs reported a load average of `15.69, 15.57, 17.73` on 32 threads. The previous recording (`a5ad534`) ran at a load average near 67, so the two are not comparable.
 
 ## Summary Table (3 Invocations x 3 Trials)
 
@@ -164,25 +164,23 @@ Per-invocation medians, then `[min .. max]` over all 9 trials.
 
 | Benchmark | Invocation medians | All trials `[min .. max]` | Key Counters |
 |---|---|---|---|
-| Overlay 4 KiB extent splice (100 MiB file + 200 files) | `0.657 / 0.397 / 1.336 ms` | `[0.342 .. 5.335]` | `4,096 B` written (`1` blob), `214` base extents reused |
-| Overlay full 100 MiB rewrite baseline (same 4 KiB edit) | `233.658 / 210.636 / 215.641 ms` | `[186.948 .. 242.555]` | `104,857,600 B` written (`13` blobs), `25,600x` more bytes |
-| Overlay metadata-only `chmod`+`chown` (100 files) | `0.379 / 0.404 / 0.394 ms` | `[0.341 .. 5.089]` | `0 B` written (`0` data blobs) |
-| `ImageBuildExecutor` cold multi-stage (`FamilyArenaStore` + copy-out) | `46.848 / 45.552 / 47.698 ms` | `[35.004 .. 94.790]` | `family=17,842,823 B`, `copied_out=2 blobs / 1,049,375 B` (**17.0x less copied**) |
-| `FamilyArenaStore` O(1) dead build family purge | `2.637 / 1.818 / 1.857 ms` | `[1.650 .. 3.088]` | `17,842,823 B` reclaimed, `0 B` metadata read |
-| `ImageBuildExecutor` cold multi-stage (shared store, 9 steps) | `39.192 / 45.023 / 44.988 ms` | `[35.721 .. 65.706]` | `0` hits / `9` misses (`1` `RUN`) |
-| `ImageBuildExecutor` warm 100% cache-hit rebuild (9 steps) | `0.979 / 0.952 / 0.850 ms` | `[0.839 .. 1.188]` | `9` hits / `0` misses (`0` `RUN`s) |
-| `ImageBuildExecutor` partial invalidation (1 downstream file changed) | `1.265 / 0.975 / 1.213 ms` | `[0.959 .. 1.609]` | `5` hits / `4` misses (`0` `RUN`s) |
-
-The 4 KiB splice and metadata-only rows each have one outlier trial near 5 ms; their spread is wide on this loaded host, but every trial stays far below the 100 MiB rewrite.
+| Overlay 4 KiB extent splice (100 MiB file + 200 files) | `0.279 / 0.304 / 0.281 ms` | `[0.225 .. 0.633]` | `4,096 B` written (`1` blob), `214` base extents reused |
+| Overlay full 100 MiB rewrite baseline (same 4 KiB edit) | `129.442 / 148.263 / 145.111 ms` | `[118.884 .. 211.388]` | `104,857,600 B` written (`13` blobs), `25,600x` more bytes |
+| Overlay metadata-only `chmod`+`chown` (100 files) | `0.224 / 0.261 / 0.260 ms` | `[0.202 .. 0.526]` | `0 B` written (`0` data blobs) |
+| `ImageBuildExecutor` cold multi-stage (`FamilyArenaStore` + copy-out) | `29.687 / 27.674 / 31.491 ms` | `[26.915 .. 33.924]` | `family=17,842,823 B`, `copied_out=2 blobs / 1,049,375 B` (**17.0x less copied**) |
+| `FamilyArenaStore` O(1) dead build family purge | `1.357 / 1.546 / 1.503 ms` | `[1.090 .. 2.270]` | `17,842,823 B` reclaimed, `0 B` metadata read |
+| `ImageBuildExecutor` cold multi-stage (shared store, 9 steps) | `31.140 / 25.977 / 29.655 ms` | `[24.946 .. 35.959]` | `0` hits / `9` misses (`1` `RUN`) |
+| `ImageBuildExecutor` warm 100% cache-hit rebuild (9 steps) | `0.580 / 0.646 / 0.648 ms` | `[0.566 .. 1.234]` | `9` hits / `0` misses (`0` `RUN`s) |
+| `ImageBuildExecutor` partial invalidation (1 downstream file changed) | `1.218 / 0.933 / 0.805 ms` | `[0.709 .. 1.657]` | `5` hits / `4` misses (`0` `RUN`s) |
 
 ## What Was Decided
 
-- **Extent-level splicing (`ImageOverlay::patch_file_extents`):** a 4 KiB edit inside a 100 MiB multi-extent file commits in `0.397 .. 1.336 ms` (invocation medians) writing exactly `4,096 B`, against `210 .. 234 ms` and `104,857,600 B` for a full-file rewrite in the same runs; metadata-only `chmod`+`chown` of 100 files writes `0 B`.
-- **Per-build `FamilyArenaStore` isolation + live-closure copy-out:** keeps dead multi-stage builder outputs (`16 MiB` intermediate objects + intermediate `RVIM` step indexes) out of the global shared store, copying out only the surviving `1 MiB` binary + final `RVIM` index (`2` blobs, `1,049,375 B`) and purging `17.0 MiB` of dead step state in `1.8 .. 2.6 ms` (invocation medians) with `0 B` GC mark traversal. The `BuildIndex` it writes to the shared store lists only images resident there.
-- **Step-level `BuildIndex` caching:** warm 100% hit rebuilds take `0.85 .. 0.98 ms` and single-file downstream changes `0.98 .. 1.27 ms` (invocation medians), against `39 .. 45 ms` cold in the same runs, with `0` `StepRunner` invocations.
-- **Not decided here:** these runs do not compare the review fixes against the previous commit (`b191f85`) in the same session, so they say nothing about whether the fixes changed any of these timings.
+- **Extent-level splicing (`ImageOverlay::patch_file_extents`):** a 4 KiB edit inside a 100 MiB multi-extent file commits in `0.28 .. 0.30 ms` (invocation medians) writing exactly `4,096 B`, against `129 .. 148 ms` and `104,857,600 B` for a full-file rewrite in the same runs; metadata-only `chmod`+`chown` of 100 files writes `0 B`.
+- **Per-build `FamilyArenaStore` isolation + live-closure copy-out:** keeps dead multi-stage builder outputs (`16 MiB` intermediate objects + intermediate `RVIM` step indexes) out of the global shared store, copying out only the surviving `1 MiB` binary + final `RVIM` index (`2` blobs, `1,049,375 B`) and purging `17.0 MiB` of dead step state in `1.4 .. 1.5 ms` (invocation medians) with `0 B` GC mark traversal. The `BuildIndex` it writes to the shared store lists only images resident there.
+- **Step-level `BuildIndex` caching:** warm 100% hit rebuilds take `0.58 .. 0.65 ms` and single-file downstream changes `0.81 .. 1.22 ms` (invocation medians), against `26 .. 31 ms` cold in the same runs, with `0` `StepRunner` invocations.
+- **Not decided here:** these runs do not compare against an earlier commit in the same session, so they say nothing about whether the review fixes (including the op-log replay) changed any of these timings.
 
-## Verbatim Raw Output (Commit `a5ad534381b854a6317bf0f6b12f72fe8048d6f1`)
+## Verbatim Raw Output (Commit `6fd99a8b00f319e3d552c574e8055ee97c56a25a`)
 
 Test stdout of the three invocations; the `=== RUN n ===` and `exit n` lines come from the shell loop that ran them.
 
@@ -194,24 +192,24 @@ test bench_overlay_commit_and_build_executor ... === rvisor-image Overlay Commit
 host: linux/x86_64 (32 logical CPUs) | profile: release | trials: 3
 
 --- Raw Per-Trial Measurements ---
-  [trial 1/3] overlay(splice_4k=0.657ms, rewrite_100m=242.555ms, meta_100=0.379ms) | build(cold_fam=52.643ms, purge_o1=1.717ms, cold_shared=65.004ms, warm_hit=0.979ms, partial=1.265ms)
-  [trial 2/3] overlay(splice_4k=0.473ms, rewrite_100m=233.658ms, meta_100=0.341ms) | build(cold_fam=46.848ms, purge_o1=3.088ms, cold_shared=39.192ms, warm_hit=1.077ms, partial=1.280ms)
-  [trial 3/3] overlay(splice_4k=5.335ms, rewrite_100m=204.925ms, meta_100=0.424ms) | build(cold_fam=35.004ms, purge_o1=2.637ms, cold_shared=35.721ms, warm_hit=0.941ms, partial=1.094ms)
+  [trial 1/3] overlay(splice_4k=0.248ms, rewrite_100m=129.442ms, meta_100=0.273ms) | build(cold_fam=31.040ms, purge_o1=1.090ms, cold_shared=35.959ms, warm_hit=0.566ms, partial=0.709ms)
+  [trial 2/3] overlay(splice_4k=0.279ms, rewrite_100m=118.884ms, meta_100=0.202ms) | build(cold_fam=29.020ms, purge_o1=1.357ms, cold_shared=26.413ms, warm_hit=0.580ms, partial=1.218ms)
+  [trial 3/3] overlay(splice_4k=0.633ms, rewrite_100m=156.839ms, meta_100=0.224ms) | build(cold_fam=29.687ms, purge_o1=1.912ms, cold_shared=31.140ms, warm_hit=0.933ms, partial=1.657ms)
 
 --- Summary Table (median [min .. max] across 3 trials) ---
 | Benchmark | Median [min .. max] | Key Counters |
 |---|---|---|
-| Overlay 4 KiB extent splice (100 MiB file + 200 files) | 0.657 ms [0.473 .. 5.335] | 4096 B written (1 blob), 214 base extents reused |
-| Overlay full 100 MiB rewrite baseline (same 4 KiB edit) | 233.658 ms [204.925 .. 242.555] | 104857600 B written (13 blobs); 355.7x slower, 25600x more bytes |
-| Overlay metadata-only chmod+chown (100 files) | 0.379 ms [0.341 .. 0.424] | 0 B written (0 data blobs) |
-| BuildExecutor cold multi-stage (FamilyArenaStore + copy-out) | 46.848 ms [35.004 .. 52.643] | family=17842823 B, copied_out=2 blobs / 1049375 B |
-| FamilyArenaStore O(1) dead build family purge | 2.637 ms [1.717 .. 3.088] | 17842823 B reclaimed, 0 B metadata read |
-| BuildExecutor cold multi-stage (shared store, 9 steps) | 39.192 ms [35.721 .. 65.004] | 0 hits / 9 misses (1 RUN) |
-| BuildExecutor warm 100% cache-hit rebuild (9 steps) | 0.979 ms [0.941 .. 1.077] | 9 hits / 0 misses (0 RUNs); 40.0x faster than cold |
-| BuildExecutor partial invalidation (1 downstream file changed) | 1.265 ms [1.094 .. 1.280] | 5 hits / 4 misses (0 RUNs); 31.0x faster than cold |
+| Overlay 4 KiB extent splice (100 MiB file + 200 files) | 0.279 ms [0.248 .. 0.633] | 4096 B written (1 blob), 214 base extents reused |
+| Overlay full 100 MiB rewrite baseline (same 4 KiB edit) | 129.442 ms [118.884 .. 156.839] | 104857600 B written (13 blobs); 463.9x slower, 25600x more bytes |
+| Overlay metadata-only chmod+chown (100 files) | 0.224 ms [0.202 .. 0.273] | 0 B written (0 data blobs) |
+| BuildExecutor cold multi-stage (FamilyArenaStore + copy-out) | 29.687 ms [29.020 .. 31.040] | family=17842823 B, copied_out=2 blobs / 1049375 B |
+| FamilyArenaStore O(1) dead build family purge | 1.357 ms [1.090 .. 1.912] | 17842823 B reclaimed, 0 B metadata read |
+| BuildExecutor cold multi-stage (shared store, 9 steps) | 31.140 ms [26.413 .. 35.959] | 0 hits / 9 misses (1 RUN) |
+| BuildExecutor warm 100% cache-hit rebuild (9 steps) | 0.580 ms [0.566 .. 0.933] | 9 hits / 0 misses (0 RUNs); 53.6x faster than cold |
+| BuildExecutor partial invalidation (1 downstream file changed) | 1.218 ms [0.709 .. 1.657] | 5 hits / 4 misses (0 RUNs); 25.6x faster than cold |
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.52s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.53s
 
 exit 0
 === RUN 2 ===
@@ -221,24 +219,24 @@ test bench_overlay_commit_and_build_executor ... === rvisor-image Overlay Commit
 host: linux/x86_64 (32 logical CPUs) | profile: release | trials: 3
 
 --- Raw Per-Trial Measurements ---
-  [trial 1/3] overlay(splice_4k=0.397ms, rewrite_100m=186.948ms, meta_100=0.404ms) | build(cold_fam=49.792ms, purge_o1=1.650ms, cold_shared=45.023ms, warm_hit=1.046ms, partial=1.346ms)
-  [trial 2/3] overlay(splice_4k=0.351ms, rewrite_100m=210.636ms, meta_100=5.089ms) | build(cold_fam=45.552ms, purge_o1=1.818ms, cold_shared=42.987ms, warm_hit=0.882ms, partial=0.975ms)
-  [trial 3/3] overlay(splice_4k=1.058ms, rewrite_100m=226.915ms, meta_100=0.343ms) | build(cold_fam=44.283ms, purge_o1=1.931ms, cold_shared=65.706ms, warm_hit=0.952ms, partial=0.959ms)
+  [trial 1/3] overlay(splice_4k=0.241ms, rewrite_100m=148.263ms, meta_100=0.261ms) | build(cold_fam=33.924ms, purge_o1=2.270ms, cold_shared=25.977ms, warm_hit=1.234ms, partial=1.029ms)
+  [trial 2/3] overlay(splice_4k=0.304ms, rewrite_100m=156.441ms, meta_100=0.224ms) | build(cold_fam=26.915ms, purge_o1=1.338ms, cold_shared=24.946ms, warm_hit=0.616ms, partial=0.803ms)
+  [trial 3/3] overlay(splice_4k=0.363ms, rewrite_100m=133.601ms, meta_100=0.526ms) | build(cold_fam=27.674ms, purge_o1=1.546ms, cold_shared=28.965ms, warm_hit=0.646ms, partial=0.933ms)
 
 --- Summary Table (median [min .. max] across 3 trials) ---
 | Benchmark | Median [min .. max] | Key Counters |
 |---|---|---|
-| Overlay 4 KiB extent splice (100 MiB file + 200 files) | 0.397 ms [0.351 .. 1.058] | 4096 B written (1 blob), 214 base extents reused |
-| Overlay full 100 MiB rewrite baseline (same 4 KiB edit) | 210.636 ms [186.948 .. 226.915] | 104857600 B written (13 blobs); 530.2x slower, 25600x more bytes |
-| Overlay metadata-only chmod+chown (100 files) | 0.404 ms [0.343 .. 5.089] | 0 B written (0 data blobs) |
-| BuildExecutor cold multi-stage (FamilyArenaStore + copy-out) | 45.552 ms [44.283 .. 49.792] | family=17842823 B, copied_out=2 blobs / 1049375 B |
-| FamilyArenaStore O(1) dead build family purge | 1.818 ms [1.650 .. 1.931] | 17842823 B reclaimed, 0 B metadata read |
-| BuildExecutor cold multi-stage (shared store, 9 steps) | 45.023 ms [42.987 .. 65.706] | 0 hits / 9 misses (1 RUN) |
-| BuildExecutor warm 100% cache-hit rebuild (9 steps) | 0.952 ms [0.882 .. 1.046] | 9 hits / 0 misses (0 RUNs); 47.3x faster than cold |
-| BuildExecutor partial invalidation (1 downstream file changed) | 0.975 ms [0.959 .. 1.346] | 5 hits / 4 misses (0 RUNs); 46.2x faster than cold |
+| Overlay 4 KiB extent splice (100 MiB file + 200 files) | 0.304 ms [0.241 .. 0.363] | 4096 B written (1 blob), 214 base extents reused |
+| Overlay full 100 MiB rewrite baseline (same 4 KiB edit) | 148.263 ms [133.601 .. 156.441] | 104857600 B written (13 blobs); 488.1x slower, 25600x more bytes |
+| Overlay metadata-only chmod+chown (100 files) | 0.261 ms [0.224 .. 0.526] | 0 B written (0 data blobs) |
+| BuildExecutor cold multi-stage (FamilyArenaStore + copy-out) | 27.674 ms [26.915 .. 33.924] | family=17842823 B, copied_out=2 blobs / 1049375 B |
+| FamilyArenaStore O(1) dead build family purge | 1.546 ms [1.338 .. 2.270] | 17842823 B reclaimed, 0 B metadata read |
+| BuildExecutor cold multi-stage (shared store, 9 steps) | 25.977 ms [24.946 .. 28.965] | 0 hits / 9 misses (1 RUN) |
+| BuildExecutor warm 100% cache-hit rebuild (9 steps) | 0.646 ms [0.616 .. 1.234] | 9 hits / 0 misses (0 RUNs); 40.2x faster than cold |
+| BuildExecutor partial invalidation (1 downstream file changed) | 0.933 ms [0.803 .. 1.029] | 5 hits / 4 misses (0 RUNs); 27.8x faster than cold |
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.07s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.49s
 
 exit 0
 === RUN 3 ===
@@ -248,24 +246,24 @@ test bench_overlay_commit_and_build_executor ... === rvisor-image Overlay Commit
 host: linux/x86_64 (32 logical CPUs) | profile: release | trials: 3
 
 --- Raw Per-Trial Measurements ---
-  [trial 1/3] overlay(splice_4k=1.375ms, rewrite_100m=200.031ms, meta_100=0.904ms) | build(cold_fam=45.583ms, purge_o1=2.123ms, cold_shared=44.988ms, warm_hit=0.850ms, partial=1.609ms)
-  [trial 2/3] overlay(splice_4k=1.336ms, rewrite_100m=220.820ms, meta_100=0.380ms) | build(cold_fam=94.790ms, purge_o1=1.857ms, cold_shared=53.747ms, warm_hit=1.188ms, partial=1.213ms)
-  [trial 3/3] overlay(splice_4k=0.342ms, rewrite_100m=215.641ms, meta_100=0.394ms) | build(cold_fam=47.698ms, purge_o1=1.819ms, cold_shared=40.874ms, warm_hit=0.839ms, partial=1.004ms)
+  [trial 1/3] overlay(splice_4k=0.225ms, rewrite_100m=211.388ms, meta_100=0.287ms) | build(cold_fam=31.491ms, purge_o1=1.746ms, cold_shared=29.655ms, warm_hit=0.815ms, partial=0.971ms)
+  [trial 2/3] overlay(splice_4k=0.281ms, rewrite_100m=125.579ms, meta_100=0.231ms) | build(cold_fam=28.847ms, purge_o1=1.503ms, cold_shared=26.376ms, warm_hit=0.591ms, partial=0.753ms)
+  [trial 3/3] overlay(splice_4k=0.298ms, rewrite_100m=145.111ms, meta_100=0.260ms) | build(cold_fam=33.510ms, purge_o1=1.356ms, cold_shared=30.851ms, warm_hit=0.648ms, partial=0.805ms)
 
 --- Summary Table (median [min .. max] across 3 trials) ---
 | Benchmark | Median [min .. max] | Key Counters |
 |---|---|---|
-| Overlay 4 KiB extent splice (100 MiB file + 200 files) | 1.336 ms [0.342 .. 1.375] | 4096 B written (1 blob), 214 base extents reused |
-| Overlay full 100 MiB rewrite baseline (same 4 KiB edit) | 215.641 ms [200.031 .. 220.820] | 104857600 B written (13 blobs); 161.4x slower, 25600x more bytes |
-| Overlay metadata-only chmod+chown (100 files) | 0.394 ms [0.380 .. 0.904] | 0 B written (0 data blobs) |
-| BuildExecutor cold multi-stage (FamilyArenaStore + copy-out) | 47.698 ms [45.583 .. 94.790] | family=17842823 B, copied_out=2 blobs / 1049375 B |
-| FamilyArenaStore O(1) dead build family purge | 1.857 ms [1.819 .. 2.123] | 17842823 B reclaimed, 0 B metadata read |
-| BuildExecutor cold multi-stage (shared store, 9 steps) | 44.988 ms [40.874 .. 53.747] | 0 hits / 9 misses (1 RUN) |
-| BuildExecutor warm 100% cache-hit rebuild (9 steps) | 0.850 ms [0.839 .. 1.188] | 9 hits / 0 misses (0 RUNs); 52.9x faster than cold |
-| BuildExecutor partial invalidation (1 downstream file changed) | 1.213 ms [1.004 .. 1.609] | 5 hits / 4 misses (0 RUNs); 37.1x faster than cold |
+| Overlay 4 KiB extent splice (100 MiB file + 200 files) | 0.281 ms [0.225 .. 0.298] | 4096 B written (1 blob), 214 base extents reused |
+| Overlay full 100 MiB rewrite baseline (same 4 KiB edit) | 145.111 ms [125.579 .. 211.388] | 104857600 B written (13 blobs); 516.2x slower, 25600x more bytes |
+| Overlay metadata-only chmod+chown (100 files) | 0.260 ms [0.231 .. 0.287] | 0 B written (0 data blobs) |
+| BuildExecutor cold multi-stage (FamilyArenaStore + copy-out) | 31.491 ms [28.847 .. 33.510] | family=17842823 B, copied_out=2 blobs / 1049375 B |
+| FamilyArenaStore O(1) dead build family purge | 1.503 ms [1.356 .. 1.746] | 17842823 B reclaimed, 0 B metadata read |
+| BuildExecutor cold multi-stage (shared store, 9 steps) | 29.655 ms [26.376 .. 30.851] | 0 hits / 9 misses (1 RUN) |
+| BuildExecutor warm 100% cache-hit rebuild (9 steps) | 0.648 ms [0.591 .. 0.815] | 9 hits / 0 misses (0 RUNs); 45.7x faster than cold |
+| BuildExecutor partial invalidation (1 downstream file changed) | 0.805 ms [0.753 .. 0.971] | 5 hits / 4 misses (0 RUNs); 36.9x faster than cold |
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.37s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
 
 exit 0
 ```
