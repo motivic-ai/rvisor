@@ -15,7 +15,8 @@
 //! `multihost_driver` and `multihost_local` take `RVISOR_BENCH_RUN_MS` (measured time per cell),
 //! `RVISOR_BENCH_TRIALS` and `RVISOR_BENCH_FAILOVER_TRIALS`; the header line prints the values used.
 //! A cell or failover trial that fails is printed as `FAILED ...` and the run goes on; any failure
-//! makes the driver exit non-zero at the end.
+//! makes the driver exit non-zero at the end. `RVISOR_BENCH_COMMIT` names the commit the binary was
+//! built from: the driver requires it and fails the run unless every node reports the same.
 //!
 //! Control channel: one line per request (`HELLO`, `PING`, `RV_START`, `RV_PEERS`, `RV_CLIENTS`,
 //! `NATS_START`, `KILL`, `STOP`, `DONE`), one line per reply (`OK ...` or `ERR ...`).
@@ -51,10 +52,11 @@ const RETRY_FOR: Duration = Duration::from_secs(30);
 const NODES: u64 = 3;
 const BATCH: usize = 64;
 const FAILOVER_WRITERS: usize = 4;
-/// Per ring, far more than a cell writes; a ring that evicts anyway counts an error. The NATS
-/// stream has no limit.
-const RING_MAX_BYTES: u64 = 1 << 30;
-const RING_CAPACITY: u64 = RING_MAX_BYTES / 64;
+/// Ring payload one member holds at most in a cell, split evenly over the cell's rings, at most
+/// one item per 256 B of it. A ring that evicts counts an error. The NATS stream has no limit.
+const RING_BUDGET: u64 = 1 << 30;
+/// A cell with more errors than this share of its calls fails the run.
+const MAX_ERROR_PERCENT: u64 = 1;
 const KEY: &[u8] = b"k";
 const VALUE: [u8; 64] = [0x5A; 64];
 const DIRECT_GET: &str = "$JS.API.DIRECT.GET.KV_bench";
@@ -250,6 +252,8 @@ struct Cell {
     redirects: u64,
     unknown: u64,
     errors: u64,
+    /// The largest peak resident set of a server in the cell, in KiB.
+    peak_rss_kib: u64,
 }
 
 impl fmt::Display for Cell {
@@ -257,7 +261,7 @@ impl fmt::Display for Cell {
         write!(
             f,
             "leader={} samples={} calls/s={:.0} msgs/s={:.0} p50_us={} p99_us={} redirects={} \
-             unknown={} errors={}",
+             unknown={} errors={} peak_rss_mib={}",
             self.leader,
             self.samples,
             self.calls_per_s,
@@ -266,7 +270,8 @@ impl fmt::Display for Cell {
             self.p99_us,
             self.redirects,
             self.unknown,
-            self.errors
+            self.errors,
+            self.peak_rss_kib / 1024
         )
     }
 }
@@ -309,6 +314,7 @@ fn summarize(leader: u64, tallies: Vec<Tally>, batch: usize) -> Cell {
         redirects,
         unknown,
         errors,
+        peak_rss_kib: 0,
     }
 }
 
@@ -340,6 +346,23 @@ fn join_all<T>(threads: Vec<JoinHandle<T>>) -> Vec<T> {
 
 fn env_var(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// The commit this binary was built from, as `MULTIHOST.md`'s script passes it.
+fn build_commit() -> String {
+    env_var("RVISOR_BENCH_COMMIT").unwrap_or_else(|| "unknown".into())
+}
+
+/// A live process's peak resident set (`VmHWM`) in KiB; 0 where `/proc` does not have it.
+fn peak_rss_kib(pid: u32) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        })
+        .unwrap_or(0)
 }
 
 fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
@@ -493,7 +516,7 @@ impl Agent {
         let cmd = words.next().unwrap_or_default();
         let args: Vec<&str> = words.collect();
         match cmd {
-            "HELLO" => Ok(format!("{} {}", self.id, self.nats_version)),
+            "HELLO" => Ok(format!("{} {} {}", self.id, self.nats_version, build_commit())),
             "PING" => Ok(String::new()),
             "RV_START" => self.rv_start(),
             "RV_PEERS" => {
@@ -605,16 +628,17 @@ impl Agent {
         })
     }
 
-    /// Stops whatever runs and removes the cell's files; a server that died on its own is an error.
+    /// Stops whatever runs and removes the cell's files; replies with the server's peak RSS in
+    /// KiB. A server that died on its own is an error.
     fn stop(&mut self) -> Result<String, String> {
-        let mut err = None;
+        let (mut err, mut rss) = (None, 0);
         for (name, slot) in [
             ("rvisor-infra-data", self.rv.take()),
             ("nats-server", self.nats.take()),
         ] {
-            if let Some(mut c) = slot
-                && let Some(st) = c.exited()
-            {
+            let Some(mut c) = slot else { continue };
+            rss = rss.max(peak_rss_kib(c.child.id()));
+            if let Some(st) = c.exited() {
                 self.died += 1;
                 err = Some(format!(
                     "{name} exited on its own ({st}):\n{}",
@@ -624,7 +648,7 @@ impl Agent {
         }
         let _ = fs::remove_dir_all(self.cell_dir());
         self.cell += 1;
-        err.map_or(Ok(String::new()), Err)
+        err.map_or(Ok(rss.to_string()), Err)
     }
 
     /// The last `stop`; an error if any server of the run died on its own.
@@ -769,6 +793,8 @@ struct Nodes {
     ctl: Vec<Ctl>,
     /// The one `nats-server` version on every node, or what the nodes have instead.
     nats: Result<String, String>,
+    /// `Err` names the commits when a node was built from another commit than the driver.
+    commits: Result<(), String>,
 }
 
 impl Nodes {
@@ -800,7 +826,7 @@ impl Nodes {
             streams.push((*id, s));
         }
         let mut ctl = Vec::new();
-        let mut versions = Vec::new();
+        let (mut versions, mut commits) = (Vec::new(), Vec::new());
         for (id, s) in streams {
             let _ = s.set_nodelay(true);
             s.set_read_timeout(Some(CTL_TIMEOUT)).expect("set timeout");
@@ -812,9 +838,11 @@ impl Nodes {
                 writer,
             };
             let hello = c.cmd("HELLO");
-            let (got, ver) = hello.split_once(' ').unwrap_or((hello.as_str(), "none"));
+            let mut words = hello.split_ascii_whitespace();
+            let got = words.next().unwrap_or_default();
             assert_eq!(got, id.to_string(), "node at slot {id} says it is {got}");
-            versions.push(ver.to_owned());
+            versions.push(words.next().unwrap_or("none").to_owned());
+            commits.push(words.next().unwrap_or("unknown").to_owned());
             ctl.push(c);
         }
         let nats = if versions[0] != "none" && versions.iter().all(|v| *v == versions[0]) {
@@ -825,18 +853,30 @@ impl Nodes {
                 versions.join(", ")
             ))
         };
-        Self { ctl, nats }
+        let own = build_commit();
+        let commits = if commits.iter().all(|c| *c == own) {
+            Ok(())
+        } else {
+            Err(format!(
+                "commits: driver {own}, nodes 1, 2, 3: {}",
+                commits.join(", ")
+            ))
+        };
+        Self { ctl, nats, commits }
     }
 
-    /// Stops every node's servers; `Err` if one had exited on its own. Every node is asked.
-    fn stop_all(&mut self) -> Result<(), String> {
-        let died: Vec<String> = self
-            .ctl
-            .iter_mut()
-            .filter_map(|c| c.try_cmd("STOP").err())
-            .collect();
+    /// Stops every node's servers and returns the largest peak RSS among them in KiB; `Err` if
+    /// one had exited on its own. Every node is asked.
+    fn stop_all(&mut self) -> Result<u64, String> {
+        let (mut rss, mut died) = (0, Vec::new());
+        for c in &mut self.ctl {
+            match c.try_cmd("STOP") {
+                Ok(kib) => rss = rss.max(kib.parse().unwrap_or(0)),
+                Err(e) => died.push(e),
+            }
+        }
         if died.is_empty() {
-            Ok(())
+            Ok(rss)
         } else {
             Err(died.join("; "))
         }
@@ -1029,8 +1069,8 @@ fn rv_cell(g: &RvGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
             let mut cli = RvClient::new(g.addrs.clone(), g.leader.clone());
             let mut req = CreateOrOpenReq::named(kind, "bench", format!("c{t}"));
             if kind == ObjectKind::Ring {
-                req.capacity = RING_CAPACITY;
-                req.max_bytes = RING_MAX_BYTES;
+                req.max_bytes = RING_BUDGET / clients as u64;
+                req.capacity = req.max_bytes / 256;
             }
             let obj = cli
                 .call_retry("create object", |c| c.create_or_open(&req))
@@ -1351,8 +1391,8 @@ fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) {
         })
         .object_id;
     let mut ring_req = CreateOrOpenReq::named(ObjectKind::Ring, "bench", "fo-ring");
-    ring_req.capacity = RING_CAPACITY;
-    ring_req.max_bytes = RING_MAX_BYTES;
+    ring_req.max_bytes = RING_BUDGET;
+    ring_req.capacity = RING_BUDGET / 256;
     let ring = setup
         .call_retry("create ring", |c| c.create_or_open(&ring_req))
         .object_id;
@@ -1484,7 +1524,8 @@ fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) {
     );
 }
 
-/// Runs one cell or failover trial and stops the servers it started. A panic in it, or a server
+/// Runs one cell or failover trial and stops the servers it started, returning its result and
+/// the largest server peak RSS in KiB. A panic in it, or a server
 /// that died under it, is printed as `FAILED` and kept in `failures`, and the run goes on. A lost
 /// control channel still unwinds: `stop_all` panics on it, outside the catch.
 fn attempt<T>(
@@ -1492,7 +1533,7 @@ fn attempt<T>(
     failures: &mut Vec<String>,
     what: &str,
     f: impl FnOnce(&mut Nodes) -> T,
-) -> Option<T> {
+) -> Option<(T, u64)> {
     let out = panic::catch_unwind(AssertUnwindSafe(|| f(nodes)));
     let panicked = out.as_ref().err().map(|p| {
         p.downcast_ref::<String>()
@@ -1500,10 +1541,13 @@ fn attempt<T>(
             .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
             .unwrap_or_else(|| "panicked".into())
     });
-    let died = nodes.stop_all().err();
-    if panicked.is_none() && died.is_none() {
-        return out.ok();
+    let stopped = nodes.stop_all();
+    if panicked.is_none()
+        && let Ok(&rss) = stopped.as_ref()
+    {
+        return out.ok().map(|v| (v, rss));
     }
+    let died = stopped.err();
     let why: Vec<String> = panicked.into_iter().chain(died).collect();
     println!("FAILED {what}: {}", why.join("; ").replace('\n', " | "));
     failures.push(what.to_owned());
@@ -1522,8 +1566,9 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
     let nats = nodes.nats.clone();
     println!("=== rvisor-infra-data Raft vs NATS JetStream R3, 3 nodes ===");
     println!(
-        "trials={} warmup_ms={} run_ms={} failover_trials={} durability=fdatasync nats-server={} \
-         nats_sync_interval=always",
+        "commit={} trials={} warmup_ms={} run_ms={} failover_trials={} durability=fdatasync \
+         nats-server={} nats_sync_interval=always",
+        build_commit(),
         cfg.trials,
         cfg.warmup.as_millis(),
         cfg.run_for.as_millis(),
@@ -1533,6 +1578,10 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
     nodes.rtt();
 
     let mut failures = Vec::new();
+    if let Err(found) = &nodes.commits {
+        println!("FAILED the build: {found}");
+        failures.push(format!("the build ({found})"));
+    }
     if let Err(found) = &nats {
         println!("NATS cells skipped: {found}");
         if cfg.require_nats {
@@ -1569,10 +1618,19 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
                         System::Rvisor => rv_cell(&RvGroup::start(n), op, clients, cfg),
                         System::Nats => nats_cell(&NatsGroup::start(n), op, clients, cfg),
                     });
-                    let Some(cell) = cell else { continue };
+                    let Some((mut cell, rss)) = cell else { continue };
+                    cell.peak_rss_kib = rss;
                     println!("{what} {cell}");
-                    if cell.samples == 0 {
-                        println!("FAILED {what}: no call succeeded");
+                    let calls = cell.samples as u64 + cell.errors;
+                    let why = if cell.samples == 0 {
+                        Some("no call succeeded".to_owned())
+                    } else if cell.errors * 100 > calls * MAX_ERROR_PERCENT {
+                        Some(format!("errors above {MAX_ERROR_PERCENT}% of calls"))
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
+                        println!("FAILED {what}: {why}");
                         failures.push(what);
                     }
                     results.entry((sys, op, clients)).or_default().push(cell);
@@ -1582,9 +1640,9 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
     }
 
     println!(
-        "\n| op | size B | batch | clients | system | trials | samples | calls/s | msgs/s | p50 us | p99 us | redirects | unknown | errors |"
+        "\n| op | size B | batch | clients | system | trials | samples | calls/s | msgs/s | p50 us | p99 us | redirects | unknown | errors | peak RSS MiB |"
     );
-    println!("|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for &op in cfg.ops {
         for &clients in cfg.clients {
             for sys in [System::Rvisor, System::Nats] {
@@ -1596,13 +1654,13 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
                     sys.name()
                 );
                 let Some(cells) = results.get(&(sys, op, clients)) else {
-                    println!("{head} - | - | - | - | - | - | - | - | - |");
+                    println!("{head} - | - | - | - | - | - | - | - | - | - |");
                     continue;
                 };
                 let cells: Vec<&Cell> = cells.iter().collect();
                 let total = |f: fn(&Cell) -> u64| cells.iter().map(|c| f(c)).sum::<u64>();
                 println!(
-                    "{head} {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    "{head} {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                     cells.len(),
                     span(&cells, |c| c.samples as f64),
                     span(&cells, |c| c.calls_per_s),
@@ -1612,6 +1670,7 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
                     total(|c| c.redirects),
                     total(|c| c.unknown),
                     total(|c| c.errors),
+                    cells.iter().map(|c| c.peak_rss_kib).max().unwrap_or(0) / 1024,
                 );
             }
         }
@@ -1622,9 +1681,10 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
         }
     }
     println!(
-        "- Each range is min-max over a cell's trials; a trial that failed is not in it. p50 and \
-         p99 are nearest-rank over one trial's successful calls, so below 100 samples p99 is the \
-         largest."
+        "- Each range is min-max over a cell's trials; a trial that did not finish is not in it. p50 \
+         and p99 are nearest-rank over one trial's successful calls, so below 100 samples p99 is \
+         the largest. A trial with errors in more than {MAX_ERROR_PERCENT}% of its calls is in the \
+         range and also FAILED. Peak RSS is the largest server's VmHWM over the cell's trials."
     );
     if let Err(found) = &nats {
         println!("- NATS cells skipped: {found}.");
@@ -1768,6 +1828,10 @@ fn multihost_driver() {
         return;
     }
     let spec = env_var("RVISOR_BENCH_NODES").expect("RVISOR_BENCH_NODES is set but empty");
+    assert!(
+        env_var("RVISOR_BENCH_COMMIT").is_some(),
+        "RVISOR_BENCH_COMMIT must name the commit the nodes and the driver were built from"
+    );
     let specs: Vec<(u64, String)> = spec
         .split(',')
         .map(|s| {
