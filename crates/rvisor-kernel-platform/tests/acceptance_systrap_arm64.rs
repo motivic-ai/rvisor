@@ -3149,3 +3149,451 @@ fn systrap_arm64_smp_map_protect_unmap_while_vcpus_run_never_expose_stale_mappin
         .expect("destroy_address_space");
     host.release_region(mem.id).expect("release mem");
 }
+
+// Hostile-guest payloads for the forged-reply-channel regression tests.
+// x0 = mm_req (stub-RO), x1 = global shm (RW), x2 = pid:
+//   add x5, x0, #0x80; add x4, x1, #0x100
+//   1: ldar w3, [x5]; str x2, [x4, #8]; stlr w3, [x4]; b 1b
+// (forever: spawn_ret = pid; spawn_ack_seq = mm_req.spawn_seq)
+const PAYLOAD_SPAWN_FORGER: [u32; 6] = [
+    0x9102_0005,
+    0x9104_0024,
+    0x88DF_FCA3,
+    0xF900_0482,
+    0x889F_FC83,
+    0x17FF_FFFD,
+];
+// x0 = mm_req, x1 = global shm:
+//   add x4, x1, #0x80
+//   1: ldar w2, [x0]; ldr x3, [x0, #0x18]; str x3, [x1, #0x90]; str wzr, [x1, #0x84]
+//      stlr w2, [x4]; b 1b
+// (forever: mm_ret = mm_arg0; mm_sleeping = 0; mm_ack_seq = mm_req.mm_seq)
+const PAYLOAD_MM_FORGER: [u32; 7] = [
+    0x9102_0024,
+    0x88DF_FC02,
+    0xF940_0C03,
+    0xF900_4823,
+    0xB900_843F,
+    0x889F_FC82,
+    0x17FF_FFFB,
+];
+// x0 = target, x2 = &value: 1: ldr x1, [x2]; str w1, [x0]; b 1b
+const PAYLOAD_SPRAY_W: [u32; 3] = [0xF940_0041, 0xB900_0001, 0x17FF_FFFE];
+// mov sp, x0; br x1
+const PAYLOAD_JUMP_SP: [u32; 2] = [0x9100_001F, 0xD61F_0020];
+// str x1, [x0]; mov x8, #172; svc #0
+const PAYLOAD_STORE_X1: [u32; 3] = [INSN_STR_X1_X0, INSN_MOV_X8_GETPID, INSN_SVC0];
+// ldr x1, [x0]; mov x8, #172; svc #0
+const PAYLOAD_LOAD_X1: [u32; 3] = [INSN_LDR_X1_X0, INSN_MOV_X8_GETPID, INSN_SVC0];
+
+const H_CODE: u64 = 0x0070_0000;
+const H_STACK: u64 = 0x0072_0000;
+const H_FRAME: u64 = 0x0074_0000;
+const H_OFF_SPAWN_FORGER: u64 = 0x000;
+const H_OFF_MM_FORGER: u64 = 0x040;
+const H_OFF_STORE: u64 = 0x080;
+const H_OFF_LOAD: u64 = 0x0c0;
+const H_OFF_SPIN: u64 = 0x100;
+const H_OFF_SPRAY: u64 = 0x140;
+const H_OFF_JUMP_SP: u64 = 0x180;
+const H_OFF_TRAP: u64 = 0x1c0;
+
+/// One space with the hostile payloads at `H_CODE`, a stack, and two RW frame pages at
+/// `H_FRAME` for hand-built `rt_sigreturn` frames. Returns the host views of the stack
+/// and frame pages.
+fn hostile_space(plat: &SeccompTrapPlatform, host: &LinuxHost) -> (SpaceId, usize, usize) {
+    let space = plat.new_address_space().expect("new_address_space");
+    let mem = host.alloc_backing(4 * PAGE_SIZE as usize).expect("alloc");
+    for (off, insns) in [
+        (H_OFF_SPAWN_FORGER, &PAYLOAD_SPAWN_FORGER[..]),
+        (H_OFF_MM_FORGER, &PAYLOAD_MM_FORGER[..]),
+        (H_OFF_STORE, &PAYLOAD_STORE_X1[..]),
+        (H_OFF_LOAD, &PAYLOAD_LOAD_X1[..]),
+        (H_OFF_SPIN, &[INSN_B_SELF][..]),
+        (H_OFF_SPRAY, &PAYLOAD_SPRAY_W[..]),
+        (H_OFF_JUMP_SP, &PAYLOAD_JUMP_SP[..]),
+        (H_OFF_TRAP, &[INSN_MOV_X8_GETPID, INSN_SVC0][..]),
+    ] {
+        write_region_insns(mem.base, off as usize, insns);
+    }
+    for (va, off, len, prot) in [
+        (H_CODE, 0, PAGE_SIZE, Prot::READ.union(Prot::EXEC)),
+        (H_STACK, PAGE_SIZE, PAGE_SIZE, Prot::READ.union(Prot::WRITE)),
+        (
+            H_FRAME,
+            2 * PAGE_SIZE,
+            2 * PAGE_SIZE,
+            Prot::READ.union(Prot::WRITE),
+        ),
+    ] {
+        map_backing(plat, space, va, mem.id, off, len, prot).expect("map");
+    }
+    (
+        space,
+        mem.base + PAGE_SIZE as usize,
+        mem.base + 2 * PAGE_SIZE as usize,
+    )
+}
+
+fn start_vcpu(
+    plat: &Arc<SeccompTrapPlatform>,
+    vcpu: VcpuId,
+    space: SpaceId,
+    pc: u64,
+    x: [u64; 3],
+) -> std::thread::JoinHandle<Result<Exit, PlatformError>> {
+    let plat = Arc::clone(plat);
+    std::thread::spawn(move || {
+        let mut r = Arm64::init_user_regs(pc, H_STACK + PAGE_SIZE);
+        r.pt.x[..3].copy_from_slice(&x);
+        plat.run(vcpu, space, &mut r)
+    })
+}
+
+fn run_at(
+    plat: &SeccompTrapPlatform,
+    vcpu: VcpuId,
+    space: SpaceId,
+    pc: u64,
+    x: [u64; 2],
+) -> (Result<Exit, PlatformError>, u64) {
+    let mut r = Arm64::init_user_regs(pc, H_STACK + PAGE_SIZE);
+    (r.pt.x[0], r.pt.x[1]) = (x[0], x[1]);
+    let exit = plat.run(vcpu, space, &mut r);
+    (exit, r.pt.x[1])
+}
+
+fn join_within<T>(h: std::thread::JoinHandle<T>, secs: u64, what: &str) -> T {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !h.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "{what} did not finish within {secs} s"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.join().expect("vCPU thread panicked")
+}
+
+/// Write a minimal arm64 `rt_sigframe` at host address `frame`: `pc`, `sp`, `sigmask`, and
+/// `uc_stack = (ss_sp, ss_size)`, with the FPSIMD record `rt_sigreturn` requires.
+fn write_sigframe(frame: usize, pc: u64, sp: u64, sigmask: u64, ss_sp: u64, ss_size: u64) {
+    write_region_bytes(frame, 0, &[0u8; 2 * PAGE_SIZE as usize]);
+    let uc = 128usize;
+    let put = |off: usize, v: u64| write_region_bytes(frame, off, &v.to_le_bytes());
+    put(uc + 16, ss_sp);
+    put(uc + 32, ss_size);
+    put(uc + 40, sigmask);
+    put(uc + 184 + 31 * 8, sp);
+    put(uc + 184 + 32 * 8, pc);
+    put(uc + 184 + 33 * 8, 0); // pstate: EL0t
+    write_region_bytes(frame, uc + 464, &0x4650_8001u32.to_le_bytes());
+    write_region_bytes(frame, uc + 468, &528u32.to_le_bytes());
+}
+
+struct KillOnDrop(std::process::Child);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Review PoC 1: a guest vCPU forges the spawn ack with an unrelated host pid while another
+/// vCPU binds. The warden must never adopt (and so never signal) a process that is not a
+/// vCPU child of this stub; it adopts the genuine child or fails closed.
+#[test]
+fn systrap_arm64_forged_spawn_tid_never_adopts_or_signals_a_foreign_process() {
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, _, _) = hostile_space(&plat, &host);
+    let lay = plat.debug_stub_layout(space).expect("layout");
+    let stub_pid = plat.stub_pid(space).expect("stub pid");
+    let mut victim = KillOnDrop(
+        std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn victim"),
+    );
+    let victim_pid = victim.0.id() as i32;
+
+    let forger = plat.new_vcpu(&VcpuConfig::default()).expect("forger");
+    let h = start_vcpu(
+        &plat,
+        forger,
+        space,
+        H_CODE + H_OFF_SPAWN_FORGER,
+        [lay.mm_req_addr, lay.shm_addr, victim_pid as u64],
+    );
+    std::thread::sleep(Duration::from_millis(30));
+
+    let mut adopted = Vec::new();
+    let mut failed_closed = false;
+    for _ in 0..8 {
+        let v = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+        match run_at(&plat, v, space, H_CODE + H_OFF_LOAD, [H_STACK, 0]).0 {
+            Ok(Exit::Syscall) => {
+                let s = plat.debug_vcpu_slot(space, v).expect("slot");
+                assert_ne!(s.tid, victim_pid, "warden adopted the forged tid");
+                assert_vcpu_process(stub_pid, s.tid);
+                adopted.push(v);
+            }
+            Err(_) => {
+                failed_closed = true;
+                break;
+            }
+            other => panic!("unexpected exit {other:?}"),
+        }
+    }
+    for &v in &adopted {
+        let _ = plat.kick(v);
+    }
+    let _ = plat.kick(forger);
+    let forger_exit = join_within(h, 10, "forger");
+    if failed_closed {
+        assert!(forger_exit.is_err(), "space must be dead: {forger_exit:?}");
+    }
+    let _ = plat.destroy_address_space(space);
+    assert!(
+        victim.0.try_wait().expect("try_wait").is_none(),
+        "foreign process was signalled"
+    );
+}
+
+/// Review PoCs 2 and 3: a guest vCPU forges the MM ack (`mm_ack_seq`, `mm_ret`) and clears
+/// `mm_sleeping` while the warden maps. Every `map` must return only after the stub really
+/// mapped the right fd at the right protection: no early `Ok`, no fd drift, no shared
+/// write-through to a private file source.
+#[test]
+fn systrap_arm64_forged_mm_ack_never_completes_or_misassociates_a_map() {
+    const SECRET: u64 = 0x5EC2_E700_0000_0001;
+    const MARKER_W: u64 = 0xBAD0_0000_0000_C0DE;
+    const MARKER_F: u64 = 0xF11E_0000_0000_BEEF;
+    let dir = std::env::temp_dir().join(format!("rvisor-forged-mm-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("tmp dir");
+    let path = dir.join("src.bin");
+    fs::write(&path, vec![0x11u8; PAGE_SIZE as usize]).expect("write src");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("open src");
+
+    let host = LinuxHost::new();
+    let file_region = RegionId(host.register_readonly_file(file).expect("register file"));
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, _, _) = hostile_space(&plat, &host);
+    let lay = plat.debug_stub_layout(space).expect("layout");
+    let worker = plat.new_vcpu(&VcpuConfig::default()).expect("worker");
+    let forger = plat.new_vcpu(&VcpuConfig::default()).expect("forger");
+    assert_eq!(
+        run_at(&plat, worker, space, H_CODE + H_OFF_LOAD, [H_STACK, 0]).0,
+        Ok(Exit::Syscall)
+    );
+    let h = start_vcpu(
+        &plat,
+        forger,
+        space,
+        H_CODE + H_OFF_MM_FORGER,
+        [lay.mm_req_addr, lay.shm_addr, 0],
+    );
+    std::thread::sleep(Duration::from_millis(30));
+
+    let page = |region, va, prot| {
+        plat.map(
+            space,
+            GuestRange::new(va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            prot,
+        )
+    };
+    for round in 0..10u64 {
+        let x = host.alloc_backing(PAGE_SIZE as usize).expect("x");
+        let w = host.alloc_backing(PAGE_SIZE as usize).expect("w");
+        write_region_bytes(x.base, 0, &(SECRET + round).to_le_bytes());
+        let (va_x, va_f, va_w) = (
+            0x0090_0000 + round * 0x3_0000,
+            0x0091_0000 + round * 0x3_0000,
+            0x0092_0000 + round * 0x3_0000,
+        );
+        assert_eq!(page(x.id, va_x, Prot::READ), Ok(()));
+        assert_eq!(
+            page(file_region, va_f, Prot::READ.union(Prot::WRITE)),
+            Ok(())
+        );
+        assert_eq!(page(w.id, va_w, Prot::READ.union(Prot::WRITE)), Ok(()));
+
+        // X is really mapped, read-only, at va_x.
+        assert_eq!(
+            run_at(&plat, worker, space, H_CODE + H_OFF_LOAD, [va_x, 0]),
+            (Ok(Exit::Syscall), SECRET + round)
+        );
+        assert_eq!(
+            run_at(&plat, worker, space, H_CODE + H_OFF_STORE, [va_x, MARKER_W]).0,
+            Ok(Exit::Fault {
+                addr: va_x,
+                access: Access::WRITE,
+            })
+        );
+        // The file is mapped private; W shared at its own address.
+        assert_eq!(
+            run_at(&plat, worker, space, H_CODE + H_OFF_STORE, [va_f, MARKER_F]).0,
+            Ok(Exit::Syscall)
+        );
+        assert_eq!(
+            run_at(&plat, worker, space, H_CODE + H_OFF_STORE, [va_w, MARKER_W]).0,
+            Ok(Exit::Syscall)
+        );
+        assert_eq!(read_region_u64(x.base, 0), SECRET + round);
+        assert_eq!(read_region_u64(w.base, 0), MARKER_W);
+    }
+    let _ = plat.kick(forger);
+    assert_eq!(join_within(h, 10, "forger"), Ok(Exit::Kicked));
+    plat.destroy_address_space(space).expect("destroy");
+    let on_disk = fs::read(&path).expect("read src");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        on_disk.iter().all(|&b| b == 0x11),
+        "guest store reached the private file source"
+    );
+}
+
+/// Review M1: the MM thread used to read the received fd number back from its RW stack
+/// after `recvmsg`. A guest vCPU overwrites that slot: first with a bad fd, so the real one
+/// leaks, then with the leaked fd, so the next map would map the previous request's page.
+/// Every map must map exactly its own page.
+#[test]
+fn systrap_arm64_overwritten_mm_recv_fd_never_misassociates_a_map() {
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, stack_host, _) = hostile_space(&plat, &host);
+    let lay = plat.debug_stub_layout(space).expect("layout");
+    let worker = plat.new_vcpu(&VcpuConfig::default()).expect("worker");
+    let sprayer = plat.new_vcpu(&VcpuConfig::default()).expect("sprayer");
+    assert_eq!(
+        run_at(&plat, worker, space, H_CODE + H_OFF_LOAD, [H_STACK, 0]).0,
+        Ok(Exit::Syscall)
+    );
+    let set_fd = |fd: u64| write_region_bytes(stack_host, 0x800, &fd.to_le_bytes());
+    set_fd(1);
+    // `cmsg.fd` sits at `sp + 96` of the MM thread's 128-byte `recvmsg` frame.
+    let h = start_vcpu(
+        &plat,
+        sprayer,
+        space,
+        H_CODE + H_OFF_SPRAY,
+        [lay.mm_stack_top - 32, 0, H_STACK + 0x800],
+    );
+    std::thread::sleep(Duration::from_millis(30));
+
+    for i in 0..20u64 {
+        let p = host.alloc_backing(PAGE_SIZE as usize).expect("page");
+        write_region_bytes(p.base, 0, &(0xA000 + i).to_le_bytes());
+        let va = 0x0100_0000 + i * 0x1_0000;
+        let res = plat.map(
+            space,
+            GuestRange::new(va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: p.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ,
+        );
+        set_fd(0);
+        let (exit, x1) = run_at(&plat, worker, space, H_CODE + H_OFF_LOAD, [va, 0]);
+        match (res, exit) {
+            (Ok(()), Ok(Exit::Syscall)) => assert_eq!(x1, 0xA000 + i, "wrong page at {va:#x}"),
+            (Err(_), Ok(Exit::Fault { addr, .. })) if addr == va => {}
+            (res, exit) => panic!("map {i}: {res:?} then load {exit:?}"),
+        }
+    }
+    let _ = plat.kick(sprayer);
+    assert_eq!(join_within(h, 10, "sprayer"), Ok(Exit::Kicked));
+    plat.destroy_address_space(space).expect("destroy");
+}
+
+/// Review m4: a guest enters a hand-built `rt_sigreturn` frame whose signal mask blocks
+/// `KICK_SIG`, then spins. A kick can no longer stop it, so `run()` must fail closed within
+/// the kick deadline instead of hanging, and teardown must not wedge.
+#[test]
+fn systrap_arm64_guest_blocking_kick_signal_fails_closed() {
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, _, frame_host) = hostile_space(&plat, &host);
+    let lay = plat.debug_stub_layout(space).expect("layout");
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+    write_sigframe(
+        frame_host,
+        H_CODE + H_OFF_SPIN,
+        H_STACK + PAGE_SIZE,
+        u64::MAX,
+        0,
+        0,
+    );
+    let h = start_vcpu(
+        &plat,
+        vcpu,
+        space,
+        H_CODE + H_OFF_JUMP_SP,
+        [H_FRAME, lay.vcpu_code_start, 0],
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !h.is_finished(),
+        "vCPU must be spinning with KICK_SIG blocked"
+    );
+    let t = Instant::now();
+    plat.kick(vcpu).expect("kick");
+    let exit = join_within(h, 15, "unkickable vCPU");
+    assert!(
+        matches!(exit, Err(PlatformError::Backend(e)) if e == Errno::ESRCH.raw()),
+        "{exit:?}"
+    );
+    assert!(t.elapsed() >= Duration::from_secs(1), "{:?}", t.elapsed());
+    let _ = plat.destroy_address_space(space);
+}
+
+/// Review m1: vCPU B moves its altstack onto vCPU A's slot with a hand-built frame and then
+/// traps. The handler must not run A's slot on B's thread: B dies and the space fails closed.
+#[test]
+fn systrap_arm64_altstack_steered_onto_another_slot_fails_closed() {
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, _, frame_host) = hostile_space(&plat, &host);
+    let lay = plat.debug_stub_layout(space).expect("layout");
+    let a = plat.new_vcpu(&VcpuConfig::default()).expect("a");
+    let b = plat.new_vcpu(&VcpuConfig::default()).expect("b");
+    for v in [a, b] {
+        assert_eq!(
+            run_at(&plat, v, space, H_CODE + H_OFF_LOAD, [H_STACK, 0]).0,
+            Ok(Exit::Syscall)
+        );
+    }
+    let sa = plat.debug_vcpu_slot(space, a).expect("slot a");
+    write_sigframe(
+        frame_host,
+        H_CODE + H_OFF_TRAP,
+        H_STACK + PAGE_SIZE,
+        0,
+        sa.altstack_lo,
+        sa.altstack_hi - sa.altstack_lo,
+    );
+    let h = start_vcpu(
+        &plat,
+        b,
+        space,
+        H_CODE + H_OFF_JUMP_SP,
+        [H_FRAME, lay.vcpu_code_start, 0],
+    );
+    let exit = join_within(h, 15, "steered vCPU");
+    assert!(
+        matches!(exit, Err(PlatformError::Backend(e)) if e == Errno::ESRCH.raw()),
+        "{exit:?}"
+    );
+    let _ = plat.destroy_address_space(space);
+}
