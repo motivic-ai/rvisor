@@ -17,13 +17,17 @@
 //!   authenticated and encrypted inter-region UDP frames with anti-replay windows.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rustix::net::{
+    AddressFamily, MMsgHdr, RecvFlags, SendAncillaryBuffer, SendFlags, SocketAddrAny, SocketType,
+    ipproto, sendmmsg,
+};
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 use socket2::SockRef;
 
@@ -91,6 +95,11 @@ pub struct RemoteRegionPeer {
 /// autotuned TCP bursts (`TcpConfig::default()` scales up to `4 MiB`), causing silent
 /// kernel UDP datagram drops (`Udp: RcvbufErrors`) and TCP retransmission storms.
 pub const DEFAULT_UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default [`EdgeRouterConfig::tunnel_rx_batch`]; see `BENCHMARKS.md` section 9.
+pub const DEFAULT_TUNNEL_RX_BATCH: usize = 32;
+
+const RX_SLOT: usize = 65_536;
 
 /// Best-effort configuration of `SO_RCVBUF` and `SO_SNDBUF` on a standard [`UdpSocket`].
 ///
@@ -163,6 +172,16 @@ pub struct EdgeRouterConfig {
     /// Requested `SO_SNDBUF` size in bytes for [`EdgeUdpNode`] UDP sockets
     /// (default [`DEFAULT_UDP_SOCKET_BUF_BYTES`], `4 MiB`; `0` preserves the OS default).
     pub udp_send_buf_bytes: usize,
+    /// Most datagrams the [`EdgeUdpNode`] tunnel reactor takes per wake-up: one blocking
+    /// receive, then non-blocking ones until the socket is empty or this many are in hand,
+    /// then all the sends back to back (default [`DEFAULT_TUNNEL_RX_BATCH`]; `1` is one
+    /// receive and one send per datagram).
+    pub tunnel_rx_batch: usize,
+    /// Send a batch's internet-bound packets with one `sendmmsg` instead of one `sendto` each.
+    pub tunnel_tx_mmsg: bool,
+    /// Tunnel reactor threads, each on its own `SO_REUSEPORT` socket bound to the one tunnel
+    /// port, so the kernel spreads workers (one flow each) across them (default `1`).
+    pub tunnel_rx_threads: usize,
 }
 
 impl Default for EdgeRouterConfig {
@@ -182,6 +201,9 @@ impl Default for EdgeRouterConfig {
             intra_region_key: None,
             udp_recv_buf_bytes: DEFAULT_UDP_SOCKET_BUF_BYTES,
             udp_send_buf_bytes: DEFAULT_UDP_SOCKET_BUF_BYTES,
+            tunnel_rx_batch: DEFAULT_TUNNEL_RX_BATCH,
+            tunnel_tx_mmsg: false,
+            tunnel_rx_threads: 1,
         }
     }
 }
@@ -441,6 +463,11 @@ impl EdgeRouter {
             self.config.udp_recv_buf_bytes,
             self.config.udp_send_buf_bytes,
         )
+    }
+
+    /// Return the configured [`EdgeRouterConfig::tunnel_rx_batch`], at least `1`.
+    pub fn tunnel_rx_batch(&self) -> usize {
+        self.config.tunnel_rx_batch.max(1)
     }
 
     /// Return the number of currently held packets waiting for cold lookups.
@@ -1469,9 +1496,12 @@ impl EdgeUdpNode {
         internet_egress_peer: Option<SocketAddr>,
     ) -> io::Result<Self> {
         let (req_recv_buf, req_send_buf) = router.udp_socket_buffer_sizes();
+        let tunnel_batch = router.tunnel_rx_batch();
+        let tunnel_mmsg = router.config.tunnel_tx_mmsg;
+        let tunnel_threads = router.config.tunnel_rx_threads.max(1);
 
         let internet_sock = UdpSocket::bind(internet_bind)?;
-        let tunnel_sock = UdpSocket::bind(tunnel_bind)?;
+        let tunnel_sock = bind_udp(tunnel_bind, tunnel_threads > 1)?;
         let inter_region_sock = UdpSocket::bind(inter_region_bind)?;
 
         let inet_buf = configure_udp_socket_buffers(&internet_sock, req_recv_buf, req_send_buf);
@@ -1492,6 +1522,13 @@ impl EdgeUdpNode {
         let internet_sock = Arc::new(internet_sock);
         let tunnel_sock = Arc::new(tunnel_sock);
         let inter_region_sock = Arc::new(inter_region_sock);
+        let mut tunnel_rx_socks = vec![Arc::clone(&tunnel_sock)];
+        for _ in 1..tunnel_threads {
+            let s = bind_udp(tunnel_addr, true)?;
+            configure_udp_socket_buffers(&s, req_recv_buf, req_send_buf);
+            s.set_read_timeout(read_timeout)?;
+            tunnel_rx_socks.push(Arc::new(s));
+        }
 
         let router = Arc::new(Mutex::new(router));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1508,7 +1545,7 @@ impl EdgeUdpNode {
             effective_socket_bufs: [inet_buf, tun_buf, ir_buf],
             stop,
             hold_signal,
-            handles: Vec::with_capacity(4),
+            handles: Vec::with_capacity(3 + tunnel_threads),
         };
 
         // 1. Inbound internet socket reactor (blocking recv_from).
@@ -1559,59 +1596,71 @@ impl EdgeUdpNode {
             node.handles.push(h);
         }
 
-        // 2. Worker switch tunnel socket reactor (Moved, UnknownSandbox, outbound Data).
-        {
+        // 2. Worker switch tunnel socket reactors (Moved, UnknownSandbox, outbound Data).
+        for tun_rx in tunnel_rx_socks {
             let router_bg = Arc::clone(&node.router);
             let stop_bg = Arc::clone(&node.stop);
             let inet_tx = Arc::clone(&node.internet_sock);
-            let tun_rx = Arc::clone(&node.tunnel_sock);
             let ir_tx = Arc::clone(&node.inter_region_sock);
 
             let h = thread::Builder::new()
                 .name("rvisor-edge-tunnel".into())
                 .spawn(move || {
-                    let mut rx_buf = [0u8; 65_536];
+                    let mut rx = vec![[0u8; RX_SLOT]; tunnel_batch];
+                    let mut lens = Vec::with_capacity(tunnel_batch);
+                    let mut actions = Vec::with_capacity(tunnel_batch);
+                    let mut emits: Vec<Vec<u8>> = Vec::with_capacity(tunnel_batch);
                     while !stop_bg.load(Ordering::Acquire) {
-                        let n = match tun_rx.recv_from(&mut rx_buf) {
-                            Ok((n, _src)) => n,
+                        match recv_batch(&tun_rx, &mut rx, &mut lens) {
+                            Ok(()) => {}
                             Err(e) if is_retryable_recv_err(&e) => continue,
                             Err(_) => break,
-                        };
+                        }
                         if stop_bg.load(Ordering::Acquire) {
                             break;
                         }
-                        if n == 0 {
-                            continue;
-                        }
                         let now = Instant::now();
-                        let action = {
-                            let mut guard = router_bg.lock().unwrap();
-                            guard.handle_worker_frame(&rx_buf[..n], now)
-                        };
-                        match action {
-                            WorkerControlAction::MovedApplied {
-                                released_actions, ..
-                            } => {
-                                for act in released_actions {
-                                    dispatch_route_action(&act, &tun_rx, &ir_tx);
-                                }
+                        for (slot, &n) in rx.iter().zip(&lens) {
+                            if n > 0 {
+                                let action = router_bg
+                                    .lock()
+                                    .unwrap()
+                                    .handle_worker_frame(&slot[..n], now);
+                                actions.push(action);
                             }
-                            WorkerControlAction::EmitToInternet { payload } => {
-                                if let Some(peer) = internet_egress_peer {
-                                    let _ = inet_tx.send_to(&payload, peer);
-                                }
-                            }
-                            WorkerControlAction::HairpinToOriginRegion {
-                                peer_edge_addr,
-                                frame,
-                                ..
-                            } => {
-                                let _ = ir_tx.send_to(&frame, peer_edge_addr);
-                            }
-                            WorkerControlAction::UnknownSandboxEvicted { .. }
-                            | WorkerControlAction::IgnoredStaleEpoch
-                            | WorkerControlAction::Dropped(_) => {}
                         }
+                        for action in actions.drain(..) {
+                            match action {
+                                WorkerControlAction::MovedApplied {
+                                    released_actions, ..
+                                } => {
+                                    for act in released_actions {
+                                        dispatch_route_action(&act, &tun_rx, &ir_tx);
+                                    }
+                                }
+                                WorkerControlAction::EmitToInternet { payload } => {
+                                    if tunnel_mmsg {
+                                        emits.push(payload);
+                                    } else if let Some(peer) = internet_egress_peer {
+                                        let _ = inet_tx.send_to(&payload, peer);
+                                    }
+                                }
+                                WorkerControlAction::HairpinToOriginRegion {
+                                    peer_edge_addr,
+                                    frame,
+                                    ..
+                                } => {
+                                    let _ = ir_tx.send_to(&frame, peer_edge_addr);
+                                }
+                                WorkerControlAction::UnknownSandboxEvicted { .. }
+                                | WorkerControlAction::IgnoredStaleEpoch
+                                | WorkerControlAction::Dropped(_) => {}
+                            }
+                        }
+                        if let Some(peer) = internet_egress_peer {
+                            send_all(&inet_tx, peer, &emits);
+                        }
+                        emits.clear();
                     }
                 })?;
             node.handles.push(h);
@@ -1853,6 +1902,63 @@ fn is_retryable_recv_err(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
     )
+}
+
+/// Block for one datagram into `rx[0]`, then take more without blocking, one per slot,
+/// until the socket is empty or every slot is used; `lens` gets their sizes.
+fn recv_batch(sock: &UdpSocket, rx: &mut [[u8; RX_SLOT]], lens: &mut Vec<usize>) -> io::Result<()> {
+    lens.clear();
+    let mut slots = rx.iter_mut();
+    if let Some(first) = slots.next() {
+        lens.push(sock.recv(first)?);
+    }
+    for slot in slots {
+        match rustix::net::recv(sock, slot, RecvFlags::DONTWAIT) {
+            Ok((n, _)) => lens.push(n),
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// Bind a UDP socket, with `SO_REUSEPORT` set first when `reuse_port`.
+fn bind_udp(addr: SocketAddr, reuse_port: bool) -> io::Result<UdpSocket> {
+    if !reuse_port {
+        return UdpSocket::bind(addr);
+    }
+    let family = if addr.is_ipv4() {
+        AddressFamily::INET
+    } else {
+        AddressFamily::INET6
+    };
+    let fd = rustix::net::socket(family, SocketType::DGRAM, Some(ipproto::UDP))?;
+    rustix::net::sockopt::set_socket_reuseport(&fd, true)?;
+    rustix::net::bind(&fd, &addr)?;
+    Ok(UdpSocket::from(fd))
+}
+
+fn send_all(sock: &UdpSocket, peer: SocketAddr, payloads: &[Vec<u8>]) {
+    if payloads.is_empty() {
+        return;
+    }
+    let addr = SocketAddrAny::from(peer);
+    let iovs: Vec<[IoSlice<'_>; 1]> = payloads.iter().map(|p| [IoSlice::new(p)]).collect();
+    let mut controls: Vec<SendAncillaryBuffer<'_, '_, '_>> = payloads
+        .iter()
+        .map(|_| SendAncillaryBuffer::default())
+        .collect();
+    let mut msgs: Vec<MMsgHdr<'_>> = iovs
+        .iter()
+        .zip(controls.iter_mut())
+        .map(|(iov, control)| MMsgHdr::new_with_addr(&addr, iov, control))
+        .collect();
+    let mut off = 0;
+    while off < msgs.len() {
+        match sendmmsg(sock, &mut msgs[off..], SendFlags::empty()) {
+            Ok(n) if n > 0 => off += n,
+            _ => off += 1,
+        }
+    }
 }
 
 fn notify_holds(hold_signal: &(Mutex<bool>, Condvar)) {
