@@ -23,8 +23,8 @@ use crate::abi::structs::{
 use crate::abi::{ClassId, DriverAbi, HandlerKind, IoctlKind, RmAllocSpec};
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
 use crate::passthrough::{
-    BrokerTransport, CapabilityMask, FdPatch, GuestFdTable, GuestMemory, PassthroughError,
-    PassthroughFd, StagedBlock, StagedIoctl, staged_nested_offset,
+    BrokerTransport, FdPatch, GuestFdTable, GuestMemory, PassthroughError, PassthroughFd,
+    StagedBlock, StagedIoctl, staged_nested_offset,
 };
 
 use super::staged::{FdClass, Result, abi_err, exact_frontend_len, invalid, read_guest, read_u64};
@@ -32,13 +32,6 @@ use super::{MAX_GPU_ALLOC_BYTES, NvidiaProxy, capability_mask_to_driver_caps, ma
 
 fn read_u32(buf: &[u8], off: usize) -> u32 {
     read_u64(buf, off) as u32
-}
-
-fn deny(class: u32) -> PassthroughError {
-    PassthroughError::IoctlDenied {
-        request: u64::from(class),
-        required: CapabilityMask::NONE,
-    }
 }
 
 /// The fields `NVOS21_PARAMETERS` and `NVOS64_PARAMETERS` share, with their offsets.
@@ -217,9 +210,21 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         };
         // The driver sizes the parameters by class and ignores `paramsSize`
         // (`rmapiParamsCopyInit`; gVisor `rmAllocSimpleParams`), so it is not checked.
-        let spec = abi
-            .check_rm_alloc(ClassId::new(class), caps, 0)
-            .map_err(|e| map_abi_error(u64::from(class), e))?;
+        let spec = match abi.check_rm_alloc(ClassId::new(class), caps, 0) {
+            Ok(spec) => spec,
+            Err(e) => {
+                return match map_abi_error(u64::from(class), e) {
+                    PassthroughError::IoctlDenied { .. } => {
+                        self.deny_alloc(addr, mem, &primary, &h, class)
+                    }
+                    e => Err(e),
+                };
+            }
+        };
+        let is_root = spec.kind == IoctlKind::Custom(HandlerKind::RmAllocRootClient);
+        if !is_root && self.require_client(h.root).is_err() {
+            return self.alloc_status(addr, mem, &primary, &h, c::NV_ERR_INVALID_CLIENT);
+        }
         match spec.kind {
             IoctlKind::Custom(HandlerKind::RmAllocEventOsEvent) => self.rm_alloc_event_os_event(
                 fd,
@@ -232,7 +237,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 spec,
                 event_params,
             ),
-            _ if event_params.is_some() => Err(deny(class)),
+            _ if event_params.is_some() => self.deny_alloc(addr, mem, &primary, &h, class),
             IoctlKind::Simple { .. }
             | IoctlKind::Custom(
                 HandlerKind::RmAllocRootClient
@@ -244,8 +249,37 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 | HandlerKind::RmAllocChannelGpfifo
                 | HandlerKind::RmAllocContextShare,
             ) => self.rm_alloc_plain(fd, request, addr, mem, primary, &h, spec),
-            IoctlKind::Custom(_) => Err(deny(class)),
+            IoctlKind::Custom(_) => self.deny_alloc(addr, mem, &primary, &h, class),
         }
+    }
+
+    /// A refused class answers `NV_ERR_INVALID_CLASS` with return 0, as the driver does
+    /// for a class it does not know (gVisor `rmAlloc`, `serverAllocResourceUnderLock`).
+    fn deny_alloc<M: GuestMemory>(
+        &self,
+        addr: u64,
+        mem: &M,
+        primary: &[u8],
+        h: &AllocHeader,
+        class: u32,
+    ) -> Result<i32> {
+        self.record_denied(super::DeniedCall::Alloc(class));
+        self.alloc_status(addr, mem, primary, h, c::NV_ERR_INVALID_CLASS)
+    }
+
+    /// Answers an allocation with `status` and return 0, without calling the driver.
+    fn alloc_status<M: GuestMemory>(
+        &self,
+        addr: u64,
+        mem: &M,
+        primary: &[u8],
+        h: &AllocHeader,
+        status: u32,
+    ) -> Result<i32> {
+        let mut out = primary.to_vec();
+        out[h.status_off..h.status_off + 4].copy_from_slice(&status.to_le_bytes());
+        mem.write_bytes(addr, &out)?;
+        Ok(0)
     }
 
     /// Classes whose parameters hold no pointer or descriptor. gVisor `rmAllocSimple`,
@@ -280,8 +314,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             None
         };
 
-        let is_root = spec.kind == IoctlKind::Custom(HandlerKind::RmAllocRootClient);
-        if !is_root {
+        if spec.kind != IoctlKind::Custom(HandlerKind::RmAllocRootClient) {
             self.precheck_parent(h.root, h.parent)?;
         }
         let mut device_id = None;

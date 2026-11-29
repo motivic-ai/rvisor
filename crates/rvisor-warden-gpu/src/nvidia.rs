@@ -41,6 +41,7 @@ use crate::passthrough::{
 };
 use crate::pinned::PinId;
 
+mod controls;
 mod rm_alloc;
 mod staged;
 
@@ -637,6 +638,19 @@ impl UvmManagedAllocParams {
 // Snapshot Gate
 // ---------------------------------------------------------------------------
 
+/// A call the ABI-wired proxy refused, by the number that selects its handler.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum DeniedCall {
+    /// Frontend escape number (`_IOC_NR`).
+    Frontend(u32),
+    /// `NVOS54_PARAMETERS.cmd`, answered `NV_ERR_NOT_SUPPORTED` as gVisor does.
+    Control(u32),
+    /// Allocation class, answered `NV_ERR_INVALID_CLASS` as gVisor does.
+    Alloc(u32),
+    /// `/dev/nvidia-uvm` command.
+    Uvm(u32),
+}
+
 /// Identifies whether an ioctl originates from untrusted guest threads or the
 /// trusted checkpoint/restore helper.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1133,6 +1147,7 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     uvm_sharing_added: Mutex<BTreeSet<GuestFd>>,
     /// Host device instance per virtual GPU index, as the driver last reported it.
     device_instances: Mutex<BTreeMap<u32, u32>>,
+    denied: Mutex<BTreeMap<DeniedCall, u64>>,
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -1227,7 +1242,19 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             uvm_initialized_with_sharing: AtomicBool::new(false),
             uvm_sharing_added: Mutex::new(BTreeSet::new()),
             device_instances: Mutex::new(BTreeMap::new()),
+            denied: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Every call refused so far, with how often.
+    pub fn denied_calls(&self) -> Vec<(DeniedCall, u64)> {
+        let denied = self.denied.lock().unwrap_or_else(|e| e.into_inner());
+        denied.iter().map(|(&k, &n)| (k, n)).collect()
+    }
+
+    fn record_denied(&self, call: DeniedCall) {
+        let mut denied = self.denied.lock().unwrap_or_else(|e| e.into_inner());
+        *denied.entry(call).or_default() += 1;
     }
 
     /// Return the resolved generated [`DriverAbi`] if this proxy was configured
@@ -1574,6 +1601,47 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         guest_mem: &M,
         fds: &dyn GuestFdTable,
     ) -> Result<i32, PassthroughError> {
+        let res = self.ioctl_inner(
+            caller,
+            guest_fd,
+            request,
+            guest_param_addr,
+            param_len,
+            guest_mem,
+            fds,
+        );
+        if self.driver_abi.is_some()
+            && let Err(PassthroughError::IoctlDenied { .. }) = res
+        {
+            match self
+                .passthrough
+                .lookup_fd(guest_fd)
+                .map(|fd| fd.device_kind)
+            {
+                Some(VirtualDeviceKind::NvidiaUvm) => {
+                    self.record_denied(DeniedCall::Uvm(request as u32));
+                }
+                Some(VirtualDeviceKind::NvidiaCtl | VirtualDeviceKind::NvidiaGpu { .. }) => {
+                    let nr = extract_frontend_nr(request).unwrap_or(u32::MAX);
+                    self.record_denied(DeniedCall::Frontend(nr));
+                }
+                _ => {}
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ioctl_inner<M: GuestMemory>(
+        &self,
+        caller: IoctlCaller,
+        guest_fd: GuestFd,
+        request: u64,
+        guest_param_addr: u64,
+        param_len: usize,
+        guest_mem: &M,
+        fds: &dyn GuestFdTable,
+    ) -> Result<i32, PassthroughError> {
         let entry = self.passthrough.lookup_fd(guest_fd);
         let device_kind = entry.as_ref().map(|fd| fd.device_kind);
         let is_uvm_fd = matches!(device_kind, Some(VirtualDeviceKind::NvidiaUvm));
@@ -1595,7 +1663,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         {
             let (inner, addr, len) =
                 self.unwrap_xfer(request, guest_param_addr, param_len, guest_mem)?;
-            return self.ioctl_with_fds(caller, guest_fd, inner, addr, len, guest_mem, fds);
+            return self.ioctl_inner(caller, guest_fd, inner, addr, len, guest_mem, fds);
         }
 
         // Scope CheckpointHelper bypass strictly to RM control commands on

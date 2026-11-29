@@ -17,6 +17,7 @@ use rvisor_warden_gpu::abi::structs::{
     NvVaspaceAllocationParametersV580, Nvos21Parameters, Nvos64Parameters,
 };
 use rvisor_warden_gpu::abi::{ClassId, NvHandle, NvP64};
+use rvisor_warden_gpu::nvidia::DeniedCall;
 use rvisor_warden_gpu::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
 use rvisor_warden_gpu::passthrough::PassthroughError;
 
@@ -224,17 +225,28 @@ fn unknown_clients_parents_and_classes_never_reach_the_driver() {
     let before = rig.dispatched();
     let abi = rig.proxy.driver_abi().unwrap();
     assert!(abi.rm_alloc(ClassId::new(0xC639)).is_none());
-    for (root, parent, class) in [
-        (0xDEAD, DEVICE, c::TURING_USERMODE_A.raw()),
-        (client, 0x4444, c::TURING_USERMODE_A.raw()),
-        (client, DEVICE, 0xC639),
-        (client, DEVICE, c::NV_MEMORY_MULTICAST_FABRIC.raw()),
+    // Refused the way gVisor refuses them: return 0 and the driver's status.
+    for (root, class, status) in [
+        (0xDEAD, c::TURING_USERMODE_A.raw(), c::NV_ERR_INVALID_CLIENT),
+        (client, 0xC639, c::NV_ERR_INVALID_CLASS),
+        (
+            client,
+            c::NV_MEMORY_MULTICAST_FABRIC.raw(),
+            c::NV_ERR_INVALID_CLASS,
+        ),
         // A graphics class without the graphics capability.
-        (client, DEVICE, c::TURING_A.raw()),
+        (client, c::TURING_A.raw(), c::NV_ERR_INVALID_CLASS),
     ] {
-        let a = rig.alloc(root, parent, 0x7001, class, None);
-        assert!(a.ret.is_err(), "class 0x{class:x}: {:?}", a.ret);
+        let a = rig.alloc(root, DEVICE, 0x7001, class, None);
+        assert_eq!((a.ret, a.out.status), (Ok(0), status), "class 0x{class:x}");
     }
+    let a = rig.alloc(client, 0x4444, 0x7001, c::TURING_USERMODE_A.raw(), None);
+    assert!(a.ret.is_err(), "{:?}", a.ret);
+    assert!(
+        rig.proxy
+            .denied_calls()
+            .contains(&(DeniedCall::Alloc(0xC639), 1))
+    );
     // `_IOC_SIZE` and the block length must be one of the two real sizes.
     for (req, len) in [
         (nv_iowr(c::NV_ESC_RM_ALLOC, 48), 32),
