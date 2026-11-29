@@ -15,11 +15,10 @@ use crate::abi::structs::{
     Nv0000CtrlOsUnixExportObjectToFdParams, Nv0000CtrlOsUnixGetExportObjectInfoParams,
     Nv0000CtrlOsUnixImportObjectFromFdParams, Nv0005AllocParameters, NvIoctlAllocOsEvent,
     NvIoctlCardInfo, NvIoctlFreeOsEvent, NvIoctlNvos02ParametersWithFd,
-    NvIoctlNvos33ParametersWithFd,
-    NvIoctlRegisterFd, NvIoctlXfer, Nvos21Parameters, Nvos32Parameters, Nvos54Parameters,
-    Nvos55Parameters, Nvos64Parameters, UvmGpuMappingAttributes, UvmMapExternalAllocationParams,
-    UvmMmInitializeParams, UvmRegisterChannelParams, UvmRegisterGpuParams,
-    UvmRegisterGpuVaspaceParams,
+    NvIoctlNvos33ParametersWithFd, NvIoctlRegisterFd, NvIoctlXfer, Nvos21Parameters,
+    Nvos32Parameters, Nvos54Parameters, Nvos55Parameters, Nvos64Parameters,
+    UvmGpuMappingAttributes, UvmMapExternalAllocationParams, UvmMmInitializeParams,
+    UvmRegisterChannelParams, UvmRegisterGpuParams, UvmRegisterGpuVaspaceParams,
 };
 use crate::abi::{AbiError, ClassId, DriverAbi, HandlerKind, IoctlKind, NvUuid};
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
@@ -31,9 +30,8 @@ use crate::passthrough::{
 use super::{
     GpuUuid, NV_MAX_DEVICES, NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS,
     NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, NV0000_CTRL_CMD_GPU_GET_PROBED_IDS,
-    NV2080_CTRL_CMD_GPU_GET_PARTITIONS, NvidiaProxy,
-    capability_mask_to_driver_caps, extract_frontend_nr,
-    is_untranslated_topology_or_isolation_rm_control, map_abi_error,
+    NV2080_CTRL_CMD_GPU_GET_PARTITIONS, NvidiaProxy, capability_mask_to_driver_caps,
+    extract_frontend_nr, is_untranslated_topology_or_isolation_rm_control, map_abi_error,
 };
 
 type Result<T> = std::result::Result<T, PassthroughError>;
@@ -453,7 +451,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         }
         let host: Vec<NvIoctlCardInfo> = staged
             .primary
-            .chunks_exact(NvIoctlCardInfo::SIZE)
+            .as_chunks::<{ NvIoctlCardInfo::SIZE }>()
+            .0
+            .iter()
             .filter_map(|entry| NvIoctlCardInfo::from_bytes(entry).ok())
             .filter(|card| card.valid != 0)
             .collect();

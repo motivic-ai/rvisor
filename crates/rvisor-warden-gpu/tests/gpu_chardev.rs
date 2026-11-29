@@ -450,10 +450,9 @@ mod embedded_fds {
             };
             if request == nv_iowr(c::NV_ESC_CARD_INFO, CARD_TABLE) {
                 block.fill(0);
-                for (index, entry) in block.chunks_exact_mut(NvIoctlCardInfo::SIZE).enumerate() {
-                    if index < HOST_MINORS.len() {
-                        host_card(index).write_bytes(entry).unwrap();
-                    }
+                for index in 0..HOST_MINORS.len() {
+                    let entry = &mut block[index * NvIoctlCardInfo::SIZE..];
+                    host_card(index).write_bytes(entry).unwrap();
                 }
             } else if request == nv_iowr(c::NV_ESC_ALLOC_OS_EVENT, NvIoctlAllocOsEvent::SIZE) {
                 status(block, offset_of!(NvIoctlAllocOsEvent, status));
@@ -684,7 +683,10 @@ mod embedded_fds {
                 let word = u32::from_le_bytes(w.try_into().unwrap());
                 (BROKER_FD_BASE..BROKER_FD_BASE + 5).contains(&word) || HOST_GPU_IDS.contains(&word)
             });
-            assert!(!host_word, "{name} carries a broker descriptor or host GPU id");
+            assert!(
+                !host_word,
+                "{name} carries a broker descriptor or host GPU id"
+            );
             assert!(!out.windows(16).any(|w| w == HOST_UUID), "{name}");
         }
         let card = NvIoctlCardInfo {

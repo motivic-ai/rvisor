@@ -34,8 +34,7 @@ use crate::fs_context::FsContextTable;
 use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{
-    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo,
-    ReadinessListener,
+    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, ReadinessListener,
 };
 use crate::pipe::{PIPE_END_READ, PIPE_END_WRITE, PipeStore};
 use crate::procfs::{ProcFs, ProcFsConfig, VfsMountsProvider};
