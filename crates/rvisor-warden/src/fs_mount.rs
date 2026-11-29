@@ -29,6 +29,7 @@ use rvisor_warden_snapshot::SnapshotError;
 
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
+use crate::services::NicSource;
 
 /// Where a sandbox's `/` comes from.
 #[derive(Clone, Default)]
@@ -64,8 +65,8 @@ pub struct SandboxFsConfig {
     pub root: RootSource,
     /// Identity served under `/run/rvisor/meta/*`; `eth0` derives from its job id.
     pub guest: GuestFsConfig,
-    /// Unix socket to receive the switch's shared-memory NIC from (`eth0`).
-    pub nic_socket: Option<PathBuf>,
+    /// Where to receive the switch's shared-memory NIC from (`eth0`).
+    pub nic: Option<NicSource>,
     /// Guest-visible arm64 `AT_HWCAP` bits rendered into `/proc/cpuinfo`.
     pub arm64_hwcap: u64,
     /// Guest-visible arm64 `AT_HWCAP2` bits rendered into `/proc/cpuinfo`.
@@ -78,7 +79,7 @@ impl Default for SandboxFsConfig {
             stderr_passthrough: false,
             root: RootSource::Empty,
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
-            nic_socket: None,
+            nic: None,
             arm64_hwcap: 0,
             arm64_hwcap2: 0,
         }

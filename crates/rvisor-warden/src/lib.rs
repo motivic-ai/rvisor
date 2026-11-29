@@ -15,6 +15,7 @@ pub mod pager_session;
 pub mod rootfs;
 pub mod runtime;
 mod services;
+pub use services::NicSource;
 pub mod snapshot;
 mod tasks;
 

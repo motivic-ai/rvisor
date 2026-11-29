@@ -32,6 +32,9 @@ pub struct ControlSocketArgs {
     pub pager_socket: Option<PathBuf>,
     /// `--platform`; [`PlatformBackend::Auto`] when absent (falls back to `RVISOR_PLATFORM`).
     pub platform: PlatformBackend,
+    /// `--nic-socket`: Unix socket the warden listens on; the worker connects and sends
+    /// the switch's shared-memory NIC (`eth0`) before its start message.
+    pub nic_socket: Option<PathBuf>,
 }
 
 /// Arguments for direct standalone ELF execution (`--run`).
@@ -302,9 +305,6 @@ where
         }));
     }
 
-    if nic_socket.is_some() {
-        return Err("`--nic-socket` is only valid with `--run <elf-path>`".into());
-    }
     if job_id.is_some() {
         return Err(
             "`--job-id` is only valid with `--run <elf-path>` or `--image` with `--pager-socket`"
@@ -354,6 +354,7 @@ where
         exit_journal: exit_journal.expect("checked"),
         pager_socket,
         platform,
+        nic_socket,
     }))
 }
 
@@ -418,11 +419,13 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\n  \
+     rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
      rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
      rvisor-warden [--platform <p>] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
-     <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n"
+     <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
+     --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
+     with --run the warden connects to it\n"
 }
 
 /// Version banner printed for `--version`.
@@ -459,8 +462,19 @@ mod tests {
                 exit_journal: PathBuf::from("/tmp/exit.journal"),
                 pager_socket: None,
                 platform: PlatformBackend::Auto,
+                nic_socket: None,
             })
         );
+        let WardenCommand::ControlSocket(with_nic) = parse_args([
+            "--control-socket=/tmp/w.sock",
+            "--blob-dir=/tmp/blobs",
+            "--exit-journal=/tmp/exit.journal",
+            "--nic-socket=/tmp/w.nic",
+        ])
+        .unwrap() else {
+            panic!("expected control-socket mode");
+        };
+        assert_eq!(with_nic.nic_socket, Some(PathBuf::from("/tmp/w.nic")));
     }
 
     #[test]

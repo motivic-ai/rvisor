@@ -2,8 +2,8 @@
 //! `NetSubsystem` with `lo`, `/proc/net`, and an optional `eth0` backed by a
 //! `rvisor-worker-switch` shared-memory NIC received over a Unix socket.
 
-use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -26,6 +26,49 @@ use crate::fs_mount::SandboxFs;
 const TIMER_TICK: Duration = Duration::from_millis(5);
 const NIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Where `eth0`'s shared-memory NIC comes from.
+#[derive(Clone, Debug)]
+pub enum NicSource {
+    /// `--run`: connect here; the peer sends the NIC.
+    Connect(PathBuf),
+    /// `--control-socket`: the warden never connects out, so the worker connects here
+    /// and sends the NIC before its start message.
+    Accept(Arc<UnixListener>),
+}
+
+impl NicSource {
+    pub fn listen(path: &Path) -> Result<Self, WardenError> {
+        let io = |context| move |source| WardenError::Io { context, source };
+        let _ = std::fs::remove_file(path);
+        let listener = UnixListener::bind(path).map_err(io("failed to bind --nic-socket"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(io("failed to configure --nic-socket"))?;
+        Ok(Self::Accept(Arc::new(listener)))
+    }
+
+    fn stream(&self) -> Result<UnixStream, WardenError> {
+        let io = |context| move |source| WardenError::Io { context, source };
+        let sock = match self {
+            Self::Connect(path) => {
+                UnixStream::connect(path).map_err(io("failed to connect --nic-socket"))?
+            }
+            Self::Accept(listener) => {
+                let (sock, _) = listener.accept().map_err(io(
+                    "no NIC was handed over on --nic-socket before the start",
+                ))?;
+                sock.set_nonblocking(false)
+                    .map_err(io("failed to configure --nic-socket"))?;
+                sock
+            }
+        };
+        sock.set_read_timeout(Some(NIC_HANDSHAKE_TIMEOUT))
+            .and_then(|()| sock.set_write_timeout(Some(NIC_HANDSHAKE_TIMEOUT)))
+            .map_err(io("failed to set --nic-socket timeout"))?;
+        Ok(sock)
+    }
+}
+
 pub(crate) struct NetServices {
     net: Arc<NetSubsystem>,
     _proc_net: (AttrTree, AttrTree),
@@ -35,14 +78,14 @@ pub(crate) struct NetServices {
 
 impl NetServices {
     /// `eth0`'s addresses derive from `job_id` exactly as `Switch::register_sandbox`
-    /// derives them. With `nic_socket`, connect there and receive the switch's
-    /// shared-memory NIC (`SCM_RIGHTS`, sent by `SharedMemNicPort::send_to_peer`).
-    /// With no NIC, `eth0` has no routes, so off-box destinations get `ENETUNREACH`.
+    /// derives them. With `nic`, receive the switch's shared-memory NIC over it
+    /// (`SCM_RIGHTS`, sent by `SharedMemNicPort::send_to_peer`). With no NIC, `eth0` has
+    /// no routes, so off-box destinations get `ENETUNREACH`.
     pub(crate) fn attach(
         fs: &SandboxFs,
         thread: &mut RegisteredThread,
         job_id: JobId,
-        nic_socket: Option<&Path>,
+        nic: Option<&NicSource>,
     ) -> Result<Self, WardenError> {
         let net = NetSubsystem::new_default(NetJobId::new(job_id.shard, job_id.sequence));
         net.register_with_vfs(fs.vfs());
@@ -54,13 +97,13 @@ impl NetServices {
             .mount_proc_net(fs.vfs(), thread, fs.fs_ctx())
             .map_err(fs_err)?;
 
-        let pump = match nic_socket {
+        let pump = match nic {
             None => {
                 net.stack().remove_eth0_routes();
                 None
             }
-            Some(path) => {
-                let handle = thread.while_offline(|| receive_nic(path))?;
+            Some(nic) => {
+                let handle = thread.while_offline(|| receive_nic(nic))?;
                 let driver = Arc::new(NetNicDriver {
                     net: Arc::clone(&net),
                     closed: AtomicBool::new(false),
@@ -95,14 +138,9 @@ impl NetServices {
     }
 }
 
-/// Connect to `path` and receive the switch's shared-memory NIC over it.
-fn receive_nic(path: &Path) -> Result<WardenShmNicHandle, WardenError> {
-    let io = |context| move |source| WardenError::Io { context, source };
-    let sock = UnixStream::connect(path).map_err(io("failed to connect --nic-socket"))?;
-    sock.set_read_timeout(Some(NIC_HANDSHAKE_TIMEOUT))
-        .and_then(|()| sock.set_write_timeout(Some(NIC_HANDSHAKE_TIMEOUT)))
-        .map_err(io("failed to set --nic-socket timeout"))?;
-    WardenShmNicHandle::attach_from_peer_default(&sock).map_err(shm)
+/// Receive the switch's shared-memory NIC from `nic`.
+fn receive_nic(nic: &NicSource) -> Result<WardenShmNicHandle, WardenError> {
+    WardenShmNicHandle::attach_from_peer_default(&nic.stream()?).map_err(shm)
 }
 
 fn shm(e: ShmNicError) -> WardenError {
