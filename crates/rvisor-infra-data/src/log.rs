@@ -798,6 +798,29 @@ impl GroupCommitHandle {
         Ok(())
     }
 
+    /// Permanently fail every pending and future sync, then release a paused committer.
+    fn poison(&self, msg: String) {
+        {
+            let mut q = self
+                .shared
+                .enqueue_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.poisoned_error = Some(msg.clone());
+        }
+        {
+            let mut s = self
+                .shared
+                .sync_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            s.poisoned_error = Some(msg);
+            self.shared.poisoned_atomic.store(true, Ordering::Release);
+        }
+        self.shared.synced_cv.notify_all();
+        self.resume(None);
+    }
+
     /// Resume the committer thread, optionally installing a freshly compacted file handle.
     fn resume(&self, new_file: Option<File>) {
         {
@@ -1571,6 +1594,7 @@ impl DataLog for LocalWalDataLog {
         }
 
         type CompactSwapResult = (Option<File>, BTreeMap<u64, u64>, u64);
+        let mut renamed = false;
         let swap_res = (|| -> Result<CompactSwapResult, DataError> {
             let (Some(dir), Some(wal_path)) = (&self.state_dir, &self.wal_path) else {
                 return Ok((None, BTreeMap::new(), 0));
@@ -1627,6 +1651,7 @@ impl DataLog for LocalWalDataLog {
                     tmp.sync_all()?;
                 }
                 fs::rename(&tmp_path, wal_path)?;
+                renamed = true;
                 sync_parent_dir(dir)?;
                 Ok(())
             })();
@@ -1659,6 +1684,15 @@ impl DataLog for LocalWalDataLog {
                     gc.resume(new_file);
                 }
                 Ok(())
+            }
+            Err(err) if renamed => {
+                // The old file is unlinked and the offsets no longer match the new one.
+                let msg = format!("WAL compaction failed after rename: {err}");
+                guard.buffered_poisoned = Some(msg.clone());
+                if let Some(ref gc) = self.group_commit {
+                    gc.poison(msg);
+                }
+                Err(err)
             }
             Err(err) => {
                 if let Some(ref gc) = self.group_commit {

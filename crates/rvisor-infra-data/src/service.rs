@@ -1694,10 +1694,13 @@ impl DataService {
                         slot_idx: item.slot_idx,
                         delta,
                     });
+                    // Regional counters keep separate positive and negative totals, so only
+                    // same-sign deltas may share one WAL record.
                     match pending_counter_delta {
                         None => pending_counter_delta = Some(delta),
                         Some(acc) => {
-                            if let Some(sum) = acc.checked_add(delta) {
+                            let same_sign = (acc < 0) == (delta < 0);
+                            if let Some(sum) = acc.checked_add(delta).filter(|_| same_sign) {
                                 pending_counter_delta = Some(sum);
                             } else {
                                 flush_counter_delta(&mut pending_counter_delta, &mut wal_payloads);
@@ -1975,53 +1978,43 @@ impl DataService {
         }
         let sync_res = self.log.wait_synced(*max_sync_tok);
         *max_sync_tok = 0;
-        match sync_res {
-            Ok(()) => {
-                let synced_opt = self.log.synced_token();
-                let mut need_wait = Vec::new();
-                for drain in pending_drains.drain(..) {
-                    if drain.applied.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    let done = if let Some(synced_tok) = synced_opt {
-                        drain
-                            .entry
-                            .pending_applies
-                            .drain_synced(drain.wal_idx, synced_tok.max(drain.sync_tok))
-                    } else {
-                        drain
-                            .entry
-                            .pending_applies
-                            .mark_and_drain_nonblocking(drain.wal_idx, true)
-                    };
-                    if !done && !drain.applied.load(Ordering::Acquire) {
-                        need_wait.push((drain.entry, drain.wal_idx));
-                    }
-                }
-                for (entry, wal_idx) in need_wait {
-                    entry.pending_applies.wait_drained(wal_idx);
-                }
+        // After a failed sync, runs whose own token was already durable still succeed.
+        let synced_opt = self.log.synced_token();
+        let mut failed_slots = Vec::new();
+        let mut need_wait = Vec::new();
+        for drain in pending_drains.drain(..) {
+            if drain.applied.load(Ordering::Acquire) {
+                continue;
             }
-            Err(wal_err) => {
-                let mut failed_slots = Vec::new();
-                let mut need_wait = Vec::new();
-                for drain in pending_drains.drain(..) {
-                    failed_slots.extend(drain.slots);
-                    if !drain
-                        .entry
-                        .pending_applies
-                        .mark_and_drain_nonblocking(drain.wal_idx, false)
-                    {
-                        need_wait.push((drain.entry, drain.wal_idx));
-                    }
-                }
-                for (entry, wal_idx) in need_wait {
-                    entry.pending_applies.wait_drained(wal_idx);
-                }
-                let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
-                for slot_idx in failed_slots {
-                    outs[slot_idx] = Some(Err(wal_err.clone()));
-                }
+            let durable = sync_res.is_ok() || synced_opt.is_some_and(|t| t >= drain.sync_tok);
+            let done = if !durable {
+                failed_slots.extend(drain.slots);
+                drain
+                    .entry
+                    .pending_applies
+                    .mark_and_drain_nonblocking(drain.wal_idx, false)
+            } else if let Some(synced_tok) = synced_opt {
+                drain
+                    .entry
+                    .pending_applies
+                    .drain_synced(drain.wal_idx, synced_tok.max(drain.sync_tok))
+            } else {
+                drain
+                    .entry
+                    .pending_applies
+                    .mark_and_drain_nonblocking(drain.wal_idx, true)
+            };
+            if !done && !drain.applied.load(Ordering::Acquire) {
+                need_wait.push((drain.entry, drain.wal_idx));
+            }
+        }
+        for (entry, wal_idx) in need_wait {
+            entry.pending_applies.wait_drained(wal_idx);
+        }
+        if let Err(wal_err) = sync_res {
+            let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
+            for slot_idx in failed_slots {
+                outs[slot_idx] = Some(Err(wal_err.clone()));
             }
         }
     }

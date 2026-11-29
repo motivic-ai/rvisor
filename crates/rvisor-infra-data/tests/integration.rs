@@ -3778,6 +3778,85 @@ fn pipelined_durable_burst_ordering_errors_and_crash_recovery() {
 }
 
 #[test]
+fn pipelined_durable_burst_mixed_sign_regional_counter_survives_restart() {
+    use rvisor_infra_data::BoundAddress;
+    use rvisor_infra_data::proto::{FLAG_DURABLE, FrameHeader, write_frame};
+    use rvisor_protocol::LeaderTerm;
+    use std::io::Read;
+    use std::net::TcpStream;
+
+    let tmp = TempDirGuard::new("durable-burst-pn");
+    let wal_dir = tmp.path().join("wal");
+    let open_svc = || {
+        let log = Arc::new(
+            LocalWalDataLog::open(&wal_dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                log,
+                Arc::new(MemoryStore::new()),
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        )
+    };
+
+    let svc = open_svc();
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .unwrap()
+        .spawn();
+    let mut c = DataClient::connect(srv.bound_addr()).unwrap();
+    let cnt_id = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "pn", "c"))
+        .unwrap()
+        .object_id;
+
+    let BoundAddress::Tcp(sa) = srv.bound_addr() else {
+        panic!("expected TCP endpoint");
+    };
+    let mut stream = TcpStream::connect(sa).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let deltas = [5i64, -5, 5, -5, 3, 4, -1];
+    let mut wire = Vec::new();
+    for (i, d) in deltas.iter().enumerate() {
+        let mut w = BinWriter::with_capacity(16);
+        w.write_u64(cnt_id);
+        w.write_i64(*d);
+        let payload = w.into_vec();
+        let hdr = FrameHeader::request(
+            Opcode::CounterAdd,
+            FLAG_DURABLE,
+            i as u64 + 1,
+            payload.len() as u32,
+        );
+        write_frame(&mut wire, &hdr, &payload).unwrap();
+    }
+    stream.write_all(&wire).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut hdr_buf = [0u8; 24];
+    for _ in &deltas {
+        reader.read_exact(&mut hdr_buf).unwrap();
+        let hdr = RawFrameHeader::decode(&hdr_buf).validate(true).unwrap();
+        assert_eq!(hdr.status, StatusCode::Ok);
+        let mut body = vec![0u8; hdr.payload_len as usize];
+        reader.read_exact(&mut body).unwrap();
+    }
+    let live = svc.encode_snapshot(0, LeaderTerm(0)).unwrap();
+    srv.shutdown();
+    drop(c);
+    drop(svc);
+
+    let recovered = open_svc().encode_snapshot(0, LeaderTerm(0)).unwrap();
+    assert_eq!(
+        live, recovered,
+        "regional counter totals differ after WAL replay"
+    );
+}
+
+#[test]
 fn pipelined_durable_burst_wal_failure_no_mutation_b3_b4() {
     use rvisor_infra_data::proto::{FLAG_DURABLE, FrameHeader, write_frame};
     use std::io::Read;
