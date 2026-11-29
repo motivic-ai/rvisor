@@ -14,6 +14,11 @@ rvisor-kernel-table = { workspace = true }
 rvisor-kernel-task = { workspace = true }
 rvisor-kernel-mm = { workspace = true }
 rvisor-kernel-fs = { workspace = true }
+ring = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "tls_split"
+harness = false
