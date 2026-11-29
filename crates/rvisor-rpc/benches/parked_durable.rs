@@ -487,45 +487,42 @@ fn run_wake() -> (f64, f64) {
 }
 
 fn main() {
-    println!("=== rvisor-rpc: parked FLAG_DURABLE bursts and cross-thread wake ===");
-    println!(
-        "pipeline={PIPELINE} calls/wave, warmup={}ms, measured={}ms per row, wakes={WAKES}, trials={TRIALS}",
-        WARMUP.as_millis(),
-        MEASURE.as_millis()
-    );
-    let modes = [Mode::Worker, Mode::Hook, Mode::Inline];
+    use rvisor_rpc::server::{EXPERIMENT_DIRECT_WRITE, EXPERIMENT_SKIP_WAKE};
+    println!("=== experiment: skip-wake during parse, direct write from the finishing thread ===");
+    let rows = [
+        ("worker", Mode::Worker, false, false),
+        ("worker+direct", Mode::Worker, false, true),
+        ("hook", Mode::Hook, false, false),
+        ("hook+skipwake", Mode::Hook, true, false),
+        ("inline", Mode::Inline, false, false),
+    ];
     for trial in 0..TRIALS {
         println!("\n--- Trial {}/{TRIALS} ---", trial + 1);
-        println!(
-            "{:<22} | {:<7} | {:>10} | {:>11} | {:>11} | {:>12}",
-            "case", "handler", "calls/s", "wave p50 us", "wave p99 us", "calls/commit"
-        );
-        for (clients, fdatasync) in [(1, false), (16, false), (1, true), (16, true)] {
+        for (clients, fdatasync) in [(1, false), (16, false), (1, true)] {
             let case = format!(
                 "burst {clients}c {}",
                 if fdatasync { "fdatasync" } else { "mem" }
             );
-            let mut p50 = [0.0; 3];
-            for k in 0..modes.len() {
-                let idx = (k + trial) % modes.len();
-                let r = run_burst(modes[idx], clients, fdatasync);
-                p50[idx] = r.p50_us;
+            for k in 0..rows.len() {
+                let (name, mode, skip, direct) = rows[(k + trial) % rows.len()];
+                EXPERIMENT_SKIP_WAKE.store(skip, Ordering::Relaxed);
+                EXPERIMENT_DIRECT_WRITE.store(direct, Ordering::Relaxed);
+                let r = run_burst(mode, clients, fdatasync);
                 println!(
-                    "{case:<22} | {:<7} | {:>10.0} | {:>11.1} | {:>11.1} | {:>12.2}",
-                    modes[idx].name(),
-                    r.calls_per_sec,
-                    r.p50_us,
-                    r.p99_us,
-                    r.calls_per_commit
+                    "{case:<22} | {name:<14} | {:>10.0} | {:>11.1} | {:>11.1} | {:>12.2}",
+                    r.calls_per_sec, r.p50_us, r.p99_us, r.calls_per_commit
                 );
             }
+        }
+        for k in 0..4 {
+            let direct = (k + trial) % 2 == 1;
+            EXPERIMENT_SKIP_WAKE.store(false, Ordering::Relaxed);
+            EXPERIMENT_DIRECT_WRITE.store(direct, Ordering::Relaxed);
+            let (p50, p99) = run_wake();
             println!(
-                "{case:<22} | wave p50: worker/hook = {:.2}, hook/inline = {:.2}",
-                p50[0] / p50[1],
-                p50[1] / p50[2]
+                "wake 1 parked call     | {:<14} | p50 = {p50:.1} us, p99 = {p99:.1} us",
+                if direct { "direct" } else { "queued" }
             );
         }
-        let (p50, p99) = run_wake();
-        println!("wake 1 parked call     | p50 = {p50:.1} us, p99 = {p99:.1} us");
     }
 }

@@ -1122,7 +1122,7 @@ fn drive_plain_read<R: Read>(
     Ok((false, true))
 }
 
-fn drive_plain_write<W: Write>(stream: &mut W, src: &mut OutBuf) -> io::Result<()> {
+pub(crate) fn drive_plain_write<W: Write>(stream: &mut W, src: &mut OutBuf) -> io::Result<()> {
     while !src.is_empty() {
         match stream.write(src.as_slice()) {
             Ok(0) => {

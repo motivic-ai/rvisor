@@ -224,6 +224,7 @@ impl UnaryResponder {
             return;
         }
         self.completed = true;
+        let mut wake = true;
         {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.streams.remove(&self.stream_id);
@@ -232,15 +233,30 @@ impl UnaryResponder {
                 .active_streams
                 .store(g.streams.len(), Ordering::Release);
             if !self.shared.closed.load(Ordering::Acquire) {
+                let idle = g.outbound.is_empty();
                 send_unary_reply_slice(
                     &mut g.outbound,
                     self.stream_id,
                     self.max_message_bytes,
                     result,
                 );
+                // The connection thread clears `in_parse` before it takes this lock to write,
+                // so a reply queued while it is set is written by that pass.
+                if self.shared.in_parse.load(Ordering::Acquire) {
+                    wake = !EXPERIMENT_SKIP_WAKE.load(Ordering::Relaxed);
+                } else if idle
+                    && EXPERIMENT_DIRECT_WRITE.load(Ordering::Relaxed)
+                    && let Some(sock) = &self.shared.direct
+                {
+                    let mut sock = sock;
+                    let _ = crate::wire::drive_plain_write(&mut sock, &mut g.outbound);
+                    wake = !g.outbound.is_empty() || g.draining;
+                }
             }
         }
-        let _ = self.shared.waker.wake();
+        if wake {
+            let _ = self.shared.waker.wake();
+        }
     }
 }
 
@@ -335,7 +351,12 @@ pub trait RpcHandler: Send + Sync + 'static {
     }
 }
 
+pub static EXPERIMENT_SKIP_WAKE: AtomicBool = AtomicBool::new(false);
+pub static EXPERIMENT_DIRECT_WRITE: AtomicBool = AtomicBool::new(false);
+
 struct ServerConnShared {
+    in_parse: AtomicBool,
+    direct: Option<std::net::TcpStream>,
     inner: Mutex<ServerConnInner>,
     cv: Condvar,
     waker: Waker,
@@ -672,6 +693,11 @@ impl RvrpServer {
                             if std_tcp.set_nonblocking(true).is_err() {
                                 continue;
                             }
+                            let direct = if cfg.tls.is_none() {
+                                std_tcp.try_clone().ok()
+                            } else {
+                                None
+                            };
                             let mio_tcp = MioTcpStream::from_std(std_tcp);
                             let transport = match &cfg.tls {
                                 Some(tls_cfg) => match ServerConnection::new(Arc::clone(tls_cfg)) {
@@ -691,6 +717,7 @@ impl RvrpServer {
                                     let _slot = slot;
                                     run_server_conn(
                                         transport, cfg_t, handler_t, conns_t, stop_t, draining_t,
+                                        direct,
                                     );
                                 })
                             {
@@ -772,6 +799,7 @@ impl RvrpServer {
                             if std_unix.set_nonblocking(true).is_err() {
                                 continue;
                             }
+                            let direct = None;
                             let mio_unix = MioUnixStream::from_std(std_unix);
                             let transport = MioTransport::PlainUnix(mio_unix);
                             let cfg_t = cfg.clone();
@@ -785,6 +813,7 @@ impl RvrpServer {
                                     let _slot = slot;
                                     run_server_conn(
                                         transport, cfg_t, handler_t, conns_t, stop_t, draining_t,
+                                        direct,
                                     );
                                 })
                             {
@@ -920,6 +949,7 @@ fn run_server_conn(
     registry: Arc<Mutex<Vec<Arc<ServerConnShared>>>>,
     server_stop: Arc<AtomicBool>,
     server_draining: Arc<AtomicBool>,
+    direct: Option<std::net::TcpStream>,
 ) {
     let Ok(mut poll) = Poll::new() else {
         return;
@@ -939,6 +969,8 @@ fn run_server_conn(
     };
 
     let shared = Arc::new(ServerConnShared {
+        in_parse: AtomicBool::new(false),
+        direct,
         inner: Mutex::new(ServerConnInner {
             outbound: OutBuf::with_capacity(65536),
             streams: HashMap::new(),
@@ -1028,6 +1060,7 @@ fn run_server_conn(
 
         hit_read_cap = false;
         if readable {
+            shared.in_parse.store(true, Ordering::Release);
             let read_cap = effective_read_cap_per_tick(
                 cfg.max_read_bytes_per_tick,
                 parse_state.max_message_bytes,
@@ -1064,6 +1097,7 @@ fn run_server_conn(
                 Err(_) => break,
             }
         }
+        shared.in_parse.store(false, Ordering::Release);
 
         {
             let write_ok = {
