@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use rvisor_infra_autoscaler::{
-    CapacityPool, ClassSignals, FleetSignals, PoolAutoscaler, PoolLoad, PoolReason, PoolScaler,
-    PoolScalerConfig, PoolSignals, PoolSpec, ScaleAction, ScalePolicy, ShapeClassSpec,
-    TargetBandScalePolicy,
+    CapacityPool, ClassSignals, FleetSignals, MAX_POOL_WINDOW, PoolAutoscaler, PoolLoad,
+    PoolReason, PoolScaler, PoolScalerConfig, PoolSignals, PoolSpec, ScaleAction, ScalePolicy,
+    ShapeClassSpec, TargetBandScalePolicy,
 };
 use rvisor_protocol::{HostArch, ShapeClassId};
 
@@ -187,6 +187,41 @@ fn function_queue_age_over_target_adds_a_replica() {
 }
 
 #[test]
+fn queue_age_does_not_stack_replicas_during_a_cold_start() {
+    let mut s = scaler(PoolScalerConfig {
+        target_concurrency: 10,
+        queue_age_target: Some(SECOND),
+        ..PoolScalerConfig::default()
+    });
+    let t0 = Instant::now();
+    let mut starting = 0;
+    for i in 0..30u32 {
+        let now = t0 + SECOND * i;
+        let signals = PoolSignals {
+            starting_replicas: starting,
+            ..sample(function(1, 10, Some(SECOND * (5 + i))), 1, now)
+        };
+        let d = s.step(&signals, now);
+        assert!(d.desired_replicas <= 2, "tick {i}: {d:?}");
+        if i > 0 {
+            assert_eq!(d.replicas_to_start(), 0, "tick {i}");
+        }
+        starting += d.replicas_to_start();
+    }
+    assert_eq!(starting, 1);
+
+    for i in 30..60u32 {
+        let now = t0 + SECOND * i;
+        let ready = if i == 30 { 2 } else { 3 };
+        let d = s.step(&sample(function(1, 10, Some(SECOND * i)), ready, now), now);
+        assert!(
+            d.desired_replicas <= 3,
+            "poison input bounded at target + 1: {d:?}"
+        );
+    }
+}
+
+#[test]
 fn scale_down_waits_its_window() {
     let mut s = scaler(PoolScalerConfig {
         scaledown_window: Duration::from_secs(60),
@@ -226,6 +261,9 @@ fn scale_down_lands_on_the_window_peak() {
     s.step(&sample(service(3, 0, 0), 6, t5), t5);
     let t11 = t0 + SECOND * 11;
     let d = s.step(&sample(service(1, 0, 0), 6, t11), t11);
+    assert_eq!(d.desired_replicas, 6, "6 was in effect until t5");
+    let t16 = t0 + SECOND * 16;
+    let d = s.step(&sample(service(1, 0, 0), 6, t16), t16);
     assert_eq!(d.desired_replicas, 3);
     assert_eq!(d.reason, PoolReason::ScaleDown);
 }
@@ -260,7 +298,36 @@ fn scale_up_waits_its_window_and_ignores_a_spike() {
 
     let t13 = t0 + SECOND * 13;
     let d = s.step(&sample(service(3, 0, 0), 1, t13), t13);
+    assert_eq!(d.desired_replicas, 1, "1 was in effect until t12");
+
+    let t22 = t0 + SECOND * 22;
+    let d = s.step(&sample(service(3, 0, 0), 1, t22), t22);
     assert_eq!(d.desired_replicas, 3);
+    assert_eq!(d.reason, PoolReason::ScaleUp);
+}
+
+#[test]
+fn scale_up_window_holds_a_fresh_scaler_and_sparse_samples() {
+    let config = PoolScalerConfig {
+        scaleup_window: Duration::from_secs(30),
+        ..PoolScalerConfig::default()
+    };
+    let t0 = Instant::now();
+    let d = scaler(config.clone()).step(&sample(service(50, 0, 0), 1, t0), t0);
+    assert_eq!(d.desired_replicas, 1);
+    assert_eq!(d.reason, PoolReason::HeldByScaleUpWindow);
+
+    let mut sparse = scaler(config);
+    sparse.step(&sample(service(1, 0, 0), 1, t0), t0);
+    let t100 = t0 + SECOND * 100;
+    let d = sparse.step(&sample(service(50, 0, 0), 1, t100), t100);
+    assert_eq!(
+        d.desired_replicas, 1,
+        "low sample still in effect at window start"
+    );
+    let t130 = t0 + SECOND * 130;
+    let d = sparse.step(&sample(service(50, 0, 0), 1, t130), t130);
+    assert_eq!(d.desired_replicas, 16);
     assert_eq!(d.reason, PoolReason::ScaleUp);
 }
 
@@ -381,6 +448,7 @@ fn pool_demand_aggregates_into_class_signals() {
     ]);
     let mut fleet = fleet_with(class);
     fleet.insert_class(class_spec(other), ClassSignals::empty(other));
+    fleet.classes.remove(&class);
 
     let decisions = pools.tick(now, &signals, &mut fleet);
     assert_eq!(
@@ -438,6 +506,14 @@ fn upsert_keeps_history_and_rejects_bad_config() {
         },
         PoolScalerConfig {
             stale_after: Duration::ZERO,
+            ..PoolScalerConfig::default()
+        },
+        PoolScalerConfig {
+            scaledown_window: Duration::MAX,
+            ..PoolScalerConfig::default()
+        },
+        PoolScalerConfig {
+            scaleup_window: MAX_POOL_WINDOW + SECOND,
             ..PoolScalerConfig::default()
         },
     ] {

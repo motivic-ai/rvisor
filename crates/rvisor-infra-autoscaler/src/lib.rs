@@ -45,8 +45,8 @@ pub use policy::{
     decode_fleet_signals, decode_scale_decision, encode_fleet_signals, encode_scale_decision,
 };
 pub use pool_scaler::{
-    PoolAutoscaler, PoolDecision, PoolLoad, PoolReason, PoolScaler, PoolScalerConfig, PoolSignals,
-    PoolSpec,
+    MAX_POOL_WINDOW, PoolAutoscaler, PoolDecision, PoolLoad, PoolReason, PoolScaler,
+    PoolScalerConfig, PoolSignals, PoolSpec,
 };
 pub use rollout::{
     EventClassification, RolloutAction, RolloutConfig, RolloutController, RolloutPhase,

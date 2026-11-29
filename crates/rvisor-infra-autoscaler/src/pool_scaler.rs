@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::ShapeClassId;
 
 use crate::error::AutoscalerError;
-use crate::signals::FleetSignals;
+use crate::signals::{ClassSignals, FleetSignals};
 
 /// Demand seen at a pool's front door.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -59,7 +59,9 @@ pub struct PoolSignals {
     pub starting_replicas: u32,
     /// Replicas finishing their work; never counted as capacity.
     pub draining_replicas: u32,
-    /// Monotonic time the sample was taken.
+    /// When the autoscaler received the sample, on its own clock. An `Instant` does not cross a
+    /// process boundary: a sample from the edge or a queue is stamped on receipt, never with the
+    /// sender's clock.
     pub sampled_at: Instant,
 }
 
@@ -69,7 +71,14 @@ impl PoolSignals {
     }
 }
 
+/// Longest accepted scale-up or scale-down window; bounds the sample history.
+pub const MAX_POOL_WINDOW: Duration = Duration::from_secs(3_600);
+
 /// Scaling settings of one pool.
+///
+/// Windows treat demand as constant between samples: a scale-up needs every sample in effect over
+/// the whole `scaleup_window` above capacity, a scale-down every one below, and a window not yet
+/// observed for its full length (fresh scaler, after stale signals) holds the pool.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PoolScalerConfig {
     /// Units of demand one replica is sized for.
@@ -84,7 +93,8 @@ pub struct PoolScalerConfig {
     pub scaledown_window: Duration,
     /// A sample older than this holds the pool where it is.
     pub stale_after: Duration,
-    /// Functions only: an oldest queued input older than this adds one replica.
+    /// Functions only: an oldest queued input older than this adds one replica over the
+    /// concurrency target, once the replicas already wanted are ready.
     pub queue_age_target: Option<Duration>,
 }
 
@@ -113,6 +123,11 @@ impl PoolScalerConfig {
         if self.min_replicas > self.max_replicas {
             return Err(AutoscalerError::InvalidConfig(
                 "min_replicas must be <= max_replicas",
+            ));
+        }
+        if self.scaleup_window > MAX_POOL_WINDOW || self.scaledown_window > MAX_POOL_WINDOW {
+            return Err(AutoscalerError::InvalidConfig(
+                "scale windows must be <= MAX_POOL_WINDOW",
             ));
         }
         if self.stale_after.is_zero() {
@@ -164,7 +179,6 @@ impl PoolDecision {
 pub struct PoolScaler {
     config: PoolScalerConfig,
     samples: VecDeque<(Instant, u32)>,
-    observed_since: Option<Instant>,
 }
 
 impl PoolScaler {
@@ -173,7 +187,6 @@ impl PoolScaler {
         Ok(Self {
             config,
             samples: VecDeque::new(),
-            observed_since: None,
         })
     }
 
@@ -192,7 +205,6 @@ impl PoolScaler {
         let current = signals.capacity();
         if now.saturating_duration_since(signals.sampled_at) > self.config.stale_after {
             self.samples.clear();
-            self.observed_since = None;
             let held = self.config.clamp(current);
             return PoolDecision {
                 current_replicas: current,
@@ -203,13 +215,12 @@ impl PoolScaler {
         }
 
         let demand = self.demand_replicas(signals);
-        let observed_since = *self.observed_since.get_or_insert(now);
         let horizon = self.config.scaleup_window.max(self.config.scaledown_window);
         self.samples.push_back((now, demand));
         while self
             .samples
-            .front()
-            .is_some_and(|&(at, _)| now.saturating_duration_since(at) > horizon)
+            .get(1)
+            .is_some_and(|&(at, _)| now.saturating_duration_since(at) >= horizon)
         {
             self.samples.pop_front();
         }
@@ -217,25 +228,14 @@ impl PoolScaler {
         let (desired, reason) = if current == 0 && demand > 0 {
             (demand, PoolReason::ScaleFromZero)
         } else if demand > current {
-            let up = self
-                .window(now, self.config.scaleup_window)
-                .min()
-                .unwrap_or(demand);
-            if up > current {
-                (up, PoolReason::ScaleUp)
-            } else {
-                (current, PoolReason::HeldByScaleUpWindow)
+            match self.window(now, self.config.scaleup_window) {
+                Some((up, _)) if up > current => (up, PoolReason::ScaleUp),
+                _ => (current, PoolReason::HeldByScaleUpWindow),
             }
         } else if demand < current {
-            let down = self
-                .window(now, self.config.scaledown_window)
-                .max()
-                .unwrap_or(demand);
-            let observed = now.saturating_duration_since(observed_since);
-            if down < current && observed >= self.config.scaledown_window {
-                (down, PoolReason::ScaleDown)
-            } else {
-                (current, PoolReason::HeldByScaleDownWindow)
+            match self.window(now, self.config.scaledown_window) {
+                Some((_, down)) if down < current => (down, PoolReason::ScaleDown),
+                _ => (current, PoolReason::HeldByScaleDownWindow),
             }
         } else {
             (current, PoolReason::Steady)
@@ -249,11 +249,18 @@ impl PoolScaler {
         }
     }
 
-    fn window(&self, now: Instant, window: Duration) -> impl Iterator<Item = u32> + '_ {
-        self.samples
+    /// Min and max demand in effect over the last `window`, or `None` before it has been observed.
+    fn window(&self, now: Instant, window: Duration) -> Option<(u32, u32)> {
+        let start = self
+            .samples
             .iter()
-            .filter(move |&&(at, _)| now.saturating_duration_since(at) <= window)
-            .map(|&(_, replicas)| replicas)
+            .rposition(|&(at, _)| now.saturating_duration_since(at) >= window)?;
+        self.samples
+            .range(start..)
+            .fold(None, |acc, &(_, r)| match acc {
+                None => Some((r, r)),
+                Some((lo, hi)) => Some((lo.min(r), hi.max(r))),
+            })
     }
 
     fn demand_replicas(&self, signals: &PoolSignals) -> u32 {
@@ -276,8 +283,9 @@ impl PoolScaler {
                 .config
                 .queue_age_target
                 .is_some_and(|target| age > target)
+            && signals.ready_replicas >= replicas
         {
-            replicas = replicas.max(signals.capacity().saturating_add(1));
+            replicas = replicas.saturating_add(1);
         }
         self.config.clamp(replicas)
     }
@@ -328,8 +336,10 @@ impl PoolAutoscaler {
     }
 
     /// Decide every pool that has a sample and add the replicas each wants started to its shape
-    /// class's queue in `fleet`. Call before those replicas are submitted, so the scheduler's own
-    /// queue does not count them twice. A pool without a sample gets no decision.
+    /// class's queue in `fleet`, creating the class's signals if absent (`fleet.specs` must hold
+    /// the class for the machine scaler to act on it). Call before those replicas are submitted,
+    /// so the scheduler's own queue does not count them twice. A pool without a sample gets no
+    /// decision.
     pub fn tick(
         &mut self,
         now: Instant,
@@ -342,13 +352,15 @@ impl PoolAutoscaler {
                 continue;
             };
             let decision = scaler.step(sample, now);
-            if let Some(class) = fleet.classes.get_mut(&spec.shape_class) {
-                class.add_pending_replicas(
+            fleet
+                .classes
+                .entry(spec.shape_class)
+                .or_insert_with(|| ClassSignals::empty(spec.shape_class))
+                .add_pending_replicas(
                     decision.replicas_to_start(),
                     spec.replica_cpu_millis,
                     spec.replica_memory_mib,
                 );
-            }
             decisions.insert(pool_id.clone(), decision);
         }
         decisions
