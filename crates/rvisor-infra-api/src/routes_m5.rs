@@ -19,8 +19,8 @@ use crate::routes::{
     worker_summary_to_json,
 };
 use crate::tenancy::{
-    ApiKeyMetadata, AuthIdentity, TenancyError, TenantQuotaSnapshot, TenantRecord, TierQuota,
-    TierQuotaUsage,
+    ApiKeyMetadata, AuthIdentity, TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry,
+    TierQuota, TierQuotaUsage,
 };
 
 // ============================================================================
@@ -58,6 +58,15 @@ pub(crate) fn dispatch_frontend(
         return handle_frontend_get_sandbox(id_str, auth, state);
     }
     if req.path == "/v1/frontend/workers" {
+        if matches!(auth, AuthIdentity::Tenant(_)) {
+            return HttpResponse::error(
+                true,
+                403,
+                "Forbidden",
+                "forbidden",
+                "tenant API keys cannot list cluster workers",
+            );
+        }
         return handle_frontend_list_workers(state);
     }
     if req.path == "/v1/frontend/quotas" {
@@ -141,7 +150,7 @@ fn handle_frontend_get_sandbox(id_str: &str, auth: AuthIdentity, state: &ApiStat
         );
     }
     if let AuthIdentity::Tenant(tid) = auth
-        && status.create_request.is_some_and(|r| r.tenant_id != tid)
+        && status.create_request.is_none_or(|r| r.tenant_id != tid)
     {
         return HttpResponse::error(
             true,
@@ -277,7 +286,12 @@ pub(crate) fn dispatch_tenants(
     if req.path == "/v1/tenants" {
         return match req.method.as_str() {
             "POST" => handle_create_tenant(req, auth, state),
-            "GET" | "HEAD" => handle_list_tenants(auth, state),
+            "GET" | "HEAD" => {
+                if let Err(resp) = require_authenticated(auth, true) {
+                    return resp;
+                }
+                handle_list_tenants(auth, state)
+            }
             _ => HttpResponse::error(
                 wants_json,
                 405,
@@ -293,6 +307,10 @@ pub(crate) fn dispatch_tenants(
     };
     if rest.is_empty() {
         return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+    }
+
+    if let Err(resp) = require_authenticated(auth, true) {
+        return resp;
     }
 
     if let Some((id_str, action)) = rest.split_once('/') {
@@ -315,7 +333,16 @@ pub(crate) fn dispatch_tenants(
         }
         return match action {
             "keys" => match req.method.as_str() {
-                "POST" => handle_create_tenant_key(tenant_id, req, state),
+                "POST" => {
+                    if let Err(resp) = require_admin(
+                        auth,
+                        true,
+                        "only admin can issue or register tenant API keys",
+                    ) {
+                        return resp;
+                    }
+                    handle_create_tenant_key(tenant_id, req, state)
+                }
                 "GET" | "HEAD" => handle_list_tenant_keys(tenant_id, state),
                 _ => HttpResponse::error(
                     true,
@@ -370,14 +397,8 @@ pub(crate) fn dispatch_tenants(
 }
 
 fn handle_create_tenant(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
-    if matches!(auth, AuthIdentity::Tenant(_)) {
-        return HttpResponse::error(
-            true,
-            403,
-            "Forbidden",
-            "forbidden",
-            "tenant API keys cannot create tenants",
-        );
+    if let Err(resp) = require_admin(auth, true, "tenant API keys cannot create tenants") {
+        return resp;
     }
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
@@ -461,6 +482,27 @@ fn handle_create_tenant(req: &HttpRequest, auth: AuthIdentity, state: &ApiState)
         None => None,
     };
 
+    // Validate optional initial `api_key` BEFORE creating the tenant so an invalid key
+    // format never leaves behind a half-created tenant (Minor 4).
+    let validated_initial_key = match get_non_null(&obj, "api_key") {
+        Some(v) => {
+            let Some(raw) = v.as_str() else {
+                return HttpResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "`api_key` must be a string",
+                );
+            };
+            match TenantRegistry::validate_api_key_format(raw) {
+                Ok(valid) => Some(valid),
+                Err(err) => return map_tenancy_error(&err),
+            }
+        }
+        None => None,
+    };
+
     let record = TenantRecord {
         tenant_id,
         name,
@@ -477,7 +519,7 @@ fn handle_create_tenant(req: &HttpRequest, auth: AuthIdentity, state: &ApiState)
     };
 
     let mut out = tenant_record_to_json_obj(&created);
-    if let Some(raw_key) = get_non_null(&obj, "api_key").and_then(JsonValue::as_str) {
+    if let Some(raw_key) = validated_initial_key {
         match state
             .tenants
             .register_api_key(tenant_id, "initial", raw_key)
@@ -613,10 +655,13 @@ fn reconcile_all_shards(state: &ApiState) -> Vec<u16> {
     let shard_ids = state.backend.shard_ids();
     let now_ms = now_unix_ms();
     for &sid in &shard_ids {
+        // Capture commit_gen BEFORE snapshotting the shard log so concurrent commits
+        // occurring after this snapshot are preserved during reconciliation (B8).
+        let snapshot_gen = state.tenants.current_commit_gen();
         if let Ok(summaries) = state.backend.list_jobs_for_shard(sid) {
             state
                 .tenants
-                .reconcile_shard(sid, &summaries, now_ms, |jid| {
+                .reconcile_shard_with_gen(sid, &summaries, snapshot_gen, now_ms, |jid| {
                     state.backend.query_job(jid).ok()
                 });
         }
@@ -634,6 +679,10 @@ pub(crate) fn dispatch_aliases(
     state: &ApiState,
     wants_json: bool,
 ) -> HttpResponse {
+    if let Err(resp) = require_authenticated(auth, true) {
+        return resp;
+    }
+
     if req.path == "/v1/aliases" {
         if req.method != "GET" && req.method != "HEAD" {
             return HttpResponse::error(
@@ -720,26 +769,51 @@ fn handle_put_alias(
         );
     }
     let tenant_id = resolve_caller_tenant_id(auth, req, body_tid);
-    let network_id = get_non_null(&obj, "network_id")
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(tenant_id);
+    let body_network_id = get_non_null(&obj, "network_id").and_then(JsonValue::as_u64);
 
-    // Prevent tenant B from aliasing a sandbox owned by tenant A.
-    if let AuthIdentity::Tenant(auth_tid) = auth
-        && let Ok(status) = state.backend.query_job(job_id)
-        && status.found
-        && status
-            .create_request
-            .is_some_and(|r| r.tenant_id != auth_tid)
-    {
-        return HttpResponse::error(
-            true,
-            404,
-            "Not Found",
-            "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
-        );
-    }
+    // Fail-closed sandbox & network ownership check for tenant callers (B4):
+    // NEVER allow aliasing a nonexistent/foreign JobId or claiming a foreign network_id.
+    let network_id = match auth {
+        AuthIdentity::Tenant(auth_tid) => {
+            let status = match state.backend.query_job(job_id) {
+                Ok(st) => st,
+                Err(err) => return backend_unavailable_response(&err, true),
+            };
+            if !status.found
+                || status
+                    .create_request
+                    .is_none_or(|r| r.tenant_id != auth_tid)
+            {
+                return HttpResponse::error(
+                    true,
+                    404,
+                    "Not Found",
+                    "not_found",
+                    &format!("sandbox {} not found", format_job_id(job_id)),
+                );
+            }
+            let allowed_network_id = status
+                .placement
+                .map(|p| p.network_id)
+                .filter(|&nid| nid != 0)
+                .unwrap_or(auth_tid);
+            if let Some(req_net) = body_network_id {
+                if req_net != allowed_network_id {
+                    return HttpResponse::error(
+                        true,
+                        403,
+                        "Forbidden",
+                        "forbidden",
+                        "network_id does not match tenant's owned sandbox network",
+                    );
+                }
+                req_net
+            } else {
+                allowed_network_id
+            }
+        }
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => body_network_id.unwrap_or(tenant_id),
+    };
 
     match state.aliases.set(tenant_id, network_id, alias, job_id) {
         Ok(binding) => HttpResponse::json(200, "OK", &alias_binding_to_json(&binding)),
@@ -803,6 +877,9 @@ pub(crate) fn dispatch_ingress(
     state: &ApiState,
 ) -> HttpResponse {
     if req.path == "/v1/ingress/lookup" {
+        if let Err(resp) = require_admin(auth, true, "only admin/edge can query ingress lookup") {
+            return resp;
+        }
         if req.method != "GET" && req.method != "HEAD" {
             return HttpResponse::error(
                 true,
@@ -813,6 +890,10 @@ pub(crate) fn dispatch_ingress(
             );
         }
         return handle_ingress_lookup(req, state);
+    }
+
+    if let Err(resp) = require_authenticated(auth, true) {
+        return resp;
     }
 
     if req.path == "/v1/ingress/routes" {
@@ -894,7 +975,16 @@ pub(crate) fn dispatch_ingress(
     {
         return match req.method.as_str() {
             "PUT" => handle_ingress_set_acme(host, token, req, auth, state),
-            "GET" | "HEAD" => handle_ingress_lookup_acme(host, token, state),
+            "GET" | "HEAD" => {
+                if let Err(resp) = require_admin(
+                    auth,
+                    true,
+                    "only admin/edge can query ACME HTTP-01 challenges",
+                ) {
+                    return resp;
+                }
+                handle_ingress_lookup_acme(host, token, state)
+            }
             _ => HttpResponse::error(
                 true,
                 405,
@@ -1037,6 +1127,15 @@ fn handle_ingress_verify_domain(
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
+    // B7: Custom domain ownership verification attests out-of-band DNS TXT proof and
+    // MUST require Admin privileges so tenants cannot self-verify arbitrary domains.
+    if let Err(resp) = require_admin(
+        auth,
+        true,
+        "custom domain verification requires admin DNS TXT attestation",
+    ) {
+        return resp;
+    }
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
         Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
@@ -1192,6 +1291,56 @@ fn handle_ingress_upsert_route(
         Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
     };
 
+    // B3: Fail-closed target ownership & network validation for tenant callers.
+    if let AuthIdentity::Tenant(auth_tid) = auth {
+        match &target {
+            IngressTarget::SingleJob {
+                job_id, network_id, ..
+            } => {
+                if let Err(resp) =
+                    verify_tenant_job_and_network(state, auth_tid, *job_id, *network_id)
+                {
+                    return resp;
+                }
+            }
+            IngressTarget::ReplicaPool {
+                tenant_id: pool_tid,
+                network_id,
+                replicas,
+                ..
+            } => {
+                if *pool_tid != auth_tid {
+                    return HttpResponse::error(
+                        true,
+                        403,
+                        "Forbidden",
+                        "forbidden",
+                        "replica_pool target tenant_id does not match authenticated tenant",
+                    );
+                }
+                if replicas.is_empty() {
+                    if *network_id != auth_tid {
+                        return HttpResponse::error(
+                            true,
+                            403,
+                            "Forbidden",
+                            "forbidden",
+                            "network_id does not match tenant's owned network",
+                        );
+                    }
+                } else {
+                    for rep in replicas {
+                        if let Err(resp) =
+                            verify_tenant_job_and_network(state, auth_tid, rep.job_id, *network_id)
+                        {
+                            return resp;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     match state
         .ingress
         .upsert_route(tenant_id, is_admin, host, exposure_mode, target, cert_id)
@@ -1199,6 +1348,48 @@ fn handle_ingress_upsert_route(
         Ok(rec) => HttpResponse::json(201, "Created", &ingress_route_to_json(&rec)),
         Err(err) => map_directory_error(&err),
     }
+}
+
+/// Fail-closed verification that `job_id` exists, belongs to `auth_tid`, and `network_id`
+/// matches the sandbox's placement network (or `auth_tid` when unplaced/default network 0).
+fn verify_tenant_job_and_network(
+    state: &ApiState,
+    auth_tid: TenantId,
+    job_id: JobId,
+    network_id: u64,
+) -> Result<(), HttpResponse> {
+    let status = state
+        .backend
+        .query_job(job_id)
+        .map_err(|err| backend_unavailable_response(&err, true))?;
+    if !status.found
+        || status
+            .create_request
+            .is_none_or(|r| r.tenant_id != auth_tid)
+    {
+        return Err(HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("sandbox {} not found", format_job_id(job_id)),
+        ));
+    }
+    let allowed_network_id = status
+        .placement
+        .map(|p| p.network_id)
+        .filter(|&nid| nid != 0)
+        .unwrap_or(auth_tid);
+    if network_id != allowed_network_id {
+        return Err(HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "forbidden",
+            "network_id does not match tenant's owned sandbox network",
+        ));
+    }
+    Ok(())
 }
 
 fn handle_ingress_delete_route(
@@ -1378,14 +1569,12 @@ fn handle_ingress_store_cert(
     let hostname = get_non_null(&obj, "hostname").and_then(JsonValue::as_str);
 
     if is_wildcard {
-        if !is_admin_identity(auth) {
-            return HttpResponse::error(
-                true,
-                403,
-                "Forbidden",
-                "forbidden",
-                "only admin can configure platform wildcard certificates",
-            );
+        if let Err(resp) = require_admin(
+            auth,
+            true,
+            "only admin can configure platform wildcard certificates",
+        ) {
+            return resp;
         }
         let apps_domain = state.ingress.apps_domain();
         return match state.certs.store_wildcard_certificate(
@@ -1401,6 +1590,17 @@ fn handle_ingress_store_cert(
     }
 
     let body_tid = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64);
+    if let (AuthIdentity::Tenant(auth_tid), Some(req_tid)) = (auth, body_tid)
+        && req_tid != auth_tid
+    {
+        return HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "forbidden",
+            "cannot store certificate for another tenant",
+        );
+    }
     let tenant_id = resolve_caller_tenant_id(auth, req, body_tid);
     let res = if let Some(host) = hostname {
         state.certs.store_verified_custom_cert(
@@ -1434,8 +1634,48 @@ fn handle_ingress_store_cert(
 // Parsing & JSON Serialization Helpers
 // ============================================================================
 
+/// Strictly true ONLY for an authenticated `Admin` principal — NEVER for `Unauthenticated` (B2).
 fn is_admin_identity(auth: AuthIdentity) -> bool {
-    matches!(auth, AuthIdentity::Admin | AuthIdentity::Unauthenticated)
+    matches!(auth, AuthIdentity::Admin)
+}
+
+fn require_admin(
+    auth: AuthIdentity,
+    wants_json: bool,
+    tenant_msg: &str,
+) -> Result<(), HttpResponse> {
+    match auth {
+        AuthIdentity::Admin => Ok(()),
+        AuthIdentity::Unauthenticated => Err(HttpResponse::error(
+            wants_json,
+            401,
+            "Unauthorized",
+            "unauthorized",
+            "admin Authorization: Bearer <key> required",
+        )
+        .with_header("WWW-Authenticate", "Bearer")),
+        AuthIdentity::Tenant(_) => Err(HttpResponse::error(
+            wants_json,
+            403,
+            "Forbidden",
+            "forbidden",
+            tenant_msg,
+        )),
+    }
+}
+
+fn require_authenticated(auth: AuthIdentity, wants_json: bool) -> Result<(), HttpResponse> {
+    match auth {
+        AuthIdentity::Admin | AuthIdentity::Tenant(_) => Ok(()),
+        AuthIdentity::Unauthenticated => Err(HttpResponse::error(
+            wants_json,
+            401,
+            "Unauthorized",
+            "unauthorized",
+            "missing or invalid Authorization: Bearer <key>",
+        )
+        .with_header("WWW-Authenticate", "Bearer")),
+    }
 }
 
 fn resolve_caller_tenant_id(
@@ -1956,6 +2196,13 @@ fn map_tenancy_error(err: &TenancyError) -> HttpResponse {
             "invalid_request",
             &err.to_string(),
         ),
+        TenancyError::RngFailed(_) => HttpResponse::error(
+            true,
+            500,
+            "Internal Server Error",
+            "internal_error",
+            &err.to_string(),
+        ),
     }
 }
 
@@ -2000,8 +2247,12 @@ fn map_directory_error(err: &DirectoryError) -> HttpResponse {
         DirectoryError::DomainAlreadyClaimed(_) => {
             HttpResponse::error(true, 409, "Conflict", "domain_claimed", &err.to_string())
         }
+        DirectoryError::RngFailed(_) => HttpResponse::error(
+            true,
+            500,
+            "Internal Server Error",
+            "internal_error",
+            &err.to_string(),
+        ),
     }
 }
-
-#[allow(dead_code)]
-fn _job_id_type_check(_: JobId) {}

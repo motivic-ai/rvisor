@@ -24,6 +24,7 @@ mod routes_m5;
 pub mod tenancy;
 mod worker_rpc;
 
+use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,7 +64,9 @@ const DEFAULT_WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TERMINATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration for [`ApiServer`].
-#[derive(Clone, Debug)]
+///
+/// `Debug` redacts `api_key` so bearer secrets never leak into logs or diagnostics.
+#[derive(Clone)]
 pub struct ApiConfig {
     /// Local TCP address to bind (supports ephemeral port `127.0.0.1:0`).
     pub listen_addr: SocketAddr,
@@ -92,6 +95,26 @@ pub struct ApiConfig {
     pub terminate_wait_timeout: Duration,
     /// Default wait timeout (ms) for `POST /v1/sandboxes?wait=true` when caller omits `wait_timeout_ms`.
     pub default_wait_timeout_ms: u64,
+}
+
+impl fmt::Debug for ApiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiConfig")
+            .field("listen_addr", &self.listen_addr)
+            .field("backend", &self.backend)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("tenants", &self.tenants)
+            .field("aliases", &self.aliases)
+            .field("ingress", &self.ingress)
+            .field("certs", &self.certs)
+            .field("max_connections", &self.max_connections)
+            .field("request_read_timeout", &self.request_read_timeout)
+            .field("log_rpc_timeout", &self.log_rpc_timeout)
+            .field("worker_rpc_timeout", &self.worker_rpc_timeout)
+            .field("terminate_wait_timeout", &self.terminate_wait_timeout)
+            .field("default_wait_timeout_ms", &self.default_wait_timeout_ms)
+            .finish()
+    }
 }
 
 impl ApiConfig {
@@ -227,7 +250,10 @@ impl ApiServer {
         let active_clients = Arc::new((Mutex::new(0usize), Condvar::new()));
         let max_connections = config.max_connections.max(1);
         let request_read_timeout = config.request_read_timeout;
-        let admin_key = normalize_api_key(config.api_key).map(|k| AdminKeyHash::from_plaintext(&k));
+        let admin_key = normalize_api_key(config.api_key)
+            .map(|k| AdminKeyHash::from_plaintext(&k))
+            .transpose()
+            .map_err(io::Error::other)?;
 
         let state = Arc::new(ApiState {
             backend,

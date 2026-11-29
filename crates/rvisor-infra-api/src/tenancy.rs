@@ -18,13 +18,11 @@
 //!   - Exits committed in shard logs automatically release quota via on-demand shard
 //!     reconciliation.
 
-use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::JobQueryStatus;
 use rvisor_infra_log::rpc::JobSummary;
@@ -33,8 +31,13 @@ use rvisor_protocol::{JobId, JobTier, RequestId, ShardId, TenantId};
 use crate::router::{TenantQuotaMode, home_shard};
 
 const KEY_HASH_DOMAIN: &[u8] = b"rvisor-api-key-v1\0";
+const TENANT_REQ_ID_DOMAIN: &[u8] = b"rvisor-tenant-req-v1\0";
 const KEY_HASH_ROUNDS: usize = 16;
 const MICRO_TOKENS_PER_UNIT: u64 = 1_000_000;
+/// Maximum retention horizon for cached `known_requests` entries (clamps `u64::MAX` deadlines).
+const MAX_KNOWN_REQUEST_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+/// Hard upper bound on `known_requests` entries to prevent unbounded memory growth.
+const MAX_KNOWN_REQUESTS: usize = 100_000;
 
 /// Per-tier resource and rate quota configuration (`JobTier::OnDemand` or `JobTier::Spot`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -275,6 +278,7 @@ pub enum TenancyError {
     TenantNotFound(TenantId),
     TenantAlreadyExists(TenantId),
     InvalidInput(String),
+    RngFailed(String),
 }
 
 impl fmt::Display for TenancyError {
@@ -283,6 +287,7 @@ impl fmt::Display for TenancyError {
             Self::TenantNotFound(id) => write!(f, "tenant {id} not found"),
             Self::TenantAlreadyExists(id) => write!(f, "tenant {id} already exists"),
             Self::InvalidInput(msg) => f.write_str(msg),
+            Self::RngFailed(msg) => write!(f, "CSPRNG unavailable: {msg}"),
         }
     }
 }
@@ -352,12 +357,15 @@ impl TokenBucket {
         }
     }
 
-    fn try_acquire(&mut self, now: Instant) -> Result<(), (u64, u64)> {
+    fn refill(&mut self, now: Instant) {
         if self.rate_per_sec == 0 || self.burst == 0 {
-            return Err((60, 60_000));
+            return;
         }
         let elapsed_us = u64::try_from(now.saturating_duration_since(self.last_refill).as_micros())
             .unwrap_or(u64::MAX);
+        if elapsed_us == 0 {
+            return;
+        }
         let max_micro = u64::from(self.burst).saturating_mul(MICRO_TOKENS_PER_UNIT);
         // 1 sec = 1_000_000 us and 1 token = 1_000_000 micro-tokens, so
         // refill_micro = elapsed_us * rate_per_sec is exact without floating point.
@@ -366,10 +374,20 @@ impl TokenBucket {
             .tokens_micro
             .saturating_add(refill_micro)
             .min(max_micro);
-        self.last_refill = now;
+        if self.tokens_micro >= max_micro {
+            self.last_refill = now;
+        } else {
+            // Advance by exact whole microseconds credited so sub-us remainders never drift.
+            self.last_refill += Duration::from_micros(elapsed_us);
+        }
+    }
 
+    fn check_available(&mut self, now: Instant) -> Result<(), (u64, u64)> {
+        if self.rate_per_sec == 0 || self.burst == 0 {
+            return Err((60, 60_000));
+        }
+        self.refill(now);
         if self.tokens_micro >= MICRO_TOKENS_PER_UNIT {
-            self.tokens_micro -= MICRO_TOKENS_PER_UNIT;
             Ok(())
         } else {
             let deficit_micro = MICRO_TOKENS_PER_UNIT - self.tokens_micro;
@@ -379,6 +397,17 @@ impl TokenBucket {
             Err((retry_after_secs, retry_after_ms))
         }
     }
+
+    fn consume(&mut self) {
+        self.tokens_micro = self.tokens_micro.saturating_sub(MICRO_TOKENS_PER_UNIT);
+    }
+
+    #[cfg(test)]
+    fn try_acquire(&mut self, now: Instant) -> Result<(), (u64, u64)> {
+        self.check_available(now)?;
+        self.consume();
+        Ok(())
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -387,28 +416,42 @@ struct LiveJobCharge {
     shard_id: ShardId,
     tier: JobTier,
     memory_mib: u64,
+    /// Monotonic commit generation when this live job charge was recorded (ABA guard for B8).
+    commit_gen: u64,
 }
 
 #[derive(Copy, Clone, Debug)]
 struct KnownRequestEntry {
     job_id: JobId,
     deadline_unix_ms: u64,
+    inserted_seq: u64,
 }
 
 #[derive(Copy, Clone, Debug)]
 struct PendingReservation {
     tenant_id: TenantId,
     shard_id: ShardId,
+    request_id: RequestId,
     tier: JobTier,
     memory_mib: u64,
 }
 
 #[derive(Default)]
 struct QuotaAccountingState {
+    /// Monotonic generation bumped on every committed live job charge so concurrent stale
+    /// shard snapshots in `reconcile_shard` never evict freshly committed jobs (B8).
+    commit_gen: u64,
+    /// Monotonic sequence for bounded LRU-like eviction of `known_requests` (M5).
+    known_req_seq: u64,
+    /// Shards that have been reconciled at least once after API cold start (M5).
+    reconciled_shards: HashSet<ShardId>,
     /// Live (non-exited) jobs known to be charged against tenant quotas.
     tracked_live: HashMap<JobId, LiveJobCharge>,
     /// In-flight speculative reservations preventing concurrent TOCTOU overshoot.
     pending: HashMap<u64, PendingReservation>,
+    /// In-flight `(shard_id, tenant_id, request_id)` refcounts so concurrent retries of an
+    /// in-flight request are not falsely rejected with `403 quota_exceeded` (M5).
+    pending_requests: HashMap<(ShardId, TenantId, RequestId), usize>,
     /// Seen `(shard_id, tenant_id, request_id)` entries so idempotent retries are
     /// never double-charged or rejected when the tenant is at its quota cap.
     known_requests: HashMap<(ShardId, TenantId, RequestId), KnownRequestEntry>,
@@ -433,22 +476,78 @@ impl QuotaAccountingState {
         (jobs, mem)
     }
 
-    fn is_known_unexpired(
+    fn is_known_or_inflight(
         &self,
         shard_id: ShardId,
         tenant_id: TenantId,
         request_id: RequestId,
         now_unix_ms: u64,
     ) -> bool {
+        let key = (shard_id, tenant_id, request_id);
+        if self.pending_requests.contains_key(&key) {
+            return true;
+        }
         self.known_requests
-            .get(&(shard_id, tenant_id, request_id))
+            .get(&key)
             .is_some_and(|e| e.deadline_unix_ms >= now_unix_ms && !e.job_id.is_zero())
     }
 
-    fn prune_expired_requests(&mut self, now_unix_ms: u64) {
+    fn insert_known_request(
+        &mut self,
+        shard_id: ShardId,
+        tenant_id: TenantId,
+        request_id: RequestId,
+        job_id: JobId,
+        raw_deadline_unix_ms: u64,
+        now_unix_ms: u64,
+    ) {
+        let bounded_deadline =
+            raw_deadline_unix_ms.min(now_unix_ms.saturating_add(MAX_KNOWN_REQUEST_TTL_MS));
+        self.known_req_seq = self.known_req_seq.saturating_add(1);
+        let seq = self.known_req_seq;
+        self.known_requests.insert(
+            (shard_id, tenant_id, request_id),
+            KnownRequestEntry {
+                job_id,
+                deadline_unix_ms: bounded_deadline,
+                inserted_seq: seq,
+            },
+        );
+        self.enforce_known_requests_cap(now_unix_ms);
+    }
+
+    fn remove_pending_reservation(&mut self, reservation_id: u64) {
+        if let Some(p) = self.pending.remove(&reservation_id) {
+            let key = (p.shard_id, p.tenant_id, p.request_id);
+            if let Some(count) = self.pending_requests.get_mut(&key) {
+                if *count <= 1 {
+                    self.pending_requests.remove(&key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+
+    fn enforce_known_requests_cap(&mut self, now_unix_ms: u64) {
         if self.known_requests.len() > 4096 {
             self.known_requests
                 .retain(|_, v| v.deadline_unix_ms >= now_unix_ms);
+        }
+        if self.known_requests.len() > MAX_KNOWN_REQUESTS {
+            // Evict oldest ~10% of entries deterministically by `inserted_seq`.
+            let target_evict = (self.known_requests.len() - MAX_KNOWN_REQUESTS)
+                .saturating_add(MAX_KNOWN_REQUESTS / 10);
+            let mut seqs: Vec<u64> = self
+                .known_requests
+                .values()
+                .map(|e| e.inserted_seq)
+                .collect();
+            let nth = target_evict.min(seqs.len().saturating_sub(1));
+            let (_, cutoff, _) = seqs.select_nth_unstable(nth);
+            let cutoff_seq = *cutoff;
+            self.known_requests
+                .retain(|_, v| v.inserted_seq > cutoff_seq);
         }
     }
 }
@@ -471,6 +570,7 @@ struct ActiveReservation {
     tier: JobTier,
     memory_mib: u64,
     deadline_unix_ms: u64,
+    now_unix_ms: u64,
 }
 
 impl QuotaReservation {
@@ -486,15 +586,18 @@ impl QuotaReservation {
     pub fn commit(mut self, job_id: JobId, deduplicated: bool) {
         if let Some(active) = self.inner.take() {
             let mut guard = active.accounting.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pending.remove(&active.reservation_id);
-            guard.known_requests.insert(
-                (active.shard_id, active.tenant_id, active.request_id),
-                KnownRequestEntry {
-                    job_id,
-                    deadline_unix_ms: active.deadline_unix_ms,
-                },
+            guard.remove_pending_reservation(active.reservation_id);
+            guard.insert_known_request(
+                active.shard_id,
+                active.tenant_id,
+                active.request_id,
+                job_id,
+                active.deadline_unix_ms,
+                active.now_unix_ms,
             );
             if !deduplicated {
+                guard.commit_gen = guard.commit_gen.saturating_add(1);
+                let commit_gen = guard.commit_gen;
                 guard.tracked_live.insert(
                     job_id,
                     LiveJobCharge {
@@ -502,6 +605,7 @@ impl QuotaReservation {
                         shard_id: active.shard_id,
                         tier: active.tier,
                         memory_mib: active.memory_mib,
+                        commit_gen,
                     },
                 );
             }
@@ -513,7 +617,7 @@ impl Drop for QuotaReservation {
     fn drop(&mut self) {
         if let Some(active) = self.inner.take() {
             let mut guard = active.accounting.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pending.remove(&active.reservation_id);
+            guard.remove_pending_reservation(active.reservation_id);
         }
     }
 }
@@ -677,6 +781,17 @@ impl TenantRegistry {
             .map_or(TenantQuotaMode::HomeShard, |t| t.quota_mode)
     }
 
+    /// Validate caller-supplied API key formatting before persisting a tenant or key.
+    pub fn validate_api_key_format(raw: &str) -> Result<&str, TenancyError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(TenancyError::InvalidInput(
+                "API key must be non-empty and contain no whitespace".to_owned(),
+            ));
+        }
+        Ok(trimmed)
+    }
+
     /// Generate and store a new random structured API key (`rvk_<key_id>.<secret>`) for `tenant_id`.
     ///
     /// Only the salted SHA-256 hash is retained; the plaintext key is returned once in [`IssuedApiKey`].
@@ -687,10 +802,10 @@ impl TenantRegistry {
     ) -> Result<IssuedApiKey, TenancyError> {
         let seq = self.next_key_seq.fetch_add(1, Ordering::Relaxed);
         let mut id_rand = [0u8; 4];
-        fill_random_bytes(&mut id_rand);
+        fill_random_bytes(&mut id_rand).map_err(TenancyError::RngFailed)?;
         let key_id = format!("k{seq}_{}", encode_hex(&id_rand));
         let mut secret_bytes = [0u8; 24];
-        fill_random_bytes(&mut secret_bytes);
+        fill_random_bytes(&mut secret_bytes).map_err(TenancyError::RngFailed)?;
         let plaintext_key = format!("rvk_{key_id}.{}", encode_hex(&secret_bytes));
         self.store_api_key_internal(tenant_id, key_id, label.into(), plaintext_key, true)
     }
@@ -705,23 +820,12 @@ impl TenantRegistry {
         plaintext_key: impl Into<String>,
     ) -> Result<IssuedApiKey, TenancyError> {
         let key = plaintext_key.into();
-        let trimmed = key.trim();
-        if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
-            return Err(TenancyError::InvalidInput(
-                "API key must be non-empty and contain no whitespace".to_owned(),
-            ));
-        }
+        let trimmed = Self::validate_api_key_format(&key)?;
         let seq = self.next_key_seq.fetch_add(1, Ordering::Relaxed);
         let key_id = format!("k{seq}");
-        let structured =
-            parse_structured_key_id(trimmed).is_some_and(|parsed_id| parsed_id == key_id);
-        self.store_api_key_internal(
-            tenant_id,
-            key_id,
-            label.into(),
-            trimmed.to_owned(),
-            structured,
-        )
+        // Always place caller-supplied keys in `custom_keys` so structured-prefix lookups
+        // can never shadow a custom key starting with `rvk_`.
+        self.store_api_key_internal(tenant_id, key_id, label.into(), trimmed.to_owned(), false)
     }
 
     fn store_api_key_internal(
@@ -733,7 +837,7 @@ impl TenantRegistry {
         structured_prefix: bool,
     ) -> Result<IssuedApiKey, TenancyError> {
         let mut salt = [0u8; 16];
-        fill_random_bytes(&mut salt);
+        fill_random_bytes(&mut salt).map_err(TenancyError::RngFailed)?;
         let hash = salted_key_hash(&salt, plaintext_key.as_bytes());
         let metadata = ApiKeyMetadata {
             key_id: key_id.clone(),
@@ -814,6 +918,7 @@ impl TenantRegistry {
         let guard = self.data.read().unwrap_or_else(|e| e.into_inner());
 
         // Fast O(1) constant-time verification for structured `rvk_<key_id>.<secret>` tokens.
+        // Fall through to `custom_keys` on miss so custom keys starting with `rvk_` are never shadowed.
         if let Some(key_id) = parse_structured_key_id(token)
             && let Some(entry) = guard.structured_keys.get(key_id)
             && entry.structured_prefix
@@ -823,7 +928,6 @@ impl TenantRegistry {
             if constant_time_eq(&computed, &entry.hash) {
                 return Some(entry.metadata.tenant_id);
             }
-            return None;
         }
 
         // Constant-time scan over custom keys (evaluates every active key to minimize timing signal).
@@ -840,14 +944,27 @@ impl TenantRegistry {
         matched
     }
 
-    /// Reconcile live jobs on `shard_id` against the shard log's authoritative job list.
+    /// Capture the current monotonic quota commit generation BEFORE fetching a shard's
+    /// job snapshot so [`Self::reconcile_shard_with_gen`] cannot evict jobs committed
+    /// concurrently after the snapshot was taken (ABA guard).
+    pub fn current_commit_gen(&self) -> u64 {
+        self.accounting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit_gen
+    }
+
+    /// Reconcile live jobs on `shard_id` against a shard snapshot captured at `snapshot_gen`.
     ///
-    /// Automatically releases quota for any tracked job that transitioned to `JobState::Exited`
-    /// (or was removed) and imports any live jobs not yet tracked in memory.
-    pub fn reconcile_shard<F>(
+    /// Automatically releases quota for any tracked job committed at or before `snapshot_gen`
+    /// that transitioned to `JobState::Exited`, preserves any job committed concurrently after
+    /// `snapshot_gen` (preventing stale-snapshot ABA quota loss), and imports any pre-existing
+    /// live jobs not yet tracked in memory.
+    pub fn reconcile_shard_with_gen<F>(
         &self,
         shard_id: ShardId,
         summaries: &[JobSummary],
+        snapshot_gen: u64,
         now_unix_ms: u64,
         mut query_job: F,
     ) where
@@ -886,48 +1003,91 @@ impl TenantRegistry {
 
         let mut fetched_details: Vec<ReconciledJob> = Vec::with_capacity(missing_live.len());
         for summary in missing_live {
-            if let Some(status) = query_job(summary.job_id)
-                && status.found
-                && status.state.is_live()
-            {
-                let (tier, memory_mib, req_info) = match status.create_request {
-                    Some(cr) => (
-                        cr.flags.tier().unwrap_or(JobTier::OnDemand),
-                        u64::from(cr.memory_mib),
-                        Some((cr.request_id, cr.deadline_unix_ms)),
-                    ),
-                    None => (JobTier::OnDemand, 0, None),
-                };
-                fetched_details.push(ReconciledJob {
-                    job_id: summary.job_id,
-                    charge: LiveJobCharge {
-                        tenant_id: summary.tenant_id,
-                        shard_id,
-                        tier,
-                        memory_mib,
-                    },
-                    req_info,
-                });
+            match query_job(summary.job_id) {
+                Some(status) if status.found && status.state.is_live() => {
+                    let (tier, memory_mib, req_info) = match status.create_request {
+                        Some(cr) => (
+                            cr.flags.tier().unwrap_or(JobTier::OnDemand),
+                            u64::from(cr.memory_mib),
+                            Some((cr.request_id, cr.deadline_unix_ms)),
+                        ),
+                        None => (JobTier::OnDemand, 0, None),
+                    };
+                    fetched_details.push(ReconciledJob {
+                        job_id: summary.job_id,
+                        charge: LiveJobCharge {
+                            tenant_id: summary.tenant_id,
+                            shard_id,
+                            tier,
+                            memory_mib,
+                            commit_gen: snapshot_gen,
+                        },
+                        req_info,
+                    });
+                }
+                Some(_) => {
+                    // Authoritatively found exited or missing; do not import.
+                }
+                None => {
+                    // Secondary detail lookup unavailable; conservatively still count the live job
+                    // against concurrent-job quota so cold-start reconciliation fails closed.
+                    fetched_details.push(ReconciledJob {
+                        job_id: summary.job_id,
+                        charge: LiveJobCharge {
+                            tenant_id: summary.tenant_id,
+                            shard_id,
+                            tier: JobTier::OnDemand,
+                            memory_mib: 0,
+                            commit_gen: snapshot_gen,
+                        },
+                        req_info: None,
+                    });
+                }
             }
         }
 
         let mut guard = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .tracked_live
-            .retain(|job_id, charge| charge.shard_id != shard_id || live_ids.contains(job_id));
+        guard.reconciled_shards.insert(shard_id);
+        guard.tracked_live.retain(|job_id, charge| {
+            charge.shard_id != shard_id
+                || charge.commit_gen > snapshot_gen
+                || live_ids.contains(job_id)
+        });
         for item in fetched_details {
             guard.tracked_live.entry(item.job_id).or_insert(item.charge);
             if let Some((req_id, deadline)) = item.req_info {
-                guard.known_requests.insert(
-                    (shard_id, item.charge.tenant_id, req_id),
-                    KnownRequestEntry {
-                        job_id: item.job_id,
-                        deadline_unix_ms: deadline,
-                    },
+                guard.insert_known_request(
+                    shard_id,
+                    item.charge.tenant_id,
+                    req_id,
+                    item.job_id,
+                    deadline,
+                    now_unix_ms,
                 );
             }
         }
-        guard.prune_expired_requests(now_unix_ms);
+        guard
+            .known_requests
+            .retain(|_, v| v.deadline_unix_ms >= now_unix_ms);
+        guard.enforce_known_requests_cap(now_unix_ms);
+    }
+
+    /// Reconcile live jobs on `shard_id` using the current commit generation.
+    ///
+    /// Callers issuing an asynchronous/RPC snapshot fetch SHOULD capture
+    /// [`Self::current_commit_gen`] BEFORE calling `list_jobs_for_shard` and invoke
+    /// [`Self::reconcile_shard_with_gen`] to avoid stale-snapshot ABA races.
+    pub fn reconcile_shard<F>(
+        &self,
+        shard_id: ShardId,
+        summaries: &[JobSummary],
+        now_unix_ms: u64,
+        query_job: F,
+    ) where
+        F: FnMut(JobId) -> Option<JobQueryStatus>,
+    {
+        let snapshot_gen = self.current_commit_gen();
+        self.reconcile_shard_with_gen(shard_id, summaries, snapshot_gen, now_unix_ms, query_job);
     }
 
     /// Enforce tenant enabled state, token-bucket rate limit, and per-shard/per-tier
@@ -935,10 +1095,11 @@ impl TenantRegistry {
     ///
     /// - If `tenant_id` is NOT registered in this registry (legacy G1 mode), returns
     ///   `Ok(QuotaReservation::noop())` immediately.
-    /// - If `(shard_id, tenant_id, request_id)` is an unexpired idempotent retry, skips
-    ///   quota charging and returns `Ok(QuotaReservation::noop())`.
-    /// - If local live usage appears at/over quota, invokes `fetch_shard_jobs` to reconcile
-    ///   exited jobs from the shard log before deciding to reject.
+    /// - If `(shard_id, tenant_id, request_id)` is an unexpired idempotent retry or already
+    ///   in flight, skips quota charging and returns `Ok(QuotaReservation::noop())`.
+    /// - On first create against an un-reconciled shard (API cold start) OR when local live
+    ///   usage appears at/over quota, reconciles against the shard log using a pre-fetch
+    ///   `commit_gen` snapshot guard before deciding to accept or reject.
     #[allow(clippy::too_many_arguments)]
     pub fn try_reserve_create<FL, FQ>(
         &self,
@@ -964,23 +1125,39 @@ impl TenantRegistry {
             return Err(QuotaDenial::TenantDisabled { tenant_id });
         }
 
-        // Fast-path idempotent retry check: never double-count or reject retries!
-        {
+        // Fast-path idempotent retry / in-flight duplicate check: never double-count or reject!
+        let needs_cold_reconcile = {
             let guard = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_known_unexpired(shard_id, tenant_id, request_id, now_unix_ms) {
+            if guard.is_known_or_inflight(shard_id, tenant_id, request_id, now_unix_ms) {
                 return Ok(QuotaReservation::noop());
             }
-        }
+            !guard.reconciled_shards.contains(&shard_id)
+        };
 
-        // Token-bucket rate limiting (per-tier + optional tenant-wide cap).
+        // Token-bucket rate limiting (atomic global + per-tier check).
         let tier_quota = tenant.quota_for_tier(tier);
         self.check_rate_limits(&tenant, tier, tier_quota)?;
+
+        // Cold-start reconciliation (M5): import any pre-existing live jobs on this shard
+        // once before fast-pathing creates so restarted API fronts cannot overshoot 2x quota.
+        if needs_cold_reconcile {
+            let snap_gen = self.current_commit_gen();
+            if let Some(summaries) = fetch_shard_jobs() {
+                self.reconcile_shard_with_gen(
+                    shard_id,
+                    &summaries,
+                    snap_gen,
+                    now_unix_ms,
+                    &mut query_job,
+                );
+            }
+        }
 
         let max_jobs = tier_quota.per_shard_max_concurrent_jobs(tenant.quota_mode, shard_count);
         let max_mem = tier_quota.per_shard_max_memory_mib(tenant.quota_mode, shard_count);
         let req_mem = u64::from(memory_mib);
 
-        // First attempt against in-memory tracked live jobs (zero RPC fast path).
+        // First attempt against in-memory tracked live jobs (zero RPC fast path after warm-up).
         match self.try_insert_reservation(
             tenant_id,
             shard_id,
@@ -998,9 +1175,16 @@ impl TenantRegistry {
         }
 
         // Reconcile against the owning shard's authoritative job list to release any exited jobs
-        // (and discover any already-committed request_id after an API restart).
+        // (capturing `commit_gen` BEFORE fetching to prevent stale-snapshot ABA races).
+        let snap_gen = self.current_commit_gen();
         if let Some(summaries) = fetch_shard_jobs() {
-            self.reconcile_shard(shard_id, &summaries, now_unix_ms, &mut query_job);
+            self.reconcile_shard_with_gen(
+                shard_id,
+                &summaries,
+                snap_gen,
+                now_unix_ms,
+                &mut query_job,
+            );
         }
 
         match self.try_insert_reservation(
@@ -1029,14 +1213,15 @@ impl TenantRegistry {
         let now = Instant::now();
         let mut rl = self.rate_limiters.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Check global tenant bucket first if configured.
+        // Atomic dual check (M4): ensure BOTH global and per-tier buckets have capacity
+        // BEFORE debiting either, so throttling in one tier never drains the global bucket.
         if let Some((rate, burst)) = tenant.global_rate_limit {
             let bucket = rl
                 .per_tenant
                 .entry(tenant.tenant_id)
                 .or_insert_with(|| TokenBucket::new(rate, burst, now));
             bucket.reconfigure(rate, burst, now);
-            if let Err((retry_after_secs, retry_after_ms)) = bucket.try_acquire(now) {
+            if let Err((retry_after_secs, retry_after_ms)) = bucket.check_available(now) {
                 return Err(QuotaDenial::RateLimited {
                     tenant_id: tenant.tenant_id,
                     tier,
@@ -1047,18 +1232,26 @@ impl TenantRegistry {
         }
 
         let burst = tier_quota.effective_burst();
-        let bucket = rl
+        let tier_bucket = rl
             .per_tier
             .entry((tenant.tenant_id, tier))
             .or_insert_with(|| TokenBucket::new(tier_quota.max_create_rate_per_sec, burst, now));
-        bucket.reconfigure(tier_quota.max_create_rate_per_sec, burst, now);
-        if let Err((retry_after_secs, retry_after_ms)) = bucket.try_acquire(now) {
+        tier_bucket.reconfigure(tier_quota.max_create_rate_per_sec, burst, now);
+        if let Err((retry_after_secs, retry_after_ms)) = tier_bucket.check_available(now) {
             return Err(QuotaDenial::RateLimited {
                 tenant_id: tenant.tenant_id,
                 tier,
                 retry_after_secs,
                 retry_after_ms,
             });
+        }
+
+        // Both passed -> debit atomically under the same lock.
+        tier_bucket.consume();
+        if tenant.global_rate_limit.is_some()
+            && let Some(global_bucket) = rl.per_tenant.get_mut(&tenant.tenant_id)
+        {
+            global_bucket.consume();
         }
         Ok(())
     }
@@ -1077,7 +1270,7 @@ impl TenantRegistry {
         max_mem: u64,
     ) -> ReserveAttempt {
         let mut guard = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_known_unexpired(shard_id, tenant_id, request_id, now_unix_ms) {
+        if guard.is_known_or_inflight(shard_id, tenant_id, request_id, now_unix_ms) {
             return ReserveAttempt::IdempotentHit;
         }
         let (cur_jobs, cur_mem) = guard.shard_usage(shard_id, tenant_id, tier);
@@ -1106,10 +1299,15 @@ impl TenantRegistry {
             PendingReservation {
                 tenant_id,
                 shard_id,
+                request_id,
                 tier,
                 memory_mib: req_mem,
             },
         );
+        *guard
+            .pending_requests
+            .entry((shard_id, tenant_id, request_id))
+            .or_insert(0) += 1;
         ReserveAttempt::Reserved(QuotaReservation {
             inner: Some(ActiveReservation {
                 accounting: Arc::clone(&self.accounting),
@@ -1120,6 +1318,7 @@ impl TenantRegistry {
                 tier,
                 memory_mib: req_mem,
                 deadline_unix_ms,
+                now_unix_ms,
             }),
         })
     }
@@ -1370,33 +1569,40 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-pub(crate) fn fill_random_bytes(out: &mut [u8]) {
+/// Derive a tenant-scoped, domain-separated `RequestId` from `(tenant_id, client_request_id)`
+/// so two tenants submitting the exact same `request_id` can never collide in `ShardLog.dedup`
+/// while retries by the same tenant deterministically produce the identical scoped key (B5).
+pub(crate) fn scope_request_id_for_tenant(
+    tenant_id: TenantId,
+    client_request_id: RequestId,
+) -> RequestId {
+    let mut input = Vec::with_capacity(TENANT_REQ_ID_DOMAIN.len() + 8 + 16);
+    input.extend_from_slice(TENANT_REQ_ID_DOMAIN);
+    input.extend_from_slice(&tenant_id.to_le_bytes());
+    input.extend_from_slice(&client_request_id);
+    let digest = sha256(&input);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+/// Fill `out` strictly from the OS CSPRNG (`/dev/urandom`). Fails closed on I/O error
+/// rather than falling back to non-cryptographic hashing (Minor 3).
+pub(crate) fn fill_random_bytes(out: &mut [u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::fs::File;
         use std::io::Read;
-        if let Ok(mut f) = File::open("/dev/urandom")
-            && f.read_exact(out).is_ok()
-        {
-            return;
-        }
+        let mut f =
+            File::open("/dev/urandom").map_err(|e| format!("failed to open /dev/urandom: {e}"))?;
+        f.read_exact(out)
+            .map_err(|e| format!("failed to read from /dev/urandom: {e}"))?;
+        Ok(())
     }
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let mut pos = 0usize;
-    while pos < out.len() {
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(seq);
-        h.write_u128(nanos);
-        h.write_u32(std::process::id());
-        let bytes = h.finish().to_le_bytes();
-        let take = (out.len() - pos).min(8);
-        out[pos..pos + take].copy_from_slice(&bytes[..take]);
-        pos += take;
+    #[cfg(not(unix))]
+    {
+        let _ = out;
+        Err("OS CSPRNG (/dev/urandom) unavailable on this platform".to_owned())
     }
 }
 
@@ -1675,5 +1881,328 @@ mod tests {
             )
             .expect("quota should be released after job 0:1 exited");
         r3.commit(JobId::new(0, 4), false);
+    }
+
+    #[test]
+    fn reconcile_shard_with_gen_preserves_newer_concurrent_commits_against_aba() {
+        let reg = TenantRegistry::new();
+        let mut t = TenantRecord::new(42, "aba-co", TenantQuotaMode::HomeShard);
+        t.on_demand = TierQuota {
+            max_concurrent_jobs: 2,
+            max_create_rate_per_sec: 1000,
+            burst_override: None,
+            max_memory_mib: 4096,
+        };
+        reg.create_tenant(t).unwrap();
+
+        let r1 = reg
+            .try_reserve_create(
+                42,
+                0,
+                [1u8; 16],
+                JobTier::OnDemand,
+                512,
+                99_999,
+                1,
+                1_000,
+                || None,
+                |_| None,
+            )
+            .unwrap();
+        r1.commit(JobId::new(0, 1), false);
+
+        // Snapshot generation BEFORE concurrent job 2 commits (simulating a stale
+        // `list_jobs_for_shard` snapshot taken concurrently with a new create, B8).
+        let stale_gen = reg.current_commit_gen();
+
+        let r2 = reg
+            .try_reserve_create(
+                42,
+                0,
+                [2u8; 16],
+                JobTier::OnDemand,
+                512,
+                99_999,
+                1,
+                1_000,
+                || None,
+                |_| None,
+            )
+            .unwrap();
+        r2.commit(JobId::new(0, 2), false);
+
+        // Stale snapshot only contains job 0:1 -> MUST preserve newer job 0:2!
+        let stale_snapshot = vec![JobSummary {
+            job_id: JobId::new(0, 1),
+            tenant_id: 42,
+            state: JobState::Running,
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            control_endpoint: String::new(),
+            exit_code: None,
+            exit_reason: None,
+        }];
+        reg.reconcile_shard_with_gen(0, &stale_snapshot, stale_gen, 1_000, |_| None);
+
+        let snap = reg.quota_snapshot(42, &[0]).unwrap();
+        assert_eq!(
+            snap.on_demand.total_active_jobs, 2,
+            "stale snapshot MUST NOT evict concurrently committed job 0:2"
+        );
+        assert_eq!(snap.on_demand.total_active_memory_mib, 1024);
+
+        // A 3rd create MUST still be denied because 2/2 are active!
+        assert!(matches!(
+            reg.try_reserve_create(
+                42,
+                0,
+                [3u8; 16],
+                JobTier::OnDemand,
+                512,
+                99_999,
+                1,
+                1_000,
+                || None,
+                |_| None,
+            ),
+            Err(QuotaDenial::ConcurrentJobsExceeded {
+                current: 2,
+                limit: 2,
+                ..
+            })
+        ));
+
+        // Reconciling with a FRESH generation captured AFTER job 0:2 committed DOES evict
+        // job 0:2 if the shard log no longer reports it as live.
+        let fresh_gen = reg.current_commit_gen();
+        reg.reconcile_shard_with_gen(0, &stale_snapshot, fresh_gen, 1_000, |_| None);
+        let snap2 = reg.quota_snapshot(42, &[0]).unwrap();
+        assert_eq!(snap2.on_demand.total_active_jobs, 1);
+    }
+
+    #[test]
+    fn dual_rate_limit_is_atomic_and_does_not_starve_on_demand_when_spot_throttled() {
+        let reg = TenantRegistry::new();
+        let mut t = TenantRecord::new(55, "atomic-rl", TenantQuotaMode::HomeShard);
+        // Global allows burst=2; spot allows burst=1; on-demand allows burst=2.
+        t.global_rate_limit = Some((1, 2));
+        t.spot = TierQuota {
+            max_concurrent_jobs: 10,
+            max_create_rate_per_sec: 1,
+            burst_override: Some(1),
+            max_memory_mib: 8192,
+        };
+        t.on_demand = TierQuota {
+            max_concurrent_jobs: 10,
+            max_create_rate_per_sec: 1,
+            burst_override: Some(2),
+            max_memory_mib: 8192,
+        };
+        reg.create_tenant(t).unwrap();
+
+        // 1st spot succeeds (global: 2->1, spot: 1->0).
+        let s1 = reg
+            .try_reserve_create(
+                55,
+                0,
+                [10u8; 16],
+                JobTier::Spot,
+                128,
+                99_999,
+                1,
+                1_000,
+                || None,
+                |_| None,
+            )
+            .unwrap();
+        s1.commit(JobId::new(0, 1), false);
+
+        // Hammer 5 throttled spot creates -> spot is empty, MUST NOT drain the remaining
+        // global token (M4)!
+        for i in 11..=15u8 {
+            assert!(matches!(
+                reg.try_reserve_create(
+                    55,
+                    0,
+                    [i; 16],
+                    JobTier::Spot,
+                    128,
+                    99_999,
+                    1,
+                    1_000,
+                    || None,
+                    |_| None,
+                ),
+                Err(QuotaDenial::RateLimited {
+                    tier: JobTier::Spot,
+                    ..
+                })
+            ));
+        }
+
+        // Immediate on-demand create MUST succeed because the global token was not drained!
+        let od1 = reg
+            .try_reserve_create(
+                55,
+                0,
+                [20u8; 16],
+                JobTier::OnDemand,
+                128,
+                99_999,
+                1,
+                1_000,
+                || None,
+                |_| None,
+            )
+            .expect("on-demand must not be starved by rejected spot calls");
+        od1.commit(JobId::new(0, 2), false);
+    }
+
+    #[test]
+    fn cold_start_reconciliation_inflight_retry_and_known_request_ttl_cap() {
+        let reg = TenantRegistry::new();
+        let mut t = TenantRecord::new(66, "m5-quota", TenantQuotaMode::HomeShard);
+        t.on_demand = TierQuota {
+            max_concurrent_jobs: 1,
+            max_create_rate_per_sec: 1000,
+            burst_override: None,
+            max_memory_mib: 1024,
+        };
+        reg.create_tenant(t).unwrap();
+
+        // M5.1: Cold-start API front reconciles live shard jobs once on first create!
+        let preexisting = vec![JobSummary {
+            job_id: JobId::new(0, 1),
+            tenant_id: 66,
+            state: JobState::Running,
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            control_endpoint: String::new(),
+            exit_code: None,
+            exit_reason: None,
+        }];
+        let denied = reg.try_reserve_create(
+            66,
+            0,
+            [1u8; 16],
+            JobTier::OnDemand,
+            256,
+            99_999,
+            1,
+            1_000,
+            || Some(preexisting.clone()),
+            |_| None,
+        );
+        assert!(
+            matches!(
+                denied,
+                Err(QuotaDenial::ConcurrentJobsExceeded {
+                    current: 1,
+                    limit: 1,
+                    ..
+                })
+            ),
+            "cold-start reconciliation must observe pre-existing shard job: {:?}",
+            denied.err()
+        );
+
+        // M5.2: Concurrent in-flight identical request_id retry is not rejected as quota_exceeded!
+        let reg2 = TenantRegistry::new();
+        let mut t2 = TenantRecord::new(67, "inflight", TenantQuotaMode::HomeShard);
+        t2.on_demand = TierQuota {
+            max_concurrent_jobs: 1,
+            max_create_rate_per_sec: 1000,
+            burst_override: None,
+            max_memory_mib: 1024,
+        };
+        reg2.create_tenant(t2).unwrap();
+
+        let inflight_req = [0xAA; 16];
+        let r1 = reg2
+            .try_reserve_create(
+                67,
+                0,
+                inflight_req,
+                JobTier::OnDemand,
+                512,
+                u64::MAX, // M5.3: u64::MAX deadline must be clamped to bounded TTL
+                1,
+                5_000,
+                || Some(Vec::new()),
+                |_| None,
+            )
+            .unwrap();
+        // While r1 is uncommitted (in-flight), identical request_id passes as idempotent retry...
+        let r1_dup = reg2
+            .try_reserve_create(
+                67,
+                0,
+                inflight_req,
+                JobTier::OnDemand,
+                512,
+                u64::MAX,
+                1,
+                5_000,
+                || Some(Vec::new()),
+                |_| None,
+            )
+            .expect("in-flight retry of same request_id must not hit 403 quota_exceeded");
+        // ...while a DIFFERENT request_id is rejected at 1/1!
+        assert!(matches!(
+            reg2.try_reserve_create(
+                67,
+                0,
+                [0xBB; 16],
+                JobTier::OnDemand,
+                512,
+                99_999,
+                1,
+                5_000,
+                || Some(Vec::new()),
+                |_| None,
+            ),
+            Err(QuotaDenial::ConcurrentJobsExceeded {
+                current: 1,
+                limit: 1,
+                ..
+            })
+        ));
+        r1.commit(JobId::new(0, 1), false);
+        r1_dup.commit(JobId::new(0, 1), true);
+
+        // M5.3: Verify deadline was clamped so advancing past MAX_KNOWN_REQUEST_TTL_MS prunes it.
+        {
+            let guard = reg2.accounting.lock().unwrap();
+            let entry = guard
+                .known_requests
+                .get(&(0, 67, inflight_req))
+                .expect("known request recorded");
+            assert!(
+                entry.deadline_unix_ms <= 5_000 + MAX_KNOWN_REQUEST_TTL_MS,
+                "u64::MAX deadline must be clamped"
+            );
+        }
+        reg2.reconcile_shard(0, &[], 5_000 + MAX_KNOWN_REQUEST_TTL_MS + 1, |_| None);
+        {
+            let guard = reg2.accounting.lock().unwrap();
+            assert!(!guard.known_requests.contains_key(&(0, 67, inflight_req)));
+        }
+    }
+
+    #[test]
+    fn custom_rvk_prefixed_key_is_not_shadowed_by_structured_lookup() {
+        let reg = TenantRegistry::new();
+        reg.create_tenant(TenantRecord::new(
+            88,
+            "custom-rvk",
+            TenantQuotaMode::HomeShard,
+        ))
+        .unwrap();
+        let custom_with_prefix = "rvk_custom_not_structured.secret_suffix";
+        reg.register_api_key(88, "legacy-rvk", custom_with_prefix)
+            .unwrap();
+        assert_eq!(reg.authenticate_token(custom_with_prefix), Some(88));
     }
 }

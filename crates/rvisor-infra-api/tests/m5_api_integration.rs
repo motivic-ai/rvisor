@@ -721,7 +721,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
         ],
-        &format!(r#"{{"job_id":"{a1_id_str}","network_id":1001}}"#),
+        &format!(r#"{{"job_id":"{a1_id_str}","network_id":10}}"#),
     );
     assert_eq!(put_alias_a.status, 200, "body={}", put_alias_a.body);
 
@@ -855,7 +855,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
             ("Authorization", &auth_b),
             ("Content-Type", "application/json"),
         ],
-        &format!(r#"{{"job_id":"{b1_id_str}","network_id":2002}}"#),
+        &format!(r#"{{"job_id":"{b1_id_str}","network_id":20}}"#),
     );
     assert_eq!(put_alias_b.status, 200);
     assert_eq!(
@@ -1102,6 +1102,32 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     let auth2 = format!("Bearer {key2}");
     let auth_admin = "Bearer admin-secret";
 
+    // Create two real sandboxes owned by Tenant 1 so fail-closed route ownership validation (B3) succeeds.
+    let s1 = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &auth1),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"memory_mib":256}"#,
+    );
+    assert_eq!(s1.status, 201, "body={}", s1.body);
+    let s1_id = extract_json_str(&s1.body, "job_id").unwrap();
+    let s2 = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &auth1),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"memory_mib":256}"#,
+    );
+    assert_eq!(s2.status, 201, "body={}", s2.body);
+    let s2_id = extract_json_str(&s2.body, "job_id").unwrap();
+
     // 1. Platform wildcard label accepted & normalized lowercase; lookup resolves immediately.
     let wild_route = http_send(
         addr,
@@ -1111,11 +1137,13 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
             ("Authorization", &auth1),
             ("Content-Type", "application/json"),
         ],
-        r#"{
-            "hostname": "Hello-World.Apps.Rvisor.Local",
-            "exposure_mode": "shared_proxy",
-            "target": {"kind": "single_job", "job_id": "0:1", "network_id": 10, "port": 8080, "tls_mode": "terminate"}
-        }"#,
+        &format!(
+            r#"{{
+                "hostname": "Hello-World.Apps.Rvisor.Local",
+                "exposure_mode": "shared_proxy",
+                "target": {{"kind": "single_job", "job_id": "{s1_id}", "network_id": 1, "port": 8080, "tls_mode": "terminate"}}
+            }}"#
+        ),
     );
     assert_eq!(wild_route.status, 201, "body={}", wild_route.body);
     assert!(
@@ -1189,7 +1217,7 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
                 ("Authorization", &auth1),
                 ("Content-Type", "application/json"),
             ],
-            &format!(r#"{{"hostname":"{reserved}","job_id":"0:1"}}"#),
+            &format!(r#"{{"hostname":"{reserved}","job_id":"{s1_id}"}}"#),
         );
         assert_eq!(
             route_rej.status, 403,
@@ -1227,23 +1255,25 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
             ("Authorization", &auth1),
             ("Content-Type", "application/json"),
         ],
-        r#"{
-            "hostname": "shop.customdomain.org",
-            "exposure_mode": "dedicated_url",
-            "cert_id": 500,
-            "target": {
-                "kind": "replica_pool",
-                "service_id": "svc-shop",
-                "network_id": 10,
-                "balancing_policy": {"kind": "bounded_consistent_hash", "key": "client_ip", "load_bound": 125},
-                "scale_from_zero": true,
-                "drain_timeout_ms": 12000,
-                "replicas": [
-                    {"job_id": "0:1", "endpoint": "[fd00::1]:8443", "state": "ready", "reported_load_score": 10},
-                    {"job_id": "0:2", "endpoint": "[fd00::2]:8443", "state": "draining", "reported_load_score": 80}
-                ]
-            }
-        }"#,
+        &format!(
+            r#"{{
+                "hostname": "shop.customdomain.org",
+                "exposure_mode": "dedicated_url",
+                "cert_id": 500,
+                "target": {{
+                    "kind": "replica_pool",
+                    "service_id": "svc-shop",
+                    "network_id": 1,
+                    "balancing_policy": {{"kind": "bounded_consistent_hash", "key": "client_ip", "load_bound": 125}},
+                    "scale_from_zero": true,
+                    "drain_timeout_ms": 12000,
+                    "replicas": [
+                        {{"job_id": "{s1_id}", "endpoint": "[fd00::1]:8443", "state": "ready", "reported_load_score": 10}},
+                        {{"job_id": "{s2_id}", "endpoint": "[fd00::2]:8443", "state": "draining", "reported_load_score": 80}}
+                    ]
+                }}
+            }}"#
+        ),
     );
     assert_eq!(pool_route.status, 201, "body={}", pool_route.body);
 
@@ -1293,7 +1323,7 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
             .contains(r#""key_authorization":"challenge-xyz.jwk-thumbprint""#)
     );
 
-    // Tenant 2 cannot verify Tenant 1's domain; wrong token rejected.
+    // Neither Tenant 2 nor Tenant 1 can self-verify custom domains (B7)!
     let wrong_tenant_verify = http_send(
         addr,
         "POST",
@@ -1306,13 +1336,28 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     );
     assert_eq!(wrong_tenant_verify.status, 403);
 
-    // Tenant 1 verifies with correct TXT token -> directory_version bumps and lookup resolves!
-    let verified = http_send(
+    let self_verify = http_send(
         addr,
         "POST",
         "/v1/ingress/domains/shop.customdomain.org/verify",
         &[
             ("Authorization", &auth1),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(r#"{{"txt_token":"{txt_token}"}}"#),
+    );
+    assert_eq!(
+        self_verify.status, 403,
+        "tenant self-verification must be rejected (B7)"
+    );
+
+    // Admin attests out-of-band DNS TXT verification with correct TXT token -> directory_version bumps and lookup resolves!
+    let verified = http_send(
+        addr,
+        "POST",
+        "/v1/ingress/domains/shop.customdomain.org/verify",
+        &[
+            ("Authorization", auth_admin),
             ("Content-Type", "application/json"),
         ],
         &format!(r#"{{"txt_token":"{txt_token}"}}"#),
@@ -1591,6 +1636,8 @@ fn cli_multi_shard_flag_serves_three_shards_end_to_end() {
             .arg("2000")
             .arg("--apps-domain")
             .arg("apps.cli.test")
+            .arg("--api-key")
+            .arg("cli-admin-key")
             .arg("--addr-file")
             .arg(&addr_file),
     );
@@ -1598,12 +1645,15 @@ fn cli_multi_shard_flag_serves_three_shards_end_to_end() {
 
     assert_eq!(http_send(api_addr, "GET", "/healthz", &[], "").status, 200);
 
-    // Create a large split-across-shards tenant via HTTP admin in local unauth mode and verify creates.
+    // Create a large split-across-shards tenant via authenticated admin HTTP API and verify creates.
     let c_t = http_send(
         api_addr,
         "POST",
         "/v1/tenants",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Authorization", "Bearer cli-admin-key"),
+            ("Content-Type", "application/json"),
+        ],
         r#"{"tenant_id":55,"name":"cli-large","quota_mode":"split_across_shards","issue_key":true}"#,
     );
     assert_eq!(c_t.status, 201, "body={}", c_t.body);
@@ -1642,4 +1692,1200 @@ fn cli_multi_shard_flag_serves_three_shards_end_to_end() {
     assert_eq!(fe.status, 200);
     assert!(fe.body.contains(r#""shard_count":3"#));
     assert!(fe.body.contains(r#""total":15"#));
+}
+
+#[test]
+fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
+    // Minor 1: ApiConfig::Debug MUST redact api_key!
+    let dbg_cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+    )
+    .with_api_key(Some("top-secret-admin-key-999".into()));
+    let dbg_str = format!("{dbg_cfg:?}");
+    assert!(!dbg_str.contains("top-secret-admin-key-999"));
+    assert!(dbg_str.contains("<redacted>"));
+
+    // 1. B2: Legacy unauthenticated local mode (`--api-key` unset, 0 tenants):
+    //    G1 routes keep working while admin/tenancy/ingress-lookup endpoints reject unauth with 401!
+    let unauth_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let unauth_api = ApiServer::start(ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(unauth_log),
+    ))
+    .expect("start unauth api");
+    let uaddr = unauth_api.local_addr();
+
+    // Legacy G1 routes continue working cleanly.
+    assert_eq!(
+        http_send(uaddr, "POST", "/v1/sandboxes", &[], "").status,
+        201
+    );
+    assert_eq!(
+        http_send(uaddr, "GET", "/v1/sandboxes", &[], "").status,
+        200
+    );
+    assert_eq!(http_send(uaddr, "GET", "/v1/workers", &[], "").status, 200);
+    assert_eq!(
+        http_send(uaddr, "GET", "/v1/frontend/sandboxes", &[], "").status,
+        200
+    );
+    assert_eq!(
+        http_send(uaddr, "GET", "/v1/frontend/workers", &[], "").status,
+        200
+    );
+
+    // Mutating admin/tenancy/ingress endpoints MUST return 401 + WWW-Authenticate: Bearer!
+    for (method, path, body) in [
+        (
+            "POST",
+            "/v1/tenants",
+            r#"{"tenant_id":1,"name":"hijack","issue_key":true}"#,
+        ),
+        ("GET", "/v1/tenants", ""),
+        ("POST", "/v1/tenants/1/keys", "{}"),
+        ("GET", "/v1/ingress/lookup?host=foo.apps.rvisor.local", ""),
+        ("GET", "/v1/ingress/acme/foo.example.com/tok1", ""),
+        (
+            "POST",
+            "/v1/ingress/domains/foo.example.com/verify",
+            r#"{"txt_token":"x"}"#,
+        ),
+        (
+            "POST",
+            "/v1/ingress/certs",
+            r#"{"cert_id":1,"is_wildcard":true,"cert_chain_pem":"C","private_key":"K"}"#,
+        ),
+    ] {
+        let resp = http_send(
+            uaddr,
+            method,
+            path,
+            &[("Content-Type", "application/json")],
+            body,
+        );
+        assert_eq!(
+            resp.status, 401,
+            "unauth {method} {path} must fail closed with 401, got {}: {}",
+            resp.status, resp.body
+        );
+        assert_eq!(resp.header("www-authenticate"), Some("Bearer"));
+    }
+    drop(unauth_api);
+
+    // 2. Authenticated multi-tenant mode: B1, B2, B7, M2, Minor 4, Minor 5.
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(1, "t1", TenantQuotaMode::HomeShard))
+        .unwrap();
+    tenants
+        .create_tenant(TenantRecord::new(2, "t2", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let k1 = tenants.issue_api_key(1, "k1").unwrap().plaintext_key;
+    let k2 = tenants.issue_api_key(2, "k2").unwrap().plaintext_key;
+
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log),
+        )
+        .with_api_key(Some("root-admin".into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap()),
+    )
+    .expect("start auth api");
+    let addr = api.local_addr();
+    let auth1 = format!("Bearer {k1}");
+    let auth2 = format!("Bearer {k2}");
+    let auth_admin = "Bearer root-admin";
+
+    // B2: Tenant cannot create tenants, mint keys even for its OWN tenant_id, or upload wildcard cert!
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/tenants",
+            &[
+                ("Authorization", &auth1),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"tenant_id":99,"name":"rogue"}"#,
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/tenants/1/keys",
+            &[
+                ("Authorization", &auth1),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"label":"self-mint"}"#,
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/certs",
+            &[
+                ("Authorization", &auth1),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"cert_id":1,"is_wildcard":true,"cert_chain_pem":"C","private_key":"K"}"#,
+        )
+        .status,
+        403
+    );
+
+    // Minor 5: Tenant 1 cannot pass mismatched `tenant_id: 2` when uploading a cert.
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/certs",
+            &[
+                ("Authorization", &auth1),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"cert_id":5,"tenant_id":2,"cert_chain_pem":"C","private_key":"K"}"#,
+        )
+        .status,
+        403
+    );
+
+    // Minor 4: Invalid initial `api_key` on POST /v1/tenants MUST NOT leave a half-created tenant!
+    let bad_key_tenant = http_send(
+        addr,
+        "POST",
+        "/v1/tenants",
+        &[
+            ("Authorization", auth_admin),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"tenant_id":777,"name":"half-created","api_key":"bad key with space"}"#,
+    );
+    assert_eq!(bad_key_tenant.status, 400);
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/tenants/777",
+            &[("Authorization", auth_admin)],
+            "",
+        )
+        .status,
+        404,
+        "invalid api_key must not leave a half-created tenant behind"
+    );
+
+    // M2: Tenant keys rejected with 403 on GET /v1/workers and GET /v1/frontend/workers (Admin 200).
+    assert_eq!(
+        http_send(addr, "GET", "/v1/workers", &[("Authorization", &auth1)], "").status,
+        403
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/frontend/workers",
+            &[("Authorization", &auth1)],
+            ""
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/workers",
+            &[("Authorization", auth_admin)],
+            ""
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/frontend/workers",
+            &[("Authorization", auth_admin)],
+            ""
+        )
+        .status,
+        200
+    );
+
+    // B1 & B7: Register domain & ACME challenge as Tenant 1; Tenant 1 cannot self-verify (B7),
+    // and Tenant 2 gets 403 on GET /v1/ingress/lookup & GET /v1/ingress/acme/... (B1)!
+    let s1 = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &auth1),
+            ("Content-Type", "application/json"),
+        ],
+        "{}",
+    );
+    assert_eq!(s1.status, 201);
+    let s1_id = extract_json_str(&s1.body, "job_id").unwrap();
+
+    // Minor 8: Unrelated customer domain `api.customer.com` is allowed (only platform control domains blocked).
+    let reg = http_send(
+        addr,
+        "POST",
+        "/v1/ingress/domains",
+        &[
+            ("Authorization", &auth1),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"api.customer.com"}"#,
+    );
+    assert_eq!(reg.status, 201, "body={}", reg.body);
+    let txt = extract_json_str(&reg.body, "txt_token").unwrap();
+
+    assert_eq!(
+        http_send(
+            addr,
+            "PUT",
+            "/v1/ingress/acme/api.customer.com/tok-secret",
+            &[
+                ("Authorization", &auth1),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"key_authorization":"tok-secret.thumb"}"#,
+        )
+        .status,
+        200
+    );
+
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[
+                ("Authorization", &auth1),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"hostname":"api.customer.com","job_id":"{s1_id}","network_id":1}}"#),
+        )
+        .status,
+        201
+    );
+
+    // B7: Tenant 1 echoing back its own txt_token gets 403 Forbidden!
+    let self_verify = http_send(
+        addr,
+        "POST",
+        "/v1/ingress/domains/api.customer.com/verify",
+        &[
+            ("Authorization", &auth1),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(r#"{{"txt_token":"{txt}"}}"#),
+    );
+    assert_eq!(self_verify.status, 403);
+    // Domain MUST still fail closed on admin lookup!
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/ingress/lookup?host=api.customer.com",
+            &[("Authorization", auth_admin)],
+            "",
+        )
+        .status,
+        403
+    );
+
+    // Admin verifies -> now resolvable by Admin only.
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/domains/api.customer.com/verify",
+            &[
+                ("Authorization", auth_admin),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"txt_token":"{txt}"}}"#),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/ingress/lookup?host=api.customer.com",
+            &[("Authorization", auth_admin)],
+            "",
+        )
+        .status,
+        200
+    );
+
+    // B1: Tenant 2 (and Tenant 1) MUST get 403 Forbidden on /v1/ingress/lookup & /v1/ingress/acme/...!
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/ingress/lookup?host=api.customer.com",
+            &[("Authorization", &auth2)],
+            "",
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/ingress/acme/api.customer.com/tok-secret",
+            &[("Authorization", &auth2)],
+            "",
+        )
+        .status,
+        403
+    );
+    // Unauthenticated gets 401 on both.
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/ingress/lookup?host=api.customer.com",
+            &[],
+            ""
+        )
+        .status,
+        401
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/ingress/acme/api.customer.com/tok-secret",
+            &[],
+            ""
+        )
+        .status,
+        401
+    );
+}
+
+#[test]
+fn security_b3_b4_ingress_route_and_alias_ownership_fail_closed() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(10, "alpha", TenantQuotaMode::HomeShard))
+        .unwrap();
+    tenants
+        .create_tenant(TenantRecord::new(20, "beta", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let ka = tenants.issue_api_key(10, "ka").unwrap().plaintext_key;
+    let kb = tenants.issue_api_key(20, "kb").unwrap().plaintext_key;
+
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log.clone()),
+        )
+        .with_api_key(Some("admin-b34".into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap()),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+    let auth_a = format!("Bearer {ka}");
+    let auth_b = format!("Bearer {kb}");
+
+    // Tenant A creates a_job and places it on network_id = 1001; Tenant B creates b_job (unplaced -> network_id = 20).
+    let a_resp = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &auth_a),
+            ("Content-Type", "application/json"),
+        ],
+        "{}",
+    );
+    assert_eq!(a_resp.status, 201);
+    let a_id_str = extract_json_str(&a_resp.body, "job_id").unwrap();
+    let a_id = parse_job_id_str(&a_id_str);
+    shared_log
+        .append_placement(
+            LeaderTerm(1),
+            PlacementRecord::assigned(a_id, 1, Attempt(1), PlacementEpoch(1), 1001, 0),
+        )
+        .unwrap();
+
+    let b_resp = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &auth_b),
+            ("Content-Type", "application/json"),
+        ],
+        "{}",
+    );
+    assert_eq!(b_resp.status, 201);
+    let b_id_str = extract_json_str(&b_resp.body, "job_id").unwrap();
+    let b_id = parse_job_id_str(&b_id_str);
+
+    // B3: Tenant B CANNOT point an ingress route at Tenant A's job, a nonexistent job,
+    //     a mismatched network_id, or a ReplicaPool containing even one foreign job!
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"hostname":"hijack1.apps.rvisor.local","job_id":"{a_id_str}","network_id":1001}}"#),
+        )
+        .status,
+        404
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"hostname":"hijack2.apps.rvisor.local","job_id":"0:999","network_id":20}"#,
+        )
+        .status,
+        404
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"hostname":"hijack3.apps.rvisor.local","job_id":"{b_id_str}","network_id":1001}}"#),
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(
+                r#"{{
+                    "hostname": "hijack4.apps.rvisor.local",
+                    "target": {{
+                        "kind": "replica_pool",
+                        "service_id": "mix",
+                        "network_id": 20,
+                        "replicas": [
+                            {{"job_id": "{b_id_str}", "endpoint": "[fd00::2]:80"}},
+                            {{"job_id": "{a_id_str}", "endpoint": "[fd00::1]:80"}}
+                        ]
+                    }}
+                }}"#
+            ),
+        )
+        .status,
+        404
+    );
+    // Tenant A's own route targeting a_job on its placed network_id=1001 succeeds!
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"hostname":"legit.apps.rvisor.local","job_id":"{a_id_str}","network_id":1001}}"#),
+        )
+        .status,
+        201
+    );
+
+    // B4: Tenant A binds internal DNS alias "db" -> a_job on network_id=1001.
+    assert_eq!(
+        http_send(
+            addr,
+            "PUT",
+            "/v1/aliases/db",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"job_id":"{a_id_str}","network_id":1001}}"#),
+        )
+        .status,
+        200
+    );
+    assert_eq!(api.aliases().lookup_by_network(1001, "db"), Some(a_id));
+
+    // Tenant B CANNOT alias nonexistent job, foreign job, or Tenant A's network_id=1001!
+    assert_eq!(
+        http_send(
+            addr,
+            "PUT",
+            "/v1/aliases/db",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"job_id":"0:999","network_id":20}"#,
+        )
+        .status,
+        404
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "PUT",
+            "/v1/aliases/db",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"job_id":"{a_id_str}","network_id":1001}}"#),
+        )
+        .status,
+        404
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "PUT",
+            "/v1/aliases/db",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"job_id":"{b_id_str}","network_id":1001}}"#),
+        )
+        .status,
+        403
+    );
+    // Direct store-level B4 defense-in-depth: cross-tenant network hijack rejected with Forbidden!
+    assert!(matches!(
+        api.aliases().set(20, 1001, "db", b_id),
+        Err(DirectoryError::Forbidden(_))
+    ));
+    // Tenant A's internal DNS binding MUST remain completely intact!
+    assert_eq!(api.aliases().lookup_by_network(1001, "db"), Some(a_id));
+}
+
+#[test]
+fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
+    use rvisor_protocol::{
+        AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, HashAlgorithm, JobCreateRequest,
+        JobKind, JobTier, PreemptionOutcome,
+    };
+
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(10, "alpha", TenantQuotaMode::HomeShard))
+        .unwrap();
+    tenants
+        .create_tenant(TenantRecord::new(20, "beta", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let ka = tenants.issue_api_key(10, "ka").unwrap().plaintext_key;
+    let kb = tenants.issue_api_key(20, "kb").unwrap().plaintext_key;
+
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log.clone()),
+        )
+        .with_api_key(Some("admin-b5".into()))
+        .with_tenants(tenants),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+    let auth_a = format!("Bearer {ka}");
+    let auth_b = format!("Bearer {kb}");
+
+    // 1. Cross-tenant identical `request_id`: Tenant A and Tenant B submit the EXACT SAME
+    //    `request_id` on the same shard -> domain separation prevents collision/leak!
+    let (shared_req_hex, _) = req_id_hex(7, 77);
+    let a_create = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &auth_a),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(r#"{{"request_id":"{shared_req_hex}"}}"#),
+    );
+    assert_eq!(a_create.status, 201, "body={}", a_create.body);
+    let a_job_str = extract_json_str(&a_create.body, "job_id").unwrap();
+    let a_job = parse_job_id_str(&a_job_str);
+
+    let b_create = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &auth_b),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(r#"{{"request_id":"{shared_req_hex}"}}"#),
+    );
+    assert_eq!(
+        b_create.status, 201,
+        "Tenant B must get its own job, never Tenant A's deduplicated job: {}",
+        b_create.body
+    );
+    let b_job_str = extract_json_str(&b_create.body, "job_id").unwrap();
+    assert_ne!(
+        b_job_str, a_job_str,
+        "Tenant B MUST NOT receive Tenant A's JobId"
+    );
+
+    // Tenant B retrying the same request_id deduplicates to Tenant B's OWN job (200 OK).
+    let b_retry = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &auth_b),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(r#"{{"request_id":"{shared_req_hex}"}}"#),
+    );
+    assert_eq!(b_retry.status, 200);
+    assert_eq!(extract_json_str(&b_retry.body, "job_id"), Some(b_job_str));
+
+    // 2. Defense-in-depth B5 check: even if a foreign job owned by Tenant 10 somehow ALREADY
+    //    exists in ShardLog under the exact scoped RequestId that Tenant 20 will compute,
+    //    the API verifies ownership on `outcome.deduplicated` and returns 409 without leaking!
+    let (collide_hex, _) = req_id_hex(9, 99);
+    // First discover the exact scoped RequestId Tenant 20 produces by observing a create?
+    // Even simpler: compute SHA-256("rvisor-tenant-req-v1\0" || 20u64.to_le_bytes() || raw)
+    // by creating a temp job via Tenant 20 on a throwaway request, OR look up Tenant B's first
+    // job's stored scoped request_id in `shared_log`!
+    // Wait: let's insert a Tenant 10 job using Tenant 20's scoped request_id for `shared_req_hex`
+    // on a fresh API/log where Tenant 20 hasn't submitted `shared_req_hex` yet!
+    let b_stored_scoped_req_id = shared_log
+        .query_job(parse_job_id_str(
+            &extract_json_str(&b_create.body, "job_id").unwrap(),
+        ))
+        .create_request
+        .unwrap()
+        .request_id;
+    let collide_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let foreign_job = collide_log
+        .append_create(
+            Some(LeaderTerm(1)),
+            JobCreateRequest {
+                record_version: RECORD_VERSION,
+                blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                kind: JobKind::Sandbox,
+                shape_class: 0,
+                tenant_id: 10, // Owned by Tenant 10!
+                request_id: b_stored_scoped_req_id,
+                manifest_digest: [0u8; 32],
+                spec_digest: [0u8; 32],
+                cpu_millis: 1000,
+                memory_mib: 512,
+                deadline_unix_ms: u64::MAX / 2,
+                flags: CreateFlags::new(
+                    CreateMode::Create,
+                    JobTier::OnDemand,
+                    PreemptionOutcome::Move,
+                    false,
+                ),
+                policy_id: 0,
+                affinity_hint: AffinityHint::default(),
+                job_id: JobId::ZERO,
+            },
+            1_000,
+        )
+        .unwrap();
+    let tenants2 = TenantRegistry::new();
+    tenants2
+        .create_tenant(TenantRecord::new(20, "beta2", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let kb2 = tenants2.issue_api_key(20, "kb2").unwrap().plaintext_key;
+    let api_collide = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(collide_log),
+        )
+        .with_api_key(Some("admin-c".into()))
+        .with_tenants(tenants2),
+    )
+    .expect("start collide api");
+    let collide_resp = http_send(
+        api_collide.local_addr(),
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &format!("Bearer {kb2}")),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(r#"{{"request_id":"{shared_req_hex}"}}"#),
+    );
+    assert_eq!(
+        collide_resp.status, 409,
+        "cross-tenant dedup collision MUST return 409 without leaking foreign job: {}",
+        collide_resp.body
+    );
+    assert!(
+        collide_resp
+            .body
+            .contains(r#""error":"request_id_conflict""#)
+    );
+    let foreign_str = format!(
+        "{}:{}",
+        foreign_job.job_id.shard, foreign_job.job_id.sequence
+    );
+    assert!(
+        !collide_resp.body.contains(&foreign_str),
+        "409 conflict body MUST NOT leak foreign JobId: {}",
+        collide_resp.body
+    );
+    drop(api_collide);
+
+    // 3. Fail-closed Resume hijack prevention (B5):
+    //    Place and exit Tenant A's job, then Tenant B tries `mode: "resume"` -> 404!
+    shared_log
+        .append_placement(
+            LeaderTerm(1),
+            PlacementRecord::assigned(a_job, 1, Attempt(1), PlacementEpoch(1), 0, 0),
+        )
+        .unwrap();
+    shared_log
+        .append_exit(
+            LeaderTerm(1),
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: a_job,
+                reason: ExitReason::Exited,
+                worker_id: 1,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1_700_000_000_000,
+            },
+        )
+        .unwrap();
+
+    let hijack_resume = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &auth_b),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(r#"{{"request_id":"{collide_hex}","mode":"resume","job_id":"{a_job_str}"}}"#),
+    );
+    assert_eq!(
+        hijack_resume.status, 404,
+        "Tenant B must not resume Tenant A's job: {}",
+        hijack_resume.body
+    );
+
+    // 4. Unreachable shard during Tenant Resume MUST fail closed with 503 (never fall through)!
+    let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let tenants_dead = TenantRegistry::new();
+    tenants_dead
+        .create_tenant(TenantRecord::new(
+            20,
+            "beta-dead",
+            TenantQuotaMode::HomeShard,
+        ))
+        .unwrap();
+    let kb_dead = tenants_dead.issue_api_key(20, "kd").unwrap().plaintext_key;
+    let api_dead = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::MultiShard(
+                MultiShardConfig::new(vec![ShardEndpoint::single(0, dead_addr)])
+                    .with_rpc_timeout(Duration::from_millis(200))
+                    .with_max_leader_retries(0),
+            ),
+        )
+        .with_api_key(Some("admin-dead".into()))
+        .with_tenants(tenants_dead),
+    )
+    .expect("start dead-shard api");
+    let resume_503 = http_send(
+        api_dead.local_addr(),
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &format!("Bearer {kb_dead}")),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"mode":"resume","job_id":"0:1"}"#,
+    );
+    assert_eq!(
+        resume_503.status, 503,
+        "unreachable shard on tenant resume must fail closed with 503: {}",
+        resume_503.body
+    );
+}
+
+#[test]
+fn security_b6_cross_tenant_private_key_isolation_after_domain_transfer() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(1, "t-a", TenantQuotaMode::HomeShard))
+        .unwrap();
+    tenants
+        .create_tenant(TenantRecord::new(2, "t-b", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let ka = tenants.issue_api_key(1, "ka").unwrap().plaintext_key;
+    let kb = tenants.issue_api_key(2, "kb").unwrap().plaintext_key;
+
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log),
+        )
+        .with_api_key(Some("admin-b6".into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap()),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+    let auth_a = format!("Bearer {ka}");
+    let auth_b = format!("Bearer {kb}");
+    let auth_admin = "Bearer admin-b6";
+
+    let job_a = extract_json_str(
+        &http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            "{}",
+        )
+        .body,
+        "job_id",
+    )
+    .unwrap();
+    let job_b = extract_json_str(
+        &http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            "{}",
+        )
+        .body,
+        "job_id",
+    )
+    .unwrap();
+
+    // 1. Tenant A registers, Admin verifies, Tenant A uploads cert + route -> signer gets Tenant A's key.
+    let reg_a = http_send(
+        addr,
+        "POST",
+        "/v1/ingress/domains",
+        &[
+            ("Authorization", &auth_a),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"handoff.example.org"}"#,
+    );
+    assert_eq!(reg_a.status, 201);
+    let txt_a = extract_json_str(&reg_a.body, "txt_token").unwrap();
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/domains/handoff.example.org/verify",
+            &[
+                ("Authorization", auth_admin),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"txt_token":"{txt_a}"}}"#),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/certs",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"cert_id":10,"hostname":"handoff.example.org","cert_chain_pem":"CERT-A","private_key":"TENANT-A-PRIVATE-KEY"}"#,
+        )
+        .status,
+        201
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"hostname":"handoff.example.org","job_id":"{job_a}","network_id":1}}"#),
+        )
+        .status,
+        201
+    );
+    let mat_a = api
+        .certs()
+        .fetch_for_sni_signer(true, api.ingress(), "handoff.example.org")
+        .expect("signer fetch for Tenant A");
+    assert_eq!(mat_a.private_key.as_bytes(), b"TENANT-A-PRIVATE-KEY");
+
+    // 2. Tenant A revokes domain -> Tenant B registers, Admin verifies, Tenant B creates route WITHOUT uploading cert yet.
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/domains/handoff.example.org/revoke",
+            &[("Authorization", &auth_a)],
+            "",
+        )
+        .status,
+        200
+    );
+    let reg_b = http_send(
+        addr,
+        "POST",
+        "/v1/ingress/domains",
+        &[
+            ("Authorization", &auth_b),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"handoff.example.org"}"#,
+    );
+    assert_eq!(reg_b.status, 201);
+    let txt_b = extract_json_str(&reg_b.body, "txt_token").unwrap();
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/domains/handoff.example.org/verify",
+            &[
+                ("Authorization", auth_admin),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"txt_token":"{txt_b}"}}"#),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"hostname":"handoff.example.org","job_id":"{job_b}","network_id":2}}"#),
+        )
+        .status,
+        201
+    );
+
+    // B6: Signer lookup MUST NOT return Tenant A's private key!
+    assert_eq!(
+        api.certs()
+            .fetch_for_sni_signer(true, api.ingress(), "handoff.example.org"),
+        Err(DirectoryError::CertificateNotFound {
+            tenant_id: 2,
+            cert_id: 0,
+        })
+    );
+
+    // 3. After Tenant B uploads its own cert, signer returns Tenant B's key cleanly.
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/certs",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"cert_id":10,"hostname":"handoff.example.org","cert_chain_pem":"CERT-B","private_key":"TENANT-B-PRIVATE-KEY"}"#,
+        )
+        .status,
+        201
+    );
+    let mat_b = api
+        .certs()
+        .fetch_for_sni_signer(true, api.ingress(), "handoff.example.org")
+        .expect("signer fetch for Tenant B");
+    assert_eq!(mat_b.private_key.as_bytes(), b"TENANT-B-PRIVATE-KEY");
+}
+
+#[test]
+fn security_b8_concurrent_reconcile_and_m1_exhausted_not_leader_returns_503() {
+    use rvisor_infra_log::rpc::{ControlMessage, read_control_frame, write_control_frame};
+
+    // 1. M1: Exhausted `NotLeader` from shard MUST return HTTP 503 (`leader_unavailable`), NEVER 400!
+    let follower_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock follower");
+    let follower_addr = follower_listener.local_addr().unwrap();
+    let stop_f = Arc::new(AtomicBool::new(false));
+    let stop_fc = Arc::clone(&stop_f);
+    let f_thread = thread::spawn(move || {
+        let _ = follower_listener.set_nonblocking(true);
+        while !stop_fc.load(Ordering::Acquire) {
+            match follower_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    while let Ok((hdr, _)) = read_control_frame(&mut stream) {
+                        let reply = ControlMessage::AppendCreateReply {
+                            outcome: None,
+                            error: Some("NotLeader: no leader elected".to_owned()),
+                        };
+                        let _ = write_control_frame(&mut stream, hdr.correlation_id, &reply);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let api_nl = ApiServer::start(ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::MultiShard(
+            MultiShardConfig::new(vec![ShardEndpoint::single(0, follower_addr)])
+                .with_batch_window(Duration::from_micros(100))
+                .with_max_leader_retries(1)
+                .with_retry_backoff(Duration::from_millis(2)),
+        ),
+    ))
+    .expect("start not-leader api");
+
+    let nl_resp = http_send(
+        api_nl.local_addr(),
+        "POST",
+        "/v1/sandboxes",
+        &[("Content-Type", "application/json")],
+        "{}",
+    );
+    assert_eq!(
+        nl_resp.status, 503,
+        "exhausted NotLeader MUST return 503, never 400: {}",
+        nl_resp.body
+    );
+    assert!(nl_resp.body.contains(r#""error":"leader_unavailable""#));
+    stop_f.store(true, Ordering::Release);
+    drop(api_nl);
+    let _ = f_thread.join();
+
+    // 2. B8: Hammer concurrent GET /v1/tenants/10/quotas (reconcile_all_shards) while Tenant 10
+    //    creates sandboxes up to max_concurrent_jobs = 2 -> NEVER allows >2 live jobs!
+    let (_logs, _servers, ms_cfg) = start_three_shards(None);
+    let tenants = TenantRegistry::new();
+    let mut rec = TenantRecord::new(10, "aba-http", TenantQuotaMode::HomeShard);
+    rec.on_demand = TierQuota {
+        max_concurrent_jobs: 2,
+        max_create_rate_per_sec: 1000,
+        burst_override: None,
+        max_memory_mib: 4096,
+    };
+    tenants.create_tenant(rec).unwrap();
+    let key = tenants.issue_api_key(10, "k").unwrap().plaintext_key;
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::MultiShard(ms_cfg),
+        )
+        .with_api_key(Some("admin-b8".into()))
+        .with_tenants(tenants),
+    )
+    .expect("start aba api");
+    let addr = api.local_addr();
+    let auth_hdr = format!("Bearer {key}");
+
+    let stop_reconciler = Arc::new(AtomicBool::new(false));
+    let stop_rc = Arc::clone(&stop_reconciler);
+    let auth_rc = auth_hdr.clone();
+    let reconciler = thread::spawn(move || {
+        while !stop_rc.load(Ordering::Acquire) {
+            let _ = http_send(
+                addr,
+                "GET",
+                "/v1/tenants/10/quotas",
+                &[("Authorization", &auth_rc)],
+                "",
+            );
+        }
+    });
+
+    let mut created = 0usize;
+    let mut denied = 0usize;
+    for i in 1..=8u8 {
+        let (hex, _) = req_id_hex(i, 42);
+        let r = http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[
+                ("Authorization", &auth_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"request_id":"{hex}","tier":"on-demand","memory_mib":256}}"#),
+        );
+        match r.status {
+            201 => created += 1,
+            403 => denied += 1,
+            other => panic!("unexpected status {other}: {}", r.body),
+        }
+    }
+    stop_reconciler.store(true, Ordering::Release);
+    let _ = reconciler.join();
+
+    assert_eq!(created, 2, "must create exactly 2 jobs under quota=2");
+    assert_eq!(denied, 6, "remaining 6 creates must be denied with 403");
 }

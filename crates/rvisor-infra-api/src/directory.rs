@@ -58,6 +58,7 @@ pub enum DirectoryError {
     UnauthorizedSigner,
     CertificateNotFound { tenant_id: TenantId, cert_id: u64 },
     InvalidInput(String),
+    RngFailed(String),
 }
 
 impl fmt::Display for DirectoryError {
@@ -89,6 +90,7 @@ impl fmt::Display for DirectoryError {
                 write!(f, "certificate ({tenant_id}, {cert_id}) not found")
             }
             Self::InvalidInput(msg) => f.write_str(msg),
+            Self::RngFailed(msg) => write!(f, "CSPRNG unavailable: {msg}"),
         }
     }
 }
@@ -112,7 +114,11 @@ pub struct AliasBinding {
 #[derive(Default)]
 struct AliasStoreInner {
     by_tenant: BTreeMap<(TenantId, String), AliasBinding>,
-    by_network: HashMap<(u64, String), JobId>,
+    /// Stores `(owning_tenant_id, job_id)` so cross-tenant writes/deletes can never
+    /// hijack or remove another tenant's internal DNS binding (B4).
+    by_network: HashMap<(u64, String), (TenantId, JobId)>,
+    /// Binds each `network_id` to its sole owning `TenantId` once claimed (B4).
+    network_owners: HashMap<u64, TenantId>,
 }
 
 /// Strictly tenant-isolated sandbox alias directory (`(tenant_id, alias) -> JobId`).
@@ -137,6 +143,9 @@ impl TenantAliasDirectory {
     }
 
     /// Bind `(tenant_id, alias)` to `job_id` (scoped to `network_id`).
+    ///
+    /// Enforces exclusive per-tenant ownership of each `network_id` so one tenant
+    /// can never overwrite or delete another tenant's internal DNS entries.
     pub fn set(
         &self,
         tenant_id: TenantId,
@@ -158,14 +167,36 @@ impl TenantAliasDirectory {
             updated_at_unix_ms: now_unix_ms(),
         };
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&owner) = guard.network_owners.get(&network_id)
+            && owner != tenant_id
+        {
+            return Err(DirectoryError::Forbidden(format!(
+                "network_id {network_id} belongs to another tenant"
+            )));
+        }
+        if let Some(&(owner, _)) = guard.by_network.get(&(network_id, alias.clone()))
+            && owner != tenant_id
+        {
+            return Err(DirectoryError::Forbidden(format!(
+                "alias `{alias}` on network_id {network_id} belongs to another tenant"
+            )));
+        }
+        guard.network_owners.entry(network_id).or_insert(tenant_id);
+
         if let Some(prev) = guard
             .by_tenant
             .insert((tenant_id, alias.clone()), binding.clone())
             && prev.network_id != network_id
+            && guard
+                .by_network
+                .get(&(prev.network_id, alias.clone()))
+                .is_some_and(|(owner, _)| *owner == tenant_id)
         {
             guard.by_network.remove(&(prev.network_id, alias.clone()));
         }
-        guard.by_network.insert((network_id, alias), job_id);
+        guard
+            .by_network
+            .insert((network_id, alias), (tenant_id, job_id));
         Ok(binding)
     }
 
@@ -181,7 +212,13 @@ impl TenantAliasDirectory {
         let alias = normalize_dns_label(raw_alias).ok()?;
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let removed = guard.by_tenant.remove(&(tenant_id, alias.clone()))?;
-        guard.by_network.remove(&(removed.network_id, alias));
+        if guard
+            .by_network
+            .get(&(removed.network_id, alias.clone()))
+            .is_some_and(|(owner, _)| *owner == tenant_id)
+        {
+            guard.by_network.remove(&(removed.network_id, alias));
+        }
         Some(removed)
     }
 
@@ -198,6 +235,20 @@ impl TenantAliasDirectory {
 
     /// Network-scoped DNS proxy lookup seam (`(network_id, alias) -> JobId`, Issue #12 §3).
     pub fn lookup_by_network(&self, network_id: u64, raw_alias: &str) -> Option<JobId> {
+        let alias = normalize_dns_label(raw_alias).ok()?;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .by_network
+            .get(&(network_id, alias))
+            .map(|(_, job_id)| *job_id)
+    }
+
+    /// Network-scoped lookup returning both the owning [`TenantId`] and [`JobId`].
+    pub fn lookup_by_network_owner(
+        &self,
+        network_id: u64,
+        raw_alias: &str,
+    ) -> Option<(TenantId, JobId)> {
         let alias = normalize_dns_label(raw_alias).ok()?;
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard.by_network.get(&(network_id, alias)).copied()
@@ -522,10 +573,23 @@ impl IngressDirectory {
                 "apps_domain must contain at least two DNS labels".to_owned(),
             ));
         }
+        let mut reserved_domains = BTreeSet::new();
+        // Reserve platform control-plane API & console domains strictly (Minor 8)
+        // without blocking unrelated custom tenant domains like `api.customer.com`.
+        reserved_domains.insert(format!("api.{normalized}"));
+        reserved_domains.insert(format!("console.{normalized}"));
+        reserved_domains.insert("api.rvisor.dev".to_owned());
+        reserved_domains.insert("console.rvisor.dev".to_owned());
+        if let Some((_, parent)) = normalized.split_once('.')
+            && parent.contains('.')
+        {
+            reserved_domains.insert(format!("api.{parent}"));
+            reserved_domains.insert(format!("console.{parent}"));
+        }
         Ok(Self {
             inner: Arc::new(RwLock::new(IngressDirectoryInner {
                 apps_domain: normalized,
-                reserved_domains: BTreeSet::new(),
+                reserved_domains,
                 directory_version: 1,
                 custom_domains: BTreeMap::new(),
                 routes: BTreeMap::new(),
@@ -601,7 +665,7 @@ impl IngressDirectory {
         }
 
         let mut token_bytes = [0u8; 16];
-        fill_random_bytes(&mut token_bytes);
+        fill_random_bytes(&mut token_bytes).map_err(DirectoryError::RngFailed)?;
         let txt_token = format!("rvisor-verify={}", encode_hex(&token_bytes));
 
         guard.directory_version = guard.directory_version.saturating_add(1);
@@ -619,23 +683,27 @@ impl IngressDirectory {
 
     /// Verify a custom tenant domain by proving possession of its `txt_token`,
     /// transitioning `PendingOwnership -> Verified` and bumping `directory_version`.
+    ///
+    /// Requires `is_admin == true` (attesting out-of-band DNS TXT verification, B7) so a
+    /// tenant cannot self-verify arbitrary domains by echoing back the `txt_token` returned
+    /// at registration time.
     pub fn verify_custom_domain(
         &self,
-        tenant_id: TenantId,
+        _tenant_id: TenantId,
         is_admin: bool,
         raw_host: &str,
         provided_txt_token: &str,
     ) -> Result<CustomDomainRecord, DirectoryError> {
+        if !is_admin {
+            return Err(DirectoryError::Forbidden(
+                "custom domain verification requires admin DNS TXT attestation".to_owned(),
+            ));
+        }
         let host = normalize_hostname(raw_host)?;
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let Some(existing) = guard.custom_domains.get(&host).cloned() else {
             return Err(DirectoryError::DomainNotFound(host));
         };
-        if !is_admin && existing.tenant_id != tenant_id {
-            return Err(DirectoryError::Forbidden(format!(
-                "domain `{host}` belongs to another tenant"
-            )));
-        }
 
         match &existing.ownership {
             DomainOwnership::PendingOwnership { txt_token } => {
@@ -1098,7 +1166,9 @@ impl CertificateMaterial {
 #[derive(Default)]
 struct CertStoreInner {
     by_key: BTreeMap<(TenantId, u64), CertificateMaterial>,
-    by_hostname: HashMap<String, (TenantId, u64)>,
+    /// Keyed strictly by `(tenant_id, normalized_hostname) -> cert_id` so one tenant
+    /// can never overwrite or shadow another tenant's certificate index entry (B6).
+    by_hostname: HashMap<(TenantId, String), u64>,
 }
 
 /// Thread-safe certificate & private key source keyed by `(tenant_id, cert_id)` (Issue #105).
@@ -1157,6 +1227,12 @@ impl CertificateKeySource {
             Some(raw) if !raw.trim().is_empty() => {
                 let cleaned = raw.trim();
                 if let Some(wild_base) = cleaned.strip_prefix("*.") {
+                    if tenant_id != PLATFORM_WILDCARD_TENANT_ID {
+                        return Err(DirectoryError::Forbidden(
+                            "wildcard certificates may only be stored under the platform wildcard tenant"
+                                .to_owned(),
+                        ));
+                    }
                     let base = normalize_hostname(wild_base)?;
                     Some(format!("*.{base}"))
                 } else {
@@ -1165,6 +1241,13 @@ impl CertificateKeySource {
             }
             _ => None,
         };
+
+        if is_wildcard && tenant_id != PLATFORM_WILDCARD_TENANT_ID {
+            return Err(DirectoryError::Forbidden(
+                "wildcard certificates may only be stored under the platform wildcard tenant"
+                    .to_owned(),
+            ));
+        }
 
         let material = CertificateMaterial {
             tenant_id,
@@ -1179,9 +1262,19 @@ impl CertificateKeySource {
         let meta = material.metadata();
 
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        // Clean up any previous hostname index entry owned by this `(tenant_id, cert_id)` (B6).
+        let prev_host = guard
+            .by_key
+            .get(&(tenant_id, cert_id))
+            .and_then(|prev| prev.hostname.clone());
+        if let Some(prev_host) = prev_host
+            && guard.by_hostname.get(&(tenant_id, prev_host.clone())) == Some(&cert_id)
+        {
+            guard.by_hostname.remove(&(tenant_id, prev_host));
+        }
         guard.by_key.insert((tenant_id, cert_id), material);
         if let Some(h) = normalized_host {
-            guard.by_hostname.insert(h, (tenant_id, cert_id));
+            guard.by_hostname.insert((tenant_id, h), cert_id);
         }
         Ok(meta)
     }
@@ -1282,7 +1375,8 @@ impl CertificateKeySource {
     }
 
     /// Resolve certificate + private key for an SNI hostname strictly for an authorized signer,
-    /// failing closed on unverified or revoked custom domains.
+    /// failing closed on unverified or revoked custom domains and strictly enforcing tenant
+    /// ownership (`mat.tenant_id == lookup.cert_tenant_id`, B6).
     pub fn fetch_for_sni_signer(
         &self,
         authorized_signer: bool,
@@ -1314,18 +1408,26 @@ impl CertificateKeySource {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         if lookup.cert_id != 0
             && let Some(mat) = guard.by_key.get(&(lookup.cert_tenant_id, lookup.cert_id))
+            && mat.tenant_id == lookup.cert_tenant_id
         {
             return Ok(mat.clone());
         }
-        if let Some(key) = guard.by_hostname.get(&lookup.hostname)
-            && let Some(mat) = guard.by_key.get(key)
+        if let Some(&cid) = guard
+            .by_hostname
+            .get(&(lookup.cert_tenant_id, lookup.hostname.clone()))
+            && let Some(mat) = guard.by_key.get(&(lookup.cert_tenant_id, cid))
+            && mat.tenant_id == lookup.cert_tenant_id
         {
             return Ok(mat.clone());
         }
-        if lookup.domain_kind == DomainKind::PlatformWildcard {
+        if lookup.domain_kind == DomainKind::PlatformWildcard
+            && lookup.cert_tenant_id == PLATFORM_WILDCARD_TENANT_ID
+        {
             let wild = format!("*.{}", directory.apps_domain());
-            if let Some(key) = guard.by_hostname.get(&wild)
-                && let Some(mat) = guard.by_key.get(key)
+            if let Some(&cid) = guard.by_hostname.get(&(PLATFORM_WILDCARD_TENANT_ID, wild))
+                && let Some(mat) = guard.by_key.get(&(PLATFORM_WILDCARD_TENANT_ID, cid))
+                && mat.tenant_id == PLATFORM_WILDCARD_TENANT_ID
+                && mat.is_wildcard
             {
                 return Ok(mat.clone());
             }
@@ -1375,6 +1477,12 @@ pub fn normalize_hostname(raw: &str) -> Result<String, DirectoryError> {
             "hostname `{raw}` length must be in 1..={MAX_DNS_NAME_LEN}"
         )));
     }
+    // Reject any embedded whitespace BEFORE splitting on `.` (Minor 2).
+    if without_root.chars().any(char::is_whitespace) {
+        return Err(DirectoryError::InvalidHostname(format!(
+            "hostname `{raw}` must not contain internal whitespace"
+        )));
+    }
     if without_root.starts_with('.') || without_root.ends_with('.') || without_root.contains("..") {
         return Err(DirectoryError::InvalidHostname(format!(
             "hostname `{raw}` has empty DNS label"
@@ -1396,18 +1504,16 @@ fn is_under_domain(host: &str, domain: &str) -> bool {
     host.ends_with(domain) && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
 }
 
-fn is_reserved_control_domain(host: &str, extra_reserved: &BTreeSet<String>) -> bool {
-    if extra_reserved.contains(host) {
+fn is_reserved_control_domain(host: &str, reserved_domains: &BTreeSet<String>) -> bool {
+    if reserved_domains.contains(host) {
         return true;
     }
-    for reserved in extra_reserved {
+    for reserved in reserved_domains {
         if is_under_domain(host, reserved) {
             return true;
         }
     }
-    let first_label = host.split('.').next().unwrap_or("");
-    matches!(first_label, "api" | "console")
-        || host.split('.').any(|lbl| matches!(lbl, "api" | "console"))
+    false
 }
 
 fn now_unix_ms() -> u64 {
@@ -1508,12 +1614,20 @@ mod tests {
             ),
             Err(DirectoryError::InvalidHostname(_))
         ));
+        // Internal whitespace in hostname must be rejected before label splitting (Minor 2).
+        assert!(matches!(
+            normalize_hostname("foo . bar.com"),
+            Err(DirectoryError::InvalidHostname(_))
+        ));
+
         for forbidden in [
             "api.rvisor.dev",
             "console.rvisor.dev",
+            "foo.api.rvisor.dev",
             "api.apps.rvisor.local",
             "console.apps.rvisor.local",
-            "foo.api.example.com",
+            "api.rvisor.local",
+            "console.rvisor.local",
         ] {
             assert!(
                 matches!(
@@ -1537,6 +1651,15 @@ mod tests {
                 "expected route on {forbidden} to be rejected"
             );
         }
+
+        // Unrelated customer domains like `api.customer.com` are NOT blocked (Minor 8)
+        // unless explicitly added via `add_reserved_domain`.
+        assert!(dir.register_custom_domain(1, "api.customer.com").is_ok());
+        dir.add_reserved_domain("control.customer.com").unwrap();
+        assert!(matches!(
+            dir.register_custom_domain(1, "control.customer.com"),
+            Err(DirectoryError::ReservedControlPlaneDomain(_))
+        ));
 
         // 3. Custom domain starts PendingOwnership -> FAILS CLOSED even with route attached!
         let pending = dir.register_custom_domain(1, "App.Example.COM").unwrap();
@@ -1588,16 +1711,22 @@ mod tests {
             "tok123.thumbprint"
         );
 
-        // Wrong TXT token fails verification.
+        // Tenant self-verification must be rejected even with the valid TXT token (B7).
+        assert!(matches!(
+            dir.verify_custom_domain(1, false, "app.example.com", &txt_token),
+            Err(DirectoryError::Forbidden(_))
+        ));
+
+        // Wrong TXT token fails verification even for admin.
         assert_eq!(
-            dir.verify_custom_domain(1, false, "app.example.com", "wrong-token"),
+            dir.verify_custom_domain(1, true, "app.example.com", "wrong-token"),
             Err(DirectoryError::InvalidVerificationToken)
         );
 
-        // Correct TXT token transitions to Verified, bumps directory_version, and lookup resolves!
+        // Correct TXT token from admin transitions to Verified, bumps directory_version, and lookup resolves!
         let v_before_verify = dir.directory_version();
         let verified = dir
-            .verify_custom_domain(1, false, "app.example.com", &txt_token)
+            .verify_custom_domain(1, true, "app.example.com", &txt_token)
             .unwrap();
         assert!(matches!(
             verified.ownership,
@@ -1689,7 +1818,7 @@ mod tests {
             Err(DirectoryError::DomainNotVerified(_))
         ));
 
-        dir.verify_custom_domain(5, false, "custom.test.org", &txt)
+        dir.verify_custom_domain(5, true, "custom.test.org", &txt)
             .unwrap();
         certs
             .store_verified_custom_cert(
@@ -1728,6 +1857,63 @@ mod tests {
         assert!(matches!(
             certs.fetch_for_sni_signer(true, &dir, "custom.test.org"),
             Err(DirectoryError::DomainRevoked(_))
+        ));
+
+        // B6 regression: Tenant 6 claims & verifies the revoked domain without uploading a cert;
+        // SNI signer lookup MUST NOT return Tenant 5's private key!
+        let pending_b = dir.register_custom_domain(6, "custom.test.org").unwrap();
+        let txt_b = match pending_b.ownership {
+            DomainOwnership::PendingOwnership { txt_token } => txt_token,
+            _ => unreachable!(),
+        };
+        dir.verify_custom_domain(6, true, "custom.test.org", &txt_b)
+            .unwrap();
+        dir.upsert_route(
+            6,
+            false,
+            "custom.test.org",
+            ExposureMode::DedicatedUrl,
+            IngressTarget::SingleJob {
+                job_id: JobId::new(0, 2),
+                network_id: 6,
+                port: 443,
+                tls_mode: IngressTlsMode::Terminate,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            certs.fetch_for_sni_signer(true, &dir, "custom.test.org"),
+            Err(DirectoryError::CertificateNotFound {
+                tenant_id: 6,
+                cert_id: 0,
+            })
+        );
+
+        // Tenant 6 cannot store a wildcard certificate under a non-platform tenant_id (B6).
+        assert!(matches!(
+            certs.store_certificate(
+                6,
+                1,
+                Some("*.apps.rvisor.local"),
+                false,
+                "CERT".into(),
+                PrivateKeyBytes::new(b"evil-wild"),
+                None,
+            ),
+            Err(DirectoryError::Forbidden(_))
+        ));
+        assert!(matches!(
+            certs.store_certificate(
+                6,
+                1,
+                Some("custom.test.org"),
+                true,
+                "CERT".into(),
+                PrivateKeyBytes::new(b"evil-wild-flag"),
+                None,
+            ),
+            Err(DirectoryError::Forbidden(_))
         ));
     }
 }

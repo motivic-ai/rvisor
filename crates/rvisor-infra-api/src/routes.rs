@@ -26,7 +26,8 @@ use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::routes_m5;
 use crate::tenancy::{
-    AuthIdentity, QuotaDenial, TenantRegistry, constant_time_eq, fill_random_bytes, salted_key_hash,
+    AuthIdentity, QuotaDenial, TenantRegistry, constant_time_eq, fill_random_bytes,
+    salted_key_hash, scope_request_id_for_tenant,
 };
 use crate::worker_rpc::send_terminate_request;
 
@@ -49,11 +50,11 @@ pub(crate) struct AdminKeyHash {
 }
 
 impl AdminKeyHash {
-    pub(crate) fn from_plaintext(key: &str) -> Self {
+    pub(crate) fn from_plaintext(key: &str) -> Result<Self, String> {
         let mut salt = [0u8; 16];
-        fill_random_bytes(&mut salt);
+        fill_random_bytes(&mut salt)?;
         let hash = salted_key_hash(&salt, key.as_bytes());
-        Self { salt, hash }
+        Ok(Self { salt, hash })
     }
 
     fn verify(&self, candidate: &str) -> bool {
@@ -136,6 +137,15 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
     }
 
     if req.path == "/v1/workers" {
+        if matches!(auth, AuthIdentity::Tenant(_)) {
+            return HttpResponse::error(
+                wants_json,
+                403,
+                "Forbidden",
+                "forbidden",
+                "tenant API keys cannot list cluster workers",
+            );
+        }
         return match req.method.as_str() {
             "GET" | "HEAD" => handle_list_workers(state, wants_json),
             _ => HttpResponse::error(
@@ -646,37 +656,42 @@ fn handle_create_sandbox(
         AuthIdentity::Admin | AuthIdentity::Unauthenticated => parsed.tenant_id,
     };
 
-    // Enforce tenant isolation on resume before hitting the shard log.
+    // Enforce fail-closed tenant isolation on resume before hitting the shard log (B5).
     if parsed.mode == CreateMode::Resume
         && let (AuthIdentity::Tenant(auth_tid), Some(resume_id)) = (auth, parsed.job_id)
-        && let Ok(existing) = state.backend.query_job(resume_id)
-        && existing.found
-        && existing
-            .create_request
-            .is_some_and(|r| r.tenant_id != auth_tid)
     {
-        return HttpResponse::error(
-            wants_json,
-            404,
-            "Not Found",
-            "not_found",
-            &format!("sandbox {} not found", format_job_id(resume_id)),
-        );
+        let existing = match state.backend.query_job(resume_id) {
+            Ok(st) => st,
+            Err(err) => return backend_unavailable_response(&err, wants_json),
+        };
+        if !existing.found
+            || existing
+                .create_request
+                .is_none_or(|r| r.tenant_id != auth_tid)
+        {
+            return HttpResponse::error(
+                wants_json,
+                404,
+                "Not Found",
+                "not_found",
+                &format!("sandbox {} not found", format_job_id(resume_id)),
+            );
+        }
     }
 
     let now_ms = now_unix_ms();
-    let request_id = parsed.request_id.unwrap_or_else(generate_request_id);
+    let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
     let deadline_unix_ms = parsed
         .deadline_unix_ms
         .unwrap_or_else(|| now_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS));
 
-    let job_req = JobCreateRequest {
+    let mut job_req = JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
         shape_class: parsed.shape_class,
         tenant_id: effective_tenant_id,
-        request_id,
+        request_id: raw_request_id,
         manifest_digest: parsed.manifest_digest,
         spec_digest: parsed.spec_digest,
         cpu_millis: parsed.cpu_millis,
@@ -689,13 +704,21 @@ fn handle_create_sandbox(
     };
 
     let quota_mode = state.tenants.quota_mode_for(effective_tenant_id);
+    // Route deterministically on the caller's request_id before domain-separating the
+    // log RequestId per tenant (B5) so external routing helpers match identically while
+    // preventing cross-tenant RequestId collisions in ShardLog.dedup.
     let target_shard = state.backend.resolve_request_shard(&job_req, quota_mode);
+    let log_request_id = match auth {
+        AuthIdentity::Tenant(auth_tid) => scope_request_id_for_tenant(auth_tid, raw_request_id),
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => raw_request_id,
+    };
+    job_req.request_id = log_request_id;
     let shard_count = state.backend.shard_count();
 
     let reservation = match state.tenants.try_reserve_create(
         effective_tenant_id,
         target_shard,
-        request_id,
+        log_request_id,
         parsed.tier,
         parsed.memory_mib,
         deadline_unix_ms,
@@ -708,17 +731,45 @@ fn handle_create_sandbox(
         Err(denial) => return quota_denial_response(&denial, wants_json),
     };
 
-    let outcome = match state
-        .backend
-        .append_create_to_shard(target_shard, job_req, now_ms)
-    {
-        Ok(Ok(out)) => {
-            reservation.commit(out.job_id, out.deduplicated);
-            out
-        }
-        Ok(Err(log_msg)) => return map_log_create_error(&log_msg, wants_json),
-        Err(err) => return backend_unavailable_response(&err, wants_json),
-    };
+    let (outcome, verified_dedup_status) =
+        match state
+            .backend
+            .append_create_to_shard(target_shard, job_req, now_ms)
+        {
+            Ok(Ok(out)) => {
+                // Defense-in-depth (B5): on any deduplicated create for a Tenant principal,
+                // verify fail-closed that the existing job actually belongs to `auth_tid`
+                // BEFORE committing known_requests or returning any sandbox view.
+                let dedup_status = if out.deduplicated
+                    && let AuthIdentity::Tenant(auth_tid) = auth
+                {
+                    let queried = match state.backend.query_job(out.job_id) {
+                        Ok(st) => st,
+                        Err(err) => return backend_unavailable_response(&err, wants_json),
+                    };
+                    if !queried.found
+                        || queried
+                            .create_request
+                            .is_none_or(|r| r.tenant_id != auth_tid)
+                    {
+                        return HttpResponse::error(
+                            wants_json,
+                            409,
+                            "Conflict",
+                            "request_id_conflict",
+                            "request_id conflicts with an existing sandbox",
+                        );
+                    }
+                    Some(queried)
+                } else {
+                    None
+                };
+                reservation.commit(out.job_id, out.deduplicated);
+                (out, dedup_status)
+            }
+            Ok(Err(log_msg)) => return map_log_create_error(&log_msg, wants_json),
+            Err(err) => return backend_unavailable_response(&err, wants_json),
+        };
 
     let (status_code, reason) = if outcome.deduplicated {
         (200, "OK")
@@ -753,19 +804,23 @@ fn handle_create_sandbox(
         }
 
         let (tier, preemption) = if outcome.deduplicated {
-            state
-                .backend
-                .query_job(outcome.job_id)
-                .ok()
+            let dedup_create_req = verified_dedup_status
                 .and_then(|q| q.create_request)
-                .map_or((parsed.tier, parsed.preemption_outcome), |r| {
-                    (
-                        r.flags.tier().unwrap_or(parsed.tier),
-                        r.flags
-                            .preemption_outcome()
-                            .unwrap_or(parsed.preemption_outcome),
-                    )
-                })
+                .or_else(|| {
+                    state
+                        .backend
+                        .query_job(outcome.job_id)
+                        .ok()
+                        .and_then(|q| q.create_request)
+                });
+            dedup_create_req.map_or((parsed.tier, parsed.preemption_outcome), |r| {
+                (
+                    r.flags.tier().unwrap_or(parsed.tier),
+                    r.flags
+                        .preemption_outcome()
+                        .unwrap_or(parsed.preemption_outcome),
+                )
+            })
         } else {
             (parsed.tier, parsed.preemption_outcome)
         };
@@ -775,10 +830,16 @@ fn handle_create_sandbox(
     }
 
     let view = if outcome.deduplicated {
-        match state.backend.query_job(outcome.job_id) {
-            Ok(q) if q.found => SandboxView::from_query_status(&q),
-            Ok(_) => SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome),
-            Err(err) => return backend_unavailable_response(&err, wants_json),
+        if let Some(q) = verified_dedup_status {
+            SandboxView::from_query_status(&q)
+        } else {
+            match state.backend.query_job(outcome.job_id) {
+                Ok(q) if q.found => SandboxView::from_query_status(&q),
+                Ok(_) => {
+                    SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome)
+                }
+                Err(err) => return backend_unavailable_response(&err, wants_json),
+            }
         }
     } else {
         SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome)
@@ -909,7 +970,7 @@ fn map_log_create_error(msg: &str, wants_json: bool) -> HttpResponse {
             "log_internal_error",
             msg,
         )
-    } else if msg.starts_with("stale leader term:") || msg.starts_with("future leader term:") {
+    } else if crate::router::is_transient_leader_error(msg) {
         HttpResponse::error(
             wants_json,
             503,
@@ -989,7 +1050,7 @@ fn handle_get_sandbox(
     if let AuthIdentity::Tenant(auth_tid) = auth
         && status
             .create_request
-            .is_some_and(|r| r.tenant_id != auth_tid)
+            .is_none_or(|r| r.tenant_id != auth_tid)
     {
         return HttpResponse::error(
             wants_json,
@@ -1149,7 +1210,7 @@ fn handle_terminate(
     if let AuthIdentity::Tenant(auth_tid) = auth
         && initial
             .create_request
-            .is_some_and(|r| r.tenant_id != auth_tid)
+            .is_none_or(|r| r.tenant_id != auth_tid)
     {
         return HttpResponse::error(
             wants_json,
@@ -1882,6 +1943,15 @@ mod tests {
 
         let future_leader = map_log_create_error("future leader term: current=1, got=3", true);
         assert_eq!(future_leader.status, 503);
+
+        let not_leader = map_log_create_error("not leader: leader=127.0.0.1:9001", true);
+        assert_eq!(not_leader.status, 503);
+        assert!(
+            String::from_utf8_lossy(&not_leader.body).contains(r#""error":"leader_unavailable""#)
+        );
+
+        let election_in_progress = map_log_create_error("no leader elected yet", true);
+        assert_eq!(election_in_progress.status, 503);
 
         let missing_job = map_log_create_error("job 0:99 not found", true);
         assert_eq!(missing_job.status, 404);

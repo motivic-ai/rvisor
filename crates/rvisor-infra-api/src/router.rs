@@ -55,7 +55,7 @@ pub const DEFAULT_MAX_LEADER_RETRIES: usize = 4;
 pub const DEFAULT_LEADER_RETRY_BACKOFF: Duration = Duration::from_millis(10);
 
 const WAIT_READY_SLICE_MS: u64 = 500;
-const FLUSHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DYNAMIC_REDIRECT_POOLS: usize = 32;
 
 /// How a tenant's creates are routed across shards and how its quotas are enforced.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -286,6 +286,7 @@ pub fn is_transient_leader_error(msg: &str) -> bool {
         || lower.contains("not leader")
         || lower.contains("not_leader")
         || lower.contains("notleader")
+        || lower.contains("no leader")
         || lower.contains("leader unavailable")
         || lower.contains("leader changed")
 }
@@ -394,6 +395,7 @@ fn is_retryable_stale_rpc(err: &RpcError) -> bool {
 /// Replica set for one remote shard with active-leader tracking and automatic failover/redirect.
 struct ShardReplicas {
     shard_id: ShardId,
+    static_len: usize,
     pools: Mutex<Vec<Arc<ReplicaPool>>>,
     active_leader: AtomicUsize,
     rpc_timeout: Duration,
@@ -407,12 +409,14 @@ impl ShardReplicas {
         rpc_timeout: Duration,
         max_retries: usize,
     ) -> Self {
+        let static_len = addrs.len();
         let pools = addrs
             .into_iter()
             .map(|a| Arc::new(ReplicaPool::new(a, rpc_timeout)))
             .collect();
         Self {
             shard_id,
+            static_len,
             pools: Mutex::new(pools),
             active_leader: AtomicUsize::new(0),
             rpc_timeout,
@@ -444,6 +448,11 @@ impl ShardReplicas {
         if let Some(pos) = guard.iter().position(|p| p.addr == addr) {
             self.active_leader.store(pos, Ordering::Release);
             return pos;
+        }
+        let max_total = self.static_len.saturating_add(MAX_DYNAMIC_REDIRECT_POOLS);
+        if guard.len() >= max_total && self.static_len < guard.len() {
+            // Evict the oldest dynamically discovered redirect target to keep pools bounded.
+            guard.remove(self.static_len);
         }
         let pos = guard.len();
         guard.push(Arc::new(ReplicaPool::new(addr, self.rpc_timeout)));
@@ -580,7 +589,7 @@ impl ShardBatcher {
         max_batch_size: usize,
         max_leader_retries: usize,
         retry_backoff: Duration,
-    ) -> Self {
+    ) -> Result<Self, BackendError> {
         let queue = Arc::new((
             Mutex::new(BatchQueue {
                 items: Vec::new(),
@@ -607,13 +616,17 @@ impl ShardBatcher {
                     retry_backoff,
                 );
             })
-            .expect("spawn shard batcher thread");
+            .map_err(|e| {
+                BackendError::new(format!(
+                    "failed to spawn batcher thread for shard {shard_id}: {e}"
+                ))
+            })?;
 
-        Self {
+        Ok(Self {
             queue,
             metrics,
             flusher: Mutex::new(Some(handle)),
-        }
+        })
     }
 
     fn submit(&self, request: JobCreateRequest, now_unix_ms: u64) -> CreateReply {
@@ -646,26 +659,30 @@ impl ShardBatcher {
         self.metrics.snapshot()
     }
 
-    fn shutdown(&self) {
-        {
-            let (lock, cv) = &*self.queue;
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            q.stop = true;
-            for item in q.items.drain(..) {
-                complete_submit(item, Err(BackendError::new("shard batcher stopped")));
-            }
-            cv.notify_all();
+    fn signal_stop(&self) {
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.stop = true;
+        for item in q.items.drain(..) {
+            complete_submit(item, Err(BackendError::new("shard batcher stopped")));
         }
+        cv.notify_all();
+    }
+
+    fn join(&self) {
         if let Some(handle) = self
             .flusher
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            let start = Instant::now();
             let _ = handle.join();
-            let _ = start.elapsed().min(FLUSHER_SHUTDOWN_TIMEOUT);
         }
+    }
+
+    fn shutdown(&self) {
+        self.signal_stop();
+        self.join();
     }
 }
 
@@ -680,6 +697,52 @@ fn complete_submit(item: PendingSubmit, reply: CreateReply) {
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(reply);
     cv.notify_one();
+}
+
+fn is_queue_stopped(queue: &(Mutex<BatchQueue>, Condvar)) -> bool {
+    let (lock, _) = queue;
+    lock.lock().unwrap_or_else(|e| e.into_inner()).stop
+}
+
+fn wait_backoff_or_stop(
+    queue: &(Mutex<BatchQueue>, Condvar),
+    base: Duration,
+    attempt: usize,
+) -> bool {
+    if base.is_zero() {
+        return is_queue_stopped(queue);
+    }
+    let factor = 1u32
+        .checked_shl((attempt.saturating_sub(1)).min(4) as u32)
+        .unwrap_or(16);
+    let delay = base.saturating_mul(factor).min(Duration::from_millis(250));
+    let deadline = Instant::now() + delay;
+    let (lock, cv) = queue;
+    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !q.stop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (next_q, res) = cv
+            .wait_timeout(q, deadline.saturating_duration_since(now))
+            .unwrap_or_else(|e| e.into_inner());
+        q = next_q;
+        if res.timed_out() {
+            break;
+        }
+    }
+    q.stop
+}
+
+fn is_stale_io_kind(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::UnexpectedEof
+            | ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+    )
 }
 
 fn flusher_loop(
@@ -740,6 +803,7 @@ fn flusher_loop(
             ShardBatchTarget::Remote(replicas) => {
                 flush_remote_batch(
                     batch,
+                    &queue,
                     replicas,
                     &mut conn,
                     &metrics,
@@ -753,6 +817,7 @@ fn flusher_loop(
 
 fn flush_remote_batch(
     mut pending: Vec<PendingSubmit>,
+    queue: &(Mutex<BatchQueue>, Condvar),
     replicas: &ShardReplicas,
     conn_slot: &mut Option<PipelinedLeaderConn>,
     metrics: &BatchMetricsAtomic,
@@ -760,22 +825,39 @@ fn flush_remote_batch(
     retry_backoff: Duration,
 ) {
     let mut attempt = 0usize;
+    let mut stale_reconnected = false;
     while !pending.is_empty() {
+        if is_queue_stopped(queue) {
+            for item in pending.drain(..) {
+                complete_submit(item, Err(BackendError::new("shard batcher stopped")));
+            }
+            return;
+        }
+
         let (leader_idx, pool) = replicas.current_pool();
         let target_addr = pool.addr;
 
         // Ensure persistent pipelined TCP stream matches the current leader address.
         let need_reconnect = conn_slot.as_ref().is_none_or(|c| c.addr != target_addr);
+        let reused_conn = !need_reconnect;
         if need_reconnect {
             *conn_slot = None;
             match PipelinedLeaderConn::connect(target_addr, replicas.rpc_timeout) {
                 Ok(c) => *conn_slot = Some(c),
                 Err(io_err) => {
-                    if attempt < max_leader_retries {
+                    if attempt < max_leader_retries && !is_queue_stopped(queue) {
                         attempt += 1;
                         metrics.leader_retries.fetch_add(1, Ordering::Relaxed);
                         replicas.rotate_leader(leader_idx);
-                        sleep_backoff(retry_backoff, attempt);
+                        if wait_backoff_or_stop(queue, retry_backoff, attempt) {
+                            for item in pending.drain(..) {
+                                complete_submit(
+                                    item,
+                                    Err(BackendError::new("shard batcher stopped")),
+                                );
+                            }
+                            return;
+                        }
                         continue;
                     }
                     let err_msg = format!(
@@ -821,11 +903,21 @@ fn flush_remote_batch(
 
         if let Err(io_err) = write_all_retry(&mut conn.stream, &wire_buf) {
             *conn_slot = None;
-            if attempt < max_leader_retries {
+            // Reconnect once immediately to the same leader if a reused idle connection was closed.
+            if reused_conn && !stale_reconnected && is_stale_io_kind(io_err.kind()) {
+                stale_reconnected = true;
+                continue;
+            }
+            if attempt < max_leader_retries && !is_queue_stopped(queue) {
                 attempt += 1;
                 metrics.leader_retries.fetch_add(1, Ordering::Relaxed);
                 replicas.rotate_leader(leader_idx);
-                sleep_backoff(retry_backoff, attempt);
+                if wait_backoff_or_stop(queue, retry_backoff, attempt) {
+                    for item in pending.drain(..) {
+                        complete_submit(item, Err(BackendError::new("shard batcher stopped")));
+                    }
+                    return;
+                }
                 continue;
             }
             let err_msg = format!("log batch write failed ({target_addr}): {io_err}");
@@ -840,11 +932,14 @@ fn flush_remote_batch(
         let mut retry_next: Vec<PendingSubmit> = Vec::new();
         let mut redirect_hint: Option<SocketAddr> = None;
         let mut saw_transport_err: Option<String> = None;
+        let mut saw_stale_first_read = false;
+        let mut read_index = 0usize;
 
         let mut iter = pending.into_iter().zip(corr_ids);
         while let Some((item, expected_corr)) = iter.next() {
             match read_control_frame(&mut conn.stream) {
                 Ok((hdr, reply_msg)) => {
+                    read_index += 1;
                     if hdr.correlation_id != expected_corr {
                         saw_transport_err = Some(format!(
                             "correlation_id mismatch from {target_addr}: expected {expected_corr}, got {}",
@@ -889,6 +984,13 @@ fn flush_remote_batch(
                     }
                 }
                 Err(rpc_err) => {
+                    if read_index == 0
+                        && reused_conn
+                        && !stale_reconnected
+                        && is_retryable_stale_rpc(&rpc_err)
+                    {
+                        saw_stale_first_read = true;
+                    }
                     saw_transport_err =
                         Some(format!("log batch read failed ({target_addr}): {rpc_err}"));
                     retry_next.push(item);
@@ -908,7 +1010,15 @@ fn flush_remote_batch(
             return;
         }
 
-        if attempt < max_leader_retries {
+        // Reconnect once immediately to the same leader if a reused idle connection yielded
+        // EOF/reset on the very first reply read, even when max_leader_retries == 0.
+        if saw_stale_first_read {
+            stale_reconnected = true;
+            pending = retry_next;
+            continue;
+        }
+
+        if attempt < max_leader_retries && !is_queue_stopped(queue) {
             attempt += 1;
             metrics.leader_retries.fetch_add(1, Ordering::Relaxed);
             if let Some(hint) = redirect_hint {
@@ -920,7 +1030,12 @@ fn flush_remote_batch(
                     *conn_slot = None;
                 }
             }
-            sleep_backoff(retry_backoff, attempt);
+            if wait_backoff_or_stop(queue, retry_backoff, attempt) {
+                for item in retry_next {
+                    complete_submit(item, Err(BackendError::new("shard batcher stopped")));
+                }
+                return;
+            }
             pending = retry_next;
         } else {
             let final_err = saw_transport_err.unwrap_or_else(|| {
@@ -935,17 +1050,6 @@ fn flush_remote_batch(
             return;
         }
     }
-}
-
-fn sleep_backoff(base: Duration, attempt: usize) {
-    if base.is_zero() {
-        return;
-    }
-    let factor = 1u32
-        .checked_shl((attempt.saturating_sub(1)).min(4) as u32)
-        .unwrap_or(16);
-    let delay = base.saturating_mul(factor).min(Duration::from_millis(250));
-    thread::sleep(delay);
 }
 
 fn write_all_retry<W: Write>(writer: &mut W, mut buf: &[u8]) -> io::Result<()> {
@@ -1057,7 +1161,7 @@ impl MultiShardBackend {
                 config.max_batch_size,
                 config.max_leader_retries,
                 config.retry_backoff,
-            );
+            )?;
             shards.insert(
                 ep.shard_id,
                 ShardHandle {
@@ -1097,7 +1201,7 @@ impl MultiShardBackend {
                 DEFAULT_MAX_BATCH_SIZE,
                 0,
                 Duration::ZERO,
-            );
+            )?;
             shards.insert(
                 shard_id,
                 ShardHandle {
@@ -1294,10 +1398,14 @@ impl MultiShardBackend {
         self.shards.get(&shard_id).map(|h| h.batcher.metrics())
     }
 
-    /// Explicitly shut down all per-shard batcher threads.
+    /// Explicitly shut down all per-shard batcher threads (signals stop across all
+    /// shards first so every flusher wakes concurrently before joining).
     pub fn shutdown(&self) {
         for handle in self.shards.values() {
-            handle.batcher.shutdown();
+            handle.batcher.signal_stop();
+        }
+        for handle in self.shards.values() {
+            handle.batcher.join();
         }
     }
 }
@@ -1554,5 +1662,107 @@ mod tests {
         stop_follower.store(true, Ordering::Release);
         backend.shutdown();
         let _ = follower_thread.join();
+    }
+
+    #[test]
+    fn stale_idle_connection_reconnects_once_even_with_zero_leader_retries() {
+        use rvisor_infra_log::CreateOutcome;
+        use std::sync::atomic::AtomicUsize;
+
+        // Mock leader that serves 1 request on connection #1 and then immediately closes
+        // connection #1 so the API's pooled idle socket becomes stale (EOF on next use).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock leader");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_c = Arc::clone(&conn_count);
+        let srv = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let mut next_seq = 1u64;
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let cnum = conn_count_c.fetch_add(1, Ordering::AcqRel) + 1;
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        if let Ok((hdr, _msg)) = read_control_frame(&mut stream) {
+                            let seq = next_seq;
+                            next_seq += 1;
+                            let reply = ControlMessage::AppendCreateReply {
+                                outcome: Some(CreateOutcome {
+                                    job_id: JobId::new(0, seq),
+                                    log_index: seq,
+                                    deduplicated: false,
+                                }),
+                                error: None,
+                            };
+                            let _ = rvisor_infra_log::rpc::write_control_frame(
+                                &mut stream,
+                                hdr.correlation_id,
+                                &reply,
+                            );
+                        }
+                        if cnum == 1 {
+                            // Explicitly drop connection #1 right after replying so the
+                            // pooled socket on the client hits stale EOF on request #2!
+                            drop(stream);
+                        } else {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let backend = MultiShardBackend::from_remote(
+            MultiShardConfig::new(vec![ShardEndpoint::single(0, addr)])
+                .with_batch_window(Duration::from_micros(100))
+                .with_max_leader_retries(0),
+        )
+        .expect("build backend");
+
+        // Request 1 populates idle connection #1.
+        let r1 = backend
+            .append_create_to_shard(0, dummy_create(1, 1), 1_000)
+            .expect("rpc 1 ok")
+            .expect("create 1 ok");
+        assert_eq!(r1.job_id, JobId::new(0, 1));
+
+        // Give server a moment to close connection #1 so it is stale in the pool.
+        thread::sleep(Duration::from_millis(30));
+
+        // Request 2 hits stale idle connection #1 and MUST transparently reconnect ONCE
+        // even though max_leader_retries == 0 (M1)!
+        let r2 = backend
+            .append_create_to_shard(0, dummy_create(1, 2), 1_000)
+            .expect("stale idle connection must reconnect once even at max_leader_retries=0")
+            .expect("create 2 ok");
+        assert_eq!(r2.job_id, JobId::new(0, 2));
+        assert!(conn_count.load(Ordering::Acquire) >= 2);
+
+        stop.store(true, Ordering::Release);
+        backend.shutdown();
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn dynamic_redirect_pools_are_bounded() {
+        let base: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let replicas = ShardReplicas::new(0, vec![base], Duration::from_secs(1), 1);
+        for port in 40001u16..40100u16 {
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            replicas.redirect_to(addr);
+        }
+        let guard = replicas.pools.lock().unwrap();
+        assert!(
+            guard.len() <= 1 + MAX_DYNAMIC_REDIRECT_POOLS,
+            "redirect pool table grew unbounded: {}",
+            guard.len()
+        );
     }
 }
