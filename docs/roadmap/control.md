@@ -173,3 +173,36 @@ Ordered to get real guest workloads running end-to-end through the control plane
   5. **Subscribe-before-snapshot resurrection & missed `RenewLease` updates:** Caught on PR #181 (`MembershipWorkerBridge` must subscribe to `EventHub` before reading the snapshot and seed tombstones, and must periodically sync linearizable renewals because `EventHub` only broadcasts state transitions, not every `RenewLease`).
   6. **Wire `N`/`N-1` compatibility & read-only mounts:** Caught on PR #159 (`JoinRequest` MUST stay v1-framed so real v1 peers accept it) and PR #219 (default worker spec validator must NOT call `LocalDirStore::open` / `mkdir` post-join on read-only blob mounts).
   7. **Protocol exhaustiveness (`JobKind` / `JobTier`):** Never add a wildcard `_ =>` arm on `JobKind` or `JobTier` in scheduler/API/worker; any accepted `JobKind` that workers do not yet execute MUST be explicitly refused by name with a test (Orchestrator note on Issue #161 / PR #209).
+
+---
+
+## Asked of others
+
+### Waiting on other swaths
+
+- **`kernel` + `platform` (PR #217, Issue #172, Issue #210):** Merge x86-64 Gate G1 (`acceptance_r8` + `acceptance_i1`) and M3 `rvisor-warden-snapshot` hardening (PR #236 / #237) so `rvisor-worker` can run real x86-64 cold-boot, clone, restore, and snapshot workloads end-to-end through the control plane against `runsc` (Next Steps 1 and 2).
+- **`network` (Issue #105, Issue #212, PR #235):** Confirm whether `GET /v1/internal/ingress/service-auth?tenant_id=<u64>&service_id=<id>` (salted SHA-256 verifier snapshot versioned by `auth_version`) or embedding auth metadata inside `GET /v1/ingress/lookup` is preferred for `ServiceRouter` pre-wake bearer verification (asked in our Issue #105 comment).
+- **`storage` (Issue #161, PR #232, PR #234):** Merge `ImageBuildExecutor` (PR #232) and durable `FamilyRegistry` HTTP/daemon API (PR #234) to unblock Next Steps 7 (`JobKind::ImageBuild` execution) and 8 (`SnapshotCommittedHook` -> `FamilyRegistry` wiring).
+- **`devex` (Issue #216, PR #231):** Mirror the `rvisor-protocol` compute-primitives discriminants (`JobKind::{Function = 2, Workflow = 3}`, `JobTier::Batch = 2`, `batch_start_deadline_unix_ms`, `CronTriggerRecord`) into `rvisor-sdk`, `rvisor`, `rvisor-rpc`, and `python/` once Next Step 5 lands, and keep `rvisor-bench` / `e2e/run_e2e.py` aligned.
+- **`data` (Issue #113):** Confirm when `rvisor-infra-data` wants `JobRuntime::Bare = 1` promoted via `[contract]` PR (Next Step 9) so `rvisor-worker` can supervise `rvisor-infra-data` binaries as admin-only `bare` jobs.
+
+### Waiting on the project owner / orchestrator
+
+- **Service public suffix domain registration (Issue #210):** Dedicated production domain separate from the API/console domain for `<single-label>.<service-domain>` wildcard routing (does not block local stack or tests, which take `service_domain` via config).
+- **Owner policy calls (M8 / M11):**
+  - M8: Whether stored snapshots promise forever-forward compatibility through chained upgrade steps vs a bounded release window, and add-then-switch vs roll-forward-only schema activation.
+  - M11: Confirm evacuation semantics for non-checkpointable GPU sandboxes (terminate at deadline with `maintenance` notice) and cloud-owned public addresses (relay until deadline then reset).
+- **Orchestrator merges:** Review & merge this roadmap PR (#246), and later the `[contract]` PRs in Next Steps 5 and 9 once opened.
+
+### Rented hardware to request (Issue #229)
+
+No hardware request has been filed for `control` yet; once Next Steps 1–2 are in place, file a `[to:orchestrator]` hardware request under Issue #229 for:
+
+1. **3-node real-NVMe multi-host Raft & membership replication run (15–20 minutes total):**
+   - **Shape:** 3 small Linux machines (`x86_64`, 4 vCPUs each, real NVMe disk, private VPC networking between all 3; no KVM or GPU needed).
+   - **Why:** All C1 `rvisor-infra-log` and C0 `rvisor-infra-membership` Raft benchmarks on `main` ran on 1 WSL2 host over loopback + virtualized `ext4`. Real NVMe `fdatasync` + real multi-host RTT will verify >1M creates/s across shards, 3-node leader-kill failover, and 1-RTT join/cloud-termination latency without loopback bias.
+   - **Pre-req before requesting:** Add env-driven remote peer address support (e.g. `RVISOR_RAFT_PEERS` / `RVISOR_NODE_ID` / `RVISOR_DATA_DIR`) to `crates/rvisor-infra-log/examples/bench_raft.rs` and `crates/rvisor-infra-membership/benches/membership_perf.rs` (currently single-process loopback) so one command per node runs from a clean checkout of `main` with zero hardcoded addresses.
+2. **Native Linux bare-metal `x86_64` and `arm64` KVM host (once quota granted, 15 minutes, shared with `devex`/`kernel`/`platform`):**
+   - **Why:** Re-measure `rvisor-worker` `WardenPool` (`cargo bench -p rvisor-worker --bench warden_pool`) and full control-plane create-to-exec / clone-from-template latency with real `rvisor-warden` against `runsc` in the same run (eliminating WSL2 nested-KVM and virtualized disk noise).
+3. **Native Linux NVIDIA GPU host (once quota granted, shared with `gpu` Issue #134):**
+   - **Why:** Verify M10 D6 (`rvisor-worker` real GPU/MIG inventory, device cgroups, `GpuScrubManager`) and D9 (mixed-GPU shape-class scheduling).
