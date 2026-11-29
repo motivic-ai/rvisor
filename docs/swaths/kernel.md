@@ -112,6 +112,7 @@ Restore (`RestoreOptions::resume` / `clone_sandbox`, modes `RestoreMode::{Resume
 |---|---|
 | 449 | anonymous `MAP_SHARED` memory is not kept shared across address spaces |
 | 417 | a `Platform::run` return does not prove the guest stopped |
+| - | after any restore `/proc/self/{comm,cmdline,exe,limits}` are empty or defaults (procfs is registered with no boot record), while `PR_GET_NAME` and `getrlimit` return the carried values |
 
 Also: a restored sandbox's `/run/rvisor/meta/job_id` reads `0:0`.
 

@@ -807,6 +807,12 @@ impl RunningSandbox {
                 format!("restoring the live task's signal state failed: {errno:?}"),
             )));
         }
+        let nofile =
+            task_state.process.limits[rvisor_kernel_task::resources::RLIMIT_NOFILE as usize];
+        let nofile = nofile
+            .cur
+            .clamp(1, u64::from(rvisor_kernel_fs::MAX_FD_LIMIT)) as u32;
+        let _ = fs.fd_table().set_nofile_limit(nofile);
 
         let info = LiveRestoreInfo {
             manifest_id: restored.manifest_id,

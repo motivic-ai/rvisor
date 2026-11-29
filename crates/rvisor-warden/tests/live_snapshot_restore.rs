@@ -1130,8 +1130,8 @@ fn emit_expect_bits(a: &mut X86Asm, addr: u64, bits: u64, fail: usize) {
 /// blocks SIGUSR1 and leaves one pending, then raises SIGUSR2, whose handler
 /// (on the alternate stack) prints `READY` and waits in `pause`. The SIGTERM
 /// handler checks it runs on the alternate stack with `SS_ONSTACK`, that SIGUSR1
-/// is still blocked and pending, unblocks it, checks its handler ran, prints
-/// `TERM_OK` and exits 0.
+/// is still blocked and pending, unblocks it, checks its handler ran, opens 1100
+/// fds (the guest raised `RLIMIT_NOFILE` to 4096 first), prints `TERM_OK` and exits 0.
 fn build_signal_state_guest_elf() -> Vec<u8> {
     let mut a = X86Asm::new();
     let [h_term, h_usr1, h_usr2, restorer] = [(); 4].map(|()| a.new_label());
@@ -1149,6 +1149,11 @@ fn build_signal_state_guest_elf() -> Vec<u8> {
     a.mov_r64_imm64(1, SIG_ALT);
     a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
     a.jcc_rel32(0x85, fails[0]);
+
+    emit_store_u64(&mut a, SIG_DATA + 0x600, 4096);
+    emit_store_u64(&mut a, SIG_DATA + 0x608, 4096);
+    emit_syscall4(&mut a, 160, [7, SIG_DATA + 0x600, 0, 0]); // setrlimit(RLIMIT_NOFILE)
+    emit_jump_if_rax_nonzero(&mut a, fails[1]);
 
     emit_store_u64(&mut a, SIG_DATA + 0x100, SIG_ALT);
     emit_store_u64(&mut a, SIG_DATA + 0x108, 0);
@@ -1199,6 +1204,16 @@ fn build_signal_state_guest_elf() -> Vec<u8> {
     emit_expect_bits(&mut a, SIG_DATA + 0x500, SIGUSR1_BIT, fails[5]);
     emit_syscall4(&mut a, 14, [1, SIG_DATA + 0x200, 0, 8]); // SIG_UNBLOCK SIGUSR1
     emit_expect_bits(&mut a, SIG_DATA, 1, fails[6]);
+    let open_more = a.new_label();
+    a.mov_r64_imm64(13, 1100);
+    a.bind_label(open_more);
+    a.mov_r64_imm64(7, 1);
+    a.mov_r64_imm64(0, 32); // dup(1)
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc_rel32(0x88, fails[7]); // js
+    a.emit(&[0x49, 0xFF, 0xCD]); // dec r13
+    a.jcc_rel32(0x85, open_more);
     a.emit_write_stdout(b"TERM_OK\n");
     a.emit_exit_group(0);
 

@@ -17,7 +17,8 @@ use rvisor_kernel_abi::signal::{SIGKILL, SigSet};
 use rvisor_kernel_core::kind::{Task, ThreadGroup};
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread, RowWriteGuard};
 
-use crate::resources::{RLIM_NLIMITS, RLimit, TASK_COMM_LEN};
+use crate::futex::FUTEX_TID_MASK;
+use crate::resources::{NR_OPEN_MAX, RLIM_NLIMITS, RLIMIT_NOFILE, RLimit, TASK_COMM_LEN};
 use crate::signal::{PendingSignalQueue, PlainSigAction, QueuedSigInfo};
 use crate::tables::TaskTables;
 
@@ -163,6 +164,11 @@ impl TaskTables {
         thread: &RegisteredThread,
         state: &ProcessSnapshotState,
     ) -> Result<(), Errno> {
+        let limits_ok = state.limits.iter().all(|l| l.cur <= l.max)
+            && state.limits[RLIMIT_NOFILE as usize].max <= NR_OPEN_MAX;
+        if !limits_ok || state.dumpable > 2 || state.next_tid > FUTEX_TID_MASK {
+            return Err(Errno::EINVAL);
+        }
         let task = owner.handle();
         let tg = self
             .task_meta(thread, task)

@@ -3343,7 +3343,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 restored.capture_process_snapshot_state(&thread, init2.task),
-                Ok(state)
+                Ok(state.clone())
             );
 
             let tg2 = init2.thread_group;
@@ -3367,6 +3367,22 @@ mod tests {
                     (40, 3, true)
                 ]
             );
+
+            let corrupt = |f: fn(&mut crate::snapshot::ProcessSnapshotState)| {
+                let mut bad = state.clone();
+                f(&mut bad);
+                restored.restore_process_snapshot_state(&owner2, &thread, &bad)
+            };
+            assert_eq!(
+                corrupt(|s| s.limits[RLIMIT_NOFILE as usize].cur = 100),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(
+                corrupt(|s| s.limits[RLIMIT_NOFILE as usize].max = u64::MAX),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(corrupt(|s| s.dumpable = 3), Err(Errno::EINVAL));
+            assert_eq!(corrupt(|s| s.next_tid = u32::MAX), Err(Errno::EINVAL));
 
             let child = tasks
                 .fork_process(&owner, ForkOptions::default(), &thread)
