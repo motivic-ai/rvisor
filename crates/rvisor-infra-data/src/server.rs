@@ -268,7 +268,10 @@ impl Drop for DataServerHandle {
     }
 }
 
-fn spawn_reaper_thread(service: Arc<DataService>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+pub(crate) fn spawn_reaper_thread(
+    service: Arc<DataService>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
     thread::Builder::new()
         .name("rvisor-data-reaper".into())
         .spawn(move || {
