@@ -37,7 +37,8 @@ pub enum RootSource {
     #[default]
     Empty,
     /// In-memory `tmpfs` populated from a host directory (`--rootfs <dir>`):
-    /// regular files, directories and symlinks with their permission bits.
+    /// regular files, directories and symlinks with their permission bits, mtimes
+    /// and owners, the owner of `<dir>` itself shown as root.
     HostDir(PathBuf),
     /// `ExtentFs` copy-up overlay over a read-only base image, e.g. storage's
     /// `RvimExtentImageSource` over an `RVIM` image (issue 221).
@@ -308,8 +309,11 @@ impl SandboxFs {
             context: "failed to read --rootfs directory",
             source,
         };
+        let root_owner = file_owner(&fs::metadata(dir).map_err(io_err)?);
         let mut chmods = Vec::new();
+        let mut chowns = Vec::new();
         let mut times = Vec::new();
+        let mut skipped = Vec::new();
         let mut stack = vec![(dir.to_path_buf(), b"/".to_vec())];
         while let Some((host_dir, guest_dir)) = stack.pop() {
             for entry in fs::read_dir(&host_dir).map_err(io_err)? {
@@ -322,8 +326,17 @@ impl SandboxFs {
                 guest.extend_from_slice(&os_bytes(&entry.file_name()));
                 let mode = file_mode(&meta);
                 let kind = meta.file_type();
-                if kind.is_dir() || kind.is_symlink() || kind.is_file() {
-                    times.push((guest.clone(), mtime_ns(&meta)));
+                if !(kind.is_dir() || kind.is_symlink() || kind.is_file()) {
+                    skipped.push(guest);
+                    continue;
+                }
+                times.push((guest.clone(), mtime_ns(&meta)));
+                let owner = guest_owner(file_owner(&meta), root_owner);
+                if owner != (0, 0) {
+                    chowns.push((guest.clone(), owner));
+                    if !kind.is_symlink() {
+                        chmods.push((guest.clone(), mode));
+                    }
                 }
                 if kind.is_dir() {
                     self.vfs
@@ -347,6 +360,18 @@ impl SandboxFs {
                     }
                 }
             }
+        }
+        if let Some(first) = skipped.first() {
+            eprintln!(
+                "rvisor-warden: --rootfs: left out {} special file(s) (no mknod in the sandbox), first {}",
+                skipped.len(),
+                show(first)
+            );
+        }
+        for (guest, (uid, gid)) in &chowns {
+            self.vfs
+                .chown(thread, self.fs_ctx, guest, Some(*uid), Some(*gid), false)
+                .map_err(|e| fs_error(format!("chown {}", show(guest)), e))?;
         }
         for (guest, mode) in chmods.iter().rev() {
             self.vfs
@@ -646,6 +671,25 @@ fn file_mode(meta: &fs::Metadata) -> u32 {
 #[cfg(not(unix))]
 fn file_mode(meta: &fs::Metadata) -> u32 {
     if meta.is_dir() { 0o755 } else { 0o644 }
+}
+
+#[cfg(unix)]
+fn file_owner(meta: &fs::Metadata) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.uid(), meta.gid())
+}
+
+#[cfg(not(unix))]
+fn file_owner(_meta: &fs::Metadata) -> (u32, u32) {
+    (0, 0)
+}
+
+/// Whoever owns the `--rootfs` directory (the user who unpacked it) maps to root.
+fn guest_owner((uid, gid): (u32, u32), (root_uid, root_gid): (u32, u32)) -> (u32, u32) {
+    (
+        if uid == root_uid { 0 } else { uid },
+        if gid == root_gid { 0 } else { gid },
+    )
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> u64 {
