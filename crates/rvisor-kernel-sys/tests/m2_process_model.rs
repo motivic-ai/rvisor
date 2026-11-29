@@ -1104,6 +1104,9 @@ fn execveat_resolves_dirfd_empty_path_and_nofollow() {
             .symlink(thread, fs, b"/bin/prog", b"/bin/link")
             .unwrap();
         env.vfs.symlink(thread, fs, b"/real", b"/dirlink").unwrap();
+        env.vfs
+            .mknod(thread, fs, b"/bin/fifo", 0o1_0755, 0)
+            .unwrap();
 
         let dir = env.open(&init, b"/bin", OpenFlags::DIRECTORY);
         let file = env.open(&init, b"/bin/prog", OpenFlags::RDONLY);
@@ -1127,6 +1130,7 @@ fn execveat_resolves_dirfd_empty_path_and_nofollow() {
             (AT_FDCWD, b"/bin/link", AT_SYMLINK_NOFOLLOW, Errno::ELOOP),
             (dir, b"data", 0, Errno::EACCES),
             (AT_FDCWD, b"/bin", 0, Errno::EACCES),
+            (AT_FDCWD, b"/bin/fifo", 0, Errno::EACCES),
             (AT_FDCWD, b"/bin/prog/", 0, Errno::ENOTDIR),
         ] {
             assert_eq!(
