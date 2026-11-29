@@ -584,7 +584,7 @@ fn burst_frame_cap_commits_mid_chunk_in_order() {
 }
 
 #[test]
-fn durable_writes_over_the_burst_byte_cap_all_commit() {
+fn durable_writes_spanning_read_chunks_all_commit() {
     let dir = TempDir::new("byte-cap");
     let (server, log) = wal_server(&dir);
     let mut c = connect(&server);
@@ -601,7 +601,7 @@ fn durable_writes_over_the_burst_byte_cap_all_commit() {
     let before = log.sync_count();
     let replies = c.call_unary_batch(&calls).expect("batch");
     assert!(replies.iter().all(Result::is_ok));
-    // 6 MiB in bursts of at most 4 MiB need at least two commits.
+    // 6 MiB cannot arrive in one 4 MiB read chunk, so the hook commits at least twice.
     assert!(
         log.sync_count() - before >= 2,
         "{}",
