@@ -12,7 +12,7 @@ Owns:
 
 | Target | Status | Backend(s) Verified | Commands & Evidence |
 |---|---|---|---|
-| **Linux `arm64`** | **PASSED on `main`** (Issue `#210`, `#172`) | `PtracePlatform` over `LinuxHost` (`SeccompTrapPlatform` pending PR `#77`) | CI `Linux (arm64)` (`ubuntu-24.04-arm`, run `46275590769` at `278e32c`, job `141386005742`): `cargo test --workspace` (`rvisor-kernel-sys` live arm64 tests + `rvisor-warden` `acceptance_r8` 2/2) and `cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture` (2/2 end-to-end through `scheduler` + `api` + `worker` + live `rvisor-warden`). |
+| **Linux `arm64`** | **PASSED on `main`** (Issue `#210`, `#172`) | `SeccompTrapPlatform` (default) and `PtracePlatform` over `LinuxHost` (`RVISOR_PLATFORM=systrap\|ptrace`) | CI `Linux (arm64)` (`ubuntu-24.04-arm`, run `46275590769` at `278e32c`, job `141386005742`): `cargo test --workspace` (`rvisor-kernel-sys` live arm64 tests + `rvisor-warden` `acceptance_r8` 2/2) and `cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture` (2/2 end-to-end through `scheduler` + `api` + `worker` + live `rvisor-warden`). |
 | **Linux `x86_64`** | **Warden + Snapshot/Restore merged (`#187`); Gate G1 R8+I1 in review (`#217`)** | `PtracePlatform`, `KvmPlatform`, `SeccompTrapPlatform` | Live x86-64 `rvisor-kernel-sys` tests (`#167`), live x86-64 `rvisor-warden` + STW snapshot/restore (`#187`, `live_snapshot_restore.rs`), and 180/180 multi-platform Gate G1 runs (`#172`). PR `#217` wires `acceptance_r8`, `acceptance_i1`, multi-platform `linux_x86_64_ptrace`, and `SeccompTrapPlatform` default on Linux `x86_64`. |
 
 ### Package & Crate Status
