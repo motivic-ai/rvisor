@@ -900,9 +900,25 @@ Set up once, by hand (the harness makes no bucket-admin or IAM calls and writes 
 - The credentials are read once and never refreshed, so they must stay valid for the whole run including cleanup: at least the `timeout` given to the largest scale below. `AWS_SESSION_TOKEN` is optional (long-lived keys need none); with `sts assume-role`, ask for `--duration-seconds 43200` where the role allows it (role chaining caps a session at 1 h, which is only enough for `1000`).
 - `rustc 1.100.0` (installed by `rustup` from `rust-toolchain.toml`), `gcc`, `git`, `bash`. Docker is optional: without it, or if rustfs fails to start, the rustfs column stays empty and the other two still run.
 
-The command, for `bash`, from nothing. Export `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `RVISOR_S3_BUCKET_VERSIONED`, `RVISOR_S3_BUCKET_UNVERSIONED` (and `AWS_SESSION_TOKEN` for temporary credentials) in the environment first, by whatever means keeps them out of the log:
+The command, from nothing. Export the variables it names in the environment first, by whatever means keeps them out of the log:
 
 ```sh
+# Real AWS S3 column of real_s3_gc_bench, unattended, for bash.
+# Reads from the environment (export first; never printed):
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, RVISOR_S3_BUCKET_VERSIONED,
+#   RVISOR_S3_BUCKET_UNVERSIONED, and AWS_SESSION_TOKEN for temporary credentials.
+#   The credentials must stay valid for the whole run, up to the timeouts below.
+# Buckets, made beforehand in AWS_REGION (the harness changes no bucket settings):
+#   RVISOR_S3_BUCKET_VERSIONED has Versioning Enabled; RVISOR_S3_BUCKET_UNVERSIONED never had it.
+#   Both have a lifecycle rule on prefix rvisor-bench/ that expires current versions, noncurrent
+#   versions and incomplete uploads after 1 day (required from 100000 objects up).
+# IAM, on both buckets: s3:PutObject s3:GetObject s3:DeleteObject s3:DeleteObjectVersion on
+#   objects under rvisor-bench/*, and s3:ListBucket s3:ListBucketVersions on the bucket.
+# Requests per run (the AWS column should match the rustfs column printed beside it):
+#   1000 objects: 5,366.  100000: 144,845.  1000000: 1,412,855 (formula, not measured).
+# Runtime of the AWS column, estimated, not measured: ~3 min, ~15 min, ~1.5-2 h. The two local
+#   columns run first: 25-45 s and 982-1,122 s at the first two scales on the development host.
+# Leftovers: a run that fails or is killed is followed by purge_aws_run_prefix on its prefix.
 (
 set -u +x
 for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION RVISOR_S3_BUCKET_VERSIONED RVISOR_S3_BUCKET_UNVERSIONED; do
