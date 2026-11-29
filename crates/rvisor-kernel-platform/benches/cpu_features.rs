@@ -2,7 +2,8 @@
 //! (static glibc) natively and under `rvisor-warden --run`, five times each, alternating.
 //!
 //! `cargo build --release -p rvisor-warden && cargo bench -p rvisor-kernel-platform --bench cpu_features`
-//! (`RVISOR_WARDEN_BIN` overrides the warden path; `RVISOR_PLATFORM` picks its backend).
+//! (`RVISOR_WARDEN_BIN` overrides the warden path, or lists several separated by `:` to compare
+//! builds in one run; `RVISOR_PLATFORM` picks the backend).
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn main() {
@@ -36,19 +37,21 @@ fn main() {
     }
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let warden = std::env::var_os("RVISOR_WARDEN_BIN").map_or_else(
-        || {
+    let wardens: Vec<PathBuf> = match std::env::var("RVISOR_WARDEN_BIN") {
+        Ok(list) => list.split(':').map(PathBuf::from).collect(),
+        Err(_) => {
             let target =
                 std::env::var_os("CARGO_TARGET_DIR").map_or(root.join("target"), PathBuf::from);
-            target.join("release/rvisor-warden")
-        },
-        PathBuf::from,
-    );
-    assert!(
-        warden.exists(),
-        "{} missing: cargo build --release -p rvisor-warden",
-        warden.display()
-    );
+            vec![target.join("release/rvisor-warden")]
+        }
+    };
+    for w in &wardens {
+        assert!(
+            w.exists(),
+            "{} missing: cargo build --release -p rvisor-warden",
+            w.display()
+        );
+    }
 
     let dir = std::env::temp_dir().join(format!("rvisor-cpu-features-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -59,14 +62,15 @@ fn main() {
         .arg(&guest)
         .arg(&src));
 
-    println!("warden: {}", warden.display());
     for i in 1..=5 {
         println!(
             "=== run {i}: native ===\n{}",
             run(&mut Command::new(&guest))
         );
-        let out = run(Command::new(&warden).arg("--run").arg(&guest));
-        println!("=== run {i}: rvisor-warden ===\n{out}");
+        for w in &wardens {
+            let out = run(Command::new(w).arg("--run").arg(&guest));
+            println!("=== run {i}: {} --run ===\n{out}", w.display());
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
