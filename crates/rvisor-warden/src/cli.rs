@@ -23,6 +23,10 @@ pub struct ControlSocketArgs {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DirectRunArgs {
     pub elf_path: PathBuf,
+    /// Optional local blob directory for `--snapshot-roundtrip <dir>`: launches the guest,
+    /// waits for a `ready` line on stdout, captures a live full snapshot, tears down the
+    /// original, lazily restores from the snapshot, and prints timing metrics.
+    pub snapshot_roundtrip_dir: Option<PathBuf>,
     pub guest_args: Vec<OsString>,
 }
 
@@ -53,6 +57,7 @@ where
     let mut blob_dir: Option<PathBuf> = None;
     let mut exit_journal: Option<PathBuf> = None;
     let mut run_elf: Option<PathBuf> = None;
+    let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
     let mut guest_args: Vec<OsString> = Vec::new();
     let mut saw_double_dash = false;
 
@@ -88,6 +93,11 @@ where
                     set_once(&mut run_elf, "--run", val)?;
                     continue;
                 }
+                "--snapshot-roundtrip" => {
+                    let val = take_path_value("--snapshot-roundtrip", iter.next())?;
+                    set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -100,6 +110,8 @@ where
             set_once(&mut exit_journal, "--exit-journal", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--run=") {
             set_once(&mut run_elf, "--run", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--snapshot-roundtrip=") {
+            set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
         } else {
             return Err(format!("unexpected argument `{}`", arg.to_string_lossy()));
         }
@@ -117,8 +129,13 @@ where
         }
         return Ok(WardenCommand::DirectRun(DirectRunArgs {
             elf_path,
+            snapshot_roundtrip_dir,
             guest_args,
         }));
+    }
+
+    if snapshot_roundtrip_dir.is_some() {
+        return Err("`--snapshot-roundtrip <dir>` is only valid with `--run <elf-path>`".into());
     }
 
     if saw_double_dash {
@@ -200,7 +217,7 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
      rvisor-warden --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path>\n  \
-     rvisor-warden --run <elf-path> [-- <guest-args...>]\n  \
+     rvisor-warden --run <elf-path> [--snapshot-roundtrip <blob-dir>] [-- <guest-args...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n"
 }
 
@@ -247,12 +264,14 @@ mod tests {
             bare,
             WardenCommand::DirectRun(DirectRunArgs {
                 elf_path: PathBuf::from("/bin/guest"),
+                snapshot_roundtrip_dir: None,
                 guest_args: vec![],
             })
         );
 
         let with_args = parse_args([
             "--run=/bin/guest",
+            "--snapshot-roundtrip=/tmp/snap-blobs",
             "--",
             "--gtest_filter=Read.*",
             "--control-socket",
@@ -263,6 +282,7 @@ mod tests {
             with_args,
             WardenCommand::DirectRun(DirectRunArgs {
                 elf_path: PathBuf::from("/bin/guest"),
+                snapshot_roundtrip_dir: Some(PathBuf::from("/tmp/snap-blobs")),
                 guest_args: vec![
                     OsString::from("--gtest_filter=Read.*"),
                     OsString::from("--control-socket"),
@@ -289,6 +309,18 @@ mod tests {
         assert!(parse_args(std::iter::empty::<&str>()).is_err());
         assert!(parse_args(["--control-socket", "/tmp/a.sock"]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--blob-dir", "/tmp/b"]).is_err());
+        assert!(parse_args(["--snapshot-roundtrip", "/tmp/b"]).is_err());
+        assert!(
+            parse_args([
+                "--run",
+                "/bin/a",
+                "--snapshot-roundtrip",
+                "/tmp/b",
+                "--snapshot-roundtrip",
+                "/tmp/c"
+            ])
+            .is_err()
+        );
         assert!(parse_args(["--", "foo"]).is_err());
         assert!(parse_args(["--unknown"]).is_err());
         assert!(parse_args(["--run"]).is_err());
