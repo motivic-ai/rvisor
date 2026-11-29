@@ -4,6 +4,8 @@ This document records the verified x86-64 static ELF build and conformance pass-
 
 The `rvisor` column is intentionally empty because the `rvisor-warden` runtime is not yet merged on `main`. Per repository rules, empty cells state their reason and are never filled from another host.
 
+The first measured x86-64 `rvisor` column (commit `31ff097`) and the kernel work queue derived from its failures are in [`BENCHMARKS.md`](BENCHMARKS.md).
+
 ## Environment & Provenance
 
 - **Commit:** `5a188b5` (`devex-conformance`)
