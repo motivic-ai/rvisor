@@ -18,7 +18,8 @@ pub use frame::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame, write_frame};
 pub use journal::ExitJournal;
 pub use lease::LeaseFence;
 pub use rvisor_protocol::{
-    ExitReason, ExitRecord, FrameHeader, WardenControlMessage, WardenStartColdBoot, WardenStatus,
+    ExitReason, ExitRecord, FrameHeader, WardenControlMessage, WardenSnapshot,
+    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
     WardenTerminate, WireError,
 };
 pub use server::{ControlCommand, ControlHandle, WardenControlConfig, WardenControlServer};

@@ -947,6 +947,7 @@ dependencies = [
 name = "rvisor-bench"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
  "rvisor-protocol",
 ]
 
@@ -1268,6 +1269,7 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-warden-control",
  "rvisor-warden-snapshot",
+ "rvisor-worker",
  "rvisor-worker-pager",
  "signal-hook",
 ]

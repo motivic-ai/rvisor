@@ -6,7 +6,9 @@
 
 use crate::ids::{Attempt, BlobId, JobId, PlacementEpoch, WorkerId};
 use crate::records::ExitRecord;
-use crate::worker::{Cursor, FrameHeader, put_str, put_u16, put_u32, put_u64};
+use crate::worker::{
+    Cursor, FrameHeader, SnapshotMode, SnapshotParts, SpawnMode, put_str, put_u16, put_u32, put_u64,
+};
 use crate::{MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version};
 
 /// Cold-boot start instruction sent from the worker to a newly spawned warden.
@@ -22,6 +24,39 @@ pub struct WardenStartColdBoot {
     pub spec_blob: BlobId,
     /// Monotonic lease fence deadline relative to receipt, in milliseconds.
     pub lease_deadline_ms: u64,
+}
+
+/// Added in wire protocol v2: start by restoring a snapshot manifest.
+///
+/// `Resume` keeps the manifest's own `job_id`; `Clone` names the clone's new `job_id`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WardenStartFromManifest {
+    pub job_id: JobId,
+    pub worker_id: WorkerId,
+    pub attempt: Attempt,
+    pub epoch: PlacementEpoch,
+    pub manifest: BlobId,
+    /// Spec index blob, or `BlobId::ZERO` when none.
+    pub spec_blob: BlobId,
+    pub mode: SpawnMode,
+    /// Monotonic lease fence deadline relative to receipt, in milliseconds.
+    pub lease_deadline_ms: u64,
+}
+
+/// Added in wire protocol v2: take a live snapshot of the running sandbox.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WardenSnapshot {
+    pub epoch: PlacementEpoch,
+    pub mode: SnapshotMode,
+    pub parts: SnapshotParts,
+}
+
+/// Added in wire protocol v2: answer to [`WardenSnapshot`] naming the committed manifest.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WardenSnapshotCommitted {
+    pub manifest: BlobId,
+    pub captured_parts: SnapshotParts,
+    pub bytes_written: u64,
 }
 
 /// Termination instruction sent from the worker to the warden.
@@ -68,6 +103,12 @@ pub enum WardenControlMessage {
     },
     /// Added in wire protocol v2: warden acknowledgement of [`Self::RenewLease`].
     RenewLeaseAck,
+    /// Added in wire protocol v2.
+    StartFromManifest(WardenStartFromManifest),
+    /// Added in wire protocol v2; failures are answered with [`Self::Error`].
+    Snapshot(WardenSnapshot),
+    /// Added in wire protocol v2.
+    SnapshotCommitted(WardenSnapshotCommitted),
 }
 
 impl WardenControlMessage {
@@ -82,6 +123,9 @@ impl WardenControlMessage {
     const MSG_HELLO_ACK: u16 = 108;
     const MSG_RENEW_LEASE: u16 = 109;
     const MSG_RENEW_LEASE_ACK: u16 = 110;
+    const MSG_START_FROM_MANIFEST: u16 = 111;
+    const MSG_SNAPSHOT: u16 = 112;
+    const MSG_SNAPSHOT_COMMITTED: u16 = 113;
 
     /// Encode this message at [`PROTOCOL_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
@@ -153,6 +197,42 @@ impl WardenControlMessage {
                     return Err(WireError::UnsupportedVersion(version));
                 }
                 Self::MSG_RENEW_LEASE_ACK
+            }
+            Self::StartFromManifest(m) => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                put_u64(&mut payload, m.worker_id);
+                put_u32(&mut payload, m.attempt.0);
+                put_u64(&mut payload, m.epoch.0);
+                payload.extend_from_slice(&m.manifest.to_bytes());
+                payload.extend_from_slice(&m.spec_blob.to_bytes());
+                payload.push(m.mode as u8);
+                put_u64(&mut payload, m.lease_deadline_ms);
+                Self::MSG_START_FROM_MANIFEST
+            }
+            Self::Snapshot(m) => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                let parts = m.parts.validate_for_field("warden_snapshot.parts")?;
+                put_u64(&mut payload, m.epoch.0);
+                payload.push(m.mode as u8);
+                payload.push(parts.0);
+                Self::MSG_SNAPSHOT
+            }
+            Self::SnapshotCommitted(m) => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                let parts = m
+                    .captured_parts
+                    .validate_for_field("warden_snapshot_committed.captured_parts")?;
+                payload.extend_from_slice(&m.manifest.to_bytes());
+                payload.push(parts.0);
+                put_u64(&mut payload, m.bytes_written);
+                Self::MSG_SNAPSHOT_COMMITTED
             }
         };
 
@@ -252,6 +332,63 @@ impl WardenControlMessage {
                     return Err(WireError::UnsupportedVersion(version));
                 }
                 Self::RenewLeaseAck
+            }
+            Self::MSG_START_FROM_MANIFEST => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                Self::StartFromManifest(WardenStartFromManifest {
+                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                    worker_id: cur.get_u64()?,
+                    attempt: Attempt(cur.get_u32()?),
+                    epoch: PlacementEpoch(cur.get_u64()?),
+                    manifest: BlobId::from_bytes(cur.get_array::<33>()?),
+                    spec_blob: BlobId::from_bytes(cur.get_array::<33>()?),
+                    mode: match cur.get_u8()? {
+                        0 => SpawnMode::Resume,
+                        1 => SpawnMode::Clone,
+                        v => {
+                            return Err(WireError::InvalidDiscriminant {
+                                field: "warden_start_from_manifest.mode",
+                                value: v as u64,
+                            });
+                        }
+                    },
+                    lease_deadline_ms: cur.get_u64()?,
+                })
+            }
+            Self::MSG_SNAPSHOT => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                Self::Snapshot(WardenSnapshot {
+                    epoch: PlacementEpoch(cur.get_u64()?),
+                    mode: match cur.get_u8()? {
+                        0 => SnapshotMode::Fork,
+                        1 => SnapshotMode::Stop,
+                        2 => SnapshotMode::Pass,
+                        3 => SnapshotMode::Move,
+                        v => {
+                            return Err(WireError::InvalidDiscriminant {
+                                field: "warden_snapshot.mode",
+                                value: v as u64,
+                            });
+                        }
+                    },
+                    parts: SnapshotParts(cur.get_u8()?)
+                        .validate_for_field("warden_snapshot.parts")?,
+                })
+            }
+            Self::MSG_SNAPSHOT_COMMITTED => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                Self::SnapshotCommitted(WardenSnapshotCommitted {
+                    manifest: BlobId::from_bytes(cur.get_array::<33>()?),
+                    captured_parts: SnapshotParts(cur.get_u8()?)
+                        .validate_for_field("warden_snapshot_committed.captured_parts")?,
+                    bytes_written: cur.get_u64()?,
+                })
             }
             v => {
                 return Err(WireError::InvalidDiscriminant {
