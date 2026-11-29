@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use rvisor_infra_log::rpc::{CONTROL_FRAME_MAGIC, WorkerSummary};
 use rvisor_infra_log::{
     ReadyReport, ShardLog, ShardLogConfig, SharedShardLog, SyncMode, handle_control_stream,
+    stage_trace,
 };
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
@@ -252,6 +253,8 @@ impl UnsupportedJobKind {
         match self.kind {
             JobKind::Sandbox => "JobKind::Sandbox",
             JobKind::ImageBuild => "JobKind::ImageBuild",
+            JobKind::Function => "JobKind::Function",
+            JobKind::Workflow => "JobKind::Workflow",
         }
     }
 }
@@ -290,7 +293,9 @@ impl fmt::Display for RefusalKind {
 pub const fn validate_schedulable_kind(kind: JobKind) -> Result<(), UnsupportedJobKind> {
     match kind {
         JobKind::Sandbox => Ok(()),
-        JobKind::ImageBuild => Err(UnsupportedJobKind::new(JobKind::ImageBuild)),
+        JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
+            Err(UnsupportedJobKind::new(kind))
+        }
     }
 }
 
@@ -989,6 +994,7 @@ impl SchedulerShared {
                 .append_placement(dispatch.leader_term, dispatch.placement_record)
             {
                 PlacementAppendResult::Committed(outcome) => {
+                    stage_trace::emit("placed", dispatch.job_id);
                     let should_send = {
                         let mut state = self.lock_state();
                         let now = Instant::now();
@@ -1148,6 +1154,9 @@ impl SchedulerShared {
                     // Per safe re-placement rules, do NOT immediately re-place while the
                     // worker's monotonic lease is still live; outbound is already shut down.
                     break;
+                }
+                for item in chunk {
+                    stage_trace::emit("pushed", item.job_id);
                 }
             }
         }
@@ -2849,7 +2858,10 @@ fn handle_spawn_ready_event(
         }
     };
 
-    let _ = shared.log.report_ready(report);
+    let (job_id, ready) = (report.job_id, report.ready);
+    if shared.log.report_ready(report).is_ok() && ready {
+        stage_trace::emit("ready_committed", job_id);
+    }
     if let Some(summary) = updated_summary
         && !shared.is_shutdown()
     {
@@ -2876,6 +2888,7 @@ fn handle_exit_report(
 
     let (should_ack, updated_summary) = match shared.log.append_exit(leader_term, rec) {
         ExitAppendResult::Recorded { log_index, .. } => {
+            stage_trace::emit("exit_committed", rec.job_id);
             let summary = {
                 let mut state = shared.lock_state();
                 let mut released: Option<(WorkerId, Option<u64>)> = None;
@@ -3154,6 +3167,7 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                         // fail to compile until explicitly handled.
                         match item.request.kind {
                             JobKind::Sandbox => {
+                                stage_trace::emit("sched_seen", item.job_id);
                                 state.refused_jobs.remove(&item.job_id);
                                 state.jobs.insert(
                                     item.job_id,
@@ -3173,12 +3187,13 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                 state.enqueue_pending_back(item.job_id);
                                 woke = true;
                             }
-                            JobKind::ImageBuild => {
-                                let err = UnsupportedJobKind::new(JobKind::ImageBuild);
+                            kind
+                            @ (JobKind::ImageBuild | JobKind::Function | JobKind::Workflow) => {
+                                let err = UnsupportedJobKind::new(kind);
                                 if state.record_refused_job(
                                     item.job_id,
                                     item.log_index,
-                                    RefusalKind::UnsupportedJobKind(JobKind::ImageBuild),
+                                    RefusalKind::UnsupportedJobKind(kind),
                                 ) {
                                     let count = shared
                                         .unsupported_kind_refusals
@@ -3342,6 +3357,7 @@ mod tests {
             policy_id: 0,
             affinity_hint: AffinityHint::default(),
             job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
         }
     }
 
@@ -3379,6 +3395,20 @@ mod tests {
 
         let refusal = RefusalKind::UnsupportedJobKind(JobKind::ImageBuild);
         assert!(refusal.to_string().contains("JobKind::ImageBuild"));
+
+        for (kind, name) in [
+            (JobKind::Function, "JobKind::Function"),
+            (JobKind::Workflow, "JobKind::Workflow"),
+        ] {
+            let err = validate_schedulable_kind(kind).unwrap_err();
+            assert_eq!(err.kind_name(), name);
+            assert!(err.to_string().contains(name));
+            let req = sample_create_request(kind);
+            assert_eq!(
+                build_spawn_item(JobId::new(0, 3), &req, Attempt(1), PlacementEpoch(1)),
+                Err(UnsupportedJobKind::new(kind))
+            );
+        }
     }
 
     #[test]
