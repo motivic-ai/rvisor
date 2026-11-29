@@ -4,7 +4,7 @@ rvisor is a Rust userspace Linux kernel per sandbox (the **warden**), paired wit
 
 ## Jobs and Sandboxes
 
-A **job** is the unit the control plane deals in: the API creates one, the log assigns it a `JobId`, the scheduler places it, a worker spawns it and reports its exit, and it has a tier: `on-demand` (`JobTier::OnDemand`, placed only on workers that cannot be reclaimed) or `spot` (`JobTier::Spot`, any worker, reclaimable ones preferred). Records and worker calls are keyed by `job_id` and are the same for every kind of job (`JobKind`). A **sandbox** is the isolation boundary one warden provides, and the first kind of job. What isolates a job is its runtime, a byte of the create record (`JobRuntime`): the only one today is `rvisor`, one sandbox under one warden, and the byte is reserved so that others (a virtual machine, a plain supervised process) can follow. One more kind is reserved and not accepted yet: a job that builds an image (`JobKind::RESERVED_IMAGE_BUILD`). Use "sandbox" for what a warden runs and for what a user of the SDK holds, and "job" in the log, the scheduler, the autoscaler and the worker protocol. The identifier is `JobId` / `job_id` on every surface, including the warden control messages and the HTTP API; only the noun varies. A type that only makes sense for one kind of job carries that kind in its name.
+A **job** is the unit the control plane deals in: the API creates one, the log assigns it a `JobId`, the scheduler places it, a worker spawns it and reports its exit, and it has a tier: `on-demand` (`JobTier::OnDemand`, placed only on workers that cannot be reclaimed) or `spot` (`JobTier::Spot`, any worker, reclaimable ones preferred). Records and worker calls are keyed by `job_id` and are the same for every kind of job (`JobKind`). A **sandbox** is the isolation boundary one warden provides, and the first kind of job. What isolates a job is its runtime, a byte of the create record (`JobRuntime`): the only one today is `rvisor`, one sandbox under one warden, and the byte is reserved so that others (a virtual machine, a plain supervised process) can follow. A second kind is a job that builds an image (`JobKind::ImageBuild`, whose spec blob is meant to be an `ImageBuildSpec` from `rvisor-image`): the create record carries it and the log keeps it, and nothing submits or executes one yet. Use "sandbox" for what a warden runs and for what a user of the SDK holds, and "job" in the log, the scheduler, the autoscaler and the worker protocol. The identifier is `JobId` / `job_id` on every surface, including the warden control messages and the HTTP API; only the noun varies. A type that only makes sense for one kind of job carries that kind in its name.
 
 ## Core Engineering Rule
 
@@ -106,13 +106,13 @@ it, carves it into pieces as it sees fit, and may start further agents for those
 | control | `rvisor-protocol`, `rvisor-infra-log`, `-api`, `-membership`, `-scheduler`, `-autoscaler`, `rvisor-worker` |
 | network | `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` |
 | gpu | `rvisor-warden-gpu`, `rvisor-warden-gpuio` |
-| devex | `rvisor` (CLI), `rvisor-sdk`, the Python SDK, `rvisor-guest`, `rvisor-conformance`, `rvisor-bench`, `xtask`, CI, `docker` |
+| devex | `rvisor` (CLI), `rvisor-rpc`, `rvisor-sdk`, the Python SDK, `rvisor-guest`, `rvisor-conformance`, `rvisor-bench`, `xtask`, CI, `docker` |
 | data | `rvisor-lease`, `rvisor-infra-data`, `rvisor-worker-data`, `rvisor-warden-data` |
 
 How swaths work together:
 
 - A lead owns its crates. Changes inside them need nobody else's approval.
-- The shared contracts are `rvisor-protocol`, `rvisor-kernel-abi`, `rvisor-kernel-arch` and
+- The shared contracts are `rvisor-protocol`, `rvisor-rpc`, `rvisor-kernel-abi`, `rvisor-kernel-arch` and
   `rvisor-kernel-core`, plus the root files. Anyone may propose a change to them in a pull request whose
   title starts with `[contract]`; say at the top of the body who is affected. The orchestrator merges
   those.

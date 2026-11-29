@@ -28,8 +28,9 @@ use rvisor_protocol::{
     ExitRecord, FrameHeader, HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm,
     LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
     PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode,
-    SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TelemetryBatch,
-    TerminateRequest, TerminateStatus, WardenControlMessage, WardenStatus, WorkerMessage,
+    SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
+    TelemetryBatch, TerminateRequest, TerminateStatus, WardenControlMessage, WardenStatus,
+    WorkerMessage,
 };
 use rvisor_warden_control::{ControlCommand, WardenControlServer};
 use rvisor_worker::{WardenPool, WardenPoolConfig};
@@ -1296,6 +1297,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
                 job_id: JobId::new(1, 1),
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Pass,
+                parts: SnapshotParts::FS_AND_MEMORY,
             },
             SnapshotStatus::StaleTerm,
         ),
@@ -1307,6 +1309,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
                 job_id: JobId::new(1, 1),
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Pass,
+                parts: SnapshotParts::FS_AND_MEMORY,
             },
             SnapshotStatus::StaleTerm,
         ),
@@ -1318,6 +1321,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
                 job_id: JobId::new(1, 1),
                 epoch: PlacementEpoch(99),
                 mode: SnapshotMode::Pass,
+                parts: SnapshotParts::FS_AND_MEMORY,
             },
             SnapshotStatus::StaleTerm,
         ),
@@ -1329,6 +1333,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
                 job_id: JobId::new(1, 999),
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Pass,
+                parts: SnapshotParts::FS_AND_MEMORY,
             },
             SnapshotStatus::NotFound,
         ),
@@ -1339,6 +1344,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
             let (_, m) = read_frame_raw(&mut conn).unwrap();
             if let WorkerMessage::SnapshotResponse(r) = m {
                 assert_eq!(r.status, expected);
+                assert_eq!(r.captured_parts, SnapshotParts::NONE);
                 assert_eq!(r.manifest, BlobId::ZERO);
                 break;
             }
@@ -1355,6 +1361,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
             job_id: JobId::new(1, 1),
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Pass,
+            parts: SnapshotParts::FS_AND_MEMORY,
         }),
         306,
     );
@@ -1362,6 +1369,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
         let (_, m) = read_frame_raw(&mut conn).unwrap();
         if let WorkerMessage::SnapshotResponse(r) = m {
             assert_eq!(r.status, SnapshotStatus::Committed);
+            assert_eq!(r.captured_parts, SnapshotParts::FS_AND_MEMORY);
             assert_eq!(r.dirty_bytes, 64 * 1024 * 1024);
             assert!(!r.manifest.is_zero());
             break r.manifest;
@@ -1425,6 +1433,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
             job_id: JobId::new(1, 2),
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Stop,
+            parts: SnapshotParts::FILESYSTEM,
         }),
         308,
     );
@@ -1436,6 +1445,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
             WorkerMessage::SnapshotResponse(r) => {
                 assert_eq!(r.job_id, JobId::new(1, 2));
                 assert_eq!(r.status, SnapshotStatus::Committed);
+                assert_eq!(r.captured_parts, SnapshotParts::FILESYSTEM);
                 stop_committed = true;
             }
             WorkerMessage::ExitReport(rep) if rep.record.job_id == JobId::new(1, 2) => {

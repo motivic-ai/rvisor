@@ -24,6 +24,7 @@ pub const O_RDONLY: usize = 0;
 pub const O_CLOEXEC: usize = 0o200_0000;
 pub const MFD_CLOEXEC: usize = 0x0001;
 pub const MADV_DONTNEED: usize = 4;
+pub const MADV_NOHUGEPAGE: usize = 15;
 pub const FALLOC_FL_KEEP_SIZE: usize = 0x01;
 pub const FALLOC_FL_PUNCH_HOLE: usize = 0x02;
 

@@ -9,6 +9,7 @@ use rvisor_kernel_core::{HostError, PlatformError};
 use rvisor_kernel_mm::MmError;
 use rvisor_kernel_sys::{ElfLoadError, RunLoopError};
 use rvisor_warden_control::ControlError;
+use rvisor_warden_snapshot::SnapshotError;
 
 /// Stable negative error codes emitted in `WardenControlMessage::Error` by `rvisor-warden`.
 ///
@@ -26,6 +27,8 @@ pub mod warden_error_codes {
     pub const RUNTIME_INIT_FAILED: i32 = -14;
     /// Internal runtime or thread-spawning failure.
     pub const INTERNAL_ERROR: i32 = -15;
+    /// Live snapshot capture or restore failure (`rvisor-warden-snapshot`).
+    pub const SNAPSHOT_FAILED: i32 = -16;
 }
 
 /// Errors produced by `rvisor-warden` CLI parsing, blob/image resolution, and guest execution.
@@ -62,6 +65,10 @@ pub enum WardenError {
     Elf(ElfLoadError),
     /// Unrecoverable error while driving `run_task_loop`.
     RunLoop(RunLoopError),
+    /// Live snapshot capture or restore error (`rvisor-warden-snapshot`).
+    Snapshot(SnapshotError),
+    /// Attempted to snapshot a sandbox whose guest task has already exited.
+    SandboxExited,
     /// Failed to spawn a warden worker thread.
     ThreadSpawn(io::Error),
     /// Unexpected internal error.
@@ -79,6 +86,7 @@ impl WardenError {
             Self::Host(_) | Self::Platform(_) | Self::Mm(_) => {
                 warden_error_codes::RUNTIME_INIT_FAILED
             }
+            Self::Snapshot(_) | Self::SandboxExited => warden_error_codes::SNAPSHOT_FAILED,
             Self::Cli(_)
             | Self::Io { .. }
             | Self::Control(_)
@@ -109,6 +117,8 @@ impl fmt::Display for WardenError {
             Self::Mm(err) => write!(f, "memory manager error: {err}"),
             Self::Elf(err) => write!(f, "ELF load error: {err}"),
             Self::RunLoop(err) => write!(f, "guest run loop error: {err}"),
+            Self::Snapshot(err) => write!(f, "snapshot error: {err}"),
+            Self::SandboxExited => write!(f, "sandbox has already exited"),
             Self::ThreadSpawn(err) => write!(f, "failed to spawn thread: {err}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
         }
@@ -126,11 +136,13 @@ impl std::error::Error for WardenError {
             Self::Mm(err) => Some(err),
             Self::Elf(err) => Some(err),
             Self::RunLoop(err) => Some(err),
+            Self::Snapshot(err) => Some(err),
             Self::ThreadSpawn(err) => Some(err),
             Self::Cli(_)
             | Self::ImageResolve(_)
             | Self::UnsupportedPlatform { .. }
             | Self::Host(_)
+            | Self::SandboxExited
             | Self::Internal(_) => None,
         }
     }
@@ -181,5 +193,11 @@ impl From<ElfLoadError> for WardenError {
 impl From<RunLoopError> for WardenError {
     fn from(err: RunLoopError) -> Self {
         Self::RunLoop(err)
+    }
+}
+
+impl From<SnapshotError> for WardenError {
+    fn from(err: SnapshotError) -> Self {
+        Self::Snapshot(err)
     }
 }

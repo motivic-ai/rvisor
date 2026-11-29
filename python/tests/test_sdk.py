@@ -1660,6 +1660,148 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_e2e_runtime_bench_table_and_comparison(self) -> None:
+        import importlib.util
+        import sys
+
+        e2e_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "e2e", "run_e2e.py"))
+        mod_name = "rvisor_run_e2e_test_mod"
+        spec = importlib.util.spec_from_file_location(mod_name, e2e_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop(mod_name, None)
+
+        disabled = mod._collect_runtime_comparison(enabled=False)
+        self.assertFalse(disabled["enabled"])
+        self.assertEqual(disabled["rvisor"]["status"], "skipped")
+
+        sample_rc = {
+            "enabled": True,
+            "source": "rvisor-bench",
+            "workload": "freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS)",
+            "columns": {
+                "native": {
+                    "startup_ms": {"status": "measured", "value": 0.20, "unit": "ms"},
+                    "syscall_ns": {"status": "measured", "value": 78.0, "unit": "ns/call"},
+                    "page_fault_us": {"status": "measured", "value": 1.15, "unit": "us/4KiB"},
+                    "memory_kib": {"status": "measured", "value": 20.0, "unit": "KiB"},
+                    "snapshot_ms": {"status": "empty", "reason": "no meaning for native host process"},
+                    "restore_ms": {"status": "empty", "reason": "no meaning for native host process"},
+                },
+                "runsc": {
+                    "release": "runsc version release-20261123.2",
+                    "platform": "systrap",
+                    "startup_ms": {"status": "measured", "value": 31.86, "unit": "ms"},
+                    "syscall_ns": {"status": "measured", "value": 2142.0, "unit": "ns/call"},
+                    "page_fault_us": {"status": "measured", "value": 2.09, "unit": "us/4KiB"},
+                    "memory_kib": {"status": "measured", "value": 48790.0, "unit": "KiB"},
+                    "snapshot_ms": {"status": "empty", "reason": "unavailable under rootless runsc do"},
+                    "restore_ms": {"status": "empty", "reason": "unavailable under rootless runsc do"},
+                },
+                "rvisor": {
+                    "release": "rvisor-warden",
+                    "platform": "warden-direct",
+                    "startup_ms": {"status": "measured", "value": 3.64, "unit": "ms"},
+                    "syscall_ns": {"status": "measured", "value": 50529.84, "unit": "ns/call"},
+                    "page_fault_us": {"status": "measured", "value": 100.29, "unit": "us/4KiB"},
+                    "memory_kib": {"status": "measured", "value": 3465.0, "unit": "KiB"},
+                    "snapshot_ms": {"status": "empty", "reason": "not wired"},
+                    "restore_ms": {"status": "empty", "reason": "not wired"},
+                },
+            },
+        }
+        table = mod._format_runtime_table(sample_rc)
+        self.assertIn("| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |", table)
+        self.assertIn("3.64 ms", table)
+        self.assertIn("3465.00 KiB", table)
+
+        cur_sb = {
+            "create_ms": {"p50": 1.0, "p99": 2.0},
+            "runtime_comparison": sample_rc,
+        }
+        base_sb = {
+            "create_ms": {"p50": 1.0, "p99": 2.0},
+            "runtime_comparison": sample_rc,
+        }
+        diff_lines = mod._compare_scoreboards(cur_sb, base_sb)
+        self.assertTrue(any("runtime.rvisor.startup_ms" in line for line in diff_lines))
+        self.assertTrue(any("runtime.native.memory_kib" in line for line in diff_lines))
+
+        # Defensive guard when runtime_comparison is None in a saved baseline.
+        self.assertEqual(
+            mod._compare_scoreboards(
+                {"create_ms": {"p50": 1.0, "p99": 2.0}, "runtime_comparison": None},
+                {"create_ms": {"p50": 1.0, "p99": 2.0}, "runtime_comparison": None},
+            )[:1],
+            ["  create_ms.p50 : 1.000 ms vs 1.000 ms (+0.000 ms / +0.0%)"],
+        )
+
+        # Invalid arguments rejected cleanly when enabled=True.
+        with self.assertRaises(ValueError):
+            mod._collect_runtime_comparison(enabled=True, startup_iters=0)
+        with self.assertRaises(ValueError):
+            mod._collect_runtime_comparison(enabled=True, syscall_iters=-1)
+        with self.assertRaises(ValueError):
+            mod._collect_runtime_comparison(enabled=True, pagefault_pages=0)
+        with self.assertRaises(ValueError):
+            mod._collect_runtime_comparison(enabled=True, runsc_platform="   ")
+        with self.assertRaises(ValueError):
+            mod._collect_runtime_comparison(enabled=True, warden_bin="/nonexistent/rvisor-warden-missing")
+
+        # Exercise enabled=True with mocked rvisor-bench (both JSON success and non-zero exit).
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="rvisor-e2e-rt-test-") as td:
+            ok_bench = os.path.join(td, "mock-bench-ok")
+            payload = json.dumps(
+                {
+                    "scoreboard": "runtime",
+                    "host_os": "linux",
+                    "host_arch": "x86_64",
+                    "host_cpus": 8,
+                    "workload_kind": "freestanding-static-elf",
+                    "startup_iters": 2,
+                    "syscall_iters": 100,
+                    "pagefault_pages": 8,
+                    "columns": sample_rc["columns"],
+                }
+            )
+            with open(ok_bench, "w", encoding="utf-8") as fh:
+                fh.write(f"#!/bin/sh\ncat <<'EOF'\n{payload}\nEOF\n")
+            os.chmod(ok_bench, 0o755)
+
+            with mock.patch.object(mod, "_find_workspace_binary", side_effect=lambda name, **_: ok_bench if name == "rvisor-bench" else None):
+                res_ok = mod._collect_runtime_comparison(
+                    enabled=True, startup_iters=2, syscall_iters=100, pagefault_pages=8
+                )
+            self.assertEqual(res_ok["source"], "rvisor-bench")
+            self.assertEqual(res_ok["host_cpus"], 8)
+            self.assertEqual(res_ok["rvisor"]["status"], "measured")
+            self.assertAlmostEqual(res_ok["rvisor"]["p50_ms"], 3.64)
+
+            fail_bench = os.path.join(td, "mock-bench-fail")
+            with open(fail_bench, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\necho 'simulated bench boom' >&2\nexit 7\n")
+            os.chmod(fail_bench, 0o755)
+
+            with (
+                mock.patch.object(mod, "_find_workspace_binary", side_effect=lambda name, **_: fail_bench if name == "rvisor-bench" else None),
+                mock.patch.object(mod.shutil, "which", side_effect=lambda name: None if name == "runsc" else "/bin/true"),
+            ):
+                res_fail = mod._collect_runtime_comparison(
+                    enabled=True, startup_iters=2, syscall_iters=100, pagefault_pages=8
+                )
+            self.assertEqual(res_fail["source"], "fallback-true")
+            self.assertIn("rc=7", res_fail["rvisor_bench_error"])
+            self.assertIn("simulated bench boom", res_fail["rvisor_bench_error"])
+            self.assertIn("simulated bench boom", res_fail["rvisor"]["reason"])
+            self.assertIn("simulated bench boom", mod._format_runtime_table(res_fail))
+
 
 if __name__ == "__main__":
     unittest.main()
