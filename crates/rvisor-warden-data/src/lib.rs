@@ -18,8 +18,8 @@
 
 pub mod client;
 pub mod error;
-pub mod guest_file;
 pub mod guardian;
+pub mod guest_file;
 pub mod proto;
 pub mod snapshot;
 
@@ -28,11 +28,11 @@ pub use client::{
     RingSeekAck, WardenDataClient,
 };
 pub use error::WardenDataError;
-pub use guest_file::{DATA_FILE_DIR, DATA_FILE_PATH, DataFile, WriteMode, mount_data_file};
 pub use guardian::{
     BreachCallback, DeadlineBreachEvent, HeldLeaseRecord, LeaseGuardian, LeaseKind,
     LeaseWatchdogHandle, LocalLeaseStatus,
 };
+pub use guest_file::{DATA_FILE_DIR, DATA_FILE_PATH, DataFile, WriteMode, mount_data_file};
 pub use proto::{
     DEFAULT_WARDEN_SPIN_ITERS, FrameHeader, MAX_BATCH_ITEMS, MAX_NAME_LEN,
     MIN_WORKER_DATA_PROTO_VERSION, QueueDelivery, RVDR_HEADER_LEN, RingEntry, SeekTarget,

@@ -14,9 +14,7 @@ use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{FsContext, Mount};
-use rvisor_kernel_fs::{
-    AttrContext, AttrOps, AttrReadMode, AttrTree, MountFlags, PollEvents, Vfs,
-};
+use rvisor_kernel_fs::{AttrContext, AttrOps, AttrReadMode, AttrTree, MountFlags, PollEvents, Vfs};
 use rvisor_kernel_table::{Handle, RegisteredThread};
 
 /// Default guest mount point of the data file's directory.

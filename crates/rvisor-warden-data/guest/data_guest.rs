@@ -432,6 +432,13 @@ fn run(args: &[String]) -> Res<()> {
     if msg < 8 || ring_frames == 0 || ring_pipe == 0 || ring_batch == 0 || dict_iters == 0 {
         return Err("sizes must be nonzero and msg_bytes >= 8".into());
     }
+    let t0 = Instant::now();
+    let mut t1 = t0;
+    for _ in 0..1000 {
+        t1 = Instant::now();
+    }
+    println!("clock n=1000 ns_per_call={}", (t1 - t0).as_nanos() / 1000);
+
     let mut c = Conn::open(&args[0], &args[1])?;
     let tag = &args[2];
     dict(&mut c, tag, dict_iters, msg)?;

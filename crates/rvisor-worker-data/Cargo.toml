@@ -11,5 +11,12 @@ readme.workspace = true
 rvisor-ring = { workspace = true }
 rvisor-lease = { workspace = true }
 
+[dev-dependencies]
+# tests include rvisor-warden-data's source via #[path]; these are its kernel-fs deps.
+rvisor-kernel-abi = { workspace = true }
+rvisor-kernel-core = { workspace = true }
+rvisor-kernel-table = { workspace = true }
+rvisor-kernel-fs = { workspace = true }
+
 [lints]
 workspace = true

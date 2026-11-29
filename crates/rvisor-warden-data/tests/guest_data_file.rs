@@ -70,7 +70,11 @@ fn guest_runs_data_ops_through_rvisor_data_file() {
         ] {
             assert!(out.contains(line), "{mode:?}: missing {line:?} in:\n{out}");
         }
-        assert_eq!(file.open_count(), 0, "{mode:?}: host connection not released");
+        assert_eq!(
+            file.open_count(),
+            0,
+            "{mode:?}: host connection not released"
+        );
 
         let mut client = DataClient::connect_unix(&sock).expect("host client");
         let dict = client

@@ -67,6 +67,7 @@ mod bench {
         ("ring_append", "mib_per_s", "Ring append (MiB/s)"),
         ("queue_put_get", "msgs_per_s", "Queue put+get (M msgs/s)"),
         ("queue_put_get", "mib_per_s", "Queue put+get (MiB/s)"),
+        ("clock", "ns_per_call", "guest clock_gettime (ns)"),
     ];
 
     /// Server process entry: in-memory `DataService` on a Unix socket; exits when stdin closes.
@@ -151,8 +152,7 @@ mod bench {
         let mut line = format!("  trial {trial} | {label:<34}");
         for (op, metric, title) in METRICS {
             if let Some(v) = s.get(&(op.to_string(), metric.to_string())) {
-                let short = title.split(" (").next().unwrap_or(title);
-                line.push_str(&format!(" | {short}={:.3}", scaled(metric, *v)));
+                line.push_str(&format!(" | {title}={:.3}", scaled(metric, *v)));
             }
         }
         line
@@ -213,7 +213,10 @@ mod bench {
         println!(
             "workload: dict {DICT_ITERS} put+get round trips ({MSG_BYTES} B values, 10% warm-up) | ring {RING_FRAMES} appends x {RING_BATCH} msgs, pipeline {RING_PIPE} | queue {QUEUE_ROUNDS} rounds x {QUEUE_BATCH} msgs (put then get, single_reader auto-ack) | {MSG_BYTES} B msgs"
         );
-        println!("transport: native/runsc = guest connects the unix socket; rvisor = guest opens {} (DataFile -> same socket)", String::from_utf8_lossy(DATA_FILE_PATH));
+        println!(
+            "transport: native/runsc = guest connects the unix socket; rvisor = guest opens {} (DataFile -> same socket)",
+            String::from_utf8_lossy(DATA_FILE_PATH)
+        );
         match &runsc_version {
             Ok(v) => println!("runsc: {RUNSC} ({v})"),
             Err(e) => println!("runsc: unavailable ({e})"),

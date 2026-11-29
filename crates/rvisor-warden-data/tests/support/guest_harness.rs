@@ -286,9 +286,8 @@ pub fn run_rvisor<P: Platform + 'static>(
 
     let quiescence = QuiescenceDomain::new();
     let pool = Arc::new(ExtentPool::new());
-    let tasks = Arc::new(
-        TaskTables::new(Arc::clone(&quiescence)).map_err(|e| err("TaskTables::new", &e))?,
-    );
+    let tasks =
+        Arc::new(TaskTables::new(Arc::clone(&quiescence)).map_err(|e| err("TaskTables::new", &e))?);
     let mm = MmManager::new(
         tasks.table_set(),
         Arc::clone(&pool),
@@ -397,8 +396,8 @@ pub fn run_rvisor<P: Platform + 'static>(
     let outcome = outcome.map_err(|e| err("run_task_loop_with_services", &e))?;
     control.notify_exited(outcome.exit);
     let fired = watchdog.disarm();
-    let stdout = String::from_utf8_lossy(&console.lock().unwrap_or_else(|e| e.into_inner()))
-        .into_owned();
+    let stdout =
+        String::from_utf8_lossy(&console.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
 
     vfs.close_all_fds(&thread, &fds);
     vfs.unpin_fs_context(&thread, fs_ctx);
@@ -411,7 +410,9 @@ pub fn run_rvisor<P: Platform + 'static>(
     drop(mm);
 
     if fired {
-        return Err(format!("guest killed by watchdog after {timeout:?}\n{stdout}"));
+        return Err(format!(
+            "guest killed by watchdog after {timeout:?}\n{stdout}"
+        ));
     }
     if outcome.exit != TaskExit::GroupExited(0) {
         return Err(format!("guest exit {:?}\n{stdout}", outcome.exit));

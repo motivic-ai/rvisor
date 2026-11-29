@@ -1354,6 +1354,10 @@ dependencies = [
 name = "rvisor-worker-data"
 version = "0.1.0"
 dependencies = [
+ "rvisor-kernel-abi",
+ "rvisor-kernel-core",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-table",
  "rvisor-lease",
  "rvisor-ring",
 ]
