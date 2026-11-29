@@ -24,7 +24,7 @@ fn make_create_request(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateReq
         deadline_unix_ms,
         flags: CreateFlags::new(
             CreateMode::Create,
-            JobTier::General,
+            JobTier::OnDemand,
             PreemptionOutcome::Move,
             false,
         ),
@@ -53,7 +53,7 @@ fn make_resume_request(
         deadline_unix_ms,
         flags: CreateFlags::new(
             CreateMode::Resume,
-            JobTier::General,
+            JobTier::OnDemand,
             PreemptionOutcome::Move,
             false,
         ),
