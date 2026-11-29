@@ -87,8 +87,12 @@ impl SynCookieSecret {
         };
         let sack_bit: u32 = if peer_sack_perm { 1 << 4 } else { 0 };
         let ts_bit: u32 = if peer_ts_enabled { 1 << 5 } else { 0 };
-        let base_ts = ((now_us / 1_000) as u32) & !0x3f;
-        let tsval = base_ts | ts_bit | sack_bit | ws_bits;
+        let now_ms = (now_us / 1_000) as u32;
+        let mut tsval = (now_ms & !0x3f) | ts_bit | sack_bit | ws_bits;
+        // Never ahead of the clock the connection's later TSvals are made from.
+        if tsval > now_ms {
+            tsval = tsval.wrapping_sub(0x40);
+        }
         (cookie, tsval)
     }
 
