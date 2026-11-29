@@ -2139,9 +2139,12 @@ fn blocking_connect_survives_transparent_stw_and_signal_returns_eintr() {
     peer_stack.tcp_listen(peer_listener, 16).unwrap();
 
     // Gate controlling whether the NIC pump forwards packets between guest & peer.
-    let pump_enabled = Arc::new(AtomicBool::new(false));
+    // Protected by a Mutex so pausing (`*pump_gate.lock().unwrap() = false`)
+    // synchronously waits for any in-flight pump tick to finish before `connect()`
+    // runs (preventing the pump from completing the handshake before STW/signal).
+    let pump_gate = Arc::new(Mutex::new(false));
     let stop = Arc::new(AtomicBool::new(false));
-    let pump_enabled_bg = Arc::clone(&pump_enabled);
+    let pump_gate_bg = Arc::clone(&pump_gate);
     let stop_bg = Arc::clone(&stop);
     let guest_net_bg = Arc::clone(&env.net);
     let peer_bg = Arc::clone(&peer_stack);
@@ -2150,32 +2153,36 @@ fn blocking_connect_survives_transparent_stw_and_signal_returns_eintr() {
         let mut g_tx = VecTxSink::new();
         let mut p_tx = VecTxSink::new();
         while !stop_bg.load(Ordering::Acquire) && Instant::now() < deadline {
-            if !pump_enabled_bg.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(1));
-                continue;
-            }
-            let now_us = guest_net_bg.now_us();
-            g_tx.clear();
-            guest_net_bg.drain_nic_tx(&mut g_tx);
-            if !g_tx.is_empty() {
-                let batch: Vec<_> = g_tx
-                    .frames
-                    .iter()
-                    .map(|f| (f.meta, f.bytes.as_slice()))
-                    .collect();
-                let _ = peer_bg.process_rx_batch(&batch, now_us);
-            }
-            p_tx.clear();
-            let _ = peer_bg.drain_tx_batch(&mut p_tx, now_us);
-            if !p_tx.is_empty() {
-                let batch: Vec<_> = p_tx
-                    .frames
-                    .iter()
-                    .map(|f| (f.meta, f.bytes.as_slice()))
-                    .collect();
-                guest_net_bg.process_nic_rx(&batch);
-            }
-            if g_tx.is_empty() && p_tx.is_empty() {
+            let idle = {
+                let enabled = pump_gate_bg.lock().unwrap();
+                if !*enabled {
+                    true
+                } else {
+                    let now_us = guest_net_bg.now_us();
+                    g_tx.clear();
+                    guest_net_bg.drain_nic_tx(&mut g_tx);
+                    if !g_tx.is_empty() {
+                        let batch: Vec<_> = g_tx
+                            .frames
+                            .iter()
+                            .map(|f| (f.meta, f.bytes.as_slice()))
+                            .collect();
+                        let _ = peer_bg.process_rx_batch(&batch, now_us);
+                    }
+                    p_tx.clear();
+                    let _ = peer_bg.drain_tx_batch(&mut p_tx, now_us);
+                    if !p_tx.is_empty() {
+                        let batch: Vec<_> = p_tx
+                            .frames
+                            .iter()
+                            .map(|f| (f.meta, f.bytes.as_slice()))
+                            .collect();
+                        guest_net_bg.process_nic_rx(&batch);
+                    }
+                    g_tx.is_empty() && p_tx.is_empty()
+                }
+            };
+            if idle {
                 thread::sleep(Duration::from_millis(1));
             }
         }
@@ -2197,7 +2204,7 @@ fn blocking_connect_survives_transparent_stw_and_signal_returns_eintr() {
             "cli1 socket",
         );
         env.mm.write_bytes(addr_va, &ok_wire);
-        pump_enabled.store(false, Ordering::Release);
+        *pump_gate.lock().unwrap() = false;
 
         let task_h = env.task_handle;
         let tasks_stw = Arc::clone(&env.tasks);
@@ -2228,7 +2235,7 @@ fn blocking_connect_survives_transparent_stw_and_signal_returns_eintr() {
         // and `connect_with_creds`, and enable NIC pump so the handshake completes.
         env.tasks.unpark_all();
         env.mm.write_bytes(addr_va, &[0xFFu8; 16]);
-        pump_enabled.store(true, Ordering::Release);
+        *pump_gate.lock().unwrap() = true;
 
         let out2 = env.syscall(
             x86_sys::SYS_CONNECT as usize,
@@ -2258,7 +2265,7 @@ fn blocking_connect_survives_transparent_stw_and_signal_returns_eintr() {
             "cli2 socket",
         );
         env.mm.write_bytes(addr_va, &ok_wire);
-        pump_enabled.store(false, Ordering::Release);
+        *pump_gate.lock().unwrap() = false;
 
         let task_h = env.task_handle;
         let tasks_stw = Arc::clone(&env.tasks);
@@ -2279,7 +2286,7 @@ fn blocking_connect_survives_transparent_stw_and_signal_returns_eintr() {
         assert_eq!(out1, SyscallOutcome::Restart(RestartKind::StopTheWorld));
 
         // Let the handshake finish completely BEFORE resuming the connect syscall.
-        pump_enabled.store(true, Ordering::Release);
+        *pump_gate.lock().unwrap() = true;
         let accept_dl = Instant::now() + Duration::from_secs(3);
         let mut peer_accepted = 0usize;
         while Instant::now() < accept_dl {
@@ -2318,7 +2325,7 @@ fn blocking_connect_survives_transparent_stw_and_signal_returns_eintr() {
             "cli3 socket",
         );
         env.mm.write_bytes(addr_va, &ok_wire);
-        pump_enabled.store(false, Ordering::Release);
+        *pump_gate.lock().unwrap() = false;
 
         let task_h = env.task_handle;
         let tasks_sig = Arc::clone(&env.tasks);
