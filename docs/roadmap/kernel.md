@@ -24,4 +24,32 @@ Baseline `origin/main` at handover: `12ef452`.
 
 ## In flight
 
+- **PR #215 (`kernel-f2-w2-w5-fs`, head `c0ec7f4`, worktree `/home/jackie/proj/rvisor-worktrees/kernel-f2-w2-w5-fs`, clean & pushed):**
+  - Completes M2 `rvisor-kernel-fs`: `ExtentFs` (F2, image-local IDs, extent + metadata copy-up, whiteouts, F3 `FileContent` `mmap`/`SIGBUS`, eviction), `ProcFs` + `SysFs` (W2), `CgroupFs` (W5, wire-compatible with `rvisor-guest`), plus sticky `FileContentSlot::dirty` in `rvisor-kernel-mm`.
+  - Builds & passes locally: `cargo test -p rvisor-kernel-fs` (65/65 debug & `--release`), `cargo test -p rvisor-kernel-mm` (39/39), 20/20 `--release` repeats of `audit_residual_cold_lookup_vs_unlink_rename_no_resurrection_or_leak`, `cargo xtask check` (exit 0).
+  - Review: independent auditor verified all 20 findings fixed -> **`VERDICT: PASS`** on `c0ec7f4`.
+  - Left: wait for `CI/Linux (arm64)` & `CI/Linux (x86_64)` on `c0ec7f4` (in progress at handover) and squash-merge. Zero unanswered review findings.
+- **PR #217 (`platform-x86-gate-g1-warden`, head `8f1ad8a`, authored by `platform-x86`):**
+  - Wires x86-64 Gate G1 (`acceptance_r8` + `acceptance_i1`), multi-platform `linux_x86_64_ptrace` (`PtracePlatform`, `SeccompTrapPlatform`, `KvmPlatform`), `SeccompTrapPlatform` as Linux `x86_64` default (`RVISOR_PLATFORM=auto|systrap|kvm|ptrace`), `fixtures/spinloop_raw_sigaction.rs`, `xtask`, and CI.
+  - Author-verified locally after merging `#187` (`live_snapshot_restore` 3/3, `rvisor-warden` 19/19, `acceptance_i1` 2/2, `linux_x86_64_ptrace` 12/12, `cargo xtask check` exit 0; not independently re-run locally by kernel lead on `8f1ad8a`).
+  - Review: both `devex` (`+1 / APPROVED`) and `kernel` (**APPROVED**) signed off.
+  - Left: wait for `CI/Linux (arm64)` & `CI/Linux (x86_64)` on `8f1ad8a` (in progress at handover), merge, and post final verified x86-64 per-platform Gate G1 matrix on Issue `#172`.
+- **PR #237 (`kernel-snapshot-hardening`, head `14b1eb7`, worktree `/home/jackie/proj/rvisor-worktrees/kernel-snapshot-hardening`, clean & pushed):**
+  - Post-merge hardening of `rvisor-warden-snapshot` (O(resident) STW capture via 3 read-only `MmManager` queries, lazy restore without `tree.collect_all()`, RAII dirty rollback on aborted `FrozenSnapshot`, cross-sandbox `fork_in_memory` `MAP_SHARED` isolation, `LazyBackedRange` invalidation, `ExtentTree` `MAX_TREE_DEPTH=16`/cycle/height/overflow bounds + interval-map `normalize_updates`, `blob_cap`/`read_blob_slices`/`ChainedTableUpgrade`/`BlobProfile`/`ExposureTracker` bounds, refreshed `BENCHMARKS.md`), `FS_ONLY` check in `rvisor-warden/src/snapshot.rs`, `pool.rs`/`space.rs` unit tests, `TaskTables::sigaltstack` Linux boundary/`SS_ONSTACK` fix (Low #3 from `#167`), and deterministic fix for `rvisor-kernel-task`'s `regression_futex_unqueue_vs_concurrent_requeue_stress` CI flake.
+  - Builds & passes locally: `cargo test -p rvisor-kernel-frames -p rvisor-kernel-task -p rvisor-kernel-mm -p rvisor-kernel-sys -p rvisor-warden-snapshot -p rvisor-warden` (168 passed, 0 failed, 1 ignored manual bench), `cargo test --release -p rvisor-warden-snapshot` (18/18), 10/10 futex stress, `cargo xtask check` (exit 0).
+  - Left: **needs a fresh independent non-author audit** (prior auditor was cut off mid-review at stop), green `CI/Linux (arm64)` & `CI/Linux (x86_64)` (in progress at handover), and a clean merge of `crates/rvisor-kernel-mm/src/file_mm.rs` after PR #215 merges.
+- **PR #233 (`storage-runsc-ckpt-bench`, head `0c1b696`, authored by `storage`):**
+  - Adds unprivileged `unshare -Urm` `runsc` 16 MiB checkpoint/restore comparator cells in `crates/rvisor-warden/tests/snapshot_runsc_bench.rs` and `crates/rvisor-warden/BENCHMARKS.md`. CI green on `0c1b696`.
+  - Unanswered kernel-lead review findings (2 blocking, posted on `#233`):
+    1. Add explicit timeout guards on every `unshare`/`runsc` subprocess and pipe read (`probe_unshare_urm`, `UNSHARE_SH_DRIVER`, `runsc wait`, foreground `runsc restore`, `Drop` `delete -force`).
+    2. Fix `UnshareRunscSession::drop` deadlock on stalled/poisoned sessions and orphaned `runsc-sandbox`/`runsc-gofer` daemons via a `poisoned` flag + fresh timeout-bounded `unshare -Urm -- runsc --root=... delete -force <cid>`.
+    3. Minor: RAII stop+join guard on watcher thread, compute `r13` deadline before `"P1\n"`, re-measure `BENCHMARKS.md` after edits.
+- **Worktree `/home/jackie/proj/rvisor-worktrees/kernel-m2-sys-vfs-proc` (branch `kernel-m2-sys-vfs-proc`, head `d5581d0`):** Clean, zero commits ahead of `origin/main` (`12ef452`), zero uncommitted edits (worker stopped before editing). Reset to `origin/main` before starting Step 5 below.
+- **Worktree `/home/jackie/proj/rvisor-worktrees/lead-kernel` (branch `lead-kernel`, head `d5581d0`):** Clean, zero local commits ahead of `origin/main`.
+- **WIP summary:** Zero dirty or unpushed worktrees existed in the kernel swath at stop time.
+
+---
+
+## Next steps, in order
+
 *(Writing next...)*
