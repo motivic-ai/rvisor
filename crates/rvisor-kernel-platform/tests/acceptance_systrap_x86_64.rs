@@ -2196,6 +2196,8 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
     }
 
     // (4d) B2-bypass regression: hostile guest forges STATE_STUB_EXIT (4) + EXIT_SYSCALL (1),
+    //      waits deterministically until the warden consumes `state == 4` and issues the next
+    //      internal RPC (`shm.state == STATE_WARDEN_CMD (2)` inside `destroy_address_space()`),
     //      then loops toggling `shm.state` between STATE_WARDEN_CMD (2) and STATE_STUB_RUNNING (3)
     //      so `futex_wait_timeout` keeps returning `EAGAIN` instead of `ETIMEDOUT`.
     //      `destroy_address_space()` MUST still hit `INTERNAL_RPC_TIMEOUT_NS` unconditionally
@@ -2203,33 +2205,24 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
     //
     // Code block E (+0x100):
     //   rdi = shm_addr
-    //   mov dword ptr [rdi + 0x80], 1       ; sig_exit_kind = EXIT_SYSCALL
-    //   mov dword ptr [rdi], 4              ; state = STATE_STUB_EXIT
-    //   mov eax, 2                          ; STATE_WARDEN_CMD
-    // wait_warden:
-    //   cmp dword ptr [rdi], 2              ; wait briefly until warden issues CMD_GET_FP
-    //   jne wait_warden                     ; (or toggle immediately after short spin)
-    // Simpler: short spin (~2000 iters so warden observes state=4 first), then toggle 2 <-> 3 forever:
-    //   00..0a: c7 87 80 00 00 00 01 00 00 00  mov dword ptr [rdi + 0x80], 1
-    //   0a..10: c7 07 04 00 00 00              mov dword ptr [rdi], 4
-    //   10..15: b9 00 10 00 00                 mov ecx, 0x1000
-    // spin (15):
-    //   15..17: f3 90                          pause
-    //   17..19: ff c9                          dec ecx
-    //   19..1b: 75 fa                          jnz spin (1b - 6 = 15)
-    //   1b..20: b8 02 00 00 00                 mov eax, 2
-    // toggle (20):
-    //   20..22: 89 07                          mov dword ptr [rdi], eax
-    //   22..25: 83 f0 01                       xor eax, 1  ; 2 <-> 3
-    //   25..27: eb f9                          jmp toggle (27 - 7 = 20)
+    //   00..0a: c7 87 80 00 00 00 01 00 00 00  mov dword ptr [rdi + 0x80], 1  ; sig_exit_kind = EXIT_SYSCALL
+    //   0a..10: c7 07 04 00 00 00              mov dword ptr [rdi], 4         ; state = STATE_STUB_EXIT
+    // wait_warden (0x10):
+    //   10..12: f3 90                          pause
+    //   12..15: 83 3f 02                       cmp dword ptr [rdi], 2         ; wait until warden writes STATE_WARDEN_CMD (2)
+    //   15..17: 75 f9                          jne wait_warden (0x17 - 7 = 0x10)
+    //   17..1c: b8 02 00 00 00                 mov eax, 2
+    // toggle (0x1c):
+    //   1c..1e: 89 07                          mov dword ptr [rdi], eax
+    //   1e..21: 83 f0 01                       xor eax, 1                     ; 2 <-> 3
+    //   21..23: eb f9                          jmp toggle (0x23 - 7 = 0x1c)
     #[rustfmt::skip]
     let forge_toggle_state: &[u8] = &[
         0xc7, 0x87, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
         0xc7, 0x07, 0x04, 0x00, 0x00, 0x00,
-        0xb9, 0x00, 0x10, 0x00, 0x00,
         0xf3, 0x90,
-        0xff, 0xc9,
-        0x75, 0xfa,
+        0x83, 0x3f, 0x02,
+        0x75, 0xf9,
         0xb8, 0x02, 0x00, 0x00, 0x00,
         0x89, 0x07,
         0x83, 0xf0, 0x01,
@@ -2367,15 +2360,21 @@ fn systrap_x86_64_kick_vs_fault_and_syscall_delivery_order() {
     //    `#PF` faults and in-flight `KICK_SIG = 64` kicks deterministically under debug,
     //    release, and CI VMs.
     let stop = Arc::new(AtomicBool::new(false));
+    let pause_kicker = Arc::new(AtomicBool::new(false));
     let start_bar = Arc::new(Barrier::new(2));
     let kicker = {
         let plat = Arc::clone(&plat);
         let stop = Arc::clone(&stop);
+        let pause = Arc::clone(&pause_kicker);
         let bar = Arc::clone(&start_bar);
         std::thread::spawn(move || {
             bar.wait();
             let mut n = 0u32;
             while !stop.load(Ordering::Relaxed) {
+                if pause.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 let _ = plat.kick(vcpu_a);
                 n = n.wrapping_add(1);
                 if n.is_multiple_of(8) {
@@ -2392,6 +2391,7 @@ fn systrap_x86_64_kick_vs_fault_and_syscall_delivery_order() {
     start_bar.wait();
     let mut fault_count = 0usize;
     let mut kick_count = 0usize;
+    let mut kick_streak = 0usize;
     let deadline = Instant::now() + Duration::from_secs(5);
     for iter in 0..2_000 {
         let mut regs_a = X86_64::init_user_regs(code_va, stack_va + PAGE_SIZE);
@@ -2402,9 +2402,15 @@ fn systrap_x86_64_kick_vs_fault_and_syscall_delivery_order() {
                 assert_eq!(access, Access::WRITE);
                 assert_eq!(regs_a.rip, code_va + 9);
                 fault_count += 1;
+                kick_streak = 0;
+                pause_kicker.store(false, Ordering::Release);
             }
             Exit::Kicked => {
                 kick_count += 1;
+                kick_streak += 1;
+                if kick_streak >= 8 {
+                    pause_kicker.store(true, Ordering::Release);
+                }
             }
             other => panic!("unexpected exit for vcpu_a under concurrent kick: {other:?}"),
         }
@@ -2473,14 +2479,20 @@ fn systrap_x86_64_kick_vs_fault_and_syscall_delivery_order() {
     //      `.Lst_cmd_drain_kick_loop` until `-EAGAIN` — verifying `vcpu_b` STILL never
     //      receives a leaked `Exit::Kicked` even when >1 RT signal was queued!
     let stop2 = Arc::new(AtomicBool::new(false));
+    let pause2 = Arc::new(AtomicBool::new(false));
     let bar2 = Arc::new(Barrier::new(2));
     let rt_kicker = {
         let plat = Arc::clone(&plat);
         let stop2 = Arc::clone(&stop2);
+        let pause2 = Arc::clone(&pause2);
         let bar2 = Arc::clone(&bar2);
         std::thread::spawn(move || {
             bar2.wait();
             while !stop2.load(Ordering::Relaxed) {
+                if pause2.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 let _ = plat.kick(vcpu_a);
                 // SAFETY: `stub_pid` stays alive until `rt_kicker.join()` completes below.
                 unsafe {
@@ -2492,6 +2504,7 @@ fn systrap_x86_64_kick_vs_fault_and_syscall_delivery_order() {
     };
     bar2.wait();
     let mut multi_fault_drains = 0usize;
+    let mut kick_streak2 = 0usize;
     let deadline2 = Instant::now() + Duration::from_secs(3);
     for iter in 0..1_000 {
         let mut regs_a = X86_64::init_user_regs(code_va, stack_va + PAGE_SIZE);
@@ -2501,8 +2514,15 @@ fn systrap_x86_64_kick_vs_fault_and_syscall_delivery_order() {
                 assert_eq!(addr, unmapped_va);
                 assert_eq!(access, Access::WRITE);
                 multi_fault_drains += 1;
+                kick_streak2 = 0;
+                pause2.store(false, Ordering::Release);
             }
-            Exit::Kicked => {}
+            Exit::Kicked => {
+                kick_streak2 += 1;
+                if kick_streak2 >= 8 {
+                    pause2.store(true, Ordering::Release);
+                }
+            }
             other => panic!("unexpected exit in multi-RT-kick drain test: {other:?}"),
         }
         // Only check `vcpu_b` after the kicker stops or while no external unlatched kill races:
