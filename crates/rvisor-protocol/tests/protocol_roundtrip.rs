@@ -458,8 +458,8 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
 #[test]
 fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
     use rvisor_protocol::{
-        LeaseRenewRequest, LeaseRenewResponse, ShardWatermark, SnapshotMode, SnapshotRequest,
-        SnapshotResponse, SnapshotStatus, TelemetryBatch,
+        LeaseRenewRequest, LeaseRenewResponse, ShardWatermark, SnapshotMode, SnapshotParts,
+        SnapshotRequest, SnapshotResponse, SnapshotStatus, TelemetryBatch,
     };
 
     assert_eq!(PROTOCOL_VERSION, 2);
@@ -515,14 +515,25 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
             job_id: JobId::new(2, 99),
             epoch: PlacementEpoch(4),
             mode: SnapshotMode::Stop,
+            parts: SnapshotParts::FS_AND_MEMORY,
         }),
         WorkerMessage::SnapshotResponse(SnapshotResponse {
             job_id: JobId::new(2, 99),
             epoch: PlacementEpoch(4),
             status: SnapshotStatus::Committed,
+            captured_parts: SnapshotParts::FS_AND_MEMORY,
             manifest: BlobId::new(BlobTag::default(), [0x5A; 32]),
             dirty_bytes: 16 * 1024 * 1024,
             message: String::new(),
+        }),
+        WorkerMessage::SnapshotResponse(SnapshotResponse {
+            job_id: JobId::new(2, 99),
+            epoch: PlacementEpoch(4),
+            status: SnapshotStatus::StaleTerm,
+            captured_parts: SnapshotParts::NONE,
+            manifest: BlobId::default(),
+            dirty_bytes: 0,
+            message: "stale lease".into(),
         }),
     ];
 
@@ -582,4 +593,225 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
     let (hdr, decoded) = WardenControlMessage::decode_frame(&v1_ready).expect("decode v1 Ready");
     assert_eq!(hdr.version, 1);
     assert_eq!(decoded, WardenControlMessage::Ready);
+}
+
+#[test]
+fn snapshot_parts_validation_enforced_on_encode_and_decode() {
+    use rvisor_protocol::{
+        SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
+    };
+
+    assert_eq!(SnapshotParts::FILESYSTEM.0, 0x01);
+    assert_eq!(SnapshotParts::MEMORY.0, 0x02);
+    assert_eq!(SnapshotParts::GPU.0, 0x04);
+    assert_eq!(SnapshotParts::FS_AND_MEMORY.0, 0x03);
+    assert_eq!(SnapshotParts::FULL_GPU.0, 0x07);
+    assert!(SnapshotParts::FILESYSTEM.is_image_only());
+    assert!(!SnapshotParts::FS_AND_MEMORY.is_image_only());
+    assert_eq!(
+        SnapshotParts::FILESYSTEM.union(SnapshotParts::MEMORY),
+        SnapshotParts::FS_AND_MEMORY
+    );
+
+    // Every valid requested/committed combination round-trips cleanly.
+    for valid_parts in [
+        SnapshotParts::FILESYSTEM,
+        SnapshotParts::FS_AND_MEMORY,
+        SnapshotParts::FULL_GPU,
+    ] {
+        let req = WorkerMessage::SnapshotRequest(SnapshotRequest {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(5),
+            job_id: JobId::new(1, 7),
+            epoch: PlacementEpoch(2),
+            mode: SnapshotMode::Fork,
+            parts: valid_parts,
+        });
+        let req_frame = req
+            .encode_frame_with_version(2, 100)
+            .expect("encode valid SnapshotRequest");
+        let (_, decoded_req) =
+            WorkerMessage::decode_frame(&req_frame).expect("decode valid SnapshotRequest");
+        assert_eq!(decoded_req, req);
+
+        let resp = WorkerMessage::SnapshotResponse(SnapshotResponse {
+            job_id: JobId::new(1, 7),
+            epoch: PlacementEpoch(2),
+            status: SnapshotStatus::Committed,
+            captured_parts: valid_parts,
+            manifest: BlobId::new(BlobTag::default(), [0xAB; 32]),
+            dirty_bytes: 4096,
+            message: String::new(),
+        });
+        let resp_frame = resp
+            .encode_frame_with_version(2, 101)
+            .expect("encode valid SnapshotResponse");
+        let (_, decoded_resp) =
+            WorkerMessage::decode_frame(&resp_frame).expect("decode valid SnapshotResponse");
+        assert_eq!(decoded_resp, resp);
+    }
+
+    // Obtain a valid wire frame for SnapshotRequest and SnapshotResponse so we can mutate
+    // the exact wire byte and verify decode rejects every invalid combination too.
+    let mut base_req_frame = WorkerMessage::SnapshotRequest(SnapshotRequest {
+        leader_term: LeaderTerm(3),
+        lease_term: LeaseTerm(5),
+        job_id: JobId::new(1, 7),
+        epoch: PlacementEpoch(2),
+        mode: SnapshotMode::Stop,
+        parts: SnapshotParts::FS_AND_MEMORY,
+    })
+    .encode_frame_with_version(2, 200)
+    .expect("encode base request");
+    let req_parts_idx = base_req_frame.len() - 1;
+    assert_eq!(
+        base_req_frame[req_parts_idx],
+        SnapshotParts::FS_AND_MEMORY.0
+    );
+
+    let mut base_resp_frame = WorkerMessage::SnapshotResponse(SnapshotResponse {
+        job_id: JobId::new(1, 7),
+        epoch: PlacementEpoch(2),
+        status: SnapshotStatus::Committed,
+        captured_parts: SnapshotParts::FS_AND_MEMORY,
+        manifest: BlobId::new(BlobTag::default(), [0xCD; 32]),
+        dirty_bytes: 0,
+        message: String::new(),
+    })
+    .encode_frame_with_version(2, 201)
+    .expect("encode base response");
+    // Layout after FrameHeader: job_id(10) + epoch(8) + status(1) + captured_parts(1)
+    let resp_parts_idx = FrameHeader::WIRE_LEN + 10 + 8 + 1;
+    assert_eq!(
+        base_resp_frame[resp_parts_idx],
+        SnapshotParts::FS_AND_MEMORY.0
+    );
+
+    // Invalid part combinations rejected on BOTH encode and decode.
+    let invalid_cases = [
+        (
+            0x00u8,
+            WireError::InvalidField("snapshot_request.parts"),
+            WireError::InvalidField("snapshot_response.captured_parts"),
+        ),
+        (
+            0x02u8,
+            WireError::InvalidField("snapshot_request.parts"),
+            WireError::InvalidField("snapshot_response.captured_parts"),
+        ),
+        (
+            0x04u8,
+            WireError::InvalidField("snapshot_request.parts"),
+            WireError::InvalidField("snapshot_response.captured_parts"),
+        ),
+        // GPU without MEMORY must be refused.
+        (
+            0x05u8,
+            WireError::InvalidField("snapshot_request.parts"),
+            WireError::InvalidField("snapshot_response.captured_parts"),
+        ),
+        (
+            0x06u8,
+            WireError::InvalidField("snapshot_request.parts"),
+            WireError::InvalidField("snapshot_response.captured_parts"),
+        ),
+        // Reserved upper bits must be refused.
+        (
+            0x08u8,
+            WireError::NonZeroReserved("snapshot_request.parts"),
+            WireError::NonZeroReserved("snapshot_response.captured_parts"),
+        ),
+        (
+            0x83u8,
+            WireError::NonZeroReserved("snapshot_request.parts"),
+            WireError::NonZeroReserved("snapshot_response.captured_parts"),
+        ),
+        (
+            0xFFu8,
+            WireError::NonZeroReserved("snapshot_request.parts"),
+            WireError::NonZeroReserved("snapshot_response.captured_parts"),
+        ),
+    ];
+
+    for (raw, req_err, resp_err) in invalid_cases {
+        let bad_req = WorkerMessage::SnapshotRequest(SnapshotRequest {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(5),
+            job_id: JobId::new(1, 7),
+            epoch: PlacementEpoch(2),
+            mode: SnapshotMode::Pass,
+            parts: SnapshotParts(raw),
+        });
+        assert_eq!(
+            bad_req.encode_frame_with_version(2, 202),
+            Err(req_err.clone())
+        );
+        base_req_frame[req_parts_idx] = raw;
+        assert_eq!(WorkerMessage::decode_frame(&base_req_frame), Err(req_err));
+
+        let bad_resp = WorkerMessage::SnapshotResponse(SnapshotResponse {
+            job_id: JobId::new(1, 7),
+            epoch: PlacementEpoch(2),
+            status: SnapshotStatus::Committed,
+            captured_parts: SnapshotParts(raw),
+            manifest: BlobId::default(),
+            dirty_bytes: 0,
+            message: String::new(),
+        });
+        assert_eq!(
+            bad_resp.encode_frame_with_version(2, 203),
+            Err(resp_err.clone())
+        );
+        base_resp_frame[resp_parts_idx] = raw;
+        assert_eq!(WorkerMessage::decode_frame(&base_resp_frame), Err(resp_err));
+    }
+
+    // Non-committed responses must carry SnapshotParts::NONE (and reject non-empty or reserved bits).
+    for status in [
+        SnapshotStatus::NotFound,
+        SnapshotStatus::AlreadyExited,
+        SnapshotStatus::StaleTerm,
+        SnapshotStatus::Failed,
+    ] {
+        let ok_resp = WorkerMessage::SnapshotResponse(SnapshotResponse {
+            job_id: JobId::new(1, 7),
+            epoch: PlacementEpoch(2),
+            status,
+            captured_parts: SnapshotParts::NONE,
+            manifest: BlobId::default(),
+            dirty_bytes: 0,
+            message: "not committed".into(),
+        });
+        let mut frame = ok_resp
+            .encode_frame_with_version(2, 300)
+            .expect("encode non-committed response with NONE");
+        let (_, decoded) = WorkerMessage::decode_frame(&frame).expect("decode non-committed");
+        assert_eq!(decoded, ok_resp);
+
+        let bad_non_empty = WorkerMessage::SnapshotResponse(SnapshotResponse {
+            job_id: JobId::new(1, 7),
+            epoch: PlacementEpoch(2),
+            status,
+            captured_parts: SnapshotParts::FILESYSTEM,
+            manifest: BlobId::default(),
+            dirty_bytes: 0,
+            message: String::new(),
+        });
+        assert_eq!(
+            bad_non_empty.encode_frame_with_version(2, 301),
+            Err(WireError::InvalidField("snapshot_response.captured_parts"))
+        );
+        frame[resp_parts_idx] = SnapshotParts::FILESYSTEM.0;
+        assert_eq!(
+            WorkerMessage::decode_frame(&frame),
+            Err(WireError::InvalidField("snapshot_response.captured_parts"))
+        );
+        frame[resp_parts_idx] = 0x10;
+        assert_eq!(
+            WorkerMessage::decode_frame(&frame),
+            Err(WireError::NonZeroReserved(
+                "snapshot_response.captured_parts"
+            ))
+        );
+    }
 }
