@@ -266,7 +266,7 @@ where
         identity: start_req,
         snapshotter: sandbox.live_snapshotter(),
         busy: Arc::new(AtomicBool::new(false)),
-        threads: Vec::new(),
+        thread: None,
     };
     let mut lease_expired = false;
     let mut host_signal_forwarded = false;
@@ -512,7 +512,7 @@ struct SnapshotRunner {
     identity: StartIdentity,
     snapshotter: LiveSnapshotter,
     busy: Arc<AtomicBool>,
-    threads: Vec<thread::JoinHandle<()>>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl SnapshotRunner {
@@ -534,6 +534,7 @@ impl SnapshotRunner {
             return;
         }
 
+        self.join();
         let server = self.server.clone();
         let blob_dir = self.blob_dir.clone();
         let snapshotter = self.snapshotter.clone();
@@ -547,7 +548,7 @@ impl SnapshotRunner {
                 let _ = server.notify_snapshot_result(client_id, correlation_id, result);
             });
         match spawned {
-            Ok(h) => self.threads.push(h),
+            Ok(h) => self.thread = Some(h),
             Err(err) => {
                 self.busy.store(false, Ordering::Release);
                 let err = (
@@ -562,7 +563,7 @@ impl SnapshotRunner {
     }
 
     fn join(&mut self) {
-        for h in self.threads.drain(..) {
+        if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
     }
@@ -579,9 +580,12 @@ fn take_snapshot(
         let mut options = CaptureOptions::durable_full(job_id, HOST_ARCH);
         options.parts = rvisor_warden_snapshot::SnapshotParts(u32::from(request.parts.0));
         let committed = snapshotter.snapshot_live(&store, options)?;
+        let captured_parts = u8::try_from(committed.manifest.parts.0)
+            .map(SnapshotParts)
+            .map_err(|_| WardenError::Internal("manifest records unknown parts".into()))?;
         Ok(WardenSnapshotCommitted {
             manifest: committed.manifest_id,
-            captured_parts: request.parts,
+            captured_parts,
             bytes_written: committed
                 .stats
                 .data_bytes_written

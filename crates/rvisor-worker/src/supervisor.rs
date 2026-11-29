@@ -10,7 +10,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -79,6 +79,8 @@ struct SandboxControlInner {
     terminate_deadline: Option<Instant>,
     terminated: bool,
     closed: bool,
+    stop_after_snapshot: bool,
+    exit_reason: Option<ExitReason>,
 }
 
 /// Shared handle allowing `TerminateRequest`, `LeaseRenewResponse`, and
@@ -88,6 +90,7 @@ pub struct SandboxControl {
     warden_protocol_version: AtomicU16,
     max_negotiable_version: AtomicU16,
     inner: Mutex<SandboxControlInner>,
+    changed: Condvar,
     renew_acks: AtomicU64,
     force_fence_killed: AtomicBool,
     ready: AtomicBool,
@@ -110,6 +113,7 @@ impl SandboxControl {
             warden_protocol_version: AtomicU16::new(warden_protocol_version),
             max_negotiable_version: AtomicU16::new(warden_protocol_version),
             inner: Mutex::new(SandboxControlInner::default()),
+            changed: Condvar::new(),
             renew_acks: AtomicU64::new(0),
             force_fence_killed: AtomicBool::new(false),
             ready: AtomicBool::new(false),
@@ -129,6 +133,7 @@ impl SandboxControl {
                 write_stream: Some(stream),
                 ..SandboxControlInner::default()
             }),
+            changed: Condvar::new(),
             renew_acks: AtomicU64::new(0),
             force_fence_killed: AtomicBool::new(false),
             ready: AtomicBool::new(false),
@@ -217,6 +222,7 @@ impl SandboxControl {
             });
         }
         guard.terminated = true;
+        self.changed.notify_all();
 
         if let Some(ref mut stream) = guard.write_stream {
             let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
@@ -315,6 +321,44 @@ impl SandboxControl {
         guard.closed = true;
         guard.write_stream = None;
         guard.pending_snapshot = None;
+        self.changed.notify_all();
+    }
+
+    /// Kill the sandbox right after a `Stop`/`Move` snapshot (grace 0) and mark its
+    /// coming forced exit as [`ExitReason::Moved`]: the job continues from the manifest.
+    pub fn stop_after_snapshot(&self) -> TerminateDelivery {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop_after_snapshot = true;
+        self.request_terminate(0)
+    }
+
+    /// Apply the snapshot-stop rewrite to the final exit record, then publish it
+    /// to [`Self::wait_exited`] waiters. Call after the worker recorded the exit.
+    pub(crate) fn finalize_exit(&self, record: &mut ExitRecord) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stop_after_snapshot
+            && matches!(record.reason, ExitReason::Killed | ExitReason::Signaled)
+        {
+            record.reason = ExitReason::Moved;
+        }
+    }
+
+    pub(crate) fn mark_exited(&self, reason: ExitReason) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.exit_reason = Some(reason);
+        self.changed.notify_all();
+    }
+
+    /// Wait up to `timeout` for the supervisor to record this sandbox's exit.
+    pub fn wait_exited(&self, timeout: Duration) -> Option<ExitReason> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, timeout, |g| g.exit_reason.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        guard.exit_reason
     }
 
     /// Record that the warden reported (or was re-attached in) `Running`.
@@ -337,12 +381,18 @@ impl SandboxControl {
         let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(1);
         {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut guard, _) = self
+                .changed
+                .wait_timeout_while(guard, timeout, |g| {
+                    g.pending_snapshot.is_some() && !g.closed && !g.terminated
+                })
+                .unwrap_or_else(|e| e.into_inner());
             if guard.closed || guard.terminated || !self.ready.load(Ordering::Acquire) {
                 return Err("sandbox is not running".into());
             }
             if guard.pending_snapshot.is_some() {
-                return Err("a snapshot is already in flight for this sandbox".into());
+                return Err("timed out waiting for the snapshot already in flight".into());
             }
             let Some(ref mut stream) = guard.write_stream else {
                 return Err("warden control stream is not attached".into());
@@ -367,6 +417,7 @@ impl SandboxControl {
                     .is_some_and(|(c, _)| *c == corr)
                 {
                     guard.pending_snapshot = None;
+                    self.changed.notify_all();
                 }
                 Err(format!("warden snapshot timed out after {timeout:?}"))
             }
@@ -383,6 +434,7 @@ impl SandboxControl {
         match guard.pending_snapshot.take() {
             Some((corr, tx)) if corr == correlation_id => {
                 let _ = tx.send(reply);
+                self.changed.notify_all();
                 true
             }
             other => {
@@ -1231,12 +1283,15 @@ fn monitor_warden_until_exit(
     } else {
         synthesized_exit(&active, ExitReason::Failed, -1)
     };
+    let mut exit_record = exit_record;
+    control.finalize_exit(&mut exit_record);
 
     shared.record_sandbox_exit(
         exit_record,
         &active.control_socket_path,
         &active.exit_journal_path,
     );
+    control.mark_exited(exit_record.reason);
 }
 
 fn try_read_followup_exited(

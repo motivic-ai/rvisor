@@ -29,6 +29,7 @@ use rvisor_warden_snapshot::SnapshotManifest;
 use rvisor_worker::{SnapshotCommitEvent, SnapshotCommittedHook, WorkerConfig};
 
 const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
 
 struct TempDir(PathBuf);
 
@@ -216,8 +217,12 @@ impl Warden {
     }
 
     fn terminate(mut self) -> Option<ExitRecord> {
+        self.kill_with_grace(5_000)
+    }
+
+    fn kill_with_grace(&mut self, grace_ms: u32) -> Option<ExitRecord> {
         self.send(
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 }),
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms }),
             2,
         );
         let rec = loop {
@@ -227,6 +232,11 @@ impl Warden {
                 Some(_) => {}
             }
         };
+        self.wait_exit_success();
+        rec
+    }
+
+    fn wait_exit_success(&mut self) {
         let mut child = self.child.take().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let status = loop {
@@ -237,7 +247,6 @@ impl Warden {
             thread::sleep(Duration::from_millis(10));
         };
         assert!(status.success(), "warden exited with {status}");
-        rec
     }
 }
 
@@ -290,7 +299,6 @@ fn warden_snapshot_then_resume_and_clone_from_manifest() {
         1,
     );
     assert_eq!(a.recv(), (1, WardenControlMessage::Ready));
-    thread::sleep(Duration::from_millis(200));
     a.send(
         &WardenControlMessage::Snapshot(WardenSnapshot {
             epoch: PlacementEpoch(9),
@@ -302,9 +310,10 @@ fn warden_snapshot_then_resume_and_clone_from_manifest() {
     assert!(a.expect_error(3).contains("stale placement epoch"));
     let manifest = a.snapshot(e1, 4);
     assert_eq!(manifest_job_id(&blob_dir, &manifest), job);
-    let rec = a.terminate().expect("cold boot exit record");
-    assert_sigterm_exit(&rec, job, e1);
-    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 0));
+    // What the worker does after a Stop snapshot: kill with no grace.
+    let rec = a.kill_with_grace(0).expect("cold boot exit record");
+    assert_eq!((rec.job_id, rec.epoch), (job, e1));
+    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Killed, SIGKILL));
 
     let e2 = PlacementEpoch(2);
     let mut b = Warden::spawn(&tmp.0, "b", &blob_dir);
@@ -328,6 +337,71 @@ fn warden_snapshot_then_resume_and_clone_from_manifest() {
     let clone_manifest = c.snapshot(e1, 6);
     assert_eq!(manifest_job_id(&blob_dir, &clone_manifest), clone_job);
     assert_sigterm_exit(&c.terminate().expect("clone exit record"), clone_job, e1);
+}
+
+#[test]
+fn warden_answers_snapshot_before_exit_when_killed_mid_commit() {
+    let tmp = TempDir::new("rvisor-s6-midkill");
+    let blob_dir = tmp.0.join("blobs");
+    let spec_blob = put_spinloop_spec(&blob_dir);
+    let job = JobId::new(7, 3);
+    let e1 = PlacementEpoch(1);
+
+    let mut a = Warden::spawn(&tmp.0, "a", &blob_dir);
+    a.send(
+        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            job_id: job,
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: e1,
+            spec_blob,
+            lease_deadline_ms: 60_000,
+        }),
+        1,
+    );
+    assert_eq!(a.recv(), (1, WardenControlMessage::Ready));
+    // Aim the kill at the middle of the commit using one timed snapshot. The
+    // assertions below hold whichever side wins.
+    let t0 = Instant::now();
+    a.snapshot(e1, 3);
+    let half = t0.elapsed() / 2;
+    a.send(
+        &WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: e1,
+            mode: SnapshotMode::Stop,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        }),
+        4,
+    );
+    thread::sleep(half);
+    a.send(
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        2,
+    );
+    let mut reply = None;
+    let rec = loop {
+        match a.recv() {
+            (4, WardenControlMessage::SnapshotCommitted(done)) => reply = Some(Ok(done)),
+            (4, WardenControlMessage::Error { message, .. }) => reply = Some(Err(message)),
+            (_, WardenControlMessage::Exited(rec)) => break rec,
+            _ => {}
+        }
+    };
+    a.wait_exit_success();
+    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Killed, SIGKILL));
+    let reply = reply.expect("the snapshot reply must arrive before Exited");
+    eprintln!("snapshot raced with a kill {half:?} in: {reply:?}");
+    if let Ok(done) = reply {
+        assert_eq!(manifest_job_id(&blob_dir, &done.manifest), job);
+        let e2 = PlacementEpoch(2);
+        let mut b = Warden::spawn(&tmp.0, "b", &blob_dir);
+        b.send(
+            &manifest_start(job, e2, done.manifest, SpawnMode::Resume, 60_000),
+            1,
+        );
+        assert_eq!(b.recv(), (1, WardenControlMessage::Ready));
+        assert_sigterm_exit(&b.terminate().expect("resume exit record"), job, e2);
+    }
 }
 
 #[test]
@@ -408,6 +482,7 @@ struct ControlPlane {
     conn: TcpStream,
     version: u16,
     lease_term: LeaseTerm,
+    exits: Vec<ExitRecord>,
 }
 
 impl ControlPlane {
@@ -430,6 +505,7 @@ impl ControlPlane {
             conn,
             version,
             lease_term: LeaseTerm(1),
+            exits: Vec::new(),
         };
         let (corr, msg) = cp.read();
         assert!(matches!(msg, WorkerMessage::JoinRequest(_)), "{msg:?}");
@@ -484,7 +560,10 @@ impl ControlPlane {
                     }),
                     corr,
                 ),
-                WorkerMessage::ExitReport(rep) => self.ack_exit(&rep.record),
+                WorkerMessage::ExitReport(rep) => {
+                    self.ack_exit(&rep.record);
+                    self.exits.push(rep.record);
+                }
                 _ => {}
             }
         }
@@ -557,6 +636,13 @@ impl ControlPlane {
     }
 
     fn exit_of(&mut self, job_id: JobId, epoch: PlacementEpoch) -> ExitRecord {
+        if let Some(i) = self
+            .exits
+            .iter()
+            .position(|r| r.job_id == job_id && r.epoch == epoch)
+        {
+            return self.exits.remove(i);
+        }
         let rec = self.wait_for(|m| match m {
             WorkerMessage::ExitReport(rep)
                 if rep.record.job_id == job_id && rep.record.epoch == epoch =>
@@ -676,21 +762,36 @@ fn worker_snapshots_then_resumes_and_clones_through_real_warden() {
     );
     assert_eq!(cp.admit(job, 0xA1), AdmitDecision::Admitted);
     assert!(matches!(cp.ready(job, e1), ReadyOutcome::Ready { .. }));
-    thread::sleep(Duration::from_millis(200));
 
     let stop = cp.snapshot(job, e1, SnapshotMode::Stop, 101);
     assert_eq!(stop.status, SnapshotStatus::Committed, "{stop:?}");
     assert_eq!(stop.captured_parts, SnapshotParts::FS_AND_MEMORY);
     let manifest = stop.manifest;
     assert_eq!(manifest_job_id(&blob_dir, &manifest), job);
-    let rec = cp.exit_of(job, e1);
-    assert_sigterm_exit(&rec, job, e1);
-    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 0));
 
+    // Committed is sent only after the worker recorded the original's exit, so a
+    // resume at the same epoch sent right after it is already tombstoned.
     let from_manifest = SpawnSource::Manifest {
         manifest,
         spec: BlobId::ZERO,
     };
+    cp.spawn(
+        lease,
+        vec![item(0xB0, job, e1, from_manifest, SpawnMode::Resume)],
+        103,
+    );
+    assert_eq!(
+        cp.admit(job, 0xB0),
+        AdmitDecision::Refused(RefusalReason::Tombstoned)
+    );
+    let rec = cp.exit_of(job, e1);
+    assert_eq!((rec.job_id, rec.epoch), (job, e1));
+    assert_eq!(
+        rec.reason,
+        ExitReason::Moved,
+        "a stopped job is not finished: {rec:?}"
+    );
+
     let clone_job = JobId::new(3, 2);
     cp.spawn(
         LeaseTerm(0),
@@ -700,15 +801,6 @@ fn worker_snapshots_then_resumes_and_clones_through_real_warden() {
     assert_eq!(
         cp.admit(clone_job, 0xC0),
         AdmitDecision::Refused(RefusalReason::StaleLeaseTerm)
-    );
-    cp.spawn(
-        lease,
-        vec![item(0xB0, job, e1, from_manifest, SpawnMode::Resume)],
-        103,
-    );
-    assert_eq!(
-        cp.admit(job, 0xB0),
-        AdmitDecision::Refused(RefusalReason::Tombstoned)
     );
 
     cp.spawn(

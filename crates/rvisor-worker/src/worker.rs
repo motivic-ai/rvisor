@@ -83,6 +83,8 @@ const MAX_PENDING_LEASE_RENEWS: usize = 32;
 /// Maximum number of concurrent `SnapshotRequest` executions permitted off the
 /// control-plane read loop.
 const MAX_CONCURRENT_SNAPSHOTS: usize = 8;
+/// How long a `Stop`/`Move` snapshot waits for the killed sandbox's exit before replying.
+const STOP_EXIT_WAIT: Duration = Duration::from_secs(10);
 
 /// Measured phase timings for the one-round-trip worker `join` path.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -2197,8 +2199,15 @@ impl Drop for SnapshotSlotGuard {
 }
 
 fn try_acquire_snapshot_slot(shared: &Arc<WorkerShared>) -> Option<SnapshotSlotGuard> {
+    try_acquire_snapshot_slot_below(shared, MAX_CONCURRENT_SNAPSHOTS)
+}
+
+fn try_acquire_snapshot_slot_below(
+    shared: &Arc<WorkerShared>,
+    cap: usize,
+) -> Option<SnapshotSlotGuard> {
     let mut cur = shared.in_flight_snapshots.load(Ordering::Acquire);
-    while cur < MAX_CONCURRENT_SNAPSHOTS {
+    while cur < cap {
         match shared.in_flight_snapshots.compare_exchange_weak(
             cur,
             cur + 1,
@@ -2479,8 +2488,37 @@ fn execute_snapshot_fenced(
                         duration_ms: u64::try_from(exec.elapsed.as_millis()).unwrap_or(u64::MAX),
                     };
                     invoke_snapshot_committed_hook(shared, event);
-                    if matches!(req.mode, SnapshotMode::Stop) {
-                        let _ = control.request_terminate(1_000);
+                    if matches!(req.mode, SnapshotMode::Stop | SnapshotMode::Move) {
+                        let _ = control.stop_after_snapshot();
+                        match control.wait_exited(STOP_EXIT_WAIT) {
+                            Some(ExitReason::Moved) => {}
+                            Some(reason) => {
+                                return SnapshotResponse {
+                                    job_id: req.job_id,
+                                    epoch: req.epoch,
+                                    status: SnapshotStatus::AlreadyExited,
+                                    captured_parts: SnapshotParts::NONE,
+                                    manifest: BlobId::ZERO,
+                                    dirty_bytes: 0,
+                                    message: format!(
+                                        "sandbox exited on its own ({reason:?}) before the stop"
+                                    ),
+                                };
+                            }
+                            None => {
+                                return SnapshotResponse {
+                                    job_id: req.job_id,
+                                    epoch: req.epoch,
+                                    status: SnapshotStatus::Failed,
+                                    captured_parts: SnapshotParts::NONE,
+                                    manifest: BlobId::ZERO,
+                                    dirty_bytes: 0,
+                                    message: format!(
+                                        "sandbox did not exit within {STOP_EXIT_WAIT:?} of the stop"
+                                    ),
+                                };
+                            }
+                        }
                     }
                     SnapshotResponse {
                         job_id: req.job_id,
@@ -2802,7 +2840,7 @@ fn run_pass_scheduler(shared: Arc<WorkerShared>, base_interval: Duration) {
     }
 }
 
-fn run_pass_scheduler_once(shared: &WorkerShared) {
+fn run_pass_scheduler_once(shared: &Arc<WorkerShared>) {
     let targets: Vec<(WorkerId, JobId, PlacementEpoch, u64, Arc<SandboxControl>)> = {
         let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -2829,68 +2867,90 @@ fn run_pass_scheduler_once(shared: &WorkerShared) {
             .collect()
     };
 
-    for (worker_id, job_id, epoch, dirty_bytes, control) in targets {
-        // Re-check shutdown, self-fence, and monotonic lease before starting each pass I/O.
-        {
-            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if state.shutdown || state.self_fenced || state.lease_expired(now) {
+    // Passes leave one slot free for explicit requests and run per job, so one
+    // slow warden never delays the others; the scope joins them before the next round.
+    thread::scope(|scope| {
+        for (worker_id, job_id, epoch, dirty_bytes, control) in targets {
+            {
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if state.shutdown || state.self_fenced || state.lease_expired(now) {
+                    break;
+                }
+            }
+            if shared.shutdown.load(Ordering::Acquire) {
                 break;
             }
-        }
-        if shared.shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        if !control.is_alive() {
-            continue;
-        }
-        if let Ok(exec) = shared.snapshot_backend.execute_snapshot(SnapshotTask {
-            worker_id,
-            job_id,
-            epoch,
-            mode: SnapshotMode::Pass,
-            parts: SnapshotParts::FS_AND_MEMORY,
-            dirty_bytes,
-            blob_dir: &shared.blob_dir,
-            warden: &control,
-        }) {
-            if exec.manifest.is_zero() || exec.captured_parts.validate().is_err() {
+            if !control.is_alive() {
                 continue;
             }
-            let committed = {
-                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                let now = Instant::now();
-                if !state.shutdown
-                    && !state.self_fenced
-                    && !state.lease_expired(now)
-                    && state.sandboxes.get(&job_id).is_some_and(|entry| {
-                        entry.record.epoch == epoch && entry.control.is_alive()
-                    })
-                {
-                    state.exposure.record_snapshot_committed(
-                        job_id,
-                        SnapshotMode::Pass,
-                        exec.uploaded_bytes,
-                        exec.elapsed,
-                        now,
-                    );
-                    true
-                } else {
-                    false
-                }
+            let Some(slot) = try_acquire_snapshot_slot_below(shared, MAX_CONCURRENT_SNAPSHOTS - 1)
+            else {
+                break;
             };
-            if committed {
-                let event = SnapshotCommitEvent {
+            scope.spawn(move || {
+                let _slot = slot;
+                run_pass(shared, worker_id, job_id, epoch, dirty_bytes, &control);
+            });
+        }
+    });
+}
+
+fn run_pass(
+    shared: &WorkerShared,
+    worker_id: WorkerId,
+    job_id: JobId,
+    epoch: PlacementEpoch,
+    dirty_bytes: u64,
+    control: &SandboxControl,
+) {
+    if let Ok(exec) = shared.snapshot_backend.execute_snapshot(SnapshotTask {
+        worker_id,
+        job_id,
+        epoch,
+        mode: SnapshotMode::Pass,
+        parts: SnapshotParts::FS_AND_MEMORY,
+        dirty_bytes,
+        blob_dir: &shared.blob_dir,
+        warden: control,
+    }) {
+        if exec.manifest.is_zero() || exec.captured_parts.validate().is_err() {
+            return;
+        }
+        let committed = {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if !state.shutdown
+                && !state.self_fenced
+                && !state.lease_expired(now)
+                && state
+                    .sandboxes
+                    .get(&job_id)
+                    .is_some_and(|entry| entry.record.epoch == epoch && entry.control.is_alive())
+            {
+                state.exposure.record_snapshot_committed(
                     job_id,
-                    snapshot_id: shared.next_snapshot_id(),
-                    epoch,
-                    mode: SnapshotMode::Pass,
-                    manifest_blob_id: exec.manifest,
-                    captured_parts: exec.captured_parts,
-                    duration_ms: u64::try_from(exec.elapsed.as_millis()).unwrap_or(u64::MAX),
-                };
-                invoke_snapshot_committed_hook(shared, event);
+                    SnapshotMode::Pass,
+                    exec.uploaded_bytes,
+                    exec.elapsed,
+                    now,
+                );
+                true
+            } else {
+                false
             }
+        };
+        if committed {
+            let event = SnapshotCommitEvent {
+                job_id,
+                snapshot_id: shared.next_snapshot_id(),
+                epoch,
+                mode: SnapshotMode::Pass,
+                manifest_blob_id: exec.manifest,
+                captured_parts: exec.captured_parts,
+                duration_ms: u64::try_from(exec.elapsed.as_millis()).unwrap_or(u64::MAX),
+            };
+            invoke_snapshot_committed_hook(shared, event);
         }
     }
 }
@@ -3557,6 +3617,25 @@ mod tests {
             Arc::new(LocalSnapshotBackend),
             Some(Arc::new(PanickingHook)),
         );
+        let supervisor_control = Arc::clone(&control);
+        let supervisor = thread::spawn(move || {
+            while !supervisor_control.was_terminated() {
+                thread::yield_now();
+            }
+            let mut rec = ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Killed,
+                worker_id: 1,
+                epoch,
+                attempt: Attempt(1),
+                exit_code: 9,
+                exited_at_unix_ms: 0,
+            };
+            supervisor_control.finalize_exit(&mut rec);
+            supervisor_control.mark_exited(rec.reason);
+            rec.reason
+        });
         let resp_stop = execute_snapshot_fenced(
             &shared_panic,
             1,
@@ -3576,6 +3655,7 @@ mod tests {
             control.was_terminated(),
             "SnapshotMode::Stop must still terminate sandbox even if SnapshotCommittedHook panics"
         );
+        assert_eq!(supervisor.join().unwrap(), ExitReason::Moved);
     }
 
     #[test]

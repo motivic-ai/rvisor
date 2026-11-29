@@ -186,19 +186,25 @@ fn m5_warden_helper_mode() {
         }
 
         match server.recv_command_timeout(Duration::from_millis(10)) {
-            Ok(Some(ControlCommand::Terminate(_))) => {
+            Ok(Some(ControlCommand::Terminate(t))) => {
                 if mode == "ignore_terminate" {
                     // Simulate unresponsive warden so worker hard-kill fence is exercised.
                     continue;
                 }
+                // Like the real warden: grace 0 is an immediate SIGKILL.
+                let (reason, exit_code) = if t.grace_ms == 0 {
+                    (ExitReason::Killed, 9)
+                } else {
+                    (ExitReason::Exited, 0)
+                };
                 let rec = ExitRecord {
                     record_version: RECORD_VERSION,
                     job_id: start.job_id,
-                    reason: ExitReason::Exited,
+                    reason,
                     worker_id: start.worker_id,
                     epoch: start.epoch,
                     attempt: start.attempt,
-                    exit_code: 0,
+                    exit_code,
                     exited_at_unix_ms: now_unix_ms(),
                 };
                 write_exit_journal_atomic(&exit_journal, &rec);
@@ -1456,7 +1462,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
         }
     }
 
-    // 6. SnapshotMode::Stop on Job 2 commits manifest and gracefully terminates Job 2.
+    // 6. SnapshotMode::Stop on Job 2 commits a manifest and kills Job 2; its exit reads Moved.
     write_msg_ver(
         &mut conn,
         2,
@@ -1482,6 +1488,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
                 stop_committed = true;
             }
             WorkerMessage::ExitReport(rep) if rep.record.job_id == JobId::new(1, 2) => {
+                assert_eq!(rep.record.reason, ExitReason::Moved);
                 job2_exited = true;
             }
             _ => {}
