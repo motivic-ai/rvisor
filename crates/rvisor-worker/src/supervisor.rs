@@ -749,18 +749,9 @@ pub(crate) fn rollback_fresh_supervisor_spawn_failure(
     message: String,
 ) {
     control.mark_closed();
-    let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
-        request_id,
-        job_id,
-        attempt,
-        epoch,
-        outcome: ReadyOutcome::Failed {
-            code: -1,
-            message: message.clone(),
-        },
-    });
-    let _ = reply_writer.send(&failed_event, correlation_id);
     shared.record_startup_failure(
+        reply_writer,
+        correlation_id,
         job_id,
         request_id,
         attempt,
@@ -1204,20 +1195,9 @@ fn fail_startup(
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The ready event goes first so the scheduler logs why before it logs the exit; a crash
-    // between the two leaves the job journaled, and restart recovery then reports its exit.
-    let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
-        request_id: spec.item.request_id,
-        job_id: spec.item.job_id,
-        attempt: spec.item.attempt,
-        epoch: spec.item.epoch,
-        outcome: ReadyOutcome::Failed {
-            code,
-            message: message.clone(),
-        },
-    });
-    let _ = spec.reply_writer.send(&failed_event, spec.correlation_id);
     shared.record_startup_failure(
+        &spec.reply_writer,
+        spec.correlation_id,
         spec.item.job_id,
         spec.item.request_id,
         spec.item.attempt,

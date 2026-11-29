@@ -565,9 +565,13 @@ impl WorkerShared {
         true
     }
 
+    /// Journal the failure and its `Failed` exit in one write, then send the failed ready
+    /// event, then wake the outbox: the scheduler logs why before it logs the exit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_startup_failure(
         &self,
+        reply_writer: &FrameWriter,
+        correlation_id: u64,
         job_id: JobId,
         request_id: RequestId,
         attempt: Attempt,
@@ -576,6 +580,16 @@ impl WorkerShared {
         code: i32,
         message: String,
     ) {
+        let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+            request_id,
+            job_id,
+            attempt,
+            epoch,
+            outcome: ReadyOutcome::Failed {
+                code,
+                message: message.clone(),
+            },
+        });
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let effective_deadline = if let Some(entry) = state.sandboxes.remove(&job_id) {
@@ -619,6 +633,7 @@ impl WorkerShared {
                 );
             }
         }
+        let _ = reply_writer.send(&failed_event, correlation_id);
         self.outbox_cv.notify_all();
         let _ = self.hooks.tls_signer.revoke_job_keys(job_id);
         let _ = self
@@ -3977,7 +3992,12 @@ mod tests {
             .sandboxes
             .insert(job_id, starting_entry(job_id, PlacementEpoch(1)));
         let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = FrameWriter::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (_peer, _) = listener.accept().unwrap();
         shared.record_startup_failure(
+            &writer,
+            5,
             job_id,
             [0x5A; 16],
             Attempt(1),

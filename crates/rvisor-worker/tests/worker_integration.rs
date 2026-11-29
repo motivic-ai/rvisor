@@ -1850,17 +1850,39 @@ fn restart_idempotency_for_exited_and_failed_requests_before_deadline() {
             }),
             811,
         );
-        let (_, retry_admit) = read_worker_frame(&mut conn2);
-        assert!(matches!(
-            retry_admit,
-            WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
-        ));
-        let (_, retry_failed) = read_worker_frame(&mut conn2);
-        assert!(matches!(
-            retry_failed,
-            WorkerMessage::SpawnReadyEvent(ev)
-                if matches!(ev.outcome, ReadyOutcome::Failed { code: 77, .. })
-        ));
+        // The first session never acked the failed spawn's exit: the restarted worker
+        // redelivers it from its journal, in any order with the replay.
+        let (mut admitted, mut replayed, mut redelivered) = (false, false, false);
+        while !admitted || !replayed || !redelivered {
+            let (hdr, msg) = read_worker_frame(&mut conn2);
+            match msg {
+                WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted => {
+                    admitted = true;
+                }
+                WorkerMessage::SpawnReadyEvent(ev)
+                    if matches!(ev.outcome, ReadyOutcome::Failed { code: 77, .. }) =>
+                {
+                    replayed = true;
+                }
+                WorkerMessage::ExitReport(rep) => {
+                    assert_eq!(
+                        (rep.record.reason, rep.record.exit_code),
+                        (ExitReason::Failed, 77)
+                    );
+                    write_worker_msg(
+                        &mut conn2,
+                        &WorkerMessage::ExitAck {
+                            job_id: rep.record.job_id,
+                            attempt: rep.record.attempt,
+                            epoch: rep.record.epoch,
+                        },
+                        hdr.correlation_id,
+                    );
+                    redelivered = true;
+                }
+                other => panic!("unexpected frame after restart: {other:?}"),
+            }
+        }
         assert_eq!(
             launch_count(&blob_dir, 2),
             1,
