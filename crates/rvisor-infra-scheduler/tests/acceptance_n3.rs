@@ -158,7 +158,7 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
     //     not placed on the reclaimable worker; place a JobTier::Spot create -> placed.
     // (2) When worker A answers SpawnAdmitReply::Refused(NoCapacity), scheduler
     //     re-places onto worker B (excluding worker A) and accepts Admitted + Ready.
-    // (3) Duplicate ExitReport for the same SandboxId is acknowledged and recorded once.
+    // (3) Duplicate ExitReport for the same JobId is acknowledged and recorded once.
     let tmp = TempDir::new("rvisor-n3-place");
     let state_dir = tmp.0.join("state");
     let addr_file = tmp.0.join("sched.addr");
