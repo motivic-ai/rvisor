@@ -120,18 +120,35 @@ fn load_x86_64_spinloop_fixture() -> Vec<u8> {
         .join("fixtures")
         .join("x86_64-linux-musl")
         .join("spinloop");
-    if prebuilt.is_file() {
+    let src = workspace_root.join("fixtures").join("spinloop.rs");
+    let prebuilt_fresh = prebuilt.is_file()
+        && match (
+            fs::metadata(&prebuilt).and_then(|m| m.modified()),
+            fs::metadata(&src).and_then(|m| m.modified()),
+        ) {
+            (Ok(bin_m), Ok(src_m)) => bin_m >= src_m,
+            _ => true,
+        };
+    if prebuilt_fresh {
         return fs::read(&prebuilt)
             .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", prebuilt.display()));
     }
 
-    let src = workspace_root.join("fixtures").join("spinloop.rs");
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_out = std::env::temp_dir().join(format!(
+    let tmp_dir = TempDirGuard(std::env::temp_dir().join(format!(
         "rvisor-sys-x86-64-spinloop-{}-{seq}",
         std::process::id()
-    ));
+    )));
+    fs::create_dir_all(&tmp_dir.0).expect("create temp dir for x86_64 fixture build");
+    let tmp_out = tmp_dir.0.join("spinloop");
 
     let status = std::process::Command::new("rustc")
         .current_dir(&workspace_root)
@@ -153,17 +170,13 @@ fn load_x86_64_spinloop_fixture() -> Vec<u8> {
         .status()
         .unwrap_or_else(|e| panic!("failed to invoke rustc for x86_64 spinloop fixture: {e}"));
 
-    let bytes = if status.success() {
-        fs::read(&tmp_out)
-    } else {
-        let _ = fs::remove_file(&tmp_out);
-        panic!(
-            "x86_64 spinloop fixture missing at {} and on-demand rustc exited with {status}",
-            prebuilt.display()
-        );
-    };
-    let _ = fs::remove_file(&tmp_out);
-    bytes.unwrap_or_else(|e| panic!("failed to read compiled x86_64 spinloop fixture: {e}"))
+    assert!(
+        status.success(),
+        "x86_64 spinloop fixture missing/stale at {} and on-demand rustc exited with {status}",
+        prebuilt.display()
+    );
+    fs::read(&tmp_out)
+        .unwrap_or_else(|e| panic!("failed to read compiled x86_64 spinloop fixture: {e}"))
 }
 
 /// Build a static `ET_EXEC` x86-64 ELF64 binary with one RX code page at

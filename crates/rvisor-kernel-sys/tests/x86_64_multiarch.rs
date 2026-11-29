@@ -717,6 +717,17 @@ fn x86_64_and_g1_adjacent_syscalls_dispatch_and_semantics() {
             ),
             SyscallOutcome::Error(Errno::EINVAL)
         );
+        // Invalid clock_id with NULL res must still return -EINVAL.
+        assert_eq!(
+            dispatch_syscall_x86_64(
+                x86_sys::SYS_CLOCK_GETRES as usize,
+                &mut ctx,
+                &SyscallArgs {
+                    args: [999, 0, 0, 0, 0, 0],
+                }
+            ),
+            SyscallOutcome::Error(Errno::EINVAL)
+        );
         assert_eq!(
             dispatch_syscall_x86_64(
                 x86_sys::SYS_CLOCK_GETRES as usize,
@@ -1617,4 +1628,21 @@ fn x86_64_run_loop_lazy_fp_sync_and_hooks() {
 
     plat.destroy_vcpu(vcpu).unwrap();
     env.teardown();
+
+    // Verify `arch_prctl` explicitly returns `-ENOSYS` if invoked on an arm64 GuestMm.
+    let mut arm_env = TestKernelEnv::new_stub();
+    {
+        let mut arm_ctx = arm_env.make_ctx();
+        assert_eq!(
+            dispatch_syscall_x86_64(
+                x86_sys::SYS_ARCH_PRCTL as usize,
+                &mut arm_ctx,
+                &SyscallArgs {
+                    args: [x86_prctl::ARCH_SET_FS, 0x0010_0000, 0, 0, 0, 0],
+                },
+            ),
+            SyscallOutcome::Error(Errno::ENOSYS)
+        );
+    }
+    arm_env.teardown();
 }

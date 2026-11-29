@@ -1,6 +1,7 @@
 //! `arch_prctl(2)` — x86-64 architecture-specific thread state (`FS`/`GS` base).
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::ArchKind;
 use rvisor_kernel_arch::x86_64::arch_prctl::{
     ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS,
 };
@@ -17,6 +18,9 @@ pub const SYSCALL_NR_ARM64: Option<usize> = None;
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_ARCH_PRCTL as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
+    if ctx.mm.arch() != ArchKind::X86_64 {
+        return Errno::ENOSYS.into();
+    }
     let Ok(code) = u64::try_from(args.args[0] as i32) else {
         return Errno::EINVAL.into();
     };

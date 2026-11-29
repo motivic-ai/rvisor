@@ -37,20 +37,22 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         return SyscallOutcome::Return(0);
     }
 
-    // Read and validate the entire iovec array up front, matching Linux's
-    // `rw_copy_check_uvector` (`ssize_t` overflow check -> `-EINVAL`).
+    // Bulk-read and validate the entire iovec array in a single `copy_in`,
+    // matching Linux's `rw_copy_check_uvector` (`ssize_t` overflow check -> `-EINVAL`).
+    let total_iov_bytes = iovcnt * IOVEC_SIZE;
+    if iov_ptr.checked_add(total_iov_bytes as u64).is_none() {
+        return Errno::EFAULT.into();
+    }
+    let mut raw_iovs = vec![0u8; total_iov_bytes];
+    if let Err(err) = ctx.copy_in(iov_ptr, &mut raw_iovs) {
+        return err.into();
+    }
+
     let mut iovs = Vec::with_capacity(iovcnt);
     let mut total_requested: u64 = 0;
-    let mut iov_raw = [0u8; IOVEC_SIZE];
-    for i in 0..iovcnt {
-        let Some(entry_addr) = iov_ptr.checked_add((i * IOVEC_SIZE) as u64) else {
-            return Errno::EFAULT.into();
-        };
-        if let Err(err) = ctx.copy_in(entry_addr, &mut iov_raw) {
-            return err.into();
-        }
-        let base = u64::from_le_bytes(iov_raw[0..8].try_into().unwrap());
-        let len = u64::from_le_bytes(iov_raw[8..16].try_into().unwrap());
+    for chunk in raw_iovs.as_chunks::<IOVEC_SIZE>().0 {
+        let base = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let len = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
         if len > isize::MAX as u64 {
             return Errno::EINVAL.into();
         }

@@ -804,10 +804,17 @@ fn sync_fp_from_platform(
             }
         }
         ArchKind::X86_64 => {
-            if caps.fp_state.size as usize == X86_64FpState::FXSAVE_SIZE {
+            let sz = caps.fp_state.size as usize;
+            if sz == X86_64FpState::FXSAVE_SIZE {
                 let mut buf = [0u8; X86_64FpState::FXSAVE_SIZE];
                 platform.get_fp_state(vcpu, &mut buf)?;
                 store_x86_64_fp_state(tasks, owner, X86_64FpState::from_le_bytes(&buf));
+            } else if sz > X86_64FpState::FXSAVE_SIZE {
+                let mut buf = vec![0u8; sz];
+                platform.get_fp_state(vcpu, &mut buf)?;
+                let fx: [u8; X86_64FpState::FXSAVE_SIZE] =
+                    buf[..X86_64FpState::FXSAVE_SIZE].try_into().unwrap();
+                store_x86_64_fp_state(tasks, owner, X86_64FpState::from_le_bytes(&fx));
             }
         }
     }
@@ -832,9 +839,16 @@ fn sync_fp_to_platform(
             }
         }
         ArchKind::X86_64 => {
-            if caps.fp_state.size as usize == X86_64FpState::FXSAVE_SIZE {
+            let sz = caps.fp_state.size as usize;
+            if sz == X86_64FpState::FXSAVE_SIZE {
                 let fp = load_x86_64_fp_state(tasks, owner);
                 platform.set_fp_state(vcpu, &fp.to_le_bytes())?;
+            } else if sz > X86_64FpState::FXSAVE_SIZE {
+                let mut buf = vec![0u8; sz];
+                platform.get_fp_state(vcpu, &mut buf)?;
+                let fp = load_x86_64_fp_state(tasks, owner);
+                buf[..X86_64FpState::FXSAVE_SIZE].copy_from_slice(&fp.to_le_bytes());
+                platform.set_fp_state(vcpu, &buf)?;
             }
         }
     }

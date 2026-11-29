@@ -386,14 +386,18 @@ fn deliver_caught_x86_64(
         altstack,
     ) {
         Ok(res) => res,
-        Err(_) => {
+        Err(err) => {
+            let fault_addr = match err {
+                rvisor_kernel_arch::SignalFrameError::InvalidAddress(bad) => bad,
+                _ => cur_sp,
+            };
             return handle_sigframe_delivery_failure(
                 tasks,
                 owner,
                 thread_group,
                 thread,
                 sig.signo,
-                cur_sp,
+                fault_addr,
             );
         }
     };
