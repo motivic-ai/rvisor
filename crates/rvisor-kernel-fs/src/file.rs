@@ -18,6 +18,7 @@
 //! snapshots to the `SCM_RIGHTS` cycle collector.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::HostError;
@@ -151,11 +152,19 @@ pub struct FileDescSpec {
     pub backend_aux: u64,
 }
 
+/// Hook invoked during [`FileDescriptionTable::finish_release`] strictly outside
+/// all locks when an open [`FileDescription`]'s final reference drops (used by
+/// `epoll` to auto-remove closed file descriptions).
+pub trait FileReleaseHook: Send + Sync {
+    fn on_file_release(&self, thread: &RegisteredThread, file: Handle<FileDescription>);
+}
+
 /// Core table of open file descriptions (`Table<FileDescription>`).
 pub struct FileDescriptionTable {
     table: Table<FileDescription>,
     hot: AtomicColumn<FileDescription, CachePadded<FileDescHot>>,
     meta: FrozenColumn<FileDescription, FileDescMeta>,
+    release_hooks: RwLock<Vec<Arc<dyn FileReleaseHook>>>,
 }
 
 impl FileDescriptionTable {
@@ -164,7 +173,17 @@ impl FileDescriptionTable {
         let table = table_set.create_table::<FileDescription>(TableConfig::default());
         let hot = table.add_atomic_column::<CachePadded<FileDescHot>>()?;
         let meta = table.add_frozen_column::<FileDescMeta>()?;
-        Ok(Self { table, hot, meta })
+        Ok(Self {
+            table,
+            hot,
+            meta,
+            release_hooks: RwLock::new(Vec::new()),
+        })
+    }
+
+    /// Register a release hook invoked when any [`FileDescription`] undergoes final teardown.
+    pub fn register_release_hook(&self, hook: Arc<dyn FileReleaseHook>) {
+        self.release_hooks.write().unwrap().push(hook);
     }
 
     /// Allocate and publish a new [`FileDescription`] with `external_pins = 1, inflight_count = 0`.
@@ -517,6 +536,11 @@ impl FileDescriptionTable {
             };
             (m, sf, fs)
         };
+
+        let hooks: Vec<Arc<dyn FileReleaseHook>> = self.release_hooks.read().unwrap().clone();
+        for hook in hooks {
+            hook.on_file_release(thread, file);
+        }
 
         let kind = FileKind::from_raw(meta.kind);
         if let Some(ops) = ops_registry.get(kind) {

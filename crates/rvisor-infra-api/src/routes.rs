@@ -21,34 +21,66 @@ use rvisor_protocol::{
 };
 
 use crate::backend::{BackendError, LogBackend};
+use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
 use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::json::{JsonObject, JsonValue, parse_json};
+use crate::routes_m5;
+use crate::tenancy::{
+    AuthIdentity, QuotaDenial, TenantRegistry, constant_time_eq, fill_random_bytes,
+    salted_key_hash, scope_request_id_for_tenant,
+};
 use crate::worker_rpc::send_terminate_request;
 
-const DEFAULT_TENANT_ID: u64 = 1;
+pub(crate) const DEFAULT_TENANT_ID: u64 = 1;
 const DEFAULT_CPU_MILLIS: u32 = 1000;
 const DEFAULT_MEMORY_MIB: u32 = 512;
 const DEFAULT_MAX_PIDS: u32 = 256;
 const DEFAULT_MAX_OPEN_FDS: u32 = 1024;
 const DEFAULT_EGRESS_KBPS: u32 = 0;
 const DEFAULT_DEADLINE_OFFSET_MS: u64 = 300_000;
-const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
+pub(crate) const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
 const TERMINATE_PLACE_SLICE_MS: u64 = 500;
 const TERMINATE_NOT_FOUND_RETRY_MS: u64 = 2_000;
 
-/// Shared immutable runtime state accessed by HTTP handler threads.
+/// Salted SHA-256 hash of the legacy/admin `--api-key` so plaintext is never retained.
+pub(crate) struct AdminKeyHash {
+    salt: [u8; 16],
+    hash: [u8; 32],
+}
+
+impl AdminKeyHash {
+    pub(crate) fn from_plaintext(key: &str) -> Result<Self, String> {
+        let mut salt = [0u8; 16];
+        fill_random_bytes(&mut salt)?;
+        let hash = salted_key_hash(&salt, key.as_bytes());
+        Ok(Self { salt, hash })
+    }
+
+    fn verify(&self, candidate: &str) -> bool {
+        let computed = salted_key_hash(&self.salt, candidate.as_bytes());
+        constant_time_eq(&computed, &self.hash)
+    }
+}
+
+/// Shared runtime state accessed by HTTP handler threads.
 pub(crate) struct ApiState {
     pub(crate) backend: LogBackend,
-    pub(crate) api_key: Option<String>,
+    pub(crate) admin_key: Option<AdminKeyHash>,
+    pub(crate) tenants: TenantRegistry,
+    pub(crate) aliases: TenantAliasDirectory,
+    pub(crate) ingress: IngressDirectory,
+    pub(crate) certs: CertificateKeySource,
     pub(crate) worker_rpc_timeout: Duration,
     pub(crate) terminate_wait_timeout: Duration,
+    pub(crate) default_wait_timeout_ms: u64,
     pub(crate) stop: std::sync::Arc<AtomicBool>,
 }
 
 /// Dispatch one parsed HTTP request to its v1 route handler.
 pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpResponse {
-    let wants_json = req.wants_json();
+    let is_frontend = req.path == "/v1/frontend" || req.path.starts_with("/v1/frontend/");
+    let wants_json = is_frontend || req.wants_json();
 
     if req.path == "/healthz" {
         if req.method != "GET" && req.method != "HEAD" {
@@ -69,23 +101,31 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         };
     }
 
-    if let Some(ref expected_key) = state.api_key
-        && !is_authorized(req, expected_key)
-    {
-        return HttpResponse::error(
-            wants_json,
-            401,
-            "Unauthorized",
-            "unauthorized",
-            "missing or invalid Authorization: Bearer <key>",
-        )
-        .with_header("WWW-Authenticate", "Bearer");
+    let auth = match authenticate_request(req, state, wants_json) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    if is_frontend {
+        return routes_m5::dispatch_frontend(req, auth, state);
+    }
+
+    if req.path == "/v1/tenants" || req.path.starts_with("/v1/tenants/") {
+        return routes_m5::dispatch_tenants(req, auth, state, wants_json);
+    }
+
+    if req.path == "/v1/aliases" || req.path.starts_with("/v1/aliases/") {
+        return routes_m5::dispatch_aliases(req, auth, state, wants_json);
+    }
+
+    if req.path == "/v1/ingress" || req.path.starts_with("/v1/ingress/") {
+        return routes_m5::dispatch_ingress(req, auth, state);
     }
 
     if req.path == "/v1/sandboxes" {
         return match req.method.as_str() {
-            "POST" => handle_create_sandbox(req, state, wants_json),
-            "GET" | "HEAD" => handle_list_sandboxes(state, wants_json),
+            "POST" => handle_create_sandbox(req, auth, state, wants_json),
+            "GET" | "HEAD" => handle_list_sandboxes(auth, state, wants_json),
             _ => HttpResponse::error(
                 wants_json,
                 405,
@@ -97,6 +137,15 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
     }
 
     if req.path == "/v1/workers" {
+        if matches!(auth, AuthIdentity::Tenant(_)) {
+            return HttpResponse::error(
+                wants_json,
+                403,
+                "Forbidden",
+                "forbidden",
+                "tenant API keys cannot list cluster workers",
+            );
+        }
         return match req.method.as_str() {
             "GET" | "HEAD" => handle_list_workers(state, wants_json),
             _ => HttpResponse::error(
@@ -134,7 +183,7 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
                             "use POST",
                         );
                     }
-                    handle_terminate(id_str, req, state, wants_json)
+                    handle_terminate(id_str, req, auth, state, wants_json)
                 }
                 "exec" | "snapshot" | "fork" => {
                     if req.method != "POST" {
@@ -165,7 +214,7 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         }
 
         return match req.method.as_str() {
-            "GET" | "HEAD" => handle_get_sandbox(rest, state, wants_json),
+            "GET" | "HEAD" => handle_get_sandbox(rest, auth, state, wants_json),
             _ => HttpResponse::error(
                 wants_json,
                 405,
@@ -179,43 +228,87 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
     HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route")
 }
 
-fn is_authorized(req: &HttpRequest, expected_key: &str) -> bool {
+fn extract_bearer_token(req: &HttpRequest) -> Option<&str> {
     let mut auth_headers = req.headers_named("authorization");
-    let Some(raw) = auth_headers.next() else {
-        return false;
-    };
+    let raw = auth_headers.next()?;
     if auth_headers.next().is_some() {
         // Reject duplicate Authorization headers.
-        return false;
+        return None;
     }
     let trimmed = trim_ascii_ows(raw);
-    let Some((scheme, rest)) = trimmed.split_once([' ', '\t']) else {
-        return false;
-    };
+    let (scheme, rest) = trimmed.split_once([' ', '\t'])?;
     if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
+        return None;
     }
     let token = trim_ascii_ows(rest);
     if token.is_empty() || token.bytes().any(|b| b == b' ' || b == b'\t') {
-        return false;
+        return None;
     }
-    constant_time_eq(token.as_bytes(), expected_key.as_bytes())
+    Some(token)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+fn authenticate_request(
+    req: &HttpRequest,
+    state: &ApiState,
+    wants_json: bool,
+) -> Result<AuthIdentity, HttpResponse> {
+    let has_admin = state.admin_key.is_some();
+    let has_tenants = state.tenants.has_tenants();
+    if !has_admin && !has_tenants {
+        return Ok(AuthIdentity::Unauthenticated);
+    }
+
+    let unauthorized = || {
+        HttpResponse::error(
+            wants_json,
+            401,
+            "Unauthorized",
+            "unauthorized",
+            "missing or invalid Authorization: Bearer <key>",
+        )
+        .with_header("WWW-Authenticate", "Bearer")
+    };
+
+    let Some(token) = extract_bearer_token(req) else {
+        return Err(unauthorized());
+    };
+
+    if let Some(ref admin) = state.admin_key
+        && admin.verify(token)
+    {
+        return Ok(AuthIdentity::Admin);
+    }
+
+    if let Some(tenant_id) = state.tenants.authenticate_token(token) {
+        if let Some(rec) = state.tenants.get_tenant(tenant_id)
+            && !rec.enabled
+        {
+            return Err(HttpResponse::error(
+                wants_json,
+                403,
+                "Forbidden",
+                "tenant_disabled",
+                &format!("tenant {tenant_id} is disabled"),
+            ));
+        }
+        return Ok(AuthIdentity::Tenant(tenant_id));
+    }
+
+    Err(unauthorized())
+}
+
+#[cfg(test)]
+fn is_authorized(req: &HttpRequest, expected_key: &str) -> bool {
+    let Some(token) = extract_bearer_token(req) else {
         return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
+    };
+    constant_time_eq(token.as_bytes(), expected_key.as_bytes())
 }
 
 struct ParsedCreate {
     request_id: Option<RequestId>,
     tenant_id: u64,
+    explicit_tenant_id: bool,
     mode: CreateMode,
     job_id: Option<JobId>,
     spec_digest: Digest,
@@ -236,6 +329,7 @@ impl Default for ParsedCreate {
         Self {
             request_id: None,
             tenant_id: DEFAULT_TENANT_ID,
+            explicit_tenant_id: false,
             mode: CreateMode::Create,
             job_id: None,
             spec_digest: [0u8; 32],
@@ -338,6 +432,7 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), String> {
         out.tenant_id = v
             .as_u64()
             .ok_or_else(|| "`tenant_id` must be an unsigned integer".to_owned())?;
+        out.explicit_tenant_id = true;
     }
     if let Some(v) = get_non_null(obj, "mode") {
         let s = v
@@ -442,6 +537,7 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), String> {
         out.tenant_id = s
             .parse::<u64>()
             .map_err(|_| format!("invalid tenant_id `{s}`"))?;
+        out.explicit_tenant_id = true;
     }
     if let Some(s) = kv.get("mode") {
         out.mode = parse_create_mode(s)?;
@@ -521,17 +617,22 @@ fn parse_optional_kv_u32(
     }
 }
 
-fn get_non_null<'a>(obj: &'a JsonObject, key: &str) -> Option<&'a JsonValue> {
+pub(crate) fn get_non_null<'a>(obj: &'a JsonObject, key: &str) -> Option<&'a JsonValue> {
     obj.get(key).filter(|v| !v.is_null())
 }
 
-fn parse_json_u32(val: &JsonValue, field: &str) -> Result<u32, String> {
+pub(crate) fn parse_json_u32(val: &JsonValue, field: &str) -> Result<u32, String> {
     val.as_u64()
         .and_then(|v| u32::try_from(v).ok())
         .ok_or_else(|| format!("`{field}` must be an unsigned 32-bit integer"))
 }
 
-fn handle_create_sandbox(req: &HttpRequest, state: &ApiState, wants_json: bool) -> HttpResponse {
+fn handle_create_sandbox(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+) -> HttpResponse {
     let parsed = match parse_create_request(req) {
         Ok(p) => p,
         Err(msg) => {
@@ -539,19 +640,58 @@ fn handle_create_sandbox(req: &HttpRequest, state: &ApiState, wants_json: bool) 
         }
     };
 
+    let effective_tenant_id = match auth {
+        AuthIdentity::Tenant(auth_tid) => {
+            if parsed.explicit_tenant_id && parsed.tenant_id != auth_tid {
+                return HttpResponse::error(
+                    wants_json,
+                    403,
+                    "Forbidden",
+                    "tenant_mismatch",
+                    "request tenant_id does not match authenticated API key tenant",
+                );
+            }
+            auth_tid
+        }
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => parsed.tenant_id,
+    };
+
+    // Enforce fail-closed tenant isolation on resume before hitting the shard log (B5).
+    if parsed.mode == CreateMode::Resume
+        && let (AuthIdentity::Tenant(auth_tid), Some(resume_id)) = (auth, parsed.job_id)
+    {
+        let existing = match state.backend.query_job(resume_id) {
+            Ok(st) => st,
+            Err(err) => return backend_unavailable_response(&err, wants_json),
+        };
+        if !existing.found
+            || existing
+                .create_request
+                .is_none_or(|r| r.tenant_id != auth_tid)
+        {
+            return HttpResponse::error(
+                wants_json,
+                404,
+                "Not Found",
+                "not_found",
+                &format!("sandbox {} not found", format_job_id(resume_id)),
+            );
+        }
+    }
+
     let now_ms = now_unix_ms();
-    let request_id = parsed.request_id.unwrap_or_else(generate_request_id);
+    let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
     let deadline_unix_ms = parsed
         .deadline_unix_ms
         .unwrap_or_else(|| now_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS));
 
-    let job_req = JobCreateRequest {
+    let mut job_req = JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
         shape_class: parsed.shape_class,
-        tenant_id: parsed.tenant_id,
-        request_id,
+        tenant_id: effective_tenant_id,
+        request_id: raw_request_id,
         manifest_digest: parsed.manifest_digest,
         spec_digest: parsed.spec_digest,
         cpu_millis: parsed.cpu_millis,
@@ -563,11 +703,73 @@ fn handle_create_sandbox(req: &HttpRequest, state: &ApiState, wants_json: bool) 
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),
     };
 
-    let outcome = match state.backend.append_create(job_req, now_ms) {
-        Ok(Ok(out)) => out,
-        Ok(Err(log_msg)) => return map_log_create_error(&log_msg, wants_json),
-        Err(err) => return backend_unavailable_response(&err, wants_json),
+    let quota_mode = state.tenants.quota_mode_for(effective_tenant_id);
+    // Route deterministically on the caller's request_id before domain-separating the
+    // log RequestId per tenant (B5) so external routing helpers match identically while
+    // preventing cross-tenant RequestId collisions in ShardLog.dedup.
+    let target_shard = state.backend.resolve_request_shard(&job_req, quota_mode);
+    let log_request_id = match auth {
+        AuthIdentity::Tenant(auth_tid) => scope_request_id_for_tenant(auth_tid, raw_request_id),
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => raw_request_id,
     };
+    job_req.request_id = log_request_id;
+    let shard_count = state.backend.shard_count();
+
+    let reservation = match state.tenants.try_reserve_create(
+        effective_tenant_id,
+        target_shard,
+        log_request_id,
+        parsed.tier,
+        parsed.memory_mib,
+        deadline_unix_ms,
+        shard_count,
+        now_ms,
+        || state.backend.list_jobs_for_shard(target_shard).ok(),
+        |jid| state.backend.query_job(jid).ok(),
+    ) {
+        Ok(res) => res,
+        Err(denial) => return quota_denial_response(&denial, wants_json),
+    };
+
+    let (outcome, verified_dedup_status) =
+        match state
+            .backend
+            .append_create_to_shard(target_shard, job_req, now_ms)
+        {
+            Ok(Ok(out)) => {
+                // Defense-in-depth (B5): on any deduplicated create for a Tenant principal,
+                // verify fail-closed that the existing job actually belongs to `auth_tid`
+                // BEFORE committing known_requests or returning any sandbox view.
+                let dedup_status = if out.deduplicated
+                    && let AuthIdentity::Tenant(auth_tid) = auth
+                {
+                    let queried = match state.backend.query_job(out.job_id) {
+                        Ok(st) => st,
+                        Err(err) => return backend_unavailable_response(&err, wants_json),
+                    };
+                    if !queried.found
+                        || queried
+                            .create_request
+                            .is_none_or(|r| r.tenant_id != auth_tid)
+                    {
+                        return HttpResponse::error(
+                            wants_json,
+                            409,
+                            "Conflict",
+                            "request_id_conflict",
+                            "request_id conflicts with an existing sandbox",
+                        );
+                    }
+                    Some(queried)
+                } else {
+                    None
+                };
+                reservation.commit(out.job_id, out.deduplicated);
+                (out, dedup_status)
+            }
+            Ok(Err(log_msg)) => return map_log_create_error(&log_msg, wants_json),
+            Err(err) => return backend_unavailable_response(&err, wants_json),
+        };
 
     let (status_code, reason) = if outcome.deduplicated {
         (200, "OK")
@@ -576,7 +778,9 @@ fn handle_create_sandbox(req: &HttpRequest, state: &ApiState, wants_json: bool) 
     };
 
     let wait_ready = parsed.wait_ready.unwrap_or(false);
-    let wait_timeout_ms = parsed.wait_timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
+    let wait_timeout_ms = parsed
+        .wait_timeout_ms
+        .unwrap_or(state.default_wait_timeout_ms);
 
     if wait_ready {
         let ready_status =
@@ -600,19 +804,23 @@ fn handle_create_sandbox(req: &HttpRequest, state: &ApiState, wants_json: bool) 
         }
 
         let (tier, preemption) = if outcome.deduplicated {
-            state
-                .backend
-                .query_job(outcome.job_id)
-                .ok()
+            let dedup_create_req = verified_dedup_status
                 .and_then(|q| q.create_request)
-                .map_or((parsed.tier, parsed.preemption_outcome), |r| {
-                    (
-                        r.flags.tier().unwrap_or(parsed.tier),
-                        r.flags
-                            .preemption_outcome()
-                            .unwrap_or(parsed.preemption_outcome),
-                    )
-                })
+                .or_else(|| {
+                    state
+                        .backend
+                        .query_job(outcome.job_id)
+                        .ok()
+                        .and_then(|q| q.create_request)
+                });
+            dedup_create_req.map_or((parsed.tier, parsed.preemption_outcome), |r| {
+                (
+                    r.flags.tier().unwrap_or(parsed.tier),
+                    r.flags
+                        .preemption_outcome()
+                        .unwrap_or(parsed.preemption_outcome),
+                )
+            })
         } else {
             (parsed.tier, parsed.preemption_outcome)
         };
@@ -622,16 +830,130 @@ fn handle_create_sandbox(req: &HttpRequest, state: &ApiState, wants_json: bool) 
     }
 
     let view = if outcome.deduplicated {
-        match state.backend.query_job(outcome.job_id) {
-            Ok(q) if q.found => SandboxView::from_query_status(&q),
-            Ok(_) => SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome),
-            Err(err) => return backend_unavailable_response(&err, wants_json),
+        if let Some(q) = verified_dedup_status {
+            SandboxView::from_query_status(&q)
+        } else {
+            match state.backend.query_job(outcome.job_id) {
+                Ok(q) if q.found => SandboxView::from_query_status(&q),
+                Ok(_) => {
+                    SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome)
+                }
+                Err(err) => return backend_unavailable_response(&err, wants_json),
+            }
         }
     } else {
         SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome)
     };
 
     format_sandbox_response(&view, status_code, reason, wants_json, false)
+}
+
+fn quota_denial_response(denial: &QuotaDenial, wants_json: bool) -> HttpResponse {
+    match denial {
+        QuotaDenial::TenantDisabled { tenant_id } => HttpResponse::error(
+            wants_json,
+            403,
+            "Forbidden",
+            "tenant_disabled",
+            &format!("tenant {tenant_id} is disabled"),
+        ),
+        QuotaDenial::RateLimited {
+            tenant_id,
+            tier,
+            retry_after_secs,
+            retry_after_ms,
+        } => {
+            let tier_s = job_tier_str(*tier);
+            let msg = format!(
+                "create rate limit exceeded for tenant {tenant_id} tier `{tier_s}`; retry after {retry_after_secs}s"
+            );
+            let resp = if wants_json {
+                let mut obj = JsonObject::new();
+                obj.insert("error".into(), JsonValue::from("rate_limit_exceeded"));
+                obj.insert("message".into(), JsonValue::from(msg));
+                obj.insert("tier".into(), JsonValue::from(tier_s));
+                obj.insert(
+                    "retry_after_secs".into(),
+                    JsonValue::from(*retry_after_secs),
+                );
+                obj.insert("retry_after_ms".into(), JsonValue::from(*retry_after_ms));
+                HttpResponse::json(429, "Too Many Requests", &JsonValue::Object(obj))
+            } else {
+                HttpResponse::text(
+                    429,
+                    "Too Many Requests",
+                    format!(
+                        "error=rate_limit_exceeded\nmessage={msg}\ntier={tier_s}\nretry_after_secs={retry_after_secs}\n"
+                    ),
+                )
+            };
+            resp.with_header("Retry-After", retry_after_secs.to_string())
+        }
+        QuotaDenial::ConcurrentJobsExceeded {
+            tenant_id,
+            shard_id,
+            tier,
+            current,
+            limit,
+        } => {
+            let tier_s = job_tier_str(*tier);
+            let msg = format!(
+                "concurrent jobs quota exceeded for tenant {tenant_id} tier `{tier_s}` on shard {shard_id}: {current}/{limit}"
+            );
+            if wants_json {
+                let mut obj = JsonObject::new();
+                obj.insert("error".into(), JsonValue::from("quota_exceeded"));
+                obj.insert("quota".into(), JsonValue::from("concurrent_jobs"));
+                obj.insert("message".into(), JsonValue::from(msg));
+                obj.insert("tier".into(), JsonValue::from(tier_s));
+                obj.insert("shard_id".into(), JsonValue::from(u64::from(*shard_id)));
+                obj.insert("current".into(), JsonValue::from(*current));
+                obj.insert("limit".into(), JsonValue::from(*limit));
+                HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
+            } else {
+                HttpResponse::text(
+                    403,
+                    "Forbidden",
+                    format!(
+                        "error=quota_exceeded\nquota=concurrent_jobs\ntier={tier_s}\ncurrent={current}\nlimit={limit}\nmessage={msg}\n"
+                    ),
+                )
+            }
+        }
+        QuotaDenial::MemoryQuotaExceeded {
+            tenant_id,
+            shard_id,
+            tier,
+            current_mib,
+            requested_mib,
+            limit_mib,
+        } => {
+            let tier_s = job_tier_str(*tier);
+            let msg = format!(
+                "memory quota exceeded for tenant {tenant_id} tier `{tier_s}` on shard {shard_id}: {current_mib} + {requested_mib} > {limit_mib} MiB"
+            );
+            if wants_json {
+                let mut obj = JsonObject::new();
+                obj.insert("error".into(), JsonValue::from("quota_exceeded"));
+                obj.insert("quota".into(), JsonValue::from("memory_mib"));
+                obj.insert("message".into(), JsonValue::from(msg));
+                obj.insert("tier".into(), JsonValue::from(tier_s));
+                obj.insert("shard_id".into(), JsonValue::from(u64::from(*shard_id)));
+                obj.insert("current_mib".into(), JsonValue::from(*current_mib));
+                obj.insert("requested_mib".into(), JsonValue::from(*requested_mib));
+                obj.insert("limit_mib".into(), JsonValue::from(*limit_mib));
+                HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
+            } else {
+                HttpResponse::text(
+                    403,
+                    "Forbidden",
+                    format!(
+                        "error=quota_exceeded\nquota=memory_mib\ntier={tier_s}\ncurrent_mib={current_mib}\nrequested_mib={requested_mib}\nlimit_mib={limit_mib}\nmessage={msg}\n"
+                    ),
+                )
+            }
+        }
+    }
 }
 
 fn map_log_create_error(msg: &str, wants_json: bool) -> HttpResponse {
@@ -648,7 +970,7 @@ fn map_log_create_error(msg: &str, wants_json: bool) -> HttpResponse {
             "log_internal_error",
             msg,
         )
-    } else if msg.starts_with("stale leader term:") || msg.starts_with("future leader term:") {
+    } else if crate::router::is_transient_leader_error(msg) {
         HttpResponse::error(
             wants_json,
             503,
@@ -697,7 +1019,12 @@ fn spawn_failed_response(
     }
 }
 
-fn handle_get_sandbox(id_str: &str, state: &ApiState, wants_json: bool) -> HttpResponse {
+fn handle_get_sandbox(
+    id_str: &str,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+) -> HttpResponse {
     let job_id = match parse_job_id(id_str) {
         Ok(id) => id,
         Err(msg) => {
@@ -720,15 +1047,33 @@ fn handle_get_sandbox(id_str: &str, state: &ApiState, wants_json: bool) -> HttpR
         );
     }
 
+    if let AuthIdentity::Tenant(auth_tid) = auth
+        && status
+            .create_request
+            .is_none_or(|r| r.tenant_id != auth_tid)
+    {
+        return HttpResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("sandbox {} not found", format_job_id(job_id)),
+        );
+    }
+
     let view = SandboxView::from_query_status(&status);
     format_sandbox_response(&view, 200, "OK", wants_json, true)
 }
 
-fn handle_list_sandboxes(state: &ApiState, wants_json: bool) -> HttpResponse {
-    let jobs = match state.backend.list_jobs() {
+fn handle_list_sandboxes(auth: AuthIdentity, state: &ApiState, wants_json: bool) -> HttpResponse {
+    let mut jobs = match state.backend.list_jobs() {
         Ok(j) => j,
         Err(err) => return backend_unavailable_response(&err, wants_json),
     };
+
+    if let AuthIdentity::Tenant(auth_tid) = auth {
+        jobs.retain(|j| j.tenant_id == auth_tid);
+    }
 
     if wants_json {
         let items: Vec<JsonValue> = jobs.iter().map(job_summary_to_json).collect();
@@ -829,6 +1174,7 @@ fn parse_terminate_grace_ms(req: &HttpRequest) -> Result<u32, String> {
 fn handle_terminate(
     id_str: &str,
     req: &HttpRequest,
+    auth: AuthIdentity,
     state: &ApiState,
     wants_json: bool,
 ) -> HttpResponse {
@@ -852,6 +1198,20 @@ fn handle_terminate(
     };
 
     if !initial.found {
+        return HttpResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("sandbox {} not found", format_job_id(job_id)),
+        );
+    }
+
+    if let AuthIdentity::Tenant(auth_tid) = auth
+        && initial
+            .create_request
+            .is_none_or(|r| r.tenant_id != auth_tid)
+    {
         return HttpResponse::error(
             wants_json,
             404,
@@ -976,7 +1336,7 @@ fn deliver_terminate_to_worker(
     state: &ApiState,
     wants_json: bool,
 ) -> TerminateDeliveryOutcome {
-    let (_, leader_term, _) = match state.backend.ping() {
+    let (_, leader_term, _) = match state.backend.ping_shard(job_id.shard) {
         Ok(p) => p,
         Err(err) => {
             return TerminateDeliveryOutcome::Response(backend_unavailable_response(
@@ -985,7 +1345,7 @@ fn deliver_terminate_to_worker(
         }
     };
 
-    let workers = match state.backend.list_workers() {
+    let shard_workers = match state.backend.list_workers_for_shard(job_id.shard) {
         Ok(w) => w,
         Err(err) => {
             return TerminateDeliveryOutcome::Response(backend_unavailable_response(
@@ -994,10 +1354,19 @@ fn deliver_terminate_to_worker(
         }
     };
 
-    let Some(worker) = workers
+    let worker = shard_workers
         .into_iter()
         .find(|w| w.worker_id == placement.worker_id)
-    else {
+        .or_else(|| {
+            state
+                .backend
+                .list_workers()
+                .ok()?
+                .into_iter()
+                .find(|w| w.worker_id == placement.worker_id)
+        });
+
+    let Some(worker) = worker else {
         return TerminateDeliveryOutcome::Response(HttpResponse::error(
             wants_json,
             503,
@@ -1094,7 +1463,7 @@ fn terminate_ok_response(job_id: JobId, status: &str, wants_json: bool) -> HttpR
     }
 }
 
-fn backend_unavailable_response(err: &BackendError, wants_json: bool) -> HttpResponse {
+pub(crate) fn backend_unavailable_response(err: &BackendError, wants_json: bool) -> HttpResponse {
     HttpResponse::error(
         wants_json,
         503,
@@ -1104,7 +1473,7 @@ fn backend_unavailable_response(err: &BackendError, wants_json: bool) -> HttpRes
     )
 }
 
-struct SandboxView {
+pub(crate) struct SandboxView {
     job_id: JobId,
     state: JobState,
     worker_id: Option<WorkerId>,
@@ -1155,7 +1524,7 @@ impl SandboxView {
         }
     }
 
-    fn from_query_status(st: &JobQueryStatus) -> Self {
+    pub(crate) fn from_query_status(st: &JobQueryStatus) -> Self {
         let (worker_id, attempt, epoch) = extract_placement_ids(st.placement, st.exit);
         let control_endpoint =
             (!st.control_endpoint.is_empty()).then(|| st.control_endpoint.clone());
@@ -1177,7 +1546,7 @@ impl SandboxView {
         }
     }
 
-    fn to_json_value(&self) -> JsonValue {
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("job_id".into(), JsonValue::from(format_job_id(self.job_id)));
         obj.insert("state".into(), JsonValue::from(self.state.as_str()));
@@ -1280,7 +1649,7 @@ fn format_sandbox_response(
     }
 }
 
-fn job_summary_to_json(job: &JobSummary) -> JsonValue {
+pub(crate) fn job_summary_to_json(job: &JobSummary) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("job_id".into(), JsonValue::from(format_job_id(job.job_id)));
     obj.insert("state".into(), JsonValue::from(job.state.as_str()));
@@ -1311,7 +1680,7 @@ fn job_summary_to_json(job: &JobSummary) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-fn worker_summary_to_json(w: &WorkerSummary) -> JsonValue {
+pub(crate) fn worker_summary_to_json(w: &WorkerSummary) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("worker_id".into(), JsonValue::from(w.worker_id));
     obj.insert(
@@ -1348,11 +1717,11 @@ fn worker_summary_to_json(w: &WorkerSummary) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-fn format_job_id(id: JobId) -> String {
+pub(crate) fn format_job_id(id: JobId) -> String {
     format!("{}:{}", id.shard, id.sequence)
 }
 
-fn parse_job_id(input: &str) -> Result<JobId, String> {
+pub(crate) fn parse_job_id(input: &str) -> Result<JobId, String> {
     let trimmed = input.trim();
     let (shard_s, seq_s) = trimmed
         .split_once(':')
@@ -1496,7 +1865,7 @@ const fn host_arch_str(arch: HostArch) -> &'static str {
     }
 }
 
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -1574,6 +1943,15 @@ mod tests {
 
         let future_leader = map_log_create_error("future leader term: current=1, got=3", true);
         assert_eq!(future_leader.status, 503);
+
+        let not_leader = map_log_create_error("not leader: leader=127.0.0.1:9001", true);
+        assert_eq!(not_leader.status, 503);
+        assert!(
+            String::from_utf8_lossy(&not_leader.body).contains(r#""error":"leader_unavailable""#)
+        );
+
+        let election_in_progress = map_log_create_error("no leader elected yet", true);
+        assert_eq!(election_in_progress.status, 503);
 
         let missing_job = map_log_create_error("job 0:99 not found", true);
         assert_eq!(missing_job.status, 404);

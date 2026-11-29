@@ -46,6 +46,7 @@
 
 pub mod clock;
 pub mod error;
+pub mod family;
 pub mod gc;
 pub mod http;
 pub mod registry;
@@ -56,6 +57,10 @@ pub mod uploader;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::{DanglingReason, DanglingRef, RegistryError};
+pub use family::{
+    FamilyCollector, FamilyGcReport, FamilyRecord, FamilyRegistry, LeasedProfileHint,
+    ProfileHintKey, SnapshotLease,
+};
 pub use gc::{GarbageCollector, GcConfig, GcReport, MarkResult, verify_reachable_closure};
 pub use http::{HttpRequest, HttpResponse, RegistryHttpHandler, RegistryHttpServer};
 pub use registry::{ManifestRegistry, MarkLease};
