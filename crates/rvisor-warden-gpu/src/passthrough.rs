@@ -431,12 +431,13 @@ impl ArenaAllocator {
 
     fn alloc(&mut self, size: usize) -> Result<(usize, usize), PassthroughError> {
         // Align allocations to 64 bytes (cache-line / pointer-safe alignment), min 64 bytes.
-        let aligned = size.max(64).checked_next_multiple_of(64).ok_or(
-            PassthroughError::ParamTooLarge {
-                len: size,
-                max: self.capacity,
-            },
-        )?;
+        let aligned =
+            size.max(64)
+                .checked_next_multiple_of(64)
+                .ok_or(PassthroughError::ParamTooLarge {
+                    len: size,
+                    max: self.capacity,
+                })?;
         for idx in 0..self.free.len() {
             let (start, len) = self.free[idx];
             if len >= aligned {
@@ -934,10 +935,8 @@ impl AtomicGuestMemory {
         let rel = addr
             .checked_sub(self.base_addr)
             .ok_or(PassthroughError::GuestMemoryFault { addr, len })?;
-        let start = usize::try_from(rel).map_err(|_| PassthroughError::GuestMemoryFault {
-            addr,
-            len,
-        })?;
+        let start =
+            usize::try_from(rel).map_err(|_| PassthroughError::GuestMemoryFault { addr, len })?;
         let end = start
             .checked_add(len)
             .ok_or(PassthroughError::GuestMemoryFault { addr, len })?;
@@ -1002,16 +1001,8 @@ mod tests {
     #[test]
     fn capability_filter_enforces_bits() {
         let mut filter = CapabilityIoctlFilter::new();
-        filter.allow(
-            0x2A,
-            CapabilityMask::COMPUTE,
-            IoctlCopyPolicy::READ_WRITE,
-        );
-        filter.allow(
-            0x99,
-            CapabilityMask::GRAPHICS,
-            IoctlCopyPolicy::READ_WRITE,
-        );
+        filter.allow(0x2A, CapabilityMask::COMPUTE, IoctlCopyPolicy::READ_WRITE);
+        filter.allow(0x99, CapabilityMask::GRAPHICS, IoctlCopyPolicy::READ_WRITE);
 
         assert_eq!(
             filter.check(0x2A, CapabilityMask::DEFAULT_COMPUTE),

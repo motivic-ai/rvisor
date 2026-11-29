@@ -92,10 +92,7 @@ pub enum PinnedError {
     /// Unknown pin identifier.
     UnknownPin(PinId),
     /// Attempted to close a host device FD while pinned extents remain attached.
-    LeakedPinsOnClose {
-        fd: BrokerFdId,
-        pin_ids: Vec<PinId>,
-    },
+    LeakedPinsOnClose { fd: BrokerFdId, pin_ids: Vec<PinId> },
     /// Memory backing operation failed.
     BackingError(String),
 }
@@ -124,10 +121,7 @@ impl fmt::Display for PinnedError {
                 pin_id.0, parent_extent, child_extent
             ),
             Self::DeviceNotQuiesced => {
-                write!(
-                    f,
-                    "cannot copy pinned extents while device is not quiesced"
-                )
+                write!(f, "cannot copy pinned extents while device is not quiesced")
             }
             Self::UnknownPin(id) => write!(f, "unknown pin id {}", id.0),
             Self::LeakedPinsOnClose { fd, pin_ids } => write!(
@@ -479,11 +473,7 @@ impl InMemoryExtentBacking {
             .ok_or_else(|| PinnedError::BackingError("unmapped guest VA".into()))?;
         let is_shared = self.is_extent_shared(current);
         let active_run = if is_shared {
-            self.break_sharing(
-                space,
-                GuestRange::new(guest_start, current.len),
-                current,
-            )?
+            self.break_sharing(space, GuestRange::new(guest_start, current.len), current)?
         } else {
             current
         };
@@ -551,7 +541,9 @@ impl ExtentMemoryOps for InMemoryExtentBacking {
             .checked_add(out.len())
             .ok_or_else(|| PinnedError::BackingError("length overflow".into()))?;
         if end > entry.bytes.len() {
-            return Err(PinnedError::BackingError("extent read out of bounds".into()));
+            return Err(PinnedError::BackingError(
+                "extent read out of bounds".into(),
+            ));
         }
         out.copy_from_slice(&entry.bytes[start..end]);
         Ok(())
@@ -589,7 +581,10 @@ mod tests {
         // Closing without unpinning MUST fail.
         assert!(matches!(
             tracker.assert_unpinned_before_close(fd),
-            Err(PinnedError::LeakedPinsOnClose { fd: BrokerFdId(7), .. })
+            Err(PinnedError::LeakedPinsOnClose {
+                fd: BrokerFdId(7),
+                ..
+            })
         ));
 
         tracker.unpin(pin.id).unwrap();

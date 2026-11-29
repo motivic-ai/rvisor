@@ -226,7 +226,11 @@ impl fmt::Display for ScrubManagerError {
         match self {
             Self::UnknownSlot(slot) => write!(f, "unknown GPU slot {:?}", slot),
             Self::NotAssignable { slot, state } => {
-                write!(f, "GPU slot {:?} is not assignable in state {:?}", slot, state)
+                write!(
+                    f,
+                    "GPU slot {:?} is not assignable in state {:?}",
+                    slot, state
+                )
             }
             Self::InvalidTransition {
                 slot,

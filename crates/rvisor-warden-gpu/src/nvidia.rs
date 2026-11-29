@@ -1387,15 +1387,15 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                 }
                 // Translate every guest virtual GPU ID to its assigned host GPU ID;
                 // reject any unassigned GPU ID before touching the broker.
-                for chunk in param_buf.chunks_exact_mut(4) {
-                    let v_id = u32::from_le_bytes(chunk.try_into().unwrap());
+                for chunk in param_buf.as_chunks_mut::<4>().0 {
+                    let v_id = u32::from_le_bytes(*chunk);
                     if v_id == NV0000_CTRL_GPU_INVALID_ID || v_id == 0 {
                         continue;
                     }
                     let assigned = self.proxy.find_by_virtual_gpu_id(v_id).ok_or_else(|| {
                         PassthroughError::DeviceNotAssigned(format!("virtual GPU ID 0x{v_id:x}"))
                     })?;
-                    chunk.copy_from_slice(&assigned.host_gpu_id.to_le_bytes());
+                    *chunk = assigned.host_gpu_id.to_le_bytes();
                 }
                 Ok(())
             }
@@ -1444,21 +1444,36 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                     });
                 }
 
-                let payload =
-                    &mut param_buf[NvRmControlHeader::WIRE_LEN..NvRmControlHeader::WIRE_LEN + payload_len];
+                let payload = &mut param_buf
+                    [NvRmControlHeader::WIRE_LEN..NvRmControlHeader::WIRE_LEN + payload_len];
                 self.last_rm_control_cmd = Some(hdr.cmd);
 
                 match hdr.cmd {
+                    NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS | NV0000_CTRL_CMD_GPU_GET_PROBED_IDS => {
+                        if payload.len() < NV_MAX_DEVICES * 4 {
+                            return Err(PassthroughError::ValidationFailed(
+                                "GPU_GET_ATTACHED_IDS payload too short".into(),
+                            ));
+                        }
+                    }
+                    NV2080_CTRL_CMD_GPU_GET_PARTITIONS => {
+                        if payload.len() < NvMigPartitionEntry::TOTAL_WIRE_LEN {
+                            return Err(PassthroughError::ValidationFailed(
+                                "GPU_GET_PARTITIONS payload too short".into(),
+                            ));
+                        }
+                    }
                     NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 => {
                         let mut info = Nv0000GpuIdInfoV2::decode(payload)?;
-                        let assigned = self.proxy.find_by_virtual_gpu_id(info.gpu_id).ok_or_else(
-                            || {
-                                PassthroughError::DeviceNotAssigned(format!(
-                                    "GPU ID 0x{:x}",
-                                    info.gpu_id
-                                ))
-                            },
-                        )?;
+                        let assigned =
+                            self.proxy
+                                .find_by_virtual_gpu_id(info.gpu_id)
+                                .ok_or_else(|| {
+                                    PassthroughError::DeviceNotAssigned(format!(
+                                        "GPU ID 0x{:x}",
+                                        info.gpu_id
+                                    ))
+                                })?;
                         self.last_requested_virtual_gpu_id = Some(assigned.virtual_gpu_id);
                         info.gpu_id = assigned.host_gpu_id;
                         info.encode(payload);
@@ -1545,7 +1560,8 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                 let mut host_entries = Vec::new();
                 for i in 0..NV_MAX_DEVICES {
                     let off = i * NvCardInfoEntry::WIRE_LEN;
-                    let entry = NvCardInfoEntry::decode(&param_buf[off..off + NvCardInfoEntry::WIRE_LEN])?;
+                    let entry =
+                        NvCardInfoEntry::decode(&param_buf[off..off + NvCardInfoEntry::WIRE_LEN])?;
                     if entry.valid != 0 {
                         host_entries.push(entry);
                     }
@@ -1554,9 +1570,9 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                 // Clear entire output buffer so unassigned GPUs leave zero residual bytes.
                 param_buf.fill(0);
                 for assigned in &self.proxy.assigned_gpus {
-                    let matched = host_entries
-                        .iter()
-                        .find(|e| e.gpu_id == assigned.host_gpu_id || e.minor_number == assigned.host_minor);
+                    let matched = host_entries.iter().find(|e| {
+                        e.gpu_id == assigned.host_gpu_id || e.minor_number == assigned.host_minor
+                    });
                     let filtered = NvCardInfoEntry {
                         valid: 1,
                         pci_domain: matched.map_or(assigned.pci_domain, |m| m.pci_domain),
@@ -1631,7 +1647,8 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                         // and emit their virtual GPU IDs strictly in `0..N` order.
                         let mut host_present = BTreeSet::new();
                         for i in 0..NV_MAX_DEVICES {
-                            let id = u32::from_le_bytes(payload[i * 4..i * 4 + 4].try_into().unwrap());
+                            let id =
+                                u32::from_le_bytes(payload[i * 4..i * 4 + 4].try_into().unwrap());
                             if id != NV0000_CTRL_GPU_INVALID_ID {
                                 host_present.insert(id);
                             }
@@ -1708,7 +1725,8 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                             }
                         }
                         payload.fill(0);
-                        payload[0..4].copy_from_slice(&(allowed_entries.len() as u32).to_le_bytes());
+                        payload[0..4]
+                            .copy_from_slice(&(allowed_entries.len() as u32).to_le_bytes());
                         for (idx, entry) in allowed_entries
                             .iter()
                             .take(NvMigPartitionEntry::MAX_ENTRIES)
@@ -2012,19 +2030,24 @@ impl BrokerTransport for MockNvidiaBroker {
                     [NvRmControlHeader::WIRE_LEN..NvRmControlHeader::WIRE_LEN + payload_len];
                 match hdr.cmd {
                     NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS | NV0000_CTRL_CMD_GPU_GET_PROBED_IDS => {
+                        if payload.len() < NV_MAX_DEVICES * 4 {
+                            return Err(PassthroughError::ValidationFailed(
+                                "mock driver: GPU_GET_ATTACHED_IDS payload too short".into(),
+                            ));
+                        }
                         for i in 0..NV_MAX_DEVICES {
                             payload[i * 4..i * 4 + 4]
                                 .copy_from_slice(&NV0000_CTRL_GPU_INVALID_ID.to_le_bytes());
                         }
                         for (i, g) in self.host_gpus.iter().take(NV_MAX_DEVICES).enumerate() {
-                            payload[i * 4..i * 4 + 4]
-                                .copy_from_slice(&g.host_gpu_id.to_le_bytes());
+                            payload[i * 4..i * 4 + 4].copy_from_slice(&g.host_gpu_id.to_le_bytes());
                         }
                         hdr.status = 0;
                     }
                     NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 => {
                         let mut info = Nv0000GpuIdInfoV2::decode(payload)?;
-                        if let Some(g) = self.host_gpus.iter().find(|g| g.host_gpu_id == info.gpu_id)
+                        if let Some(g) =
+                            self.host_gpus.iter().find(|g| g.host_gpu_id == info.gpu_id)
                         {
                             info.device_instance = g.host_minor;
                             info.sub_device_instance = 0;
@@ -2052,10 +2075,18 @@ impl BrokerTransport for MockNvidiaBroker {
                         }
                     }
                     NV2080_CTRL_CMD_GPU_GET_PARTITIONS => {
+                        if payload.len() < NvMigPartitionEntry::TOTAL_WIRE_LEN {
+                            return Err(PassthroughError::ValidationFailed(
+                                "mock driver: GPU_GET_PARTITIONS payload too short".into(),
+                            ));
+                        }
                         // Host driver returns ALL host MIG slices across all tenants;
                         // the proxy must filter strictly to this sandbox's slice!
                         payload.fill(0);
-                        let count = self.host_mig_slices.len().min(NvMigPartitionEntry::MAX_ENTRIES);
+                        let count = self
+                            .host_mig_slices
+                            .len()
+                            .min(NvMigPartitionEntry::MAX_ENTRIES);
                         payload[0..4].copy_from_slice(&(count as u32).to_le_bytes());
                         for (idx, (_, slice)) in self.host_mig_slices.iter().take(count).enumerate()
                         {

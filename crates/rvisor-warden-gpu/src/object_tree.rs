@@ -335,11 +335,9 @@ impl fmt::Display for ObjectTreeError {
             Self::UnknownObject { client, object } => {
                 write!(f, "unknown RM object (0x{:x}, 0x{:x})", client.0, object.0)
             }
-            Self::UnknownParent { client, parent } => write!(
-                f,
-                "unknown RM parent (0x{:x}, 0x{:x})",
-                client.0, parent.0
-            ),
+            Self::UnknownParent { client, parent } => {
+                write!(f, "unknown RM parent (0x{:x}, 0x{:x})", client.0, parent.0)
+            }
             Self::SelfDependency { client, object } => write!(
                 f,
                 "RM object (0x{:x}, 0x{:x}) cannot depend on itself",
@@ -763,7 +761,9 @@ impl RmObjectTree {
         let mut blockers = Vec::new();
         for &slot_handle in self.by_rm_id.values() {
             if let Some(node) = self.get_by_slot(slot_handle)
-                && let Some(reason) = node.kind.non_checkpointable_reason(node.client, node.object)
+                && let Some(reason) = node
+                    .kind
+                    .non_checkpointable_reason(node.client, node.object)
             {
                 blockers.push(reason);
             }

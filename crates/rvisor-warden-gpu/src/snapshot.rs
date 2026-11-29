@@ -385,7 +385,11 @@ impl fmt::Display for SnapshotError {
             Self::NoAssignedGpus => write!(f, "sandbox has no assigned GPUs"),
             Self::LockFailed(e) => write!(f, "CUDA lock phase failed: {e}"),
             Self::NotCheckpointable(reasons) => {
-                write!(f, "GPU state not checkpointable ({} blocker(s))", reasons.len())
+                write!(
+                    f,
+                    "GPU state not checkpointable ({} blocker(s))",
+                    reasons.len()
+                )
             }
             Self::RestoreThreadFaulted {
                 tgid,
@@ -616,8 +620,7 @@ impl GpuSnapshotOrchestrator {
         driver: &mut dyn CudaCheckpointDriver,
         mut custom_sink: Option<&mut (dyn CustomStorageSink + 's)>,
     ) -> Result<GpuSnapshotImage, SnapshotError> {
-        if self.config.storage_mode == CheckpointStorageMode::CustomStorage
-            && custom_sink.is_none()
+        if self.config.storage_mode == CheckpointStorageMode::CustomStorage && custom_sink.is_none()
         {
             return Err(SnapshotError::MissingCustomStorageSink);
         }
@@ -866,7 +869,15 @@ impl GpuSnapshotOrchestrator {
         custom_sink: Option<&(dyn CustomStorageSink + 's)>,
     ) -> Result<RestoreReport, SnapshotError> {
         let remapping = DeviceRemapping::identity(&image.hardware.gpu_uuids);
-        self.finish_restore(image, proxy, process_ctrl, driver, custom_sink, remapping, false)
+        self.finish_restore(
+            image,
+            proxy,
+            process_ctrl,
+            driver,
+            custom_sink,
+            remapping,
+            false,
+        )
     }
 
     /// Step 7b: Clone or restore a [`GpuSnapshotImage`] onto target GPU(s).
@@ -938,8 +949,9 @@ impl GpuSnapshotOrchestrator {
             driver,
             custom_sink.as_deref_mut(),
         )?;
-        let sink_ro: Option<&(dyn CustomStorageSink + 's)> =
-            custom_sink.as_deref().map(|s| s as &(dyn CustomStorageSink + 's));
+        let sink_ro: Option<&(dyn CustomStorageSink + 's)> = custom_sink
+            .as_deref()
+            .map(|s| s as &(dyn CustomStorageSink + 's));
         let report = self.resume_source(&image, proxy, process_ctrl, driver, sink_ro)?;
         Ok((image, report))
     }
@@ -955,8 +967,7 @@ impl GpuSnapshotOrchestrator {
         remapping: DeviceRemapping,
         is_clone_or_restore: bool,
     ) -> Result<RestoreReport, SnapshotError> {
-        if image.state.storage_mode == CheckpointStorageMode::CustomStorage
-            && custom_sink.is_none()
+        if image.state.storage_mode == CheckpointStorageMode::CustomStorage && custom_sink.is_none()
         {
             return Err(SnapshotError::MissingCustomStorageSink);
         }
@@ -1171,7 +1182,9 @@ impl GpuSnapshotImage {
         let mut r = ByteReader { buf: bytes, pos: 0 };
         let magic = r.read_fixed::<4>()?;
         if magic != GPU_SNAPSHOT_MAGIC {
-            return Err(SnapshotError::CodecError("invalid GPU snapshot magic".into()));
+            return Err(SnapshotError::CodecError(
+                "invalid GPU snapshot magic".into(),
+            ));
         }
         let version = r.read_u16()?;
         if version != GPU_SNAPSHOT_VERSION {
@@ -1444,7 +1457,9 @@ impl<'a> ByteReader<'a> {
             .checked_add(len)
             .ok_or_else(|| SnapshotError::CodecError("length overflow".into()))?;
         if end > self.buf.len() {
-            return Err(SnapshotError::CodecError("unexpected EOF in snapshot".into()));
+            return Err(SnapshotError::CodecError(
+                "unexpected EOF in snapshot".into(),
+            ));
         }
         let s = &self.buf[self.pos..end];
         self.pos = end;
@@ -1848,12 +1863,13 @@ impl CudaCheckpointDriver for MockCudaCheckpointDriver {
         if self.fail_lock_timeout_tgid == Some(tgid) {
             return Err(CudaDriverError::LockTimeout { tgid });
         }
-        let proc_entry = self.processes.get_mut(&tgid).ok_or_else(|| {
-            CudaDriverError::LockFailed {
-                tgid,
-                reason: "unknown CUDA process".into(),
-            }
-        })?;
+        let proc_entry =
+            self.processes
+                .get_mut(&tgid)
+                .ok_or_else(|| CudaDriverError::LockFailed {
+                    tgid,
+                    reason: "unknown CUDA process".into(),
+                })?;
         if proc_entry.state != MockCudaProcessState::Running {
             return Err(CudaDriverError::InvalidState {
                 tgid,
@@ -1866,21 +1882,19 @@ impl CudaCheckpointDriver for MockCudaCheckpointDriver {
 
     fn unlock_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
         self.unlock_call_count += 1;
-        let proc_entry = self.processes.get_mut(&tgid).ok_or_else(|| {
-            CudaDriverError::OperationFailed {
-                tgid,
-                reason: "unknown CUDA process".into(),
-            }
-        })?;
+        let proc_entry =
+            self.processes
+                .get_mut(&tgid)
+                .ok_or_else(|| CudaDriverError::OperationFailed {
+                    tgid,
+                    reason: "unknown CUDA process".into(),
+                })?;
         proc_entry.state = MockCudaProcessState::Running;
         Ok(())
     }
 
     fn get_restore_thread_id(&self, tgid: u32) -> Result<Option<u32>, CudaDriverError> {
-        Ok(self
-            .processes
-            .get(&tgid)
-            .and_then(|p| p.restore_thread_tid))
+        Ok(self.processes.get(&tgid).and_then(|p| p.restore_thread_tid))
     }
 
     fn checkpoint_process<'s>(
@@ -1900,12 +1914,13 @@ impl CudaCheckpointDriver for MockCudaCheckpointDriver {
             process_ctrl.report_device_mapping_fault(fault);
         }
 
-        let proc_entry = self.processes.get_mut(&tgid).ok_or_else(|| {
-            CudaDriverError::OperationFailed {
-                tgid,
-                reason: "unknown CUDA process".into(),
-            }
-        })?;
+        let proc_entry =
+            self.processes
+                .get_mut(&tgid)
+                .ok_or_else(|| CudaDriverError::OperationFailed {
+                    tgid,
+                    reason: "unknown CUDA process".into(),
+                })?;
         if proc_entry.state != MockCudaProcessState::Locked {
             return Err(CudaDriverError::InvalidState {
                 tgid,
@@ -1994,12 +2009,13 @@ impl CudaCheckpointDriver for MockCudaCheckpointDriver {
         let mut old_uuid_bytes = [0u8; 16];
         old_uuid_bytes.copy_from_slice(&artifact.opaque_driver_bytes[0..16]);
         let old_uuid = GpuUuid(old_uuid_bytes);
-        let new_uuid = remapping.map_uuid(old_uuid).ok_or_else(|| {
-            CudaDriverError::OperationFailed {
-                tgid,
-                reason: format!("missing UUID remapping for {old_uuid}"),
-            }
-        })?;
+        let new_uuid =
+            remapping
+                .map_uuid(old_uuid)
+                .ok_or_else(|| CudaDriverError::OperationFailed {
+                    tgid,
+                    reason: format!("missing UUID remapping for {old_uuid}"),
+                })?;
 
         let vram_bytes = if !artifact.custom_extents.is_empty() {
             let sink = custom_sink.ok_or_else(|| {
@@ -2017,10 +2033,7 @@ impl CudaCheckpointDriver for MockCudaCheckpointDriver {
             artifact.opaque_driver_bytes[16..].to_vec()
         };
 
-        let existing_restore_tid = self
-            .processes
-            .get(&tgid)
-            .and_then(|p| p.restore_thread_tid);
+        let existing_restore_tid = self.processes.get(&tgid).and_then(|p| p.restore_thread_tid);
         self.processes.insert(
             tgid,
             MockCudaProcess {
@@ -2098,14 +2111,11 @@ impl CustomStorageSink for InMemoryCustomStorageSink {
     }
 
     fn read_gpu_extent(&self, extent_ref: &GpuExtentRef) -> Result<Vec<u8>, SnapshotError> {
-        self.blobs
-            .get(&extent_ref.blob_id)
-            .cloned()
-            .ok_or_else(|| {
-                SnapshotError::Driver(CudaDriverError::StorageError(
-                    "GPU checkpoint blob missing from custom storage sink".into(),
-                ))
-            })
+        self.blobs.get(&extent_ref.blob_id).cloned().ok_or_else(|| {
+            SnapshotError::Driver(CudaDriverError::StorageError(
+                "GPU checkpoint blob missing from custom storage sink".into(),
+            ))
+        })
     }
 
     fn helper_context_overhead_bytes(&self) -> u64 {
@@ -2142,10 +2152,10 @@ fn sha256_pure(data: &[u8]) -> [u8; 32] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(word.try_into().unwrap());
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
