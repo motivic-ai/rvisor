@@ -4,7 +4,7 @@ This document records reproducible optimised (`--release`) baseline measurements
 
 ## Environment & Metadata
 
-- **Freestanding runtime + `runsc` `unshare -Urm` checkpoint/restore commit (current):** `122a2da675871621cfcd4553f91f8c975c3aa6fe` (`storage-bench-snapshot-row`, Issue #140)
+- **Freestanding runtime + `runsc` `unshare -Urm` checkpoint/restore commit (current):** `35910e6f881c380e8f0193264d979949a39c3be3` (`storage-bench-snapshot-row`, Issue #140)
 - **Prior freestanding runtime scoreboard commit:** `8819dc8120e3e7a4db93940c3b43284490d7ce90` (`devex-bench-freestanding-probe`, Issue #200)
 - **Prior glibc runtime + `join --live` + `drain --sim` commit:** `1b90afcce5d86dd623c273596eac4ff26148e569` (`devex-bench-scoreboards`)
 - **Toolchain & profile:** `rustc 1.100.0` (pinned in `rust-toolchain.toml`), `cargo xtask bench` (`--release` profile); freestanding zero-libc static ELF64 probe (`~9.8 KiB`) compiled on the fly with `gcc 13.3.0` (`-O2 -ffreestanding -static -nostdlib -no-pie -fno-stack-protector -fno-builtin`); prior `1b90afc` runtime runs used glibc 2.39 `-O2 -static`
@@ -14,7 +14,7 @@ This document records reproducible optimised (`--release`) baseline measurements
 
 ## Summary Tables
 
-### 1. Three-Column Runtime Scoreboard — Freestanding Probe + `runsc` OCI Checkpoint/Restore (`122a2da`, 3 Back-to-Back Runs, Issue #140)
+### 1. Three-Column Runtime Scoreboard — Freestanding Probe + `runsc` OCI Checkpoint/Restore (`35910e6`, 3 Back-to-Back Runs, Issue #140)
 
 Command:
 
@@ -25,16 +25,16 @@ for i in 1 2 3; do
 done
 ```
 
-Same freestanding zero-libc static x86-64 ELF probe binary (`noop`, `getpid` loop, anonymous `mmap` + 1024-page touch, `hold` idle footprint, and `snapshot 1024` dirtying 4 MiB = 1,024 non-zero pages before checkpoint/restore) executed under `native` and `runsc` in the same invocation on the same shared host (note: Run 2 experienced a shared-host background compile contention spike on `runsc` checkpoint/restore; full 3-run spread reported):
+Same freestanding zero-libc static x86-64 ELF probe binary (`noop`, `getpid` loop, anonymous `mmap` + 1024-page touch, `hold` idle footprint, and `snapshot 1024` dirtying 4 MiB = 1,024 guaranteed non-zero pages before checkpoint/restore) executed under `native` and `runsc` in the same invocation on the same shared host (note: Run 3 experienced a shared-host background compile contention spike on `runsc` checkpoint; full 3-run spread reported):
 
 | Metric | `native` (host Linux 6.18.58) — 3-run range | `runsc` (`release-20261123.2`, `--platform=systrap`) — 3-run range | `rvisor` |
 |---|---|---|---|
-| Start-up (p50) | `0.23 ms` (all 3 runs; per-iter `0.21–0.32 ms`) | `36.48–44.23 ms` (median `40.97 ms`) | *(not supplied in this run; pass `--warden-bin target/release/rvisor-warden` once #217 + `--snapshot-roundtrip` land)* |
-| Syscall (`getpid`, 200k iters) | `83.80–86.86 ns/call` (median `86.66 ns/call`) | `2,362.56–2,422.30 ns/call` (median `2,385.93 ns/call`) | *(not supplied)* |
-| Page fault (4 KiB anon, 1024 pages) | `1.19–1.49 us/4KiB` (median `1.24 us/4KiB`) | `2.31–2.48 us/4KiB` (median `2.38 us/4KiB`, `mmap+fault=2.46–2.63`) | *(not supplied)* |
-| Memory per sandbox (host PSS, full proc tree) | `20.00–24.00 KiB` (median `24.00 KiB`) | `46,415–49,354 KiB` (median `48,246 KiB`, `8 procs`) | *(not supplied)* |
-| Snapshot (`1024` dirty pages = 4 MiB) | *(no meaning for native host process)* | **`14.61–384.17 ms` (median `14.77 ms`**, `ckpt=4,142 KiB`, unprivileged `unshare -Urm`) | *(not supplied; wired to `--snapshot-roundtrip` CLI)* |
-| Restore (`--background=true`) | *(no meaning for native host process)* | **`37.43–116.30 ms` (median `39.73 ms`**, `background=true`, unprivileged `unshare -Urm`) | *(not supplied; wired to `--snapshot-roundtrip` CLI)* |
+| Start-up (p50) | `0.21–0.32 ms` (median `0.24 ms`) | `34.32–54.19 ms` (median `37.66 ms`) | *(not supplied in this run; pass `--warden-bin target/release/rvisor-warden` once #217 + `--snapshot-roundtrip` land)* |
+| Syscall (`getpid`, 200k iters) | `82.91–102.26 ns/call` (median `83.79 ns/call`) | `2,321.62–2,632.18 ns/call` (median `2,380.66 ns/call`) | *(not supplied)* |
+| Page fault (4 KiB anon, 1024 pages) | `1.20–1.59 us/4KiB` (median `1.21 us/4KiB`) | `2.22–2.33 us/4KiB` (median `2.25 us/4KiB`, `mmap+fault=2.37–2.47`) | *(not supplied)* |
+| Memory per sandbox (host PSS, full proc tree) | `20.00–24.00 KiB` (median `24.00 KiB`) | `30,876–48,129 KiB` (median `44,770 KiB`, `8 procs`) | *(not supplied)* |
+| Snapshot (`1024` dirty pages = 4 MiB) | *(no meaning for native host process)* | **`14.13–592.64 ms` (median `15.99 ms`**, `ckpt=4,158 KiB`, unprivileged `unshare -Urm`) | *(not supplied; wired to `--snapshot-roundtrip` CLI)* |
+| Restore (`--background=true`) | *(no meaning for native host process)* | **`36.54–49.99 ms` (median `45.61 ms`**, `background=true`, unprivileged `unshare -Urm`) | *(not supplied; wired to `--snapshot-roundtrip` CLI)* |
 
 ### 1a. Prior Freestanding 6-Syscall Static ELF Baseline (`8819dc8`, 3 Back-to-Back Runs, Issue #200)
 
@@ -141,7 +141,7 @@ Drives `NullWorkerState` directly in-process across 100 spot jobs (34 `Move`, 33
 2. **Sub-millisecond child wait & accept polling:** A naive `1–2 ms` polling sleep quantized native `0.37–0.38 ms` startup latency and `0.93–1.03 ms` loopback join latency into multi-millisecond buckets. Using threaded stdout/stderr draining plus fast initial backoff (`yield_now()` -> `50 µs` -> `250 µs` -> `1 ms`) in both `run_cmd_capture` and `join --live`'s non-blocking mock listener eliminated both quantization error and shutdown/accept deadlocks.
 3. **Always `--release` via `cargo xtask bench`:** Enforced in `crates/xtask` (PR #31) so every scoreboard measurement runs optimised code by default.
 4. **Freestanding zero-libc multi-arch probe (Issue #200):** Switching `rvisor-bench runtime` from a `~750 KiB` glibc static probe to a `~9.8 KiB` freestanding zero-libc static ELF (`x86_64` + `aarch64`) using only Gate-G1 syscalls removed glibc CRT startup noise (dropping native start-up from `0.38 ms` -> `0.20 ms`, native PSS from `724 KiB` -> `20 KiB`, and `runsc` start-up from `34.44 ms` -> `31.86 ms`), enabled direct execution on Gate-G1 `rvisor-warden --run` (verified live on `Linux (arm64)` CI), and separated touch-only `page_fault_us` from `mmap+fault` in line with PR #195.
-5. **Unprivileged `runsc` OCI checkpoint/restore via `unshare -Urm` (Issue #140):** `runsc release-20261123.2` explicitly rejects `--rootless` on `create`/`restore` (`Rootless mode not supported with "create"`), and `unshare -Ur` alone fails mount setup. Running standard OCI `runsc --platform=systrap --ignore-cgroups --network=none create/start/checkpoint/restore` inside a single unprivileged `unshare -Urm` user+mount namespace with file-redirected stdio (so daemonized sentry/gofer processes do not hold open parent pipe descriptors) and an `EXIT` trap (`runsc delete -force`) measures real `runsc` checkpoint (`14.77 ms` median for 1,024 dirty pages = `4,142 KiB` checkpoint) and lazy background restore (`39.73 ms` median) with zero root privileges or host configuration changes.
+5. **Unprivileged `runsc` OCI checkpoint/restore via `unshare -Urm` (Issue #140):** `runsc release-20261123.2` explicitly rejects `--rootless` on `create`/`restore` (`Rootless mode not supported with "create"`), and `unshare -Ur` alone fails mount setup. Running standard OCI `runsc --platform=systrap --ignore-cgroups --network=none create/start/checkpoint/restore` inside a single unprivileged `unshare -Urm` user+mount namespace with file-redirected stdio (so daemonized sentry/gofer processes do not hold open parent pipe descriptors) and an `EXIT` trap (`runsc delete -force`) measures real `runsc` checkpoint (`15.99 ms` median for 1,024 guaranteed non-zero dirty pages = `4,158 KiB` checkpoint) and lazy background restore (`45.61 ms` median) with zero root privileges or host configuration changes.
 
 ## Not Measured Here
 
@@ -150,7 +150,7 @@ Drives `NullWorkerState` directly in-process across 100 spot jobs (34 `Move`, 33
 - **Live control-plane join (`membership_commit`, `scheduler_push`) and live M5 spot drain:** Measured here against an in-process mock / `NullWorkerState`; live N1+N2+N3+N4 join and M5 C6 drain will be recorded once those daemons are wired end-to-end.
 - **Native arm64 timings on this host:** This machine is x86-64; native arm64 runtime + live `rvisor-warden` numbers run directly on GitHub Actions `ubuntu-24.04-arm` CI.
 
-## Verbatim Raw Output — Freestanding Runtime + `runsc` OCI Checkpoint/Restore (Commit `122a2da675871621cfcd4553f91f8c975c3aa6fe`)
+## Verbatim Raw Output — Freestanding Runtime + `runsc` OCI Checkpoint/Restore (Commit `35910e6f881c380e8f0193264d979949a39c3be3`)
 
 ```text
 === RUNTIME RUN 1 ===
@@ -159,12 +159,12 @@ host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero
 
 | Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.23 ms (min=0.22, max=0.27) | 40.97 ms (min=39.05, max=45.01) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Syscall (`getpid`) | 86.86 ns/call | 2422.30 ns/call | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Page fault (4 KiB anon) | 1.24 us/4KiB (mmap+fault=1.25 us/4KiB) | 2.38 us/4KiB (mmap+fault=2.51 us/4KiB) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 46415.00 KiB (procs=8, anon=13592 KiB, rss=67644 KiB, guest_rss=1888 KiB) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Snapshot | (no meaning for native host process) | 14.61 ms (min=14.17, max=86.62, pages=1024, ckpt=4142 KiB, unshare -Urm) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Restore | (no meaning for native host process) | 37.43 ms (min=37.14, max=74.79, background=true, unshare -Urm) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Start-up (p50) | 0.21 ms (min=0.20, max=0.24) | 37.66 ms (min=35.39, max=42.14) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Syscall (`getpid`) | 82.91 ns/call | 2380.66 ns/call | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Page fault (4 KiB anon) | 1.20 us/4KiB (mmap+fault=1.21 us/4KiB) | 2.25 us/4KiB (mmap+fault=2.42 us/4KiB) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 30876.00 KiB (procs=8, anon=12976 KiB, rss=66388 KiB, guest_rss=432 KiB) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Snapshot | (no meaning for native host process) | 15.99 ms (min=15.67, max=32.51, pages=1024, ckpt=4158 KiB, unshare -Urm) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Restore | (no meaning for native host process) | 45.61 ms (min=33.57, max=57.57, background=true, unshare -Urm) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
 
 === RUNTIME RUN 2 ===
 === rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
@@ -172,12 +172,12 @@ host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero
 
 | Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.23 ms (min=0.21, max=0.32) | 44.23 ms (min=37.23, max=217.58) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Syscall (`getpid`) | 83.80 ns/call | 2362.56 ns/call | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Page fault (4 KiB anon) | 1.49 us/4KiB (mmap+fault=1.50 us/4KiB) | 2.48 us/4KiB (mmap+fault=2.63 us/4KiB) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=16 KiB, rss=24 KiB, guest_rss=20 KiB) | 48246.00 KiB (procs=8, anon=12808 KiB, rss=66096 KiB, guest_rss=628 KiB) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Snapshot | (no meaning for native host process) | 384.17 ms (min=92.75, max=686.80, pages=1024, ckpt=4142 KiB, unshare -Urm) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Restore | (no meaning for native host process) | 116.30 ms (min=64.69, max=143.99, background=true, unshare -Urm) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Start-up (p50) | 0.32 ms (min=0.23, max=0.35) | 54.19 ms (min=39.15, max=86.25) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Syscall (`getpid`) | 102.26 ns/call | 2632.18 ns/call | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Page fault (4 KiB anon) | 1.59 us/4KiB (mmap+fault=1.59 us/4KiB) | 2.22 us/4KiB (mmap+fault=2.37 us/4KiB) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=16 KiB, rss=24 KiB, guest_rss=20 KiB) | 48129.00 KiB (procs=8, anon=12928 KiB, rss=66352 KiB, guest_rss=1432 KiB) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Snapshot | (no meaning for native host process) | 14.13 ms (min=12.72, max=16.01, pages=1024, ckpt=4158 KiB, unshare -Urm) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Restore | (no meaning for native host process) | 36.54 ms (min=32.76, max=49.81, background=true, unshare -Urm) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
 
 === RUNTIME RUN 3 ===
 === rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
@@ -185,12 +185,12 @@ host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero
 
 | Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.23 ms (min=0.21, max=0.32) | 36.48 ms (min=34.35, max=53.02) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Syscall (`getpid`) | 86.66 ns/call | 2385.93 ns/call | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Page fault (4 KiB anon) | 1.19 us/4KiB (mmap+fault=1.19 us/4KiB) | 2.31 us/4KiB (mmap+fault=2.46 us/4KiB) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=16 KiB, rss=24 KiB, guest_rss=20 KiB) | 49354.00 KiB (procs=8, anon=13248 KiB, rss=67084 KiB, guest_rss=172 KiB) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Snapshot | (no meaning for native host process) | 14.77 ms (min=14.51, max=26.31, pages=1024, ckpt=4142 KiB, unshare -Urm) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
-| Restore | (no meaning for native host process) | 39.73 ms (min=35.85, max=41.60, background=true, unshare -Urm) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Start-up (p50) | 0.24 ms (min=0.21, max=0.27) | 34.32 ms (min=32.34, max=35.39) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Syscall (`getpid`) | 83.79 ns/call | 2321.62 ns/call | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Page fault (4 KiB anon) | 1.21 us/4KiB (mmap+fault=1.22 us/4KiB) | 2.33 us/4KiB (mmap+fault=2.47 us/4KiB) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=16 KiB, rss=24 KiB, guest_rss=20 KiB) | 44770.00 KiB (procs=8, anon=13420 KiB, rss=67016 KiB, guest_rss=992 KiB) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Snapshot | (no meaning for native host process) | 592.64 ms (min=13.35, max=908.26, pages=1024, ckpt=4158 KiB, unshare -Urm) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
+| Restore | (no meaning for native host process) | 49.99 ms (min=33.01, max=58.69, background=true, unshare -Urm) | (rvisor-warden not supplied (pass --warden-bin <path>)) |
 ```
 
 ## Verbatim Raw Output — Prior Freestanding Runtime Scoreboard (Commit `8819dc8120e3e7a4db93940c3b43284490d7ce90`)
