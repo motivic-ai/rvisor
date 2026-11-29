@@ -92,7 +92,7 @@ fn make_request(
         deadline_unix_ms,
         flags: CreateFlags::new(
             CreateMode::Create,
-            JobTier::General,
+            JobTier::OnDemand,
             PreemptionOutcome::Move,
             false,
         ),
