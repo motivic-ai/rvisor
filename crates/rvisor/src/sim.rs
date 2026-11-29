@@ -1217,6 +1217,19 @@ fn format_sandbox_response(
     }
 }
 
+fn refuse_unscheduled_tier(tier: JobTier, wants_json: bool) -> Option<RawResponse> {
+    match tier {
+        JobTier::OnDemand | JobTier::Spot => None,
+        JobTier::Batch => Some(RawResponse::error(
+            wants_json,
+            501,
+            "Not Implemented",
+            "unsupported_job_tier",
+            "JobTier::Batch scheduling is not yet enabled",
+        )),
+    }
+}
+
 fn handle_create_sandbox(
     req: &ParsedRequest,
     state: &mut SimState,
@@ -1228,6 +1241,9 @@ fn handle_create_sandbox(
             return RawResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
         }
     };
+    if let Some(resp) = refuse_unscheduled_tier(fields.tier, wants_json) {
+        return resp;
+    }
 
     let req_key = fields
         .request_id
@@ -1534,7 +1550,7 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
                     on_demand_jobs += 1;
                     on_demand_mem += mem;
                 }
-                JobTier::Spot => {
+                JobTier::Spot | JobTier::Batch => {
                     spot_jobs += 1;
                     spot_mem += mem;
                 }
@@ -1998,7 +2014,12 @@ fn handle_fork(
         }
         if let Some(s) = val.get("tier").and_then(JsonValue::as_str) {
             match parse_job_tier(s) {
-                Ok(t) => tier = t,
+                Ok(t) => {
+                    if let Some(resp) = refuse_unscheduled_tier(t, wants_json) {
+                        return resp;
+                    }
+                    tier = t;
+                }
                 Err(e) => {
                     return RawResponse::error(
                         wants_json,
