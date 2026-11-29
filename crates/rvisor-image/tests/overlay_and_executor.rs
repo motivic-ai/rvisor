@@ -2318,6 +2318,105 @@ fn r3_p3_copy_preserves_hardlinks() {
 // Review regressions, round 4 (PR #232)
 // ---------------------------------------------------------------------------
 
+fn build_warm(
+    store: &MemoryStore,
+    dockerfile: &str,
+    mut ctx_ov: ImageOverlay,
+    cache: Option<BlobId>,
+    runner: &dyn StepRunner,
+) -> Result<(ImageReader, BlobId, usize), ImageError> {
+    ctx_ov.write_file("/Dockerfile", dockerfile)?;
+    let ctx = apply_overlay_to_image(store, None, &ctx_ov, &IngestOptions::default())?;
+    let mut spec = ImageBuildSpec::new(ctx.image_id);
+    if let Some(id) = cache {
+        spec = spec.with_cache_index(id);
+    }
+    let res = ImageBuildExecutor::new(store)
+        .with_step_runner(runner)
+        .execute_spec(&spec)?;
+    Ok((
+        ImageReader::load(store, &res.final_image_id)?,
+        res.build_index_id,
+        res.cache_hits,
+    ))
+}
+
+#[test]
+fn r4_b1_add_archive_not_served_from_a_directory_copy_cache() {
+    let mem = MemoryStore::new();
+    let runner = RecordingRunner::default();
+    let tar = tar_bytes(&[("inner/hello.txt", b"hello")]);
+    let mut in_dir = ImageOverlay::new();
+    in_dir.write_file("/dir/a.tar", tar.clone()).unwrap();
+    let (r, index, _) = build_warm(
+        &mem,
+        "FROM scratch\nADD dir/ /out/\n",
+        in_dir,
+        None,
+        &runner,
+    )
+    .unwrap();
+    assert_eq!(attr(&r, "/out/a.tar").kind, InodeKind::Regular);
+
+    let named = || {
+        let mut ov = ImageOverlay::new();
+        ov.write_file("/a.tar", tar.clone()).unwrap();
+        ov
+    };
+    let df = "FROM scratch\nADD a.tar /out/\n";
+    let cold = build_warm(&mem, df, named(), None, &runner).map(|_| ());
+    let warm = build_warm(&mem, df, named(), Some(index), &runner).map(|_| ());
+    assert!(matches!(cold, Err(ImageError::BuildPlan(_))), "{cold:?}");
+    assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+}
+
+/// Patches `/x/a` in place, as `sed -i` would.
+struct PatchXA;
+
+impl StepRunner for PatchXA {
+    fn run_step(&self, _ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError> {
+        let mut ov = ImageOverlay::new();
+        ov.patch_file_extents("/x/a", 4, vec![OverlayExtentPatch::bytes(0, b"J".to_vec())])?;
+        Ok(RunStepOutput::Overlay(ov))
+    }
+}
+
+#[test]
+fn r4_b2_copy_cache_key_distinguishes_hardlinked_sources() {
+    let mem = MemoryStore::new();
+    let ctx = |linked: bool| {
+        let mut ov = ImageOverlay::new();
+        ov.write_file("/d/a", b"same").unwrap();
+        if linked {
+            ov.link("/d/b", "/d/a").unwrap();
+        } else {
+            ov.write_file("/d/b", b"same").unwrap();
+        }
+        ov
+    };
+    let df = "FROM scratch\nCOPY d /x/\nRUN sed -i s/s/J/ /x/a\n";
+    let (_, linked_index, _) = build_warm(&mem, df, ctx(true), None, &PatchXA).unwrap();
+    let (_, separate_index, _) = build_warm(&mem, df, ctx(false), None, &PatchXA).unwrap();
+
+    let (s, _, _) = build_warm(&mem, df, ctx(false), Some(linked_index), &PatchXA).unwrap();
+    assert_ne!(
+        s.resolve_path("/x/a").unwrap(),
+        s.resolve_path("/x/b").unwrap()
+    );
+    assert_eq!(attr(&s, "/x/a").nlink, 1);
+    assert_eq!(attr(&s, "/x/b").nlink, 1);
+    assert_eq!(read_path(&s, &mem, "/x/a"), b"Jame");
+    assert_eq!(read_path(&s, &mem, "/x/b"), b"same");
+
+    let (l, _, _) = build_warm(&mem, df, ctx(true), Some(separate_index), &PatchXA).unwrap();
+    assert_eq!(
+        l.resolve_path("/x/a").unwrap(),
+        l.resolve_path("/x/b").unwrap()
+    );
+    assert_eq!(attr(&l, "/x/a").nlink, 2);
+    assert_eq!(read_path(&l, &mem, "/x/b"), b"Jame");
+}
+
 /// Everything a guest could observe in `reader`: config, and per path the kind, metadata,
 /// content and which earlier path shares its inode.
 fn logical_dump(reader: &ImageReader, store: &MemoryStore) -> String {
@@ -2434,8 +2533,14 @@ fn cache_case_contexts() -> Vec<(&'static str, ImageOverlay)> {
                 ..file
             })),
         ),
-        ("uid", Box::new(with_meta(OverlayNodeMeta { uid: 7, ..file }))),
-        ("gid", Box::new(with_meta(OverlayNodeMeta { gid: 7, ..file }))),
+        (
+            "uid",
+            Box::new(with_meta(OverlayNodeMeta { uid: 7, ..file })),
+        ),
+        (
+            "gid",
+            Box::new(with_meta(OverlayNodeMeta { gid: 7, ..file })),
+        ),
         (
             "mtime-sec",
             Box::new(with_meta(OverlayNodeMeta {
@@ -2706,7 +2811,10 @@ fn cache_cases(store: &MemoryStore) -> Vec<CacheCase> {
     let bases = [
         ("dir /x", base("/x", "app:x:100:200::/:/bin/sh\n", true)),
         ("other ids", base("/x", "app:x:101:201::/:/bin/sh\n", true)),
-        ("other workdir", base("/srv", "app:x:100:200::/:/bin/sh\n", true)),
+        (
+            "other workdir",
+            base("/srv", "app:x:100:200::/:/bin/sh\n", true),
+        ),
         ("file /x", base("/", "app:x:100:200::/:/bin/sh\n", false)),
     ];
     let per_base = [
@@ -2822,5 +2930,8 @@ fn r4_step_cache_key_covers_every_input_that_changes_a_step() {
         }
     }
     assert!(differing.is_empty(), "{}", differing.join("\n"));
-    assert!(hits >= cases.len(), "the warm builds used the cache: {hits}");
+    assert!(
+        hits >= cases.len(),
+        "the warm builds used the cache: {hits}"
+    );
 }

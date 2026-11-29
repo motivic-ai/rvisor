@@ -473,3 +473,26 @@ ENTRYPOINT ["/bin/service"]
         cs_med / pi_med
     );
 }
+
+fn time_patch_calls(n: u64) -> f64 {
+    let store = rvisor_blob::MemoryStore::new();
+    let mut ov = ImageOverlay::new();
+    for i in 0..n {
+        let patch = OverlayExtentPatch::bytes(i * 8192, vec![(i % 251) as u8; 4096]);
+        ov.patch_file_extents("/f", n * 8192, vec![patch]).unwrap();
+    }
+    let start = Instant::now();
+    apply_overlay_to_image(&store, None, &ov, &IngestOptions::default()).unwrap();
+    start.elapsed().as_secs_f64() * 1e3
+}
+
+/// Commit time of n one-patch calls on one file: linear is ~4x per 4x calls.
+#[test]
+#[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+fn bench_many_patch_calls_scale_linearly() {
+    for n in [4_000u64, 16_000, 64_000] {
+        let runs: Vec<f64> = (0..TRIALS).map(|_| time_patch_calls(n)).collect();
+        let (med, min, max) = median_min_max(&runs);
+        println!("{n} patch calls: commit {med:.3} ms [{min:.3} .. {max:.3}]");
+    }
+}

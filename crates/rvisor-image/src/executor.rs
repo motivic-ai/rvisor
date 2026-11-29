@@ -477,6 +477,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                             &stage.platform,
                             &active_store,
                             &mut resolved_base_cache,
+                            &mut verified_blob_presence,
                         )?;
                         output_build_index.add_base_image(resolved.image_id);
                         (
@@ -525,6 +526,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                                 &stage.platform,
                                 &active_store,
                                 &mut resolved_base_cache,
+                                &mut verified_blob_presence,
                             )?;
                             output_build_index.add_base_image(resolved.image_id);
                             Some(ext_reader)
@@ -673,6 +675,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
         platform: &TargetPlatform,
         active_store: &ActiveBuildStore<'_, S>,
         cache: &mut BaseCache,
+        verified: &mut HashSet<BlobId>,
     ) -> Result<(ResolvedBaseImage, ImageReader), ImageError> {
         let key = (image_ref.to_owned(), platform.clone(), primary);
         if let Some(hit) = cache.get(&key) {
@@ -684,7 +687,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
         let resolved = resolver.resolve_base_image(image_ref, platform, shared_dyn)?;
         let reader = ImageReader::load(active_store, &resolved.image_id)?;
         // Steps inherit the base's extents unchecked, so its data blobs must all be present.
-        if resident_image(active_store, &resolved.image_id, &mut HashSet::new())?.is_none() {
+        if resident_image(active_store, &resolved.image_id, verified)?.is_none() {
             return Err(ImageError::BuildPlan(format!(
                 "base image {image_ref:?} ({:?}) is missing data blobs",
                 resolved.image_id

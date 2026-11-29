@@ -1215,7 +1215,7 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                     .as_ref()
                     .expect("Source entry only created when copy_source is Some");
                 let inode = src_fs.reader.getattr(*ino)?;
-                h.update([2u8, u8::from(*named), inode.kind as u8]);
+                h.update([2u8, u8::from(is_add && *named), inode.kind as u8]);
                 hash_opt_str(h, link_to.as_deref());
                 // Mode (with --chmod override hashed above, plus source mode).
                 h.update(inode.mode.to_le_bytes());
