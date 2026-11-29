@@ -888,6 +888,7 @@ dependencies = [
 name = "rvisor-infra-data"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
  "rvisor-lease",
  "rvisor-protocol",
 ]
@@ -1186,6 +1187,7 @@ dependencies = [
  "rvisor-ring",
  "rvisor-warden-control",
  "rvisor-warden-gpuio",
+ "rvisor-worker-data",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
 ]

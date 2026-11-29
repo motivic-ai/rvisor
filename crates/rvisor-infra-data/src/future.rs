@@ -1,0 +1,445 @@
+//! Durable write-once `Future` primitive with separate `read_token` (`handle`) and `write_token`
+//! (`control`) capabilities, blocking `await`, and at-least-once fanout notifications.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use rvisor_blob::BlobId;
+
+use crate::catalog::{BlobSpiller, StoredValue};
+use crate::error::DataError;
+use crate::proto::{FutureAwaitResp, FutureSubscribeResp};
+use crate::ring::MAX_LONG_POLL_WAIT_MS;
+use crate::util::FastBuildHasher;
+
+/// Result of validating a `FutureSubscribe` registration without mutating state.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FutureSubscribePlan {
+    Existing { delivery_id: u64, acked: bool },
+    New { delivery_id: u64 },
+}
+
+#[derive(Clone, Debug)]
+struct Resolution {
+    #[allow(dead_code)]
+    resolved_at_ms: u64,
+    is_error: bool,
+    error_code: u32,
+    payload: StoredValue,
+}
+
+#[derive(Clone, Debug)]
+struct SubscriberState {
+    delivery_id: u64,
+    acked: bool,
+}
+
+struct FutureInner {
+    read_token: u128,
+    write_token: u128,
+    resolution: Option<Resolution>,
+    next_delivery_id: u64,
+    subscribers: HashMap<String, SubscriberState, FastBuildHasher>,
+    delivery_to_sub: HashMap<u64, String, FastBuildHasher>,
+    waiters: usize,
+    closed: bool,
+}
+
+/// Thread-safe write-once Future cell with capability tokens and at-least-once fanout delivery.
+pub struct FutureObject {
+    inner: Mutex<FutureInner>,
+    cv: Condvar,
+}
+
+impl std::fmt::Debug for FutureObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("FutureObject")
+            .field("resolved", &g.resolution.is_some())
+            .field("subscribers", &g.subscribers.len())
+            .finish()
+    }
+}
+
+impl FutureObject {
+    pub fn new(read_token: u128, write_token: u128) -> Self {
+        Self {
+            inner: Mutex::new(FutureInner {
+                read_token,
+                write_token,
+                resolution: None,
+                next_delivery_id: 1,
+                subscribers: HashMap::with_hasher(FastBuildHasher::new()),
+                delivery_to_sub: HashMap::with_hasher(FastBuildHasher::new()),
+                waiters: 0,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn tokens(&self) -> (u128, u128) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.read_token, g.write_token)
+    }
+
+    pub fn close_and_wake(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        self.cv.notify_all();
+    }
+
+    pub fn wake_waiters(&self) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.waiters > 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    /// Collect any live spilled [`BlobId`] held by this future's resolved payload (GC root).
+    pub fn collect_live_blobs(&self, out: &mut HashSet<BlobId>) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref res) = g.resolution
+            && let Some(id) = res.payload.blob_id()
+        {
+            out.insert(id);
+        }
+    }
+
+    /// Validate `write_token` and unresolved status WITHOUT mutating state or waking waiters
+    /// (caller commits WAL first, then calls [`Self::commit_resolve`]).
+    pub fn validate_resolve(&self, write_token: u128) -> Result<(), DataError> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if write_token != g.write_token {
+            return Err(DataError::Unauthorized(
+                "invalid write_token for FutureResolve".into(),
+            ));
+        }
+        if g.resolution.is_some() {
+            return Err(DataError::FutureAlreadyResolved(
+                "future has already been resolved".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply a WAL-committed resolution and wake all blocked `await` / `subscribe` waiters.
+    pub fn commit_resolve(
+        &self,
+        resolved_at_ms: u64,
+        is_error: bool,
+        error_code: u32,
+        payload: StoredValue,
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.resolution.is_none() {
+            g.resolution = Some(Resolution {
+                resolved_at_ms,
+                is_error,
+                error_code,
+                payload,
+            });
+            self.cv.notify_all();
+        }
+    }
+
+    /// Resolve the future (first write wins; requires exact `write_token`).
+    pub fn resolve(
+        &self,
+        write_token: u128,
+        is_error: bool,
+        error_code: u32,
+        payload: StoredValue,
+        now_ms: u64,
+    ) -> Result<u64, DataError> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if write_token != g.write_token {
+            return Err(DataError::Unauthorized(
+                "invalid write_token for FutureResolve".into(),
+            ));
+        }
+        if g.resolution.is_some() {
+            return Err(DataError::FutureAlreadyResolved(
+                "future has already been resolved".into(),
+            ));
+        }
+        g.resolution = Some(Resolution {
+            resolved_at_ms: now_ms,
+            is_error,
+            error_code,
+            payload,
+        });
+        self.cv.notify_all();
+        Ok(now_ms)
+    }
+
+    /// Apply a replayed resolution from WAL / quorum replication.
+    pub fn replay_resolve(
+        &self,
+        resolved_at_ms: u64,
+        is_error: bool,
+        error_code: u32,
+        payload: StoredValue,
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.resolution.is_none() {
+            g.resolution = Some(Resolution {
+                resolved_at_ms,
+                is_error,
+                error_code,
+                payload,
+            });
+            self.cv.notify_all();
+        }
+    }
+
+    /// Block up to `wait_ms` until resolved (requires exact `read_token`).
+    pub fn await_result(
+        &self,
+        read_token: u128,
+        wait_ms: u32,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<FutureAwaitResp, DataError> {
+        let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
+        let deadline = if clamped_wait == 0 {
+            None
+        } else {
+            Instant::now().checked_add(Duration::from_millis(u64::from(clamped_wait)))
+        };
+
+        let resolution = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if read_token != g.read_token {
+                return Err(DataError::Unauthorized(
+                    "invalid read_token for FutureAwait".into(),
+                ));
+            }
+            loop {
+                if let Some(ref res) = g.resolution {
+                    break Some(res.clone());
+                }
+                if g.closed || shutdown.load(Ordering::Relaxed) {
+                    break None;
+                }
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(DataError::Cancelled("future await cancelled".into()));
+                }
+                let Some(dl) = deadline else {
+                    break None;
+                };
+                let now = Instant::now();
+                if now >= dl {
+                    break None;
+                }
+                g.waiters += 1;
+                let (next_g, _) = self
+                    .cv
+                    .wait_timeout(g, dl.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                g = next_g;
+                g.waiters -= 1;
+            }
+        };
+
+        match resolution {
+            Some(res) => Ok(FutureAwaitResp {
+                resolved: true,
+                is_error: res.is_error,
+                error_code: res.error_code,
+                payload: spiller.resolve_to_vec(&res.payload)?,
+            }),
+            None => Ok(FutureAwaitResp {
+                resolved: false,
+                is_error: false,
+                error_code: 0,
+                payload: Vec::new(),
+            }),
+        }
+    }
+
+    /// Plan a subscriber registration WITHOUT mutating state (caller commits WAL first when
+    /// `FutureSubscribePlan::New` is returned, then calls [`Self::commit_subscriber`]).
+    pub fn plan_subscriber(
+        &self,
+        read_token: u128,
+        subscriber_id: &str,
+    ) -> Result<FutureSubscribePlan, DataError> {
+        if subscriber_id.is_empty() {
+            return Err(DataError::InvalidArgument(
+                "subscriber_id cannot be empty".into(),
+            ));
+        }
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if read_token != g.read_token {
+            return Err(DataError::Unauthorized(
+                "invalid read_token for FutureSubscribe".into(),
+            ));
+        }
+        if let Some(sub) = g.subscribers.get(subscriber_id) {
+            return Ok(FutureSubscribePlan::Existing {
+                delivery_id: sub.delivery_id,
+                acked: sub.acked,
+            });
+        }
+        Ok(FutureSubscribePlan::New {
+            delivery_id: g.next_delivery_id,
+        })
+    }
+
+    /// Commit a WAL-persisted subscriber registration.
+    pub fn commit_subscriber(&self, subscriber_id: String, delivery_id: u64) {
+        self.replay_subscriber(subscriber_id, delivery_id);
+    }
+
+    /// Register `subscriber_id` for at-least-once delivery (requires `read_token`).
+    ///
+    /// Returns `(newly_registered, delivery_id, already_acked)` so the caller can durably persist
+    /// new subscriber registrations to the WAL before awaiting delivery.
+    pub fn register_subscriber(
+        &self,
+        read_token: u128,
+        subscriber_id: &str,
+    ) -> Result<(bool, u64, bool), DataError> {
+        if subscriber_id.is_empty() {
+            return Err(DataError::InvalidArgument(
+                "subscriber_id cannot be empty".into(),
+            ));
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if read_token != g.read_token {
+            return Err(DataError::Unauthorized(
+                "invalid read_token for FutureSubscribe".into(),
+            ));
+        }
+        if let Some(sub) = g.subscribers.get(subscriber_id) {
+            return Ok((false, sub.delivery_id, sub.acked));
+        }
+        let did = g.next_delivery_id;
+        g.next_delivery_id += 1;
+        g.subscribers.insert(
+            subscriber_id.to_owned(),
+            SubscriberState {
+                delivery_id: did,
+                acked: false,
+            },
+        );
+        g.delivery_to_sub.insert(did, subscriber_id.to_owned());
+        Ok((true, did, false))
+    }
+
+    /// Replay a durable subscriber registration from WAL / quorum replication.
+    pub fn replay_subscriber(&self, subscriber_id: String, delivery_id: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if delivery_id >= g.next_delivery_id {
+            g.next_delivery_id = delivery_id + 1;
+        }
+        g.subscribers
+            .entry(subscriber_id.clone())
+            .or_insert(SubscriberState {
+                delivery_id,
+                acked: false,
+            });
+        g.delivery_to_sub.insert(delivery_id, subscriber_id);
+    }
+
+    /// Wait up to `wait_ms` for a registered subscriber to receive an unacked delivery.
+    pub fn wait_delivery(
+        &self,
+        subscriber_id: &str,
+        delivery_id: u64,
+        wait_ms: u32,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<FutureSubscribeResp, DataError> {
+        let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
+        let deadline = if clamped_wait == 0 {
+            None
+        } else {
+            Instant::now().checked_add(Duration::from_millis(u64::from(clamped_wait)))
+        };
+
+        let resolution = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if g.subscribers.get(subscriber_id).is_some_and(|s| s.acked) {
+                    return Ok(FutureSubscribeResp {
+                        delivered: false,
+                        delivery_id: 0,
+                        is_error: false,
+                        error_code: 0,
+                        payload: Vec::new(),
+                    });
+                }
+                if let Some(ref res) = g.resolution {
+                    break Some(res.clone());
+                }
+                if g.closed || shutdown.load(Ordering::Relaxed) {
+                    break None;
+                }
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(DataError::Cancelled("future subscribe cancelled".into()));
+                }
+                let Some(dl) = deadline else {
+                    break None;
+                };
+                let now = Instant::now();
+                if now >= dl {
+                    break None;
+                }
+                g.waiters += 1;
+                let (next_g, _) = self
+                    .cv
+                    .wait_timeout(g, dl.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                g = next_g;
+                g.waiters -= 1;
+            }
+        };
+
+        match resolution {
+            Some(res) => Ok(FutureSubscribeResp {
+                delivered: true,
+                delivery_id,
+                is_error: res.is_error,
+                error_code: res.error_code,
+                payload: spiller.resolve_to_vec(&res.payload)?,
+            }),
+            None => Ok(FutureSubscribeResp {
+                delivered: false,
+                delivery_id: 0,
+                is_error: false,
+                error_code: 0,
+                payload: Vec::new(),
+            }),
+        }
+    }
+
+    /// Check whether `delivery_id` is currently unacknowledged WITHOUT mutating state.
+    pub fn can_ack_notification(&self, delivery_id: u64) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sub_id) = g.delivery_to_sub.get(&delivery_id) else {
+            return false;
+        };
+        g.subscribers.get(sub_id).is_some_and(|s| !s.acked)
+    }
+
+    /// Acknowledge a delivered notification so it will no longer be redelivered.
+    pub fn ack_notification(&self, delivery_id: u64) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sub_id) = g.delivery_to_sub.get(&delivery_id).cloned() else {
+            return false;
+        };
+        if let Some(sub) = g.subscribers.get_mut(&sub_id)
+            && !sub.acked
+        {
+            sub.acked = true;
+            return true;
+        }
+        false
+    }
+}

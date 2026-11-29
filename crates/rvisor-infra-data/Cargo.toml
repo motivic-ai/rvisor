@@ -10,6 +10,7 @@ readme.workspace = true
 [dependencies]
 rvisor-protocol = { workspace = true }
 rvisor-lease = { workspace = true }
+rvisor-blob = { workspace = true }
 
 [lints]
 workspace = true
