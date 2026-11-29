@@ -395,6 +395,9 @@ pub const UVM_UNSET_ACCESSED_BY: u32 = 0x2f;
 pub const UVM_UNSET_PREFERRED_LOCATION: u32 = 0x2b;
 pub const UVM_VALIDATE_VA_RANGE: u32 = 0x48;
 pub const VOLTA_USERMODE_A: ClassId = ClassId::new(0x0000c361);
+pub const NV_PROCESSOR_UUID_CPU_DEFAULT: [u8; 16] = [
+    0xa6, 0x5e, 0x0f, 0x4e, 0xd7, 0xd4, 0x7b, 0xa2, 0x50, 0x47, 0x41, 0x2c, 0x14, 0x2a, 0x77, 0x73,
+];
 
 /// Explicitly denied unbounded debug RM controls (rejected regardless of capabilities).
 pub const DENIED_UNBOUNDED_DEBUG_CONTROLS: &[(u32, &str)] = &[
