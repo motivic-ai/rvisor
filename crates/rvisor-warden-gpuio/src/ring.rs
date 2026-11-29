@@ -15,8 +15,9 @@
 //!   `done_futex`/`slot.state` use `Ordering::SeqCst` fences to prevent lost wakeups on weakly
 //!   ordered architectures.
 //! - **A dead broker fails its waiters:** a client asleep on a slot wakes every
-//!   `PEER_CHECK_INTERVAL` and asks its caller whether the broker connection still stands; once it
-//!   does not, that waiter and every later call fail with [`BrokerError::Closed`].
+//!   `PEER_CHECK_INTERVAL` (or on a signal) and asks its caller whether the broker connection
+//!   still stands; once it does not, that waiter and every later call fail with
+//!   [`BrokerError::Closed`].
 //! - **Sealed `memfd` backing:** Created via `sys::create_memfd` with
 //!   `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` so no peer can shrink the ring to induce `SIGBUS`.
 
@@ -312,7 +313,8 @@ impl IoctlRing {
     }
 
     /// [`Self::submit_and_wait`] that fails with [`BrokerError::Closed`] once `peer_alive`
-    /// returns `false`. It is asked only after 100 ms asleep on the slot.
+    /// returns `false`. It is asked after each sleep on the slot that times out (100 ms) or is
+    /// interrupted. `Closed` leaves the outcome unknown: the ioctl may have run.
     pub fn submit_and_wait_while(
         &self,
         req: IoctlJobRequest,
@@ -416,8 +418,11 @@ impl IoctlRing {
 
         // 6. Slow path: Dekker `SeqCst` per-slot futex wait + safe revocation cancellation.
         loop {
-            if slot.state.load(Ordering::Acquire) == SLOT_DONE {
-                return Self::consume_completion(hdr, slot, slot_mask);
+            match slot.state.load(Ordering::Acquire) {
+                SLOT_DONE => return Self::consume_completion(hdr, slot, slot_mask),
+                // Cancelled by a broker worker that saw the ring revoked before `hdr.revoked`.
+                SLOT_CANCELLED => return Err(self.retired_error()),
+                _ => {}
             }
             // The slot stays allocated: a dead broker's ring is never used again.
             if self.peer_closed.load(Ordering::Acquire) {
@@ -432,7 +437,7 @@ impl IoctlRing {
                     Ordering::SeqCst,
                 ) {
                     Ok(_) | Err(SLOT_CANCELLED) => {
-                        return Err(BrokerError::NotActive);
+                        return Err(self.retired_error());
                     }
                     Err(SLOT_DONE) => {
                         return Self::consume_completion(hdr, slot, slot_mask);
@@ -742,6 +747,31 @@ mod tests {
         client_ring.header().revoked.store(0, Ordering::SeqCst);
         assert!(server_ring.is_revoked());
         assert!(server_ring.try_claim().is_none());
+    }
+
+    /// A broker worker that saw `local_revoked` cancels the slot before `revoke` stores
+    /// `hdr.revoked`; if the broker dies there the waiter must still return.
+    #[test]
+    fn waiter_returns_on_a_slot_cancelled_before_hdr_revoked() {
+        let server_ring = IoctlRing::create().unwrap();
+        let dup = sys::dup_cloexec(server_ring.fd().as_raw_fd()).unwrap();
+        let client_ring = IoctlRing::from_fd(dup).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ =
+                tx.send(client_ring.submit_and_wait(IoctlJobRequest::plain(BrokerFd(5), 1, 0, 0)));
+        });
+        let slot = &server_ring.header().slots[0];
+        while slot.state.load(Ordering::SeqCst) != SLOT_SUBMITTED {
+            thread::yield_now();
+        }
+        slot.state.store(SLOT_CANCELLED, Ordering::SeqCst);
+        slot.done_futex.store(WAIT_REVOKED, Ordering::SeqCst);
+        sys::futex_wake(&slot.done_futex, i32::MAX);
+        let res = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter still spinning on a cancelled slot");
+        assert_eq!(res.unwrap_err(), BrokerError::NotActive);
     }
 
     #[test]

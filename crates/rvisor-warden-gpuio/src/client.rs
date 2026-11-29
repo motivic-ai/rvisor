@@ -30,6 +30,8 @@ struct DemuxState {
 /// Safe, `Send + Sync` client handle to a running [`crate::BrokerServer`].
 pub struct BrokerClient {
     writer: Mutex<UnixStream>,
+    /// `writer`'s descriptor, polled without its lock (valid while `writer` lives).
+    sock_fd: RawFd,
     demux: Mutex<DemuxState>,
     demux_cv: Condvar,
     next_corr: AtomicU64,
@@ -126,6 +128,7 @@ impl BrokerClient {
 
         Ok(Self {
             writer: Mutex::new(stream),
+            sock_fd,
             demux: Mutex::new(DemuxState {
                 reader: Some(reader),
                 completed: HashMap::new(),
@@ -285,9 +288,8 @@ impl BrokerClient {
 
     /// Whether the broker still holds its end of the control socket (it closes on broker exit).
     fn broker_connected(&self) -> bool {
-        let sock = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let gone = libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP;
-        !sys::poll_once_nonblocking(sock.as_raw_fd(), libc::POLLRDHUP)
+        !sys::poll_once_nonblocking(self.sock_fd, libc::POLLRDHUP)
             .is_ok_and(|revents| revents & gone != 0)
     }
 

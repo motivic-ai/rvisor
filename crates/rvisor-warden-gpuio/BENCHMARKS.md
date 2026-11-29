@@ -451,7 +451,10 @@ question for a benchmark is whether the ring's ioctl path got slower.
   - new, commit `bef4b70` (the timed wait and the socket check): same command.
 
   Both binaries were built first and then run alternately, so no build of this piece ran between
-  invocations.
+  invocations. How the two were kept apart was not recorded. To re-run it as recorded: at each
+  commit run `cargo build --release -p rvisor-warden-gpuio --example patch_bench` and copy
+  `target/release/examples/patch_bench` aside (`patch_bench.base`, `patch_bench.new`), then run
+  `<copy> --rounds 1` alternately, base first.
 
 ### Measured Summary (p50 µs; min–max across the 6 invocations)
 
@@ -472,7 +475,8 @@ invocations three `C=1` cells did not overlap, two with new lower and one with n
 three removed all of them).
 
 The change is kept on its structure. A call that completes inside the 256-iteration spin runs the
-same instructions as before, since the closure is only called after a sleep timed out. A call that
+same instructions as before, since the closure is only called after a sleep timed out (or, since
+the review, was interrupted by a signal). A call that
 parks makes the same one `futex` syscall, now with a relative timeout, so the kernel arms and
 cancels one timer per sleep. A call asleep for longer than 100 ms pays one wake-up and one `poll`
 per 100 ms. The UDS rows of the raw output do not touch the changed code.

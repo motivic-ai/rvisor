@@ -250,7 +250,8 @@ pub fn futex_wait(word: &AtomicU32, expected: u32) {
     }
 }
 
-/// [`futex_wait`] bounded by `timeout`; returns `false` only when the wait timed out.
+/// [`futex_wait`] bounded by `timeout`; returns `false` when the wait timed out or a signal
+/// handler without `SA_RESTART` interrupted it (the warden's vCPU kick is one).
 #[inline]
 pub fn futex_wait_timeout(word: &AtomicU32, expected: u32, timeout: Duration) -> bool {
     let ts = libc::timespec {
@@ -269,7 +270,11 @@ pub fn futex_wait_timeout(word: &AtomicU32, expected: u32, timeout: Duration) ->
             0 as libc::c_long,
         )
     };
-    !(rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ETIMEDOUT))
+    !(rc < 0
+        && matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ETIMEDOUT | libc::EINTR)
+        ))
 }
 
 /// Cross-process Linux `FUTEX_WAKE` (shared futex; no `FUTEX_PRIVATE_FLAG`).
@@ -656,4 +661,46 @@ pub fn write_all_raw(fd: RawFd, mut data: &[u8]) -> Result<()> {
         data = &data[n as usize..];
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::thread::JoinHandleExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    extern "C" fn ignore_signal(_: libc::c_int) {}
+
+    #[test]
+    fn futex_wait_timeout_reports_a_signal_without_sa_restart_like_a_timeout() {
+        let handler: extern "C" fn(libc::c_int) = ignore_signal;
+        // SAFETY: a zeroed `sigaction` with a no-op handler and no `SA_RESTART`.
+        let rc = unsafe {
+            let mut sa: libc::sigaction = mem::zeroed();
+            sa.sa_sigaction = handler as libc::sighandler_t;
+            libc::sigaction(libc::SIGUSR2, &sa, ptr::null_mut())
+        };
+        assert_eq!(rc, 0);
+        let word = Arc::new(AtomicU32::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let (w, d) = (Arc::clone(&word), Arc::clone(&done));
+        let waiter = std::thread::spawn(move || {
+            let woke = futex_wait_timeout(&w, 0, Duration::from_secs(60));
+            d.store(true, Ordering::Release);
+            woke
+        });
+        // std's id is a `u64`; musl's `pthread_t` is a pointer.
+        let id = waiter.as_pthread_t() as usize as libc::pthread_t;
+        // Kick until one signal lands inside the wait; the thread is alive until `join`.
+        while !done.load(Ordering::Acquire) {
+            // SAFETY: `waiter` has not been joined, so `id` names a live thread.
+            assert_eq!(unsafe { libc::pthread_kill(id, libc::SIGUSR2) }, 0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !waiter.join().unwrap(),
+            "an interrupted wait must count as not woken"
+        );
+    }
 }
