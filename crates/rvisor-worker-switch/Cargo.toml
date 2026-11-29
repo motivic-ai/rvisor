@@ -26,5 +26,9 @@ name = "l2_wakeup_bench"
 harness = false
 
 [[bench]]
+name = "switch_loop_bench"
+harness = false
+
+[[bench]]
 name = "tunnel_mac_bench"
 harness = false
