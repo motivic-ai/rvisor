@@ -83,7 +83,8 @@ pub(crate) struct RpcSettings<'a> {
 
 pub(crate) struct RpcTransport {
     url: String,
-    addr: SocketAddr,
+    host: String,
+    port: u16,
     connect_cfg: ClientConnectConfig,
     opts: CallOptions,
     tls: bool,
@@ -94,13 +95,6 @@ pub(crate) struct RpcTransport {
 impl RpcTransport {
     pub(crate) fn new(s: &RpcSettings<'_>) -> Result<Self> {
         let url = RpcUrl::parse(s.url)?;
-        let addr = (url.host.as_str(), url.port)
-            .to_socket_addrs()
-            .map_err(|e| Error::InvalidConfig(format!("resolve RPC URL `{}`: {e}", url.raw)))?
-            .next()
-            .ok_or_else(|| {
-                Error::InvalidConfig(format!("RPC URL `{}` did not resolve", url.raw))
-            })?;
         let mut connect_cfg = ClientConnectConfig {
             connect_timeout: s.connect_timeout,
             ..ClientConnectConfig::default()
@@ -125,7 +119,8 @@ impl RpcTransport {
         opts.auth_token = s.api_key.map(ToOwned::to_owned);
         Ok(Self {
             url: url.raw,
-            addr,
+            host: url.host,
+            port: url.port,
             connect_cfg,
             opts,
             tls: url.tls,
@@ -141,34 +136,55 @@ impl RpcTransport {
     /// Unary call; retries once on a fresh connection when a reused one turns out dead.
     pub(crate) fn call(&self, method: u16, body: &[u8], what: &str) -> Result<Vec<u8>> {
         let res = if self.tls {
-            self.call_mux(method, body)
+            self.with_mux(|c| c.call_unary(method, body, &self.opts))
         } else {
             self.call_pooled(method, body)
         };
         res.map_err(|e| map_rpc_error(e, what))
     }
 
+    /// Resolves on every connect and tries each address, like the HTTP client.
+    fn connect<T>(
+        &self,
+        f: impl Fn(SocketAddr, ClientConnectConfig) -> std::result::Result<T, RpcError>,
+    ) -> std::result::Result<T, RpcError> {
+        let unavailable = |m: String| RpcError::new(StatusCode::Unavailable, m);
+        let addrs = (self.host.as_str(), self.port)
+            .to_socket_addrs()
+            .map_err(|e| unavailable(format!("connect {}: resolve: {e}", self.url)))?;
+        let mut last = unavailable(format!("connect {}: no addresses", self.url));
+        for addr in addrs {
+            match f(addr, self.connect_cfg.clone()) {
+                Ok(c) => return Ok(c),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
     fn call_pooled(&self, method: u16, body: &[u8]) -> std::result::Result<Vec<u8>, RpcError> {
         let pooled = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
         if let Some(mut conn) = pooled {
-            match conn.call_unary_slice(method, body, &self.opts) {
-                Ok(resp) => {
-                    let out = resp.to_vec();
-                    self.return_pooled(conn);
-                    return Ok(out);
-                }
-                Err(e) if e.code != StatusCode::Unavailable => return Err(e),
-                Err(_) => {}
+            let res = conn
+                .call_unary_slice(method, body, &self.opts)
+                .map(<[u8]>::to_vec);
+            let dead =
+                matches!(&res, Err(e) if e.code == StatusCode::Unavailable) && !conn.is_healthy();
+            if !dead {
+                self.return_pooled(conn);
+                return res;
             }
         }
-        let mut conn = SyncClientConn::connect(self.addr, self.connect_cfg.clone())?;
-        let out = conn.call_unary_slice(method, body, &self.opts)?.to_vec();
+        let mut conn = self.connect(SyncClientConn::connect)?;
+        let res = conn
+            .call_unary_slice(method, body, &self.opts)
+            .map(<[u8]>::to_vec);
         self.return_pooled(conn);
-        Ok(out)
+        res
     }
 
     fn return_pooled(&self, conn: SyncClientConn) {
-        if conn.is_draining() {
+        if !conn.is_healthy() {
             return;
         }
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -185,29 +201,32 @@ impl RpcTransport {
         {
             return Ok(c.clone());
         }
-        let c = ClientConn::connect(self.addr, self.connect_cfg.clone())?;
+        let c = self.connect(ClientConn::connect)?;
         *slot = Some(c.clone());
         Ok(c)
     }
 
-    fn call_mux(&self, method: u16, body: &[u8]) -> std::result::Result<Vec<u8>, RpcError> {
-        match self.mux_conn(false)?.call_unary(method, body, &self.opts) {
-            Err(e) if e.code == StatusCode::Unavailable => {
-                self.mux_conn(true)?.call_unary(method, body, &self.opts)
+    /// Runs `f` on the shared connection, and once more on a fresh one only when the
+    /// shared one is dead (`Unavailable` sent by the server is returned as is).
+    fn with_mux<T>(
+        &self,
+        f: impl Fn(&ClientConn) -> std::result::Result<T, RpcError>,
+    ) -> std::result::Result<T, RpcError> {
+        let conn = self.mux_conn(false)?;
+        match f(&conn) {
+            Err(e)
+                if e.code == StatusCode::Unavailable
+                    && (conn.is_draining() || conn.ping(self.opts.deadline).is_err()) =>
+            {
+                f(&self.mux_conn(true)?)
             }
             other => other,
         }
     }
 
     pub(crate) fn ping(&self) -> Result<Duration> {
-        let timeout = self.opts.deadline;
-        let res = match self.mux_conn(false).and_then(|c| c.ping(timeout)) {
-            Err(e) if e.code == StatusCode::Unavailable => {
-                self.mux_conn(true).and_then(|c| c.ping(timeout))
-            }
-            other => other,
-        };
-        res.map_err(|e| map_rpc_error(e, "PING"))
+        self.with_mux(|c| c.ping(self.opts.deadline))
+            .map_err(|e| map_rpc_error(e, "PING"))
     }
 
     /// Run one `StreamExec` request to completion and collect every output chunk.
@@ -231,8 +250,7 @@ impl RpcTransport {
             }
         };
         let stream = self
-            .mux_conn(false)
-            .and_then(|c| c.open_stream(METHOD_STREAM_EXEC, &self.opts))
+            .with_mux(|c| c.open_stream(METHOD_STREAM_EXEC, &self.opts))
             .map_err(|e| map_rpc_error(e, what))?;
         run(stream).map_err(|e| map_rpc_error(e, what))
     }
@@ -415,7 +433,10 @@ mod tests {
 
     #[test]
     fn batch_tier_has_no_rvrp_form() {
-        assert!(matches!(to_rpc_tier(JobTier::Spot), Some(edge::JobTier::Spot)));
+        assert!(matches!(
+            to_rpc_tier(JobTier::Spot),
+            Some(edge::JobTier::Spot)
+        ));
         assert!(to_rpc_tier(JobTier::Batch).is_none());
     }
 

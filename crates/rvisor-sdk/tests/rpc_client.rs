@@ -68,14 +68,14 @@ fn api_bin() -> Option<PathBuf> {
     bin.is_file().then_some(bin)
 }
 
-fn start_api(tls: Option<(&Path, &Path)>) -> Option<Api> {
+fn start_api(tls: Option<(&Path, &Path)>, rpc_listen: &str) -> Option<Api> {
     let Some(bin) = api_bin() else {
         eprintln!("skipping: build `rvisor-infra-api` first (cargo build --bin rvisor-infra-api)");
         return None;
     };
     let dir = TempDir::new("api");
     let mut cmd = Command::new(bin);
-    cmd.args(["--listen", "127.0.0.1:0", "--rpc-listen", "127.0.0.1:0"])
+    cmd.args(["--listen", "127.0.0.1:0", "--rpc-listen", rpc_listen])
         .arg("--state-dir")
         .arg(dir.0.join("state"))
         .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
@@ -87,8 +87,13 @@ fn start_api(tls: Option<(&Path, &Path)>) -> Option<Api> {
             .arg("--rpc-tls-key")
             .arg(key);
     }
-    let mut child = cmd.spawn().expect("spawn rvisor-infra-api");
-    let stdout = child.stdout.take().unwrap();
+    let mut api = Api {
+        child: cmd.spawn().expect("spawn rvisor-infra-api"),
+        http: String::new(),
+        rpc: String::new(),
+        _dir: dir,
+    };
+    let stdout = api.child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -108,12 +113,9 @@ fn start_api(tls: Option<(&Path, &Path)>) -> Option<Api> {
             rpc = Some(a.to_owned());
         }
     }
-    Some(Api {
-        child,
-        http: format!("http://{}", http.unwrap()),
-        rpc: rpc.unwrap(),
-        _dir: dir,
-    })
+    api.http = format!("http://{}", http.unwrap());
+    api.rpc = rpc.unwrap();
+    Some(api)
 }
 
 fn create_req() -> CreateSandboxRequest {
@@ -125,7 +127,9 @@ fn create_req() -> CreateSandboxRequest {
 
 #[test]
 fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
-    let Some(api) = start_api(None) else { return };
+    let Some(api) = start_api(None, "127.0.0.1:0") else {
+        return;
+    };
     let rpc_url = format!("rvrp://{}", api.rpc);
     let client = Client::new(
         ClientConfig::new(&api.http)
@@ -233,6 +237,43 @@ fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
 }
 
 #[test]
+fn reconnects_after_the_api_restarts_on_the_same_port() {
+    let Some(api) = start_api(None, "127.0.0.1:0") else {
+        return;
+    };
+    let client =
+        Client::new(ClientConfig::new(format!("rvrp://{}", api.rpc)).with_api_key(ADMIN_KEY))
+            .unwrap();
+    let exec = |id| {
+        let req = ExecStreamRequest {
+            job_shard: 0,
+            job_seq: 0,
+            chunk_count: 1,
+            chunk_bytes: 4,
+            delay_ms: 0,
+            stdin_chunk: Vec::new(),
+        };
+        client.stream_exec(id, req).map(|c| c.len())
+    };
+    let first = client.create_sandbox(&create_req()).unwrap();
+    client.ping().unwrap();
+    assert_eq!(exec(first.job_id).unwrap(), 1);
+
+    let rpc_listen = api.rpc.clone();
+    drop(api);
+    let Some(_api) = start_api(None, &rpc_listen) else {
+        return;
+    };
+    let second = client.create_sandbox(&create_req()).unwrap();
+    assert_eq!(exec(second.job_id).unwrap(), 1);
+    client.ping().unwrap();
+    assert_eq!(
+        client.get_sandbox(second.job_id).unwrap().job_id,
+        second.job_id
+    );
+}
+
+#[test]
 fn rvrps_tls13_with_ca_cert_and_server_name() {
     let tls = common::generate_ephemeral_localhost_tls();
     let dir = TempDir::new("tls");
@@ -244,7 +285,7 @@ fn rvrps_tls13_with_ca_cert_and_server_name() {
     fs::write(&cert, &tls.server_cert_pem).unwrap();
     fs::write(&key, &tls.server_key_pem).unwrap();
     fs::write(&ca, &tls.ca_cert_pem).unwrap();
-    let Some(api) = start_api(Some((&cert, &key))) else {
+    let Some(api) = start_api(Some((&cert, &key)), "127.0.0.1:0") else {
         return;
     };
     let port = api.rpc.rsplit_once(':').unwrap().1;
@@ -274,8 +315,26 @@ fn rvrps_tls13_with_ca_cert_and_server_name() {
             .with_rpc_server_name("not-the-cert.example"),
     )
     .unwrap();
-    assert!(wrong_name.get_sandbox(created.job_id).is_err());
+    let e = wrong_name.get_sandbox(created.job_id).unwrap_err();
+    assert!(e.to_string().contains("not valid for name"), "{e}");
+
+    let other_ca = dir.0.join("other-ca.pem");
+    fs::write(
+        &other_ca,
+        common::generate_ephemeral_localhost_tls().ca_cert_pem,
+    )
+    .unwrap();
+    let untrusted = Client::new(
+        ClientConfig::new(&url)
+            .with_api_key(ADMIN_KEY)
+            .with_rpc_ca_cert(other_ca.to_str().unwrap())
+            .with_rpc_server_name("localhost"),
+    )
+    .unwrap();
+    let e = untrusted.get_sandbox(created.job_id).unwrap_err();
+    assert!(e.to_string().contains("invalid peer certificate"), "{e}");
 
     let plain = Client::new(ClientConfig::new(format!("rvrp://127.0.0.1:{port}"))).unwrap();
-    assert!(plain.get_sandbox(created.job_id).is_err());
+    let e = plain.get_sandbox(created.job_id).unwrap_err();
+    assert_eq!(e.status_code(), Some(503), "{e}");
 }

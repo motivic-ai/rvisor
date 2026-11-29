@@ -7,9 +7,11 @@ built (`cargo build --bin rvisor-infra-api`), on ephemeral ports in a fresh temp
 from __future__ import annotations
 
 import os
+import queue
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -126,44 +128,65 @@ class ConfigTest(unittest.TestCase):
             Client(f"rvrp://127.0.0.1:{port}").get_sandbox("0:1")
 
 
+def _stop(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait(timeout=10)
+    if proc.stdout is not None:
+        proc.stdout.close()
+
+
+def _start_api(state_dir: str, rpc_listen: str = "127.0.0.1:0") -> tuple[subprocess.Popen, str, str]:
+    """Start `rvisor-infra-api`; returns `(proc, http_url, rpc_url)` and kills it on failure."""
+    proc = subprocess.Popen(
+        [
+            _api_bin(),
+            "--listen", "127.0.0.1:0",
+            "--rpc-listen", rpc_listen,
+            "--state-dir", state_dir,
+            "--api-key", _ADMIN,
+            "--ready-timeout-ms", "200",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        lines: queue.Queue[str] = queue.Queue()
+
+        def pump() -> None:
+            for line in proc.stdout:
+                lines.put(line)
+
+        threading.Thread(target=pump, daemon=True).start()
+        http = rpc_addr = None
+        while http is None or rpc_addr is None:
+            line = lines.get(timeout=15)
+            if line.startswith("listening="):
+                http = line.split("=", 1)[1].strip()
+            elif line.startswith("rpc_listen="):
+                rpc_addr = line.split("=", 1)[1].strip()
+        return proc, f"http://{http}", f"rvrp://{rpc_addr}"
+    except BaseException:
+        _stop(proc)
+        raise
+
+
 @unittest.skipUnless(_api_bin(), "build rvisor-infra-api first (cargo build --bin rvisor-infra-api)")
 class LiveApiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = tempfile.mkdtemp(prefix=f"rvisor-py-rpc-{os.getpid()}-")
-        cls.proc = subprocess.Popen(
-            [
-                _api_bin(),
-                "--listen", "127.0.0.1:0",
-                "--rpc-listen", "127.0.0.1:0",
-                "--state-dir", os.path.join(cls.tmp, "state"),
-                "--api-key", _ADMIN,
-                "--ready-timeout-ms", "200",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            start_new_session=True,
-        )
-        http = rpc_addr = None
-        assert cls.proc.stdout is not None
-        while http is None or rpc_addr is None:
-            line = cls.proc.stdout.readline()
-            if not line:
-                raise RuntimeError("rvisor-infra-api exited before reporting its addresses")
-            if line.startswith("listening="):
-                http = line.split("=", 1)[1].strip()
-            elif line.startswith("rpc_listen="):
-                rpc_addr = line.split("=", 1)[1].strip()
-        cls.http_url = f"http://{http}"
-        cls.rpc_url = f"rvrp://{rpc_addr}"
+        try:
+            cls.proc, cls.http_url, cls.rpc_url = _start_api(os.path.join(cls.tmp, "state"))
+        except BaseException:
+            shutil.rmtree(cls.tmp, ignore_errors=True)
+            raise
 
     @classmethod
     def tearDownClass(cls) -> None:
-        cls.proc.kill()
-        cls.proc.wait(timeout=10)
-        if cls.proc.stdout is not None:
-            cls.proc.stdout.close()
+        _stop(cls.proc)
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def client(self, **kw) -> Client:
@@ -229,6 +252,28 @@ class LiveApiTest(unittest.TestCase):
         with ThreadPoolExecutor(16) as pool:
             ids = list(pool.map(lambda _: c.get_sandbox(sb.id).id, range(256)))
         self.assertEqual(set(ids), {sb.id})
+
+    def test_reconnects_after_the_api_restarts_on_the_same_port(self) -> None:
+        tmp = tempfile.mkdtemp(prefix=f"rvisor-py-rpc-restart-{os.getpid()}-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        proc, _, url = _start_api(os.path.join(tmp, "a"))
+        self.addCleanup(_stop, proc)
+        streamer, pinger = Client(url, api_key=_ADMIN), Client(url, api_key=_ADMIN)
+        for c in (streamer, pinger):
+            self.addCleanup(c.close)
+        sb = streamer.create_sandbox(wait_ready=False)
+        self.assertEqual(len(streamer.stream_exec(sb.id, chunk_count=1, chunk_bytes=4)), 1)
+        self.assertGreater(pinger.ping(), 0.0)
+
+        _stop(proc)
+        proc, _, _ = _start_api(os.path.join(tmp, "b"), url.removeprefix("rvrp://"))
+        self.addCleanup(_stop, proc)
+        fresh = Client(url, api_key=_ADMIN)
+        self.addCleanup(fresh.close)
+        sb = fresh.create_sandbox(wait_ready=False)
+        self.assertEqual(len(streamer.stream_exec(sb.id, chunk_count=1, chunk_bytes=4)), 1)
+        self.assertGreater(pinger.ping(), 0.0)
+        self.assertEqual(pinger.get_sandbox(sb.id).id, sb.id)
 
 
 if __name__ == "__main__":

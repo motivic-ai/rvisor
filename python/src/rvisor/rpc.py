@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import threading
-from typing import Mapping
+from typing import Callable, Mapping, TypeVar
 
 from . import rvisor_edge_rvrpc as edge
 from .errors import (
@@ -28,6 +28,8 @@ from .types import (
     TerminateOutcome,
     TerminateResponse,
 )
+
+T = TypeVar("T")
 
 ENV_RPC_URL = "RVISOR_RPC_URL"
 ENV_RPC_CA_CERT = "RVISOR_RPC_CA_CERT"
@@ -147,24 +149,38 @@ class RpcTransport:
                 raise TransportError(f"RVRP connect {self._addr}: {exc}") from exc
             return self._conn
 
-    def _call(self, method: int, body: bytes, what: str) -> bytes:
+    def _dead(self, conn: RvrpClientConn) -> bool:
+        if conn.is_draining():
+            return True
+        try:
+            conn.ping(timeout=self._deadline_ms / 1000.0)
+        except RvrpError:
+            return True
+        return False
+
+    def _with_conn(self, what: str, fn: Callable[[RvrpClientConn], T]) -> T:
+        """Run `fn`, and once more on a fresh connection only when the shared one is dead."""
         conn = self._connection()
-        for attempt in (0, 1):
-            try:
-                return conn.call_unary(
-                    method, body, deadline_ms=self._deadline_ms, auth_token=self._api_key
-                )
-            except RvrpError as exc:
-                if exc.code != StatusCode.UNAVAILABLE or attempt:
-                    raise map_rpc_error(exc, what) from exc
-            conn = self._connection(stale=conn)
-        raise AssertionError("unreachable")
+        try:
+            return fn(conn)
+        except RvrpError as exc:
+            if exc.code != StatusCode.UNAVAILABLE or not self._dead(conn):
+                raise map_rpc_error(exc, what) from exc
+        try:
+            return fn(self._connection(stale=conn))
+        except RvrpError as exc:
+            raise map_rpc_error(exc, what) from exc
+
+    def _call(self, method: int, body: bytes, what: str) -> bytes:
+        return self._with_conn(
+            what,
+            lambda c: c.call_unary(
+                method, body, deadline_ms=self._deadline_ms, auth_token=self._api_key
+            ),
+        )
 
     def ping(self) -> float:
-        try:
-            return self._connection().ping(timeout=self._deadline_ms / 1000.0)
-        except RvrpError as exc:
-            raise map_rpc_error(exc, "PING") from exc
+        return self._with_conn("PING", lambda c: c.ping(timeout=self._deadline_ms / 1000.0))
 
     def create_sandbox(
         self,
@@ -243,10 +259,14 @@ class RpcTransport:
             stdin_chunk=bytes(stdin),
         )
         chunks: list[edge.ExecStreamChunk] = []
-        try:
-            with self._connection().open_stream(
+        opened = self._with_conn(
+            "StreamExec",
+            lambda c: c.open_stream(
                 edge.METHOD_STREAM_EXEC, deadline_ms=self._deadline_ms, auth_token=self._api_key
-            ) as stream:
+            ),
+        )
+        try:
+            with opened as stream:
                 stream.send(req.encode())
                 stream.close_send()
                 while (raw := stream.recv_next()) is not None:

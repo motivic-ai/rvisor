@@ -320,11 +320,12 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
     return results
 
 
-def run_rpc_tier(*, strict: bool) -> list[CaseResult]:
+def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]:
     rpc_url = os.environ.get("RVISOR_RPC_URL", "").strip()
     if not rpc_url:
         detail = "RVISOR_RPC_URL not set (server without RVRP)"
-        return [CaseResult("rpc", "rvrp_endpoint", "fail" if strict else "skip", 0.0, detail)]
+        status = "fail" if strict or require_rpc else "skip"
+        return [CaseResult("rpc", "rvrp_endpoint", status, 0.0, detail)]
     api_key = os.environ.get("RVISOR_API_KEY") or None
     http_url = os.environ.get("RVISOR_API_URL", "").strip()
     clients: list[rvisor.Client] = []
@@ -335,6 +336,12 @@ def run_rpc_tier(*, strict: bool) -> list[CaseResult]:
         if c.rpc_url != rpc_url or c.base_url != rpc_url:
             raise AssertionError(f"expected an RVRP-only client for {rpc_url}, got {c.base_url}")
         return c
+
+    def reap(c: rvisor.Client, job_id: str) -> None:
+        try:
+            c.terminate_sandbox(job_id)
+        except rvisor.RvisorError:
+            pass
 
     def case_ping_and_default_routing() -> str:
         c = rpc_only()
@@ -359,6 +366,12 @@ def run_rpc_tier(*, strict: bool) -> list[CaseResult]:
             cpu_millis=250,
             memory_mib=128,
         )
+        try:
+            return lifecycle(c, sb, req_id)
+        finally:
+            reap(c, sb.id)
+
+    def lifecycle(c: rvisor.Client, sb: rvisor.SandboxInfo, req_id: str) -> str:
         if c.create_sandbox(request_id=req_id).id != sb.id:
             raise AssertionError("idempotent RVRP create returned a different job_id")
         got = c.get_sandbox(sb.id)
@@ -389,16 +402,18 @@ def run_rpc_tier(*, strict: bool) -> list[CaseResult]:
         h = rvisor.Client(http_url, api_key=api_key)
         clients.append(h)
         a = c.create_sandbox(tier=rvisor.JobTier.SPOT)
-        b = h.create_sandbox(tier=rvisor.JobTier.ON_DEMAND)
+        b = None
         try:
+            b = h.create_sandbox(tier=rvisor.JobTier.ON_DEMAND)
             ha, rb = h.get_sandbox(a.id), c.get_sandbox(b.id)
             if (ha.id, ha.tier, ha.state) != (a.id, rvisor.JobTier.SPOT, c.get_sandbox(a.id).state):
                 raise AssertionError(f"HTTP view of RVRP-created {a.id} differs: {ha}")
             if (rb.id, rb.tier) != (b.id, rvisor.JobTier.ON_DEMAND):
                 raise AssertionError(f"RVRP view of HTTP-created {b.id} differs: {rb}")
         finally:
-            c.terminate_sandbox(a.id)
-            c.terminate_sandbox(b.id)
+            reap(c, a.id)
+            if b is not None:
+                reap(c, b.id)
         return f"rvrp-created {a.id} visible over HTTP, http-created {b.id} visible over RVRP"
 
     def case_stream_exec() -> str:
@@ -433,8 +448,10 @@ def run_rpc_tier(*, strict: bool) -> list[CaseResult]:
 
         def cycle(_: int) -> str:
             sb = c.create_sandbox()
-            c.get_sandbox(sb.id)
-            c.terminate_sandbox(sb.id)
+            try:
+                c.get_sandbox(sb.id)
+            finally:
+                c.terminate_sandbox(sb.id)
             return sb.id
 
         t0 = time.perf_counter()
@@ -2088,7 +2105,11 @@ def main(argv: list[str] | None = None) -> int:
         if "g1" in tiers:
             all_results.extend(run_g1_tier(strict=args.strict, guest=guest))
         if "rpc" in tiers:
-            all_results.extend(run_rpc_tier(strict=args.strict))
+            # `rvisor local up --mode real` on Linux always starts the API with `--rpc-listen`.
+            direct_real = (
+                local_stack is not None and args.local_mode == "real" and sys.platform == "linux"
+            )
+            all_results.extend(run_rpc_tier(strict=args.strict, require_rpc=direct_real))
         if "frontend" in tiers:
             all_results.extend(run_frontend_tier(strict=args.strict))
         if "m2" in tiers:
