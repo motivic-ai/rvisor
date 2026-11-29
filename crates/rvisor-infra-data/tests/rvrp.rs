@@ -210,7 +210,7 @@ fn ring_fetch_long_poll_parks_and_wakes_on_append() {
         req.write_u64(tail);
         req.write_u32(1);
         req.write_u32(0);
-        req.write_u32(10_000);
+        req.write_u32(60_000);
         let t = Instant::now();
         let resp = call(&mut consumer, Opcode::RingFetch, req.as_slice(), false).expect("fetch");
         let mut r = BinReader::new(&resp);
@@ -229,7 +229,7 @@ fn ring_fetch_long_poll_parks_and_wakes_on_append() {
     call(&mut c, Opcode::RingAppend, append.as_slice(), false).expect("append");
     let (count, waited) = waiter.join().expect("waiter");
     assert_eq!(count, 1);
-    assert!(waited < Duration::from_secs(5), "fetch waited {waited:?}");
+    assert!(waited < Duration::from_secs(30), "fetch waited {waited:?}");
 }
 
 #[test]

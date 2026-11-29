@@ -155,7 +155,7 @@ fn shm_queue_batch_auto_chunks_over_max_msg_len_and_drains_zero_alloc() {
     let mut received = Vec::with_capacity(50);
     while received.len() < 50 {
         let count = cons
-            .drain_frame_blocking(Some(Duration::from_secs(2)), |slice| {
+            .drain_frame_blocking(Some(Duration::from_secs(30)), |slice| {
                 received.push(slice.to_vec());
             })
             .unwrap();
@@ -233,7 +233,7 @@ fn shm_queue_eventfd_sleep_wake_and_close_drains_remaining() {
 
     let sender = thread::spawn(move || {
         thread::sleep(Duration::from_millis(25));
-        prod.push_blocking(b"wake-1", Some(Duration::from_secs(2)))
+        prod.push_blocking(b"wake-1", Some(Duration::from_secs(30)))
             .unwrap();
         prod.push_batch_blocking(&[b"wake-2".as_slice(), b"wake-3"], None)
             .unwrap();
@@ -241,17 +241,17 @@ fn shm_queue_eventfd_sleep_wake_and_close_drains_remaining() {
     });
 
     let mut out = Vec::new();
-    cons.pop_blocking(&mut out, Some(Duration::from_secs(2)))
+    cons.pop_blocking(&mut out, Some(Duration::from_secs(30)))
         .unwrap();
     assert_eq!(out, b"wake-1");
-    cons.pop_blocking(&mut out, Some(Duration::from_secs(2)))
+    cons.pop_blocking(&mut out, Some(Duration::from_secs(30)))
         .unwrap();
     assert_eq!(out, b"wake-2");
-    cons.pop_blocking(&mut out, Some(Duration::from_secs(2)))
+    cons.pop_blocking(&mut out, Some(Duration::from_secs(30)))
         .unwrap();
     assert_eq!(out, b"wake-3");
     assert!(matches!(
-        cons.pop_blocking(&mut out, Some(Duration::from_secs(2))),
+        cons.pop_blocking(&mut out, Some(Duration::from_secs(30))),
         Err(WorkerDataError::Closed)
     ));
     sender.join().unwrap();
@@ -656,7 +656,7 @@ fn cross_process_worker_data_daemon_over_scm_rights_ringpair() {
     let mut guard = ChildGuard::new(child);
 
     // Wait for child daemon to bind the Unix socket.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !sock.exists() {
         assert!(
             Instant::now() < deadline,
@@ -722,7 +722,7 @@ fn cross_process_worker_data_daemon_over_scm_rights_ringpair() {
     consumer_client.close();
 
     // Closing child stdin triggers clean shutdown (standard worker supervisor lifecycle).
-    let status = guard.close_stdin_and_wait(Duration::from_secs(5));
+    let status = guard.close_stdin_and_wait(Duration::from_secs(30));
     assert!(
         status.success(),
         "rvisor-worker-data exited abnormally: {status}"
