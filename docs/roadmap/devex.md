@@ -112,7 +112,33 @@ Ordered to get a real x86-64 guest workload running and measured 3-column (`nati
     - **M11 (Live Migration & Evacuation — Package L9):** Add continuous-load migration loop with per-step fault injection, live drain scoreboard, and cross-region evacuation E2E/bench (depends on L1–L11 + multi-node rented Linux machines).
 
 ## Decisions
-_(writing next)_
+
+### Made
+- **SDK edge protocol = `rvisor-rpc` (`RVRP` v2, 16-byte frame header, `mio` + `rustls` TLS 1.3, 0 proc-macros, pure-stdlib Python); JSON moves to `/v1/frontend`.**
+  - *Settled by:* `crates/rvisor-sdk/eval/edge-proto/BENCHMARKS.md` (`## Decision`, `## 1`, `## 2`, `## 3`) — 11/11 Rust+Python conformance parity with gRPC, 30 crates / 0 proc-macros / 0 MiB wheels (vs 113 / 6 / 20.40 MiB), `3.3–4.5x` lower Rust 32x-mux CPU, `5.7–6.1x` faster Python TLS streaming.
+  - *Reopen if:* HTTP/2 L7 gRPC proxies (`grpcurl`, Envoy transcoding) or 3+ additional non-Rust/Python SDK languages become hard requirements, or fixed-width LE `ListSandboxes(100)` size (`7.3 KiB` vs gRPC `3.5 KiB`) bottlenecks WAN traffic.
+- **Unify Edge (`0x0001..=0x00FF`) and Data (`0x1000 | opcode`) onto 16-byte `RVRP` v2 in dedicated shared-tier crate `crates/rvisor-rpc` (keeping `rvisor-protocol` 0-dep).**
+  - *Settled by:* `crates/rvisor-rpc/BENCHMARKS.md` (`## Summary (3-Trial Spread)`, `## Decision`) — `FLAG_NO_META` saves `16 B/RPC` (-33%) over 24 B `RVDT` headers, `RVRP-sync` stays within `2.2–6.6 us` of raw blocking `RVDT-24B`, and `RVRP-mux16` hits `2.72M–2.81M items/s` (`3.3–3.4x` single-stream `RVDT`).
+  - *Reopen if:* Real multi-node NVMe `rvisor-infra-data` Raft/fsync benchmarks regress after PR #231 hooks (`unix://`, `handle_unary_into`, `flush_durable_batch`, `LazyResponder`) are wired in.
+- **Rust SDK HTTP/1.1 keep-alive connection pool (bounded 16 idle sockets, `TCP_NODELAY`, zero deps) enabled by default.**
+  - *Settled by:* `crates/rvisor-sdk/BENCHMARKS.md` (`## Measured Results (Linux 6.18.58, 3 Runs)`) — `1.89x–8.51x` throughput speedup over fresh TCP across 1T GET, 1T POST, and 4T GET.
+  - *Reopen if:* `/v1/frontend` workloads require HTTP/2 multiplexing or >16 concurrent threads hit pool contention.
+- **Python SDK zero-dep stdlib `http.client` pooled transport (`HttpTransport`) for HTTP/JSON endpoints.**
+  - *Settled by:* `python/BENCHMARKS.md` (`## Summary (3 Repeated Runs, Min–Max Spread)`) — `3,925–4,366 req/s` 1T (`1.54x–1.80x` vs `urllib.request`), `2,665–3,171 req/s` 8T (`1.36x–1.77x` vs fresh TCP), `25.1–26.1 ms` cold import, 0 external packages.
+  - *Reopen if:* Native `asyncio` HTTP transport becomes required alongside binary `RVRP`.
+- **Freestanding zero-libc multi-arch 6-syscall static ELF (`~9.8 KiB`) probe, host process-tree `/proc/<pid>/smaps_rollup` PSS, and unprivileged `unshare -Urm` `runsc` OCI checkpoint/restore in `rvisor-bench runtime`.**
+  - *Settled by:* `crates/rvisor-bench/BENCHMARKS.md` (`### 1`, `### 1a`, `### 1b`) — identical binary runs under `native`, `runsc`, and Gate-G1 `rvisor-warden`, removing glibc startup/RSS noise (`20 KiB` vs `728 KiB` native PSS) and measuring all 6 rows unprivileged.
+  - *Reopen if:* M2/M3 workloads require dynamic ELF/glibc/multi-process probes (add new probe subcommands; keep the minimal Gate-G1 probe for regression continuity).
+- **Rootless `runsc --platform=systrap --rootless --ignore-cgroups --network=none do -quiet` + GoogleTest 1.18 stdout skipped-footer filtering + pure-Rust ELF verifier in `rvisor-conformance`.**
+  - *Settled by:* `crates/rvisor-conformance/BENCHMARKS.md` (`## Three-Column Summary`, `## Decisions Made From These Measurements`) — `0` harness errors across 263 ELFs, exact `gtest_stdout`/`gtest_json` parity (`9/9`, `200/201` on Tier 0), `<20 ms` static ELF verification.
+  - *Reopen if:* Non-nested KVM hardware adds `--platform=kvm` as an additional reference column.
+
+### Open
+- **x86-64 & arm64 `rvisor-warden` (`Ptrace` vs `SeccompTrap` vs non-nested `KVM`) vs `runsc` across all 6 runtime metrics:** Settled by 3-run `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` on bare-metal KVM Linux (Step 1 + Issue #229 hardware).
+- **Unified `RVRP` v2 (`rvisor-rpc` + PR #231) vs `RVDT` v1 inside real `rvisor-infra-data` over real NICs + NVMe:** Settled by back-to-back multi-node `rvisor-infra-data` bench once `data` adopts PR #231.
+- **Python `RVRP` client concurrency & optional `asyncio` surface:** Settled by same-run Python 1T/16T `rvrpc.py` benchmark in `python/benchmarks/` after Step 4 lands.
+- **Compact varint option in `rvrpc-codegen` for large `ListSandboxes` / batch responses:** Settled by `ListSandboxes(1000)` WAN wire-bytes + latency measurement under M5 load testing.
+- **Pre-started warden pool vs fresh fork-exec on M3/M5 create path (200 ms target):** Settled by `cargo xtask bench create-breakdown --worker real` (Step 10).
 
 ## Traps
 _(writing next)_
