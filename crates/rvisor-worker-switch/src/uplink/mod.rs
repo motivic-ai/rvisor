@@ -87,6 +87,13 @@ pub struct HostUplinkStats {
     pub sandboxes: u64,
     /// Flushes that found a sandbox's NIC full and left frames in its gateway stack.
     pub nic_full: u64,
+    /// Turns given to open TCP flows.
+    pub relay_turns: u64,
+    /// Turns that stopped because the gateway stack's send buffer towards a sandbox was full:
+    /// the sandbox had not acknowledged or opened its window.
+    pub sandbox_send_full: u64,
+    /// Turns that stopped because a host socket's send buffer was full.
+    pub host_write_full: u64,
     /// Times the gateway thread woke from its wait.
     pub loop_passes: u64,
     /// CPU time of the gateway thread, where the host reports it.
@@ -108,6 +115,9 @@ struct Counters {
     unsupported_frames: AtomicU64,
     sandboxes: AtomicU64,
     nic_full: AtomicU64,
+    relay_turns: AtomicU64,
+    sandbox_send_full: AtomicU64,
+    host_write_full: AtomicU64,
     loop_passes: AtomicU64,
     thread_id: AtomicU64,
 }
@@ -187,6 +197,9 @@ impl HostSocketUplink {
             unsupported_frames: get(&c.unsupported_frames),
             sandboxes: get(&c.sandboxes),
             nic_full: get(&c.nic_full),
+            relay_turns: get(&c.relay_turns),
+            sandbox_send_full: get(&c.sandbox_send_full),
+            host_write_full: get(&c.host_write_full),
             loop_passes: get(&c.loop_passes),
             cpu_ns: thread_cpu_ns(get(&c.thread_id)),
         }

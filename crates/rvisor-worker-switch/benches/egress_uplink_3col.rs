@@ -26,6 +26,8 @@ use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr as StdSocketAddr, TcpListe
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,7 +36,7 @@ use rvisor_kernel_net::abi::AF_INET;
 use rvisor_kernel_net::tcp::{SocketAddr, TcpSocketId, TcpState};
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
 use rvisor_worker_switch::{
-    EgressPolicy, HostUplinkConfig, IpCidr, MockUpstreamResolver, SwitchStats,
+    EgressPolicy, HostUplinkConfig, HostUplinkStats, IpCidr, MockUpstreamResolver, SwitchStats,
 };
 use support::{Sandbox, World};
 
@@ -236,6 +238,9 @@ fn guest_send_all(sb: &Sandbox, sock: TcpSocketId, data: &[u8]) {
     }
 }
 
+static GUEST_READS: AtomicU64 = AtomicU64::new(0);
+static GUEST_EMPTY_READS: AtomicU64 = AtomicU64::new(0);
+
 /// Bytes read until `want` or end of stream.
 fn guest_recv(sb: &Sandbox, sock: TcpSocketId, buf: &mut [u8], want: usize) -> usize {
     let mut got = 0;
@@ -243,8 +248,12 @@ fn guest_recv(sb: &Sandbox, sock: TcpSocketId, buf: &mut [u8], want: usize) -> u
     while got < want {
         match sb.recv_some(sock, buf) {
             Some(0) => break,
-            Some(n) => got += n,
+            Some(n) => {
+                got += n;
+                GUEST_READS.fetch_add(1, Relaxed);
+            }
             None => {
+                GUEST_EMPTY_READS.fetch_add(1, Relaxed);
                 assert!(Instant::now() < deadline, "guest recv timed out");
                 thread::yield_now();
             }
@@ -310,7 +319,9 @@ struct Probe {
     at: Instant,
     threads: Vec<(String, u64, u64)>,
     switch: SwitchStats,
+    uplink: HostUplinkStats,
     pump: [u64; 7],
+    guest_reads: [u64; 2],
 }
 
 impl Probe {
@@ -337,11 +348,13 @@ impl Probe {
             }
         }
         let c = &sb.driver.counters;
-        let get = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+        let get = |a: &AtomicU64| a.load(Relaxed);
         Self {
             at: Instant::now(),
             threads,
             switch: world.switch.stats(),
+            uplink: world.stats(),
+            guest_reads: [get(&GUEST_READS), get(&GUEST_EMPTY_READS)],
             pump: [
                 get(&c.rx_batches),
                 get(&c.rx_frames),
@@ -389,6 +402,15 @@ impl Probe {
             d[4],
             d[5],
             pct(d[6])
+        );
+        let (u, b) = (&self.uplink, &before.uplink);
+        line += &format!(
+            "; uplink relay turns {}, ended on a full send buffer to the guest {}, on a full host socket {}; guest app reads {} (empty polls {})",
+            u.relay_turns - b.relay_turns,
+            u.sandbox_send_full - b.sandbox_send_full,
+            u.host_write_full - b.host_write_full,
+            self.guest_reads[0] - before.guest_reads[0],
+            self.guest_reads[1] - before.guest_reads[1],
         );
         println!("{line}");
     }

@@ -966,6 +966,7 @@ fn relay_turn(
     actions: &mut DeferredActions,
 ) -> Turn {
     let conn = flow.conn.expect("open flow has a stack socket");
+    counters.relay_turns.fetch_add(1, Ordering::Relaxed);
     let reset = |reset_sandbox, reset_host| Turn::Close {
         reset_sandbox,
         reset_host,
@@ -985,7 +986,10 @@ fn relay_turn(
                         .bytes_to_host
                         .fetch_add(n as u64, Ordering::Relaxed);
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => flow.host_writable = false,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    flow.host_writable = false;
+                    counters.host_write_full.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => return reset(true, false),
             }
@@ -1023,6 +1027,7 @@ fn relay_turn(
             match stack.tcp_send(conn, &flow.to_sandbox, now_us) {
                 Ok((0, a)) => {
                     actions.extend(a);
+                    counters.sandbox_send_full.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
                 Ok((n, a)) => {
@@ -1032,7 +1037,10 @@ fn relay_turn(
                         .bytes_to_sandbox
                         .fetch_add(n as u64, Ordering::Relaxed);
                 }
-                Err(e) if e.0 == EAGAIN => break,
+                Err(e) if e.0 == EAGAIN => {
+                    counters.sandbox_send_full.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
                 Err(_) => return reset(false, true),
             }
             continue;
