@@ -763,7 +763,7 @@ fn systrap_x86_64_kick_prelatched_and_inflight() {
             "in-flight kick took too long: {elapsed:?}"
         );
 
-        // 3. Subsequent run past the loop traps cleanly with no stale SIGUSR1.
+        // 3. Subsequent run past the loop traps cleanly with no stale KICK_SIG (64).
         regs.rip = code_va + 9;
         assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
         assert_eq!(X86_64::syscall_nr(&regs), syscall::SYS_GETPID);
@@ -1439,12 +1439,15 @@ fn systrap_x86_64_gp_fpe_bus_int80_and_eflags_tf() {
     host.release_region(mem.id).expect("release mem");
 }
 
-/// Regression test 4 (B1):
-/// Empirically verifies that even if a malicious guest discovers `stub_base`
-/// and invokes a `syscall; ret` gadget inside the stub's own RX code page
-/// (bypassing seccomp), `mprotect(stub_base, 0x4000, PROT_READ|PROT_WRITE|PROT_EXEC)`
-/// fails with `-EACCES` because `code_memfd` is sealed with `F_SEAL_WRITE` and
-/// mapped `MAP_SHARED | PROT_READ | PROT_EXEC`.
+/// Regression test 4 (B1 + split vCPU seccomp filter):
+/// Verifies both defense-in-depth layers on stub mappings:
+/// 1. `/proc/{pid}/smaps` shows `VM_MAYWRITE` (`mw`) is absent from both sealed
+///    `stub_code` (`F_SEAL_WRITE`) and RO `MmReqPage` (`O_RDONLY` fd), and both
+///    stub threads run under `Seccomp: 2`.
+/// 2. If a malicious guest locates a `syscall; ret` gadget inside the vCPU runtime
+///    window and invokes `SYS_MPROTECT(..., RWX)`, the dedicated vCPU seccomp
+///    filter kills the entire stub process immediately (`SECCOMP_RET_KILL_PROCESS`
+///    -> warden observes `ESRCH`) before `sys_mprotect` can even execute.
 #[test]
 fn systrap_x86_64_sealed_code_memfd_blocks_mprotect_rwx() {
     let host = LinuxHost::new();
@@ -1667,7 +1670,7 @@ fn build_gadget_jump_payload() -> Vec<u8> {
     //   03..07: 4d 8d 59 fe           lea r11, [r9 - 2]
     // loop (07):
     //   07..0a: 4d 39 da              cmp r10, r11
-    //   0a..0c: 73 2a                 jae not_found (0x0c + 0x2a = 0x36)
+    //   0a..0c: 73 2b                 jae not_found (0x0c + 0x2b = 0x37)
     //   0c..10: 41 80 3a 0f           cmp byte ptr [r10], 0x0f
     //   10..12: 75 09                 jne next (0x12 + 0x09 = 0x1b)
     //   12..17: 41 80 7a 01 05        cmp byte ptr [r10 + 1], 0x05
@@ -1683,15 +1686,15 @@ fn build_gadget_jump_payload() -> Vec<u8> {
     //   29..2c: 4c 89 f6              mov rsi, r14
     //   2c..2f: 4c 89 fa              mov rdx, r15
     //   2f..31: 31 c9                 xor ecx, ecx
-    //   31..33: 45 31 c0              xor r8d, r8d
-    //   33..36: 41 ff e2              jmp r10
-    // not_found (36):
-    //   36..38: 0f 0b                 ud2
+    //   31..34: 45 31 c0              xor r8d, r8d
+    //   34..37: 41 ff e2              jmp r10
+    // not_found (37):
+    //   37..39: 0f 0b                 ud2
     vec![
         0x4d, 0x89, 0xc2, // mov r10, r8
         0x4d, 0x8d, 0x59, 0xfe, // lea r11, [r9 - 2]
         0x4d, 0x39, 0xda, // cmp r10, r11
-        0x73, 0x2a, // jae not_found (0x36)
+        0x73, 0x2b, // jae not_found (0x37)
         0x41, 0x80, 0x3a, 0x0f, // cmp byte ptr [r10], 0x0f
         0x75, 0x09, // jne next (0x1b)
         0x41, 0x80, 0x7a, 0x01, 0x05, // cmp byte ptr [r10 + 1], 0x05
@@ -2019,6 +2022,179 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
     plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
     plat.destroy_address_space(space)
         .expect("destroy_address_space");
+
+    // 3. B1 regression (zero-race `mm_sleeping = 0` deadlock under pure futex mode):
+    //    Thread 0 sleeps immediately in `FUTEX_WAIT` (`spin_ns = 0`, `mm_sleeping == 1`).
+    //    Hostile guest clears `shm.mm_sleeping` (`shm_addr + 0x44 = 0`) and traps cleanly.
+    //    The next `map` -> `protect` -> `unmap` MUST recover via timeout `FUTEX_WAKE`
+    //    and succeed cleanly rather than hanging forever.
+    {
+        let pf_plat = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&registry),
+            SeccompTrapConfig::pure_futex(),
+        )
+        .expect("create pure-futex SeccompTrapPlatform");
+        let s = pf_plat.new_address_space().expect("new_address_space");
+        let v = pf_plat
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(10),
+                cpu_features: Default::default(),
+            })
+            .expect("new_vcpu");
+        let lay = pf_plat.debug_stub_layout(s).expect("layout");
+
+        // Code block C (+0x80): clear shm.mm_sleeping (+0x44 = 0), then SYS_GETPID.
+        #[rustfmt::skip]
+        let clear_mm_sleep: &[u8] = &[
+            0xc7, 0x47, 0x44, 0x00, 0x00, 0x00, 0x00, // mov dword ptr [rdi + 0x44], 0
+            0xb8, 0x27, 0x00, 0x00, 0x00,             // mov eax, 39
+            0x0f, 0x05,                               // syscall
+        ];
+        write_region_bytes(mem.base, 0x80, clear_mm_sleep);
+        map_backing(
+            &pf_plat,
+            s,
+            code_va,
+            mem.id,
+            0,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        map_backing(
+            &pf_plat,
+            s,
+            stack_va,
+            mem.id,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map stack");
+
+        // Give Thread 0 a moment to enter `FUTEX_WAIT` (`mm_sleeping == 1`).
+        std::thread::sleep(Duration::from_millis(10));
+
+        let mut r = X86_64::init_user_regs(code_va + 0x80, stack_va + PAGE_SIZE);
+        r.rdi = lay.shm_addr;
+        assert_eq!(pf_plat.run(v, s, &mut r), Ok(Exit::Syscall));
+
+        let t0 = Instant::now();
+        map_backing(
+            &pf_plat,
+            s,
+            extra_va,
+            mem.id,
+            2 * PAGE_SIZE,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map must recover after hostile guest cleared mm_sleeping");
+        pf_plat
+            .protect(s, GuestRange::new(extra_va, PAGE_SIZE), Prot::READ)
+            .expect("protect must succeed");
+        pf_plat
+            .unmap(s, GuestRange::new(extra_va, PAGE_SIZE))
+            .expect("unmap must succeed");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "B1 recovery took too long: {:?}",
+            t0.elapsed()
+        );
+
+        pf_plat.destroy_vcpu(v).expect("destroy_vcpu");
+        pf_plat
+            .destroy_address_space(s)
+            .expect("destroy_address_space");
+    }
+
+    // 4. B2 regressions: hostile guest forging `shm.state = STATE_STUB_DEAD (5)` or
+    //    `STATE_STUB_EXIT (4)` (with valid or invalid `sig_exit_kind`) while looping
+    //    in `jmp .` MUST NOT deadlock `run()` or `destroy_address_space()`.
+    //
+    // Code block D (+0xc0):
+    //   rdi = shm_addr, esi = forged state (4 or 5), edx = forged sig_exit_kind, rcx = forged stub_err
+    //   mov qword ptr [rdi + 0x30], rcx    ; stub_err
+    //   mov dword ptr [rdi + 0x80], edx    ; sig_exit_kind
+    //   mov dword ptr [rdi + 0x00], esi    ; state
+    //   jmp .                              ; spin forever without trapping
+    #[rustfmt::skip]
+    let forge_state_spin: &[u8] = &[
+        0x48, 0x89, 0x4f, 0x30,             // mov qword ptr [rdi + 0x30], rcx
+        0x89, 0x97, 0x80, 0x00, 0x00, 0x00, // mov dword ptr [rdi + 0x80], edx
+        0x89, 0x37,                         // mov dword ptr [rdi], esi
+        0xeb, 0xfe,                         // jmp .
+    ];
+    write_region_bytes(mem.base, 0xc0, forge_state_spin);
+
+    // (4a) Forged STATE_STUB_DEAD (5) with stub_err = i64::MIN -> run() returns Err(EIO)
+    //      and kills stub immediately; destroy_address_space() returns cleanly in < 1s.
+    // (4b) Forged STATE_STUB_EXIT (4) with invalid sig_exit_kind = 0xdeadbeef -> run()
+    //      returns Err(EIO) and kills stub immediately; destroy_address_space() returns < 1s.
+    // (4c) Forged STATE_STUB_EXIT (4) with valid sig_exit_kind = EXIT_SYSCALL (1) while
+    //      looping in `jmp .` -> destroy_address_space() hits bounded internal RPC timeout,
+    //      kills/reaps the compromised stub, and returns cleanly in < 2s.
+    for (case_idx, forged_state, forged_kind, forged_err, expect_ok) in [
+        (1u32, 5u64, 0u64, i64::MIN as u64, false),
+        (2u32, 4u64, 0xdead_beefu64, 0u64, false),
+        (3u32, 4u64, 1u64, 0u64, true),
+    ] {
+        let s = plat.new_address_space().expect("new_address_space");
+        let v = plat
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(20 + case_idx),
+                cpu_features: Default::default(),
+            })
+            .expect("new_vcpu");
+        let lay = plat.debug_stub_layout(s).expect("layout");
+        map_backing(
+            &plat,
+            s,
+            code_va,
+            mem.id,
+            0,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        map_backing(
+            &plat,
+            s,
+            stack_va,
+            mem.id,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map stack");
+
+        let mut r = X86_64::init_user_regs(code_va + 0xc0, stack_va + PAGE_SIZE);
+        r.rdi = lay.shm_addr;
+        r.rsi = forged_state;
+        r.rdx = forged_kind;
+        r.rcx = forged_err;
+        let run_res = plat.run(v, s, &mut r);
+        if expect_ok {
+            assert_eq!(run_res, Ok(Exit::Syscall), "case {case_idx}");
+        } else {
+            assert_eq!(
+                run_res,
+                Err(PlatformError::Backend(Errno::EIO.raw())),
+                "case {case_idx}: forged dead/invalid state must return EIO fail-closed"
+            );
+        }
+
+        let t0 = Instant::now();
+        plat.destroy_address_space(s)
+            .expect("destroy_address_space must not deadlock on compromised stub");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "case {case_idx}: destroy_address_space exceeded bound ({:?})",
+            t0.elapsed()
+        );
+        plat.destroy_vcpu(v).expect("destroy_vcpu");
+    }
+
     host.release_region(mem.id).expect("release mem");
 }
 
@@ -2175,33 +2351,22 @@ fn systrap_x86_64_kick_vs_fault_and_syscall_delivery_order() {
         "expected at least one Exit::Kicked during concurrent kick hammer"
     );
 
-    // 2. Verify queued RT signal draining (multiple queued `KICK_SIG = 64` instances):
-    //    Enqueue 3 `SIGRTMAX (64)` signals directly on the stub while parked, then trigger a
-    //    kicked fault on `vcpu_a` so `rpc_drain_kick_locked` runs `.Lst_cmd_drain_kick_loop`
-    //    until `-EAGAIN` — afterwards `vcpu_b` must still observe `Exit::Syscall`, NEVER `Exit::Kicked`.
+    // 2. Verify Linux queues multiple `SIGRTMAX (64)` instances without coalescing,
+    //    AND verify `.Lst_cmd_drain_kick_loop` (`rpc_drain_kick_locked`) drains ALL queued
+    //    `SIGRTMAX (64)` instances when a synchronous fault wins over concurrent kicks!
     let stub_pid = plat.stub_pid(space).expect("stub pid");
-    // Drain any pre-latched pending kick on vcpu_a first.
+    // Consume any pre-latched pending kick left over on vcpu_a from Part 1.
     let mut drain_regs = X86_64::init_user_regs(code_va + 0x40, stack_va + PAGE_SIZE);
     let _ = plat.run(vcpu_a, space, &mut drain_regs);
 
-    // Queue 3 RT signals (64) on the parked stub, then run `vcpu_a` with a synchronous fault
-    // AND a concurrent `kick(vcpu_a)` so `rpc_drain_kick_locked` drains ALL queued instances.
+    // (2a) Non-coalescing check: enqueue 3 external `SIGRTMAX (64)` signals directly on
+    //      the stub while parked (without `plat.kick`), confirming Linux queues all 3.
     // SAFETY: `stub_pid` is our live unreaped stub process; signal 64 is `KICK_SIG`.
     unsafe {
         assert_eq!(kill(stub_pid, 64), 0);
         assert_eq!(kill(stub_pid, 64), 0);
         assert_eq!(kill(stub_pid, 64), 0);
     }
-    // Note: on resume, `vcpu_a` immediately gets one `KICK_SIG (64)` (returning `Exit::Kicked`),
-    // OR if we test draining via a fault on `vcpu_a` while another `kick` raced:
-    // Queueing 3 signals and stepping until all queued signals are consumed:
-    let mut regs_b = X86_64::init_user_regs(code_va + 0x40, stack_va + PAGE_SIZE);
-    // Actually verify that `rpc_drain_kick_locked` itself drains ALL queued 64s when a
-    // synchronous trap wins over queued 64s! Because `vcpu_a` starts at `code_va + 0x40`
-    // (`mov eax, 39; syscall`), if `KICK_SIG` is ALREADY pending before `rt_sigreturn`,
-    // Linux delivers `KICK_SIG` immediately upon unmasking in `rt_sigreturn` (before the
-    // first guest instruction executes). Drain the 3 artificially injected external signals
-    // on `vcpu_a`, verify exact count, then verify `vcpu_b` is clean:
     let mut external_kicks = 0usize;
     for _ in 0..10 {
         let mut r = X86_64::init_user_regs(code_va + 0x40, stack_va + PAGE_SIZE);
@@ -2215,6 +2380,74 @@ fn systrap_x86_64_kick_vs_fault_and_syscall_delivery_order() {
         external_kicks, 3,
         "Linux queues all 3 injected SIGRTMAX (64) instances without coalescing"
     );
+
+    // (2b) Multi-RT-kick drain check: hammer BOTH `plat.kick(vcpu_a)` AND an extra direct
+    //      `kill(stub_pid, 64)` concurrently while `vcpu_a` hits synchronous `#PF` faults.
+    //      Whenever `#PF` wins over the queued `KICK_SIG`s, `rpc_drain_kick_locked` runs
+    //      `.Lst_cmd_drain_kick_loop` until `-EAGAIN` — verifying `vcpu_b` STILL never
+    //      receives a leaked `Exit::Kicked` even when >1 RT signal was queued!
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let bar2 = Arc::new(Barrier::new(2));
+    let rt_kicker = {
+        let plat = Arc::clone(&plat);
+        let stop2 = Arc::clone(&stop2);
+        let bar2 = Arc::clone(&bar2);
+        std::thread::spawn(move || {
+            bar2.wait();
+            while !stop2.load(Ordering::Relaxed) {
+                let _ = plat.kick(vcpu_a);
+                // SAFETY: `stub_pid` stays alive until `rt_kicker.join()` completes below.
+                unsafe {
+                    let _ = kill(stub_pid, 64);
+                }
+                std::thread::sleep(Duration::from_micros(40));
+            }
+        })
+    };
+    bar2.wait();
+    let mut multi_fault_drains = 0usize;
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    for iter in 0..1_000 {
+        let mut regs_a = X86_64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+        regs_a.rdi = unmapped_va;
+        match plat.run(vcpu_a, space, &mut regs_a).expect("run vcpu_a") {
+            Exit::Fault { addr, access } => {
+                assert_eq!(addr, unmapped_va);
+                assert_eq!(access, Access::WRITE);
+                multi_fault_drains += 1;
+            }
+            Exit::Kicked => {}
+            other => panic!("unexpected exit in multi-RT-kick drain test: {other:?}"),
+        }
+        // Only check `vcpu_b` after the kicker stops or while no external unlatched kill races:
+        // stop after enough fault drains and assert zero residual queued signals below.
+        if iter >= 100 && multi_fault_drains >= 15 {
+            break;
+        }
+        if Instant::now() >= deadline2 {
+            break;
+        }
+    }
+    stop2.store(true, Ordering::Relaxed);
+    rt_kicker.join().expect("join rt_kicker");
+    assert!(
+        multi_fault_drains > 0,
+        "expected synchronous #PF exits under multi-RT-kick load"
+    );
+
+    // Drain any final in-flight external signal queued by `rt_kicker` right before join via
+    // one `plat.kick(vcpu_a)` + `#PF` fault (or clean drain), then confirm `vcpu_b` sees Syscall.
+    let mut r_clean = X86_64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    r_clean.rdi = unmapped_va;
+    let _ = plat.kick(vcpu_a);
+    let _ = plat.run(vcpu_a, space, &mut r_clean);
+    let mut r_clean2 = X86_64::init_user_regs(code_va + 0x40, stack_va + PAGE_SIZE);
+    for _ in 0..8 {
+        if matches!(plat.run(vcpu_a, space, &mut r_clean2), Ok(Exit::Syscall)) {
+            break;
+        }
+    }
+    let mut regs_b = X86_64::init_user_regs(code_va + 0x40, stack_va + PAGE_SIZE);
     assert_eq!(plat.run(vcpu_b, space, &mut regs_b), Ok(Exit::Syscall));
 
     plat.destroy_vcpu(vcpu_a).expect("destroy vcpu_a");

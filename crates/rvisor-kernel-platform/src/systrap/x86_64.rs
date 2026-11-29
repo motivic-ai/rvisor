@@ -40,7 +40,7 @@
 //!      Neither `mmap`, `mprotect`, `munmap`, `recvmsg`, nor `close` is allowed
 //!      on the vCPU thread.
 //! - Asynchronous kicks use `KICK_SIG = 64` (`SIGRTMAX`), strictly above every
-//!   synchronous trap signal (`SIGILL=4 .. SIGSYS=31`), and `.Lcmd_drain_kick`
+//!   synchronous trap signal (`SIGILL=4 .. SIGSYS=31`), and `.Lst_cmd_drain_kick_loop`
 //!   loops `rt_sigtimedwait` until `-EAGAIN` so queued RT kicks are drained
 //!   completely before releasing `rpc_lock`.
 //! - Warden and stub exchange registers, signal/fault metadata, FP state (on
@@ -232,6 +232,14 @@ const MSG_NOSIGNAL: usize = 0x4000;
 
 const FUTEX_WAIT: usize = 0;
 const FUTEX_WAKE: usize = 1;
+
+/// Per-iteration futex timeout (50 ms) so warden periodically checks stub liveness
+/// and re-issues `FUTEX_WAKE` if a hostile guest cleared `mm_sleeping`/`stub_sleeping`.
+const FUTEX_POLL_NS: i64 = 50_000_000;
+/// Hard deadline (500 ms) for bounded internal stub RPCs (`STATE_STUB_READY`,
+/// `mm_ack_seq`). Internal RPCs normally finish in ~2 µs; exceeding 500 ms
+/// indicates a compromised or wedged stub, which warden kills and reaps fail-closed.
+const INTERNAL_RPC_TIMEOUT_NS: u64 = 500_000_000;
 
 const RLIMIT_NOFILE: usize = 7;
 const FALLBACK_MAX_FD_CAP: u64 = 65_536;
@@ -981,12 +989,14 @@ global_asm!(
 
     "cmp qword ptr [rsp + 40], 20",                 // msg_controllen >= CMSG_LEN(4)
     "jb .Lst_mm_mmap_bad_cmsg",
+    "cmp qword ptr [rsp + 80], 20",                 // cmsg_len >= CMSG_LEN(4)
+    "jb .Lst_mm_mmap_bad_cmsg",
     "cmp dword ptr [rsp + 88], 1",                  // cmsg_level == SOL_SOCKET
     "jne .Lst_mm_mmap_bad_cmsg",
     "cmp dword ptr [rsp + 92], 1",                  // cmsg_type == SCM_RIGHTS
     "jne .Lst_mm_mmap_bad_cmsg",
-    "mov r8d, dword ptr [rsp + 96]",                // received fd
-    "mov dword ptr [rsp + 112], r8d",               // save fd across mmap
+    "mov r13d, dword ptr [rsp + 96]",               // hold received fd in callee-saved r13d (never spill to RW stack)
+    "mov r8d, r13d",
 
     "mov eax, 9",                                   // SYS_MMAP
     "mov rdi, qword ptr [r15 + {OFF_MM_ARG0}]",     // addr (from RO MmReqPage)
@@ -999,7 +1009,7 @@ global_asm!(
     "mov qword ptr [r12 + {OFF_MM_RET}], rax",
 
     "mov eax, 3",                                   // SYS_CLOSE
-    "mov edi, dword ptr [rsp + 112]",
+    "mov edi, r13d",
     "syscall",
     "add rsp, 128",
     "jmp .Lst_mm_publish_ack",
@@ -1111,7 +1121,11 @@ global_asm!(
     "mov r14, rsi",                 // siginfo_t*
     "mov r15d, edi",                // signo
 
-    // First-time bootstrap? (jumps into Section 1 before vCPU seccomp is active)
+    // First-time bootstrap? (jumps into Section 1 before vCPU seccomp is active).
+    // Fail-closed invariant: if a hostile guest writes `STATE_BOOTING` into RW SHM
+    // after bootstrap, jumping back to `.Lst_sig_bootstrap` hits `prctl` outside the
+    // vCPU BPF window with `sa_mask = -1` (SIGSYS blocked), causing the Linux kernel
+    // to force-kill the entire stub process (`force_sig_seccomp`).
     "cmp dword ptr [r12 + {OFF_STATE}], {STATE_BOOTING}",
     "je .Lst_sig_bootstrap",
     "jmp .Lst_sig_guest_trap",
@@ -1498,15 +1512,8 @@ global_asm!(
     ".Lst_pub_done:",
     "ret",
 
-    // Fatal path inside vCPU runtime (ends with `ud2` so no trailing `syscall`
-    // can ever yield `instruction_pointer == __rvisor_stub_code_end`).
-    ".Lst_vcpu_fatal:",
-    "mov qword ptr [r12 + {OFF_STUB_ERR}], rax",
-    "mov edi, {STATE_STUB_DEAD}",
-    "call .Lst_publish_and_wake_warden",
-    "mov eax, 231",                                 // SYS_EXIT_GROUP
-    "mov edi, 127",
-    "syscall",
+    // Explicit trailing `ud2` so no `syscall` inside Section 3 can ever yield
+    // `seccomp_data.instruction_pointer == __rvisor_stub_code_end`.
     "ud2",
 
     ".globl __rvisor_stub_code_end",
@@ -1999,7 +2006,7 @@ unsafe fn raw_atomic<'a>(p: *const AtomicU32) -> &'a AtomicU32 {
 }
 
 /// Safely decode a stub RPC return value without ever panicking on hostile values
-/// (e.g. `i64::MIN` written by an untrusted guest into `shm.rpc_ret`).
+/// (e.g. `i64::MIN` written by an untrusted guest into `shm.rpc_ret` or `shm.mm_ret`).
 #[inline]
 fn decode_rpc_i64(ret: i64) -> Result<u64, PlatformError> {
     if (-4095..0).contains(&ret) {
@@ -2009,6 +2016,17 @@ fn decode_rpc_i64(ret: i64) -> Result<u64, PlatformError> {
     } else {
         Ok(ret as u64)
     }
+}
+
+/// Safely decode `shm.stub_err` without panicking on hostile values (e.g. `i64::MIN`).
+#[inline]
+fn decode_stub_dead_error(code: i64) -> PlatformError {
+    let errno = if (-4095..0).contains(&code) {
+        (-code) as i32
+    } else {
+        Errno::EIO.raw()
+    };
+    errno_to_platform_error(errno)
 }
 
 #[inline]
@@ -2502,7 +2520,8 @@ fn init_seccomp_bpf_templates(shm: *mut ShmControl, has_fsgsbase: bool) {
 
 /// Re-open an existing memfd as `O_RDONLY | O_CLOEXEC` via `/proc/self/fd/<fd>`
 /// so mapping it `MAP_SHARED | PROT_READ` in the stub clears `VM_MAYWRITE`.
-fn try_open_readonly_memfd(fd: i32) -> Option<OwnedFd> {
+/// Fails closed if `/proc/self/fd/<fd>` cannot be opened read-only.
+fn open_readonly_memfd(fd: i32) -> Result<OwnedFd, PlatformError> {
     let path = format!("/proc/self/fd/{fd}\0");
     sys::openat(
         sys::AT_FDCWD,
@@ -2510,8 +2529,8 @@ fn try_open_readonly_memfd(fd: i32) -> Option<OwnedFd> {
         sys::O_RDONLY | sys::O_CLOEXEC,
         0,
     )
-    .ok()
     .map(OwnedFd::new)
+    .map_err(errno_to_platform_error)
 }
 
 fn random_probe_start_slot() -> u64 {
@@ -2930,12 +2949,19 @@ impl StubProcess {
         };
 
         // Open a read-only file description for `mm_req_fd` so the stub's mapping has
-        // `VM_MAYWRITE` cleared at the kernel level (falls back to `mm_req_fd` if `/proc/self/fd`
-        // is unavailable; the stub still maps it `PROT_READ` and blocks `mprotect` on vCPU threads).
-        let mm_req_ro = try_open_readonly_memfd(mm_req_fd.as_raw_fd());
-        let child_mm_req_fd = mm_req_ro
-            .as_ref()
-            .map_or(mm_req_fd.as_raw_fd(), OwnedFd::as_raw_fd);
+        // `VM_MAYWRITE` cleared at the kernel level (fails closed if unavailable).
+        let mm_req_ro = match open_readonly_memfd(mm_req_fd.as_raw_fd()) {
+            Ok(fd) => fd,
+            Err(e) => {
+                // SAFETY: Clean up mappings on partial failure.
+                unsafe {
+                    let _ = sys::munmap(shm_raw, SHM_SIZE);
+                    let _ = sys::munmap(mm_req_raw, MM_REQ_SIZE);
+                }
+                return Err(e);
+            }
+        };
+        let child_mm_req_fd = mm_req_ro.as_raw_fd();
 
         let spin_tsc = ns_to_tsc(config.spin_ns);
         let has_fsgsbase = has_kernel_fsgsbase();
@@ -3010,7 +3036,7 @@ impl StubProcess {
         // Wait until BOTH threads finish seccomp installation and enter their runtime loops:
         // - Thread 1 (vCPU) publishes `STATE_STUB_READY` after installing `vcpu_bpf_filters`.
         // - Thread 0 (MM) publishes `mm_ack_seq == 0` after installing `mm_bpf_filters`.
-        if let Err(e) = stub.wait_for_state(STATE_STUB_READY) {
+        if let Err(e) = stub.wait_for_stub_ready() {
             stub.terminate_and_reap();
             return Err(e);
         }
@@ -3102,8 +3128,31 @@ impl StubProcess {
         }
     }
 
+    /// Wait (unbounded, until guest traps/kicks or stub dies) for Thread 1 to publish `STATE_STUB_EXIT`.
+    ///
+    /// On `STATE_STUB_DEAD` (including forged `STATE_STUB_DEAD` by a hostile guest),
+    /// kills and reaps the stub immediately before returning `Err`.
+    fn wait_for_guest_exit(&self) -> Result<(), PlatformError> {
+        self.wait_for_state_inner(STATE_STUB_EXIT, None)
+    }
+
+    /// Bounded internal RPC wait for Thread 1 to publish `STATE_STUB_READY`.
+    ///
+    /// - On each 50 ms `ETIMEDOUT`, unconditionally re-issues `FUTEX_WAKE` if `state == STATE_WARDEN_CMD`,
+    ///   defeating hostile guest clearing of `shm.stub_sleeping`.
+    /// - Enforces [`INTERNAL_RPC_TIMEOUT_NS`]; if a compromised stub fails to reply in time
+    ///   (e.g., forged `STATE_STUB_EXIT` while spinning in guest code), kills and reaps the stub
+    ///   fail-closed and returns `Err(EIO)`.
+    fn wait_for_stub_ready(&self) -> Result<(), PlatformError> {
+        self.wait_for_state_inner(STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS))
+    }
+
     /// Wait for Thread 1 (vCPU) to transition `shm.state` to `expected` (spin-before-futex).
-    fn wait_for_state(&self, expected: u32) -> Result<(), PlatformError> {
+    fn wait_for_state_inner(
+        &self,
+        expected: u32,
+        max_wait_ns: Option<u64>,
+    ) -> Result<(), PlatformError> {
         let state = self.shm_state();
         let warden_sleeping = self.shm_warden_sleeping();
 
@@ -3113,7 +3162,9 @@ impl StubProcess {
             return Ok(());
         }
         if cur == STATE_STUB_DEAD {
-            return Err(self.stub_dead_error());
+            let err = self.stub_dead_error();
+            self.terminate_and_reap();
+            return Err(err);
         }
 
         // Spin phase (skipped immediately when `spin_tsc == 0`).
@@ -3127,7 +3178,9 @@ impl StubProcess {
                         return Ok(());
                     }
                     if s == STATE_STUB_DEAD {
-                        return Err(self.stub_dead_error());
+                        let err = self.stub_dead_error();
+                        self.terminate_and_reap();
+                        return Err(err);
                     }
                 }
                 if rdtsc().wrapping_sub(deadline) < (1u64 << 63) {
@@ -3137,13 +3190,16 @@ impl StubProcess {
         }
 
         // Futex sleep phase (Dekker-ordered against stub's xchg + load).
+        let wait_start_ns = max_wait_ns.map(|_| monotonic_nanos());
         loop {
             let s = state.load(Ordering::Acquire);
             if s == expected {
                 return Ok(());
             }
             if s == STATE_STUB_DEAD {
-                return Err(self.stub_dead_error());
+                let err = self.stub_dead_error();
+                self.terminate_and_reap();
+                return Err(err);
             }
 
             warden_sleeping.store(1, Ordering::SeqCst);
@@ -3154,10 +3210,12 @@ impl StubProcess {
             }
             if s2 == STATE_STUB_DEAD {
                 warden_sleeping.store(0, Ordering::Release);
-                return Err(self.stub_dead_error());
+                let err = self.stub_dead_error();
+                self.terminate_and_reap();
+                return Err(err);
             }
 
-            let err = futex_wait_timeout(state, s2, 50_000_000);
+            let err = futex_wait_timeout(state, s2, FUTEX_POLL_NS);
             warden_sleeping.store(0, Ordering::Release);
             // m3: poll stub exit on BOTH `ETIMEDOUT` and `EINTR`.
             if (err == Errno::ETIMEDOUT.raw() || err == Errno::EINTR.raw())
@@ -3165,10 +3223,28 @@ impl StubProcess {
             {
                 return Err(PlatformError::Backend(Errno::ESRCH.raw()));
             }
+            if err == Errno::ETIMEDOUT.raw() {
+                // Defeat hostile guest clearing `shm.stub_sleeping = 0`: if warden's command
+                // is still unconsumed, wake Thread 1 unconditionally.
+                if state.load(Ordering::Acquire) == STATE_WARDEN_CMD {
+                    futex_wake_shared(state, 1);
+                }
+                if let (Some(limit_ns), Some(start_ns)) = (max_wait_ns, wait_start_ns)
+                    && monotonic_nanos().saturating_sub(start_ns) >= limit_ns
+                {
+                    self.terminate_and_reap();
+                    return Err(PlatformError::Backend(Errno::EIO.raw()));
+                }
+            }
         }
     }
 
-    /// Wait for Thread 0 (MM) to publish `shm.mm_ack_seq == expected_seq` (spin-before-futex).
+    /// Bounded internal RPC wait for Thread 0 (MM) to publish `shm.mm_ack_seq == expected_seq`.
+    ///
+    /// - On every 50 ms `ETIMEDOUT`, unconditionally re-issues `FUTEX_WAKE` on
+    ///   `mm_req.mm_seq`, defeating hostile guest clearing of `shm.mm_sleeping = 0` (B1).
+    /// - Enforces [`INTERNAL_RPC_TIMEOUT_NS`]; if Thread 0 fails to reply in time, kills
+    ///   and reaps the stub fail-closed and returns `Err(EIO)` (B2).
     fn wait_for_mm_ack(&self, expected_seq: u32) -> Result<(), PlatformError> {
         let ack = self.shm_mm_ack_seq();
         let state = self.shm_state();
@@ -3178,7 +3254,9 @@ impl StubProcess {
             return Ok(());
         }
         if state.load(Ordering::Acquire) == STATE_STUB_DEAD {
-            return Err(self.stub_dead_error());
+            let err = self.stub_dead_error();
+            self.terminate_and_reap();
+            return Err(err);
         }
 
         if self.spin_tsc != 0 {
@@ -3190,7 +3268,9 @@ impl StubProcess {
                         return Ok(());
                     }
                     if state.load(Ordering::Acquire) == STATE_STUB_DEAD {
-                        return Err(self.stub_dead_error());
+                        let err = self.stub_dead_error();
+                        self.terminate_and_reap();
+                        return Err(err);
                     }
                 }
                 if rdtsc().wrapping_sub(deadline) < (1u64 << 63) {
@@ -3199,13 +3279,16 @@ impl StubProcess {
             }
         }
 
+        let wait_start_ns = monotonic_nanos();
         loop {
             let cur = ack.load(Ordering::Acquire);
             if cur == expected_seq {
                 return Ok(());
             }
             if state.load(Ordering::Acquire) == STATE_STUB_DEAD {
-                return Err(self.stub_dead_error());
+                let err = self.stub_dead_error();
+                self.terminate_and_reap();
+                return Err(err);
             }
 
             warden_sleeping.store(1, Ordering::SeqCst);
@@ -3216,15 +3299,26 @@ impl StubProcess {
             }
             if state.load(Ordering::SeqCst) == STATE_STUB_DEAD {
                 warden_sleeping.store(0, Ordering::Release);
-                return Err(self.stub_dead_error());
+                let err = self.stub_dead_error();
+                self.terminate_and_reap();
+                return Err(err);
             }
 
-            let err = futex_wait_timeout(ack, cur2, 50_000_000);
+            let err = futex_wait_timeout(ack, cur2, FUTEX_POLL_NS);
             warden_sleeping.store(0, Ordering::Release);
             if (err == Errno::ETIMEDOUT.raw() || err == Errno::EINTR.raw())
                 && self.poll_stub_exited()
             {
                 return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+            if err == Errno::ETIMEDOUT.raw() {
+                // B1: unconditionally wake Thread 0 on timeout even if a hostile guest
+                // cleared `shm.mm_sleeping` to 0 before exiting.
+                futex_wake_shared(self.mm_req_seq(), 1);
+                if monotonic_nanos().saturating_sub(wait_start_ns) >= INTERNAL_RPC_TIMEOUT_NS {
+                    self.terminate_and_reap();
+                    return Err(PlatformError::Backend(Errno::EIO.raw()));
+                }
             }
         }
     }
@@ -3232,12 +3326,7 @@ impl StubProcess {
     fn stub_dead_error(&self) -> PlatformError {
         // SAFETY: Stub wrote `stub_err` before publishing `STATE_STUB_DEAD`.
         let code = unsafe { core::ptr::read_volatile(&raw const (*self.shm_ptr).stub_err) };
-        let errno = if (-4095..0).contains(&code) {
-            (-code) as i32
-        } else {
-            Errno::EIO.raw()
-        };
-        errno_to_platform_error(errno)
+        decode_stub_dead_error(code)
     }
 
     /// Send `sig` to the stub child under `reap_lock` (using `pidfd_send_signal` when
@@ -3399,7 +3488,7 @@ impl StubProcess {
             core::ptr::write_volatile(&raw mut (*self.shm_ptr).rpc_ret, 0);
         }
         self.signal_cmd_to_stub();
-        self.wait_for_state(STATE_STUB_READY)?;
+        self.wait_for_stub_ready()?;
         // SAFETY: Stub published `STATE_STUB_READY` after writing `fp_buf`.
         let (ret, fp_bytes) = unsafe {
             (
@@ -3424,7 +3513,7 @@ impl StubProcess {
             core::ptr::write_volatile(&raw mut (*self.shm_ptr).rpc_ret, 0);
         }
         self.signal_cmd_to_stub();
-        self.wait_for_state(STATE_STUB_READY)?;
+        self.wait_for_stub_ready()?;
         // SAFETY: Stub published `STATE_STUB_READY` after writing `rpc_ret`.
         let ret = unsafe { core::ptr::read_volatile(&raw const (*self.shm_ptr).rpc_ret) };
         decode_rpc_i64(ret)?;
@@ -3438,7 +3527,7 @@ impl StubProcess {
             core::ptr::write_volatile(&raw mut (*self.shm_ptr).rpc_ret, 0);
         }
         self.signal_cmd_to_stub();
-        self.wait_for_state(STATE_STUB_READY)?;
+        self.wait_for_stub_ready()?;
         Ok(())
     }
 
@@ -3722,13 +3811,18 @@ impl Platform for SeccompTrapPlatform {
         };
 
         // If a vCPU's live FP state sits on this stub's signal stack, pull it out before killing.
+        // Skip the RPC immediately if the stub is already dead/reaped; otherwise `rpc_get_fp_locked`
+        // enforces `INTERNAL_RPC_TIMEOUT_NS` so a hostile guest can never wedge teardown (B2).
         let owner_to_save = {
             let mut inner = stub
                 .rpc_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let owner = inner.current_fp_owner.take();
-            let fp_opt = if owner.is_some() {
+            let can_pull = owner.is_some()
+                && stub.shm_state().load(Ordering::Acquire) != STATE_STUB_DEAD
+                && !stub.poll_stub_exited();
+            let fp_opt = if can_pull {
                 stub.rpc_get_fp_locked(&mut inner).ok()
             } else {
                 None
@@ -4135,7 +4229,7 @@ impl SeccompTrapPlatform {
 
         stub.write_resume_cmd(&guest_regs);
         stub.signal_cmd_to_stub();
-        let wait_res = stub.wait_for_state(STATE_STUB_EXIT);
+        let wait_res = stub.wait_for_guest_exit();
 
         let result = match wait_res {
             Ok(()) => {
@@ -4149,7 +4243,11 @@ impl SeccompTrapPlatform {
                     }),
                     EXIT_SIGNAL => Ok(Exit::Signal(SignalInfo { signo, code, addr })),
                     EXIT_KICKED => Ok(Exit::Kicked),
-                    _ => Err(PlatformError::Backend(Errno::EIO.raw())),
+                    _ => {
+                        // Invalid `sig_exit_kind` indicates corrupted/forged SHM; kill fail-closed.
+                        stub.terminate_and_reap();
+                        Err(PlatformError::Backend(Errno::EIO.raw()))
+                    }
                 }
             }
             Err(e) => Err(e),
@@ -4157,7 +4255,7 @@ impl SeccompTrapPlatform {
 
         // Clear `active_stub` BEFORE releasing `stub.rpc_lock` (B5 + M1).
         // If `kick()` raced with a non-Kicked exit, leave `ks.pending = true` so the next `run()`
-        // returns `Exit::Kicked` and drain any queued `SIGUSR1` on this stub before releasing `rpc_lock`.
+        // returns `Exit::Kicked` and drain any queued `KICK_SIG (64)` on this stub before releasing `rpc_lock`.
         let kick_fired = {
             let mut ks = vcpu_state
                 .kick_mu
@@ -4281,6 +4379,124 @@ mod tests {
                 other => panic!("unexpected BPF opcode {other:#x}"),
             }
         }
+    }
+
+    #[test]
+    fn decode_rpc_i64_and_stub_dead_error_handle_hostile_extremes() {
+        assert_eq!(decode_rpc_i64(0), Ok(0));
+        assert_eq!(decode_rpc_i64(1), Ok(1));
+        assert_eq!(decode_rpc_i64(i64::MAX), Ok(i64::MAX as u64));
+        assert_eq!(
+            decode_rpc_i64(-(Errno::ENOMEM.raw() as i64)),
+            Err(PlatformError::OutOfMemory)
+        );
+        assert_eq!(
+            decode_rpc_i64(-(Errno::EINVAL.raw() as i64)),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(decode_rpc_i64(-1), Err(PlatformError::Backend(1)));
+        assert_eq!(decode_rpc_i64(-4095), Err(PlatformError::Backend(4095)));
+        assert_eq!(
+            decode_rpc_i64(-4096),
+            Err(PlatformError::Backend(Errno::EIO.raw()))
+        );
+        assert_eq!(
+            decode_rpc_i64(i64::MIN),
+            Err(PlatformError::Backend(Errno::EIO.raw()))
+        );
+
+        assert_eq!(
+            decode_stub_dead_error(-(Errno::ENOMEM.raw() as i64)),
+            PlatformError::OutOfMemory
+        );
+        assert_eq!(
+            decode_stub_dead_error(-(Errno::EINVAL.raw() as i64)),
+            PlatformError::InvalidArgument
+        );
+        assert_eq!(
+            decode_stub_dead_error(0),
+            PlatformError::Backend(Errno::EIO.raw())
+        );
+        assert_eq!(
+            decode_stub_dead_error(123),
+            PlatformError::Backend(Errno::EIO.raw())
+        );
+        assert_eq!(
+            decode_stub_dead_error(-4096),
+            PlatformError::Backend(Errno::EIO.raw())
+        );
+        assert_eq!(
+            decode_stub_dead_error(i64::MIN),
+            PlatformError::Backend(Errno::EIO.raw())
+        );
+    }
+
+    #[test]
+    fn drain_kick_loop_drains_multiple_queued_rt_kicks_in_one_rpc() {
+        let plat = SeccompTrapPlatform::new().expect("create SeccompTrapPlatform");
+        let space = plat.new_address_space().expect("new_address_space");
+        let vcpu = plat
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(1),
+                cpu_features: Default::default(),
+            })
+            .expect("new_vcpu");
+        let stub = plat.get_space(space).expect("get_space");
+
+        // Enqueue 3 real-time KICK_SIG (64) signals on the parked stub (Linux queues all 3
+        // without coalescing), then invoke `rpc_drain_kick_locked` ONCE.
+        for _ in 0..3 {
+            stub.send_signal(KICK_SIG).expect("send KICK_SIG");
+        }
+        {
+            let mut inner = stub
+                .rpc_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stub.rpc_drain_kick_locked(&mut inner)
+                .expect("rpc_drain_kick_locked");
+        }
+
+        // Now run a single guest `SYS_GETPID`; if any of the 3 queued `KICK_SIG` instances
+        // survived `.Lst_cmd_drain_kick_loop`, `run()` would return `Exit::Kicked` instead!
+        use rvisor_kernel_core::Host;
+        let host = crate::LinuxHost::with_registry(plat.registry());
+        let mem = host.alloc_backing(4096).expect("alloc_backing");
+        let code_va = 0x00d0_0000u64;
+        // mov eax, 39 (SYS_GETPID); syscall
+        let code: [u8; 7] = [0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05];
+        // SAFETY: `mem.base` points to 4096 writable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), mem.base as *mut u8, code.len());
+        }
+        plat.map(
+            space,
+            GuestRange::new(code_va, 4096),
+            MapSource::Extents(rvisor_kernel_core::ExtentRun {
+                region: mem.id,
+                offset: 0,
+                len: 4096,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+
+        let mut regs =
+            <rvisor_kernel_arch::x86_64::X86_64 as rvisor_kernel_arch::Arch>::init_user_regs(
+                code_va,
+                code_va + 4096,
+            );
+        assert_eq!(
+            plat.run(vcpu, space, &mut regs),
+            Ok(Exit::Syscall),
+            "all 3 queued SIGRTMAX (64) kicks must be drained in a single CMD_DRAIN_KICK RPC"
+        );
+        assert_eq!(regs.orig_rax, 39);
+
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        plat.destroy_address_space(space)
+            .expect("destroy_address_space");
+        host.release_region(mem.id).expect("release_region");
     }
 
     #[test]
