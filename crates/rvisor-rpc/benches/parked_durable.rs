@@ -486,43 +486,69 @@ fn run_wake() -> (f64, f64) {
     (percentile_us(&lat, 0.50), percentile_us(&lat, 0.99))
 }
 
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Alternating same-run pairs of the two experiment toggles against the committed behaviour.
 fn main() {
     use rvisor_rpc::server::{EXPERIMENT_DIRECT_WRITE, EXPERIMENT_SKIP_WAKE};
+    const PAIRS: usize = 12;
     println!("=== experiment: skip-wake during parse, direct write from the finishing thread ===");
-    let rows = [
-        ("worker", Mode::Worker, false, false),
-        ("worker+direct", Mode::Worker, false, true),
-        ("hook", Mode::Hook, false, false),
-        ("hook+skipwake", Mode::Hook, true, false),
-        ("inline", Mode::Inline, false, false),
-    ];
-    for trial in 0..TRIALS {
-        println!("\n--- Trial {}/{TRIALS} ---", trial + 1);
-        for (clients, fdatasync) in [(1, false), (16, false), (1, true)] {
-            let case = format!(
-                "burst {clients}c {}",
-                if fdatasync { "fdatasync" } else { "mem" }
-            );
-            for k in 0..rows.len() {
-                let (name, mode, skip, direct) = rows[(k + trial) % rows.len()];
-                EXPERIMENT_SKIP_WAKE.store(skip, Ordering::Relaxed);
-                EXPERIMENT_DIRECT_WRITE.store(direct, Ordering::Relaxed);
-                let r = run_burst(mode, clients, fdatasync);
-                println!(
-                    "{case:<22} | {name:<14} | {:>10.0} | {:>11.1} | {:>11.1} | {:>12.2}",
-                    r.calls_per_sec, r.p50_us, r.p99_us, r.calls_per_commit
-                );
+    println!("{PAIRS} alternating pairs per case; p50 in us");
+    for clients in [1, 16] {
+        let (mut base, mut skip, mut wins) = (Vec::new(), Vec::new(), 0);
+        for pair in 0..PAIRS {
+            let mut p50 = [0.0; 2];
+            for k in 0..2 {
+                let on = (k + pair) % 2 == 1;
+                EXPERIMENT_SKIP_WAKE.store(on, Ordering::Relaxed);
+                p50[usize::from(on)] = run_burst(Mode::Hook, clients, false).p50_us;
             }
-        }
-        for k in 0..4 {
-            let direct = (k + trial) % 2 == 1;
             EXPERIMENT_SKIP_WAKE.store(false, Ordering::Relaxed);
-            EXPERIMENT_DIRECT_WRITE.store(direct, Ordering::Relaxed);
-            let (p50, p99) = run_wake();
             println!(
-                "wake 1 parked call     | {:<14} | p50 = {p50:.1} us, p99 = {p99:.1} us",
-                if direct { "direct" } else { "queued" }
+                "burst {clients}c mem hook | wake = {:.1} | skip-wake = {:.1}",
+                p50[0], p50[1]
             );
+            wins += usize::from(p50[1] < p50[0]);
+            base.push(p50[0]);
+            skip.push(p50[1]);
         }
+        println!(
+            "burst {clients}c mem hook | skip-wake lower in {wins}/{PAIRS}; median wake = {:.1}, skip-wake = {:.1}; range wake = {:.1}-{:.1}, skip-wake = {:.1}-{:.1}",
+            median(&mut base),
+            median(&mut skip),
+            base[0],
+            base[PAIRS - 1],
+            skip[0],
+            skip[PAIRS - 1]
+        );
     }
+    let (mut queued, mut direct, mut wins) = (Vec::new(), Vec::new(), 0);
+    for pair in 0..PAIRS {
+        let mut p50 = [0.0; 2];
+        for k in 0..2 {
+            let on = (k + pair) % 2 == 1;
+            EXPERIMENT_DIRECT_WRITE.store(on, Ordering::Relaxed);
+            p50[usize::from(on)] = run_wake().0;
+        }
+        EXPERIMENT_DIRECT_WRITE.store(false, Ordering::Relaxed);
+        println!(
+            "wake 1 parked call | queued = {:.1} | direct = {:.1}",
+            p50[0], p50[1]
+        );
+        wins += usize::from(p50[1] < p50[0]);
+        queued.push(p50[0]);
+        direct.push(p50[1]);
+    }
+    println!(
+        "wake 1 parked call | direct lower in {wins}/{PAIRS}; median queued = {:.1}, direct = {:.1}; range queued = {:.1}-{:.1}, direct = {:.1}-{:.1}",
+        median(&mut queued),
+        median(&mut direct),
+        queued[0],
+        queued[PAIRS - 1],
+        direct[0],
+        direct[PAIRS - 1]
+    );
 }
