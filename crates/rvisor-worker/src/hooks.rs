@@ -10,14 +10,128 @@
 //! - [`GpuCleanupHook`]: GPU slot scrub & `rvisor-warden-gpuio` broker cleanup
 //!   seam invoked automatically on sandbox exit, startup failure, worker drain,
 //!   and self-fencing.
+//! - [`SpecValidatorHook`] / [`BlobSpecValidator`]: optional admission-time
+//!   spec validation seam refusing `ImageBuildSpec` (`RVBS`) blobs before
+//!   reserving capacity or spawning a warden.
+//! - [`SnapshotCommittedHook`]: off-loop notification seam fired strictly when
+//!   a snapshot commits (consumed by storage's `FamilyRegistry` / GC).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use rvisor_protocol::JobId;
+use rvisor_blob::{BlobError, BlobStore, IndexEnvelope, IndexKind, LocalDirStore};
+use rvisor_protocol::{BlobId, JobId, RefusalReason, SnapshotParts, SpawnItem, SpawnSource};
+
+/// 4-byte payload magic identifying an `ImageBuildSpec` inside an
+/// [`IndexEnvelope`] of kind [`IndexKind::Spec`] (`"RVBS"`).
+pub const IMAGE_BUILD_SPEC_MAGIC: [u8; 4] = *b"RVBS";
+
+/// Return `true` iff `raw_blob` decodes as a valid [`IndexEnvelope`] with
+/// [`IndexKind::Spec`] whose payload starts with [`IMAGE_BUILD_SPEC_MAGIC`] (`"RVBS"`).
+pub fn is_image_build_spec_envelope(raw_blob: &[u8]) -> bool {
+    matches!(
+        IndexEnvelope::decode(raw_blob),
+        Ok(env) if env.kind == IndexKind::Spec && env.payload.starts_with(&IMAGE_BUILD_SPEC_MAGIC)
+    )
+}
+
+/// Optional admission-time spec validator invoked before spawning a warden for a [`SpawnItem`].
+///
+/// Returning `Err(RefusalReason)` refuses the item immediately in `SpawnAdmitReply`
+/// without allocating capacity, advancing placement watermarks, acquiring a pooled
+/// warden, or spawning a warden process.
+pub trait SpecValidatorHook: Send + Sync {
+    fn validate_spawn(&self, item: &SpawnItem) -> Result<(), RefusalReason>;
+}
+
+/// Ready-to-use [`SpecValidatorHook`] backed by any [`BlobStore`].
+///
+/// Inspects the spec [`BlobId`] carried by [`SpawnSource::ColdBoot`] (or a
+/// non-zero `spec` in [`SpawnSource::Manifest`]) and refuses any
+/// `ImageBuildSpec` (`RVBS`) envelope with [`RefusalReason::InvalidSpec`]
+/// before capacity is reserved or a warden is spawned.
+#[derive(Clone)]
+pub struct BlobSpecValidator {
+    store: Arc<dyn BlobStore>,
+}
+
+impl fmt::Debug for BlobSpecValidator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlobSpecValidator")
+            .field("store", &"<BlobStore>")
+            .finish()
+    }
+}
+
+impl BlobSpecValidator {
+    /// Wrap a shared [`BlobStore`] handle.
+    pub fn new(store: Arc<dyn BlobStore>) -> Self {
+        Self { store }
+    }
+
+    /// Wrap any concrete [`BlobStore`] implementation (such as
+    /// [`rvisor_blob::MemoryStore`] or [`LocalDirStore`]).
+    pub fn from_store<S: BlobStore + 'static>(store: S) -> Self {
+        Self {
+            store: Arc::new(store),
+        }
+    }
+
+    /// Open a [`LocalDirStore`] at `blob_dir` as a spec validator.
+    pub fn from_local_dir(blob_dir: impl AsRef<Path>) -> Result<Self, BlobError> {
+        let store = LocalDirStore::open(blob_dir)?;
+        Ok(Self::from_store(store))
+    }
+}
+
+impl SpecValidatorHook for BlobSpecValidator {
+    fn validate_spawn(&self, item: &SpawnItem) -> Result<(), RefusalReason> {
+        let spec_id = match item.source {
+            SpawnSource::ColdBoot { spec } => spec,
+            SpawnSource::Manifest { spec, .. } => spec,
+        };
+        if spec_id.is_zero() {
+            return Ok(());
+        }
+        if spec_id.tag.algorithm().is_err() || !spec_id.tag.is_index() {
+            return Err(RefusalReason::InvalidSpec);
+        }
+        match self.store.get(&spec_id) {
+            Ok(bytes) => {
+                if is_image_build_spec_envelope(&bytes) {
+                    Err(RefusalReason::InvalidSpec)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(BlobError::InvalidBlobTag(_)) => Err(RefusalReason::InvalidSpec),
+            Err(BlobError::NotFound(_)) => Ok(()),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+/// Event delivered to [`SnapshotCommittedHook`] strictly after a snapshot
+/// commits with [`rvisor_protocol::SnapshotStatus::Committed`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotCommitEvent {
+    pub job_id: JobId,
+    /// Snapshot identifier from the committed `SnapshotRequest` frame correlation ID
+    /// (or a worker-assigned monotonic identifier for background pass snapshots).
+    pub snapshot_id: u64,
+    pub manifest_blob_id: BlobId,
+    pub captured_parts: SnapshotParts,
+    pub duration_ms: u64,
+}
+
+/// Optional callback invoked off the control-plane read loop whenever a snapshot
+/// commits cleanly (consumed by storage's `FamilyRegistry` / GC tracking).
+pub trait SnapshotCommittedHook: Send + Sync {
+    fn on_snapshot_committed(&self, event: SnapshotCommitEvent);
+}
 
 /// RFC 8446 §4.4.3 server `CertificateVerify` prefix: 64 ASCII spaces + context
 /// string `"TLS 1.3, server CertificateVerify\0"`.
@@ -873,5 +987,109 @@ mod tests {
         adapter.complete_scrub(0).unwrap();
         assert!(adapter.dirty_slots().is_empty());
         hook.on_job_assign(next_job, &[0]).unwrap();
+    }
+
+    #[test]
+    fn is_image_build_spec_envelope_distinguishes_rvbs_from_cold_boot_and_other_kinds() {
+        use rvisor_blob::{ColdBootSpec, MemoryStore};
+        use rvisor_protocol::{
+            Attempt, BlobClass, BlobTag, HashAlgorithm, JobLimits, PlacementEpoch, SpawnMode,
+        };
+
+        let image_id = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0x44; 32],
+        );
+
+        // 1. Real encoded RVBS ImageBuildSpec envelope -> true.
+        let mut rvbs_payload = Vec::new();
+        rvbs_payload.extend_from_slice(&IMAGE_BUILD_SPEC_MAGIC);
+        rvbs_payload.extend_from_slice(&1u16.to_le_bytes());
+        rvbs_payload.extend_from_slice(&[0u8; 14]);
+        let rvbs_env = IndexEnvelope::new(IndexKind::Spec, vec![image_id], rvbs_payload.clone());
+        let rvbs_bytes = rvbs_env.encode().expect("encode rvbs envelope");
+        assert!(is_image_build_spec_envelope(&rvbs_bytes));
+
+        // 2. Real encoded ColdBootSpec envelope ([0x01, 0x00, ...]) -> false.
+        let cold_spec = ColdBootSpec {
+            image: image_id,
+            argv: vec!["/bin/sh".into()],
+            env: vec!["PATH=/bin".into()],
+        };
+        let cold_bytes = cold_spec.encode().expect("encode cold boot spec");
+        assert!(!is_image_build_spec_envelope(&cold_bytes));
+
+        // 3. Non-Spec IndexEnvelope carrying RVBS bytes in payload -> false.
+        for non_spec_kind in [
+            IndexKind::Manifest,
+            IndexKind::ImageIndex,
+            IndexKind::BuildIndex,
+        ] {
+            let env = IndexEnvelope::new(non_spec_kind, vec![image_id], rvbs_payload.clone());
+            let encoded = env.encode().expect("encode non-spec envelope");
+            assert!(
+                !is_image_build_spec_envelope(&encoded),
+                "non-Spec envelope {non_spec_kind:?} must not match RVBS spec guard"
+            );
+        }
+
+        // 4. Corrupt / truncated / wrong-magic bytes -> false.
+        assert!(!is_image_build_spec_envelope(&[]));
+        assert!(!is_image_build_spec_envelope(b"RVBS"));
+        assert!(!is_image_build_spec_envelope(b"BAD!garbage-envelope-bytes"));
+
+        // 5. BlobSpecValidator rejects RVBS on ColdBoot and non-zero Manifest spec,
+        //    accepts ColdBootSpec, absent spec, and zero Manifest spec.
+        let store = Arc::new(MemoryStore::new());
+        let (rvbs_id, _) = store.put_index(&rvbs_env).expect("store rvbs");
+        let (cold_id, _) = store
+            .put_cold_boot_spec(&cold_spec)
+            .expect("store cold boot spec");
+        let validator = BlobSpecValidator::new(Arc::clone(&store) as Arc<dyn BlobStore>);
+
+        let mk_item = |source: SpawnSource| SpawnItem {
+            request_id: [0x11; 16],
+            job_id: JobId::new(1, 1),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            source,
+            mode: SpawnMode::Clone,
+            limits: JobLimits {
+                cpu_millis: 100,
+                memory_mib: 64,
+            },
+            deadline_unix_ms: 4_000_000_000_000,
+        };
+
+        assert_eq!(
+            validator.validate_spawn(&mk_item(SpawnSource::ColdBoot { spec: rvbs_id })),
+            Err(RefusalReason::InvalidSpec)
+        );
+        assert_eq!(
+            validator.validate_spawn(&mk_item(SpawnSource::Manifest {
+                manifest: image_id,
+                spec: rvbs_id,
+            })),
+            Err(RefusalReason::InvalidSpec)
+        );
+        assert_eq!(
+            validator.validate_spawn(&mk_item(SpawnSource::ColdBoot { spec: cold_id })),
+            Ok(())
+        );
+        assert_eq!(
+            validator.validate_spawn(&mk_item(SpawnSource::Manifest {
+                manifest: image_id,
+                spec: BlobId::ZERO,
+            })),
+            Ok(())
+        );
+        let missing_id = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0xEE; 32],
+        );
+        assert_eq!(
+            validator.validate_spawn(&mk_item(SpawnSource::ColdBoot { spec: missing_id })),
+            Ok(())
+        );
     }
 }

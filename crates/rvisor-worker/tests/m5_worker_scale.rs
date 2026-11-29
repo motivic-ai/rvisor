@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobStore, IndexEnvelope, IndexKind, LocalDirStore};
+use rvisor_blob::{BlobStore, ColdBootSpec, IndexEnvelope, IndexKind, LocalDirStore, MemoryStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, ExitReason,
     ExitRecord, FrameHeader, HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm,
@@ -33,7 +33,10 @@ use rvisor_protocol::{
     WorkerMessage,
 };
 use rvisor_warden_control::{ControlCommand, WardenControlServer};
-use rvisor_worker::{WardenPool, WardenPoolConfig};
+use rvisor_worker::{
+    BlobSpecValidator, IMAGE_BUILD_SPEC_MAGIC, SnapshotCommitEvent, SnapshotCommittedHook,
+    WardenPool, WardenPoolConfig, WorkerConfig,
+};
 
 struct TempDir(PathBuf);
 
@@ -2726,4 +2729,512 @@ fn reattach_negotiates_v2_only_with_v2_warden_and_keeps_v1_warden_at_v1() {
         drop(conn2);
         worker2.kill_and_reap();
     }
+}
+
+fn make_in_process_worker_config(
+    cp_addr: SocketAddr,
+    blob_dir: &Path,
+    journal_dir: &Path,
+    warden_bin: &Path,
+) -> WorkerConfig {
+    WorkerConfig {
+        control_plane: cp_addr.to_string(),
+        listen: "127.0.0.1:0".into(),
+        blob_dir: blob_dir.to_path_buf(),
+        journal_dir: journal_dir.to_path_buf(),
+        warden_bin: Some(warden_bin.to_path_buf()),
+        identity: Some("inproc-worker".into()),
+        reclaimable: false,
+        reclaim_notice_ms: 0,
+        addr_file: None,
+        region_id: 0,
+        az_id: 0,
+        vpc_id: 0,
+        imds_endpoint: None,
+        imds_poll_interval_ms: rvisor_worker::DEFAULT_IMDS_POLL_INTERVAL_MS,
+        warden_pool_size: 0,
+        exposure_reserve_ms: None,
+        initial_drain_rate_bps: None,
+        pass_interval_ms: 0,
+        spec_validator: None,
+        snapshot_committed_hook: None,
+    }
+}
+
+fn make_rvbs_envelope(image_id: BlobId) -> IndexEnvelope {
+    let mut payload = Vec::with_capacity(20);
+    payload.extend_from_slice(&IMAGE_BUILD_SPEC_MAGIC);
+    payload.extend_from_slice(&1u16.to_le_bytes()); // version
+    payload.extend_from_slice(&[0u8; 14]);
+    IndexEnvelope::new(IndexKind::Spec, vec![image_id], payload)
+}
+
+#[test]
+fn spec_validator_refuses_image_build_spec_before_warden_spawn_and_admits_sandbox() {
+    let tmp = TempDir::new("rvisor-m5-spec-guard");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+    let warden_bin = write_m5_warden_launcher(&tmp.0, "standard");
+
+    let image_id = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        [0x44; 32],
+    );
+    let rvbs_env = make_rvbs_envelope(image_id);
+    let cold_spec = ColdBootSpec {
+        image: image_id,
+        argv: vec!["/bin/sh".into()],
+        env: vec![],
+    };
+
+    // Part A: Explicit BlobSpecValidator backed by MemoryStore holding an RVBS spec
+    //         and a valid ColdBootSpec.
+    let mem_store = Arc::new(MemoryStore::new());
+    let (rvbs_id, _) = mem_store.put_index(&rvbs_env).expect("put RVBS spec");
+    let (cold_id, _) = mem_store
+        .put_cold_boot_spec(&cold_spec)
+        .expect("put ColdBootSpec");
+
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    let cfg = make_in_process_worker_config(cp_addr, &blob_dir, &journal_dir, &warden_bin)
+        .with_spec_validator(Arc::new(BlobSpecValidator::new(
+            Arc::clone(&mem_store) as Arc<dyn BlobStore>
+        )));
+    let worker_thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
+
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+    let (hdr, msg) = read_frame_raw(&mut conn).unwrap();
+    let probe = match msg {
+        WorkerMessage::JoinRequest(req) => req.probe,
+        other => panic!("expected JoinRequest, got {other:?}"),
+    };
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: 2,
+            worker_id: 901,
+            lease_term: LeaseTerm(1),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0x91; 32],
+            telemetry_interval_ms: 60,
+        }),
+        hdr.correlation_id,
+    );
+
+    // Push a single SpawnBatch with an ImageBuildSpec item (high seq 99) + valid sandbox item (seq 1).
+    let mut rvbs_item = make_item(0xA1, 1, 99, 500, 256);
+    rvbs_item.source = SpawnSource::ColdBoot { spec: rvbs_id };
+    let mut valid_item = make_item(0xA2, 1, 1, 200, 64);
+    valid_item.source = SpawnSource::ColdBoot { spec: cold_id };
+
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![rvbs_item, valid_item],
+        }),
+        800,
+    );
+
+    let mut rvbs_refused = false;
+    let mut sandbox_admitted = false;
+    let mut sandbox_ready = false;
+    let mut telemetry_checked = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && !(rvbs_refused && sandbox_admitted && sandbox_ready && telemetry_checked)
+    {
+        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        match m {
+            WorkerMessage::SpawnAdmitReply(r) if r.job_id == JobId::new(1, 99) => {
+                assert_eq!(
+                    r.decision,
+                    AdmitDecision::Refused(RefusalReason::InvalidSpec),
+                    "RVBS spec item must be refused with InvalidSpec"
+                );
+                rvbs_refused = true;
+            }
+            WorkerMessage::SpawnAdmitReply(r) if r.job_id == JobId::new(1, 1) => {
+                assert_eq!(r.decision, AdmitDecision::Admitted);
+                sandbox_admitted = true;
+            }
+            WorkerMessage::SpawnReadyEvent(ev) if ev.job_id == JobId::new(1, 1) => {
+                assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }));
+                sandbox_ready = true;
+            }
+            WorkerMessage::SpawnReadyEvent(ev) if ev.job_id == JobId::new(1, 99) => {
+                panic!("refused RVBS item must NEVER emit SpawnReadyEvent: {ev:?}");
+            }
+            WorkerMessage::TelemetryBatch(tb) if sandbox_ready && tb.active_jobs == 1 => {
+                assert_eq!(tb.free_cpu_millis, probe.total_cpu_millis - 200);
+                assert_eq!(tb.free_memory_mib, probe.total_memory_mib - 64);
+                assert_eq!(
+                    tb.watermarks,
+                    vec![ShardWatermark {
+                        shard_id: 1,
+                        last_applied_sequence: 1,
+                    }],
+                    "refused RVBS item (seq 99) must NOT advance shard watermark"
+                );
+                telemetry_checked = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(rvbs_refused, "expected InvalidSpec refusal for RVBS item");
+    assert!(sandbox_admitted, "expected valid sandbox to be admitted");
+    assert!(sandbox_ready, "expected valid sandbox to become ready");
+    assert!(
+        telemetry_checked,
+        "expected telemetry confirming zero capacity leak and clean watermark"
+    );
+
+    // Zero warden process was ever spawned for the refused RVBS item.
+    assert!(
+        !blob_dir.join("job-1-99.pid").exists(),
+        "RVBS item must NOT spawn a warden process"
+    );
+    assert!(
+        blob_dir.join("job-1-1.pid").is_file(),
+        "valid sandbox item must spawn its warden process"
+    );
+
+    // Cleanly terminate the valid sandbox and shut down the in-process worker.
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(1, 1),
+            epoch: PlacementEpoch(1),
+            grace_ms: 1_000,
+        }),
+        801,
+    );
+    loop {
+        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        if let WorkerMessage::ExitReport(rep) = m
+            && rep.record.job_id == JobId::new(1, 1)
+        {
+            write_msg_ver(
+                &mut conn,
+                2,
+                &WorkerMessage::ExitAck {
+                    job_id: rep.record.job_id,
+                    attempt: rep.record.attempt,
+                    epoch: rep.record.epoch,
+                },
+                802,
+            );
+            break;
+        }
+    }
+    drop(conn);
+    worker_thread
+        .join()
+        .expect("worker thread panicked")
+        .expect("in-process worker should exit cleanly on control-plane EOF");
+
+    // Part B: Default `--blob-dir` fail-closed guard (spec_validator == None) also
+    //         refuses an RVBS spec stored on disk in `blob_dir`.
+    let blob_dir_default = tmp.0.join("blobs-default");
+    let journal_dir_default = tmp.0.join("journal-default");
+    fs::create_dir_all(&blob_dir_default).unwrap();
+    fs::create_dir_all(&journal_dir_default).unwrap();
+    let local_store = LocalDirStore::open(&blob_dir_default).expect("open local store");
+    let (disk_rvbs_id, _) = local_store
+        .put_index(&rvbs_env)
+        .expect("write RVBS spec into blob_dir");
+
+    let cfg_default = make_in_process_worker_config(
+        cp_addr,
+        &blob_dir_default,
+        &journal_dir_default,
+        &warden_bin,
+    );
+    let worker_default = thread::spawn(move || rvisor_worker::worker::run(cfg_default));
+
+    let mut conn_d = accept_with_timeout(&cp, Duration::from_secs(3));
+    let (hdr_d, _) = read_frame_raw(&mut conn_d).unwrap();
+    write_msg_ver(
+        &mut conn_d,
+        2,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: 2,
+            worker_id: 902,
+            lease_term: LeaseTerm(1),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0x92; 32],
+            telemetry_interval_ms: 5_000,
+        }),
+        hdr_d.correlation_id,
+    );
+    let mut disk_rvbs_item = make_item(0xA3, 2, 7, 100, 64);
+    disk_rvbs_item.source = SpawnSource::ColdBoot { spec: disk_rvbs_id };
+    write_msg_ver(
+        &mut conn_d,
+        2,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![disk_rvbs_item],
+        }),
+        810,
+    );
+    loop {
+        let (_, m) = read_frame_raw(&mut conn_d).unwrap();
+        if let WorkerMessage::SpawnAdmitReply(r) = m {
+            assert_eq!(r.job_id, JobId::new(2, 7));
+            assert_eq!(
+                r.decision,
+                AdmitDecision::Refused(RefusalReason::InvalidSpec)
+            );
+            break;
+        }
+    }
+    assert!(!blob_dir_default.join("job-2-7.pid").exists());
+    drop(conn_d);
+    worker_default
+        .join()
+        .expect("default worker thread panicked")
+        .expect("default worker exit ok");
+}
+
+#[test]
+fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
+    struct RecordingSnapshotHook {
+        events: Mutex<Vec<(SnapshotCommitEvent, Option<String>)>>,
+    }
+
+    impl SnapshotCommittedHook for RecordingSnapshotHook {
+        fn on_snapshot_committed(&self, event: SnapshotCommitEvent) {
+            let thread_name = thread::current().name().map(str::to_owned);
+            self.events.lock().unwrap().push((event, thread_name));
+        }
+    }
+
+    let tmp = TempDir::new("rvisor-m5-snap-hook");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+    let warden_bin = write_m5_warden_launcher(&tmp.0, "standard");
+
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    let hook = Arc::new(RecordingSnapshotHook {
+        events: Mutex::new(Vec::new()),
+    });
+    let cfg = make_in_process_worker_config(cp_addr, &blob_dir, &journal_dir, &warden_bin)
+        .with_snapshot_committed_hook(Arc::clone(&hook) as Arc<dyn SnapshotCommittedHook>);
+    let worker_thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
+
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+    let (hdr, _) = read_frame_raw(&mut conn).unwrap();
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: 2,
+            worker_id: 905,
+            lease_term: LeaseTerm(2),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0x95; 32],
+            telemetry_interval_ms: 5_000,
+        }),
+        hdr.correlation_id,
+    );
+
+    // 1. Spawn and ready a real sandbox (JobId 1:1).
+    let job_id = JobId::new(1, 1);
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(2),
+            items: vec![make_item(0xB1, 1, 1, 100, 64)],
+        }),
+        900,
+    );
+    loop {
+        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        if let WorkerMessage::SpawnReadyEvent(ev) = m {
+            assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }));
+            break;
+        }
+    }
+
+    // 2. Non-committed requests (NotFound and StaleTerm) must NEVER trigger the hook.
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::SnapshotRequest(SnapshotRequest {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(2),
+            job_id: JobId::new(1, 999),
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Pass,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        }),
+        9001,
+    );
+    loop {
+        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        if let WorkerMessage::SnapshotResponse(r) = m {
+            assert_eq!(r.status, SnapshotStatus::NotFound);
+            break;
+        }
+    }
+
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::SnapshotRequest(SnapshotRequest {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(99), // stale/wrong lease term -> StaleTerm
+            job_id,
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Pass,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        }),
+        9002,
+    );
+    loop {
+        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        if let WorkerMessage::SnapshotResponse(r) = m {
+            assert_eq!(r.status, SnapshotStatus::StaleTerm);
+            break;
+        }
+    }
+    assert!(
+        hook.events.lock().unwrap().is_empty(),
+        "NotFound and StaleTerm snapshots must NEVER invoke SnapshotCommittedHook"
+    );
+
+    // 3. Committed snapshot (FILESYSTEM | MEMORY) must fire the hook ONCE with exact fields
+    //    on the off-loop snapshot worker thread.
+    let expected_parts = SnapshotParts::FILESYSTEM.union(SnapshotParts::MEMORY);
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::SnapshotRequest(SnapshotRequest {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(2),
+            job_id,
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Pass,
+            parts: expected_parts,
+        }),
+        9003,
+    );
+    let committed_resp = loop {
+        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        if let WorkerMessage::SnapshotResponse(r) = m {
+            assert_eq!(r.status, SnapshotStatus::Committed);
+            assert_eq!(r.captured_parts, expected_parts);
+            assert!(!r.manifest.is_zero());
+            break r;
+        }
+    };
+
+    let events = hook.events.lock().unwrap().clone();
+    assert_eq!(
+        events.len(),
+        1,
+        "SnapshotCommittedHook must fire ONCE for the committed snapshot"
+    );
+    let (event, thread_name) = &events[0];
+    assert_eq!(event.job_id, job_id);
+    assert_eq!(event.snapshot_id, 9003);
+    assert_eq!(event.manifest_blob_id, committed_resp.manifest);
+    assert_eq!(event.captured_parts, expected_parts);
+    assert!(
+        thread_name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("snap-")),
+        "hook must run on the off-loop snapshot thread, got thread name: {thread_name:?}"
+    );
+
+    // Verify the committed manifest blob exists and decodes cleanly in blob_dir.
+    let store = LocalDirStore::open(&blob_dir).unwrap();
+    let decoded = IndexEnvelope::decode(&store.get(&event.manifest_blob_id).unwrap()).unwrap();
+    assert_eq!(decoded.kind, IndexKind::Manifest);
+
+    // Cleanly terminate sandbox and shut down worker.
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(2),
+            job_id,
+            epoch: PlacementEpoch(1),
+            grace_ms: 1_000,
+        }),
+        9004,
+    );
+    loop {
+        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        if let WorkerMessage::ExitReport(rep) = m
+            && rep.record.job_id == job_id
+        {
+            write_msg_ver(
+                &mut conn,
+                2,
+                &WorkerMessage::ExitAck {
+                    job_id: rep.record.job_id,
+                    attempt: rep.record.attempt,
+                    epoch: rep.record.epoch,
+                },
+                9005,
+            );
+            break;
+        }
+    }
+
+    // 4. SnapshotRequest after sandbox exit returns AlreadyExited and must NOT invoke the hook.
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::SnapshotRequest(SnapshotRequest {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(2),
+            job_id,
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Pass,
+            parts: expected_parts,
+        }),
+        9006,
+    );
+    loop {
+        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        if let WorkerMessage::SnapshotResponse(r) = m {
+            assert_eq!(r.status, SnapshotStatus::AlreadyExited);
+            break;
+        }
+    }
+    assert_eq!(
+        hook.events.lock().unwrap().len(),
+        1,
+        "AlreadyExited snapshot must NEVER invoke SnapshotCommittedHook"
+    );
+
+    drop(conn);
+    worker_thread
+        .join()
+        .expect("worker thread panicked")
+        .expect("in-process worker should exit cleanly on EOF");
 }

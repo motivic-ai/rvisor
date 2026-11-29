@@ -33,10 +33,11 @@ pub use exposure::{
     LocalSnapshotBackend, SnapshotBackend, SnapshotExecution, SnapshotTask,
 };
 pub use hooks::{
-    DefaultGpuCleanupAdapter, GpuCleanupHook, GpuCleanupReason, GpuCleanupReport, GpuScrubAdapter,
-    GpuSlotState, RedactedKeyMaterial, TlsKeyId, TlsSignError, TlsSignRateLimit,
-    TlsSignatureScheme, TlsSignerBackend, TlsSignerHook, WorkerHooks,
-    validate_tls13_server_verify_payload,
+    BlobSpecValidator, DefaultGpuCleanupAdapter, GpuCleanupHook, GpuCleanupReason,
+    GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC, RedactedKeyMaterial,
+    SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, TlsKeyId, TlsSignError,
+    TlsSignRateLimit, TlsSignatureScheme, TlsSignerBackend, TlsSignerHook, WorkerHooks,
+    is_image_build_spec_envelope, validate_tls13_server_verify_payload,
 };
 pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,

@@ -49,7 +49,8 @@ pub use reservations::{
 pub use scheduler::{
     CancelPlacementOutcome, DEFAULT_FENCE_MARGIN_MS, DEFAULT_LEASE_DURATION_MS,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_TELEMETRY_INTERVAL_MS, LogMode, MAX_LEASE_DURATION_MS,
-    MAX_SPAWN_BATCH_ITEMS, SchedulerConfig, SchedulerServer,
+    MAX_SPAWN_BATCH_ITEMS, RefusalKind, SchedulerConfig, SchedulerServer, UnsupportedJobKind,
+    build_spawn_item, validate_schedulable_kind,
 };
 pub use table::{
     DEFAULT_JOIN_SHAPE_CLASS, MAX_REMEMBERED_LOCALITIES, REGION_FLAG_DRAINING,
