@@ -20,16 +20,30 @@ pub use versions::{AbiProfile, VersionNode};
 
 /// Resolved NVIDIA kernel driver ABI handle for a specific `DriverVersion`.
 ///
-/// Zero-allocation, `Copy` handle backed by static compile-time dispatch tables.
+/// Zero-allocation, `Copy` handle holding a `'static` reference to compact
+/// compile-time `.rodata` open-addressed index tables and sorted spec slices.
 /// See `crates/rvisor-warden-gpu/ABI_BENCHMARKS.md` for measured lookup latency
-/// and memory footprint comparisons against sorted binary search and `HashMap`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// and memory footprint comparisons against generated `match`, sorted binary
+/// search, and `HashMap`.
+#[derive(Debug, Clone, Copy)]
 pub struct DriverAbi {
     version: DriverVersion,
     parent: Option<DriverVersion>,
     status: DriverSupportStatus,
     profile: AbiProfile,
+    tables: &'static versions::ProfileTables,
 }
+
+impl PartialEq for DriverAbi {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.parent == other.parent
+            && self.status == other.status
+            && self.profile == other.profile
+    }
+}
+
+impl Eq for DriverAbi {}
 
 impl DriverAbi {
     /// Resolves the ABI table for `version`.
@@ -51,6 +65,7 @@ impl DriverAbi {
             parent: node.parent,
             status: node.status,
             profile: node.profile,
+            tables: versions::profile_tables(node.profile),
         })
     }
 
@@ -122,25 +137,29 @@ impl DriverAbi {
     /// Looks up a frontend `/dev/nvidia*` ioctl escape spec by `IOC_NR(cmd)`.
     #[inline]
     pub const fn frontend_ioctl(&self, nr: u32) -> Option<&'static IoctlSpec> {
-        versions::lookup_frontend_match(self.profile, nr)
+        self.tables.frontend_idx.lookup(self.tables.frontend, nr)
     }
 
     /// Looks up an RM control spec by `NVOS54_PARAMETERS.cmd`.
     #[inline]
     pub const fn rm_control(&self, cmd: u32) -> Option<&'static RmControlSpec> {
-        versions::lookup_rm_control_match(self.profile, cmd)
+        self.tables
+            .rm_control_idx
+            .lookup(self.tables.rm_control, cmd)
     }
 
     /// Looks up an RM allocation class spec by `ClassId`.
     #[inline]
     pub const fn rm_alloc(&self, class_id: ClassId) -> Option<&'static RmAllocSpec> {
-        versions::lookup_rm_alloc_match(self.profile, class_id.raw())
+        self.tables
+            .rm_alloc_idx
+            .lookup(self.tables.rm_alloc, class_id.raw())
     }
 
     /// Looks up a `/dev/nvidia-uvm` ioctl spec by command number.
     #[inline]
     pub const fn uvm_ioctl(&self, cmd: u32) -> Option<&'static UvmIoctlSpec> {
-        versions::lookup_uvm_match(self.profile, cmd)
+        self.tables.uvm_idx.lookup(self.tables.uvm, cmd)
     }
 
     /// Validates a frontend ioctl escape against allowlist, capability set, and payload cap.
@@ -261,22 +280,31 @@ impl DriverAbi {
 
     /// Returns all sorted frontend ioctl specs for this driver version.
     pub const fn all_frontend_ioctls(&self) -> &'static [IoctlSpec] {
-        versions::frontend_specs(self.profile)
+        self.tables.frontend
     }
 
     /// Returns all sorted RM control specs for this driver version.
     pub const fn all_rm_controls(&self) -> &'static [RmControlSpec] {
-        versions::rm_control_specs(self.profile)
+        self.tables.rm_control
     }
 
     /// Returns all sorted RM allocation specs for this driver version.
     pub const fn all_rm_allocs(&self) -> &'static [RmAllocSpec] {
-        versions::rm_alloc_specs(self.profile)
+        self.tables.rm_alloc
     }
 
     /// Returns all sorted UVM ioctl specs for this driver version.
     pub const fn all_uvm_ioctls(&self) -> &'static [UvmIoctlSpec] {
-        versions::uvm_specs(self.profile)
+        self.tables.uvm
+    }
+
+    /// Returns the static `.rodata` index table size (bytes) for this profile.
+    pub const fn static_index_bytes(&self) -> usize {
+        (self.tables.frontend_idx.slots.len()
+            + self.tables.rm_alloc_idx.slots.len()
+            + self.tables.rm_control_idx.slots.len()
+            + self.tables.uvm_idx.slots.len())
+            * core::mem::size_of::<(u32, u16)>()
     }
 }
 
