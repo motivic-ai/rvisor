@@ -43,8 +43,8 @@ mod live {
 
     // loop: mov byte [rdi], 1; add rdi, rdx; dec rsi; jnz loop; mov eax, 231; syscall
     const GUEST: [u8; 18] = [
-        0xc6, 0x07, 0x01, 0x48, 0x01, 0xd7, 0x48, 0xff, 0xce, 0x75, 0xf5, 0xb8, 0xe7, 0x00,
-        0x00, 0x00, 0x0f, 0x05,
+        0xc6, 0x07, 0x01, 0x48, 0x01, 0xd7, 0x48, 0xff, 0xce, 0x75, 0xf5, 0xb8, 0xe7, 0x00, 0x00,
+        0x00, 0x0f, 0x05,
     ];
 
     struct Sample {
@@ -224,7 +224,10 @@ mod live {
                         .map_or_else(|| "n/a".to_owned(), |k| k.to_string()),
                     s.warden_shmem_kib,
                 ),
-                Err(e) => println!("{name:<11} fault_around={:>4}/{:<4} sparse FAILED: {e}", w.0, w.1),
+                Err(e) => println!(
+                    "{name:<11} fault_around={:>4}/{:<4} sparse FAILED: {e}",
+                    w.0, w.1
+                ),
             }
         }
     }
@@ -250,7 +253,12 @@ mod live {
         for (i, run) in runs.iter().enumerate() {
             let at = GuestRange::new(DATA_VA + i as u64 * PAGE, PAGE);
             platform
-                .map(space, at, MapSource::Extents(*run), Prot::READ.union(Prot::WRITE))
+                .map(
+                    space,
+                    at,
+                    MapSource::Extents(*run),
+                    Prot::READ.union(Prot::WRITE),
+                )
                 .expect("map");
         }
         let map_ns = t_map.elapsed().as_nanos() as f64 / n as f64;
