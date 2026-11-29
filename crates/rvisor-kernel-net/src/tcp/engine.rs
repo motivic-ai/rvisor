@@ -1605,7 +1605,7 @@ impl TcpEngine {
         let opts = TcpOptions {
             mss: Some(local_mss),
             window_scale: if wscale_neg {
-                Some(TcpShard::calc_window_scale(l_rcvbuf))
+                Some(self.config.rcv_wscale(l_rcvbuf))
             } else {
                 None
             },
