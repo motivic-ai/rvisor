@@ -5,9 +5,11 @@
 //! concurrent callers, and window-update ACKs identical to the previous ACK (peer dupacks).
 //! Also covers the recovery paths those fixes must not break: a tail loss on a partial ACK, SACK
 //! holes after an RTO, RACK on partial ACKs, the RACK reorder timer, and go-back-N after an RTO.
+//! And RACK's own rules: the loss test uses the latest RTT, not the minimum; the reorder timer
+//! and the tail-loss probe are never armed together; a timestamp undo counts as reordering.
 
 use rvisor_kernel_net::stack::{PeerConnState, TcpHeaderSnapshot, TestNet};
-use rvisor_kernel_net::tcp::{TcpConfig, TcpSocketId};
+use rvisor_kernel_net::tcp::{TcpConfig, TcpSocketId, WARM_FLAG_REORDERED};
 use rvisor_kernel_net::wire::nic::ChecksumMode;
 use rvisor_kernel_net::wire::tcp::{TCP_ACK, TcpOptions, parse_ip_tcp};
 
@@ -356,5 +358,133 @@ fn go_back_n_after_rto_does_not_resend_a_hole_a_duplicate_ack_resent() {
     assert!(
         out.iter().all(|s| s.seq != sent[5].seq),
         "5 was already resent in this Loss episode"
+    );
+}
+
+#[test]
+fn rack_waits_out_the_reorder_window_when_the_rtt_is_above_its_minimum() {
+    let (mut net, sock, peer) = established(TcpConfig::default(), Some(7));
+    warm_up(&mut net, sock, &peer);
+    net.stack.tcp_send(sock, &[7; MSS], net.now_us).unwrap();
+    net.advance_us(100);
+    net.stack.tcp_send(sock, &[8; MSS], net.now_us).unwrap();
+    let sent = data_segments(&mut net);
+    assert_eq!(sent.len(), 2);
+
+    // The path slowed down: 1 is SACKed 8 ms after it was sent, against a 2 ms min RTT. 0 went
+    // out 100 us before 1, inside the reorder window (min RTT / 4 = 500 us), so it is not lost
+    // yet: RFC 8985 compares against RACK.rtt (8 ms), not the 2 ms minimum.
+    net.advance_ms(8);
+    peer_ack(
+        &mut net,
+        &peer,
+        sent[0].seq,
+        Some((sent[1].seq, seg_end(&sent[1]))),
+    );
+    assert!(
+        data_segments(&mut net).is_empty(),
+        "0 is still inside the reorder window"
+    );
+
+    net.advance_ms(1);
+    let out = data_segments(&mut net);
+    assert!(
+        out.iter().any(|s| s.seq == sent[0].seq),
+        "the reorder timer resends 0 once the window has passed"
+    );
+}
+
+#[test]
+fn reorder_timer_and_tail_loss_probe_never_fire_in_one_poll() {
+    let (mut net, sock, peer) = established(TcpConfig::default(), Some(7));
+    warm_up(&mut net, sock, &peer);
+    net.stack.tcp_send(sock, &[5; 2 * MSS], net.now_us).unwrap();
+    let sent = data_segments(&mut net);
+    net.advance_ms(2);
+    peer_ack(
+        &mut net,
+        &peer,
+        sent[0].seq,
+        Some((sent[1].seq, seg_end(&sent[1]))),
+    );
+    data_segments(&mut net);
+
+    // Past both the reorder deadline and the PTO the send armed, still short of the RTO: only
+    // the reorder timer may act (RFC 8985 §7.2: no PTO once data is SACKed, §8: one timer).
+    net.advance_ms(50);
+    let out: Vec<u32> = data_segments(&mut net).iter().map(|s| s.seq).collect();
+    assert_eq!(out, [sent[0].seq], "one resend of 0 and no probe of 1");
+}
+
+fn ts_ack(
+    net: &mut TestNet,
+    peer: &PeerConnState,
+    ack: u32,
+    tsval: u32,
+    tsecr: u32,
+    sack: &[(u32, u32)],
+) {
+    let mut opts = TcpOptions {
+        timestamp: Some((tsval, tsecr)),
+        ..Default::default()
+    };
+    opts.sack_blocks[..sack.len()].copy_from_slice(sack);
+    opts.sack_count = sack.len() as u8;
+    net.inject_tcp(
+        &peer.peer_ip,
+        &peer.local_ip,
+        peer.peer_port,
+        peer.local_port,
+        peer.peer_seq,
+        ack,
+        TCP_ACK,
+        u16::MAX,
+        &opts,
+        &[],
+    );
+}
+
+#[test]
+fn timestamp_undo_of_a_spurious_recovery_records_reordering() {
+    let mut net = TestNet::with_config(TcpConfig {
+        enable_delayed_ack: false,
+        ..TcpConfig::default()
+    });
+    let opts = TcpOptions {
+        mss: Some(MSS as u16),
+        window_scale: Some(7),
+        sack_permitted: true,
+        timestamp: Some((1_000, 0)),
+        ..Default::default()
+    };
+    let (sock, peer) = net.create_active_established_v4(9000, 0x1000_0000, opts);
+    net.stack
+        .tcp_send(sock, &[9; 10 * MSS], net.now_us)
+        .unwrap();
+    let sent = data_segments(&mut net);
+    assert_eq!(sent.len(), 10);
+    let tsval0 = sent[0].options.timestamp.unwrap().0;
+
+    // 0 is only late: three SACKed dupacks put the sender in recovery and it resends 0.
+    net.advance_ms(2);
+    for (i, seg) in sent[1..4].iter().enumerate() {
+        ts_ack(
+            &mut net,
+            &peer,
+            sent[0].seq,
+            1_001 + i as u32,
+            tsval0,
+            &[(sent[1].seq, seg_end(seg))],
+        );
+    }
+    assert!(data_segments(&mut net).iter().any(|s| s.seq == sent[0].seq));
+
+    // The original 0 arrives: its echoed timestamp predates the recovery, so it was spurious.
+    ts_ack(&mut net, &peer, seg_end(&sent[9]), 1_010, tsval0, &[]);
+    let warm = net.stack.tcp_engine().warm_row(sock).unwrap();
+    assert_ne!(
+        warm.warm_flags & WARM_FLAG_REORDERED,
+        0,
+        "an undone recovery must widen RACK's reorder window next time"
     );
 }

@@ -25,7 +25,7 @@ use crate::tcp::columns::{
     TUPLE_FLAG_SYN_COOKIE_BORN, TUPLE_FLAG_TS_ENABLED, TUPLE_FLAG_V6ONLY,
     TUPLE_FLAG_WSCALE_ENABLED, TcpHotRow, TcpOptsRow, TcpState, TimersRow,
     WARM_FLAG_ECN_CWR_NEEDED, WARM_FLAG_ECN_ECHO, WARM_FLAG_FAST_CONV, WARM_FLAG_PERSIST_ACTIVE,
-    WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt, seq_le, seq_lt,
+    WARM_FLAG_REORDERED, WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt, seq_le, seq_lt,
 };
 use crate::tcp::congestion::{self, INITIAL_CWND_SEGS, PriorCongestionState};
 use crate::tcp::flow_map::{FlowKey, FlowMap};
@@ -1389,6 +1389,8 @@ impl TcpShard {
                     );
                     hot.flags &= !HOT_FLAG_IN_RECOVERY;
                     hot.ca_state = CaState::Open as u8;
+                    // The "lost" segments were only late: reordering, as Linux learns it here.
+                    warm.warm_flags |= WARM_FLAG_REORDERED;
                 }
             }
 
@@ -1613,7 +1615,7 @@ impl TcpShard {
                     self.aux[idx].rack_reo_deadline_us = 0;
                 } else {
                     timers.rto_deadline_us = now_us.saturating_add(hot.rto_us as u64);
-                    if self.config.enable_tlp {
+                    if self.config.enable_tlp && !self.tlp_blocked(idx, &hot) {
                         let flight = hot.snd_nxt.wrapping_sub(hot.snd_una);
                         timers.tlp_deadline_us = SentSegTracker::compute_tlp_deadline(
                             &hot,
@@ -1689,6 +1691,9 @@ impl TcpShard {
                 self.retransmit_range(
                     idx, &tuple, &mut hot, &mut warm, &mut meta, range, eff_mss, now_us, sink,
                 );
+            }
+            if self.tlp_blocked(idx, &hot) {
+                timers.tlp_deadline_us = 0;
             }
         }
 
@@ -2779,6 +2784,10 @@ impl TcpShard {
                 }
             }
 
+            if self.tlp_blocked(idx, &hot) {
+                timers.tlp_deadline_us = 0;
+            }
+
             // 5b. Tail Loss Probe (TLP, RFC 8985 §7.3).
             if self.config.enable_tlp
                 && timers.tlp_deadline_us > 0
@@ -3329,7 +3338,7 @@ impl TcpShard {
                 timers.user_timeout_start_us = now_us;
                 self.mark_timer_active(idx);
             }
-            if self.config.enable_tlp {
+            if self.config.enable_tlp && !self.tlp_blocked(idx, hot) {
                 let flight = hot.snd_nxt.wrapping_sub(hot.snd_una);
                 timers.tlp_deadline_us = SentSegTracker::compute_tlp_deadline(
                     hot,
@@ -3347,6 +3356,14 @@ impl TcpShard {
         }
 
         emitted_any
+    }
+
+    /// RFC 8985 §7.2 / §8: no PTO in recovery, once data is SACKed, or beside the reorder timer.
+    #[inline]
+    fn tlp_blocked(&self, idx: usize, hot: &TcpHotRow) -> bool {
+        (hot.flags & HOT_FLAG_IN_RECOVERY) != 0
+            || !self.aux[idx].scoreboard.is_empty()
+            || self.aux[idx].rack_reo_deadline_us > 0
     }
 
     #[cold]

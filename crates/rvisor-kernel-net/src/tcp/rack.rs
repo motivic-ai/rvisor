@@ -48,6 +48,8 @@ pub struct SentSegTracker {
     /// DSACK persistence counter (RFC 8985 §6.2).
     pub reo_wnd_persist: u8,
     pub reo_wnd_incr: u8,
+    /// RFC 8985 `RACK.rtt`: RTT of the most recently sent segment delivered so far.
+    rack_rtt_us: u64,
     /// Latest transmit timestamp recorded. Callers on different threads can arrive at the
     /// shard lock with clocks read out of order; RACK needs send order to match time order.
     last_xmit_us: u64,
@@ -182,6 +184,7 @@ impl SentSegTracker {
             {
                 warm.rack_xmit_ts_us = rec.xmit_ts_us;
                 warm.rack_end_seq = rec.seq_end;
+                self.rack_rtt_us = sample;
             }
         }
 
@@ -222,6 +225,12 @@ impl SentSegTracker {
             return (None, None);
         }
         let reo_wnd = warm.rack_reo_wnd_us as u64;
+        // A restored connection has the warm row but not this tracker's RACK.rtt yet.
+        let rack_rtt = if self.rack_rtt_us > 0 {
+            self.rack_rtt_us
+        } else {
+            warm.rack_min_rtt_us as u64
+        };
         let mut first_lost: Option<(u32, u32)> = None;
         let mut earliest_wait: Option<u64> = None;
 
@@ -237,11 +246,8 @@ impl SentSegTracker {
                 continue;
             }
 
-            let elapsed_since_xmit = now_us.saturating_sub(rec.xmit_ts_us);
-            let rack_elapsed = warm.rack_xmit_ts_us.saturating_sub(rec.xmit_ts_us);
-            if rack_elapsed >= reo_wnd
-                || elapsed_since_xmit >= reo_wnd.saturating_add(warm.rack_min_rtt_us as u64)
-            {
+            let due = rec.xmit_ts_us + rack_rtt + reo_wnd;
+            if due <= now_us {
                 rec.lost = true;
                 let s = if seq_lt(rec.seq_start, snd_una) {
                     snd_una
@@ -252,12 +258,7 @@ impl SentSegTracker {
                     first_lost = Some((s, rec.seq_end));
                 }
             } else {
-                let remaining = reo_wnd.saturating_sub(rack_elapsed);
-                let deadline = now_us.saturating_add(remaining.max(1_000));
-                earliest_wait = Some(match earliest_wait {
-                    Some(prev) => prev.min(deadline),
-                    None => deadline,
-                });
+                earliest_wait = Some(earliest_wait.map_or(due, |prev: u64| prev.min(due)));
             }
         }
 
