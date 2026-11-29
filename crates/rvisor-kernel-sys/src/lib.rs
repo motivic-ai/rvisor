@@ -17,6 +17,7 @@ pub mod elf;
 mod itimer;
 pub mod process;
 pub mod runloop;
+pub mod script;
 pub mod signal;
 
 pub use arch_regs::{

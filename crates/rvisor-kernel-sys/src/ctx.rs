@@ -97,19 +97,6 @@ pub trait GuestMm: Send + Sync {
         Err(MmError::Unsupported)
     }
 
-    /// Anonymous private mapping that stands in for a file without a `FileContent`.
-    fn mmap_file_snapshot_abi(
-        &self,
-        _thread: &RegisteredThread,
-        _as_handle: Handle<AddressSpace>,
-        _addr: u64,
-        _len: u64,
-        _prot_bits: u32,
-        _flags: u32,
-    ) -> Result<u64, MmError> {
-        Err(MmError::Unsupported)
-    }
-
     /// Linux `madvise(2)` range operations (see [`MmManager::madvise`]).
     fn madvise(
         &self,
@@ -337,19 +324,6 @@ impl<P: Platform> GuestMm for MmManager<P> {
             file_offset,
             extra,
         )
-    }
-
-    #[inline]
-    fn mmap_file_snapshot_abi(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        addr: u64,
-        len: u64,
-        prot_bits: u32,
-        flags: u32,
-    ) -> Result<u64, MmError> {
-        MmManager::mmap_file_snapshot_abi(self, thread, as_handle, addr, len, prot_bits, flags)
     }
 
     #[inline]

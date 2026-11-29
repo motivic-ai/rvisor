@@ -1,4 +1,4 @@
-//! `execve(2)` — replace the calling process image with a static executable.
+//! `execve(2)` — replace the calling process image.
 
 use rvisor_kernel_arch::arm64::syscall::SYS_EXECVE as SYS_EXECVE_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_EXECVE as SYS_EXECVE_X86_64;
