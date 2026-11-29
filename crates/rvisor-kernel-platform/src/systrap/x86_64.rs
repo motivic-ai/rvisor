@@ -3354,10 +3354,13 @@ impl StubProcess {
         vcpu_state: &VcpuState,
         space: SpaceId,
     ) -> Result<Option<ThreadLease<'_>>, PlatformError> {
+        // `run` consumed any pending kick just before; re-check only after waiting.
+        let mut waited = false;
         loop {
-            if vcpu_state.take_pending_kick() {
+            if waited && vcpu_state.take_pending_kick() {
                 return Ok(None);
             }
+            waited = true;
             let own = match vcpu_state.lock_inner().live {
                 Some((sp, s)) if sp == space => self.thread(s).filter(|t| t.owner() == Some(vcpu)),
                 _ => None,
@@ -4677,15 +4680,14 @@ impl SeccompTrapPlatform {
         lease: &ThreadLease<'_>,
     ) -> Result<(), PlatformError> {
         let current_owner = lease.thread.owner();
-        let (dirty, fp_to_load) = {
+        let fp_to_load = {
             let vi = vcpu_state.lock_inner();
-            (vi.fp_dirty_to_stub, vi.fp)
+            // Hot path: same vCPU, same thread, FP untouched by warden -> zero syscalls, zero copies!
+            if current_owner == Some(vcpu) && !vi.fp_dirty_to_stub {
+                return Ok(());
+            }
+            vi.fp
         };
-
-        // Hot path: same vCPU, same thread, FP untouched by warden -> zero syscalls, zero copies!
-        if current_owner == Some(vcpu) && !dirty {
-            return Ok(());
-        }
 
         // 1. If a DIFFERENT vCPU owns this thread's FPU, save its live FP state first.
         if let Some(other) = current_owner
