@@ -54,12 +54,12 @@ pub struct AddressConfig {
 impl Default for AddressConfig {
     fn default() -> Self {
         Self {
-            // fd00:0000:0001::/48
-            private_prefix: [0xfd, 0x00, 0x00, 0x00, 0x00, 0x01],
-            // fd00:0000:0002::/48
-            control_prefix: [0xfd, 0x00, 0x00, 0x00, 0x00, 0x02],
-            // fd00:0000:0000::53 (outside private_prefix so never collides with any JobId)
-            dns_ipv6: Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x0053),
+            // fd00:7276:0000::/48 (aligned with rvisor-kernel-net DEFAULT_PRIVATE_PREFIX)
+            private_prefix: [0xfd, 0x00, 0x72, 0x76, 0x00, 0x00],
+            // fd00:7276:0001::/48 (aligned with rvisor-kernel-net & rvisor-infra-edge control prefix)
+            control_prefix: [0xfd, 0x00, 0x72, 0x76, 0x00, 0x01],
+            // fd00:7276:0002::53 (outside both private & control /48 prefixes so never collides with any JobId)
+            dns_ipv6: Ipv6Addr::new(0xfd00, 0x7276, 0x0002, 0, 0, 0, 0, 0x0053),
             // 100.64.0.53 (CGNAT range)
             dns_ipv4: Ipv4Addr::new(100, 64, 0, 53),
             // 100.64.0.2
