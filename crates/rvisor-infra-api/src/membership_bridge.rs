@@ -802,7 +802,7 @@ mod tests {
         }
         api.shutdown();
 
-        // 2. Unauthenticated local mode preserves G1 compatibility on /v1/workers.
+        // 2. Unauthenticated local mode preserves local-mode compatibility on /v1/workers.
         let unauth_cfg =
             ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
                 .with_membership(bridge);
