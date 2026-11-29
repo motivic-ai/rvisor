@@ -24,9 +24,9 @@ use rvisor_infra_registry::{
     CompositeLiveRootSource, FAMILY_STATE_FILE_NAME, FAMILY_STATE_MAGIC, FAMILY_STATE_VERSION,
     FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, HttpRequest,
     InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LocalStagingTier,
-    ManifestRegistry, ManualClock, ProfileHintKey, RegistryError, RegistryHttpHandler,
-    RegistryHttpServer, ShardLogLiveRootSource, StagingGarbageCollector, StagingGcConfig,
-    verify_reachable_closure,
+    MAX_LEASE_TTL_MS, ManifestRegistry, ManualClock, ProfileHintKey, RegistryError,
+    RegistryHttpHandler, RegistryHttpServer, ShardLogLiveRootSource, StagingGarbageCollector,
+    StagingGcConfig, verify_reachable_closure,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, CreateFlags, ExitReason, ExitRecord, JobCreateRequest, JobId, JobKind,
@@ -296,22 +296,27 @@ fn family_registry_persistence_reload_and_corruption_rejection() {
             .is_none()
     );
 
-    // global_roots() returns family base_images, active profiles + hot hints, and standalone
-    // non-family snapshots — and excludes family-scoped snapshots!
+    // global_roots() returns family base_images, active profiles + hot hints, and every live
+    // snapshot, family-scoped ones included (they reach shared blobs nothing else roots).
     let groots = reloaded.global_roots();
-    for expected in [base_a, base_b, prof_t1, hot_t1, prof_t2, snap_standalone] {
+    for expected in [
+        base_a,
+        base_b,
+        prof_t1,
+        hot_t1,
+        prof_t2,
+        snap_standalone,
+        snap_pinned,
+        snap_leased,
+    ] {
         assert!(
             groots.contains(&expected),
             "global_roots must include {expected:?}"
         );
     }
     assert!(
-        !groots.contains(&snap_pinned),
-        "family-scoped snapshot must not be included in global_roots"
-    );
-    assert!(
-        !groots.contains(&snap_leased),
-        "family-scoped snapshot must not be included in global_roots"
+        !groots.contains(&snap_dropped),
+        "a dropped snapshot is not a root"
     );
 
     // Corrupt file rejection tests.
@@ -1145,33 +1150,6 @@ fn put_profile_body(target: &str, workload_key: &str, profile: &str, ttl_ms: u64
     )
 }
 
-fn handler_with_families(
-    tmp: &TempDir,
-    clock: Arc<ManualClock>,
-) -> (RegistryHttpHandler, Arc<FamilyRegistry>) {
-    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
-    let state_dir = tmp.path().join("state");
-    let manifest_reg =
-        Arc::new(ManifestRegistry::open_with_clock(&state_dir, clock.clone()).unwrap());
-    let family_reg = Arc::new(FamilyRegistry::open_or_create(&state_dir, clock.clone()).unwrap());
-    let gc = Arc::new(
-        GarbageCollector::new(
-            GcConfig::new(100, 100, 100, 1_000).unwrap(),
-            Arc::clone(&manifest_reg),
-            arena.shared_store(),
-            Arc::new(InMemoryLiveRootSource::new()),
-            Arc::new(InMemoryVolumeRootSource::new()),
-            clock.clone(),
-        )
-        .unwrap(),
-    );
-    let collector =
-        Arc::new(FamilyCollector::new(Arc::clone(&family_reg), arena, clock, 500, 0.20).unwrap());
-    let handler = RegistryHttpHandler::new(manifest_reg, gc)
-        .with_families(Arc::clone(&family_reg), collector);
-    (handler, family_reg)
-}
-
 fn call(
     handler: &RegistryHttpHandler,
     method: &str,
@@ -1513,10 +1491,10 @@ fn daemon_split_family_arena_dir_family_gc_resolves_blob_dir_base() {
 /// `workload_key` must be capped.
 #[test]
 fn put_profile_large_workload_key_parses_linearly_and_is_capped() {
-    let tmp = TempDir::new("wk-cap");
-    let (handler, _) = handler_with_families(&tmp, Arc::new(ManualClock::new(100_000)));
+    let r = rig("wk-cap");
+    let handler = r.handler;
     let target = format_key(&hash_index(b"target")).unwrap();
-    let profile = format_key(&hash_index(b"profile")).unwrap();
+    let profile = format_key(&put_index_blob(&r.shared, vec![], b"profile")).unwrap();
 
     let at_cap = "k".repeat(4096);
     assert_eq!(
@@ -1557,14 +1535,14 @@ fn put_profile_large_workload_key_parses_linearly_and_is_capped() {
 /// Review finding (medium): `/v1/profiles` query and JSON bodies are parsed strictly.
 #[test]
 fn profile_query_and_json_parsing_is_strict() {
-    let tmp = TempDir::new("strict-parse");
-    let (handler, _) = handler_with_families(&tmp, Arc::new(ManualClock::new(100_000)));
+    let r = rig("strict-parse");
+    let handler = &r.handler;
     let target = format_key(&hash_index(b"target")).unwrap();
     let target_q = target.replace('/', "%2F");
-    let profile = format_key(&hash_index(b"profile")).unwrap();
+    let profile = format_key(&put_index_blob(&r.shared, vec![], b"profile")).unwrap();
     assert_eq!(
         call(
-            &handler,
+            handler,
             "PUT",
             "/v1/profiles",
             None,
@@ -1574,7 +1552,7 @@ fn profile_query_and_json_parsing_is_strict() {
     );
 
     let ok = format!("target_blob={target_q}&workload_key=fn&tenant_id=7");
-    assert_eq!(call(&handler, "GET", "/v1/profiles", Some(&ok), ""), 200);
+    assert_eq!(call(handler, "GET", "/v1/profiles", Some(&ok), ""), 200);
     for bad in [
         format!("{ok}&flag"),
         format!("{ok}&bogus=1"),
@@ -1584,7 +1562,7 @@ fn profile_query_and_json_parsing_is_strict() {
         format!("target_blob={target_q}&workload_key=fn"),
     ] {
         assert_eq!(
-            call(&handler, "GET", "/v1/profiles", Some(&bad), ""),
+            call(handler, "GET", "/v1/profiles", Some(&bad), ""),
             400,
             "query {bad}"
         );
@@ -1593,27 +1571,24 @@ fn profile_query_and_json_parsing_is_strict() {
     let dup = format!(
         "{{\"target_blob\":\"{target}\",\"workload_key\":\"fn\",\"tenant_id\":7,\"tenant_id\":8,\"profile_blob_id\":\"{profile}\",\"ttl_ms\":1000}}"
     );
-    assert_eq!(call(&handler, "PUT", "/v1/profiles", None, &dup), 400);
+    assert_eq!(call(handler, "PUT", "/v1/profiles", None, &dup), 400);
     let bad_escape = put_profile_body(&target, "fn\\u+041", &profile, 1_000);
-    assert_eq!(
-        call(&handler, "PUT", "/v1/profiles", None, &bad_escape),
-        400
-    );
+    assert_eq!(call(handler, "PUT", "/v1/profiles", None, &bad_escape), 400);
 }
 
 /// Review finding (low): zero TTLs and non-index profile / hot-set blob ids are rejected.
 #[test]
 fn zero_ttl_and_non_index_profile_ids_rejected() {
-    let tmp = TempDir::new("zero-ttl");
-    let (handler, family_reg) = handler_with_families(&tmp, Arc::new(ManualClock::new(100_000)));
-    let fid = family_reg.try_create_family(None).unwrap();
+    let r = rig("zero-ttl");
+    let handler = &r.handler;
+    let fid = r.families.try_create_family(None).unwrap();
     let target = format_key(&hash_index(b"target")).unwrap();
     let profile = format_key(&hash_index(b"profile")).unwrap();
     let data_blob = format_key(&hash_data(b"data")).unwrap();
 
     assert_eq!(
         call(
-            &handler,
+            handler,
             "PUT",
             "/v1/profiles",
             None,
@@ -1623,7 +1598,7 @@ fn zero_ttl_and_non_index_profile_ids_rejected() {
     );
     assert_eq!(
         call(
-            &handler,
+            handler,
             "PUT",
             "/v1/profiles",
             None,
@@ -1634,14 +1609,15 @@ fn zero_ttl_and_non_index_profile_ids_rejected() {
     let hot_data = format!(
         "{{\"target_blob\":\"{target}\",\"workload_key\":\"fn\",\"tenant_id\":7,\"profile_blob_id\":\"{profile}\",\"hot_set_hint_blob_id\":\"{data_blob}\",\"ttl_ms\":1000}}"
     );
-    assert_eq!(call(&handler, "PUT", "/v1/profiles", None, &hot_data), 400);
+    assert_eq!(call(handler, "PUT", "/v1/profiles", None, &hot_data), 400);
 
-    let snap = format_key(&hash_index(b"snap")).unwrap();
+    let snap = put_index_blob(&r.arena.family_store(fid).unwrap(), vec![], b"snap");
+    let snap = format_key(&snap).unwrap();
     let path = format!("/v1/families/{}/snapshots", fid.0);
     let zero = format!("{{\"snapshot_id\":\"{snap}\",\"pinned\":false,\"ttl_ms\":0}}");
-    assert_eq!(call(&handler, "POST", &path, None, &zero), 400);
+    assert_eq!(call(handler, "POST", &path, None, &zero), 400);
     let one = format!("{{\"snapshot_id\":\"{snap}\",\"pinned\":false,\"ttl_ms\":1}}");
-    assert_eq!(call(&handler, "POST", &path, None, &one), 200);
+    assert_eq!(call(handler, "POST", &path, None, &one), 200);
 }
 
 fn encode_family_state(body_after_header: &[u8]) -> Vec<u8> {
@@ -1759,4 +1735,285 @@ fn global_gc_evaluates_family_roots_at_mark_start() {
     .unwrap()
     .with_family_registry(family_reg, arena);
     assert!(gc.mark().unwrap().marked.contains(&profile));
+}
+
+struct Rig {
+    _tmp: TempDir,
+    clock: Arc<ManualClock>,
+    arena: Arc<FamilyArenaStore>,
+    shared: Arc<LocalDirStore>,
+    families: Arc<FamilyRegistry>,
+    gc: Arc<GarbageCollector>,
+    handler: RegistryHttpHandler,
+}
+
+/// Handler, collectors and stores wired as the daemon wires them. The clock runs ahead of the
+/// wall clock, so every blob a test writes is already older than the grace period.
+fn rig(label: &str) -> Rig {
+    let tmp = TempDir::new(label);
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
+    let shared = arena.shared_store();
+    let state_dir = tmp.path().join("state");
+    let wall_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let clock = Arc::new(ManualClock::new(wall_ms + 10_000_000));
+    let manifest_reg =
+        Arc::new(ManifestRegistry::open_with_clock(&state_dir, clock.clone()).unwrap());
+    let families = Arc::new(
+        FamilyRegistry::open_or_create(&state_dir, clock.clone())
+            .unwrap()
+            .with_root_stores(shared.clone(), Arc::clone(&arena)),
+    );
+    let gc = Arc::new(
+        GarbageCollector::new(
+            GcConfig::new(100, 100, 100, 1_000).unwrap(),
+            Arc::clone(&manifest_reg),
+            shared.clone(),
+            Arc::new(InMemoryLiveRootSource::new()),
+            Arc::new(InMemoryVolumeRootSource::new()),
+            clock.clone(),
+        )
+        .unwrap()
+        .with_family_registry(Arc::clone(&families), Arc::clone(&arena)),
+    );
+    let collector = Arc::new(
+        FamilyCollector::new(
+            Arc::clone(&families),
+            Arc::clone(&arena),
+            clock.clone(),
+            500,
+            0.20,
+        )
+        .unwrap(),
+    );
+    let handler = RegistryHttpHandler::new(manifest_reg, Arc::clone(&gc))
+        .with_families(Arc::clone(&families), collector);
+    Rig {
+        _tmp: tmp,
+        clock,
+        arena,
+        shared,
+        families,
+        gc,
+        handler,
+    }
+}
+
+fn call_body(
+    handler: &RegistryHttpHandler,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    let resp = handler.handle(&HttpRequest {
+        method: method.into(),
+        path: path.into(),
+        query: query.map(str::to_owned),
+        body: body.as_bytes().to_vec(),
+    });
+    (resp.status, String::from_utf8(resp.body).unwrap())
+}
+
+fn put_index_blob(store: &LocalDirStore, refs: Vec<BlobId>, payload: &[u8]) -> BlobId {
+    store
+        .put_index(&IndexEnvelope::new(
+            IndexKind::WorkingSetList,
+            refs,
+            payload.to_vec(),
+        ))
+        .unwrap()
+        .0
+}
+
+/// Round-2 review B1: shared blobs reachable only through a live family snapshot survive global
+/// GC, and are reclaimed once the snapshot is dropped.
+#[test]
+fn global_gc_keeps_shared_blobs_reachable_only_from_a_family_snapshot() {
+    let r = rig("b1-family-root");
+    let (data, _) = r.shared.put_data(b"shared-data-under-parent").unwrap();
+    let parent = put_index_blob(&r.shared, vec![data], b"parent");
+    let (orphan, _) = r.shared.put_data(b"shared-orphan").unwrap();
+
+    let fid = r.families.try_create_family(None).unwrap();
+    let fam_store = r.arena.family_store(fid).unwrap();
+    let snap = put_index_blob(&fam_store, vec![parent], b"family-snapshot");
+    r.families
+        .register_pinned_snapshot(snap, Some(fid), 0)
+        .unwrap();
+
+    let report = r.gc.collect().unwrap();
+    assert_eq!(report.deleted_count, 1, "only the orphan goes: {report:?}");
+    assert!(r.shared.head(&orphan).unwrap().is_none());
+    assert!(r.shared.head(&parent).unwrap().is_some(), "parent index");
+    assert!(r.shared.head(&data).unwrap().is_some(), "parent's data");
+
+    assert!(r.families.try_drop_snapshot(&snap).unwrap());
+    r.gc.collect().unwrap();
+    assert!(r.shared.head(&parent).unwrap().is_none());
+    assert!(r.shared.head(&data).unwrap().is_none());
+}
+
+/// Round-2 review B2: a registration naming a blob that was never uploaded is refused, so it
+/// cannot become a dangling root that aborts every later mark.
+#[test]
+fn registering_a_missing_blob_is_refused_and_gc_keeps_running() {
+    let r = rig("b2-missing");
+    let h = &r.handler;
+    let target = format_key(&hash_index(b"target")).unwrap();
+    let missing = format_key(&hash_index(b"never-uploaded")).unwrap();
+    let present = format_key(&put_index_blob(&r.shared, vec![], b"RVBP")).unwrap();
+    let fid = r.families.try_create_family(None).unwrap();
+    let snap_path = format!("/v1/families/{}/snapshots", fid.0);
+    let with_hot = |hot: &str| {
+        format!(
+            "{{\"target_blob\":\"{target}\",\"workload_key\":\"fn\",\"tenant_id\":7,\"profile_blob_id\":\"{present}\",\"hot_set_hint_blob_id\":\"{hot}\",\"ttl_ms\":60000}}"
+        )
+    };
+    let pinned = |id: &str| format!("{{\"snapshot_id\":\"{id}\",\"pinned\":true}}");
+    let leased =
+        |id: &str| format!("{{\"snapshot_id\":\"{id}\",\"pinned\":false,\"ttl_ms\":60000}}");
+    let base = |id: &str| format!("{{\"base_image\":\"{id}\"}}");
+
+    let profile_missing = put_profile_body(&target, "fn", &missing, 60_000);
+    for (method, path, body) in [
+        ("PUT", "/v1/profiles", profile_missing),
+        ("PUT", "/v1/profiles", with_hot(&missing)),
+        ("POST", "/v1/families", base(&missing)),
+        ("POST", snap_path.as_str(), pinned(&missing)),
+        ("POST", snap_path.as_str(), leased(&missing)),
+    ] {
+        let (status, resp) = call_body(h, method, path, None, &body);
+        assert_eq!(status, 409, "{method} {path} {body}: {resp}");
+    }
+    assert!(r.families.list_profile_hints().is_empty());
+    assert_eq!(r.families.family_count(), 1);
+    r.gc.collect().expect("nothing was registered");
+
+    // That collection swept the still unregistered blob; upload it again.
+    put_index_blob(&r.shared, vec![], b"RVBP");
+    let snap = put_index_blob(&r.arena.family_store(fid).unwrap(), vec![], b"snapshot");
+    let snap = format_key(&snap).unwrap();
+    for (method, path, body) in [
+        ("PUT", "/v1/profiles", with_hot(&present)),
+        ("POST", "/v1/families", base(&present)),
+        ("POST", snap_path.as_str(), pinned(&snap)),
+    ] {
+        let (status, resp) = call_body(h, method, path, None, &body);
+        assert_eq!(status, 200, "{method} {path} {body}: {resp}");
+    }
+    r.gc.collect().expect("every registered root exists");
+}
+
+/// Round-2 review B2: lease TTLs are capped, so no registration is a root for ever.
+#[test]
+fn lease_ttl_is_capped() {
+    let r = rig("b2-ttl");
+    let target = format_key(&hash_index(b"target")).unwrap();
+    let profile = format_key(&put_index_blob(&r.shared, vec![], b"RVBP")).unwrap();
+    let fid = r.families.try_create_family(None).unwrap();
+    let snap = put_index_blob(&r.arena.family_store(fid).unwrap(), vec![], b"snapshot");
+    let snap_key = format_key(&snap).unwrap();
+    let snap_path = format!("/v1/families/{}/snapshots", fid.0);
+    let leased =
+        |ttl: u64| format!("{{\"snapshot_id\":\"{snap_key}\",\"pinned\":false,\"ttl_ms\":{ttl}}}");
+
+    for ttl in [MAX_LEASE_TTL_MS + 1, u64::MAX] {
+        let body = put_profile_body(&target, "fn", &profile, ttl);
+        assert_eq!(call(&r.handler, "PUT", "/v1/profiles", None, &body), 400);
+        assert_eq!(
+            call(&r.handler, "POST", &snap_path, None, &leased(ttl)),
+            400
+        );
+    }
+    assert!(r.families.list_profile_hints().is_empty());
+
+    let body = put_profile_body(&target, "fn", &profile, MAX_LEASE_TTL_MS);
+    assert_eq!(call(&r.handler, "PUT", "/v1/profiles", None, &body), 200);
+    let at_cap = leased(MAX_LEASE_TTL_MS);
+    assert_eq!(call(&r.handler, "POST", &snap_path, None, &at_cap), 200);
+    assert!(
+        r.families
+            .try_renew_snapshot_lease(&snap, u64::MAX)
+            .is_err()
+    );
+    r.clock.advance(MAX_LEASE_TTL_MS);
+    assert!(r.families.global_roots().is_empty());
+}
+
+/// Round-2 review B2: `DELETE /v1/profiles` removes a hint whose blob was lost, which is what
+/// lets global GC run again.
+#[test]
+fn delete_profile_unblocks_gc_after_its_blob_is_lost() {
+    let r = rig("b2-delete");
+    let target = format_key(&hash_index(b"target")).unwrap();
+    let profile = put_index_blob(&r.shared, vec![], b"RVBP");
+    let body = put_profile_body(&target, "fn", &format_key(&profile).unwrap(), 60_000);
+    assert_eq!(call(&r.handler, "PUT", "/v1/profiles", None, &body), 200);
+
+    assert!(r.shared.delete(&profile, None).unwrap());
+    assert!(matches!(
+        r.gc.collect(),
+        Err(RegistryError::MarkAborted { .. })
+    ));
+
+    let query = format!(
+        "target_blob={}&workload_key=fn&tenant_id=7",
+        target.replace('/', "%2F")
+    );
+    let q = Some(query.as_str());
+    assert_eq!(call(&r.handler, "DELETE", "/v1/profiles", q, ""), 200);
+    assert_eq!(call(&r.handler, "GET", "/v1/profiles", q, ""), 404);
+    r.gc.collect().expect("the dangling hint is gone");
+    assert_eq!(call(&r.handler, "DELETE", "/v1/profiles", q, ""), 404);
+    let bad = format!("{query}&bogus=1");
+    assert_eq!(
+        call(&r.handler, "DELETE", "/v1/profiles", Some(&bad), ""),
+        400
+    );
+}
+
+/// Round-2 review H1: a family whose mark fails is reported and left alone; the other families
+/// are still swept.
+#[test]
+fn family_gc_sweeps_healthy_families_past_a_broken_one() {
+    let r = rig("h1-bad-family");
+    let mut orphans = Vec::new();
+    for n in 0..2u8 {
+        let fid = r.families.try_create_family(None).unwrap();
+        let fam_store = r.arena.family_store(fid).unwrap();
+        let live = put_index_blob(&fam_store, vec![], &[b'l', n]);
+        r.families
+            .register_pinned_snapshot(live, Some(fid), 100)
+            .unwrap();
+        let dead = put_index_blob(&fam_store, vec![], &[b'd', n]);
+        r.families
+            .register_leased_snapshot(dead, Some(fid), 1, 100)
+            .unwrap();
+        let (orphan, _) = fam_store.put_data(&[b'o', n]).unwrap();
+        orphans.push((fid, fam_store, orphan));
+    }
+    let (bad, good) = (&orphans[0], &orphans[1]);
+    let lost = put_index_blob(&bad.1, vec![], b"lost");
+    r.families
+        .register_pinned_snapshot(lost, Some(bad.0), 0)
+        .unwrap();
+    assert!(bad.1.delete(&lost, None).unwrap());
+    r.clock.advance(10_000);
+
+    let (status, body) = call_body(&r.handler, "POST", "/v1/gc/families/run", None, "");
+    assert_eq!(status, 200, "{body}");
+    let failed = format!("\"failed_families\":[{{\"family_id\":{},", bad.0.0);
+    assert!(body.contains(&failed), "{body}");
+    assert!(body.contains("\"live_families_swept\":1"), "{body}");
+    assert!(
+        good.1.head(&good.2).unwrap().is_none(),
+        "healthy family swept"
+    );
+    assert!(
+        bad.1.head(&bad.2).unwrap().is_some(),
+        "broken family untouched"
+    );
 }

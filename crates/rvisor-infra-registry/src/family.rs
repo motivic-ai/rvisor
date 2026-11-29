@@ -16,9 +16,17 @@
 //!   and sweep, scoped strictly to that family's live manifests (either direct grace-period
 //!   delete or staging-tier delete), failing closed if any reachable index blob is missing from
 //!   both the family arena and the global shared store.
-//! - **Tenant-isolated `BlobProfile` hints:** Profiles and optional contiguous hot-set hints are
+//! - **Per-tenant `BlobProfile` hints:** Profiles and optional contiguous hot-set hints are
 //!   stored beside immutable images/snapshots under renewable leases, keyed by
-//!   `(target_blob, workload_key, tenant_id)`.
+//!   `(target_blob, workload_key, tenant_id)`. The tenant is part of the lookup key and nothing
+//!   more: the registry does not authenticate callers, so whoever can reach it can read or
+//!   replace any tenant's hint.
+//! - **Registered roots are checked and bounded:** with [`FamilyRegistry::with_root_stores`] a
+//!   registration naming a blob that is not uploaded is refused, a lease lasts at most
+//!   [`MAX_LEASE_TTL_MS`], and a hint can be removed, so that a root global mark cannot resolve
+//!   (which aborts the mark, deleting nothing) does not stay for ever. The registry does not
+//!   reserve what it registers: as for every root in this crate, the uploader must have written
+//!   or refreshed the blobs under a new root within the freshness window `F` before registering.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -47,6 +55,10 @@ pub const FAMILY_STATE_VERSION: u16 = 1;
 /// Filename stored inside `state_dir` beside `registry.state`.
 pub const FAMILY_STATE_FILE_NAME: &str = "families.bin";
 
+/// Longest lease a snapshot or profile hint may be given or renewed for (30 days), so that no
+/// leased registration stays a GC root for ever.
+pub const MAX_LEASE_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
 /// Longest accepted `ProfileHintKey::workload_key`, in bytes.
 pub const MAX_WORKLOAD_KEY_BYTES: usize = 4096;
 
@@ -61,6 +73,15 @@ pub(crate) fn validate_workload_key(key: &str) -> Result<(), String> {
         return Err(format!(
             "profile workload_key exceeds {MAX_WORKLOAD_KEY_BYTES} bytes"
         ));
+    }
+    Ok(())
+}
+
+fn validate_ttl_ms(what: &str, ttl_ms: u64) -> Result<(), RegistryError> {
+    if ttl_ms == 0 || ttl_ms > MAX_LEASE_TTL_MS {
+        return Err(RegistryError::InvalidInput(format!(
+            "{what} ttl_ms must be in 1..={MAX_LEASE_TTL_MS}"
+        )));
     }
     Ok(())
 }
@@ -500,6 +521,7 @@ pub struct FamilyRegistry {
     state_dir: Option<PathBuf>,
     state: RwLock<FamilyRegistryState>,
     clock: Arc<dyn Clock>,
+    root_stores: Option<(Arc<dyn BlobStore>, Arc<FamilyArenaStore>)>,
 }
 
 impl std::fmt::Debug for FamilyRegistry {
@@ -523,6 +545,7 @@ impl FamilyRegistry {
             state_dir: None,
             state: RwLock::new(FamilyRegistryState::default()),
             clock,
+            root_stores: None,
         }
     }
 
@@ -539,7 +562,56 @@ impl FamilyRegistry {
             state_dir: Some(dir),
             state: RwLock::new(loaded),
             clock,
+            root_stores: None,
         })
+    }
+
+    /// Make every registration fail with [`RegistryError::BlobNotUploaded`] unless the blob it
+    /// names is in `store` or a family arena, which is where global mark resolves roots. Pass the
+    /// store and arena the [`crate::GarbageCollector`] uses: a registered root that mark cannot
+    /// find aborts every mark until it is removed.
+    pub fn with_root_stores(
+        mut self,
+        store: Arc<dyn BlobStore>,
+        arena: Arc<FamilyArenaStore>,
+    ) -> Self {
+        self.root_stores = Some((store, arena));
+        self
+    }
+
+    /// A snapshot of an unknown family is left for the registration itself to refuse.
+    fn require_snapshot_uploaded(
+        &self,
+        snapshot_id: BlobId,
+        family_id: Option<FamilyId>,
+    ) -> Result<(), RegistryError> {
+        if family_id.is_some_and(|fid| self.get_family(fid).is_none()) {
+            return Ok(());
+        }
+        self.require_uploaded([snapshot_id], family_id)
+    }
+
+    fn require_uploaded(
+        &self,
+        ids: impl IntoIterator<Item = BlobId>,
+        family_id: Option<FamilyId>,
+    ) -> Result<(), RegistryError> {
+        let Some((store, arena)) = &self.root_stores else {
+            return Ok(());
+        };
+        let families = family_id.map_or_else(|| self.family_ids(), |fid| vec![fid]);
+        'ids: for id in ids {
+            if store.head(&id)?.is_some() {
+                continue;
+            }
+            for &fid in &families {
+                if arena.family_dir(fid).exists() && arena.family_store(fid)?.head(&id)?.is_some() {
+                    continue 'ids;
+                }
+            }
+            return Err(RegistryError::BlobNotUploaded(id));
+        }
+        Ok(())
     }
 
     /// Return the configured persistence directory, if any.
@@ -587,6 +659,7 @@ impl FamilyRegistry {
         if let Some(base) = &base_image {
             validate_blob_id(base)?;
         }
+        self.require_uploaded(base_image, None)?;
         let now = self.clock.now_unix_ms();
         self.mutate_and_persist(|st| {
             let fid = FamilyId(st.next_family_id);
@@ -634,11 +707,8 @@ impl FamilyRegistry {
         added_delta_bytes: u64,
     ) -> Result<(), RegistryError> {
         validate_blob_id(&snapshot_id)?;
-        if ttl_ms == 0 {
-            return Err(RegistryError::InvalidInput(
-                "snapshot lease ttl_ms must be > 0".into(),
-            ));
-        }
+        validate_ttl_ms("snapshot lease", ttl_ms)?;
+        self.require_snapshot_uploaded(snapshot_id, family_id)?;
         let now = self.clock.now_unix_ms();
         let new_expiry = now.saturating_add(ttl_ms);
         self.mutate_and_persist(|st| {
@@ -698,6 +768,7 @@ impl FamilyRegistry {
         added_delta_bytes: u64,
     ) -> Result<(), RegistryError> {
         validate_blob_id(&snapshot_id)?;
+        self.require_snapshot_uploaded(snapshot_id, family_id)?;
         self.mutate_and_persist(|st| {
             if let Some(fid) = family_id
                 && !st.families.contains_key(&fid)
@@ -749,6 +820,7 @@ impl FamilyRegistry {
         snapshot_id: &BlobId,
         ttl_ms: u64,
     ) -> Result<bool, RegistryError> {
+        validate_ttl_ms("snapshot lease", ttl_ms)?;
         let now = self.clock.now_unix_ms();
         let new_expiry = now.saturating_add(ttl_ms);
         self.mutate_and_persist(|st| {
@@ -901,11 +973,13 @@ impl FamilyRegistry {
     ///   base images while the family record exists, even before its first snapshot uploads or
     ///   while pinned by an active job),
     /// - Every active (unexpired) `BlobProfile` and optional `HotSetHintIndex` blob, and
-    /// - Every live (pinned or unexpired) non-family snapshot (`family_id == None`).
+    /// - Every live (pinned or unexpired) snapshot, in a family or not.
     ///
-    /// Family-scoped snapshots (`family_id.is_some()`) live inside per-family arenas rather than
-    /// the global shared store and are traced by [`FamilyCollector`], so they are intentionally
-    /// excluded from global shared-store roots.
+    /// A family-scoped snapshot's index blobs live in its family arena, but they reference blobs
+    /// in the shared store (a parent snapshot, an `fs_root`, the tree it is a delta of) that
+    /// nothing else need root. [`FamilyCollector`] sweeps only the arena and never follows those
+    /// references, so global mark has to: it reads the snapshot from the arena and marks the
+    /// shared blobs it reaches.
     pub fn global_roots(&self) -> Vec<BlobId> {
         self.global_roots_at(self.clock.now_unix_ms())
     }
@@ -936,10 +1010,7 @@ impl FamilyRegistry {
             }
         }
         for (&id, lease) in &st.snapshots {
-            if lease.family_id.is_none()
-                && (lease.pinned || lease.lease_expires_ms > now)
-                && seen.insert(id)
-            {
+            if (lease.pinned || lease.lease_expires_ms > now) && seen.insert(id) {
                 roots.push(id);
             }
         }
@@ -1156,11 +1227,7 @@ impl FamilyRegistry {
         ttl_ms: u64,
     ) -> Result<LeasedProfileHint, RegistryError> {
         validate_workload_key(&key.workload_key).map_err(RegistryError::InvalidInput)?;
-        if ttl_ms == 0 {
-            return Err(RegistryError::InvalidInput(
-                "profile ttl_ms must be > 0".into(),
-            ));
-        }
+        validate_ttl_ms("profile", ttl_ms)?;
         validate_blob_id(&key.target_blob)?;
         for id in std::iter::once(&profile_blob_id).chain(&hot_set_hint_blob_id) {
             validate_blob_id(id)?;
@@ -1170,6 +1237,10 @@ impl FamilyRegistry {
                 )));
             }
         }
+        self.require_uploaded(
+            std::iter::once(profile_blob_id).chain(hot_set_hint_blob_id),
+            None,
+        )?;
         let now = self.clock.now_unix_ms();
         let hint = LeasedProfileHint {
             profile_blob_id,
@@ -1181,6 +1252,14 @@ impl FamilyRegistry {
             st.profiles.insert(key, hint.clone());
             st.registry_writes += 1;
             Ok((hint, true))
+        })
+    }
+
+    /// Remove the hint stored under `key`, live or expired. Returns whether there was one.
+    pub fn try_remove_profile_hint(&self, key: &ProfileHintKey) -> Result<bool, RegistryError> {
+        self.mutate_and_persist(|st| {
+            let removed = st.profiles.remove(key).is_some();
+            Ok((removed, removed))
         })
     }
 
@@ -1290,6 +1369,9 @@ pub struct FamilyGcReport {
     pub index_blobs_read: usize,
     /// Maximum observed lag `(collect_time - earliest_death_ms)` in ms for reclaimed families.
     pub max_reclaim_lag_ms: u64,
+    /// Families whose intra-family sweep failed, with the error. Such a family is left as it was;
+    /// the others are still swept.
+    pub failed_families: Vec<(FamilyId, String)>,
 }
 
 /// Family-scoped garbage collector combining:
@@ -1362,13 +1444,12 @@ impl FamilyCollector {
 
     /// Reclaim all dead families past `grace_period_ms` by prefix (zero mark, zero root
     /// enumeration) and sweep any long-lived family whose dead-snapshot byte share exceeds
-    /// `dead_share_threshold` using direct grace-period deletion.
+    /// `dead_share_threshold` using direct grace-period deletion. A family whose sweep fails is
+    /// listed in [`FamilyGcReport::failed_families`] and the rest are still swept.
     pub fn collect_direct(&self) -> Result<FamilyGcReport, RegistryError> {
         let now = self.clock.now_unix_ms();
         let active_job_roots = self.gather_active_job_roots()?;
         let active_profile_blobs = self.registry.active_profile_blobs();
-        let shared = self.arena.shared_store();
-        let extra_shared = self.extra_shared_store.as_deref();
         let mut report = FamilyGcReport::default();
 
         // Phase A: Dead families past `grace_period_ms` -> O(1) prefix purge, zero metadata read!
@@ -1411,78 +1492,90 @@ impl FamilyCollector {
         }
 
         // Phase B: Long-lived families with partial survivors -> intra-family scoped mark + sweep.
+        // A family's sweep reads and deletes only in its own arena, so one that fails (closed)
+        // does not stop the others.
         for fid in self
             .registry
             .try_families_needing_sweep(self.dead_share_threshold)?
         {
-            let mark_start = self.clock.now_unix_ms();
-            let fam_store = self.arena.family_store(fid)?;
-            let mut live_roots = self.registry.try_family_live_roots(fid)?;
-            for &id in &active_job_roots {
-                if fam_store.head(&id)?.is_some() {
-                    live_roots.push(id);
-                }
-            }
-            for &id in &active_profile_blobs {
-                if fam_store.head(&id)?.is_some() {
-                    live_roots.push(id);
-                }
-            }
-            if live_roots.is_empty() {
-                continue;
-            }
-            let (marked, idx_reads, meta_bytes) = mark_family_closure(
-                fam_store.as_ref(),
-                shared.as_ref(),
-                extra_shared,
-                &live_roots,
-            )?;
-            report.index_blobs_read += idx_reads;
-            report.metadata_bytes_read = report.metadata_bytes_read.saturating_add(meta_bytes);
-            report.live_families_swept += 1;
-
-            let mut deferred_unmarked = false;
-            let mut reclaimed_bytes = 0u64;
-            for (id, meta) in fam_store.list(None)? {
-                if marked.contains(&id) {
-                    continue;
-                }
-                if meta
-                    .last_written_unix_ms
-                    .saturating_add(self.grace_period_ms)
-                    >= mark_start
-                {
-                    deferred_unmarked = true;
-                    continue;
-                }
-                match fam_store.delete(&id, meta.version_id.as_deref()) {
-                    Ok(true) => {
-                        report.blobs_deleted += 1;
-                        report.bytes_deleted = report.bytes_deleted.saturating_add(meta.size);
-                        reclaimed_bytes = reclaimed_bytes.saturating_add(meta.size);
-                    }
-                    Ok(false) => {}
-                    Err(BlobError::VersionMismatch { .. }) => {
-                        // Concurrently rewritten/refreshed -> preserve and leave for next cycle.
-                        deferred_unmarked = true;
-                    }
-                    Err(err) => return Err(RegistryError::Blob(err)),
-                }
-            }
-            if let Some(death_ms) = self.registry.try_note_family_swept(
-                fid,
-                reclaimed_bytes,
-                !deferred_unmarked,
-                mark_start,
-            )? && !deferred_unmarked
+            if let Err(err) =
+                self.sweep_family_direct(fid, &active_job_roots, &active_profile_blobs, &mut report)
             {
-                report.max_reclaim_lag_ms = report
-                    .max_reclaim_lag_ms
-                    .max(mark_start.saturating_sub(death_ms));
+                report.failed_families.push((fid, err.to_string()));
             }
         }
 
         Ok(report)
+    }
+
+    fn sweep_family_direct(
+        &self,
+        fid: FamilyId,
+        active_job_roots: &[BlobId],
+        active_profile_blobs: &[BlobId],
+        report: &mut FamilyGcReport,
+    ) -> Result<(), RegistryError> {
+        let mark_start = self.clock.now_unix_ms();
+        let fam_store = self.arena.family_store(fid)?;
+        let mut live_roots = self.registry.try_family_live_roots(fid)?;
+        for &id in active_job_roots.iter().chain(active_profile_blobs) {
+            if fam_store.head(&id)?.is_some() {
+                live_roots.push(id);
+            }
+        }
+        if live_roots.is_empty() {
+            return Ok(());
+        }
+        let (marked, idx_reads, meta_bytes) = mark_family_closure(
+            fam_store.as_ref(),
+            self.arena.shared_store().as_ref(),
+            self.extra_shared_store.as_deref(),
+            &live_roots,
+        )?;
+        report.index_blobs_read += idx_reads;
+        report.metadata_bytes_read = report.metadata_bytes_read.saturating_add(meta_bytes);
+        report.live_families_swept += 1;
+
+        let mut deferred_unmarked = false;
+        let mut reclaimed_bytes = 0u64;
+        for (id, meta) in fam_store.list(None)? {
+            if marked.contains(&id) {
+                continue;
+            }
+            if meta
+                .last_written_unix_ms
+                .saturating_add(self.grace_period_ms)
+                >= mark_start
+            {
+                deferred_unmarked = true;
+                continue;
+            }
+            match fam_store.delete(&id, meta.version_id.as_deref()) {
+                Ok(true) => {
+                    report.blobs_deleted += 1;
+                    report.bytes_deleted = report.bytes_deleted.saturating_add(meta.size);
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(meta.size);
+                }
+                Ok(false) => {}
+                Err(BlobError::VersionMismatch { .. }) => {
+                    // Concurrently rewritten/refreshed -> preserve and leave for next cycle.
+                    deferred_unmarked = true;
+                }
+                Err(err) => return Err(RegistryError::Blob(err)),
+            }
+        }
+        if let Some(death_ms) = self.registry.try_note_family_swept(
+            fid,
+            reclaimed_bytes,
+            !deferred_unmarked,
+            mark_start,
+        )? && !deferred_unmarked
+        {
+            report.max_reclaim_lag_ms = report
+                .max_reclaim_lag_ms
+                .max(mark_start.saturating_sub(death_ms));
+        }
+        Ok(())
     }
 
     /// Run a scoped intra-family sweep using a [`StagingTier`] as the delete step (condemning

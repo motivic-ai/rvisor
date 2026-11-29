@@ -14,6 +14,7 @@
 //! - `DELETE /v1/families/<id>/snapshots/<blob_id>`
 //! - `PUT /v1/profiles`
 //! - `GET /v1/profiles?target_blob=<hex>&workload_key=<str>&tenant_id=<u64>`
+//! - `DELETE /v1/profiles?target_blob=<hex>&workload_key=<str>&tenant_id=<u64>`
 //! - `POST /v1/gc/run`
 //! - `POST /v1/gc/families/run`
 
@@ -155,6 +156,7 @@ impl RegistryHttpHandler {
             ),
             ("PUT", "/v1/profiles") => self.handle_put_profile(&req.body),
             ("GET", "/v1/profiles") => self.handle_get_profile(req.query.as_deref()),
+            ("DELETE", "/v1/profiles") => self.handle_delete_profile(req.query.as_deref()),
             (_, "/v1/profiles") => HttpResponse::json_error(
                 405,
                 "Method Not Allowed",
@@ -869,40 +871,29 @@ impl RegistryHttpHandler {
             Err(resp) => return resp,
         };
 
-        let [raw_target, raw_workload, raw_tenant] =
-            match strict_query(query, ["target_blob", "workload_key", "tenant_id"]) {
-                Ok(vals) => vals,
-                Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
-            };
-        let target_blob = match percent_decode(raw_target).and_then(|s| parse_blob_id_param(&s)) {
-            Ok(id) => id,
+        let key = match parse_profile_key_query(query) {
+            Ok(key) => key,
             Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
-        };
-        let workload_key = match percent_decode(raw_workload)
-            .and_then(|s| validate_workload_key(&s).map(|()| s))
-        {
-            Ok(s) => s,
-            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
-        };
-        let tenant_id = match parse_decimal_u64(raw_tenant) {
-            Some(v) => v,
-            None => {
-                return HttpResponse::json_error(
-                    400,
-                    "Bad Request",
-                    "invalid query parameter 'tenant_id'",
-                );
-            }
-        };
-
-        let key = ProfileHintKey {
-            target_blob,
-            workload_key,
-            tenant_id,
         };
         match families.get_profile_hint(&key) {
             Some(hint) => HttpResponse::json(200, "OK", format_profile_hint_json(&key, &hint)),
             None => HttpResponse::json_error(404, "Not Found", "profile hint not found"),
+        }
+    }
+
+    fn handle_delete_profile(&self, query: Option<&str>) -> HttpResponse {
+        let families = match self.require_families() {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        };
+        let key = match parse_profile_key_query(query) {
+            Ok(key) => key,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        match families.try_remove_profile_hint(&key) {
+            Ok(true) => HttpResponse::json(200, "OK", "{\"removed\":true}\n"),
+            Ok(false) => HttpResponse::json_error(404, "Not Found", "profile hint not found"),
+            Err(err) => map_registry_error(err),
         }
     }
 
@@ -1235,6 +1226,21 @@ fn strict_query<'a, const N: usize>(
     Ok(out)
 }
 
+fn parse_profile_key_query(query: Option<&str>) -> Result<ProfileHintKey, String> {
+    let [raw_target, raw_workload, raw_tenant] =
+        strict_query(query, ["target_blob", "workload_key", "tenant_id"])?;
+    let target_blob = parse_blob_id_param(&percent_decode(raw_target)?)?;
+    let workload_key = percent_decode(raw_workload)?;
+    validate_workload_key(&workload_key)?;
+    let tenant_id = parse_decimal_u64(raw_tenant)
+        .ok_or_else(|| "invalid query parameter 'tenant_id'".to_owned())?;
+    Ok(ProfileHintKey {
+        target_blob,
+        workload_key,
+        tenant_id,
+    })
+}
+
 fn parse_decimal_u64(raw: &str) -> Option<u64> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1248,7 +1254,7 @@ fn map_registry_error(err: RegistryError) -> HttpResponse {
             HttpResponse::json_error(400, "Bad Request", &msg)
         }
         RegistryError::NotFound(msg) => HttpResponse::json_error(404, "Not Found", &msg),
-        RegistryError::MarkAborted { .. } => {
+        RegistryError::MarkAborted { .. } | RegistryError::BlobNotUploaded(_) => {
             HttpResponse::json_error(409, "Conflict", &err.to_string())
         }
         other => HttpResponse::json_error(500, "Internal Server Error", &other.to_string()),
@@ -1323,8 +1329,19 @@ fn format_profile_hint_json(key: &ProfileHintKey, hint: &LeasedProfileHint) -> S
 }
 
 fn format_family_gc_report_json(report: &FamilyGcReport) -> String {
+    let failed: Vec<String> = report
+        .failed_families
+        .iter()
+        .map(|(fid, err)| {
+            format!(
+                "{{\"family_id\":{},\"error\":\"{}\"}}",
+                fid.0,
+                json_escape(err)
+            )
+        })
+        .collect();
     format!(
-        "{{\"dead_families_purged\":{},\"live_families_swept\":{},\"blobs_deleted\":{},\"bytes_deleted\":{},\"blobs_condemned_to_staging\":{},\"bytes_condemned_to_staging\":{},\"metadata_bytes_read\":{},\"index_blobs_read\":{},\"max_reclaim_lag_ms\":{}}}\n",
+        "{{\"dead_families_purged\":{},\"live_families_swept\":{},\"blobs_deleted\":{},\"bytes_deleted\":{},\"blobs_condemned_to_staging\":{},\"bytes_condemned_to_staging\":{},\"metadata_bytes_read\":{},\"index_blobs_read\":{},\"max_reclaim_lag_ms\":{},\"failed_families\":[{}]}}\n",
         report.dead_families_purged,
         report.live_families_swept,
         report.blobs_deleted,
@@ -1334,6 +1351,7 @@ fn format_family_gc_report_json(report: &FamilyGcReport) -> String {
         report.metadata_bytes_read,
         report.index_blobs_read,
         report.max_reclaim_lag_ms,
+        failed.join(","),
     )
 }
 

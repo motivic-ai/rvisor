@@ -191,10 +191,10 @@ impl GarbageCollector {
     }
 
     /// Attach a [`FamilyRegistry`] so global mark protects every active family's `base_image`,
-    /// every active `BlobProfile` / `HotSetHintIndex` hint blob, and every live non-family
-    /// snapshot (`FamilyRegistry::global_roots`). Index blobs absent from the shared store
-    /// (family-scoped snapshots run by live jobs, hints stored in a family) are read from
-    /// `arena` so the shared blobs they reach stay marked.
+    /// every active `BlobProfile` / `HotSetHintIndex` hint blob, and every live snapshot
+    /// (`FamilyRegistry::global_roots`). Index blobs absent from the shared store (family-scoped
+    /// snapshots, hints stored in a family) are read from `arena` so the shared blobs they reach
+    /// stay marked.
     pub fn with_family_registry(
         mut self,
         families: Arc<FamilyRegistry>,
@@ -454,8 +454,8 @@ fn fetch<S: BlobStore + ?Sized>(
 }
 
 /// Envelope-only BFS from committed `roots`. An index blob missing from `store` is read from the
-/// parent's family arena first, then from every active family arena; one missing from all of them
-/// is dangling. Blobs found in a family (and their children) stay out of `parent_of`, since they
+/// parent's family arena first (for a root, the family its snapshot lease names), then from every
+/// active family arena; one missing from all of them is dangling. Blobs found in a family (and their children) stay out of `parent_of`, since they
 /// are not expected in the `store` listing.
 pub(crate) fn trace_roots<S: BlobStore + ?Sized>(
     store: &S,
@@ -491,7 +491,13 @@ pub(crate) fn trace_roots<S: BlobStore + ?Sized>(
         let mut bytes = fetch(store, &id, verify);
         let mut home = None;
         if let (Err(BlobError::NotFound(_)), Some(fa)) = (&bytes, families) {
-            let hint = parent.and_then(|p| family_of.get(&p).copied());
+            let hint = match parent {
+                Some(p) => family_of.get(&p).copied(),
+                None => fa
+                    .registry
+                    .get_snapshot_lease(&id)
+                    .and_then(|l| l.family_id),
+            };
             for fid in hint.into_iter().chain(family_ids.iter().copied()) {
                 if !fa.arena.family_dir(fid).exists() {
                     continue;

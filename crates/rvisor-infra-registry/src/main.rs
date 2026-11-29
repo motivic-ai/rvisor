@@ -58,7 +58,8 @@ fn run(args: CliArgs) -> Result<(), String> {
     );
     let families = Arc::new(
         FamilyRegistry::open_or_create(&args.state_dir, clock.clone())
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| e.to_string())?
+            .with_root_stores(Arc::clone(&store) as Arc<dyn BlobStore>, Arc::clone(&arena)),
     );
     let live_roots: Arc<dyn LiveRootSource> = if args.log_addrs.is_empty() {
         Arc::new(InMemoryLiveRootSource::new())

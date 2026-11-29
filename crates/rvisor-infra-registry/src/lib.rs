@@ -59,7 +59,8 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::{DanglingReason, DanglingRef, RegistryError};
 pub use family::{
     FAMILY_STATE_FILE_NAME, FAMILY_STATE_MAGIC, FAMILY_STATE_VERSION, FamilyCollector,
-    FamilyGcReport, FamilyRecord, FamilyRegistry, LeasedProfileHint, ProfileHintKey, SnapshotLease,
+    FamilyGcReport, FamilyRecord, FamilyRegistry, LeasedProfileHint, MAX_LEASE_TTL_MS,
+    ProfileHintKey, SnapshotLease,
 };
 pub use gc::{GarbageCollector, GcConfig, GcReport, MarkResult, verify_reachable_closure};
 pub use http::{HttpRequest, HttpResponse, RegistryHttpHandler, RegistryHttpServer};
