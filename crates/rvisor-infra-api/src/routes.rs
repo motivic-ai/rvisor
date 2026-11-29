@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
-use rvisor_infra_log::{JobQueryStatus, JobReadyStatus, JobState, stage_trace};
+use rvisor_infra_log::{
+    JobQueryStatus, JobReadyStatus, JobState, MAX_BATCH_WITHIN_MS, MIN_BATCH_WITHIN_MS, stage_trace,
+};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
     ExitRecord, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
@@ -85,6 +87,7 @@ pub(crate) struct ApiState {
     pub(crate) worker_rpc_timeout: Duration,
     pub(crate) terminate_wait_timeout: Duration,
     pub(crate) default_wait_timeout_ms: u64,
+    pub(crate) enable_batch_tier: bool,
     pub(crate) stop: std::sync::Arc<AtomicBool>,
 }
 
@@ -366,6 +369,7 @@ struct ParsedCreate {
     spec_digest: Digest,
     manifest_digest: Digest,
     tier: JobTier,
+    within_ms: Option<Result<u64, String>>,
     preemption_outcome: PreemptionOutcome,
     explicit_preemption_outcome: bool,
     cpu_millis: u32,
@@ -390,6 +394,7 @@ impl Default for ParsedCreate {
             spec_digest: [0u8; 32],
             manifest_digest: [0u8; 32],
             tier: JobTier::OnDemand,
+            within_ms: None,
             preemption_outcome: PreemptionOutcome::Move,
             explicit_preemption_outcome: false,
             cpu_millis: DEFAULT_CPU_MILLIS,
@@ -522,6 +527,31 @@ fn validate_bare_create(parsed: &mut ParsedCreate) -> Result<(), String> {
     Ok(())
 }
 
+/// `batch_start_deadline_unix_ms` for a create accepted at `now_ms`: `now_ms + within_ms` for
+/// `JobTier::Batch`, `0` for every other tier.
+fn batch_start_deadline(
+    tier: JobTier,
+    within_ms: Option<Result<u64, String>>,
+    now_ms: u64,
+) -> Result<u64, String> {
+    match (tier, within_ms) {
+        (JobTier::Batch, None) => Err("`within_ms` is required when tier is `batch`".to_owned()),
+        (JobTier::Batch, Some(Err(msg))) => Err(msg),
+        (JobTier::Batch, Some(Ok(ms)))
+            if (MIN_BATCH_WITHIN_MS..=MAX_BATCH_WITHIN_MS).contains(&ms) =>
+        {
+            Ok(now_ms.saturating_add(ms))
+        }
+        (JobTier::Batch, Some(Ok(_))) => Err(format!(
+            "`within_ms` must be between {MIN_BATCH_WITHIN_MS} and {MAX_BATCH_WITHIN_MS}"
+        )),
+        (JobTier::OnDemand | JobTier::Spot, Some(_)) => {
+            Err("`within_ms` is only valid when tier is `batch`".to_owned())
+        }
+        (JobTier::OnDemand | JobTier::Spot, None) => Ok(0),
+    }
+}
+
 fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParseError> {
     let val = parse_json(body).map_err(|e| format!("invalid JSON: {e}"))?;
     let obj = val
@@ -597,6 +627,12 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             .as_str()
             .ok_or_else(|| "`tier` must be a string".to_owned())?;
         out.tier = parse_job_tier(s)?;
+    }
+    if let Some(v) = get_non_null(obj, "within_ms") {
+        out.within_ms = Some(
+            v.as_u64()
+                .ok_or_else(|| "`within_ms` must be an unsigned integer".to_owned()),
+        );
     }
     if let Some(v) =
         get_non_null(obj, "preemption_outcome").or_else(|| get_non_null(obj, "preemption"))
@@ -685,6 +721,12 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
     // `image_digest` and `image` are accepted gracefully without error.
     if let Some(s) = kv.get("tier") {
         out.tier = parse_job_tier(s)?;
+    }
+    if let Some(s) = kv.get("within_ms") {
+        out.within_ms = Some(
+            s.parse::<u64>()
+                .map_err(|_| format!("invalid within_ms `{s}`")),
+        );
     }
     if let Some(s) = kv
         .get("preemption_outcome")
@@ -784,19 +826,35 @@ fn handle_create_sandbox(
     // a build that knows `Function`, `Workflow` and `Batch` before any such record is accepted, and
     // nothing may be downgraded once one is committed. An N-1 follower skips the record and its
     // sequence diverges; an N-1 scheduler stalls its poller; N-1 WAL replay refuses at startup.
-    // Step 6 must enforce this mechanically before lifting these refusals.
+    // Interim gate for `Batch`: `--enable-batch-tier`, off by default, turned on by the operator once
+    // every log replica, scheduler and API front runs a build at or after `c468eec`.
     match parsed.tier {
         JobTier::OnDemand | JobTier::Spot => {}
+        JobTier::Batch if state.enable_batch_tier => {}
         JobTier::Batch => {
             return HttpResponse::error(
                 wants_json,
                 501,
                 "Not Implemented",
                 "unsupported_job_tier",
-                "JobTier::Batch scheduling is not yet enabled",
+                "JobTier::Batch is disabled on this API front (--enable-batch-tier)",
             );
         }
     }
+    let now_ms = now_unix_ms();
+    let batch_start_deadline_unix_ms =
+        match batch_start_deadline(parsed.tier, parsed.within_ms.take(), now_ms) {
+            Ok(d) => d,
+            Err(msg) => {
+                return HttpResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    &msg,
+                );
+            }
+        };
 
     match (parsed.runtime, auth) {
         (JobRuntime::Rvisor, _) | (JobRuntime::Bare, AuthIdentity::Admin) => {}
@@ -856,7 +914,6 @@ fn handle_create_sandbox(
         }
     }
 
-    let now_ms = now_unix_ms();
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
     let deadline_unix_ms = parsed
         .deadline_unix_ms
@@ -879,7 +936,7 @@ fn handle_create_sandbox(
         policy_id: parsed.policy_id,
         affinity_hint: AffinityHint::default(),
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),
-        batch_start_deadline_unix_ms: 0,
+        batch_start_deadline_unix_ms,
     };
 
     let quota_mode = state.tenants.quota_mode_for(effective_tenant_id);
@@ -987,7 +1044,7 @@ fn handle_create_sandbox(
             );
         }
 
-        let (tier, preemption) = if outcome.deduplicated {
+        let (tier, preemption, batch_deadline) = if outcome.deduplicated {
             let dedup_create_req = verified_dedup_status
                 .and_then(|q| q.create_request)
                 .or_else(|| {
@@ -997,19 +1054,25 @@ fn handle_create_sandbox(
                         .ok()
                         .and_then(|q| q.create_request)
                 });
-            dedup_create_req.map_or((parsed.tier, parsed.preemption_outcome), |r| {
+            dedup_create_req.map_or((parsed.tier, parsed.preemption_outcome, 0), |r| {
                 (
                     r.flags.tier().unwrap_or(parsed.tier),
                     r.flags
                         .preemption_outcome()
                         .unwrap_or(parsed.preemption_outcome),
+                    r.batch_start_deadline_unix_ms,
                 )
             })
         } else {
-            (parsed.tier, parsed.preemption_outcome)
+            (
+                parsed.tier,
+                parsed.preemption_outcome,
+                job_req.batch_start_deadline_unix_ms,
+            )
         };
 
-        let view = SandboxView::from_ready_status(&ready_status, Some(tier), Some(preemption));
+        let view = SandboxView::from_ready_status(&ready_status, Some(tier), Some(preemption))
+            .with_batch_start_deadline(batch_deadline);
         return format_sandbox_response(&view, status_code, reason, wants_json, false);
     }
 
@@ -1027,6 +1090,7 @@ fn handle_create_sandbox(
         }
     } else {
         SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome)
+            .with_batch_start_deadline(job_req.batch_start_deadline_unix_ms)
     };
 
     format_sandbox_response(&view, status_code, reason, wants_json, false)
@@ -1826,9 +1890,15 @@ pub(crate) struct SandboxView {
     preemption_outcome: Option<PreemptionOutcome>,
     exit: Option<ExitRecord>,
     exit_count: u64,
+    batch_start_deadline_unix_ms: u64,
 }
 
 impl SandboxView {
+    fn with_batch_start_deadline(mut self, batch_start_deadline_unix_ms: u64) -> Self {
+        self.batch_start_deadline_unix_ms = batch_start_deadline_unix_ms;
+        self
+    }
+
     fn pending(job_id: JobId, tier: JobTier, preemption_outcome: PreemptionOutcome) -> Self {
         Self {
             job_id,
@@ -1841,6 +1911,7 @@ impl SandboxView {
             preemption_outcome: Some(preemption_outcome),
             exit: None,
             exit_count: 0,
+            batch_start_deadline_unix_ms: 0,
         }
     }
 
@@ -1863,6 +1934,7 @@ impl SandboxView {
             preemption_outcome,
             exit: st.exit,
             exit_count: st.exit_count,
+            batch_start_deadline_unix_ms: 0,
         }
     }
 
@@ -1885,6 +1957,9 @@ impl SandboxView {
             preemption_outcome,
             exit: st.exit,
             exit_count: st.exit_count,
+            batch_start_deadline_unix_ms: st
+                .create_request
+                .map_or(0, |r| r.batch_start_deadline_unix_ms),
         }
     }
 
@@ -1906,6 +1981,12 @@ impl SandboxView {
         }
         if let Some(t) = self.tier {
             obj.insert("tier".into(), JsonValue::from(job_tier_str(t)));
+        }
+        if self.batch_start_deadline_unix_ms != 0 {
+            obj.insert(
+                "batch_start_deadline_unix_ms".into(),
+                JsonValue::from(self.batch_start_deadline_unix_ms),
+            );
         }
         if let Some(p) = self.preemption_outcome {
             obj.insert(
@@ -1948,6 +2029,13 @@ impl SandboxView {
         }
         if let Some(t) = self.tier {
             let _ = writeln!(out, "tier={}", job_tier_str(t));
+        }
+        if self.batch_start_deadline_unix_ms != 0 {
+            let _ = writeln!(
+                out,
+                "batch_start_deadline_unix_ms={}",
+                self.batch_start_deadline_unix_ms
+            );
         }
         if let Some(p) = self.preemption_outcome {
             let _ = writeln!(out, "preemption_outcome={}", preemption_outcome_str(p));
@@ -2482,11 +2570,11 @@ mod tests {
             }
         }
 
-        // `"batch"` parses as a tier; the create handler refuses it until batch scheduling exists.
-        let batch = parse_create_request(&make_json_req(r#"{"tier":"batch"}"#))
+        let batch = parse_create_request(&make_json_req(r#"{"tier":"batch","within_ms":5}"#))
             .ok()
             .expect("batch tier should parse");
         assert_eq!(batch.tier, JobTier::Batch);
+        assert_eq!(batch.within_ms, Some(Ok(5)));
         assert_eq!(job_tier_str(JobTier::Batch), "batch");
 
         // Unknown strings and non-strings return `InvalidJobKind` (400).
