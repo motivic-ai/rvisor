@@ -2,6 +2,94 @@
 
 This file records reproducible harness measurements and three-column (`native` | `runsc` | `rvisor`) pass rates for `rvisor-conformance` per the repository's `Benchmarks` rule.
 
+## x86-64 with a staged guest root (`main` `1b8be57`)
+
+The current table. Same counting rule, binaries, machine and toolchains as the section below; what changed is the `rvisor` runner (issue 371). Raw output in [`benchmarks/x86_64-1b8be57/`](benchmarks/x86_64-1b8be57/), laid out as below (`<name>.out` run 2, `repeat-<name>.out` run 1, `triage.out`, run 2's `g1.json`).
+
+### What each column sees
+
+- **native:** the host filesystem. cwd, `TEST_TMPDIR` and `TMPDIR` are a fresh host directory per binary; `TEST_SRCDIR`/`RVISOR_RUNFILES_DIR` the bins dir.
+- **runsc:** `runsc do` shows the guest the host filesystem at the same paths (read-only, with an in-memory overlay), with the same environment and cwd as native.
+- **rvisor:** `rvisor-warden --rootfs <root> --run /conformance/<test>`. The runner stages `<root>` per binary inside its temporary directory, by hard link (copy as fallback): the test binary in `/conformance/`; `helpers/` in `/conformance/helpers/` for the binaries whose BUILD target has `data` deps (`exec_test`, `prctl_test`, `rseq_test`, `sigaltstack_test`); `busybox` (from `cargo xtask fixtures`, or `--busybox <path>`) as `/bin/busybox` with `sh`, `true`, `false`, `sleep`, `echo`, `cat`, `env`, `ls` linked to it; a one-line `/etc/passwd` (`lseek_test` opens it). `TEST_TMPDIR` and `TMPDIR` are `/tmp`, the warden's own tmpfs; `TEST_SRCDIR`/`RVISOR_RUNFILES_DIR` are `/conformance`; the guest cwd is `/` (the warden has no cwd option). The warden hands the guest its own whole environment, so the guest also gets the harness's `PATH`, `HOME`, `PWD`, `USER`, `RVISOR_PLATFORM` and the rest, some naming host paths that do not exist in the guest (`PWD` is the host directory the harness was started in). Without a busybox the rvisor column is not run: it is reported unavailable with the reason.
+
+So the `rvisor` guest sees much less than the other two: no `/bin/bash` (`helpers/exit_script` is a `#!/bin/bash` script), no host `/usr`, `/etc` or `/lib`, and different paths for the binary, helpers and temporary directory. The only `/bin`, `/usr`, `/etc`, `/lib` or `/var` paths the gVisor test sources name (`test/syscalls/linux`, `test/util`) are `/bin/true`, `/bin/sleep`, `/bin/echo`, `/bin/cat` and `/etc/passwd`, all staged. `runsc` was left as it was. Helpers are staged only where needed because the warden copies the whole root into memory at every start: in a one-off shell loop (20 starts of `brk_test` each way, two rounds, load ~70, not a committed benchmark) the 16 MB of helpers added 27 and 44 ms per start, so this choice is interim.
+
+### Environment
+
+- **Tree:** `main` `1b8be57` (after #404, `execveat` and `#!` scripts) with #493's and this change's `rvisor-conformance` on top (#493, the per-case counting, merged after `1b8be57`); `rvisor-warden` built from that tree. At the head, `rvisor-conformance` also refuses to run the rvisor column without a busybox, which changes nothing in these runs (the fixture was present). `main` has since moved (`rvisor-kernel-fs`, `rvisor-kernel-net` sources among others); that was not measured.
+- **Host load** (1-minute average, start and end of each run, 32 threads): 23 to 69. Lower than for the section below.
+- Everything else as in the section below.
+
+### Commands
+
+As below, with `--warden-bin target/release/rvisor-warden` and the busybox fixture in place first:
+
+```sh
+cargo xtask fixtures --arch x86_64
+```
+
+### Three-column summary
+
+Passing binaries, passing cases of the listed total, `not_run`. Run 1 / run 2.
+
+| Suite / Preset | Timeout | Load (start, end) | native | runsc (`systrap`) | rvisor (`systrap`, direct, guest root) |
+|---|---:|---|---|---|---|
+| Tier 0 (`g1-adjacent`, 9 bins) | 60s | 69, 55 / 23, 24 | 9/9, 200/201, not_run 0 / same | 9/9, 200/201, not_run 0 / same | **5/9, 95/201**, not_run 96 / same |
+| Tier 1 (`vfs-proc`, 11 bins) | 25s | 55, 46 / 24, 25 | 9/11, 369/521, not_run 115 / 368/521, not_run 116 | 8/11, 396/521, not_run 115 / same | **1/11, 255/521**, not_run 206 / **256/521**, not_run 205 |
+| Tier 2 (`threads-readiness-pty`, 7 bins) | 25s | 46, 60 / 25, 25 | 4/7, 188/277, not_run 80 / 169/277, not_run 99 | 4/7, 231/277, not_run 38 / same | **1/7, 26/277**, not_run 71 / same |
+| Full built suite (263 bins) | 25s | 60, 23 / 25, 43 | 194/263, 9,766/14,853 / 194/263, 9,700 | 172/263, 8,846 / 170/263, 8,849 | **28/263, 739/14,853**, not_run 2,431 / **28/263, 727**, not_run 2,455 |
+
+Of the cases that pass natively in the same run:
+
+| Suite | runsc | rvisor |
+|---|---|---|
+| Tier 0 | 200/200 / 200/200 | **95/200 / 95/200** |
+| Tier 1 | 365/369 / 364/368 | **247/369 / 247/368** |
+| Tier 2 | 185/188 / 167/169 | **26/188 / 26/169** |
+| Full | 8,101/9,766 / 8,076/9,700 | **727/9,766 / 724/9,700** |
+
+Against the column without a guest root (section below, `e0866d8`): Tier 0 69 to 95 passing cases, Tier 1 89 to 255-256, Tier 2 26 to 26, full suite 331-332 to 727-739. The two measurements are on different `main` commits (`e0866d8` and `1b8be57`, with #404 between them) and at different load, so the change is not all the guest root's. The kernel scout's 138/201 (Tier 0) and 300/521 (Tier 1) were measured with kernel PRs that are not all on `main`.
+
+Tier 0 `rvisor` per binary (run 2, `g1.json`): `brk`, `clock_getres`, `sigaction`, `sigaltstack`, `sigprocmask` pass; `write` 33/36 (`WriteExceedsRLimit`, `PartialWriteSIGSEGV`, `PartialWriteSIGBUS`); `clock_nanosleep` 11/14; `clock_gettime` aborts in `ClockGettime.CputimeId` (9 not run); `mmap` 29 passes, 2 failures (`MMapDeathTest.TruncateAfterCOWBreak`, `MMapTest.MapLocked`), then crashes in `MMapTest.ProtWriteOnlyReadable` (87 not run).
+
+### Kernel work queue (`triage`, run 2)
+
+```text
+Conformance triage (216 binaries not passing under rvisor; native `strace -f -c` census vs 161 syscalls registered in rvisor-kernel-sys for x86_64):
+  traced: 216 (30 hit the 25s timeout, partial census; no trace from: []; harness errors: [])
+  failing although every syscall they use natively is registered: 80
+```
+
+| Rank | Missing syscall | Binaries using it | Binaries fully covered through this rank |
+|---:|---|---:|---:|
+| 1 | `capget` | 83 | 42 |
+| 2 | `unshare` | 21 | 50 |
+| 3 | `sched_getparam` | 15 | 50 |
+| 4 | `sched_getscheduler` | 15 | 54 |
+| 5 | `epoll_create` | 7 | 55 |
+| 6 | `pselect6` | 7 | 62 |
+| 7 | `ptrace` | 7 | 65 |
+| 8 | `memfd_create` | 6 | 68 |
+| 9 | `recvmmsg` | 6 | 69 |
+| 10 | `setitimer` | 6 | 73 |
+| 11 | `mremap` | 5 | 74 |
+| 12 | `msync` | 5 | 78 |
+| 13 | `sendmmsg` | 5 | 83 |
+| 14 | `restart_syscall` | 4 | 86 |
+| 15 | `signalfd4` | 4 | 88 |
+
+Ranks 16-40 are in `triage.out`. Interim, from a one-off reading of run 2's uncommitted `full.json` per-case messages: `socket`/`socketpair` `ENOSYS` is the `Actual:` line of 8,842 of the 10,948 failing cases, `capget` of 691, `/dev/pts` `ENOENT` of 113; no failing case reports `ENOENT` under `/tmp` any more.
+
+### Decisions
+
+1. **The rvisor runner stages a guest root** as described above and passes `/tmp` as the temporary directory. Helpers only for binaries with `data` deps (interim, see above).
+2. **`runsc` keeps the host view.** The difference is stated here rather than removed: aligning it would mean an OCI bundle per binary instead of `runsc do`.
+
+### Not run or not verified
+
+- arm64; `--warden-mode control-socket` (it has no root option, so it is unchanged and still passes host paths); the `kvm` and `ptrace` warden backends.
+- The `rvisor` column at a later `main` than `1b8be57`.
+
 ## x86-64, counted per case (`main` `e0866d8`)
 
 The raw output behind every number in this section is in [`benchmarks/x86_64-e0866d8/`](benchmarks/x86_64-e0866d8/): `<name>.out` is run 2, `repeat-<name>.out` is run 1, `old-rule-<name>.out` is `main`'s harness on the same binaries, `triage.out` is the work queue, and `g1.json` is run 2's Tier 0 matrix with per-case messages. Local paths there are replaced with `<repo>`, `<out>`, `<cache>` and `<gvisor-checkout>`. The other `--matrix-json` files (13 MB for the full suite) are not committed; the commands below write them.
