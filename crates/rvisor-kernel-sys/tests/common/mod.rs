@@ -1272,6 +1272,7 @@ impl<P: Platform> TestKernelEnv<P> {
             fd_table: None,
             fs_ctx: None,
             net: None,
+            kernel: None,
         }
     }
 

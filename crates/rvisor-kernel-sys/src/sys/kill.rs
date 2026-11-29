@@ -8,7 +8,7 @@ use rvisor_kernel_abi::signal::{SI_USER, SIGNAL_MAX};
 use rvisor_kernel_core::kind::ThreadGroup;
 use rvisor_kernel_table::Handle;
 
-use crate::sys::_task::{signal_sent, target_thread_group, user_siginfo};
+use crate::sys::_task::{KickTarget, kick_receivers, signal_sent, target_thread_group, user_siginfo};
 use rvisor_kernel_arch::arm64::syscall::SYS_KILL as SYS_KILL_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_KILL as SYS_KILL_X86_64;
 
@@ -28,7 +28,11 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     match pid {
         p if p > 0 => match target_thread_group(ctx, p) {
             Ok(_) if signo == 0 => SyscallOutcome::Return(0),
-            Ok(tg) => signal_sent(ctx.tasks.queue_group_signal(tg, signo, info, ctx.thread)),
+            Ok(tg) => {
+                let sent = ctx.tasks.queue_group_signal(tg, signo, info, ctx.thread);
+                kick_receivers(ctx, KickTarget::Group(tg));
+                signal_sent(sent)
+            }
             Err(err) => err.into(),
         },
         0 => {
@@ -51,7 +55,9 @@ fn kill_group(
     signo: i32,
     info: rvisor_kernel_abi::signal::SigInfo,
 ) -> SyscallOutcome {
-    match ctx.tasks.kill_process_group(pgid, signo, info, ctx.thread) {
+    let sent = ctx.tasks.kill_process_group(pgid, signo, info, ctx.thread);
+    kick_receivers(ctx, KickTarget::All);
+    match sent {
         Ok(_) => SyscallOutcome::Return(0),
         Err(err) => err.into(),
     }
@@ -78,6 +84,7 @@ fn kill_all(
         for tg in targets {
             let _ = ctx.tasks.queue_group_signal(tg, signo, info, ctx.thread);
         }
+        kick_receivers(ctx, KickTarget::All);
     }
     SyscallOutcome::Return(0)
 }
