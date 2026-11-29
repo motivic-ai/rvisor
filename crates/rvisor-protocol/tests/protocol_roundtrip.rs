@@ -62,21 +62,27 @@ fn create_record_fixed_192_bytes_and_flags() {
     assert_eq!(JobTier::OnDemand as u8, 0);
     assert_eq!(JobTier::default(), JobTier::OnDemand);
 
-    // Byte 3 is the job kind: a sandbox encodes as 0 and an unknown kind is refused.
+    // Byte 3 is the job kind: Sandbox encodes as 0, ImageBuild as 1, and unknown kinds are refused.
     assert_eq!(bytes[3], JobKind::Sandbox as u8);
     assert_eq!(
         JobCreateRequest::decode(&bytes).unwrap().kind,
         JobKind::Sandbox
     );
-    // The image-build kind is reserved at 1 and refused until something implements it.
-    assert_eq!(JobKind::RESERVED_IMAGE_BUILD, 1);
+    assert_eq!(JobKind::ImageBuild as u8, 1);
+    assert_eq!(JobKind::RESERVED_IMAGE_BUILD, JobKind::ImageBuild as u8);
+    let mut build_req = req;
+    build_req.kind = JobKind::ImageBuild;
+    let build_bytes = build_req.encode().unwrap();
+    assert_eq!(build_bytes[3], JobKind::ImageBuild as u8);
+    assert_eq!(JobCreateRequest::decode(&build_bytes).unwrap(), build_req);
+
     let mut unknown_kind = bytes;
-    unknown_kind[3] = JobKind::RESERVED_IMAGE_BUILD;
+    unknown_kind[3] = 2;
     assert_eq!(
         JobCreateRequest::decode(&unknown_kind),
         Err(WireError::InvalidDiscriminant {
             field: "create_record.kind",
-            value: 1
+            value: 2
         })
     );
 
