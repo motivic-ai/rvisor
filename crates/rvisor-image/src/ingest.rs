@@ -1,0 +1,2038 @@
+//! Image ingestors converting `docker save` tarballs, OCI image layouts (tarballs or
+//! directories), host directories, and single binaries into content-addressed `RVIM`
+//! [`ImageIndex`] blobs plus deduplicated data blobs in a [`BlobStore`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use flate2::read::GzDecoder;
+use rvisor_blob::{
+    BlobError, BlobId, BlobSlice, BlobStore, DEFAULT_BLOB_CAP, DEFAULT_LEAF_SIZE, ExtentPacker,
+    split_fixed,
+};
+use tar::{Archive, EntryType};
+
+use crate::error::ImageError;
+use crate::format::{
+    ImageConfig, ImageDirent, ImageExtent, ImageIndex, ImageInode, ImageInodeId, InodeKind,
+    MODE_PERM_MASK, ROOT_INODE_ID,
+};
+use crate::json::JsonValue;
+use crate::reader::{MAX_SYMLINK_DEPTH, ResolvedExtent};
+
+/// Default file-size threshold below which regular files are packed via [`ExtentPacker`] when
+/// [`IngestOptions::pack_small_files`] is enabled (`64 KiB`, matching [`DEFAULT_LEAF_SIZE`]).
+///
+/// Files larger than this threshold (or `>= blob_cap`) are split deterministically via
+/// [`split_fixed`] so large shared binaries and libraries deduplicate across distinct images
+/// even when small configuration files differ.
+pub const DEFAULT_SMALL_FILE_THRESHOLD: usize = DEFAULT_LEAF_SIZE as usize;
+
+/// Files larger than this threshold (64 MiB) are streamed directly into `BlobStore` in
+/// `blob_cap` chunks while reading a tar layer so peak RAM stays bounded on huge layers.
+const STREAM_SPILL_THRESHOLD: u64 = 64 * 1024 * 1024;
+
+/// Maximum depth when resolving nested OCI image indexes.
+const MAX_OCI_INDEX_DEPTH: usize = 4;
+
+/// Maximum symlink / hardlink alias hops in a staged outer archive.
+const MAX_ARCHIVE_ALIAS_HOPS: usize = 16;
+
+/// Configuration options controlling image ingestion.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IngestOptions {
+    /// Maximum data blob size in bytes (defaults to [`DEFAULT_BLOB_CAP`], 8 MiB).
+    pub blob_cap: usize,
+    /// When `true` (default), regular files up to [`Self::small_file_threshold`] (and smaller
+    /// than `blob_cap`) are deduplicated by content and packed into cap-sized data blobs via
+    /// [`ExtentPacker`]. When `false`, every non-empty file is stored independently via
+    /// [`split_fixed`].
+    pub pack_small_files: bool,
+    /// Maximum regular file size (bytes) eligible for small-file packing when
+    /// [`Self::pack_small_files`] is `true` (defaults to [`DEFAULT_SMALL_FILE_THRESHOLD`]).
+    pub small_file_threshold: usize,
+    /// Optional repository tag selector for multi-image `docker save` archives (`RepoTags`) or
+    /// OCI `index.json` (`org.opencontainers.image.ref.name`). When `None`, selects the first
+    /// image entry.
+    pub repo_tag: Option<String>,
+}
+
+impl Default for IngestOptions {
+    fn default() -> Self {
+        Self {
+            blob_cap: DEFAULT_BLOB_CAP,
+            pack_small_files: true,
+            small_file_threshold: DEFAULT_SMALL_FILE_THRESHOLD,
+            repo_tag: None,
+        }
+    }
+}
+
+impl IngestOptions {
+    /// Override `blob_cap`.
+    pub const fn with_blob_cap(mut self, blob_cap: usize) -> Self {
+        self.blob_cap = blob_cap;
+        self
+    }
+
+    /// Enable or disable small-file packing.
+    pub const fn with_pack_small_files(mut self, pack_small_files: bool) -> Self {
+        self.pack_small_files = pack_small_files;
+        self
+    }
+
+    /// Override the small-file packing size threshold.
+    pub const fn with_small_file_threshold(mut self, small_file_threshold: usize) -> Self {
+        self.small_file_threshold = small_file_threshold;
+        self
+    }
+
+    /// Select a specific image by repository tag or OCI reference name.
+    pub fn with_repo_tag(mut self, repo_tag: impl Into<String>) -> Self {
+        self.repo_tag = Some(repo_tag.into());
+        self
+    }
+
+    fn validate(&self) -> Result<(), ImageError> {
+        if self.blob_cap == 0 || self.blob_cap > u32::MAX as usize {
+            return Err(ImageError::Blob(BlobError::InvalidBlobCap(self.blob_cap)));
+        }
+        Ok(())
+    }
+}
+
+/// Summary statistics returned from image ingestion.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct IngestStats {
+    /// Total number of inodes in the resulting image (including root directory).
+    pub inode_count: u32,
+    /// Number of regular file inodes in the resulting image.
+    pub file_count: u32,
+    /// Sum of logical file sizes (bytes) across all regular file inodes.
+    pub logical_bytes: u64,
+    /// Sum of raw bytes across unique data blobs referenced by the image.
+    pub unique_blob_bytes: u64,
+    /// Number of unique data blobs referenced in the image's `IndexEnvelope.refs`.
+    pub blob_count: u32,
+    /// Number of filesystem layers applied.
+    pub layers_applied: u32,
+}
+
+/// Result of ingesting an image into a [`BlobStore`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct IngestResult {
+    /// Content-addressed [`BlobId`] of the stored `IndexKind::ImageIndex` blob.
+    pub image_id: BlobId,
+    /// Summary ingestion statistics.
+    pub stats: IngestStats,
+}
+
+/// Ingest a `docker save` archive (raw `.tar` or gzip-compressed `.tar.gz`) into `store`.
+///
+/// Reads `manifest.json`, selects the requested `opts.repo_tag` (or the first image entry),
+/// extracts optional image runtime config JSON, and applies all `Layers` in exact order
+/// (auto-detecting raw `.tar` vs gzip `.tar.gz` layers by magic bytes `0x1f 0x8b`).
+pub fn ingest_docker_save<S: BlobStore>(
+    store: &S,
+    tar_reader: impl Read,
+    opts: &IngestOptions,
+) -> Result<IngestResult, ImageError> {
+    opts.validate()?;
+    let staged = StagedArchive::from_tar(tar_reader)?;
+
+    let manifest_bytes = staged.read_bytes("manifest.json").map_err(|_| {
+        ImageError::InvalidArchive("docker save archive missing manifest.json".into())
+    })?;
+    let manifest_json = JsonValue::parse_bytes(&manifest_bytes)?;
+    let entries = manifest_json.as_array().ok_or_else(|| {
+        ImageError::InvalidArchive("docker save manifest.json must be a JSON array".into())
+    })?;
+    if entries.is_empty() {
+        return Err(ImageError::InvalidArchive(
+            "docker save manifest.json contains no image entries".into(),
+        ));
+    }
+
+    let selected = select_docker_manifest_entry(entries, opts.repo_tag.as_deref())?;
+
+    let config = match selected.get("Config") {
+        Some(v) if !v.is_null() => {
+            let cfg_path = v.as_str().ok_or_else(|| {
+                ImageError::InvalidArchive("manifest.json Config field must be a string".into())
+            })?;
+            if cfg_path.is_empty() {
+                ImageConfig::default()
+            } else {
+                let cfg_bytes = staged.read_bytes(cfg_path).map_err(|_| {
+                    ImageError::InvalidArchive(format!(
+                        "docker save archive missing config file {cfg_path:?}"
+                    ))
+                })?;
+                parse_image_config_json(&cfg_bytes)?
+            }
+        }
+        _ => ImageConfig::default(),
+    };
+
+    let layers = selected.get_array("Layers").ok_or_else(|| {
+        ImageError::InvalidArchive("manifest.json entry missing Layers array".into())
+    })?;
+
+    let mut tree = TreeState::new();
+    let mut layers_applied = 0u32;
+
+    for (idx, layer_val) in layers.iter().enumerate() {
+        let layer_path = layer_val.as_str().ok_or_else(|| {
+            ImageError::InvalidArchive(format!("manifest.json Layers[{idx}] is not a string"))
+        })?;
+        let layer_file = staged.open_file(layer_path).map_err(|_| {
+            ImageError::InvalidArchive(format!("docker save archive missing layer {layer_path:?}"))
+        })?;
+        layers_applied += 1;
+        tree.apply_tar_layer(store, layer_file, layers_applied, opts)?;
+    }
+
+    tree.finalize(store, config, layers_applied, opts)
+}
+
+/// Ingest an OCI Image Layout tarball (raw `.tar` or gzip-compressed `.tar.gz`) into `store`.
+pub fn ingest_oci_tar<S: BlobStore>(
+    store: &S,
+    tar_reader: impl Read,
+    opts: &IngestOptions,
+) -> Result<IngestResult, ImageError> {
+    opts.validate()?;
+    let staged = StagedArchive::from_tar(tar_reader)?;
+    ingest_oci_source(store, &staged, opts)
+}
+
+/// Ingest an unpacked OCI Image Layout directory (`oci-layout`, `index.json`, `blobs/...`)
+/// into `store`.
+pub fn ingest_oci_dir<S: BlobStore>(
+    store: &S,
+    dir: &Path,
+    opts: &IngestOptions,
+) -> Result<IngestResult, ImageError> {
+    opts.validate()?;
+    let meta = fs::metadata(dir).map_err(|err| {
+        ImageError::InvalidArchive(format!(
+            "cannot access OCI directory {}: {err}",
+            dir.display()
+        ))
+    })?;
+    if !meta.is_dir() {
+        return Err(ImageError::InvalidArchive(format!(
+            "OCI layout path {} is not a directory",
+            dir.display()
+        )));
+    }
+    let source = DirSource {
+        root: dir.to_path_buf(),
+    };
+    ingest_oci_source(store, &source, opts)
+}
+
+/// Ingest a local host directory tree as a single-layer image into `store`.
+pub fn ingest_dir<S: BlobStore>(
+    store: &S,
+    root: &Path,
+    config: ImageConfig,
+    opts: &IngestOptions,
+) -> Result<IngestResult, ImageError> {
+    opts.validate()?;
+    let root_meta = fs::symlink_metadata(root)?;
+    if !root_meta.is_dir() {
+        return Err(ImageError::InvalidPath(format!(
+            "ingest_dir path {} is not a directory",
+            root.display()
+        )));
+    }
+
+    let mut tree = TreeState::new();
+    apply_host_meta(&mut tree.nodes[ROOT_NODE_IDX], &root_meta);
+
+    let mut hardlinks: HashMap<(u64, u64), usize> = HashMap::new();
+    walk_host_dir(store, root, ROOT_NODE_IDX, &mut tree, &mut hardlinks, opts)?;
+
+    tree.finalize(store, config, 1, opts)
+}
+
+/// Build a minimal rootfs image containing a single executable binary at `bin_path_in_guest`
+/// (creating any intermediate directories with mode `0o755`, binary mode `0o755`).
+pub fn ingest_single_binary<S: BlobStore>(
+    store: &S,
+    bin_path_in_guest: &str,
+    bytes: &[u8],
+    config: ImageConfig,
+    opts: &IngestOptions,
+) -> Result<IngestResult, ImageError> {
+    opts.validate()?;
+    let components = normalize_path_components(bin_path_in_guest.as_bytes())?;
+    let Some((file_name, parent_components)) = components.split_last() else {
+        return Err(ImageError::InvalidPath(
+            "bin_path_in_guest must name a file, not root".into(),
+        ));
+    };
+
+    let mut tree = TreeState::new();
+    let parent_id = tree.ensure_parent_dir(parent_components, 1)?;
+    let node_id = tree.alloc_node(Node {
+        kind: InodeKind::Regular,
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        mtime_sec: 0,
+        mtime_nsec: 0,
+        rdev_major: 0,
+        rdev_minor: 0,
+        body: NodeBody::Regular(FileContent::InMemory(bytes.to_vec())),
+    });
+    tree.insert_entry(parent_id, file_name.clone(), node_id, 1);
+
+    tree.finalize(store, config, 1, opts)
+}
+
+// ---------------------------------------------------------------------------
+// OCI Layout & Docker Manifest Helpers
+// ---------------------------------------------------------------------------
+
+trait ArchiveSource {
+    fn open_file(&self, rel_path: &str) -> Result<File, ImageError>;
+
+    fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, ImageError> {
+        let mut file = self.open_file(rel_path)?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+fn ingest_oci_source<S: BlobStore, A: ArchiveSource>(
+    store: &S,
+    source: &A,
+    opts: &IngestOptions,
+) -> Result<IngestResult, ImageError> {
+    // Validate `oci-layout`.
+    let layout_bytes = source
+        .read_bytes("oci-layout")
+        .map_err(|_| ImageError::InvalidArchive("OCI layout missing oci-layout file".into()))?;
+    let layout_json = JsonValue::parse_bytes(&layout_bytes)?;
+    let layout_version = layout_json.get_str("imageLayoutVersion").ok_or_else(|| {
+        ImageError::InvalidArchive("oci-layout missing imageLayoutVersion string".into())
+    })?;
+    if layout_version != "1.0.0" {
+        return Err(ImageError::InvalidArchive(format!(
+            "unsupported OCI imageLayoutVersion {layout_version:?} (expected \"1.0.0\")"
+        )));
+    }
+
+    // Load `index.json`.
+    let index_bytes = source
+        .read_bytes("index.json")
+        .map_err(|_| ImageError::InvalidArchive("OCI layout missing index.json".into()))?;
+    let index_json = JsonValue::parse_bytes(&index_bytes)?;
+
+    let manifest_json =
+        resolve_oci_image_manifest(source, &index_json, opts.repo_tag.as_deref(), 0)?;
+
+    let config = match manifest_json.get("config") {
+        Some(cfg_desc) if !cfg_desc.is_null() => {
+            let digest = cfg_desc.get_str("digest").ok_or_else(|| {
+                ImageError::InvalidArchive("OCI manifest config missing digest".into())
+            })?;
+            let blob_path = oci_digest_to_blob_path(digest)?;
+            let cfg_bytes = source.read_bytes(&blob_path).map_err(|_| {
+                ImageError::InvalidArchive(format!("OCI layout missing config blob {blob_path:?}"))
+            })?;
+            parse_image_config_json(&cfg_bytes)?
+        }
+        _ => ImageConfig::default(),
+    };
+
+    let layers = manifest_json.get_array("layers").ok_or_else(|| {
+        ImageError::InvalidArchive("OCI image manifest missing layers array".into())
+    })?;
+
+    let mut tree = TreeState::new();
+    let mut layers_applied = 0u32;
+
+    for (idx, layer_desc) in layers.iter().enumerate() {
+        let digest = layer_desc.get_str("digest").ok_or_else(|| {
+            ImageError::InvalidArchive(format!("OCI manifest layers[{idx}] missing digest"))
+        })?;
+        let blob_path = oci_digest_to_blob_path(digest)?;
+        let layer_file = source.open_file(&blob_path).map_err(|_| {
+            ImageError::InvalidArchive(format!("OCI layout missing layer blob {blob_path:?}"))
+        })?;
+        layers_applied += 1;
+        tree.apply_tar_layer(store, layer_file, layers_applied, opts)?;
+    }
+
+    tree.finalize(store, config, layers_applied, opts)
+}
+
+fn resolve_oci_image_manifest<A: ArchiveSource>(
+    source: &A,
+    index_json: &JsonValue,
+    repo_tag: Option<&str>,
+    depth: usize,
+) -> Result<JsonValue, ImageError> {
+    if depth > MAX_OCI_INDEX_DEPTH {
+        return Err(ImageError::InvalidArchive(
+            "OCI image index nesting depth exceeded".into(),
+        ));
+    }
+
+    let manifests = index_json.get_array("manifests").ok_or_else(|| {
+        ImageError::InvalidArchive("OCI index.json missing manifests array".into())
+    })?;
+    if manifests.is_empty() {
+        return Err(ImageError::InvalidArchive(
+            "OCI index.json contains no manifest descriptors".into(),
+        ));
+    }
+
+    let selected = select_oci_descriptor(manifests, repo_tag)?;
+    let digest = selected.get_str("digest").ok_or_else(|| {
+        ImageError::InvalidArchive("OCI manifest descriptor missing digest".into())
+    })?;
+    let blob_path = oci_digest_to_blob_path(digest)?;
+    let blob_bytes = source.read_bytes(&blob_path).map_err(|_| {
+        ImageError::InvalidArchive(format!("OCI layout missing manifest blob {blob_path:?}"))
+    })?;
+    let doc = JsonValue::parse_bytes(&blob_bytes)?;
+
+    // Support nested OCI image indexes / Docker manifest lists.
+    if doc.get_array("manifests").is_some() && doc.get_array("layers").is_none() {
+        return resolve_oci_image_manifest(source, &doc, None, depth + 1);
+    }
+
+    Ok(doc)
+}
+
+fn select_oci_descriptor<'a>(
+    manifests: &'a [JsonValue],
+    repo_tag: Option<&str>,
+) -> Result<&'a JsonValue, ImageError> {
+    if let Some(tag) = repo_tag {
+        for desc in manifests {
+            if let Some(ann) = desc.get_object("annotations") {
+                let ref_name = ann
+                    .get("org.opencontainers.image.ref.name")
+                    .and_then(JsonValue::as_str);
+                let containerd_name = ann
+                    .get("io.containerd.image.name")
+                    .and_then(JsonValue::as_str);
+                if ref_name == Some(tag) || containerd_name == Some(tag) {
+                    return Ok(desc);
+                }
+            }
+        }
+        return Err(ImageError::TagNotFound(tag.to_owned()));
+    }
+
+    // Prefer the first non-attestation descriptor when no explicit tag is requested.
+    for desc in manifests {
+        let is_attestation = desc
+            .get_object("annotations")
+            .and_then(|a| a.get("vnd.docker.reference.type"))
+            .and_then(JsonValue::as_str)
+            == Some("attestation-manifest");
+        if !is_attestation {
+            return Ok(desc);
+        }
+    }
+    Ok(&manifests[0])
+}
+
+fn select_docker_manifest_entry<'a>(
+    entries: &'a [JsonValue],
+    repo_tag: Option<&str>,
+) -> Result<&'a JsonValue, ImageError> {
+    let Some(tag) = repo_tag else {
+        return Ok(&entries[0]);
+    };
+    for entry in entries {
+        if let Some(tags) = entry.get_array("RepoTags")
+            && tags.iter().any(|t| t.as_str() == Some(tag))
+        {
+            return Ok(entry);
+        }
+    }
+    Err(ImageError::TagNotFound(tag.to_owned()))
+}
+
+fn oci_digest_to_blob_path(digest: &str) -> Result<String, ImageError> {
+    let Some((alg, hex)) = digest.split_once(':') else {
+        return Err(ImageError::InvalidArchive(format!(
+            "invalid OCI digest {digest:?}: missing ':'"
+        )));
+    };
+    if alg.is_empty()
+        || hex.is_empty()
+        || !alg.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'.' | b'_' | b'-')
+        })
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(ImageError::InvalidArchive(format!(
+            "invalid OCI digest {digest:?}"
+        )));
+    }
+    Ok(format!("blobs/{alg}/{hex}"))
+}
+
+fn parse_image_config_json(bytes: &[u8]) -> Result<ImageConfig, ImageError> {
+    let doc = JsonValue::parse_bytes(bytes)?;
+    let cfg_val = doc.get("config").or_else(|| doc.get("Config"));
+    let Some(cfg_val) = cfg_val else {
+        return Ok(ImageConfig::default());
+    };
+    if cfg_val.is_null() {
+        return Ok(ImageConfig::default());
+    }
+    if cfg_val.as_object().is_none() {
+        return Err(ImageError::InvalidJson(
+            "image config \"config\" field must be an object or null".into(),
+        ));
+    }
+
+    Ok(ImageConfig {
+        entrypoint: parse_optional_string_list(cfg_val, "Entrypoint")?,
+        cmd: parse_optional_string_list(cfg_val, "Cmd")?,
+        env: parse_optional_string_list(cfg_val, "Env")?,
+        working_dir: parse_optional_string(cfg_val, "WorkingDir")?,
+        user: parse_optional_string(cfg_val, "User")?,
+    })
+}
+
+fn parse_optional_string_list(obj: &JsonValue, key: &str) -> Result<Vec<String>, ImageError> {
+    let Some(val) = obj.get(key) else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val.as_array().ok_or_else(|| {
+        ImageError::InvalidJson(format!("image config.{key} must be an array of strings"))
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| {
+            ImageError::InvalidJson(format!("image config.{key} contains non-string element"))
+        })?;
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+fn parse_optional_string(obj: &JsonValue, key: &str) -> Result<String, ImageError> {
+    let Some(val) = obj.get(key) else {
+        return Ok(String::new());
+    };
+    if val.is_null() {
+        return Ok(String::new());
+    }
+    val.as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ImageError::InvalidJson(format!("image config.{key} must be a string")))
+}
+
+// ---------------------------------------------------------------------------
+// Outer Archive Staging & Directory Source
+// ---------------------------------------------------------------------------
+
+enum StagedEntry {
+    File(PathBuf),
+    Alias(String),
+}
+
+struct StagedArchive {
+    dir: PathBuf,
+    entries: HashMap<String, StagedEntry>,
+}
+
+impl Drop for StagedArchive {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl StagedArchive {
+    fn from_tar(reader: impl Read) -> Result<Self, ImageError> {
+        static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rvisor-image-stage-{pid}-{seq}"));
+        fs::create_dir_all(&dir)?;
+
+        let mut staged = Self {
+            dir,
+            entries: HashMap::new(),
+        };
+
+        let stream = MaybeGzipReader::new(reader)?;
+        if stream.is_empty() {
+            return Err(ImageError::InvalidArchive("archive stream is empty".into()));
+        }
+
+        let mut archive = Archive::new(stream);
+        let mut file_seq = 0u64;
+
+        for entry_res in archive.entries()? {
+            let mut entry = entry_res?;
+            let entry_type = entry.header().entry_type();
+            if matches!(
+                entry_type,
+                EntryType::Directory
+                    | EntryType::XHeader
+                    | EntryType::XGlobalHeader
+                    | EntryType::GNULongName
+                    | EntryType::GNULongLink
+            ) {
+                continue;
+            }
+
+            let raw_path = entry.path_bytes().into_owned();
+            let norm_path = normalize_utf8_archive_path(&raw_path)?;
+            if norm_path.is_empty() {
+                continue;
+            }
+
+            match entry_type {
+                EntryType::Regular | EntryType::Continuous => {
+                    let file_path = staged.dir.join(format!("f{file_seq}"));
+                    file_seq += 1;
+                    let mut out = File::create(&file_path)?;
+                    io::copy(&mut entry, &mut out)?;
+                    staged
+                        .entries
+                        .insert(norm_path, StagedEntry::File(file_path));
+                }
+                EntryType::Link => {
+                    let target_raw = entry
+                        .link_name_bytes()
+                        .ok_or_else(|| {
+                            ImageError::InvalidArchive("outer tar hardlink missing target".into())
+                        })?
+                        .into_owned();
+                    let target = normalize_utf8_archive_path(&target_raw)?;
+                    staged.entries.insert(norm_path, StagedEntry::Alias(target));
+                }
+                EntryType::Symlink => {
+                    let target_raw = entry
+                        .link_name_bytes()
+                        .ok_or_else(|| {
+                            ImageError::InvalidArchive("outer tar symlink missing target".into())
+                        })?
+                        .into_owned();
+                    let target_str = std::str::from_utf8(&target_raw).map_err(|_| {
+                        ImageError::InvalidArchive("non-UTF-8 symlink target in outer tar".into())
+                    })?;
+                    let resolved = if target_str.starts_with('/') {
+                        normalize_utf8_archive_path(&target_raw)?
+                    } else {
+                        let parent = norm_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                        let combined = if parent.is_empty() {
+                            target_str.to_owned()
+                        } else {
+                            format!("{parent}/{target_str}")
+                        };
+                        normalize_utf8_archive_path(combined.as_bytes())?
+                    };
+                    staged
+                        .entries
+                        .insert(norm_path, StagedEntry::Alias(resolved));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(staged)
+    }
+}
+
+impl ArchiveSource for StagedArchive {
+    fn open_file(&self, rel_path: &str) -> Result<File, ImageError> {
+        let mut current = normalize_utf8_archive_path(rel_path.as_bytes())?;
+        for _ in 0..=MAX_ARCHIVE_ALIAS_HOPS {
+            match self.entries.get(&current) {
+                Some(StagedEntry::File(path)) => return Ok(File::open(path)?),
+                Some(StagedEntry::Alias(next)) => current = next.clone(),
+                None => {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "archive entry {rel_path:?} not found"
+                    )));
+                }
+            }
+        }
+        Err(ImageError::InvalidArchive(format!(
+            "archive alias loop resolving {rel_path:?}"
+        )))
+    }
+}
+
+struct DirSource {
+    root: PathBuf,
+}
+
+impl ArchiveSource for DirSource {
+    fn open_file(&self, rel_path: &str) -> Result<File, ImageError> {
+        let norm = normalize_utf8_archive_path(rel_path.as_bytes())?;
+        if norm.is_empty() {
+            return Err(ImageError::InvalidPath("empty relative path".into()));
+        }
+        let mut full = self.root.clone();
+        for comp in norm.split('/') {
+            full.push(comp);
+        }
+        Ok(File::open(full)?)
+    }
+}
+
+fn normalize_utf8_archive_path(raw: &[u8]) -> Result<String, ImageError> {
+    let parts = normalize_path_components(raw)?;
+    let mut out = String::new();
+    for (idx, part) in parts.iter().enumerate() {
+        let s = std::str::from_utf8(part)
+            .map_err(|_| ImageError::InvalidArchive("non-UTF-8 outer archive path".into()))?;
+        if idx > 0 {
+            out.push('/');
+        }
+        out.push_str(s);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Auto-detecting Gzip / Plain Tar Reader
+// ---------------------------------------------------------------------------
+
+enum MaybeGzipReader<R: Read> {
+    Empty,
+    OneByte(io::Chain<io::Cursor<[u8; 1]>, R>),
+    Plain(io::Chain<io::Cursor<[u8; 2]>, R>),
+    Gzip(Box<GzDecoder<io::Chain<io::Cursor<[u8; 2]>, R>>>),
+}
+
+impl<R: Read> MaybeGzipReader<R> {
+    fn new(mut inner: R) -> Result<Self, ImageError> {
+        let mut magic = [0u8; 2];
+        let mut n = 0usize;
+        while n < 2 {
+            match inner.read(&mut magic[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(ImageError::Io(e)),
+            }
+        }
+        match n {
+            0 => Ok(Self::Empty),
+            1 => Ok(Self::OneByte(io::Cursor::new([magic[0]]).chain(inner))),
+            _ => {
+                let chained = io::Cursor::new(magic).chain(inner);
+                if magic == [0x1f, 0x8b] {
+                    Ok(Self::Gzip(Box::new(GzDecoder::new(chained))))
+                } else {
+                    Ok(Self::Plain(chained))
+                }
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
+impl<R: Read> Read for MaybeGzipReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Empty => Ok(0),
+            Self::OneByte(r) => r.read(buf),
+            Self::Plain(r) => r.read(buf),
+            Self::Gzip(r) => r.read(buf),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mutable Filesystem Tree State (Multi-Layer OCI Semantics)
+// ---------------------------------------------------------------------------
+
+const ROOT_NODE_IDX: usize = 0;
+
+enum FileContent {
+    InMemory(Vec<u8>),
+    Stored { size: u64, slices: Vec<BlobSlice> },
+}
+
+impl FileContent {
+    fn size(&self) -> u64 {
+        match self {
+            Self::InMemory(bytes) => bytes.len() as u64,
+            Self::Stored { size, .. } => *size,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct DirSlot {
+    node: usize,
+    created_layer: u32,
+    touched_layer: u32,
+}
+
+enum NodeBody {
+    Directory(BTreeMap<Vec<u8>, DirSlot>),
+    Regular(FileContent),
+    Symlink(Vec<u8>),
+    Special,
+}
+
+struct Node {
+    kind: InodeKind,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    rdev_major: u32,
+    rdev_minor: u32,
+    body: NodeBody,
+}
+
+struct TreeState {
+    nodes: Vec<Node>,
+}
+
+impl TreeState {
+    fn new() -> Self {
+        let root = Node {
+            kind: InodeKind::Directory,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            rdev_major: 0,
+            rdev_minor: 0,
+            body: NodeBody::Directory(BTreeMap::new()),
+        };
+        Self { nodes: vec![root] }
+    }
+
+    fn alloc_node(&mut self, node: Node) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(node);
+        idx
+    }
+
+    fn alloc_default_dir(&mut self) -> usize {
+        self.alloc_node(Node {
+            kind: InodeKind::Directory,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            rdev_major: 0,
+            rdev_minor: 0,
+            body: NodeBody::Directory(BTreeMap::new()),
+        })
+    }
+
+    fn insert_entry(&mut self, dir_idx: usize, name: Vec<u8>, node: usize, layer: u32) {
+        if let NodeBody::Directory(children) = &mut self.nodes[dir_idx].body {
+            children.insert(
+                name,
+                DirSlot {
+                    node,
+                    created_layer: layer,
+                    touched_layer: layer,
+                },
+            );
+        } else {
+            unreachable!("insert_entry target must be a directory");
+        }
+    }
+
+    /// Resolve or create intermediate parent directories for a tar entry.
+    ///
+    /// Follows symlinks when an intermediate component is an existing symlink pointing to a
+    /// directory (supporting usrmerge images where `/lib -> usr/lib`), and replaces non-directory
+    /// intermediate nodes (e.g. a file overwritten by a directory subtree in a later layer) with
+    /// fresh directories.
+    fn ensure_parent_dir(
+        &mut self,
+        components: &[Vec<u8>],
+        layer: u32,
+    ) -> Result<usize, ImageError> {
+        let mut stack: Vec<usize> = vec![ROOT_NODE_IDX];
+        for comp in components {
+            let cur = *stack.last().expect("stack non-empty");
+            let existing = match &self.nodes[cur].body {
+                NodeBody::Directory(children) => children.get(comp).copied(),
+                _ => unreachable!("parent stack always holds directories"),
+            };
+
+            match existing {
+                Some(slot) => {
+                    let target_kind = self.nodes[slot.node].kind;
+                    match target_kind {
+                        InodeKind::Directory => {
+                            if let NodeBody::Directory(children) = &mut self.nodes[cur].body
+                                && let Some(entry) = children.get_mut(comp)
+                            {
+                                entry.touched_layer = layer;
+                            }
+                            stack.push(slot.node);
+                        }
+                        InodeKind::Symlink => {
+                            if let Some(resolved_stack) =
+                                self.resolve_symlink_dir(&stack, slot.node)?
+                            {
+                                // Mark all directories along the resolved target as touched
+                                // so opaque whiteouts in the same layer preserve them.
+                                self.mark_stack_touched(&resolved_stack, layer);
+                                stack = resolved_stack;
+                            } else {
+                                let new_dir = self.alloc_default_dir();
+                                self.insert_entry(cur, comp.clone(), new_dir, layer);
+                                stack.push(new_dir);
+                            }
+                        }
+                        _ => {
+                            // Overwriting a non-directory with a directory subtree.
+                            let new_dir = self.alloc_default_dir();
+                            self.insert_entry(cur, comp.clone(), new_dir, layer);
+                            stack.push(new_dir);
+                        }
+                    }
+                }
+                None => {
+                    let new_dir = self.alloc_default_dir();
+                    self.insert_entry(cur, comp.clone(), new_dir, layer);
+                    stack.push(new_dir);
+                }
+            }
+        }
+        Ok(*stack.last().expect("stack non-empty"))
+    }
+
+    fn mark_stack_touched(&mut self, stack: &[usize], layer: u32) {
+        for pair in stack.windows(2) {
+            let parent = pair[0];
+            let child = pair[1];
+            if let NodeBody::Directory(children) = &mut self.nodes[parent].body {
+                for slot in children.values_mut() {
+                    if slot.node == child {
+                        slot.touched_layer = layer;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolve a symlink node relative to `parent_stack`; returns `Some(new_stack)` if it
+    /// resolves to an existing directory, or `None` if dangling / non-directory.
+    fn resolve_symlink_dir(
+        &self,
+        parent_stack: &[usize],
+        symlink_node: usize,
+    ) -> Result<Option<Vec<usize>>, ImageError> {
+        let NodeBody::Symlink(initial_target) = &self.nodes[symlink_node].body else {
+            return Ok(None);
+        };
+        let mut stack = parent_stack.to_vec();
+        let mut pending: Vec<Vec<u8>> = Vec::new();
+        if initial_target.starts_with(b"/") {
+            stack.truncate(1);
+        }
+        for c in initial_target
+            .split(|&b| b == b'/')
+            .filter(|c| !c.is_empty())
+            .rev()
+        {
+            pending.push(c.to_vec());
+        }
+
+        let mut followed = 1usize;
+        while let Some(comp) = pending.pop() {
+            if comp == b"." {
+                continue;
+            }
+            if comp == b".." {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                continue;
+            }
+            let cur = *stack.last().expect("stack non-empty");
+            let NodeBody::Directory(children) = &self.nodes[cur].body else {
+                return Ok(None);
+            };
+            let Some(&slot) = children.get(&comp) else {
+                return Ok(None);
+            };
+            match &self.nodes[slot.node].body {
+                NodeBody::Directory(_) => stack.push(slot.node),
+                NodeBody::Symlink(next_target) => {
+                    followed += 1;
+                    if followed > MAX_SYMLINK_DEPTH {
+                        return Err(ImageError::SymlinkLoop);
+                    }
+                    if next_target.starts_with(b"/") {
+                        stack.truncate(1);
+                    }
+                    for c in next_target
+                        .split(|&b| b == b'/')
+                        .filter(|c| !c.is_empty())
+                        .rev()
+                    {
+                        pending.push(c.to_vec());
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(stack))
+    }
+
+    /// Look up an existing directory along `components` without creating anything (following
+    /// intermediate directory symlinks).
+    fn lookup_existing_dir(&self, components: &[Vec<u8>]) -> Result<Option<usize>, ImageError> {
+        let mut stack = vec![ROOT_NODE_IDX];
+        for comp in components {
+            let cur = *stack.last().expect("stack non-empty");
+            let NodeBody::Directory(children) = &self.nodes[cur].body else {
+                return Ok(None);
+            };
+            let Some(&slot) = children.get(comp) else {
+                return Ok(None);
+            };
+            match self.nodes[slot.node].kind {
+                InodeKind::Directory => stack.push(slot.node),
+                InodeKind::Symlink => {
+                    let Some(resolved) = self.resolve_symlink_dir(&stack, slot.node)? else {
+                        return Ok(None);
+                    };
+                    stack = resolved;
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(*stack.last().expect("stack non-empty")))
+    }
+
+    /// Look up a path without following the final symlink (for tar hardlinks).
+    fn lookup_node_nofollow(&self, components: &[Vec<u8>]) -> Result<Option<usize>, ImageError> {
+        let Some((last, parents)) = components.split_last() else {
+            return Ok(Some(ROOT_NODE_IDX));
+        };
+        let Some(parent_dir) = self.lookup_existing_dir(parents)? else {
+            return Ok(None);
+        };
+        let NodeBody::Directory(children) = &self.nodes[parent_dir].body else {
+            return Ok(None);
+        };
+        Ok(children.get(last).map(|s| s.node))
+    }
+
+    /// Apply OCI opaque whiteout (`.wh..wh..opq`) to `dir_idx` for `layer`: removes all lower-
+    /// layer entries while preserving any entries added or touched in `layer` itself.
+    fn apply_opaque_whiteout(&mut self, dir_idx: usize, layer: u32) {
+        let mut dirs_to_prune = Vec::new();
+        if let NodeBody::Directory(children) = &mut self.nodes[dir_idx].body {
+            children.retain(|_, slot| {
+                if slot.created_layer >= layer {
+                    true
+                } else if slot.touched_layer >= layer {
+                    dirs_to_prune.push(slot.node);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        for child_dir in dirs_to_prune {
+            if self.nodes[child_dir].kind.is_dir() {
+                self.apply_opaque_whiteout(child_dir, layer);
+            }
+        }
+    }
+
+    /// Apply OCI single-entry whiteout (`.wh.<name>`) inside `dir_idx` for `layer`.
+    fn apply_single_whiteout(&mut self, dir_idx: usize, target_name: &[u8], layer: u32) {
+        let mut prune_child_dir = None;
+        if let NodeBody::Directory(children) = &mut self.nodes[dir_idx].body
+            && let Some(&slot) = children.get(target_name)
+            && slot.created_layer < layer
+        {
+            if slot.touched_layer < layer {
+                children.remove(target_name);
+            } else {
+                prune_child_dir = Some(slot.node);
+            }
+        }
+        if let Some(child_dir) = prune_child_dir
+            && self.nodes[child_dir].kind.is_dir()
+        {
+            self.apply_opaque_whiteout(child_dir, layer);
+        }
+    }
+
+    /// Stream and apply a single tar layer (raw or gzip-compressed) at 1-based `layer_idx`.
+    fn apply_tar_layer<S: BlobStore>(
+        &mut self,
+        store: &S,
+        layer_reader: impl Read,
+        layer_idx: u32,
+        opts: &IngestOptions,
+    ) -> Result<(), ImageError> {
+        let stream = MaybeGzipReader::new(layer_reader)?;
+        if stream.is_empty() {
+            return Ok(());
+        }
+
+        let mut archive = Archive::new(stream);
+        for entry_res in archive.entries()? {
+            let mut entry = entry_res?;
+            let entry_type = entry.header().entry_type();
+
+            if matches!(
+                entry_type,
+                EntryType::XHeader
+                    | EntryType::XGlobalHeader
+                    | EntryType::GNULongName
+                    | EntryType::GNULongLink
+            ) {
+                continue;
+            }
+
+            let raw_path = entry.path_bytes().into_owned();
+            let components = normalize_path_components(&raw_path)?;
+
+            // Extract metadata (incorporating PAX extensions if present) before reading payload.
+            let meta = extract_tar_meta(&mut entry)?;
+
+            let Some((name, parents)) = components.split_last() else {
+                // Entry refers to root directory itself.
+                if entry_type == EntryType::Directory {
+                    let root = &mut self.nodes[ROOT_NODE_IDX];
+                    root.mode = meta.mode;
+                    root.uid = meta.uid;
+                    root.gid = meta.gid;
+                    root.mtime_sec = meta.mtime_sec;
+                    root.mtime_nsec = meta.mtime_nsec;
+                    continue;
+                }
+                return Err(ImageError::InvalidArchive(
+                    "tar layer has non-directory entry at root path".into(),
+                ));
+            };
+
+            // Handle OCI whiteouts.
+            if name == b".wh..wh..opq" {
+                let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+                self.apply_opaque_whiteout(parent_dir, layer_idx);
+                continue;
+            }
+            if let Some(target_name) = name.strip_prefix(b".wh.") {
+                // Ignore reserved AUFS metadata entries (`.wh..wh.*`).
+                if target_name.is_empty() || target_name.starts_with(b".wh.") {
+                    continue;
+                }
+                if let Some(parent_dir) = self.lookup_existing_dir(parents)? {
+                    self.apply_single_whiteout(parent_dir, target_name, layer_idx);
+                }
+                continue;
+            }
+
+            let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+
+            match entry_type {
+                EntryType::Directory => {
+                    let existing_dir = match &self.nodes[parent_dir].body {
+                        NodeBody::Directory(children) => children
+                            .get(name)
+                            .filter(|s| self.nodes[s.node].kind.is_dir())
+                            .map(|s| s.node),
+                        _ => None,
+                    };
+
+                    if let Some(dir_node) = existing_dir {
+                        let node = &mut self.nodes[dir_node];
+                        node.mode = meta.mode;
+                        node.uid = meta.uid;
+                        node.gid = meta.gid;
+                        node.mtime_sec = meta.mtime_sec;
+                        node.mtime_nsec = meta.mtime_nsec;
+                        if let NodeBody::Directory(children) = &mut self.nodes[parent_dir].body
+                            && let Some(slot) = children.get_mut(name)
+                        {
+                            slot.touched_layer = layer_idx;
+                        }
+                    } else {
+                        let dir_node = self.alloc_node(Node {
+                            kind: InodeKind::Directory,
+                            mode: meta.mode,
+                            uid: meta.uid,
+                            gid: meta.gid,
+                            mtime_sec: meta.mtime_sec,
+                            mtime_nsec: meta.mtime_nsec,
+                            rdev_major: 0,
+                            rdev_minor: 0,
+                            body: NodeBody::Directory(BTreeMap::new()),
+                        });
+                        self.insert_entry(parent_dir, name.clone(), dir_node, layer_idx);
+                    }
+                }
+                EntryType::Regular | EntryType::Continuous => {
+                    let content = read_tar_file_content(store, &mut entry, opts.blob_cap)?;
+                    let node_id = self.alloc_node(Node {
+                        kind: InodeKind::Regular,
+                        mode: meta.mode,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                        mtime_sec: meta.mtime_sec,
+                        mtime_nsec: meta.mtime_nsec,
+                        rdev_major: 0,
+                        rdev_minor: 0,
+                        body: NodeBody::Regular(content),
+                    });
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                }
+                EntryType::Symlink => {
+                    let target = entry
+                        .link_name_bytes()
+                        .ok_or_else(|| {
+                            ImageError::InvalidArchive("symlink tar entry missing target".into())
+                        })?
+                        .into_owned();
+                    let node_id = self.alloc_node(Node {
+                        kind: InodeKind::Symlink,
+                        mode: meta.mode,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                        mtime_sec: meta.mtime_sec,
+                        mtime_nsec: meta.mtime_nsec,
+                        rdev_major: 0,
+                        rdev_minor: 0,
+                        body: NodeBody::Symlink(target),
+                    });
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                }
+                EntryType::Link => {
+                    let link_raw = entry
+                        .link_name_bytes()
+                        .ok_or_else(|| {
+                            ImageError::InvalidArchive("hardlink tar entry missing target".into())
+                        })?
+                        .into_owned();
+                    let target_components = normalize_path_components(&link_raw)?;
+                    let Some(target_node) = self.lookup_node_nofollow(&target_components)? else {
+                        return Err(ImageError::InvalidArchive(format!(
+                            "hardlink target {:?} does not exist",
+                            String::from_utf8_lossy(&link_raw)
+                        )));
+                    };
+                    if self.nodes[target_node].kind.is_dir() {
+                        return Err(ImageError::InvalidArchive(
+                            "hardlink target cannot be a directory".into(),
+                        ));
+                    }
+                    self.insert_entry(parent_dir, name.clone(), target_node, layer_idx);
+                }
+                EntryType::Char | EntryType::Block => {
+                    let kind = if entry_type == EntryType::Char {
+                        InodeKind::CharDevice
+                    } else {
+                        InodeKind::BlockDevice
+                    };
+                    let major = entry.header().device_major()?.unwrap_or(0);
+                    let minor = entry.header().device_minor()?.unwrap_or(0);
+                    let node_id = self.alloc_node(Node {
+                        kind,
+                        mode: meta.mode,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                        mtime_sec: meta.mtime_sec,
+                        mtime_nsec: meta.mtime_nsec,
+                        rdev_major: major,
+                        rdev_minor: minor,
+                        body: NodeBody::Special,
+                    });
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                }
+                EntryType::Fifo => {
+                    let node_id = self.alloc_node(Node {
+                        kind: InodeKind::Fifo,
+                        mode: meta.mode,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                        mtime_sec: meta.mtime_sec,
+                        mtime_nsec: meta.mtime_nsec,
+                        rdev_major: 0,
+                        rdev_minor: 0,
+                        body: NodeBody::Special,
+                    });
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                }
+                other => {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "unsupported tar entry type {other:?}"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Assign canonical image-local inode IDs, persist deduplicated/packed file data blobs,
+    /// encode the `RVIM` [`ImageIndex`] inside an [`IndexEnvelope`], and store it in `store`.
+    fn finalize<S: BlobStore>(
+        &self,
+        store: &S,
+        config: ImageConfig,
+        layers_applied: u32,
+        opts: &IngestOptions,
+    ) -> Result<IngestResult, ImageError> {
+        // Phase 1: Deterministic DFS from root to assign image-local inode IDs (`1..=N`)
+        // and compute exact POSIX `nlink` counts over the surviving reachable graph.
+        let mut node_to_ino: HashMap<usize, ImageInodeId> = HashMap::new();
+        let mut ordered_nodes: Vec<usize> = Vec::new();
+        let mut nlinks: Vec<u32> = Vec::new();
+
+        node_to_ino.insert(ROOT_NODE_IDX, ROOT_INODE_ID);
+        ordered_nodes.push(ROOT_NODE_IDX);
+        nlinks.push(2); // '.' and '..'
+
+        self.assign_inodes_dfs(
+            ROOT_NODE_IDX,
+            ROOT_INODE_ID,
+            &mut node_to_ino,
+            &mut ordered_nodes,
+            &mut nlinks,
+        )?;
+
+        // Phase 2: Store file contents (deduplicated small-file packing or deterministic fixed
+        // splitting at `blob_cap` multiples).
+        let mut file_extents_by_ino: Vec<Vec<ResolvedExtent>> =
+            vec![Vec::new(); ordered_nodes.len()];
+        let mut small_dedupe: HashMap<&[u8], usize> = HashMap::new();
+        let mut split_dedupe: HashMap<&[u8], Vec<BlobSlice>> = HashMap::new();
+        let mut small_file_runs: Vec<(usize, usize)> = Vec::new();
+        let mut packer = ExtentPacker::new(store, opts.blob_cap)?;
+        let effective_pack_limit = opts
+            .small_file_threshold
+            .min(opts.blob_cap.saturating_sub(1));
+
+        let mut file_count = 0u32;
+        let mut logical_bytes = 0u64;
+
+        for (ino_idx, &node_idx) in ordered_nodes.iter().enumerate() {
+            let node = &self.nodes[node_idx];
+            let NodeBody::Regular(content) = &node.body else {
+                continue;
+            };
+            file_count = file_count
+                .checked_add(1)
+                .ok_or_else(|| ImageError::InvalidFormat("file count exceeds u32".into()))?;
+            logical_bytes = logical_bytes
+                .checked_add(content.size())
+                .ok_or_else(|| ImageError::InvalidFormat("logical_bytes exceeds u64".into()))?;
+
+            match content {
+                FileContent::InMemory(bytes) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    if opts.pack_small_files && bytes.len() <= effective_pack_limit {
+                        let run_idx = match small_dedupe.get(bytes.as_slice()) {
+                            Some(&existing) => existing,
+                            None => {
+                                let run = packer.push(bytes)?;
+                                small_dedupe.insert(bytes.as_slice(), run);
+                                run
+                            }
+                        };
+                        small_file_runs.push((ino_idx, run_idx));
+                    } else if let Some(existing_slices) = split_dedupe.get(bytes.as_slice()) {
+                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(existing_slices);
+                    } else {
+                        let slices = split_fixed(store, bytes, opts.blob_cap)?;
+                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(&slices);
+                        split_dedupe.insert(bytes.as_slice(), slices);
+                    }
+                }
+                FileContent::Stored { slices, .. } => {
+                    file_extents_by_ino[ino_idx] = slices_to_resolved_extents(slices);
+                }
+            }
+        }
+
+        let packed_runs = packer.finish()?;
+        for (ino_idx, run_idx) in small_file_runs {
+            file_extents_by_ino[ino_idx] = slices_to_resolved_extents(&packed_runs[run_idx]);
+        }
+
+        // Phase 3: Emit flat `inodes`, `dirents`, `extents`, `string_pool`, and `refs`.
+        let mut refs: Vec<BlobId> = Vec::new();
+        let mut ref_map: HashMap<BlobId, u32> = HashMap::new();
+        let mut inodes: Vec<ImageInode> = Vec::with_capacity(ordered_nodes.len());
+        let mut dirents: Vec<ImageDirent> = Vec::new();
+        let mut extents: Vec<ImageExtent> = Vec::new();
+        let mut string_pool: Vec<u8> = Vec::new();
+        let mut string_intern: HashMap<&[u8], u32> = HashMap::new();
+
+        for (ino_idx, &node_idx) in ordered_nodes.iter().enumerate() {
+            let node = &self.nodes[node_idx];
+            let id = ImageInodeId((ino_idx + 1) as u32);
+            let nlink = nlinks[ino_idx];
+
+            let (size, data_start, data_len) = match &node.body {
+                NodeBody::Directory(children) => {
+                    let start = u32::try_from(dirents.len()).map_err(|_| {
+                        ImageError::InvalidFormat("dirent_count exceeds u32".into())
+                    })?;
+                    let count = u32::try_from(children.len()).map_err(|_| {
+                        ImageError::InvalidFormat("dirent_count exceeds u32".into())
+                    })?;
+                    for (name, slot) in children {
+                        let (name_offset, name_len) =
+                            intern_bytes(&mut string_pool, &mut string_intern, name)?;
+                        let child_ino = node_to_ino[&slot.node];
+                        let child_kind = self.nodes[slot.node].kind;
+                        dirents.push(ImageDirent {
+                            name_offset,
+                            name_len,
+                            child: child_ino,
+                            kind: child_kind,
+                        });
+                    }
+                    (0u64, start, count)
+                }
+                NodeBody::Regular(content) => {
+                    let resolved = &file_extents_by_ino[ino_idx];
+                    let start = u32::try_from(extents.len()).map_err(|_| {
+                        ImageError::InvalidFormat("extent_count exceeds u32".into())
+                    })?;
+                    let count = u32::try_from(resolved.len()).map_err(|_| {
+                        ImageError::InvalidFormat("extent_count exceeds u32".into())
+                    })?;
+                    for re in resolved {
+                        let ref_index = intern_ref(&mut refs, &mut ref_map, re.blob_id)?;
+                        extents.push(ImageExtent {
+                            file_offset: re.file_offset,
+                            ref_index,
+                            blob_offset: re.blob_offset,
+                            len: re.len,
+                        });
+                    }
+                    (content.size(), start, count)
+                }
+                NodeBody::Symlink(target) => {
+                    let (offset, len) = intern_bytes(&mut string_pool, &mut string_intern, target)?;
+                    (target.len() as u64, offset, len)
+                }
+                NodeBody::Special => (0u64, 0u32, 0u32),
+            };
+
+            inodes.push(ImageInode {
+                id,
+                kind: node.kind,
+                mode: node.mode & MODE_PERM_MASK,
+                uid: node.uid,
+                gid: node.gid,
+                size,
+                mtime_sec: node.mtime_sec,
+                mtime_nsec: node.mtime_nsec,
+                nlink,
+                rdev_major: node.rdev_major,
+                rdev_minor: node.rdev_minor,
+                data_start,
+                data_len,
+            });
+        }
+
+        // Compute unique stored data-blob byte total.
+        let mut unique_blob_bytes = 0u64;
+        for blob_id in &refs {
+            let meta = store
+                .head(blob_id)?
+                .ok_or(ImageError::Blob(BlobError::NotFound(*blob_id)))?;
+            unique_blob_bytes = unique_blob_bytes
+                .checked_add(meta.size)
+                .ok_or_else(|| ImageError::InvalidFormat("unique_blob_bytes overflow".into()))?;
+        }
+
+        let inode_count = u32::try_from(inodes.len())
+            .map_err(|_| ImageError::InvalidFormat("inode_count exceeds u32".into()))?;
+        let blob_count = u32::try_from(refs.len())
+            .map_err(|_| ImageError::InvalidFormat("blob_count exceeds u32".into()))?;
+
+        let index = ImageIndex {
+            config,
+            refs,
+            inodes,
+            dirents,
+            extents,
+            string_pool,
+        };
+        let envelope = index.to_envelope()?;
+        let (image_id, _) = store.put_index(&envelope)?;
+
+        Ok(IngestResult {
+            image_id,
+            stats: IngestStats {
+                inode_count,
+                file_count,
+                logical_bytes,
+                unique_blob_bytes,
+                blob_count,
+                layers_applied,
+            },
+        })
+    }
+
+    fn assign_inodes_dfs(
+        &self,
+        dir_node: usize,
+        dir_ino: ImageInodeId,
+        node_to_ino: &mut HashMap<usize, ImageInodeId>,
+        ordered_nodes: &mut Vec<usize>,
+        nlinks: &mut Vec<u32>,
+    ) -> Result<(), ImageError> {
+        let NodeBody::Directory(children) = &self.nodes[dir_node].body else {
+            return Ok(());
+        };
+        for slot in children.values() {
+            if let Some(&existing_ino) = node_to_ino.get(&slot.node) {
+                let idx = (existing_ino.0 - 1) as usize;
+                nlinks[idx] = nlinks[idx]
+                    .checked_add(1)
+                    .ok_or_else(|| ImageError::InvalidFormat("nlink overflow".into()))?;
+                continue;
+            }
+
+            let next_raw = u32::try_from(ordered_nodes.len() + 1)
+                .map_err(|_| ImageError::InvalidFormat("inode count exceeds u32".into()))?;
+            let child_ino = ImageInodeId(next_raw);
+            node_to_ino.insert(slot.node, child_ino);
+            ordered_nodes.push(slot.node);
+
+            if self.nodes[slot.node].kind.is_dir() {
+                nlinks.push(2);
+                let parent_idx = (dir_ino.0 - 1) as usize;
+                nlinks[parent_idx] = nlinks[parent_idx]
+                    .checked_add(1)
+                    .ok_or_else(|| ImageError::InvalidFormat("directory nlink overflow".into()))?;
+                self.assign_inodes_dfs(slot.node, child_ino, node_to_ino, ordered_nodes, nlinks)?;
+            } else {
+                nlinks.push(1);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn slices_to_resolved_extents(slices: &[BlobSlice]) -> Vec<ResolvedExtent> {
+    let mut out = Vec::with_capacity(slices.len());
+    let mut file_offset = 0u64;
+    for s in slices {
+        out.push(ResolvedExtent {
+            file_offset,
+            blob_id: s.blob_id,
+            blob_offset: s.offset,
+            len: s.len,
+        });
+        file_offset += u64::from(s.len);
+    }
+    out
+}
+
+fn intern_ref(
+    refs: &mut Vec<BlobId>,
+    ref_map: &mut HashMap<BlobId, u32>,
+    id: BlobId,
+) -> Result<u32, ImageError> {
+    if let Some(&idx) = ref_map.get(&id) {
+        return Ok(idx);
+    }
+    let idx = u32::try_from(refs.len())
+        .map_err(|_| ImageError::InvalidFormat("ref table exceeds u32".into()))?;
+    refs.push(id);
+    ref_map.insert(id, idx);
+    Ok(idx)
+}
+
+fn intern_bytes<'a>(
+    pool: &mut Vec<u8>,
+    intern: &mut HashMap<&'a [u8], u32>,
+    bytes: &'a [u8],
+) -> Result<(u32, u32), ImageError> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| ImageError::InvalidFormat("string exceeds u32".into()))?;
+    if bytes.is_empty() {
+        return Ok((0, 0));
+    }
+    if let Some(&offset) = intern.get(bytes) {
+        return Ok((offset, len));
+    }
+    let offset = u32::try_from(pool.len())
+        .map_err(|_| ImageError::InvalidFormat("string_pool exceeds u32".into()))?;
+    pool.extend_from_slice(bytes);
+    intern.insert(bytes, offset);
+    Ok((offset, len))
+}
+
+// ---------------------------------------------------------------------------
+// Tar Metadata & Streaming Helpers
+// ---------------------------------------------------------------------------
+
+struct TarMeta {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+}
+
+fn extract_tar_meta<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<TarMeta, ImageError> {
+    let header = entry.header();
+    let mode = header.mode().unwrap_or(0o644) & MODE_PERM_MASK;
+    let mut uid = header
+        .uid()
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let mut gid = header
+        .gid()
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let mut mtime_sec = header.mtime().unwrap_or(0) as i64;
+    let mut mtime_nsec = 0u32;
+
+    if let Ok(Some(exts)) = entry.pax_extensions() {
+        for ext_res in exts {
+            let Ok(ext) = ext_res else {
+                continue;
+            };
+            let Ok(key) = ext.key() else {
+                continue;
+            };
+            let Ok(val) = ext.value() else {
+                continue;
+            };
+            match key {
+                "uid" => {
+                    if let Ok(v) = val.parse::<u32>() {
+                        uid = v;
+                    }
+                }
+                "gid" => {
+                    if let Ok(v) = val.parse::<u32>() {
+                        gid = v;
+                    }
+                }
+                "mtime" => {
+                    if let Some((sec, nsec)) = parse_pax_timestamp(val) {
+                        mtime_sec = sec;
+                        mtime_nsec = nsec;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(TarMeta {
+        mode,
+        uid,
+        gid,
+        mtime_sec,
+        mtime_nsec,
+    })
+}
+
+fn parse_pax_timestamp(raw: &str) -> Option<(i64, u32)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (negative, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let (sec_str, frac_str) = match rest.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    let sec_abs = sec_str.parse::<i64>().ok()?;
+    let nsec_raw = match frac_str {
+        Some(f) if !f.is_empty() => {
+            if !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut nsec = 0u32;
+            let mut place = 100_000_000u32;
+            for b in f.bytes().take(9) {
+                nsec += u32::from(b - b'0') * place;
+                place /= 10;
+            }
+            nsec
+        }
+        _ => 0u32,
+    };
+
+    if negative {
+        if nsec_raw == 0 {
+            Some((-sec_abs, 0))
+        } else {
+            Some((-sec_abs - 1, 1_000_000_000 - nsec_raw))
+        }
+    } else {
+        Some((sec_abs, nsec_raw))
+    }
+}
+
+fn read_tar_file_content<S: BlobStore, R: Read>(
+    store: &S,
+    entry: &mut tar::Entry<'_, R>,
+    blob_cap: usize,
+) -> Result<FileContent, ImageError> {
+    let declared_size = entry.size();
+    if declared_size <= STREAM_SPILL_THRESHOLD {
+        let mut bytes = Vec::with_capacity(declared_size as usize);
+        entry.read_to_end(&mut bytes)?;
+        return Ok(FileContent::InMemory(bytes));
+    }
+
+    let mut slices = Vec::new();
+    let mut total_size = 0u64;
+    let mut buf = vec![0u8; blob_cap];
+    loop {
+        let filled = read_full_chunk(entry, &mut buf)?;
+        if filled == 0 {
+            break;
+        }
+        let (blob_id, _) = store.put_data(&buf[..filled])?;
+        slices.push(BlobSlice {
+            blob_id,
+            offset: 0,
+            len: filled as u32,
+        });
+        total_size += filled as u64;
+    }
+    Ok(FileContent::Stored {
+        size: total_size,
+        slices,
+    })
+}
+
+fn read_full_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+fn normalize_path_components(raw: &[u8]) -> Result<Vec<Vec<u8>>, ImageError> {
+    if raw.contains(&0) {
+        return Err(ImageError::InvalidPath("path contains NUL byte".into()));
+    }
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    for seg in raw.split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." {
+            continue;
+        }
+        if seg == b".." {
+            if parts.pop().is_none() {
+                return Err(ImageError::InvalidPath(format!(
+                    "path {:?} escapes root directory",
+                    String::from_utf8_lossy(raw)
+                )));
+            }
+            continue;
+        }
+        parts.push(seg.to_vec());
+    }
+    Ok(parts)
+}
+
+// ---------------------------------------------------------------------------
+// Host Directory Walk (`ingest_dir`)
+// ---------------------------------------------------------------------------
+
+fn walk_host_dir<S: BlobStore>(
+    store: &S,
+    host_dir: &Path,
+    dir_node_idx: usize,
+    tree: &mut TreeState,
+    hardlinks: &mut HashMap<(u64, u64), usize>,
+    opts: &IngestOptions,
+) -> Result<(), ImageError> {
+    let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+    for entry_res in fs::read_dir(host_dir)? {
+        let entry = entry_res?;
+        let name_bytes = os_str_to_bytes(&entry.file_name());
+        if name_bytes.is_empty() || name_bytes.contains(&b'/') || name_bytes.contains(&0) {
+            return Err(ImageError::InvalidPath(
+                "host directory entry name contains invalid characters".into(),
+            ));
+        }
+        entries.push((name_bytes, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name_bytes, path) in entries {
+        let meta = fs::symlink_metadata(&path)?;
+        let file_type = meta.file_type();
+
+        if file_type.is_dir() {
+            let mut node = Node {
+                kind: InodeKind::Directory,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                rdev_major: 0,
+                rdev_minor: 0,
+                body: NodeBody::Directory(BTreeMap::new()),
+            };
+            apply_host_meta(&mut node, &meta);
+            let child_idx = tree.alloc_node(node);
+            tree.insert_entry(dir_node_idx, name_bytes, child_idx, 1);
+            walk_host_dir(store, &path, child_idx, tree, hardlinks, opts)?;
+            continue;
+        }
+
+        // Preserve hardlinks within the host directory tree on Unix.
+        if let Some(key) = host_hardlink_key(&meta)
+            && let Some(&existing_node) = hardlinks.get(&key)
+        {
+            tree.insert_entry(dir_node_idx, name_bytes, existing_node, 1);
+            continue;
+        }
+
+        let node_idx = if file_type.is_symlink() {
+            let target = os_str_to_bytes(fs::read_link(&path)?.as_os_str());
+            let mut node = Node {
+                kind: InodeKind::Symlink,
+                mode: 0o777,
+                uid: 0,
+                gid: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                rdev_major: 0,
+                rdev_minor: 0,
+                body: NodeBody::Symlink(target),
+            };
+            apply_host_meta(&mut node, &meta);
+            tree.alloc_node(node)
+        } else if file_type.is_file() {
+            let content = read_host_file_content(store, &path, meta.len(), opts.blob_cap)?;
+            let mut node = Node {
+                kind: InodeKind::Regular,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                rdev_major: 0,
+                rdev_minor: 0,
+                body: NodeBody::Regular(content),
+            };
+            apply_host_meta(&mut node, &meta);
+            tree.alloc_node(node)
+        } else if let Some((kind, major, minor)) = host_special_node(&meta) {
+            let mut node = Node {
+                kind,
+                mode: 0o600,
+                uid: 0,
+                gid: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                rdev_major: major,
+                rdev_minor: minor,
+                body: NodeBody::Special,
+            };
+            apply_host_meta(&mut node, &meta);
+            tree.alloc_node(node)
+        } else {
+            // Skip Unix domain sockets or unsupported host filesystem entries.
+            continue;
+        };
+
+        if let Some(key) = host_hardlink_key(&meta) {
+            hardlinks.insert(key, node_idx);
+        }
+        tree.insert_entry(dir_node_idx, name_bytes, node_idx, 1);
+    }
+
+    Ok(())
+}
+
+fn read_host_file_content<S: BlobStore>(
+    store: &S,
+    path: &Path,
+    size: u64,
+    blob_cap: usize,
+) -> Result<FileContent, ImageError> {
+    if size <= STREAM_SPILL_THRESHOLD {
+        return Ok(FileContent::InMemory(fs::read(path)?));
+    }
+    let mut file = File::open(path)?;
+    let mut slices = Vec::new();
+    let mut total_size = 0u64;
+    let mut buf = vec![0u8; blob_cap];
+    loop {
+        let filled = read_full_chunk(&mut file, &mut buf)?;
+        if filled == 0 {
+            break;
+        }
+        let (blob_id, _) = store.put_data(&buf[..filled])?;
+        slices.push(BlobSlice {
+            blob_id,
+            offset: 0,
+            len: filled as u32,
+        });
+        total_size += filled as u64;
+    }
+    Ok(FileContent::Stored {
+        size: total_size,
+        slices,
+    })
+}
+
+#[cfg(unix)]
+fn os_str_to_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    s.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn os_str_to_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    s.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(unix)]
+fn apply_host_meta(node: &mut Node, meta: &fs::Metadata) {
+    use std::os::unix::fs::MetadataExt;
+    node.mode = meta.mode() & MODE_PERM_MASK;
+    node.uid = meta.uid();
+    node.gid = meta.gid();
+    node.mtime_sec = meta.mtime();
+    node.mtime_nsec = u32::try_from(meta.mtime_nsec())
+        .unwrap_or(0)
+        .min(999_999_999);
+}
+
+#[cfg(not(unix))]
+fn apply_host_meta(node: &mut Node, meta: &fs::Metadata) {
+    if let Ok(modified) = meta.modified()
+        && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        node.mtime_sec = dur.as_secs() as i64;
+        node.mtime_nsec = dur.subsec_nanos();
+    }
+}
+
+#[cfg(unix)]
+fn host_hardlink_key(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.nlink() > 1 {
+        Some((meta.dev(), meta.ino()))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn host_hardlink_key(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(unix)]
+fn host_special_node(meta: &fs::Metadata) -> Option<(InodeKind, u32, u32)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let ft = meta.file_type();
+    if ft.is_fifo() {
+        Some((InodeKind::Fifo, 0, 0))
+    } else if ft.is_char_device() {
+        let (maj, min) = decode_rdev(meta.rdev());
+        Some((InodeKind::CharDevice, maj, min))
+    } else if ft.is_block_device() {
+        let (maj, min) = decode_rdev(meta.rdev());
+        Some((InodeKind::BlockDevice, maj, min))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn host_special_node(_meta: &fs::Metadata) -> Option<(InodeKind, u32, u32)> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn decode_rdev(rdev: u64) -> (u32, u32) {
+    let major = (((rdev >> 8) & 0x0fff) | ((rdev >> 32) & !0x0fff)) as u32;
+    let minor = ((rdev & 0xff) | (((rdev >> 12) as u32 as u64) & !0xff)) as u32;
+    (major, minor)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn decode_rdev(rdev: u64) -> (u32, u32) {
+    let major = ((rdev >> 24) & 0xff) as u32;
+    let minor = (rdev & 0x00ff_ffff) as u32;
+    (major, minor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pax_timestamps() {
+        assert_eq!(parse_pax_timestamp("1700000000"), Some((1_700_000_000, 0)));
+        assert_eq!(
+            parse_pax_timestamp("1700000000.5"),
+            Some((1_700_000_000, 500_000_000))
+        );
+        assert_eq!(
+            parse_pax_timestamp("1700000000.000123456"),
+            Some((1_700_000_000, 123_456))
+        );
+        assert_eq!(parse_pax_timestamp("-10.25"), Some((-11, 750_000_000)));
+        assert_eq!(parse_pax_timestamp("-10"), Some((-10, 0)));
+        assert_eq!(parse_pax_timestamp("invalid"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decodes_linux_rdev() {
+        // /dev/null is major 1, minor 3 => 0x0103
+        assert_eq!(decode_rdev(0x0103), (1, 3));
+        // High major/minor bits
+        let maj = 0x12345u64;
+        let min = 0x6789au64;
+        let dev =
+            ((maj & 0xfff) << 8) | ((maj & !0xfff) << 32) | (min & 0xff) | ((min & !0xff) << 12);
+        assert_eq!(decode_rdev(dev), (maj as u32, min as u32));
+    }
+}

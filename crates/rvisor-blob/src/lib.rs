@@ -8,11 +8,16 @@
 
 pub mod envelope;
 pub mod error;
+pub mod external;
 pub mod frame;
 pub mod hash;
 pub mod key;
+pub mod mock_s3;
+pub mod s3;
+pub mod sigv4;
 pub mod split;
 pub mod store;
+pub mod tiered;
 
 pub use rvisor_protocol::{BlobClass, BlobId, BlobTag, Digest, HashAlgorithm};
 
@@ -20,6 +25,10 @@ pub use envelope::{
     COLD_BOOT_SPEC_VERSION, ColdBootSpec, ENVELOPE_HEADER_LEN, IndexEnvelope, IndexKind,
 };
 pub use error::BlobError;
+pub use external::{
+    BucketMountGrant, ExternalCacheKey, ExternalObjectMeta, ExternalObjectRef, ExternalPin,
+    ExternalRangeStore, validate_key_within_prefix,
+};
 pub use frame::{
     Codec, FRAME_ENTRY_LEN, FRAME_FLAG_RAW, FRAMED_MAGIC, FRAMED_PREFIX_LEN, FRAMED_VERSION,
     FrameEntry, FramedBlob, FramedHeader, decode_framed_all, decode_framed_header,
@@ -30,8 +39,16 @@ pub use hash::{
     ROOT_DOMAIN_PREFIX, hash_blob, hash_blob_with_leaf_size, hash_data, hash_index,
 };
 pub use key::{format_key, hex_decode_32, hex_encode, parse_key};
+pub use mock_s3::MockS3Server;
+pub use s3::{
+    HttpRequest, HttpResponse, HttpTransport, ObjectVersion, PlainHttpTransport, S3Config, S3Store,
+};
+pub use sigv4::{
+    ParsedAuthorization, S3Credentials, SigV4Request, SignedHeaders, hmac_sha256, sign_request,
+};
 pub use split::{BlobSlice, ExtentPacker, split_fixed};
 pub use store::{BlobMeta, BlobStore, LocalDirStore};
+pub use tiered::{MemoryStore, Tier, TieredStore};
 
 /// Default verification leaf size (64 KiB).
 pub const DEFAULT_LEAF_SIZE: u32 = 64 * 1024;

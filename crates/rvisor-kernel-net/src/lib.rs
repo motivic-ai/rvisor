@@ -9,6 +9,8 @@
 //! - [`iface`]: Per-sandbox interface (`lo`, `eth0`) and IPv4/IPv6 routing table with clone renumbering.
 //! - [`netlink`]: `AF_NETLINK` / `NETLINK_ROUTE` wire codec and socket (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`).
 //! - [`sockopt`]: Repo Rule 6 one-file-per-item socket option registry with build-time codegen.
+//! - [`tls`]: Package T9 TLS 1.3 warden/worker split (Option A2, `ring`-backed record layer,
+//!   remote signer, RFC 8446 server handshake, and PROXY v2 ingress router).
 //! - [`unix`]: `AF_UNIX` sockets (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`), `SCM_RIGHTS`/`SCM_CREDENTIALS`,
 //!   and the in-flight FD cycle collector (Hazard O:D11.4 safe).
 
@@ -17,4 +19,5 @@ pub mod addr;
 pub mod iface;
 pub mod netlink;
 pub mod sockopt;
+pub mod tls;
 pub mod unix;

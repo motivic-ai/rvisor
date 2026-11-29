@@ -1,5 +1,77 @@
 #![forbid(unsafe_code)]
 
-//! Per-machine virtual switch, tunneling, egress rules, and name resolution.
-//!
-//! Step 0 workspace stub.
+//! Per-machine virtual switch (`rvisor-worker-switch`), virtual NIC packet-ring
+//! wire protocol (T5), forwarding, UDP tunnels with inner TCP GSO/GRO, egress
+//! source validation, egress policy + DNS proxy + split-segment SNI/Host
+//! inspection, rate limits, inline lease fencing, and live-migration dataplane
+//! cutover (L4).
+
+pub mod address;
+pub mod cli;
+pub mod crypto;
+pub mod dns;
+pub mod gso;
+pub mod location;
+pub mod nic;
+pub mod policy;
+pub mod ratelimit;
+pub mod switch;
+pub mod tunnel;
+
+pub use address::{
+    AddressConfig, INTERNAL_DNS_SUFFIX, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP,
+    ParsedIpPacket, TransportMeta, build_ipv4_tcp_packet, build_ipv4_udp_packet,
+    build_ipv6_tcp_packet, build_ipv6_udp_packet, format_sandbox_internal_name, internet_checksum,
+    ipv4_header_checksum, parse_ip_packet, parse_ip_packet_with_gso, parse_ipv6_prefix48,
+    parse_job_id_label, tcp_flags, transport_checksum_v4, transport_checksum_v6,
+    verify_ipv4_header_checksum, verify_tcp_checksum,
+};
+pub use cli::run_cli;
+pub use crypto::{
+    AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN, CryptoError, SHA256_LEN, Sha256, aead_open,
+    aead_open_in_place, aead_seal, aead_seal_in_place, chacha20_block, chacha20_xor_in_place,
+    ct_eq, derive_subkey, hmac_sha256, hmac_sha256_parts, poly1305_mac, sha256, verify_hmac_sha256,
+    verify_hmac_sha256_parts,
+};
+pub use dns::{
+    AliasDirectory, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_ANY, DNS_TYPE_CNAME,
+    DNS_TYPE_HTTPS, DNS_TYPE_OPT, DNS_TYPE_SVCB, DnsError, DnsMessage, DnsProxy, DnsProxyOutcome,
+    DnsQuestion, DnsRecord, EDNS0_UDP_PAYLOAD_SIZE, InMemoryAliasDirectory, MockUpstreamResolver,
+    RCODE_FORMERR, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL, SVC_PARAM_KEY_ECH,
+    TcpDnsTable, UdpUpstreamResolver, UpstreamResolver, build_dns_query, build_svcb_rdata,
+    build_udp_dns_reply, encode_dns_name, strip_ech_from_svcb_rdata, svcb_rdata_has_ech,
+};
+pub use gso::{
+    DEFAULT_IPV4_MSS, DEFAULT_IPV6_MSS, GroTable, MAX_GRO_IPV4_TOTAL, MAX_GRO_IPV6_PAYLOAD,
+    segment_tcp_gso, segment_tcp_packet,
+};
+pub use location::{InMemoryLocationDirectory, LocationCache, LocationEntry, LocationLookup};
+pub use nic::{
+    DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,
+    NIC_FRAME_MAGIC, NIC_HELLO_MAGIC, NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags,
+    NicHello, NicPort, PacketRing, UnixNicConnection, UnixNicListener, UnixNicPort,
+    VirtNicFrameHeader, WardenNicHandle, is_supported_nic_version, negotiate_nic_version,
+};
+pub use policy::{
+    CidrProto, CidrRule, DedicatedIngressIp, DomainPattern, DomainRule, EgressBlock,
+    EgressDecision, EgressPolicy, ExportedFlowVerdict, ExportedSandboxState, ExportedVerdict,
+    FlowKey, IpCidr, LearnedAllowance, MAX_FIRST_FLIGHT_BYTES, MAX_FIRST_FLIGHT_PACKETS,
+    ParseOutcome, PolicyDropReason, RuleAction, STATE_TOKEN_MAGIC, STATE_TOKEN_VERSION,
+    SandboxPolicyEngine, StateTokenError, build_tls_client_hello, extract_http_host,
+    extract_tls_sni, is_special_protected_ip, normalize_domain, seal_sandbox_state,
+    unseal_sandbox_state, validate_egress_source,
+};
+pub use ratelimit::{RateLimits, SandboxRateLimiter};
+pub use switch::{
+    CaptureEgressSink, EgressPacket, EgressSink, ImportedSandboxState, ManualClock, MonotonicClock,
+    MoveInSummary, MoveOutSummary, SandboxRegistration, Switch, SwitchConfig, SwitchError,
+    SwitchStats, SystemMonotonicClock,
+};
+pub use tunnel::{
+    AEAD_ENVELOPE_OVERHEAD, AEAD_ENVELOPE_PREFIX_LEN, AeadEnvelopePrefix, HMAC_TRAILER_LEN,
+    MAX_TUNNEL_PAYLOAD_LEN, MIN_TUNNEL_PROTOCOL_VERSION, MovedPayload, NonceGenerator,
+    TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION, TunnelCrypto, TunnelError, TunnelFlags, TunnelHeader,
+    TunnelMessageType, TunnelTransport, UdpTunnelTransport, decode_tunnel_datagram,
+    encode_moved_frame, encode_tunnel_datagram, encode_unknown_sandbox_frame,
+    is_supported_tunnel_version, negotiate_tunnel_version,
+};

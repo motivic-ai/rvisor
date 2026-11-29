@@ -61,6 +61,22 @@ pub enum BlobError {
         expected: String,
         actual: Option<String>,
     },
+    /// Invalid store or transport configuration.
+    InvalidConfig(String),
+    /// Remote HTTP backend returned an unexpected status code.
+    HttpStatus { status: u16, message: String },
+    /// Tiered write did not meet its durability requirement.
+    DurabilityNotMet(String),
+    /// Access to an external bucket object was denied (invalid grant, prefix escape, or auth failure).
+    Unauthorized(String),
+    /// Requested external bucket object does not exist.
+    ExternalNotFound { bucket: String, key: String },
+    /// Pinned external bucket object changed or disappeared before/during a ranged read.
+    ExternalContentChanged {
+        bucket: String,
+        key: String,
+        expected_pin: String,
+    },
     /// Underlying filesystem or I/O error.
     Io(io::Error),
 }
@@ -152,6 +168,23 @@ impl fmt::Display for BlobError {
                 "version mismatch for {}/{}: expected {expected:?}, actual {actual:?}",
                 id.tag.class().key_prefix(),
                 hex_encode(&id.digest)
+            ),
+            Self::InvalidConfig(msg) => write!(f, "invalid configuration: {msg}"),
+            Self::HttpStatus { status, message } => {
+                write!(f, "unexpected HTTP status {status}: {message}")
+            }
+            Self::DurabilityNotMet(msg) => write!(f, "durability requirement not met: {msg}"),
+            Self::Unauthorized(msg) => write!(f, "unauthorized: {msg}"),
+            Self::ExternalNotFound { bucket, key } => {
+                write!(f, "external object not found: s3://{bucket}/{key}")
+            }
+            Self::ExternalContentChanged {
+                bucket,
+                key,
+                expected_pin,
+            } => write!(
+                f,
+                "external object s3://{bucket}/{key} changed from pinned {expected_pin}"
             ),
             Self::Io(err) => write!(f, "blob store I/O error: {err}"),
         }
