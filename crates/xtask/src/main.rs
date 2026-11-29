@@ -8,7 +8,8 @@
 //! - `linux-test <crate> [filter...] [--unconfined] [--rebuild]`: runs `<crate>`'s tests on Linux
 //!   (natively on Linux; inside the arm64 Linux dev container on macOS)
 //! - `conform [args...]`: runs the conformance harness (`rvisor-conformance`, release build)
-//! - `bench <name> [args...]`: runs benchmarks and scoreboards (`rvisor-bench`, release build)
+//! - `bench <name> [args...]`: runs benchmarks and scoreboards (`rvisor-bench`, release build);
+//!   `bench net` runs `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col`
 //! - `local-stack [args...]`: runs the one-command local stack (`rvisor local up`)
 //! - `e2e [args...]`: runs the Python SDK unit tests and unified `e2e/run_e2e.py` suite
 //! - `fixtures [--arch arm64|x86_64|all]`: builds the musl-static gate test binaries under `target/fixtures/`
@@ -92,6 +93,7 @@ fn print_usage() {
          \x20                                        Run <crate>'s tests on Linux (native or arm64 dev container)\n\
          \x20 conform [args...]                      Run conformance suite in release mode (rvisor-conformance)\n\
          \x20 bench <name> [args...]                 Run benchmark or scoreboard in release mode (e.g. `bench join`)\n\
+         \x20 bench net [args...]                    Run the network swath's guest TCP bench (`guest_tcp_3col`)\n\
          \x20 local-stack [up|smoke] [--no-build] [args...]\n\
          \x20                                        Build fresh binaries and run `rvisor local <up|smoke>`\n\
          \x20 e2e [--no-build] [args...]             Run Python SDK unit tests and `e2e/run_e2e.py`\n\
@@ -305,9 +307,22 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
         return Err("usage: cargo xtask bench <name> [args...] (try `cargo xtask bench list` or `cargo xtask bench join`)".into());
     }
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root)
-        .args(["run", "--release", "-p", "rvisor-bench", "--"])
-        .args(args);
+    cmd.current_dir(root);
+    if args[0] == "net" {
+        cmd.args([
+            "bench",
+            "-p",
+            "rvisor-infra-edge",
+            "--bench",
+            "guest_tcp_3col",
+        ]);
+        if args.len() > 1 {
+            cmd.arg("--").args(&args[1..]);
+        }
+    } else {
+        cmd.args(["run", "--release", "-p", "rvisor-bench", "--"])
+            .args(args);
+    }
     run_checked(&mut cmd, "cargo xtask bench (--release)")
 }
 
