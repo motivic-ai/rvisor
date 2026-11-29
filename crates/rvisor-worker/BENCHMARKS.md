@@ -14,7 +14,7 @@ Benchmark source: [`benches/warden_pool.rs`](benches/warden_pool.rs) (`harness =
 
 ## Run — Linux 6.18.58 (3 back-to-back trials)
 
-- **Commit:** `68300bc5fb5d2751cd2f4dca15ac583ebc2abbeb` (`68300bc`, branch `control-c6-worker`, clean working tree)
+- **Commit:** `9c0da68c088c15ceca0864d9df1532e68f965fd5` (`9c0da68`, branch `control-c6-worker`, clean working tree)
 - **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
 - **Build profile:** `bench` (`--release` optimized)
 - **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D` (16 cores / 32 threads; 768 KiB L1d, 16 MiB L2, 96 MiB L3), 78 GiB RAM
@@ -24,13 +24,13 @@ Benchmark source: [`benches/warden_pool.rs`](benches/warden_pool.rs) (`harness =
 
 | Workload (`N=40` seq, `K=8 × 5` burst) | Trial 1 | Trial 2 | Trial 3 | Min–Max Spread |
 |---|---:|---:|---:|---:|
-| Sequential fresh spawn → `Ready` (p50 / p99) | 1,882 µs / 2,219 µs | 1,878 µs / 2,310 µs | 1,903 µs / 2,426 µs | 1,878–1,903 µs / 2,219–2,426 µs |
-| Sequential `WardenPool` acquire → `Ready` (p50 / p99) | 155 µs / 276 µs | 155 µs / 261 µs | 156 µs / 305 µs | **155–156 µs / 261–305 µs** |
-| Sequential speedup (`fresh / pool`, p50 / p99) | 12.14× / 8.04× | 12.12× / 8.85× | 12.20× / 7.95× | **12.12×–12.20× / 7.95×–8.85×** |
-| Sequential mean (`fresh` vs `pool`) | 1,659.6 µs vs 167.7 µs | 1,626.3 µs vs 163.6 µs | 1,622.3 µs vs 168.6 µs | 1,622–1,660 µs vs **164–169 µs** |
-| Burst (`K=8`) fresh wall p50 (item p50 / p99) | 2,939 µs (1,968 / 2,794 µs) | 2,856 µs (2,113 / 2,833 µs) | 2,937 µs (2,134 / 2,780 µs) | 2,856–2,939 µs (1,968–2,134 / 2,780–2,833 µs) |
-| Burst (`K=8`) `WardenPool` wall p50 (item p50 / p99) | 802 µs (210 / 335 µs) | 775 µs (240 / 293 µs) | 768 µs (182 / 290 µs) | **768–802 µs (182–240 / 290–335 µs)** |
-| Burst (`K=8`) speedup (`fresh / pool`, wall p50 / item p99) | 3.66× / 8.34× | 3.69× / 9.67× | 3.82× / 9.59× | **3.66×–3.82× / 8.34×–9.67×** |
+| Sequential fresh spawn → `Ready` (p50 / p99) | 1,889 µs / 2,420 µs | 1,895 µs / 1,997 µs | 1,899 µs / 2,366 µs | 1,889–1,899 µs / 1,997–2,420 µs |
+| Sequential `WardenPool` acquire → `Ready` (p50 / p99) | 154 µs / 208 µs | 162 µs / 347 µs | 171 µs / 237 µs | **154–171 µs / 208–347 µs** |
+| Sequential speedup (`fresh / pool`, p50 / p99) | 12.27× / 11.63× | 11.70× / 5.76× | 11.11× / 9.98× | **11.11×–12.27× / 5.76×–11.63×** |
+| Sequential mean (`fresh` vs `pool`) | 1,739.5 µs vs 159.4 µs | 1,499.3 µs vs 171.1 µs | 1,699.7 µs vs 174.9 µs | 1,499.3–1,739.5 µs vs **159.4–174.9 µs** |
+| Burst (`K=8`) fresh wall p50 (item p50 / p99) | 2,869 µs (2,013 / 2,720 µs) | 3,190 µs (2,194 / 3,004 µs) | 3,176 µs (2,307 / 2,717 µs) | 2,869–3,190 µs (2,013–2,307 / 2,717–3,004 µs) |
+| Burst (`K=8`) `WardenPool` wall p50 (item p50 / p99) | 764 µs (214 / 332 µs) | 823 µs (226 / 332 µs) | 760 µs (216 / 339 µs) | **760–823 µs (214–226 / 332–339 µs)** |
+| Burst (`K=8`) speedup (`fresh / pool`, wall p50 / item p99) | 3.76× / 8.19× | 3.88× / 9.05× | 4.18× / 8.01× | **3.76×–4.18× / 8.01×–9.05×** |
 | Pool hit rate (off-path refill wait p50) | 85/85 (0 µs) | 85/85 (0 µs) | 85/85 (0 µs) | 100% hits (0 µs wait) |
 
 ### Raw Output (Verbatim)
@@ -39,32 +39,32 @@ Benchmark source: [`benches/warden_pool.rs`](benches/warden_pool.rs) (`harness =
 --- Trial 1 ---
 === rvisor-worker Warden Start Benchmark: Fresh Spawn vs Pre-Started WardenPool ===
 config: warmup=5 seq_iters=40 burst_size=8 burst_rounds=5
-seq fresh_spawn_to_ready  (N=40): min=   808 us  p50=  1882 us  p95=  2172 us  p99=  2219 us  max=  2219 us  mean= 1659.6 us
-seq pooled_acquire_ready  (N=40): min=   140 us  p50=   155 us  p95=   240 us  p99=   276 us  max=   276 us  mean=  167.7 us
-seq speedup (fresh/pool): p50=12.14x  p99=8.04x  mean=9.89x  (off-path refill wait p50=0 us)
-burst(K=8) fresh_wall   (R=5): min=  2552 us  p50=  2939 us  max=  3339 us  mean= 2963.8 us  (item p50=  1968 us, p99=  2794 us)
-burst(K=8) pooled_wall  (R=5): min=   567 us  p50=   802 us  max=   873 us  mean=  776.4 us  (item p50=   210 us, p99=   335 us)
-burst(K=8) speedup (fresh/pool): wall_p50=3.66x  item_p50=9.37x  item_p99=8.34x
+seq fresh_spawn_to_ready  (N=40): min=   812 us  p50=  1889 us  p95=  2262 us  p99=  2420 us  max=  2420 us  mean= 1739.5 us
+seq pooled_acquire_ready  (N=40): min=   138 us  p50=   154 us  p95=   199 us  p99=   208 us  max=   208 us  mean=  159.4 us
+seq speedup (fresh/pool): p50=12.27x  p99=11.63x  mean=10.91x  (off-path refill wait p50=0 us)
+burst(K=8) fresh_wall   (R=5): min=  2411 us  p50=  2869 us  max=  3020 us  mean= 2786.4 us  (item p50=  2013 us, p99=  2720 us)
+burst(K=8) pooled_wall  (R=5): min=   543 us  p50=   764 us  max=   952 us  mean=  757.8 us  (item p50=   214 us, p99=   332 us)
+burst(K=8) speedup (fresh/pool): wall_p50=3.76x  item_p50=9.41x  item_p99=8.19x
 pool_stats: hits=85 misses=0 total_prestarted=93
 --- Trial 2 ---
 === rvisor-worker Warden Start Benchmark: Fresh Spawn vs Pre-Started WardenPool ===
 config: warmup=5 seq_iters=40 burst_size=8 burst_rounds=5
-seq fresh_spawn_to_ready  (N=40): min=   816 us  p50=  1878 us  p95=  2012 us  p99=  2310 us  max=  2310 us  mean= 1626.3 us
-seq pooled_acquire_ready  (N=40): min=   136 us  p50=   155 us  p95=   245 us  p99=   261 us  max=   261 us  mean=  163.6 us
-seq speedup (fresh/pool): p50=12.12x  p99=8.85x  mean=9.94x  (off-path refill wait p50=0 us)
-burst(K=8) fresh_wall   (R=5): min=  2553 us  p50=  2856 us  max=  3243 us  mean= 2864.4 us  (item p50=  2113 us, p99=  2833 us)
-burst(K=8) pooled_wall  (R=5): min=   649 us  p50=   775 us  max=   944 us  mean=  792.8 us  (item p50=   240 us, p99=   293 us)
-burst(K=8) speedup (fresh/pool): wall_p50=3.69x  item_p50=8.80x  item_p99=9.67x
+seq fresh_spawn_to_ready  (N=40): min=   803 us  p50=  1895 us  p95=  1993 us  p99=  1997 us  max=  1997 us  mean= 1499.3 us
+seq pooled_acquire_ready  (N=40): min=   140 us  p50=   162 us  p95=   243 us  p99=   347 us  max=   347 us  mean=  171.1 us
+seq speedup (fresh/pool): p50=11.70x  p99=5.76x  mean=8.76x  (off-path refill wait p50=0 us)
+burst(K=8) fresh_wall   (R=5): min=  2693 us  p50=  3190 us  max=  3287 us  mean= 3080.4 us  (item p50=  2194 us, p99=  3004 us)
+burst(K=8) pooled_wall  (R=5): min=   703 us  p50=   823 us  max=   920 us  mean=  813.8 us  (item p50=   226 us, p99=   332 us)
+burst(K=8) speedup (fresh/pool): wall_p50=3.88x  item_p50=9.71x  item_p99=9.05x
 pool_stats: hits=85 misses=0 total_prestarted=93
 --- Trial 3 ---
 === rvisor-worker Warden Start Benchmark: Fresh Spawn vs Pre-Started WardenPool ===
 config: warmup=5 seq_iters=40 burst_size=8 burst_rounds=5
-seq fresh_spawn_to_ready  (N=40): min=   819 us  p50=  1903 us  p95=  2339 us  p99=  2426 us  max=  2426 us  mean= 1622.3 us
-seq pooled_acquire_ready  (N=40): min=   143 us  p50=   156 us  p95=   275 us  p99=   305 us  max=   305 us  mean=  168.6 us
-seq speedup (fresh/pool): p50=12.20x  p99=7.95x  mean=9.62x  (off-path refill wait p50=0 us)
-burst(K=8) fresh_wall   (R=5): min=  2590 us  p50=  2937 us  max=  3427 us  mean= 2964.6 us  (item p50=  2134 us, p99=  2780 us)
-burst(K=8) pooled_wall  (R=5): min=   576 us  p50=   768 us  max=   902 us  mean=  758.8 us  (item p50=   182 us, p99=   290 us)
-burst(K=8) speedup (fresh/pool): wall_p50=3.82x  item_p50=11.73x  item_p99=9.59x
+seq fresh_spawn_to_ready  (N=40): min=   812 us  p50=  1899 us  p95=  2282 us  p99=  2366 us  max=  2366 us  mean= 1699.7 us
+seq pooled_acquire_ready  (N=40): min=   145 us  p50=   171 us  p95=   224 us  p99=   237 us  max=   237 us  mean=  174.9 us
+seq speedup (fresh/pool): p50=11.11x  p99=9.98x  mean=9.72x  (off-path refill wait p50=0 us)
+burst(K=8) fresh_wall   (R=5): min=  2672 us  p50=  3176 us  max=  3462 us  mean= 3132.0 us  (item p50=  2307 us, p99=  2717 us)
+burst(K=8) pooled_wall  (R=5): min=   709 us  p50=   760 us  max=   843 us  mean=  774.8 us  (item p50=   216 us, p99=   339 us)
+burst(K=8) speedup (fresh/pool): wall_p50=4.18x  item_p50=10.68x  item_p99=8.01x
 pool_stats: hits=85 misses=0 total_prestarted=93
 ```
 
@@ -72,8 +72,8 @@ pool_stats: hits=85 misses=0 total_prestarted=93
 
 ## Decision Settled: Pre-Started `WardenPool` vs Fresh Process Spawn
 
-1. **Clear, repeatable latency reduction:** Across 3 back-to-back trials, acquiring a pre-started idle warden cuts process-start + control-socket handshake latency from **1,878–1,903 µs → 155–156 µs at p50 (`12.12×–12.20×` faster)** and from **2,219–2,426 µs → 261–305 µs at p99 (`7.95×–8.85×` faster)**. The 3-trial spread (`1 µs` pooled p50, `25 µs` fresh p50) is negligible compared to the ~1.73 ms gap.
-2. **Burst resilience:** Under an 8-way concurrent spawn burst, `WardenPool` reduces total burst completion wall time by **3.66×–3.82×** (`768–802 µs` vs `2,856–2,939 µs`) and cuts per-sandbox p99 start-to-ready latency from **2,780–2,833 µs** down to **290–335 µs (`8.34×–9.67×` faster)**, with `0 µs` off-path refill wait at p50.
+1. **Clear, repeatable latency reduction:** Across 3 back-to-back trials, acquiring a pre-started idle warden cuts process-start + control-socket handshake latency from **1,889–1,899 µs → 154–171 µs at p50 (`11.11×–12.27×` faster)** and from **1,997–2,420 µs → 208–347 µs at p99 (`5.76×–11.63×` faster)**. The 3-trial spread (`17 µs` pooled p50, `10 µs` fresh p50) is negligible compared to the ~1.73 ms gap.
+2. **Burst resilience:** Under an 8-way concurrent spawn burst, `WardenPool` reduces total burst completion wall time by **3.76×–4.18×** (`760–823 µs` vs `2,869–3,190 µs`) and cuts per-sandbox p99 start-to-ready latency from **2,717–3,004 µs** down to **332–339 µs (`8.01×–9.05×` faster)**, with `0 µs` off-path refill wait at p50.
 3. **Configuration decision:** Retain `WardenPool` as an opt-in worker feature (`--warden-pool-size <N>`, default `0`), started strictly **off the `join` critical path** with asynchronous replenishment, O(1) non-blocking acquire, transparent fallback to fresh spawn when depleted, and RAII kill-and-reap cleanup on drain/self-fence/shutdown. Keeping the default at `0` avoids idle process/memory footprint on lightweight or test nodes while giving production clone-heavy workers the full 8–12× warden start-up win.
 
 ## Not Measured on This Host
