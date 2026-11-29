@@ -2528,13 +2528,12 @@ Same machine, toolchain and `runsc` release; load average 7-15.
 | L4 `KvmPlatform` | 1 / 48 | 1 / 0 | 0 / 48 | 0 / 0 | 1269.1 [957.6-1343.0] Mbps | 1258.4 [942.5-1327.4] Mbps |
 
 **What this decides**: trials with any retransmit are 6 of 288 on main (49 guest + 3 peer) and 7
-of 288 after (37 guest + 31 peer). The largest after burst on the guest side is now 12 (6a.2: 17
-and 24). One after trial had 31 on the peer side; the peer runs the same stack, so that counts
-against the change too. Main had a 37-retransmit burst on L1 in this run, so bursts are not
-specific to this branch: they come with the open reordering source from 6a. Per-trial counts
-(0-37) are again far wider than the gap between the columns. Nothing is decided beyond "the
-change does not add bursts that main does not have". Goodput overlaps in every row. The runs
-were not instrumented.
+of 288 after (37 guest + 31 peer). Bursts also occur on main (one L1 trial with 37), so they are
+not specific to this branch. Their cause, reordering or loss, is not identified: these runs were
+not instrumented, the L1 rows print no drop counters at all, and `shm_drops` / `udp_drops` cover
+only the layers that report them. Per-trial counts (0-37) are far wider than the gap between the
+columns, so nothing is decided about retransmits. Goodput overlaps in every row. (6a.2 is a
+different run on a different base and is not compared with this one.)
 
 <details>
 <summary>Raw output: Workload 2 rvisor rows of all 32 invocations (6a.3)</summary>
