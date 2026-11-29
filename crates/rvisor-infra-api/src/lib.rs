@@ -23,6 +23,7 @@ pub mod membership_bridge;
 pub mod router;
 mod routes;
 mod routes_m5;
+mod rpc_edge;
 pub mod tenancy;
 mod worker_rpc;
 
@@ -82,11 +83,17 @@ const DEFAULT_TERMINATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration for [`ApiServer`].
 ///
-/// `Debug` redacts `api_key` and `ingress_signer_token` so bearer secrets never leak into logs or diagnostics.
+/// `Debug` redacts `api_key`, `ingress_signer_token`, and `rpc_tls_pem` so bearer secrets and TLS
+/// private keys never leak into logs or diagnostics.
 #[derive(Clone)]
 pub struct ApiConfig {
     /// Local TCP address to bind (supports ephemeral port `127.0.0.1:0`).
     pub listen_addr: SocketAddr,
+    /// Optional local TCP address to bind the `rvisor-rpc` (`RVRP`) binary SDK edge server
+    /// (supports ephemeral port `127.0.0.1:0`).
+    pub rpc_listen_addr: Option<SocketAddr>,
+    /// Optional `(cert_chain_pem, private_key_pem)` for TLS 1.3 on the `RVRP` binary SDK edge.
+    pub rpc_tls_pem: Option<(Vec<u8>, Vec<u8>)>,
     /// Backing request log (single remote/embedded shard or multi-shard cluster).
     pub backend: ApiBackend,
     /// Optional legacy/admin API key required as `Authorization: Bearer <key>` on `/v1/*`.
@@ -130,6 +137,11 @@ impl fmt::Debug for ApiConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiConfig")
             .field("listen_addr", &self.listen_addr)
+            .field("rpc_listen_addr", &self.rpc_listen_addr)
+            .field(
+                "rpc_tls_pem",
+                &self.rpc_tls_pem.as_ref().map(|_| "<redacted>"),
+            )
             .field("backend", &self.backend)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field(
@@ -165,6 +177,8 @@ impl ApiConfig {
     pub fn new(listen_addr: SocketAddr, backend: ApiBackend) -> Self {
         Self {
             listen_addr,
+            rpc_listen_addr: None,
+            rpc_tls_pem: None,
             backend,
             api_key: None,
             ingress_signer_token: None,
@@ -188,6 +202,19 @@ impl ApiConfig {
     /// Configure an optional legacy/admin Bearer API key (empty or whitespace-only keys are treated as unset).
     pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
         self.api_key = normalize_api_key(api_key);
+        self
+    }
+
+    /// Enable the `rvisor-rpc` (`RVRP`) binary SDK edge server on `addr` (supports `127.0.0.1:0`).
+    pub fn with_rpc_listen(mut self, addr: SocketAddr) -> Self {
+        self.rpc_listen_addr = Some(addr);
+        self
+    }
+
+    /// Enable `rustls` TLS 1.3 on the `RVRP` binary SDK edge server using PEM-encoded
+    /// certificate chain and private key bytes.
+    pub fn with_rpc_tls_pem(mut self, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> Self {
+        self.rpc_tls_pem = Some((cert_pem, key_pem));
         self
     }
 
@@ -308,35 +335,72 @@ impl Drop for ClientSlotGuard {
     }
 }
 
-/// Running HTTP/1.1 API v1 server instance with bounded worker threads and clean shutdown.
+/// Running HTTP/1.1 API v1 server instance (with optional `RVRP` binary SDK edge server),
+/// bounded worker threads, and clean shutdown.
 pub struct ApiServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     state: Arc<ApiState>,
     accept_thread: Option<JoinHandle<()>>,
     active_clients: Arc<(Mutex<usize>, Condvar)>,
+    rpc_server: Option<rvisor_rpc::RvrpServer>,
 }
 
 impl ApiServer {
-    /// Bind `config.listen_addr` and start serving HTTP/1.1 API v1 requests.
+    /// Bind `config.listen_addr` (and optional `config.rpc_listen_addr`) and start serving
+    /// HTTP/1.1 API v1 (and optional `RVRP` binary SDK edge) requests.
     pub fn start(config: ApiConfig) -> io::Result<Self> {
+        if config.rpc_tls_pem.is_some() && config.rpc_listen_addr.is_none() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "rpc_tls_pem requires rpc_listen_addr to be set",
+            ));
+        }
+
         let backend = LogBackend::from_config(config.backend, config.log_rpc_timeout)?;
-        let listener = TcpListener::bind(config.listen_addr)?;
-        let local_addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
+        let listener = match TcpListener::bind(config.listen_addr) {
+            Ok(l) => l,
+            Err(err) => {
+                backend.shutdown();
+                return Err(err);
+            }
+        };
+        let local_addr = match listener.local_addr() {
+            Ok(a) => a,
+            Err(err) => {
+                backend.shutdown();
+                return Err(err);
+            }
+        };
+        if let Err(err) = listener.set_nonblocking(true) {
+            backend.shutdown();
+            return Err(err);
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let active_clients = Arc::new((Mutex::new(0usize), Condvar::new()));
         let max_connections = config.max_connections.max(1);
         let request_read_timeout = config.request_read_timeout;
-        let admin_key = normalize_api_key(config.api_key)
+        let admin_key = match normalize_api_key(config.api_key)
             .map(|k| AdminKeyHash::from_plaintext(&k))
             .transpose()
-            .map_err(io::Error::other)?;
-        let ingress_signer_key = normalize_api_key(config.ingress_signer_token)
+        {
+            Ok(k) => k,
+            Err(msg) => {
+                backend.shutdown();
+                return Err(io::Error::other(msg));
+            }
+        };
+        let ingress_signer_key = match normalize_api_key(config.ingress_signer_token)
             .map(|k| AdminKeyHash::from_plaintext(&k))
             .transpose()
-            .map_err(io::Error::other)?;
+        {
+            Ok(k) => k,
+            Err(msg) => {
+                backend.shutdown();
+                return Err(io::Error::other(msg));
+            }
+        };
 
         let state = Arc::new(ApiState {
             backend,
@@ -356,11 +420,44 @@ impl ApiServer {
             stop: Arc::clone(&stop),
         });
 
+        let rpc_server = if let Some(rpc_addr) = config.rpc_listen_addr {
+            let tls = match config.rpc_tls_pem {
+                Some((cert_pem, key_pem)) => {
+                    match rvisor_rpc::build_server_tls_config(&cert_pem, &key_pem) {
+                        Ok(cfg) => Some(cfg),
+                        Err(err) => {
+                            state.backend.shutdown();
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidInput,
+                                format!("invalid RVRP TLS config: {err}"),
+                            ));
+                        }
+                    }
+                }
+                None => None,
+            };
+            let rpc_cfg = rvisor_rpc::RvrpServerConfig {
+                listen_addr: rpc_addr.to_string(),
+                tls,
+                ..rvisor_rpc::RvrpServerConfig::default()
+            };
+            let handler = Arc::new(rpc_edge::ApiRpcHandler::new(Arc::clone(&state)));
+            match rvisor_rpc::RvrpServer::start(rpc_cfg, handler) {
+                Ok(srv) => Some(srv),
+                Err(msg) => {
+                    state.backend.shutdown();
+                    return Err(io::Error::other(msg));
+                }
+            }
+        } else {
+            None
+        };
+
         let accept_stop = Arc::clone(&stop);
         let accept_clients = Arc::clone(&active_clients);
         let accept_state = Arc::clone(&state);
 
-        let accept_thread = thread::Builder::new()
+        let accept_thread = match thread::Builder::new()
             .name("rvisor-api-accept".into())
             .spawn(move || {
                 while !accept_stop.load(Ordering::Acquire) {
@@ -413,7 +510,14 @@ impl ApiServer {
                         }
                     }
                 }
-            })?;
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                drop(rpc_server);
+                state.backend.shutdown();
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             addr: local_addr,
@@ -421,12 +525,28 @@ impl ApiServer {
             state,
             accept_thread: Some(accept_thread),
             active_clients,
+            rpc_server,
         })
     }
 
-    /// Return the actual bound socket address (useful when binding port `0`).
+    /// Return the actual bound HTTP/1.1 socket address (useful when binding port `0`).
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Return the actual bound `RVRP` binary SDK edge socket address, if enabled.
+    pub fn rpc_addr(&self) -> Option<SocketAddr> {
+        self.rpc_server.as_ref().map(rvisor_rpc::RvrpServer::addr)
+    }
+
+    /// Initiate graceful `GOAWAY` drain on the `RVRP` binary SDK edge server, if enabled.
+    ///
+    /// Stops accepting new `RVRP` connections and refuses new streams on open connections
+    /// while letting all in-flight RPC streams complete cleanly.
+    pub fn initiate_rpc_drain(&self) {
+        if let Some(ref srv) = self.rpc_server {
+            srv.initiate_graceful_drain();
+        }
     }
 
     /// Access the server's live [`TenantRegistry`].
@@ -456,10 +576,13 @@ impl ApiServer {
         }
     }
 
-    /// Stop accepting new connections and wait cleanly for active client threads and
+    /// Stop accepting new connections and wait cleanly for active HTTP/RVRP client threads and
     /// per-shard batching submitters to finish.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(mut rpc) = self.rpc_server.take() {
+            rpc.shutdown();
+        }
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
@@ -486,5 +609,28 @@ impl ApiServer {
 impl Drop for ApiServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_infra_log::{ShardLog, SharedShardLog};
+    use rvisor_protocol::LeaderTerm;
+
+    #[test]
+    fn start_rejects_rpc_tls_pem_without_rpc_listen_addr() {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+            .with_rpc_tls_pem(b"cert".to_vec(), b"key".to_vec());
+        let err = match ApiServer::start(cfg) {
+            Ok(_) => panic!("expected InvalidInput error when rpc_tls_pem set without rpc_listen"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("rpc_listen_addr"),
+            "unexpected error: {err}"
+        );
     }
 }

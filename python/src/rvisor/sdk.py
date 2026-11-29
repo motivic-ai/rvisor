@@ -7,10 +7,38 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 import math
+import shlex
 import threading
 from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
 
 from .client import Client, generate_request_id, resolve_api_key, resolve_api_url
+from .compute import (
+    AuthMode,
+    BalancingPolicy,
+    Cron,
+    ExposureMode,
+    Function,
+    FunctionCall,
+    FunctionHandle,
+    ImageBuildRecipe,
+    ImageBuildStep,
+    RetryPolicy,
+    ScaleFromZeroConfig,
+    Server,
+    ServiceHandle,
+    ServiceSpec,
+    Step,
+    StepCall,
+    StepHandle,
+    StepRecord,
+    Workflow,
+    WorkflowHandle,
+    WorkflowRun,
+    WorkflowRunStatus,
+    _register_compute_frame_getter,
+    resolve_effective_tier,
+    validate_schedule,
+)
 from .data import (
     ABSENT,
     CasResult,
@@ -95,6 +123,7 @@ from .types import (
     IngressLookupResponse,
     IngressRouteRecord,
     IssuedApiKey,
+    JobRuntime,
     JobTier,
     PreemptionOutcome,
     SandboxExit,
@@ -134,6 +163,7 @@ class _AppRunFrame:
     _data_session: DataSession | None = None
     _extra_sessions: dict[int, DataSession] = field(default_factory=dict)
     tracked_sandboxes: list[Sandbox] = field(default_factory=list)
+    _cleanups: list[Callable[[], None]] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
@@ -235,10 +265,26 @@ class _AppRunFrame:
         with self.lock:
             return list(self.tracked_sandboxes)
 
+    def register_cleanup(self, cb: Callable[[], None]) -> None:
+        with self.lock:
+            if cb not in self._cleanups:
+                self._cleanups.append(cb)
+
+    def run_cleanups(self) -> None:
+        with self.lock:
+            cbs = list(reversed(self._cleanups))
+            self._cleanups.clear()
+        for cb in cbs:
+            try:
+                cb()
+            except Exception:
+                pass
+
 
 # Active `App.run()` frame (isolated per thread / asyncio task / nested block).
 _ACTIVE_FRAME: ContextVar[_AppRunFrame | None] = ContextVar("rvisor_active_frame", default=None)
 _register_active_frame_getter(_ACTIVE_FRAME.get)
+_register_compute_frame_getter(_ACTIVE_FRAME.get)
 
 # Default lazily-cached client keyed by (resolved_url, resolved_api_key) so
 # changing RVISOR_API_URL in tests or scripts automatically targets the new server.
@@ -286,17 +332,25 @@ def reset_default_client() -> None:
 
 @dataclass(frozen=True)
 class Image:
-    """Image, cold-boot spec, or snapshot descriptor for launching a `Sandbox`."""
+    """Image, cold-boot spec, snapshot, or multi-step build recipe descriptor."""
 
     name: str | None = None
     image_digest: str | None = None
     spec_digest: str | None = None
     manifest_digest: str | None = None
+    build_recipe: ImageBuildRecipe | None = None
 
     @classmethod
     def ubuntu_slim(cls, tag: str = "latest") -> Image:
         """Default lightweight Ubuntu image reference."""
-        return cls(name=f"ubuntu-slim:{tag}")
+        ref = f"ubuntu-slim:{tag}"
+        return cls(name=ref, build_recipe=ImageBuildRecipe(base_image=ref))
+
+    @classmethod
+    def debian_slim(cls, python_version: str = "3.12") -> Image:
+        """Lightweight Debian+Python base image reference (Modal-style)."""
+        ref = f"python:{python_version}-slim"
+        return cls(name=ref, build_recipe=ImageBuildRecipe(base_image=ref))
 
     @classmethod
     def from_name(cls, ref: str) -> Image:
@@ -304,7 +358,117 @@ class Image:
         trimmed = ref.strip()
         if not trimmed:
             raise ValueError("image reference must not be empty")
-        return cls(name=trimmed)
+        return cls(name=trimmed, build_recipe=ImageBuildRecipe(base_image=trimmed))
+
+    @classmethod
+    def from_dockerfile(
+        cls,
+        dockerfile: str,
+        *,
+        name: str | None = None,
+        no_cache: bool = False,
+    ) -> Image:
+        """Create a multi-step build recipe from Dockerfile text (`JobKind::ImageBuild`)."""
+        text = dockerfile.strip()
+        if not text:
+            raise ValueError("dockerfile text must not be empty")
+        base = "scratch"
+        steps: list[ImageBuildStep] = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 1)
+            instr = parts[0].upper()
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if instr == "FROM" and base == "scratch" and arg:
+                base = arg
+            else:
+                steps.append(ImageBuildStep(instruction=instr, args=arg, snapshot_mode="delta"))
+        return cls(
+            name=name or f"dockerfile:{base}",
+            build_recipe=ImageBuildRecipe(
+                base_image=base,
+                steps=tuple(steps),
+                final_snapshot_mode="full",
+                no_cache=no_cache,
+                dockerfile_override=text + "\n",
+            ),
+        )
+
+    def _with_steps(self, extra_steps: Sequence[ImageBuildStep]) -> Image:
+        base = (
+            self.build_recipe.base_image
+            if self.build_recipe is not None
+            else (self.name or "ubuntu-slim:latest")
+        )
+        prior = self.build_recipe.steps if self.build_recipe is not None else ()
+        no_cache = self.build_recipe.no_cache if self.build_recipe is not None else False
+        return Image(
+            name=self.name or base,
+            image_digest=self.image_digest,
+            spec_digest=self.spec_digest,
+            manifest_digest=self.manifest_digest,
+            build_recipe=ImageBuildRecipe(
+                base_image=base,
+                steps=prior + tuple(extra_steps),
+                final_snapshot_mode="full",
+                no_cache=no_cache,
+            ),
+        )
+
+    def run_commands(self, *commands: str) -> Image:
+        """Append shell `RUN` delta-snapshot steps to this image's build recipe."""
+        if not commands:
+            raise ValueError("run_commands requires at least one command")
+        steps: list[ImageBuildStep] = []
+        for cmd in commands:
+            cleaned = cmd.strip()
+            if not cleaned:
+                continue
+            if "\n" in cleaned or "\r" in cleaned:
+                raise ValueError("run_commands entries must not contain embedded newlines")
+            steps.append(ImageBuildStep("RUN", cleaned, snapshot_mode="delta"))
+        if not steps:
+            raise ValueError("run_commands commands must not be blank")
+        return self._with_steps(steps)
+
+    def pip_install(self, *packages: str) -> Image:
+        """Append a `pip install` delta-snapshot step to this image's build recipe."""
+        pkgs: list[str] = []
+        for p in packages:
+            cleaned = p.strip()
+            if not cleaned:
+                continue
+            if "\n" in cleaned or "\r" in cleaned:
+                raise ValueError("pip_install package specs must not contain embedded newlines")
+            pkgs.append(shlex.quote(cleaned))
+        if not pkgs:
+            raise ValueError("pip_install requires at least one package")
+        return self._with_steps([ImageBuildStep("RUN", "pip install --no-cache-dir " + " ".join(pkgs))])
+
+    def env(self, variables: Mapping[str, str]) -> Image:
+        """Append `ENV` delta-snapshot steps to this image's build recipe."""
+        if not variables:
+            return self
+        steps: list[ImageBuildStep] = []
+        for k, v in variables.items():
+            if not k or any(ch in k for ch in ("\n", "\r", "=", " ", "\t")):
+                raise ValueError(f"invalid ENV variable name: {k!r}")
+            if "\n" in v or "\r" in v:
+                raise ValueError(f"ENV value for {k!r} must not contain embedded newlines")
+            steps.append(ImageBuildStep("ENV", f"{k}={v}"))
+        return self._with_steps(steps)
+
+    def copy(self, src: str, dst: str) -> Image:
+        """Append a `COPY` delta-snapshot step to this image's build recipe."""
+        s = src.strip()
+        d = dst.strip()
+        if not s or not d:
+            raise ValueError("copy requires non-empty src and dst paths")
+        if any(ch in s or ch in d for ch in ("\n", "\r")):
+            raise ValueError("copy paths must not contain embedded newlines")
+        return self._with_steps([ImageBuildStep("COPY", f"{s} {d}")])
 
     @classmethod
     def from_digest(
@@ -689,7 +853,10 @@ class App:
         self._api_key = api_key
         self._data_url = data_url
         self._cleanup_on_exit = cleanup_on_exit
-        self._functions: dict[str, Callable[..., Any]] = {}
+        self._functions: dict[str, FunctionHandle] = {}
+        self._workflows: dict[str, WorkflowHandle] = {}
+        self._steps: dict[str, StepHandle] = {}
+        self._services: dict[str, ServiceHandle] = {}
 
     @property
     def sandboxes(self) -> list[Sandbox]:
@@ -768,6 +935,7 @@ class App:
             yield self
         finally:
             _ACTIVE_FRAME.reset(token)
+            frame.run_cleanups()
             if self._cleanup_on_exit:
                 for sb in reversed(frame.snapshot_tracked()):
                     if sb._terminated_locally or sb.info.is_exited:
@@ -781,23 +949,165 @@ class App:
                 frame.stop_data_session_heartbeats()
             frame.close_owned_clients()
 
-    def function(self, fn: Callable[..., _T] | None = None) -> Any:
-        """Register a function that automatically executes inside `with self.run():`."""
+    def function(
+        self,
+        fn: Callable[..., _T] | None = None,
+        *,
+        name: str | None = None,
+        schedule: str | JobTier = JobTier.SPOT,
+        within: float | None = None,
+        runtime: str | JobRuntime = JobRuntime.RVISOR,
+        image: Any = None,
+        trigger: Cron | None = None,
+        serialize: str = "pickle",
+        cpu_millis: int = 1000,
+        memory_mib: int = 512,
+        auto_worker: bool = True,
+        worker_concurrency: int = 4,
+    ) -> Any:
+        """Register a named deployed `Function` on this `App` (defaults to `schedule='spot'`)."""
 
-        def decorator(func: Callable[..., _T]) -> Callable[..., _T]:
-            @wraps(func)
-            def wrapper(*args: Any, **kwargs: Any) -> _T:
-                with self.run():
-                    return func(*args, **kwargs)
-
-            self._functions[func.__name__] = wrapper
-            return wrapper
+        def decorator(func: Callable[..., _T]) -> FunctionHandle:
+            handle = FunctionHandle(
+                func,
+                name=name,
+                app=self,
+                schedule=schedule,
+                within=within,
+                runtime=runtime,
+                image=image,
+                trigger=trigger,
+                serialize=serialize,
+                cpu_millis=cpu_millis,
+                memory_mib=memory_mib,
+                auto_worker=auto_worker,
+                worker_concurrency=worker_concurrency,
+            )
+            self._functions[handle.name] = handle
+            return handle
 
         if fn is not None:
             return decorator(fn)
         return decorator
 
-    def __call__(self, fn: Callable[..., _T]) -> Callable[..., _T]:
+    def workflow(
+        self,
+        fn: Callable[..., _T] | None = None,
+        *,
+        name: str | None = None,
+        schedule: str | JobTier = JobTier.SPOT,
+        within: float | None = None,
+        runtime: str | JobRuntime = JobRuntime.RVISOR,
+        trigger: Cron | None = None,
+        serialize: str = "pickle",
+    ) -> Any:
+        """Register a named deployed `Workflow` on this `App` (defaults to `schedule='spot'`)."""
+
+        def decorator(func: Callable[..., _T]) -> WorkflowHandle:
+            handle = WorkflowHandle(
+                func,
+                name=name,
+                app=self,
+                schedule=schedule,
+                within=within,
+                runtime=runtime,
+                trigger=trigger,
+                serialize=serialize,
+            )
+            self._workflows[handle.name] = handle
+            return handle
+
+        if fn is not None:
+            return decorator(fn)
+        return decorator
+
+    def step(
+        self,
+        fn: Callable[..., _T] | None = None,
+        *,
+        name: str | None = None,
+        schedule: str | JobTier = JobTier.SPOT,
+        within: float | None = None,
+        runtime: str | JobRuntime = JobRuntime.RVISOR,
+        retry_policy: RetryPolicy | None = None,
+        serialize: str = "pickle",
+    ) -> Any:
+        """Register a durable `Step` scoped to this `App` (defaults to `schedule='spot'`)."""
+
+        def decorator(func: Callable[..., _T]) -> StepHandle:
+            handle = StepHandle(
+                func,
+                name=name,
+                app=self,
+                schedule=schedule,
+                within=within,
+                runtime=runtime,
+                retry_policy=retry_policy,
+                serialize=serialize,
+            )
+            self._steps[handle.name] = handle
+            return handle
+
+        if fn is not None:
+            return decorator(fn)
+        return decorator
+
+    def server(
+        self,
+        fn: Callable[..., _T] | None = None,
+        *,
+        port: int = 8080,
+        name: str | None = None,
+        balancing: str | BalancingPolicy = BalancingPolicy.LEAST_IN_FLIGHT,
+        hash_key_source: str | None = None,
+        load_factor_pct: int = 125,
+        exposure: str | ExposureMode = ExposureMode.SHARED_PROXY,
+        per_request_router: bool = True,
+        drain_timeout_ms: int = 30_000,
+        scale_from_zero: ScaleFromZeroConfig | None = None,
+        auth: str | AuthMode = AuthMode.PUBLIC,
+        min_replicas: int = 0,
+        max_replicas: int = 16,
+        target_in_flight: int = 32,
+        schedule: str | JobTier = JobTier.ON_DEMAND,
+        runtime: str | JobRuntime = JobRuntime.RVISOR,
+        image: Any = None,
+        cpu_millis: int = 1000,
+        memory_mib: int = 512,
+    ) -> Any:
+        """Thin SDK spelling for a deployed long-lived service replica pool (Issue #210 / #212)."""
+
+        def decorator(func: Callable[..., _T]) -> ServiceHandle:
+            handle = Server(
+                func,
+                port=port,
+                name=name,
+                app=self,
+                balancing=balancing,
+                hash_key_source=hash_key_source,
+                load_factor_pct=load_factor_pct,
+                exposure=exposure,
+                per_request_router=per_request_router,
+                drain_timeout_ms=drain_timeout_ms,
+                scale_from_zero=scale_from_zero,
+                auth=auth,
+                min_replicas=min_replicas,
+                max_replicas=max_replicas,
+                target_in_flight=target_in_flight,
+                schedule=schedule,
+                runtime=runtime,
+                image=image,
+                cpu_millis=cpu_millis,
+                memory_mib=memory_mib,
+            )
+            self._services[handle.spec.name] = handle
+            return handle
+
+        if fn is not None:
+            return decorator(fn)
+        return decorator
+
+    def __call__(self, fn: Callable[..., _T]) -> FunctionHandle:
         """Allow `@rvisor.App("name")` to be used directly as a function decorator."""
         return self.function(fn)
 
@@ -977,6 +1287,7 @@ class _RvisorNamespace:
     ExecResult = ExecResult
     Client = Client
     JobTier = JobTier
+    JobRuntime = JobRuntime
     PreemptionOutcome = PreemptionOutcome
     CreateMode = CreateMode
     SnapshotMode = SnapshotMode
@@ -1008,6 +1319,32 @@ class _RvisorNamespace:
     DeleteIngressRouteResponse = DeleteIngressRouteResponse
     IngressLookupResponse = IngressLookupResponse
     CustomDomainRecord = CustomDomainRecord
+
+    # Compute primitives (Issue #210 / #212)
+    Function = staticmethod(Function)
+    FunctionHandle = FunctionHandle
+    FunctionCall = FunctionCall
+    Workflow = staticmethod(Workflow)
+    WorkflowHandle = WorkflowHandle
+    WorkflowRun = WorkflowRun
+    WorkflowRunStatus = WorkflowRunStatus
+    Step = staticmethod(Step)
+    StepHandle = StepHandle
+    StepCall = StepCall
+    StepRecord = StepRecord
+    Cron = Cron
+    RetryPolicy = RetryPolicy
+    BalancingPolicy = BalancingPolicy
+    ExposureMode = ExposureMode
+    AuthMode = AuthMode
+    ScaleFromZeroConfig = ScaleFromZeroConfig
+    ServiceSpec = ServiceSpec
+    ServiceHandle = ServiceHandle
+    Server = staticmethod(Server)
+    ImageBuildStep = ImageBuildStep
+    ImageBuildRecipe = ImageBuildRecipe
+    validate_schedule = staticmethod(validate_schedule)
+    resolve_effective_tier = staticmethod(resolve_effective_tier)
 
     # Data primitives & client
     Ring = Ring

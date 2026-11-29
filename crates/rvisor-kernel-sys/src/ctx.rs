@@ -5,13 +5,18 @@
 //! the build-time generated `SYSCALL_TABLE_*` arrays store plain non-generic
 //! function pointers (`fn(&mut SyscallCtx<'_>, &SyscallArgs) -> SyscallOutcome`).
 
+use std::sync::Arc;
+
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{KernelSigAction, SigSet, SignalStack};
 use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
-use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
+use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Platform};
+use rvisor_kernel_fs::{EpollEvent, FdTable, Vfs};
 use rvisor_kernel_mm::{FaultError, FaultResolution, MmError, MmManager};
+use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
+use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
@@ -224,9 +229,23 @@ pub struct SyscallCtx<'a> {
     pub orig_arg0: u64,
     /// Set by `handle_rt_sigreturn` only when FP/SIMD state was actually restored into `TaskFpState`.
     pub fp_restored: bool,
+    /// Optional Virtual Filesystem (`rvisor-kernel-fs`) attached to this sandbox.
+    pub vfs: Option<&'a Vfs>,
+    /// Optional per-process file descriptor table (`rvisor-kernel-fs`).
+    pub fd_table: Option<&'a FdTable>,
+    /// Optional process filesystem context (`root`, `cwd`, `umask`).
+    pub fs_ctx: Option<Handle<FsContext>>,
+    /// Optional networking subsystem (`rvisor-kernel-net`) attached to this sandbox.
+    pub net: Option<&'a Arc<NetSubsystem>>,
 }
 
 impl SyscallCtx<'_> {
+    /// Target guest ISA (`ArchKind::Arm64` or `ArchKind::X86_64`).
+    #[inline]
+    pub fn arch(&self) -> ArchKind {
+        self.mm.arch()
+    }
+
     /// Copy bytes from guest virtual memory into `dst`, mapping `MmError` to [`Errno`].
     #[inline]
     pub fn copy_in(&self, guest_addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
@@ -316,5 +335,145 @@ impl SyscallCtx<'_> {
         buf[12..16].copy_from_slice(&0u32.to_le_bytes());
         buf[16..24].copy_from_slice(&ss.size.to_le_bytes());
         self.copy_out(guest_addr, &buf)
+    }
+
+    /// Read a little-endian `u32` from guest memory.
+    #[inline]
+    pub fn read_u32(&self, guest_addr: u64) -> Result<u32, Errno> {
+        let mut buf = [0u8; 4];
+        self.copy_in(guest_addr, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    /// Write a little-endian `u32` to guest memory.
+    #[inline]
+    pub fn write_u32(&self, guest_addr: u64, val: u32) -> Result<(), Errno> {
+        self.copy_out(guest_addr, &val.to_le_bytes())
+    }
+
+    /// Read a little-endian `i32` from guest memory.
+    #[inline]
+    pub fn read_i32(&self, guest_addr: u64) -> Result<i32, Errno> {
+        let mut buf = [0u8; 4];
+        self.copy_in(guest_addr, &mut buf)?;
+        Ok(i32::from_le_bytes(buf))
+    }
+
+    /// Write a little-endian `i32` to guest memory.
+    #[inline]
+    pub fn write_i32(&self, guest_addr: u64, val: i32) -> Result<(), Errno> {
+        self.copy_out(guest_addr, &val.to_le_bytes())
+    }
+
+    /// Read a NUL-terminated byte string of length at most `max_len` (excluding NUL)
+    /// from guest memory without reading past a mapped page boundary before NUL.
+    pub fn read_c_string(&self, guest_addr: u64, max_len: usize) -> Result<Vec<u8>, Errno> {
+        if guest_addr == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let page_size = self.mm.layout().page_size.max(1);
+        let max_scan = max_len.saturating_add(1);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+
+        while out.len() < max_scan {
+            let cur = guest_addr
+                .checked_add(out.len() as u64)
+                .ok_or(Errno::EFAULT)?;
+            let page_rem = (page_size - (cur % page_size)) as usize;
+            let n = (max_scan - out.len()).min(page_rem).min(buf.len());
+            self.copy_in(cur, &mut buf[..n])?;
+            if let Some(nul_pos) = buf[..n].iter().position(|&b| b == 0) {
+                out.extend_from_slice(&buf[..nul_pos]);
+                return Ok(out);
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+
+        Err(Errno::ENAMETOOLONG)
+    }
+
+    /// Read and decode a Linux `struct sockaddr_*` of `len` bytes from guest memory.
+    pub fn read_sockaddr(&self, guest_addr: u64, len: u32) -> Result<LinuxSockAddr, Errno> {
+        const MAX_SOCKADDR_LEN: usize = 128;
+        let len_usize = len as usize;
+        if len_usize > MAX_SOCKADDR_LEN {
+            return Err(Errno::EINVAL);
+        }
+        let mut buf = [0u8; MAX_SOCKADDR_LEN];
+        if len_usize > 0 {
+            self.copy_in(guest_addr, &mut buf[..len_usize])?;
+        }
+        decode_sockaddr(&buf[..len_usize])
+    }
+
+    /// Encode and write `addr` to guest `(addr_ptr, len_ptr)` honoring POSIX/Linux
+    /// truncation (copying at most `*len_ptr` bytes while writing full untruncated
+    /// `socklen_t` back to `len_ptr`).
+    pub fn write_sockaddr(
+        &self,
+        addr_ptr: u64,
+        len_ptr: u64,
+        addr: &LinuxSockAddr,
+    ) -> Result<(), Errno> {
+        let user_len = self.read_i32(len_ptr)?;
+        if user_len < 0 {
+            return Err(Errno::EINVAL);
+        }
+        let (encoded, full_len) = encode_sockaddr(addr, user_len as usize);
+        if !encoded.is_empty() {
+            self.copy_out(addr_ptr, &encoded)?;
+        }
+        self.write_u32(len_ptr, full_len)
+    }
+
+    /// Wire size in bytes of `struct epoll_event` for the active guest architecture
+    /// (16 bytes aligned on `arm64`, 12 bytes packed on `x86_64`).
+    #[inline]
+    pub fn epoll_event_size(&self) -> usize {
+        match self.arch() {
+            ArchKind::Arm64 => rvisor_kernel_abi::arm64::EpollEvent::SIZE,
+            ArchKind::X86_64 => rvisor_kernel_abi::x86_64::EpollEvent::SIZE,
+        }
+    }
+
+    /// Read an architecture-appropriate `struct epoll_event` from guest memory
+    /// (16-byte aligned on `arm64`, 12-byte packed on `x86_64`).
+    pub fn read_epoll_event(&self, guest_addr: u64) -> Result<EpollEvent, Errno> {
+        match self.arch() {
+            ArchKind::Arm64 => {
+                let mut buf = [0u8; rvisor_kernel_abi::arm64::EpollEvent::SIZE];
+                self.copy_in(guest_addr, &mut buf)?;
+                let raw = rvisor_kernel_abi::arm64::EpollEvent::from_le_bytes(buf);
+                Ok(EpollEvent {
+                    events: raw.events(),
+                    data: raw.data(),
+                })
+            }
+            ArchKind::X86_64 => {
+                let mut buf = [0u8; rvisor_kernel_abi::x86_64::EpollEvent::SIZE];
+                self.copy_in(guest_addr, &mut buf)?;
+                let raw = rvisor_kernel_abi::x86_64::EpollEvent::from_le_bytes(buf);
+                Ok(EpollEvent {
+                    events: raw.events(),
+                    data: raw.data(),
+                })
+            }
+        }
+    }
+
+    /// Write an architecture-appropriate `struct epoll_event` to guest memory
+    /// (16-byte aligned on `arm64`, 12-byte packed on `x86_64`).
+    pub fn write_epoll_event(&self, guest_addr: u64, ev: EpollEvent) -> Result<(), Errno> {
+        match self.arch() {
+            ArchKind::Arm64 => {
+                let raw = rvisor_kernel_abi::arm64::EpollEvent::new(ev.events, ev.data);
+                self.copy_out(guest_addr, &raw.to_le_bytes())
+            }
+            ArchKind::X86_64 => {
+                let raw = rvisor_kernel_abi::x86_64::EpollEvent::new(ev.events, ev.data);
+                self.copy_out(guest_addr, &raw.to_le_bytes())
+            }
+        }
     }
 }
