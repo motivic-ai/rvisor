@@ -13,7 +13,8 @@
 # TRACE_DIR, where the raw traces stay (default target/native_gpu_trace/<utc>);
 # NVIDIA_USERSPACE_ROOT, a directory of <version>/ trees unpacked from NVIDIA's .run
 # installer (--extract-only), used when the installed userspace does not match the
-# loaded module.
+# loaded module; TORCH_PYTHON, a python with a CUDA-enabled torch (a venv's bin/python),
+# to also record tools/native_gpu_probe/torch_work.py. Nothing is installed.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -50,6 +51,7 @@ run() {
     shown=${shown//"$BIN"/\$BIN}
     shown=${shown//"$ROOT"/.}
     [ -n "${NVIDIA_USERSPACE_ROOT:-}" ] && shown=${shown//"$NVIDIA_USERSPACE_ROOT"/\$NVIDIA_USERSPACE_ROOT}
+    [ -n "${TORCH_PYTHON:-}" ] && shown=${shown//"$TORCH_PYTHON"/\$TORCH_PYTHON}
     printf -- '--- %s\n$ %s\n' "$label" "$shown"
     t0=$(date +%s%N)
     timeout -k 10 "$secs" "$@" 2>&1
@@ -140,6 +142,19 @@ if [ "$HAVE_NV" = 1 ]; then
             echo "nvcc not found: $p not recorded"
         fi
     done
+    TORCH=0
+    if [ -z "${TORCH_PYTHON:-}" ]; then
+        echo "TORCH_PYTHON not set: torch_work not recorded"
+    elif env "${NVENV[@]}" timeout 120 "$TORCH_PYTHON" -c \
+        'import torch, sys; print("torch", torch.__version__, "cuda runtime", torch.version.cuda); sys.exit(not torch.cuda.is_available())'; then
+        TORCH=1
+        # The runsc sandbox cannot read the checkout or the venv in place: copy the
+        # program and bind-mount the venv root.
+        cp "$TOOLS/native_gpu_probe/torch_work.py" "$WORK/"
+        TORCH_VENV=$(cd "$(dirname "$TORCH_PYTHON")/.." && pwd)
+    else
+        echo "TORCH_PYTHON has no CUDA-enabled torch: torch_work not recorded"
+    fi
 fi
 
 LABELS=()
@@ -154,7 +169,7 @@ record() {
     rm -f "$trace"
     run "record $name" "$secs" sh -c 'out=$0; exec "$@" > "$out" 2>&1' "$TRACE_DIR/$name.out" "${cmd[@]}"
     echo "program output: $(wc -l < "$TRACE_DIR/$name.out") lines (kept in \$TRACE_DIR/$name.out)"
-    grep -m1 -E '^(cuda_[a-z]+|nv_trace_selftest): ' "$TRACE_DIR/$name.out"
+    grep -m1 -E '^(cuda_[a-z]+|torch_work|nv_trace_selftest): ' "$TRACE_DIR/$name.out"
     [ -s "$trace" ] || { echo "record $name: no trace written"; return 1; }
     n=$(grep -c '^I ' "$trace")
     if [ -f "$TRACE_DIR/$name.strace" ]; then
@@ -185,6 +200,7 @@ if [ "$HAVE_NV" = 1 ]; then
     for p in cuda_plain cuda_uvm; do
         [ -x "$WORK/$p" ] && record "$p" 120 "$WORK/$p"
     done
+    [ "${TORCH:-0}" = 1 ] && record torch_work 300 "$TORCH_PYTHON" "$WORK/torch_work.py"
 fi
 
 # record_runsc NAME TIMEOUT_S CMD...: CMD under the recorder inside runsc --nvproxy
@@ -199,6 +215,7 @@ record_runsc() {
         devs+="${devs:+,}{\"path\":\"$d\",\"type\":\"c\",\"major\":$((16#$(stat -c %t "$d"))),\"minor\":$((16#$(stat -c %T "$d"))),\"fileMode\":438,\"uid\":0,\"gid\":0}"
     done
     [ -n "$LIBDIR" ] && mounts=", {\"destination\": \"/nvu\", \"type\": \"bind\", \"source\": \"$TREE\", \"options\": [\"rbind\", \"ro\"]}"
+    [ "${TORCH:-0}" = 1 ] && mounts+=", {\"destination\": \"/torchenv\", \"type\": \"bind\", \"source\": \"$TORCH_VENV\", \"options\": [\"rbind\", \"ro\"]}"
     cat > "$rw/bundle/config.json" <<EOF
 {
   "ociVersion": "1.0.0",
@@ -231,7 +248,7 @@ EOF
     rc=$?
     $SUDO "$RUNSC" --root "$rw/root" delete -force "$id" >/dev/null 2>&1
     echo "program output: $(wc -l < "$TRACE_DIR/$name.out") lines (kept in \$TRACE_DIR/$name.out); exit=$rc"
-    grep -m1 -E '^cuda_[a-z]+: ' "$TRACE_DIR/$name.out"
+    grep -m1 -E '^(cuda_[a-z]+|torch_work): ' "$TRACE_DIR/$name.out"
     $SUDO cat "$rw/out/$name.trace" > "$TRACE_DIR/$name.trace" 2>/dev/null
     [ -s "$TRACE_DIR/$name.trace" ] || { echo "record $name: no trace written"; return 1; }
     echo "recorder ioctls: $(grep -c '^I ' "$TRACE_DIR/$name.trace")"
@@ -273,6 +290,7 @@ else
     for p in cuda_plain cuda_uvm; do
         [ -x "$WORK/$p" ] && record_runsc "$p" 120 "$WORK/$p"
     done
+    [ "${TORCH:-0}" = 1 ] && record_runsc torch_work 300 "/torchenv/bin/$(basename "$TORCH_PYTHON")" "$WORK/torch_work.py"
     $SUDO umount "$WORK/runsc/root/null-netns" 2>/dev/null
     $SUDO rm -rf "$WORK/runsc"
 fi
