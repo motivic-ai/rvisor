@@ -2,7 +2,7 @@
 
 This file is the consolidated benchmark index for all four `rvisor-kernel-net` packages. All measurements below were run 3 times back-to-back in optimized release/bench builds on `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` (`AMD Ryzen 9 9950X3D 16-Core Processor`, 16 cores / 32 threads, 78 GiB RAM, `rustc 1.100.0`). Every headline number links directly to its full provenance, methodology, and verbatim 3-run raw logs.
 
-> **End-to-end 3-crate M6 dataplane benchmarks** (`NetStack` <-> `SharedMemNicPort` (`rvisor-ring`) <-> `Switch` <-> `EdgeRouter`) live in [`crates/rvisor-worker-switch/BENCHMARKS.md`](../rvisor-worker-switch/BENCHMARKS.md) (`cargo bench -p rvisor-worker-switch --bench m6_e2e_bench`).
+> **End-to-end 3-crate M6 dataplane benchmarks** (`NetStack` <-> `SharedMemNicPort` (`rvisor-ring`) <-> `Switch` <-> `EdgeRouter`) live in [`crates/rvisor-infra-edge/BENCHMARKS.md`](../rvisor-infra-edge/BENCHMARKS.md#wave-3b-full-3-crate-m6-end-to-end-dataplane-netstack---sharedmemnicport---switch---edgerouter) (`cargo bench -p rvisor-infra-edge --bench m6_e2e_bench`).
 
 ## Executive Index
 

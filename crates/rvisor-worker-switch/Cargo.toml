@@ -11,18 +11,9 @@ readme.workspace = true
 rvisor-protocol = { workspace = true }
 rvisor-ring = { workspace = true }
 
-[dev-dependencies]
-ring = { workspace = true }
-rvisor-infra-edge = { workspace = true }
-rvisor-kernel-net = { workspace = true }
-
 [lints]
 workspace = true
 
 [[bench]]
 name = "nic_ring_bench"
-harness = false
-
-[[bench]]
-name = "m6_e2e_bench"
 harness = false

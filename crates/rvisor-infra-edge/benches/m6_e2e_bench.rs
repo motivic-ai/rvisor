@@ -5,7 +5,7 @@
 //!
 //! Run in release mode:
 //! ```sh
-//! cargo bench -p rvisor-worker-switch --bench m6_e2e_bench
+//! cargo bench -p rvisor-infra-edge --bench m6_e2e_bench
 //! ```
 
 use std::collections::{HashSet, VecDeque};
