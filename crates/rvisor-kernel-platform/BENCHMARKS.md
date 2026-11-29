@@ -2642,7 +2642,7 @@ Full record (command, machine, raw output) in `crates/rvisor-bench/BENCHMARKS.md
 4. **The fast path is still about 0.3 µs pinned, not the prototype's tens of ns.** Each syscall moves the full register block (four cache lines) plus the state line between cores, both ways, and runs the warden's `run` bookkeeping. Not profiled on this host.
 5. **Unpatchable sites may pay a little for hit counting** (rvisor `mov %rsi,%rax; syscall` row: 1,797 ns off, 1,926 ns on; the ranges overlap). Each `SIGSYS` exit takes the space's usertrap mutex and a hash lookup, even after a site is marked unpatchable. Not settled; a per-thread cache of unpatchable sites would remove it if a quieter run confirms the gap.
 
-# Device-descriptor mappings: `MapSource::Device` on the x86-64 `PtracePlatform` (`device_map`)
+# Device-descriptor mappings: `MapSource::Device` on the x86-64 `PtracePlatform` and `SeccompTrapPlatform` (`device_map`)
 
 Recorded for the gpu swath's device-mmap piece. It answers two questions for a guest `mmap` of a GPU device file: what a device mapping costs next to an extent mapping of the same size, and whether the device descriptor should be passed to the stub with every map request or installed in the stub once. This replaces the record made at `67a4ebe`: the bench changed after review (the two alternatives now swap order every iteration, and `register_device` is measured on `/dev/zero` because it now refuses anything that is not a character device), so every number below is from new runs.
 
@@ -2801,8 +2801,78 @@ These numbers are the `PtracePlatform` half of the open decision "how a host dev
 4. **Not decided here:**
    - **Absolute cost.** The host is a Hyper-V guest (WSL2) under load, and the cost of one stub round trip moves by a factor of five between two regimes on it. Neither regime is a bare-metal number, and what share of a map the gap is on bare metal is not known.
    - **A real driver.** A `memfd` stands in for the device, so the cost of the NVIDIA driver's own `mmap` handler is not in any row. That a real descriptor can be mapped from a second process at all is answered elsewhere, on a KVM virtual machine with driver 580.95.05 (`crates/rvisor-warden-gpu/BENCHMARKS.md`, "Native NVIDIA confirmation probe: first run").
-   - **The stub itself and the `systrap` backends.** The hand-off comparison is a model process. `SeccompTrapPlatform` was not measured; on x86-64 it already keeps extent descriptors in the stub (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`), so the same question there is whether a device descriptor joins that cache, and it is the platform leads' to settle.
+   - **The stub itself and the `systrap` backends.** The hand-off comparison is a model process. `SeccompTrapPlatform` was not measured here; on x86-64 it already keeps extent descriptors in the stub (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`), so the same question there is whether a device descriptor joins that cache. Measured and settled for now in the next section.
 5. **Reopen if** a real CUDA workload shows device `mmap` calls frequent enough for one or two microseconds each to matter, or if the platform leads prefer the held descriptor for `systrap`.
+
+## x86-64 `SeccompTrapPlatform` rows (`e1b24359`, branch `platform-x86-device`)
+
+Added when x86-64 systrap gained `MapSource::Device`. The same bench, which now runs the platform table for `SeccompTrapPlatform` too, right after the `PtracePlatform` one, in the same invocation. On systrap an extent's descriptor is installed in the stub's descriptor cache by its first map and every later map of it sends no descriptor (`CMD_MMAP_FD`); a device descriptor is sent with every map (`CMD_MMAP`: `sendmsg`, the stub's `recvmsg`, `mmap`, `close`). So the systrap device-against-extents gap is the measured cost of passing the descriptor on the real stub, which the hand-off model above only modelled.
+
+- **Machine:** as above (AMD Ryzen 9 9950X3D, 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18, 4 KiB pages), shared with other agents' builds and tests. 1-minute load average 52.7 to 57.9 at the start and end of each run (`uptime`); earlier the same day it was above 100.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile, default `SeccompTrapConfig` (50 µs spin, patching on; nothing here executes guest code).
+- **Command:** `cargo bench -p rvisor-kernel-platform --bench device_map`, five back-to-back unpinned invocations, all exit 0. Runs 2 to 5 were each preceded by one more invocation of the bench binary whose output was not kept. Not pinned.
+
+`map` p50 µs, every run (run 3 was in the slow regime for systrap and not for `ptrace`):
+
+| Backend | Size | Source | run 1 | 2 | 3 | 4 | 5 | median |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| systrap | 4 KiB | extents | 2.83 | 3.53 | 116.49 | 3.72 | 3.39 | 3.53 |
+| systrap | 4 KiB | device | 7.05 | 10.56 | 126.33 | 10.95 | 9.23 | 10.56 |
+| systrap | 2 MiB | extents | 2.87 | 3.27 | 114.86 | 3.40 | 3.48 | 3.40 |
+| systrap | 2 MiB | device | 6.91 | 9.43 | 123.11 | 9.88 | 9.66 | 9.66 |
+| systrap | 256 MiB | extents | 2.81 | 3.54 | 113.26 | 3.40 | 3.39 | 3.40 |
+| systrap | 256 MiB | device | 7.01 | 10.22 | 119.04 | 9.94 | 9.48 | 9.94 |
+| ptrace | 4 KiB | extents | 95.82 | 73.25 | 14.85 | 15.77 | 14.94 | 15.77 |
+| ptrace | 4 KiB | device | 96.16 | 73.69 | 14.84 | 15.75 | 15.12 | 15.75 |
+
+Same-run `map` p50 difference, device minus extents, at 4 KiB / 2 MiB / 256 MiB:
+
+- **systrap:** 4.22 / 4.04 / 4.20, 7.03 / 6.16 / 6.68, 9.84 / 8.25 / 5.78 (slow regime), 7.23 / 6.48 / 6.54, 5.84 / 6.18 / 6.09 µs. Device slower in all 15 pairs, by 4.0 to 9.8 µs.
+- **ptrace:** 0.34 / −0.04 / 0.33, 0.44 / 0.50 / −0.11, −0.01 / 0.09 / 0.15, −0.02 / −0.06 / 0.11, 0.18 / −0.04 / −0.03 µs: no gap, as recorded above.
+
+systrap `unmap` p50 (both sources take the same `CMD_MUNMAP`): medians 7.20 / 7.32 (4 KiB extents / device), 6.36 / 6.49 (2 MiB), 7.03 / 7.15 (256 MiB) µs; the same-run difference is −1.13 to +0.22 µs (negative only in the slow-regime run 3).
+
+Raw output, run 4 of 5 (cargo warnings removed):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      15.77 |      67.47 |        17.47 |        73.95
+4 KiB    | device                         |      15.75 |      73.17 |        17.44 |        70.86
+2 MiB    | extents                        |      15.50 |      51.77 |        17.45 |        51.32
+2 MiB    | device                         |      15.44 |      51.91 |        17.44 |        54.89
+256 MiB  | extents                        |      15.33 |      83.88 |        16.99 |        72.76
+256 MiB  | device                         |      15.44 |      71.26 |        17.03 |        66.09
+
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       3.72 |     148.74 |         7.36 |       174.61
+4 KiB    | device                         |      10.95 |     190.19 |         7.49 |       152.00
+2 MiB    | extents                        |       3.40 |     132.34 |         7.36 |       138.12
+2 MiB    | device                         |       9.88 |     156.63 |         7.45 |       137.04
+256 MiB  | extents                        |       3.40 |      18.60 |         7.43 |        35.59
+256 MiB  | device                         |       9.94 |      40.20 |         7.59 |        33.07
+
+=== BackingRegistry device registration (n=10240) ===
+register_device: 581.4 ns/op | unregister_device (closes the descriptor): 229.7 ns/op
+
+=== Descriptor hand-off model: one seqpacket round trip to a helper process (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | passed with each map           |      15.52 |      51.11 |        19.66 |        62.35
+4 KiB    | held by the mapping process    |      13.90 |      40.80 |        19.72 |        52.42
+2 MiB    | passed with each map           |      50.37 |     136.20 |        65.23 |       141.88
+2 MiB    | held by the mapping process    |      63.68 |     147.48 |        70.14 |       153.43
+256 MiB  | passed with each map           |      18.06 |     143.59 |        22.90 |       141.49
+256 MiB  | held by the mapping process    |      15.64 |     144.94 |        22.73 |       148.96
+install one held descriptor in one process (replacing the last): p50 14.41 us | p99 129.83 us
+```
+
+Decisions:
+
+1. **Measured: on systrap, passing the device descriptor with each map costs 4 to 10 µs more than a map whose descriptor is cached in the stub,** roughly three times a 3.4 to 3.7 µs cached map (fast-regime medians). The sign never changes across 15 pairs; the size of the gap moves with load more than with mapping size.
+2. **Chosen, as an interim choice: a device descriptor stays out of the systrap stub's descriptor cache and goes with each map.** The cache's entries are closed only at the next eviction or after an `unmap`, so a cached device descriptor would stay open in the stub after the warden closed its own and the driver's `release` would wait for it; keeping it out also means no `device_id` can alias a `RegionId` in the cache. It rests, as decision 3 above does, on device mappings being made at GPU-context or unified-memory-range setup, not per fault; that is asserted, not measured.
+3. **Not decided here:** a real driver's `mmap` handler (none on this host); bare-metal numbers; pinned runs.
+4. **Reopen if** a real CUDA workload makes device `map` calls often enough for 4 to 10 µs each to show.
 
 ---
 
