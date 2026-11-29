@@ -759,7 +759,7 @@ impl<P: Platform> MmManager<P> {
             // Acquire AddressSpaceActive exclusive before releasing AddressSpaceMapping.
             let Some(mut active_w) = self.active_lock.write(&self.as_table, as_handle) else {
                 drop(map_w);
-                self.release_pending_rmap_unpins(&pending_unpins);
+                self.release_pending_rmap_unpins(thread, &pending_unpins);
                 return Err(MmError::InvalidAddressSpace);
             };
             drop(map_w);
@@ -788,7 +788,7 @@ impl<P: Platform> MmManager<P> {
 
         // Release temporary rmap unpins with ZERO locks held AFTER Platform::unmap completes,
         // before detaching the slot, freeing the AddressSpace row, and releasing extents.
-        self.release_pending_rmap_unpins(&pending_unpins);
+        self.release_pending_rmap_unpins(thread, &pending_unpins);
 
         // Detach slot and free AddressSpace row, destroy platform space, then release extents with zero locks held.
         self.remove_slot(as_handle);
@@ -981,14 +981,14 @@ impl<P: Platform> MmManager<P> {
         // Acquire AddressSpaceActive exclusive before dropping AddressSpaceMapping.
         let Some(active_w) = self.active_lock.write(&self.as_table, as_handle) else {
             drop(map_w);
-            self.release_pending_rmap_unpins(&pending_unpins);
+            self.release_pending_rmap_unpins(thread, &pending_unpins);
             return Err(MmError::InvalidAddressSpace);
         };
         drop(map_w);
 
         let unmap_res =
             self.unmap_active_range_locked(active_w, &slot, new_mapped_end, old_mapped_end);
-        self.release_pending_rmap_unpins(&pending_unpins);
+        self.release_pending_rmap_unpins(thread, &pending_unpins);
         let released_slices = unmap_res?;
         self.release_slices(released_slices);
         Ok(new_brk)
@@ -1008,54 +1008,7 @@ impl<P: Platform> MmManager<P> {
         prot: Prot,
         flags: u32,
     ) -> Result<u64, MmError> {
-        self.mmap_anonymous_kind(
-            thread,
-            as_handle,
-            addr,
-            len,
-            prot,
-            flags,
-            MappingKind::Anonymous,
-        )
-    }
-
-    /// Anonymous `MAP_PRIVATE` mapping recorded as [`MappingKind::FileSnapshot`]; the caller
-    /// fills it with the file bytes.
-    pub fn mmap_file_snapshot_abi(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        addr: u64,
-        len: u64,
-        prot_bits: u32,
-        flags: u32,
-    ) -> Result<u64, MmError> {
-        let prot = prot_from_abi(prot_bits)?;
-        if flags & MAP_SHARED != 0 {
-            return Err(MmError::InvalidArgument);
-        }
-        self.mmap_anonymous_kind(
-            thread,
-            as_handle,
-            addr,
-            len,
-            prot,
-            flags | MAP_PRIVATE | MAP_ANONYMOUS,
-            MappingKind::FileSnapshot,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn mmap_anonymous_kind(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        addr: u64,
-        len: u64,
-        prot: Prot,
-        flags: u32,
-        kind: MappingKind,
-    ) -> Result<u64, MmError> {
+        let kind = MappingKind::Anonymous;
         let aligned_len = validate_and_align_len(&self.layout, len)?;
 
         // Validate sharing mode: exactly one of MAP_PRIVATE or MAP_SHARED.
@@ -1132,6 +1085,7 @@ impl<P: Platform> MmManager<P> {
             {
                 if had_overlap {
                     self.finish_fixed_unmap_on_error(
+                        thread,
                         as_handle,
                         &slot,
                         map_w,
@@ -1148,12 +1102,12 @@ impl<P: Platform> MmManager<P> {
             if had_overlap {
                 let Some(active_w) = self.active_lock.write(&self.as_table, as_handle) else {
                     drop(map_w);
-                    self.release_pending_rmap_unpins(&pending_unpins);
+                    self.release_pending_rmap_unpins(thread, &pending_unpins);
                     return Err(MmError::InvalidAddressSpace);
                 };
                 drop(map_w);
                 let unmap_res = self.unmap_active_range_locked(active_w, &slot, start, end);
-                self.release_pending_rmap_unpins(&pending_unpins);
+                self.release_pending_rmap_unpins(thread, &pending_unpins);
                 let released = unmap_res?;
                 self.release_slices(released);
             }
@@ -1260,13 +1214,13 @@ impl<P: Platform> MmManager<P> {
         // Acquire AddressSpaceActive exclusive, then drop AddressSpaceMapping BEFORE Platform::unmap.
         let Some(active_w) = self.active_lock.write(&self.as_table, as_handle) else {
             drop(map_w);
-            self.release_pending_rmap_unpins(&pending_unpins);
+            self.release_pending_rmap_unpins(thread, &pending_unpins);
             return Err(MmError::InvalidAddressSpace);
         };
         drop(map_w);
 
         let unmap_res = self.unmap_active_range_locked(active_w, &slot, start, end);
-        self.release_pending_rmap_unpins(&pending_unpins);
+        self.release_pending_rmap_unpins(thread, &pending_unpins);
         let released = unmap_res?;
         self.release_slices(released);
         Ok(())
@@ -1384,7 +1338,7 @@ impl<P: Platform> MmManager<P> {
     /// Linux `madvise(2)` over `[addr, align_up(addr + len))`. Every op returns `NotMapped`
     /// (`ENOMEM`) if the range has a hole, after doing its work on the mapped parts.
     /// `DontNeed` drops pages that refault correctly (anonymous, brk, `FileContent`) and
-    /// leaves ELF, private-extent and snapshot pages alone. `Free` is anonymous-only.
+    /// leaves ELF and private-extent pages alone. `Free` is anonymous-only.
     pub fn madvise(
         &self,
         _thread: &RegisteredThread,
@@ -3463,8 +3417,10 @@ impl<P: Platform> MmManager<P> {
 
     /// Complete active-state & platform teardown for a `MAP_FIXED` range whose VMAs were
     /// already removed/trimmed by `unmap_vmas_locked` before a subsequent step failed.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_fixed_unmap_on_error(
         &self,
+        thread: &RegisteredThread,
         as_handle: Handle<AddressSpace>,
         slot: &SpaceSlot,
         mut map_w: RowWriteGuard<'_, AddressSpace>,
@@ -3481,7 +3437,7 @@ impl<P: Platform> MmManager<P> {
         {
             self.release_slices(released);
         }
-        self.release_pending_rmap_unpins(&pending_unpins);
+        self.release_pending_rmap_unpins(thread, &pending_unpins);
     }
 
     /// Unlink and free a single `Mapping` row from `Table<Mapping>` and `VmaIndex`

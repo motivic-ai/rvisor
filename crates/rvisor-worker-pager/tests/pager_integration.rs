@@ -20,7 +20,8 @@ use rvisor_ring::{MemfdRegion, RingPair};
 use rvisor_worker_pager::{
     ExternalRangeStoreFetcher, PagerBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError,
     PrefetchRange, SandboxRegistration, VerifyMode, VolumeRelayBackend, WorkingSetList,
-    WorkingSetRecorder, apply_working_set_prefetch, default_pager_ring_config, run_pager_main,
+    WorkingSetRecorder, apply_working_set_prefetch, default_pager_ring_config, file_charge,
+    run_pager_main,
 };
 
 // ---------------------------------------------------------------------------
@@ -468,6 +469,7 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
     let make_cfg = |boot_id: &str| {
         let mut cfg = PagerConfig::new(&cache_dir);
         cfg.max_cache_bytes = max_budget;
+        cfg.max_job_bytes = Some(8 << 20);
         cfg.fetch_unit_bytes = 256 * 1024;
         cfg.boot_id_override = Some(boot_id.to_owned());
         cfg
@@ -656,7 +658,9 @@ fn held_blobs_may_exceed_budget_until_their_descriptors_close() {
         .map(|i| seed_blob_with_sidecar(store.as_ref(), &deterministic_bytes(512 * 1024, 0xC0 + i)))
         .collect();
     let budget = 512 * 1024;
-    let daemon = PagerDaemon::new(budget_cfg(&tmp.path().join("cache"), budget), store).unwrap();
+    let mut cfg = budget_cfg(&tmp.path().join("cache"), budget);
+    cfg.max_job_bytes = Some(8 << 20);
+    let daemon = PagerDaemon::new(cfg, store).unwrap();
     let cache = daemon.cache();
     let job = JobId::new(5, 1);
 
@@ -704,7 +708,11 @@ fn eviction_and_recovery_keep_a_blob_whose_file_cannot_be_probed() {
     let blob = seed_blob_with_sidecar(store.as_ref(), &deterministic_bytes(512 * 1024, 0xD1));
     let job = JobId::new(5, 2);
 
-    let daemon = PagerDaemon::new(budget_cfg(&cache_dir, 256 * 1024), Arc::clone(&store)).unwrap();
+    let daemon = PagerDaemon::new(
+        quota_cfg(&cache_dir, 256 * 1024, 8 << 20),
+        Arc::clone(&store),
+    )
+    .unwrap();
     let cache = daemon.cache();
     drop(cache.resolve(job, blob, 0, 512 * 1024).unwrap());
     // A self-referential symlink makes open fail with ELOOP: not NotFound, so it proves nothing.
@@ -735,6 +743,242 @@ fn second_pager_on_one_cache_dir_is_refused() {
     assert!(matches!(second, Err(PagerError::InvalidConfig(_))));
     drop(first);
     PagerDaemon::new(budget_cfg(&cache_dir, 1 << 20), store).unwrap();
+}
+
+const HALF_MIB: u64 = 512 * 1024;
+
+/// What one cache file of a `len`-byte blob costs a job under `budget_cfg`'s 256 KiB units.
+fn cost(len: u64) -> u64 {
+    file_charge(len, 256 * 1024)
+}
+
+fn quota_cfg(cache_dir: &Path, max_cache_bytes: u64, max_job_bytes: u64) -> PagerConfig {
+    let mut cfg = budget_cfg(cache_dir, max_cache_bytes);
+    cfg.max_job_bytes = Some(max_job_bytes);
+    cfg
+}
+
+fn half_mib_blobs(store: &dyn PagerBlobStore, count: u8, seed: u8) -> Vec<BlobId> {
+    (0..count)
+        .map(|i| seed_blob_with_sidecar(store, &deterministic_bytes(HALF_MIB as usize, seed + i)))
+        .collect()
+}
+
+#[test]
+fn a_job_keeping_every_descriptor_cannot_pass_its_bound() {
+    let tmp = TempDir::new("job-bound");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let blobs = half_mib_blobs(store.as_ref(), 8, 0x10);
+    let (budget, bound) = (HALF_MIB, 2 * cost(HALF_MIB));
+    let daemon =
+        PagerDaemon::new(quota_cfg(&tmp.path().join("cache"), budget, bound), store).unwrap();
+    let cache = daemon.cache();
+    let job = JobId::new(6, 1);
+
+    let mut held = Vec::new();
+    for b in &blobs {
+        if let Ok(resolved) = cache.resolve(job, *b, 0, HALF_MIB) {
+            held.push(resolved.file);
+        }
+        cache.unpin_blob(job, *b);
+    }
+    let s = cache.stats();
+    assert!(
+        s.accounted_bytes <= budget + bound,
+        "one job holds the cache at {} bytes, past budget {budget} + bound {bound}",
+        s.accounted_bytes
+    );
+    assert_eq!(held.len(), 2);
+    assert_eq!(s.quota_denials, 6);
+    assert_eq!(cache.job_charged_bytes(job), bound);
+    assert!(matches!(
+        cache.resolve(job, blobs[2], 0, HALF_MIB),
+        Err(PagerError::QuotaExceeded(_))
+    ));
+
+    // What it already holds keeps working, and closing it buys nothing back: the pager cannot
+    // tell a closed descriptor from one whose lock was dropped.
+    assert!(cache.resolve(job, blobs[0], 0, 4096).is_ok());
+    cache.unpin_blob(job, blobs[0]);
+    drop(held);
+    cache.evict_to_budget();
+    assert!(cache.resolve(job, blobs[2], 0, HALF_MIB).is_err());
+    assert_eq!(cache.job_charged_bytes(job), bound);
+}
+
+#[test]
+fn a_job_at_its_bound_leaves_other_jobs_alone() {
+    let tmp = TempDir::new("job-bound-others");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let blobs = half_mib_blobs(store.as_ref(), 3, 0x20);
+    let bound = 2 * cost(HALF_MIB);
+    let daemon =
+        PagerDaemon::new(quota_cfg(&tmp.path().join("cache"), 8 << 20, bound), store).unwrap();
+    let cache = daemon.cache();
+    let (greedy, other) = (JobId::new(6, 2), JobId::new(6, 3));
+
+    let _held: Vec<File> = blobs[..2]
+        .iter()
+        .map(|b| cache.resolve(greedy, *b, 0, HALF_MIB).unwrap().file)
+        .collect();
+    assert!(cache.resolve(greedy, blobs[2], 0, HALF_MIB).is_err());
+
+    // A blob shared with the job at its bound, then the one that job was refused.
+    for b in [blobs[0], blobs[2]] {
+        let resolved = cache.resolve(other, b, 0, HALF_MIB).unwrap();
+        let (id, _) = LeafManifest::compute(
+            BlobClass::Data,
+            &read_at_exact(&resolved.file, 0, HALF_MIB as usize),
+            DEFAULT_LEAF_SIZE,
+        )
+        .unwrap();
+        assert_eq!(id, b);
+    }
+    assert_eq!(cache.job_charged_bytes(other), bound);
+    assert_eq!(cache.job_charged_bytes(greedy), bound);
+
+    // Sharing is not free: the refused blob stays refused once another job has cached it.
+    assert!(matches!(
+        cache.resolve(greedy, blobs[2], 0, 4096),
+        Err(PagerError::QuotaExceeded(_))
+    ));
+    assert!(cache.resolve(greedy, blobs[1], 0, 4096).is_ok());
+    assert_eq!(cache.stats().quota_denials, 2);
+}
+
+#[test]
+fn a_job_charge_outlives_its_session_and_ends_with_its_registration() {
+    let tmp = TempDir::new("job-bound-release");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let blobs = half_mib_blobs(store.as_ref(), 4, 0x30);
+    let bound = 2 * cost(HALF_MIB);
+    let daemon =
+        PagerDaemon::new(quota_cfg(&tmp.path().join("cache"), 8 << 20, bound), store).unwrap();
+    let job = JobId::new(6, 4);
+    let connect = || {
+        daemon
+            .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+            .unwrap();
+        let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+        daemon.attach_session(job, s_ep).unwrap();
+        PagerClient::connect_endpoint(job, c_ep).unwrap()
+    };
+
+    let mut client = connect();
+    let _held: Vec<File> = blobs[..2]
+        .iter()
+        .map(|b| client.resolve_blob(*b, 0, HALF_MIB).unwrap().file)
+        .collect();
+    assert!(matches!(
+        client.resolve_blob(blobs[2], 0, HALF_MIB),
+        Err(PagerError::QuotaExceeded(_))
+    ));
+
+    // A session that ends gives up its pins, not its charge: the descriptors may still be open.
+    drop(client);
+    for _ in 0..400 {
+        if !daemon.cache().is_pinned(&blobs[0]) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!daemon.cache().is_pinned(&blobs[0]));
+    assert_eq!(daemon.cache().job_charged_bytes(job), bound);
+    let mut client = connect();
+    assert!(matches!(
+        client.resolve_blob(blobs[2], 0, HALF_MIB),
+        Err(PagerError::QuotaExceeded(_))
+    ));
+
+    daemon.unregister_sandbox(job);
+    assert_eq!(daemon.cache().job_charged_bytes(job), 0);
+    let mut client = connect();
+    for b in &blobs[2..] {
+        client.resolve_blob(*b, 0, HALF_MIB).unwrap();
+    }
+    assert_eq!(daemon.cache().job_charged_bytes(job), bound);
+}
+
+#[test]
+fn a_cache_file_is_charged_once_and_its_successor_again() {
+    let tmp = TempDir::new("job-bound-refetch");
+    let cache_dir = tmp.path().join("cache");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let blobs = half_mib_blobs(store.as_ref(), 2, 0x40);
+    let daemon = PagerDaemon::new(
+        quota_cfg(&cache_dir, HALF_MIB, 8 * cost(HALF_MIB)),
+        Arc::clone(&store),
+    )
+    .unwrap();
+    let cache = daemon.cache();
+    let job = JobId::new(6, 5);
+
+    let first = cache.resolve(job, blobs[0], 0, HALF_MIB).unwrap().file;
+    cache.unpin_blob(job, blobs[0]);
+    drop(cache.resolve(job, blobs[0], 0, 4096).unwrap());
+    assert_eq!(cache.job_charged_bytes(job), cost(HALF_MIB));
+
+    // Evicted and fetched again, it is a second file: the job may hold both.
+    cache.unpin_blob(job, blobs[0]);
+    drop(first);
+    drop(cache.resolve(job, blobs[1], 0, HALF_MIB).unwrap());
+    assert!(!cache.contains_blob(&blobs[0]));
+    drop(cache.resolve(job, blobs[0], 0, HALF_MIB).unwrap());
+    assert_eq!(cache.job_charged_bytes(job), 3 * cost(HALF_MIB));
+
+    // A restarted pager knows no charges until the job re-declares what it holds. A re-declared
+    // pin is charged like a resolve: past the bound it is refused, and so is a blob not cached.
+    drop(daemon);
+    let absent = half_mib_blobs(store.as_ref(), 1, 0x48)[0];
+    let daemon = PagerDaemon::new(quota_cfg(&cache_dir, 8 << 20, cost(HALF_MIB)), store).unwrap();
+    let cache = daemon.cache();
+    cache.redeclare_pins(job, &[absent, blobs[0], blobs[1]]);
+    assert_eq!(cache.job_charged_bytes(job), cost(HALF_MIB));
+    assert!(cache.is_pinned(&blobs[0]));
+    assert!(!cache.is_pinned(&blobs[1]) && !cache.is_pinned(&absent));
+    assert!(cache.resolve(job, blobs[0], 0, 4096).is_ok());
+}
+
+#[test]
+fn tiny_blobs_cost_a_fetch_unit_each() {
+    let tmp = TempDir::new("job-bound-tiny");
+    let cache_dir = tmp.path().join("cache");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let tiny: Vec<BlobId> = (0..64u64)
+        .map(|i| seed_blob_with_sidecar(store.as_ref(), &i.to_le_bytes()))
+        .collect();
+    let big = half_mib_blobs(store.as_ref(), 1, 0x50)[0];
+    let bound = 5 * cost(8);
+    let daemon = PagerDaemon::new(quota_cfg(&cache_dir, 8 << 20, bound), store).unwrap();
+    let cache = daemon.cache();
+    let job = JobId::new(6, 6);
+
+    let mut held: Vec<File> = tiny[..4]
+        .iter()
+        .map(|b| cache.resolve(job, *b, 0, 8).unwrap().file)
+        .collect();
+    // Room for one more small file, not for this one: refused, and its manifest goes with it.
+    assert!(matches!(
+        cache.resolve(job, big, 0, 4096),
+        Err(PagerError::QuotaExceeded(_))
+    ));
+    assert!(!cache.contains_blob(&big));
+    held.extend(
+        tiny[4..]
+            .iter()
+            .filter_map(|b| cache.resolve(job, *b, 0, 8).ok())
+            .map(|r| r.file),
+    );
+
+    let s = cache.stats();
+    assert_eq!(held.len(), 5);
+    assert_eq!(s.pinned_blobs, 5);
+    assert_eq!(s.quota_denials, 60);
+    assert_eq!(cache.job_charged_bytes(job), bound);
+    assert_eq!(
+        fs::read_dir(cache_dir.join("manifests")).unwrap().count(),
+        5
+    );
 }
 
 // ---------------------------------------------------------------------------

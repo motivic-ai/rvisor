@@ -35,6 +35,9 @@ const BLOB_LEN: usize = 512 * 1024;
 const BLOBS: usize = 24;
 const UNIT: usize = 64 * 1024;
 const BUDGET: u64 = 3 * 1024 * 1024;
+// Clients cycle through every blob, unpinning and closing as they go: far more distinct files
+// over a life than the default lifetime bound (the budget) allows, and not what this demo tests.
+const JOB_BOUND: u64 = u64::MAX;
 const CLIENTS: usize = 4;
 const DEFAULT_KILLS: usize = 30;
 const LATENCY: Duration = Duration::from_millis(10);
@@ -190,6 +193,8 @@ fn spawn_pager(env: &Env) -> (ChildGuard, BufReader<std::process::ChildStdout>) 
             "sk",
             "--max-cache-bytes",
             &BUDGET.to_string(),
+            "--max-job-bytes",
+            &JOB_BOUND.to_string(),
             "--fetch-unit-bytes",
             &UNIT.to_string(),
         ])

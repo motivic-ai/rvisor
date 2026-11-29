@@ -47,3 +47,7 @@ harness = false
 [[bench]]
 name = "systrap_mt"
 harness = false
+
+[[bench]]
+name = "cpu_features"
+harness = false
