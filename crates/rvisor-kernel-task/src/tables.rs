@@ -2545,8 +2545,12 @@ impl TaskTables {
             let mut pending = state.pending;
             for &s in cancels {
                 if pending.pending_std & SigSet::of(s).0 != 0 {
-                    let (_, item) =
-                        self.dequeue_signo_from_queue_locked(&mut tg_guard, &mut pending, s, thread);
+                    let (_, item) = self.dequeue_signo_from_queue_locked(
+                        &mut tg_guard,
+                        &mut pending,
+                        s,
+                        thread,
+                    );
                     freed.extend(item);
                 }
             }

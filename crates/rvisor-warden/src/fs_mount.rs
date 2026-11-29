@@ -964,3 +964,18 @@ impl StdinPump {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_snapshot_of_a_sandbox_with_a_terminal_is_refused() {
+        let guard = FsSnapshotGuard {
+            tty: true,
+            ..FsSnapshotGuard::detached()
+        };
+        let err = guard.check().unwrap_err().to_string();
+        assert!(err.contains("the sandbox has a terminal"), "{err}");
+    }
+}

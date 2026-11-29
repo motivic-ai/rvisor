@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-use rustix::termios::{Winsize, tcsetwinsize};
+use rustix::termios::{LocalModes, Winsize, tcgetattr, tcsetwinsize};
 
 const WAIT: Duration = Duration::from_secs(30);
 const O_NOCTTY: i32 = 0o400;
@@ -359,6 +359,56 @@ fn tty_busybox_shell_through_a_host_pty() {
         "stderr: {}",
         warden.stderr_text()
     );
+}
+
+/// The host terminal is raw while the sandbox runs and is put back however the
+/// warden ends: guest killed, warden error, `SIGTERM` to the warden.
+#[test]
+fn tty_host_terminal_is_raw_while_running_and_restored_on_exit() {
+    let Some(elf) = busybox() else { return };
+    let dir = TempDir::with_busybox(&elf);
+    let cases: [(&[&str], Option<i32>); 3] = [
+        (&["--tty", "--run", "/bin/sh"], Some(128 + 9)),
+        (&["--tty", "--run", "/bin/missing"], Some(1)),
+        (&["--tty", "--run", "/bin/sh"], None),
+    ];
+    for (args, code) in cases {
+        let (master, slave) = host_pty(24, 80);
+        let before = tcgetattr(&slave).unwrap();
+        assert!(before.local_modes.contains(LocalModes::ICANON));
+        let mut warden = Warden::spawn(
+            &dir,
+            args,
+            Stdio::from(slave.try_clone().unwrap()),
+            Stdio::from(slave.try_clone().unwrap()),
+        );
+        let mut sh = Screen::new(
+            master.try_clone().unwrap(),
+            Box::new(master.try_clone().unwrap()),
+        );
+        if args[2] == "/bin/sh" {
+            sh.expect(PROMPT);
+            let raw = tcgetattr(&slave).unwrap();
+            assert!(!raw.local_modes.contains(LocalModes::ICANON));
+            assert!(!raw.local_modes.contains(LocalModes::ISIG));
+            if code.is_some() {
+                sh.send(b"kill -9 $$\r");
+            } else {
+                for _ in 0..2 {
+                    kill_process(warden.pid(), Signal::TERM).unwrap();
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+        let status = warden.wait_exit(WAIT);
+        if let Some(code) = code {
+            assert_eq!(status.code(), Some(code), "{}", warden.stderr_text());
+        }
+        let after = tcgetattr(&slave).unwrap();
+        assert_eq!(after.local_modes, before.local_modes, "{args:?}");
+        assert_eq!(after.input_modes, before.input_modes, "{args:?}");
+        assert_eq!(after.output_modes, before.output_modes, "{args:?}");
+    }
 }
 
 #[test]

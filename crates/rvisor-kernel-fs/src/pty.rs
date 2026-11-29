@@ -1423,10 +1423,7 @@ impl PtyRegistry {
                     &mut deferred,
                 );
             }
-            (
-                !inner.master_open && last && inner.pts_unpublished,
-                last,
-            )
+            (!inner.master_open && last && inner.pts_unpublished, last)
         };
 
         if !deferred.is_empty() {

@@ -463,7 +463,9 @@ impl Kernel {
             },
         };
         let is_init = thread_group == tasks.init_thread_group();
-        let session = tasks.thread_group_pgid_sid(thread_group).map(|(_, sid)| sid);
+        let session = tasks
+            .thread_group_pgid_sid(thread_group)
+            .map(|(_, sid)| sid);
         let tgid = tasks.task_meta(thread, task).map(|m| m.tgid);
         let res = tasks.exit_task_with_status(owner, status, thread);
         if res.was_last_in_group {

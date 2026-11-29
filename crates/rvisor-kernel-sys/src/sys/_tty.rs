@@ -138,7 +138,8 @@ fn ioctl(
             let PtyIoctlResult::U32(n) = typed(ctx, PtyIoctl::TiocOutq)? else {
                 return Err(Errno::EIO);
             };
-            ctx.write_i32(arg, n.min(i32::MAX as u32) as i32).map(|()| 0)
+            ctx.write_i32(arg, n.min(i32::MAX as u32) as i32)
+                .map(|()| 0)
         }
         TIOCGPTN | TIOCGPTLCK => {
             let req = if cmd == TIOCGPTN {
