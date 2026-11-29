@@ -34,11 +34,14 @@ use crate::object_tree::{
     RmObjectTree, RmObjectTreeSnapshot,
 };
 use crate::passthrough::{
-    BrokerFdId, BrokerTransport, CapabilityIoctlFilter, CapabilityMask, GuestFd, GuestMemory,
-    IoctlCopyPolicy, IoctlTranslator, MAX_IOCTL_PARAM_BYTES, PassthroughDevice, PassthroughError,
-    PassthroughFd, TransientMapId, TransientMapping, VirtualDeviceKind,
+    BrokerFdId, BrokerTransport, CapabilityIoctlFilter, CapabilityMask, GuestFd, GuestFdTable,
+    GuestMemory, IoctlCopyPolicy, IoctlTranslator, MAX_IOCTL_PARAM_BYTES, PassthroughDevice,
+    PassthroughError, PassthroughFd, TransientMapId, TransientMapping, VirtualDeviceKind,
+    identity_fd_table,
 };
 use crate::pinned::PinId;
+
+mod staged;
 
 // ---------------------------------------------------------------------------
 // NVIDIA ioctl command numbers & constants (public Linux open-gpu ABI values)
@@ -1057,6 +1060,9 @@ const fn is_untranslated_topology_or_isolation_rm_control(cmd: u32) -> bool {
             | c::NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS
             | c::NV2080_CTRL_CMD_GPU_GET_PARTITION_CAPACITY
             | c::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS
+            // Host GPU / compute instance UUIDs (UVM expects the guest-visible ones)
+            | c::NVC637_CTRL_CMD_GET_UUID
+            | c::NVC638_CTRL_CMD_GET_UUID
             // Multicast fabric GPU attach / system-wide CC GPU state / sibling CI listing
             | c::NV00FD_CTRL_CMD_ATTACH_GPU
             | c::NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_GPUS_STATE
@@ -1122,6 +1128,8 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     object_tree: RwLock<RmObjectTree>,
     gate: SnapshotGate,
     uvm_initialized_with_sharing: AtomicBool,
+    /// UVM fds whose sharing mode exists only because the proxy forced it.
+    uvm_sharing_added: Mutex<BTreeSet<GuestFd>>,
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -1214,6 +1222,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             object_tree: RwLock::new(RmObjectTree::new()),
             gate: SnapshotGate::new(),
             uvm_initialized_with_sharing: AtomicBool::new(false),
+            uvm_sharing_added: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -1494,7 +1503,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 
     /// Close a guest GPU FD.
     pub fn close_fd(&self, guest_fd: GuestFd) -> Result<PassthroughFd, PassthroughError> {
-        self.passthrough.close_fd(guest_fd)
+        let closed = self.passthrough.close_fd(guest_fd)?;
+        self.uvm_sharing_added
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&guest_fd);
+        Ok(closed)
     }
 
     /// Free an RM client and return its [`CascadeFreeReport`] for deferred cleanup.
@@ -1506,7 +1520,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     }
 
     /// Execute an NVIDIA ioctl through the [`SnapshotGate`] and TOCTOU-immune
-    /// [`PassthroughDevice::dispatch_ioctl`] pipeline.
+    /// [`PassthroughDevice::dispatch_ioctl`] pipeline, resolving descriptors embedded in
+    /// ioctl structs as [`GuestFd`] numbers ([`identity_fd_table`]).
     pub fn ioctl<M: GuestMemory>(
         &self,
         caller: IoctlCaller,
@@ -1516,11 +1531,53 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         param_len: usize,
         guest_mem: &M,
     ) -> Result<i32, PassthroughError> {
-        let device_kind = self
-            .passthrough
-            .lookup_fd(guest_fd)
-            .map(|fd| fd.device_kind);
+        self.ioctl_with_fds(
+            caller,
+            guest_fd,
+            request,
+            guest_param_addr,
+            param_len,
+            guest_mem,
+            &identity_fd_table,
+        )
+    }
+
+    /// [`Self::ioctl`] with `fds` resolving descriptor numbers embedded in ioctl structs
+    /// (`ctl_fd`, `rmCtrlFd`, event and mapping fds) in the calling task's table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ioctl_with_fds<M: GuestMemory>(
+        &self,
+        caller: IoctlCaller,
+        guest_fd: GuestFd,
+        request: u64,
+        guest_param_addr: u64,
+        param_len: usize,
+        guest_mem: &M,
+        fds: &dyn GuestFdTable,
+    ) -> Result<i32, PassthroughError> {
+        let entry = self.passthrough.lookup_fd(guest_fd);
+        let device_kind = entry.as_ref().map(|fd| fd.device_kind);
         let is_uvm_fd = matches!(device_kind, Some(VirtualDeviceKind::NvidiaUvm));
+        let is_frontend_fd = matches!(
+            device_kind,
+            Some(VirtualDeviceKind::NvidiaCtl | VirtualDeviceKind::NvidiaGpu { .. })
+        );
+        // The driver copies `_IOC_SIZE` bytes, so a different `param_len` would let a block
+        // be translated under one layout and executed under another (gVisor `frontendIoctlCmd`).
+        let ioc_size = ((request >> 16) & 0x3FFF) as usize;
+        if self.driver_abi.is_some() && is_frontend_fd && request > 0xFF && ioc_size != param_len {
+            return Err(PassthroughError::ValidationFailed(format!(
+                "ioctl 0x{request:x}: _IOC_SIZE {ioc_size} != parameter size {param_len}"
+            )));
+        }
+        if caller == IoctlCaller::Guest
+            && is_frontend_fd
+            && extract_frontend_nr(request) == Some(crate::abi::constants::NV_ESC_IOCTL_XFER_CMD)
+        {
+            let (inner, addr, len) =
+                self.unwrap_xfer(request, guest_param_addr, param_len, guest_mem)?;
+            return self.ioctl_with_fds(caller, guest_fd, inner, addr, len, guest_mem, fds);
+        }
 
         // Scope CheckpointHelper bypass strictly to RM control commands on
         // non-UVM frontend FDs (both bare `NV_ESC_RM_CONTROL` and Linux
@@ -1538,6 +1595,14 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let creates_state = is_state_creating_ioctl(request, device_kind);
         let _gate_guard = self.gate.enter_operation(helper_bypass, creates_state)?;
 
+        if caller == IoctlCaller::Guest
+            && let Some(fd) = &entry
+            && let Some(res) =
+                self.staged_ioctl(fd, request, guest_param_addr, param_len, guest_mem, fds)
+        {
+            return res;
+        }
+
         let mut translator = NvidiaTranslator {
             caller,
             proxy: self,
@@ -1547,6 +1612,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             pending_free: None,
             pending_uvm_alloc: None,
             pending_uvm_free: None,
+            pending_uvm_init_flags: None,
         };
 
         self.passthrough.dispatch_ioctl(
@@ -1573,12 +1639,30 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 }
 
 fn is_state_creating_ioctl(request: u64, device_kind: Option<VirtualDeviceKind>) -> bool {
-    let is_frontend_alloc =
-        extract_frontend_nr(request) == Some(crate::abi::constants::NV_ESC_RM_ALLOC);
+    use crate::abi::constants as c;
+    let is_frontend_alloc = extract_frontend_nr(request).is_some_and(|nr| {
+        matches!(
+            nr,
+            c::NV_ESC_RM_ALLOC
+                | c::NV_ESC_RM_ALLOC_MEMORY
+                | c::NV_ESC_RM_DUP_OBJECT
+                | c::NV_ESC_RM_MAP_MEMORY
+                | c::NV_ESC_RM_VID_HEAP_CONTROL
+                | c::NV_ESC_ALLOC_OS_EVENT
+        )
+    });
     let is_uvm_state_creating = matches!(
         request,
         UVM_INITIALIZE | UVM_REGISTER_GPU | UVM_ABI_REGISTER_GPU | UVM_ALLOC_MANAGED
-    );
+    ) || u32::try_from(request).is_ok_and(|cmd| {
+        matches!(
+            cmd,
+            c::UVM_REGISTER_GPU_VASPACE
+                | c::UVM_REGISTER_CHANNEL
+                | c::UVM_MAP_EXTERNAL_ALLOCATION
+                | c::UVM_MM_INITIALIZE
+        )
+    });
     match device_kind {
         Some(VirtualDeviceKind::NvidiaCtl | VirtualDeviceKind::NvidiaGpu { .. }) => {
             is_frontend_alloc
@@ -1661,6 +1745,7 @@ struct NvidiaTranslator<'a, B: BrokerTransport> {
     pending_free: Option<NvRmFreeParams>,
     pending_uvm_alloc: Option<UvmManagedAllocParams>,
     pending_uvm_free: Option<UvmManagedAllocParams>,
+    pending_uvm_init_flags: Option<u64>,
 }
 
 impl<B: BrokerTransport> NvidiaTranslator<'_, B> {
@@ -2280,6 +2365,7 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
             VirtualDeviceKind::NvidiaUvm => match request {
                 UVM_INITIALIZE => {
                     let mut params = UvmInitializeParams::decode(param_buf)?;
+                    self.pending_uvm_init_flags = Some(params.flags);
                     // Always force multi-process sharing mode so broker + stub mappings stay decoupled.
                     params.flags |= UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE;
                     param_buf[..UvmInitializeParams::WIRE_LEN].copy_from_slice(&params.encode());
@@ -2651,13 +2737,35 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
             }
             VirtualDeviceKind::NvidiaUvm => match request {
                 UVM_INITIALIZE => {
-                    let params = UvmInitializeParams::decode(param_buf)?;
+                    let mut params = UvmInitializeParams::decode(param_buf)?;
                     if params.rm_status == 0
                         && (params.flags & UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE) != 0
                     {
                         self.proxy
                             .uvm_initialized_with_sharing
                             .store(true, Ordering::Release);
+                    }
+                    // gVisor `uvm.go` `uvmInitialize`: expose the forced flag only if the
+                    // guest asked for it, and remember that it was added.
+                    if let Some(orig) = self.pending_uvm_init_flags.take() {
+                        let added = orig & UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE == 0;
+                        if params.rm_status == 0 {
+                            let mut set = self
+                                .proxy
+                                .uvm_sharing_added
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if added {
+                                set.insert(fd.guest_fd);
+                            } else {
+                                set.remove(&fd.guest_fd);
+                            }
+                        }
+                        if added {
+                            params.flags &= !UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE;
+                            param_buf[..UvmInitializeParams::WIRE_LEN]
+                                .copy_from_slice(&params.encode());
+                        }
                     }
                     Ok(())
                 }
