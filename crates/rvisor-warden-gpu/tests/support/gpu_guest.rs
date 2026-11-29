@@ -9,7 +9,7 @@ const ENOENT: c_int = 2;
 const EPERM: c_int = 1;
 const ENXIO: c_int = 6;
 const EINVAL: c_int = 22;
-const ENOSYS: c_int = 38;
+const ENODEV: c_int = 19;
 const EOPNOTSUPP: c_int = 95;
 const EPOLL_CTL_ADD: c_int = 1;
 const POLLIN: i16 = 1;
@@ -204,9 +204,9 @@ fn nvidia_steps() -> Result<(), c_int> {
     if unsafe { read(ctl, byte.as_mut_ptr().cast(), 1) } != -1 || errno() != EINVAL {
         return Err(24);
     }
-    // File-backed mmap is ENOSYS in the kernel today; expect ENODEV once #281 lands.
+    // Device mmap is not wired yet (roadmap step 3): the kernel refuses with ENODEV.
     let mapped = unsafe { mmap(std::ptr::null_mut(), 4096, PROT_RW, MAP_PRIVATE, gpu0, 0) };
-    expect_errno(mapped as isize as c_int, ENOSYS).map_err(|()| 25)?;
+    expect_errno(mapped as isize as c_int, ENODEV).map_err(|()| 25)?;
     if !epoll_add_is_eperm(ctl) {
         return Err(26);
     }
