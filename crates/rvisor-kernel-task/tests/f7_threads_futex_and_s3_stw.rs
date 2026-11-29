@@ -2251,7 +2251,11 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
     // and distinct buckets with `max_wake = 0` and `max_wake = 1`.
     let barrier = Arc::new(Barrier::new(10));
     let done = Arc::new(AtomicBool::new(false));
+    // Both sides must be observed racing: requeues that moved or woke a queued waiter, and
+    // waiters that left by timeout or stop (`unqueue_waiter`) while requeuers still ran.
+    const OVERLAP_TARGET: usize = 32;
     let requeue_ops = Arc::new(AtomicUsize::new(0));
+    let requeue_hits = Arc::new(AtomicUsize::new(0));
     let waiter_unqueues = Arc::new(AtomicUsize::new(0));
     let mut waiter_handles = Vec::new();
     let mut joins = Vec::new();
@@ -2272,7 +2276,7 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
             let keys = [key_a, key_same, key_diff];
             let mut i = 0usize;
             t_bar.wait();
-            while i == 0 || !t_done.load(Ordering::Acquire) {
+            while !t_done.load(Ordering::Acquire) {
                 let k = keys[(idx + i) % keys.len()];
                 // Ultra-short 50-150 us timeout forces constant `unqueue_waiter` racing requeues!
                 let dl = ClockId::Monotonic.deadline_after(50_000 + ((i as u64 % 3) * 50_000));
@@ -2288,7 +2292,13 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
                 if res == Err(FutexError::InterruptedForStop) {
                     t_tasks.clear_task_stop(w.task);
                 }
-                t_cnt.fetch_add(1, Ordering::Release);
+                let unqueued = matches!(
+                    res,
+                    Err(FutexError::InterruptedForStop) | Err(FutexError::Errno(Errno::ETIMEDOUT))
+                );
+                if unqueued && !t_done.load(Ordering::Acquire) {
+                    t_cnt.fetch_add(1, Ordering::Release);
+                }
                 i += 1;
                 if (i & 31) == 0 {
                     reg.quiesce();
@@ -2305,6 +2315,7 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
         let t_mem = Arc::clone(&mem);
         let t_bar = Arc::clone(&barrier);
         let t_ops = Arc::clone(&requeue_ops);
+        let t_hits = Arc::clone(&requeue_hits);
         let t_cnt = Arc::clone(&waiter_unqueues);
         let t_wh = Arc::clone(&waiter_handles);
         joins.push(thread::spawn(move || {
@@ -2316,12 +2327,17 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
                 _ => [(key_diff, key_same), (key_a, key_diff)],
             };
             t_bar.wait();
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut iter = 0usize;
-            while iter < 400 || (t_cnt.load(Ordering::Acquire) < 6 && iter < 4000) {
+            while iter < 400
+                || ((t_hits.load(Ordering::Acquire) < OVERLAP_TARGET
+                    || t_cnt.load(Ordering::Acquire) < OVERLAP_TARGET)
+                    && Instant::now() < deadline)
+            {
                 let (src, dst) = pairs[iter & 1];
                 // Mix pure requeue (`max_wake = 0`) and wake+requeue (`max_wake = 1`).
                 let max_wake = (iter & 1) as u32;
-                let _ = t_tasks.futex_table().futex_cmp_requeue(
+                let moved = t_tasks.futex_table().futex_cmp_requeue(
                     &t_tasks,
                     src,
                     dst,
@@ -2330,6 +2346,9 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
                     1,
                     t_mem.as_ref(),
                 );
+                if matches!(moved, Ok(n) if n > 0) {
+                    t_hits.fetch_add(1, Ordering::Release);
+                }
                 if (iter & 15) == 0 {
                     let target = t_wh[(ridx + iter) % t_wh.len()];
                     t_tasks.request_task_stop(target);
@@ -2357,7 +2376,12 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
         j.join().unwrap();
     }
     assert!(requeue_ops.load(Ordering::Acquire) >= 1600);
-    assert!(waiter_unqueues.load(Ordering::Acquire) >= 6);
+    let hits = requeue_hits.load(Ordering::Acquire);
+    let unqueues = waiter_unqueues.load(Ordering::Acquire);
+    assert!(
+        hits >= OVERLAP_TARGET && unqueues >= OVERLAP_TARGET,
+        "no observed overlap: {hits} requeues hit a queued waiter, {unqueues} waiters unqueued while requeuers ran"
+    );
     assert_eq!(tasks.futex_table().live_waiter_count(), 0);
 
     // Low #12: Shared-futex `InterruptedForStop` preserves guest virtual `uaddr` in `args[0]`
