@@ -140,6 +140,70 @@ All measurements below were repeated **3 times back-to-back** in optimized build
   - **`rvisor 4-layer` (`KvmPlatform`)**: **296.35 us** p50 `[287.90–299.63]` | **388.10 us** p99 | **370.1 Mbps** (`~740 Mbps` bidirectional HMAC-SHA256)
 - **Production sizing finding:** Default Linux `212 KiB` `net.core.rmem_default` on `std::net::UdpSocket` caused `+8,166` `Udp: RcvbufErrors` drops under uncapped 4 MiB TCP bursts; production `UdpTunnelTransport` / `EdgeUdpNode` sockets should configure multi-MiB `SO_RCVBUF`/`SO_SNDBUF` (or `io_uring`/AF_XDP).
 
+### 7. Internet egress without privileges: the host-socket uplink (`rvisor_worker_switch::uplink`)
+
+What it is. `HostSocketUplink` is an `EgressUplink`: when one is set on a `Switch`, every frame a
+sandbox sends to the internet that passed source validation and the switch's egress policy goes to
+it instead of the tunnel to an edge. One gateway thread runs one `mio` event loop. Per sandbox it
+keeps a `NetStack` whose one listener takes any destination
+(`NetStack::tcp_listen_any_destination`, never reachable from guest syscalls); a guest's SYN is
+held while an ordinary host `TcpStream` connects to the address the guest dialled, and only then
+does the stack complete the guest's handshake, so a refused or unreachable destination is a reset
+or a timeout in the guest, never an accepted connection. Bytes are copied between the two sides,
+each read only while the other has room. UDP uses one host socket per sandbox source port and
+accepts replies only from addresses that source sent to. Replies go back through
+`Switch::deliver_egress_return`, under the sandbox's lease fence and receive rate limit, to the
+NIC of the sandbox that opened the flow. No root, no `CAP_NET_ADMIN`/`CAP_NET_RAW`, no namespace.
+
+Destinations. The switch's egress policy runs first (deny-all, CIDR and domain rules; domain rules
+learn addresses from the DNS proxy's answers). The uplink then refuses, whatever the policy said:
+loopback, unspecified, private (RFC 1918), carrier-grade NAT (`100.64/10`), link-local
+(`169.254/16`, so the cloud metadata address), `192.0.0.0/24`, benchmarking (`198.18/15`),
+multicast, reserved and broadcast, any address this host owns (checked by binding it), and on the
+IPv6 side `::/64` (IPv4-mapped, -compatible and -translated forms), NAT64, 6to4, Teredo, ULA,
+link-local and multicast. It checks the address it is asked to connect to and that the host socket
+connected to exactly that address. `HostUplinkConfig::allow` (CIDRs) admits ranges explicitly and
+`HostUplinkConfig::redirects` maps one dialled address to another (tests use it to reach loopback,
+which a guest cannot dial itself).
+
+Bounds. Flows per sandbox (256) and in total (4096, lowered to half the process's descriptor limit),
+a 30 s connect timeout covering the host connect and the guest's handshake, a 60 s UDP idle timeout,
+4 MiB of frames queued per sandbox towards the gateway thread, per-flow buffers of one 64 KiB chunk
+each way beyond the stacks' windows (1 MiB). An idle uplink blocks in one epoll wait: it wakes for its
+sandboxes' frames, its sockets, the stacks' TCP timers, and a sweep every 5 s while it holds a sandbox. When a sandbox is unregistered or moves out, its host connections are reset.
+
+What it does not do. Connections through it are terminated on this worker, so they do not survive a
+sandbox moving to another worker (M6 demo 3): the production path that keeps the edge stateless is a
+raw L3 uplink at the edge, behind the same `EgressUplink` seam, which needs privileges and public
+addresses. IPv4 TCP and UDP only: IPv6 destinations (their frames are dropped) and ICMP (ping, which unprivileged would depend
+on the host's `ping_group_range`) are not carried; IP fragments are dropped.
+
+Enabling it where a worker builds its switch:
+
+```rust
+let uplink = rvisor_worker_switch::HostSocketUplink::attach(
+    &switch, // Arc<Switch>, before sandboxes send
+    rvisor_worker_switch::HostUplinkConfig::default(),
+)?;
+// The switch holds the uplink; keep `uplink` only for `uplink.stats()`.
+```
+
+The worker flags proposed for this (not wired yet; the worker's switch construction is on the
+warden NIC branch): `--egress-uplink host` to attach it, `--egress-uplink-allow <cidr>` (repeatable;
+`IpCidr` parses from a string) to admit a range. A worker without the flag keeps tunnelling to its
+edge.
+
+Running it against the internet by hand (the `egress_fetch` example: guest `NetStack` behind the
+switch and the uplink, `UdpUpstreamResolver` on the host's resolver, policy `allow_domains([name])`):
+
+```sh
+cargo run -p rvisor-worker-switch --example egress_fetch -- example.com
+```
+
+Numbers: `crates/rvisor-worker-switch/BENCHMARKS.md`, "Internet egress through the host-socket
+uplink" (`cargo bench -p rvisor-worker-switch --bench egress_uplink_3col`, native | `runsc
+--network=sandbox` | rvisor through the uplink).
+
 ## Next Steps
 
 See `docs/roadmap/network.md` section 3 ("Next steps, in order").

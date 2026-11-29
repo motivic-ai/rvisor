@@ -47,6 +47,7 @@ Second network lead, from 2026-11-29. PRs `#191` and `#235` merged (`9eb231a`, `
 4. **`net-warden-attach`** — step 3 below, smallest version: `NetSubsystem` + switch NIC in the `rvisor-warden` binary (`[network][kernel]`, issue `#249`).
 5. **`net-auth-wake-cost`** — issue `#210` ask: cost of an always-up `ServiceRouter` vs a refused replica wake, same run.
 6. **`net-tcp-wscale`** (PR `#357`) — step 2 follow-ups from PR `#303` review: receive window scale sized for autotuning, RACK-TLP on every ACK with the reorder timer, no duplicate resend after an RTO.
+7. **`net-egress-uplink`** (PR `#411`) — step 11 below: internet egress through a host-socket uplink in the worker switch.
 
 ---
 
@@ -123,6 +124,13 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
     - **Done when:** M11 Demos 1 (continuous move loop, 0 resets/duplicates), 5 (cross-AZ live TLS move), 8 (cross-region hairpin relay + new egress block), and 9 (region evacuation pool drain/retirement) pass end-to-end.
     - **Depends on:** Step 7, Step 9, `kernel` `L1`, `control` `L7`/`L11`.
     - **Size:** large.
+
+11. **Internet egress for sandboxes (issue `#356` target, M6 demo 1).** *(Unprivileged path on branch `net-egress-uplink`, PR `#411`; raw L3 uplink open.)*
+    - **Goal:** A guest opens TCP connections and sends UDP datagrams to real hosts outside the sandbox network, through the warden's stack and the worker switch, with no privileges on the host.
+    - **Done (PR `#411`):** `HostSocketUplink` behind the `EgressUplink` seam in `rvisor-worker-switch`: per-sandbox gateway `NetStack` with an any-destination listener, host sockets per flow, the switch's policy first and the uplink's own destination refusals after, bounded flows and buffers, replies to the right sandbox's NIC. Loopback tests, the `egress_fetch` example against a real internet host by name, `egress_uplink_3col` (native | `runsc --network=sandbox` | rvisor) in `crates/rvisor-worker-switch/BENCHMARKS.md`.
+    - **Open:** wire it into `rvisor-worker` (`HostSocketUplink::attach` where the worker builds its switch, flag `--egress-uplink host`), a row with a guest under the `rvisor-warden` binary, IPv6 and ICMP. Flows through it end on the worker, so they do not survive a sandbox move (M6 demo 3); the production path is a raw L3 uplink at the edge behind the same seam (raw/packet sockets or TUN with host routing, privileges and public addresses; on this host only measurable inside `unshare -Urn` against a peer namespace).
+    - **Touches:** `crates/rvisor-worker-switch/src/{uplink/,switch.rs}`, `crates/rvisor-kernel-net/src/tcp/engine.rs`, `rvisor-worker` (wiring).
+    - **Size:** medium (wiring small; raw L3 uplink medium).
 
 ---
 

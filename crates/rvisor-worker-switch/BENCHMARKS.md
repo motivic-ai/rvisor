@@ -492,3 +492,99 @@ Invocation 3:
 | ring ChaCha20-Poly1305, MAC only | 1133.8 [951.6-1180.6] (10.58 Gbps) | 31558.1 [26902.7-32772.3] (16.48 Gbps) | 49975.0 [42134.9-51161.1] (10.41 Gbps) |
 | ring ChaCha20-Poly1305, encrypt | 1444.5 [1266.1-1558.2] (8.31 Gbps) | 44313.9 [40555.3-49647.1] (11.73 Gbps) | 61890.8 [55087.8-72189.7] (8.40 Gbps) |
 ```
+
+## Internet egress through the host-socket uplink (`egress_uplink_3col`)
+
+TCP connection set-up time and bulk goodput, both directions, from a client to a host-kernel TCP
+server on the same machine; the uplink's CPU time per GB.
+
+### Environment & reproduction
+
+- **Command**: `cargo bench -p rvisor-worker-switch --bench egress_uplink_3col` (one invocation,
+  5 trials, the four columns interleaved within each trial; `-- rvisor-only` runs only the last
+  column).
+- **Commit**: `587eed4` (branch `net-egress-uplink`).
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: x86-64 AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under
+  WSL2, Linux 6.18.58. Shared with other agents: 1-minute load average 82 before and 80 after the
+  run, 5-minute 131 and 126 (32 hardware threads), so every number here is noisy.
+- **`runsc`**: `release-20261123.2`, `--platform=systrap --network=sandbox`, inside
+  `unshare -Urn` with a veth pair (mtu 1500) to a peer namespace that holds the server.
+- **Workload per trial and column**: 200 connects (`connect()` to established, then close), one
+  64 MiB upload answered with one byte, one 64 MiB download ended by the server's FIN.
+
+Columns:
+
+1. native Linux, loopback: the benchmark binary's client against the server on `127.0.0.1`.
+2. native Linux, veth: the same client in the peer namespace, server on `10.200.0.1`.
+3. `runsc --network=sandbox`: the same client binary inside gVisor in the peer namespace, over the
+   same veth (gVisor's netstack on `AF_PACKET`).
+4. rvisor: a guest-side `NetStack` behind its shared-memory NIC and `WardenShmNicPump`, the
+   `Switch` (policy on, loop polling with `yield`), the `HostSocketUplink`, and the server on
+   `127.0.0.1` (an uplink redirect maps the dialled `198.51.100.10` to it). The guest stack is
+   driven in-process and polls; no warden, no syscall platform. Uplink CPU is the gateway
+   thread's on-CPU time (`/proc/self/task/<tid>/schedstat`); "busy" is that over the
+   transfer's wall time.
+
+### Summary (median [min-max] over 5 trials)
+
+| metric | native Linux (loopback) | native Linux (veth mtu 1500) | runsc systrap --network=sandbox (veth mtu 1500) | rvisor guest stack -> switch -> uplink (host leg loopback) |
+|---|---:|---:|---:|---:|
+| connect p50 (us) | 27.1 [21.7-29.7] | 23.5 [22.2-25.5] | 499.5 [383.2-517.5] | 311.1 [304.4-342.8] |
+| connect p90 (us) | 44.0 [34.6-241.8] | 45.6 [36.5-251.8] | 870.5 [571.1-1303.5] | 570.8 [430.3-781.5] |
+| upload goodput (Mbit/s) | 12487.2 [10621.1-40410.9] | 13921.2 [7525.2-19956.2] | 10753.5 [8567.8-13539.7] | 3330.2 [172.4-3710.4] |
+| download goodput (Mbit/s) | 25256.8 [23066.1-29795.8] | 21681.6 [18261.5-31475.9] | 10181.4 [5953.8-10914.0] | 1017.5 [944.0-1102.1] |
+| uplink CPU, upload (ms/GB) | n/a | n/a | n/a | 1827.8 [781.2-3467.5] |
+| uplink CPU, download (ms/GB) | n/a | n/a | n/a | 995.6 [801.0-1121.2] |
+| uplink thread busy, upload (%) | n/a | n/a | n/a | 53.1 [7.5-82.2] |
+| uplink thread busy, download (%) | n/a | n/a | n/a | 13.2 [10.2-14.4] |
+
+### What the numbers say, and what they do not decide
+
+- Set-up through the uplink (the guest's SYN is held until the host connect succeeds, so this
+  includes the host-side handshake) is about 0.3 ms at the median, below `runsc`'s 0.4-0.5 ms in
+  the same run and an order of magnitude above native.
+- Goodput through the uplink is 3-10x below `runsc`. During downloads the gateway thread was busy
+  10-14 % of the transfer and never found a sandbox NIC full (`nic_full: 0`): the limit is
+  elsewhere in the rvisor column, in the in-process guest side and the polling switch loop under
+  this load, not in the uplink. A row with a guest under the `rvisor-warden` binary waits on the
+  warden's switch NIC landing in `rvisor-worker`.
+- Upload costs the gateway about twice the CPU per GB of download. Feeding each pass's frames to
+  a sandbox's stack in one `process_rx_batch` call (commit `cd5e7c5`) was compared with one call
+  per frame in three interleaved before/after pairs of `-- rvisor-only` (binaries built back to
+  back at `7c3880f` and `cd5e7c5`, 1-minute load average between about 150 and 188): upload CPU
+  medians 1800 / 1896 / 1693 ms/GB before against 941 / 1280 / 1221 after, but per-trial ranges overlap (before 1118-4228,
+  after 750-2581) and the full run above, after the change, has a median of 1828. Nothing is
+  decided; the batch stays because it is one stack call per sandbox and pass.
+- Not measured: ICMP (not carried), IPv6 (not carried), many concurrent flows or sandboxes,
+  a real internet path (see `docs/swaths/network.md` for the one manual fetch).
+
+<details><summary>Raw output (commit 587eed4)</summary>
+
+```
+egress_uplink_3col: 5 interleaved trials; 200 connects, 64 MiB each way
+trial 0 native loopback: Sample { connect_p50_us: 27.772000000000002, connect_p90_us: 38.563, up_mbps: 10621.0951561621, down_mbps: 25256.790276554493, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 0 native veth: Sample { connect_p50_us: 22.2, connect_p90_us: 40.6, up_mbps: 19956.2, down_mbps: 18261.5, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 0 runsc sandbox veth: Sample { connect_p50_us: 383.2, connect_p90_us: 571.1, up_mbps: 13539.7, down_mbps: 10425.5, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 0 rvisor uplink: Sample { connect_p50_us: 311.098, connect_p90_us: 461.562, up_mbps: 3547.7933816012687, down_mbps: 1102.1454050057023, up_cpu_ms_per_gb: Some(1853.8068681955338), down_cpu_ms_per_gb: Some(1042.1095192432404), up_busy_pct: Some(82.21154672188862), down_busy_pct: Some(14.356952726832988) }
+trial 1 native loopback: Sample { connect_p50_us: 21.671, connect_p90_us: 34.606, up_mbps: 16448.585092276848, down_mbps: 29795.818047742603, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 1 native veth: Sample { connect_p50_us: 23.0, connect_p90_us: 36.5, up_mbps: 7525.2, down_mbps: 21681.6, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 1 runsc sandbox veth: Sample { connect_p50_us: 470.4, connect_p90_us: 1303.5, up_mbps: 8567.8, down_mbps: 8810.4, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 1 rvisor uplink: Sample { connect_p50_us: 314.645, connect_p90_us: 598.231, up_mbps: 3710.3930588986973, down_mbps: 1017.4976684651095, up_cpu_ms_per_gb: Some(781.2300026416779), down_cpu_ms_per_gb: Some(801.0459840297699), up_busy_pct: Some(36.233379740063654), down_busy_pct: Some(10.188280263545378) }
+trial 2 native loopback: Sample { connect_p50_us: 29.696, connect_p90_us: 241.786, up_mbps: 10903.949462401495, down_mbps: 23066.10427406405, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 2 native veth: Sample { connect_p50_us: 25.0, connect_p90_us: 52.8, up_mbps: 13921.2, down_mbps: 31475.9, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 2 runsc sandbox veth: Sample { connect_p50_us: 517.5, connect_p90_us: 870.5, up_mbps: 11524.2, down_mbps: 10181.4, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 2 rvisor uplink: Sample { connect_p50_us: 304.41499999999996, connect_p90_us: 430.293, up_mbps: 3330.214266826571, down_mbps: 1082.5803149791384, up_cpu_ms_per_gb: Some(1827.7788609266279), down_cpu_ms_per_gb: Some(977.8760820627213), up_busy_pct: Some(76.08619049077345), down_busy_pct: Some(13.232867461625334) }
+trial 3 native loopback: Sample { connect_p50_us: 26.078999999999997, connect_p90_us: 44.023999999999994, up_mbps: 12487.225996775474, down_mbps: 24527.77195401358, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 3 native veth: Sample { connect_p50_us: 23.5, connect_p90_us: 45.6, up_mbps: 15173.3, down_mbps: 20783.5, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 3 runsc sandbox veth: Sample { connect_p50_us: 503.6, connect_p90_us: 788.5, up_mbps: 10753.5, down_mbps: 5953.8, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 3 rvisor uplink: Sample { connect_p50_us: 305.187, connect_p90_us: 781.4970000000001, up_mbps: 2373.464140382966, down_mbps: 943.9904316770516, up_cpu_ms_per_gb: Some(1790.3685867786407), down_cpu_ms_per_gb: Some(995.6166595220565), up_busy_pct: Some(53.1171954848404), down_busy_pct: Some(11.748157502588628) }
+trial 4 native loopback: Sample { connect_p50_us: 27.070999999999998, connect_p90_us: 67.668, up_mbps: 40410.90778775966, down_mbps: 26415.0577037178, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 4 native veth: Sample { connect_p50_us: 25.5, connect_p90_us: 251.8, up_mbps: 9876.3, down_mbps: 31470.4, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 4 runsc sandbox veth: Sample { connect_p50_us: 499.5, connect_p90_us: 923.6, up_mbps: 9777.7, down_mbps: 10914.0, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 4 rvisor uplink: Sample { connect_p50_us: 342.788, connect_p90_us: 570.808, up_mbps: 172.38815025423008, down_mbps: 995.2125255526179, up_cpu_ms_per_gb: Some(3467.539668083191), down_cpu_ms_per_gb: Some(1121.1576014757156), up_busy_pct: Some(7.472034366425353), down_busy_pct: Some(13.94737610133953) }
+uplink stats: HostUplinkStats { tcp_opened: 1010, tcp_open: 0, udp_opened: 0, udp_open: 0, refused_destination: 0, refused_capacity: 0, connect_failed: 0, bytes_to_host: 335544410, bytes_to_sandbox: 335544325, inbox_drops: 0, unsupported_frames: 0, sandboxes: 1, nic_full: 0, loop_passes: 21980, cpu_ns: Some(1190575463) }
+runsc: runsc version release-20261123.2
+```
+
+</details>
