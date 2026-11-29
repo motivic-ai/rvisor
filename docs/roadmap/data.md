@@ -50,7 +50,7 @@ State at 22:00Z on 2026-11-29. Every branch named is pushed. Each piece has a pr
 | Spilled blobs as registry GC roots (`BlobRoots` opcode) | #460 `data-blob-roots`, `[contract]` for one root `Cargo.toml` line | two review rounds; found issue #484 in `rvisor-blob` |
 | CRC32C on the WAL path, software against hardware | #492 `data-crc32c` | micro-benchmark decided, end to end not; being made one committed command for a quiet rented machine |
 | Tests that failed under load | #496 `data-test-flakes` | in review |
-| `RVDT` against `RVRP` again, with the flush hook of PR #425 | `data-rvrp-hook` | started |
+| `RVDT` against `RVRP` again, with the flush hook of PR #425 | #512 `data-rvrp-hook` | in review; outcome: stay on `RVDT` (step 7) |
 
 ---
 
@@ -86,8 +86,10 @@ State at 22:00Z on 2026-11-29. Every branch named is pushed. Each piece has a pr
    - **Done when:** both are used, `cargo test -p rvisor-infra-data` passes, and "Raft Leader Reads" in `BENCHMARKS.md` is re-run in the same run against ReadIndex.
 
 7. **Move to `RVRP` v2 only if level with `RVDT` v1.**
-   - The hook asked for in issue #321 is on `main` (contract PR #425). Branch `data-rvrp-hook` commits parked durable bursts inside it and re-runs `cargo test --release -p rvisor-infra-data --test rvrp_bench -- --ignored --nocapture --test-threads=1`. The long-poll wake row is not addressed by the hook (devex measured a direct socket write for it and did not ship it).
-   - **Done when:** that benchmark shows every row level; then the binary serves `RVRP`, `DataClient` and `python/src/rvisor/data_client.py` speak it, `cargo test -p rvisor-infra-data` and `cargo xtask e2e` pass, and the gaps in `WIRE_PROTOCOL.md` section 7 are closed. If rows stay behind, the record says which and what each needs.
+   - The hook asked for in issue #321 is on `main` (contract PR #425). PR #512 commits parked durable bursts inside it: in its same-trial pairs the durable rows and the small-read rows come out level; the long-poll wake (`RingFetch` parked, then woken) is still a loss (behind in 28 of 36 pairs), and `DictGet 16c B=64` is undecided. A variant that waits for the long-poll on the event loop removes both thread hops and is still behind `RVDT` in 24 of 36 pairs, so the rest of that gap is not located yet.
+   - Why it matters beyond one protocol to maintain: `RVDT` has no authentication and no TLS; a client that can reach the listener can do anything. `RVRP` carries the API's tokens and TLS.
+   - **Next:** locate the remaining long-poll gap with timestamps on both servers' wake paths.
+   - **Done when:** `cargo test --release -p rvisor-infra-data --test rvrp_bench -- --ignored --nocapture --test-threads=1` shows every row level; then the binary serves `RVRP`, `DataClient` and `python/src/rvisor/data_client.py` speak it, `cargo test -p rvisor-infra-data` and `cargo xtask e2e` pass, and the gaps in `WIRE_PROTOCOL.md` section 7 are closed. If a row stays behind by an amount that is small against what it buys (authentication, one protocol), the trade is put to the owner with the numbers.
 
 8. **Spilled blobs survive registry GC.**
    - **Data side:** PR #460 (`BlobRoots`, opcode `0x000A`, paged; a reference root source and real-sweep tests).
@@ -155,7 +157,7 @@ State at 22:00Z on 2026-11-29. Every branch named is pushed. Each piece has a pr
 
 1. **Which WAL group commit: a committer thread, leader/follower, or a hybrid.**
    - The first rented NVMe run (issue #255, `fbdce1a`, `COMPARATOR_BENCHMARKS.md` "Rented NVMe run") had the committer thread ahead of Valkey `appendfsync=always` with 16 clients or pipelining and 3–16% behind it with 1 client and 1 op in flight.
-   - PR #461 replaced the thread with leader/follower. The second rented run (issue #473, raw output on the issue; record in PR #504) ran both in one `bench_5` invocation at `00f8b00`, three trials, same machine shape: leader/follower is 7–14% ahead of the committer thread on every 1-client row and 4–14% behind it on four of the five 16-client rows (0–5% on `CounterAdd 16c P=16`), all with disjoint spreads; its p99 at 16 clients is 1.18–1.50x on four rows. Against Valkey at the head of PR #461: the 1-client rows now overlap or lead; the 64-key `DictPut` batch at 16 clients is 11–14% behind. That run kept a fixed server order.
+   - PR #461 replaced the thread with leader/follower. The second rented run (issue #473, raw output on the issue; record in PR #504) ran both in one `bench_5` invocation at `00f8b00`, three trials, same machine shape: leader/follower is 7–14% ahead of the committer thread on every 1-client row and 3–14% behind it on four of the five 16-client rows (0–5% on `CounterAdd 16c P=16`), all with disjoint spreads; its p99 at 16 clients is 1.18–1.50x on four rows. Against Valkey at the head of PR #461: the 1-client rows now overlap or lead; at 16 clients single-op `DictPut` and `CounterAdd` are a few percent behind and the 64-key `DictPut` batch is 11–14% behind. That run kept a fixed server order (thread, then leader, then Valkey).
    - So `main` is an interim trade: better alone, worse under concurrency.
    - **Settle by:** step 3.
    - Multi-host 3-node Raft against NATS JetStream R3 is still open: the harness is PR #367 (step 1).
