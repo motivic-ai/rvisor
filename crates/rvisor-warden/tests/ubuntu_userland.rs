@@ -73,7 +73,12 @@ fn export_with_docker(dest: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let unpacked = run(Command::new("timeout")
-        .args(["300", "sh", "-c", r#"docker export "$1" | tar -xp -C "$2" --exclude='dev/*'"#])
+        .args([
+            "300",
+            "sh",
+            "-c",
+            r#"docker export "$1" | tar -xp -C "$2" --exclude='dev/*'"#,
+        ])
         .args(["sh", &id])
         .arg(&tmp));
     let _ = run(Command::new("timeout").args(["60", "docker", "rm", &id]));
@@ -171,14 +176,19 @@ fn ubuntu_bash_script_matches_linux() {
         let same = got.get(name) == Some(body);
         match KNOWN_GAPS.iter().find(|(gap, _)| gap == name) {
             Some((_, cause)) if same => {
-                eprintln!("KNOWN GAP NOW PASSES: section `{name}` ({cause}): drop it from KNOWN_GAPS")
+                eprintln!(
+                    "KNOWN GAP NOW PASSES: section `{name}` ({cause}): drop it from KNOWN_GAPS"
+                )
             }
             Some((_, cause)) => eprintln!("KNOWN GAP: section `{name}`: {cause}"),
             None if !same => failed.push(name.as_str()),
             None => {}
         }
     }
-    assert!(failed.is_empty(), "sections {failed:?} differ; full output:\n{text}");
+    assert!(
+        failed.is_empty(),
+        "sections {failed:?} differ; full output:\n{text}"
+    );
     assert_eq!(
         done.result.expect("run loop ok"),
         TaskExit::GroupExited(EXIT),

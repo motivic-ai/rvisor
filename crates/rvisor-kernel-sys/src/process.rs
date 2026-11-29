@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_arch::arm64::Regs as Arm64Regs;
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
+use rvisor_kernel_arch::arm64::Regs as Arm64Regs;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
 use rvisor_kernel_fs::{FdTable, OpenFlags, S_IFMT, S_IFREG, Vfs};
@@ -1052,7 +1052,11 @@ impl<'a> Executable<'a> {
             fs_ctx: self.fs_ctx,
             file: None,
         };
-        let image = self.file.as_ref().map(ExecFile::image).ok_or(Errno::ENOEXEC)?;
+        let image = self
+            .file
+            .as_ref()
+            .map(ExecFile::image)
+            .ok_or(Errno::ENOEXEC)?;
         let res = load_elf64(elf_mm, self.thread, new_as, image, &mut interp, spec);
         if let Some(f) = interp.file.take() {
             f.close(self.vfs, self.thread);
