@@ -819,7 +819,22 @@ impl Vfs {
             backend_aux,
         };
         match self.files.alloc(thread, spec) {
-            Ok(file_h) => Ok(PinnedFile(file_h)),
+            Ok(file_h) => {
+                if kind == FileKind::ATTR
+                    && let Err(e) = self.attr_store.notify_open(
+                        file_h,
+                        target.inode,
+                        meta.ino,
+                        flags,
+                        backend_id,
+                        backend_aux,
+                    )
+                {
+                    self.unpin_file(thread, PinnedFile(file_h));
+                    return Err(e);
+                }
+                Ok(PinnedFile(file_h))
+            }
             Err(e) => {
                 if kind == FileKind::ATTR {
                     // Clean up allocated attr open state on OOM.
