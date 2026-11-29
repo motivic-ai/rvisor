@@ -1328,7 +1328,7 @@ mod arm64 {
             "=== arm64 trap split (SYS_getpid; each row: median, min and max of {BATCHES} batch means) ==="
         );
         println!(
-            "host: kernel {} | CPU implementer {} part {} | {} CPUs online | CNTFRQ_EL0 {} Hz",
+            "host: kernel {} | CPU implementer {} part {} | {} CPUs online | CNTFRQ_EL0 {} Hz | vm.mmap_min_addr {}",
             std::fs::read_to_string("/proc/sys/kernel/osrelease")
                 .unwrap_or_default()
                 .trim(),
@@ -1336,6 +1336,9 @@ mod arm64 {
             cpuinfo_field("CPU part"),
             std::thread::available_parallelism().map_or(0, |n| n.get()),
             cntfrq(),
+            std::fs::read_to_string("/proc/sys/vm/mmap_min_addr")
+                .unwrap_or_default()
+                .trim(),
         );
         println!(
             "host: hwcap sve={} sme={} lse={} | this process Seccomp={} Seccomp_filters={} (outer filters stack under every row)",
