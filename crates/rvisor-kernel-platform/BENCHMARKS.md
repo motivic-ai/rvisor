@@ -4,6 +4,116 @@ Recorded per Issue #51 and root `AGENTS.md` to document reproducible latency/thr
 
 ---
 
+## Arm64 `SeccompTrapPlatform`: cheaper `map` (fd cache, `pwrite64` reply)
+
+A 4 KiB `map` used to cost more than twice a `protect`. That came from two costs on every `map`:
+
+- the backing fd travelled over the stub socket (`sendmsg(SCM_RIGHTS)`, the MM thread's `recvmsg`, then `close`);
+- every MM RPC completed on a reply datagram (`sendto` in the stub, `recvfrom` in the warden), the price of a completion the guest cannot forge (#322).
+
+This section measures the two mechanisms x86-64 adopted in #323, one at a time:
+
+- **cache:** the stub keeps up to 64 backing fds at warden-chosen numbers (16..80). The first `map` of a backing sends the fd once and `dup3`s it there (`CMD_MMAP_INSTALL`). Later maps name the cached fd from stub-RO memory (`CMD_MMAP_FD`). Entries are keyed by the registry's fd guard (`Weak`), so a released backing never matches again. Dead entries are closed on the next miss and after every `unmap`.
+- **reply:** the MM thread completes each RPC with one `pwrite64` of a status byte, taken from a table in sealed code, into a memfd that the warden maps and the stub never maps. The MM filter allows `pwrite64` only on that fd (4). `sendto` left the MM allowlist.
+
+### Environment
+
+- **Host hardware:** Apple M3 Pro (arm64), 11 cores, 18 GiB; macOS `25.1.0`
+- **Container:** Docker Desktop `rvisor-dev:arm64` (`--platform linux/arm64`, default Docker seccomp profile), Linux `6.12.54-linuxkit` aarch64, 11 vCPUs, 7.7 GiB
+- **Load:** shared with other agents. The macOS load average was 10 to 21. The run took 9 minutes. Other agents' containers were seen twice: for about 15 s about 4 minutes in, and once more about 7 minutes in (polled every 5 s; which round each hit was not recorded). No other container was seen otherwise.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised)
+- **Commits:** base = `ebf36dd` (`main`, #322), cache = `c2a1f70` (base + fd cache), reply = `5ee617a` (cache + `pwrite64` reply; the tests and docs commit on top changes no measured code). Each binary is built from its own commit with `cargo bench -p rvisor-kernel-platform --bench <name> --no-run`.
+
+Not measured: bare-metal arm64 Linux, hosts without the outer Docker seccomp filter.
+
+### Command
+
+The three variants' `trap_cost` and `systrap_smp` binaries, copied to `/variants/<name>/`, run interleaved in one container. Each round runs the three `trap_cost`s, then the three `systrap_smp`s, for five rounds:
+
+```sh
+for i in 1 2 3 4 5; do
+  for v in base cache reply; do timeout 600 /variants/$v/trap_cost --bench; done
+  for v in base cache reply; do timeout 900 /variants/$v/systrap_smp --bench; done
+done
+```
+
+The output was filtered to the `SeccompTrapPlatform (spin_ns=50us)` and native lines, and to the `systrap_smp` `spin_ns=50us` table rows. One variant alone: `cargo bench -p rvisor-kernel-platform --bench trap_cost`.
+
+### Five-round summary (`trap_cost`, `SeccompTrapPlatform (spin_ns=50us)`, p50, min–max over rounds)
+
+| | base `ebf36dd` | cache `c2a1f70` | reply `5ee617a` |
+|---|---|---|---|
+| syscall trap | 0.83–0.88 µs | 0.83–0.88 µs | 0.83–0.88 µs |
+| 4 KiB page-fault round trip | 4.42–4.88 µs | 3.08–3.17 µs | 2.33–2.50 µs |
+| 4 KiB `map` | 3.08–3.17 µs | 1.75–1.79 µs | 1.04–1.08 µs |
+| 4 KiB `protect` | 1.25–1.33 µs | 1.33–1.38 µs | 0.67 µs |
+| 4 KiB `unmap` | 1.42–1.50 µs | 1.50–1.54 µs | 0.79–0.83 µs |
+
+`systrap_smp` (`spin_ns = 50 µs`, ns per trap per vCPU, median of each invocation, min–max over the 5 rounds):
+
+| vCPUs | mode | base | cache | reply |
+|---|---|---|---|---|
+| 1 | same space | 810–868 | 814–856 | 810–843 |
+| 2 | same space | 955–1063 | 961–1024 | 932–993 |
+| 4 | same space | 1617–1865 | 1742–1923 | 1633–1870 |
+| 8 | same space | 2895–3382 | 2883–3498 | 2921–3661 |
+| 8 | separate spaces | 2645–3135 | 2760–3031 | 2684–3191 |
+
+### Decisions
+
+1. **Keep both.** The ranges do not overlap. The fd cache takes 1.33 µs off `map` and the page fault. The `pwrite64` reply takes about 0.7 µs off every MM RPC, which makes `protect` and `unmap` cheaper than before the #322 security fix (base). Together, `map` costs a third of what it did and the fault round trip about half.
+2. **Cache cost elsewhere.** With the cache alone, `protect`/`unmap` were 0.05–0.08 µs slower, at the edge of the spread. The reply change removes far more than that. Trap paths (syscall, `systrap_smp`) are unchanged within the spread: neither change touches them.
+3. **Not tried:** a `SECCOMP_RET_USER_NOTIF` completion, `MAP_POPULATE` (it moves the host fault into `map` rather than removing it), and batching several MM operations per RPC (needs a `Platform` API change).
+
+<details><summary>Raw output, round 3</summary>
+
+```text
+=== base trap_cost round 3 loadavg 2.89 2.99 3.56 1/321 2457
+native Linux SYS_getpid              | mean=   0.142 us (142.1 ns/call, n=100000)
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.85 us | p50=    0.83 us | p95=    1.04 us | p99=    1.12 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    4.49 us | p50=    4.42 us | p95=    4.62 us | p99=    6.17 us
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   3.08 us (mean    3.36) | protect p50=   1.25 us (mean    1.30) | unmap p50=   1.42 us (mean    1.46)
+=== cache trap_cost round 3 loadavg 2.89 2.99 3.56 1/321 2490
+native Linux SYS_getpid              | mean=   0.138 us (138.2 ns/call, n=100000)
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.88 us | p50=    0.88 us | p95=    0.92 us | p99=    1.12 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.23 us | p50=    3.12 us | p95=    3.25 us | p99=    4.42 us
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   1.75 us (mean    3.92) | protect p50=   1.33 us (mean    1.37) | unmap p50=   1.50 us (mean    1.70)
+=== reply trap_cost round 3 loadavg 2.66 2.94 3.54 1/321 2523
+native Linux SYS_getpid              | mean=   0.136 us (136.2 ns/call, n=100000)
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.86 us | p50=    0.83 us | p95=    1.04 us | p99=    1.12 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.45 us | p50=    2.38 us | p95=    2.71 us | p99=    3.21 us
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   1.04 us (mean    1.10) | protect p50=   0.67 us (mean    0.67) | unmap p50=   0.79 us (mean    0.88)
+=== base systrap_smp round 3 loadavg 2.66 2.94 3.54 1/321 2556
+| spin_ns=50us | 1 | same space | 810 (805-830) | 1.235 (1.204-1.242) |
+| spin_ns=50us | 1 | separate spaces | 814 (803-828) | 1.228 (1.208-1.246) |
+| spin_ns=50us | 2 | same space | 957 (948-971) | 2.085 (2.045-2.101) |
+| spin_ns=50us | 2 | separate spaces | 898 (890-912) | 2.226 (2.187-2.245) |
+| spin_ns=50us | 4 | same space | 1672 (1583-1781) | 2.220 (2.122-2.282) |
+| spin_ns=50us | 4 | separate spaces | 1505 (1457-1548) | 2.488 (2.408-2.531) |
+| spin_ns=50us | 8 | same space | 3382 (2754-3945) | 2.015 (1.796-2.394) |
+| spin_ns=50us | 8 | separate spaces | 2658 (2544-3570) | 2.060 (1.796-2.355) |
+=== cache systrap_smp round 3 loadavg 3.19 3.03 3.54 1/321 2931
+| spin_ns=50us | 1 | same space | 856 (811-874) | 1.168 (1.145-1.233) |
+| spin_ns=50us | 1 | separate spaces | 852 (818-869) | 1.174 (1.151-1.222) |
+| spin_ns=50us | 2 | same space | 995 (954-1288) | 1.989 (1.547-2.092) |
+| spin_ns=50us | 2 | separate spaces | 928 (896-931) | 2.149 (2.100-2.229) |
+| spin_ns=50us | 4 | same space | 1750 (1659-1971) | 2.139 (1.945-2.191) |
+| spin_ns=50us | 4 | separate spaces | 1555 (1474-1692) | 2.427 (2.219-2.521) |
+| spin_ns=50us | 8 | same space | 3498 (2912-4979) | 1.814 (1.276-2.033) |
+| spin_ns=50us | 8 | separate spaces | 2955 (2555-3661) | 2.275 (1.713-2.401) |
+=== reply systrap_smp round 3 loadavg 2.64 2.92 3.49 2/322 3306
+| spin_ns=50us | 1 | same space | 816 (811-827) | 1.225 (1.210-1.233) |
+| spin_ns=50us | 1 | separate spaces | 817 (808-865) | 1.224 (1.156-1.238) |
+| spin_ns=50us | 2 | same space | 939 (927-958) | 2.126 (2.082-2.156) |
+| spin_ns=50us | 2 | separate spaces | 928 (917-953) | 2.138 (2.084-2.174) |
+| spin_ns=50us | 4 | same space | 1668 (1625-1748) | 2.229 (2.190-2.292) |
+| spin_ns=50us | 4 | separate spaces | 1491 (1467-1766) | 2.429 (2.003-2.470) |
+| spin_ns=50us | 8 | same space | 3371 (2736-4098) | 1.838 (1.619-2.383) |
+| spin_ns=50us | 8 | separate spaces | 2784 (2554-3520) | 2.191 (1.976-2.417) |
+```
+
+</details>
+
 ## Arm64 guest CPU features: what the `AT_HWCAP` bits are worth, and the cost of turning guest pointer authentication off
 
 Why: an arm64 guest was shown `AT_HWCAP = AT_HWCAP2 = 0`, and its pointer-authentication signatures used the stub process's keys. `docs/designs/arm64-cpu-baseline.md` has the policy these numbers fed.
@@ -1085,7 +1195,7 @@ systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved ro
 
 1. **One stub vCPU thread per (vCPU, space) slot, each its own thread group.** Same-space throughput at 4 and 8 vCPUs is about 2x what `CLONE_THREAD` threads reach, and close to separate spaces. The price is a pidfd per slot (kicks and teardown go through it), `PR_SET_PDEATHSIG` plus a `getppid` check in each new vCPU process, and the reaper of the warden's pid namespace collecting vCPU processes after their stub dies.
 2. **`map`/`protect`/`unmap` take only the per-space MM lock and never wait for running vCPUs.** The stub's `mmap`/`mprotect`/`munmap` return after the kernel's TLB shootdown, so no vCPU sees the old mapping once the call returns (covered by `systrap_arm64_smp_map_protect_unmap_while_vcpus_run_never_expose_stale_mapping`).
-3. **The warden accepts an MM RPC's completion only from the MM thread's reply datagram.** The reply's length is 1 + errno. This costs about 0.85 µs per MM RPC. It is the cheapest kernel-mediated channel found that a guest cannot forge, because guest vCPUs cannot send on the stub socket. A `SECCOMP_RET_USER_NOTIF` round trip, as gVisor's syscall thread uses, was not measured. The alternative of excluding guest execution during MM RPCs is not possible: a vCPU can forge its own exit report and keep running, so the warden cannot know that no guest code is running.
+3. **The warden accepts an MM RPC's completion only from a channel the guest cannot write.** In #322 that was a reply datagram whose length is 1 + errno, at about 0.85 µs per MM RPC. It has since been replaced by a `pwrite64` reply byte, which is about 0.7 µs cheaper; see "cheaper `map`" above. A `SECCOMP_RET_USER_NOTIF` round trip, as gVisor's syscall thread uses, was not measured. The alternative of excluding guest execution during MM RPCs is not possible: a vCPU can forge its own exit report and keep running, so the warden cannot know that no guest code is running.
 4. **No per-trap identity check of the `sp`-derived slot.** It costs 0.17 µs, about 20 %, per trap. A steered slot can only cross-wire vCPUs of the same space, which are the guest's own threads.
 
 ### Raw output
