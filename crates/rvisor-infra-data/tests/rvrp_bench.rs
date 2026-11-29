@@ -526,15 +526,20 @@ fn rvdt_vs_rvrp_same_run() {
             ring_fetch_longpoll,
         ),
     ];
+    let only = env::var("RVRP_BENCH_CASE").unwrap_or_default();
+    let trials = env::var("RVRP_BENCH_TRIALS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(TRIALS);
     println!("=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===");
-    for trial in 0..TRIALS {
-        println!("--- trial {}/{TRIALS} ---", trial + 1);
+    for trial in 0..trials {
+        println!("--- trial {}/{trials} ---", trial + 1);
         let order = if trial % 2 == 0 {
             [Proto::Rvdt, Proto::Rvrp]
         } else {
             [Proto::Rvrp, Proto::Rvdt]
         };
-        for (label, unit, f) in cases {
+        for (label, unit, f) in cases.iter().filter(|c| c.0.contains(only.as_str())) {
             for proto in order {
                 row(label, unit, proto, f(proto));
             }

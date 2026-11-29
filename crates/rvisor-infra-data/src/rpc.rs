@@ -154,6 +154,7 @@ struct Parked {
 struct WorkerQueue {
     calls: VecDeque<Parked>,
     closed: bool,
+    idle: bool,
 }
 
 /// Per-connection FIFO worker for calls that may block.
@@ -174,6 +175,7 @@ impl ConnWorker {
             queue: Mutex::new(WorkerQueue {
                 calls: VecDeque::new(),
                 closed: false,
+                idle: false,
             }),
             cv: Condvar::new(),
             pending: AtomicUsize::new(0),
@@ -196,8 +198,11 @@ impl ConnWorker {
         }
         self.pending.fetch_add(1, Ordering::AcqRel);
         q.calls.push_back(call);
+        let wake = q.idle;
         drop(q);
-        self.cv.notify_one();
+        if wake {
+            self.cv.notify_one();
+        }
         Ok(())
     }
 
@@ -233,10 +238,23 @@ impl ConnWorker {
             {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 while q.calls.is_empty() && !q.closed {
+                    q.idle = true;
                     q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
+                q.idle = false;
                 if q.closed {
                     return;
+                }
+                batch.extend(q.calls.drain(..));
+            }
+            // A pipelined durable burst may still be arriving from the same read chunk.
+            while batch.len() < MAX_BURST_FRAMES
+                && batch.back().is_some_and(|c| self.is_burst_candidate(c))
+            {
+                thread::yield_now();
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.calls.is_empty() {
+                    break;
                 }
                 batch.extend(q.calls.drain(..));
             }
