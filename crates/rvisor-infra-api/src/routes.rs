@@ -23,6 +23,7 @@ use rvisor_protocol::{
 use crate::backend::{BackendError, LogBackend};
 use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
 use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
+use crate::internal_ingress::{self, IngressRemoteSigner, IngressWakeupHandler, SignRateLimiter};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::membership_bridge::{MembershipApiBridge, MembershipApiError, MembershipWorkerView};
 use crate::routes_m5;
@@ -58,7 +59,7 @@ impl AdminKeyHash {
         Ok(Self { salt, hash })
     }
 
-    fn verify(&self, candidate: &str) -> bool {
+    pub(crate) fn verify(&self, candidate: &str) -> bool {
         let computed = salted_key_hash(&self.salt, candidate.as_bytes());
         constant_time_eq(&computed, &self.hash)
     }
@@ -68,10 +69,14 @@ impl AdminKeyHash {
 pub(crate) struct ApiState {
     pub(crate) backend: LogBackend,
     pub(crate) admin_key: Option<AdminKeyHash>,
+    pub(crate) ingress_signer_key: Option<AdminKeyHash>,
     pub(crate) tenants: TenantRegistry,
     pub(crate) aliases: TenantAliasDirectory,
     pub(crate) ingress: IngressDirectory,
     pub(crate) certs: CertificateKeySource,
+    pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
+    pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
+    pub(crate) ingress_sign_limiter: SignRateLimiter,
     pub(crate) membership: Option<MembershipApiBridge>,
     pub(crate) worker_rpc_timeout: Duration,
     pub(crate) terminate_wait_timeout: Duration,
@@ -82,7 +87,8 @@ pub(crate) struct ApiState {
 /// Dispatch one parsed HTTP request to its v1 route handler.
 pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpResponse {
     let is_frontend = req.path == "/v1/frontend" || req.path.starts_with("/v1/frontend/");
-    let wants_json = is_frontend || req.wants_json();
+    let is_internal = req.path == "/v1/internal" || req.path.starts_with("/v1/internal/");
+    let wants_json = is_frontend || is_internal || req.wants_json();
 
     if req.path == "/healthz" {
         if req.method != "GET" && req.method != "HEAD" {
@@ -103,10 +109,18 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         };
     }
 
+    if internal_ingress::is_internal_signer_path(&req.path) {
+        return internal_ingress::dispatch_internal_signer(req, state);
+    }
+
     let auth = match authenticate_request(req, state, wants_json) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
+
+    if is_internal {
+        return internal_ingress::dispatch_internal_admin(req, auth, state);
+    }
 
     if is_frontend {
         return routes_m5::dispatch_frontend(req, auth, state);
@@ -230,7 +244,7 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
     HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route")
 }
 
-fn extract_bearer_token(req: &HttpRequest) -> Option<&str> {
+pub(crate) fn extract_bearer_token(req: &HttpRequest) -> Option<&str> {
     let mut auth_headers = req.headers_named("authorization");
     let raw = auth_headers.next()?;
     if auth_headers.next().is_some() {
@@ -257,6 +271,18 @@ fn authenticate_request(
     let has_admin = state.admin_key.is_some();
     let has_tenants = state.tenants.has_tenants();
     if !has_admin && !has_tenants {
+        if let Some(ref signer_key) = state.ingress_signer_key
+            && let Some(token) = extract_bearer_token(req)
+            && signer_key.verify(token)
+        {
+            return Err(HttpResponse::error(
+                wants_json,
+                403,
+                "Forbidden",
+                "forbidden",
+                "ingress signer token is restricted to internal cert fetch and signing endpoints",
+            ));
+        }
         return Ok(AuthIdentity::Unauthenticated);
     }
 
@@ -294,6 +320,18 @@ fn authenticate_request(
             ));
         }
         return Ok(AuthIdentity::Tenant(tenant_id));
+    }
+
+    if let Some(ref signer_key) = state.ingress_signer_key
+        && signer_key.verify(token)
+    {
+        return Err(HttpResponse::error(
+            wants_json,
+            403,
+            "Forbidden",
+            "forbidden",
+            "ingress signer token is restricted to internal cert fetch and signing endpoints",
+        ));
     }
 
     Err(unauthorized())

@@ -968,6 +968,22 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
         return dispatch_frontend(req, path, &state);
     }
 
+    if path == "/v1/aliases"
+        || path.starts_with("/v1/aliases/")
+        || path == "/v1/tenants"
+        || path.starts_with("/v1/tenants/")
+        || path == "/v1/ingress"
+        || path.starts_with("/v1/ingress/")
+    {
+        return RawResponse::error(
+            wants_json,
+            501,
+            "Not Implemented",
+            "not_implemented",
+            "M5 aliases/tenants/ingress routes require the real control plane (`--mode real`)",
+        );
+    }
+
     if let Some(rest) = path.strip_prefix("/v1/sandboxes/") {
         if let Some((id_str, action)) = rest.split_once('/') {
             return match action {

@@ -4,7 +4,7 @@
 //!
 //! Usage:
 //! ```sh
-//! rvisor-infra-api --listen <host:port> [--shard <id>=<host:port>...] [--log <host:port>] [--scheduler <host:port>] [--state-dir <dir>] [--addr-file <path>] [--api-key <key>] [--ready-timeout-ms <ms>] [--batch-window-ms <ms>] [--apps-domain <domain>]
+//! rvisor-infra-api --listen <host:port> [--shard <id>=<host:port>...] [--log <host:port>] [--scheduler <host:port>] [--state-dir <dir>] [--addr-file <path>] [--api-key <key>] [--ingress-signer-token <token>] [--ready-timeout-ms <ms>] [--batch-window-ms <ms>] [--apps-domain <domain>]
 //! ```
 
 use std::env;
@@ -23,6 +23,7 @@ use rvisor_protocol::{LeaderTerm, ShardId};
 
 const SCHEDULER_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const ENV_API_KEY: &str = "RVISOR_API_KEY";
+const ENV_INGRESS_SIGNER_TOKEN: &str = "RVISOR_INGRESS_SIGNER_TOKEN";
 
 struct CliArgs {
     listen: String,
@@ -33,6 +34,7 @@ struct CliArgs {
     state_dir: Option<PathBuf>,
     addr_file: Option<PathBuf>,
     api_key: Option<String>,
+    ingress_signer_token: Option<String>,
     ready_timeout_ms: Option<u64>,
     batch_window_ms: Option<u64>,
     apps_domain: Option<String>,
@@ -53,6 +55,7 @@ fn usage() -> &'static str {
      Optional options:\n\
        --addr-file <path>                 Atomically write bound <host:port> address to file\n\
        --api-key <key>                    Require Authorization: Bearer <key> on /v1/* (overrides RVISOR_API_KEY)\n\
+       --ingress-signer-token <token>     Dedicated Bearer token for /v1/internal/ingress/{certs/fetch,sign} (overrides RVISOR_INGRESS_SIGNER_TOKEN)\n\
        --ready-timeout-ms <ms>            Default readiness/terminate wait timeout in milliseconds\n\
        --batch-window-ms <ms>             Multi-shard leader batching window in milliseconds\n\
        --apps-domain <domain>             Platform apps wildcard domain (default: apps.rvisor.local)\n\
@@ -68,6 +71,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut addr_file: Option<PathBuf> = None;
     let mut api_key: Option<String> = None;
+    let mut ingress_signer_token: Option<String> = None;
     let mut ready_timeout_ms: Option<u64> = None;
     let mut batch_window_ms: Option<u64> = None;
     let mut apps_domain: Option<String> = None;
@@ -119,6 +123,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             "--state-dir" => state_dir = Some(PathBuf::from(next_val()?)),
             "--addr-file" => addr_file = Some(PathBuf::from(next_val()?)),
             "--api-key" => api_key = Some(next_val()?),
+            "--ingress-signer-token" => ingress_signer_token = Some(next_val()?),
             "--ready-timeout-ms" => {
                 let raw_ms = next_val()?;
                 ready_timeout_ms = Some(
@@ -175,6 +180,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         state_dir,
         addr_file,
         api_key,
+        ingress_signer_token,
         ready_timeout_ms,
         batch_window_ms,
         apps_domain,
@@ -381,8 +387,14 @@ fn main() {
 
     let env_api_key = env::var(ENV_API_KEY).ok();
     let api_key = resolve_api_key(cli.api_key.as_deref(), env_api_key.as_deref());
+    let env_signer_token = env::var(ENV_INGRESS_SIGNER_TOKEN).ok();
+    let ingress_signer_token = resolve_api_key(
+        cli.ingress_signer_token.as_deref(),
+        env_signer_token.as_deref(),
+    );
     let mut config = ApiConfig::new(listen_addr, backend)
         .with_api_key(api_key)
+        .with_ingress_signer_token(ingress_signer_token)
         .with_ingress(ingress);
     if let Some(bridge) = membership {
         config = config.with_membership(bridge);
@@ -454,6 +466,8 @@ mod tests {
             "2",
             "--apps-domain",
             "apps.example.test",
+            "--ingress-signer-token",
+            "signer-cli-tok",
         ]
         .into_iter()
         .map(ToOwned::to_owned)
@@ -464,6 +478,10 @@ mod tests {
         assert_eq!(parsed.ready_timeout_ms, Some(3000));
         assert_eq!(parsed.batch_window_ms, Some(2));
         assert_eq!(parsed.apps_domain.as_deref(), Some("apps.example.test"));
+        assert_eq!(
+            parsed.ingress_signer_token.as_deref(),
+            Some("signer-cli-tok")
+        );
 
         let ep0 = parse_shard_spec(&parsed.shards[0]).unwrap();
         assert_eq!(ep0.shard_id, 0);
