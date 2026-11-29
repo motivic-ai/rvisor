@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
 fn main() {
-    eprintln!("rvisor-warden: not yet implemented");
-    std::process::exit(1);
+    std::process::exit(rvisor_warden::main_entry());
 }

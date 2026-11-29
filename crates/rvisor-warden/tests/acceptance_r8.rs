@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
+#![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 
 //! Black-box acceptance tests for Package R8 (`rvisor-warden` binary).
 //!
 //! Launches the `rvisor-warden` binary with fresh temporary directories and
 //! speaks `rvisor_protocol::WardenControlMessage` over its listening Unix socket.
-//! Do not weaken these tests; remove `#[ignore]` once passing.
+//! Runs live on Linux arm64 (`PtracePlatform` + `LinuxHost`).
 
 use std::fs;
 use std::io::{Read, Write};
@@ -12,12 +13,14 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
-    Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm, JobId,
-    PlacementEpoch, WardenControlMessage, WardenStartColdBoot, WardenTerminate,
+    Attempt, ExitReason, ExitRecord, FrameHeader, JobId, PlacementEpoch, RECORD_VERSION,
+    WardenControlMessage, WardenStartColdBoot, WardenTerminate,
 };
 
 struct TempDir(PathBuf);
@@ -51,6 +54,24 @@ impl ChildGuard {
         Self(Some(child))
     }
 
+    fn take_stdout(&mut self) -> std::process::ChildStdout {
+        self.0
+            .as_mut()
+            .expect("child running")
+            .stdout
+            .take()
+            .expect("stdout piped")
+    }
+
+    fn take_stderr(&mut self) -> std::process::ChildStderr {
+        self.0
+            .as_mut()
+            .expect("child running")
+            .stderr
+            .take()
+            .expect("stderr piped")
+    }
+
     fn wait_timeout(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -75,18 +96,86 @@ impl Drop for ChildGuard {
     }
 }
 
-fn fixtures_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("RVISOR_FIXTURES_DIR") {
-        return PathBuf::from(dir);
+fn load_arm64_fixture(name: &str) -> Vec<u8> {
+    if let Some(dir) = std::env::var_os("RVISOR_FIXTURES_DIR") {
+        let p = PathBuf::from(dir).join(name);
+        if p.is_file() {
+            return fs::read(&p)
+                .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", p.display()));
+        }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let fallback = workspace_root
         .join("target")
         .join("fixtures")
         .join("aarch64-linux-musl")
+        .join(name);
+    if fallback.is_file() {
+        return fs::read(&fallback).unwrap_or_else(|e| {
+            panic!(
+                "failed to read arm64 fixture `{name}` from {}: {e}",
+                fallback.display()
+            )
+        });
+    }
+
+    // Plain `cargo test --workspace` may run before `cargo xtask fixtures`; compile
+    // the fixture on demand into a unique temporary file and clean it up immediately.
+    let src_rel = match name {
+        "spinloop" => "fixtures/spinloop.rs",
+        "spinloop-raw-sigaction" => "fixtures/spinloop_raw_sigaction.rs",
+        other => panic!(
+            "unknown arm64 fixture `{other}` and {} does not exist (run `cargo xtask fixtures`)",
+            fallback.display()
+        ),
+    };
+    let src = workspace_root.join(src_rel);
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_out = std::env::temp_dir().join(format!(
+        "rvisor-r8-fixture-{name}-{}-{seq}",
+        std::process::id()
+    ));
+
+    let status = Command::new("rustc")
+        .current_dir(&workspace_root)
+        .args([
+            "--edition=2024",
+            "--target",
+            "aarch64-unknown-linux-musl",
+            "-C",
+            "linker=rust-lld",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-O",
+            "-o",
+        ])
+        .arg(&tmp_out)
+        .arg(&src)
+        .status()
+        .unwrap_or_else(|e| {
+            panic!(
+                "failed to invoke rustc to build arm64 fixture `{name}` (run `cargo xtask fixtures`): {e}"
+            )
+        });
+    let bytes = if status.success() {
+        fs::read(&tmp_out)
+    } else {
+        let _ = fs::remove_file(&tmp_out);
+        panic!(
+            "arm64 fixture `{name}` missing at {} and on-demand rustc build exited with {status} (run `cargo xtask fixtures`)",
+            fallback.display()
+        );
+    };
+    let _ = fs::remove_file(&tmp_out);
+    bytes.unwrap_or_else(|e| panic!("failed to read compiled fixture `{name}`: {e}"))
 }
 
 fn connect_with_retry(sock: &Path, timeout: Duration) -> UnixStream {
@@ -121,22 +210,104 @@ fn read_warden_frame(stream: &mut UnixStream) -> WardenControlMessage {
     msg
 }
 
+#[derive(Default)]
+struct PipeBuffer {
+    bytes: Vec<u8>,
+    eof: bool,
+}
+
+struct PipeCapture {
+    state: Arc<(Mutex<PipeBuffer>, Condvar)>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl PipeCapture {
+    fn spawn<R: Read + Send + 'static>(mut reader: R) -> Self {
+        let state = Arc::new((Mutex::new(PipeBuffer::default()), Condvar::new()));
+        let state_bg = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let (lock, cv) = &*state_bg;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.bytes.extend_from_slice(&buf[..n]);
+                        cv.notify_all();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let (lock, cv) = &*state_bg;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.eof = true;
+            cv.notify_all();
+        });
+        Self {
+            state,
+            thread: Some(handle),
+        }
+    }
+
+    fn wait_for_bytes(&self, needle: &[u8], timeout: Duration) -> Result<(), Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if guard.bytes.windows(needle.len()).any(|w| w == needle) {
+                return Ok(());
+            }
+            if guard.eof {
+                return Err(guard.bytes.clone());
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(guard.bytes.clone());
+            }
+            let (g, _) = cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+    }
+
+    fn snapshot(&self) -> String {
+        let (lock, _) = &*self.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&guard.bytes).into_owned()
+    }
+
+    fn join(mut self) {
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn run_fixture_cold_boot_and_sigterm(fixture_name: &str) {
-    let fixture_path = fixtures_dir().join(fixture_name);
-    assert!(
-        fixture_path.is_file(),
-        "missing gate fixture {} — run `cargo xtask fixtures`",
-        fixture_path.display()
-    );
+    let fixture_bytes = load_arm64_fixture(fixture_name);
 
     let tmp = TempDir::new("rvisor-r8");
     let sock_path = tmp.0.join("warden.sock");
     let blob_dir = tmp.0.join("blobs");
     let journal_path = tmp.0.join("exit.journal");
-    fs::create_dir_all(&blob_dir).unwrap();
 
-    // Note: Once B0 lands, R8 populates the blob directory with the image blob
-    // and Spec index blob using rvisor-blob's directory format.
+    // Populate B0 LocalDirStore with the fixture ELF data blob and ColdBootSpec index blob.
+    let store = LocalDirStore::open(&blob_dir).expect("open LocalDirStore");
+    let (elf_blob_id, _) = store
+        .put_data(&fixture_bytes)
+        .expect("store fixture ELF data blob");
+    let spec = ColdBootSpec {
+        image: elf_blob_id,
+        argv: vec![fixture_name.to_owned()],
+        env: vec![],
+    };
+    let (spec_blob, _) = store
+        .put_cold_boot_spec(&spec)
+        .expect("store ColdBootSpec index blob");
+
     let mut warden = ChildGuard::spawn(
         Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
             .arg("--control-socket")
@@ -146,6 +317,8 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str) {
             .arg("--exit-journal")
             .arg(&journal_path),
     );
+    let stdout_cap = PipeCapture::spawn(warden.take_stdout());
+    let stderr_cap = PipeCapture::spawn(warden.take_stderr());
 
     let mut conn = connect_with_retry(&sock_path, Duration::from_secs(2));
     let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
@@ -153,10 +326,7 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str) {
         worker_id: 1,
         attempt: Attempt(1),
         epoch: PlacementEpoch(1),
-        spec_blob: BlobId::new(
-            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
-            [0x11; 32],
-        ),
+        spec_blob,
         lease_deadline_ms: 30_000,
     });
     conn.write_all(&start.encode_frame(1).unwrap())
@@ -164,38 +334,68 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str) {
 
     assert_eq!(read_warden_frame(&mut conn), WardenControlMessage::Ready);
 
+    // Wait for `ready\n` emitted by the fixture once its SIGTERM handler is installed
+    // so there is zero startup/SIGTERM race (Issue #34).
+    if let Err(captured) = stdout_cap.wait_for_bytes(b"ready\n", Duration::from_secs(10)) {
+        panic!(
+            "fixture `{fixture_name}` did not emit `ready\\n` on stdout (stdout={:?}, stderr={:?})",
+            String::from_utf8_lossy(&captured),
+            stderr_cap.snapshot()
+        );
+    }
+
     let term = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 });
     conn.write_all(&term.encode_frame(2).unwrap())
         .expect("send Terminate");
 
     let exited = read_warden_frame(&mut conn);
-    match exited {
+    let socket_rec = match exited {
         WardenControlMessage::Exited(rec) => {
+            assert_eq!(rec.record_version, RECORD_VERSION);
+            assert_eq!(rec.job_id, JobId::new(1, 1));
+            assert_eq!(rec.worker_id, 1);
+            assert_eq!(rec.attempt, Attempt(1));
+            assert_eq!(rec.epoch, PlacementEpoch(1));
             assert_eq!(rec.reason, ExitReason::Exited);
             assert_eq!(rec.exit_code, 0);
+            rec
         }
-        other => panic!("expected WardenControlMessage::Exited(0), got {other:?}"),
-    }
+        other => panic!(
+            "expected WardenControlMessage::Exited(0), got {other:?} (stderr={:?})",
+            stderr_cap.snapshot()
+        ),
+    };
 
     let status = warden
         .wait_timeout(Duration::from_secs(5))
         .expect("warden should exit cleanly after guest terminates");
-    assert!(status.success(), "warden exited with {status}");
+    assert!(
+        status.success(),
+        "warden exited with {status} (stderr={:?})",
+        stderr_cap.snapshot()
+    );
+
+    stdout_cap.join();
+    stderr_cap.join();
 
     let journal_bytes = fs::read(&journal_path).expect("exit journal written");
     let rec = ExitRecord::decode(&journal_bytes).expect("decode ExitRecord from exit journal");
+    assert_eq!(rec, socket_rec);
     assert_eq!(rec.reason, ExitReason::Exited);
     assert_eq!(rec.exit_code, 0);
+    assert!(
+        !sock_path.exists(),
+        "warden must unlink control socket {} on clean exit",
+        sock_path.display()
+    );
 }
 
 #[test]
-#[ignore = "acceptance: G1 R8"]
 fn r8_cold_boot_spinloop_sigterm_exits_zero_and_journals() {
     run_fixture_cold_boot_and_sigterm("spinloop");
 }
 
 #[test]
-#[ignore = "acceptance: G1 R8"]
 fn r8_cold_boot_raw_sigaction_trampoline_exits_zero() {
     run_fixture_cold_boot_and_sigterm("spinloop-raw-sigaction");
 }
