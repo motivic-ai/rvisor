@@ -1524,6 +1524,7 @@ fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
         rx_batch_size: 32,
         rx_poll_timeout: Duration::from_millis(120),
         default_timer_interval: None,
+        ..WardenNicPumpConfig::default()
     };
 
     let mut pump_a = WardenShmNicPump::spawn(
@@ -1709,6 +1710,7 @@ fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
             rx_batch_size: 8,
             rx_poll_timeout: Duration::from_millis(20),
             default_timer_interval: None,
+            ..WardenNicPumpConfig::default()
         },
     )
     .expect("spawn backpressure pump");
@@ -1826,6 +1828,7 @@ fn shm_nic_pump_timer_wheel_wakeup_and_immediate_shutdown() {
         rx_batch_size: 16,
         rx_poll_timeout: Duration::from_millis(25),
         default_timer_interval: None,
+        ..WardenNicPumpConfig::default()
     };
     let mut pump = WardenShmNicPump::spawn(
         warden,
@@ -2036,6 +2039,7 @@ fn shm_nic_pump_pause_for_snapshot_exact_cursor_drain_zero_loss_zero_dup() {
         rx_batch_size: 4,
         rx_poll_timeout: Duration::from_millis(20),
         default_timer_interval: None,
+        ..WardenNicPumpConfig::default()
     };
     let mut pump = WardenShmNicPump::spawn(
         warden,

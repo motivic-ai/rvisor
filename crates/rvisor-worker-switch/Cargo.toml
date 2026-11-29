@@ -10,6 +10,7 @@ readme.workspace = true
 [dependencies]
 rvisor-protocol = { workspace = true }
 rvisor-ring = { workspace = true }
+mio = { workspace = true, features = ["os-ext"] }
 socket2 = { workspace = true }
 
 [lints]
@@ -17,4 +18,8 @@ workspace = true
 
 [[bench]]
 name = "nic_ring_bench"
+harness = false
+
+[[bench]]
+name = "l2_wakeup_bench"
 harness = false
