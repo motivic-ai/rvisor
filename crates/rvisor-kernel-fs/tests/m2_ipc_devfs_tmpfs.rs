@@ -38,7 +38,7 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_table::{
     Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, held_lock_count,
 };
-use rvisor_kernel_task::{ClockId, SpawnedTask, TaskHandleSet, TaskTables};
+use rvisor_kernel_task::{ClockId, ClockOffsets, SpawnedTask, TaskHandleSet, TaskTables};
 
 // ---------------------------------------------------------------------------
 // 100% safe Rule-H1 TestHost tracking `fill_random` calls
@@ -1323,6 +1323,54 @@ fn eventfd_counter_semaphore_nonblock_and_overflow_blocking() {
 // ===========================================================================
 // 4. Package F8 (Part 2): poll / select & epoll
 // ===========================================================================
+
+/// After a restore the sandbox clock is behind the host's; a relative timeout armed on
+/// it must still wait its full length in `poll` and `epoll_wait`.
+#[test]
+fn poll_and_epoll_wait_time_out_on_the_rebased_clock() {
+    let mut env = TestEnv::new();
+    let rebase = env.tasks.clock_rebase();
+    let behind = 100_000_000u64;
+    if let Some(short) = (2 * behind).checked_sub(rebase.now_nanos(ClockId::Monotonic)) {
+        thread::sleep(Duration::from_nanos(short));
+    }
+    rebase.set_offsets(ClockOffsets {
+        monotonic_offset_ns: -(behind as i64),
+        ..rebase.offsets()
+    });
+    let (rfd, _wfd) = env.vfs.create_pipe(&env.thread, &env.fds, 0).unwrap();
+    let ep = env.vfs.epoll_create1(&env.thread, &env.fds, 0).unwrap();
+    let sp = env.spawn_task();
+    let timeout = Duration::from_millis(50);
+
+    let mut entries = [PollFd {
+        fd: rfd as i32,
+        events: EPOLLIN as u16,
+        revents: 0,
+    }];
+    let start = Instant::now();
+    let dl = rebase.deadline_after(ClockId::Monotonic, timeout.as_nanos() as u64);
+    let res = env
+        .vfs
+        .poll_fds(&env.fds, &mut entries, Some(dl), &sp.owner, &mut env.thread)
+        .unwrap();
+    assert_eq!(res, PollOutcome::TimedOut);
+    assert!(start.elapsed() >= timeout, "poll: {:?}", start.elapsed());
+
+    let mut out = [EpollEvent::default(); 1];
+    let start = Instant::now();
+    let dl = rebase.deadline_after(ClockId::Monotonic, timeout.as_nanos() as u64);
+    let res = env
+        .vfs
+        .epoll_wait(&env.fds, ep, &mut out, Some(dl), &sp.owner, &mut env.thread)
+        .unwrap();
+    assert_eq!(res, EpollWaitOutcome::TimedOut);
+    assert!(
+        start.elapsed() >= timeout,
+        "epoll_wait: {:?}",
+        start.elapsed()
+    );
+}
 
 #[test]
 fn poll_and_select_blocking_timeout_interrupt_and_raii_cleanup() {
