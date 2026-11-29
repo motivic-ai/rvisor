@@ -10,7 +10,7 @@ use rvisor_kernel_net::vfs_seam::SendMsgControl;
 
 use crate::sys::_sock::{
     ARM64_SYS_SENDMSG, MAX_CMSG_LEN, MAX_RW_COUNT, MAX_SOCK_IO, UIO_MAXIOV, caller_creds,
-    fd_from_arg, is_fd_nonblock, require_net, wait_for_fd_readiness,
+    fd_from_arg, queue_sigpipe, require_net, retry_fd_blocking,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -129,8 +129,8 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let creds = caller_creds(ctx);
     let dontwait = flags.contains(MsgFlags::DONTWAIT);
 
-    loop {
-        match net.sendmsg(
+    match retry_fd_blocking(ctx, fd, PollEvents::OUT, dontwait, |ctx| {
+        net.sendmsg(
             vfs,
             ctx.thread,
             fd_table,
@@ -140,24 +140,15 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             &control,
             flags,
             creds,
-        ) {
-            Ok(n) => return SyscallOutcome::Return(n as u64),
-            Err(Errno::EAGAIN) => {
-                if dontwait {
-                    return Errno::EAGAIN.into();
-                }
-                let nonblock = match is_fd_nonblock(vfs, ctx.thread, fd_table, fd) {
-                    Ok(nb) => nb,
-                    Err(err) => return err.into(),
-                };
-                if nonblock {
-                    return Errno::EAGAIN.into();
-                }
-                if let Err(outcome) = wait_for_fd_readiness(ctx, fd, PollEvents::OUT) {
-                    return outcome;
-                }
+        )
+    }) {
+        Ok(n) => SyscallOutcome::Return(n as u64),
+        Err(SyscallOutcome::Error(Errno::EPIPE)) => {
+            if !flags.contains(MsgFlags::NOSIGNAL) {
+                queue_sigpipe(ctx);
             }
-            Err(err) => return err.into(),
+            Errno::EPIPE.into()
         }
+        Err(outcome) => outcome,
     }
 }

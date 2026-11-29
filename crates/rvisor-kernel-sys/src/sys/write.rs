@@ -6,7 +6,9 @@ use rvisor_kernel_arch::arm64::syscall::SYS_WRITE as SYS_WRITE_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_WRITE as SYS_WRITE_X86_64;
 use rvisor_kernel_core::host;
 
-use crate::sys::_sock::{MAX_RW_COUNT, MAX_SOCK_IO, fd_exists, vfs_write_blocking};
+use crate::sys::_sock::{
+    MAX_RW_COUNT, MAX_SOCK_IO, fd_exists, queue_sigpipe, vfs_write_blocking,
+};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "write";
@@ -28,6 +30,10 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         if count == 0 {
             return match vfs.write(ctx.thread, fd_table, fd_u32, &[]) {
                 Ok(n) => SyscallOutcome::Return(n as u64),
+                Err(Errno::EPIPE) => {
+                    queue_sigpipe(ctx);
+                    Errno::EPIPE.into()
+                }
                 Err(err) => err.into(),
             };
         }

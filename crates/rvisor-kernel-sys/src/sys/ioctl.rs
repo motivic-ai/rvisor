@@ -2,9 +2,10 @@
 //! `NetSubsystem::socket_ifreq_ioctl`, and fall back to `Vfs::ioctl`.
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::fcntl::O_NONBLOCK;
 use rvisor_kernel_arch::arm64::syscall::SYS_IOCTL as SYS_IOCTL_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_IOCTL as SYS_IOCTL_X86_64;
-use rvisor_kernel_fs::FileKind;
+use rvisor_kernel_fs::{FileKind, OpenFlags};
 use rvisor_kernel_net::sockabi::{
     FIONBIO, FIONREAD, IFREQ_LEN, SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX,
     SIOCGIFMTU, SIOCGIFNETMASK,
@@ -42,12 +43,46 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             }
         }
         FIONBIO => {
-            let enable = match ctx.read_i32(arg) {
-                Ok(v) => u64::from(v != 0),
+            let pinned = match fd_table.get_and_pin(ctx.thread, vfs.file_table(), fd) {
+                Ok(p) => p,
                 Err(err) => return err.into(),
             };
-            match vfs.ioctl(ctx.thread, fd_table, fd, FIONBIO, enable) {
-                Ok(_) => SyscallOutcome::Return(0),
+            let cur_flags = {
+                let pin = ctx.thread.pin();
+                vfs.file_table().status_flags(&pin, pinned.handle())
+            };
+            let Some(cur_flags) = cur_flags else {
+                vfs.unpin_file(ctx.thread, pinned);
+                return Errno::EBADF.into();
+            };
+            if cur_flags.contains(OpenFlags::PATH) {
+                vfs.unpin_file(ctx.thread, pinned);
+                return Errno::EBADF.into();
+            }
+            let enable = match ctx.read_i32(arg) {
+                Ok(v) => v != 0,
+                Err(err) => {
+                    vfs.unpin_file(ctx.thread, pinned);
+                    return err.into();
+                }
+            };
+            let res = {
+                let pin = ctx.thread.pin();
+                match vfs.file_table().status_flags(&pin, pinned.handle()) {
+                    Some(flags) => {
+                        let next = if enable {
+                            flags | OpenFlags::NONBLOCK
+                        } else {
+                            OpenFlags::from_bits(flags.bits() & !O_NONBLOCK)
+                        };
+                        vfs.file_table().set_status_flags(&pin, pinned.handle(), next)
+                    }
+                    None => Err(Errno::EBADF),
+                }
+            };
+            vfs.unpin_file(ctx.thread, pinned);
+            match res {
+                Ok(()) => SyscallOutcome::Return(0),
                 Err(err) => err.into(),
             }
         }

@@ -6,8 +6,8 @@ use rvisor_kernel_fs::PollEvents;
 use rvisor_kernel_net::abi::MsgFlags;
 
 use crate::sys::_sock::{
-    ARM64_SYS_SENDTO, MAX_SOCK_IO, caller_creds, fd_from_arg, is_fd_nonblock, require_net,
-    socklen_from_arg, wait_for_fd_readiness,
+    ARM64_SYS_SENDTO, MAX_SOCK_IO, caller_creds, fd_from_arg, queue_sigpipe, require_net,
+    retry_fd_blocking, socklen_from_arg,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -35,9 +35,13 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             Ok(l) => l,
             Err(err) => return err.into(),
         };
-        match ctx.read_sockaddr(dest_ptr, addrlen) {
-            Ok(a) => Some(a),
-            Err(err) => return err.into(),
+        if addrlen == 0 {
+            None
+        } else {
+            match ctx.read_sockaddr(dest_ptr, addrlen) {
+                Ok(a) => Some(a),
+                Err(err) => return err.into(),
+            }
         }
     } else {
         None
@@ -56,8 +60,8 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let creds = caller_creds(ctx);
     let dontwait = flags.contains(MsgFlags::DONTWAIT);
 
-    loop {
-        match net.sendto_with_creds(
+    match retry_fd_blocking(ctx, fd, PollEvents::OUT, dontwait, |ctx| {
+        net.sendto_with_creds(
             vfs,
             ctx.thread,
             fd_table,
@@ -66,24 +70,15 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             flags,
             dest.as_ref(),
             creds,
-        ) {
-            Ok(n) => return SyscallOutcome::Return(n as u64),
-            Err(Errno::EAGAIN) => {
-                if dontwait {
-                    return Errno::EAGAIN.into();
-                }
-                let nonblock = match is_fd_nonblock(vfs, ctx.thread, fd_table, fd) {
-                    Ok(nb) => nb,
-                    Err(err) => return err.into(),
-                };
-                if nonblock {
-                    return Errno::EAGAIN.into();
-                }
-                if let Err(outcome) = wait_for_fd_readiness(ctx, fd, PollEvents::OUT) {
-                    return outcome;
-                }
+        )
+    }) {
+        Ok(n) => SyscallOutcome::Return(n as u64),
+        Err(SyscallOutcome::Error(Errno::EPIPE)) => {
+            if !flags.contains(MsgFlags::NOSIGNAL) {
+                queue_sigpipe(ctx);
             }
-            Err(err) => return err.into(),
+            Errno::EPIPE.into()
         }
+        Err(outcome) => outcome,
     }
 }
