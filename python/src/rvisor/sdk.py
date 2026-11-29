@@ -78,15 +78,26 @@ from .types import (
     CreateMode,
     ExecResult,
     ExitReason,
+    FrontendQuotasResponse,
+    FrontendSandboxItem,
+    FrontendSandboxResponse,
+    FrontendSandboxesResponse,
+    FrontendSandboxesSummary,
+    FrontendWorkersResponse,
+    FrontendWorkersSummary,
     HealthStatus,
     JobTier,
     PreemptionOutcome,
     SandboxExit,
     SandboxInfo,
+    ShardQuotaUsage,
     Snapshot,
     SnapshotMode,
+    TenantQuotaSnapshot,
     TerminateOutcome,
     TerminateResponse,
+    TierQuotaConfig,
+    TierQuotaUsage,
     WorkerInfo,
     validate_digest,
     validate_job_id,
@@ -777,8 +788,38 @@ class App:
         return self.function(fn)
 
 
+class _FrontendNamespace:
+    """Read-only `/v1/frontend/*` JSON display namespace (`rvisor.frontend.*`)."""
+
+    @staticmethod
+    def sandboxes(*, client: Client | None = None) -> FrontendSandboxesResponse:
+        """Read-only JSON display summary of sandboxes (`GET /v1/frontend/sandboxes`)."""
+        return _get_default_client(client=client).frontend_sandboxes()
+
+    @staticmethod
+    def sandbox(job_id: str, *, client: Client | None = None) -> FrontendSandboxResponse:
+        """Read-only JSON display view of one sandbox (`GET /v1/frontend/sandboxes/<id>`)."""
+        return _get_default_client(client=client).frontend_sandbox(job_id)
+
+    @staticmethod
+    def workers(*, client: Client | None = None) -> FrontendWorkersResponse:
+        """Read-only JSON display summary of workers (`GET /v1/frontend/workers`)."""
+        return _get_default_client(client=client).frontend_workers()
+
+    @staticmethod
+    def quotas(
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> FrontendQuotasResponse:
+        """Read-only JSON display of tenant quotas (`GET /v1/frontend/quotas`)."""
+        return _get_default_client(client=client).frontend_quotas(tenant_id=tenant_id)
+
+
 class _RvisorNamespace:
     """Namespace exposed via `from rvisor import rvisor`."""
+
+    frontend = _FrontendNamespace()
 
     App = App
     Sandbox = Sandbox
@@ -797,6 +838,17 @@ class _RvisorNamespace:
     WorkerInfo = WorkerInfo
     TerminateResponse = TerminateResponse
     HealthStatus = HealthStatus
+    FrontendSandboxesSummary = FrontendSandboxesSummary
+    FrontendSandboxItem = FrontendSandboxItem
+    FrontendSandboxesResponse = FrontendSandboxesResponse
+    FrontendSandboxResponse = FrontendSandboxResponse
+    FrontendWorkersSummary = FrontendWorkersSummary
+    FrontendWorkersResponse = FrontendWorkersResponse
+    TierQuotaConfig = TierQuotaConfig
+    ShardQuotaUsage = ShardQuotaUsage
+    TierQuotaUsage = TierQuotaUsage
+    TenantQuotaSnapshot = TenantQuotaSnapshot
+    FrontendQuotasResponse = FrontendQuotasResponse
 
     # Data primitives & client
     Ring = Ring

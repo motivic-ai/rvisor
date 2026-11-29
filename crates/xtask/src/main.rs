@@ -92,8 +92,9 @@ fn print_usage() {
          \x20                                        Run <crate>'s tests on Linux (native or arm64 dev container)\n\
          \x20 conform [args...]                      Run conformance suite in release mode (rvisor-conformance)\n\
          \x20 bench <name> [args...]                 Run benchmark or scoreboard in release mode (e.g. `bench join`)\n\
-         \x20 local-stack [args...]                  Start the one-command local stack (`rvisor local up`)\n\
-         \x20 e2e [args...]                          Run Python SDK unit tests and `e2e/run_e2e.py`\n\
+         \x20 local-stack [up|smoke] [--no-build] [args...]\n\
+         \x20                                        Build fresh binaries and run `rvisor local <up|smoke>`\n\
+         \x20 e2e [--no-build] [args...]             Run Python SDK unit tests and `e2e/run_e2e.py`\n\
          \x20 fixtures [--arch arm64|x86_64|all]     Build musl-static gate test fixtures"
     );
 }
@@ -310,11 +311,87 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
     run_checked(&mut cmd, "cargo xtask bench (--release)")
 }
 
+fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}=");
+    let mut last: Option<&'a str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            if let Some(val) = args.get(i + 1) {
+                last = Some(val.as_str());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = args[i].strip_prefix(&prefix) {
+            last = Some(val);
+        }
+        i += 1;
+    }
+    last
+}
+
+fn build_local_stack_bins(root: &Path, include_warden: bool) -> Result<(), String> {
+    let mut build = Command::new("cargo");
+    build.current_dir(root).args([
+        "build",
+        "--bin",
+        "rvisor",
+        "--bin",
+        "rvisor-infra-api",
+        "--bin",
+        "rvisor-infra-scheduler",
+        "--bin",
+        "rvisor-bench",
+        "--bin",
+        "rvisor-infra-data",
+    ]);
+    if include_warden {
+        build.args(["--bin", "rvisor-worker", "--bin", "rvisor-warden"]);
+    }
+    println!("==> Building fresh local-stack binaries");
+    run_checked(&mut build, "build local-stack binaries")
+}
+
 fn cmd_local_stack(root: &Path, args: &[String]) -> Result<(), String> {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-h" | "--help" | "help")
+    ) {
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(root)
+            .args(["run", "-p", "rvisor", "--", "local", "--help"]);
+        return run_checked(&mut cmd, "cargo xtask local-stack --help");
+    }
+    let (subcmd, rest) = match args.first().map(String::as_str) {
+        Some("up") => ("up", &args[1..]),
+        Some("smoke") => ("smoke", &args[1..]),
+        _ => ("up", args),
+    };
+
+    let mut no_build = false;
+    let mut forwarded = Vec::with_capacity(rest.len());
+    for arg in rest {
+        if arg == "--no-build" {
+            no_build = true;
+        } else {
+            forwarded.push(arg.clone());
+        }
+    }
+
+    let is_sim = flag_value(&forwarded, "--mode").is_some_and(|m| m.eq_ignore_ascii_case("sim"));
+    let is_help = forwarded
+        .iter()
+        .any(|a| a == "-h" || a == "--help" || a == "help");
+    if !no_build && !is_sim && !is_help {
+        let include_warden =
+            !flag_value(&forwarded, "--worker").is_some_and(|w| w.eq_ignore_ascii_case("null"));
+        build_local_stack_bins(root, include_warden)?;
+    }
+
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
-        .args(["run", "-p", "rvisor", "--", "local", "up"])
-        .args(args);
+        .args(["run", "-p", "rvisor", "--", "local", subcmd])
+        .args(&forwarded);
     run_checked(&mut cmd, "cargo xtask local-stack")
 }
 
@@ -325,16 +402,51 @@ fn cmd_e2e(root: &Path, args: &[String]) -> Result<(), String> {
         _ => sdk_src.display().to_string(),
     };
 
-    // 1. Always verify Python SDK unit tests first.
-    println!("==> Running Python SDK unit tests");
-    run_checked(
-        Command::new("python3")
-            .current_dir(root)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("PYTHONPATH", &pythonpath)
-            .args(["-m", "unittest", "discover", "-s", "python/tests", "-v"]),
-        "python SDK unit tests",
-    )?;
+    let mut no_build = false;
+    let mut forwarded = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "--no-build" {
+            no_build = true;
+        } else {
+            forwarded.push(arg.clone());
+        }
+    }
+    let is_help = forwarded.iter().any(|a| a == "-h" || a == "--help");
+
+    // 0. If `--local-stack` is requested, ensure fresh local-stack binaries exist before running.
+    if !no_build && !is_help && forwarded.iter().any(|a| a == "--local-stack") {
+        let is_sim =
+            flag_value(&forwarded, "--local-mode").is_some_and(|m| m.eq_ignore_ascii_case("sim"));
+        let include_warden =
+            flag_value(&forwarded, "--worker").is_some_and(|w| w.eq_ignore_ascii_case("warden"));
+        if !is_sim {
+            build_local_stack_bins(root, include_warden)?;
+        } else {
+            run_checked(
+                Command::new("cargo").current_dir(root).args([
+                    "build",
+                    "--bin",
+                    "rvisor",
+                    "--bin",
+                    "rvisor-infra-data",
+                ]),
+                "build rvisor and rvisor-infra-data binaries",
+            )?;
+        }
+    }
+
+    // 1. Always verify Python SDK unit tests first (skip when user asked for --help).
+    if !is_help {
+        println!("==> Running Python SDK unit tests");
+        run_checked(
+            Command::new("python3")
+                .current_dir(root)
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .env("PYTHONPATH", &pythonpath)
+                .args(["-m", "unittest", "discover", "-s", "python/tests", "-v"]),
+            "python SDK unit tests",
+        )?;
+    }
 
     // 2. Run unified e2e suite (defaulting to `--self-test --tier all` when no server URL or args given).
     println!("==> Running unified e2e suite (e2e/run_e2e.py)");
@@ -344,7 +456,7 @@ fn cmd_e2e(root: &Path, args: &[String]) -> Result<(), String> {
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("PYTHONPATH", &pythonpath)
         .arg("e2e/run_e2e.py");
-    if args.is_empty() {
+    if forwarded.is_empty() {
         let has_env_url = [
             "RVISOR_API_URL",
             "RVISOR_GATEWAY_URL",
@@ -358,7 +470,7 @@ fn cmd_e2e(root: &Path, args: &[String]) -> Result<(), String> {
             e2e_cmd.args(["--self-test", "--tier", "all"]);
         }
     } else {
-        e2e_cmd.args(args);
+        e2e_cmd.args(&forwarded);
     }
     run_checked(&mut e2e_cmd, "e2e/run_e2e.py")
 }
