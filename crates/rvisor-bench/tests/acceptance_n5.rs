@@ -107,13 +107,13 @@ fn n5_null_worker_full_protocol_lifecycle() {
         .unwrap();
 
     // Spawn item -> immediate Admitted + Ready.
-    let sid = JobId::new(0, 1);
+    let job_id = JobId::new(0, 1);
     let batch = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
         items: vec![SpawnItem {
             request_id: [1; 16],
-            job_id: sid,
+            job_id,
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
             source: SpawnSource::Manifest(BlobId::new(
@@ -146,7 +146,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
     let term = WorkerMessage::TerminateRequest(TerminateRequest {
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
-        job_id: sid,
+        job_id,
         epoch: PlacementEpoch(1),
         grace_ms: 1000,
     });
@@ -159,7 +159,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
     let (_, exit_rep) = read_frame(&mut conn);
     assert!(matches!(
         exit_rep,
-        WorkerMessage::ExitReport(r) if r.record.job_id == sid
+        WorkerMessage::ExitReport(r) if r.record.job_id == job_id
     ));
 
     // Cancel tombstones unknown (request_id, attempt).

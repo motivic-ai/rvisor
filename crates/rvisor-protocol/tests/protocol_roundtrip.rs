@@ -57,6 +57,22 @@ fn create_record_fixed_192_bytes_and_flags() {
     assert_eq!(bytes.len(), 192);
     assert_eq!(JobCreateRequest::decode(&bytes).unwrap(), req);
 
+    // Byte 3 is the job kind: a sandbox encodes as 0 and an unknown kind is refused.
+    assert_eq!(bytes[3], JobKind::Sandbox as u8);
+    assert_eq!(
+        JobCreateRequest::decode(&bytes).unwrap().kind,
+        JobKind::Sandbox
+    );
+    let mut unknown_kind = bytes;
+    unknown_kind[3] = 1;
+    assert_eq!(
+        JobCreateRequest::decode(&unknown_kind),
+        Err(WireError::InvalidDiscriminant {
+            field: "create_record.kind",
+            value: 1
+        })
+    );
+
     // Resume record must carry a non-zero JobId; Create must carry zero.
     let mut bad = req;
     bad.job_id = JobId::new(1, 5);
@@ -117,7 +133,7 @@ fn placement_and_exit_records_fixed_64_bytes() {
 fn worker_and_warden_messages_roundtrip() {
     let idx_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
     let data_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data);
-    let sid = JobId::new(2, 100);
+    let job_id = JobId::new(2, 100);
 
     let messages = vec![
         WorkerMessage::JoinRequest(JoinRequest {
@@ -151,7 +167,7 @@ fn worker_and_warden_messages_roundtrip() {
             items: vec![
                 SpawnItem {
                     request_id: [1; 16],
-                    job_id: sid,
+                    job_id,
                     attempt: Attempt(1),
                     epoch: PlacementEpoch(1),
                     source: SpawnSource::ColdBoot {
@@ -184,7 +200,7 @@ fn worker_and_warden_messages_roundtrip() {
         }),
         WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
             request_id: [1; 16],
-            job_id: sid,
+            job_id,
             attempt: Attempt(1),
             decision: AdmitDecision::Admitted,
         }),
@@ -196,7 +212,7 @@ fn worker_and_warden_messages_roundtrip() {
         }),
         WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
             request_id: [1; 16],
-            job_id: sid,
+            job_id,
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
             outcome: ReadyOutcome::Ready {
@@ -227,12 +243,12 @@ fn worker_and_warden_messages_roundtrip() {
         WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(5),
-            job_id: sid,
+            job_id,
             epoch: PlacementEpoch(1),
             grace_ms: 5000,
         }),
         WorkerMessage::TerminateResponse(TerminateResponse {
-            job_id: sid,
+            job_id,
             status: TerminateStatus::Delivered,
         }),
         WorkerMessage::DrainRequest(DrainRequest {
@@ -249,7 +265,7 @@ fn worker_and_warden_messages_roundtrip() {
             lease_term: LeaseTerm(5),
             record: ExitRecord {
                 record_version: RECORD_VERSION,
-                job_id: sid,
+                job_id,
                 reason: ExitReason::Exited,
                 worker_id: 77,
                 epoch: PlacementEpoch(1),
@@ -258,7 +274,7 @@ fn worker_and_warden_messages_roundtrip() {
                 exited_at_unix_ms: 1_900_000_010_000,
             },
         }),
-        WorkerMessage::ExitAck { job_id: sid },
+        WorkerMessage::ExitAck { job_id },
     ];
 
     for (i, msg) in messages.iter().enumerate() {
@@ -271,7 +287,7 @@ fn worker_and_warden_messages_roundtrip() {
 
     let warden_msgs = [
         WardenControlMessage::StartColdBoot(WardenStartColdBoot {
-            job_id: sid,
+            job_id,
             worker_id: 77,
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
@@ -285,7 +301,7 @@ fn worker_and_warden_messages_roundtrip() {
         WardenControlMessage::Status(WardenStatus::Running),
         WardenControlMessage::Exited(ExitRecord {
             record_version: RECORD_VERSION,
-            job_id: sid,
+            job_id,
             reason: ExitReason::Exited,
             worker_id: 77,
             epoch: PlacementEpoch(1),

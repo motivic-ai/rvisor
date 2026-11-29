@@ -206,7 +206,7 @@ impl AffinityHint {
 /// Wire layout (little-endian, naturally aligned, zero implicit padding):
 /// - `0..2`: `record_version: u16`
 /// - `2..3`: `blob_tag: u8` (hash algorithm and class; both digests name index blobs)
-/// - `3..4`: `kind: u8` ([`JobKind`])
+/// - `3..4`: `kind: u8` ([`JobKind`]; a resume carries the kind the job was created with)
 /// - `4..8`: `shape_class: u32`
 /// - `8..16`: `tenant_id: u64`
 /// - `16..32`: `request_id: [u8; 16]`
@@ -451,7 +451,7 @@ impl PlacementRecord {
     }
 }
 
-/// Reason a job ended on a worker.
+/// Reason a job's placement on a worker ended.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum ExitReason {

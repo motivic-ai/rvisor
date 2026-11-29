@@ -1,6 +1,6 @@
 //! Join scoreboard reporting the three headline metrics and per-phase breakdown
 //! for bringing a fresh worker from shell access to first accepted job and first
-//! interactive sandbox.
+//! interactive job.
 
 use std::time::Duration;
 

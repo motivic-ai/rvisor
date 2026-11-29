@@ -13,14 +13,14 @@ fn n1_create_assigns_monotonic_job_id_and_deduplicates_retries() {
     // LeaderTerm. Verify each distinct RequestId receives a strictly increasing
     // shard-local JobId { shard, sequence }. Re-submit the same RequestId
     // before its deadline and assert the EXACT same JobId is returned
-    // without allocating a new sandbox; re-submit after its deadline and assert
+    // without allocating a new job; re-submit after its deadline and assert
     // it is refused.
     unimplemented!("N1: implement create append, shard sequence assignment, and RequestId dedup");
 }
 
 #[test]
 #[ignore = "acceptance: G1 N1"]
-fn n1_resume_prevents_concurrent_duplicate_live_sandbox() {
+fn n1_resume_prevents_concurrent_duplicate_live_job() {
     // Required behaviour:
     // Append a CreateMode::Resume record naming a JobId that is currently
     // live in this shard -> assert it is rejected. Record a valid terminal
@@ -45,7 +45,7 @@ fn n1_placement_lookup_and_stale_leader_term_fencing() {
 fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
     // Required behaviour:
     // (1) Commit an ExitRecord with wrong worker_id or stale PlacementEpoch ->
-    //     assert rejected (sandbox remains live).
+    //     assert rejected (job remains live).
     // (2) Commit an ExitRecord matching current (worker_id, attempt, epoch) ->
     //     assert accepted and persisted.
     // (3) Commit the same ExitRecord a second time (outbox retry) -> assert

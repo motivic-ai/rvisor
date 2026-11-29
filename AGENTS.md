@@ -4,7 +4,7 @@ rvisor is a Rust userspace Linux kernel per sandbox (the **warden**), paired wit
 
 ## Jobs and Sandboxes
 
-A **job** is the unit the control plane deals in: the API creates one, the log assigns it a `JobId`, the scheduler places it, a worker spawns it and reports its exit, and it has a tier. Records and worker calls are keyed by `job_id` and are the same for every kind of job (`JobKind`). A **sandbox** is the isolation boundary one warden provides, and the first kind of job; every job runs as one sandbox. Use "sandbox" for the runtime and for what a user of the SDK holds, and "job" in the log, the scheduler, the autoscaler and the worker protocol. A type that only makes sense for one kind of job carries that kind in its name.
+A **job** is the unit the control plane deals in: the API creates one, the log assigns it a `JobId`, the scheduler places it, a worker spawns it and reports its exit, and it has a tier. Records and worker calls are keyed by `job_id` and are the same for every kind of job (`JobKind`). A **sandbox** is the isolation boundary one warden provides, and the first kind of job; every job runs as one sandbox. Use "sandbox" for the runtime and for what a user of the SDK holds, and "job" in the log, the scheduler, the autoscaler and the worker protocol. The identifier is `JobId` / `job_id` on every surface, including the warden control messages and the HTTP API; only the noun varies. A type that only makes sense for one kind of job carries that kind in its name.
 
 ## Core Engineering Rule
 
@@ -103,9 +103,12 @@ How swaths work together:
   `rvisor-kernel-core`, plus the root files. Anyone may propose a change to them in a pull request whose
   title starts with `[contract]`; say at the top of the body who is affected. The orchestrator merges
   those.
-- An issue titled `[to:all] ...` is an announcement from the orchestrator that every lead reads.
-- A request or question for another swath is a GitHub issue titled `[to:<swath>] ...`. A lead reads
-  the issues addressed to its swath when it starts a stretch of work and before it ends one, and
+- Adding an external dependency is not a contract change. Add the line to `[workspace.dependencies]` in
+  the swath pull request that first uses it, and say in the body what the crate is for and what it
+  pulls in. A lead may merge that itself.
+- A request or question for another swath is a GitHub issue titled `[to:<swath>] ...`. An issue titled
+  `[to:all] ...` is an announcement from the orchestrator to every lead. A lead reads the issues
+  addressed to its swath and to all when it starts a stretch of work and before it ends one, and
   answers or acts on them.
 - Every change lands through a pull request whose title starts with its swath, for example
   `[storage] ...`. It is merged when CI is green and an agent other than its author has reviewed it.

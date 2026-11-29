@@ -6,7 +6,7 @@ Implement the single-node shard request log library in `rvisor-infra-log` v0:
 
 - Store fixed-layout, versioned `rvisor_protocol::{JobCreateRequest, PlacementRecord, ExitRecord}` records.
 - Assign each accepted `CreateMode::Create` request a globally unique 80-bit `JobId { shard, sequence }` using the shard state machine's own monotonic counter (not a batch index).
-- Maintain the idempotency map `RequestId -> JobId` up to each request's deadline: retrying the same `RequestId` before its deadline returns the original `JobId` without creating a second job; retrying after the deadline is refused.
+- Maintain the idempotency map `RequestId -> JobId` up to each request's deadline: retrying the same `RequestId` before its deadline returns the original `JobId` without creating a second job; retrying after the deadline is refused. A `CreateMode::Resume` record whose `kind` differs from the kind the job was created with is refused.
 - Enforce resume uniqueness: a `CreateMode::Resume` request naming an already-live `JobId` in this shard is rejected; resuming a stopped/exited `JobId` succeeds with the same `JobId`.
 - Enforce `LeaderTerm` fencing on appends: reject any append carrying a stale `LeaderTerm`.
 - Maintain an O(1) placement lookup table (`JobId -> current PlacementRecord`) so API `terminate` calls can route to the hosting worker.

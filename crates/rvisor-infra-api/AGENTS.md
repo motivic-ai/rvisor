@@ -17,8 +17,9 @@ Keep the crate `#![forbid(unsafe_code)]`.
 rvisor-infra-api --listen <host:port> --scheduler <host:port> --state-dir <dir>
 ```
 
-Minimal HTTP/1.1 endpoints (plain text or JSON, zero heavy framework required):
 A sandbox is one kind of job (`JobKind::Sandbox`): these routes are the sandbox front door, and what they return and route by is a `JobId`.
+
+Minimal HTTP/1.1 endpoints (plain text or JSON, zero heavy framework required):
 
 - `POST /v1/sandboxes` — accepts create payload (`request_id` hex, `spec_digest` hex, `image_digest` hex, optional `mode`/`tier`), returns `200`/`201` with `job_id=<shard>:<sequence>`.
 - `POST /v1/sandboxes/<shard>:<sequence>/terminate` — routes `TerminateRequest` to the placed worker, returns `200` on delivery or `404` if unknown.
