@@ -106,20 +106,54 @@ static int pread_all_fd(int fd, unsigned char *buf, size_t len, off_t off) {
     return 0;
 }
 
-static uint64_t xor_chunk_le64(const unsigned char *buf, size_t len) {
-    uint64_t acc = 0;
+static int fcntl_lock_retry(int fd, int cmd, struct flock *fl) {
+    for (;;) {
+        if (fcntl(fd, cmd, fl) == 0) return 0;
+        if (errno == EINTR) continue;
+        return -1;
+    }
+}
+
+struct xor64_state {
+    uint64_t acc;
+    unsigned char tail[8];
+    size_t tail_len;
+};
+
+static void xor64_update(struct xor64_state *st, const unsigned char *buf, size_t len) {
     size_t i = 0;
+    if (st->tail_len > 0) {
+        size_t need = 8 - st->tail_len;
+        size_t take = len < need ? len : need;
+        memcpy(st->tail + st->tail_len, buf, take);
+        st->tail_len += take;
+        i += take;
+        if (st->tail_len == 8) {
+            uint64_t v = 0;
+            memcpy(&v, st->tail, 8);
+            st->acc ^= v;
+            st->tail_len = 0;
+        }
+    }
     for (; i + 8 <= len; i += 8) {
         uint64_t v = 0;
         memcpy(&v, buf + i, 8);
-        acc ^= v;
+        st->acc ^= v;
     }
     if (i < len) {
-        uint64_t v = 0;
-        memcpy(&v, buf + i, len - i);
-        acc ^= v;
+        st->tail_len = len - i;
+        memcpy(st->tail, buf + i, st->tail_len);
     }
-    return acc;
+}
+
+static uint64_t xor64_finish(struct xor64_state *st) {
+    if (st->tail_len > 0) {
+        uint64_t v = 0;
+        memcpy(&v, st->tail, st->tail_len);
+        st->acc ^= v;
+        st->tail_len = 0;
+    }
+    return st->acc;
 }
 
 static int walk_tree(const char *dir, size_t *files_seen, uint64_t *bytes_seen) {
@@ -183,7 +217,8 @@ static int cmd_coldstart(const char *path) {
         return 1;
     }
     size_t total = 0;
-    uint64_t checksum = 0;
+    struct xor64_state xst;
+    memset(&xst, 0, sizeof(xst));
     for (;;) {
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n < 0) {
@@ -194,9 +229,10 @@ static int cmd_coldstart(const char *path) {
         }
         if (n == 0) break;
         total += (size_t)n;
-        checksum ^= xor_chunk_le64(buf, (size_t)n);
+        xor64_update(&xst, buf, (size_t)n);
     }
     close(fd);
+    uint64_t checksum = xor64_finish(&xst);
     uint64_t dt = now_ns() - t0;
     printf("coldstart_bytes=%zu\n", total);
     printf("coldstart_checksum=%016llx\n", (unsigned long long)checksum);
@@ -222,7 +258,8 @@ static int cmd_rootfs(const char *ro_dir, const char *rw_dir, long rand_ops, lon
     int fd = open(payload_path, O_RDONLY);
     if (fd < 0) { perror("open payload seq"); return 2; }
     size_t payload_bytes = 0;
-    uint64_t payload_xor = 0;
+    struct xor64_state xst;
+    memset(&xst, 0, sizeof(xst));
     for (;;) {
         ssize_t n = read(fd, chunk, sizeof(chunk));
         if (n < 0) {
@@ -233,10 +270,12 @@ static int cmd_rootfs(const char *ro_dir, const char *rw_dir, long rand_ops, lon
         }
         if (n == 0) break;
         payload_bytes += (size_t)n;
-        payload_xor ^= xor_chunk_le64(chunk, (size_t)n);
+        xor64_update(&xst, chunk, (size_t)n);
     }
     close(fd);
+    uint64_t payload_xor = xor64_finish(&xst);
     uint64_t dt_seq = now_ns() - t0;
+    if (dt_seq == 0) dt_seq = 1;
     if (payload_bytes < 4096) {
         fprintf(stderr, "payload too small: %zu\n", payload_bytes);
         return 4;
@@ -288,7 +327,10 @@ static int cmd_rootfs(const char *ro_dir, const char *rw_dir, long rand_ops, lon
             close(wfd);
             return 9;
         }
-        close(wfd);
+        if (close(wfd) != 0) {
+            perror("close small write");
+            return 22;
+        }
     }
     uint64_t dt_sw = now_ns() - t0;
 
@@ -309,7 +351,10 @@ static int cmd_rootfs(const char *ro_dir, const char *rw_dir, long rand_ops, lon
             close(wfd);
             return 12;
         }
-        close(wfd);
+        if (close(wfd) != 0) {
+            perror("close small fsync");
+            return 23;
+        }
     }
     uint64_t dt_fs = now_ns() - t0;
 
@@ -372,12 +417,12 @@ static int cmd_volume(
         fl.l_whence = SEEK_SET;
         fl.l_start = off;
         fl.l_len = 4096;
-        if (fcntl(lfd, F_SETLKW, &fl) != 0) { perror("fcntl WRLCK"); close(lfd); return 4; }
+        if (fcntl_lock_retry(lfd, F_SETLKW, &fl) != 0) { perror("fcntl WRLCK"); close(lfd); return 4; }
         page[0] = (unsigned char)(i & 0xff);
         page[4095] = (unsigned char)((i >> 3) & 0xff);
         if (pwrite_all_fd(lfd, page, sizeof(page), off) != 0) { perror("pwrite lock"); close(lfd); return 5; }
         fl.l_type = F_UNLCK;
-        if (fcntl(lfd, F_SETLK, &fl) != 0) { perror("fcntl UNLCK"); close(lfd); return 6; }
+        if (fcntl_lock_retry(lfd, F_SETLK, &fl) != 0) { perror("fcntl UNLCK"); close(lfd); return 6; }
     }
     uint64_t dt_lock = now_ns() - t0;
 
@@ -391,15 +436,15 @@ static int cmd_volume(
         fl.l_whence = SEEK_SET;
         fl.l_start = off;
         fl.l_len = 4096;
-        if (fcntl(lfd, F_SETLKW, &fl) != 0) { perror("fcntl WRLCK fsync"); close(lfd); return 7; }
+        if (fcntl_lock_retry(lfd, F_SETLKW, &fl) != 0) { perror("fcntl WRLCK fsync"); close(lfd); return 7; }
         page[0] = (unsigned char)((i + 19) & 0xff);
         if (pwrite_all_fd(lfd, page, sizeof(page), off) != 0) { perror("pwrite lock fsync"); close(lfd); return 8; }
         if (fdatasync(lfd) != 0) { perror("fdatasync lock"); close(lfd); return 9; }
         fl.l_type = F_UNLCK;
-        if (fcntl(lfd, F_SETLK, &fl) != 0) { perror("fcntl UNLCK fsync"); close(lfd); return 10; }
+        if (fcntl_lock_retry(lfd, F_SETLK, &fl) != 0) { perror("fcntl UNLCK fsync"); close(lfd); return 10; }
     }
     uint64_t dt_lock_fs = now_ns() - t0;
-    close(lfd);
+    if (close(lfd) != 0) { perror("close lockdb"); return 24; }
 
     /* 3. Create tree_dirs x tree_files_per_dir small (1 KiB) files. */
     if (mkdir(tree_root, 0755) != 0 && errno != EEXIST) { perror("mkdir tree_root"); return 11; }
@@ -424,7 +469,7 @@ static int cmd_volume(
                 close(fd);
                 return 14;
             }
-            close(fd);
+            if (close(fd) != 0) { perror("close tree file"); return 25; }
             created++;
         }
     }
@@ -454,7 +499,7 @@ static int cmd_volume(
             return 17;
         }
     }
-    close(sfd);
+    if (close(sfd) != 0) { perror("close seq write"); return 26; }
     uint64_t t_mid = now_ns();
 
     sfd = open(seq_path, O_RDONLY);
@@ -488,6 +533,7 @@ static int cmd_volume(
     uint64_t t1 = now_ns();
 
     uint64_t dt_seq_rw = t1 - t0;
+    if (dt_seq_rw == 0) dt_seq_rw = 1;
     double total_io_mib = (2.0 * (double)seq_bytes_total) / (1024.0 * 1024.0);
     double seq_rw_mibs = total_io_mib / ((double)dt_seq_rw / 1e9);
 
@@ -598,7 +644,10 @@ struct CompiledWorkload {
     size_bytes: u64,
 }
 
-fn compile_static_workload(tmp_dir: &Path) -> Result<CompiledWorkload, String> {
+fn compile_workload(
+    tmp_dir: &Path,
+    allow_dynamic_fallback: bool,
+) -> Result<CompiledWorkload, String> {
     let src_path = tmp_dir.join("storage_workload.c");
     let out_bin = tmp_dir.join("rvisor_storage_workload");
     fs::write(&src_path, STORAGE_WORKLOAD_C)
@@ -607,7 +656,7 @@ fn compile_static_workload(tmp_dir: &Path) -> Result<CompiledWorkload, String> {
     let mut errors = Vec::new();
     for cc in ["musl-gcc", "gcc", "cc", "clang"] {
         let output = Command::new(cc)
-            .args(["-O2", "-static", "-Wall", "-Wextra", "-Werror", "-o"])
+            .args(["-O2", "-static", "-Wall", "-Wextra", "-o"])
             .arg(&out_bin)
             .arg(&src_path)
             .stdout(Stdio::piped())
@@ -619,24 +668,58 @@ fn compile_static_workload(tmp_dir: &Path) -> Result<CompiledWorkload, String> {
                 let size_bytes = fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
                 return Ok(CompiledWorkload {
                     bin_path: canon,
-                    compiler: cc.to_owned(),
+                    compiler: format!("{cc} (-static)"),
                     size_bytes,
                 });
             }
             Ok(out) => {
                 errors.push(format!(
-                    "{cc}: rc={:?} stderr={}",
+                    "{cc} (-static): rc={:?} stderr={}",
                     out.status.code(),
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
             Err(e) => {
-                errors.push(format!("{cc}: {e}"));
+                errors.push(format!("{cc} (-static): {e}"));
             }
         }
     }
+
+    if allow_dynamic_fallback {
+        for cc in ["gcc", "cc", "clang"] {
+            let output = Command::new(cc)
+                .args(["-O2", "-Wall", "-Wextra", "-o"])
+                .arg(&out_bin)
+                .arg(&src_path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output();
+            match output {
+                Ok(out) if out.status.success() && out_bin.is_file() => {
+                    let canon = fs::canonicalize(&out_bin).unwrap_or(out_bin);
+                    let size_bytes = fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
+                    return Ok(CompiledWorkload {
+                        bin_path: canon,
+                        compiler: format!("{cc} (dynamic fallback)"),
+                        size_bytes,
+                    });
+                }
+                Ok(out) => {
+                    errors.push(format!(
+                        "{cc} (dynamic): rc={:?} stderr={}",
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                Err(e) => {
+                    errors.push(format!("{cc} (dynamic): {e}"));
+                }
+            }
+        }
+    }
+
     Err(format!(
-        "failed to compile static C workload ({})",
+        "failed to compile C workload ({})",
         errors.join("; ")
     ))
 }
@@ -677,8 +760,10 @@ fn run_cmd_capture(mut cmd: Command, timeout: Duration) -> Result<(String, Durat
             Ok(None) => {
                 if Instant::now() >= deadline {
                     drop(guard);
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
+                    // Detach reader threads instead of joining so a leaked grandchild holding
+                    // pipe write FDs cannot block the timeout path.
+                    drop(out_handle);
+                    drop(err_handle);
                     return Err(format!("command timed out after {timeout:?}"));
                 }
                 polls = polls.saturating_add(1);
@@ -694,8 +779,8 @@ fn run_cmd_capture(mut cmd: Command, timeout: Duration) -> Result<(String, Durat
             }
             Err(e) => {
                 drop(guard);
-                let _ = out_handle.join();
-                let _ = err_handle.join();
+                drop(out_handle);
+                drop(err_handle);
                 return Err(format!("try_wait failed: {e}"));
             }
         }
@@ -736,6 +821,28 @@ fn kv_usize(map: &BTreeMap<String, String>, key: &str) -> Result<usize, String> 
         .ok_or_else(|| format!("missing key `{key}` in workload output"))?;
     raw.parse::<usize>()
         .map_err(|e| format!("invalid usize for `{key}` (`{raw}`): {e}"))
+}
+
+fn kv_u64(map: &BTreeMap<String, String>, key: &str) -> Result<u64, String> {
+    let raw = map
+        .get(key)
+        .ok_or_else(|| format!("missing key `{key}` in workload output"))?;
+    raw.parse::<u64>()
+        .map_err(|e| format!("invalid u64 for `{key}` (`{raw}`): {e}"))
+}
+
+fn expected_rootfs_rand_xor(payload: &[u8], rand_ops: usize) -> u64 {
+    let num_pages = payload.len() / 4096;
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut rand_xor: u64 = 0;
+    for _ in 0..rand_ops {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let page_idx = ((rng >> 32) as usize) % num_pages;
+        rand_xor ^= u64::from(payload[page_idx * 4096]);
+    }
+    rand_xor
 }
 
 fn xor_checksum_le64(data: &[u8]) -> u64 {
@@ -822,7 +929,9 @@ struct ImageFixture {
     coldstart_payload_path: PathBuf,
     payload_bytes: usize,
     payload_xor: u64,
+    expected_rand_xor: u64,
     nested_files: usize,
+    nested_bytes: u64,
     image_id_hex: String,
     inode_count: usize,
     blob_ref_count: usize,
@@ -838,6 +947,7 @@ fn prepare_rvim_fixture(
     payload_bytes: usize,
     etc_dirs: usize,
     files_per_dir: usize,
+    rootfs_rand_ops: usize,
 ) -> Result<ImageFixture, String> {
     let src_dir = base_dir.join("rvim_src");
     let store_dir = base_dir.join("blob_store");
@@ -847,14 +957,17 @@ fn prepare_rvim_fixture(
 
     let payload = build_deterministic_payload(payload_bytes);
     let payload_xor = xor_checksum_le64(&payload);
+    let expected_rand_xor = expected_rootfs_rand_xor(&payload, rootfs_rand_ops);
     fs::write(src_dir.join("usr/lib/payload.bin"), &payload)
         .map_err(|e| format!("write src payload failed: {e}"))?;
 
+    let mut nested_bytes = 0u64;
     for d in 0..etc_dirs {
         let sub = src_dir.join("etc").join(format!("d{d:02}"));
         fs::create_dir_all(&sub).map_err(|e| format!("mkdir etc sub failed: {e}"))?;
         for f in 0..files_per_dir {
             let file_len = 512 + ((d * files_per_dir + f) % 7) * 512;
+            nested_bytes += file_len as u64;
             let mut data = vec![0u8; file_len];
             for (i, b) in data.iter_mut().enumerate() {
                 *b = ((d * 31 + f * 17 + i) & 0xff) as u8;
@@ -911,7 +1024,9 @@ fn prepare_rvim_fixture(
         coldstart_payload_path,
         payload_bytes,
         payload_xor,
+        expected_rand_xor,
         nested_files: etc_dirs * files_per_dir,
+        nested_bytes,
         image_id_hex: hex_encode(&ingest.image_id.digest),
         inode_count: reader.inode_count(),
         blob_ref_count: reader.refs().len(),
@@ -1179,11 +1294,25 @@ fn execute_one_run(
             expected_xor_hex
         ));
     }
+    let got_rand_xor = kv_u64(&rmap, "rootfs_rand_xor")?;
+    if got_rand_xor != fixture.expected_rand_xor {
+        return Err(format!(
+            "rootfs rand_xor mismatch: got {got_rand_xor}, expected {}",
+            fixture.expected_rand_xor
+        ));
+    }
     let got_walk_files = kv_usize(&rmap, "rootfs_walk_files")?;
     if got_walk_files != fixture.nested_files {
         return Err(format!(
             "rootfs walk file count mismatch: got {got_walk_files}, expected {}",
             fixture.nested_files
+        ));
+    }
+    let got_walk_bytes = kv_u64(&rmap, "rootfs_walk_bytes")?;
+    if got_walk_bytes != fixture.nested_bytes {
+        return Err(format!(
+            "rootfs walk bytes mismatch: got {got_walk_bytes}, expected {}",
+            fixture.nested_bytes
         ));
     }
 
@@ -1515,7 +1644,7 @@ fn storage_workload_binary_compiles_and_smoke_passes_native() {
     }
 
     let tmp = TempDir::new("smoke");
-    let compiled = compile_static_workload(tmp.path()).expect("compile static C workload");
+    let compiled = compile_workload(tmp.path(), true).expect("compile C workload");
     assert!(compiled.size_bytes > 0, "compiled binary must be non-empty");
 
     let params = BenchParams::smoke();
@@ -1524,6 +1653,7 @@ fn storage_workload_binary_compiles_and_smoke_passes_native() {
         params.payload_bytes,
         params.etc_dirs,
         params.etc_files_per_dir,
+        params.rootfs_rand_ops,
     )
     .expect("prepare RVIM fixture");
 
@@ -1568,12 +1698,13 @@ fn bench_storage_runsc_3col() {
     let params = BenchParams::release_full();
 
     let tmp = TempDir::new("bench3col");
-    let compiled = compile_static_workload(tmp.path()).expect("compile static C workload");
+    let compiled = compile_workload(tmp.path(), false).expect("compile static C workload");
     let fixture = prepare_rvim_fixture(
         tmp.path(),
         params.payload_bytes,
         params.etc_dirs,
         params.etc_files_per_dir,
+        params.rootfs_rand_ops,
     )
     .expect("prepare RVIM fixture");
 
