@@ -37,7 +37,9 @@ fn r1_three_guard_forms_downgrade_early_release_and_lock_order() {
     //     retaining inner lock,
     // (5) lock-level order enforcement against rvisor_kernel_core::LockLevel
     //     (rejecting out-of-order acquisition in debug/checked mode).
-    unimplemented!("R1: implement three guard forms, downgrade, early outer release, and lock order");
+    unimplemented!(
+        "R1: implement three guard forms, downgrade, early outer release, and lock order"
+    );
 }
 
 #[test]
@@ -71,7 +73,9 @@ fn r1_chunk_directory_host_backing_and_containers() {
     // implementation; never direct OS calls). Verify chunk directory tracking,
     // chunk reuse reinitializing all columns cleanly (never exposing stale base
     // bytes), and table-backed list and map container operations.
-    unimplemented!("R1: implement Host-backed chunk directory and table-backed list/map containers");
+    unimplemented!(
+        "R1: implement Host-backed chunk directory and table-backed list/map containers"
+    );
 }
 
 #[test]

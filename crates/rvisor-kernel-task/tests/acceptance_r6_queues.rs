@@ -27,5 +27,7 @@ fn r6_shared_handler_set_concurrent_sigaction_and_delivery() {
     // dequeuing and looking up signal dispositions from the other, respecting
     // LockLevel::ThreadGroupSignal -> LockLevel::SignalHandlers without races
     // or deadlocks; verify swapping one group's handler set on execve isolates it.
-    unimplemented!("R6 (task): implement shareable SignalHandlers with concurrent sigaction/delivery");
+    unimplemented!(
+        "R6 (task): implement shareable SignalHandlers with concurrent sigaction/delivery"
+    );
 }

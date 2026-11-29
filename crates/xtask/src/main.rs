@@ -142,6 +142,7 @@ fn cmd_test(root: &Path, args: &[String]) -> Result<(), String> {
     };
     let filters = &args[1..];
     let fixtures_dir = ensure_fixtures_if_needed(root, crate_name)?;
+    ensure_conformance_bins_if_needed(root, crate_name)?;
 
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
@@ -179,6 +180,7 @@ fn cmd_linux_test(root: &Path, args: &[String]) -> Result<(), String> {
 
     if cfg!(target_os = "linux") {
         let fixtures_dir = ensure_fixtures_if_needed(root, &crate_name)?;
+        ensure_conformance_bins_if_needed(root, &crate_name)?;
         let mut cmd = Command::new("cargo");
         cmd.current_dir(root)
             .args(["test", "-p", &crate_name])
@@ -217,17 +219,28 @@ fn cmd_linux_test(root: &Path, args: &[String]) -> Result<(), String> {
         if unconfined {
             docker.args(["--security-opt", "seccomp=unconfined"]);
         }
-        docker
-            .arg(DEV_IMAGE_TAG)
-            .args([
-                "cargo",
-                "test",
-                "-p",
-                &crate_name,
-                "--",
-                "--include-ignored",
-            ])
-            .args(&filters);
+        if crate_name == "rvisor-conformance" {
+            let mut sh_cmd = String::from(
+                "cargo build -p rvisor-warden -p rvisor-worker -p rvisor-infra-api -p rvisor-infra-scheduler && cargo test -p rvisor-conformance -- --include-ignored",
+            );
+            for f in &filters {
+                sh_cmd.push(' ');
+                sh_cmd.push_str(&shell_escape(f));
+            }
+            docker.arg(DEV_IMAGE_TAG).args(["sh", "-c", &sh_cmd]);
+        } else {
+            docker
+                .arg(DEV_IMAGE_TAG)
+                .args([
+                    "cargo",
+                    "test",
+                    "-p",
+                    &crate_name,
+                    "--",
+                    "--include-ignored",
+                ])
+                .args(&filters);
+        }
 
         return run_checked(&mut docker, &format!("docker linux-test -p {crate_name}"));
     }
@@ -276,6 +289,38 @@ fn ensure_fixtures_if_needed(root: &Path, crate_name: &str) -> Result<Option<Pat
     } else {
         Ok(None)
     }
+}
+
+fn ensure_conformance_bins_if_needed(root: &Path, crate_name: &str) -> Result<(), String> {
+    if crate_name != "rvisor-conformance" {
+        return Ok(());
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root).args([
+        "build",
+        "-p",
+        "rvisor-warden",
+        "-p",
+        "rvisor-worker",
+        "-p",
+        "rvisor-infra-api",
+        "-p",
+        "rvisor-infra-scheduler",
+    ]);
+    run_checked(&mut cmd, "build conformance sibling binaries")
+}
+
+fn shell_escape(arg: &str) -> String {
+    let mut out = String::from("'");
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn build_fixtures(root: &Path) -> Result<PathBuf, String> {

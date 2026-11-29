@@ -253,8 +253,17 @@ fn n5_loadgen_reports_throughput_latency_duplicates_and_losses() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("creates_per_sec"), "missing creates_per_sec: {stdout}");
+    assert!(
+        stdout.contains("creates_per_sec"),
+        "missing creates_per_sec: {stdout}"
+    );
     assert!(stdout.contains("p99_ms"), "missing p99_ms: {stdout}");
-    assert!(stdout.contains("\"duplicates\":0"), "expected 0 duplicates: {stdout}");
-    assert!(stdout.contains("\"losses\":0"), "expected 0 losses: {stdout}");
+    assert!(
+        stdout.contains("\"duplicates\":0"),
+        "expected 0 duplicates: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"losses\":0"),
+        "expected 0 losses: {stdout}"
+    );
 }

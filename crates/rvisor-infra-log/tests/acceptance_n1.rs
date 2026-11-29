@@ -50,5 +50,7 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
     //     assert accepted and persisted.
     // (3) Commit the same ExitRecord a second time (outbox retry) -> assert
     //     deduplicated cleanly so the exit is recorded exactly once.
-    unimplemented!("N1: validate ExitRecord against current placement and deduplicate by SandboxId");
+    unimplemented!(
+        "N1: validate ExitRecord against current placement and deduplicate by SandboxId"
+    );
 }

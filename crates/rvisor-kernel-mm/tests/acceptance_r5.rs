@@ -24,7 +24,9 @@ fn r5_trampoline_page_mapped_rx_and_immutable_at_fixed_address() {
     // trampoline bytes read+exec (non-writable) at
     // ARM64_LAYOUT.sigreturn_trampoline_page, and rejects guest munmap or
     // mprotect attempts targeting the trampoline/vdso reserved region.
-    unimplemented!("R5: map fixed read+exec signal-return trampoline page on address-space creation");
+    unimplemented!(
+        "R5: map fixed read+exec signal-return trampoline page on address-space creation"
+    );
 }
 
 #[test]
@@ -37,7 +39,9 @@ fn r5_imprecise_ptrace_fault_read_then_write_breaks_cow() {
     // write. Verify mm infers a write because the page is already mapped readable,
     // breaks sharing into a private extent, upgrades protection to READ|WRITE,
     // and leaves the original shared extent untouched.
-    unimplemented!("R5: resolve imprecise Access::UNKNOWN read-then-write faults via installed prot");
+    unimplemented!(
+        "R5: resolve imprecise Access::UNKNOWN read-then-write faults via installed prot"
+    );
 }
 
 #[test]

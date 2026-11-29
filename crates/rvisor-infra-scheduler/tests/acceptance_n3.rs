@@ -15,9 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{
-    FrameHeader, HostArch, HostProbe, JoinRequest, WorkerMessage,
-};
+use rvisor_protocol::{FrameHeader, HostArch, HostProbe, JoinRequest, WorkerMessage};
 
 struct TempDir(PathBuf);
 
@@ -139,7 +137,10 @@ fn n3_one_round_trip_join_and_worker_table_registration() {
         WorkerMessage::JoinResponse(resp) => {
             assert_ne!(resp.worker_id, 0, "worker_id must be assigned");
             assert_ne!(resp.lease_term.0, 0, "lease_term must be non-zero");
-            assert!(resp.lease_duration_ms > 0, "monotonic lease duration required");
+            assert!(
+                resp.lease_duration_ms > 0,
+                "monotonic lease duration required"
+            );
             assert!(
                 resp.fence_margin_ms < resp.lease_duration_ms,
                 "fence margin must be strictly shorter than lease duration"

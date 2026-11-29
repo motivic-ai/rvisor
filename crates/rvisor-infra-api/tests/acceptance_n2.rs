@@ -85,9 +85,7 @@ fn http_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16,
     );
     stream.write_all(req.as_bytes()).expect("send HTTP request");
     let mut raw = String::new();
-    stream
-        .read_to_string(&mut raw)
-        .expect("read HTTP response");
+    stream.read_to_string(&mut raw).expect("read HTTP response");
     let status = raw
         .lines()
         .next()
@@ -132,7 +130,10 @@ fn n2_create_idempotent_retry_and_terminate_routing() {
 
     let create_body = "request_id=0102030405060708090a0b0c0d0e0f10\nspec_digest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nimage_digest=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
     let (status1, body1) = http_request(api_addr, "POST", "/v1/sandboxes", create_body);
-    assert!(status1 == 200 || status1 == 201, "create failed: {status1} {body1}");
+    assert!(
+        status1 == 200 || status1 == 201,
+        "create failed: {status1} {body1}"
+    );
     assert!(
         body1.contains("sandbox_id="),
         "expected log-assigned sandbox_id in response, got: {body1}"
@@ -144,6 +145,7 @@ fn n2_create_idempotent_retry_and_terminate_routing() {
     assert_eq!(body1.trim(), body2.trim());
 
     // Terminating a nonexistent sandbox must return 404.
-    let (missing_status, _) = http_request(api_addr, "POST", "/v1/sandboxes/0:999999/terminate", "");
+    let (missing_status, _) =
+        http_request(api_addr, "POST", "/v1/sandboxes/0:999999/terminate", "");
     assert_eq!(missing_status, 404);
 }

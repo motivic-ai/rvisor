@@ -18,9 +18,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, DrainRequest,
-    FrameHeader, HashAlgorithm, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch,
-    RefusalReason, SandboxId, SandboxLimits, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    WorkerMessage,
+    FrameHeader, HashAlgorithm, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, RefusalReason,
+    SandboxId, SandboxLimits, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -82,7 +81,9 @@ fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> TcpStream {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(e) => panic!("rvisor-worker did not connect to mock control plane within {timeout:?}: {e}"),
+            Err(e) => panic!(
+                "rvisor-worker did not connect to mock control plane within {timeout:?}: {e}"
+            ),
         }
     }
 }
@@ -182,7 +183,10 @@ fn n4_join_fencing_cancel_tombstone_drain_and_journal_restart() {
     let (_, reply) = read_frame(&mut conn);
     match reply {
         WorkerMessage::SpawnAdmitReply(r) => {
-            assert_eq!(r.decision, AdmitDecision::Refused(RefusalReason::StaleLeaseTerm));
+            assert_eq!(
+                r.decision,
+                AdmitDecision::Refused(RefusalReason::StaleLeaseTerm)
+            );
         }
         other => panic!("expected SpawnAdmitReply::Refused(StaleLeaseTerm), got {other:?}"),
     }
@@ -242,7 +246,10 @@ fn n4_join_fencing_cancel_tombstone_drain_and_journal_restart() {
     let (_, delayed_reply) = read_frame(&mut conn2);
     match delayed_reply {
         WorkerMessage::SpawnAdmitReply(r) => {
-            assert_eq!(r.decision, AdmitDecision::Refused(RefusalReason::Tombstoned));
+            assert_eq!(
+                r.decision,
+                AdmitDecision::Refused(RefusalReason::Tombstoned)
+            );
         }
         other => panic!("expected Tombstoned refusal after restart, got {other:?}"),
     }

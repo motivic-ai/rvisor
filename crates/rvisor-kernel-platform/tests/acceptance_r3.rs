@@ -15,7 +15,9 @@ fn r3_linux_host_alloc_private_map_and_pagemap_dirty_pages() {
     // Host::dirty_pages reports ONLY the written page (present + not file-backed).
     // Assert monotonic_nanos and realtime_nanos advance and release_region frees
     // mappings cleanly.
-    unimplemented!("R3: implement LinuxHost memory regions, private mapping, and pagemap dirty query");
+    unimplemented!(
+        "R3: implement LinuxHost memory regions, private mapping, and pagemap dirty query"
+    );
 }
 
 #[test]
