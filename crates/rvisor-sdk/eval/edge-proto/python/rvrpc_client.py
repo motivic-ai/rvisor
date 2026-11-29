@@ -416,6 +416,12 @@ class RvrpClientConn:
             self._sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+        if (
+            hasattr(self, "_reader")
+            and self._reader.is_alive()
+            and threading.current_thread() is not self._reader
+        ):
+            self._reader.join(timeout=2.0)
         try:
             self._sock.close()
         except OSError:
