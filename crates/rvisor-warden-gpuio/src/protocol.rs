@@ -12,10 +12,13 @@ use crate::error::{BrokerError, BrokerErrorCode, Result};
 pub const BROKER_MAGIC: [u8; 4] = *b"RVGI";
 
 /// Current broker wire protocol version (`N`).
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Minimum supported broker wire protocol version (`N - 1`).
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 2;
+
+/// First protocol version with `PollNotifier` (an `N - 1` peer never gets readiness notifications).
+pub const POLL_NOTIFIER_MIN_VERSION: u16 = 3;
 
 /// Default fixed virtual address for the shared parameter arena (48 TiB, safe
 /// in 48-bit Linux user VA space on both x86-64 and arm64).
@@ -309,6 +312,7 @@ pub mod msg_type {
     pub const UNMAP_TRANSIENT: u16 = 12;
     pub const ARM_POLL: u16 = 13;
     pub const TAKE_POLL_LATCH: u16 = 14;
+    pub const POLL_NOTIFIER: u16 = 15;
 
     // Responses (101..=199)
     pub const OK: u16 = 101;
@@ -322,6 +326,7 @@ pub mod msg_type {
     pub const TRANSIENT_MAPPED: u16 = 109;
     pub const POLL_LATCHED: u16 = 110;
     pub const FD_EXPORTED: u16 = 111;
+    pub const POLL_NOTIFIER_FD: u16 = 112;
 }
 
 /// Control-plane requests sent from a warden to the broker.
@@ -374,6 +379,9 @@ pub enum Request {
     TakePollLatch {
         fd: BrokerFd,
     },
+    /// Asks for the read end of a pipe that gets a byte whenever a poll latch is set while
+    /// this connection is `Active`, and reaches EOF when the connection ends.
+    PollNotifier,
 }
 
 /// Control-plane responses sent from the broker to a warden.
@@ -397,6 +405,7 @@ pub enum Response {
     Ioctl(IoctlResult),
     TransientMapped(TransientMapInfo),
     PollLatched(PollLatchResult),
+    PollNotifier,
 }
 
 impl Request {
@@ -489,6 +498,7 @@ impl Request {
                 buf.extend_from_slice(&fd.0.to_le_bytes());
                 msg_type::TAKE_POLL_LATCH
             }
+            Self::PollNotifier => msg_type::POLL_NOTIFIER,
         };
 
         let payload_len = u32::try_from(buf.len())
@@ -595,6 +605,7 @@ impl Request {
             msg_type::TAKE_POLL_LATCH => Self::TakePollLatch {
                 fd: BrokerFd(cur.get_u32()?),
             },
+            msg_type::POLL_NOTIFIER => Self::PollNotifier,
             other => {
                 return Err(BrokerError::Protocol(format!(
                     "unknown request msg_type {other}"
@@ -708,6 +719,7 @@ impl Response {
                 buf.extend_from_slice(&latch.latch_count.to_le_bytes());
                 msg_type::POLL_LATCHED
             }
+            Self::PollNotifier => msg_type::POLL_NOTIFIER_FD,
         };
 
         let payload_len = u32::try_from(buf.len())
@@ -879,6 +891,7 @@ impl Response {
                     latch_count,
                 })
             }
+            msg_type::POLL_NOTIFIER_FD => Self::PollNotifier,
             other => {
                 return Err(BrokerError::Protocol(format!(
                     "unknown response msg_type {other}"
@@ -895,7 +908,7 @@ impl Response {
                 }
             }
             Self::Commit(c) => usize::from(c.has_ring),
-            Self::FdExported(_) => 1,
+            Self::FdExported(_) | Self::PollNotifier => 1,
             Self::Ok
             | Self::Error { .. }
             | Self::Pong { .. }
@@ -1027,13 +1040,13 @@ mod tests {
 
     #[test]
     fn version_negotiation_supports_n_and_n_minus_1() {
-        assert_eq!(negotiate_version(1, 2), Some(2));
-        assert_eq!(negotiate_version(1, 1), Some(1));
+        assert_eq!(negotiate_version(2, 3), Some(3));
         assert_eq!(negotiate_version(2, 2), Some(2));
-        assert_eq!(negotiate_version(2, 5), Some(2));
-        assert_eq!(negotiate_version(0, 0), None);
-        assert_eq!(negotiate_version(3, 4), None);
-        assert_eq!(negotiate_version(2, 1), None);
+        assert_eq!(negotiate_version(3, 3), Some(3));
+        assert_eq!(negotiate_version(1, 5), Some(3));
+        assert_eq!(negotiate_version(1, 1), None);
+        assert_eq!(negotiate_version(4, 5), None);
+        assert_eq!(negotiate_version(3, 2), None);
         assert!(is_supported_version(PROTOCOL_VERSION));
         assert!(is_supported_version(MIN_SUPPORTED_PROTOCOL_VERSION));
         assert!(!is_supported_version(0));
@@ -1045,13 +1058,13 @@ mod tests {
         let requests = vec![
             Request::Attach {
                 role: AttachRole::Active,
-                min_version: 1,
-                max_version: 2,
+                min_version: 2,
+                max_version: 3,
             },
             Request::Attach {
                 role: AttachRole::Standby,
-                min_version: 1,
-                max_version: 1,
+                min_version: 2,
+                max_version: 2,
             },
             Request::CommitActive,
             Request::Detach,
@@ -1085,6 +1098,7 @@ mod tests {
                 events: 1,
             },
             Request::TakePollLatch { fd: BrokerFd(13) },
+            Request::PollNotifier,
         ];
 
         for (i, req) in requests.iter().enumerate() {
@@ -1104,7 +1118,7 @@ mod tests {
                 detail: "inappropriate ioctl".into(),
             },
             Response::Attach(AttachReply {
-                negotiated_version: 2,
+                negotiated_version: 3,
                 epoch: 1,
                 role: WardenRole::Active,
                 arena_base: DEFAULT_ARENA_BASE,
@@ -1121,7 +1135,7 @@ mod tests {
                 epoch: 2,
             },
             Response::State(BrokerStateSnapshot {
-                protocol_version: 2,
+                protocol_version: 3,
                 job_id: JobId::new(1, 42),
                 epoch: 3,
                 arena_base: DEFAULT_ARENA_BASE,
@@ -1152,6 +1166,7 @@ mod tests {
                 events: 1,
                 latch_count: 3,
             }),
+            Response::PollNotifier,
         ];
 
         for (i, resp) in responses.iter().enumerate() {
@@ -1164,7 +1179,7 @@ mod tests {
                     }
                 }
                 Response::Commit(c) => usize::from(c.has_ring),
-                Response::FdExported(_) => 1,
+                Response::FdExported(_) | Response::PollNotifier => 1,
                 _ => 0,
             };
             let (hdr, payload) = resp.encode(PROTOCOL_VERSION, i as u64, fd_count).unwrap();

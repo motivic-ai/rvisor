@@ -8,6 +8,8 @@
 //! - Strict > 1 MiB ioctl parameter cap and arena bounds rejection
 //! - Saturated blocking-ioctl worker pool never stalling control ops or `AttachStandby`
 //! - Edge-triggered poll latching across live upgrade (standby cannot steal before commit)
+//! - `PollNotifier` readiness pipes: only the `Active` warden is woken, promotion wakes the
+//!   new one, a connection's pipe hits EOF when it ends, `N - 1` peers get none
 //! - Full two-phase live warden upgrade (`AttachStandby` -> `CommitActive` -> `Detach`)
 //! - Crash teardown (with no standby -> broker closes FDs & exits 0; with standby -> survives)
 //!
@@ -361,36 +363,39 @@ fn version_negotiation_supports_n_and_n_minus_1_and_rejects_others() {
     assert!(broker.is_running());
 
     // N - 1 client attaches Active and negotiates version N - 1.
-    let v1_active = BrokerClient::connect_with_versions(
+    let old_active = BrokerClient::connect_with_versions(
         broker.socket_path(),
         AttachRole::Active,
         MIN_SUPPORTED_PROTOCOL_VERSION,
         MIN_SUPPORTED_PROTOCOL_VERSION,
     )
     .expect("N - 1 active attach");
-    assert_eq!(v1_active.protocol_version(), MIN_SUPPORTED_PROTOCOL_VERSION);
-    assert_eq!(v1_active.ping(7).unwrap(), 7);
     assert_eq!(
-        v1_active.get_state().unwrap().protocol_version,
+        old_active.protocol_version(),
+        MIN_SUPPORTED_PROTOCOL_VERSION
+    );
+    assert_eq!(old_active.ping(7).unwrap(), 7);
+    assert_eq!(
+        old_active.get_state().unwrap().protocol_version,
         MIN_SUPPORTED_PROTOCOL_VERSION
     );
 
     // N client attaches Standby simultaneously and negotiates version N.
-    let v2_standby = BrokerClient::connect_with_versions(
+    let new_standby = BrokerClient::connect_with_versions(
         broker.socket_path(),
         AttachRole::Standby,
         MIN_SUPPORTED_PROTOCOL_VERSION,
         PROTOCOL_VERSION,
     )
     .expect("N standby attach");
-    assert_eq!(v2_standby.protocol_version(), PROTOCOL_VERSION);
+    assert_eq!(new_standby.protocol_version(), PROTOCOL_VERSION);
     assert_eq!(
-        v2_standby.get_state().unwrap().protocol_version,
+        new_standby.get_state().unwrap().protocol_version,
         PROTOCOL_VERSION
     );
 
-    v2_standby.detach().unwrap();
-    v1_active.detach().unwrap();
+    new_standby.detach().unwrap();
+    old_active.detach().unwrap();
     assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
 }
 
@@ -723,6 +728,99 @@ fn edge_triggered_poll_latch_survives_upgrade_and_standby_cannot_steal() {
     assert_eq!(empty.events, 0);
 
     warden_b.detach().unwrap();
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+/// Reads what is buffered on `pipe` once it is readable: `Some(0)` is EOF, `None` a timeout.
+fn notified_within(pipe: &OwnedFd, timeout_ms: i32) -> Option<usize> {
+    let mut pfd = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is one valid `pollfd`.
+    if unsafe { libc::poll(&mut pfd, 1, timeout_ms) } <= 0 {
+        return None;
+    }
+    let mut buf = [0u8; 64];
+    // SAFETY: `buf` is a valid writable buffer; the pipe is readable so this does not block.
+    let n = unsafe { libc::read(pipe.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    Some(usize::try_from(n).expect("read notifier pipe"))
+}
+
+fn raise_event(efd: &OwnedFd) {
+    write_all_fd(efd.as_raw_fd(), &1u64.to_le_bytes());
+}
+
+fn drain_eventfd(efd: &OwnedFd) {
+    let mut val = 0u64;
+    // SAFETY: `val` is a valid 8-byte buffer; the eventfd is non-blocking.
+    let _ = unsafe { libc::read(efd.as_raw_fd(), (&mut val as *mut u64).cast(), 8) };
+}
+
+#[test]
+fn poll_notifier_wakes_only_active_warden_across_upgrade_and_eofs_on_detach() {
+    let dir = TempDir::new("poll-notifier");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
+    let pipe_a = warden_a
+        .poll_notifier()
+        .unwrap()
+        .expect("N peer gets a pipe");
+    // Taking over notifications signals once, then stays quiet until a latch is set.
+    assert!(notified_within(&pipe_a, 2000).is_some_and(|n| n > 0));
+    assert_eq!(notified_within(&pipe_a, 50), None);
+
+    let efd = create_eventfd();
+    let bfd = warden_a.import_fd(efd.as_fd()).unwrap();
+    warden_a.arm_poll(bfd, libc::POLLIN as u32).unwrap();
+    raise_event(&efd);
+    assert!(notified_within(&pipe_a, 2000).is_some_and(|n| n > 0));
+    assert_ne!(
+        warden_a.take_poll_latch(bfd).unwrap().events & libc::POLLIN as u32,
+        0
+    );
+    drain_eventfd(&efd);
+    assert_eq!(warden_a.take_poll_latch(bfd).unwrap().events, 0);
+
+    // An `N - 1` peer falls back to no notifications.
+    let old_standby = BrokerClient::connect_with_versions(
+        broker.socket_path(),
+        AttachRole::Standby,
+        MIN_SUPPORTED_PROTOCOL_VERSION,
+        MIN_SUPPORTED_PROTOCOL_VERSION,
+    )
+    .unwrap();
+    assert!(matches!(old_standby.poll_notifier(), Ok(None)));
+    old_standby.detach().unwrap();
+
+    // A standby is not woken; the active warden still is.
+    let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+    let pipe_b = warden_b
+        .poll_notifier()
+        .unwrap()
+        .expect("N peer gets a pipe");
+    raise_event(&efd);
+    assert!(notified_within(&pipe_a, 2000).is_some_and(|n| n > 0));
+    assert_eq!(notified_within(&pipe_b, 50), None);
+    drain_eventfd(&efd);
+
+    // Promotion wakes the new active warden, which finds the latch set during handover.
+    warden_b.commit_active().unwrap();
+    assert!(notified_within(&pipe_b, 2000).is_some_and(|n| n > 0));
+    assert_ne!(
+        warden_b.take_poll_latch(bfd).unwrap().events & libc::POLLIN as u32,
+        0
+    );
+    warden_a.detach().unwrap();
+    assert_eq!(notified_within(&pipe_a, 2000), Some(0), "EOF after detach");
+
+    raise_event(&efd);
+    assert!(notified_within(&pipe_b, 2000).is_some_and(|n| n > 0));
+    warden_b.detach().unwrap();
+    assert_eq!(notified_within(&pipe_b, 2000), Some(0), "EOF after detach");
     assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
 }
 

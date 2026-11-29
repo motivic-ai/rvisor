@@ -28,8 +28,8 @@ use crate::error::{BrokerError, Result};
 use crate::poll::PollMonitor;
 use crate::protocol::{
     AttachReply, AttachRole, BrokerFd, BrokerFdInfo, BrokerStateSnapshot, CommitReply, FdKind,
-    IoctlResult, Request, Response, TransientMapInfo, TransientMappingId, WardenRole,
-    negotiate_version,
+    IoctlResult, POLL_NOTIFIER_MIN_VERSION, Request, Response, TransientMapInfo,
+    TransientMappingId, WardenRole, negotiate_version,
 };
 use crate::ring::{IoctlJobRequest, IoctlRing};
 use crate::sys;
@@ -1061,6 +1061,9 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
         }
     };
 
+    // Write end of this connection's readiness pipe (`PollNotifier`), closed when it ends.
+    let mut notifier: Option<Arc<OwnedFd>> = None;
+
     // Step 2: Main control loop for this attached warden connection.
     loop {
         let (hdr, payload, mut fds) = match reader.recv_frame() {
@@ -1168,6 +1171,7 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                     roles.active = Some(conn_id);
                     roles.epoch += 1;
                     roles.active_ring = Some(Arc::clone(&new_ring));
+                    shared.poll.set_notifier(notifier.clone());
                     // Swap worker ring & drain stale UDS jobs atomically INSIDE `roles.lock()`.
                     let stale = shared
                         .workers
@@ -1442,6 +1446,55 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                     break;
                 }
             }
+            Request::PollNotifier => {
+                let res = if negotiated_version < POLL_NOTIFIER_MIN_VERSION {
+                    Err(BrokerError::Protocol(format!(
+                        "PollNotifier needs protocol version {POLL_NOTIFIER_MIN_VERSION}"
+                    )))
+                } else {
+                    let _read_gate = shared
+                        .control_gate
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    sys::create_notify_pipe().and_then(|(read, write)| {
+                        let write = Arc::new(write);
+                        let roles = shared.roles.lock().unwrap_or_else(|e| e.into_inner());
+                        match roles.role_of(conn_id) {
+                            Some(WardenRole::Active) => {
+                                shared.poll.set_notifier(Some(Arc::clone(&write)));
+                            }
+                            Some(WardenRole::Standby) => {}
+                            Some(WardenRole::Demoted) | None => return Err(BrokerError::NotActive),
+                        }
+                        if let Some(old) = notifier.replace(write) {
+                            shared.poll.clear_notifier(&old);
+                        }
+                        Ok(read)
+                    })
+                };
+                let sent = match res {
+                    Ok(read) => send_reply(
+                        &writer,
+                        negotiated_version,
+                        hdr.correlation_id,
+                        &Response::PollNotifier,
+                        &[read.as_raw_fd()],
+                    ),
+                    Err(err) => send_reply(
+                        &writer,
+                        negotiated_version,
+                        hdr.correlation_id,
+                        &Response::from_error(&err),
+                        &[],
+                    ),
+                };
+                if sent.is_err() {
+                    break;
+                }
+            }
         }
+    }
+    if let Some(pipe) = &notifier {
+        shared.poll.clear_notifier(pipe);
     }
 }
