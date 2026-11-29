@@ -50,6 +50,7 @@ rvisor-infra-data = { path = "crates/rvisor-infra-data" }
 # Shared tier
 rvisor-protocol = { path = "crates/rvisor-protocol" }
 rvisor-blob = { path = "crates/rvisor-blob" }
+rvisor-image = { path = "crates/rvisor-image" }
 rvisor-ring = { path = "crates/rvisor-ring" }
 rvisor-lease = { path = "crates/rvisor-lease" }
 
