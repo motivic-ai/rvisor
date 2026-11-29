@@ -869,7 +869,88 @@ Workload per column, at `RVISOR_S3_BENCH_OBJECTS = N` (default 1000):
 - Versioned bucket, listing: PUT `N` × 64 B (32 threads), then overwrite `N/10` and `delete(id, None)` another `N/10` (real delete markers on rustfs/S3; the mock drops the key instead), then full `ListObjectsV2` and `ListObjectVersions` scans with `max-keys=1000`, 3 runs each.
 - Versioned bucket, current `GarbageCollector` (`DELETE ?versionId=`): 100 live + 100 dead × 64 KiB + manifest, sweep, 3 runs.
 - Unversioned bucket, `S3StagingTier` (P1 `CopyObject` condemn, P2 purge): the same blobs, 3 runs.
-- Cleanup with `S3Store::purge_prefix` (list one page of ≤1000, `DeleteObjects` it, repeat until empty; every version and delete marker on the versioned bucket), then `ListObjectsV2` on both buckets plus `ListObjectVersions` on the versioned one, which must show zero leftovers or the test fails. If a column fails part-way, a drop guard purges the prefix anyway.
+- Cleanup with `S3Store::purge_prefix` on both buckets (list one `ListObjectVersions` page of ≤1000, `DeleteObjects` it with each `VersionId`, repeat until empty), then `ListObjectsV2` and `ListObjectVersions` on both buckets, which must show zero keys, versions and delete markers or the test fails. If a column fails part-way, a drop guard purges the prefix anyway, with three retries.
+
+**The AWS column has not been run by anyone.** Every number in this section comes from the `MockS3Server` and rustfs columns on one shared development host.
+
+### Running the AWS column
+
+Nobody needs to log in to the machine: the block below prints the commit, toolchain and hardware, then everything the harness measures. The harness never prints credentials, bucket names, the endpoint host, account ids or request ids; an S3 error is printed as `HTTP <status> <S3 code>` and nothing else.
+
+Set up once, by hand (the harness makes no bucket-admin or IAM calls and writes only under `rvisor-bench/<16 random hex>/`):
+
+- Two buckets in one region: one with Versioning `Enabled`, one that never had versioning.
+- On both buckets, a lifecycle rule as a backstop for leaked objects. It is required from `RVISOR_S3_BENCH_OBJECTS=100000` up, because a run killed by `timeout` or a signal, or one whose session expires, cannot clean up after itself, and at `1000000` that leaves up to ~1.3M objects. (S3 does not accept `ExpiredObjectDeleteMarker` in the same rule as `Days`; delete markers left over hold no data.)
+  ```json
+  {"Rules": [{"ID": "rvisor-bench-backstop", "Status": "Enabled", "Filter": {"Prefix": "rvisor-bench/"},
+    "Expiration": {"Days": 1}, "NoncurrentVersionExpiration": {"NoncurrentDays": 1},
+    "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}}]}
+  ```
+- Credentials limited to those two buckets. The unversioned bucket needs the two version actions as well, because cleanup and the leftover check go through `ListObjectVersions` and delete `null` versions (so a bucket that is versioned by mistake is still emptied). `CopyObject` is `s3:GetObject` on the source plus `s3:PutObject` on the destination. This policy has not been exercised against AWS; if a listing answers `HTTP 403 AccessDenied`, drop the `Condition`.
+  ```json
+  {"Version": "2012-10-17", "Statement": [
+    {"Effect": "Allow",
+     "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:DeleteObjectVersion"],
+     "Resource": ["arn:aws:s3:::<versioned>/rvisor-bench/*", "arn:aws:s3:::<unversioned>/rvisor-bench/*"]},
+    {"Effect": "Allow",
+     "Action": ["s3:ListBucket", "s3:ListBucketVersions"],
+     "Resource": ["arn:aws:s3:::<versioned>", "arn:aws:s3:::<unversioned>"],
+     "Condition": {"StringLike": {"s3:prefix": "rvisor-bench/*"}}}]}
+  ```
+- The credentials are read once and never refreshed, so they must stay valid for the whole run including cleanup: at least the `timeout` given to the largest scale below. `AWS_SESSION_TOKEN` is optional (long-lived keys need none); with `sts assume-role`, ask for `--duration-seconds 43200` where the role allows it (role chaining caps a session at 1 h, which is only enough for `1000`).
+- `rustc 1.100.0` (installed by `rustup` from `rust-toolchain.toml`), `gcc`, `git`, `bash`. Docker is optional: without it, or if rustfs fails to start, the rustfs column stays empty and the other two still run.
+
+The command, for `bash`, from nothing. Export `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `RVISOR_S3_BUCKET_VERSIONED`, `RVISOR_S3_BUCKET_UNVERSIONED` (and `AWS_SESSION_TOKEN` for temporary credentials) in the environment first, by whatever means keeps them out of the log:
+
+```sh
+(
+set -u +x
+for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION RVISOR_S3_BUCKET_VERSIONED RVISOR_S3_BUCKET_UNVERSIONED; do
+  [ -n "${!v:-}" ] || { echo "$v is unset"; exit 2; }
+done
+git clone https://github.com/motivic-ai/rvisor && cd rvisor || exit 2
+git rev-parse HEAD; rustc -V; cargo -V; uname -srm; nproc
+grep -m1 'model name' /proc/cpuinfo; grep MemTotal /proc/meminfo
+if docker --version; then timeout 900 docker pull rustfs/rustfs:latest; else echo "no docker: the rustfs column stays empty"; fi
+BENCH="cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench"
+timeout 3600 $BENCH --no-run || exit 2
+run() { # run <objects> <timeout in seconds>
+  RVISOR_S3_BENCH_OBJECTS=$1 timeout -k 60 "$2" $BENCH bench_0 -- --ignored --nocapture --test-threads=1 2>&1 | tee "bench-$1.log"
+  status=${PIPESTATUS[0]}
+  echo "bench_0 with $1 objects: exit $status"
+  if [ "$status" -ne 0 ]; then
+    prefix=$(grep -o 'rvisor-bench/[0-9a-f]\{16\}' "bench-$1.log" | head -1)
+    if [ -n "$prefix" ]; then
+      RVISOR_S3_BENCH_PURGE_PREFIX=$prefix timeout -k 60 7200 $BENCH purge_aws_run_prefix -- --ignored --nocapture
+      echo "purge of $prefix: exit $?"
+    fi
+  fi
+  return "$status"
+}
+run 1000 1800 && run 100000 10800
+# Only if budgeted (1,412,855 requests, most of a day): run 1000000 43200
+)
+```
+
+What it does and what to expect:
+
+- Each `run` executes all three columns in one process, so they share the machine and the run. Exit `0` means every column that ran left nothing under its prefix. Exit `124` is the `timeout`.
+- **Leftovers.** A column that fails purges its own prefix from a drop guard. If the process is killed instead (the `timeout`, a signal), or the guard fails too, the block runs `purge_aws_run_prefix` on the `rvisor-bench/<hex>` prefix that the header line printed: it deletes every version and delete marker under that prefix in both buckets and exits non-zero unless both are empty. To do the same by hand, with the same environment:
+  `RVISOR_S3_BENCH_PURGE_PREFIX=rvisor-bench/<hex> cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench purge_aws_run_prefix -- --ignored --nocapture`
+  The lifecycle rule catches whatever is still left a day later.
+- **Requests per run by API** (3 runs, GC at 100 live + 100 dead × 64 KiB). The AWS column should print the same counts as the rustfs column beside it; a difference is a finding to report, not an error. `1000` and `100000` are measured on rustfs and match the formula exactly; the larger scales are the formula only: PUT `1.1N + 1,206`, CopyObject `300`, GET `9`, HEAD `0.1N + 900`, DELETE `0.2N + 1,500`, ListObjectsV2 `3·⌈0.9N/1000⌉ + 26`, ListObjectVersions `3·⌈1.2N/1000⌉ + ⌈(1.3N + 303)/1000⌉ + 11`, DeleteObjects `⌈(1.3N + 303)/1000⌉ + 1`.
+
+  | `RVISOR_S3_BENCH_OBJECTS` | PUT | CopyObject | GET | HEAD | DELETE | ListObjectsV2 | ListObjectVersions | DeleteObjects | total |
+  |---|---|---|---|---|---|---|---|---|---|
+  | `1000` (measured, rustfs) | 2,306 | 300 | 9 | 1,000 | 1,700 | 29 | 19 | 3 | 5,366 |
+  | `100000` (measured, rustfs) | 111,206 | 300 | 9 | 10,900 | 21,500 | 296 | 502 | 132 | 144,845 |
+  | `1000000` (formula) | 1,101,206 | 300 | 9 | 100,900 | 201,500 | 2,726 | 4,912 | 1,302 | 1,412,855 |
+  | `10000000` (formula) | 11,001,206 | 300 | 9 | 1,000,900 | 2,001,500 | 27,026 | 49,012 | 13,002 | 14,092,955 |
+
+  PUT, CopyObject and both lists bill at the PUT tier, GET and HEAD at the GET tier, and single DELETEs are free; count DeleteObjects (a POST) at the PUT tier to be safe. That is 2,657 / 112,436 / 1,110,446 PUT-tier requests at the first three scales; price them from the current S3 price sheet for the region.
+- **Runtime.** Measured on the development host, for the two local columns together: 25–45 s at `1000`, 982 s and 1,122 s at `100000` (rustfs spends most of it inside `DeleteObjects`, 4–7 ms per object). Not measured, estimated at ~50 ms per request from inside the region, each on a new TCP+TLS connection (`Connection: close`): the AWS column takes ~3 min at `1000`, ~15 min at `100000`, ~1.5–2 h at `1000000`; from outside AWS, several times that. The local columns at `1000000` are not measured either; by the per-object cost above, rustfs alone would take about 3 h. The `timeout` values in the block leave at least 3× over these figures.
+- **No retries in the measured phases.** One transient S3 error (`HTTP 500`/`503`, a reset connection) fails the AWS column; the request counts sent so far are still printed, the prefix is purged, and the scale has to be run again.
+
 
 ### Command
 
@@ -893,7 +974,7 @@ The prescribed `timeout 1800` was too short on this host while it was shared: an
 - The request counts are deterministic and match across columns: 5,362 (MockS3) and 5,365 (rustfs). The only difference is 3 extra `ListObjectVersions` pages on rustfs, because its real delete markers and noncurrent versions push the scan past 1000 entries. Three back-to-back runs at this commit gave identical counts; wall times moved up to 2× between runs on this loaded host.
 - Cleanup removes 1,906 objects on rustfs (1,606 on the mock: no delete markers) with **3 `DeleteObjects` + 5 list requests**. Single DELETEs would need 1,906 requests. Zero keys, versions and markers are left in both columns.
 - rustfs takes ~7 ms per object inside `DeleteObjects` (6.9 s for 1,906). This is the rustfs server's cost, not request count.
-- Cross-check against an unreachable account (debug build of the tree just before `897ab0a`, which differs only in the header line and module docs, `RVISOR_S3_BENCH_OBJECTS=20`): run with deliberately bogus `AKIA…EXAMPLE` keys, a fake session token and nonexistent bucket names, the AWS column reached `s3.us-east-1.amazonaws.com` over TLS, virtual-hosted, and got `HTTP 403 InvalidAccessKeyId`. The column then failed, and the cleanup guard tried to purge and also got `403`. A grep of the full output for the bucket names, `amazonaws`, `AKIA`, the secret, the token, the region, `RequestId` and `HostId` found 0 matches. Real AWS timings and the counts at N > 1000 are **not measured** (see `docs/roadmap/storage.md`, Owner/Orchestrator item 1, for the per-scale request formula).
+- Cross-check against an unreachable account (debug build of the tree just before `897ab0a`, which differs only in the header line and module docs, `RVISOR_S3_BENCH_OBJECTS=20`): run with deliberately bogus `AKIA…EXAMPLE` keys, a fake session token and nonexistent bucket names, the AWS column reached `s3.us-east-1.amazonaws.com` over TLS, virtual-hosted, and got `HTTP 403 InvalidAccessKeyId`. The column then failed, and the cleanup guard tried to purge and also got `403`. A grep of the full output for the bucket names, `amazonaws`, `AKIA`, the secret, the token, the region, `RequestId` and `HostId` found 0 matches. Real AWS timings and counts are **not measured** (the per-scale request formula is under "Running the AWS column").
 
 ### Verbatim Raw Output (`bench_0`, release, commit `897ab0a`)
 
@@ -966,7 +1047,7 @@ RVISOR_S3_BENCH_OBJECTS=100000 timeout 3600 cargo test --release -p rvisor-infra
 # exit 0, finished in 982.15s
 ```
 
-The rustfs column's per-API counts match the request formula in `docs/roadmap/storage.md` exactly (144,844 total). Cleanup removed 130,606 objects with 132 `DeleteObjects` + 134 list requests; single DELETEs would have taken 130,606 requests. rustfs spent 527 s on that cleanup (~4 ms per object, server-side). The mock is lower on `DeleteObjects`/`ListObjectVersions` only because it keeps no delete markers.
+The rustfs column's per-API counts matched the request formula of that commit exactly (144,844 total; round 2 below changed two list counts, and the formula under "Running the AWS column" is the current one). Cleanup removed 130,606 objects with 132 `DeleteObjects` + 134 list requests; single DELETEs would have taken 130,606 requests. rustfs spent 527 s on that cleanup (~4 ms per object, server-side). The mock is lower on `DeleteObjects`/`ListObjectVersions` only because it keeps no delete markers.
 
 ```text
 test bench_0_three_columns_mock_rustfs_aws ... 
@@ -1038,7 +1119,7 @@ What changed, from review on PR #354:
 
 Effect on the counts:
 - Per column, `ListObjectsV2` drops by 2 and `ListObjectVersions` rises by 3. Everything else is unchanged.
-- The per-API formula and table in `docs/roadmap/storage.md` were updated to match, and both scales below agree with them exactly.
+- The per-API formula and table under "Running the AWS column" are the ones after this change, and both scales below agree with them exactly.
 - rustfs accepts `DeleteObjects` with `VersionId=null` on its unversioned bucket: 0 leftovers.
 
 Same machine and toolchain as above, host still shared. Commands (all exit 0):
