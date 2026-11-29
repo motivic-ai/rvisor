@@ -1,5 +1,45 @@
 #![forbid(unsafe_code)]
 
-//! Autoscaler host, cloud drivers, reclaim notices, cordon, drain, and rollout controller.
-//!
-//! Step 0 workspace stub.
+//! Autoscaler host, fleet signals, pure-function scaling policy & Wasm plugin seam,
+//! cloud drivers (`StaticDriver`, `AwsDriver`), spot reclaim/rebalance/drain orchestration,
+//! and spot-aware rollout controller (`rvisor-infra-autoscaler`, M5 Package C5).
+
+pub mod cloud;
+pub mod drain;
+pub mod error;
+pub mod host;
+pub mod json;
+pub mod policy;
+pub mod rollout;
+pub mod signals;
+
+pub use cloud::{
+    AWS_SPOT_DEFAULT_NOTICE_MS, AwsDriver, AwsDriverConfig, AwsTransport, ClockFn, CloudDriver,
+    CloudEvent, CloudInstance, CloudInstanceId, HttpAwsTransport, HttpMethod, HttpRequest,
+    HttpResponse, InstanceState, NoticeSource, RebalanceRecommendation, ReclaimNotice, SpotAction,
+    StaticDriver, TerminationConfirmation, parse_eventbridge_event, parse_imds_rebalance,
+    parse_imds_spot_action,
+};
+pub use drain::{
+    CommittedPass, CordonAck, DEFAULT_DRAIN_RESERVE_MS, DEFAULT_MIN_REBALANCE_PASS_INTERVAL_MS,
+    DrainBackend, DrainConfig, DrainOrchestrator, DrainReport, DrainTrigger, DrainTriggerKind,
+    ExposureBudget, HardLossTrigger, HostedJob, JobDrainDisposition, JobDrainOutcome,
+    MaintenanceKind, MaintenanceNotice, PreemptionDemand, RebalanceOutcome, SnapshotUploadOutcome,
+    SourceWorkerState, WorkerDrainTarget,
+};
+pub use error::AutoscalerError;
+pub use host::{AutoscalerHost, CloudEventOutcome, ReconcileOutcome};
+pub use json::{JsonValue, format_rfc3339_unix_ms, json_quote, parse_json, parse_rfc3339_unix_ms};
+pub use policy::{
+    ClassTraceEntry, SCALE_PLUGIN_ABI_VERSION, ScaleAction, ScaleDecision, ScalePluginAdapter,
+    ScalePluginRuntime, ScalePolicy, ScaleReason, ScaleTrace, ShadowComparison, ShadowPolicyRunner,
+    TargetBandConfig, TargetBandScalePolicy, decode_fleet_signals, decode_scale_decision,
+    encode_fleet_signals, encode_scale_decision,
+};
+pub use rollout::{
+    EventClassification, RolloutAction, RolloutConfig, RolloutController, RolloutPhase,
+    RolloutStatus, RolloutSummary, WorkerEvent, WorkerRolloutState,
+};
+pub use signals::{
+    CapacityPool, ClassSignals, FleetSignals, GpuClassSpec, Locality, LocalityTier, ShapeClassSpec,
+};
