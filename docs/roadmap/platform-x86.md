@@ -152,3 +152,27 @@ Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via
 - **No Rust `&[u8]`/`&mut` references into shared guest/stub memory:** Use `addr_of!`/`addr_of_mut!` and volatile/raw-pointer copies into owned local buffers.
 - **Exact committed-SHA citations & prototype framing:** Cross-check every baseline table against its exact committed SHA and clearly state when a 6-syscall platform prototype is compared against full gVisor Sentry.
 ## Asked of others
+
+### Waiting on other swaths / orchestrator
+- **`kernel` (PR #217, Issue #172):** Final approval and merge of cross-swath PR #217 (`8f1ad8a`, x86-64 Gate G1 in `rvisor-warden`/`rvisor-conformance`/`rvisor-kernel-sys`/CI); M2 syscalls (`pipe2`, `clone`/`futex`, `fork`/`execve`/`wait4`) so all 6 K7 microbenchmarks run in `rvisor-warden`; `AT_SYSINFO_EHDR` auxv + M3 clone-generation hook for K5 vDSO wiring.
+- **`devex` (Issue #200, future K7 handoff):** Integrate `benches/guests/scoreboard_guest.c` (and upcoming K7 6-workload guest suite) into `rvisor-bench`, and run the full 3-column `rvisor-bench runtime` + `rvisor-conformance` baseline once PR #217 lands.
+- **`storage` (Issue #227):** Fix intermittent `live_snapshot_restore::live_x86_64_clone_isolation_and_optional_kvm_snapshot_restore` frame leak (`35`/`67` residual frames) that causes spurious `CI/Linux (x86_64)` failures on unrelated platform PRs.
+- **`platform-arm64` (Issue #7, Issue #22, PR #77):** Keep shared interfaces (`SeccompTrapConfig`, `VvarData`, `BackingRegistry`) symmetric and mirror the PR #201 `F_SEAL_WRITE` `INIT_LOCK` + `write_all` fix.
+- **`orchestrator` (upcoming `[contract]` PRs):** Review and merge `[contract]` changes needed for production K3 syscall-site patching (`< 2 GiB` trampoline reservation in `X86_64_LAYOUT`), K2 host-half seam, and M8 U3 platform handover.
+
+### Rented hardware to request (Issue #229)
+
+Not yet filed as a `[to:orchestrator]` issue; file immediately after PR #226 and `platform-x86-k3-patch-and-k4` merge to `main`:
+
+1. **M7 bare-metal KVM + PKU run (~10 minutes total):**
+   - **Shape:** 1 bare-metal x86-64 Linux machine (kernel `>= 6.10`, non-nested `/dev/kvm`, `CPUID(7,0).ECX.OSPKE=1` / hardware PKU enabled; no NVMe or GPU required).
+   - **Needs installed:** `rustc 1.100.0`, `cc` (gcc/clang), `runsc` (`--rootless`), `/dev/kvm` read/write for the runner user.
+   - **Commands (from a clean checkout of `main` once Steps 2 & 3 — and Step 4 if ready — are merged):**
+     ```sh
+     for i in 1 2 3 4 5; do cargo bench -p rvisor-kernel-platform --bench k2_ring0; done
+     for i in 1 2 3 4 5; do cargo bench -p rvisor-kernel-platform --bench k3_patch_and_k4; done
+     for i in 1 2 3 4 5; do cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard; done
+     ```
+   - **What it settles:** Bare-metal `K1` vs `K2(a)` vs `K2(b)` vs `runsc --platform=kvm` (deciding K2 Arrangement (a) vs (b) + real EPT/NPT `#PF` cost), plus actual bare-metal hardware `WRPKRU` cost for K4 (`k3_patch_and_k4` auto-enables `WRPKRU` when `OSPKE=1`).
+2. **M10 GPU brokered-stub verification (later, shared with `gpu` Issue #134):**
+   - **Shape:** 1 native Linux x86-64 machine with an NVIDIA GPU (`/dev/nvidia*`, `/dev/nvidia-uvm`, real CUDA driver) once `gpu` D12a/D12b is ready for K3 device-fd `mmap` testing.
