@@ -33,10 +33,14 @@ impl Cluster {
     }
 
     fn switch(&self, worker_id: u64) -> Arc<Switch> {
+        self.switch_with(SwitchConfig::new(worker_id, 1, [0x5A; 32], [0xC3; 32]))
+    }
+
+    fn switch_with(&self, cfg: SwitchConfig) -> Arc<Switch> {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         Arc::new(
             Switch::new(
-                SwitchConfig::new(worker_id, 1, [0x5A; 32], [0xC3; 32]),
+                cfg,
                 Arc::new(UdpTunnelTransport::bind(addr).expect("bind")),
                 Arc::clone(&self.locations) as _,
                 Arc::new(InMemoryAliasDirectory::new()),
@@ -317,4 +321,76 @@ fn port_without_wake_fd_is_polled() {
     }
     assert_eq!(got.len(), 1, "polled port never served");
     assert_eq!(ping_index(&got[0]), 3);
+}
+
+#[test]
+fn duplicate_registration_is_rejected_and_loop_survives() {
+    let c = Cluster::new();
+    let sw = c.switch(1);
+    let (id_a, id_b, id_j) = (JobId::new(9, 1), JobId::new(9, 2), JobId::new(9, 3));
+    let (port_a, mut a) = shm_pair();
+    let (port_b, mut b) = shm_pair();
+    let ip_a = c.register(&sw, id_a, port_a);
+    let ip_b = c.register(&sw, id_b, port_b);
+    let _run = Running::start(&sw);
+
+    // The reviewer's sequence: before the fix the second port replaced the first without
+    // deregistering it, and the first warden's close signal hit a stale token.
+    sw.prepare_move_in(id_j, PlacementEpoch(2), NETWORK, None)
+        .expect("prepare_move_in");
+    let (port_1, warden_1) = shm_pair();
+    assert!(
+        sw.register_sandbox(registration(id_j, Arc::clone(&port_1) as _))
+            .is_err(),
+        "register over a prepared move-in"
+    );
+    let (port_2, _warden_2) = shm_pair();
+    let mut reg = registration(id_j, port_2);
+    reg.epoch = PlacementEpoch(2);
+    sw.attach_moved_sandbox(reg).expect("attach");
+    let (port_3, _warden_3) = shm_pair();
+    let mut again = registration(id_j, port_3);
+    again.epoch = PlacementEpoch(2);
+    assert!(
+        sw.attach_moved_sandbox(again).is_err(),
+        "attach over a live sandbox"
+    );
+    sw.unregister_sandbox(id_j).expect("unregister");
+    drop(warden_1);
+    drop(port_1);
+
+    assert!(settle(&sw), "loop never went idle");
+    a.tx_send(&ping(ip_a, ip_b, 4)).expect("tx_send");
+    assert_eq!(ping_index(&recv(&mut b)), 4);
+    assert_eq!(sw.registered_sandbox_count(), 2);
+}
+
+#[test]
+fn polled_port_full_batch_is_drained_without_waiting() {
+    let c = Cluster::new();
+    let mut cfg = SwitchConfig::new(1, 1, [0x5A; 32], [0xC3; 32]);
+    cfg.tx_batch_size = 1;
+    let sw = c.switch_with(cfg);
+    let (port_a, a) = InMemoryNicPort::pair(512);
+    let (port_b, b) = InMemoryNicPort::pair(512);
+    let ip_a = c.register(&sw, JobId::new(10, 1), Arc::new(port_a));
+    let ip_b = c.register(&sw, JobId::new(10, 2), Arc::new(port_b));
+    for n in 0..200 {
+        a.tx_send(ping(ip_a, ip_b, n)).expect("tx_send");
+    }
+    // One frame per pass: waiting the 1 ms polled-port interval between passes would take
+    // at least 200 ms.
+    let t0 = Instant::now();
+    let _run = Running::start(&sw);
+    let mut got = Vec::new();
+    while got.len() < 200 && t0.elapsed() < RECV_TIMEOUT {
+        b.rx_recv_batch(&mut got, 200);
+        thread::yield_now();
+    }
+    let elapsed = t0.elapsed();
+    assert_eq!(got.len(), 200, "polled port not drained");
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "polled port drained one batch per interval: {elapsed:?}"
+    );
 }

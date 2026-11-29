@@ -312,9 +312,10 @@ fn run_tunnel_rtt(strategy: Strategy, seq: u64) -> Rtt {
     measure_rtt(&mut a, &ping_frame(ip_a, ip_b, 64))
 }
 
-/// Delivered Gbps of 1,500 B frames from `pairs` senders to `pairs` receivers on one switch,
-/// and the fraction of sent frames that arrived.
-fn run_bulk(strategy: Strategy, seq: u64, pairs: usize) -> (f64, f64) {
+/// Delivered Gbps of 1,500 B frames from `pairs` senders to `pairs` receivers on one switch, the
+/// fraction of sent frames that arrived, and switch-thread CPU (% of one core) until the last
+/// frame arrived (sampled every 2 ms).
+fn run_bulk(strategy: Strategy, seq: u64, pairs: usize) -> (f64, f64, f64) {
     let c = Cluster::new();
     let sw = c.switch(1, strategy);
     let per_pair = BULK_FRAMES / pairs;
@@ -329,6 +330,19 @@ fn run_bulk(strategy: Strategy, seq: u64, pairs: usize) -> (f64, f64) {
     }
     let _sw = SwitchThread::spawn(&sw, strategy, "rvsw-1");
     let t0 = Instant::now();
+    let cpu0 = switch_cpu_ns();
+    let sampling = Arc::new(AtomicBool::new(true));
+    let sampler = {
+        let sampling = Arc::clone(&sampling);
+        thread::spawn(move || {
+            let mut samples = Vec::new();
+            while sampling.load(Ordering::Acquire) {
+                samples.push((t0.elapsed().as_nanos() as u64, switch_cpu_ns()));
+                thread::sleep(Duration::from_millis(2));
+            }
+            samples
+        })
+    };
     let last_rx = Arc::new(AtomicU64::new(0));
     let mut handles = Vec::new();
     for mut r in receivers {
@@ -364,10 +378,23 @@ fn run_bulk(strategy: Strategy, seq: u64, pairs: usize) -> (f64, f64) {
     for h in handles {
         let _ = h.join();
     }
+    sampling.store(false, Ordering::Release);
+    let samples = sampler.join().expect("sampler");
+    let last = last_rx.load(Ordering::Relaxed);
+    let (t_cpu, cpu) = samples
+        .iter()
+        .rev()
+        .find(|&&(t, _)| t <= last)
+        .copied()
+        .unwrap_or((1, cpu0));
     let got = received.load(Ordering::Relaxed);
-    let secs = last_rx.load(Ordering::Relaxed) as f64 / 1e9;
-    let gbps = got as f64 * 1_500.0 * 8.0 / secs / 1e9;
-    (gbps, got as f64 / (per_pair * pairs) as f64 * 100.0)
+    let gbps = got as f64 * 1_500.0 * 8.0 / (last as f64 / 1e9) / 1e9;
+    let cpu_pct = (cpu - cpu0) as f64 / t_cpu as f64 * 100.0;
+    (
+        gbps,
+        got as f64 / (per_pair * pairs) as f64 * 100.0,
+        cpu_pct,
+    )
 }
 
 fn run_idle(strategy: Strategy) -> f64 {
@@ -460,7 +487,7 @@ fn main() {
         "trials={TRIALS} rtt={RTT_WARMUP}+{RTT_ITERS} x 64 B | bulk {BULK_FRAMES} x 1,500 B over 1 and {BULK_PAIRS} pairs | idle {IDLE_SANDBOXES} sandboxes, {} s",
         CPU_WINDOW.as_secs()
     );
-    const COLS: usize = 12;
+    const COLS: usize = 14;
     let n = STRATEGIES.len();
     let mut cols: Vec<Vec<Vec<f64>>> = vec![vec![Vec::new(); COLS]; n];
     let mut seq = 1u64;
@@ -468,17 +495,18 @@ fn main() {
         for (k, &(s, name)) in STRATEGIES.iter().enumerate() {
             let l = run_local_rtt(s, seq);
             let t = run_tunnel_rtt(s, seq);
-            let (b1, d1) = run_bulk(s, seq, 1);
-            let (b8, d8) = run_bulk(s, seq + 1, BULK_PAIRS);
+            let (b1, d1, c1) = run_bulk(s, seq, 1);
+            let (b8, d8, c8) = run_bulk(s, seq + 1, BULK_PAIRS);
             let idle = run_idle(s);
             let trickle = run_trickle(s);
             seq += 2;
             println!(
-                "  trial {trial} | {name:<34} | local p50={:>8.2} p99={:>8.2} cpu/rtt={:>7.2} us | tunnel p50={:>8.2} p99={:>8.2} cpu/rtt={:>7.2} us | bulk 1p={b1:>6.2} Gbps ({d1:.1}%) {BULK_PAIRS}p={b8:>6.2} Gbps ({d8:.1}%) | idle={idle:>7.3}% trickle={trickle:>6.2}%",
+                "  trial {trial} | {name:<34} | local p50={:>8.2} p99={:>8.2} cpu/rtt={:>7.2} us | tunnel p50={:>8.2} p99={:>8.2} cpu/rtt={:>7.2} us | bulk 1p={b1:>6.2} Gbps ({d1:.1}%, sw cpu {c1:.0}%) {BULK_PAIRS}p={b8:>6.2} Gbps ({d8:.1}%, sw cpu {c8:.0}%) | idle={idle:>7.3}% trickle={trickle:>6.2}%",
                 l.p50, l.p99, l.cpu_us, t.p50, t.p99, t.cpu_us
             );
             let row = [
-                l.p50, l.p99, l.cpu_us, t.p50, t.p99, t.cpu_us, b1, d1, b8, d8, idle, trickle,
+                l.p50, l.p99, l.cpu_us, t.p50, t.p99, t.cpu_us, b1, d1, b8, d8, idle, trickle, c1,
+                c8,
             ];
             for (c, v) in row.into_iter().enumerate() {
                 cols[k][c].push(v);
@@ -509,6 +537,14 @@ fn main() {
             cell(&c[8], 2),
             cell(&c[10], 3),
             cell(&c[11], 2),
+        );
+    }
+    println!("\nbulk switch-thread CPU, % of one core until the last frame (median [min–max]):");
+    for (k, &(_, name)) in STRATEGIES.iter().enumerate() {
+        println!(
+            "  {name:<34} 1 pair {} | {BULK_PAIRS} pairs {}",
+            cell(&cols[k][12], 1),
+            cell(&cols[k][13], 1)
         );
     }
     println!("\nbulk delivered % (median [min–max]):");

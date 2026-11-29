@@ -580,6 +580,11 @@ impl Switch {
         if st.sandboxes.contains_key(&reg.job_id) {
             return Err(SwitchError::SandboxAlreadyRegistered(reg.job_id));
         }
+        if st.pending_move_in.contains_key(&reg.job_id) {
+            return Err(SwitchError::MoveInMismatch(
+                "sandbox has a prepared move-in; attach it with attach_moved_sandbox",
+            ));
+        }
         st.moving_out.remove(&reg.job_id);
         self.insert_sandbox(&mut st, sb)?;
         Ok(ipv6)
@@ -592,6 +597,9 @@ impl Switch {
         mut sb: LocalSandbox,
     ) -> Result<(), SwitchError> {
         let id = sb.job_id;
+        if st.sandboxes.contains_key(&id) {
+            return Err(SwitchError::SandboxAlreadyRegistered(id));
+        }
         if let Some(fd) = sb.nic.tx_wake_fd() {
             let token = Token(self.next_token.fetch_add(1, Ordering::Relaxed));
             self.registry
@@ -921,6 +929,9 @@ impl Switch {
         }
 
         let mut st = self.state.lock().unwrap();
+        if st.sandboxes.contains_key(&job_id) {
+            return Err(SwitchError::SandboxAlreadyRegistered(job_id));
+        }
         let pending = st
             .pending_move_in
             .get(&job_id)
@@ -1002,14 +1013,15 @@ impl Switch {
         let mut ready: Vec<JobId> = Vec::new();
         let mut woken: Vec<Token> = Vec::new();
         let mut tunnel_ready = true;
-        let rx_batch = self.config.rx_batch_size;
         let idle_spin = self.config.idle_spin;
         let mut has_polled = true;
+        let mut polled_full = false;
         let mut spin_until: Option<Instant> = None;
 
         while !self.stop.load(Ordering::Acquire) {
             let idle = ready.is_empty()
                 && !tunnel_ready
+                && !polled_full
                 && !spin_until.is_some_and(|t| Instant::now() < t);
             let timeout = match (idle, has_polled) {
                 (false, _) => Some(Duration::ZERO),
@@ -1037,17 +1049,20 @@ impl Switch {
                     schedule(st, id, &mut ready);
                 }
                 for t in &woken {
-                    if let Some(&id) = st.tokens.get(t) {
-                        st.sandboxes[&id].nic.disarm_tx_wakeup();
+                    if let Some(&id) = st.tokens.get(t)
+                        && let Some(sb) = st.sandboxes.get(&id)
+                    {
+                        sb.nic.disarm_tx_wakeup();
                         schedule(st, id, &mut ready);
                     }
                 }
                 has_polled = self.tunnel_polled || !st.polled.is_empty();
             }
-            let mut work = self.service_tx(&mut ready);
+            let (mut work, full) = self.service_tx(&mut ready);
+            polled_full = full;
             if tunnel_ready || self.tunnel_polled {
-                let rx = self.poll_tunnel_rx();
-                tunnel_ready = rx >= rx_batch;
+                let (rx, drained) = self.drain_tunnel_rx();
+                tunnel_ready = !drained;
                 work += rx;
             }
             if work > 0 && !idle_spin.is_zero() {
@@ -1063,11 +1078,13 @@ impl Switch {
     }
 
     /// Drain one TX batch from each ready sandbox and each polled port, arming every ring that
-    /// comes up empty. Rings still holding frames stay on `ready`.
-    fn service_tx(&self, ready: &mut Vec<JobId>) -> usize {
+    /// comes up empty. Rings still holding frames stay on `ready`. Also returns whether a polled
+    /// port filled its batch, i.e. may hold more.
+    fn service_tx(&self, ready: &mut Vec<JobId>) -> (usize, bool) {
         let now = self.clock.now_ms();
         let max = self.config.tx_batch_size.max(1);
         let mut drained = Vec::new();
+        let mut polled_full = false;
         {
             let mut guard = self.state.lock().unwrap();
             let st = &mut *guard;
@@ -1083,12 +1100,12 @@ impl Switch {
             });
             for id in &st.polled {
                 if let Some(sb) = st.sandboxes.get(id) {
-                    dequeue_tx(sb, max, now, &mut fenced, &mut drained);
+                    polled_full |= dequeue_tx(sb, max, now, &mut fenced, &mut drained) >= max;
                 }
             }
             st.stats.lease_fenced_drops += fenced;
         }
-        self.process_tx_batches(drained, now)
+        (self.process_tx_batches(drained, now), polled_full)
     }
 
     /// Drain and process TX batches from all registered local sandboxes.
@@ -1599,14 +1616,25 @@ impl Switch {
     /// destination cross-tenant & epoch & lease checks, handle `Moved` control
     /// frames, buffer move-in traffic, forward stragglers, and coalesce TCP RX via GRO.
     pub fn poll_tunnel_rx(&self) -> usize {
+        self.drain_tunnel_rx().0
+    }
+
+    /// [`Self::poll_tunnel_rx`], also returning whether the socket reported it would block.
+    fn drain_tunnel_rx(&self) -> (usize, bool) {
         let now = self.clock.now_ms();
         let mut buf = vec![0u8; 65_536];
         let mut received = 0usize;
         let mut gro_touched: Vec<JobId> = Vec::new();
+        let mut drained = false;
 
         for _ in 0..self.config.rx_batch_size {
-            let Ok(Some((len, peer_addr))) = self.transport.try_recv_from(&mut buf) else {
-                break;
+            let (len, peer_addr) = match self.transport.try_recv_from(&mut buf) {
+                Ok(Some(got)) => got,
+                Ok(None) => {
+                    drained = true;
+                    break;
+                }
+                Err(_) => break,
             };
             received += 1;
             self.process_tunnel_datagram(&buf[..len], peer_addr, now, &mut gro_touched);
@@ -1638,7 +1666,7 @@ impl Switch {
             }
         }
 
-        received
+        (received, drained)
     }
 
     fn process_tunnel_datagram(
