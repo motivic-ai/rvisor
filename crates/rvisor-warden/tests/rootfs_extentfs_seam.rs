@@ -655,6 +655,27 @@ mod live {
         assert_eq!(done.live_frames_after_teardown, 0);
     }
 
+    /// An entry program whose inode claims 1 TiB (a hole past its extents) is refused at boot
+    /// instead of being read into memory.
+    #[test]
+    fn oversized_sparse_entry_program_is_refused() {
+        let tmp = TempDir::new("live-huge");
+        let (store, source) = image_with_cat(&tmp, "/");
+        let reader = source.reader();
+        let entry = reader.resolve_path("/bin/busybox").unwrap().unwrap();
+        let mut index = reader.index().clone();
+        index.inodes[entry.0 as usize - 1].size = 1 << 40;
+        let (image_id, _) = store.put_index(&index.to_envelope().unwrap()).unwrap();
+
+        let boot = resolve_image_boot(&store, &image_id, vec!["/bin/busybox".into()], &[]).unwrap();
+        let _console = Console::capture();
+        match RunningSandbox::launch_native(boot) {
+            Err(WardenError::ImageResolve(msg)) => assert!(msg.contains("larger than"), "{msg}"),
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("booted a 1 TiB entry program"),
+        }
+    }
+
     /// The guest maps files of the image (`MAP_PRIVATE`, read-only) and reads them through
     /// the mapping: a small file and all 16 MiB of `/data/big`, with the file closed.
     #[test]
