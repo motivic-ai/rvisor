@@ -1,0 +1,693 @@
+#![forbid(unsafe_code)]
+
+//! End-to-end integration tests for Package N5 (`null-worker` and `loadgen`).
+
+use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_protocol::{
+    AdmitDecision, Attempt, BlobId, CancelRequest, CancelStatus, DrainRequest, FrameHeader,
+    JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, ReadyOutcome, RefusalReason, SandboxId,
+    SandboxLimits, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
+    TerminateStatus, WorkerMessage,
+};
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn spawn(cmd: &mut Command) -> Self {
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rvisor-bench");
+        Self(Some(child))
+    }
+
+    fn wait_exit(mut self, timeout: Duration) -> std::process::ExitStatus {
+        let mut child = self.0.take().expect("child present");
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait child") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child did not exit within {timeout:?}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream.set_nodelay(true).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                return stream;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("null-worker did not connect within {timeout:?}: {e}"),
+        }
+    }
+}
+
+fn read_frame(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
+    let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+    stream.read_exact(&mut hdr_buf).expect("read header");
+    let hdr = FrameHeader::decode(&hdr_buf).expect("decode header");
+    let mut payload = vec![0u8; hdr.payload_len as usize];
+    stream.read_exact(&mut payload).expect("read payload");
+    let msg = WorkerMessage::decode_payload(hdr.msg_type, &payload).expect("decode payload");
+    (hdr, msg)
+}
+
+fn make_item(req_byte: u8, seq: u64, attempt: u32, cpu_millis: u32, memory_mib: u32) -> SpawnItem {
+    SpawnItem {
+        request_id: [req_byte; 16],
+        sandbox_id: SandboxId::new(0, seq),
+        attempt: Attempt(attempt),
+        epoch: PlacementEpoch(1),
+        source: SpawnSource::Manifest(BlobId::ZERO),
+        mode: SpawnMode::Clone,
+        spec_digest: [0; 32],
+        limits: SandboxLimits {
+            cpu_millis,
+            memory_mib,
+        },
+        deadline_unix_ms: 4_000_000_000_000,
+    }
+}
+
+#[test]
+fn null_worker_fencing_capacity_tombstone_and_exit_retry_over_tcp() {
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    let nw = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-bench"))
+            .arg("null-worker")
+            .arg("--control-plane")
+            .arg(cp_addr.to_string())
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--identity")
+            .arg("nw-spot-test")
+            .arg("--capacity")
+            .arg("2")
+            .arg("--cpu-millis")
+            .arg("1000")
+            .arg("--memory-mib")
+            .arg("256")
+            .arg("--reclaimable")
+            .arg("--reclaim-notice-ms")
+            .arg("120000")
+            .arg("--exit-retry-ms")
+            .arg("40"),
+    );
+
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+    let (hdr, msg) = read_frame(&mut conn);
+    match msg {
+        WorkerMessage::JoinRequest(req) => {
+            assert_eq!(req.identity, "nw-spot-test");
+            assert_ne!(req.listen_addr, "127.0.0.1:0");
+            assert!(req.probe.reclaimable);
+            assert_eq!(req.probe.reclaim_notice_ms, 120_000);
+            assert_eq!(req.probe.total_cpu_millis, 1000);
+            assert_eq!(req.probe.total_memory_mib, 256);
+        }
+        other => panic!("expected JoinRequest, got {other:?}"),
+    }
+
+    let join_resp = WorkerMessage::JoinResponse(JoinResponse {
+        worker_id: 42,
+        lease_term: LeaseTerm(5),
+        lease_duration_ms: 30_000,
+        fence_margin_ms: 5_000,
+        tunnel_key: [7; 32],
+        telemetry_interval_ms: 500,
+    });
+    conn.write_all(&join_resp.encode_frame(hdr.correlation_id).unwrap())
+        .unwrap();
+
+    // 1. Stale LeaseTerm -> StaleLeaseTerm (must NOT advance leader term).
+    let stale_lease = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(100),
+        lease_term: LeaseTerm(4),
+        items: vec![make_item(1, 1, 1, 500, 128)],
+    });
+    conn.write_all(&stale_lease.encode_frame(10).unwrap())
+        .unwrap();
+    let (_, r) = read_frame(&mut conn);
+    assert!(matches!(
+        r,
+        WorkerMessage::SpawnAdmitReply(x)
+            if x.decision == AdmitDecision::Refused(RefusalReason::StaleLeaseTerm)
+    ));
+
+    // 2. Valid spawn at LeaderTerm(10), 600m CPU / 128 MiB.
+    let ok_spawn = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(10),
+        lease_term: LeaseTerm(5),
+        items: vec![make_item(1, 1, 1, 600, 128)],
+    });
+    conn.write_all(&ok_spawn.encode_frame(11).unwrap()).unwrap();
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::SpawnAdmitReply(x) if x.decision == AdmitDecision::Admitted
+    ));
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::SpawnReadyEvent(x) if matches!(x.outcome, ReadyOutcome::Ready { .. })
+    ));
+
+    // 3. Stale LeaderTerm(9) -> StaleLeaderTerm.
+    let stale_leader = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(9),
+        lease_term: LeaseTerm(5),
+        items: vec![make_item(2, 2, 1, 100, 32)],
+    });
+    conn.write_all(&stale_leader.encode_frame(12).unwrap())
+        .unwrap();
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::SpawnAdmitReply(x)
+            if x.decision == AdmitDecision::Refused(RefusalReason::StaleLeaderTerm)
+    ));
+
+    // 4. Duplicate (request_id, attempt) is idempotent and does not double-count capacity.
+    conn.write_all(&ok_spawn.encode_frame(13).unwrap()).unwrap();
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::SpawnAdmitReply(x) if x.decision == AdmitDecision::Admitted
+    ));
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::SpawnReadyEvent(x) if x.sandbox_id == SandboxId::new(0, 1)
+    ));
+
+    // 5. Over CPU budget (600 + 500 > 1000) -> NoCapacity.
+    let over_cpu = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(10),
+        lease_term: LeaseTerm(5),
+        items: vec![make_item(2, 2, 1, 500, 64)],
+    });
+    conn.write_all(&over_cpu.encode_frame(14).unwrap()).unwrap();
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::SpawnAdmitReply(x)
+            if x.decision == AdmitDecision::Refused(RefusalReason::NoCapacity)
+    ));
+
+    // 6. Cancel live sandbox -> Running; cancel unknown -> Cancelled + tombstone.
+    let cancel_live = WorkerMessage::CancelRequest(CancelRequest {
+        leader_term: LeaderTerm(10),
+        lease_term: LeaseTerm(5),
+        request_id: [1; 16],
+        attempt: Attempt(1),
+    });
+    conn.write_all(&cancel_live.encode_frame(15).unwrap())
+        .unwrap();
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::CancelResponse(x) if x.status == CancelStatus::Running
+    ));
+
+    let cancel_unknown = WorkerMessage::CancelRequest(CancelRequest {
+        leader_term: LeaderTerm(10),
+        lease_term: LeaseTerm(5),
+        request_id: [9; 16],
+        attempt: Attempt(1),
+    });
+    conn.write_all(&cancel_unknown.encode_frame(16).unwrap())
+        .unwrap();
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::CancelResponse(x) if x.status == CancelStatus::Cancelled
+    ));
+
+    // Spawn of tombstoned (request_id, attempt) -> Tombstoned.
+    let tombstoned_spawn = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(10),
+        lease_term: LeaseTerm(5),
+        items: vec![make_item(9, 9, 1, 100, 32)],
+    });
+    conn.write_all(&tombstoned_spawn.encode_frame(17).unwrap())
+        .unwrap();
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::SpawnAdmitReply(x)
+            if x.decision == AdmitDecision::Refused(RefusalReason::Tombstoned)
+    ));
+
+    // 7. Terminate with stale PlacementEpoch -> StaleTerm.
+    let stale_term_req = WorkerMessage::TerminateRequest(TerminateRequest {
+        leader_term: LeaderTerm(10),
+        lease_term: LeaseTerm(5),
+        sandbox_id: SandboxId::new(0, 1),
+        epoch: PlacementEpoch(99),
+        grace_ms: 500,
+    });
+    conn.write_all(&stale_term_req.encode_frame(18).unwrap())
+        .unwrap();
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::TerminateResponse(x) if x.status == TerminateStatus::StaleTerm
+    ));
+
+    // 8. Valid Terminate -> Delivered + initial ExitReport + retry ExitReport until ExitAck!
+    let term_req = WorkerMessage::TerminateRequest(TerminateRequest {
+        leader_term: LeaderTerm(10),
+        lease_term: LeaseTerm(5),
+        sandbox_id: SandboxId::new(0, 1),
+        epoch: PlacementEpoch(1),
+        grace_ms: 500,
+    });
+    conn.write_all(&term_req.encode_frame(19).unwrap()).unwrap();
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::TerminateResponse(x) if x.status == TerminateStatus::Delivered
+    ));
+    // Initial ExitReport.
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::ExitReport(x) if x.record.sandbox_id == SandboxId::new(0, 1)
+    ));
+    // Retried ExitReport (fires after ~40ms without ExitAck).
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::ExitReport(x) if x.record.sandbox_id == SandboxId::new(0, 1)
+    ));
+
+    // Acknowledge ExitReport -> DrainResponse must report pending_exits == 0.
+    let ack = WorkerMessage::ExitAck {
+        sandbox_id: SandboxId::new(0, 1),
+    };
+    conn.write_all(&ack.encode_frame(20).unwrap()).unwrap();
+
+    // Verify stale LeaseTerm DrainRequest is rejected (accepted == false).
+    let stale_drain = WorkerMessage::DrainRequest(DrainRequest {
+        lease_term: LeaseTerm(4),
+        deadline_ms: 10_000,
+    });
+    conn.write_all(&stale_drain.encode_frame(21).unwrap())
+        .unwrap();
+    loop {
+        match read_frame(&mut conn).1 {
+            WorkerMessage::ExitReport(_) => {
+                // One in-flight retry could race before ExitAck was processed.
+                continue;
+            }
+            WorkerMessage::DrainResponse(r) => {
+                assert!(!r.accepted);
+                break;
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    // Valid DrainRequest -> accepted == true, pending_exits == 0.
+    let valid_drain = WorkerMessage::DrainRequest(DrainRequest {
+        lease_term: LeaseTerm(5),
+        deadline_ms: 10_000,
+    });
+    conn.write_all(&valid_drain.encode_frame(22).unwrap())
+        .unwrap();
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::DrainResponse(r)
+            if r.accepted && r.active_sandboxes == 0 && r.pending_exits == 0
+    ));
+
+    // Close connection -> null-worker exits cleanly with exit status 0.
+    drop(conn);
+    let status = nw.wait_exit(Duration::from_secs(3));
+    assert!(status.success(), "null-worker exited with {status}");
+}
+
+#[test]
+fn null_worker_async_startup_delay_does_not_block_batch_admission() {
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    let nw = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-bench"))
+            .arg("null-worker")
+            .arg("--control-plane")
+            .arg(cp_addr.to_string())
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--startup-delay-ms")
+            .arg("80"),
+    );
+
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+    let (hdr, _) = read_frame(&mut conn);
+    let join_resp = WorkerMessage::JoinResponse(JoinResponse {
+        worker_id: 1,
+        lease_term: LeaseTerm(1),
+        lease_duration_ms: 30_000,
+        fence_margin_ms: 5_000,
+        tunnel_key: [0; 32],
+        telemetry_interval_ms: 500,
+    });
+    conn.write_all(&join_resp.encode_frame(hdr.correlation_id).unwrap())
+        .unwrap();
+
+    let batch = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        items: vec![
+            make_item(1, 1, 1, 100, 64),
+            make_item(2, 2, 1, 100, 64),
+            make_item(3, 3, 1, 100, 64),
+        ],
+    });
+    let t0 = Instant::now();
+    conn.write_all(&batch.encode_frame(2).unwrap()).unwrap();
+
+    // All 3 SpawnAdmitReply frames arrive immediately before the 80ms startup delay.
+    for expected_seq in 1..=3 {
+        let (_, msg) = read_frame(&mut conn);
+        assert!(matches!(
+            msg,
+            WorkerMessage::SpawnAdmitReply(r)
+                if r.sandbox_id == SandboxId::new(0, expected_seq)
+                    && r.decision == AdmitDecision::Admitted
+        ));
+    }
+    let admit_elapsed = t0.elapsed();
+    assert!(
+        admit_elapsed < Duration::from_millis(60),
+        "admit replies were head-of-line blocked by startup delay: {admit_elapsed:?}"
+    );
+
+    // All 3 SpawnReadyEvent frames arrive asynchronously after ~80ms (overlapped, not 240ms!).
+    let mut ready_ids = HashSet::new();
+    for _ in 0..3 {
+        let (_, msg) = read_frame(&mut conn);
+        match msg {
+            WorkerMessage::SpawnReadyEvent(r) => {
+                assert!(matches!(r.outcome, ReadyOutcome::Ready { .. }));
+                ready_ids.insert(r.sandbox_id);
+            }
+            other => panic!("expected SpawnReadyEvent, got {other:?}"),
+        }
+    }
+    let total_elapsed = t0.elapsed();
+    assert_eq!(ready_ids.len(), 3);
+    assert!(
+        total_elapsed >= Duration::from_millis(70),
+        "ready fired too early: {total_elapsed:?}"
+    );
+    assert!(
+        total_elapsed < Duration::from_millis(220),
+        "startup delays serialized instead of overlapping: {total_elapsed:?}"
+    );
+
+    drop(conn);
+    assert!(nw.wait_exit(Duration::from_secs(3)).success());
+}
+
+#[test]
+fn loadgen_cli_detects_broken_server_duplicates_and_losses() {
+    // Server 1: returns two different sandbox_ids for the same request_id (broken idempotency).
+    let broken_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let broken_addr = broken_listener.local_addr().unwrap();
+    let srv1 = thread::spawn(move || {
+        let mut seq = 0u64;
+        for stream in broken_listener.incoming().take(16) {
+            let Ok(mut s) = stream else { break };
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            seq += 1;
+            let body = format!("sandbox_id=0:{seq}\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let out1 = Command::new(env!("CARGO_BIN_EXE_rvisor-bench"))
+        .arg("loadgen")
+        .arg("--target")
+        .arg(format!("http://{broken_addr}"))
+        .arg("--requests")
+        .arg("8")
+        .arg("--concurrency")
+        .arg("2")
+        .arg("--retries")
+        .arg("8")
+        .arg("--json")
+        .output()
+        .expect("run loadgen against broken server");
+    let _ = srv1.join();
+    assert!(out1.status.success());
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(
+        stdout1.contains("\"duplicates\":8"),
+        "expected 8 duplicates: {stdout1}"
+    );
+    assert!(
+        stdout1.contains("\"retries_matched\":0"),
+        "expected 0 matched retries: {stdout1}"
+    );
+    assert!(
+        stdout1.contains("\"losses\":0"),
+        "expected 0 losses: {stdout1}"
+    );
+
+    // Server 2: returns the SAME sandbox_id for distinct request_ids AND 500 on every 4th request.
+    let colliding_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let colliding_addr = colliding_listener.local_addr().unwrap();
+    let srv2 = thread::spawn(move || {
+        for (i, stream) in colliding_listener.incoming().take(8).enumerate() {
+            let Ok(mut s) = stream else { break };
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let resp = if i % 4 == 3 {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror".to_owned()
+            } else {
+                let body = "sandbox_id=0:1\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let out2 = Command::new(env!("CARGO_BIN_EXE_rvisor-bench"))
+        .arg("loadgen")
+        .arg("--target")
+        .arg(format!("http://{colliding_addr}"))
+        .arg("--requests")
+        .arg("8")
+        .arg("--concurrency")
+        .arg("1")
+        .arg("--json")
+        .output()
+        .expect("run loadgen against colliding/failing server");
+    let _ = srv2.join();
+    assert!(out2.status.success());
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    // 6 successes all got "0:1" -> 5 cross-request duplicates; 2 HTTP 500s -> 2 losses.
+    assert!(
+        stdout2.contains("\"duplicates\":5"),
+        "expected 5 cross-request duplicates: {stdout2}"
+    );
+    assert!(
+        stdout2.contains("\"losses\":2"),
+        "expected 2 losses: {stdout2}"
+    );
+}
+
+#[test]
+fn loadgen_cli_idempotent_server_with_retries_terminate_and_spot_tier() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    #[derive(Default)]
+    struct MockApiState {
+        next_seq: u64,
+        by_req_id: HashMap<String, String>,
+        terminated: HashSet<String>,
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(Mutex::new(MockApiState::default()));
+    let saw_spot_tier = Arc::new(AtomicU64::new(0));
+
+    let srv = {
+        let stop = Arc::clone(&stop);
+        let state = Arc::clone(&state);
+        let saw_spot_tier = Arc::clone(&saw_spot_tier);
+        thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_nodelay(true);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let state = Arc::clone(&state);
+                        let saw_spot_tier = Arc::clone(&saw_spot_tier);
+                        conns.push(thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            while let Ok(n) = s.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                let text = String::from_utf8_lossy(&buf[..n]);
+                                let first_line = text.lines().next().unwrap_or("");
+                                let resp = if first_line.starts_with("POST /v1/sandboxes ") {
+                                    if text.contains("tier=spot") {
+                                        saw_spot_tier.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    let req_id = text
+                                        .lines()
+                                        .find_map(|l| l.strip_prefix("request_id="))
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_owned();
+                                    let sid = {
+                                        let mut g = state.lock().unwrap();
+                                        if let Some(existing) = g.by_req_id.get(&req_id) {
+                                            existing.clone()
+                                        } else {
+                                            g.next_seq += 1;
+                                            let sid = format!("0:{}", g.next_seq);
+                                            g.by_req_id.insert(req_id, sid.clone());
+                                            sid
+                                        }
+                                    };
+                                    let body = format!("sandbox_id={sid}\n");
+                                    format!(
+                                        "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                        body.len()
+                                    )
+                                } else if first_line.starts_with("POST /v1/sandboxes/")
+                                    && first_line.contains("/terminate ")
+                                {
+                                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                                    let sid = path
+                                        .trim_start_matches("/v1/sandboxes/")
+                                        .trim_end_matches("/terminate")
+                                        .to_owned();
+                                    let mut g = state.lock().unwrap();
+                                    g.terminated.insert(sid);
+                                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nok\n"
+                                        .to_owned()
+                                } else {
+                                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        .to_owned()
+                                };
+                                if s.write_all(resp.as_bytes()).is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in conns {
+                let _ = h.join();
+            }
+        })
+    };
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rvisor-bench"))
+        .arg("loadgen")
+        .arg("--target")
+        .arg(format!("http://{addr}"))
+        .arg("--requests")
+        .arg("24")
+        .arg("--concurrency")
+        .arg("4")
+        .arg("--retries")
+        .arg("12")
+        .arg("--terminate")
+        .arg("--tier")
+        .arg("spot")
+        .arg("--json")
+        .output()
+        .expect("run loadgen with retries and terminate");
+
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+
+    assert!(
+        output.status.success(),
+        "loadgen failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"requests\":24"), "{stdout}");
+    assert!(stdout.contains("\"retries_sent\":12"), "{stdout}");
+    assert!(stdout.contains("\"retries_matched\":12"), "{stdout}");
+    assert!(stdout.contains("\"terminates_sent\":24"), "{stdout}");
+    assert!(stdout.contains("\"terminates_ok\":24"), "{stdout}");
+    assert!(stdout.contains("\"terminate_errors\":0"), "{stdout}");
+    assert!(stdout.contains("\"duplicates\":0"), "{stdout}");
+    assert!(stdout.contains("\"losses\":0"), "{stdout}");
+    assert!(stdout.contains("\"tier\":\"spot\""), "{stdout}");
+    assert_eq!(saw_spot_tier.load(Ordering::Relaxed), 36);
+
+    let g = state.lock().unwrap();
+    assert_eq!(g.by_req_id.len(), 24, "24 distinct request_ids");
+    assert_eq!(g.terminated.len(), 24, "24 distinct sandboxes terminated");
+}
+
+#[test]
+fn list_subcommand_reports_implemented_n5_commands() {
+    let output = Command::new(env!("CARGO_BIN_EXE_rvisor-bench"))
+        .arg("list")
+        .output()
+        .expect("run rvisor-bench list");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("null-worker"), "{stdout}");
+    assert!(stdout.contains("loadgen"), "{stdout}");
+    assert!(
+        !stdout.contains("unimplemented"),
+        "list still says unimplemented: {stdout}"
+    );
+}

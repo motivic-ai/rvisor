@@ -76,7 +76,6 @@ fn read_frame(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
 }
 
 #[test]
-#[ignore = "acceptance: G1 N5"]
 fn n5_null_worker_full_protocol_lifecycle() {
     let cp = TcpListener::bind("127.0.0.1:0").unwrap();
     let cp_addr = cp.local_addr().unwrap();
@@ -213,7 +212,6 @@ fn n5_null_worker_full_protocol_lifecycle() {
 }
 
 #[test]
-#[ignore = "acceptance: G1 N5"]
 fn n5_loadgen_reports_throughput_latency_duplicates_and_losses() {
     // Minimal mock HTTP server returning a unique sandbox_id per distinct request.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
