@@ -265,9 +265,9 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
         } else {
             format!(r#","auth_mode":"{mode}""#)
         };
+        // The router keeps its own pool; the route only names the service and its auth mode.
         let body = format!(
-            r#"{{"hostname":"{host}","target":{{"kind":"replica_pool","service_id":"{service}","network_id":10{auth_mode},"replicas":[{{"job_id":"0:7","endpoint":"{}","state":"ready"}}]}}}}"#,
-            replica.addr
+            r#"{{"hostname":"{host}","target":{{"kind":"replica_pool","service_id":"{service}","network_id":10{auth_mode}}}}}"#
         );
         let r = http(api, "POST", "/v1/ingress/routes", &tenant_h, &body);
         assert_eq!(r.status, 201, "route {host}: {}", r.body);
@@ -339,7 +339,8 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
     let reached = replica.hits.load(Ordering::Acquire);
     assert!(reached >= 1);
 
-    let wrong_secret = format!("{}0", &token[..token.len() - 1]);
+    let last = if token.ends_with('0') { '1' } else { '0' };
+    let wrong_secret = format!("{}{last}", &token[..token.len() - 1]);
     assert_eq!(get(WEB_HOST, "/", Some(&wrong_secret)).status, 401);
     assert_eq!(get(WEB_HOST, "/", None).status, 401);
     assert_eq!(get(WEB_HOST, &format!("/?token={token}"), None).status, 401);
@@ -431,7 +432,8 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
     thread::sleep(POLL);
     assert!(!ghost.auth().allows(None, Instant::now()));
 
-    // `ecdsa_p384_sha384` through the edge's sign client: the API signs with a stored P-384 key.
+    // `ecdsa_p384_sha384` through the edge sign client: the API signs with a stored P-384
+    // platform wildcard key (tenant 0, as the API keys wildcard certs).
     let rng = SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &rng).unwrap();
     let public = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, pkcs8.as_ref(), &rng)
@@ -445,7 +447,7 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
         "/v1/ingress/certs",
         &admin_h,
         &format!(
-            r#"{{"tenant_id":10,"cert_id":384,"hostname":"{WEB_HOST}","cert_chain_pem":"-----BEGIN CERTIFICATE-----\nP384\n-----END CERTIFICATE-----\n","private_key":"{}"}}"#,
+            r#"{{"cert_id":384,"is_wildcard":true,"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nP384\n-----END CERTIFICATE-----\n","private_key":"{}"}}"#,
             base64_encode(pkcs8.as_ref())
         ),
     );
@@ -455,7 +457,7 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
         HttpRemoteSignBackend::new(ApiClientConfig::new(api).with_ingress_signer_token(SIGNER))
             .sign(&SignRequest {
                 hostname: WEB_HOST.into(),
-                tenant_id: 10,
+                tenant_id: 0,
                 cert_id: 384,
                 scheme: RemoteSignScheme::EcdsaP384Sha384,
                 payload: payload.clone(),
