@@ -19,15 +19,15 @@ use rvisor_kernel_arch::x86_64::X86_64_LAYOUT;
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs as PlatformRegs};
 use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{
-    DirtyFrames, Exit, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot, SpaceId,
-    VcpuConfig, VcpuId,
+    Access, DirtyFrames, Exit, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot,
+    SpaceId, VcpuConfig, VcpuId,
 };
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_fs::{
     DevFs, DevPtsFs, ExtentFs, ExtentFsConfig, FdTable, FileContentHost, MemFs, MemoryImageBuilder,
     MountFlags, TmpFs, TmpFsConfig, Vfs,
 };
-use rvisor_kernel_mm::{MmConfig, MmManager};
+use rvisor_kernel_mm::{FaultError, MmConfig, MmManager};
 use rvisor_kernel_sys::{
     SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64, dispatch_syscall_x86_64, sys,
 };
@@ -184,7 +184,7 @@ struct Env {
     mm: Arc<MmManager<TestPlatform>>,
     vfs: Arc<Vfs>,
     _root: MemFs,
-    _tmp: TmpFs,
+    tmp: TmpFs,
     _dev: (DevFs, DevPtsFs),
     _img: ExtentFs,
     fs_ctx: Handle<FsContext>,
@@ -223,7 +223,11 @@ impl Env {
             )
             .expect("MmManager"),
         );
-        let vfs = Vfs::with_tasks(Arc::clone(&tasks)).expect("Vfs");
+        let vfs = Vfs::with_content_host(
+            Arc::clone(&tasks),
+            Arc::clone(&mm) as Arc<dyn FileContentHost>,
+        )
+        .expect("Vfs");
         let thread = quiescence.register();
         let root = MemFs::new(
             Arc::clone(&quiescence),
@@ -285,7 +289,7 @@ impl Env {
             mm,
             vfs,
             _root: root,
-            _tmp: tmp,
+            tmp,
             _dev: dev,
             _img: img,
             fs_ctx,
@@ -1643,7 +1647,7 @@ fn mmap_extentfs_file_private_and_shared() {
 }
 
 #[test]
-fn mmap_tmpfs_snapshot_devzero_and_errnos() {
+fn mmap_tmpfs_file_private_shared_devzero_and_errnos() {
     each_arch(|env| {
         let mut content = vec![0u8; PAGE as usize + 10];
         content[..5].copy_from_slice(b"hello");
@@ -1658,7 +1662,7 @@ fn mmap_tmpfs_snapshot_devzero_and_errnos() {
         assert!(env.read(va + PAGE + 10, 16).iter().all(|&b| b == 0));
         assert!(
             env.mm.copy_out(env.as_handle, va, b"x").is_err(),
-            "PROT_READ is enforced on the snapshot"
+            "PROT_READ is enforced"
         );
         let SyscallOutcome::Return(off_va) = mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, PAGE)
         else {
@@ -1678,14 +1682,36 @@ fn mmap_tmpfs_snapshot_devzero_and_errnos() {
             mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, last - PAGE),
             SyscallOutcome::Return(_)
         ));
+        // Linux `do_mmap`: `MAP_SHARED_VALIDATE` (0x03) refuses flags it does not know.
         assert!(matches!(
-            mmap(env, PAGE, PROT_READ, MAP_SHARED, fd, 0),
-            SyscallOutcome::Error(Errno::ENODEV)
+            mmap(env, PAGE, PROT_READ, 0x03 | 0x2000, fd, 0),
+            SyscallOutcome::Return(_)
         ));
+        for flags in [0x03 | 0x8_0000, 0x03 | 0x80] {
+            assert_eq!(
+                mmap(env, PAGE, PROT_READ, flags, fd, 0),
+                SyscallOutcome::Error(Errno::EOPNOTSUPP),
+                "flags {flags:#x}"
+            );
+        }
+        let SyscallOutcome::Return(ro_shared) = mmap(env, PAGE, PROT_READ, MAP_SHARED, fd, 0)
+        else {
+            panic!("read-only MAP_SHARED of an O_RDONLY tmpfs fd");
+        };
+        assert_eq!(env.read(ro_shared, 5), b"hello");
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0),
+            SyscallOutcome::Error(Errno::EACCES)
+        ));
+        assert_eq!(
+            env.err("mprotect", &[ro_shared, PAGE, PROT_READ | PROT_WRITE]),
+            Errno::EACCES,
+            "no write upgrade on a read-only shared map"
+        );
         let rw = env.open("/tmp/mapme", O_RDWR, 0);
         assert!(matches!(
             mmap(env, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0),
-            SyscallOutcome::Error(Errno::ENODEV)
+            SyscallOutcome::Return(_)
         ));
 
         let zero = env.open("/dev/zero", O_RDWR, 0);
@@ -1803,37 +1829,276 @@ fn madvise_dontneed_semantics_and_advice_validation() {
     });
 }
 
+fn map_fd(env: &mut Env, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64 {
+    match mmap(env, len, prot, flags, fd, off) {
+        SyscallOutcome::Return(va) => va,
+        other => panic!("{:?} mmap: {other:?}", env.arch),
+    }
+}
+
+fn pread_at(env: &mut Env, fd: u64, off: u64, len: usize) -> Vec<u8> {
+    let buf = env.alloc(len as u64);
+    let n = env.ok("pread64", &[fd, buf, len as u64, off]) as usize;
+    env.read(buf, n)
+}
+
+fn pwrite_at(env: &mut Env, fd: u64, off: u64, data: &[u8]) {
+    let buf = env.put(data);
+    assert_eq!(
+        env.ok("pwrite64", &[fd, buf, data.len() as u64, off]),
+        data.len() as u64
+    );
+}
+
+fn fault(env: &Env, as_h: Handle<AddressSpace>, va: u64, access: Access) -> Result<(), FaultError> {
+    env.mm.handle_fault(as_h, va, access).map(|_| ())
+}
+
 #[test]
-fn tmpfs_snapshot_mapping_survives_madvise_and_mprotect() {
+fn tmpfs_map_shared_writes_reach_read_other_mappers_and_forked_child() {
     each_arch(|env| {
-        env.create("/tmp/snap", &[0x5a; PAGE as usize]);
-        let fd = env.open("/tmp/snap", O_RDWR, 0);
-        for prot in [PROT_READ, PROT_READ | PROT_WRITE] {
-            assert!(matches!(
-                mmap(env, PAGE, prot, MAP_SHARED, fd, 0),
-                SyscallOutcome::Error(Errno::ENODEV)
-            ));
+        for path in ["/tmp/shared", "/rootfile"] {
+            env.create(path, &[0x11; 2 * PAGE as usize]);
+            let fd = env.open(path, O_RDWR, 0);
+            let a = map_fd(env, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            let b = map_fd(env, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE);
+
+            env.write(a + PAGE + 8, b"via-map");
+            assert_eq!(
+                pread_at(env, fd, PAGE + 8, 7),
+                b"via-map",
+                "{path}: read sees store"
+            );
+            assert_eq!(
+                env.read(b + 8, 7),
+                b"via-map",
+                "{path}: second mapper sees store"
+            );
+
+            pwrite_at(env, fd, 16, b"via-pwrite");
+            assert_eq!(
+                env.read(a + 16, 10),
+                b"via-pwrite",
+                "{path}: map sees pwrite"
+            );
+
+            let child = env.mm.fork_cow(&env.thread, env.as_handle).unwrap();
+            let mut got = [0u8; 10];
+            env.mm.copy_in(child, a + 16, &mut got).unwrap();
+            assert_eq!(&got, b"via-pwrite", "{path}: child inherits the shared map");
+            env.mm.copy_out(child, b + 32, b"from-child").unwrap();
+            assert_eq!(
+                env.read(a + PAGE + 32, 10),
+                b"from-child",
+                "{path}: parent sees child"
+            );
+            assert_eq!(pread_at(env, fd, PAGE + 32, 10), b"from-child");
+            env.write(a + 48, b"from-parent");
+            env.mm.copy_in(child, a + 48, &mut got).unwrap();
+            assert_eq!(&got[..], &b"from-parent"[..10]);
+            env.mm.destroy_address_space(&env.thread, child).unwrap();
+
+            env.ok("munmap", &[a, 2 * PAGE]);
+            env.ok("munmap", &[b, PAGE]);
+            env.ok("close", &[fd]);
+            let p = env.cstr(path);
+            env.ok("unlinkat", &[AT_FDCWD, p, 0]);
         }
-        let SyscallOutcome::Return(va) = mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, 0) else {
-            panic!("private snapshot mmap");
-        };
-        env.ok("madvise", &[va, PAGE, 4]);
+    });
+}
+
+#[test]
+fn tmpfs_map_private_is_cow_and_clean_pages_track_the_file() {
+    each_arch(|env| {
+        env.create("/tmp/private", &[0x5a; 2 * PAGE as usize]);
+        let fd = env.open("/tmp/private", O_RDWR, 0);
+        let va = map_fd(env, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        assert!(env.read(va, 16).iter().all(|&b| b == 0x5a));
+        assert!(env.read(va + PAGE, 16).iter().all(|&b| b == 0x5a));
+
+        pwrite_at(env, fd, 0, b"file-write");
+        assert_eq!(
+            env.read(va, 10),
+            b"file-write",
+            "clean private page tracks the file"
+        );
+
+        env.write(va + PAGE, b"private");
         assert!(
-            env.read(va, 16).iter().all(|&b| b == 0x5a),
-            "DONTNEED keeps the file bytes"
+            pread_at(env, fd, PAGE, 7).iter().all(|&b| b == 0x5a),
+            "private stores stay private"
+        );
+        pwrite_at(env, fd, PAGE, b"LATER!!");
+        assert_eq!(
+            env.read(va + PAGE, 7),
+            b"private",
+            "a CoW-broken page keeps its copy"
+        );
+
+        env.ok("madvise", &[va + PAGE, PAGE, 4]);
+        assert_eq!(
+            env.read(va + PAGE, 7),
+            b"LATER!!",
+            "MADV_DONTNEED re-reads the file"
         );
         assert_eq!(env.err("madvise", &[va, PAGE, 8]), Errno::EINVAL);
 
-        env.ok("mprotect", &[va, PAGE, PROT_READ | PROT_WRITE]);
-        env.write(va, &[0x11; 16]);
-        let buf = env.alloc(16);
-        env.ok("pread64", &[fd, buf, 16, 0]);
-        assert!(
-            env.read(buf, 16).iter().all(|&b| b == 0x5a),
-            "private writes stay private"
-        );
-        assert!(env.read(va, 16).iter().all(|&b| b == 0x11));
+        env.ok("mprotect", &[va, PAGE, PROT_READ]);
+        assert!(env.mm.copy_out(env.as_handle, va, b"x").is_err());
     });
+}
+
+#[test]
+fn tmpfs_sigbus_past_eof_and_truncate_invalidates_every_mapper() {
+    each_arch(|env| {
+        env.create("/tmp/trunc", &[0x33; 3 * PAGE as usize]);
+        let fd = env.open("/tmp/trunc", O_RDWR, 0);
+        let shared = map_fd(env, 4 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        let private = map_fd(env, 3 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+        assert!(
+            matches!(
+                fault(env, env.as_handle, shared + 3 * PAGE, Access::READ),
+                Err(FaultError::SigBus { .. })
+            ),
+            "a page wholly past EOF is SIGBUS"
+        );
+
+        let child = env.mm.fork_cow(&env.thread, env.as_handle).unwrap();
+        for as_h in [env.as_handle, child] {
+            for va in [shared + 2 * PAGE, private + 2 * PAGE] {
+                fault(env, as_h, va, Access::READ).unwrap();
+                assert!(env.mm.backing_slice_for_page(as_h, va).unwrap().is_some());
+            }
+        }
+
+        env.ok("ftruncate", &[fd, PAGE + 100]);
+        for as_h in [env.as_handle, child] {
+            for va in [shared + 2 * PAGE, private + 2 * PAGE] {
+                assert_eq!(
+                    env.mm.backing_slice_for_page(as_h, va).unwrap(),
+                    None,
+                    "truncate unmapped {va:#x} before returning"
+                );
+                assert!(matches!(
+                    fault(env, as_h, va, Access::READ),
+                    Err(FaultError::SigBus { .. })
+                ));
+            }
+            let mut tail = [0xffu8; 16];
+            env.mm
+                .copy_in(as_h, shared + PAGE + 100, &mut tail)
+                .unwrap();
+            assert_eq!(
+                tail, [0; 16],
+                "the partial EOF page is zeroed past the new size"
+            );
+        }
+        env.mm.destroy_address_space(&env.thread, child).unwrap();
+
+        env.ok("ftruncate", &[fd, 3 * PAGE]);
+        assert!(
+            env.read(shared + 2 * PAGE, 16).iter().all(|&b| b == 0),
+            "regrown page is zero"
+        );
+    });
+}
+
+#[test]
+fn tmpfs_empty_write_past_eof_changes_neither_size_nor_quota() {
+    each_arch(|env| {
+        for (path, paged) in [("/tmp/inline", false), ("/tmp/paged", true)] {
+            env.create(path, b"abc");
+            let fd = env.open(path, O_RDWR, 0);
+            if paged {
+                env.vfs
+                    .file_content_for_fd(&env.thread, &env.fds, fd as u32)
+                    .unwrap()
+                    .expect("tmpfs file has a FileContent");
+            }
+            let used = env.tmp.used_bytes();
+            let buf = env.alloc(1);
+            assert_eq!(env.ok("pwrite64", &[fd, buf, 0, 3 * PAGE]), 0);
+            assert_eq!(env.stat_path(path, 0).1, 3, "{path}: size unchanged");
+            assert_eq!(env.tmp.used_bytes(), used, "{path}: quota unchanged");
+            env.ok("close", &[fd]);
+        }
+    });
+}
+
+#[test]
+fn tmpfs_unlinked_mapped_file_lives_until_munmap_and_release_frees_every_frame() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        env.create("/tmp/gone", &[0x77; 4 * PAGE as usize]);
+        let fd = env.open("/tmp/gone", O_RDWR, 0);
+        let fc = env
+            .vfs
+            .file_content_for_fd(&env.thread, &env.fds, fd as u32)
+            .unwrap()
+            .expect("tmpfs file has a FileContent");
+        let va = map_fd(
+            &mut env,
+            4 * PAGE,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        );
+        let child = env.mm.fork_cow(&env.thread, env.as_handle).unwrap();
+        env.ok("close", &[fd]);
+        let p = env.cstr("/tmp/gone");
+        env.ok("unlinkat", &[AT_FDCWD, p, 0]);
+
+        env.write(va + 3 * PAGE, b"still here");
+        let mut got = [0u8; 10];
+        env.mm.copy_in(child, va + 3 * PAGE, &mut got).unwrap();
+        assert_eq!(
+            &got, b"still here",
+            "{arch:?}: mapping outlives the name and fd"
+        );
+        env.mm.destroy_address_space(&env.thread, child).unwrap();
+        assert_eq!(env.mm.file_content_size(fc).unwrap(), 4 * PAGE);
+        env.ok("munmap", &[va, 4 * PAGE]);
+        assert!(
+            env.mm.file_content_size(fc).is_err(),
+            "{arch:?}: last munmap destroys the orphaned file"
+        );
+
+        env.create("/tmp/kept", &[0x12; PAGE as usize]);
+        env.create("/rootfile", &[0x13; PAGE as usize]);
+        let fd = env.open("/tmp/kept", O_RDWR, 0);
+        let kept = env
+            .vfs
+            .file_content_for_fd(&env.thread, &env.fds, fd as u32)
+            .unwrap()
+            .unwrap();
+        let rfd = env.open("/rootfile", O_RDONLY, 0);
+        let rootfile = env
+            .vfs
+            .file_content_for_fd(&env.thread, &env.fds, rfd as u32)
+            .unwrap()
+            .unwrap();
+        let kept_va = map_fd(&mut env, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        env.vfs.release_file_contents(&env.thread);
+        assert!(
+            env.mm.file_content_size(rootfile).is_err(),
+            "{arch:?}: unmapped freed"
+        );
+        assert_eq!(
+            env.read(kept_va, 4),
+            [0x12; 4],
+            "{arch:?}: mapped one lives on"
+        );
+        env.ok("munmap", &[kept_va, PAGE]);
+        assert!(env.mm.file_content_size(kept).is_err());
+        let pool = Arc::clone(env.mm.pool());
+        env.teardown();
+        assert_eq!(
+            pool.live_frames(),
+            0,
+            "{arch:?}: teardown frees every frame"
+        );
+    }
 }
 
 #[test]

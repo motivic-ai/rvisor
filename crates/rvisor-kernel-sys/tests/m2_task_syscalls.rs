@@ -2137,7 +2137,6 @@ fn mmap_flags_follow_linux_do_mmap() {
     const MAP_32BIT: u64 = 0x40;
     const MAP_GROWSDOWN: u64 = 0x100;
     const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
-    const MAP_SYNC: u64 = 0x8_0000;
     let private = u64::from(MAP_PRIVATE | MAP_ANONYMOUS);
     let rw = u64::from(PROT_READ | PROT_WRITE);
     for arch in ARCHES {
@@ -2163,14 +2162,8 @@ fn mmap_flags_follow_linux_do_mmap() {
             );
         }
         let anon = u64::from(MAP_ANONYMOUS);
-        let SyscallOutcome::Return(va) = mmap(
-            &mut env,
-            0,
-            PAGE_U64,
-            MAP_SHARED_VALIDATE | anon | 0x2000,
-            0,
-        ) else {
-            panic!("{arch:?} MAP_SHARED_VALIDATE with a known flag refused");
+        let SyscallOutcome::Return(va) = mmap(&mut env, 0, PAGE_U64, MAP_SHARED | anon, 0) else {
+            panic!("{arch:?} shared anonymous mapping refused");
         };
         assert_eq!(
             mmap(&mut env, va, PAGE_U64, private | MAP_FIXED_NOREPLACE, 0),
@@ -2180,16 +2173,17 @@ fn mmap_flags_follow_linux_do_mmap() {
             call(&mut env, "munmap", a(&[va, PAGE_U64])),
             SyscallOutcome::Return(0)
         );
-        for (flags, off, want) in [
-            (MAP_SHARED_VALIDATE | anon | MAP_SYNC, 0, Errno::EOPNOTSUPP),
-            (MAP_SHARED_VALIDATE | anon | 0x80, 0, Errno::EOPNOTSUPP),
-            (anon, 0, Errno::EINVAL),
-            (MAP_SHARED | anon | MAP_GROWSDOWN, 0, Errno::EINVAL),
+        // gVisor `MMapTest.PrivateAndShared`: `MAP_SHARED_VALIDATE` is no anonymous map type.
+        for flags in [
+            MAP_SHARED_VALIDATE | anon,
+            MAP_SHARED_VALIDATE | anon | 0x2000,
+            anon,
+            MAP_SHARED | anon | MAP_GROWSDOWN,
         ] {
             assert_eq!(
-                mmap(&mut env, 0, PAGE_U64, flags, off),
-                err(want),
-                "{arch:?} flags {flags:#x} offset {off:#x}"
+                mmap(&mut env, 0, PAGE_U64, flags, 0),
+                err(Errno::EINVAL),
+                "{arch:?} flags {flags:#x}"
             );
         }
 
