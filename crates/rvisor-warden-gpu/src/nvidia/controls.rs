@@ -174,6 +174,13 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                 "FIFO_DISABLE_CHANNELS: pRunlistPreemptEvent".into(),
                             ));
                         }
+                        // Each listed channel's client must be this guest's: the driver
+                        // separates clients by uid or pid, and brokers may share a uid.
+                        let q = P::from_bytes(&guest).map_err(super::staged::abi_err)?;
+                        let n = (q.num_channels as usize).min(q.h_client_list.len());
+                        for h in &q.h_client_list[..n] {
+                            self.require_client(h.0)?;
+                        }
                         self.run_nested(&call, mem, Ok(guest), |_| Ok(0))
                     })
             }

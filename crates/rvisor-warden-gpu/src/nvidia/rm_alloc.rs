@@ -12,13 +12,13 @@ use core::mem::offset_of;
 
 use crate::abi::constants as c;
 use crate::abi::structs::{
-    Nv0005AllocParameters, Nv0080AllocParameters, Nv2080AllocParameters, NvChannelAllocParams,
-    NvChannelAllocParamsV570, NvChannelAllocParamsV615, NvChannelGroupAllocationParameters,
-    NvChannelGroupAllocationParametersV615, NvChannelGroupAllocationParametersV620,
-    NvCtxshareAllocationParameters, NvCtxshareAllocationParametersV620, NvMemoryAllocationParams,
-    NvMemoryVirtualAllocationParams, NvVaspaceAllocationParameters,
-    NvVaspaceAllocationParametersV580, Nvos00Parameters, Nvos21Parameters, Nvos64Parameters,
-    RsAccessMask,
+    Nv0005AllocParameters, Nv0080AllocParameters, Nv83deAllocParameters, Nv2080AllocParameters,
+    NvChannelAllocParams, NvChannelAllocParamsV570, NvChannelAllocParamsV615,
+    NvChannelGroupAllocationParameters, NvChannelGroupAllocationParametersV615,
+    NvChannelGroupAllocationParametersV620, NvCtxshareAllocationParameters,
+    NvCtxshareAllocationParametersV620, NvMemoryAllocationParams, NvMemoryVirtualAllocationParams,
+    NvVaspaceAllocationParameters, NvVaspaceAllocationParametersV580, Nvos00Parameters,
+    Nvos21Parameters, Nvos64Parameters, RsAccessMask,
 };
 use crate::abi::{ClassId, DriverAbi, HandlerKind, IoctlKind, RmAllocSpec};
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
@@ -125,6 +125,8 @@ fn dependency_fields(spec: &RmAllocSpec) -> Option<&'static [usize]> {
         }
         IoctlKind::Simple { size } if size == spec.max_payload => {
             layout!(NvMemoryVirtualAllocationParams, h_va_space);
+            // gVisor `rmAllocSMDebuggerSession`.
+            layout!(Nv83deAllocParameters, h_class3d_object);
             return Some(&[]);
         }
         _ => {}
@@ -346,6 +348,19 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 p[off..off + 4].copy_from_slice(&host.to_le_bytes());
                 Tracked::Object(RmObjectKind::Device {
                     virtual_gpu_index: q.device_id,
+                })
+            }
+            _ if class == c::GT200_DEBUGGER => {
+                // The debugged client must be this guest's (see `FIFO_DISABLE_CHANNELS`).
+                let p = params
+                    .as_ref()
+                    .ok_or_else(|| invalid("GT200_DEBUGGER needs pAllocParms".into()))?;
+                let q = Nv83deAllocParameters::from_bytes(p).map_err(abi_err)?;
+                if q.h_app_client.0 != 0 {
+                    self.require_client(q.h_app_client.0)?;
+                }
+                Tracked::Object(RmObjectKind::MiscNonRestorable {
+                    class_id: class.raw(),
                 })
             }
             IoctlKind::Custom(HandlerKind::RmAllocSubdevice) => {

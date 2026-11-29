@@ -1060,3 +1060,67 @@ fn nothing_is_copied_out_unless_the_driver_answers_nv_ok() {
     assert_eq!((r.out.status, r.params), (0x1F, q.to_bytes().to_vec()));
     assert_eq!(rig.get(C, 16), [0x11; 16]);
 }
+
+#[test]
+fn embedded_client_handles_must_be_this_guests() {
+    use rvisor_warden_gpu::abi::NvHandle;
+    use rvisor_warden_gpu::abi::structs::{
+        Nv83deAllocParameters, Nv2080CtrlFifoDisableChannelsParams,
+    };
+    let rig = Rig::new();
+    let client = rig.client();
+    type F = Nv2080CtrlFifoDisableChannelsParams;
+    let mut q = F {
+        num_channels: 1,
+        ..Default::default()
+    };
+    q.h_client_list[0] = NvHandle(0xBAD0);
+    // Past numChannels the list is not read.
+    q.h_client_list[1] = NvHandle(0xBAD1);
+    let before = rig.dispatched();
+    let r = rig.control(
+        client,
+        0x5D,
+        c::NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS,
+        &q.to_bytes(),
+    );
+    assert!(r.ret.is_err());
+    assert_eq!(rig.dispatched(), before);
+    q.h_client_list[0] = NvHandle(client);
+    rig.control(
+        client,
+        0x5D,
+        c::NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS,
+        &q.to_bytes(),
+    )
+    .ok();
+
+    rig.proxy.with_object_tree_mut(|t| {
+        t.alloc_object(
+            RmClientHandle(client),
+            RmObjectHandle(client),
+            RmObjectHandle(0xD0),
+            RmObjectKind::Device {
+                virtual_gpu_index: 0,
+            },
+        )
+        .unwrap();
+    });
+    let dbg = |app: u32| {
+        let p = Nv83deAllocParameters {
+            h_app_client: NvHandle(app),
+            ..Default::default()
+        };
+        rig.alloc(
+            client,
+            0xD0,
+            0xDB,
+            c::GT200_DEBUGGER.raw(),
+            Some(&p.to_bytes()),
+        )
+    };
+    let before = rig.dispatched();
+    assert!(dbg(0xBAD0).ret.is_err());
+    assert_eq!(rig.dispatched(), before);
+    assert_eq!(dbg(client).handle(), 0xDB);
+}
