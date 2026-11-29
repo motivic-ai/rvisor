@@ -56,6 +56,8 @@ pub const DEFAULT_CORK_TIMEOUT_US: u64 = 200_000; // 200ms
 pub const CHALLENGE_ACK_LIMIT_PER_SEC: u32 = 1000;
 /// 24 days in milliseconds (RFC 7323 PAWS idle exemption threshold).
 const PAWS_IDLE_EXEMPT_US: u64 = 24 * 86_400 * 1_000_000;
+/// Linux `TCP_PAWS_WINDOW`: a TSval this many ticks behind `TS.Recent` still passes PAWS.
+const PAWS_WINDOW: u32 = 1;
 
 /// Per-shard TCP configuration parameters.
 #[derive(Copy, Clone, Debug)]
@@ -1249,7 +1251,8 @@ impl TcpShard {
             && let Some((tsval, _)) = seg.options.timestamp
             && hot.ts_recent != 0
             && ts_recent_fresh
-            && seq_lt(tsval, hot.ts_recent)
+            && seq_lt(tsval.wrapping_add(PAWS_WINDOW), hot.ts_recent)
+            && !Self::paws_disordered_ack(&tuple, &hot, seg, tsval)
         {
             self.paws_drops += 1;
             self.segments_invalid_in += 1;
@@ -3501,6 +3504,31 @@ impl TcpShard {
             &mut self.aux[idx].prior_cc,
         );
         self.record_loss_event(idx, LossEventKind::FastRecovery, hot, now_us);
+    }
+
+    /// Linux `tcp_disordered_ack`: a duplicate pure ACK that changes no window and is no older
+    /// than an RTO was only overtaken by a later segment, so PAWS lets it through.
+    #[cold]
+    fn paws_disordered_ack(
+        tuple: &ConnTupleRow,
+        hot: &TcpHotRow,
+        seg: &ParsedTcpSegment<'_>,
+        tsval: u32,
+    ) -> bool {
+        let shift = if (tuple.flags & TUPLE_FLAG_WSCALE_ENABLED) != 0 {
+            tuple.snd_wscale
+        } else {
+            0
+        };
+        let may_update_window = seq_gt(seg.ack, hot.snd_una)
+            || seq_gt(seg.seq, hot.snd_wl1)
+            || (seg.seq == hot.snd_wl1 && (u32::from(seg.window) << shift) > hot.snd_wnd);
+        (seg.flags & TCP_ACK) != 0
+            && seg.seg_len() == 0
+            && seg.seq == hot.rcv_nxt
+            && seg.ack == hot.snd_una
+            && !may_update_window
+            && hot.ts_recent.wrapping_sub(tsval) <= hot.rto_us / 1_000
     }
 
     /// RFC 6675 `HighRxt`; a value outside `[snd_una, snd_nxt]` is stale.

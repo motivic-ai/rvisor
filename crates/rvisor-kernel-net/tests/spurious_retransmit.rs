@@ -9,7 +9,8 @@
 //! and the tail-loss probe are never armed together; a timestamp undo counts as reordering.
 //! And RFC 7323 timestamps: a TSval never goes backwards within a connection (clocks read out
 //! of order, the SYN cookie, a restore), which the peer's PAWS check would drop; an outdated
-//! `TS.Recent` is replaced, and one a restore brought back is not.
+//! `TS.Recent` is replaced, and one a restore brought back is not. PAWS, like Linux, lets a
+//! TSval one tick behind through, and a duplicate pure ACK that was only overtaken.
 
 use std::collections::VecDeque;
 
@@ -687,7 +688,7 @@ fn restore_on_a_long_running_clock_keeps_paws() {
         TCP_ACK,
         u16::MAX,
         &TcpOptions {
-            timestamp: Some((peer.peer_tsval - 1, peer.last_local_tsval)),
+            timestamp: Some((peer.peer_tsval - 2, peer.last_local_tsval)),
             ..Default::default()
         },
         b"stale",
@@ -745,4 +746,43 @@ fn timestamp_echo_outdated_by_24_idle_days_is_replaced() {
         .tcp_recv(sock, &mut buf, false, net.now_us)
         .unwrap();
     assert_eq!(&buf[..n], b"late");
+}
+
+fn ts_segment(net: &mut TestNet, peer: &PeerConnState, tsval: u32, payload: &[u8], seq: u32) {
+    net.inject_tcp(
+        &peer.peer_ip,
+        &peer.local_ip,
+        peer.peer_port,
+        peer.local_port,
+        seq,
+        peer.peer_ack,
+        TCP_ACK,
+        256,
+        &TcpOptions {
+            timestamp: Some((tsval, peer.last_local_tsval)),
+            ..Default::default()
+        },
+        payload,
+    );
+}
+
+#[test]
+fn paws_allows_one_tick_and_a_disordered_duplicate_ack() {
+    let (mut net, sock, peer) = established_with_timestamps();
+    let recent = peer.peer_tsval + 10;
+    ts_segment(&mut net, &peer, recent, &[], peer.peer_seq);
+    ts_segment(&mut net, &peer, recent - 5, &[], peer.peer_seq);
+    assert_eq!(net.stack.tcp_engine().paws_drops(), 0, "duplicate pure ACK");
+    net.drain_all_tx();
+
+    ts_segment(&mut net, &peer, recent - 1, b"one", peer.peer_seq);
+    assert_eq!(net.stack.tcp_engine().paws_drops(), 0, "one tick behind");
+    ts_segment(&mut net, &peer, recent - 2, b"two", peer.peer_seq + 3);
+    assert_eq!(net.stack.tcp_engine().paws_drops(), 1, "two ticks behind");
+    let mut buf = [0u8; 16];
+    let (n, _) = net
+        .stack
+        .tcp_recv(sock, &mut buf, false, net.now_us)
+        .unwrap();
+    assert_eq!(&buf[..n], b"one");
 }
