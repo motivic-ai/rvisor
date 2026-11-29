@@ -119,6 +119,12 @@ const fn is_enumeration_rm_control(cmd: u32) -> bool {
     )
 }
 
+/// Simple controls the flat translator refuses that the real-layout path forwards as
+/// gVisor does: the sharing policy of the calling client's own objects.
+const fn forwards_like_gvisor(cmd: u32) -> bool {
+    cmd == c::NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY
+}
+
 /// Controls the driver forwards to the GSP whole: legacy GSS commands and the
 /// `NV2081_BINAPI` class's commands.
 const fn is_gsp_forwarded_control(cmd: u32) -> bool {
@@ -794,7 +800,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let fd_field = match spec.kind {
             IoctlKind::Simple { .. }
                 if (!is_untranslated_topology_or_isolation_rm_control(p.cmd)
-                    || self.forwards_like_gvisor(p.cmd))
+                    || forwards_like_gvisor(p.cmd))
                     && !is_enumeration_rm_control(p.cmd) =>
             {
                 None
@@ -1047,15 +1053,6 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         }
         self.write_out(addr, mem, &staged, address)?;
         Ok(ret)
-    }
-
-    /// Simple controls the flat translator refuses that the real-layout path forwards as
-    /// gVisor does: the sharing policy of the calling client's own objects.
-    fn forwards_like_gvisor(&self, cmd: u32) -> bool {
-        match cmd {
-            c::NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY => true,
-            _ => false,
-        }
     }
 
     /// A refused control answers `NV_ERR_NOT_SUPPORTED` with return 0, as the driver does
