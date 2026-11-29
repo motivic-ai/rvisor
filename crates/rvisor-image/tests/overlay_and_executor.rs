@@ -2496,6 +2496,8 @@ struct CacheCase {
     base: Option<BlobId>,
 }
 
+type ContextEdit = Box<dyn Fn(&mut ImageOverlay)>;
+
 /// Contexts that differ from each other in one property of `/d/b` (or of a third name `/d/c`).
 fn cache_case_contexts() -> Vec<(&'static str, ImageOverlay)> {
     let file = OverlayNodeMeta::default_file();
@@ -2506,7 +2508,7 @@ fn cache_case_contexts() -> Vec<(&'static str, ImageOverlay)> {
                 .unwrap();
         }
     };
-    let builders: Vec<(&'static str, Box<dyn Fn(&mut ImageOverlay)>)> = vec![
+    let builders: Vec<(&'static str, ContextEdit)> = vec![
         ("separate", Box::new(with_meta(file))),
         (
             "linked",
