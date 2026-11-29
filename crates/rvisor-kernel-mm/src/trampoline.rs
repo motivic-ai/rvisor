@@ -11,13 +11,12 @@ use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
 
 use crate::error::MmError;
 
-/// Default AArch64 signal-return trampoline machine code (`8` bytes):
+/// Default AArch64 signal-return trampoline machine code (`8` bytes),
+/// sourced directly from `rvisor-kernel-arch` (Package A1):
 /// - `mov x8, #139` (`SYS_RT_SIGRETURN` = `139` = `0x8B`): `0xD280_1168` LE
 /// - `svc #0`: `0xD400_0001` LE
-pub const ARM64_SIGRETURN_TRAMPOLINE: [u8; 8] = [
-    0x68, 0x11, 0x80, 0xD2, // movz x8, #139
-    0x01, 0x00, 0x00, 0xD4, // svc #0
-];
+pub const ARM64_SIGRETURN_TRAMPOLINE: [u8; 8] =
+    rvisor_kernel_arch::arm64::trampoline::SIGRETURN_TRAMPOLINE_BYTES;
 
 /// Default x86-64 signal-return trampoline machine code (`9` bytes):
 /// - `mov $15, %rax` (`__NR_rt_sigreturn` = `15` = `0x0F`): `48 c7 c0 0f 00 00 00`

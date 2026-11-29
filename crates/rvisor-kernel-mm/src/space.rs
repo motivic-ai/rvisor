@@ -1941,79 +1941,96 @@ impl<P: Platform> MmManager<P> {
                 while copied < src.len() {
                     let cur_va = guest_addr + (copied as u64);
                     let remaining = src.len() - copied;
-                    match active.find(cur_va) {
-                        Some(run) => {
-                            if !run.vma_prot.write() {
-                                return Err(MmError::Fault {
-                                    addr: cur_va,
-                                    copied,
-                                });
-                            }
-                            let chunk_len = remaining.min((run.end_va() - cur_va) as usize);
-                            let rel_start_page =
-                                ((cur_va - run.start_va) / self.layout.page_size) as u32;
-                            let rel_last_page = (((cur_va + (chunk_len as u64) - 1) - run.start_va)
-                                / self.layout.page_size)
-                                as u32;
-                            let page_count = rel_last_page - rel_start_page + 1;
-                            let target_slice = run
-                                .slice
-                                .subrange(rel_start_page, page_count)
-                                .map_err(MmError::from)?;
+                    let Some(first_run) = active.find(cur_va) else {
+                        outcome = Step::NeedFault(align_down(cur_va, self.layout.page_size));
+                        break;
+                    };
+                    if !first_run.vma_prot.write() {
+                        return Err(MmError::Fault {
+                            addr: cur_va,
+                            copied,
+                        });
+                    }
 
-                            if run.flags.is_private() && self.pool.is_shared(target_slice) {
-                                // Scan forward across contiguous resident writable runs (up to
-                                // MAX_COW_BATCH_PAGES) so multi-page CoW copies break sharing
-                                // and write in a single exclusive->downgraded-shared pass.
-                                let cow_start_va =
-                                    run.start_va + (rel_start_page as u64) * self.layout.page_size;
-                                let max_batch_end = cow_start_va.saturating_add(
-                                    (MAX_COW_BATCH_PAGES as u64) * self.layout.page_size,
-                                );
-                                let target_end = (cur_va + (remaining as u64)).min(max_batch_end);
-                                let mut span_end = cur_va + (chunk_len as u64);
-                                while span_end < target_end {
-                                    let Some(next_run) = active.find(span_end) else {
-                                        break;
-                                    };
-                                    if !next_run.vma_prot.write() {
-                                        break;
-                                    }
-                                    span_end = next_run.end_va().min(target_end);
-                                }
-                                let cow_end_va =
-                                    align_up(span_end, self.layout.page_size).unwrap_or(span_end);
-                                let total_pages =
-                                    ((cow_end_va - cow_start_va) / self.layout.page_size) as u32;
-                                outcome = Step::NeedCowBreak {
-                                    start_va: cow_start_va,
-                                    page_count: total_pages,
-                                    chunk_len: (span_end - cur_va) as usize,
-                                };
-                                break;
-                            }
+                    // Pre-scan the contiguous resident writable span (up to MAX_COW_BATCH_PAGES)
+                    // BEFORE mutating any bytes so we never partially write an unshared leading
+                    // page and then drop `AddressSpaceActive` to break CoW on a following shared
+                    // page (which would let a concurrent `fork_cow` observe a torn copy!).
+                    let batch_start_va = align_down(cur_va, self.layout.page_size);
+                    let max_batch_end = batch_start_va
+                        .saturating_add((MAX_COW_BATCH_PAGES as u64) * self.layout.page_size);
+                    let target_end = (cur_va + (remaining as u64)).min(max_batch_end);
 
-                            let extent_off = run.slice.byte_offset() + (cur_va - run.start_va);
-                            match self.pool.copy_to_guest(
-                                run.slice.extent,
-                                extent_off,
-                                &src[copied..copied + chunk_len],
-                            ) {
-                                Ok(()) => copied += chunk_len,
-                                Err(GuestAccessError::WouldFault) => {
-                                    outcome =
-                                        Step::NeedFault(align_down(cur_va, self.layout.page_size));
-                                    break;
-                                }
-                                Err(GuestAccessError::Misaligned) => {
-                                    unreachable!("copy_to_guest is byte-granular")
-                                }
-                            }
-                        }
-                        None => {
-                            outcome = Step::NeedFault(align_down(cur_va, self.layout.page_size));
+                    let mut scan_va = cur_va;
+                    let mut any_shared = false;
+                    while scan_va < target_end {
+                        let Some(run) = active.find(scan_va) else {
+                            break;
+                        };
+                        if !run.vma_prot.write() {
                             break;
                         }
+                        let sub_end = run.end_va().min(target_end);
+                        let rel_start_page =
+                            ((scan_va - run.start_va) / self.layout.page_size) as u32;
+                        let rel_last_page =
+                            (((sub_end - 1) - run.start_va) / self.layout.page_size) as u32;
+                        let page_count = rel_last_page - rel_start_page + 1;
+                        let target_slice = run
+                            .slice
+                            .subrange(rel_start_page, page_count)
+                            .map_err(MmError::from)?;
+                        if run.flags.is_private() && self.pool.is_shared(target_slice) {
+                            any_shared = true;
+                        }
+                        scan_va = sub_end;
+                    }
+
+                    let span_len = (scan_va - cur_va) as usize;
+                    if any_shared {
+                        let cow_end_va =
+                            align_up(scan_va, self.layout.page_size).unwrap_or(scan_va);
+                        let total_pages =
+                            ((cow_end_va - batch_start_va) / self.layout.page_size) as u32;
+                        outcome = Step::NeedCowBreak {
+                            start_va: batch_start_va,
+                            page_count: total_pages,
+                            chunk_len: span_len,
+                        };
+                        break;
+                    }
+
+                    // Every run in `[cur_va, scan_va)` is resident, writable, and unshared:
+                    // write the entire span atomically under this single shared `AddressSpaceActive`.
+                    let mut write_va = cur_va;
+                    while write_va < scan_va {
+                        let run = active
+                            .find(write_va)
+                            .expect("pre-scanned resident run must still exist under active_r");
+                        let chunk_len =
+                            ((scan_va - write_va) as usize).min((run.end_va() - write_va) as usize);
+                        let extent_off = run.slice.byte_offset() + (write_va - run.start_va);
+                        match self.pool.copy_to_guest(
+                            run.slice.extent,
+                            extent_off,
+                            &src[copied..copied + chunk_len],
+                        ) {
+                            Ok(()) => {
+                                copied += chunk_len;
+                                write_va += chunk_len as u64;
+                            }
+                            Err(GuestAccessError::WouldFault) => {
+                                outcome =
+                                    Step::NeedFault(align_down(write_va, self.layout.page_size));
+                                break;
+                            }
+                            Err(GuestAccessError::Misaligned) => {
+                                unreachable!("copy_to_guest is byte-granular")
+                            }
+                        }
+                    }
+                    if !matches!(outcome, Step::Done) {
+                        break;
                     }
                 }
                 outcome
@@ -2424,7 +2441,17 @@ impl<P: Platform> MmManager<P> {
             };
             let new_installed = match sub.installed_prot {
                 None => None,
-                Some(Prot::NONE) => Some(Prot::NONE),
+                Some(Prot::NONE) => {
+                    // Unmap the stale PROT_NONE platform mapping that still points at the
+                    // old shared extent before releasing `old_slices_to_release`!
+                    if let Err(e) = self.platform.unmap(&slot.platform_space, sub.guest_range()) {
+                        drop(active_w);
+                        let _ = self.pool.release_range(new_slice);
+                        self.release_slices(old_slices_to_release);
+                        return Err(MmError::from(e));
+                    }
+                    None
+                }
                 Some(_) => {
                     let run = match self.pool.extent_run(new_slice) {
                         Ok(r) => r,

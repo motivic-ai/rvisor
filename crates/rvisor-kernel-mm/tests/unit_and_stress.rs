@@ -903,3 +903,54 @@ fn zero_leaked_host_regions_after_drop_and_teardown() {
         "MmManager + ExtentPool + Tables must leak zero HostRegions on teardown"
     );
 }
+
+#[test]
+fn cow_break_on_prot_none_installed_shared_page_unmaps_stale_backing() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+    let pspace = mm.platform_space(as_h).unwrap();
+
+    // Map a shared CoW page with READ|WRITE, fault it READ so Platform has a mapping,
+    // then mprotect to PROT_NONE -> Platform holds a PROT_NONE mapping to the shared extent,
+    // then mprotect to WRITE-only (safe_installed_prot strips WRITE -> remains Some(Prot::NONE)).
+    let orig = pool.alloc_extent(1).unwrap();
+    pool.write_u64(orig.extent, 0, 0x1111_2222_3333_4444)
+        .unwrap();
+    let va = 0x0000_0000_6100_0000u64;
+    mm.map_cow_extent(&thread, as_h, va, orig, Prot::READ.union(Prot::WRITE))
+        .unwrap();
+    mm.handle_fault(as_h, va, Access::READ).unwrap();
+    mm.mprotect(&thread, as_h, va, PAGE_U64, Prot::NONE)
+        .unwrap();
+    mm.mprotect(&thread, as_h, va, PAGE_U64, Prot::WRITE)
+        .unwrap();
+    assert_eq!(mm.installed_prot(as_h, va).unwrap(), Some(Prot::NONE));
+
+    // copy_out breaks CoW onto a fresh private extent. Platform MUST NOT retain a stale
+    // PROT_NONE mapping pointing at the old shared extent!
+    mm.copy_out(as_h, va, &0xAAAA_BBBB_CCCC_DDDDu64.to_le_bytes())
+        .unwrap();
+    assert_eq!(mm.installed_prot(as_h, va).unwrap(), None);
+    assert!(pspace.lookup_page(va).is_none());
+
+    // Original shared extent is untouched; remapping READ|WRITE and reading returns the new bytes!
+    assert_eq!(
+        pool.read_u64(orig.extent, 0).unwrap(),
+        0x1111_2222_3333_4444
+    );
+    mm.mprotect(&thread, as_h, va, PAGE_U64, Prot::READ.union(Prot::WRITE))
+        .unwrap();
+    mm.handle_fault(as_h, va, Access::READ).unwrap();
+    assert_eq!(mm.read_guest_u64(as_h, va).unwrap(), 0xAAAA_BBBB_CCCC_DDDD);
+
+    pool.release_range(orig).unwrap();
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}
