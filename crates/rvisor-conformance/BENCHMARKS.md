@@ -2,20 +2,22 @@
 
 This file records reproducible harness measurements and three-column (`native` | `runsc` | `rvisor`) pass-rate / execution-time baselines for `rvisor-conformance` per the repository's `Benchmarks` rule.
 
-## x86-64 `rvisor` column and kernel work queue (commit `1f696ea`)
+## x86-64 `rvisor` column and kernel work queue (commit `31ff097`)
 
 The first measurement of the `rvisor` column on x86-64. Every binary crashes before GoogleTest starts its first test, so the `rvisor` subtest count is `0/0`: no subtest ever runs, so no subtest result exists to count. These are the numbers as measured.
 
+The raw output behind every number in this section is committed in [`benchmarks/x86_64-31ff097/`](benchmarks/x86_64-31ff097/). Local paths there are replaced with `<gvisor-checkout>` and `<out>`. The full-suite JSON (5 MB) is not committed; it is the `--matrix-json` output of the full-suite command below.
+
 ### Environment
 
-- **Commit:** `1f696ea` (`origin/main` `0a18642` + this branch's `rvisor-conformance` change; the warden and kernel sources are those of `main` `0a18642`).
-- **gVisor test source commit:** `bed29d1` (`bed29d1f9a74a74d98c112c3f0308177a522621c`, same as the earlier baseline).
+- **Commit:** `31ff097`: `origin/main` `72e8c18` plus this branch's `rvisor-conformance` changes. The warden and kernel sources are those of `72e8c18`; the tree was clean.
+- **gVisor test source commit:** `bed29d1` (`bed29d1f9a74a74d98c112c3f0308177a522621c`).
 - **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, x86-64, 768 KiB L1d, 16 MiB L2, 96 MiB L3, ~78 GiB RAM), Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2 VM).
-- **Shared host:** about 8 other agents were building and testing at the same time. Load average was 37 at the start and 61 at the end of the sweep (32 threads), so the latency numbers include contention noise. Each sweep ran once, so there is no spread to report.
+- **Shared host:** about 8 other agents were building and testing at the same time. Load average was 19 at the start and 23 at the end of the sweep (32 threads), so the latency numbers include contention noise. Each sweep ran once, so there is no spread to report.
 - **Rust toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`.
 - **C++ toolchain (static test build):** `g++ 13.3.0`, `cmake 3.28.3`, `ninja 1.11.1`. Pinned `abseil-cpp 20260817.0`, `googletest 1.18.0`.
 - **`runsc`:** `release-20261123.2`, `--platform=systrap` (`--rootless --ignore-cgroups --network=none do -quiet`).
-- **`rvisor`:** `target/release/rvisor-warden --run <elf>` (direct mode). The platform is `systrap` (`SeccompTrapPlatform`), the x86-64 default, and the column header records it.
+- **`rvisor`:** `target/release/rvisor-warden --run <elf>` (direct mode) on `systrap` (`SeccompTrapPlatform`), the x86-64 default. The column header records the platform.
 - **Census tool:** `strace 6.8`.
 
 ### Commands
@@ -24,72 +26,80 @@ The first measurement of the `rvisor` column on x86-64. Every binary crashes bef
 cargo build --release --bin rvisor-warden -p rvisor-warden
 cargo run --release -p rvisor-conformance -- build --gvisor-dir <gvisor-checkout> --arch x86_64
 
-# Tier 0
-cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 60
-# Tier 1, Tier 2, full built suite
+# Tier 0 (g1.out, g1.json)
+cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 60 --matrix-json g1.json
+# Tier 1, Tier 2, full built suite (vfs-proc.out, threads-readiness-pty.out, full.out)
 cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset vfs-proc --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 25
 cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset threads-readiness-pty --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 25
 cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 25 --matrix-json full.json
-
-# Kernel work queue from the full-suite failures
-cargo xtask conform triage --bins-dir target/conformance-bins/x86_64 --rvisor-json full.json --jobs 16 --timeout 25 --top 25
+# Tier 0 on the other warden backends (g1-ptrace.out, g1-kvm.out)
+cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners rvisor --warden-bin target/release/rvisor-warden --rvisor-platform ptrace --jobs 16 --timeout 60
+cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners rvisor --warden-bin target/release/rvisor-warden --rvisor-platform kvm --jobs 16 --timeout 60
+# Kernel work queue from the full-suite failures (triage.out)
+cargo xtask conform triage --bins-dir target/conformance-bins/x86_64 --rvisor-json full.json --jobs 16 --timeout 25 --top 40
 ```
 
-`--rvisor-platform systrap|kvm|ptrace|auto` selects the warden backend (it sets `RVISOR_PLATFORM`). Without the flag the warden inherits `RVISOR_PLATFORM` from the environment, or uses the host default when it is unset.
+The runs above invoked `target/release/rvisor-conformance` directly with the same arguments, which is what `cargo xtask conform` runs. All of them exited `0`.
 
-All five commands exited `0`. `build` produced `263/263` static ELFs (`pointer_auth_test` is arm64-only and was skipped) in `92.22s`.
+`--rvisor-platform` sets `RVISOR_PLATFORM` for the warden. It is validated per arch exactly as `rvisor-warden` resolves it: `auto|systrap|seccomp-trap|kvm|ptrace` on x86-64, and `auto|systrap|seccomp-trap|ptrace` on aarch64. The flag is rejected unless the rvisor runner is selected. Without it, the warden inherits `RVISOR_PLATFORM`, else `auto` (`systrap` on both arches).
 
 ### Three-column summary
 
 | Suite / Preset | Timeout | native (`platform=host`) | runsc (`release-20261123.2`, `platform=systrap`) | rvisor (`platform=systrap`, `warden-mode=direct`) |
 |---|---:|---|---|---|
-| Tier 0 (`g1-adjacent`, 9 bins) | 60s | **9/9** (100.0%), 200/201 sub, **21.02s** | **9/9** (100.0%), 200/201 sub, **21.15s** | **0/9** (0.0%), 0/0 sub, **0.03s** (9 crashed) |
-| Tier 1 (`vfs-proc`, 11 bins) | 25s | **9/11** (81.8%), 369/406 sub, **25.02s** | **8/11** (72.7%), 396/406 sub, **25.03s** | **0/11** (0.0%), 0/0 sub, **0.05s** (11 crashed) |
-| Tier 2 (`threads-readiness-pty`, 7 bins) | 25s | **4/7** (57.1%), 167/176 sub, **25.01s** | **4/7** (57.1%), 231/239 sub, **25.03s** | **0/7** (0.0%), 0/0 sub, **0.04s** (7 crashed) |
-| Full built suite (263 bins) | 25s | **196/263** (74.5%), 9,686/11,595 sub, **77.23s** | **171/263** (65.0%), 8,563/10,205 sub, **87.55s** | **0/263** (0.0%), 0/0 sub, **3.11s** (263 crashed) |
+| Tier 0 (`g1-adjacent`, 9 bins) | 60s | **9/9** (100.0%), 200/201 sub, **21.04s** | **9/9** (100.0%), 200/201 sub, **21.11s** | **0/9** (0.0%), 0/0 sub, **0.03s** (9 crashed) |
+| Tier 1 (`vfs-proc`, 11 bins) | 25s | **9/11** (81.8%), 369/406 sub, **25.03s** | **8/11** (72.7%), 396/406 sub, **25.03s** | **0/11** (0.0%), 0/0 sub, **0.07s** (11 crashed) |
+| Tier 2 (`threads-readiness-pty`, 7 bins) | 25s | **4/7** (57.1%), 170/179 sub, **25.03s** | **4/7** (57.1%), 231/239 sub, **25.02s** | **0/7** (0.0%), 0/0 sub, **0.03s** (7 crashed) |
+| Full built suite (263 bins) | 25s | **196/263** (74.5%), 9,675/11,584 sub, **76.12s** | **173/263** (65.8%), 8,777/10,440 sub, **79.27s** | **0/263** (0.0%), 0/0 sub, **0.51s** (263 crashed) |
 
-The status of every `rvisor` binary in all four runs is `crashed`. The warden exits with `139` (guest `SIGSEGV`), and the guest's last line is glibc's `The futex facility returned an unexpected error code.` Per-binary time to crash: Tier 0 `22–26 ms`, Tier 1 `25–49 ms`, Tier 2 `22–36 ms`, full suite `23–293 ms` (median `73 ms`).
+The status of every `rvisor` binary is `crashed`, with the guest's last line `The futex facility returned an unexpected error code.` The warden exits with `139` (guest `SIGSEGV`). Per-binary time to crash, from the `[run]` lines in the raw output: Tier 0 `22–27 ms`, Tier 1 `32–65 ms`, Tier 2 `23–26 ms`, full suite `16–56 ms`.
 
-#### Tier 0 per-binary latency (16 parallel workers, single run)
+The other warden backends on Tier 0 behave the same way:
+- `ptrace`: `0/9`, `wall=0.05s`.
+- `kvm`: `0/9`, `wall=0.15s`. KVM here is nested under WSL2, so its timing is not representative.
+
+#### Tier 0 per-binary latency (16 parallel workers, single run; from `g1.json`)
 
 | Binary | native (ms) | runsc `systrap` (ms) | rvisor `systrap` (ms) |
 |---|---:|---:|---:|
-| `brk_test` | 19 | 89 | 22 (crashed) |
-| `clock_getres_test` | 22 | 85 | 22 (crashed) |
-| `sigaction_test` | 18 | 97 | 24 (crashed) |
-| `sigaltstack_test` | 28 | 155 | 24 (crashed) |
-| `sigprocmask_test` | 18 | 89 | 25 (crashed) |
-| `write_test` | 19 | 135 | 25 (crashed) |
-| `mmap_test` | 237 | 445 | 26 (crashed) |
-| `clock_nanosleep_test` | 20,035 | 19,307 | 23 (crashed) |
-| `clock_gettime_test` | 21,020 | 21,147 | 23 (crashed) |
+| `brk_test` | 22 | 75 | 25 (crashed) |
+| `clock_getres_test` | 22 | 88 | 22 (crashed) |
+| `sigprocmask_test` | 30 | 89 | 26 (crashed) |
+| `sigaction_test` | 31 | 81 | 25 (crashed) |
+| `write_test` | 32 | 103 | 26 (crashed) |
+| `sigaltstack_test` | 77 | 112 | 25 (crashed) |
+| `mmap_test` | 239 | 269 | 27 (crashed) |
+| `clock_nanosleep_test` | 19,062 | 19,246 | 23 (crashed) |
+| `clock_gettime_test` | 21,034 | 21,110 | 23 (crashed) |
 
 The `rvisor` times measure warden start-up up to the guest's futex abort. They are not comparable to the other two columns, which run the whole test.
 
 ### Why every binary dies: the guest's syscall trace
 
-Under `SeccompTrapPlatform` every guest syscall reaches the warden as a `SIGSYS`, so `strace` on the warden prints the guest's syscalls in order:
-
-```sh
-strace -f -qq -e trace=none -e signal=SIGSYS -o trace.txt target/release/rvisor-warden --run target/conformance-bins/x86_64/brk_test
-grep -o 'si_syscall=__NR_[a-z0-9_]*' trace.txt | sed 's/si_syscall=__NR_//'
-```
+Under `SeccompTrapPlatform` every guest syscall reaches the warden as a `SIGSYS`, so `strace` on the warden lists the guest's syscalls in order. Raw output: `sigsys-brk_test.txt`.
 
 ```text
-The futex facility returned an unexpected error code.
-exit 139
 brk brk arch_prctl set_tid_address set_robust_list rseq prlimit64 readlinkat getrandom clock_gettime clock_gettime brk brk brk mprotect futex writev mmap rt_sigprocmask gettid getpid tgkill rt_sigaction gettid getpid tgkill
 ```
 
-`open_test` gives the identical sequence. glibc tolerates `ENOSYS` from `set_robust_list`, `rseq`, `prlimit64`, `readlinkat` and `getrandom`. The first `futex` that returns `ENOSYS` is fatal. `__libc_fatal` then calls `abort()`, which raises `SIGABRT` with `tgkill`. `tgkill` is not registered either, so the abort falls through to a `SIGSEGV`. That is why the exit code is `139` rather than `134`.
+None of `set_robust_list`, `rseq`, `prlimit64`, `readlinkat`, `getrandom`, `futex` or `tgkill` is registered in `rvisor-kernel-sys`, so each returns `ENOSYS`.
+- The guest continues past the first five.
+- After `futex` it writes the fatal message (`writev`) and starts glibc's `abort()` sequence (`rt_sigprocmask`, `tgkill`, `rt_sigaction`, `tgkill`).
+- The guest then dies by `SIGSEGV`. Inference, not traced: because the `tgkill` that should raise `SIGABRT` returns `ENOSYS`, the abort falls through to a fault.
 
 ### Kernel work queue (`triage`, full suite)
 
-`triage` runs each binary natively under `strace -f -c`, drops the single `execve` that strace itself makes to start the tracee, and subtracts the syscalls that have a handler in `rvisor-kernel-sys`'s x86-64 table (`52` at this commit). It then ranks the missing syscalls by how many binaries that fail under `rvisor` use them. The last column counts the binaries whose every natively-used syscall would be registered once ranks `1..k` exist. That is an upper bound on what could start passing, because a registered handler can still have incomplete semantics.
+How `triage` builds the table:
+1. It first checks that `strace -f -c true` can trace on this host, and fails otherwise.
+2. It runs each binary natively under `strace -f --kill-on-exit -c`, dropping the single `execve` that strace makes to start the tracee.
+3. It subtracts the syscalls that have a handler in `rvisor-kernel-sys`'s x86-64 table (`52` at this commit).
+4. It ranks the missing syscalls by how many binaries that fail under `rvisor` use them.
+
+The last column counts the binaries whose every natively-used syscall would be registered once ranks `1..k` exist. That is an upper bound on what could start passing, because a registered handler can still have incomplete semantics. Raw output: `triage.out`.
 
 ```text
 Conformance triage (263 binaries not passing under rvisor; native `strace -f -c` census vs 52 syscalls registered in rvisor-kernel-sys for x86_64):
-  traced: 263 (26 hit the 25s timeout, partial census; no trace from: [])
+  traced: 263 (29 hit the 25s timeout, partial census; no trace from: []; harness errors: [])
   failing although every syscall they use natively is registered: 0
 
 rvisor failure signatures (status: last diagnostic line):
@@ -106,88 +116,48 @@ rvisor failure signatures (status: last diagnostic line):
 | 6 | `rseq` | 263 | 0 |
 | 7 | `set_robust_list` | 263 | 5 |
 | 8 | `getcwd` | 258 | 51 |
-| 9 | `unlink` | 87 | 55 |
+| 9 | `unlink` | 86 | 55 |
 | 10 | `capget` | 84 | 77 |
-| 11 | `newfstatat` | 82 | 78 |
+| 11 | `newfstatat` | 81 | 78 |
 | 12 | `clone` | 80 | 78 |
 | 13 | `wait4` | 80 | 81 |
 | 14 | `chmod` | 65 | 83 |
-| 15 | `clone3` | 64 | 83 |
-| 16 | `madvise` | 62 | 86 |
-| 17 | `clock_nanosleep` | 55 | 97 |
+| 15 | `clone3` | 63 | 83 |
+| 16 | `madvise` | 61 | 86 |
+| 17 | `clock_nanosleep` | 56 | 97 |
 | 18 | `pipe2` | 49 | 98 |
 | 19 | `getdents64` | 36 | 98 |
 | 20 | `mkdir` | 36 | 98 |
-| 21 | `rmdir` | 36 | 98 |
-| 22 | `prctl` | 35 | 98 |
+| 21 | `prctl` | 36 | 98 |
+| 22 | `rmdir` | 36 | 98 |
 | 23 | `kill` | 27 | 98 |
 | 24 | `dup` | 26 | 98 |
 | 25 | `lseek` | 26 | 99 |
+| 26 | `tgkill` | 26 | 107 |
 
-Ranks 1–7 tie at 263 (every binary uses them) and are listed alphabetically. Read against the trace above, the order of work is:
+Ranks 27–40 are in `triage.out`. Ranks 1–7 tie at 263 (every binary uses them) and are listed alphabetically. Read against the trace above, the order of work is:
 
 1. **`futex`**: kills all 263 binaries today, before any test runs.
-2. **`tgkill`**: 26 binaries, rank 25 in a second `--top 40` run at this commit. It is needed so that `abort()` delivers `SIGABRT` and guest failures report correctly.
+2. **`tgkill`** (26 binaries, rank 26): `abort()` calls it to raise `SIGABRT`.
 3. **The rest of the glibc/GoogleTest start-up set** used by every binary: `fstat`, `getrandom`, `prlimit64`, `readlinkat`, `rseq`, `set_robust_list`, then `getcwd` (258). After ranks 1–8, `51` binaries have every syscall they use registered.
 4. **Then by count:** `unlink`, `capget`, `newfstatat`, `clone`/`clone3` + `wait4` (fork-based tests), `chmod`, `madvise`, `clock_nanosleep` (it lifts coverage from `86` to `97`), `pipe2`, and the `getdents64`/`mkdir`/`rmdir` directory set.
 
-Run to run, the census moves by about one binary per row. The second `--top 40` run traced 262/263: `sigstop_test` left no trace, and 27 binaries hit the timeout. Timing-dependent tests take different paths, and the signal tests occasionally take the tracer down with them. Further limits: it covers syscalls only, not ioctls, `/proc` files or flag-level semantics. For the 26 binaries that hit the 25s timeout under strace, the census is partial. Usage is measured natively, so a binary may take a different path under rvisor once it gets further.
-
-### Raw output (commit `1f696ea`)
-
-```text
-$ cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 60
-[run 9/9] clock_gettime_test -> passed (pass=9 fail=0 skip=1 21020ms)
-[run 9/9] clock_gettime_test -> passed (pass=9 fail=0 skip=1 21147ms)
-[run 1/9] brk_test -> crashed (pass=0 fail=0 skip=0 22ms)
-[run 2/9] clock_getres_test -> crashed (pass=0 fail=0 skip=0 22ms)
-[run 3/9] clock_gettime_test -> crashed (pass=0 fail=0 skip=0 23ms)
-[run 4/9] clock_nanosleep_test -> crashed (pass=0 fail=0 skip=0 23ms)
-[run 5/9] sigaltstack_test -> crashed (pass=0 fail=0 skip=0 24ms)
-[run 6/9] sigaction_test -> crashed (pass=0 fail=0 skip=0 24ms)
-[run 7/9] sigprocmask_test -> crashed (pass=0 fail=0 skip=0 25ms)
-[run 8/9] write_test -> crashed (pass=0 fail=0 skip=0 25ms)
-[run 9/9] mmap_test -> crashed (pass=0 fail=0 skip=0 26ms)
-
-Conformance 3-Column Pass Rate (native | runsc | rvisor):
-  native  binaries=9/9 (100.0%) | subtests=200/201 (99.5%) | wall=21.02s [platform=host]
-  runsc   binaries=9/9 (100.0%) | subtests=200/201 (99.5%) | wall=21.15s [platform=systrap, runsc version release-20261123.2]
-  rvisor  binaries=0/9 (0.0%) | subtests=0/0 (n/a) | wall=0.03s [platform=systrap, warden-mode=direct, rvisor-warden 0.1.0]
-
-$ cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset vfs-proc --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 25
-Conformance 3-Column Pass Rate (native | runsc | rvisor):
-  native  binaries=9/11 (81.8%) | subtests=369/406 (90.9%) | wall=25.02s [platform=host]
-  runsc   binaries=8/11 (72.7%) | subtests=396/406 (97.5%) | wall=25.03s [platform=systrap, runsc version release-20261123.2]
-  rvisor  binaries=0/11 (0.0%) | subtests=0/0 (n/a) | wall=0.05s [platform=systrap, warden-mode=direct, rvisor-warden 0.1.0]
-$ cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset threads-readiness-pty --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 25
-Conformance 3-Column Pass Rate (native | runsc | rvisor):
-  native  binaries=4/7 (57.1%) | subtests=167/176 (94.9%) | wall=25.01s [platform=host]
-  runsc   binaries=4/7 (57.1%) | subtests=231/239 (96.7%) | wall=25.03s [platform=systrap, runsc version release-20261123.2]
-  rvisor  binaries=0/7 (0.0%) | subtests=0/0 (n/a) | wall=0.04s [platform=systrap, warden-mode=direct, rvisor-warden 0.1.0]
-$ cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 25
-Conformance 3-Column Pass Rate (native | runsc | rvisor):
-  native  binaries=196/263 (74.5%) | subtests=9686/11595 (83.5%) | wall=77.23s [platform=host]
-  runsc   binaries=171/263 (65.0%) | subtests=8563/10205 (83.9%) | wall=87.55s [platform=systrap, runsc version release-20261123.2]
-  rvisor  binaries=0/263 (0.0%) | subtests=0/0 (n/a) | wall=3.11s [platform=systrap, warden-mode=direct, rvisor-warden 0.1.0]
-```
-
-Full-suite breakdown (binaries passed / failed / crashed / timed out / skipped; subtests passed / failed / skipped / crashed):
-
-- native: 196 / 11 / 4 / 24 / 28; 9,686 / 106 / 1,775 / 28
-- runsc: 171 / 32 / 6 / 28 / 26; 8,563 / 395 / 1,213 / 34
-- rvisor: 0 / 0 / 263 / 0 / 0; 0 / 0 / 0 / 0
-
-The `ptrace` and `kvm` backends were also checked on Tier 0 (`--compare-runners rvisor --rvisor-platform ptrace|kvm`), with the same command at the same commit. Both gave `0/9` with the same futex abort (`wall=0.08s` on ptrace, `0.23s` on kvm). KVM here is nested under WSL2, so its timing is not representative.
+Limits of the census:
+- It covers syscalls only, not ioctls, `/proc` files or flag-level semantics.
+- It is partial for the 29 binaries that hit the 25s timeout under strace.
+- Tests run differently under strace than under the runner: no `--gtest_output`, and `ptrace`, `seccomp` and `/proc` tests change behaviour when traced.
+- Usage is measured natively, so a binary may take a different path under rvisor once it gets further.
+- Runs at earlier revisions of this PR moved by about one binary per row, so expect the digits to move between runs.
 
 ### Decisions from these measurements
 
-1. **The rvisor column records the warden platform.** The header and Markdown now say `platform=<systrap|kvm|ptrace>, warden-mode=<direct|control-socket>`. The platform comes from `--rvisor-platform`, else from `RVISOR_PLATFORM`, else from the host default.
+1. **The rvisor column records the warden platform.** The header and Markdown say `platform=<systrap|kvm|ptrace>, warden-mode=<direct|control-socket>`, resolved exactly as the warden resolves `RVISOR_PLATFORM` on the host arch.
 2. **The kernel work queue is the `triage` table above**, headed by `futex`. The census is a committed subcommand, so the queue can be regenerated from any later commit with the one command above.
 3. **Harness invocation is correct as is.** Every rvisor result parses (`gtest_stdout`, status `crashed`, signal `11` decoded from exit `139`, guest diagnostic captured), and nothing in the runner flags needed changing.
 
 ### Not run or not verified
 
-- arm64: this machine is x86-64 only.
+- arm64: this machine is x86-64 only. The aarch64 platform labels are unit-tested only.
 - Repeat runs and spread: each sweep ran once on a loaded shared host, so the latency columns are single samples.
 - `runsc --platform=kvm`, and representative `rvisor` KVM timing: the KVM here is nested under WSL2.
 - `--warden-mode control-socket` on real binaries.

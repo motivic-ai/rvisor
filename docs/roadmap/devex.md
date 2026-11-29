@@ -50,12 +50,12 @@ Ordered to get a real x86-64 guest workload running and measured 3-column (`nati
    - Left: a KVM column on a machine with `/dev/kvm` (only nested KVM can be rented, issue 229). Page faults are the losing row (issue 277, kernel/platform-x86).
    - Check: `cargo build --release --bin rvisor-warden && cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --warden-bin target/release/rvisor-warden --rvisor-platforms systrap,kvm,ptrace` exits 0 with every `rvisor` row measured.
 
-2. **Populate x86-64 `rvisor` column in `rvisor-conformance` (kernel work queue)** — **Size: small** — **Done in PR #282 (draft, measured at `1f696ea`)**
+2. **Populate x86-64 `rvisor` column in `rvisor-conformance` (kernel work queue)** — **Size: small** — **Done in PR #282 (draft, measured at `31ff097`)**
    - **Goal:** Run the 3-column (`native | runsc | rvisor`) gVisor syscall conformance harness against live x86-64 `rvisor-warden` (`g1-adjacent`, `vfs-proc`, `threads-readiness-pty`, and full 263-bin sweep), commit baselines, and give the kernel a ranked work queue.
    - **Result:** `rvisor` (`platform=systrap`, `warden-mode=direct`) is `0/9`, `0/11`, `0/7`, and `0/263`. Every binary crashes on `futex` `ENOSYS` before GoogleTest starts a test (subtests `0/0`). `cargo xtask conform triage` ranks the missing syscalls; the queue is posted on Issue #6 and recorded in `crates/rvisor-conformance/BENCHMARKS.md`.
    - **Touches:** `crates/rvisor-conformance/{BENCHMARKS.md,NATIVE_BASELINE.md,src/runner.rs,src/cli.rs,src/triage.rs,tests/harness.rs}`.
    - **What is left:** Merge PR #282 after review and CI. Re-run the four sweeps and `triage` once the kernel lands `futex` + `tgkill`, which is the point where subtests first become countable.
-   - **Done when:** `cargo build --release --bin rvisor-warden && cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 60` exits 0 with `rvisor` binary counts and latency committed to `crates/rvisor-conformance/BENCHMARKS.md` (met: exit 0, `0/9` crashed, 22–26 ms each; subtests stay `0/0` until `futex` exists).
+   - **Done when:** `cargo build --release --bin rvisor-warden && cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 60` exits 0 with `rvisor` binary counts and latency committed to `crates/rvisor-conformance/BENCHMARKS.md` (met: exit 0, `0/9` crashed, 22–27 ms each; subtests stay `0/0` until `futex` exists).
 
 3. **`[contract]` PR #231** — **Done on the devex side**: CI green on both arches at `b42017a`, marked ready, `data` confirmed on #111 that nothing is missing. Waits on the orchestrator to merge. Check: `gh pr view 231 --json state`.
 
