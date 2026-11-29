@@ -1142,6 +1142,7 @@ dependencies = [
  "rvisor-kernel-core",
  "rvisor-kernel-frames",
  "rvisor-kernel-mm",
+ "rvisor-kernel-platform",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
 ]

@@ -151,6 +151,10 @@ fn runtime_scoreboard_measures_native_and_handles_missing_runsc_and_warden_truth
             MetricCell::Measured { .. }
         ));
         assert!(matches!(
+            report.native.syscall_libc_ns,
+            MetricCell::Measured { .. }
+        ));
+        assert!(matches!(
             report.native.page_fault_us,
             MetricCell::Measured {
                 detail: Some(ref d),
@@ -189,6 +193,7 @@ fn runtime_scoreboard_measures_native_and_handles_missing_runsc_and_warden_truth
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
+    assert!(diff.contains("native.syscall_libc_ns"), "{diff}");
     assert!(diff.contains("native.tcp_rtt_us") && diff.contains("native.tcp_bulk_mbps"));
 }
 
