@@ -17,6 +17,9 @@ rvisor-worker-data = { workspace = true }
 rvisor-warden-gpuio = { workspace = true }
 rvisor-warden-control = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true }
+
 [lints]
 workspace = true
 

@@ -100,8 +100,8 @@
 //!     `copy_out`/`zero_user` writes into that page (syscall out-buffers, signal frames,
 //!     `clear_child_tid`, robust-futex words) goes to the unshared frame in place and does
 //!     not reach the guest. The guest's own writes to such a page fault and drop the
-//!     patch. The platform sees installed protections, not VMA protections; both fixes
-//!     are in kernel-mm (issue 360).
+//!     patch. The platform sees installed protections, not VMA protections. Case (2)'s fix
+//!     belongs in kernel-mm; case (1) needs a `Platform` hook that kernel-mm calls (issue 360).
 //!   - Identity: 64-bit Linux has no per-thread descriptor (`set_thread_area` is
 //!     compat-only, the LDT is per mm), so a guest `gs_base` of 0 is virtualised as
 //!     "hardware `%gs` = this thread's [`VcpuShm`]". `__rvisor_stub_ut_entry` checks

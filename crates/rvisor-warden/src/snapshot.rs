@@ -26,6 +26,7 @@ use rvisor_warden_snapshot::{
 use rvisor_worker_pager::{PagerClient, PagerClientBlobStore};
 
 use crate::error::WardenError;
+use crate::fs_mount::FsSnapshotGuard;
 
 /// Connect to a host `PagerDaemon` over its Unix socket (`rvisor-ring` shared-memory
 /// IPC) and wrap the session as a thread-safe [`PagerClientBlobStore`] usable directly
@@ -98,6 +99,7 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) clock_rebase: ClockRebase,
     pub(crate) profile_recorder: Option<Arc<BlobProfileRecorder>>,
     pub(crate) backings: Vec<Arc<SnapshotExtentBacking>>,
+    pub(crate) fs_guard: FsSnapshotGuard,
 }
 
 impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
@@ -151,10 +153,13 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                 secrets_provider: None,
             };
             let vcpus = Arc::clone(&self.vcpus);
-            let frozen =
-                SnapshotEngine::prepare_snapshot_stw(&input, options, &lineage_guard, |task| {
-                    vcpus.kick_task(task)
-                })?;
+            let frozen = SnapshotEngine::prepare_snapshot_stw_checked(
+                &input,
+                options,
+                &lineage_guard,
+                |task| vcpus.kick_task(task),
+                || self.fs_guard.check(),
+            )?;
             if frozen.live_tasks_count() == 0 {
                 return Err(WardenError::SandboxExited);
             }
@@ -401,6 +406,7 @@ mod tests {
                 clock_rebase: ClockRebase::new(),
                 profile_recorder: None,
                 backings: Vec::new(),
+                fs_guard: FsSnapshotGuard::detached(),
             };
 
             let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
