@@ -175,7 +175,7 @@ if [ "$HAVE_NV" = 1 ]; then
     TORCH=0
     if [ -z "${TORCH_PYTHON:-}" ]; then
         echo "TORCH_PYTHON not set: torch_work not recorded"
-    elif run "torch check" 120 env "${NVENV[@]}" "$TORCH_PYTHON" -W ignore -c \
+    elif run "torch check" 120 env "${NVENV[@]}" "$TORCH_PYTHON" -B -W ignore -c \
         'import torch, sys; print("torch", torch.__version__, "cuda runtime", torch.version.cuda); sys.exit(not torch.cuda.is_available())'; then
         TORCH=1
         # The runsc sandbox cannot read the checkout or the venv in place: copy the
@@ -237,7 +237,7 @@ if [ "$HAVE_NV" = 1 ]; then
     for p in cuda_plain cuda_uvm; do
         [ -x "$WORK/$p" ] && record "$p" 120 "$WORK/$p"
     done
-    [ "${TORCH:-0}" = 1 ] && record torch_work 300 "$TORCH_PYTHON" "$WORK/torch_work.py"
+    [ "${TORCH:-0}" = 1 ] && record torch_work 300 "$TORCH_PYTHON" -B "$WORK/torch_work.py"
 fi
 
 # record_runsc NAME TIMEOUT_S CMD...: CMD under the recorder inside runsc --nvproxy
@@ -334,7 +334,7 @@ else
     for p in cuda_plain cuda_uvm; do
         [ -x "$WORK/$p" ] && record_runsc "$p" 120 "$WORK/$p"
     done
-    [ "${TORCH:-0}" = 1 ] && record_runsc torch_work 300 "/torchenv/bin/$(basename "$TORCH_PYTHON")" "$WORK/torch_work.py"
+    [ "${TORCH:-0}" = 1 ] && record_runsc torch_work 300 "/torchenv/bin/$(basename "$TORCH_PYTHON")" -B "$WORK/torch_work.py"
     # shellcheck disable=SC2086
     $SUDO timeout 30 umount "$WORK/runsc/root/null-netns" 2>/dev/null
     # shellcheck disable=SC2086
