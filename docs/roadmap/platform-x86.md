@@ -24,21 +24,19 @@ Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via
 
 ## In flight
 
-- **Branch `platform-x86-usertrap` -> PR #350:** production syscall-site patching on top of #323. Warden getpid on the libc-shaped row (new `rvisor-bench` probe row, devex review asked on issue 351): rvisor 1,724 ns unpatched -> 350 ns patched vs runsc 534 ns (runsc patches that site too), 5 runs, busy host. Review: REQUEST CHANGES (a one-instruction lost-kick window; patching undid CoW writes on `PrivateFile` pages; alias-check race); fixes in progress. In-place writes to a patched page's backing are not seen (matches gVisor; documented; kernel hook proposed on issue 360).
-- **PR #305 (platform-arm64) + PR #297 (ours):** one vDSO seam. #305's kernel-side design (immutable Vvar/Vdso VMAs, `clock_gettime` on rebased clocks) wins; #297 is rebuilt as the x86-64 increment on it (x86-64 image, `KVM_VCPU_TSC_OFFSET = 0` pin, x86-64 tests incl. after live restore, calibration fixes to the shared updater). Measured: `clock_gettime` native 17.7 ns, rvisor vDSO 21.2-21.3 ns on systrap/ptrace/KVM, runsc 509.6 ns (5 runs, `crates/rvisor-warden/BENCHMARKS.md`). Left: re-review, kernel lead approval (issue 316), #305 merges first, CI.
-- **Issue 261:** bare metal unavailable; a second nested-KVM host (Intel, Linux 7.0) run requested instead, recorded as nested.
-- **PR #262:** this roadmap.
+- **PR #350 (`platform-x86-usertrap`, head `6564cb6`):** production syscall-site patching on x86-64 `SeccompTrapPlatform` (gVisor-style `mov $nr,%eax; syscall` -> `jmp *abs32` via `USERTRAP_TABLE`, whole-page swap of a stub-private copy, `%gs`-found `VcpuShm`, needs `FSGSBASE`, `#UD` recovery at site+5, only shared-memfd backings patched). Platform getpid p50 2.01 -> 0.58 us; warden getpid on the new libc-shaped probe row 1,724 -> 350 ns vs runsc 534 ns (runsc patches that site too), 5 runs, busy host. CI green on both arches; independent re-review APPROVE (nits: cite issue 360 in the design doc; MXCSR clamp on the patched FP restore or a doc line). **Left: devex lead's approval of the `crates/rvisor-bench` row (issue 351), then merge.** Limitation (documented, matches gVisor): in-place writes to a patched page's backing are not seen; kernel hook proposed on issue 360.
+- **PR #297 (`platform-x86-vdso-warden`, head `101d32b`):** the single vDSO PR for both arches; contains the platform-arm64 lead's PR #305 commits unchanged plus the x86-64 increment (x86-64 image, `KVM_VCPU_TSC_OFFSET = 0` pin, x86-64 tests incl. after live restore) and calibration fixes to the shared updater; `AT_SYSINFO_EHDR` via main's `ElfLoadSpec::vdso_base`. `clock_gettime` native 17.7 ns, rvisor vDSO 21.2-21.3 ns on systrap/ptrace/KVM, runsc 509.6 ns (5 runs). **Left: re-review at `101d32b`, kernel lead approval (issue 316), platform-arm64 lead's consent (comment on #305), CI, then merge and close #305.**
+- **PR #262 (`platform-x86-lead-3`):** this roadmap, the warden scoreboard at `c708cbd`, PR #346 review nits. Needs a non-author review, then merge.
+- **Issue 261:** bare metal unavailable; a second nested-KVM host (Intel, Linux 7.0) run requested, to be recorded as nested.
 
 ## Next steps, in order
 
 1. **Bare-metal KVM run (issue 261)** — **Size: small, blocked**
    - Bare metal cannot be rented yet. When it can, the orchestrator runs the command on issue 261 (`k2_ring0`, `k3_patch_and_k4`, `runsc_scoreboard`, `trap_cost` x3, `bench runtime` with `RVISOR_PLATFORM=systrap|kvm`). Done when its raw output is in `crates/rvisor-kernel-platform/BENCHMARKS.md` and the K2 arrangement and KVM-as-default decisions are settled. Meanwhile a second nested host (Intel, Linux 7.0) runs the platform tests and benches; record it as nested.
-3. **Production K3 syscall-site patching in `SeccompTrapPlatform`** — **Size: medium**
-   - Design: `docs/designs/k3-patching-and-k4-mpk.md` section 3 (gVisor-style `mov $nr,%eax; syscall` -> `jmp *abs32` through `USERTRAP_TABLE`, staged `0x06` patching with `#UD` recovery, stub-private text copies, bounded spin).
-   - Done when: `cargo test -p rvisor-kernel-platform --test acceptance_systrap_x86_64` covers hot-site patching, a jump into the middle of a patched site, two threads at one site, `mprotect(PROT_WRITE)` on a patched page, and unmutated backing; `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` shows rvisor `getpid` well below the unpatched 1.86 us in the same run as `runsc`.
-   - In review as PR #350.
-4. **Merge K5 vDSO wiring (`platform-x86-vdso-warden`)** — **Size: small**
-   - Done when: the warden regression test shows 0 `clock_gettime` traps over 100k calls on systrap/ptrace/kvm; kernel lead approves; CI green.
+3. **Merge PR #350 (syscall-site patching)** — **Size: small**
+   - Done when devex approves the probe row (issue 351), #350 merges, and `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` on `main` shows the libc-shaped getpid row below runsc in 3 of 3 runs. Follow-ups: issue 360 invalidation hook (`[contract]`), same-space throughput past 2 vCPUs on unpatchable sites (`sighand->siglock`, unprofiled).
+4. **Merge PR #297 (vDSO, both arches)** — **Size: small**
+   - Done when: `cargo test -p rvisor-warden --test vdso_x86_64` shows 0 added exits over 100k calls on systrap/ptrace/kvm; kernel and platform-arm64 leads approve; CI green; #305 closed as included. Then the restore clock-offset item on issue 316 (kernel).
 5. **Page faults: from parity to ahead (with kernel)** — **Size: small on our side**
    - At `c708cbd` systrap faults are at parity with runsc (2.57-2.95 vs 2.30-2.88 us). Remaining platform cost per fault is one trap plus one `map` RPC (~2.2 us p50 after #323); fault-around in `rvisor-kernel-mm` amortises both. Done when `cargo xtask bench runtime` shows rvisor faults below runsc in 3 of 3 runs.
 6. **Package K7 M7 microbenchmark suite (6 workloads, 3 columns)** — **Size: medium**
