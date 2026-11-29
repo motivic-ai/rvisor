@@ -311,3 +311,143 @@ cargo bench -p rvisor-kernel-platform --bench trap_cost
    Drops the 4 GiB snapshot write-protect walk from `672.14 µs` to **`4.90 µs`** (**137× faster**), 4 GiB `map` from `4.12 ms` to **`11.80 µs`** (**349× faster**), 4 GiB `unmap` from `6.94 ms` to **`18.05 µs`** (**385× faster**), and guest page-table memory from `8.03 MiB` (`2,056` pages) to **`24 KiB`** (`6` pages, **343× reduction**), while keeping `KVM_GET_DIRTY_LOG` at exact 4 KiB dirty granularity and never requiring `hugetlbfs` or `mlock` (all guest backings stay swappable).
 2. **Align `MemSlots::alloc_gpa` to 2 MiB for backings `>= 2 MiB`:**
    Prevents earlier 4 KiB backings from shifting subsequent multi-MiB backing GPAs off 2 MiB alignment, returning alignment gaps to `free_gpa_ranges` so small backings reuse them with zero GPA leakage.
+
+---
+
+# x86-64 Page-Fault Round Trip & Post-Hardening Trap Baseline (`trap_cost`)
+
+Recorded per Issue #51 to measure the full end-to-end 4 KiB demand-fault round trip (`guest store -> #PF(WRITE) -> Platform::map(4 KiB) -> Platform::run resume -> next store`) across all three x86-64 `Platform` backends, and to verify zero syscall-trap regression after the `SeccompTrapPlatform` dual-BPF / split-thread hardening (PR #180).
+
+## Environment
+
+- **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads), 80 GiB RAM
+- **Host environment:** Ubuntu 24.04 (`x86_64`) under WSL 3.0.5 (Hyper-V guest VM, **nested AMD-V virtualization**, not bare-metal Linux)
+- **Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 GNU/Linux` (4 KiB host pages, 64-byte cache lines, `/dev/kvm` via nested AMD-V)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release` optimized)
+- **Measured commit:** `eea23b9` (branch `platform-x86-fault-and-runsc-bench`, 5 back-to-back runs in one shell loop)
+
+> **Important caveat:** `KvmPlatform` timings are measured under **nested virtualization** (AMD-V inside Microsoft Hyper-V / WSL2) and are **NOT** realistic bare-metal KVM timings.
+
+## Reproducible Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench trap_cost
+```
+
+## Five-Run Summary (`eea23b9`, `--release`, Unpinned 32-Thread Host)
+
+### Page-fault round trip (`#PF -> Platform::map 4 KiB -> resume`, `1 × 512` warmup + `5 × 512 = 2,560` measured faults per run)
+
+| Backend | Mean µs median (min–max) | p50 µs median (min–max) | p95 µs median (min–max) | p99 µs median (min–max) |
+|---|---:|---:|---:|---:|
+| **`SeccompTrapPlatform` (`spin_ns = 50_000`, default)** | **7.17** (7.13–7.46) | **6.87** (6.64–6.90) | **7.19** (7.12–9.25) | **19.28** (18.45–20.04) |
+| **`KvmPlatform` (nested AMD-V)** | **9.50** (9.22–9.61) | **9.18** (9.00–9.30) | **9.37** (9.08–10.62) | **17.12** (15.72–18.30) |
+| **`PtracePlatform` (`SIGSEGV` + `SCM_RIGHTS` map RPC)** | **101.99** (98.54–104.75) | **102.08** (100.52–104.82) | **126.67** (122.49–132.59) | **156.88** (156.32–171.42) |
+| **`SeccompTrapPlatform` (`spin_ns = 0`, pure futex)** | **125.58** (124.27–127.66) | **121.76** (120.38–124.14) | **151.67** (146.78–152.80) | **194.58** (187.16–202.60) |
+
+### Post-PR #180 Hardening Syscall Trap Check (`SYS_getpid`, 500 warmup + 10,000 measured traps per run)
+
+| Backend | Mean µs median (min–max) | p50 µs median (min–max) | p95 µs median (min–max) | p99 µs median (min–max) |
+|---|---:|---:|---:|---:|
+| **`SeccompTrapPlatform` (`spin_ns = 50_000`, hardened)** | **1.49** (1.41–1.52) | **1.39** (1.37–1.39) | **1.44** (1.40–1.47) | **6.74** (1.47–7.10) |
+| **`KvmPlatform` (`LSTAR` + `KVM_SYNC_X86_REGS`, nested AMD-V)** | **7.91** (7.72–8.06) | **7.69** (7.55–7.71) | **7.79** (7.63–10.55) | **15.04** (12.74–15.98) |
+| **`PtracePlatform` (`PTRACE_SYSEMU`)** | **17.47** (17.17–17.77) | **14.77** (14.73–15.25) | **33.63** (33.03–33.93) | **48.60** (47.93–49.84) |
+| **`SeccompTrapPlatform` (`spin_ns = 0`, pure futex)** | **51.86** (51.41–52.96) | **50.57** (50.09–51.59) | **60.52** (58.27–61.42) | **85.11** (84.36–87.64) |
+
+## Representative Raw Output (Run 1 of 5, `eea23b9`, `--release`)
+
+```text
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.080 us (80.5 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   17.75 us | p50=   15.25 us | p95=   33.63 us | p99=   49.06 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   52.96 us | p50=   51.59 us | p95=   61.13 us | p99=   87.64 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    1.49 us | p50=    1.38 us | p95=    1.41 us | p99=    6.74 us
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=    7.91 us | p50=    7.71 us | p95=    7.79 us | p99=   15.19 us
+
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  104.75 us | p50=  104.82 us | p95=  132.59 us | p99=  171.42 us
+SeccompTrapPlatform (spin_ns=0)      | mean=  127.47 us | p50=  123.58 us | p95=  152.23 us | p99=  202.60 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    7.46 us | p50=    6.85 us | p95=    8.94 us | p99=   20.04 us
+KvmPlatform (nested virt)            | mean=    9.50 us | p50=    9.28 us | p95=    9.37 us | p99=   16.24 us
+```
+
+---
+
+# Three-Column x86-64 Guest Scoreboard (`native Linux` | `gVisor runsc` | `rvisor`)
+
+Recorded per `AGENTS.md` ("gVisor is the comparison point") and Issue #51 to compare the **exact same freestanding static x86-64 ELF64 binary** (`benches/guests/scoreboard_guest.c`, compiled with `cc -O2 -static -nostdlib -no-pie -fno-stack-protector`, `9,720` bytes, using only 6 Gate-G1 syscalls: `write`, `mmap`, `munmap`, `getpid`, `clock_gettime`, `exit_group`) across **native Linux**, **gVisor `runsc`**, and **rvisor `Platform` backends** in one invocation on the same machine.
+
+> **Scope note:** Column 3 runs `scoreboard_guest` directly on `rvisor-kernel-platform` (`SeccompTrapPlatform`, `KvmPlatform`, `PtracePlatform`) through a minimal 6-syscall ELF64 runner inside `benches/runsc_scoreboard.rs` — not full `rvisor-warden` — so it isolates platform trap and MM mechanics (and reports both lazy 4 KiB demand-faulting and eager anonymous `mmap` installation). Full end-to-end `rvisor-warden` numbers (including startup, memory per sandbox, and snapshot/restore) belong in `rvisor-bench` once x86-64 `rvisor-warden` lands.
+
+## Environment
+
+- **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads), 80 GiB RAM
+- **Host environment:** Ubuntu 24.04 (`x86_64`) under WSL 3.0.5 (Hyper-V guest VM, **nested AMD-V virtualization**, not bare-metal Linux)
+- **Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 GNU/Linux` (4 KiB host pages, 64-byte cache lines, `/dev/kvm` via nested AMD-V)
+- **Comparator:** `/usr/local/bin/runsc` — **`runsc version release-20261123.2; spec: 1.2.1`** (`--rootless --network=none --platform=<systrap|kvm|ptrace> do`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release` optimized)
+- **Measured commit:** `eea23b9` (branch `platform-x86-fault-and-runsc-bench`, 5 back-to-back runs in one shell loop)
+
+> **Important caveats:**
+> 1. **Both `runsc --platform=kvm` and `rvisor KvmPlatform` run under nested AMD-V virtualization (WSL2/Hyper-V), NOT bare-metal Linux.** Do not extrapolate KVM numbers to bare-metal `/dev/kvm`.
+> 2. **Architecture difference on KVM:** `runsc --platform=kvm` runs the Go Sentry *inside* the guest VM in Ring 0 (`bluepill`), so guest `syscall` stays inside guest Ring 3 <-> Ring 0 with **zero VMEXIT**; `rvisor KvmPlatform` keeps the warden on the host, so every guest `syscall` triggers a VMEXIT+VMENTER (`out dx, al` PIO exit), which is heavily magnified under nested virtualization.
+
+## Reproducible Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
+```
+
+## Five-Run Summary (`eea23b9`, `--release`, Unpinned 32-Thread Host)
+
+Workloads executed by `scoreboard_guest`:
+- **`syscall`:** 500 warmup + 20,000 measured `SYS_getpid` calls timed with `clock_gettime(CLOCK_MONOTONIC)`.
+- **`pagefault`:** `mmap(NULL, 4 MiB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)` followed by one store to each of `1,024 × 4 KiB` pages, reporting both touch-only `page_fault` (µs/page) and total `mmap + touch` (`mmap+fault`, µs/page).
+
+### Syscall & Page-Fault Comparison (Median and Min–Max Spread across 5 Runs)
+
+| Runtime / Platform | `SYS_getpid` ns median (min–max) | `SYS_getpid` µs median | Page-fault touch µs/page median (min–max) | `mmap` + fault µs/page median (min–max) | Platform `#PF` traps |
+|---|---:|---:|---:|---:|---:|
+| **Column 1 — Native Linux** | **80.53** (78.03–83.36) | **0.081** | **1.194** (1.137–1.416) | **1.196** (1.139–1.418) | 0 (host kernel) |
+| **Column 2 — `runsc --platform=systrap`** | **2,166.97** (2,110.47–2,355.78) | **2.167** | **2.166** (2.102–2.528) | **2.319** (2.238–2.660) | 0 (eager anon `mmap`) |
+| **Column 2 — `runsc --platform=kvm` (nested)** | **711.92** (708.57–719.00) | **0.712** | **8.534** (8.423–9.003) | **8.715** (8.618–9.196) | guest Ring-0 `#PF` + nested NPT |
+| **Column 2 — `runsc --platform=ptrace`** | **60,544.09** (58,643.90–61,384.09) | **60.544** | **2.522** (2.315–2.860) | **2.677** (2.436–2.997) | 0 (eager anon `mmap`) |
+| **Column 3 — `rvisor SeccompTrap` (`spin_ns=50us`, eager anon `mmap`)** | **1,512.80** (1,470.17–1,580.21) | **1.513** | **1.867** (1.710–1.952) | **1.921** (1.795–2.005) | 0 (1 `mmap` RPC) |
+| **Column 3 — `rvisor SeccompTrap` (`spin_ns=50us`, lazy 4 KiB `#PF`)** | *(same)* | *(same)* | **8.896** (8.722–9.101) | **8.912** (8.740–9.118) | 1,024 |
+| **Column 3 — `rvisor SeccompTrap` (`spin_ns=0`, eager / lazy)** | **53,597.46** (52,435.37–54,445.16) | **53.597** | **2.056** / **129.146** | **2.240** / **129.261** | 0 / 1,024 |
+| **Column 3 — `rvisor KvmPlatform` (nested, eager 2 MiB / lazy 4 KiB)** | **7,858.01** (7,757.06–7,882.18) | **7.858** | **9.169** / **19.319** | **9.271** / **19.348** | 0 / 1,024 |
+| **Column 3 — `rvisor PtracePlatform` (eager / lazy)** | **17,956.17** (17,672.10–18,051.04) | **17.956** | **1.921** / **106.946** | **2.061** / **107.022** | 0 / 1,024 |
+
+## Representative Raw Output (Run 1 of 5, `eea23b9`, `--release`)
+
+```text
+=== 3-Column x86-64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 9720 bytes)
+runsc comparator: /usr/local/bin/runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 iters (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=    78.03 ns ( 0.078 us) | page_fault=  1.170 us (mmap+fault=  1.172 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  2166.97 ns ( 2.167 us) | page_fault=  2.131 us (mmap+fault=  2.269 us)
+runsc --platform=kvm (nested)        | syscall=   717.84 ns ( 0.718 us) | page_fault=  8.534 us (mmap+fault=  8.715 us)
+runsc --platform=ptrace              | syscall= 58643.90 ns (58.644 us) | page_fault=  2.315 us (mmap+fault=  2.436 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  1512.80 ns ( 1.513 us) | lazy_pf=  8.722 us (mmap+pf=  8.740 us, faults=1024) | eager_mmap= 1.858 us (mmap+pf= 1.887 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 54445.16 ns (54.445 us) | lazy_pf=129.146 us (mmap+pf=129.261 us, faults=1024) | eager_mmap= 2.056 us (mmap+pf= 2.240 us, faults=0)
+rvisor KvmPlatform (nested)          | syscall=  7824.33 ns ( 7.824 us) | lazy_pf= 19.076 us (mmap+pf= 19.107 us, faults=1024) | eager_mmap= 8.913 us (mmap+pf= 9.039 us, faults=0)
+rvisor PtracePlatform                | syscall= 17795.40 ns (17.795 us) | lazy_pf=106.946 us (mmap+pf=107.022 us, faults=1024) | eager_mmap= 1.831 us (mmap+pf= 1.972 us, faults=0)
+```
+
+## Decisions & Engineering Takeaways Driven by These Measurements
+
+1. **Hardened `rvisor SeccompTrapPlatform` beats `runsc --platform=systrap` on both syscall traps (`1.43×` faster) and eager anonymous page faults (`1.21×` faster):**
+   Across all 5 runs (with completely non-overlapping min–max spreads), `rvisor SeccompTrapPlatform (spin_ns=50us)` delivers `1.513 µs` (`1.470–1.580 µs`) guest syscalls vs `runsc --platform=systrap`'s `2.167 µs` (`2.110–2.356 µs`), and `1.921 µs/page` (`1.795–2.005 µs`) total `mmap`+touch vs `runsc --platform=systrap`'s `2.319 µs/page` (`2.238–2.660 µs`). `rvisor PtracePlatform` (`17.956 µs`) is also **`3.37×` faster** than `runsc --platform=ptrace` (`60.544 µs`).
+2. **PR #180 security hardening added zero measurable syscall-trap regression:**
+   Splitting vCPU and MM stub threads with dual `SECCOMP_RET_KILL_PROCESS` BPF filters, read-only `MmReqPage`, exact `[start+2..end)` IP bounds, and `KICK_SIG = 64` kept `SeccompTrapPlatform (spin_ns=50us)` at `1.39 µs` median p50 (`1.37–1.39 µs`, vs `1.44 µs` pre-hardening).
+3. **Eagerly installing sparse anonymous `mmap` extents into the platform wins `4.6×` on `SeccompTrapPlatform` and `52×` on `PtracePlatform`:**
+   On demand-paged 4 KiB traps (`lazy_pf`), `SeccompTrapPlatform` pays `6.87 µs` p50 per platform `#PF -> map -> resume` round trip (`8.912 µs/page` end-to-end including host zero-fill), whereas installing a sparse `memfd` backing eagerly at `SYS_mmap` time (matching gVisor's eager anonymous mapping path) drops `mmap`+fault to **`1.921 µs/page`** (`4.6×` faster) because host Linux zero-fills touched pages inside the stub without trapping back to the warden — while untouched pages remain uncommitted in the sparse `memfd`. This directly informs `rvisor-kernel-mm`'s anonymous mapping policy for non-KVM platforms.
+4. **Why `runsc --platform=kvm` beats host-warden `KvmPlatform` on nested syscalls (`0.712 µs` vs `7.858 µs`):**
+   gVisor's KVM Sentry runs inside guest Ring 0 (`bluepill`), avoiding VMEXIT on guest syscalls even under nested virtualization; rvisor's host-warden `KvmPlatform` pays one nested AMD-V VMEXIT per syscall (`~7.7 µs`) and one nested `#PF` VMEXIT per lazy fault (`~9.2 µs`), while matching `runsc --platform=kvm` closely on eager anonymous touch (`9.271 µs/page` vs `8.715 µs/page`). Bare-metal KVM numbers remain to be measured on non-nested Linux hardware.
