@@ -1770,6 +1770,8 @@ impl ClientStream {
                 let now = Instant::now();
                 if now >= self.deadline_at {
                     send_cancel_locked(&mut g, self.stream_id, StatusCode::DeadlineExceeded);
+                    g.streams.remove(&self.stream_id);
+                    self.drain_unread_conn_credit(&mut g);
                     drop(g);
                     let _ = self.shared.waker.wake();
                     self.finished = true;
@@ -2366,7 +2368,6 @@ fn parse_client_frames(
         return Ok(());
     }
     let mut need_notify = false;
-    let mut deliveries: Vec<(Arc<StreamInbox>, StreamEvent)> = Vec::with_capacity(16);
     {
         let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         while buf.len() - *pos >= FRAME_HEADER_LEN {
@@ -2426,24 +2427,27 @@ fn parse_client_frames(
                         // connection flow-control credits, so we must not inflate
                         // `conn_recv_unacked` here.
                         if let Some(st) = g.streams.remove(&hdr.stream_id) {
-                            deliveries
-                                .push((st.inbox, StreamEvent::DataAndEndOk(payload.to_vec())));
+                            st.inbox.push(StreamEvent::DataAndEndOk(payload.to_vec()));
                         }
                     } else if let Some(st) = g.streams.get_mut(&hdr.stream_id) {
+                        // Push directly under `shared.inner` (strict lock order
+                        // `shared.inner -> inbox.queue`, matching `drain_unread_conn_credit`
+                        // and `fail_all_client_streams`) so a concurrent `ClientStream::cancel()`
+                        // cannot remove the stream and drain its inbox before our `Data` lands.
                         if !payload.is_empty() {
                             st.buffered_recv_bytes += payload.len();
-                            deliveries
-                                .push((Arc::clone(&st.inbox), StreamEvent::Data(payload.to_vec())));
+                            st.inbox.push(StreamEvent::Data(payload.to_vec()));
                         }
                         if (hdr.flags & FLAG_HALF_CLOSE) != 0 {
-                            deliveries.push((Arc::clone(&st.inbox), StreamEvent::HalfClose));
+                            st.inbox.push(StreamEvent::HalfClose);
                         }
                         if (hdr.flags & FLAG_END_STREAM) != 0 {
                             let code = StatusCode::from_u32(hdr.aux);
                             if let Some(removed) = g.streams.remove(&hdr.stream_id) {
-                                deliveries.push((
-                                    removed.inbox,
-                                    StreamEvent::EndStream(code, String::new(), Vec::new()),
+                                removed.inbox.push(StreamEvent::EndStream(
+                                    code,
+                                    String::new(),
+                                    Vec::new(),
                                 ));
                             }
                         }
@@ -2464,7 +2468,7 @@ fn parse_client_frames(
                     let (msg, details) = decode_end_stream_payload(hdr.flags, payload)
                         .unwrap_or_else(|e| (e.message, Vec::new()));
                     if let Some(st) = g.streams.remove(&hdr.stream_id) {
-                        deliveries.push((st.inbox, StreamEvent::EndStream(code, msg, details)));
+                        st.inbox.push(StreamEvent::EndStream(code, msg, details));
                     }
                 }
                 FRAME_WINDOW_UPDATE => {
@@ -2513,9 +2517,6 @@ fn parse_client_frames(
                 _ => {}
             }
         }
-    }
-    for (inbox, ev) in deliveries {
-        inbox.push(ev);
     }
     if need_notify {
         shared.cv.notify_all();

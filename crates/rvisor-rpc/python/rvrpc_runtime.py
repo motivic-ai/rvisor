@@ -548,15 +548,14 @@ class RvrpClientConn:
                     else:
                         with self._cond:
                             st = self._streams.get(sid)
-                        if st is not None:
-                            if payload:
-                                st.inbox.put(("data", payload))
-                            if flags & FLAG_END_STREAM:
-                                with self._cond:
+                            if st is not None:
+                                if payload:
+                                    st.inbox.put(("data", payload))
+                                if flags & FLAG_END_STREAM:
                                     self._streams.pop(sid, None)
-                                st.recv_ended = True
-                                st.inbox.put(("end", StatusCode.from_u32(aux), "", b""))
-                        elif payload and not (flags & FLAG_END_STREAM):
+                                    st.recv_ended = True
+                                    st.inbox.put(("end", StatusCode.from_u32(aux), "", b""))
+                        if st is None and payload and not (flags & FLAG_END_STREAM):
                             # Stream already cancelled/dropped locally while DATA was in flight;
                             # return connection-level flow-control credit so sibling streams never stall.
                             self._credit_conn_recv_bytes(len(payload))
