@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::hash::sha256_single;
 use crate::key::hex_encode;
-use crate::s3::{normalize_etag, parse_xml_tag, xml_escape};
+use crate::s3::{iter_xml_blocks, normalize_etag, parse_xml_tag, xml_escape};
 use crate::sigv4::{
     S3Credentials, base64_encode, format_http_date, format_iso8601_utc_ms, md5,
     parse_authorization_header, uri_decode, verify_request_signature,
@@ -567,6 +567,9 @@ fn dispatch_request(req: &ParsedHttpRequest, state: &MockS3State) -> MockHttpRes
         }
         "HEAD" => handle_get_or_head(&bucket_name, &key, req, state, true),
         "DELETE" => handle_delete(&bucket_name, &key, req, state),
+        "POST" if key.is_empty() && req.query.iter().any(|(k, _)| k == "delete") => {
+            handle_delete_objects(&bucket_name, req, state)
+        }
         _ => MockHttpResponse::xml_error(
             405,
             "Method Not Allowed",
@@ -1127,6 +1130,80 @@ fn handle_delete(
 
     bucket.objects.remove(key);
     MockHttpResponse::simple(204, "No Content", Vec::new())
+}
+
+fn handle_delete_objects(
+    bucket_name: &str,
+    req: &ParsedHttpRequest,
+    state: &MockS3State,
+) -> MockHttpResponse {
+    let Some(sent_md5) = req_header(&req.headers, "content-md5") else {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "InvalidRequest",
+            "Missing required header for this request: Content-MD5",
+        );
+    };
+    if sent_md5.trim() != base64_encode(&md5(&req.body)) {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "BadDigest",
+            "The Content-MD5 you specified did not match what we received.",
+        );
+    }
+    let xml = String::from_utf8_lossy(&req.body);
+    let objects = iter_xml_blocks(&xml, "Object");
+    if objects.len() > 1000 {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "MalformedXML",
+            "DeleteObjects accepts at most 1000 keys",
+        );
+    }
+    let quiet = parse_xml_tag(&xml, "Quiet").is_some_and(|q| q.eq_ignore_ascii_case("true"));
+
+    let mut buckets = state.buckets.write().unwrap_or_else(|e| e.into_inner());
+    let Some(bucket) = buckets.get_mut(bucket_name) else {
+        return MockHttpResponse::xml_error(404, "Not Found", "NoSuchBucket", "Bucket not found");
+    };
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult>");
+    for obj in objects {
+        let Some(key) = parse_xml_tag(obj, "Key") else {
+            continue;
+        };
+        let version_id = parse_xml_tag(obj, "VersionId");
+        match &version_id {
+            Some(vid) => {
+                if let Some(versions) = bucket.objects.get_mut(&key) {
+                    versions.retain(|v| v.version_id.as_deref().unwrap_or("null") != vid);
+                    if versions.is_empty() {
+                        bucket.objects.remove(&key);
+                    }
+                }
+            }
+            None => {
+                bucket.objects.remove(&key);
+            }
+        }
+        if !quiet {
+            out.push_str(&format!("<Deleted><Key>{}</Key>", xml_escape(&key)));
+            if let Some(vid) = &version_id {
+                out.push_str(&format!("<VersionId>{}</VersionId>", xml_escape(vid)));
+            }
+            out.push_str("</Deleted>");
+        }
+    }
+    out.push_str("</DeleteResult>");
+    MockHttpResponse {
+        status: 200,
+        reason: "OK",
+        headers: vec![("Content-Type".into(), "application/xml".into())],
+        body: out.into_bytes(),
+        suppress_body: false,
+    }
 }
 
 fn handle_list_v2(
