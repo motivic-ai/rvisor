@@ -19,10 +19,8 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         Ok(v) => v,
         Err(err) => return err.into(),
     };
-    let fd = match fd_from_arg(args.args[0]) {
-        Ok(f) => f,
-        Err(err) => return err.into(),
-    };
+    // A bad fd fails after the operation is validated, as on Linux.
+    let fd = fd_from_arg(args.args[0]).unwrap_or(u32::MAX);
     match vfs.flock(fd_table, fd, args.args[1] as u32, ctx.owner, ctx.thread) {
         Ok(()) => SyscallOutcome::Return(0),
         Err(Errno::EINTR) => RestartKind::Sys.into(),

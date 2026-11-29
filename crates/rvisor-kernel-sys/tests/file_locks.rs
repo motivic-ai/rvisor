@@ -744,6 +744,8 @@ fn flock_semantics() {
         assert_eq!(a.flock(dup, LOCK_NB), err(Errno::EINVAL));
         assert_eq!(a.flock(dup, LOCK_SH | LOCK_EX), err(Errno::EINVAL));
         assert_eq!(a.flock(77, LOCK_UN), err(Errno::EBADF));
+        assert_eq!(a.flock(u64::MAX, 0), err(Errno::EINVAL));
+        assert_eq!(a.flock(u64::MAX, LOCK_UN), err(Errno::EBADF));
         let path = a.open("/f", O_PATH);
         assert_eq!(a.flock(path, LOCK_SH | LOCK_NB), err(Errno::EBADF));
         let dir = a.open("/", O_RDONLY);
