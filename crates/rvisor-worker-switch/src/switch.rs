@@ -437,7 +437,7 @@ impl Switch {
             .validate()
             .map_err(SwitchError::InvalidConfig)?;
         let ttl = config.location_cache_ttl_ms;
-        let nonce_gen = NonceGenerator::new(config.worker_id, config.region_id as u32);
+        let nonce_gen = NonceGenerator::new();
         let poll = Poll::new().map_err(SwitchError::Io)?;
         let registry = poll.registry().try_clone().map_err(SwitchError::Io)?;
         let waker = Waker::new(&registry, WAKER_TOKEN).map_err(SwitchError::Io)?;

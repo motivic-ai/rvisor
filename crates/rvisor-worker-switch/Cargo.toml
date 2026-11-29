@@ -22,6 +22,10 @@ name = "nic_ring_bench"
 harness = false
 
 [[bench]]
+name = "l2_wakeup_bench"
+harness = false
+
+[[bench]]
 name = "switch_loop_bench"
 harness = false
 
