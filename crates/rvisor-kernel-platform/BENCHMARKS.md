@@ -383,6 +383,445 @@ SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.17 us (mean    2.91) | prote
 
 ---
 
+## Native arm64 (Neoverse-V1, SVE at 256 bits): guest CPU state, `cpu_features`, and the cost of guest pointer-authentication keys off
+
+The issue 474 run of the three measurements above, on hardware that has SVE and an idle machine. Two rented native arm64 virtual machines of the same type: Neoverse-V1, 4 vCPUs, 15 GiB, 4 KiB pages, Ubuntu 24.04.5, kernel 7.0.0-1018-aws, not in a container, nothing else on them, `sve_default_vector_length` 32 (256 bits), PAC present. `rustc 1.100.0`, `--release`; the bench guest was built there with Ubuntu GCC 13.3.0 `-O2 -static` against Ubuntu 24.04's glibc. The first machine ran the CPU-state test and `trap_cost`; its `cpu_features` step failed (below), and the second machine ran `cpu_features` alone. Run and posted by the orchestrator; the only edits were removing cargo's unused-workspace-dependency warnings, `Compiling` lines and git's detached-HEAD advice.
+
+Commands (from a clean clone):
+
+```sh
+git checkout d25766f7   # arm64-cpu-baseline head, squash-merged as 6b84e3ee
+RVISOR_REQUIRE_SVE=1 cargo test --release -p rvisor-kernel-platform --test arm64_cpu_state -- --nocapture --test-threads=1
+mkdir -p target/pacbench
+git checkout c468eec && cargo build --release -p rvisor-warden && cp target/release/rvisor-warden target/pacbench/rvisor-warden-main
+git checkout b99f4a85 && cargo build --release -p rvisor-warden && cp target/release/rvisor-warden target/pacbench/rvisor-warden-guestview
+git checkout d25766f7 && RVISOR_WARDEN_BIN=$PWD/target/pacbench/rvisor-warden-main:$PWD/target/pacbench/rvisor-warden-guestview \
+  cargo bench -p rvisor-kernel-platform --bench cpu_features
+# trap_cost: keys on = f391615a, keys off = d25766f7; the bench binaries copied out and run alternately
+for i in 1 2 3 4 5; do for b in keys_on keys_off; do target/pacbench/trap_cost_$b; done; done
+```
+
+The first `cpu_features` attempt used relative paths in `RVISOR_WARDEN_BIN` and failed (`target/pacbench/rvisor-warden-main missing`): cargo runs a bench from its package directory. The bench now resolves relative entries against the workspace root.
+
+### What it settles
+
+1. **SVE at a 256-bit vector length, both backends** (`arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload`, 3/3 passed with `RVISOR_REQUIRE_SVE=1`). `SeccompTrapPlatform`: across a fault `z0` 32/32 bytes and `p1` 32/32 kept; after an FP reload `z0` 16/32 (FPSIMD only) and `p1` 0/32. `PtracePlatform`: 16/32 and 0/32 after the fault and after the reload. That is what the test expects and what the design note says, now with Z above 128 bits shown as well as P. Policy unchanged: SVE is not offered.
+2. **What the bits buy, and what hiding SVE costs `memcpy`.** Five interleaved runs, median (min-max):
+
+| row | with the bit | without | native selects | warden on main (`AT_HWCAP = 0`) | warden with the guest view |
+|---|---|---|---|---|---|
+| `atomic_fetch_add` (one thread) | 5.35 ns/op (5.35-5.36) LSE | 5.79 (5.79-5.81) LL/SC | LSE | LL/SC | LSE |
+| CRC32C, 64 KiB | 0.048 ns/B (0.048-0.049) | 2.710 (2.709-2.711) | `crc32cx` | table | `crc32cx` |
+| SHA-256, 64 KiB | 0.977 ns/B (0.977-0.988) | 7.680 (7.670-7.684) | `sha256h` | C | `sha256h` |
+| glibc `memcpy`, 64 KiB | 0.014 ns/B native in all five runs | | | 0.016 in all five | 0.016 in all five |
+
+   The guest view gives a stock guest CRC32C 56x and SHA-256 7.9x faster here than today's zero; uncontended LSE atomics gain only 8% on this core (2x on the M3 Pro). Under either warden each routine costs what it costs natively. Natively the guest's auxv shows SVE (`AT_HWCAP=0xcfffffff`) and `memcpy` runs at 0.014 ns/B; under both wardens, which hide SVE, at 0.016 ns/B. So 2 ps/B (14% at 64 KiB) is the most that hiding SVE costs glibc's `memcpy` there. Whether glibc picked an SVE routine natively was not checked, and part of the gap may be the guest's memory backing rather than the routine. Policy unchanged: the gap is small next to what saving SVE state would take.
+3. **Guest pointer-authentication keys off, on an idle machine.** `SeccompTrapPlatform` p50, median (min-max), keys on / keys off:
+
+| | syscall trap | 4 KiB page-fault round trip |
+|---|---|---|
+| `spin_ns = 50us` (default) | 2.33 (2.31-2.42) / 2.46 (2.42-2.53) us | 8.47 (8.36-8.54) / 11.04 (10.96-11.18) us |
+| `spin_ns = 0` | 9.68 (9.65-9.85) / 9.86 (9.80-9.89) us | 23.67 (23.48-23.75) / 25.73 (25.46-25.95) us |
+
+   Keys off cost 0.13 us per syscall trap (+6%) and 2.6 us per page-fault round trip (+30%) at the default spin; the syscall spreads touch only at 2.42 us and the fault spreads do not overlap. On the loaded M3 Pro it was one 41.7 ns tick. `PtracePlatform` moved more between runs than between builds (syscall p50 25.9-37.1 us on, 25.8-35.4 us off). Where the time goes was not measured: Linux rewrites the key-enable bits of `SCTLR_EL1` when it enters and leaves a thread whose setting differs from its own, and in a virtual machine that write may be expensive. Policy unchanged, because keys on would break every restore of a PAC-built guest into another process. The cost is now known, though, and one cheaper variant is worth measuring: keys off only on the stub's vCPU thread, leaving them on in systrap's MM thread 0, which runs no guest code and makes the `mmap` of each fault's `map`.
+
+### Raw output
+
+Setup (first machine):
+
+```text
+step=rustup exit=0
+step=clone exit=0
+step=toolchain exit=0
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+4096
+CPU(s):                                  4
+Model name:                              Neoverse-V1
+               total        used        free      shared  buff/cache   available
+Mem:              15           0          11           0           3          14
+Linux bench 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:51:09 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+4
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm paca pacg dcpodp svei8mm svebf16 i8mm bf16 dgh rng
+32
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+```
+
+CPU-state test (first machine):
+
+```text
+
+HEAD is now at d25766f7 Merge origin/main into arm64-cpu-baseline
+d25766f7 Merge origin/main into arm64-cpu-baseline
+    Finished `release` profile [optimized] target(s) in 3.24s
+     Running tests/arm64_cpu_state.rs (target/release/build/rvisor-kernel-platform/4985c711fffd2a73/out/arm64_cpu_state-4985c711fffd2a73)
+
+running 3 tests
+test arm64_guest_pointer_authentication_does_not_depend_on_the_host_process ... ok
+test arm64_host_cpu_features_describe_this_host ... host: CpuFeatures {
+    hwcap: 0xcfffffff,
+    hwcap2: 0x1f201,
+    id_aa64isar0: 0x1011111110212120,
+    id_aa64isar1: 0x11100001211032,
+    id_aa64pfr0: 0x1000100110011,
+    id_aa64pfr1: 0x0,
+    id_aa64mmfr0: 0x111ff000000,
+    id_aa64mmfr1: 0x0,
+    dczid_el0: 0x4,
+    ctr_el0: 0xb444c004,
+}
+ok
+test arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload ... systrap: VL 32 bytes; after a fault z0 32/32 p1 32/32; after an FP reload z0 16/32 p1 0/32
+ptrace: VL 32 bytes; after a fault z0 16/32 p1 0/32; after an FP reload z0 16/32 p1 0/32
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+step=arm64_cpu_state exit=0
+```
+
+The failed `cpu_features` step (first machine):
+
+```text
+HEAD is now at c468eec3 [contract] Compute-primitive job kinds, batch tier and cron firing id in rvisor-protocol (#260)
+    Finished `release` profile [optimized] target(s) in 51.81s
+step=warden-main exit=0
+HEAD is now at b99f4a85 measure only: warden shows the guest view of AT_HWCAP
+    Finished `release` profile [optimized] target(s) in 30.98s
+step=warden-guestview exit=0
+HEAD is now at d25766f7 Merge origin/main into arm64-cpu-baseline
+    Finished `bench` profile [optimized] target(s) in 2.74s
+     Running benches/cpu_features.rs (target/release/build/rvisor-kernel-platform/7d0b626e350d25f1/out/cpu_features-7d0b626e350d25f1)
+
+thread 'main' (4613) panicked at crates/rvisor-kernel-platform/benches/cpu_features.rs:49:9:
+target/pacbench/rvisor-warden-main missing: cargo build --release -p rvisor-warden
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+error: bench failed, to rerun pass `-p rvisor-kernel-platform --bench cpu_features`
+step=cpu_features exit=101
+```
+
+`trap_cost` (first machine):
+
+```text
+HEAD is now at f391615a [gpu][platform] Device-descriptor mappings: MapSource::Device on PtracePlatform (#364)
+step=trap_cost_keys_on exit=0
+HEAD is now at d25766f7 Merge origin/main into arm64-cpu-baseline
+step=trap_cost_keys_off exit=0
+total 14008
+-rwxrwxr-x 1 ubuntu ubuntu 6411712 Nov 29 21:16 rvisor-warden-guestview
+-rwxrwxr-x 1 ubuntu ubuntu 6410096 Nov 29 21:15 rvisor-warden-main
+-rwxrwxr-x 1 ubuntu ubuntu  840432 Nov 29 21:17 trap_cost_keys_off
+-rwxrwxr-x 1 ubuntu ubuntu  767064 Nov 29 21:17 trap_cost_keys_on
+=== RUN 1 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (227.9 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.57 us | p50=   26.39 us | p95=   27.15 us | p99=   31.28 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.73 us | p50=    9.67 us | p95=   10.02 us | p99=   12.88 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.35 us | p50=    2.33 us | p95=    2.38 us | p99=    2.67 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   66.83 us | p50=   66.41 us | p95=   72.69 us | p99=   76.87 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   23.92 us | p50=   23.75 us | p95=   24.62 us | p99=   29.07 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    8.60 us | p50=    8.52 us | p95=    9.02 us | p99=   12.06 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.36 us (mean   18.49) | protect p50=  17.75 us (mean   17.93) | unmap p50=  18.15 us (mean   18.36)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  12.35 us (mean   12.44) | protect p50=   7.93 us (mean    7.99) | unmap p50=   8.42 us (mean    8.67)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   5.06 us (mean    5.15) | protect p50=   1.05 us (mean    1.07) | unmap p50=   1.42 us (mean    1.48)
+step=run-1-keys_on exit=0
+=== RUN 1 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (228.4 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   32.96 us | p50=   35.22 us | p95=   36.42 us | p99=   40.64 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.95 us | p50=    9.87 us | p95=   10.23 us | p99=   13.01 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.44 us | p50=    2.42 us | p95=    2.47 us | p99=    2.77 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   46.83 us | p50=   45.54 us | p95=   51.83 us | p99=   55.19 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   25.63 us | p50=   25.46 us | p95=   26.40 us | p99=   30.98 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   11.28 us | p50=   11.18 us | p95=   11.79 us | p99=   15.07 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  17.84 us (mean   18.09) | protect p50=  17.12 us (mean   17.26) | unmap p50=  17.65 us (mean   17.75)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  14.35 us (mean   14.54) | protect p50=   9.81 us (mean    9.92) | unmap p50=  10.15 us (mean   10.28)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   7.34 us (mean    7.57) | protect p50=   3.09 us (mean    3.15) | unmap p50=   3.59 us (mean    3.66)
+step=run-1-keys_off exit=0
+=== RUN 2 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.229 us (228.6 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   27.24 us | p50=   25.89 us | p95=   35.65 us | p99=   36.54 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.91 us | p50=    9.85 us | p95=   10.06 us | p99=   12.71 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.34 us | p50=    2.31 us | p95=    2.38 us | p99=    2.68 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   38.43 us | p50=   38.18 us | p95=   40.40 us | p99=   43.85 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   23.83 us | p50=   23.68 us | p95=   24.50 us | p99=   29.01 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    8.52 us | p50=    8.36 us | p95=    8.98 us | p99=   12.22 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.43 us (mean   18.64) | protect p50=  17.80 us (mean   17.92) | unmap p50=  18.26 us (mean   18.37)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  12.34 us (mean   12.56) | protect p50=   8.00 us (mean    8.03) | unmap p50=   8.43 us (mean    8.57)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   4.94 us (mean    5.07) | protect p50=   0.94 us (mean    0.95) | unmap p50=   1.31 us (mean    1.36)
+step=run-2-keys_on exit=0
+=== RUN 2 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (227.9 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.19 us | p50=   26.00 us | p95=   26.71 us | p99=   30.84 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.95 us | p50=    9.86 us | p95=   10.13 us | p99=   12.88 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.48 us | p50=    2.46 us | p95=    2.51 us | p99=    2.82 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   51.66 us | p50=   52.46 us | p95=   57.05 us | p99=   62.84 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   25.96 us | p50=   25.73 us | p95=   26.86 us | p99=   31.74 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   11.14 us | p50=   11.04 us | p95=   11.55 us | p99=   14.91 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.30 us (mean   18.48) | protect p50=  17.60 us (mean   17.80) | unmap p50=  18.12 us (mean   18.31)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  14.84 us (mean   15.01) | protect p50=  10.09 us (mean   10.23) | unmap p50=  10.57 us (mean   10.65)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   7.60 us (mean    7.78) | protect p50=   3.25 us (mean    3.35) | unmap p50=   3.62 us (mean    3.68)
+step=run-2-keys_off exit=0
+=== RUN 3 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.231 us (231.3 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.16 us | p50=   25.96 us | p95=   26.65 us | p99=   30.79 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.86 us | p50=    9.79 us | p95=   10.10 us | p99=   12.88 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.39 us | p50=    2.33 us | p95=    2.54 us | p99=    2.69 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   48.50 us | p50=   53.58 us | p95=   56.80 us | p99=   63.54 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   23.72 us | p50=   23.53 us | p95=   24.37 us | p99=   28.99 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    8.52 us | p50=    8.47 us | p95=    8.89 us | p99=   11.85 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.48 us (mean   18.77) | protect p50=  17.84 us (mean   17.97) | unmap p50=  18.28 us (mean   18.49)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  12.52 us (mean   12.81) | protect p50=   8.00 us (mean    8.04) | unmap p50=   8.40 us (mean    8.45)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   4.76 us (mean    4.99) | protect p50=   1.01 us (mean    1.02) | unmap p50=   1.39 us (mean    1.42)
+step=run-3-keys_on exit=0
+=== RUN 3 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.220 us (220.0 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   35.59 us | p50=   35.36 us | p95=   36.52 us | p99=   41.27 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.89 us | p50=    9.81 us | p95=   10.15 us | p99=   12.79 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.44 us | p50=    2.42 us | p95=    2.46 us | p99=    2.77 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   39.62 us | p50=   39.31 us | p95=   41.81 us | p99=   45.31 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   26.16 us | p50=   25.95 us | p95=   27.00 us | p99=   31.67 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   11.20 us | p50=   11.04 us | p95=   11.84 us | p99=   15.06 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.29 us (mean   18.50) | protect p50=  17.58 us (mean   17.75) | unmap p50=  18.08 us (mean   18.24)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  14.39 us (mean   14.57) | protect p50=   9.82 us (mean    9.93) | unmap p50=  10.22 us (mean   10.31)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   7.51 us (mean    7.67) | protect p50=   3.17 us (mean    3.24) | unmap p50=   3.55 us (mean    3.61)
+step=run-3-keys_off exit=0
+=== RUN 4 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.233 us (233.5 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   35.87 us | p50=   37.07 us | p95=   38.41 us | p99=   43.61 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.72 us | p50=    9.65 us | p95=    9.99 us | p99=   12.60 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.44 us | p50=    2.42 us | p95=    2.48 us | p99=    2.78 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   49.84 us | p50=   49.60 us | p95=   53.30 us | p99=   58.59 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   23.75 us | p50=   23.48 us | p95=   24.44 us | p99=   29.06 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    8.43 us | p50=    8.36 us | p95=    8.79 us | p99=   11.59 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  17.97 us (mean   18.12) | protect p50=  17.36 us (mean   17.56) | unmap p50=  17.80 us (mean   17.91)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  12.53 us (mean   12.71) | protect p50=   8.00 us (mean    8.08) | unmap p50=   8.47 us (mean    8.58)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   4.97 us (mean    5.10) | protect p50=   0.96 us (mean    0.97) | unmap p50=   1.39 us (mean    1.44)
+step=run-4-keys_on exit=0
+=== RUN 4 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (228.2 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.89 us | p50=   26.25 us | p95=   32.82 us | p99=   35.90 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.98 us | p50=    9.89 us | p95=   10.26 us | p99=   12.97 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.56 us | p50=    2.53 us | p95=    2.58 us | p99=    2.89 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   44.90 us | p50=   45.36 us | p95=   50.29 us | p99=   53.23 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   25.95 us | p50=   25.75 us | p95=   26.76 us | p99=   31.59 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   11.15 us | p50=   10.99 us | p95=   11.73 us | p99=   15.11 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.12 us (mean   18.33) | protect p50=  17.45 us (mean   17.63) | unmap p50=  17.89 us (mean   18.13)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  14.34 us (mean   14.59) | protect p50=   9.71 us (mean    9.80) | unmap p50=  10.09 us (mean   10.23)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   7.49 us (mean    7.58) | protect p50=   3.07 us (mean    3.10) | unmap p50=   3.50 us (mean    3.64)
+step=run-4-keys_off exit=0
+=== RUN 5 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.234 us (234.0 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.38 us | p50=   26.16 us | p95=   26.81 us | p99=   30.87 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.74 us | p50=    9.68 us | p95=    9.83 us | p99=   12.55 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.41 us | p50=    2.38 us | p95=    2.46 us | p99=    2.75 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   49.63 us | p50=   54.03 us | p95=   57.91 us | p99=   64.45 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   23.82 us | p50=   23.67 us | p95=   24.47 us | p99=   28.61 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    8.60 us | p50=    8.54 us | p95=    8.99 us | p99=   11.72 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.52 us (mean   18.78) | protect p50=  17.82 us (mean   17.97) | unmap p50=  18.30 us (mean   18.46)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  12.77 us (mean   13.12) | protect p50=   8.28 us (mean    8.31) | unmap p50=   8.70 us (mean    8.74)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   4.94 us (mean    5.15) | protect p50=   0.97 us (mean    0.98) | unmap p50=   1.39 us (mean    1.43)
+step=run-5-keys_on exit=0
+=== RUN 5 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.227 us (227.0 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   25.97 us | p50=   25.78 us | p95=   26.43 us | p99=   30.85 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.92 us | p50=    9.80 us | p95=   10.17 us | p99=   12.84 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.48 us | p50=    2.46 us | p95=    2.49 us | p99=    2.81 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   44.49 us | p50=   45.67 us | p95=   51.74 us | p99=   54.77 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   25.74 us | p50=   25.49 us | p95=   26.65 us | p99=   31.56 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   11.11 us | p50=   10.96 us | p95=   11.70 us | p99=   14.90 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.07 us (mean   18.20) | protect p50=  17.39 us (mean   17.57) | unmap p50=  17.93 us (mean   18.08)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  14.49 us (mean   14.69) | protect p50=   9.82 us (mean    9.91) | unmap p50=  10.23 us (mean   10.36)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   7.52 us (mean    7.61) | protect p50=   3.08 us (mean    3.13) | unmap p50=   3.50 us (mean    3.67)
+step=run-5-keys_off exit=0
+```
+
+`cpu_features` (second machine, absolute paths):
+
+```text
+
+HEAD is now at c468eec3 [contract] Compute-primitive job kinds, batch tier and cron firing id in rvisor-protocol (#260)
+    Finished `release` profile [optimized] target(s) in 54.25s
+step=warden-main exit=0
+HEAD is now at b99f4a85 measure only: warden shows the guest view of AT_HWCAP
+    Finished `release` profile [optimized] target(s) in 32.09s
+step=warden-guestview exit=0
+HEAD is now at d25766f7 Merge origin/main into arm64-cpu-baseline
+    Finished `bench` profile [optimized] target(s) in 2.89s
+     Running benches/cpu_features.rs (target/release/build/rvisor-kernel-platform/7d0b626e350d25f1/out/cpu_features-7d0b626e350d25f1)
+=== run 1: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.711 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.680 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 1: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         5.35 ns/op     5.79 ns/op
+crc32c 64KiB      table        0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      c            0.988 ns/B     7.666 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 1: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.716 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.691 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 2: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.709 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.684 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 2: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         5.37 ns/op     5.80 ns/op
+crc32c 64KiB      table        0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      c            0.977 ns/B     7.666 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 2: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.674 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 3: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.710 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.670 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 3: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         5.38 ns/op     5.79 ns/op
+crc32c 64KiB      table        0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      c            0.977 ns/B     7.684 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 3: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.34 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.671 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 4: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.709 ns/B   same
+sha256 64KiB      sha256h      0.988 ns/B     7.682 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 4: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         5.34 ns/op     5.79 ns/op
+crc32c 64KiB      table        0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      c            0.977 ns/B     7.680 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 4: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.718 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.686 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 5: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.81 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.710 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.671 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 5: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         5.35 ns/op     5.79 ns/op
+crc32c 64KiB      table        0.049 ns/B     2.718 ns/B   same
+sha256 64KiB      c            0.977 ns/B     7.681 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 5: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.670 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+step=cpu_features exit=0
+```
+
+---
+
 ## Arm64 `SeccompTrapPlatform` SMP: concurrent vCPUs in one space (`systrap_smp`)
 
 Several vCPUs of one `SpaceId` now run concurrently, each on its own stub vCPU thread. This section records the trap cost with 1, 2, 4 and 8 concurrent vCPUs in **one** address space against the same number in **separate** address spaces, and the A/B experiment that picked how the vCPU threads are cloned.
