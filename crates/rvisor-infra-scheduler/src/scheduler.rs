@@ -640,7 +640,7 @@ impl SchedulerState {
 
             let Some(worker_id) = picked else {
                 // Keep in queue for future worker joins or capacity releases without
-                // stalling later items (e.g., Spot jobs behind a waiting General job).
+                // stalling later items (e.g., Spot jobs behind a waiting on-demand job).
                 self.pending_queue.push_back(job_id);
                 continue;
             };

@@ -239,7 +239,7 @@ fn standalone_remote_log_mode_end_to_end() {
     let create = log_client
         .append_create(
             None,
-            make_create([0xA1; 16], JobTier::General, now + 60_000),
+            make_create([0xA1; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("rpc")
@@ -345,7 +345,7 @@ fn host_capability_guardrails_reject_non_4k_and_narrow_va() {
     let create = shared_log
         .append_create(
             None,
-            make_create([0xB1; 16], JobTier::General, now + 60_000),
+            make_create([0xB1; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("create");
@@ -389,7 +389,7 @@ fn no_head_of_line_blocking_for_independent_admitted_jobs() {
     let job1 = shared_log
         .append_create(
             None,
-            make_create([0xC1; 16], JobTier::General, now + 60_000),
+            make_create([0xC1; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("create job1")
@@ -397,7 +397,7 @@ fn no_head_of_line_blocking_for_independent_admitted_jobs() {
     let job2 = shared_log
         .append_create(
             None,
-            make_create([0xC2; 16], JobTier::General, now + 60_000),
+            make_create([0xC2; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("create job2")
@@ -508,7 +508,7 @@ fn safe_replacement_cancel_running_vs_cancelled_and_lease_expiry() {
     let job_running = shared_log
         .append_create(
             None,
-            make_create([0xD1; 16], JobTier::General, now + 60_000),
+            make_create([0xD1; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("create job_running")
@@ -558,7 +558,7 @@ fn safe_replacement_cancel_running_vs_cancelled_and_lease_expiry() {
     let job_cancel = shared_log
         .append_create(
             None,
-            make_create([0xD2; 16], JobTier::General, now + 60_000),
+            make_create([0xD2; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("create job_cancel")
@@ -619,7 +619,7 @@ fn safe_replacement_cancel_running_vs_cancelled_and_lease_expiry() {
     let job_expire = short_log
         .append_create(
             None,
-            make_create([0xD3; 16], JobTier::General, now + 60_000),
+            make_create([0xD3; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("create job_expire")
@@ -719,7 +719,7 @@ fn protocol_rejection_rejoin_superseding_and_stale_exit_ack() {
     let job_id = shared_log
         .append_create(
             None,
-            make_create([0xE1; 16], JobTier::General, now + 60_000),
+            make_create([0xE1; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("create")
@@ -826,7 +826,7 @@ fn manifest_resume_drain_and_terminate_forwarding() {
     let job_id = shared_log
         .append_create(
             None,
-            make_create([0xF1; 16], JobTier::General, now + 60_000),
+            make_create([0xF1; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("create")
@@ -940,7 +940,7 @@ fn manifest_resume_drain_and_terminate_forwarding() {
         deadline_unix_ms: now + 60_000,
         flags: CreateFlags::new(
             CreateMode::Resume,
-            JobTier::General,
+            JobTier::OnDemand,
             PreemptionOutcome::Move,
             false,
         ),
@@ -998,7 +998,7 @@ fn refused_after_admitted_or_ready_is_ignored_no_double_placement() {
     let job_id = shared_log
         .append_create(
             None,
-            make_create([0x51; 16], JobTier::General, now + 60_000),
+            make_create([0x51; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("create")
@@ -1100,7 +1100,7 @@ fn cross_worker_spoofed_exit_report_is_rejected() {
     let job_id = shared_log
         .append_create(
             None,
-            make_create([0x61; 16], JobTier::General, now + 60_000),
+            make_create([0x61; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("create")
@@ -1251,7 +1251,7 @@ fn concurrent_cancel_placement_calls_do_not_clobber_each_other() {
     let job_id = shared_log
         .append_create(
             None,
-            make_create([0x71; 16], JobTier::General, now + 60_000),
+            make_create([0x71; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("create")
@@ -1332,7 +1332,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
     let job_id = shared_log
         .append_create(
             None,
-            make_create([0x80; 16], JobTier::General, now + 120_000),
+            make_create([0x80; 16], JobTier::OnDemand, now + 120_000),
             now,
         )
         .expect("initial create")
@@ -1389,7 +1389,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
             deadline_unix_ms: now + 120_000,
             flags: CreateFlags::new(
                 CreateMode::Resume,
-                JobTier::General,
+                JobTier::OnDemand,
                 PreemptionOutcome::Move,
                 false,
             ),
@@ -1460,7 +1460,7 @@ fn spawn_batch_chunking_and_stale_leader_term_no_wal_spin() {
     for idx in 0..total_jobs {
         let mut req_id = [0u8; 16];
         req_id[0..8].copy_from_slice(&(idx as u64 + 1).to_le_bytes());
-        let mut req = make_create(req_id, JobTier::General, now + 120_000);
+        let mut req = make_create(req_id, JobTier::OnDemand, now + 120_000);
         req.cpu_millis = 1;
         req.memory_mib = 1;
         let out = shared_log
@@ -1525,7 +1525,7 @@ fn spawn_batch_chunking_and_stale_leader_term_no_wal_spin() {
     let job_id = log2
         .append_create(
             None,
-            make_create([0x99; 16], JobTier::General, now + 60_000),
+            make_create([0x99; 16], JobTier::OnDemand, now + 60_000),
             now,
         )
         .expect("create")
