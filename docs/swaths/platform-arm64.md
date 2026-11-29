@@ -18,11 +18,17 @@ Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared w
 | `caps().vcpu_thread_movable` | `true` | `true` |
 | FP state carried | FPSIMD, 528 bytes (`DEFAULT_FP_LAYOUT`) | the same |
 | Several vCPUs of one address space at once | **no, until #322**: they share one stub thread, so a guest thread that spins without trapping starves its siblings (issue #298) | yes |
-| Needs | `seccomp`, `pidfd_open`, memfd sealing; works under Docker's default seccomp filter | `ptrace` of its own children; works under Docker's default filter |
+| Needs | `seccomp`, `pidfd_open`, memfd sealing; works under Docker's default seccomp filter, with one caveat: under an outer `SECCOMP_RET_ERRNO` profile (Docker default, Kubernetes `RuntimeDefault`) a narrow set of calls (container-blocked syscall numbers with `x0`'s low half at -514 or -516 and a non-trivial high half) gets the outer errno instead of rvisor's handling. Workers with no outer filter are unaffected | `ptrace` of its own children; works under Docker's default filter |
 
 Both enforce `ARM64_LAYOUT` from `rvisor-kernel-arch` (Rule H2): guest mappings only inside `user_mappable`, the stub entirely inside `stub_reserved`, the signal-return trampoline at its fixed page. Both are built with `new()` or `with_registry(Arc<BackingRegistry>)`; the seccomp-trap one also takes a `SeccompTrapConfig` (`with_config`, `with_registry_and_config`), whose one knob is how long both sides spin before sleeping on a futex (default 50 µs; `SeccompTrapConfig::pure_futex()` for none).
 
-There is no arm64 `KvmPlatform`. It cannot be developed on the hardware the project has (roadmap, step 8).
+There is no arm64 `KvmPlatform`. It cannot be developed on the hardware the project has (roadmap, step 7).
+
+Three limits a caller will meet:
+
+- **A guest is told nothing about the CPU.** `AT_HWCAP` and `AT_HWCAP2` are 0 on arm64 (`ElfLoadSpec` in `rvisor-kernel-sys` defaults to 0 and the warden does not set them). glibc and libgcc then take baseline code: no LSE atomics, no AES or SHA instructions. Correct, slower, and a cost any benchmark of a real workload carries. The policy is being defined (roadmap, step 5; issue #407).
+- **SVE state is not carried.** Only the FPSIMD image is saved and restored. What happens to `z`, `p` and `FFR` state on a host that has SVE is not verified; a guest that obeys its auxv does not use SVE today because of the point above.
+- **The host needs a 48-bit user address space.** `ARM64_LAYOUT` puts the stub at `0x7f00_0000_0000` and above. The constructors check only the page size, so a 39-bit host fails later, at the first mapping. Read from the layout; not run on such a host.
 
 ### Host (`LinuxHost`, `PortableHost`, `BackingRegistry`)
 
@@ -37,7 +43,7 @@ There is no arm64 `KvmPlatform`. It cannot be developed on the hardware the proj
 
 ### vDSO
 
-`build_arm64_vdso_image`, `install_arm64_vdso`, `VvarUpdater` and friends exist and are tested at platform level: `__kernel_clock_gettime`, `__kernel_gettimeofday`, `__kernel_clock_getres`, `__kernel_rt_sigreturn`, one `vvar` page read under a seqlock. **The warden does not map them into guests on `main`**: that arrives with #297, after which a guest `clock_gettime` costs about 20 ns instead of a trap.
+`build_arm64_vdso_image`, `install_arm64_vdso`, `VvarUpdater` and friends exist and are tested at platform level: `__kernel_clock_gettime`, `__kernel_gettimeofday`, `__kernel_clock_getres`, `__kernel_rt_sigreturn`, one `vvar` page read under a seqlock. **The warden does not map them into guests on `main`**, so every guest `clock_gettime` traps. #297 wires them through `guest_vdso_for_host` and `PooledVvar` (with it, `install_arm64_vdso` has only test callers, and the `vvar` page is rebuilt on restore rather than carried in the snapshot); a guest `clock_gettime` then costs 22.5 ns in the development VM instead of a trap.
 
 ## What it costs
 
@@ -46,15 +52,15 @@ Native arm64 machine (4 vCPUs Neoverse-V1, Linux 7.0, a rented VM), medians of 5
 | | native | `runsc --platform=systrap` | `SeccompTrapPlatform` | `PtracePlatform` |
 |---|---:|---:|---:|---:|
 | `getpid` | 0.22 µs | 3.83 µs | 2.35 µs | 30.2 µs |
-| `mmap` + touch, per 4 KiB page, one fault per page | 1.36 µs | 2.29 µs | 10.5 µs | 48.1 µs |
+| `mmap` + touch, per 4 KiB page (rvisor: one platform fault per page; native and `runsc`: their kernel's choice) | 1.36 µs | 2.29 µs | 10.5 µs | 48.1 µs |
 | the same, range installed up front | | | 1.85 µs | 1.91 µs |
 
-Per-operation costs on the same machine: seccomp-trap `map` 5.1 µs, `protect` 1.0 µs, `unmap` 1.4 µs for a 4 KiB range; ptrace about 18 µs each.
+Per-operation costs on the same machine shape, another session: seccomp-trap `map` 5.1 µs, `protect` 1.0 µs, `unmap` 1.4 µs for a 4 KiB range; ptrace about 18 µs each.
 
 What that means for callers:
 
-- A fault is expensive and a `map` of a long run costs about the same as a `map` of one page: install ranges, not pages, wherever the policy allows.
-- A trap on the default backend is cheaper than `runsc`'s on arm64. On ptrace everything is ten times dearer; use it to debug, not to measure.
+- A fault costs a trap plus a `map`; installing the whole range at `mmap` cost 1.85 µs per page against 10.5 µs faulting each page (seccomp-trap, native). Install ranges, not pages, wherever the policy allows. How one `map` call's cost grows with its length was not measured on arm64.
+- A trap on the default backend is cheaper than `runsc`'s on arm64. On ptrace a trap costs about 13 times as much, a lazy fault about 5 times and an MM operation 4 to 18 times; an installed range costs the same. Use ptrace to debug, not to measure.
 - The seccomp-trap hand-off spins for up to 50 µs on both sides. On a host with fewer cores than running vCPUs that has not been measured.
 
 ## How to run the arm64 side
@@ -70,7 +76,7 @@ docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work \
 
 Other benches: `trap_cost`, `dirty_pages`. `runsc_scoreboard` leaves the `runsc` cells empty, with the reason, where `runsc` is not installed.
 
-The container has no `curl`, and `cargo xtask fixtures` needs it once for busybox (issue #388): fetch the package on the host into `target/fixtures/downloads/` first.
+The container has no `curl`, and `cargo xtask fixtures` needs it once for busybox (issue #388): fetch the package on the host and save it as `target/fixtures/downloads/aarch64-busybox-static-1.37.0-r14.apk` first (the name must match exactly; its checksum is verified).
 
 ## What cannot be checked on this swath's machine
 

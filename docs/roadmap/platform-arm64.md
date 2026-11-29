@@ -16,11 +16,12 @@ Last updated at `main` = `079f8d3` (2026-11-29, about 20:30Z).
 What exists, and the command that shows it. Run in the arm64 Linux container unless it says otherwise: `docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work -e CARGO_TARGET_DIR=/work/target/linux-arm64 rvisor-dev:arm64 timeout 900 <command>`.
 
 - **Whole crate, one command:** `cargo test -p rvisor-kernel-platform` -> 49 passed, 0 failed, 2 ignored (both benchmarks), run at `079f8d3`: lib 10, `acceptance_k5_vdso` 9, `acceptance_k5_vdso_x86_64` 2, `acceptance_r3` 6, `acceptance_systrap_arm64` 11, `r3_edge_cases` 11.
-- **A1, arm64 arch module** (`rvisor-kernel-arch`, #39, adapted in #46, `on_sig_stack` boundary fixed in #307): `Regs`, 528-byte FPSIMD `FpState`, `CpuFeatures`, `ARM64_LAYOUT` (Rule H2), the 4,688-byte `rt_sigframe` build and parse, the `mov x8, #139; svc #0` trampoline, the shared ELF64 parser and initial-stack builder. `cargo test -p rvisor-kernel-arch` (green in CI on both runners; not re-run locally at this commit).
+- **A1, arm64 arch module** (`rvisor-kernel-arch`, #39, adapted in #46, `on_sig_stack` boundary fixed in #307): `Regs`, 528-byte FPSIMD `FpState`, `CpuFeatures`, `ARM64_LAYOUT` (Rule H2), the 4,688-byte `rt_sigframe` build and parse, the `mov x8, #139; svc #0` trampoline, the shared ELF64 parser and initial-stack builder. `cargo test -p rvisor-kernel-arch` (green in CI on both runners at `885da7d`, the crate unchanged since; not re-run locally).
 - **R3, Linux `Host` and `PtracePlatform`** (#40, #46, #52, #208, #358): raw-syscall `LinuxHost` with no external dependency, `BackingRegistry` descriptor pinning, `PAGEMAP_SCAN` dirty pages with a batched `pread64` fallback, `MADV_NOHUGEPAGE` on its regions, `register_readonly_file` refusing descriptors not opened `O_RDONLY`, and the arm64 `PTRACE_SYSEMU` backend.
 - **K3, `SeccompTrapPlatform`** (#77): no ptrace; per-space stub process with an MM thread and a vCPU thread under separate seccomp filters, sealed stub code, read-only request page, kicks on signal 64, a `USER_NOTIF` slow path for the `x0` values the arm64 kernel clobbers. **It is the arm64 warden's default backend** (the kernel swath's #254); `RVISOR_PLATFORM=ptrace` selects the other. Known limit until #322 lands: all vCPUs of one address space share one stub thread (issue #298).
 - **K5, arm64 vDSO and `vvar` page** (#82): built and tested at platform level (`acceptance_k5_vdso`). Not yet mapped into guests by the warden; that is #297.
-- **Gate G1 on arm64** passes through the warden on its default backend (the kernel swath's tests, run by CI). The matrix over both arm64 backends is in #269.
+- **Gate G1 on arm64** passes through the warden on both backends (`acceptance_r8`, run by CI). #269 adds the `rvisor-kernel-sys` tests and snapshot and restore on both.
+- **What a guest is told about the CPU:** `AT_HWCAP` and `AT_HWCAP2` are 0 on arm64 (`ElfLoadSpec` defaults, nothing sets them), so glibc picks baseline routines; only the 528-byte FPSIMD image is carried, no SVE state. Step 5.
 - **Benchmarks, one command each** (`cargo bench -p rvisor-kernel-platform --bench <name>`): `trap_cost`, `dirty_pages`, `runsc_scoreboard` (#214: native | `runsc` | each rvisor backend, same guest binary). Records in `BENCHMARKS.md`, Docker and native in separate sections.
 
 ### Where arm64 stands against `runsc` (native machine, 5 runs, medians; `BENCHMARKS.md` has the spread and the raw output)
@@ -33,9 +34,9 @@ Platform layer (`runsc_scoreboard` at `e8d4187`; the rvisor column is a backend 
 | 16-byte `write`, ns | 263 | 4,566 | 2,672 | 29,217 |
 | `mmap` + touch, µs per 4 KiB | 1.36 | 2.29 | 10.53 lazy, 1.85 eager | 48.07 lazy, 1.91 eager |
 
-Whole warden (`cargo xtask bench runtime` on branch `arm64-warden-systrap` at `ea8ca39`; raw output in issue #14, being recorded in `crates/rvisor-bench/BENCHMARKS.md` by #269). Run 1 of 5, quoted here only until that record merges: start-up 4.0 ms against 31.0 ms for `runsc`; `getpid` 2.5 µs against 3.5 µs; page fault 12.6 µs against 2.8 µs per 4 KiB; host memory per sandbox 4.2 MiB against 43.4 MiB; snapshot 3.1 ms against 18.5 ms; restore 2.0 ms against 32.7 ms.
+Whole warden (`cargo xtask bench runtime` on branch `arm64-warden-systrap` at `ea8ca39`, `RVISOR_PLATFORM=systrap`; raw output in issue #14; medians as #269 records them in `crates/rvisor-bench/BENCHMARKS.md`, 5 rvisor runs, 10 `runsc` runs): start-up 4.01 ms against 30.42 ms for `runsc`; `getpid` 2.46 µs against 3.79 µs; page fault 12.87 µs against 2.04 µs per 4 KiB; host memory per sandbox 4,149 KiB against 43,447 KiB; snapshot 3.12 ms against 17.09 ms; restore 1.98 ms against 31.56 ms.
 
-So arm64 rvisor is ahead of `runsc --platform=systrap` on every row except the lazily faulted page, where it is 4 to 5 times behind. That branch predates the kernel swath's fault-around work; the row has not been re-measured natively since.
+So arm64 rvisor on its default backend is ahead of `runsc --platform=systrap` on every row except the lazily faulted page: 4.6x behind at the platform layer, and 3.3 to 6.9x behind through the warden, where `runsc`'s own range is 2x wide, so the size of the gap is not settled. That branch predates the kernel swath's fault-around work (#280); the row has not been re-measured natively since.
 
 ---
 
@@ -43,28 +44,27 @@ So arm64 rvisor is ahead of `runsc --platform=systrap` on every row except the l
 
 | What | Where | State at the last update | Left |
 |---|---|---|---|
-| Concurrent vCPUs in one space (fixes #298 on arm64) | #322, branch `arm64-systrap-smp` | two security reviews done; the second (at `50aadca`) found the blockers fixed and nothing new | merge `main`, re-run the SMP bench on the final head, CI, merge; then comments on #298, #370, #7 |
+| Concurrent vCPUs in one space (fixes #298 on arm64) | #322 (draft), branch `arm64-systrap-smp` | two security reviews done; the second (at `50aadca`) found the blockers fixed and nothing new | re-run the SMP bench on the final head, CI, mark ready, merge; then close #298 and #370 with what was done |
 | Cheaper `map` on seccomp-trap (descriptor cache in the stub, cheaper completion; mirrors x86-64 #323) | new pull request after #322 | not started | benchmark first; security review; native run asked on #14 |
-| arm64 warden tests on both backends, cross-backend restore test, arm64 warden scoreboard records | #269, branch `arm64-warden-systrap` (kernel and devex files: the kernel lead merges) | approved twice; being brought up to `main` | CI, a fresh review of the final diff, the kernel lead's merge |
-| How far a shell gets on arm64 (issue #356) | no branch yet | probing | owner list posted on #356; platform bugs fixed in `[platform]` pull requests |
-| Guest vDSO wired into the warden, both architectures | #297 (the platform-x86 lead's; contains this swath's #305, now closed) | this swath's review posted at `101d32b`: one blocker (relative timeouts run long after a restore), fix offered on branch `platform-arm64-vdso-297-review-fixes` | author takes the fix or an equivalent; re-review at the new head |
-| Where the trap's time goes; feasibility of syscall-site patching on arm64 | branch `arm64-trap-split` | started | bench, design note `docs/designs/k3-patching-arm64.md`, pull request, native run asked on #14 |
-| What CPU an arm64 guest sees and which state is preserved (SVE, PAC, HWCAP) | branch `arm64-cpu-baseline` | started | facts, tests, policy; `[contract]` and `[platform]` pull requests |
+| arm64 warden tests on both backends, cross-backend restore test, arm64 warden scoreboard records | #269, branch `arm64-warden-systrap` (kernel and devex files: the kernel lead merges) | approved twice by this swath's reviewer; no kernel or devex review yet | CI, the kernel lead's review and merge |
+| How far a shell gets on arm64 (issue #356) | probe posted on #356 (20:32Z) | nothing in this swath blocks a first prompt; what it found that is ours: #298, `AT_HWCAP` = 0, no vDSO in guests | covered by steps 1, 3 and 5 |
+| Guest vDSO wired into the warden, both architectures | #297 (the platform-x86 lead's; contains this swath's #305, now closed) | this swath's review posted at `101d32b`: one blocker (relative timeouts run long after a restore), fix offered on branch `platform-arm64-vdso-297-review-fixes` | the author has taken both offered commits and changed the fallback path; this swath's second look at the new head, CI green, the kernel lead's approval |
+| Where the trap's time goes; feasibility of syscall-site patching on arm64 | branch `arm64-trap-split` (local until its pull request opens) | started | bench, design note `docs/designs/k3-patching-arm64.md`, pull request, native run asked on #14 |
+| What CPU an arm64 guest sees and which state is preserved (SVE, PAC, HWCAP; issue #407 item 1) | branch `arm64-cpu-baseline` (local until its pull request opens) | started | facts, tests, policy; `[contract]` and `[platform]` pull requests |
 
-Worktrees sit beside the main checkout under the branch's name. `platform-arm64-vdso-297-review-fixes` holds two commits offered to #297 and nothing else.
+Branch `platform-arm64-vdso-297-review-fixes` (on `origin`) holds the two commits offered to #297 and nothing else; it can go once #297 merges.
 
 ---
 
 ## Next steps, in order
 
-1. **Land #322.** Done when: `gh pr view 322` says merged, and on `main` in the container `cargo xtask fixtures --arch arm64 && for i in $(seq 20); do RVISOR_PLATFORM=systrap timeout 10 target/linux-arm64/debug/rvisor-warden --run target/fixtures/aarch64-linux-musl/proc-model -- exit-group; echo "exit $?"; done` prints `exit 5` twenty times (the reproducer of #298).
+1. **Land #322.** Done when: `gh pr view 322` says merged, and on `main` in the container, with the busybox cache seeded (Traps), `cargo build --bin rvisor-warden && cargo xtask fixtures --arch arm64 && for i in $(seq 20); do RVISOR_PLATFORM=systrap timeout 10 target/linux-arm64/debug/rvisor-warden --run target/fixtures/aarch64-linux-musl/proc-model -- exit-group; echo "exit $?"; done` prints `exit 5` twenty times (the reproducer of #298).
 2. **Close the page-fault gap from the platform side.** `map` costs 5.08 µs against `protect` 0.99 µs on the native machine, and a lazy fault is one trap plus one `map`. Done when: `cargo bench -p rvisor-kernel-platform --bench trap_cost` shows the seccomp-trap `map` and page-fault rows lower than a baseline built from the commit before, in back-to-back runs with non-overlapping spread, and the security review of the change is posted. Then one native run of `trap_cost`, `runsc_scoreboard` and `cargo xtask bench runtime` from `main` (issue #14) re-measures the one row where arm64 loses to `runsc`.
 3. **Get #269 merged** by the kernel lead, and **#297** once its blocker is fixed. Done when both are merged and, in the container, `cargo test -p rvisor-warden --test vdso_arm64` passes on `main`.
 4. **Decide syscall-site patching on arm64** from the trap-cost split. Done when: `docs/designs/k3-patching-arm64.md` is on `main` with a recommendation, the bench it rests on runs with one command, and "Open" item 2 below has moved to "Made".
-5. **Define the arm64 guest CPU baseline.** Done when: a guest's `AT_HWCAP`/`AT_HWCAP2` on arm64 is a stated policy, a committed test shows which register state survives signal delivery, a move between stub threads, fork and restore, and `CpuFeatures` says what a snapshot needs of its host.
-6. **`MapSource::Device` on arm64 `SeccompTrapPlatform`** (issue #365; ptrace gets it through the gpu swath's #364). After step 1, same file. Done when `tests/device_mmio.rs` runs its arm64 cases on both backends.
-7. **Whatever the shell probe finds** in this swath, each as a `[platform]` pull request with a regression test.
-8. **arm64 KVM (K1, then K2).** Blocked: needs bare-metal arm64 or an arm64 host with nested virtualisation, and issue #229 says neither can be rented. Nothing is built; `src/kvm/` has no arm64 module.
+5. **Define the arm64 guest CPU baseline.** Done when: issue #407 item 1 is answered on the issue with a committed test; a test asserts that the guest's `AT_HWCAP`/`AT_HWCAP2` on arm64 equal the policy written in the handbook; a committed test shows which register state survives signal delivery, a move between stub threads, fork and restore; and `CpuFeatures` says what a snapshot needs of its host. The SVE half needs an SVE host (CI's arm64 runner or issue #14): the development machine has none.
+6. **`MapSource::Device` on arm64 `SeccompTrapPlatform`** (issue #365; ptrace gets it through the gpu swath's #364, a draft). After step 1, same file. Done when: after #364 merges, `tests/device_mmio.rs` runs each case on `SeccompTrapPlatform` too and `cargo test -p rvisor-kernel-platform --test device_mmio` passes in the container.
+7. **arm64 KVM (K1, then K2).** Blocked: needs bare-metal arm64 or an arm64 host with nested virtualisation, and issue #229 says neither can be rented. Nothing is built; `src/kvm/` has no arm64 module.
 
 ---
 
@@ -86,7 +86,7 @@ Worktrees sit beside the main checkout under the branch's name. `platform-arm64-
 2. **Syscall-site patching on arm64 against plain `SECCOMP_RET_TRAP`.** arm64 is already ahead of `runsc` on the trap, and gVisor does not patch on arm64. Settled by step 4.
 3. **`PtracePlatform` is 1.5x behind `runsc --platform=ptrace` on `getpid`** (native, 30.2 against 20.2 µs). Not investigated. Low priority: ptrace is the fallback backend.
 4. **Cause of the arm64 `WP_ASYNC` re-arm cost.** Needs bare metal.
-5. **Whether the spin default survives overcommit.** Needs a host with more vCPUs than cores under load; no bench for it exists yet.
+5. **Whether the spin default survives overcommit** (issue #407 item 2). The platform-x86 lead is building a bench that makes its own contention (branch `platform-x86-spin`); run it on arm64 when it lands.
 6. **KVM on arm64** (K1 against K2 and against `runsc --platform=kvm`). Needs hardware.
 7. **`USER_NOTIF` under an outer container filter:** an outer `SECCOMP_RET_ERRNO` filter (Docker's default, Kubernetes `RuntimeDefault`) pre-empts the slow path for a narrow set of `x0` values. Workers on plain VMs have no outer filter. An operations question for the control swath.
 
@@ -107,7 +107,7 @@ Worktrees sit beside the main checkout under the branch's name. `platform-arm64-
 - **Kick signal:** use 64 with `SA_RESTART` and drain with `rt_sigtimedwait`; a low-numbered signal pre-empts a pending `SIGSEGV` or `SIGSYS` and leaks a stale trap.
 - **glibc's `rseq` registration is inherited across `clone`:** spawn stubs from a raw-cloned thread with no TLS, or the first return to user mode after unmapping the warden's memory faults.
 - **GCC ignores `naked` on aarch64:** a C `_start` needs top-level `__asm__`.
-- **With guest threads running in parallel, no reply the warden waits on may live in memory the guest can write** (issue #370 and the two security reviews on #322). A vCPU can also forge its own exit report: a `run()` return does not prove the guest stopped.
+- **With guest threads running in parallel, no reply the warden waits on may live in memory the guest can write** (issue #370 and the two security reviews on #322). A vCPU can also forge its own exit report: a `run()` return does not prove the guest stopped (issue #417, for the kernel swath's stop-the-world and snapshot paths).
 - **Review findings that keep coming back:** references formed over shared pages (use raw pointers and volatile access); sealing a memfd that was ever mapped writable (populate it with `write`); keying watchers by raw descriptor numbers (reuse); tagged program counters in BPF range checks (compare the high word exactly); `options(nomem)` on a counter read; label collisions between `global_asm!` blocks in one codegen unit.
 - **CI:** a pull request that touches only Markdown or `docs/` starts no run. A push cancels the previous run. When `main` is red, every branch that merged it is red for that reason.
 
@@ -116,7 +116,7 @@ Worktrees sit beside the main checkout under the branch's name. `platform-arm64-
 ## Asked of others, and owed
 
 - **kernel:** merge #269; #297 needs the kernel lead's approval too, and the offered fix for its blocker touches `rvisor-kernel-sys` and `rvisor-kernel-fs`; issue #268 (live restore drops signal handlers) is theirs and open.
-- **platform-x86:** #297 is theirs to bring to green with the blocker fixed. Told on issue #7: what #214 changed in the shared scoreboard (one x86-64 run would confirm it), and that their vDSO test has the writer-thread flake #386 fixed on arm64.
+- **platform-x86:** #297 is theirs to bring to green; issue #407 is theirs to us (step 5 and "Open" item 5). Told on issue #7: what #214 changed in the shared scoreboard (one x86-64 run would confirm it), and that their vDSO test has the writer-thread flake #386 fixed on arm64.
 - **devex:** `curl` in the development image (issue #388).
 - **gpu:** this swath approved the arm64 side of #364; the seccomp-trap half on arm64 is step 6.
-- **orchestrator (issue #14):** native arm64 runs on request, served so far within the hour. Bare-metal arm64 with KVM is not to be had; step 8 and "Open" items 4 and 6 wait on it.
+- **orchestrator (issue #14):** native arm64 runs on request, served so far within the hour. Bare-metal arm64 with KVM is not to be had; step 7 and "Open" items 4 and 6 wait on it.
