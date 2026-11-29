@@ -204,12 +204,18 @@ mod bench {
         (m, p, u, traps)
     }
 
-    fn bench_throughput(plat: &Arc<SeccompTrapPlatform>, space: SpaceId, n: usize) -> (f64, u64) {
+    /// vCPU `i` runs in `spaces[i % spaces.len()]`.
+    fn bench_throughput(
+        plat: &Arc<SeccompTrapPlatform>,
+        spaces: &[SpaceId],
+        n: usize,
+    ) -> (f64, u64) {
         let barrier = Arc::new(Barrier::new(n));
         let handles: Vec<_> = (0..n)
-            .map(|_| {
+            .map(|i| {
                 let plat = Arc::clone(plat);
                 let barrier = Arc::clone(&barrier);
+                let space = spaces[i % spaces.len()];
                 let vcpu = new_vcpu(plat.as_ref());
                 std::thread::spawn(move || {
                     let mut regs = X86_64::init_user_regs(CODE_VA, STACK_TOP);
@@ -283,14 +289,28 @@ mod bench {
         print_mm("4 KiB mm ops, another vCPU spinning", &m, &p, &u);
         println!("{:<44} | spinner traps during window = {traps}", "");
 
-        for n in THROUGHPUT_VCPUS {
-            let (rate, total) = bench_throughput(&plat, space, n);
-            println!(
-                "{:<44} | aggregate={:8.3} Mtraps/s | per-vCPU={:8.3} Mtraps/s | traps={total}",
-                format!("{n}-vCPU getpid throughput (one space)"),
-                rate / 1e6,
-                rate / 1e6 / n as f64,
-            );
+        // N spaces with one vCPU each share nothing in the stub: the host's scaling ceiling.
+        let mut spaces = vec![space];
+        while spaces.len() < THROUGHPUT_VCPUS[THROUGHPUT_VCPUS.len() - 1] {
+            let s = plat.new_address_space().expect("new_address_space");
+            map_page(plat.as_ref(), s, CODE_VA, code.id, 0, rx);
+            spaces.push(s);
+        }
+        for (label, many) in [("one space", false), ("one space each", true)] {
+            for n in THROUGHPUT_VCPUS {
+                let set = if many { &spaces[..n] } else { &spaces[..1] };
+                let (rate, total) = bench_throughput(&plat, set, n);
+                println!(
+                    "{:<44} | aggregate={:8.3} Mtraps/s | per-vCPU={:8.3} Mtraps/s | traps={total}",
+                    format!("{n}-vCPU getpid throughput ({label})"),
+                    rate / 1e6,
+                    rate / 1e6 / n as f64,
+                );
+            }
+        }
+        for &s in &spaces[1..] {
+            plat.destroy_address_space(s)
+                .expect("destroy_address_space");
         }
 
         plat.destroy_address_space(space)

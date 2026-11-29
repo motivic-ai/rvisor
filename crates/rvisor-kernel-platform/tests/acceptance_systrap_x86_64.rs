@@ -3164,3 +3164,60 @@ fn kvm_x86_64_mt_destroy_address_space_with_live_vcpus() {
         mt::destroy_space_with_live_vcpus(k);
     }
 }
+
+/// The stub caches backing fds across `map` calls. A released backing must never be
+/// served again (even when the warden reuses its fd number), and the stub's fd table
+/// stays bounded.
+#[test]
+fn systrap_x86_64_map_fd_cache_is_never_stale_and_bounded() {
+    let host = LinuxHost::new();
+    let plat = SeccompTrapPlatform::new().expect("SeccompTrapPlatform::new");
+    let space = plat.new_address_space().expect("new_address_space");
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+    let code = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+    // mov rax, [rdi]; mov eax, 39; syscall  (loaded value comes back in rbx)
+    write_region_bytes(
+        code.base,
+        0,
+        &[0x48, 0x8b, 0x1f, 0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05],
+    );
+    let code_va = 0x00e0_0000u64;
+    let data_va = 0x00e1_0000u64;
+    map_backing(
+        &plat,
+        space,
+        code_va,
+        code.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+
+    let pid = plat.stub_pid(space).expect("pid");
+    for round in 0..100u64 {
+        let data = host.alloc_backing(PAGE_SIZE as usize).expect("data");
+        write_region_u64(data.base, 0, 0x5eed_0000 + round);
+        map_backing(&plat, space, data_va, data.id, 0, PAGE_SIZE, Prot::READ).expect("map data");
+        let mut regs = X86_64::init_user_regs(code_va, 0x00e2_0000);
+        regs.rdi = data_va;
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(
+            regs.rbx,
+            0x5eed_0000 + round,
+            "round {round}: guest saw a stale backing"
+        );
+        plat.unmap(space, GuestRange::new(data_va, PAGE_SIZE))
+            .expect("unmap");
+        host.release_region(data.id).expect("release");
+    }
+    let fds = fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("stub fds")
+        .count();
+    assert!(fds <= 66, "stub fd table must stay bounded, has {fds} fds");
+
+    plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    plat.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(code.id).expect("release code");
+}

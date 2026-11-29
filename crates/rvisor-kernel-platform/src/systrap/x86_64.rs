@@ -52,9 +52,9 @@ use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{
@@ -71,7 +71,7 @@ use rvisor_kernel_arch::x86_64::{
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
 use rvisor_kernel_core::{
     Access, DirtyFrames, Exit, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot,
-    SignalInfo, SpaceId, VcpuConfig, VcpuId,
+    RegionId, SignalInfo, SpaceId, VcpuConfig, VcpuId,
 };
 
 use super::SeccompTrapConfig;
@@ -202,6 +202,9 @@ const CMD_MMAP: u32 = 2;
 const CMD_MPROTECT: u32 = 3;
 const CMD_MUNMAP: u32 = 4;
 const CMD_CLONE_VCPU: u32 = 8;
+const CMD_MMAP_INSTALL: u32 = 9;
+const CMD_MMAP_FD: u32 = 10;
+const CMD_CLOSE: u32 = 11;
 
 const EXIT_SYSCALL: u32 = 1;
 const EXIT_FAULT: u32 = 2;
@@ -385,8 +388,9 @@ const VCPU_ALLOWED_SYSCALLS_NO_FSGSBASE: &[u32] = &[
 ];
 
 /// Syscalls the MM-thread filter allows from `[mm_start+2..vcpu_start)`, besides `clone`
-/// (exact [`VCPU_CLONE_FLAGS`]) and `prctl(PR_SET_SECCOMP)`. The last two serve the
-/// vCPU-thread boot path, which runs MM-window code before its own filter is installed.
+/// (exact [`VCPU_CLONE_FLAGS`]) and `prctl(PR_SET_SECCOMP)`. `sigaltstack` and
+/// `rt_sigsuspend` serve the vCPU-thread boot path, which runs MM-window code before its
+/// own filter is installed.
 const MM_ALLOWED_SYSCALLS: &[u32] = &[
     202, // futex
     9,   // mmap
@@ -397,6 +401,7 @@ const MM_ALLOWED_SYSCALLS: &[u32] = &[
     231, // exit_group
     131, // sigaltstack (new vCPU thread, argument in the RO page)
     130, // rt_sigsuspend (new vCPU thread waits for BOOT_SIG, mask in the RO page)
+    292, // dup3 (move a received backing fd to its warden-chosen cache slot)
 ];
 
 // ---------------------------------------------------------------------------
@@ -477,9 +482,10 @@ struct MmReqPage {
     mm_arg2: u64,
     mm_arg3: u64,
     mm_arg4: u64,
+    mm_arg5: u64,
     boot_sigmask: u64,
     clone_ss: StackT,
-    _pad1: [u64; 2],
+    _pad1: u64,
     vcpu_bpf_fprog: SockFprog,
     vcpu_bpf_filters: [SockFilter; MAX_BPF_INSNS],
 }
@@ -588,8 +594,8 @@ const _: () = {
     assert!(offset_of!(MmReqPage, has_fsgsbase) == 0x008);
     assert!(offset_of!(MmReqPage, spin_tsc) == 0x010);
     assert!(offset_of!(MmReqPage, mm_arg0) == 0x018);
-    assert!(offset_of!(MmReqPage, boot_sigmask) == 0x040);
-    assert!(offset_of!(MmReqPage, clone_ss) == 0x048);
+    assert!(offset_of!(MmReqPage, boot_sigmask) == 0x048);
+    assert!(offset_of!(MmReqPage, clone_ss) == 0x050);
     assert!(offset_of!(MmReqPage, vcpu_bpf_fprog) == 0x070);
     assert!(core::mem::size_of::<StackT>() == 24);
 
@@ -895,6 +901,12 @@ global_asm!(
     "je .Lst_mm_cmd_munmap",
     "cmp eax, {CMD_CLONE_VCPU}",
     "je .Lst_mm_cmd_clone",
+    "cmp eax, {CMD_MMAP_INSTALL}",
+    "je .Lst_mm_cmd_mmap",
+    "cmp eax, {CMD_MMAP_FD}",
+    "je .Lst_mm_cmd_mmap_fd",
+    "cmp eax, {CMD_CLOSE}",
+    "je .Lst_mm_cmd_close",
     "mov qword ptr [r12 + {OFF_MM_RET}], -22",      // -EINVAL
     "jmp .Lst_mm_publish_ack",
 
@@ -1003,23 +1015,64 @@ global_asm!(
     "jne .Lst_mm_mmap_bad_cmsg",
     "cmp dword ptr [rsp + 92], 1",                  // cmsg_type == SCM_RIGHTS
     "jne .Lst_mm_mmap_bad_cmsg",
-    "mov r13d, dword ptr [rsp + 96]",               // hold received fd in callee-saved r13d (never spill to RW stack)
-    "mov r8d, r13d",
+    // Guest code cannot create fds and bootstrap closed 0..=2, so SCM_RIGHTS always
+    // lands on fd 0. Use 0, never the fd number in the guest-writable cmsg buffer.
+    "cmp dword ptr [rsp + 96], 0",
+    "jne .Lst_mm_mmap_bad_cmsg",
+    "add rsp, 128",
+    "cmp dword ptr [r15 + {OFF_MM_CMD}], {CMD_MMAP_INSTALL}",
+    "je .Lst_mm_install",
 
+    // CMD_MMAP: map fd 0, then close it.
     "mov eax, 9",                                   // SYS_MMAP
     "mov rdi, qword ptr [r15 + {OFF_MM_ARG0}]",     // addr (from RO MmReqPage)
     "mov rsi, qword ptr [r15 + {OFF_MM_ARG1}]",     // len
     "mov rdx, qword ptr [r15 + {OFF_MM_ARG2}]",     // prot
     "mov r10, qword ptr [r15 + {OFF_MM_ARG3}]",     // flags
-    // r8 already holds fd
+    "xor r8d, r8d",                                 // fd 0
     "mov r9,  qword ptr [r15 + {OFF_MM_ARG4}]",     // offset
     "syscall",
     "mov qword ptr [r12 + {OFF_MM_RET}], rax",
-
-    "mov eax, 3",                                   // SYS_CLOSE
-    "mov edi, r13d",
+    "mov eax, 3",                                   // SYS_CLOSE(0)
+    "xor edi, edi",
     "syscall",
-    "add rsp, 128",
+    "jmp .Lst_mm_publish_ack",
+
+    // CMD_MMAP_INSTALL: move fd 0 to the warden-chosen cache fd `mm_arg5`, then map it.
+    ".Lst_mm_install:",
+    "mov eax, 292",                                 // SYS_DUP3(0, mm_arg5, 0)
+    "xor edi, edi",
+    "mov rsi, qword ptr [r15 + {OFF_MM_ARG5}]",
+    "xor edx, edx",
+    "syscall",
+    "mov r13, rax",
+    "mov eax, 3",                                   // SYS_CLOSE(0)
+    "xor edi, edi",
+    "syscall",
+    "test r13, r13",
+    "jns .Lst_mm_cmd_mmap_fd",
+    "mov qword ptr [r12 + {OFF_MM_RET}], r13",
+    "jmp .Lst_mm_publish_ack",
+
+    // CMD_MMAP_FD: map the cached fd `mm_arg5`.
+    ".Lst_mm_cmd_mmap_fd:",
+    "mov eax, 9",                                   // SYS_MMAP
+    "mov rdi, qword ptr [r15 + {OFF_MM_ARG0}]",
+    "mov rsi, qword ptr [r15 + {OFF_MM_ARG1}]",
+    "mov rdx, qword ptr [r15 + {OFF_MM_ARG2}]",
+    "mov r10, qword ptr [r15 + {OFF_MM_ARG3}]",
+    "mov r8,  qword ptr [r15 + {OFF_MM_ARG5}]",
+    "mov r9,  qword ptr [r15 + {OFF_MM_ARG4}]",
+    "syscall",
+    "mov qword ptr [r12 + {OFF_MM_RET}], rax",
+    "jmp .Lst_mm_publish_ack",
+
+    // CMD_CLOSE: drop the cached fd `mm_arg5`.
+    ".Lst_mm_cmd_close:",
+    "mov eax, 3",                                   // SYS_CLOSE
+    "mov rdi, qword ptr [r15 + {OFF_MM_ARG5}]",
+    "syscall",
+    "mov qword ptr [r12 + {OFF_MM_RET}], rax",
     "jmp .Lst_mm_publish_ack",
 
     ".Lst_mm_mmap_recv_err:",
@@ -1034,6 +1087,9 @@ global_asm!(
     ".Lst_mm_mmap_bad_cmsg:",
     "mov qword ptr [r12 + {OFF_MM_RET}], -5",       // -EIO
     "add rsp, 128",
+    "mov eax, 3",                                   // SYS_CLOSE(0), in case an fd arrived
+    "xor edi, edi",
+    "syscall",
     "jmp .Lst_mm_publish_ack",
 
     // --- CMD_MPROTECT ---
@@ -1878,6 +1934,9 @@ global_asm!(
     CMD_MPROTECT = const CMD_MPROTECT,
     CMD_MUNMAP = const CMD_MUNMAP,
     CMD_CLONE_VCPU = const CMD_CLONE_VCPU,
+    CMD_MMAP_INSTALL = const CMD_MMAP_INSTALL,
+    CMD_MMAP_FD = const CMD_MMAP_FD,
+    CMD_CLOSE = const CMD_CLOSE,
     CMD_GET_FP = const CMD_GET_FP,
     CMD_SET_FP = const CMD_SET_FP,
     CMD_DRAIN_KICK = const CMD_DRAIN_KICK,
@@ -1919,6 +1978,7 @@ global_asm!(
     OFF_MM_ARG2 = const offset_of!(MmReqPage, mm_arg2),
     OFF_MM_ARG3 = const offset_of!(MmReqPage, mm_arg3),
     OFF_MM_ARG4 = const offset_of!(MmReqPage, mm_arg4),
+    OFF_MM_ARG5 = const offset_of!(MmReqPage, mm_arg5),
     OFF_BOOT_SIGMASK = const offset_of!(MmReqPage, boot_sigmask),
     OFF_CLONE_SS = const offset_of!(MmReqPage, clone_ss),
     MM_REQ_HAS_FSGSBASE = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, has_fsgsbase)),
@@ -2877,10 +2937,17 @@ impl Drop for SharedMapping {
 }
 
 /// One vCPU stub thread. `tid` comes from `/proc/<pid>/task`, never from shared memory.
+///
+/// `busy` is the lease token and `fp_owner` the `VcpuId` (0 = none) whose live FP state
+/// sits in this thread's signal frame; both change on this thread's own cache line, so
+/// a vCPU re-leasing its own thread touches no state shared with other vCPUs.
+#[repr(align(64))]
 struct StubThread {
     slot: u32,
     tid: i32,
     shm: *mut VcpuShm,
+    busy: AtomicBool,
+    fp_owner: AtomicU32,
 }
 
 // SAFETY: `shm` stays mapped while the owning `StubProcess` lives (every `StubThread`
@@ -2907,32 +2974,38 @@ impl StubThread {
         // SAFETY: As in `state`.
         unsafe { raw_atomic(&raw const (*self.shm).warden_sleeping) }
     }
+
+    #[inline]
+    fn owner(&self) -> Option<VcpuId> {
+        match self.fp_owner.load(Ordering::Acquire) {
+            0 => None,
+            id => Some(VcpuId(id)),
+        }
+    }
 }
 
-struct SlotEntry {
-    thread: Arc<StubThread>,
-    busy: bool,
-    /// vCPU whose live FP state sits in this thread's signal frame.
-    fp_owner: Option<VcpuId>,
-}
-
+/// Slow-path pool state: thread creation and waiting.
 struct ThreadPool {
-    slots: Vec<SlotEntry>,
     creating: bool,
 }
 
 /// Exclusive use of one vCPU thread; returns it to the pool on drop.
 struct ThreadLease<'a> {
     stub: &'a StubProcess,
-    slot: usize,
-    thread: Arc<StubThread>,
+    thread: &'a StubThread,
 }
 
 impl Drop for ThreadLease<'_> {
     fn drop(&mut self) {
-        self.stub.lock_pool().slots[self.slot].busy = false;
-        self.stub.pool_cv.notify_all();
+        self.thread.busy.store(false, Ordering::SeqCst);
+        self.stub.wake_waiters();
     }
+}
+
+enum PoolStep<'a> {
+    Leased(ThreadLease<'a>),
+    Create(u32),
+    Wait,
 }
 
 struct StubMmapArgs {
@@ -2944,9 +3017,22 @@ struct StubMmapArgs {
     offset: u64,
 }
 
+/// First stub fd number of the backing-fd cache (fds `FD_CACHE_BASE..+FD_CACHE_SLOTS`).
+const FD_CACHE_BASE: u64 = 16;
+const FD_CACHE_SLOTS: usize = 64;
+
+/// A backing fd already installed in the stub. `fd` tracks the registry's fd guard, so
+/// an entry is valid only while that exact backing is still registered.
+struct CachedFd {
+    region: RegionId,
+    fd: Weak<OwnedFd>,
+}
+
 struct MmInner {
     /// Monotonic sequence number of the last MM RPC submitted to Thread 0.
     mm_seq: u32,
+    fd_cache: Vec<Option<CachedFd>>,
+    next_victim: usize,
 }
 
 struct StubProcess {
@@ -2968,10 +3054,15 @@ struct StubProcess {
     vcpu_shm_ptr: *mut VcpuShm,
     /// Serialises MM RPCs only; never held while guest code runs.
     mm_lock: Mutex<MmInner>,
+    /// vCPU threads by slot; slot `i` is set before `threads` exceeds `i`.
+    thread_slots: Box<[OnceLock<StubThread>]>,
+    /// Number of created vCPU threads (slots `0..threads`).
+    threads: AtomicU32,
     pool: Mutex<ThreadPool>,
     pool_cv: Condvar,
-    /// Number of created vCPU threads (slots `0..threads`), for teardown wakeups.
-    threads: AtomicU32,
+    /// Threads blocked on `pool_cv`; wakeups are skipped while zero, since
+    /// `Condvar::notify_all` costs a futex syscall even with no waiter.
+    waiters: AtomicUsize,
     _mm_req: SharedMapping,
     _proc_shm: SharedMapping,
     _vcpu_shm: SharedMapping,
@@ -3054,13 +3145,16 @@ impl StubProcess {
             mm_req_ptr,
             proc_shm_ptr,
             vcpu_shm_ptr,
-            mm_lock: Mutex::new(MmInner { mm_seq: 0 }),
-            pool: Mutex::new(ThreadPool {
-                slots: Vec::new(),
-                creating: false,
+            mm_lock: Mutex::new(MmInner {
+                mm_seq: 0,
+                fd_cache: (0..FD_CACHE_SLOTS).map(|_| None).collect(),
+                next_victim: 0,
             }),
-            pool_cv: Condvar::new(),
+            thread_slots: (0..MAX_VCPU_THREADS).map(|_| OnceLock::new()).collect(),
             threads: AtomicU32::new(0),
+            pool: Mutex::new(ThreadPool { creating: false }),
+            pool_cv: Condvar::new(),
+            waiters: AtomicUsize::new(0),
             _mm_req: mm_req,
             _proc_shm: proc_shm,
             _vcpu_shm: vcpu_shm,
@@ -3104,11 +3198,7 @@ impl StubProcess {
 
         // Create slot 0 eagerly so a single-vCPU space pays no thread creation in `run`.
         match stub.create_thread(0) {
-            Ok(thread) => stub.lock_pool().slots.push(SlotEntry {
-                thread,
-                busy: false,
-                fp_owner: None,
-            }),
+            Ok(thread) => stub.publish_thread(thread),
             Err(e) => {
                 stub.terminate_and_reap();
                 return Err(e);
@@ -3131,9 +3221,15 @@ impl StubProcess {
     /// Clone the vCPU thread for `slot` and wait until it parks in its command loop.
     ///
     /// Callers guarantee exclusivity (`ThreadPool::creating` or `spawn`).
-    fn create_thread(&self, slot: u32) -> Result<Arc<StubThread>, PlatformError> {
+    fn create_thread(&self, slot: u32) -> Result<StubThread, PlatformError> {
         let shm = self.vcpu_shm(slot);
-        let thread = StubThread { slot, tid: 0, shm };
+        let thread = StubThread {
+            slot,
+            tid: 0,
+            shm,
+            busy: AtomicBool::new(false),
+            fp_owner: AtomicU32::new(0),
+        };
         thread.state().store(STATE_BOOTING, Ordering::Relaxed);
         thread.stub_sleeping().store(0, Ordering::Relaxed);
         thread.warden_sleeping().store(0, Ordering::Relaxed);
@@ -3163,7 +3259,7 @@ impl StubProcess {
             let ret = self.mm_rpc_locked(
                 &mut mm,
                 CMD_CLONE_VCPU,
-                [altstack + ALTSTACK_STRIDE, 0, 0, 0, 0],
+                [altstack + ALTSTACK_STRIDE, 0, 0, 0, 0, 0],
                 None,
             )?;
             if ret == 0 {
@@ -3183,22 +3279,49 @@ impl StubProcess {
             self.terminate_and_reap();
             return Err(PlatformError::Backend(Errno::EIO.raw()));
         };
-        self.threads.fetch_max(slot + 1, Ordering::AcqRel);
-        Ok(Arc::new(StubThread { slot, tid, shm }))
+        Ok(StubThread { tid, ..thread })
     }
 
-    fn take_slot<'a>(&'a self, pool: &mut ThreadPool, slot: usize) -> ThreadLease<'a> {
-        pool.slots[slot].busy = true;
-        ThreadLease {
+    /// Make a created thread visible to leases (`slot == threads`, creation is exclusive).
+    fn publish_thread(&self, thread: StubThread) {
+        let slot = thread.slot;
+        let _ = self.thread_slots[slot as usize].set(thread);
+        self.threads.store(slot + 1, Ordering::Release);
+    }
+
+    fn thread(&self, slot: u32) -> Option<&StubThread> {
+        if slot < self.threads.load(Ordering::Acquire) {
+            self.thread_slots[slot as usize].get()
+        } else {
+            None
+        }
+    }
+
+    fn created_threads(&self) -> impl Iterator<Item = &StubThread> {
+        (0..self.threads.load(Ordering::Acquire)).filter_map(|s| self.thread(s))
+    }
+
+    fn try_lease(&self, thread: &StubThread) -> Option<ThreadLease<'_>> {
+        let t = self.thread(thread.slot)?;
+        t.busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .ok()?;
+        Some(ThreadLease {
             stub: self,
-            slot,
-            thread: Arc::clone(&pool.slots[slot].thread),
+            thread: t,
+        })
+    }
+
+    fn wake_waiters(&self) {
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            let _pool = self.lock_pool();
+            self.pool_cv.notify_all();
         }
     }
 
     /// Lease a vCPU thread for `run(vcpu)`. Preference: the thread already holding
-    /// `vcpu`'s FP state, an idle unowned thread, a new thread, an idle thread owned
-    /// by another vCPU. Returns `Ok(None)` if a kick arrives while waiting.
+    /// `vcpu`'s FP state (lock-free), an idle unowned thread, a new thread, an idle thread
+    /// owned by another vCPU. Returns `Ok(None)` if a kick arrives while waiting.
     fn lease_for_run(
         &self,
         vcpu: VcpuId,
@@ -3209,96 +3332,120 @@ impl StubProcess {
             if vcpu_state.take_pending_kick() {
                 return Ok(None);
             }
-            let live = vcpu_state.lock_inner().live;
+            let own = match vcpu_state.lock_inner().live {
+                Some((sp, s)) if sp == space => self.thread(s).filter(|t| t.owner() == Some(vcpu)),
+                _ => None,
+            };
+            if let Some(t) = own
+                && let Some(lease) = self.try_lease(t)
+            {
+                return Ok(Some(lease));
+            }
+
             let mut pool = self.lock_pool();
-            if let Some((sp, s)) = live
-                && sp == space
-                && let Some(entry) = pool.slots.get(s as usize)
-                && entry.fp_owner == Some(vcpu)
-            {
-                if !entry.busy {
-                    return Ok(Some(self.take_slot(&mut pool, s as usize)));
-                }
-                drop(self.pool_cv.wait_timeout(pool, POOL_WAIT));
-                continue;
-            }
-            if let Some(s) = pool
-                .slots
-                .iter()
-                .position(|e| !e.busy && e.fp_owner.is_none())
-            {
-                return Ok(Some(self.take_slot(&mut pool, s)));
-            }
-            if pool.creating {
-                drop(self.pool_cv.wait_timeout(pool, POOL_WAIT));
-                continue;
-            }
-            if (pool.slots.len() as u64) < MAX_VCPU_THREADS {
-                let slot = pool.slots.len();
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            let step = self.pick_for_run(vcpu, own.is_some(), &pool);
+            if let PoolStep::Create(_) = step {
                 pool.creating = true;
-                drop(pool);
-                let created = self.create_thread(slot as u32);
-                let mut pool = self.lock_pool();
-                pool.creating = false;
-                let out = created.map(|thread| {
-                    pool.slots.push(SlotEntry {
-                        thread,
-                        busy: false,
-                        fp_owner: None,
+            }
+            match step {
+                PoolStep::Leased(lease) => {
+                    self.waiters.fetch_sub(1, Ordering::SeqCst);
+                    return Ok(Some(lease));
+                }
+                PoolStep::Create(slot) => {
+                    self.waiters.fetch_sub(1, Ordering::SeqCst);
+                    drop(pool);
+                    let created = self.create_thread(slot);
+                    let lease = created.map(|t| {
+                        t.busy.store(true, Ordering::SeqCst);
+                        self.publish_thread(t);
+                        ThreadLease {
+                            stub: self,
+                            thread: self.thread(slot).expect("published thread"),
+                        }
                     });
-                    self.take_slot(&mut pool, slot)
-                });
-                drop(pool);
-                self.pool_cv.notify_all();
-                return out.map(Some);
+                    self.lock_pool().creating = false;
+                    self.wake_waiters();
+                    return lease.map(Some);
+                }
+                PoolStep::Wait => {
+                    let pool = self
+                        .pool_cv
+                        .wait_timeout(pool, POOL_WAIT)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    self.waiters.fetch_sub(1, Ordering::SeqCst);
+                    drop(pool);
+                }
             }
-            if let Some(s) = pool.slots.iter().position(|e| !e.busy) {
-                return Ok(Some(self.take_slot(&mut pool, s)));
-            }
-            drop(self.pool_cv.wait_timeout(pool, POOL_WAIT));
         }
+    }
+
+    fn pick_for_run(&self, vcpu: VcpuId, own_busy: bool, pool: &ThreadPool) -> PoolStep<'_> {
+        // The thread holding this vCPU's FP state was busy a moment ago: wait for it (or
+        // for whoever leased it to move the FP state out) rather than copy FP state.
+        if own_busy && let Some(t) = self.created_threads().find(|t| t.owner() == Some(vcpu)) {
+            return match self.try_lease(t) {
+                Some(lease) => PoolStep::Leased(lease),
+                None => PoolStep::Wait,
+            };
+        }
+        for t in self.created_threads().filter(|t| t.owner().is_none()) {
+            if let Some(lease) = self.try_lease(t) {
+                return PoolStep::Leased(lease);
+            }
+        }
+        if pool.creating {
+            return PoolStep::Wait;
+        }
+        let count = self.threads.load(Ordering::Acquire);
+        if u64::from(count) < MAX_VCPU_THREADS {
+            return PoolStep::Create(count);
+        }
+        self.created_threads()
+            .find_map(|t| self.try_lease(t))
+            .map_or(PoolStep::Wait, PoolStep::Leased)
     }
 
     /// Lease `slot` once idle, as long as it still holds `vcpu`'s FP state.
     fn lease_if_owner(&self, slot: u32, vcpu: VcpuId, block: bool) -> Option<ThreadLease<'_>> {
-        let mut pool = self.lock_pool();
         loop {
-            let entry = pool.slots.get(slot as usize)?;
-            if entry.fp_owner != Some(vcpu) {
+            let t = self.thread(slot)?;
+            if t.owner() != Some(vcpu) {
                 return None;
             }
-            if !entry.busy {
-                return Some(self.take_slot(&mut pool, slot as usize));
+            if let Some(lease) = self.try_lease(t) {
+                return (t.owner() == Some(vcpu)).then_some(lease);
             }
             if !block {
                 return None;
             }
-            pool = self
-                .pool_cv
-                .wait_timeout(pool, POOL_WAIT)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
+            let pool = self.lock_pool();
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            if t.busy.load(Ordering::SeqCst) && t.owner() == Some(vcpu) {
+                let pool = self
+                    .pool_cv
+                    .wait_timeout(pool, POOL_WAIT)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(pool);
+            }
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
-    fn fp_owner(&self, slot: usize) -> Option<VcpuId> {
-        self.lock_pool().slots[slot].fp_owner
-    }
-
-    fn set_fp_owner(&self, slot: usize, owner: Option<VcpuId>) {
-        self.lock_pool().slots[slot].fp_owner = owner;
-        self.pool_cv.notify_all();
+    fn set_fp_owner(&self, t: &StubThread, owner: Option<VcpuId>) {
+        t.fp_owner
+            .store(owner.map_or(0, |v| v.0), Ordering::Release);
+        self.wake_waiters();
     }
 
     fn clear_fp_owner_if(&self, slot: u32, vcpu: VcpuId) {
-        let mut pool = self.lock_pool();
-        if let Some(e) = pool.slots.get_mut(slot as usize)
-            && e.fp_owner == Some(vcpu)
-        {
-            e.fp_owner = None;
+        if let Some(t) = self.thread(slot) {
+            let _ = t
+                .fp_owner
+                .compare_exchange(vcpu.0, 0, Ordering::AcqRel, Ordering::Relaxed);
+            self.wake_waiters();
         }
-        drop(pool);
-        self.pool_cv.notify_all();
     }
 
     #[inline]
@@ -3634,7 +3781,7 @@ impl StubProcess {
         &self,
         guard: &mut MmInner,
         cmd: u32,
-        args: [u64; 5],
+        args: [u64; 6],
         fd: Option<i32>,
     ) -> Result<u64, PlatformError> {
         let prev_seq = guard.mm_seq;
@@ -3654,6 +3801,7 @@ impl StubProcess {
             core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg2, args[2]);
             core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg3, args[3]);
             core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg4, args[4]);
+            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg5, args[5]);
         }
         if let Some(fd) = fd {
             send_fd_over_socket(self.parent_sock.as_raw_fd(), fd)?;
@@ -3672,29 +3820,93 @@ impl StubProcess {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn rpc_mmap(&self, req: StubMmapArgs) -> Result<(), PlatformError> {
+    /// Map `req`. When the backing has a registry fd guard, its fd is sent to the stub once
+    /// and kept at a warden-chosen fd number; later maps of that backing skip
+    /// `sendmsg`/`recvmsg`/`close` entirely.
+    fn rpc_mmap(
+        &self,
+        req: StubMmapArgs,
+        cache_key: Option<(RegionId, &Arc<OwnedFd>)>,
+    ) -> Result<(), PlatformError> {
         let mut mm = self.lock_mm();
-        let mapped = self.mm_rpc_locked(
-            &mut mm,
-            CMD_MMAP,
-            [req.addr, req.len, req.prot, req.flags, req.offset],
-            Some(req.fd),
-        )?;
+        let args = |cache_fd: u64| [req.addr, req.len, req.prot, req.flags, req.offset, cache_fd];
+        let mapped = match cache_key {
+            None => self.mm_rpc_locked(&mut mm, CMD_MMAP, args(0), Some(req.fd))?,
+            Some((region, guard)) => {
+                let hit = mm.fd_cache.iter().position(|e| {
+                    e.as_ref().is_some_and(|c| {
+                        c.region == region && c.fd.upgrade().is_some_and(|a| Arc::ptr_eq(&a, guard))
+                    })
+                });
+                match hit {
+                    Some(i) => self.mm_rpc_locked(
+                        &mut mm,
+                        CMD_MMAP_FD,
+                        args(FD_CACHE_BASE + i as u64),
+                        None,
+                    )?,
+                    None => {
+                        let i = self.evict_fd_cache_locked(&mut mm)?;
+                        let ret = self.mm_rpc_locked(
+                            &mut mm,
+                            CMD_MMAP_INSTALL,
+                            args(FD_CACHE_BASE + i as u64),
+                            Some(req.fd),
+                        )?;
+                        mm.fd_cache[i] = Some(CachedFd {
+                            region,
+                            fd: Arc::downgrade(guard),
+                        });
+                        ret
+                    }
+                }
+            }
+        };
         if mapped != req.addr {
             return Err(PlatformError::InvalidAddress);
         }
         Ok(())
     }
 
+    /// Close cached fds whose backing is gone (so the stub stops pinning it) and return
+    /// a free slot, evicting round-robin when all are live. `CMD_MMAP_INSTALL`'s `dup3`
+    /// replaces an evicted live fd atomically.
+    fn evict_fd_cache_locked(&self, mm: &mut MmInner) -> Result<usize, PlatformError> {
+        for i in 0..FD_CACHE_SLOTS {
+            if mm.fd_cache[i]
+                .as_ref()
+                .is_some_and(|c| c.fd.strong_count() == 0)
+            {
+                mm.fd_cache[i] = None;
+                self.mm_rpc_locked(
+                    mm,
+                    CMD_CLOSE,
+                    [0, 0, 0, 0, 0, FD_CACHE_BASE + i as u64],
+                    None,
+                )?;
+            }
+        }
+        let slot = match mm.fd_cache.iter().position(Option::is_none) {
+            Some(i) => i,
+            None => {
+                let i = mm.next_victim;
+                mm.next_victim = (i + 1) % FD_CACHE_SLOTS;
+                i
+            }
+        };
+        mm.fd_cache[slot] = None;
+        Ok(slot)
+    }
+
     fn rpc_mprotect(&self, addr: u64, len: u64, prot: u64) -> Result<(), PlatformError> {
         let mut mm = self.lock_mm();
-        self.mm_rpc_locked(&mut mm, CMD_MPROTECT, [addr, len, prot, 0, 0], None)
+        self.mm_rpc_locked(&mut mm, CMD_MPROTECT, [addr, len, prot, 0, 0, 0], None)
             .map(|_| ())
     }
 
     fn rpc_munmap(&self, addr: u64, len: u64) -> Result<(), PlatformError> {
         let mut mm = self.lock_mm();
-        self.mm_rpc_locked(&mut mm, CMD_MUNMAP, [addr, len, 0, 0, 0], None)
+        self.mm_rpc_locked(&mut mm, CMD_MUNMAP, [addr, len, 0, 0, 0, 0], None)
             .map(|_| ())
     }
 
@@ -3981,13 +4193,7 @@ impl SeccompTrapPlatform {
     #[doc(hidden)]
     pub fn debug_vcpu_threads(&self, space: SpaceId) -> Vec<(u32, i32)> {
         self.get_space(space)
-            .map(|s| {
-                s.lock_pool()
-                    .slots
-                    .iter()
-                    .map(|e| (e.thread.slot, e.thread.tid))
-                    .collect()
-            })
+            .map(|s| s.created_threads().map(|t| (t.slot, t.tid)).collect())
             .unwrap_or_default()
     }
 
@@ -4089,15 +4295,13 @@ impl Platform for SeccompTrapPlatform {
         // still running guest code are skipped: their `run` returns an error once the stub
         // dies. Every RPC is bounded by `INTERNAL_RPC_TIMEOUT_NS` (B2).
         let owners: Vec<(u32, VcpuId)> = stub
-            .lock_pool()
-            .slots
-            .iter()
-            .filter_map(|e| Some((e.thread.slot, e.fp_owner?)))
+            .created_threads()
+            .filter_map(|t| Some((t.slot, t.owner()?)))
             .collect();
         for (slot, owner) in owners {
             let alive = !stub.proc_dead() && !stub.poll_stub_exited();
             let fp = match stub.lease_if_owner(slot, owner, false) {
-                Some(lease) if alive => stub.rpc_get_fp(&lease.thread).ok(),
+                Some(lease) if alive => stub.rpc_get_fp(lease.thread).ok(),
                 _ => None,
             };
             self.store_pulled_fp(owner, space, slot, fp);
@@ -4160,14 +4364,22 @@ impl Platform for SeccompTrapPlatform {
         let stub = self.get_space(space)?;
         // Keep `resolved._fd_guard` alive across `sendmsg(SCM_RIGHTS)` and the stub `mmap` RPC!
         let resolved = resolve_map_source(&self.registry, &X86_64_LAYOUT, at, src)?;
-        let res = stub.rpc_mmap(StubMmapArgs {
-            addr: at.start,
-            len: at.len,
-            prot: prot_to_linux(prot) as u64,
-            flags: resolved.flags as u64,
-            fd: resolved.fd,
-            offset: resolved.file_offset,
-        });
+        let region = match src {
+            MapSource::Extents(run) => Some(run.region),
+            MapSource::Device(_) => None,
+        };
+        let cache_key = region.zip(resolved._fd_guard.as_ref());
+        let res = stub.rpc_mmap(
+            StubMmapArgs {
+                addr: at.start,
+                len: at.len,
+                prot: prot_to_linux(prot) as u64,
+                flags: resolved.flags as u64,
+                fd: resolved.fd,
+                offset: resolved.file_offset,
+            },
+            cache_key,
+        );
         drop(resolved);
         res
     }
@@ -4257,7 +4469,7 @@ impl Platform for SeccompTrapPlatform {
             && let Ok(stub) = self.get_space(space_id)
             && let Some(lease) = stub.lease_if_owner(slot, vcpu, true)
         {
-            let live_fp = stub.rpc_get_fp(&lease.thread)?;
+            let live_fp = stub.rpc_get_fp(lease.thread)?;
             vcpu_state.lock_inner().fp = live_fp;
             live_fp
         } else if live.is_some() {
@@ -4346,8 +4558,8 @@ impl SeccompTrapPlatform {
             return Ok(());
         };
         if let Some(lease) = other_stub.lease_if_owner(slot, vcpu, true) {
-            let pulled = other_stub.rpc_get_fp(&lease.thread)?;
-            other_stub.set_fp_owner(lease.slot, None);
+            let pulled = other_stub.rpc_get_fp(lease.thread)?;
+            other_stub.set_fp_owner(lease.thread, None);
             drop(lease);
             self.store_pulled_fp(vcpu, other_space, slot, Some(pulled));
         }
@@ -4389,7 +4601,7 @@ impl SeccompTrapPlatform {
         guest_regs.ds = USER_DS;
         guest_regs.es = USER_DS;
 
-        let t = &lease.thread;
+        let t = lease.thread;
         stub.write_resume_cmd(t, &guest_regs);
         stub.signal_cmd(t);
         let result = stub.wait_for_guest_exit(t).and_then(|()| {
@@ -4438,7 +4650,7 @@ impl SeccompTrapPlatform {
         stub: &StubProcess,
         lease: &ThreadLease<'_>,
     ) -> Result<(), PlatformError> {
-        let current_owner = stub.fp_owner(lease.slot);
+        let current_owner = lease.thread.owner();
         let (dirty, fp_to_load) = {
             let vi = vcpu_state.lock_inner();
             (vi.fp_dirty_to_stub, vi.fp)
@@ -4453,14 +4665,14 @@ impl SeccompTrapPlatform {
         if let Some(other) = current_owner
             && other != vcpu
         {
-            let saved = stub.rpc_get_fp(&lease.thread)?;
-            stub.set_fp_owner(lease.slot, None);
+            let saved = stub.rpc_get_fp(lease.thread)?;
+            stub.set_fp_owner(lease.thread, None);
             self.store_pulled_fp(other, space, lease.thread.slot, Some(saved));
         }
 
         // 2. Push `vcpu`'s FP state into this thread (overwriting `xstate_bv = 3` cleanly).
-        stub.rpc_set_fp(&lease.thread, &fp_to_load)?;
-        stub.set_fp_owner(lease.slot, Some(vcpu));
+        stub.rpc_set_fp(lease.thread, &fp_to_load)?;
+        stub.set_fp_owner(lease.thread, Some(vcpu));
         let mut vi = vcpu_state.lock_inner();
         vi.fp = fp_to_load;
         vi.fp_dirty_to_stub = false;
@@ -4589,7 +4801,7 @@ mod tests {
                 stub.send_thread_signal(lease.thread.tid, KICK_SIG)
                     .expect("send KICK_SIG");
             }
-            stub.rpc_drain_kick(&lease.thread).expect("rpc_drain_kick");
+            stub.rpc_drain_kick(lease.thread).expect("rpc_drain_kick");
         }
 
         // Now run a single guest `SYS_GETPID`; if any of the 3 queued `KICK_SIG` instances
