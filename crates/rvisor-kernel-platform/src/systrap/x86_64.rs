@@ -75,7 +75,8 @@
 //!   With `SeccompTrapConfig::adaptive` the warden decides every spin from warden
 //!   memory ([`SpinBackoff`]) and tells the stub per request whether to spin on its
 //!   next wait (`spin_hint` / `mm_spin_hint`); a guest that rewrites a hint changes only
-//!   whether its own stub thread spins, never past `spin_tsc`.
+//!   whether a thread of its own stub (a vCPU thread or Thread 0) spins, never past
+//!   `spin_tsc`.
 //! - Syscall-site patching (`usertrap`, needs `FSGSBASE`, `SeccompTrapConfig::patch_threshold`):
 //!   a `mov $nr, %eax; syscall` (`b8 imm32 0f 05`, both in one page, page mapped exactly
 //!   `R|X` from a backing with no writable alias) that traps `patch_threshold` times
@@ -1013,7 +1014,8 @@ global_asm!(
     // Executed by Thread 0 under the MM-thread filter, and by a freshly cloned vCPU
     // thread (same filter, inherited) until it installs its own vCPU filter.
     // Registers: rbx = stub_base, r12 = ProcShm (RW), r15 = mm_req (RO), r14d = last_seq.
-    // Control flow depends only on registers and the RO page, never on RW memory.
+    // Requests and their arguments come only from registers and the RO page; RW memory
+    // (`mm_spin_hint`) only decides whether Thread 0 spins before it sleeps.
     // =======================================================================
     ".balign 16",
     ".globl __rvisor_stub_mm_start",
@@ -4352,14 +4354,18 @@ impl StubProcess {
     /// Wait (unbounded, until guest traps/kicks or stub dies) for `t` to publish `STATE_STUB_EXIT`.
     fn wait_for_guest_exit(&self, t: &StubThread) -> Result<(), PlatformError> {
         let r = self.wait_for_thread_state(t, STATE_STUB_EXIT, None);
-        t.backoff.done();
+        if self.spin_adaptive {
+            t.backoff.done();
+        }
         r
     }
 
     /// Bounded internal RPC wait for `t` to publish `STATE_STUB_READY`.
     fn wait_for_stub_ready(&self, t: &StubThread) -> Result<(), PlatformError> {
         let r = self.wait_for_thread_state(t, STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS));
-        t.backoff.done();
+        if self.spin_adaptive {
+            t.backoff.done();
+        }
         r
     }
 
@@ -4620,7 +4626,9 @@ impl StubProcess {
         self.mm_reply().store(0, Ordering::SeqCst);
         self.signal_mm_to_stub(next_seq);
         let reply = self.wait_mm_reply();
-        self.mm_backoff.done();
+        if self.spin_adaptive {
+            self.mm_backoff.done();
+        }
         match reply? {
             0 => Ok(()),
             254 if matches!(cmd, CMD_MMAP | CMD_MMAP_INSTALL | CMD_MMAP_FD) => {
