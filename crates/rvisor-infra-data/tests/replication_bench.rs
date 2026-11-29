@@ -147,6 +147,7 @@ fn start_raft() -> Group {
     let mut rafts = Vec::new();
     let mut servers = Vec::new();
     let mut addrs = HashMap::new();
+    let mut logs = Vec::new();
     for (id, b) in (1..=3u64).zip(bounds) {
         let cfg = RaftConfig::new(
             id,
@@ -158,9 +159,11 @@ fn start_raft() -> Group {
             RaftNode::spawn(cfg, DataRaftStateMachine::new("local", 1), Some(b))
                 .expect("spawn raft"),
         );
+        let log = Arc::new(RaftDataLog::from_node(Arc::clone(&node)));
+        logs.push(Arc::clone(&log));
         let svc = DataService::with_raft_log(
             DataServiceConfig::default(),
-            Arc::new(RaftDataLog::from_node(Arc::clone(&node))),
+            log,
             Arc::new(MemoryStore::new()),
             Arc::new(SystemClock::new()),
         )
@@ -169,6 +172,11 @@ fn start_raft() -> Group {
         addrs.insert(id, s.bound_addr().to_string());
         servers.push(s);
         rafts.push(node);
+    }
+    for log in &logs {
+        for (&id, addr) in &addrs {
+            log.set_peer_addr(id, addr.clone());
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     let leader = loop {
