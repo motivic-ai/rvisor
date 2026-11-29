@@ -1,0 +1,2326 @@
+//! Acceptance tests for Linux x86-64 `KvmPlatform` (K1).
+//!
+//! All tests are non-ignored and run on Linux x86-64 hosts with `/dev/kvm`.
+//! On hosts without `/dev/kvm` (e.g. standard CI runners), `KvmPlatform::new()`
+//! returns `Err(PlatformError::Unsupported)` and each test skips cleanly.
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use rvisor_kernel_abi::signal::{BUS_ADRALN, SI_KERNEL, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
+use rvisor_kernel_arch::x86_64::{
+    FXSAVE_FP_LAYOUT, FpState, PAGE_SIZE, SIGRETURN_TRAMPOLINE, X86_64, X86_64_LAYOUT,
+    XFEATURE_MASK_FPSSE, XSTATE_HEADER_SIZE, eflags, syscall,
+};
+use rvisor_kernel_arch::{Arch, ArchKind};
+use rvisor_kernel_core::{
+    Access, CacheMode, DeviceRange, DirtyRange, Exit, ExtentRun, GuestRange, Host, MapSource,
+    Platform, PlatformError, Prot, RegionId, SignalInfo, VcpuConfig, VcpuId,
+};
+use rvisor_kernel_platform::{BackingRegistry, KvmPlatform, LinuxHost};
+
+const PAGE: usize = PAGE_SIZE as usize;
+
+/// Construct a `KvmPlatform`, returning `None` (clean skip) only when `/dev/kvm`
+/// is unavailable on the host (`PlatformError::Unsupported`).
+fn try_kvm() -> Option<KvmPlatform> {
+    match KvmPlatform::new() {
+        Ok(p) => Some(p),
+        Err(PlatformError::Unsupported) => {
+            eprintln!("skipping KVM test: /dev/kvm not available on this host");
+            None
+        }
+        Err(e) => panic!("unexpected KvmPlatform::new() error: {e:?}"),
+    }
+}
+
+fn write_bytes(base: usize, offset: usize, bytes: &[u8]) {
+    // SAFETY: Caller passes an active host backing mapping covering `[offset..offset + bytes.len())`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + offset) as *mut u8, bytes.len());
+    }
+}
+
+fn read_u64(base: usize, offset: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    // SAFETY: Caller passes an active host backing mapping covering `[offset..offset + 8)`.
+    unsafe {
+        core::ptr::copy_nonoverlapping((base + offset) as *const u8, buf.as_mut_ptr(), 8);
+    }
+    u64::from_le_bytes(buf)
+}
+
+fn write_u64(base: usize, offset: usize, val: u64) {
+    write_bytes(base, offset, &val.to_le_bytes());
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let pid = std::process::id();
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("rvisor-kvm-{tag}-{pid}-{seq}"));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn kvm_x86_64_syscall_trap_fs_base_tls_and_thread_movability() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let kvm = Arc::new(kvm);
+
+    // Verify object safety (`&dyn Platform`), PlatformCaps, and Rule H2 layout.
+    let dyn_platform: &dyn Platform = &*kvm;
+    let caps = dyn_platform.caps();
+    assert_eq!(caps.arch, ArchKind::X86_64);
+    assert!(caps.cpu_feature_masking);
+    assert!(caps.native_dirty_tracking);
+    assert!(caps.precise_fault_access);
+    assert!(!caps.device_mapping);
+    assert!(caps.vcpu_thread_movable);
+    assert_eq!(caps.fp_state, FXSAVE_FP_LAYOUT);
+    assert_eq!(dyn_platform.layout(), X86_64_LAYOUT);
+
+    let host = LinuxHost::new();
+    let backing = host.alloc_backing(3 * PAGE).expect("alloc backing");
+
+    // Page 0: code
+    //   mov r12, qword ptr fs:[0]   ; 64 4c 8b 24 25 00 00 00 00  (9 bytes)
+    //   syscall                     ; 0f 05                       (2 bytes -> RIP = +11)
+    //   mov r13, rax                ; 49 89 c5                    (3 bytes)
+    //   mov r14, qword ptr fs:[8]   ; 64 4c 8b 34 25 08 00 00 00  (9 bytes)
+    //   mov rax, 60                 ; 48 c7 c0 3c 00 00 00        (7 bytes)
+    //   syscall                     ; 0f 05                       (2 bytes -> RIP = +32)
+    let code: &[u8] = &[
+        0x64, 0x4c, 0x8b, 0x24, 0x25, 0x00, 0x00, 0x00, 0x00, // mov r12, fs:[0]
+        0x0f, 0x05, // syscall #1
+        0x49, 0x89, 0xc5, // mov r13, rax
+        0x64, 0x4c, 0x8b, 0x34, 0x25, 0x08, 0x00, 0x00, 0x00, // mov r14, fs:[8]
+        0x48, 0xc7, 0xc0, 0x3c, 0x00, 0x00, 0x00, // mov rax, 60
+        0x0f, 0x05, // syscall #2
+    ];
+    write_bytes(backing.base, 0, code);
+
+    // Page 1: TLS data
+    let tls_val0 = 0x1122_3344_5566_7788u64;
+    let tls_val1 = 0xaabb_ccdd_eeff_0011u64;
+    write_u64(backing.base, PAGE, tls_val0);
+    write_u64(backing.base, PAGE + 8, tls_val1);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    let code_va = 0x0040_0000u64;
+    let tls_va = 0x0050_0000u64;
+    let stack_va = 0x0060_0000u64;
+
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    kvm.map(
+        space,
+        GuestRange::new(tls_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map tls");
+    kvm.map(
+        space,
+        GuestRange::new(stack_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 2 * PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map stack");
+
+    let mut regs = X86_64::init_user_regs(code_va, stack_va + PAGE_SIZE - 8);
+    X86_64::set_tls(&mut regs, tls_va);
+    regs.rax = 39; // SYS_getpid
+    regs.rdi = 0x1111;
+    regs.rsi = 0x2222;
+    regs.rdx = 0x3333;
+    regs.r10 = 0x4444;
+    regs.r8 = 0x5555;
+    regs.r9 = 0x6666;
+
+    let exit1 = kvm.run(vcpu, space, &mut regs).expect("run #1");
+    assert_eq!(exit1, Exit::Syscall);
+    assert_eq!(X86_64::syscall_nr(&regs), 39);
+    assert_eq!(regs.rax, 39);
+    assert_eq!(
+        X86_64::syscall_args(&regs),
+        [0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666]
+    );
+    assert_eq!(regs.r12, tls_val0, "guest %fs:0 read must match TLS page");
+    assert_eq!(X86_64::tls(&regs), tls_va, "fs_base must be preserved");
+    assert_eq!(regs.rip, code_va + 11);
+    assert_eq!(regs.rsp, stack_va + PAGE_SIZE - 8);
+
+    // Move the vCPU to another OS thread and resume across the sysretq fast path.
+    X86_64::set_syscall_ret(&mut regs, 0xdead_beef_cafe_1234);
+    let kvm_clone = Arc::clone(&kvm);
+    let regs_after = std::thread::spawn(move || {
+        let exit2 = kvm_clone.run(vcpu, space, &mut regs).expect("run #2");
+        assert_eq!(exit2, Exit::Syscall);
+        regs
+    })
+    .join()
+    .expect("join worker thread");
+
+    assert_eq!(X86_64::syscall_nr(&regs_after), 60);
+    assert_eq!(regs_after.r13, 0xdead_beef_cafe_1234);
+    assert_eq!(regs_after.r14, tls_val1);
+    assert_eq!(X86_64::tls(&regs_after), tls_va);
+    assert_eq!(regs_after.rip, code_va + 32);
+
+    // Verify `prepare_syscall_restart` cleanly exits the sysretq fast path and
+    // re-executes the 2-byte `syscall` instruction with `orig_rax`.
+    let mut restart_regs = regs_after;
+    X86_64::prepare_syscall_restart(&mut restart_regs);
+    assert_eq!(restart_regs.rip, code_va + 30);
+    assert_eq!(
+        kvm.run(vcpu, space, &mut restart_regs)
+            .expect("run restarted syscall"),
+        Exit::Syscall
+    );
+    assert_eq!(X86_64::syscall_nr(&restart_regs), 60);
+    assert_eq!(restart_regs.rip, code_va + 32);
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(backing.id).expect("release backing");
+}
+
+#[test]
+fn kvm_x86_64_concurrent_multi_vcpu_shared_space_isolation() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let kvm = Arc::new(kvm);
+    let host = LinuxHost::new();
+    let backing = host.alloc_backing(3 * PAGE).expect("alloc backing");
+
+    // Code: read `%fs:0` into r12, fault reading `[r12 + 0x100000]` (unmapped),
+    // then after host advances RIP past the load, issue `syscall` with rax = r12.
+    //   0: mov r12, qword ptr fs:[0]   (64 4c 8b 24 25 00 00 00 00)  9 bytes
+    //   9: mov rax, [rdi]              (48 8b 07)                    3 bytes -> #PF(READ)
+    //  12: mov rax, r12                (4c 89 e0)                    3 bytes
+    //  15: syscall                     (0f 05)                       2 bytes
+    let code: &[u8] = &[
+        0x64, 0x4c, 0x8b, 0x24, 0x25, 0x00, 0x00, 0x00, 0x00, // mov r12, fs:[0]
+        0x48, 0x8b, 0x07, // mov rax, [rdi]
+        0x4c, 0x89, 0xe0, // mov rax, r12
+        0x0f, 0x05, // syscall
+    ];
+    write_bytes(backing.base, 0, code);
+    write_u64(backing.base, PAGE, 0xaaaa_1111_2222_3333);
+    write_u64(backing.base, 2 * PAGE, 0xbbbb_4444_5555_6666);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let code_va = 0x0040_0000u64;
+    let tls0_va = 0x0050_0000u64;
+    let tls1_va = 0x0051_0000u64;
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    kvm.map(
+        space,
+        GuestRange::new(tls0_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ,
+    )
+    .expect("map tls0");
+    kvm.map(
+        space,
+        GuestRange::new(tls1_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 2 * PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ,
+    )
+    .expect("map tls1");
+
+    let vcpu0 = kvm.new_vcpu(&VcpuConfig::default()).expect("vcpu0");
+    let vcpu1 = kvm.new_vcpu(&VcpuConfig::default()).expect("vcpu1");
+    assert_ne!(vcpu0, vcpu1);
+
+    let run_worker = |vcpu: VcpuId, tls_va: u64, fault_va: u64, expect_val: u64| {
+        let kvm = Arc::clone(&kvm);
+        std::thread::spawn(move || {
+            for _ in 0..50 {
+                let mut regs = X86_64::init_user_regs(code_va, tls_va);
+                X86_64::set_tls(&mut regs, tls_va);
+                regs.rdi = fault_va;
+                assert_eq!(
+                    kvm.run(vcpu, space, &mut regs).expect("fault run"),
+                    Exit::Fault {
+                        addr: fault_va,
+                        access: Access::READ,
+                    }
+                );
+                assert_eq!(regs.r12, expect_val);
+                assert_eq!(regs.rip, code_va + 9);
+                regs.rip = code_va + 12;
+                assert_eq!(
+                    kvm.run(vcpu, space, &mut regs).expect("syscall run"),
+                    Exit::Syscall
+                );
+                assert_eq!(X86_64::syscall_nr(&regs), expect_val);
+                assert_eq!(X86_64::tls(&regs), tls_va);
+            }
+        })
+    };
+
+    let t0 = run_worker(vcpu0, tls0_va, 0x0080_0000, 0xaaaa_1111_2222_3333);
+    let t1 = run_worker(vcpu1, tls1_va, 0x0090_0000, 0xbbbb_4444_5555_6666);
+    t0.join().expect("join t0");
+    t1.join().expect("join t1");
+
+    kvm.destroy_vcpu(vcpu0).expect("destroy vcpu0");
+    kvm.destroy_vcpu(vcpu1).expect("destroy vcpu1");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(backing.id).expect("release backing");
+}
+
+#[test]
+fn kvm_x86_64_fp_state_round_trip_xmm_paddq() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let host = LinuxHost::new();
+    let backing = host.alloc_backing(2 * PAGE).expect("alloc backing");
+
+    // Page 0: SSE instructions operating on preloaded XMM0, XMM1 and memory [rbx]:
+    //   movdqu xmm2, [rbx]   ; f3 0f 6f 13
+    //   paddq  xmm0, xmm1    ; 66 0f d4 c1
+    //   paddq  xmm0, xmm2    ; 66 0f d4 c2
+    //   syscall              ; 0f 05
+    let code: &[u8] = &[
+        0xf3, 0x0f, 0x6f, 0x13, // movdqu xmm2, [rbx]
+        0x66, 0x0f, 0xd4, 0xc1, // paddq xmm0, xmm1
+        0x66, 0x0f, 0xd4, 0xc2, // paddq xmm0, xmm2
+        0x0f, 0x05, // syscall
+    ];
+    write_bytes(backing.base, 0, code);
+
+    // Page 1: 128-bit memory operand for xmm2
+    let mem_lo = 0x0000_0001_0000_0005u64;
+    let mem_hi = 0x0000_0002_0000_0007u64;
+    write_u64(backing.base, PAGE, mem_lo);
+    write_u64(backing.base, PAGE + 8, mem_hi);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    let code_va = 0x0040_0000u64;
+    let data_va = 0x0050_0000u64;
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    kvm.map(
+        space,
+        GuestRange::new(data_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ,
+    )
+    .expect("map data");
+
+    // Reject undersized buffers.
+    assert_eq!(
+        kvm.set_fp_state(vcpu, &[0u8; 64]),
+        Err(PlatformError::InvalidArgument)
+    );
+    let mut small = [0u8; 64];
+    assert_eq!(
+        kvm.get_fp_state(vcpu, &mut small),
+        Err(PlatformError::InvalidArgument)
+    );
+
+    let mut fp_in = FpState::default_user();
+    fp_in.xmm_space[0] = [0x0000_0010_0000_0100, 0x0000_0020_0000_0200];
+    fp_in.xmm_space[1] = [0x0000_0003_0000_0023, 0x0000_0004_0000_0045];
+    fp_in.xmm_space[7] = [0xcafe_babe_1234_5678, 0x9abc_def0_fedc_ba98];
+    kvm.set_fp_state(vcpu, &fp_in.to_le_bytes())
+        .expect("set_fp_state");
+
+    let mut regs = X86_64::init_user_regs(code_va, data_va);
+    regs.rbx = data_va;
+    regs.rax = 1;
+
+    let exit = kvm.run(vcpu, space, &mut regs).expect("run");
+    assert_eq!(exit, Exit::Syscall);
+
+    let mut out_bytes = [0u8; FpState::FXSAVE_SIZE];
+    kvm.get_fp_state(vcpu, &mut out_bytes)
+        .expect("get_fp_state");
+    let fp_out = FpState::from_le_bytes(&out_bytes);
+
+    let expect_lo = fp_in.xmm_space[0][0]
+        .wrapping_add(fp_in.xmm_space[1][0])
+        .wrapping_add(mem_lo);
+    let expect_hi = fp_in.xmm_space[0][1]
+        .wrapping_add(fp_in.xmm_space[1][1])
+        .wrapping_add(mem_hi);
+    assert_eq!(fp_out.xmm_space[0], [expect_lo, expect_hi]);
+    assert_eq!(fp_out.xmm_space[1], fp_in.xmm_space[1]);
+    assert_eq!(fp_out.xmm_space[2], [mem_lo, mem_hi]);
+    assert_eq!(fp_out.xmm_space[7], fp_in.xmm_space[7]);
+    assert_eq!(fp_out.fcw, FpState::DEFAULT_FCW);
+    assert_eq!(fp_out.mxcsr, FpState::DEFAULT_MXCSR);
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(backing.id).expect("release backing");
+}
+
+#[test]
+fn kvm_x86_64_precise_pf_fault_access_and_signals() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let host = LinuxHost::new();
+    let backing = host.alloc_backing(3 * PAGE).expect("alloc backing");
+
+    // Page 0: small test snippets at known offsets:
+    //   +0x00: mov rax, [rdi]    (48 8b 07)
+    //   +0x10: mov [rdi], rax    (48 89 07)
+    //   +0x20: ud2               (0f 0b)
+    //   +0x30: int3              (cc)
+    //   +0x40: xor edx, edx; xor ecx, ecx; div rcx (31 d2 31 c9 48 f7 f1)
+    //   +0x50: hlt               (f4) -> #GP from Ring 3
+    write_bytes(backing.base, 0x00, &[0x48, 0x8b, 0x07]);
+    write_bytes(backing.base, 0x10, &[0x48, 0x89, 0x07]);
+    write_bytes(backing.base, 0x20, &[0x0f, 0x0b]);
+    write_bytes(backing.base, 0x30, &[0xcc]);
+    write_bytes(
+        backing.base,
+        0x40,
+        &[0x31, 0xd2, 0x31, 0xc9, 0x48, 0xf7, 0xf1],
+    );
+    write_bytes(backing.base, 0x50, &[0xf4]);
+    // Page 2 (mapped RW, no EXEC): valid `nop; syscall` bytes so NX causes #PF(EXEC)
+    write_bytes(backing.base, 2 * PAGE, &[0x90, 0x0f, 0x05]);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    let code_va = 0x0040_0000u64;
+    let ro_va = 0x0050_0000u64;
+    let nx_va = 0x0060_0000u64;
+    let unmapped_va = 0x0070_0123u64;
+
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    kvm.map(
+        space,
+        GuestRange::new(ro_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ,
+    )
+    .expect("map ro");
+    kvm.map(
+        space,
+        GuestRange::new(nx_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 2 * PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map nx");
+
+    // 1. Unmapped read -> Access::READ
+    let mut regs = X86_64::init_user_regs(code_va, nx_va + PAGE_SIZE - 8);
+    regs.rdi = unmapped_va;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("unmapped read"),
+        Exit::Fault {
+            addr: unmapped_va,
+            access: Access::READ,
+        }
+    );
+    assert_eq!(regs.rip, code_va);
+
+    // 2. Write to read-only page -> Access::WRITE
+    regs.rip = code_va + 0x10;
+    regs.rdi = ro_va + 0x40;
+    regs.rax = 0x1234;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("ro write"),
+        Exit::Fault {
+            addr: ro_va + 0x40,
+            access: Access::WRITE,
+        }
+    );
+    assert_eq!(regs.rip, code_va + 0x10);
+
+    // 3. Execute non-executable page -> Access::EXEC
+    regs.rip = nx_va;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("nx exec"),
+        Exit::Fault {
+            addr: nx_va,
+            access: Access::EXEC,
+        }
+    );
+    assert_eq!(regs.rip, nx_va);
+
+    // 4. Ring-3 attempt to read supervisor-only Ring-0 kernel VA -> Access::READ
+    regs.rip = code_va;
+    regs.rdi = 0xffff_8000_0000_0000;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("kernel va read"),
+        Exit::Fault {
+            addr: 0xffff_8000_0000_0000,
+            access: Access::READ,
+        }
+    );
+
+    // 5. `ud2` -> SIGILL (ILL_ILLOPC = 1)
+    regs.rip = code_va + 0x20;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("ud2"),
+        Exit::Signal(SignalInfo {
+            signo: SIGILL,
+            code: 1,
+            addr: code_va + 0x20,
+        })
+    );
+
+    // 6. `int3` -> SIGTRAP (trap advances RIP past the 1-byte 0xcc instruction)
+    regs.rip = code_va + 0x30;
+    match kvm.run(vcpu, space, &mut regs).expect("int3") {
+        Exit::Signal(sig) => {
+            assert_eq!(sig.signo, SIGTRAP);
+        }
+        other => panic!("expected SIGTRAP from int3, got {other:?}"),
+    }
+    assert_eq!(regs.rip, code_va + 0x31);
+
+    // 7. `#DE` (div by zero) -> SIGFPE
+    regs.rip = code_va + 0x40;
+    match kvm.run(vcpu, space, &mut regs).expect("div0") {
+        Exit::Signal(sig) => {
+            assert_eq!(sig.signo, SIGFPE);
+            assert_eq!(sig.addr, code_va + 0x40 + 4); // `div rcx` starts at +0x44
+        }
+        other => panic!("expected SIGFPE from div0, got {other:?}"),
+    }
+
+    // 8. `#GP` (`hlt` in Ring 3) -> SIGSEGV (SI_KERNEL, addr = 0)
+    regs.rip = code_va + 0x50;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("hlt #GP"),
+        Exit::Signal(SignalInfo {
+            signo: SIGSEGV,
+            code: SI_KERNEL,
+            addr: 0,
+        })
+    );
+
+    // Unused import check guard for BUS_ADRALN (also verify `#AC` if EFLAGS.AC is set):
+    // Set EFLAGS.AC (bit 18) and load misaligned qword from `[rdi]` (`ro_va + 1`).
+    regs.rip = code_va;
+    regs.rdi = ro_va + 1;
+    regs.eflags |= rvisor_kernel_arch::x86_64::eflags::AC;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("#AC"),
+        Exit::Signal(SignalInfo {
+            signo: SIGBUS,
+            code: BUS_ADRALN,
+            addr: code_va,
+        })
+    );
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(backing.id).expect("release backing");
+}
+
+#[test]
+fn kvm_x86_64_protect_unmap_tlb_invalidation_and_shootdown() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let kvm = Arc::new(kvm);
+    let host = LinuxHost::new();
+    let backing = host.alloc_backing(3 * PAGE).expect("alloc backing");
+
+    // Page 0:
+    //   +0x00: mov [rdi], rsi ; syscall  (48 89 37 0f 05)
+    //   +0x10: mov rax, [rdi] ; syscall  (48 8b 07 0f 05)
+    //   +0x20: inc qword ptr [rdi]; jmp -5 (48 ff 07 eb fb)  (for concurrent shootdown test)
+    write_bytes(backing.base, 0x00, &[0x48, 0x89, 0x37, 0x0f, 0x05]);
+    write_bytes(backing.base, 0x10, &[0x48, 0x8b, 0x07, 0x0f, 0x05]);
+    write_bytes(backing.base, 0x20, &[0x48, 0xff, 0x07, 0xeb, 0xfb]);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    let code_va = 0x0040_0000u64;
+    let data_va = 0x0050_0000u64;
+    let data_range = GuestRange::new(data_va, PAGE_SIZE);
+
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    kvm.map(
+        space,
+        data_range,
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map data RW");
+
+    // 1. Write succeeds on RW mapping (populates guest TLB with RW entry).
+    let mut regs = X86_64::init_user_regs(code_va, data_va + PAGE_SIZE - 8);
+    regs.rdi = data_va;
+    regs.rsi = 0xa5a5_5a5a_dead_beef;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("rw write"),
+        Exit::Syscall
+    );
+    assert_eq!(read_u64(backing.base, PAGE), 0xa5a5_5a5a_dead_beef);
+
+    // 2. `protect` -> READ; immediate re-write on same vCPU/CR3 must fault with WRITE!
+    kvm.protect(space, data_range, Prot::READ)
+        .expect("protect READ");
+    regs.rip = code_va;
+    regs.rsi = 0x1111_2222_3333_4444;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs)
+            .expect("write after protect READ"),
+        Exit::Fault {
+            addr: data_va,
+            access: Access::WRITE,
+        }
+    );
+    assert_eq!(read_u64(backing.base, PAGE), 0xa5a5_5a5a_dead_beef);
+
+    // 3. Read still succeeds under Prot::READ.
+    regs.rip = code_va + 0x10;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs)
+            .expect("read under Prot::READ"),
+        Exit::Syscall
+    );
+    assert_eq!(regs.rax, 0xa5a5_5a5a_dead_beef);
+
+    // 4. `protect` -> NONE faults on read, then `protect` -> READ restores mapping!
+    kvm.protect(space, data_range, Prot::NONE)
+        .expect("protect NONE");
+    regs.rip = code_va + 0x10;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs)
+            .expect("read under Prot::NONE"),
+        Exit::Fault {
+            addr: data_va,
+            access: Access::READ,
+        }
+    );
+    kvm.protect(space, data_range, Prot::READ)
+        .expect("restore Prot::READ");
+    regs.rip = code_va + 0x10;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("read after restore"),
+        Exit::Syscall
+    );
+    assert_eq!(regs.rax, 0xa5a5_5a5a_dead_beef);
+
+    // 5. `unmap` -> read must fault with Access::READ.
+    kvm.unmap(space, data_range).expect("unmap data");
+    regs.rip = code_va + 0x10;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("read after unmap"),
+        Exit::Fault {
+            addr: data_va,
+            access: Access::READ,
+        }
+    );
+
+    // 6. Concurrent cross-thread TLB shootdown: vCPU spins incrementing `[data_va]`
+    //    while another thread downgrades `data_va` from RW to READ. Once `protect`
+    //    returns, the counter MUST NEVER advance again and vCPU exits with #PF(WRITE).
+    kvm.map(
+        space,
+        data_range,
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 2 * PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("remap data RW for shootdown");
+    write_u64(backing.base, 2 * PAGE, 0);
+
+    let kvm_runner = Arc::clone(&kvm);
+    let started = Arc::new(AtomicBool::new(false));
+    let started_runner = Arc::clone(&started);
+    let handle = std::thread::spawn(move || {
+        let mut r = X86_64::init_user_regs(code_va + 0x20, data_va + PAGE_SIZE - 8);
+        r.rdi = data_va;
+        started_runner.store(true, Ordering::Release);
+        kvm_runner.run(vcpu, space, &mut r)
+    });
+
+    while !started.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    // Wait until guest has executed at least one increment in Ring 3.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while read_u64(backing.base, 2 * PAGE) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "guest failed to start incrementing"
+        );
+        std::thread::yield_now();
+    }
+
+    kvm.protect(space, data_range, Prot::READ)
+        .expect("concurrent protect READ");
+    let count_after_protect = read_u64(backing.base, 2 * PAGE);
+    let exit = handle.join().expect("join runner").expect("runner result");
+    assert_eq!(
+        exit,
+        Exit::Fault {
+            addr: data_va,
+            access: Access::WRITE,
+        }
+    );
+    assert_eq!(
+        read_u64(backing.base, 2 * PAGE),
+        count_after_protect,
+        "no guest write may occur after protect() returns"
+    );
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(backing.id).expect("release backing");
+}
+
+#[test]
+fn kvm_x86_64_cross_thread_kick_inflight_and_prelatched() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let kvm = Arc::new(kvm);
+    let host = LinuxHost::new();
+    let backing = host.alloc_backing(PAGE).expect("alloc backing");
+
+    // Infinite spin loop: `jmp .` (`eb fe`)
+    write_bytes(backing.base, 0, &[0xeb, 0xfe]);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+    let code_va = 0x0040_0000u64;
+
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map spin");
+
+    // 1. Pre-latched kick: calling `kick` BEFORE `run` returns `Exit::Kicked` immediately.
+    kvm.kick(vcpu).expect("pre-latched kick");
+    let mut regs = X86_64::init_user_regs(code_va, code_va);
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs)
+            .expect("run after pre-latched kick"),
+        Exit::Kicked
+    );
+    assert_eq!(regs.rip, code_va);
+
+    // 2. In-flight cross-thread kick interrupts `jmp .` promptly.
+    let kvm_runner = Arc::clone(&kvm);
+    let started = Arc::new(AtomicBool::new(false));
+    let started_runner = Arc::clone(&started);
+    let runner = std::thread::spawn(move || {
+        let mut r = X86_64::init_user_regs(code_va, code_va);
+        started_runner.store(true, Ordering::Release);
+        let res = kvm_runner.run(vcpu, space, &mut r);
+        (res, r)
+    });
+
+    while !started.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+
+    let kick_start = Instant::now();
+    kvm.kick(vcpu).expect("in-flight kick");
+    let (res, r_after) = runner.join().expect("join kicked runner");
+    let elapsed = kick_start.elapsed();
+    assert_eq!(res.expect("kicked run"), Exit::Kicked);
+    assert_eq!(r_after.rip, code_va);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "in-flight kick took too long: {elapsed:?}"
+    );
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(backing.id).expect("release backing");
+}
+
+#[test]
+fn kvm_x86_64_rule_h2_layout_readonly_sources_and_sigreturn_trampoline() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let host = LinuxHost::new();
+    let backing = host.alloc_backing(2 * PAGE).expect("alloc backing");
+    let private_anon = host.alloc_region(PAGE).expect("alloc private anon");
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    let ext1 = MapSource::Extents(ExtentRun {
+        region: backing.id,
+        offset: 0,
+        len: PAGE_SIZE,
+    });
+
+    // Reject Rule H2 reserved holes and invalid ranges.
+    assert_eq!(
+        kvm.map(space, GuestRange::new(0, PAGE_SIZE), ext1, Prot::READ),
+        Err(PlatformError::InvalidAddress),
+        "must reject low_reserved at 0x0"
+    );
+    assert_eq!(
+        kvm.map(space, GuestRange::new(0x1000, PAGE_SIZE), ext1, Prot::READ),
+        Err(PlatformError::InvalidAddress),
+        "must reject low_reserved at 0x1000"
+    );
+    assert_eq!(
+        kvm.map(
+            space,
+            GuestRange::new(X86_64_LAYOUT.stub_reserved.start, PAGE_SIZE),
+            ext1,
+            Prot::READ,
+        ),
+        Err(PlatformError::InvalidAddress),
+        "must reject stub_reserved"
+    );
+    assert_eq!(
+        kvm.map(
+            space,
+            GuestRange::new(
+                X86_64_LAYOUT.sigreturn_trampoline_page + PAGE_SIZE,
+                PAGE_SIZE
+            ),
+            ext1,
+            Prot::READ,
+        ),
+        Err(PlatformError::InvalidAddress),
+        "must reject non-trampoline vdso_reserved page"
+    );
+    assert_eq!(
+        kvm.map(
+            space,
+            GuestRange::new(0x0040_0001, PAGE_SIZE),
+            ext1,
+            Prot::READ
+        ),
+        Err(PlatformError::InvalidAddress),
+        "must reject unaligned VA"
+    );
+    assert_eq!(
+        kvm.map(space, GuestRange::new(0x0040_0000, 0), ext1, Prot::READ),
+        Err(PlatformError::InvalidAddress),
+        "must reject zero length"
+    );
+
+    // Reject private `Host::alloc_region` and `MapSource::Device`.
+    assert_eq!(
+        kvm.map(
+            space,
+            GuestRange::new(0x0040_0000, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: private_anon.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ,
+        ),
+        Err(PlatformError::InvalidArgument),
+        "must reject private Host::alloc_region"
+    );
+    assert_eq!(
+        kvm.map(
+            space,
+            GuestRange::new(0x0040_0000, PAGE_SIZE),
+            MapSource::Device(DeviceRange {
+                device_id: 0,
+                offset: 0,
+                len: PAGE_SIZE,
+                cache_mode: CacheMode::Uncached,
+            }),
+            Prot::READ,
+        ),
+        Err(PlatformError::Unsupported),
+        "must reject MapSource::Device"
+    );
+
+    // Verify read-only registered file source (`desc.base == 0`, mmap'd read-only once by KvmPlatform).
+    let tmp = TempDir::new("rofile");
+    let ro_path = tmp.0.join("ro.bin");
+    {
+        let mut f = File::create(&ro_path).expect("create ro file");
+        let mut data = vec![0u8; PAGE];
+        data[0..8].copy_from_slice(&0x55aa_ff00_1234_5678u64.to_le_bytes());
+        f.write_all(&data).expect("write ro file");
+        f.sync_all().expect("sync ro file");
+    }
+    let ro_src_id = host
+        .register_readonly_file(File::open(&ro_path).expect("open ro file"))
+        .expect("register_readonly_file");
+    let ro_ext = MapSource::Extents(ExtentRun {
+        region: RegionId(ro_src_id),
+        offset: 0,
+        len: PAGE_SIZE,
+    });
+    assert_eq!(
+        kvm.map(
+            space,
+            GuestRange::new(0x0041_0000, PAGE_SIZE),
+            ro_ext,
+            Prot::READ.union(Prot::WRITE),
+        ),
+        Err(PlatformError::InvalidArgument),
+        "must reject writable mapping of read-only file source"
+    );
+    kvm.map(
+        space,
+        GuestRange::new(0x0041_0000, PAGE_SIZE),
+        ro_ext,
+        Prot::READ,
+    )
+    .expect("map read-only file source");
+
+    // Verify guest can read from the read-only file source.
+    write_bytes(backing.base, PAGE, &[0x48, 0x8b, 0x07, 0x0f, 0x05]); // mov rax, [rdi]; syscall
+    kvm.map(
+        space,
+        GuestRange::new(0x0042_0000, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map reader code");
+    let mut regs = X86_64::init_user_regs(0x0042_0000, 0x0042_0000);
+    regs.rdi = 0x0041_0000;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("read ro file"),
+        Exit::Syscall
+    );
+    assert_eq!(regs.rax, 0x55aa_ff00_1234_5678);
+
+    // Permit `sigreturn_trampoline_page` RX and execute `SIGRETURN_TRAMPOLINE` bytes.
+    write_bytes(backing.base, 0, SIGRETURN_TRAMPOLINE);
+    kvm.map(
+        space,
+        GuestRange::new(X86_64_LAYOUT.sigreturn_trampoline_page, PAGE_SIZE),
+        ext1,
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map sigreturn trampoline page");
+
+    let mut tramp_regs =
+        X86_64::init_user_regs(X86_64_LAYOUT.sigreturn_trampoline_addr, 0x0042_0000);
+    let exit = kvm
+        .run(vcpu, space, &mut tramp_regs)
+        .expect("run sigreturn trampoline");
+    assert_eq!(exit, Exit::Syscall);
+    assert_eq!(
+        X86_64::syscall_nr(&tramp_regs),
+        syscall::SYS_RT_SIGRETURN,
+        "sigreturn trampoline must trap SYS_RT_SIGRETURN (15)"
+    );
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.unregister_source(ro_src_id).expect("unregister ro");
+    host.release_region(private_anon.id).expect("release anon");
+    host.release_region(backing.id).expect("release backing");
+}
+
+#[test]
+fn kvm_x86_64_native_dirty_tracking_two_regions() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let host = LinuxHost::new();
+    let code_reg = host.alloc_backing(PAGE).expect("alloc code");
+    let reg_a = host.alloc_backing(8 * PAGE).expect("alloc region A");
+    let reg_b = host.alloc_backing(8 * PAGE).expect("alloc region B");
+
+    // Code snippet 0 (+0x00): warm-up reads of code page, reg_a page 0, and reg_b page 0
+    //   before opening the dirty-tracking window (in Linux KVM, cold NPT faults on a
+    //   writable memfd slot eagerly create writable 4 KiB SPTEs; enabling
+    //   KVM_MEM_LOG_DIRTY_PAGES write-protects existing SPTEs so subsequent reads and
+    //   instruction fetches produce zero dirty bits).
+    // Code snippet 1 (+0x20):
+    //   Read reg_a page 0 and reg_b page 0 (must NOT mark either dirty!), then write:
+    //   reg_a page 1 ([rdi + 0x1000]), reg_a page 2 ([rdi + 0x2000]),
+    //   reg_a page 6 ([rdi + 0x6000]), reg_b page 4 ([rsi + 0x4000]), then syscall.
+    // Code snippet 2 (+0x60):
+    //   Write ONLY reg_a page 1 ([rdi + 0x1000]), then syscall (verifies re-arming).
+    let snippet0: &[u8] = &[
+        0x48, 0x8b, 0x07, // mov rax, [rdi]             (warm-read page 0 of A)
+        0x48, 0x8b, 0x06, // mov rax, [rsi]             (warm-read page 0 of B)
+        0x0f, 0x05, // syscall
+    ];
+    let snippet1: &[u8] = &[
+        0x48, 0x8b, 0x07, // mov rax, [rdi]             (read page 0 of A)
+        0x48, 0x8b, 0x06, // mov rax, [rsi]             (read page 0 of B)
+        0x48, 0xc7, 0x87, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, // mov qword [rdi+0x1000], 1
+        0x48, 0xc7, 0x87, 0x00, 0x20, 0x00, 0x00, 0x02, 0x00, 0x00,
+        0x00, // mov qword [rdi+0x2000], 2
+        0x48, 0xc7, 0x87, 0x00, 0x60, 0x00, 0x00, 0x06, 0x00, 0x00,
+        0x00, // mov qword [rdi+0x6000], 6
+        0x48, 0xc7, 0x86, 0x00, 0x40, 0x00, 0x00, 0x04, 0x00, 0x00,
+        0x00, // mov qword [rsi+0x4000], 4
+        0x0f, 0x05, // syscall
+    ];
+    let snippet2: &[u8] = &[
+        0x48, 0xc7, 0x87, 0x00, 0x10, 0x00, 0x00, 0x99, 0x00, 0x00,
+        0x00, // mov qword [rdi+0x1000], 0x99
+        0x0f, 0x05, // syscall
+    ];
+    write_bytes(code_reg.base, 0x00, snippet0);
+    write_bytes(code_reg.base, 0x20, snippet1);
+    write_bytes(code_reg.base, 0x60, snippet2);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    let code_va = 0x0040_0000u64;
+    let va_a = 0x0100_0000u64;
+    let va_b = 0x0200_0000u64;
+
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: code_reg.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    kvm.map(
+        space,
+        GuestRange::new(va_a, 8 * PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: reg_a.id,
+            offset: 0,
+            len: 8 * PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map reg_a");
+    kvm.map(
+        space,
+        GuestRange::new(va_b, 8 * PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: reg_b.id,
+            offset: 0,
+            len: 8 * PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map reg_b");
+
+    // Exactly 3 whole-region backing memslots (1 per RegionId, never per-page).
+    assert_eq!(kvm.backing_memslot_count(), 3);
+
+    // Disabled by default -> take_dirty returns None.
+    assert_eq!(kvm.take_dirty(), None);
+
+    // Run warm-up reads (code page + reg_a[0] + reg_b[0]) before enabling dirty tracking.
+    let mut regs = X86_64::init_user_regs(code_va, va_a + 7 * PAGE_SIZE);
+    regs.rdi = va_a;
+    regs.rsi = va_b;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("run warmup"),
+        Exit::Syscall
+    );
+
+    // Enable native KVM dirty tracking (write-protects existing NPT/EPT SPTEs).
+    kvm.set_dirty_tracking(true)
+        .expect("set_dirty_tracking(true)");
+
+    // Execute snippet 1 (re-reads code page, reg_a[0], reg_b[0]; writes specific pages).
+    regs.rip = code_va + 0x20;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("run snippet1"),
+        Exit::Syscall
+    );
+
+    let dirty1 = kvm.take_dirty().expect("take_dirty while enabled");
+    assert_eq!(
+        dirty1.ranges,
+        vec![
+            DirtyRange {
+                region: reg_a.id,
+                page_offset: 1,
+                page_count: 2,
+            },
+            DirtyRange {
+                region: reg_a.id,
+                page_offset: 6,
+                page_count: 1,
+            },
+            DirtyRange {
+                region: reg_b.id,
+                page_offset: 4,
+                page_count: 1,
+            },
+        ],
+        "dirty ranges must match exact written pages mapped to RegionId (never GPAs)"
+    );
+
+    // Second drain with no guest writes must be empty.
+    let dirty2 = kvm.take_dirty().expect("take_dirty second drain");
+    assert!(
+        dirty2.ranges.is_empty(),
+        "expected empty dirty set on second drain, got {:?}",
+        dirty2.ranges
+    );
+
+    // Execute snippet 2 (re-write page 1 of reg_a) -> confirms KVM re-armed write-protection!
+    regs.rip = code_va + 0x60;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("run snippet2"),
+        Exit::Syscall
+    );
+    let dirty3 = kvm.take_dirty().expect("take_dirty after re-write");
+    assert_eq!(
+        dirty3.ranges,
+        vec![DirtyRange {
+            region: reg_a.id,
+            page_offset: 1,
+            page_count: 1,
+        }]
+    );
+
+    // Also verify a brand-new backing region mapped WHILE dirty tracking is enabled
+    // automatically registers with KVM_MEM_LOG_DIRTY_PAGES.
+    let reg_c = host.alloc_backing(4 * PAGE).expect("alloc region C");
+    let va_c = 0x0300_0000u64;
+    kvm.map(
+        space,
+        GuestRange::new(va_c, 4 * PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: reg_c.id,
+            offset: 0,
+            len: 4 * PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map reg_c while dirty tracking active");
+    assert_eq!(kvm.backing_memslot_count(), 4);
+    regs.rip = code_va + 0x60; // writes [rdi + 0x1000] (page 1)
+    regs.rdi = va_c;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("run reg_c write"),
+        Exit::Syscall
+    );
+    let dirty4 = kvm.take_dirty().expect("take_dirty for reg_c");
+    assert_eq!(
+        dirty4.ranges,
+        vec![DirtyRange {
+            region: reg_c.id,
+            page_offset: 1,
+            page_count: 1,
+        }]
+    );
+
+    // Disable dirty tracking -> take_dirty returns None again.
+    kvm.set_dirty_tracking(false)
+        .expect("set_dirty_tracking(false)");
+    assert_eq!(kvm.take_dirty(), None);
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(reg_c.id).expect("release reg_c");
+    host.release_region(reg_b.id).expect("release reg_b");
+    host.release_region(reg_a.id).expect("release reg_a");
+    host.release_region(code_reg.id).expect("release code_reg");
+}
+
+#[test]
+fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let host = LinuxHost::new();
+    let backing = host.alloc_backing(PAGE).expect("alloc backing");
+
+    // +0x00: CPUID leaf 1 -> r12 = ECX, r13 = EDX, syscall
+    let leaf1_code: &[u8] = &[
+        0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+        0x31, 0xc9, // xor ecx, ecx
+        0x0f, 0xa2, // cpuid
+        0x49, 0x89, 0xcc, // mov r12, rcx
+        0x49, 0x89, 0xd5, // mov r13, rdx
+        0x0f, 0x05, // syscall
+    ];
+    // +0x20: CPUID leaf 7 subleaf 0 -> r12 = EBX, r13 = ECX, r14 = EDX, syscall
+    let leaf7_code: &[u8] = &[
+        0xb8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
+        0x31, 0xc9, // xor ecx, ecx
+        0x0f, 0xa2, // cpuid
+        0x49, 0x89, 0xdc, // mov r12, rbx
+        0x49, 0x89, 0xcd, // mov r13, rcx
+        0x49, 0x89, 0xd6, // mov r14, rdx
+        0x0f, 0x05, // syscall
+    ];
+    // +0x40: CPUID leaf 0xD subleaf 0 -> r12 = EAX, r13 = EBX, r14 = ECX, r15 = EDX, syscall
+    let leaf0d_code: &[u8] = &[
+        0xb8, 0x0d, 0x00, 0x00, 0x00, // mov eax, 0x0d
+        0x31, 0xc9, // xor ecx, ecx
+        0x0f, 0xa2, // cpuid
+        0x49, 0x89, 0xc4, // mov r12, rax
+        0x49, 0x89, 0xdd, // mov r13, rbx
+        0x49, 0x89, 0xce, // mov r14, rcx
+        0x49, 0x89, 0xd7, // mov r15, rdx
+        0x0f, 0x05, // syscall
+    ];
+    write_bytes(backing.base, 0x00, leaf1_code);
+    write_bytes(backing.base, 0x20, leaf7_code);
+    write_bytes(backing.base, 0x40, leaf0d_code);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let code_va = 0x0040_0000u64;
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+
+    const BIT_FMA: u32 = 1 << 12;
+    const BIT_SSE4_2: u32 = 1 << 20;
+    const BIT_XSAVE: u32 = 1 << 26;
+    const BIT_AVX: u32 = 1 << 28;
+    const BIT_F16C: u32 = 1 << 29;
+    const BIT_FSGSBASE: u32 = 1 << 0;
+    const BIT_AVX2: u32 = 1 << 5;
+    const BIT_AVX512F: u32 = 1 << 16;
+
+    // `host_cpu_features()` must already reflect the FXSAVE (`XFEATURE_MASK_FPSSE`) cap.
+    let host_features = kvm.host_cpu_features();
+    assert_eq!(host_features.leaf1_ecx & (BIT_AVX | BIT_FMA | BIT_F16C), 0);
+    assert_eq!(
+        host_features.leaf7_ebx & (BIT_FSGSBASE | BIT_AVX2 | BIT_AVX512F),
+        0
+    );
+    assert_eq!(host_features.xcr0 & !XFEATURE_MASK_FPSSE, 0);
+    assert_ne!(
+        host_features.leaf1_ecx & BIT_SSE4_2,
+        0,
+        "expected host CPUID leaf 1 ECX to advertise SSE4.2 (got 0x{:08x})",
+        host_features.leaf1_ecx
+    );
+
+    // vCPU 0: default (unmasked) CPUID — must still enforce FXSAVE/XCR0 cap.
+    let vcpu_full = kvm
+        .new_vcpu(&VcpuConfig {
+            id: VcpuId(0),
+            cpu_features: Default::default(),
+        })
+        .expect("new_vcpu full");
+    let mut regs_full = X86_64::init_user_regs(code_va, code_va);
+    assert_eq!(
+        kvm.run(vcpu_full, space, &mut regs_full)
+            .expect("run leaf1 full"),
+        Exit::Syscall
+    );
+    let full_ecx = regs_full.r12 as u32;
+    assert_ne!(full_ecx & BIT_SSE4_2, 0, "unmasked guest should see SSE4.2");
+    assert_eq!(
+        full_ecx & (BIT_AVX | BIT_FMA | BIT_F16C),
+        0,
+        "AVX/FMA/F16C must be stripped to match FXSAVE_FP_LAYOUT"
+    );
+
+    regs_full.rip = code_va + 0x20;
+    assert_eq!(
+        kvm.run(vcpu_full, space, &mut regs_full)
+            .expect("run leaf7 full"),
+        Exit::Syscall
+    );
+    let full_leaf7_ebx = regs_full.r12 as u32;
+    assert_eq!(
+        full_leaf7_ebx & (BIT_FSGSBASE | BIT_AVX2 | BIT_AVX512F),
+        0,
+        "FSGSBASE/AVX2/AVX512F must be stripped"
+    );
+
+    if (full_ecx & BIT_XSAVE) != 0 {
+        regs_full.rip = code_va + 0x40;
+        assert_eq!(
+            kvm.run(vcpu_full, space, &mut regs_full)
+                .expect("run leaf0d full"),
+            Exit::Syscall
+        );
+        let xcr0_lo = regs_full.r12 as u32;
+        let xsave_cur_sz = regs_full.r13 as u32;
+        let xsave_max_sz = regs_full.r14 as u32;
+        let xcr0_hi = regs_full.r15 as u32;
+        let expected_sz = (FpState::FXSAVE_SIZE + XSTATE_HEADER_SIZE) as u32;
+        assert_eq!(xcr0_lo, XFEATURE_MASK_FPSSE as u32);
+        assert_eq!(xcr0_hi, 0);
+        assert_eq!(xsave_cur_sz, expected_sz);
+        assert_eq!(xsave_max_sz, expected_sz);
+    }
+
+    // vCPU 1: caller mask clearing SSE4.2 (and attempting to request AVX/AVX2/xcr0=0x7).
+    let mut reduced = host_features;
+    reduced.leaf1_ecx = (reduced.leaf1_ecx & !BIT_SSE4_2) | BIT_AVX | BIT_FMA | BIT_F16C;
+    reduced.leaf7_ebx |= BIT_FSGSBASE | BIT_AVX2 | BIT_AVX512F;
+    reduced.xcr0 = 0x7;
+
+    let vcpu_masked = kvm
+        .new_vcpu(&VcpuConfig {
+            id: VcpuId(1),
+            cpu_features: reduced,
+        })
+        .expect("new_vcpu masked");
+    let mut regs_masked = X86_64::init_user_regs(code_va, code_va);
+    assert_eq!(
+        kvm.run(vcpu_masked, space, &mut regs_masked)
+            .expect("run leaf1 masked"),
+        Exit::Syscall
+    );
+    let masked_ecx = regs_masked.r12 as u32;
+    let masked_edx = regs_masked.r13 as u32;
+    assert_eq!(
+        masked_ecx & (BIT_SSE4_2 | BIT_AVX | BIT_FMA | BIT_F16C),
+        0,
+        "masked guest must NOT observe SSE4.2 or AVX/FMA/F16C (got 0x{masked_ecx:08x})"
+    );
+    assert_ne!(masked_ecx, full_ecx);
+    assert_ne!(masked_edx & (1 << 26), 0, "SSE2 bit must stay enabled");
+
+    regs_masked.rip = code_va + 0x20;
+    assert_eq!(
+        kvm.run(vcpu_masked, space, &mut regs_masked)
+            .expect("run leaf7 masked"),
+        Exit::Syscall
+    );
+    assert_eq!(
+        (regs_masked.r12 as u32) & (BIT_FSGSBASE | BIT_AVX2 | BIT_AVX512F),
+        0,
+        "caller mask must not re-enable FSGSBASE/AVX2/AVX512F"
+    );
+
+    kvm.destroy_vcpu(vcpu_masked).expect("destroy masked");
+    kvm.destroy_vcpu(vcpu_full).expect("destroy full");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(backing.id).expect("release backing");
+}
+
+#[test]
+fn kvm_x86_64_cve_2012_0217_noncanonical_and_high_canonical_rip_after_syscall() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let host = LinuxHost::new();
+    let backing = host.alloc_backing(PAGE).expect("alloc backing");
+    // +0x00: `syscall; syscall`
+    // +0x10: `jmp rax` (`ff e0`) -> Ring-3 indirect branch to supervisor VA
+    write_bytes(backing.base, 0x00, &[0x0f, 0x05, 0x0f, 0x05]);
+    write_bytes(backing.base, 0x10, &[0xff, 0xe0]);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+    let code_va = 0x0040_0000u64;
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+
+    // 1. Trigger `Exit::Syscall` so the vCPU is parked at `LSTAR_SYSRET_VA` (`at_sysret_stub == true`).
+    let mut regs = X86_64::init_user_regs(code_va, code_va);
+    regs.rax = 39;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("initial syscall"),
+        Exit::Syscall
+    );
+
+    // 2. Non-canonical `rip = 0x0000_8000_0000_0000` (CVE-2012-0217) immediately after syscall.
+    regs.rip = 0x0000_8000_0000_0000;
+    regs.rcx = 0x0000_8000_0000_0000;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs)
+            .expect("non-canonical rip after syscall"),
+        Exit::Signal(SignalInfo {
+            signo: SIGSEGV,
+            code: SI_KERNEL,
+            addr: 0,
+        })
+    );
+
+    // 3. Re-arm `at_sysret_stub == true` via a normal syscall, then set high-canonical
+    //    supervisor VA `0xffff_8000_0000_1000` (Ring-0 stub page): must NEVER execute
+    //    via `sysretq` in Ring 0; must enter Ring 3 and fault `#PF(EXEC)` on `U/S = 0`.
+    regs.rip = code_va;
+    regs.rax = 39;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("re-arm syscall"),
+        Exit::Syscall
+    );
+
+    let high_canonical = 0xffff_8000_0000_1000u64;
+    regs.rip = high_canonical;
+    regs.rcx = high_canonical;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs)
+            .expect("high-canonical rip after syscall"),
+        Exit::Fault {
+            addr: high_canonical,
+            access: Access::EXEC,
+        }
+    );
+
+    // 4. Also verify a live Ring-3 `jmp rax` into the Ring-0 stub page faults `#PF(EXEC)`
+    //    via hardware `U/S = 0` page protection.
+    regs.rip = code_va + 0x10;
+    regs.rax = high_canonical;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs)
+            .expect("ring-3 jmp to supervisor stub"),
+        Exit::Fault {
+            addr: high_canonical,
+            access: Access::EXEC,
+        }
+    );
+
+    // 5. Confirm the vCPU remains healthy and can resume normal user execution.
+    regs.rip = code_va + 2;
+    regs.rax = 60;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs)
+            .expect("normal syscall after CVE check"),
+        Exit::Syscall
+    );
+    assert_eq!(X86_64::syscall_nr(&regs), 60);
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(backing.id).expect("release backing");
+}
+
+#[test]
+fn kvm_x86_64_rflags_sanitization_strips_privileged_bits_and_blocks_port_io() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let host = LinuxHost::new();
+    let backing = host.alloc_backing(2 * PAGE).expect("alloc backing");
+
+    // +0x00: `pushfq; pop r12; syscall` (observe actual Ring-3 hardware RFLAGS)
+    write_bytes(backing.base, 0x00, &[0x9c, 0x41, 0x5c, 0x0f, 0x05]);
+    // +0x10: `out 0x80, al` -> must `#GP` in Ring 3 even if caller requested IOPL=3
+    write_bytes(backing.base, 0x10, &[0xe6, 0x80]);
+    // +0x20: `in al, 0x80` -> must `#GP` in Ring 3 even if caller requested IOPL=3
+    write_bytes(backing.base, 0x20, &[0xe4, 0x80]);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+    let code_va = 0x0040_0000u64;
+    let stack_va = 0x0050_0000u64;
+
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    kvm.map(
+        space,
+        GuestRange::new(stack_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map stack");
+
+    let forbidden_bits = eflags::IOPL
+        | eflags::NT
+        | eflags::VM
+        | eflags::VIF
+        | eflags::VIP
+        | (1 << 3)
+        | (1 << 5)
+        | (1 << 15)
+        | (0xffff_ffffu64 << 32);
+
+    let mut regs = X86_64::init_user_regs(code_va, stack_va + PAGE_SIZE - 8);
+    regs.eflags = eflags::CF | forbidden_bits; // deliberately omit FIXED/IF too
+
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("run pushfq"),
+        Exit::Syscall
+    );
+    let observed = regs.r12;
+    assert_eq!(
+        observed & forbidden_bits,
+        0,
+        "privileged/reserved RFLAGS bits must be stripped (got 0x{observed:016x})"
+    );
+    assert_eq!(
+        observed & (eflags::FIXED | eflags::IF | eflags::CF),
+        eflags::FIXED | eflags::IF | eflags::CF,
+        "FIXED, IF, and allowed user flags must be preserved"
+    );
+
+    // Ring-3 `out 0x80, al` with IOPL=3 requested must trap `#GP` -> `SIGSEGV`.
+    regs.rip = code_va + 0x10;
+    regs.eflags = eflags::DEFAULT_USER_EFLAGS | eflags::IOPL | eflags::VM | eflags::NT;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("ring3 out #GP"),
+        Exit::Signal(SignalInfo {
+            signo: SIGSEGV,
+            code: SI_KERNEL,
+            addr: 0,
+        })
+    );
+
+    // Ring-3 `in al, 0x80` with IOPL=3 requested must trap `#GP` -> `SIGSEGV`.
+    regs.rip = code_va + 0x20;
+    regs.eflags = eflags::DEFAULT_USER_EFLAGS | eflags::IOPL;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("ring3 in #GP"),
+        Exit::Signal(SignalInfo {
+            signo: SIGSEGV,
+            code: SI_KERNEL,
+            addr: 0,
+        })
+    );
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(backing.id).expect("release backing");
+}
+
+#[test]
+fn kvm_x86_64_gs_base_read_write_and_preservation_across_syscalls_and_faults() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let host = LinuxHost::new();
+    let backing = host.alloc_backing(3 * PAGE).expect("alloc backing");
+
+    // Page 0:
+    //   0: mov r12, qword ptr gs:[0]   ; 65 4c 8b 24 25 00 00 00 00  (9 bytes)
+    //   9: mov qword ptr gs:[8], r12   ; 65 4c 89 24 25 08 00 00 00  (9 bytes)
+    //  18: syscall                     ; 0f 05                       (2 bytes -> +20)
+    //  20: mov rax, [rdi]              ; 48 8b 07                    (3 bytes -> #PF at +20)
+    //  23: mov r13, qword ptr gs:[8]   ; 65 4c 8b 2c 25 08 00 00 00  (9 bytes)
+    //  32: syscall                     ; 0f 05                       (2 bytes -> +34)
+    let code: &[u8] = &[
+        0x65, 0x4c, 0x8b, 0x24, 0x25, 0x00, 0x00, 0x00, 0x00, // mov r12, gs:[0]
+        0x65, 0x4c, 0x89, 0x24, 0x25, 0x08, 0x00, 0x00, 0x00, // mov gs:[8], r12
+        0x0f, 0x05, // syscall #1
+        0x48, 0x8b, 0x07, // mov rax, [rdi] (#PF)
+        0x65, 0x4c, 0x8b, 0x2c, 0x25, 0x08, 0x00, 0x00, 0x00, // mov r13, gs:[8]
+        0x0f, 0x05, // syscall #2
+    ];
+    write_bytes(backing.base, 0, code);
+
+    let gs_magic = 0xfeed_face_c0de_1234u64;
+    write_u64(backing.base, PAGE, gs_magic);
+    write_u64(backing.base, PAGE + 8, 0);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+    let code_va = 0x0040_0000u64;
+    let gs_va = 0x0050_0000u64;
+    let fs_va = 0x0060_0000u64;
+    let fault_va = 0x0070_0000u64;
+
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    kvm.map(
+        space,
+        GuestRange::new(gs_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map gs page");
+    kvm.map(
+        space,
+        GuestRange::new(fs_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 2 * PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map fs page");
+
+    let mut regs = X86_64::init_user_regs(code_va, fs_va + PAGE_SIZE - 8);
+    regs.fs_base = fs_va;
+    regs.gs_base = gs_va;
+    regs.rdi = fault_va;
+
+    // 1. Syscall #1: verifies %gs read and write + preserved fs_base/gs_base.
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("gs syscall #1"),
+        Exit::Syscall
+    );
+    assert_eq!(regs.r12, gs_magic);
+    assert_eq!(read_u64(backing.base, PAGE + 8), gs_magic);
+    assert_eq!(regs.gs_base, gs_va);
+    assert_eq!(regs.fs_base, fs_va);
+    assert_eq!(regs.rip, code_va + 20);
+
+    // 2. `#PF` slow path (invokes `ioctl_get_sregs`): verifies fs_base/gs_base preserved.
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("gs fault"),
+        Exit::Fault {
+            addr: fault_va,
+            access: Access::READ,
+        }
+    );
+    assert_eq!(regs.gs_base, gs_va);
+    assert_eq!(regs.fs_base, fs_va);
+    assert_eq!(regs.rip, code_va + 20);
+
+    // 3. Skip faulting load and verify %gs:[8] still reads back cleanly across syscall #2.
+    regs.rip = code_va + 23;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("gs syscall #2"),
+        Exit::Syscall
+    );
+    assert_eq!(regs.r13, gs_magic);
+    assert_eq!(regs.gs_base, gs_va);
+    assert_eq!(regs.fs_base, fs_va);
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(backing.id).expect("release backing");
+}
+
+#[test]
+fn kvm_x86_64_protect_rejects_write_on_readonly_private_file_after_prot_none() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let host = LinuxHost::new();
+    let code_backing = host.alloc_backing(PAGE).expect("alloc code backing");
+
+    // +0x00: `mov rax, [rdi]; syscall`
+    write_bytes(code_backing.base, 0x00, &[0x48, 0x8b, 0x07, 0x0f, 0x05]);
+    // +0x10: `mov [rdi], rax; syscall`
+    write_bytes(code_backing.base, 0x10, &[0x48, 0x89, 0x07, 0x0f, 0x05]);
+
+    let tmp = TempDir::new("ro-protect");
+    let ro_path = tmp.0.join("ro.bin");
+    let expected = 0x1357_9bdf_2468_ace0u64;
+    {
+        let mut f = File::create(&ro_path).expect("create ro file");
+        let mut data = vec![0u8; PAGE];
+        data[0..8].copy_from_slice(&expected.to_le_bytes());
+        f.write_all(&data).expect("write ro file");
+        f.sync_all().expect("sync ro file");
+    }
+
+    let ro_src_id = host
+        .register_readonly_file(File::open(&ro_path).expect("open ro file"))
+        .expect("register_readonly_file");
+    let ro_priv_region = host
+        .map_readonly_private(ro_src_id, 0, PAGE)
+        .expect("map_readonly_private");
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+    let code_va = 0x0040_0000u64;
+    let ro_va_a = 0x0050_0000u64;
+    let ro_va_b = 0x0051_0000u64;
+
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: code_backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+
+    for (va, region) in [(ro_va_a, RegionId(ro_src_id)), (ro_va_b, ro_priv_region.id)] {
+        let range = GuestRange::new(va, PAGE_SIZE);
+        let src = MapSource::Extents(ExtentRun {
+            region,
+            offset: 0,
+            len: PAGE_SIZE,
+        });
+        assert_eq!(
+            kvm.map(space, range, src, Prot::READ.union(Prot::WRITE)),
+            Err(PlatformError::InvalidArgument),
+            "map() must reject Prot::WRITE on PrivateFile"
+        );
+        kvm.map(space, range, src, Prot::READ)
+            .expect("map PrivateFile READ");
+
+        // Direct upgrade to WRITE must be rejected.
+        assert_eq!(
+            kvm.protect(space, range, Prot::READ.union(Prot::WRITE)),
+            Err(PlatformError::InvalidArgument),
+            "protect(RW) must reject PrivateFile"
+        );
+
+        // Transition through Prot::NONE and attempt Prot::WRITE / Prot::RW — must still reject!
+        kvm.protect(space, range, Prot::NONE)
+            .expect("protect NONE on PrivateFile");
+        assert_eq!(
+            kvm.protect(space, range, Prot::WRITE),
+            Err(PlatformError::InvalidArgument),
+            "protect(WRITE) after Prot::NONE must reject PrivateFile"
+        );
+        assert_eq!(
+            kvm.protect(space, range, Prot::READ.union(Prot::WRITE)),
+            Err(PlatformError::InvalidArgument),
+            "protect(RW) after Prot::NONE must reject PrivateFile"
+        );
+
+        // Restoring Prot::READ succeeds and serves exact file bytes, while guest writes fault.
+        kvm.protect(space, range, Prot::READ)
+            .expect("restore READ on PrivateFile");
+        let mut regs = X86_64::init_user_regs(code_va, code_va);
+        regs.rdi = va;
+        assert_eq!(
+            kvm.run(vcpu, space, &mut regs).expect("read PrivateFile"),
+            Exit::Syscall
+        );
+        assert_eq!(regs.rax, expected);
+
+        regs.rip = code_va + 0x10;
+        regs.rax = 0xdead;
+        assert_eq!(
+            kvm.run(vcpu, space, &mut regs)
+                .expect("write PrivateFile faults"),
+            Exit::Fault {
+                addr: va,
+                access: Access::WRITE,
+            }
+        );
+    }
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(ro_priv_region.id)
+        .expect("release ro_priv_region");
+    host.unregister_source(ro_src_id)
+        .expect("unregister ro_src_id");
+    host.release_region(code_backing.id)
+        .expect("release code_backing");
+}
+
+#[test]
+fn kvm_x86_64_set_fp_state_sanitizes_invalid_upper_mxcsr_bits() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let host = LinuxHost::new();
+    let backing = host.alloc_backing(PAGE).expect("alloc backing");
+    // `paddq xmm0, xmm1; syscall`
+    write_bytes(backing.base, 0, &[0x66, 0x0f, 0xd4, 0xc1, 0x0f, 0x05]);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+    let code_va = 0x0040_0000u64;
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+
+    let mut fp_in = FpState::default_user();
+    fp_in.mxcsr = 0xffff_ffff;
+    fp_in.mxcsr_mask = 0xffff_ffff;
+    fp_in.xmm_space[0] = [0x0000_0001_0000_0002, 0x0000_0003_0000_0004];
+    fp_in.xmm_space[1] = [0x0000_0010_0000_0020, 0x0000_0030_0000_0040];
+
+    // Must sanitize upper reserved MXCSR bits instead of failing or #GP'ing in XRSTOR.
+    kvm.set_fp_state(vcpu, &fp_in.to_le_bytes())
+        .expect("set_fp_state with invalid upper MXCSR bits must sanitize");
+
+    let mut out_before = [0u8; FpState::FXSAVE_SIZE];
+    kvm.get_fp_state(vcpu, &mut out_before)
+        .expect("get_fp_state before run");
+    let fp_before = FpState::from_le_bytes(&out_before);
+    assert_eq!(
+        fp_before.mxcsr & !FpState::DEFAULT_MXCSR_MASK,
+        0,
+        "upper reserved MXCSR bits must be stripped (got 0x{:08x})",
+        fp_before.mxcsr
+    );
+    assert_eq!(fp_before.xmm_space[0], fp_in.xmm_space[0]);
+
+    let mut regs = X86_64::init_user_regs(code_va, code_va);
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs)
+            .expect("run SSE after mxcsr sanitize"),
+        Exit::Syscall
+    );
+
+    let mut out_after = [0u8; FpState::FXSAVE_SIZE];
+    kvm.get_fp_state(vcpu, &mut out_after)
+        .expect("get_fp_state after run");
+    let fp_after = FpState::from_le_bytes(&out_after);
+    assert_eq!(
+        fp_after.xmm_space[0],
+        [0x0000_0011_0000_0022, 0x0000_0033_0000_0044]
+    );
+    assert_eq!(fp_after.mxcsr & !FpState::DEFAULT_MXCSR_MASK, 0);
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(backing.id).expect("release backing");
+}
+
+#[test]
+fn kvm_x86_64_multi_space_isolation_recycling_and_concurrent_destroy_stress() {
+    // Also exercise isolated `BackingRegistry` + `KvmPlatform::with_registry` + `registry()`.
+    let registry = Arc::new(BackingRegistry::new());
+    let kvm = match KvmPlatform::with_registry(Arc::clone(&registry)) {
+        Ok(p) => Arc::new(p),
+        Err(PlatformError::Unsupported) => {
+            eprintln!("skipping KVM test: /dev/kvm not available on this host");
+            return;
+        }
+        Err(e) => panic!("unexpected KvmPlatform::with_registry error: {e:?}"),
+    };
+    assert!(Arc::ptr_eq(kvm.registry(), &registry));
+
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let backing = host.alloc_backing(3 * PAGE).expect("alloc backing");
+
+    // +0x00: `mov rax, [rdi]; syscall`
+    write_bytes(backing.base, 0x00, &[0x48, 0x8b, 0x07, 0x0f, 0x05]);
+    // +0x10: `jmp .` (infinite spin for concurrent destroy stress)
+    write_bytes(backing.base, 0x10, &[0xeb, 0xfe]);
+    write_u64(backing.base, PAGE, 0xaaaa_1111_2222_3333);
+    write_u64(backing.base, 2 * PAGE, 0xbbbb_4444_5555_6666);
+
+    let code_va = 0x0040_0000u64;
+    let data_va = 0x0050_0000u64;
+
+    // Part A: Multi-SpaceId isolation on the same vCPU and same guest VA.
+    let space_a = kvm.new_address_space().expect("space_a");
+    let space_b = kvm.new_address_space().expect("space_b");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+
+    for (space, data_off) in [(space_a, PAGE_SIZE), (space_b, 2 * PAGE_SIZE)] {
+        kvm.map(
+            space,
+            GuestRange::new(code_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: backing.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        kvm.map(
+            space,
+            GuestRange::new(data_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: backing.id,
+                offset: data_off,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ,
+        )
+        .expect("map data");
+    }
+
+    for _ in 0..8 {
+        let mut regs_a = X86_64::init_user_regs(code_va, code_va);
+        regs_a.rdi = data_va;
+        assert_eq!(
+            kvm.run(vcpu, space_a, &mut regs_a).expect("run a"),
+            Exit::Syscall
+        );
+        assert_eq!(regs_a.rax, 0xaaaa_1111_2222_3333);
+
+        let mut regs_b = X86_64::init_user_regs(code_va, code_va);
+        regs_b.rdi = data_va;
+        assert_eq!(
+            kvm.run(vcpu, space_b, &mut regs_b).expect("run b"),
+            Exit::Syscall
+        );
+        assert_eq!(regs_b.rax, 0xbbbb_4444_5555_6666);
+    }
+
+    kvm.destroy_address_space(space_a).expect("destroy space_a");
+    kvm.destroy_address_space(space_b).expect("destroy space_b");
+
+    // Part B: Page-table recycling across 64 create/map/run/destroy iterations.
+    for iter in 0..64u64 {
+        let s = kvm.new_address_space().expect("recycle space");
+        kvm.map(
+            s,
+            GuestRange::new(code_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: backing.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map recycle code");
+        let off = if iter % 2 == 0 {
+            PAGE_SIZE
+        } else {
+            2 * PAGE_SIZE
+        };
+        kvm.map(
+            s,
+            GuestRange::new(data_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: backing.id,
+                offset: off,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ,
+        )
+        .expect("map recycle data");
+
+        let mut regs = X86_64::init_user_regs(code_va, code_va);
+        regs.rdi = data_va;
+        assert_eq!(
+            kvm.run(vcpu, s, &mut regs).expect("run recycle"),
+            Exit::Syscall
+        );
+        let expect = if iter % 2 == 0 {
+            0xaaaa_1111_2222_3333
+        } else {
+            0xbbbb_4444_5555_6666
+        };
+        assert_eq!(regs.rax, expect);
+        kvm.destroy_address_space(s).expect("destroy recycle space");
+    }
+
+    // Part C: Concurrent `destroy_address_space()` racing with active `run()`
+    // followed immediately by recycling page tables into a fresh space.
+    for _ in 0..8 {
+        let s_victim = kvm.new_address_space().expect("victim space");
+        kvm.map(
+            s_victim,
+            GuestRange::new(code_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: backing.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map victim spin");
+
+        let started = Arc::new(AtomicBool::new(false));
+        let started_t = Arc::clone(&started);
+        let kvm_t = Arc::clone(&kvm);
+        let runner = std::thread::spawn(move || {
+            let mut r = X86_64::init_user_regs(code_va + 0x10, code_va);
+            started_t.store(true, Ordering::Release);
+            kvm_t.run(vcpu, s_victim, &mut r)
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+
+        kvm.destroy_address_space(s_victim)
+            .expect("concurrent destroy_address_space");
+
+        // Immediately allocate & use a new space (reuses recycled page-table pages!).
+        let s_fresh = kvm.new_address_space().expect("fresh space after destroy");
+        kvm.map(
+            s_fresh,
+            GuestRange::new(code_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: backing.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map fresh code");
+        kvm.map(
+            s_fresh,
+            GuestRange::new(data_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: backing.id,
+                offset: PAGE_SIZE,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ,
+        )
+        .expect("map fresh data");
+
+        let res = runner.join().expect("join victim runner");
+        assert!(
+            matches!(res, Err(PlatformError::InvalidArgument) | Ok(Exit::Kicked)),
+            "expected InvalidArgument or Kicked after concurrent destroy_address_space, got {res:?}"
+        );
+
+        let mut regs = X86_64::init_user_regs(code_va, code_va);
+        regs.rdi = data_va;
+        assert_eq!(
+            kvm.run(vcpu, s_fresh, &mut regs)
+                .expect("run fresh space on recycled page tables"),
+            Exit::Syscall
+        );
+        assert_eq!(regs.rax, 0xaaaa_1111_2222_3333);
+        kvm.destroy_address_space(s_fresh).expect("destroy fresh");
+    }
+
+    // Part D: Concurrent `destroy_vcpu()` racing with active `run()` + immediate `new_vcpu()`
+    // recycling its Slot-0 GDT/TSS/stack page.
+    let s_spin = kvm.new_address_space().expect("spin space");
+    kvm.map(
+        s_spin,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map spin code");
+    kvm.map(
+        s_spin,
+        GuestRange::new(data_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ,
+    )
+    .expect("map spin data");
+
+    for _ in 0..8 {
+        let v_victim = kvm.new_vcpu(&VcpuConfig::default()).expect("victim vcpu");
+        let started = Arc::new(AtomicBool::new(false));
+        let started_t = Arc::clone(&started);
+        let kvm_t = Arc::clone(&kvm);
+        let runner = std::thread::spawn(move || {
+            let mut r = X86_64::init_user_regs(code_va + 0x10, code_va);
+            started_t.store(true, Ordering::Release);
+            kvm_t.run(v_victim, s_spin, &mut r)
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+
+        kvm.destroy_vcpu(v_victim).expect("concurrent destroy_vcpu");
+        let v_reused = kvm.new_vcpu(&VcpuConfig::default()).expect("reused vcpu");
+
+        let res = runner.join().expect("join destroyed vcpu runner");
+        assert!(
+            matches!(res, Ok(Exit::Kicked) | Err(PlatformError::InvalidArgument)),
+            "expected Kicked or InvalidArgument after concurrent destroy_vcpu, got {res:?}"
+        );
+
+        let mut regs = X86_64::init_user_regs(code_va, code_va);
+        regs.rdi = data_va;
+        assert_eq!(
+            kvm.run(v_reused, s_spin, &mut regs)
+                .expect("run reused vcpu"),
+            Exit::Syscall
+        );
+        assert_eq!(regs.rax, 0xaaaa_1111_2222_3333);
+        kvm.destroy_vcpu(v_reused).expect("destroy reused vcpu");
+    }
+
+    // Part E: Verify `BackingSlot` reclamation after `unmap` + `Host::release_region()`
+    // (no dangling HVA alias and bounded memslot count).
+    kvm.destroy_address_space(s_spin).expect("destroy spin");
+    kvm.destroy_vcpu(vcpu).expect("destroy vcpu");
+    host.release_region(backing.id).expect("release backing");
+
+    // Mapping a fresh backing triggers reclamation of the unmapped, released slot.
+    let backing2 = host.alloc_backing(PAGE).expect("alloc backing2");
+    let s_after = kvm.new_address_space().expect("space after release");
+    kvm.map(
+        s_after,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing2.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map backing2");
+    assert_eq!(
+        kvm.backing_memslot_count(),
+        1,
+        "released & unmapped backing slot must be reclaimed"
+    );
+    kvm.destroy_address_space(s_after).expect("destroy s_after");
+    host.release_region(backing2.id).expect("release backing2");
+}
+
+#[test]
+fn kvm_x86_64_dirty_tracking_nonzero_extent_offset() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let host = LinuxHost::new();
+    let code_reg = host.alloc_backing(PAGE).expect("alloc code");
+    let data_reg = host.alloc_backing(16 * PAGE).expect("alloc 16-page data");
+
+    // +0x00: warm-up read `[rdi]` -> syscall
+    write_bytes(code_reg.base, 0x00, &[0x48, 0x8b, 0x07, 0x0f, 0x05]);
+    // +0x10: write `[rdi]` (extent page 0 -> backing page 5),
+    //        write `[rdi + 0x2000]` (extent page 2 -> backing page 7),
+    //        write `[rdi + 0x3000]` (extent page 3 -> backing page 8),
+    //        then syscall.
+    let write_snippet: &[u8] = &[
+        0x48, 0xc7, 0x07, 0x01, 0x00, 0x00, 0x00, // mov qword [rdi], 1
+        0x48, 0xc7, 0x87, 0x00, 0x20, 0x00, 0x00, 0x02, 0x00, 0x00,
+        0x00, // mov qword [rdi+0x2000], 2
+        0x48, 0xc7, 0x87, 0x00, 0x30, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x00, // mov qword [rdi+0x3000], 3
+        0x0f, 0x05, // syscall
+    ];
+    write_bytes(code_reg.base, 0x10, write_snippet);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+    let code_va = 0x0040_0000u64;
+    let data_va = 0x0100_0000u64;
+
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: code_reg.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    // Non-zero ExtentRun::offset = 5 pages into `data_reg`.
+    kvm.map(
+        space,
+        GuestRange::new(data_va, 6 * PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: data_reg.id,
+            offset: 5 * PAGE_SIZE,
+            len: 6 * PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map data with nonzero extent offset");
+
+    // Warm-up read before enabling dirty tracking.
+    let mut regs = X86_64::init_user_regs(code_va, data_va + 5 * PAGE_SIZE);
+    regs.rdi = data_va;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("warmup"),
+        Exit::Syscall
+    );
+
+    kvm.set_dirty_tracking(true)
+        .expect("set_dirty_tracking(true)");
+
+    regs.rip = code_va + 0x10;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("run writes"),
+        Exit::Syscall
+    );
+
+    let dirty = kvm.take_dirty().expect("take_dirty");
+    assert_eq!(
+        dirty.ranges,
+        vec![
+            DirtyRange {
+                region: data_reg.id,
+                page_offset: 5,
+                page_count: 1,
+            },
+            DirtyRange {
+                region: data_reg.id,
+                page_offset: 7,
+                page_count: 2,
+            },
+        ],
+        "DirtyRange.page_offset must reflect backing-relative page indices (5, 7..9)"
+    );
+
+    kvm.set_dirty_tracking(false)
+        .expect("set_dirty_tracking(false)");
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(data_reg.id).expect("release data_reg");
+    host.release_region(code_reg.id).expect("release code_reg");
+}
