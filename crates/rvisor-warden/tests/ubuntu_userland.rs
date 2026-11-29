@@ -62,14 +62,26 @@ fn fixture_dir() -> PathBuf {
     }
 }
 
+/// A root that is configured but missing fails the test; only an unconfigured one skips.
 fn ubuntu_root() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("RVISOR_UBUNTU_ROOTFS") {
-        return Some(PathBuf::from(dir));
+        let dir = PathBuf::from(dir);
+        assert!(
+            dir.join("bin/bash").exists(),
+            "RVISOR_UBUNTU_ROOTFS={} has no /bin/bash",
+            dir.display()
+        );
+        return Some(dir);
     }
     let dir = fixture_dir();
     if dir.join("ubuntu-rootfs.sha256").is_file() {
         return Some(dir.join("ubuntu-rootfs"));
     }
+    assert!(
+        std::env::var_os("RVISOR_UBUNTU_FIXTURE_DIR").is_none(),
+        "RVISOR_UBUNTU_FIXTURE_DIR={} has no unpacked Ubuntu root",
+        dir.display()
+    );
     eprintln!(
         "SKIP: no Ubuntu root in {}: run `cargo xtask fixtures --ubuntu` or set RVISOR_UBUNTU_ROOTFS",
         dir.display()
@@ -172,6 +184,12 @@ fn ubuntu_expected_output_is_linux() {
         dir.join("ubuntu-rootfs.sha256"),
     );
     let Ok(sha) = std::fs::read_to_string(&stamp) else {
+        assert!(
+            std::env::var_os("RVISOR_UBUNTU_FIXTURE_DIR").is_none(),
+            "RVISOR_UBUNTU_FIXTURE_DIR={} has no {}",
+            dir.display(),
+            stamp.display()
+        );
         eprintln!(
             "SKIP: {} missing: run `cargo xtask fixtures --ubuntu`",
             stamp.display()
