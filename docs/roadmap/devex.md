@@ -27,12 +27,14 @@ Snapshot at `origin/main` `12ef452` (2026-11-29). Swath owns: `crates/rvisor`, `
 
 Updated by the second devex lead, 2026-11-29. Each PR below was written by an agent the lead started and is reviewed by a different agent before merge; check state with `gh pr view <n> --json state,headRefOid`.
 
-- **PR #270 `devex-local-real-worker` (Step 5):** `rvisor local up|smoke --worker real` + `e2e --worker real --tier g1`. Review APPROVE with fixes (hard-kill fallbacks must reach the stack's process groups; bounded smoke test). Fixes pushed; waiting on CI.
-- **PR #282 `devex-conform-x86` (Step 2):** x86-64 `rvisor` column in `rvisor-conformance` (0/263: every binary dies on `futex` -> `ENOSYS`), `--rvisor-platform`, and `triage` (ranks missing syscalls by failing binaries; posted on issue #6). Review REQUEST CHANGES (arm64 platform label, raw output behind every claim, re-measure after rebase); fixes in progress.
-- **PR #287 `devex-sdk-rvrp` (Step 4):** RVRP v2 in `rvisor-sdk`, CLI, local stack, Python SDK, `e2e --tier rpc`. CI failing at `824aac8`; author fixing.
+- **PR #270 — merged** (Step 5, `--worker real` local stack). It retries a terminate once on exit 143 until #338 gives a guest-driven ready signal.
+- **PR #282 — merged** (Step 2, x86-64 conformance column: 0/263, every binary dies on `futex` -> `ENOSYS`; `triage` ranking on issue #6).
+- **PR #287 `devex-sdk-rvrp` (Step 4, draft):** RVRP v2 in SDK/CLI/local stack/Python/`e2e --tier rpc`. Left: gates after merging main, `ci-plan.py` RUNS entries for its live tests, rerun the HTTP-vs-RVRP benchmarks (numbers predate #231), independent review.
 - **PR #330 (closed, measured):** a `Swatinem/rust-cache` CI build cache saved 0–23 s of a ~400 s job, inside the runner spread; not merged (numbers on the PR and issue 314). The CI concurrency group from #251 removed the stale queued runs instead.
-- **Branch `devex-bench-net` (Step 6, network half):** loopback TCP rows in the runtime scoreboard + `cargo xtask bench net` (runs the network swath's `guest_tcp_3col`). rvisor cells are empty (`socket` -> `ENOSYS`) until the warden gets its NetSubsystem (PR #265).
+- **Branch `devex-bench-net` (Step 6, network half):** loopback TCP rows in the runtime scoreboard + `cargo xtask bench net` (runs the network swath's `guest_tcp_3col`). rvisor cells are empty (`socket` -> `ENOSYS`) until the warden gets its NetSubsystem (PR #265). Needs an independent review before merge.
 - **Reviews owed to others:** #275 (control, create-latency scoreboard in `rvisor-bench`): devex reviewer APPROVE with 4 findings to fix before merge (child-leak window, silent missing traces, stale raw output, warmup clamp).
+- **Branch `devex-remote-stack` (issue 356, two-machine create):** started at the stop; brief in the devex lead's comment on issue 356.
+- **CI:** pin `Swatinem/rust-cache@v2` (added by #328) to commit `d1527c8f67ef9af357290475d4af4b0fab8f12e0` (v2.9.3) in the next CI-touching PR.
 - **Waiting on others:** #233 (storage 16 MiB checkpoint bench) for the storage half of Step 6; #265 (warden NetSubsystem) for the TCP rvisor cells; #277 (page faults 6–7x slower than `runsc`); #338 (real-worker create without spec hangs; Ready precedes the guest's SIGTERM handler).
 
 ## Next steps, in order
