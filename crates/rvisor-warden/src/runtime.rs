@@ -638,7 +638,11 @@ impl RunningSandbox {
             )));
         };
 
-        let Some(task_state) = restored.manifest.live_tasks.first().cloned() else {
+        let task_state = match restored.manifest.live_tasks.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        };
+        let Some(task_state) = task_state else {
             let _ = mm.destroy_address_space(&setup_thread, as_handle);
             destroy_file_contents(
                 mm.as_ref(),
@@ -648,7 +652,8 @@ impl RunningSandbox {
             );
             drop(mm);
             return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                "snapshot manifest contains no captured live task contexts".into(),
+                "snapshot manifest must hold exactly one live task (multi-task restore is M3 work)"
+                    .into(),
             )));
         };
 
@@ -839,6 +844,11 @@ impl RunningSandbox {
                         lazy_backing_files,
                         restored_files,
                     } = spawn_guard.take();
+                    let unwind = RunnerUnwindGuard {
+                        kernel: Arc::clone(&kernel),
+                        spawner: Arc::clone(&spawner),
+                        quiescence: Arc::clone(&runner_quiescence),
+                    };
                     let mut thread = runner_quiescence.register();
                     let vcpu = match runner_platform.new_vcpu(&VcpuConfig {
                         id: vcpu_id,
@@ -888,7 +898,7 @@ impl RunningSandbox {
                     let run_res = run_guest_task(&kernel, init, vcpu, &mut thread);
                     drop(vcpu_guard);
                     // Init's death SIGKILLs every other task; wait for them all.
-                    thread.while_offline(|| spawner.join_all());
+                    join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
 
                     let result = run_res.map(|exit| kernel.init_exit().unwrap_or(exit));
                     let stats = result.is_ok().then(|| kernel.stats());
@@ -905,6 +915,7 @@ impl RunningSandbox {
                         &restored_files,
                         &thread,
                     );
+                    drop(unwind);
                     drop(kernel);
                     drop(spawner);
 
@@ -1224,6 +1235,64 @@ impl<P: Platform + 'static> Drop for PreSpawnCleanupGuard<P> {
             );
             drop(state.mm);
             drop(thread);
+        }
+    }
+}
+
+/// How long tasks may outlive init (after its `SIGKILL` to them) before the
+/// warden kills them again, and then gives up on them.
+const TASK_EXIT_GRACE: Duration = Duration::from_secs(10);
+
+/// Wait for every non-init task thread. While init's thread group lives this
+/// waits indefinitely; once init is gone, stragglers (for example a task a racing
+/// `clone` published after `kill_all`) are killed again and then reported.
+fn join_tasks<P: Platform + 'static>(
+    kernel: &Kernel,
+    spawner: &WardenSpawner<P>,
+    init_failed: bool,
+    thread: &mut RegisteredThread,
+) {
+    let mut deadline: Option<std::time::Instant> = None;
+    let mut killed_again = false;
+    loop {
+        let left = thread.while_offline(|| spawner.join_all(Duration::from_millis(500)));
+        if left == 0 {
+            return;
+        }
+        if !init_failed && kernel.init_exit().is_none() {
+            continue;
+        }
+        let now = std::time::Instant::now();
+        let d = *deadline.get_or_insert(now + TASK_EXIT_GRACE);
+        if now < d {
+            continue;
+        }
+        if !killed_again {
+            kernel.kill_all(thread);
+            killed_again = true;
+            deadline = Some(now + TASK_EXIT_GRACE);
+            continue;
+        }
+        eprintln!("rvisor-warden: {left} guest task thread(s) did not exit after SIGKILL");
+        return;
+    }
+}
+
+/// If the init runner unwinds, kill and reap every other task so no detached
+/// host thread keeps running guest code.
+struct RunnerUnwindGuard<P: Platform + 'static> {
+    kernel: Arc<Kernel>,
+    spawner: Arc<WardenSpawner<P>>,
+    quiescence: Arc<QuiescenceDomain>,
+}
+
+impl<P: Platform + 'static> Drop for RunnerUnwindGuard<P> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let t = self.quiescence.register();
+            self.kernel.kill_all(&t);
+            drop(t);
+            let _ = self.spawner.join_all(TASK_EXIT_GRACE);
         }
     }
 }

@@ -20,8 +20,8 @@ use rvisor_kernel_task::{ClockOffsets, ClockRebase, StopTheWorldCoordinator, Tas
 use rvisor_protocol::JobId;
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, BlobProfileRecorder, CaptureInput, CaptureOptions,
-    CommittedSnapshot, PreloadReport, SnapshotEngine, SnapshotExtentBacking, SnapshotLineage,
-    SnapshotManifest,
+    CommittedSnapshot, PreloadReport, SnapshotEngine, SnapshotError, SnapshotExtentBacking,
+    SnapshotLineage, SnapshotManifest,
 };
 use rvisor_worker_pager::{PagerClient, PagerClientBlobStore};
 
@@ -123,6 +123,9 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                 return Err(WardenError::SandboxExited);
             };
             let commit = self.commit_gate.read().unwrap_or_else(|e| e.into_inner());
+            if self.tasks.alive_tasks().len() > 1 {
+                return Err(multi_task_unsupported());
+            }
             let as_handle = {
                 let thread = self.quiescence.register();
                 self.tasks
@@ -148,6 +151,9 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                 })?;
             if frozen.live_tasks_count() == 0 {
                 return Err(WardenError::SandboxExited);
+            }
+            if frozen.live_tasks_count() > 1 {
+                return Err(multi_task_unsupported());
             }
             (frozen, commit)
         };
@@ -187,4 +193,13 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+}
+
+/// Capture freezes one address space and restore resumes one task, so a
+/// sandbox with several tasks would be described wrongly (multi-process
+/// snapshot is M3 work).
+pub(crate) fn multi_task_unsupported() -> WardenError {
+    WardenError::Snapshot(SnapshotError::InvalidArgument(
+        "live snapshot of a sandbox with more than one task is not supported yet".into(),
+    ))
 }

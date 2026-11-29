@@ -16,9 +16,10 @@ use rvisor_blob::{BlobStore, LocalDirStore};
 use rvisor_kernel_abi::signal::SIGKILL;
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{HostArch, JobId};
+use rvisor_warden::error::WardenError;
 use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
-use rvisor_warden_snapshot::CaptureOptions;
+use rvisor_warden_snapshot::{CaptureOptions, SnapshotError};
 
 const HOST_ARCH: HostArch = if cfg!(target_arch = "x86_64") {
     HostArch::X86_64
@@ -154,11 +155,12 @@ fn warden_runs_threads_and_forked_processes_leak_free() {
     }
 }
 
-/// Stop-the-world reaches every task: a live snapshot of a guest with two
-/// threads blocked in `futex`, a spinning child process, and a parent in
-/// `wait4` completes instead of hanging, and the guest still dies cleanly.
+/// Stop-the-world reaches every task of a multi-task guest (two threads blocked
+/// in `futex`, a spinning child process, a parent in `wait4`), and a live
+/// snapshot of it is refused instead of describing only init's address space
+/// (multi-process snapshot is M3 work). The guest keeps running and dies cleanly.
 #[test]
-fn live_snapshot_of_multitask_guest_stops_every_task() {
+fn live_snapshot_of_multitask_guest_is_refused_without_hanging() {
     let dir = TempDir::new();
     let elf = proc_model(&dir);
     let console = Console::capture();
@@ -171,14 +173,20 @@ fn live_snapshot_of_multitask_guest_stops_every_task() {
     let store: Arc<dyn BlobStore> =
         Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("open LocalDirStore"));
     let started = Instant::now();
-    let snap = sb
-        .snapshot_live(
-            &store,
-            CaptureOptions::durable_full(JobId::new(9, 1), HOST_ARCH),
-        )
-        .expect("live snapshot of a multi-task guest");
+    let res = sb.snapshot_live(
+        &store,
+        CaptureOptions::durable_full(JobId::new(9, 1), HOST_ARCH),
+    );
     assert!(started.elapsed() < Duration::from_secs(20));
-    assert!(snap.manifest.live_tasks.len() >= 4, "every task captured");
+    match res {
+        Err(WardenError::Snapshot(SnapshotError::InvalidArgument(msg))) => {
+            assert!(msg.contains("more than one task"), "{msg}")
+        }
+        other => panic!(
+            "expected the multi-task refusal, got {:?}",
+            other.map(|_| ())
+        ),
+    }
 
     sb.send_sigkill().expect("SIGKILL");
     let done = sb

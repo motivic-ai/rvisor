@@ -772,6 +772,18 @@ fn wait_wnohang_reparents_orphans_to_init_and_waitid_reports_siginfo() {
             env.sys(&mut init, "waitid", [0, 0, page, 0, 0, 0]),
             SyscallOutcome::Error(Errno::EINVAL)
         );
+        const WSTOPPED: u64 = 2;
+        const WCLONE: u64 = 0x8000_0000;
+        assert_eq!(
+            env.sys(&mut init, "waitid", [0, 0, page, WSTOPPED, 0, 0]),
+            SyscallOutcome::Error(Errno::EINVAL),
+            "WEXITED is required"
+        );
+        assert_eq!(
+            env.sys(&mut init, "wait4", [u64::MAX, 0, WCLONE, 0, 0, 0]),
+            SyscallOutcome::Error(Errno::EINVAL),
+            "__WCLONE is not supported"
+        );
         env.teardown(init);
     }
 }
@@ -1136,6 +1148,12 @@ fn check_modes<P: Platform + 'static>(make: impl Fn() -> Arc<P>, spinning_siblin
             TaskExit::GroupExited(0),
             "target hello K=V\nexec ok\n",
         ),
+        (
+            "exec-threaded",
+            TaskExit::GroupExited(42),
+            "target hello K=V\n",
+        ),
+        ("exec-race", TaskExit::GroupExited(42), "target hello K=V\n"),
     ] {
         if mode == "exit-group" && !spinning_siblings {
             continue;

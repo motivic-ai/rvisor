@@ -169,9 +169,10 @@ pub struct Kernel {
     vcpus: Arc<VcpuRegistry>,
     /// Parent task -> `CLONE_VFORK` child it waits on.
     vforks: Mutex<HashMap<Handle<Task>, Handle<Task>>>,
-    /// Threads killed by a sibling's `execve`.
-    zapped: Mutex<HashSet<Handle<Task>>>,
-    zapped_count: AtomicUsize,
+    /// Thread group -> the thread running `execve` in it. Every other thread of
+    /// that group, including one cloned during the exec, is being killed.
+    execing: Mutex<HashMap<Handle<ThreadGroup>, Handle<Task>>>,
+    exec_count: AtomicUsize,
     init_exit: Mutex<Option<TaskExit>>,
     stats: Mutex<RunLoopStats>,
 }
@@ -188,8 +189,8 @@ impl Kernel {
             spawner: cfg.spawner,
             vcpus,
             vforks: Mutex::new(HashMap::new()),
-            zapped: Mutex::new(HashSet::new()),
-            zapped_count: AtomicUsize::new(0),
+            execing: Mutex::new(HashMap::new()),
+            exec_count: AtomicUsize::new(0),
             init_exit: Mutex::new(None),
             stats: Mutex::new(RunLoopStats::default()),
         })
@@ -248,40 +249,49 @@ impl Kernel {
         self.vcpus.kick_all();
     }
 
-    pub(crate) fn is_zapped(&self, task: Handle<Task>) -> bool {
-        self.zapped_count.load(Ordering::Acquire) != 0
+    /// `task` must exit because another thread of `tg` is in `execve`.
+    pub(crate) fn is_zapped(&self, task: Handle<Task>, tg: Handle<ThreadGroup>) -> bool {
+        self.exec_count.load(Ordering::Acquire) != 0
             && self
-                .zapped
+                .execing
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(&task)
+                .get(&tg)
+                .is_some_and(|&t| t != task)
     }
 
-    fn zap(&self, task: Handle<Task>, thread: &RegisteredThread) {
+    /// Claim `tg` for an `execve` by `task`. `false` if another thread got there first.
+    fn begin_exec(&self, task: Handle<Task>, tg: Handle<ThreadGroup>) -> bool {
+        let mut map = self.execing.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&tg) {
+            Some(&t) => t == task,
+            None => {
+                map.insert(tg, task);
+                self.exec_count.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+        }
+    }
+
+    fn end_exec(&self, tg: Handle<ThreadGroup>) {
         if self
-            .zapped
+            .execing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(task)
+            .remove(&tg)
+            .is_some()
         {
-            self.zapped_count.fetch_add(1, Ordering::AcqRel);
+            self.exec_count.fetch_sub(1, Ordering::AcqRel);
         }
-        // Breaks any blocking wait; the run loop exits before delivering it.
+    }
+
+    /// Wake a sibling out of any blocking wait; the run loop exits it before
+    /// delivering this `SIGKILL`, since its group is marked exec-in-progress.
+    fn zap(&self, task: Handle<Task>, thread: &RegisteredThread) {
         let _ = self
             .tasks
             .queue_task_signal(task, SIGKILL, SigInfo::default(), thread);
         self.vcpus.kick_task(task);
-    }
-
-    fn unzap(&self, task: Handle<Task>) {
-        if self
-            .zapped
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&task)
-        {
-            self.zapped_count.fetch_sub(1, Ordering::AcqRel);
-        }
     }
 
     pub(crate) fn has_vfork_child(&self, parent: Handle<Task>) -> bool {
@@ -392,7 +402,6 @@ impl Kernel {
         }
 
         self.release_vfork(task);
-        self.unzap(task);
         if as_handle.is_valid() {
             let _ = self.mm.put_address_space(thread, as_handle);
         }
@@ -495,6 +504,15 @@ pub fn run_guest_task(
         fs_ctx,
     } = task;
     let handle = owner.handle();
+    // Created by a clone that raced init's death: `kill_all` may have missed it.
+    if kernel.init_exit().is_some() {
+        let killed = TaskExit::Signaled {
+            signo: SIGKILL,
+            core_dump: false,
+        };
+        kernel.finish_task(owner, thread_group, killed, files, fs_ctx, thread);
+        return Ok(killed);
+    }
     kernel.vcpus.insert(handle, vcpu);
 
     let space = match kernel.mm.platform_space(address_space) {
@@ -1025,18 +1043,26 @@ fn execve_inner(
         }
     };
 
-    // Point of no return: kill sibling threads and wait for them to leave.
+    // Kill sibling threads and wait for them to leave. A sibling that is
+    // exec'ing too wins or loses here; the loser exits from the run loop.
     let me = ctx.owner.handle();
+    let tg = ctx.thread_group;
     let tasks = ctx.tasks;
-    for t in tasks
-        .thread_group_tasks(ctx.thread_group)
-        .unwrap_or_default()
-    {
+    if !kernel.begin_exec(me, tg) {
+        let _ = ctx.mm.put_address_space(ctx.thread, new_as);
+        return Err(Errno::EINTR);
+    }
+    for t in tasks.thread_group_tasks(tg).unwrap_or_default() {
         if t != me {
             kernel.zap(t, ctx.thread);
         }
     }
-    let _ = tasks.wait_for_group_threads_exit(ctx.owner, 1, ctx.thread);
+    let waited = tasks.wait_for_group_threads_exit(ctx.owner, 1, ctx.thread);
+    kernel.end_exec(tg);
+    if waited.is_err() || tasks.thread_group_live_tasks(tg).is_some_and(|n| n > 1) {
+        let _ = ctx.mm.put_address_space(ctx.thread, new_as);
+        return Err(Errno::EAGAIN);
+    }
 
     let old_as = tasks
         .swap_address_space(me, new_as)
@@ -1080,7 +1106,12 @@ pub(crate) fn wait_child(
     options: u32,
 ) -> Result<Option<rvisor_kernel_task::WaitChildResult>, SyscallOutcome> {
     use rvisor_kernel_task::WaitChildError;
-    let options = options & !(WNOTHREAD | WALL | WCLONE);
+    // `__WALL` (wait for every child) is what `wait_for_child` does anyway.
+    // `__WCLONE` (only children with a non-`SIGCHLD` exit signal) is not tracked.
+    if options & WCLONE != 0 {
+        return Err(SyscallOutcome::Error(Errno::EINVAL));
+    }
+    let options = options & !(WNOTHREAD | WALL);
     match ctx
         .tasks
         .wait_for_child(ctx.owner, pid, options, ctx.thread, ctx.deferred)

@@ -8,8 +8,8 @@
 //! through `rvisor-warden`, exits 0, prints `ok\n`, and leaves zero live frames.
 //!
 //! Busybox is built from pinned source by `cargo xtask busybox`
-//! (`fixtures/busybox/build.sh`); this test runs that script when the binary is
-//! missing.
+//! (`fixtures/busybox/build.sh`, needs musl-gcc and network); CI builds it in its
+//! own step. Without the fixture these tests skip loudly (fail under `CI`).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,9 @@ use rvisor_kernel_sys::TaskExit;
 use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 
-fn busybox() -> Vec<u8> {
+/// The busybox fixture, or `None` (test skipped) when it has not been built.
+/// Under CI (`CI` set) a missing fixture fails instead.
+fn busybox() -> Option<Vec<u8>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let subdir = if cfg!(target_arch = "x86_64") {
         "x86_64-linux-musl"
@@ -27,19 +29,25 @@ fn busybox() -> Vec<u8> {
         "aarch64-linux-musl"
     };
     let bin = root.join("target/fixtures").join(subdir).join("busybox");
-    if !bin.is_file() {
-        let status = std::process::Command::new("bash")
-            .arg(root.join("fixtures/busybox/build.sh"))
-            .arg(root.join("target/fixtures/src"))
-            .arg(&bin)
-            .status()
-            .expect("run fixtures/busybox/build.sh (or `cargo xtask busybox`)");
-        assert!(status.success(), "busybox build failed: {status}");
+    match std::fs::read(&bin) {
+        Ok(b) => Some(b),
+        Err(_) if std::env::var_os("CI").is_some() => {
+            panic!(
+                "{} missing: CI must run `cargo xtask busybox` first",
+                bin.display()
+            )
+        }
+        Err(_) => {
+            eprintln!(
+                "SKIPPED: {} not built; run `cargo xtask busybox` (needs musl-gcc) to enable the M2 busybox acceptance",
+                bin.display()
+            );
+            None
+        }
     }
-    std::fs::read(&bin).expect("read busybox")
 }
 
-fn run_sh(backend: PlatformBackend, script: &str) -> (TaskExit, String, usize) {
+fn run_sh(elf: &[u8], backend: PlatformBackend, script: &str) -> (TaskExit, String, usize) {
     // The console sink is process-wide: one guest at a time.
     static CONSOLE: Mutex<()> = Mutex::new(());
     let _console = CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -49,7 +57,7 @@ fn run_sh(backend: PlatformBackend, script: &str) -> (TaskExit, String, usize) {
         sink.lock().unwrap().extend_from_slice(b)
     })));
     let boot = ResolvedColdBoot {
-        elf_bytes: busybox(),
+        elf_bytes: elf.to_vec(),
         argv: vec![
             b"/bin/sh".to_vec(),
             b"-c".to_vec(),
@@ -73,8 +81,9 @@ fn run_sh(backend: PlatformBackend, script: &str) -> (TaskExit, String, usize) {
 
 #[test]
 fn busybox_sh_sleep_echo_ok() {
+    let Some(elf) = busybox() else { return };
     for backend in [PlatformBackend::Auto, PlatformBackend::Ptrace] {
-        let (exit, out, frames) = run_sh(backend, "sleep 1; echo ok");
+        let (exit, out, frames) = run_sh(&elf, backend, "sleep 1; echo ok");
         assert_eq!(exit, TaskExit::GroupExited(0), "{backend:?}");
         assert_eq!(out, "ok\n", "{backend:?}");
         assert_eq!(frames, 0, "{backend:?}");
@@ -84,7 +93,8 @@ fn busybox_sh_sleep_echo_ok() {
 /// A subshell forks; the parent reaps it with `wait4` and reports its status.
 #[test]
 fn busybox_sh_subshell_fork_and_wait() {
-    let (exit, out, frames) = run_sh(PlatformBackend::Auto, "(exit 3); echo $?; (echo sub)");
+    let Some(elf) = busybox() else { return };
+    let (exit, out, frames) = run_sh(&elf, PlatformBackend::Auto, "(exit 3); echo $?; (echo sub)");
     assert_eq!(
         (exit, out.as_str(), frames),
         (TaskExit::GroupExited(0), "3\nsub\n", 0)
