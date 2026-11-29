@@ -1394,6 +1394,7 @@ fn raft_cli_three_process_leader_kill_failover() {
 
     // holder-2's lease survives the failover: the new leader refuses holder-3 while it is live.
     let holder2_live_until = holder2_sent + Duration::from_millis(LOCK_TTL_MS);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match cli.call(|c| {
             c.lock_acquire(
@@ -1409,7 +1410,13 @@ fn raft_cli_three_process_leader_kill_failover() {
                 break;
             }
             Ok(g) => panic!("holder-3 granted token {} over holder-2", g.fencing_token),
-            Err(_) => thread::sleep(Duration::from_millis(20)),
+            Err(err) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "holder-3 acquire kept failing: {err}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
         }
         assert!(
             Instant::now() < holder2_live_until,
@@ -1453,6 +1460,7 @@ fn raft_cli_new_leader_reaps_only_after_sync() {
             attempts <= 5,
             "session lapsed before its first heartbeat {attempts} times"
         );
+        let opened = Instant::now();
         let (sid, _) = cli
             .call(|c| c.open_session(2_000, "test"))
             .expect("open session");
@@ -1477,7 +1485,14 @@ fn raft_cli_new_leader_reaps_only_after_sync() {
         let alive = loop {
             match cli.call(|c| c.heartbeat_session(sid, 30_000)) {
                 Ok(_) => break true,
-                Err(DataError::NotFound(_)) => break false,
+                Err(DataError::NotFound(_)) => {
+                    assert!(
+                        opened.elapsed() >= Duration::from_millis(2_000),
+                        "session reaped {:?} after open, before its TTL",
+                        opened.elapsed()
+                    );
+                    break false;
+                }
                 Err(err) => {
                     assert!(
                         Instant::now() < deadline,

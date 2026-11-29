@@ -1128,6 +1128,16 @@ impl DataService {
         found
     }
 
+    /// Cancellable streams currently registered under `stream_id`, across all connections.
+    pub fn inflight_streams_with_id(&self, stream_id: u64) -> usize {
+        self.inflight_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|&&(_, sid)| sid == stream_id)
+            .count()
+    }
+
     /// Cancel an in-flight stream on default connection `0` (for direct `dispatch_frame` callers).
     pub fn cancel_stream(&self, target_stream_id: u64) -> bool {
         self.cancel_stream_for_conn(0, target_stream_id)
