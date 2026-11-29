@@ -1262,6 +1262,7 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-warden-control",
  "rvisor-warden-snapshot",
+ "rvisor-worker",
  "rvisor-worker-pager",
  "signal-hook",
 ]
