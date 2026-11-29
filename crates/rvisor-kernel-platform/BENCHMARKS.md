@@ -1265,7 +1265,7 @@ Full record (command, machine, raw output) in `crates/rvisor-bench/BENCHMARKS.md
 
 | Row | native | runsc | rvisor off | rvisor on |
 |---|---|---|---|---|
-| `getpid` (`mov %rsi,%rax; syscall` at this commit, not patchable) | 86.7 | 2,574.9 (2,478.6–2,729.8) | 1,796.9 (1,616.6–1,945.6) | 1,925.8 (1,839.0–1,998.5) |
+| `getpid` (`mov %rsi,%rax; syscall` at this commit, not patchable) | 87.3 | 2,574.9 (2,478.6–2,729.8) | 1,796.9 (1,616.6–1,945.6) | 1,925.8 (1,839.0–1,998.5) |
 | `getpid`, libc-shaped `mov $39, %eax; syscall` | 86.8 | 534.4 (456.6–693.3) | 1,724.2 (1,692.2–1,790.0) | **350.3 (319.2–576.7)** |
 
 `runsc --platform=systrap` patches the libc-shaped site too (534 ns against 2,575 ns on the unpatchable row), so that row is like-for-like: patched against patched.

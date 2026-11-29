@@ -773,12 +773,14 @@ RVISOR_SYSTRAP_PATCH=0 cargo xtask bench runtime --warden-bin target/release/rvi
 cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024
 ```
 
-`getpid` ns/call, median (min–max) of five runs per mode. `runsc` and native do not read the switch; their columns are the runs beside each rvisor run.
+`getpid` ns/call, median (min–max). The rvisor cells are over the five runs of their mode. `runsc` and native do not read the switch, so their cells are over all ten runs.
 
 | Row | native | runsc | rvisor, patching off | rvisor, patching on |
 |---|---|---|---|---|
-| `getpid` (`mov %rsi,%rax; syscall`) | 86.7 (84.1–93.6) | 2,574.9 (2,478.6–2,729.8) | 1,796.9 (1,616.6–1,945.6) | 1,925.8 (1,839.0–1,998.5) |
+| `getpid` (`mov %rsi,%rax; syscall`) | 87.3 (84.1–93.6) | 2,574.9 (2,478.6–2,729.8) | 1,796.9 (1,616.6–1,945.6) | 1,925.8 (1,839.0–1,998.5) |
 | `getpid`, libc-shaped site | 86.8 (84.5–89.9) | 534.4 (456.6–693.3) | 1,724.2 (1,692.2–1,790.0) | **350.3 (319.2–576.7)** |
+
+The bold rvisor cell overlaps the `runsc` cell beside it (319–577 against 457–693): the medians differ, the ranges do not separate. The two row shapes hold for the gcc that built the probe here; the devex review of PR #350 found that clang 18.1.3 compiles the old row to `mov $39, %eax; syscall` too (not re-checked by the author), and the bench does not print which compiler it used. On arm64 the two rows are the same instructions and nothing patches them, so a difference between them there is noise.
 
 Per pair (off / on), libc-shaped row: runsc 540.9 / 528.0, 456.6 / 693.3, 508.2 / 551.4, 668.8 / 472.6, 472.3 / 572.5; rvisor 1,708.2 / 350.3, 1,741.1 / 338.1, 1,724.2 / 447.5, 1,790.0 / 576.7, 1,692.2 / 319.2.
 
