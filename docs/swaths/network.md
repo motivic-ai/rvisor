@@ -19,14 +19,19 @@
 
 ### Addressing Conventions
 - **Private sandbox IPv6 (bijective, zero allocation, stable across moves, changes on clone):**
-  - 128-bit address = configurable `/48` private prefix + 16-bit `shard` + 64-bit `sequence` (from the 80-bit `SandboxId`/`JobId`).
+  - 128-bit address = configurable `/48` private prefix + 16-bit `shard` + 64-bit `sequence` (from the 80-bit `JobId`).
   - Default private prefix: `fd72:7673:0000::/48` (configurable per deployment).
 - **Warden control endpoint IPv6 (exec/PTY, isolated from guest filters and other sandboxes):**
-  - Separate `/48` control prefix (default `fd72:7673:0001::/48`) + same 80-bit ID.
+  - Separate `/48` control prefix (default `fd72:7673:0001::/48`) + same 80-bit `JobId`.
   - Routed exclusively from authenticated edges; dropped by switches if originated by any sandbox.
 - **Local IPv4 inside each sandbox:**
   - Fixed local IPv4 address (`100.64.0.2/32`, configurable) translated beside the sandbox onto its assigned egress port block(s) for internet-bound IPv4 flows.
   - Inbound flows accepted on a dedicated public address reply from that address directly (never translated through an egress block).
+
+### Cross-Swath Alignments Confirmed
+- **Storage (`#11`, `rvisor-ring`):** Aligned on 64 KiB+ variable-length frames, wire version N/N-1, `consumer_idx`/`producer_idx`, standby attach without mutating indices until commit, `drain_unconsumed_from(consumer_idx)`, `eventfd` wake doorbell, and 100% safe wrapper API so `rvisor-kernel-net` and `rvisor-worker-switch` stay `#![forbid(unsafe_code)]`.
+- **Control (`#12`, `worker`/`log`/`membership`):** Aligned on `rvisor_worker_switch::run_cli` for `--personality switch`, worker-authoritative registration + state export/import + rate-limited TLS remote signer, `rvisor-infra-log` location lookup + `egress_block_used` exit flag, and `rvisor-infra-membership` worker departure feed.
+- **Kernel (`#13`, `table`/`frames`/`task`/`fs`/`snapshot`):** Aligned on per-file-kind ops table, `SCM_RIGHTS` GC hooks preserving blocked `recvmsg` pins, deferred epoll/async wakes + clone `sandbox_epoch` eager TCP reset, 4 KiB extent-backed socket buffers, and `Durable` vs `Transient` snapshot hooks.
 
 ### Trust Boundaries & Security Invariants
 - **Worker-authoritative switch registration:** Only `rvisor-worker` registers sandbox identity, `network_id`, egress port blocks, dedicated ingress IPs, egress policy, and lease deadlines with `rvisor-worker-switch`. Wardens supply nothing the switch trusts.
