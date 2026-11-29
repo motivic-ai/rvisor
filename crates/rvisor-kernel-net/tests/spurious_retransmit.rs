@@ -7,13 +7,24 @@
 //! holes after an RTO, RACK on partial ACKs, the RACK reorder timer, and go-back-N after an RTO.
 //! And RACK's own rules: the loss test uses the latest RTT, not the minimum; the reorder timer
 //! and the tail-loss probe are never armed together; a timestamp undo counts as reordering.
+//! And RFC 7323 timestamps: a TSval never goes backwards within a connection (clocks read out
+//! of order, the SYN cookie, a restore), which the peer's PAWS check would drop; an outdated
+//! `TS.Recent` is replaced, and one a restore brought back is not.
 
-use rvisor_kernel_net::stack::{PeerConnState, TcpHeaderSnapshot, TestNet};
-use rvisor_kernel_net::tcp::{TcpConfig, TcpSocketId, WARM_FLAG_REORDERED};
+use std::collections::VecDeque;
+
+use rvisor_kernel_net::abi::{AF_INET, DeferredActions};
+use rvisor_kernel_net::stack::{
+    NetStack, PeerConnState, TEST_PEER_IPV4, TcpHeaderSnapshot, TestNet, TwoNodeLink,
+};
+use rvisor_kernel_net::tcp::{SocketAddr, TcpConfig, TcpSocketId, WARM_FLAG_REORDERED};
+use rvisor_kernel_net::wire::ip::IpAddrBytes;
 use rvisor_kernel_net::wire::nic::ChecksumMode;
-use rvisor_kernel_net::wire::tcp::{TCP_ACK, TcpOptions, parse_ip_tcp};
+use rvisor_kernel_net::wire::tcp::{TCP_ACK, TCP_SYN, TcpOptions, parse_ip_tcp};
 
 const MSS: usize = 1460;
+/// Payload of a full segment that carries the 12-byte timestamp option.
+const TS_MSS: usize = MSS - 12;
 
 fn established(
     config: TcpConfig,
@@ -487,4 +498,246 @@ fn timestamp_undo_of_a_spurious_recovery_records_reordering() {
         0,
         "an undone recovery must widen RACK's reorder window next time"
     );
+}
+
+fn established_with_timestamps() -> (TestNet, TcpSocketId, PeerConnState) {
+    let mut net = TestNet::with_config(TcpConfig {
+        enable_delayed_ack: false,
+        ..TcpConfig::default()
+    });
+    let opts = TcpOptions {
+        mss: Some(MSS as u16),
+        window_scale: Some(7),
+        sack_permitted: true,
+        timestamp: Some((1_000, 0)),
+        ..Default::default()
+    };
+    let (sock, peer) = net.create_active_established_v4(9000, 0x1000_0000, opts);
+    (net, sock, peer)
+}
+
+fn tsval(seg: &TcpHeaderSnapshot) -> u32 {
+    seg.options.timestamp.expect("timestamp option").0
+}
+
+fn ts_before(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+#[test]
+fn timestamps_never_go_backwards_when_clocks_are_read_out_of_order() {
+    let mut link = TwoNodeLink::new(TcpConfig::default());
+    let srv = link.b.tcp_socket(AF_INET).unwrap();
+    link.b
+        .tcp_bind(srv, SocketAddr::new(IpAddrBytes::UNSPEC_V4, 9500))
+        .unwrap();
+    link.b.tcp_listen(srv, 8).unwrap();
+    let cli = link.a.tcp_socket(AF_INET).unwrap();
+    link.a
+        .tcp_connect(cli, SocketAddr::v4(10, 0, 0, 2, 9500), link.now_us)
+        .unwrap();
+    link.pump(32);
+    let (accepted, _) = link.b.tcp_accept(srv).unwrap();
+
+    // Two callers read the clock, the later reader takes the shard lock first.
+    let t = link.now_us;
+    link.a.tcp_send(cli, &[1; TS_MSS], t + 10_000).unwrap();
+    link.a.tcp_send(cli, &[2; TS_MSS], t).unwrap();
+    link.now_us = t + 10_000;
+    link.pump(32);
+
+    assert_eq!(
+        link.b.tcp_engine().paws_drops(),
+        0,
+        "the second segment must not carry an older TSval than the first"
+    );
+    let mut buf = vec![0u8; 4 * MSS];
+    let (n, _) = link
+        .b
+        .tcp_recv(accepted, &mut buf, false, link.now_us)
+        .unwrap();
+    assert_eq!(n, 2 * TS_MSS, "both segments arrive without a resend");
+
+    // Past the PTO and the RTO: nothing was left to resend.
+    link.advance_ms(1_500);
+    let info = link.a.tcp_engine().tcp_info(cli, link.now_us).unwrap();
+    assert_eq!(info.tcpi_total_retrans, 0);
+}
+
+#[test]
+fn syn_cookie_timestamp_is_not_ahead_of_the_connection_clock() {
+    let mut net = TestNet::new_default();
+    let listener = net.stack.tcp_socket(AF_INET).unwrap();
+    net.stack
+        .tcp_bind(listener, SocketAddr::new(IpAddrBytes::UNSPEC_V4, 7003))
+        .unwrap();
+    net.stack.tcp_listen(listener, 4).unwrap();
+    net.stack
+        .tcp_engine()
+        .set_listener_force_syn_cookies(listener, true)
+        .unwrap();
+
+    // The option bits in the cookie TSval's low 6 bits (54) exceed the clock's (1000 ms: 40).
+    let local_ip = net.local_v4();
+    let syn_opts = TcpOptions {
+        mss: Some(MSS as u16),
+        window_scale: Some(6),
+        sack_permitted: true,
+        timestamp: Some((5_555, 0)),
+        ..Default::default()
+    };
+    net.inject_tcp(
+        &TEST_PEER_IPV4,
+        &local_ip,
+        43_100,
+        7003,
+        0x3333,
+        0,
+        TCP_SYN,
+        32_768,
+        &syn_opts,
+        &[],
+    );
+    let (_, syn_ack) = net.pop_tx_tcp().expect("cookie SYN-ACK");
+    let cookie_tsval = tsval(&syn_ack);
+    net.inject_tcp(
+        &TEST_PEER_IPV4,
+        &local_ip,
+        43_100,
+        7003,
+        0x3334,
+        syn_ack.seq.wrapping_add(1),
+        TCP_ACK,
+        1_024,
+        &TcpOptions {
+            timestamp: Some((5_560, cookie_tsval)),
+            ..Default::default()
+        },
+        &[],
+    );
+    let (child, _) = net.stack.tcp_accept(listener).expect("accepted");
+
+    net.stack.tcp_send(child, b"hello", net.now_us).unwrap();
+    let data = data_segments(&mut net);
+    assert!(
+        !ts_before(tsval(&data[0]), cookie_tsval),
+        "data TSval {} is older than the SYN-ACK's {cookie_tsval}",
+        tsval(&data[0])
+    );
+}
+
+#[test]
+fn restored_connection_does_not_send_an_older_timestamp() {
+    let (mut net, sock, _peer) = established_with_timestamps();
+    let t = net.now_us;
+    net.stack.tcp_send(sock, &[1; TS_MSS], t + 10_000).unwrap();
+    let before = tsval(&data_segments(&mut net)[0]);
+
+    // The per-connection floor is not in the snapshot. The caller's clock carries on across a
+    // restore (the timer deadlines in the snapshot are on it too), and that is enough.
+    let snap = net.stack.snapshot_transient();
+    let mut restored = TestNet {
+        stack: NetStack::restore_snapshot(&snap, net.stack.config()).unwrap(),
+        now_us: t + 10_000,
+        tx_frames: VecDeque::new(),
+        wakes: DeferredActions::new(),
+    };
+    restored
+        .stack
+        .tcp_send(sock, &[2; TS_MSS], restored.now_us)
+        .unwrap();
+    let after = tsval(&data_segments(&mut restored)[0]);
+    assert!(!ts_before(after, before));
+}
+
+#[test]
+fn restore_on_a_long_running_clock_keeps_paws() {
+    let mut net = TestNet::with_config(TcpConfig {
+        enable_delayed_ack: false,
+        ..TcpConfig::default()
+    });
+    net.advance_ms(25 * 86_400 * 1_000);
+    let opts = TcpOptions {
+        mss: Some(MSS as u16),
+        sack_permitted: true,
+        timestamp: Some((1_000, 0)),
+        ..Default::default()
+    };
+    let (sock, peer) = net.create_active_established_v4(9000, 0x1000_0000, opts);
+
+    let snap = net.stack.snapshot_transient();
+    let mut restored = TestNet {
+        stack: NetStack::restore_snapshot(&snap, net.stack.config()).unwrap(),
+        now_us: net.now_us + 1_000,
+        tx_frames: VecDeque::new(),
+        wakes: DeferredActions::new(),
+    };
+    restored.inject_tcp(
+        &peer.peer_ip,
+        &peer.local_ip,
+        peer.peer_port,
+        peer.local_port,
+        peer.peer_seq,
+        peer.peer_ack,
+        TCP_ACK,
+        u16::MAX,
+        &TcpOptions {
+            timestamp: Some((peer.peer_tsval - 1, peer.last_local_tsval)),
+            ..Default::default()
+        },
+        b"stale",
+    );
+    assert_eq!(restored.stack.tcp_engine().paws_drops(), 1);
+    let (_, ack) = restored.pop_tx_tcp().expect("challenge ACK");
+    assert_eq!(
+        ack.options.timestamp.expect("timestamp option").1,
+        peer.peer_tsval,
+        "an older TSval must not replace TS.Recent"
+    );
+    let mut buf = [0u8; 16];
+    assert!(
+        restored
+            .stack
+            .tcp_recv(sock, &mut buf, false, restored.now_us)
+            .is_err()
+    );
+}
+
+#[test]
+fn timestamp_echo_outdated_by_24_idle_days_is_replaced() {
+    let (mut net, sock, peer) = established_with_timestamps();
+
+    // 25 days on the peer's 1 kHz timestamp clock is more than 2^31: the new TSval compares
+    // as older than TS.Recent, which RFC 7323 §5.5 invalidates after 24 days.
+    const IDLE_MS: u32 = 25 * 86_400 * 1_000;
+    net.advance_ms(u64::from(IDLE_MS));
+    net.drain_all_tx();
+    let late_tsval = 1_000u32.wrapping_add(IDLE_MS);
+    net.inject_tcp(
+        &peer.peer_ip,
+        &peer.local_ip,
+        peer.peer_port,
+        peer.local_port,
+        peer.peer_seq,
+        peer.peer_ack,
+        TCP_ACK,
+        u16::MAX,
+        &TcpOptions {
+            timestamp: Some((late_tsval, peer.last_local_tsval)),
+            ..Default::default()
+        },
+        b"late",
+    );
+    let (_, ack) = net.pop_tx_tcp().expect("ACK of the data");
+    assert_eq!(
+        ack.options.timestamp.expect("timestamp option").1,
+        late_tsval,
+        "the ACK must echo the new TSval, not the one from 25 days ago"
+    );
+    let mut buf = [0u8; 16];
+    let (n, _) = net
+        .stack
+        .tcp_recv(sock, &mut buf, false, net.now_us)
+        .unwrap();
+    assert_eq!(&buf[..n], b"late");
 }

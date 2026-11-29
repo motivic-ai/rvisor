@@ -149,6 +149,9 @@ struct AuxConnState {
     prior_cc: PriorCongestionState,
     high_rxt: u32,
     recovery_tsval: u32,
+    /// Latest clock a TSval was made from. Callers on different threads can arrive at the
+    /// shard lock with clocks read out of order; RFC 7323 needs TSval never to go backwards.
+    tsval_clock_us: u64,
     last_ts_update_us: u64,
     deferred_accept_waiting: bool,
     cork_since_us: u64,
@@ -560,8 +563,10 @@ impl TcpShard {
     }
 
     #[inline]
-    fn current_tsval(&self, hot: &TcpHotRow, now_us: u64) -> u32 {
-        ((now_us / 1_000) as u32).wrapping_add(hot.ts_offset)
+    fn current_tsval(&mut self, idx: usize, hot: &TcpHotRow, now_us: u64) -> u32 {
+        let aux = &mut self.aux[idx];
+        aux.tsval_clock_us = aux.tsval_clock_us.max(now_us);
+        ((aux.tsval_clock_us / 1_000) as u32).wrapping_add(hot.ts_offset)
     }
 
     /// Directly insert a pre-established connection (used by benchmarks and loopback tests).
@@ -1187,11 +1192,13 @@ impl TcpShard {
         }
 
         // 3. RFC 7323 §5 PAWS check (for non-RST segments when Timestamps negotiated).
+        let ts_recent_fresh =
+            now_us.saturating_sub(self.aux[idx].last_ts_update_us) < PAWS_IDLE_EXEMPT_US;
         if (tuple.flags & TUPLE_FLAG_TS_ENABLED) != 0
             && state.is_synchronized()
             && let Some((tsval, _)) = seg.options.timestamp
             && hot.ts_recent != 0
-            && now_us.saturating_sub(self.aux[idx].last_ts_update_us) < PAWS_IDLE_EXEMPT_US
+            && ts_recent_fresh
             && seq_lt(tsval, hot.ts_recent)
         {
             self.paws_drops += 1;
@@ -1238,11 +1245,11 @@ impl TcpShard {
             return SegmentOutcome::Handled;
         }
 
-        // Update timestamp recent per RFC 7323 §4.3.
+        // Update timestamp recent per RFC 7323 §4.3; an outdated one (§5.5) is replaced.
         if (tuple.flags & TUPLE_FLAG_TS_ENABLED) != 0
             && let Some((tsval, _)) = seg.options.timestamp
             && seq_le(seg.seq, hot.last_ack_sent)
-            && seq_ge(tsval, hot.ts_recent)
+            && (seq_ge(tsval, hot.ts_recent) || !ts_recent_fresh)
         {
             hot.ts_recent = tsval;
             self.aux[idx].last_ts_update_us = now_us;
@@ -1371,7 +1378,7 @@ impl TcpShard {
                 && tsecr != 0
                 && (acked_new || new_sack_info)
             {
-                let ts_now = self.current_tsval(&hot, now_us);
+                let ts_now = self.current_tsval(idx, &hot, now_us);
                 let diff_ms = ts_now.wrapping_sub(tsecr);
                 if diff_ms < 600_000 {
                     rtt_measured_us = Some(diff_ms.saturating_mul(1_000).max(1_000));
@@ -2931,7 +2938,7 @@ impl TcpShard {
                         hot.ca_state = CaState::Loss as u8;
                         hot.flags |= HOT_FLAG_IN_RECOVERY;
                         warm.recover_seq = hot.snd_nxt;
-                        self.aux[idx].recovery_tsval = self.current_tsval(&hot, now_us);
+                        self.aux[idx].recovery_tsval = self.current_tsval(idx, &hot, now_us);
 
                         congestion::on_rto(
                             CongestionAlgo::from_u8(tuple.cc_algo),
@@ -3380,7 +3387,7 @@ impl TcpShard {
         hot.flags |= HOT_FLAG_IN_RECOVERY;
         hot.ca_state = CaState::Recovery as u8;
         warm.recover_seq = hot.snd_nxt;
-        self.aux[idx].recovery_tsval = self.current_tsval(hot, now_us);
+        self.aux[idx].recovery_tsval = self.current_tsval(idx, hot, now_us);
         self.aux[idx].high_rxt = hot.snd_una;
         congestion::on_loss(
             CongestionAlgo::from_u8(tuple.cc_algo),
@@ -3442,7 +3449,7 @@ impl TcpShard {
     ) -> bool {
         let mut opts = TcpOptions::default();
         if (tuple.flags & TUPLE_FLAG_TS_ENABLED) != 0 {
-            opts.timestamp = Some((self.current_tsval(hot, now_us), hot.ts_recent));
+            opts.timestamp = Some((self.current_tsval(idx, hot, now_us), hot.ts_recent));
         }
 
         let mut flags = TCP_ACK;
@@ -3546,7 +3553,7 @@ impl TcpShard {
         is_syn_ack: bool,
         sink: &mut impl TxFrameSink,
     ) {
-        let mut opts = TcpOptions {
+        let opts = TcpOptions {
             mss: Some(tuple.local_mss),
             window_scale: if (tuple.flags & TUPLE_FLAG_WSCALE_ENABLED) != 0 {
                 Some(tuple.rcv_wscale)
@@ -3556,7 +3563,7 @@ impl TcpShard {
             sack_permitted: (tuple.flags & TUPLE_FLAG_SACK_PERM) != 0,
             timestamp: if (tuple.flags & TUPLE_FLAG_TS_ENABLED) != 0 {
                 Some((
-                    self.current_tsval(hot, now_us),
+                    self.current_tsval(idx, hot, now_us),
                     if is_syn_ack { hot.ts_recent } else { 0 },
                 ))
             } else {
@@ -3564,9 +3571,6 @@ impl TcpShard {
             },
             ..Default::default()
         };
-        if !is_syn_ack && (tuple.flags & TUPLE_FLAG_TS_ENABLED) != 0 {
-            opts.timestamp = Some((self.current_tsval(hot, now_us), 0));
-        }
 
         let mut flags = TCP_SYN;
         if is_syn_ack {
@@ -3622,7 +3626,7 @@ impl TcpShard {
     ) {
         let mut opts = TcpOptions::default();
         if (tuple.flags & TUPLE_FLAG_TS_ENABLED) != 0 {
-            opts.timestamp = Some((self.current_tsval(hot, now_us), hot.ts_recent));
+            opts.timestamp = Some((self.current_tsval(idx, hot, now_us), hot.ts_recent));
         }
         if (tuple.flags & TUPLE_FLAG_SACK_PERM) != 0 {
             let max_blocks = if opts.timestamp.is_some() { 3 } else { 4 };
@@ -3677,7 +3681,7 @@ impl TcpShard {
     ) {
         let mut opts = TcpOptions::default();
         if (tuple.flags & TUPLE_FLAG_TS_ENABLED) != 0 {
-            opts.timestamp = Some((self.current_tsval(hot, now_us), hot.ts_recent));
+            opts.timestamp = Some((self.current_tsval(idx, hot, now_us), hot.ts_recent));
         }
         let shift = if (tuple.flags & TUPLE_FLAG_WSCALE_ENABLED) != 0 {
             tuple.rcv_wscale
@@ -3725,7 +3729,7 @@ impl TcpShard {
         // Send 1-byte zero-window probe at snd_una (if buffered) or 0-byte at snd_una - 1.
         let mut opts = TcpOptions::default();
         if (tuple.flags & TUPLE_FLAG_TS_ENABLED) != 0 {
-            opts.timestamp = Some((self.current_tsval(hot, now_us), hot.ts_recent));
+            opts.timestamp = Some((self.current_tsval(idx, hot, now_us), hot.ts_recent));
         }
         let shift = if (tuple.flags & TUPLE_FLAG_WSCALE_ENABLED) != 0 {
             tuple.rcv_wscale
@@ -3791,7 +3795,7 @@ impl TcpShard {
 
         let mut opts = TcpOptions::default();
         if (tuple.flags & TUPLE_FLAG_TS_ENABLED) != 0 {
-            opts.timestamp = Some((self.current_tsval(hot, now_us), hot.ts_recent));
+            opts.timestamp = Some((self.current_tsval(idx, hot, now_us), hot.ts_recent));
         }
         let shift = if (tuple.flags & TUPLE_FLAG_WSCALE_ENABLED) != 0 {
             tuple.rcv_wscale
@@ -4528,6 +4532,8 @@ impl TcpShard {
                     warm_row.snd_scoreboard,
                     warm_row.snd_scoreboard_count,
                 );
+                // TS.Recent's age is not in the snapshot; PAWS ages it from the last ACK instead.
+                a.last_ts_update_us = t_row.last_activity_us;
 
                 if hot_row.tcp_state() != TcpState::Closed
                     && tuple.local_port != 0
