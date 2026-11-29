@@ -63,7 +63,7 @@ fn usage() -> &'static str {
        --rpc-tls-key <path>               PEM private key for RVRP TLS 1.3 (requires --rpc-listen and --rpc-tls-cert)\n\
        --addr-file <path>                 Atomically write bound <host:port> address to file\n\
        --api-key <key>                    Require Authorization: Bearer <key> on /v1/* and RVRP (overrides RVISOR_API_KEY)\n\
-       --api-key-file <path>              Read the API key from a file (trimmed; overrides --api-key and RVISOR_API_KEY)\n\
+       --api-key-file <path>              Read the API key from a file (trimmed; overrides RVISOR_API_KEY; not with --api-key)\n\
        --allow-unauthenticated            Serve without a key on a non-loopback address (refused otherwise)\n\
        --ingress-signer-token <token>     Dedicated Bearer token for /v1/internal/ingress/{certs/fetch,sign} (overrides RVISOR_INGRESS_SIGNER_TOKEN)\n\
        --ready-timeout-ms <ms>            Default readiness/terminate wait timeout in milliseconds\n\
@@ -195,6 +195,10 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             "must specify at least one of `--membership-addr`, `--shard`, `--log`, `--scheduler`, or `--state-dir`\n\n{}",
             usage().trim_end()
         ));
+    }
+
+    if api_key.is_some() && api_key_file.is_some() {
+        return Err("pass only one of `--api-key` and `--api-key-file`".to_owned());
     }
 
     Ok(Some(CliArgs {
@@ -424,35 +428,49 @@ fn main() {
     {
         Ok(k) => k,
         Err(err) => {
-            eprintln!("rvisor-infra-api: cannot read --api-key-file: {err}");
+            eprintln!(
+                "rvisor-infra-api: cannot read --api-key-file `{}`: {err}",
+                cli.api_key_file
+                    .as_deref()
+                    .unwrap_or(Path::new(""))
+                    .display()
+            );
             std::process::exit(2);
         }
     };
     let env_api_key = env::var(ENV_API_KEY).ok();
     let api_key = match file_api_key {
         Some(k) => match resolve_api_key(Some(&k), None) {
-            Some(k) => Some(k),
-            None => {
-                eprintln!("rvisor-infra-api: --api-key-file is empty");
+            Some(k) if !k.contains(char::is_whitespace) => Some(k),
+            _ => {
+                eprintln!("rvisor-infra-api: --api-key-file must hold one key without whitespace");
                 std::process::exit(2);
             }
         },
         None => resolve_api_key(cli.api_key.as_deref(), env_api_key.as_deref()),
     };
-    if api_key.is_none() && !cli.allow_unauthenticated {
-        let exposed = std::iter::once(&cli.listen)
-            .chain(cli.rpc_listen.iter())
-            .find(|raw| {
-                resolve_socket_addrs(raw, "--listen")
-                    .map(|addrs| addrs.iter().any(|a| !a.ip().is_loopback()))
-                    .unwrap_or(false)
-            });
-        if let Some(raw) = exposed {
-            eprintln!(
-                "rvisor-infra-api: refusing to serve `{raw}` beyond loopback without an API key; pass --api-key-file, --api-key or RVISOR_API_KEY, or --allow-unauthenticated"
-            );
+    let rpc_addr = match cli
+        .rpc_listen
+        .as_deref()
+        .map(|raw| resolve_socket_addrs(raw, "--rpc-listen"))
+    {
+        Some(Ok(addrs)) => Some(addrs[0]),
+        Some(Err(msg)) => {
+            eprintln!("rvisor-infra-api: {msg}");
             std::process::exit(2);
         }
+        None => None,
+    };
+    if api_key.is_none()
+        && !cli.allow_unauthenticated
+        && let Some(exposed) = std::iter::once(listen_addr)
+            .chain(rpc_addr)
+            .find(|a| !a.ip().is_loopback())
+    {
+        eprintln!(
+            "rvisor-infra-api: refusing to serve {exposed} beyond loopback without an API key; pass --api-key-file, --api-key or RVISOR_API_KEY, or --allow-unauthenticated"
+        );
+        std::process::exit(2);
     }
     let env_signer_token = env::var(ENV_INGRESS_SIGNER_TOKEN).ok();
     let ingress_signer_token = resolve_api_key(
@@ -463,14 +481,7 @@ fn main() {
         .with_api_key(api_key)
         .with_ingress_signer_token(ingress_signer_token)
         .with_ingress(ingress);
-    if let Some(ref raw_rpc) = cli.rpc_listen {
-        let rpc_addr = match resolve_socket_addrs(raw_rpc, "--rpc-listen") {
-            Ok(addrs) => addrs[0],
-            Err(msg) => {
-                eprintln!("rvisor-infra-api: {msg}");
-                std::process::exit(2);
-            }
-        };
+    if let Some(rpc_addr) = rpc_addr {
         config = config.with_rpc_listen(rpc_addr);
     }
     if let (Some(cert_path), Some(key_path)) = (&cli.rpc_tls_cert, &cli.rpc_tls_key) {

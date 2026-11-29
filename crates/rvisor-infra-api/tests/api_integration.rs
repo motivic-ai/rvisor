@@ -1524,3 +1524,45 @@ fn cli_api_key_file_guards_a_non_loopback_listener() {
     );
     assert_eq!(allowed.status, 200);
 }
+
+#[test]
+fn cli_guard_covers_rpc_listen_and_bad_key_files() {
+    let tmp = TempDir::new("rvisor-api-guard-cases");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
+            .env_remove("RVISOR_API_KEY")
+            .args(["--listen", "127.0.0.1:0", "--state-dir"])
+            .arg(&tmp.0)
+            .args(args)
+            .output()
+            .expect("run rvisor-infra-api")
+    };
+    let rpc_open = run(&["--rpc-listen", "0.0.0.0:0"]);
+    assert_eq!(
+        rpc_open.status.code(),
+        Some(2),
+        "non-loopback --rpc-listen without a key"
+    );
+
+    let empty = tmp.0.join("empty.key");
+    fs::write(&empty, "\n").unwrap();
+    let empty_out = run(&["--api-key-file", empty.to_str().unwrap()]);
+    assert_eq!(empty_out.status.code(), Some(2), "empty key file");
+
+    let two = tmp.0.join("two.key");
+    fs::write(&two, "a b\n").unwrap();
+    assert_eq!(
+        run(&["--api-key-file", two.to_str().unwrap()])
+            .status
+            .code(),
+        Some(2)
+    );
+
+    assert_eq!(
+        run(&["--api-key", "k", "--api-key-file", two.to_str().unwrap()])
+            .status
+            .code(),
+        Some(2),
+        "both key flags"
+    );
+}
