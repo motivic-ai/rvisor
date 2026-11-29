@@ -890,6 +890,12 @@ fn try_start_data_service(
     state_dir: &Path,
     shutdown: Option<&AtomicBool>,
 ) -> Result<Option<(SocketAddr, ChildGuard)>, String> {
+    if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err(
+            "interrupted by shutdown signal before starting `rvisor-infra-data`".to_string(),
+        );
+    }
+
     let Some(data_bin) = find_binary("rvisor-infra-data", opts.bin_dir.as_deref()) else {
         eprintln!(
             "[rvisor local] `rvisor-infra-data` binary not found; continuing without data service."
@@ -1573,6 +1579,50 @@ mod tests {
         let stack_skel = LocalStack::start(&opts_skel).expect("start with skeleton data bin");
         assert!(stack_skel.data_addr().is_none());
         assert!(stack_skel.data_url().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_start_data_service_aborts_immediately_when_shutdown_already_set() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::new("rvisor-data-shutdown").expect("temp dir");
+        let bin_dir = tmp.path().join("bin");
+        let state_dir = tmp.path().join("state");
+        let marker = tmp.path().join("spawned.marker");
+        fs::create_dir_all(&bin_dir).expect("create bin_dir");
+
+        let fake_data = bin_dir.join("rvisor-infra-data");
+        fs::write(
+            &fake_data,
+            format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", marker.display()),
+        )
+        .expect("write fake rvisor-infra-data");
+        let mut perms = fs::metadata(&fake_data).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_data, perms).expect("chmod fake rvisor-infra-data");
+
+        let opts = LocalUpOptions {
+            mode: LocalMode::Sim,
+            state_dir: Some(state_dir.clone()),
+            bin_dir: Some(bin_dir),
+            startup_timeout: Duration::from_secs(2),
+            ..LocalUpOptions::default()
+        };
+        let shutdown = AtomicBool::new(true);
+        let err = match try_start_data_service(&opts, &state_dir, Some(&shutdown)) {
+            Err(e) => e,
+            Ok(_) => panic!("expected immediate shutdown error"),
+        };
+        assert!(err.contains("shutdown"), "unexpected error: {err}");
+        assert!(
+            !state_dir.join("data-state").exists(),
+            "data-state directory must not be created when shutdown is already set"
+        );
+        assert!(
+            !marker.exists(),
+            "rvisor-infra-data must not be spawned when shutdown is already set"
+        );
     }
 
     #[test]

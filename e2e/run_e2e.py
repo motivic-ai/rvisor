@@ -320,37 +320,42 @@ class _ManagedDataServer:
 
     def __init__(self, binary: str) -> None:
         self._tmpdir = tempfile.TemporaryDirectory(prefix="rvisor-e2e-data-")
-        state_dir = os.path.join(self._tmpdir.name, "data-state")
-        addr_file = os.path.join(self._tmpdir.name, "data.addr")
-        os.makedirs(state_dir, exist_ok=True)
-        self._proc = subprocess.Popen(
-            [
-                binary,
-                "--listen",
-                "127.0.0.1:0",
-                "--state-dir",
-                state_dir,
-                "--addr-file",
-                addr_file,
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        self._proc: subprocess.Popen[bytes] | None = None
         self.url: str | None = None
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            if os.path.isfile(addr_file):
-                with open(addr_file, "r", encoding="utf-8") as fh:
-                    text = fh.read().strip()
-                if text:
-                    self.url = text.splitlines()[0].strip()
+        try:
+            state_dir = os.path.join(self._tmpdir.name, "data-state")
+            addr_file = os.path.join(self._tmpdir.name, "data.addr")
+            os.makedirs(state_dir, exist_ok=True)
+            self._proc = subprocess.Popen(
+                [
+                    binary,
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--state-dir",
+                    state_dir,
+                    "--addr-file",
+                    addr_file,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if os.path.isfile(addr_file):
+                    with open(addr_file, "r", encoding="utf-8") as fh:
+                        text = fh.read().strip()
+                    if text:
+                        self.url = text.splitlines()[0].strip()
+                        break
+                if self._proc.poll() is not None:
                     break
-            if self._proc.poll() is not None:
-                break
-            time.sleep(0.02)
-        if not self.url:
+                time.sleep(0.02)
+            if not self.url:
+                self.close()
+        except BaseException:
             self.close()
+            raise
 
     def close(self) -> None:
         if self._proc is not None:
@@ -361,13 +366,7 @@ class _ManagedDataServer:
                 except subprocess.TimeoutExpired:
                     self._proc.kill()
                     self._proc.wait(timeout=2.0)
-            for stream in (self._proc.stdout, self._proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            self._proc = None  # type: ignore[assignment]
+            self._proc = None
         self._tmpdir.cleanup()
 
 
@@ -489,7 +488,7 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
             if d.delete_many(["other"]) != 1:
                 raise AssertionError("delete_many expected 1")
 
-            if not d.cas("cas-k", None, "v1"):
+            if not d.cas("cas-k", rvisor.ABSENT, "v1"):
                 raise AssertionError("insert-if-absent CAS failed")
             bad = d.cas("cas-k", "wrong", "v2")
             if bad or bad.current != "v1":
@@ -1003,24 +1002,27 @@ def main(argv: list[str] | None = None) -> int:
     old_url = os.environ.get("RVISOR_API_URL")
     old_key = os.environ.get("RVISOR_API_KEY")
     old_data_url = os.environ.get("RVISOR_DATA_URL")
-    if args.self_test:
-        if needs_api:
-            sys.path.insert(0, os.path.join(_REPO_ROOT, "python"))
-            from tests.test_sdk import _MockControlPlane
-
-            mock_srv = _MockControlPlane()
-            os.environ["RVISOR_API_URL"] = mock_srv.url
-            os.environ.pop("RVISOR_API_KEY", None)
-        if needs_data and not os.environ.get("RVISOR_DATA_URL", "").strip():
-            data_bin = _find_data_binary()
-            if data_bin:
-                candidate = _ManagedDataServer(data_bin)
-                if candidate.url:
-                    data_srv = candidate
-                    os.environ["RVISOR_DATA_URL"] = candidate.url
-        rvisor.reset_default_client()
 
     try:
+        if args.self_test:
+            if needs_api:
+                sys.path.insert(0, os.path.join(_REPO_ROOT, "python"))
+                from tests.test_sdk import _MockControlPlane
+
+                mock_srv = _MockControlPlane()
+                os.environ["RVISOR_API_URL"] = mock_srv.url
+                os.environ.pop("RVISOR_API_KEY", None)
+            if needs_data:
+                # Hermetically isolate RVISOR_DATA_URL in --self-test mode.
+                os.environ.pop("RVISOR_DATA_URL", None)
+                data_bin = _find_data_binary()
+                if data_bin:
+                    candidate = _ManagedDataServer(data_bin)
+                    if candidate.url:
+                        data_srv = candidate
+                        os.environ["RVISOR_DATA_URL"] = candidate.url
+            rvisor.reset_default_client()
+
         all_results: list[CaseResult] = []
         scoreboard: dict[str, Any] | None = None
 
@@ -1103,6 +1105,9 @@ def main(argv: list[str] | None = None) -> int:
         rvisor.reset_default_client()
         if mock_srv is not None:
             mock_srv.close()
+        if data_srv is not None:
+            data_srv.close()
+        if args.self_test:
             if old_url is None:
                 os.environ.pop("RVISOR_API_URL", None)
             else:
@@ -1111,8 +1116,6 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ.pop("RVISOR_API_KEY", None)
             else:
                 os.environ["RVISOR_API_KEY"] = old_key
-        if data_srv is not None:
-            data_srv.close()
             if old_data_url is None:
                 os.environ.pop("RVISOR_DATA_URL", None)
             else:

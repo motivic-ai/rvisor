@@ -15,6 +15,7 @@ import select
 import socket
 import struct
 import threading
+import time
 import urllib.parse
 from typing import Any, Mapping, Sequence
 
@@ -31,6 +32,7 @@ from .errors import (
     LockTakenError,
     NotLeaderError,
     RingLaggedError,
+    TimeoutError as RvisorTimeoutError,
     TransportError,
     TxConflictError,
 )
@@ -46,6 +48,7 @@ DATA_FRAME_MAGIC = b"RVDT"
 MIN_DATA_PROTO_VERSION = 1
 DATA_PROTO_VERSION = 1
 MAX_FRAME_PAYLOAD = 16_777_216  # 16 MiB
+MAX_LONG_POLL_WAIT_MS = 60_000  # 60s server cap on long-poll wait_ms
 
 HEADER_STRUCT = struct.Struct("<4sHHHHQI")
 HEADER_SIZE = HEADER_STRUCT.size  # 24 bytes
@@ -364,6 +367,13 @@ class BufReader:
             return self.read_i64()
         raise TransportError(f"invalid opt_i64 tag {tag} (expected 0 or 1)")
 
+    def ensure_eof(self, label: str = "RVDT payload") -> None:
+        """Raise `TransportError` if unread trailing bytes remain in the payload."""
+        if self.remaining != 0:
+            raise TransportError(
+                f"unexpected trailing {self.remaining} bytes in {label}"
+            )
+
 
 # ---------------------------------------------------------------------------
 # Status Code Error Decoder (Statuses 0..=20)
@@ -379,36 +389,43 @@ def decode_status_error(status: int, payload: bytes) -> DataError:
         earliest_seq = reader.read_u64()
         tail_seq = reader.read_u64()
         msg = reader.read_str()
+        reader.ensure_eof("RingLagged error")
         return RingLaggedError(requested_seq, earliest_seq, tail_seq, msg, status_code=status)
 
     if status == StatusCode.LOCK_CONTENDED:
         current_token = reader.read_u64()
         expires_at_ms = reader.read_u64()
         msg = reader.read_str()
+        reader.ensure_eof("LockContended error")
         return LockContendedError(current_token, expires_at_ms, msg, status_code=status)
 
     if status == StatusCode.LOCK_EXPIRED:
         expired_at_ms = reader.read_u64()
         last_token = reader.read_u64()
         msg = reader.read_str()
+        reader.ensure_eof("LockExpired error")
         return LockExpiredError(expired_at_ms, last_token, msg, status_code=status)
 
     if status == StatusCode.LOCK_TAKEN:
         current_token = reader.read_u64()
         current_holder = reader.read_str()
         msg = reader.read_str()
+        reader.ensure_eof("LockTaken error")
         return LockTakenError(current_token, current_holder, msg, status_code=status)
 
     if status == StatusCode.LOCK_NOT_HELD:
         msg = reader.read_str() if reader.remaining > 0 else "lock not held"
+        reader.ensure_eof("LockNotHeld error")
         return LockNotHeldError(msg, status_code=status)
 
     if status == StatusCode.FUTURE_ALREADY_RESOLVED:
         msg = reader.read_str() if reader.remaining > 0 else "future already resolved"
+        reader.ensure_eof("FutureAlreadyResolved error")
         return FutureResolvedError(msg, status_code=status)
 
     if status == StatusCode.CAS_MISMATCH:
         msg = reader.read_str() if reader.remaining > 0 else "compare-and-set mismatch"
+        reader.ensure_eof("CasMismatch error")
         return CasMismatchError(msg, status_code=status)
 
     if status == StatusCode.BOUND_VIOLATED:
@@ -416,24 +433,29 @@ def decode_status_error(status: int, payload: bytes) -> DataError:
         min_val = reader.read_opt_i64()
         max_val = reader.read_opt_i64()
         msg = reader.read_str()
+        reader.ensure_eof("BoundViolated error")
         return BoundViolationError(current_value, min_val, max_val, msg, status_code=status)
 
     if status == StatusCode.TX_CONFLICT:
         msg = reader.read_str() if reader.remaining > 0 else "transaction conflict"
+        reader.ensure_eof("TxConflict error")
         return TxConflictError(msg, status_code=status)
 
     if status == StatusCode.TIMEOUT:
         msg = reader.read_str() if reader.remaining > 0 else "operation timed out"
+        reader.ensure_eof("Timeout error")
         return DataTimeoutError(msg, status_code=status)
 
     if status == StatusCode.NOT_LEADER:
         leader_addr = reader.read_str()
         msg = reader.read_str()
+        reader.ensure_eof("NotLeader error")
         return NotLeaderError(leader_addr, msg, status_code=status)
 
     # All other defined status codes (1..=5, 12, 17, 19, 20) carry `msg: str`.
     if status in _STATUS_NAMES:
         msg = reader.read_str() if reader.remaining > 0 else ""
+        reader.ensure_eof(f"{_STATUS_NAMES[status]} error")
         return DataError(status, msg, status_name=_STATUS_NAMES[status])
 
     # Unknown future status code: best-effort decode msg if it looks like str.
@@ -777,21 +799,38 @@ class RawFutureNotification:
 
 
 def _socket_has_pending_eof(sock: socket.socket) -> bool:
-    """Return True if an idle pooled socket is readable (EOF/RST/unexpected data)."""
+    """Return True if an idle pooled socket is readable/errored (EOF/RST/unexpected data)."""
     try:
-        readable, _, _ = select.select([sock], [], [], 0)
-        return bool(readable)
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(
+                sock.fileno(),
+                select.POLLIN | select.POLLERR | select.POLLHUP,
+            )
+            return bool(poller.poll(0))
+        readable, _, errored = select.select([sock], [], [sock], 0)
+        return bool(readable or errored)
     except (OSError, ValueError):
         return True
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _recv_exact(
+    sock: socket.socket,
+    n: int,
+    *,
+    deadline: float | None = None,
+) -> bytes:
     if n == 0:
         return b""
     buf = bytearray(n)
     mv = memoryview(buf)
     received = 0
     while received < n:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise socket.timeout("timed out waiting for RVDT response frame")
+            sock.settimeout(remaining)
         chunk_len = sock.recv_into(mv[received:], n - received)
         if chunk_len == 0:
             raise EOFError(
@@ -890,10 +929,27 @@ class DataSession:
                     return
             try:
                 self.heartbeat()
+            except DataError as exc:
+                if exc.status_code == int(StatusCode.NOT_FOUND):
+                    # Session no longer exists on the server; stop permanently.
+                    self._stop_event.set()
+                    return
+                if self._stop_event.is_set():
+                    return
+            except TransportError:
+                if self._stop_event.is_set() or self._client.closed:
+                    return
             except Exception:
                 # Best-effort background refresh; foreground operations surface errors.
                 if self._stop_event.is_set():
                     return
+
+    def stop_heartbeat(self, *, timeout: float = 1.0) -> None:
+        """Stop and join the local heartbeat thread without closing the server session."""
+        self._stop_event.set()
+        hb = self._hb_thread
+        if hb is not None and hb is not threading.current_thread():
+            hb.join(timeout=timeout)
 
     def close(self) -> int:
         """Close the session on the server, reaping all owned ephemeral objects."""
@@ -901,9 +957,7 @@ class DataSession:
             if self._closed:
                 return 0
             self._closed = True
-        self._stop_event.set()
-        if self._hb_thread is not None and self._hb_thread is not threading.current_thread():
-            self._hb_thread.join(timeout=1.0)
+        self.stop_heartbeat(timeout=1.0)
         return self._client.close_session(self._session_id)
 
     def __enter__(self) -> DataSession:
@@ -950,6 +1004,11 @@ class DataClient:
     @property
     def url(self) -> str:
         return self._endpoint.canonical
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
 
     @property
     def server_info(self) -> HelloInfo | None:
@@ -1002,10 +1061,11 @@ class DataClient:
             stream_id,
             len(payload),
         )
+        deadline = time.monotonic() + req_timeout
         sock.settimeout(req_timeout)
         sock.sendall(header + payload)
 
-        raw_hdr = _recv_exact(sock, HEADER_SIZE)
+        raw_hdr = _recv_exact(sock, HEADER_SIZE, deadline=deadline)
         magic, version, resp_flags, resp_opcode, status, resp_stream_id, payload_len = (
             HEADER_STRUCT.unpack(raw_hdr)
         )
@@ -1022,6 +1082,10 @@ class DataClient:
             raise TransportError(
                 f"RVDT response missing FLAG_RESPONSE (flags=0x{resp_flags:04x})"
             )
+        if (resp_flags & FLAG_STREAM_END) == 0:
+            raise TransportError(
+                f"RVDT unary response missing FLAG_STREAM_END (flags=0x{resp_flags:04x})"
+            )
         if payload_len > MAX_FRAME_PAYLOAD or payload_len > max_frame_bytes:
             raise TransportError(
                 f"RVDT response payload_len {payload_len} exceeds limit {max_frame_bytes}"
@@ -1035,7 +1099,7 @@ class DataClient:
                 f"RVDT opcode mismatch: expected 0x{opcode:04x}, got 0x{resp_opcode:04x}"
             )
 
-        resp_payload = _recv_exact(sock, payload_len)
+        resp_payload = _recv_exact(sock, payload_len, deadline=deadline)
         return resp_flags, resp_opcode, status, resp_payload
 
     def _open_connection(self, timeout: float) -> _RvdtConnection:
@@ -1084,6 +1148,7 @@ class DataClient:
             region_name = r.read_str()
             server_id = r.read_u64()
             max_frame_bytes = r.read_u32()
+            r.ensure_eof("Hello response")
             if not (MIN_DATA_PROTO_VERSION <= negotiated_ver <= DATA_PROTO_VERSION):
                 raise TransportError(
                     f"RVDT Hello negotiated unsupported version {negotiated_ver} "
@@ -1245,7 +1310,9 @@ class DataClient:
         w.write_u64(nonce)
         resp = self._call(Opcode.PING, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
-        return PingInfo(nonce=r.read_u64(), server_time_ms=r.read_u64())
+        out = PingInfo(nonce=r.read_u64(), server_time_ms=r.read_u64())
+        r.ensure_eof("Ping response")
+        return out
 
     def open_session(self, *, ttl_ms: int = 60_000, label: str = "") -> SessionInfo:
         """`0x0003` OpenSession."""
@@ -1254,7 +1321,9 @@ class DataClient:
         w.write_str(label)
         resp = self._call(Opcode.OPEN_SESSION, w.to_bytes())
         r = BufReader(resp)
-        return SessionInfo(session_id=r.read_u64(), expires_at_ms=r.read_u64())
+        out = SessionInfo(session_id=r.read_u64(), expires_at_ms=r.read_u64())
+        r.ensure_eof("OpenSession response")
+        return out
 
     def heartbeat_session(self, session_id: int, *, ttl_ms: int = 60_000) -> int:
         """`0x0004` HeartbeatSession -> `expires_at_ms`."""
@@ -1262,14 +1331,20 @@ class DataClient:
         w.write_u64(session_id)
         w.write_u64(ttl_ms)
         resp = self._call(Opcode.HEARTBEAT_SESSION, w.to_bytes(), idempotent=True)
-        return BufReader(resp).read_u64()
+        r = BufReader(resp)
+        expires_at_ms = r.read_u64()
+        r.ensure_eof("HeartbeatSession response")
+        return expires_at_ms
 
     def close_session(self, session_id: int) -> int:
         """`0x0005` CloseSession -> `reaped_objects`."""
         w = BufWriter()
         w.write_u64(session_id)
         resp = self._call(Opcode.CLOSE_SESSION, w.to_bytes(), idempotent=True)
-        return BufReader(resp).read_u32()
+        r = BufReader(resp)
+        reaped = r.read_u32()
+        r.ensure_eof("CloseSession response")
+        return reaped
 
     def session(
         self,
@@ -1336,6 +1411,7 @@ class DataClient:
             raise TransportError(f"invalid enum value in CreateOrOpenObject response: {exc}") from exc
         read_token = r.read_u128()
         write_token = r.read_u128()
+        r.ensure_eof("CreateOrOpenObject response")
         return ObjectDescriptor(
             object_id=object_id,
             created=created,
@@ -1350,7 +1426,10 @@ class DataClient:
         w = BufWriter()
         w.write_u64(object_id)
         resp = self._call(Opcode.DELETE_OBJECT, w.to_bytes(), idempotent=True)
-        return BufReader(resp).read_u8() != 0
+        r = BufReader(resp)
+        deleted = r.read_u8() != 0
+        r.ensure_eof("DeleteObject response")
+        return deleted
 
     def list_objects(
         self,
@@ -1388,6 +1467,7 @@ class DataClient:
                     name=nm,
                 )
             )
+        r.ensure_eof("ListObjects response")
         return out
 
     def cancel_stream(self, target_stream_id: int) -> bool:
@@ -1400,7 +1480,10 @@ class DataClient:
             flags=FLAG_CANCEL,
             idempotent=True,
         )
-        return BufReader(resp).read_u8() != 0
+        r = BufReader(resp)
+        cancelled = r.read_u8() != 0
+        r.ensure_eof("CancelStream response")
+        return cancelled
 
     # -----------------------------------------------------------------------
     # Ring (0x01xx)
@@ -1425,11 +1508,13 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        return RawRingAppend(
+        out = RawRingAppend(
             first_seq=r.read_u64(),
             last_seq=r.read_u64(),
             tail_seq=r.read_u64(),
         )
+        r.ensure_eof("RingAppend response")
+        return out
 
     def ring_fetch(
         self,
@@ -1463,6 +1548,7 @@ class DataClient:
             seq = r.read_u64()
             payload = r.read_bytes()
             entries.append((seq, payload))
+        r.ensure_eof("RingFetch response")
         return RawRingFetch(next_seq=next_seq, tail_seq=tail_seq, entries=entries)
 
     def ring_seek(
@@ -1478,11 +1564,13 @@ class DataClient:
         w.write_u64(target_seq)
         resp = self._call(Opcode.RING_SEEK, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
-        return RawRingSeek(
+        out = RawRingSeek(
             new_cursor=r.read_u64(),
             earliest_seq=r.read_u64(),
             tail_seq=r.read_u64(),
         )
+        r.ensure_eof("RingSeek response")
+        return out
 
     def ring_stats(self, object_id: int) -> RawRingStats:
         """`0x0104` RingStats."""
@@ -1490,13 +1578,15 @@ class DataClient:
         w.write_u64(object_id)
         resp = self._call(Opcode.RING_STATS, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
-        return RawRingStats(
+        out = RawRingStats(
             earliest_seq=r.read_u64(),
             tail_seq=r.read_u64(),
             length=r.read_u64(),
             total_bytes=r.read_u64(),
             capacity=r.read_u64(),
         )
+        r.ensure_eof("RingStats response")
+        return out
 
     # -----------------------------------------------------------------------
     # Queue (0x02xx)
@@ -1521,11 +1611,13 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        return RawQueuePut(
+        out = RawQueuePut(
             first_seq=r.read_u64(),
             last_seq=r.read_u64(),
             backlog=r.read_u64(),
         )
+        r.ensure_eof("QueuePut response")
+        return out
 
     def queue_get(
         self,
@@ -1562,6 +1654,7 @@ class DataClient:
                     payload=r.read_bytes(),
                 )
             )
+        r.ensure_eof("QueueGet response")
         return out
 
     def queue_ack(self, object_id: int, delivery_ids: Sequence[int]) -> int:
@@ -1572,7 +1665,10 @@ class DataClient:
         for did in delivery_ids:
             w.write_u64(did)
         resp = self._call(Opcode.QUEUE_ACK, w.to_bytes(), idempotent=True)
-        return BufReader(resp).read_u32()
+        r = BufReader(resp)
+        acked = r.read_u32()
+        r.ensure_eof("QueueAck response")
+        return acked
 
     def queue_nack(self, object_id: int, delivery_ids: Sequence[int]) -> int:
         """`0x0204` QueueNack -> `requeued`."""
@@ -1582,7 +1678,10 @@ class DataClient:
         for did in delivery_ids:
             w.write_u64(did)
         resp = self._call(Opcode.QUEUE_NACK, w.to_bytes(), idempotent=True)
-        return BufReader(resp).read_u32()
+        r = BufReader(resp)
+        requeued = r.read_u32()
+        r.ensure_eof("QueueNack response")
+        return requeued
 
     def queue_stats(self, object_id: int) -> RawQueueStats:
         """`0x0205` QueueStats."""
@@ -1590,7 +1689,7 @@ class DataClient:
         w.write_u64(object_id)
         resp = self._call(Opcode.QUEUE_STATS, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
-        return RawQueueStats(
+        out = RawQueueStats(
             queued=r.read_u64(),
             in_flight=r.read_u64(),
             total_enqueued=r.read_u64(),
@@ -1598,6 +1697,8 @@ class DataClient:
             total_redelivered=r.read_u64(),
             single_reader=r.read_u8() != 0,
         )
+        r.ensure_eof("QueueStats response")
+        return out
 
     # -----------------------------------------------------------------------
     # Dict (0x03xx)
@@ -1635,6 +1736,7 @@ class DataClient:
                 out.append(RawDictEntry(present=False))
             else:
                 raise TransportError(f"invalid DictGet present byte {present}")
+        r.ensure_eof("DictGet response")
         return out
 
     def dict_put(
@@ -1657,7 +1759,9 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        return RawDictPut(version=r.read_u64(), written=r.read_u32())
+        out = RawDictPut(version=r.read_u64(), written=r.read_u32())
+        r.ensure_eof("DictPut response")
+        return out
 
     def dict_delete(
         self,
@@ -1678,7 +1782,9 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        return RawDictDelete(deleted=r.read_u32(), version=r.read_u64())
+        out = RawDictDelete(deleted=r.read_u32(), version=r.read_u64())
+        r.ensure_eof("DictDelete response")
+        return out
 
     def dict_cas(
         self,
@@ -1701,11 +1807,13 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        return RawDictCas(
+        out = RawDictCas(
             swapped=r.read_u8() != 0,
             version=r.read_u64(),
             current=r.read_opt_bytes(),
         )
+        r.ensure_eof("DictCas response")
+        return out
 
     def dict_keys(
         self,
@@ -1728,6 +1836,7 @@ class DataClient:
         total_len = r.read_u64()
         count = r.read_u32()
         keys = [r.read_bytes() for _ in range(count)]
+        r.ensure_eof("DictKeys response")
         return RawDictKeys(
             next_cursor=next_cursor,
             done=done,
@@ -1771,14 +1880,19 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        return RawDictTx(committed=r.read_u8() != 0, new_version=r.read_u64())
+        out = RawDictTx(committed=r.read_u8() != 0, new_version=r.read_u64())
+        r.ensure_eof("DictTx response")
+        return out
 
     def dict_len(self, object_id: int) -> int:
         """`0x0307` DictLen."""
         w = BufWriter()
         w.write_u64(object_id)
         resp = self._call(Opcode.DICT_LEN, w.to_bytes(), idempotent=True)
-        return BufReader(resp).read_u64()
+        r = BufReader(resp)
+        length = r.read_u64()
+        r.ensure_eof("DictLen response")
+        return length
 
     def dict_clear(self, object_id: int, *, durable: bool = False) -> RawDictClear:
         """`0x0308` DictClear."""
@@ -1790,7 +1904,9 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        return RawDictClear(cleared=r.read_u64(), version=r.read_u64())
+        out = RawDictClear(cleared=r.read_u64(), version=r.read_u64())
+        r.ensure_eof("DictClear response")
+        return out
 
     # -----------------------------------------------------------------------
     # Counter (0x04xx)
@@ -1812,7 +1928,10 @@ class DataClient:
             w.to_bytes(),
             flags=self._build_flags(durable=durable),
         )
-        return BufReader(resp).read_i64()
+        r = BufReader(resp)
+        val = r.read_i64()
+        r.ensure_eof("CounterAdd response")
+        return val
 
     def counter_get(self, object_id: int, *, stale_ok: bool = False) -> int:
         """`0x0402` CounterGet."""
@@ -1824,7 +1943,10 @@ class DataClient:
             flags=self._build_flags(stale_ok=stale_ok),
             idempotent=True,
         )
-        return BufReader(resp).read_i64()
+        r = BufReader(resp)
+        val = r.read_i64()
+        r.ensure_eof("CounterGet response")
+        return val
 
     def counter_set(
         self,
@@ -1843,7 +1965,9 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        return RawCounterSet(prev_value=r.read_i64(), value=r.read_i64())
+        out = RawCounterSet(prev_value=r.read_i64(), value=r.read_i64())
+        r.ensure_eof("CounterSet response")
+        return out
 
     def counter_cas(
         self,
@@ -1864,7 +1988,9 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        return RawCounterCas(swapped=r.read_u8() != 0, current_value=r.read_i64())
+        out = RawCounterCas(swapped=r.read_u8() != 0, current_value=r.read_i64())
+        r.ensure_eof("CounterCas response")
+        return out
 
     # -----------------------------------------------------------------------
     # Lock / RLock / RWLock (0x05xx)
@@ -1892,11 +2018,13 @@ class DataClient:
             timeout=self._timeout_for_wait_ms(wait_ms),
         )
         r = BufReader(resp)
-        return RawLockAcquire(
+        out = RawLockAcquire(
             fencing_token=r.read_u64(),
             expires_at_ms=r.read_u64(),
             reentrant_depth=r.read_u32(),
         )
+        r.ensure_eof("LockAcquire response")
+        return out
 
     def lock_release(
         self,
@@ -1910,7 +2038,10 @@ class DataClient:
         w.write_str(holder_id)
         w.write_u64(fencing_token)
         resp = self._call(Opcode.LOCK_RELEASE, w.to_bytes())
-        return BufReader(resp).read_u32()
+        r = BufReader(resp)
+        rem = r.read_u32()
+        r.ensure_eof("LockRelease response")
+        return rem
 
     def lock_renew(
         self,
@@ -1928,10 +2059,12 @@ class DataClient:
         w.write_u64(ttl_ms)
         resp = self._call(Opcode.LOCK_RENEW, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
-        return RawLockRenew(
+        out = RawLockRenew(
             fencing_token=r.read_u64(),
             expires_at_ms=r.read_u64(),
         )
+        r.ensure_eof("LockRenew response")
+        return out
 
     def lock_check(
         self,
@@ -1946,12 +2079,14 @@ class DataClient:
         w.write_u64(fencing_token)
         resp = self._call(Opcode.LOCK_CHECK, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
-        return RawLockCheck(
+        out = RawLockCheck(
             fencing_token=r.read_u64(),
             expires_at_ms=r.read_u64(),
             reentrant_depth=r.read_u32(),
             recall_pending=r.read_u8() != 0,
         )
+        r.ensure_eof("LockCheck response")
+        return out
 
     # -----------------------------------------------------------------------
     # Future (0x06xx)
@@ -1974,7 +2109,10 @@ class DataClient:
         w.write_u32(error_code)
         w.write_bytes(payload)
         resp = self._call(Opcode.FUTURE_RESOLVE, w.to_bytes())
-        return BufReader(resp).read_u64()
+        r = BufReader(resp)
+        resolved_at_ms = r.read_u64()
+        r.ensure_eof("FutureResolve response")
+        return resolved_at_ms
 
     def future_await(
         self,
@@ -1995,12 +2133,14 @@ class DataClient:
             idempotent=True,
         )
         r = BufReader(resp)
-        return RawFutureAwait(
+        out = RawFutureAwait(
             resolved=r.read_u8() != 0,
             is_error=r.read_u8() != 0,
             error_code=r.read_u32(),
             payload=r.read_bytes(),
         )
+        r.ensure_eof("FutureAwait response")
+        return out
 
     def future_subscribe(
         self,
@@ -2023,13 +2163,15 @@ class DataClient:
             idempotent=True,
         )
         r = BufReader(resp)
-        return RawFutureNotification(
+        out = RawFutureNotification(
             delivered=r.read_u8() != 0,
             delivery_id=r.read_u64(),
             is_error=r.read_u8() != 0,
             error_code=r.read_u32(),
             payload=r.read_bytes(),
         )
+        r.ensure_eof("FutureSubscribe response")
+        return out
 
     def future_ack_notification(self, object_id: int, delivery_id: int) -> bool:
         """`0x0604` FutureAckNotification -> `acked`."""
@@ -2037,4 +2179,249 @@ class DataClient:
         w.write_u64(object_id)
         w.write_u64(delivery_id)
         resp = self._call(Opcode.FUTURE_ACK_NOTIFICATION, w.to_bytes(), idempotent=True)
-        return BufReader(resp).read_u8() != 0
+        r = BufReader(resp)
+        acked = r.read_u8() != 0
+        r.ensure_eof("FutureAckNotification response")
+        return acked
+
+
+# ---------------------------------------------------------------------------
+# Native Cancellable `asyncio` RVDT v1 Future Awaiter (Zero Threads)
+# ---------------------------------------------------------------------------
+
+
+async def _async_send_and_recv_raw(
+    reader: Any,
+    writer: Any,
+    *,
+    opcode: int,
+    flags: int,
+    stream_id: int,
+    payload: bytes,
+    max_frame_bytes: int,
+) -> tuple[int, int, int, bytes]:
+    if len(payload) > max_frame_bytes:
+        raise ValueError(
+            f"RVDT payload length {len(payload)} exceeds max frame size {max_frame_bytes}"
+        )
+    header = HEADER_STRUCT.pack(
+        DATA_FRAME_MAGIC,
+        DATA_PROTO_VERSION,
+        flags,
+        opcode,
+        0,
+        stream_id,
+        len(payload),
+    )
+    writer.write(header + payload)
+    await writer.drain()
+
+    raw_hdr = await reader.readexactly(HEADER_SIZE)
+    magic, version, resp_flags, resp_opcode, status, resp_stream_id, payload_len = (
+        HEADER_STRUCT.unpack(raw_hdr)
+    )
+    if magic != DATA_FRAME_MAGIC:
+        raise TransportError(f"invalid RVDT response magic {magic!r}")
+    if not (MIN_DATA_PROTO_VERSION <= version <= DATA_PROTO_VERSION):
+        raise TransportError(
+            f"unsupported RVDT response version {version} "
+            f"(supported {MIN_DATA_PROTO_VERSION}..={DATA_PROTO_VERSION})"
+        )
+    if (resp_flags & ~KNOWN_FLAGS_MASK) != 0:
+        raise TransportError(f"unknown RVDT response flag bits: 0x{resp_flags:04x}")
+    if (resp_flags & FLAG_RESPONSE) == 0:
+        raise TransportError(
+            f"RVDT response missing FLAG_RESPONSE (flags=0x{resp_flags:04x})"
+        )
+    if (resp_flags & FLAG_STREAM_END) == 0:
+        raise TransportError(
+            f"RVDT unary response missing FLAG_STREAM_END (flags=0x{resp_flags:04x})"
+        )
+    if payload_len > MAX_FRAME_PAYLOAD or payload_len > max_frame_bytes:
+        raise TransportError(
+            f"RVDT response payload_len {payload_len} exceeds limit {max_frame_bytes}"
+        )
+    if resp_stream_id != stream_id:
+        raise TransportError(
+            f"RVDT stream_id mismatch: expected {stream_id}, got {resp_stream_id}"
+        )
+    if status == StatusCode.OK and resp_opcode != opcode:
+        raise TransportError(
+            f"RVDT opcode mismatch: expected 0x{opcode:04x}, got 0x{resp_opcode:04x}"
+        )
+
+    resp_payload = await reader.readexactly(payload_len) if payload_len > 0 else b""
+    return resp_flags, resp_opcode, status, resp_payload
+
+
+async def async_future_await(
+    endpoint: _DataEndpoint,
+    object_id: int,
+    read_token: int,
+    *,
+    timeout: float | None = 30.0,
+    client_name: str = "rvisor-python-sdk/0.1.0",
+    io_timeout: float = 30.0,
+) -> RawFutureAwait:
+    """Await an RVDT v1 Future over a native non-blocking `asyncio` stream.
+
+    Uses zero worker threads and immediately aborts/closes its socket on
+    `asyncio.CancelledError` (such as `asyncio.wait_for(...)` cancellation).
+    """
+    import asyncio
+
+    non_blocking = False
+    deadline: float | None = None
+    if timeout is not None:
+        if isinstance(timeout, bool):
+            raise ValueError(f"timeout must be a finite number, got {timeout!r}")
+        secs = float(timeout)
+        if not math.isfinite(secs) or secs < 0.0:
+            raise ValueError(f"timeout must be finite and >= 0, got {timeout!r}")
+        if secs == 0.0:
+            non_blocking = True
+        else:
+            total_ms = max(1, int(round(secs * 1000.0)))
+            deadline = time.monotonic() + (total_ms / 1000.0)
+
+    writer: asyncio.StreamWriter | None = None
+    cancelled = False
+    try:
+        try:
+            if endpoint.kind == "unix":
+                assert endpoint.unix_path is not None
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_unix_connection(endpoint.unix_path),
+                    timeout=io_timeout,
+                )
+            else:
+                assert endpoint.host is not None and endpoint.port is not None
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(endpoint.host, endpoint.port),
+                    timeout=io_timeout,
+                )
+                sock = writer.get_extra_info("socket")
+                if sock is not None:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+
+            # Mandatory Hello v1 handshake on stream_id = 0.
+            hw = BufWriter()
+            hw.write_u16(MIN_DATA_PROTO_VERSION)
+            hw.write_u16(DATA_PROTO_VERSION)
+            hw.write_str(client_name)
+            _, _, h_status, h_payload = await asyncio.wait_for(
+                _async_send_and_recv_raw(
+                    reader,
+                    writer,
+                    opcode=int(Opcode.HELLO),
+                    flags=0,
+                    stream_id=0,
+                    payload=hw.to_bytes(),
+                    max_frame_bytes=MAX_FRAME_PAYLOAD,
+                ),
+                timeout=io_timeout,
+            )
+            if h_status != StatusCode.OK:
+                raise decode_status_error(h_status, h_payload)
+            hr = BufReader(h_payload)
+            negotiated_ver = hr.read_u16()
+            _region_id = hr.read_u32()
+            _region_name = hr.read_str()
+            _server_id = hr.read_u64()
+            srv_max_frame = hr.read_u32()
+            hr.ensure_eof("Hello response")
+            if not (MIN_DATA_PROTO_VERSION <= negotiated_ver <= DATA_PROTO_VERSION):
+                raise TransportError(
+                    f"RVDT Hello negotiated unsupported version {negotiated_ver} "
+                    f"(supported {MIN_DATA_PROTO_VERSION}..={DATA_PROTO_VERSION})"
+                )
+            max_frame_bytes = min(
+                MAX_FRAME_PAYLOAD,
+                srv_max_frame if srv_max_frame > 0 else MAX_FRAME_PAYLOAD,
+            )
+
+            stream_id = 1
+            while True:
+                if non_blocking:
+                    chunk_ms = 0
+                elif deadline is None:
+                    chunk_ms = MAX_LONG_POLL_WAIT_MS
+                else:
+                    rem_s = deadline - time.monotonic()
+                    if rem_s <= 0.0:
+                        raise RvisorTimeoutError(
+                            f"timed out after {timeout}s waiting for future {object_id}"
+                        )
+                    chunk_ms = min(
+                        MAX_LONG_POLL_WAIT_MS,
+                        max(1, int(math.ceil(rem_s * 1000.0))),
+                    )
+
+                rpc_timeout = (
+                    max(io_timeout, (chunk_ms / 1000.0) + 5.0)
+                    if chunk_ms > 0
+                    else io_timeout
+                )
+                aw = BufWriter()
+                aw.write_u64(object_id)
+                aw.write_u128(read_token)
+                aw.write_u32(chunk_ms)
+                _, _, status, resp_payload = await asyncio.wait_for(
+                    _async_send_and_recv_raw(
+                        reader,
+                        writer,
+                        opcode=int(Opcode.FUTURE_AWAIT),
+                        flags=0,
+                        stream_id=stream_id,
+                        payload=aw.to_bytes(),
+                        max_frame_bytes=max_frame_bytes,
+                    ),
+                    timeout=rpc_timeout,
+                )
+                stream_id += 1
+                if status != StatusCode.OK:
+                    raise decode_status_error(status, resp_payload)
+                r = BufReader(resp_payload)
+                res = RawFutureAwait(
+                    resolved=r.read_u8() != 0,
+                    is_error=r.read_u8() != 0,
+                    error_code=r.read_u32(),
+                    payload=r.read_bytes(),
+                )
+                r.ensure_eof("FutureAwait response")
+                if res.resolved:
+                    return res
+                if non_blocking:
+                    raise RvisorTimeoutError(f"future {object_id} is not yet resolved")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise RvisorTimeoutError(
+                        f"timed out after {timeout}s waiting for future {object_id}"
+                    )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except asyncio.TimeoutError as exc:
+            raise TransportError(
+                f"RVDT async FutureAwait I/O timed out on {endpoint.canonical}"
+            ) from exc
+        except (asyncio.IncompleteReadError, OSError) as exc:
+            raise TransportError(
+                f"RVDT async FutureAwait failed on {endpoint.canonical}: {exc}"
+            ) from exc
+    finally:
+        if writer is not None:
+            if cancelled:
+                transport = writer.transport
+                if transport is not None:
+                    transport.abort()
+                else:
+                    writer.close()
+            else:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass

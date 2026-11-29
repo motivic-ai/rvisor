@@ -32,6 +32,7 @@ from .data_client import (
     DICT_TX_OP_PUT,
     DataClient,
     LockMode,
+    MAX_LONG_POLL_WAIT_MS,
     OBJ_FLAG_SINGLE_READER,
     ObjectKind,
     RING_FROM_CURSOR,
@@ -44,6 +45,7 @@ from .data_client import (
     RawRingSeek,
     RawRingStats,
     _parse_data_endpoint,
+    async_future_await,
     resolve_data_url,
 )
 from .errors import (
@@ -56,6 +58,7 @@ from .errors import (
     LockTakenError,
     RvisorError,
     TimeoutError as RvisorTimeoutError,
+    TransportError,
     TxConflictError,
 )
 
@@ -80,31 +83,36 @@ _DEFAULT_DATA_CLIENT_LOCK = threading.Lock()
 _DEFAULT_DATA_CLIENTS: dict[str, DataClient] = {}
 
 
+def _get_cached_data_client(data_url: str | None = None) -> DataClient:
+    resolved = resolve_data_url(data_url)
+    canonical = _parse_data_endpoint(resolved).canonical
+    with _DEFAULT_DATA_CLIENT_LOCK:
+        existing = _DEFAULT_DATA_CLIENTS.get(canonical)
+        if existing is not None and not existing.closed:
+            return existing
+        new_client = DataClient(url=canonical)
+        _DEFAULT_DATA_CLIENTS[canonical] = new_client
+        return new_client
+
+
 def get_default_data_client(
     *,
     data_client: DataClient | None = None,
     data_url: str | None = None,
     app: Any = None,
+    _use_active_frame: bool = True,
 ) -> DataClient:
     """Return an explicit, active-frame, or lazily-cached process-wide `DataClient`."""
     if data_client is not None:
         return data_client
 
-    if data_url is None:
+    if _use_active_frame and data_url is None:
         frame = _get_active_frame()
         if frame is not None and (app is None or frame.app is app):
             return frame.get_data_client()
 
     explicit_url = data_url if data_url is not None else (app._data_url if app is not None else None)
-    resolved = resolve_data_url(explicit_url)
-    canonical = _parse_data_endpoint(resolved).canonical
-    with _DEFAULT_DATA_CLIENT_LOCK:
-        existing = _DEFAULT_DATA_CLIENTS.get(canonical)
-        if existing is not None:
-            return existing
-        new_client = DataClient(url=canonical)
-        _DEFAULT_DATA_CLIENTS[canonical] = new_client
-        return new_client
+    return _get_cached_data_client(explicit_url)
 
 
 def reset_default_data_client() -> None:
@@ -140,14 +148,19 @@ def _resolve_context(
     else:
         resolved_ns = "default"
 
-    if matching_frame is not None and data_url is None:
-        if data_client is None:
+    if matching_frame is not None:
+        if data_client is None and data_url is None:
             client, session_id = matching_frame.get_data_client_and_session(
                 need_session=ephemeral,
             )
             return client, resolved_ns, wire_name, session_id
-        session_id = matching_frame.get_session_for_client(data_client) if ephemeral else 0
-        return data_client, resolved_ns, wire_name, session_id
+        client = get_default_data_client(
+            data_client=data_client,
+            data_url=data_url,
+            app=app,
+        )
+        session_id = matching_frame.get_session_for_client(client) if ephemeral else 0
+        return client, resolved_ns, wire_name, session_id
 
     client = get_default_data_client(
         data_client=data_client,
@@ -224,11 +237,6 @@ def _seconds_to_ms(value: float, *, allow_zero: bool = False, label: str = "dura
         if secs <= 0.0:
             raise ValueError(f"{label} must be > 0, got {value!r}")
     return max(1, int(round(secs * 1000.0)))
-
-
-def _timeout_to_wait_ms(timeout: float) -> int:
-    ms = _seconds_to_ms(timeout, allow_zero=True, label="timeout")
-    return min(0xFFFF_FFFF, ms)
 
 
 def _make_unique_id(prefix: str) -> str:
@@ -422,31 +430,67 @@ class Ring(_DataObject):
         from_seq: int | None = None,
         max_items: int = 0,
         max_bytes: int = 0,
-        timeout: float = 0.0,
+        timeout: float | None = 0.0,
     ) -> list[RingEntry]:
         """Fetch entries from `from_seq` (or server-stored `reader` cursor) up to tail.
 
+        Supports immediate (`timeout=0.0`), bounded (`timeout > 0`), or indefinite
+        blocking (`timeout=None`), chunking waits against `MAX_LONG_POLL_WAIT_MS`.
         Raises `RingLaggedError` if the requested cursor fell behind `earliest_seq`.
         """
         reader_id = self._default_reader if reader is None else str(reader)
         wire_from = RING_FROM_CURSOR if from_seq is None else int(from_seq)
-        wait_ms = _timeout_to_wait_ms(timeout)
-        fetched = self._client.ring_fetch(
-            self._object_id,
-            reader_id,
-            from_seq=wire_from,
-            max_items=int(max_items),
-            max_bytes=int(max_bytes),
-            wait_ms=wait_ms,
-        )
-        return [
-            RingEntry(
-                seq=seq,
-                value=_decode_value(raw, self._codec),
-                raw=raw,
+
+        deadline: float | None = None
+        if timeout is not None:
+            total_ms = _seconds_to_ms(timeout, allow_zero=True, label="timeout")
+            if total_ms == 0:
+                fetched = self._client.ring_fetch(
+                    self._object_id,
+                    reader_id,
+                    from_seq=wire_from,
+                    max_items=int(max_items),
+                    max_bytes=int(max_bytes),
+                    wait_ms=0,
+                )
+                return [
+                    RingEntry(
+                        seq=seq,
+                        value=_decode_value(raw, self._codec),
+                        raw=raw,
+                    )
+                    for seq, raw in fetched.entries
+                ]
+            deadline = time.monotonic() + (total_ms / 1000.0)
+
+        while True:
+            if deadline is None:
+                chunk_ms = MAX_LONG_POLL_WAIT_MS
+            else:
+                rem_s = deadline - time.monotonic()
+                if rem_s <= 0.0:
+                    return []
+                chunk_ms = min(
+                    MAX_LONG_POLL_WAIT_MS,
+                    max(1, int(math.ceil(rem_s * 1000.0))),
+                )
+            fetched = self._client.ring_fetch(
+                self._object_id,
+                reader_id,
+                from_seq=wire_from,
+                max_items=int(max_items),
+                max_bytes=int(max_bytes),
+                wait_ms=chunk_ms,
             )
-            for seq, raw in fetched.entries
-        ]
+            if fetched.entries or (deadline is not None and time.monotonic() >= deadline):
+                return [
+                    RingEntry(
+                        seq=seq,
+                        value=_decode_value(raw, self._codec),
+                        raw=raw,
+                    )
+                    for seq, raw in fetched.entries
+                ]
 
     def seek(self, seq: int, *, reader: str | None = None) -> RingSeekResult:
         """Move `reader`'s cursor to `seq`."""
@@ -599,7 +643,7 @@ class Queue(_DataObject):
     def get(
         self,
         *,
-        timeout: float = 0.0,
+        timeout: float | None = 0.0,
         visibility_timeout: float | None = None,
         auto_ack: bool | None = None,
         consumer: str | None = None,
@@ -618,39 +662,80 @@ class Queue(_DataObject):
         self,
         max_items: int = 64,
         *,
-        timeout: float = 0.0,
+        timeout: float | None = 0.0,
         visibility_timeout: float | None = None,
         auto_ack: bool | None = None,
         consumer: str | None = None,
     ) -> list[QueueMessage]:
-        """Claim up to `max_items` messages from the queue."""
+        """Claim up to `max_items` messages from the queue.
+
+        Supports immediate (`timeout=0.0`), bounded (`timeout > 0`), or indefinite
+        blocking (`timeout=None`), chunking waits against `MAX_LONG_POLL_WAIT_MS`.
+        """
         consumer_id = self._default_consumer if consumer is None else str(consumer)
-        wait_ms = _timeout_to_wait_ms(timeout)
         vis_ms = (
             0
             if visibility_timeout is None
             else _seconds_to_ms(visibility_timeout, allow_zero=True, label="visibility_timeout")
         )
         eff_auto_ack = self._auto_ack if auto_ack is None else bool(auto_ack)
-        raw_msgs = self._client.queue_get(
-            self._object_id,
-            consumer_id,
-            max_items=int(max_items),
-            wait_ms=wait_ms,
-            visibility_timeout_ms=vis_ms,
-            auto_ack=eff_auto_ack,
-        )
-        return [
-            QueueMessage(
-                delivery_id=m.delivery_id,
-                seq=m.seq,
-                attempts=m.attempts,
-                value=_decode_value(m.payload, self._codec),
-                raw=m.payload,
-                _queue=self,
+
+        deadline: float | None = None
+        if timeout is not None:
+            total_ms = _seconds_to_ms(timeout, allow_zero=True, label="timeout")
+            if total_ms == 0:
+                raw_msgs = self._client.queue_get(
+                    self._object_id,
+                    consumer_id,
+                    max_items=int(max_items),
+                    wait_ms=0,
+                    visibility_timeout_ms=vis_ms,
+                    auto_ack=eff_auto_ack,
+                )
+                return [
+                    QueueMessage(
+                        delivery_id=m.delivery_id,
+                        seq=m.seq,
+                        attempts=m.attempts,
+                        value=_decode_value(m.payload, self._codec),
+                        raw=m.payload,
+                        _queue=self,
+                    )
+                    for m in raw_msgs
+                ]
+            deadline = time.monotonic() + (total_ms / 1000.0)
+
+        while True:
+            if deadline is None:
+                chunk_ms = MAX_LONG_POLL_WAIT_MS
+            else:
+                rem_s = deadline - time.monotonic()
+                if rem_s <= 0.0:
+                    return []
+                chunk_ms = min(
+                    MAX_LONG_POLL_WAIT_MS,
+                    max(1, int(math.ceil(rem_s * 1000.0))),
+                )
+            raw_msgs = self._client.queue_get(
+                self._object_id,
+                consumer_id,
+                max_items=int(max_items),
+                wait_ms=chunk_ms,
+                visibility_timeout_ms=vis_ms,
+                auto_ack=eff_auto_ack,
             )
-            for m in raw_msgs
-        ]
+            if raw_msgs or (deadline is not None and time.monotonic() >= deadline):
+                return [
+                    QueueMessage(
+                        delivery_id=m.delivery_id,
+                        seq=m.seq,
+                        attempts=m.attempts,
+                        value=_decode_value(m.payload, self._codec),
+                        raw=m.payload,
+                        _queue=self,
+                    )
+                    for m in raw_msgs
+                ]
 
     def ack(self, *delivery_ids: int | QueueMessage) -> int:
         """Acknowledge one or more claimed delivery IDs (or `QueueMessage` objects)."""
@@ -841,7 +926,7 @@ class Dict(_DataObject):
 
     def get_many(
         self,
-        keys: Sequence[bytes | str],
+        keys: Sequence[bytes | bytearray | memoryview | str],
         *,
         stale_ok: bool = False,
     ) -> dict[Any, Any]:
@@ -855,10 +940,21 @@ class Dict(_DataObject):
             raw_keys,
             stale_ok=stale_ok,
         )
+        if len(entries) != len(key_list):
+            raise TransportError(
+                f"RVDT DictGet response length mismatch: requested {len(key_list)} keys, "
+                f"got {len(entries)} entries"
+            )
         out: dict[Any, Any] = {}
         for orig_key, entry in zip(key_list, entries):
             if entry.present:
-                out[orig_key] = _decode_value(entry.value, self._codec)
+                if isinstance(orig_key, bytearray):
+                    out_key: Any = bytes(orig_key)
+                elif isinstance(orig_key, memoryview):
+                    out_key = orig_key.tobytes()
+                else:
+                    out_key = orig_key
+                out[out_key] = _decode_value(entry.value, self._codec)
         return out
 
     def put_many(
@@ -915,19 +1011,33 @@ class Dict(_DataObject):
     ) -> CasResult:
         """Compare-and-set `key`.
 
-        Passing `expected=None` (or `ABSENT`) requires `key` to be absent.
-        Passing `new_value=None` (or `ABSENT`) deletes `key` if `expected` matches.
+        Passing `expected=ABSENT` requires `key` to be absent.
+        Passing `new_value=ABSENT` deletes `key` if `expected` matches.
+        With `codec="pickle"`, `None` is a valid pickled Python value distinct from
+        `ABSENT`. With `codec="bytes"`, `None` is accepted as an alias for `ABSENT`.
         """
-        exp_bytes = (
-            None
-            if (expected is None or expected is ABSENT)
-            else _encode_value(expected, self._codec)
-        )
-        new_bytes = (
-            None
-            if (new_value is None or new_value is ABSENT)
-            else _encode_value(new_value, self._codec)
-        )
+        if self._codec == "bytes":
+            exp_bytes = (
+                None
+                if (expected is ABSENT or expected is None)
+                else _encode_value(expected, self._codec)
+            )
+            new_bytes = (
+                None
+                if (new_value is ABSENT or new_value is None)
+                else _encode_value(new_value, self._codec)
+            )
+        else:
+            exp_bytes = (
+                None
+                if expected is ABSENT
+                else _encode_value(expected, self._codec)
+            )
+            new_bytes = (
+                None
+                if new_value is ABSENT
+                else _encode_value(new_value, self._codec)
+            )
         raw = self._client.dict_cas(
             self._object_id,
             _encode_key(key),
@@ -996,7 +1106,10 @@ class Dict(_DataObject):
         `read_versions`: mapping `{key: expected_version}` or sequence of `(key, expected_version)`
         (where `0` asserts the key must currently be absent).
         `writes`: mapping `{key: value}` (all puts), or sequence of `DictTxPut`, `DictTxDelete`,
-        `("put", key, value)`, `("del"|"delete", key)`, or `(key, value)`.
+        `("put", key, value)`, `(DICT_TX_OP_PUT, key, value)`,
+        `("del"|"delete"|DICT_TX_OP_DELETE, key, None|ABSENT)`,
+        `(DICT_TX_OP_DELETE, key)`, or `(key, value)` (always treated as a put, even
+        when `key` is `"del"` or `"delete"`).
 
         Returns the committed `new_version`, or raises `TxConflictError` on version mismatch.
         """
@@ -1024,7 +1137,10 @@ class Dict(_DataObject):
                 elif isinstance(op, DictTxDelete):
                     wire_writes.append((DICT_TX_OP_DELETE, _encode_key(op.key), None))
                 elif isinstance(op, tuple):
-                    if len(op) == 3 and op[0] in ("put", DICT_TX_OP_PUT):
+                    if len(op) == 3 and (
+                        op[0] == "put"
+                        or (not isinstance(op[0], bool) and op[0] == DICT_TX_OP_PUT)
+                    ):
                         wire_writes.append(
                             (
                                 DICT_TX_OP_PUT,
@@ -1032,7 +1148,20 @@ class Dict(_DataObject):
                                 _encode_value(op[2], self._codec),
                             )
                         )
-                    elif len(op) == 2 and op[0] in ("del", "delete", DICT_TX_OP_DELETE):
+                    elif (
+                        len(op) == 3
+                        and (
+                            op[0] in ("del", "delete")
+                            or (not isinstance(op[0], bool) and op[0] == DICT_TX_OP_DELETE)
+                        )
+                        and (op[2] is None or op[2] is ABSENT)
+                    ):
+                        wire_writes.append((DICT_TX_OP_DELETE, _encode_key(op[1]), None))
+                    elif (
+                        len(op) == 2
+                        and not isinstance(op[0], bool)
+                        and op[0] == DICT_TX_OP_DELETE
+                    ):
                         wire_writes.append((DICT_TX_OP_DELETE, _encode_key(op[1]), None))
                     elif len(op) == 2:
                         wire_writes.append(
@@ -1229,9 +1358,10 @@ class LeaseHandle:
         expires_at_ms: int,
         reentrant_depth: int,
         default_ttl_ms: int,
-        on_release: Callable[[int], None] | None = None,
-        on_renew: Callable[[int, int], None] | None = None,
+        on_release: Callable[[int, int], None] | None = None,
+        on_renew: Callable[[int, int, int], None] | None = None,
     ) -> None:
+        self._lock = threading.Lock()
         self._client = client
         self._object_id = object_id
         self._holder_id = holder_id
@@ -1246,15 +1376,18 @@ class LeaseHandle:
 
     @property
     def fencing_token(self) -> int:
-        return self._fencing_token
+        with self._lock:
+            return self._fencing_token
 
     @property
     def expires_at_ms(self) -> int:
-        return self._expires_at_ms
+        with self._lock:
+            return self._expires_at_ms
 
     @property
     def reentrant_depth(self) -> int:
-        return self._reentrant_depth
+        with self._lock:
+            return self._reentrant_depth
 
     @property
     def holder_id(self) -> str:
@@ -1271,24 +1404,34 @@ class LeaseHandle:
             if ttl is None
             else _seconds_to_ms(ttl, allow_zero=False, label="ttl")
         )
+        with self._lock:
+            if self._released:
+                raise LockNotHeldError("lease handle has already been released")
+            old_token = self._fencing_token
         res = self._client.lock_renew(
             self._object_id,
             self._holder_id,
-            self._fencing_token,
+            old_token,
             ttl_ms=ttl_ms,
         )
-        self._fencing_token = res.fencing_token
-        self._expires_at_ms = res.expires_at_ms
+        with self._lock:
+            if not self._released and self._fencing_token == old_token:
+                self._fencing_token = res.fencing_token
+                self._expires_at_ms = res.expires_at_ms
         if self._on_renew is not None:
-            self._on_renew(res.fencing_token, res.expires_at_ms)
+            self._on_renew(old_token, res.fencing_token, res.expires_at_ms)
         return self
 
     def check(self) -> LeaseInfo:
         """Verify this lease is still valid; raises `LockExpiredError` or `LockTakenError`."""
+        with self._lock:
+            if self._released:
+                raise LockNotHeldError("lease handle has already been released")
+            token = self._fencing_token
         res = self._client.lock_check(
             self._object_id,
             self._holder_id,
-            self._fencing_token,
+            token,
         )
         return LeaseInfo(
             fencing_token=res.fencing_token,
@@ -1298,25 +1441,33 @@ class LeaseHandle:
         )
 
     def release(self) -> int:
-        """Release this lease on the server and return `remaining_depth`."""
-        rem = self._client.lock_release(
-            self._object_id,
-            self._holder_id,
-            self._fencing_token,
-        )
-        self._reentrant_depth = rem
-        if rem == 0:
+        """Release this lease on the server and return `remaining_depth`.
+
+        Each `LeaseHandle` represents one acquire frame; once released, subsequent
+        `release()` or `__exit__` calls on the same handle will not double-release.
+        """
+        with self._lock:
+            if self._released:
+                raise LockNotHeldError("lease handle has already been released")
+            token = self._fencing_token
+            rem = self._client.lock_release(
+                self._object_id,
+                self._holder_id,
+                token,
+            )
+            self._reentrant_depth = rem
             self._released = True
         if self._on_release is not None:
-            self._on_release(rem)
+            self._on_release(token, rem)
         return rem
 
     def __enter__(self) -> LeaseHandle:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._released:
-            return
+        with self._lock:
+            if self._released:
+                return
         try:
             self.release()
         except (LockNotHeldError, LockExpiredError, LockTakenError):
@@ -1327,9 +1478,13 @@ class LeaseHandle:
                 raise
 
     def __repr__(self) -> str:
+        with self._lock:
+            tok = self._fencing_token
+            depth = self._reentrant_depth
+            exp = self._expires_at_ms
         return (
-            f"LeaseHandle(holder_id={self._holder_id!r}, token={self._fencing_token}, "
-            f"depth={self._reentrant_depth}, expires_at_ms={self._expires_at_ms})"
+            f"LeaseHandle(holder_id={self._holder_id!r}, token={tok}, "
+            f"depth={depth}, expires_at_ms={exp})"
         )
 
 
@@ -1342,29 +1497,28 @@ def _acquire_with_timeout(
     timeout: float | None,
 ) -> tuple[int, int, int]:
     """Acquire a lock respecting blocking (`timeout=None`), immediate (`0`), or bounded timeout."""
-    if timeout is not None and timeout == 0.0:
-        res = client.lock_acquire(
-            object_id,
-            holder_id,
-            mode,
-            ttl_ms=ttl_ms,
-            wait_ms=0,
-        )
-        return res.fencing_token, res.expires_at_ms, res.reentrant_depth
-
     deadline: float | None = None
     if timeout is not None:
         total_ms = _seconds_to_ms(timeout, allow_zero=True, label="timeout")
+        if total_ms == 0:
+            res = client.lock_acquire(
+                object_id,
+                holder_id,
+                mode,
+                ttl_ms=ttl_ms,
+                wait_ms=0,
+            )
+            return res.fencing_token, res.expires_at_ms, res.reentrant_depth
         deadline = time.monotonic() + (total_ms / 1000.0)
 
     while True:
         if deadline is None:
-            chunk_ms = 30_000
+            chunk_ms = MAX_LONG_POLL_WAIT_MS
         else:
             rem_s = deadline - time.monotonic()
             if rem_s <= 0.0:
                 raise DataTimeoutError(f"timed out after {timeout}s waiting to acquire lock")
-            chunk_ms = min(30_000, max(1, int(math.ceil(rem_s * 1000.0))))
+            chunk_ms = min(MAX_LONG_POLL_WAIT_MS, max(1, int(math.ceil(rem_s * 1000.0))))
         try:
             res = client.lock_acquire(
                 object_id,
@@ -1385,8 +1539,25 @@ def _acquire_with_timeout(
             time.sleep(0.005)
 
 
+class _LockLeaseState:
+    """Mutable holder identity and active lease tracking (per-thread or explicit shared)."""
+
+    __slots__ = ("holder_id", "fencing_token", "expires_at_ms", "depth")
+
+    def __init__(self, holder_id: str) -> None:
+        self.holder_id: str = holder_id
+        self.fencing_token: int | None = None
+        self.expires_at_ms: int = 0
+        self.depth: int = 0
+
+
 class Lock(_DataObject):
-    """Distributed exclusive lease-backed lock with monotonic fencing tokens."""
+    """Distributed exclusive lease-backed lock with monotonic fencing tokens.
+
+    When `holder_id` is omitted (`None`), holder identity and active lease tracking are
+    scoped per-thread via `threading.local()`, so multiple threads sharing one `Lock` or
+    `RLock` instance receive distinct holder IDs and enforce strict mutual exclusion.
+    """
 
     _OBJECT_KIND: ObjectKind = ObjectKind.LOCK
     _LOCK_MODE: LockMode = LockMode.EXCLUSIVE
@@ -1433,51 +1604,100 @@ class Lock(_DataObject):
             durable=True,
         )
         self._ttl_ms = ttl_ms
-        self._holder_id = holder_id if holder_id is not None else _make_unique_id("holder")
-        self._fencing_token: int | None = None
-        self._expires_at_ms: int = 0
-        self._depth: int = 0
+        self._state_lock = threading.Lock()
+        if holder_id is not None:
+            self._shared_state: _LockLeaseState | None = _LockLeaseState(str(holder_id))
+            self._local: threading.local | None = None
+        else:
+            self._shared_state = None
+            self._local = threading.local()
+
+    def _get_state(self) -> _LockLeaseState:
+        if self._shared_state is not None:
+            return self._shared_state
+        assert self._local is not None
+        st = getattr(self._local, "state", None)
+        if st is None:
+            st = _LockLeaseState(_make_unique_id("holder"))
+            self._local.state = st
+        return st
 
     @property
     def holder_id(self) -> str:
-        return self._holder_id
+        return self._get_state().holder_id
 
     @property
     def fencing_token(self) -> int | None:
-        return self._fencing_token
+        st = self._get_state()
+        with self._state_lock:
+            return st.fencing_token
 
     @property
     def expires_at_ms(self) -> int:
-        return self._expires_at_ms
+        st = self._get_state()
+        with self._state_lock:
+            return st.expires_at_ms
 
     @property
     def depth(self) -> int:
-        return self._depth
+        st = self._get_state()
+        with self._state_lock:
+            return st.depth
 
-    def _on_handle_release(self, remaining_depth: int) -> None:
-        self._depth = remaining_depth
-        if remaining_depth == 0:
-            self._fencing_token = None
+    def _on_handle_release(
+        self,
+        fencing_token: int,
+        remaining_depth: int,
+        *,
+        state: _LockLeaseState | None = None,
+    ) -> None:
+        target = self._get_state() if state is None else state
+        with self._state_lock:
+            if target.fencing_token == fencing_token:
+                target.depth = remaining_depth
+                if remaining_depth == 0:
+                    target.fencing_token = None
 
-    def _on_handle_renew(self, fencing_token: int, expires_at_ms: int) -> None:
-        self._fencing_token = fencing_token
-        self._expires_at_ms = expires_at_ms
+    def _on_handle_renew(
+        self,
+        old_token: int,
+        fencing_token: int,
+        expires_at_ms: int,
+        *,
+        state: _LockLeaseState | None = None,
+    ) -> None:
+        target = self._get_state() if state is None else state
+        with self._state_lock:
+            if target.fencing_token == old_token:
+                target.fencing_token = fencing_token
+                target.expires_at_ms = expires_at_ms
 
-    def _make_handle(self, token: int, expires_at_ms: int, depth: int) -> LeaseHandle:
-        self._fencing_token = token
-        self._expires_at_ms = expires_at_ms
-        self._depth = depth
+    def _make_handle(
+        self,
+        state: _LockLeaseState,
+        token: int,
+        expires_at_ms: int,
+        depth: int,
+    ) -> LeaseHandle:
+        with self._state_lock:
+            state.fencing_token = token
+            state.expires_at_ms = expires_at_ms
+            state.depth = depth
         return LeaseHandle(
             client=self._client,
             object_id=self._object_id,
-            holder_id=self._holder_id,
+            holder_id=state.holder_id,
             mode=self._LOCK_MODE,
             fencing_token=token,
             expires_at_ms=expires_at_ms,
             reentrant_depth=depth,
             default_ttl_ms=self._ttl_ms,
-            on_release=self._on_handle_release,
-            on_renew=self._on_handle_renew,
+            on_release=lambda tok, rem, st=state: self._on_handle_release(
+                tok, rem, state=st
+            ),
+            on_renew=lambda old_tok, new_tok, exp, st=state: self._on_handle_renew(
+                old_tok, new_tok, exp, state=st
+            ),
         )
 
     def acquire(
@@ -1491,15 +1711,16 @@ class Lock(_DataObject):
             if ttl is None
             else _seconds_to_ms(ttl, allow_zero=False, label="ttl")
         )
+        state = self._get_state()
         token, exp_ms, depth = _acquire_with_timeout(
             self._client,
             self._object_id,
-            self._holder_id,
+            state.holder_id,
             self._LOCK_MODE,
             ttl_ms,
             timeout,
         )
-        return self._make_handle(token, exp_ms, depth)
+        return self._make_handle(state, token, exp_ms, depth)
 
     def try_acquire(self, ttl: float | None = None) -> LeaseHandle | None:
         """Attempt an immediate non-blocking acquire; return `None` if contended."""
@@ -1508,33 +1729,42 @@ class Lock(_DataObject):
             if ttl is None
             else _seconds_to_ms(ttl, allow_zero=False, label="ttl")
         )
+        state = self._get_state()
         try:
             res = self._client.lock_acquire(
                 self._object_id,
-                self._holder_id,
+                state.holder_id,
                 self._LOCK_MODE,
                 ttl_ms=ttl_ms,
                 wait_ms=0,
             )
         except (LockContendedError, DataTimeoutError):
             return None
-        return self._make_handle(res.fencing_token, res.expires_at_ms, res.reentrant_depth)
+        return self._make_handle(
+            state, res.fencing_token, res.expires_at_ms, res.reentrant_depth
+        )
 
     def release(self) -> int:
         """Release the lock and return `remaining_depth`."""
-        if self._fencing_token is None:
+        state = self._get_state()
+        with self._state_lock:
+            token = state.fencing_token
+        if token is None:
             raise LockNotHeldError("lock is not currently held")
         rem = self._client.lock_release(
             self._object_id,
-            self._holder_id,
-            self._fencing_token,
+            state.holder_id,
+            token,
         )
-        self._on_handle_release(rem)
+        self._on_handle_release(token, rem, state=state)
         return rem
 
     def renew(self, ttl: float | None = None) -> LeaseHandle:
         """Renew the active lease TTL."""
-        if self._fencing_token is None:
+        state = self._get_state()
+        with self._state_lock:
+            token = state.fencing_token
+        if token is None:
             raise LockNotHeldError("lock is not currently held")
         ttl_ms = (
             self._ttl_ms
@@ -1543,11 +1773,31 @@ class Lock(_DataObject):
         )
         res = self._client.lock_renew(
             self._object_id,
-            self._holder_id,
-            self._fencing_token,
+            state.holder_id,
+            token,
             ttl_ms=ttl_ms,
         )
-        return self._make_handle(res.fencing_token, res.expires_at_ms, self._depth)
+        with self._state_lock:
+            depth = state.depth
+            if state.fencing_token == token:
+                state.fencing_token = res.fencing_token
+                state.expires_at_ms = res.expires_at_ms
+        return LeaseHandle(
+            client=self._client,
+            object_id=self._object_id,
+            holder_id=state.holder_id,
+            mode=self._LOCK_MODE,
+            fencing_token=res.fencing_token,
+            expires_at_ms=res.expires_at_ms,
+            reentrant_depth=depth,
+            default_ttl_ms=self._ttl_ms,
+            on_release=lambda tok, rem, st=state: self._on_handle_release(
+                tok, rem, state=st
+            ),
+            on_renew=lambda old_tok, new_tok, exp, st=state: self._on_handle_renew(
+                old_tok, new_tok, exp, state=st
+            ),
+        )
 
     def check(self) -> LeaseInfo:
         """Check whether the held lease is still valid.
@@ -1555,15 +1805,20 @@ class Lock(_DataObject):
         Raises `LockExpiredError` if the lease expired, `LockTakenError` if another
         holder acquired it, or `LockNotHeldError` if never acquired/already released.
         """
-        if self._fencing_token is None:
+        state = self._get_state()
+        with self._state_lock:
+            token = state.fencing_token
+        if token is None:
             raise LockNotHeldError("lock is not currently held")
         res = self._client.lock_check(
             self._object_id,
-            self._holder_id,
-            self._fencing_token,
+            state.holder_id,
+            token,
         )
-        self._expires_at_ms = res.expires_at_ms
-        self._depth = res.reentrant_depth
+        with self._state_lock:
+            if state.fencing_token == token:
+                state.expires_at_ms = res.expires_at_ms
+                state.depth = res.reentrant_depth
         return LeaseInfo(
             fencing_token=res.fencing_token,
             expires_at_ms=res.expires_at_ms,
@@ -1576,7 +1831,7 @@ class Lock(_DataObject):
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._fencing_token is None:
+        if self.fencing_token is None:
             return
         try:
             self.release()
@@ -1590,7 +1845,7 @@ class Lock(_DataObject):
     def __repr__(self) -> str:
         return (
             f"{type(self).__name__}(object_id={self._object_id}, name={self._name!r}, "
-            f"holder_id={self._holder_id!r}, token={self._fencing_token})"
+            f"holder_id={self.holder_id!r}, token={self.fencing_token})"
         )
 
 
@@ -1629,6 +1884,13 @@ class _RWLockContext:
         if self._handle is not None:
             self._handle.__exit__(exc_type, exc, tb)
             self._handle = None
+
+
+class _RWThreadState:
+    __slots__ = ("last_handle",)
+
+    def __init__(self) -> None:
+        self.last_handle: LeaseHandle | None = None
 
 
 class RWLock(_DataObject):
@@ -1681,13 +1943,55 @@ class RWLock(_DataObject):
         )
         self._seq_lock = threading.Lock()
         self._holder_seq = 0
-        self._last_handle: LeaseHandle | None = None
+        self._handle_lock = threading.Lock()
+        self._local = threading.local()
+
+    def _get_thread_state(self) -> _RWThreadState:
+        st = getattr(self._local, "state", None)
+        if st is None:
+            st = _RWThreadState()
+            self._local.state = st
+        return st
 
     def _next_holder_id(self, tag: str) -> str:
         with self._seq_lock:
             self._holder_seq += 1
             n = self._holder_seq
         return f"{self._holder_prefix}-{tag}-{n}"
+
+    def _make_rw_handle(
+        self,
+        *,
+        holder_id: str,
+        mode: LockMode,
+        fencing_token: int,
+        expires_at_ms: int,
+        reentrant_depth: int,
+    ) -> LeaseHandle:
+        st = self._get_thread_state()
+        holder_ref: list[LeaseHandle] = []
+
+        def _clear_on_release(_token: int, _remaining_depth: int) -> None:
+            if holder_ref:
+                with self._handle_lock:
+                    if st.last_handle is holder_ref[0]:
+                        st.last_handle = None
+
+        handle = LeaseHandle(
+            client=self._client,
+            object_id=self._object_id,
+            holder_id=holder_id,
+            mode=mode,
+            fencing_token=fencing_token,
+            expires_at_ms=expires_at_ms,
+            reentrant_depth=reentrant_depth,
+            default_ttl_ms=self._ttl_ms,
+            on_release=_clear_on_release,
+        )
+        holder_ref.append(handle)
+        with self._handle_lock:
+            st.last_handle = handle
+        return handle
 
     def _acquire_mode(
         self,
@@ -1715,18 +2019,13 @@ class RWLock(_DataObject):
             ttl_ms,
             timeout,
         )
-        handle = LeaseHandle(
-            client=self._client,
-            object_id=self._object_id,
+        return self._make_rw_handle(
             holder_id=hid,
             mode=mode,
             fencing_token=token,
             expires_at_ms=exp_ms,
             reentrant_depth=depth,
-            default_ttl_ms=self._ttl_ms,
         )
-        self._last_handle = handle
-        return handle
 
     def _try_acquire_mode(
         self,
@@ -1755,18 +2054,13 @@ class RWLock(_DataObject):
             )
         except (LockContendedError, DataTimeoutError):
             return None
-        handle = LeaseHandle(
-            client=self._client,
-            object_id=self._object_id,
+        return self._make_rw_handle(
             holder_id=hid,
             mode=mode,
             fencing_token=res.fencing_token,
             expires_at_ms=res.expires_at_ms,
             reentrant_depth=res.reentrant_depth,
-            default_ttl_ms=self._ttl_ms,
         )
-        self._last_handle = handle
-        return handle
 
     def acquire_read(
         self,
@@ -1827,7 +2121,11 @@ class RWLock(_DataObject):
         return _RWLockContext(self, LockMode.EXCLUSIVE, timeout=timeout, ttl=ttl)
 
     def _resolve_handle(self, handle: LeaseHandle | None) -> LeaseHandle:
-        target = handle if handle is not None else self._last_handle
+        if handle is not None:
+            return handle
+        st = self._get_thread_state()
+        with self._handle_lock:
+            target = st.last_handle
         if target is None:
             raise LockNotHeldError("RWLock has no active lease handle")
         return target
@@ -1907,7 +2205,7 @@ class FutureHandle:
         object_id: int,
         read_token: int,
         codec: str = "pickle",
-        default_timeout: float = 30.0,
+        default_timeout: float | None = 30.0,
         data_client: DataClient | None = None,
         data_url: str | None = None,
         name: str | None = None,
@@ -1917,7 +2215,11 @@ class FutureHandle:
         self._object_id = int(object_id)
         self._read_token = int(read_token)
         self._codec = _validate_codec(codec)
-        self._default_timeout = float(default_timeout)
+        if default_timeout is None:
+            self._default_timeout: float | None = None
+        else:
+            _seconds_to_ms(default_timeout, allow_zero=True, label="default_timeout")
+            self._default_timeout = float(default_timeout)
         self._client = data_client
         self._data_url = data_url if data_url is not None else (
             data_client.url if data_client is not None else None
@@ -1958,32 +2260,34 @@ class FutureHandle:
     def get(self, timeout: float | None = 30.0) -> Any:
         """Block until the future resolves and return its value (or raise `FutureError`)."""
         client = self._get_client()
-        if timeout is not None and timeout == 0.0:
-            res = client.future_await(self._object_id, self._read_token, wait_ms=0)
-            if not res.resolved:
-                raise RvisorTimeoutError(f"future {self._object_id} is not yet resolved")
-            return _decode_future_result(
-                is_error=res.is_error,
-                error_code=res.error_code,
-                payload=res.payload,
-                codec=self._codec,
-            )
-
         deadline: float | None = None
         if timeout is not None:
             total_ms = _seconds_to_ms(timeout, allow_zero=True, label="timeout")
+            if total_ms == 0:
+                res = client.future_await(self._object_id, self._read_token, wait_ms=0)
+                if not res.resolved:
+                    raise RvisorTimeoutError(f"future {self._object_id} is not yet resolved")
+                return _decode_future_result(
+                    is_error=res.is_error,
+                    error_code=res.error_code,
+                    payload=res.payload,
+                    codec=self._codec,
+                )
             deadline = time.monotonic() + (total_ms / 1000.0)
 
         while True:
             if deadline is None:
-                chunk_ms = 30_000
+                chunk_ms = MAX_LONG_POLL_WAIT_MS
             else:
                 rem_s = deadline - time.monotonic()
                 if rem_s <= 0.0:
                     raise RvisorTimeoutError(
                         f"timed out after {timeout}s waiting for future {self._object_id}"
                     )
-                chunk_ms = min(30_000, max(1, int(math.ceil(rem_s * 1000.0))))
+                chunk_ms = min(
+                    MAX_LONG_POLL_WAIT_MS,
+                    max(1, int(math.ceil(rem_s * 1000.0))),
+                )
 
             res = client.future_await(
                 self._object_id,
@@ -2019,11 +2323,43 @@ class FutureHandle:
         res = self._get_client().future_await(self._object_id, self._read_token, wait_ms=0)
         return res.resolved
 
-    def __await__(self) -> Generator[Any, None, Any]:
-        """Support native `await handle` in `asyncio` without blocking the event loop."""
-        import asyncio
+    async def _await_async(self) -> Any:
+        if self._client is not None:
+            if self._client.closed:
+                raise TransportError("RVDT data client is closed")
+            endpoint = self._client._endpoint
+            client_name = self._client._client_name
+            io_timeout = self._client._timeout
+        elif self._data_url is not None:
+            endpoint = _parse_data_endpoint(resolve_data_url(self._data_url))
+            client_name = "rvisor-python-sdk/0.1.0"
+            io_timeout = 30.0
+        else:
+            client = self._get_client()
+            if client.closed:
+                raise TransportError("RVDT data client is closed")
+            endpoint = client._endpoint
+            client_name = client._client_name
+            io_timeout = client._timeout
 
-        return asyncio.to_thread(self.get, self._default_timeout).__await__()
+        res = await async_future_await(
+            endpoint,
+            self._object_id,
+            self._read_token,
+            timeout=self._default_timeout,
+            client_name=client_name,
+            io_timeout=io_timeout,
+        )
+        return _decode_future_result(
+            is_error=res.is_error,
+            error_code=res.error_code,
+            payload=res.payload,
+            codec=self._codec,
+        )
+
+    def __await__(self) -> Generator[Any, None, Any]:
+        """Support native cancellable `await handle` in `asyncio` (zero threads)."""
+        return self._await_async().__await__()
 
     def subscribe(
         self,
@@ -2034,7 +2370,16 @@ class FutureHandle:
         client = self._get_client()
         sub_id = str(subscriber_id)
 
-        if timeout is not None and timeout == 0.0:
+        deadline: float | None = None
+        non_blocking = False
+        if timeout is not None:
+            total_ms = _seconds_to_ms(timeout, allow_zero=True, label="timeout")
+            if total_ms == 0:
+                non_blocking = True
+            else:
+                deadline = time.monotonic() + (total_ms / 1000.0)
+
+        if non_blocking:
             res = client.future_subscribe(
                 self._object_id,
                 self._read_token,
@@ -2042,25 +2387,38 @@ class FutureHandle:
                 wait_ms=0,
             )
         else:
-            deadline: float | None = None
-            if timeout is not None:
-                total_ms = _seconds_to_ms(timeout, allow_zero=True, label="timeout")
-                deadline = time.monotonic() + (total_ms / 1000.0)
             while True:
                 if deadline is None:
-                    chunk_ms = 30_000
+                    chunk_ms = MAX_LONG_POLL_WAIT_MS
                 else:
                     rem_s = deadline - time.monotonic()
                     if rem_s <= 0.0:
                         return None
-                    chunk_ms = min(30_000, max(1, int(math.ceil(rem_s * 1000.0))))
+                    chunk_ms = min(
+                        MAX_LONG_POLL_WAIT_MS,
+                        max(1, int(math.ceil(rem_s * 1000.0))),
+                    )
                 res = client.future_subscribe(
                     self._object_id,
                     self._read_token,
                     sub_id,
                     wait_ms=chunk_ms,
                 )
-                if res.delivered or (deadline is not None and time.monotonic() >= deadline):
+                if res.delivered:
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                # If the future is already resolved and `delivered` was False, this
+                # subscriber already acked — perform one non-blocking retry to close
+                # any resolve-vs-timeout race, then return None immediately instead
+                # of tight-spinning until `timeout` (or forever on `timeout=None`).
+                if client.future_await(self._object_id, self._read_token, wait_ms=0).resolved:
+                    res = client.future_subscribe(
+                        self._object_id,
+                        self._read_token,
+                        sub_id,
+                        wait_ms=0,
+                    )
                     break
 
         if not res.delivered:
@@ -2105,7 +2463,7 @@ class FutureHandle:
         cls,
         blob: bytes | bytearray | memoryview,
         *,
-        timeout: float = 30.0,
+        timeout: float | None = 30.0,
         data_client: DataClient | None = None,
         data_url: str | None = None,
     ) -> FutureHandle:
@@ -2114,13 +2472,20 @@ class FutureHandle:
         if len(raw) < 4 or raw[:4] != _FUTURE_HANDLE_MAGIC:
             raise ValueError("invalid serialized FutureHandle (bad magic)")
         r = BufReader(raw[4:])
-        ver = r.read_u8()
-        if ver != _FUTURE_HANDLE_VERSION:
-            raise ValueError(f"unsupported serialized FutureHandle version {ver}")
-        object_id = r.read_u64()
-        read_token = r.read_u128()
-        codec = r.read_str()
-        embedded_url = r.read_str()
+        try:
+            ver = r.read_u8()
+            if ver != _FUTURE_HANDLE_VERSION:
+                raise ValueError(f"unsupported serialized FutureHandle version {ver}")
+            object_id = r.read_u64()
+            read_token = r.read_u128()
+            codec = r.read_str()
+            embedded_url = r.read_str()
+        except TransportError as exc:
+            raise ValueError(f"truncated or malformed serialized FutureHandle: {exc}") from exc
+        if r.remaining != 0:
+            raise ValueError(
+                f"invalid serialized FutureHandle: {r.remaining} unexpected trailing bytes"
+            )
         resolved_url = data_url if data_url is not None else (embedded_url or None)
         return cls(
             object_id=object_id,
@@ -2238,7 +2603,7 @@ class Future:
         consistency: str | Consistency = "regional",
         home_region: str = "",
         codec: str = "pickle",
-        timeout: float = 30.0,
+        timeout: float | None = 30.0,
         app: Any = None,
         data_client: DataClient | None = None,
         data_url: str | None = None,
@@ -2290,7 +2655,7 @@ class Future:
         read_token: int | None = None,
         *,
         codec: str = "pickle",
-        timeout: float = 30.0,
+        timeout: float | None = 30.0,
         data_client: DataClient | None = None,
         data_url: str | None = None,
     ) -> FutureHandle:

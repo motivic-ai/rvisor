@@ -293,7 +293,10 @@ class _MockRvdtServer:
                         non_hello_count += 1
 
                 status, resp_payload = self._dispatch(opcode, flags, payload)
-                self._send_frame(conn, opcode, status, stream_id, resp_payload)
+                try:
+                    self._send_frame(conn, opcode, status, stream_id, resp_payload)
+                except OSError:
+                    break
 
                 if self.close_after_first_rpc and non_hello_count == 1:
                     break
@@ -328,11 +331,16 @@ class _MockRvdtServer:
                 resp_flags |= 0x8000
             elif corrupt == "missing_response_flag":
                 resp_flags = FLAG_STREAM_END
+            elif corrupt == "missing_stream_end":
+                resp_flags = FLAG_RESPONSE
             elif corrupt == "bad_stream_id":
                 resp_sid = stream_id + 12345
             elif corrupt == "oversized_len":
                 resp_len = MAX_FRAME_PAYLOAD + 1
                 payload = b""
+            elif corrupt == "trailing_bytes":
+                payload = payload + b"\xde\xad"
+                resp_len = len(payload)
 
         hdr = HEADER_STRUCT.pack(magic, ver, resp_flags, opcode, status, resp_sid, resp_len)
         conn.sendall(hdr + payload)
@@ -1446,8 +1454,10 @@ class TestRvdtWireAndTransport(unittest.TestCase):
             "bad_version",
             "unknown_flags",
             "missing_response_flag",
+            "missing_stream_end",
             "bad_stream_id",
             "oversized_len",
+            "trailing_bytes",
         ):
             srv = _MockRvdtServer(corrupt_next_response=fault)
             try:
@@ -1685,13 +1695,13 @@ class TestDataPrimitives(unittest.TestCase):
             self.assertEqual(d.delete_many(["other"]), 1)
 
             # CAS insert, mismatch, update, delete
-            c1 = d.cas("lockstep", None, "v1")
+            c1 = d.cas("lockstep", rvisor.ABSENT, "v1")
             self.assertTrue(c1)
             c_bad = d.cas("lockstep", "v0", "v2")
             self.assertFalse(c_bad)
             self.assertEqual(c_bad.current, "v1")
             self.assertTrue(d.cas("lockstep", "v1", "v2"))
-            self.assertTrue(d.cas("lockstep", "v2", None))
+            self.assertTrue(d.cas("lockstep", "v2", rvisor.ABSENT))
             self.assertNotIn("lockstep", d)
 
             # Optimistic versioned transactions (puts + deletes + TxConflictError)
@@ -1701,7 +1711,7 @@ class TestDataPrimitives(unittest.TestCase):
                 {"k:1": v1, "k:2": v2, "new-key": 0},
                 [
                     ("put", "k:1", 11),
-                    ("del", "k:2"),
+                    ("del", "k:2", None),
                     rvisor.DictTxPut("new-key", "hello"),
                 ],
             )
@@ -1978,6 +1988,585 @@ class TestDataPrimitives(unittest.TestCase):
                 "pass",
                 msg=f"e2e data case {case.name} did not pass: {case.status} ({case.detail})",
             )
+
+
+class TestCriticReviewRegressions(unittest.TestCase):
+    """Targeted regression tests for every blocking, major, and minor review finding."""
+
+    def setUp(self) -> None:
+        self._old_data_url = os.environ.get("RVISOR_DATA_URL")
+        self._old_api_url = os.environ.get("RVISOR_API_URL")
+        self.srv = _MockRvdtServer()
+        os.environ["RVISOR_DATA_URL"] = self.srv.url
+        rvisor.reset_default_client()
+
+    def tearDown(self) -> None:
+        rvisor.reset_default_client()
+        self.srv.close()
+        if self._old_data_url is None:
+            os.environ.pop("RVISOR_DATA_URL", None)
+        else:
+            os.environ["RVISOR_DATA_URL"] = self._old_data_url
+        if self._old_api_url is None:
+            os.environ.pop("RVISOR_API_URL", None)
+        else:
+            os.environ["RVISOR_API_URL"] = self._old_api_url
+
+    def test_blocking_1_future_subscribe_already_acked_returns_immediately(self) -> None:
+        handle, control = rvisor.Future()
+        try:
+            control.result("done-payload")
+            notif = handle.subscribe("sub-1", timeout=2.0)
+            self.assertIsNotNone(notif)
+            assert notif is not None
+            self.assertEqual(notif.value, "done-payload")
+            self.assertTrue(handle.ack(notif))
+
+            # Bounded timeout MUST return None immediately without spinning.
+            rpcs_before = self.srv.rpc_count
+            t0 = time.monotonic()
+            res = handle.subscribe("sub-1", timeout=5.0)
+            elapsed = time.monotonic() - t0
+            self.assertIsNone(res)
+            self.assertLess(elapsed, 0.5)
+            self.assertLessEqual(self.srv.rpc_count - rpcs_before, 4)
+
+            # Unbounded timeout=None MUST also return None immediately (no infinite spin).
+            t1 = time.monotonic()
+            res_inf = handle.subscribe("sub-1", timeout=None)
+            self.assertIsNone(res_inf)
+            self.assertLess(time.monotonic() - t1, 0.5)
+        finally:
+            control.delete()
+
+    def test_blocking_2_future_await_cancels_cleanly_without_hanging_asyncio_run(self) -> None:
+        pending_handle, control = rvisor.Future(timeout=30.0)
+        inf_handle, inf_control = rvisor.Future(timeout=None)
+        try:
+            async def wait_and_cancel() -> None:
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(pending_handle, timeout=0.05)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(inf_handle, timeout=0.05)
+
+            threads_before = threading.active_count()
+            t0 = time.monotonic()
+            asyncio.run(wait_and_cancel())
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.3)
+            # Zero worker threads stranded by native asyncio stream awaiter.
+            self.assertLessEqual(threading.active_count(), threads_before + 2)
+
+            # Internal default_timeout raises rvisor.TimeoutError cleanly.
+            short_handle = rvisor.Future.from_handle(pending_handle, timeout=0.05)
+
+            async def wait_internal_timeout() -> Any:
+                return await short_handle
+
+            with self.assertRaises(rvisor.TimeoutError):
+                asyncio.run(wait_internal_timeout())
+        finally:
+            control.delete()
+            inf_control.delete()
+
+        # Also verify native asyncio await & cancellation over Unix domain socket.
+        with tempfile.TemporaryDirectory(prefix="rvisor-rvdt-async-unix-") as tmpdir:
+            sock_path = os.path.join(tmpdir, "data.sock")
+            usock_srv = _MockRvdtServer(unix_path=sock_path)
+            try:
+                uh, uc = rvisor.Future(data_url=f"unix://{sock_path}", timeout=30.0)
+                t0 = time.monotonic()
+
+                async def cancel_unix() -> None:
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(uh, timeout=0.05)
+
+                asyncio.run(cancel_unix())
+                self.assertLess(time.monotonic() - t0, 0.3)
+
+                def resolve_unix() -> None:
+                    time.sleep(0.02)
+                    uc.result("unix-ok")
+
+                th = threading.Thread(target=resolve_unix, daemon=True)
+                th.start()
+
+                async def await_unix() -> Any:
+                    return await uh
+
+                self.assertEqual(asyncio.run(await_unix()), "unix-ok")
+                th.join(timeout=2.0)
+                uc.delete()
+            finally:
+                usock_srv.close()
+
+    def test_blocking_3a_shared_rlock_instance_enforces_mutual_exclusion_across_threads(
+        self,
+    ) -> None:
+        rl = rvisor.RLock("shared-rlock", ttl=5.0)
+        try:
+            active_lock = threading.Lock()
+            active = 0
+            max_active = 0
+            holder_ids: set[str] = set()
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(2)
+
+            def worker() -> None:
+                nonlocal active, max_active
+                try:
+                    barrier.wait(timeout=2.0)
+                    for _ in range(12):
+                        with rl:
+                            with rl:
+                                self.assertEqual(rl.depth, 2)
+                                with active_lock:
+                                    holder_ids.add(rl.holder_id)
+                                    active += 1
+                                    if active > max_active:
+                                        max_active = active
+                                time.sleep(0.004)
+                                with active_lock:
+                                    active -= 1
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10.0)
+            t2.join(timeout=10.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(max_active, 1)
+            self.assertEqual(len(holder_ids), 2)
+            # Lock must be fully released afterwards.
+            probe = rl.try_acquire()
+            self.assertIsNotNone(probe)
+            assert probe is not None
+            probe.release()
+        finally:
+            rl.delete()
+
+    def test_blocking_3b_shared_lock_instance_no_token_clobber_or_leak(self) -> None:
+        lk = rvisor.Lock("shared-lock", ttl=5.0)
+        try:
+            active_lock = threading.Lock()
+            active = 0
+            max_active = 0
+            seen_tokens: list[int] = []
+            holder_ids: set[str] = set()
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(2)
+
+            def worker() -> None:
+                nonlocal active, max_active
+                try:
+                    barrier.wait(timeout=2.0)
+                    for _ in range(12):
+                        with lk:
+                            tok = lk.fencing_token
+                            self.assertIsNotNone(tok)
+                            assert tok is not None
+                            info = lk.check()
+                            self.assertEqual(info.fencing_token, tok)
+                            with active_lock:
+                                holder_ids.add(lk.holder_id)
+                                seen_tokens.append(tok)
+                                active += 1
+                                if active > max_active:
+                                    max_active = active
+                            time.sleep(0.004)
+                            with active_lock:
+                                active -= 1
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10.0)
+            t2.join(timeout=10.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(max_active, 1)
+            self.assertEqual(len(holder_ids), 2)
+            self.assertEqual(len(seen_tokens), 24)
+            self.assertEqual(len(set(seen_tokens)), 24)
+            # No leaked lock on server.
+            probe = rvisor.Lock("shared-lock", ttl=5.0)
+            h = probe.try_acquire()
+            self.assertIsNotNone(h)
+            assert h is not None
+            h.release()
+        finally:
+            lk.delete()
+
+    def test_blocking_3c_nested_rlock_handle_explicit_release_and_token_guard(self) -> None:
+        rl = rvisor.RLock("nested-rl-handle", ttl=5.0)
+        other = rvisor.RLock("nested-rl-handle", ttl=5.0)
+        try:
+            with rl.acquire() as h1:
+                self.assertEqual(rl.depth, 1)
+                with rl.acquire() as h2:
+                    self.assertEqual(rl.depth, 2)
+                    self.assertEqual(h2.release(), 1)
+                    # Second explicit release on same LeaseHandle MUST fail (no double-release).
+                    with self.assertRaises(rvisor.LockNotHeldError):
+                        h2.release()
+                # Exiting inner `with rl.acquire() as h2:` MUST NOT release h1's hold!
+                self.assertEqual(rl.depth, 1)
+                self.assertIsNone(other.try_acquire())
+                self.assertEqual(h1.check().reentrant_depth, 1)
+            self.assertEqual(rl.depth, 0)
+            h_other = other.try_acquire()
+            self.assertIsNotNone(h_other)
+            assert h_other is not None
+            h_other.release()
+        finally:
+            rl.delete()
+
+        # Explicit holder_id: stale token callback must not clobber newer token.
+        exp_lk = rvisor.Lock("explicit-tok-guard", ttl=5.0, holder_id="fixed-holder")
+        try:
+            h = exp_lk.acquire()
+            exp_lk._on_handle_release(h.fencing_token + 999, 0)
+            self.assertEqual(exp_lk.fencing_token, h.fencing_token)
+            self.assertEqual(exp_lk.depth, 1)
+            h.release()
+            self.assertIsNone(exp_lk.fencing_token)
+        finally:
+            exp_lk.delete()
+
+    def test_blocking_4_app_run_named_persists_and_cleanup_false_stops_heartbeat(self) -> None:
+        # (a) Named Dict handle created inside `with app.run():` continues working after exit.
+        app = rvisor.App("named-survive-app")
+        with app.run():
+            d = app.dict("persisted-after-run")
+            d["before"] = 1
+        d["after"] = 2
+        self.assertEqual(d["before"], 1)
+        self.assertEqual(d["after"], 2)
+        d.delete()
+
+        # (b) `cleanup_on_exit=False` stops & joins heartbeat threads without calling CloseSession.
+        before_hb = {
+            t for t in threading.enumerate() if t.name.startswith("rvisor-data-hb-")
+        }
+        keep_app = rvisor.App("keep-ephemeral-app", cleanup_on_exit=False)
+        hb_threads: list[threading.Thread] = []
+        with keep_app.run():
+            eph = rvisor.Dict()
+            eph["alive"] = True
+            hb_threads = [
+                t
+                for t in threading.enumerate()
+                if t.name.startswith("rvisor-data-hb-") and t not in before_hb
+            ]
+            self.assertEqual(len(hb_threads), 1)
+            self.assertTrue(hb_threads[0].is_alive())
+
+        # Heartbeat thread stopped cleanly on exit, and ephemeral object was NOT reaped early.
+        self.assertFalse(hb_threads[0].is_alive())
+        self.assertTrue(eph["alive"])
+        eph.delete()
+
+    def test_major_1_socket_eof_check_uses_poll_and_fallback(self) -> None:
+        import select as real_select
+        from types import SimpleNamespace
+        from unittest import mock
+        from rvisor import data_client as dc_mod
+
+        s1, s2 = socket.socketpair()
+        try:
+            if hasattr(real_select, "poll"):
+                # Verify select.select is NOT called when select.poll is available.
+                with mock.patch.object(
+                    real_select,
+                    "select",
+                    side_effect=AssertionError("select.select must not be used when poll exists"),
+                ):
+                    self.assertFalse(dc_mod._socket_has_pending_eof(s1))
+                    s2.close()
+                    self.assertTrue(dc_mod._socket_has_pending_eof(s1))
+            else:
+                self.assertFalse(dc_mod._socket_has_pending_eof(s1))
+                s2.close()
+                self.assertTrue(dc_mod._socket_has_pending_eof(s1))
+        finally:
+            s1.close()
+            s2.close()
+
+        # Verify fallback path when `select.poll` is absent.
+        s3, s4 = socket.socketpair()
+        try:
+            fake_select = SimpleNamespace(select=real_select.select)
+            with mock.patch.object(dc_mod, "select", fake_select):
+                self.assertFalse(dc_mod._socket_has_pending_eof(s3))
+                s4.close()
+                self.assertTrue(dc_mod._socket_has_pending_eof(s3))
+            s3.close()
+            self.assertTrue(dc_mod._socket_has_pending_eof(s3))
+        finally:
+            s3.close()
+            s4.close()
+
+    def test_major_2_e2e_managed_data_server_no_pipe_deadlock_and_hermetic_self_test(
+        self,
+    ) -> None:
+        import io
+        import sys
+        from unittest import mock
+
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        e2e_path = os.path.join(repo_root, "e2e", "run_e2e.py")
+        mod_name = "rvisor_e2e_regression_mod"
+        spec = importlib.util.spec_from_file_location(mod_name, e2e_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+
+            # 1. Noisy server emitting > 256 KiB to stdout & stderr must not deadlock on pipe.
+            with tempfile.TemporaryDirectory(prefix="rvisor-noisy-data-") as tmpdir:
+                noisy_bin = os.path.join(tmpdir, "fake-noisy-data")
+                with open(noisy_bin, "w", encoding="utf-8") as fh:
+                    fh.write(
+                        "#!/usr/bin/env python3\n"
+                        "import sys, time\n"
+                        "addr_file = sys.argv[sys.argv.index('--addr-file') + 1]\n"
+                        "sys.stdout.write('A' * (256 * 1024))\n"
+                        "sys.stdout.flush()\n"
+                        "sys.stderr.write('B' * (256 * 1024))\n"
+                        "sys.stderr.flush()\n"
+                        "with open(addr_file, 'w', encoding='utf-8') as f:\n"
+                        "    f.write('127.0.0.1:42424\\n')\n"
+                        "time.sleep(30)\n"
+                    )
+                os.chmod(noisy_bin, 0o755)
+                t0 = time.monotonic()
+                managed = mod._ManagedDataServer(noisy_bin)
+                try:
+                    self.assertEqual(managed.url, "127.0.0.1:42424")
+                    self.assertLess(time.monotonic() - t0, 2.5)
+                finally:
+                    managed.close()
+
+            # 2. `--self-test` must hermetically ignore ambient RVISOR_DATA_URL and restore it.
+            ambient_bogus = "rvdt://127.0.0.1:1"
+            os.environ["RVISOR_DATA_URL"] = ambient_bogus
+            buf = io.StringIO()
+            with mock.patch.object(mod, "_find_data_binary", return_value=None):
+                with mock.patch("sys.stdout", buf):
+                    rc = mod.main(["--self-test", "--tier", "g1,data", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(os.environ.get("RVISOR_DATA_URL"), ambient_bogus)
+
+            # 3. If `_ManagedDataServer` raises, mock control plane & env vars are still cleaned up.
+            os.environ["RVISOR_API_URL"] = "http://127.0.0.1:2"
+            os.environ["RVISOR_DATA_URL"] = ambient_bogus
+            with mock.patch.object(mod, "_find_data_binary", return_value="/fake/bin"):
+                with mock.patch.object(
+                    mod, "_ManagedDataServer", side_effect=RuntimeError("boom-data")
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "boom-data"):
+                        mod.main(["--self-test", "--tier", "g1,data"])
+            self.assertEqual(os.environ.get("RVISOR_API_URL"), "http://127.0.0.1:2")
+            self.assertEqual(os.environ.get("RVISOR_DATA_URL"), ambient_bogus)
+        finally:
+            sys.modules.pop(mod_name, None)
+
+    def test_major_3_ephemeral_with_explicit_data_url_reaped_on_app_run_exit(self) -> None:
+        srv2 = _MockRvdtServer()
+        try:
+            app = rvisor.App("explicit-url-reap")
+            with app.run():
+                eph2 = rvisor.Dict(data_url=srv2.url)
+                eph2["k"] = "v"
+                oid2 = eph2.object_id
+
+            with DataClient(url=srv2.url) as dc2:
+                with self.assertRaises(rvisor.DataError) as nf:
+                    dc2.dict_len(oid2)
+                self.assertEqual(nf.exception.status_code, int(StatusCode.NOT_FOUND))
+        finally:
+            srv2.close()
+
+    def test_minor_1_2_3_dict_tx_cas_absent_and_get_many_edge_cases(self) -> None:
+        from unittest import mock
+
+        with rvisor.Dict() as d:
+            # Minor 1: 2-tuple ("del", "my-value") is ALWAYS a PUT, never a DELETE!
+            d["my-value"] = "keep"
+            d["to-del-1"] = 1
+            d["to-del-2"] = 2
+            d["to-del-3"] = 3
+            d["to-del-4"] = 4
+            v = d.version("my-value")
+            d.transaction(
+                {"my-value": v},
+                [
+                    ("del", "my-value"),
+                    ("delete", "keep-me"),
+                    (DICT_TX_OP_DELETE, "to-del-1"),
+                    ("del", "to-del-2", None),
+                    ("delete", "to-del-3", rvisor.ABSENT),
+                    rvisor.DictTxDelete("to-del-4"),
+                ],
+            )
+            self.assertEqual(d["my-value"], "keep")
+            self.assertEqual(d["del"], "my-value")
+            self.assertEqual(d["delete"], "keep-me")
+            for removed in ("to-del-1", "to-del-2", "to-del-3", "to-del-4"):
+                self.assertNotIn(removed, d)
+
+            # Minor 2: `ABSENT` vs pickled `None` in Dict.cas().
+            self.assertTrue(d.cas("nullable", rvisor.ABSENT, None))
+            self.assertIn("nullable", d)
+            self.assertIsNone(d["nullable"])
+            # Key is present (with None), so expecting ABSENT must fail.
+            self.assertFalse(d.cas("nullable", rvisor.ABSENT, "nope"))
+            # Expecting None matches pickled None!
+            self.assertTrue(d.cas("nullable", None, "v1"))
+            self.assertEqual(d["nullable"], "v1")
+            # Deleting via ABSENT removes the key.
+            self.assertTrue(d.cas("nullable", "v1", rvisor.ABSENT))
+            self.assertNotIn("nullable", d)
+
+            # Minor 3: `get_many` normalizes bytearray/memoryview keys to bytes & checks length.
+            d.put_many({b"ba": 10, b"mv": 20})
+            got = d.get_many([bytearray(b"ba"), memoryview(b"mv"), "missing"])
+            self.assertEqual(got, {b"ba": 10, b"mv": 20})
+            with mock.patch.object(d._client, "dict_get", return_value=[]):
+                with self.assertRaises(rvisor.TransportError):
+                    d.get_many(["a", "b"])
+
+        # Bytes codec accepts both ABSENT and None for absent/delete in CAS.
+        with rvisor.Dict(codec="bytes") as bd:
+            self.assertTrue(bd.cas(b"bk", None, b"val"))
+            self.assertEqual(bd[b"bk"], b"val")
+            self.assertTrue(bd.cas(b"bk", b"val", None))
+            self.assertNotIn(b"bk", bd)
+
+    def test_minor_4_rwlock_per_thread_last_handle_and_clear_on_release(self) -> None:
+        rw = rvisor.RWLock("rw-per-thread", ttl=5.0)
+        try:
+            barrier = threading.Barrier(2)
+            errors: list[BaseException] = []
+
+            def reader_worker() -> None:
+                try:
+                    h = rw.acquire_read()
+                    barrier.wait(timeout=2.0)
+                    info = rw.check()
+                    self.assertEqual(info.fencing_token, h.fencing_token)
+                    barrier.wait(timeout=2.0)
+                    rw.release()
+                    with self.assertRaises(rvisor.LockNotHeldError):
+                        rw.check()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=reader_worker)
+            t2 = threading.Thread(target=reader_worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+            self.assertEqual(errors, [])
+        finally:
+            rw.delete()
+
+    def test_minor_5_wire_deadline_closed_cache_none_timeout_deserialize_and_hb_stop(
+        self,
+    ) -> None:
+        from rvisor.data import get_default_data_client
+        from rvisor.data_client import _recv_exact as dc_recv_exact
+
+        # 1. Cumulative deadline in _recv_exact fires even on slow-drip sender.
+        s_rx, s_tx = socket.socketpair()
+        stop_drip = threading.Event()
+
+        def slow_drip() -> None:
+            for _ in range(20):
+                if stop_drip.is_set():
+                    break
+                try:
+                    s_tx.sendall(b"x")
+                except OSError:
+                    break
+                time.sleep(0.03)
+
+        drip_thread = threading.Thread(target=slow_drip, daemon=True)
+        drip_thread.start()
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(socket.timeout):
+                dc_recv_exact(s_rx, 20, deadline=t0 + 0.08)
+            self.assertLess(time.monotonic() - t0, 0.35)
+        finally:
+            stop_drip.set()
+            s_rx.close()
+            s_tx.close()
+            drip_thread.join(timeout=2.0)
+
+        # 2. Closed cached default DataClient is replaced automatically.
+        c1 = get_default_data_client()
+        self.assertEqual(c1.ping(1).nonce, 1)
+        c1.close()
+        c2 = get_default_data_client()
+        self.assertIsNot(c2, c1)
+        self.assertEqual(c2.ping(2).nonce, 2)
+
+        # 3. `timeout=None` supported on Ring.read() and Queue.get()/get_many().
+        with rvisor.Ring() as ring:
+            th_r = threading.Thread(
+                target=lambda: (time.sleep(0.03), ring.append("woke-ring")),
+                daemon=True,
+            )
+            th_r.start()
+            entries = ring.read(timeout=None)
+            th_r.join(timeout=2.0)
+            self.assertEqual([e.value for e in entries], ["woke-ring"])
+
+        with rvisor.Queue() as q:
+            th_q = threading.Thread(
+                target=lambda: (time.sleep(0.03), q.put("woke-queue")),
+                daemon=True,
+            )
+            th_q.start()
+            msg = q.get(timeout=None, auto_ack=True)
+            th_q.join(timeout=2.0)
+            assert msg is not None
+            self.assertEqual(msg.value, "woke-queue")
+
+        # 4. FutureHandle.deserialize rejects truncated and trailing bytes with ValueError.
+        fh, fc = rvisor.Future(timeout=None)
+        try:
+            blob = fh.serialize()
+            with self.assertRaises(ValueError):
+                rvisor.FutureHandle.deserialize(blob[:-3])
+            with self.assertRaises(ValueError):
+                rvisor.FutureHandle.deserialize(blob + b"\x00")
+            # Round-trip with timeout=None succeeds.
+            rebuilt = rvisor.FutureHandle.deserialize(blob, timeout=None)
+            self.assertEqual(rebuilt.object_id, fh.object_id)
+        finally:
+            fc.delete()
+
+        # 5. DataSession._heartbeat_loop stops permanently on NotFound (status 3).
+        with DataClient(url=self.srv.url) as dc:
+            sess = dc.session(ttl_ms=150, label="hb-stop-test", auto_heartbeat=True)
+            hb = sess._hb_thread
+            assert hb is not None
+            self.assertTrue(hb.is_alive())
+            # Remotely close the session on the server; next heartbeat gets NotFound (3).
+            dc.close_session(sess.session_id)
+            hb.join(timeout=1.0)
+            self.assertFalse(hb.is_alive())
 
 
 if __name__ == "__main__":

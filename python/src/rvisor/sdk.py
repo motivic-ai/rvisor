@@ -39,6 +39,7 @@ from .data import (
     RingSeekResult,
     RingStats,
     _register_active_frame_getter,
+    get_default_data_client,
     reset_default_data_client,
 )
 from .data_client import (
@@ -128,8 +129,11 @@ class _AppRunFrame:
     def get_data_client(self) -> DataClient:
         with self.lock:
             if self._data_client is None:
-                self._data_client = DataClient(url=self.app._data_url)
-                self._owns_data_client = True
+                self._data_client = get_default_data_client(
+                    data_url=self.app._data_url,
+                    _use_active_frame=False,
+                )
+                self._owns_data_client = False
             return self._data_client
 
     def get_data_client_and_session(
@@ -137,16 +141,13 @@ class _AppRunFrame:
         *,
         need_session: bool = False,
     ) -> tuple[DataClient, int]:
-        with self.lock:
-            if self._data_client is None:
-                self._data_client = DataClient(url=self.app._data_url)
-                self._owns_data_client = True
-            dc = self._data_client
-            if need_session:
-                if self._data_session is None:
-                    self._data_session = DataSession(dc, label=f"app:{self.app.name}")
-                return dc, self._data_session.session_id
+        dc = self.get_data_client()
+        if not need_session:
             return dc, 0
+        with self.lock:
+            if self._data_session is None:
+                self._data_session = DataSession(dc, label=f"app:{self.app.name}")
+            return dc, self._data_session.session_id
 
     def get_session_for_client(self, data_client: DataClient) -> int:
         with self.lock:
@@ -179,6 +180,18 @@ class _AppRunFrame:
                 primary.close()
             except RvisorError:
                 pass
+
+    def stop_data_session_heartbeats(self) -> None:
+        """Stop and join local session heartbeat threads without closing server sessions."""
+        with self.lock:
+            primary = self._data_session
+            self._data_session = None
+            extras = list(self._extra_sessions.values())
+            self._extra_sessions.clear()
+        for sess in extras:
+            sess.stop_heartbeat()
+        if primary is not None:
+            primary.stop_heartbeat()
 
     def close_owned_clients(self) -> None:
         with self.lock:
@@ -739,6 +752,8 @@ class App:
                     except RvisorError:
                         pass
                 frame.close_data_sessions()
+            else:
+                frame.stop_data_session_heartbeats()
             frame.close_owned_clients()
 
     def function(self, fn: Callable[..., _T] | None = None) -> Any:
