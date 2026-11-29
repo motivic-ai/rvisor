@@ -195,3 +195,29 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 - **Live 3-column VFS storage & SQLite/NFS shared-volume performance (`native | runsc | rvisor`):** Settled by Step 5 (`storage_runsc_bench.rs`) and Step 10 (`M9 V7` SQLite rollback-journal + small-file unpack vs local `ExtentFs` and NFS).
 - **Same-host fork child start latency on large dirty heaps (M3 decision 6: peer frozen-extent handoff vs hash+upload):** Settled by measuring 256 MiB / 4 GiB / 64 GiB dirty-heap fork pause + child-start latency once M3 Demo 3 runs on non-nested KVM (`#229`).
 - **Concurrent writers inside one 4 KiB shared-volume extent (M9 decision 5: last-publish-wins vs client rebase on stale extent version):** Settled by M9 V2/V4 workload testing and owner sign-off.
+
+---
+
+## Traps
+
+- **Backticks inside double-quoted shell arguments (`gh ... --body "..."`):** Bash executes backtick command substitutions inside double quotes, and `x86_64` is a real Linux command (`setarch x86_64`) that opens an interactive shell and hangs forever waiting on stdin. Always pass PR/issue bodies via `--body-file` or a single-quoted heredoc (`--body "$(cat <<'EOF' ... EOF)"`).
+- **Unprivileged `runsc` checkpoint/restore (`release-20261123.2 --platform=systrap`):**
+  - `runsc --rootless` rejects `create` and `restore` (`Rootless mode not supported with "create"`), and `unshare -Ur` alone fails mount setup. Run standard OCI `create`/`start`/`checkpoint`/`restore --detach` inside one persistent `unshare -Urm` (user+mount) namespace with `--platform=systrap --ignore-cgroups --network=none`.
+  - `runsc create` and `runsc restore --detach` spawn background sentry/gofer children that inherit open stdout/stderr FDs. Using `Command::output()` / pipes hangs forever waiting for EOF; always redirect stdio to files (`</dev/null >out 2>err`) and tear down tracked IDs with `runsc delete -force` in an `EXIT` trap or RAII `Drop`.
+  - gVisor freezes `CLOCK_MONOTONIC` across `checkpoint`/`restore`; use `CLOCK_REALTIME` (or an explicit barrier) for guest Phase 1 sleeps across checkpoint windows.
+  - Always pass `--overlay2=none -force-overlay=false` to `runsc` for VFS disk-write benchmarks (`storage_runsc_bench.rs`), or writes are silently absorbed by `runsc`'s tmpfs overlay.
+  - In snapshot memory probes, writing `(i ^ 0x5A) & 0xff` leaves every 256th page zero (`4` of `1,024` pages) and gets elided; force non-zero bytes (`((i ^ 0x5A) & 0xff) | 1`).
+- **Intermittent CI failures (not caused by storage crates unless noted):**
+  - `crates/rvisor-warden/tests/live_snapshot_restore.rs` (`Issue #227`, `x86_64` debug CI): fails intermittently with `original sandbox leaked ExtentPool frames` (`35` or `67` != `0`). Short `300–400 ms` Phase 1 sleeps let the guest exit while `frozen.commit_to_store` still held `ExtentSlice` refs; PR `#236` raises them to `1_200–2_000 ms`, but **1-CPU stress verification for any remaining teardown-ordering race is not yet verified** (Next step 1).
+  - `rvisor-infra-membership::fenced_cloud_termination_atomic_across_rejoins_and_leader_failover`: timing flake observed on PR `#199` and PR `#234` on `Linux (x86_64)`; re-run the failed job.
+  - Unrelated workspace flakes tracked in Issues `#149` (raft cluster) and `#150` (`rvisor-kernel-task` stop-the-world).
+- **Host & environment limits:**
+  - `wolfram-rtx` runs shared WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested `/dev/kvm`). Background builds from other agents cause tail spikes on benchmark runs; always run 3+ trials and report full spread.
+  - Real `rustfs 1.0.7` in local Docker catches S3 protocol quirks `MockS3Server` misses (HTTP `200` with XML `<Error>` body on `CopyObject`, `204` without `x-amz-version-id` on unversioned delete, real `x-amz-expiration` header), but cannot test WAN tail latency, 24h lifecycle expiration, `10^6–10^7` cost, or bare-metal NVMe `fsync` (`#139`).
+  - No local arm64 hardware (`Linux (arm64)` is checked only on GitHub Actions CI). Shared machine rules apply: unique temp dirs, port `0`, RAII `Child` guards, never `pkill`/`killall`.
+- **Recurring review findings to check proactively before review:**
+  - **GC closure across shared store vs family arenas:** Never let family-only step/delta `BlobId`s appear in `IndexEnvelope::refs` of an index persisted in `shared_store` (PR `#232`), and never let global `GarbageCollector::mark()` treat family-scoped live job roots as globally dangling without checking active family arenas (PR `#234`). Both abort cluster-wide GC (`MarkAborted`).
+  - **Fail-open error swallowing in GC:** Never write `store.head(id).ok().flatten().is_some()` in collector reachability checks; propagate errors via `?` so transient `EMFILE`/`EACCES` aborts instead of deleting live data.
+  - **Custom parser & path hardening:** Avoid per-char `str::from_utf8(&bytes[start..])` (O(N^2) CPU DoS), reject duplicate JSON keys, parse query strings strictly in one pass (no HPP `%`-encoded duplicate keys, no leading `+` in `u64` tenant IDs), cap all untrusted file/string reads (`Dockerfile`, `/etc/passwd`, `workload_key`), and reject `.`/`..` in heredoc/overlay targets.
+  - **External extent bounds:** Always validate `u64::from(blob_offset) + u64::from(len) <= meta.size` on `store.head()`, not just existence.
+  - **Cross-swath merge discipline:** Storage must not self-merge PRs touching `rvisor-warden`, `rvisor-kernel-fs`, or `rvisor-bench`; hand off with non-author `LGTM` and green CI on both arches.
