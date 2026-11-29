@@ -297,6 +297,13 @@ impl Host for LinuxHost {
         }
         .map_err(errno_to_host)?;
 
+        // Prevent Linux `transparent_hugepage/enabled = [always]` (e.g., Linux 6.12
+        // LinuxKit arm64) from silently faulting 2 MiB THPs on single-page touches,
+        // which inflates sparse RSS and `dirty_pages` bitmaps 512x. Ignore `EINVAL`
+        // on kernels built without `CONFIG_TRANSPARENT_HUGEPAGE`.
+        // SAFETY: `[base, base + aligned_len)` was just mapped above.
+        let _ = unsafe { sys::madvise(base, aligned_len, sys::MADV_NOHUGEPAGE) };
+
         let id = RegionId(BackingRegistry::next_id());
         self.regions
             .write()
@@ -416,6 +423,10 @@ impl Host for LinuxHost {
             )
         }
         .map_err(errno_to_host)?;
+
+        // Keep CoW dirty-page granularity at host base page size even under THP=always.
+        // SAFETY: `[base, base + aligned_len)` was just mapped above.
+        let _ = unsafe { sys::madvise(base, aligned_len, sys::MADV_NOHUGEPAGE) };
 
         let id = RegionId(BackingRegistry::next_id());
         let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());

@@ -106,13 +106,13 @@ it, carves it into pieces as it sees fit, and may start further agents for those
 | control | `rvisor-protocol`, `rvisor-infra-log`, `-api`, `-membership`, `-scheduler`, `-autoscaler`, `rvisor-worker` |
 | network | `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` |
 | gpu | `rvisor-warden-gpu`, `rvisor-warden-gpuio` |
-| devex | `rvisor` (CLI), `rvisor-sdk`, the Python SDK, `rvisor-guest`, `rvisor-conformance`, `rvisor-bench`, `xtask`, CI, `docker` |
+| devex | `rvisor` (CLI), `rvisor-rpc`, `rvisor-sdk`, the Python SDK, `rvisor-guest`, `rvisor-conformance`, `rvisor-bench`, `xtask`, CI, `docker` |
 | data | `rvisor-lease`, `rvisor-infra-data`, `rvisor-worker-data`, `rvisor-warden-data` |
 
 How swaths work together:
 
 - A lead owns its crates. Changes inside them need nobody else's approval.
-- The shared contracts are `rvisor-protocol`, `rvisor-kernel-abi`, `rvisor-kernel-arch` and
+- The shared contracts are `rvisor-protocol`, `rvisor-rpc`, `rvisor-kernel-abi`, `rvisor-kernel-arch` and
   `rvisor-kernel-core`, plus the root files. Anyone may propose a change to them in a pull request whose
   title starts with `[contract]`; say at the top of the body who is affected. The orchestrator merges
   those.

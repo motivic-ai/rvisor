@@ -307,6 +307,15 @@ pub struct ShardWatermark {
 }
 
 /// Periodic batched worker capacity, locality, spot exposure, and watermark telemetry.
+///
+/// **Draining authority:** `draining` and `drain_deadline_ms` here are the worker's
+/// advisory, low-latency signals to scheduler shards so schedulers can stop placing new
+/// jobs immediately (for example upon receiving a spot reclaim notice) without waiting
+/// for the next lease renewal or membership event fan-out. Membership's authoritative
+/// draining state is driven by [`LeaseRenewRequest`] and explicit membership cordon
+/// RPCs; when `TelemetryBatch` and membership disagree, membership is authoritative, and
+/// a worker reporting `draining = true` in `TelemetryBatch` must also report
+/// `draining = true` on its next [`LeaseRenewRequest`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TelemetryBatch {
     pub worker_id: WorkerId,
@@ -318,21 +327,33 @@ pub struct TelemetryBatch {
     pub free_memory_mib: u32,
     pub active_jobs: u32,
     pub pending_exits: u32,
+    /// Advisory draining flag for scheduler shards (see type-level authority note).
     pub draining: bool,
+    /// Advisory monotonic remaining drain deadline duration in milliseconds (`0` if unset;
+    /// never a wall-clock timestamp; see type-level authority note).
     pub drain_deadline_ms: u64,
     pub reclaim_notice_received: bool,
+    /// Advisory monotonic remaining reclaim deadline duration in milliseconds (`0` if unset).
     pub reclaim_deadline_ms: u64,
     pub exposure_bytes: u64,
     pub drain_rate_bps: u64,
     pub watermarks: Vec<ShardWatermark>,
 }
 
-/// Request from a worker to renew its monotonic lease (and optionally report draining).
+/// Request from a worker to renew its monotonic lease and authoritatively report draining.
+///
+/// **Draining authority:** Together with explicit membership cordon RPCs, `draining` and
+/// `drain_until_ms` in this message are what the membership service believes and persists.
+/// When a worker's advisory [`TelemetryBatch::draining`] disagrees with membership,
+/// membership's state (updated via this message and explicit cordons) is authoritative.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LeaseRenewRequest {
     pub worker_id: WorkerId,
     pub current_lease_term: LeaseTerm,
+    /// Authoritative worker-reported draining state for membership.
     pub draining: bool,
+    /// Authoritative worker-reported monotonic remaining drain deadline duration in
+    /// milliseconds from receipt (`0` if unset; never a wall-clock timestamp).
     pub drain_until_ms: u64,
 }
 
@@ -356,6 +377,70 @@ pub enum SnapshotMode {
     Move = 3,
 }
 
+/// Bitmask of state parts to capture (or captured) in a snapshot.
+///
+/// Bit positions match `rvisor-blob`'s `SnapshotParts` 1-to-1:
+/// - bit 0 (`0x01`): [`Self::FILESYSTEM`] — always required for any requested or committed
+///   snapshot (`FILESYSTEM`-only is an image).
+/// - bit 1 (`0x02`): [`Self::MEMORY`] — guest address-space memory and kernel/task tables.
+/// - bit 2 (`0x04`): [`Self::GPU`] — GPU state and device memory (valid ONLY together with
+///   [`Self::MEMORY`]).
+/// - bits 3..=7: reserved, must be `0`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(transparent)]
+pub struct SnapshotParts(pub u8);
+
+impl SnapshotParts {
+    /// Empty part set. Valid ONLY on non-[`SnapshotStatus::Committed`] [`SnapshotResponse`]s.
+    pub const NONE: Self = Self(0);
+    /// Filesystem delta / image layer (always required for requested and committed snapshots).
+    pub const FILESYSTEM: Self = Self(1 << 0);
+    /// Guest memory + kernel/task tables.
+    pub const MEMORY: Self = Self(1 << 1);
+    /// GPU state + device memory (valid only when [`Self::MEMORY`] is also set).
+    pub const GPU: Self = Self(1 << 2);
+    /// Filesystem + guest memory snapshot.
+    pub const FS_AND_MEMORY: Self = Self(Self::FILESYSTEM.0 | Self::MEMORY.0);
+    /// Filesystem + guest memory + GPU snapshot.
+    pub const FULL_GPU: Self = Self(Self::FILESYSTEM.0 | Self::MEMORY.0 | Self::GPU.0);
+    /// Mask of all defined part bits in protocol v2.
+    pub const KNOWN_MASK: u8 = Self::FILESYSTEM.0 | Self::MEMORY.0 | Self::GPU.0;
+
+    /// Combine two part bitmasks.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Return `true` if all bits in `part` are set.
+    pub const fn contains(self, part: Self) -> bool {
+        (self.0 & part.0) == part.0
+    }
+
+    /// Return `true` if this bitmask contains only [`Self::FILESYSTEM`] (an image).
+    pub const fn is_image_only(self) -> bool {
+        self.0 == Self::FILESYSTEM.0
+    }
+
+    /// Validate that this part bitmask is valid for a requested or committed snapshot.
+    pub const fn validate(self) -> Result<Self, WireError> {
+        self.validate_for_field("snapshot_parts")
+    }
+
+    /// Validate against protocol v2 part rules, tagging any error with `field`.
+    pub const fn validate_for_field(self, field: &'static str) -> Result<Self, WireError> {
+        if (self.0 & !Self::KNOWN_MASK) != 0 {
+            return Err(WireError::NonZeroReserved(field));
+        }
+        if !self.contains(Self::FILESYSTEM) {
+            return Err(WireError::InvalidField(field));
+        }
+        if self.contains(Self::GPU) && !self.contains(Self::MEMORY) {
+            return Err(WireError::InvalidField(field));
+        }
+        Ok(self)
+    }
+}
+
 /// Request from the control plane or autoscaler for a worker to snapshot a running job.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotRequest {
@@ -364,6 +449,9 @@ pub struct SnapshotRequest {
     pub job_id: JobId,
     pub epoch: PlacementEpoch,
     pub mode: SnapshotMode,
+    /// Which state parts to capture ([`SnapshotParts::FILESYSTEM`] always required;
+    /// [`SnapshotParts::GPU`] requires [`SnapshotParts::MEMORY`]).
+    pub parts: SnapshotParts,
 }
 
 /// Outcome of [`SnapshotRequest`].
@@ -383,6 +471,9 @@ pub struct SnapshotResponse {
     pub job_id: JobId,
     pub epoch: PlacementEpoch,
     pub status: SnapshotStatus,
+    /// State parts actually captured. Must pass [`SnapshotParts::validate`] when
+    /// `status == SnapshotStatus::Committed`, and must be [`SnapshotParts::NONE`] otherwise.
+    pub captured_parts: SnapshotParts,
     pub manifest: BlobId,
     pub dirty_bytes: u64,
     pub message: String,
@@ -656,20 +747,24 @@ impl WorkerMessage {
                 if version < 2 {
                     return Err(WireError::UnsupportedVersion(version));
                 }
+                let parts = m.parts.validate_for_field("snapshot_request.parts")?;
                 put_u64(&mut payload, m.leader_term.0);
                 put_u64(&mut payload, m.lease_term.0);
                 payload.extend_from_slice(&m.job_id.to_le_bytes());
                 put_u64(&mut payload, m.epoch.0);
                 payload.push(m.mode as u8);
+                payload.push(parts.0);
                 Self::MSG_SNAPSHOT_REQ
             }
             Self::SnapshotResponse(m) => {
                 if version < 2 {
                     return Err(WireError::UnsupportedVersion(version));
                 }
+                let captured_parts = validate_response_captured_parts(m.status, m.captured_parts)?;
                 payload.extend_from_slice(&m.job_id.to_le_bytes());
                 put_u64(&mut payload, m.epoch.0);
                 payload.push(m.status as u8);
+                payload.push(captured_parts.0);
                 payload.extend_from_slice(&m.manifest.to_bytes());
                 put_u64(&mut payload, m.dirty_bytes);
                 put_str(&mut payload, &m.message)?;
@@ -1072,12 +1167,15 @@ impl WorkerMessage {
                         });
                     }
                 };
+                let parts =
+                    SnapshotParts(cur.get_u8()?).validate_for_field("snapshot_request.parts")?;
                 Self::SnapshotRequest(SnapshotRequest {
                     leader_term,
                     lease_term,
                     job_id,
                     epoch,
                     mode,
+                    parts,
                 })
             }
             Self::MSG_SNAPSHOT_RESP => {
@@ -1099,6 +1197,8 @@ impl WorkerMessage {
                         });
                     }
                 };
+                let captured_parts =
+                    validate_response_captured_parts(status, SnapshotParts(cur.get_u8()?))?;
                 let manifest = BlobId::from_bytes(cur.get_array::<33>()?);
                 let dirty_bytes = cur.get_u64()?;
                 let message = cur.get_str("snapshot_response.message")?;
@@ -1106,6 +1206,7 @@ impl WorkerMessage {
                     job_id,
                     epoch,
                     status,
+                    captured_parts,
                     manifest,
                     dirty_bytes,
                     message,
@@ -1122,6 +1223,24 @@ impl WorkerMessage {
             return Err(WireError::TrailingBytes(cur.remaining()));
         }
         Ok(msg)
+    }
+}
+
+fn validate_response_captured_parts(
+    status: SnapshotStatus,
+    parts: SnapshotParts,
+) -> Result<SnapshotParts, WireError> {
+    if (parts.0 & !SnapshotParts::KNOWN_MASK) != 0 {
+        return Err(WireError::NonZeroReserved(
+            "snapshot_response.captured_parts",
+        ));
+    }
+    if status == SnapshotStatus::Committed {
+        parts.validate_for_field("snapshot_response.captured_parts")
+    } else if parts == SnapshotParts::NONE {
+        Ok(parts)
+    } else {
+        Err(WireError::InvalidField("snapshot_response.captured_parts"))
     }
 }
 

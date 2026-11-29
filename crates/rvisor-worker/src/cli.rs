@@ -12,6 +12,7 @@ pub enum Personality {
     Pager,
     Switch,
     Gpuio,
+    Data,
 }
 
 impl Personality {
@@ -22,6 +23,7 @@ impl Personality {
             "pager" => Some(Self::Pager),
             "switch" => Some(Self::Switch),
             "gpuio" => Some(Self::Gpuio),
+            "data" => Some(Self::Data),
             _ => None,
         }
     }
@@ -36,6 +38,7 @@ impl Personality {
             "rvisor-worker-pager" | "pager" => Self::Pager,
             "rvisor-worker-switch" | "switch" => Self::Switch,
             "rvisor-warden-gpuio" | "gpuio" => Self::Gpuio,
+            "rvisor-worker-data" | "data" => Self::Data,
             _ => Self::Worker,
         }
     }
@@ -47,6 +50,7 @@ impl Personality {
             Self::Pager => "pager",
             Self::Switch => "switch",
             Self::Gpuio => "gpuio",
+            Self::Data => "data",
         }
     }
 
@@ -54,7 +58,7 @@ impl Personality {
     pub const fn usage(self) -> &'static str {
         match self {
             Self::Worker => {
-                "Usage: rvisor-worker [--personality <worker|pager|switch|gpuio>] [OPTIONS]\n\n\
+                "Usage: rvisor-worker [--personality <worker|pager|switch|gpuio|data>] [OPTIONS]\n\n\
                  Per-machine worker bundle supervisor.\n\n\
                  Required options (worker personality):\n\
                    --control-plane <host:port>   Control-plane endpoint to join\n\
@@ -95,6 +99,12 @@ impl Personality {
                    or: rvisor-worker --personality gpuio [OPTIONS]\n\n\
                  Per-sandbox GPU device broker holding device descriptors across warden upgrades.\n\
                  Run with --help for full gpuio broker options.\n"
+            }
+            Self::Data => {
+                "Usage: rvisor-worker-data [OPTIONS]\n\
+                   or: rvisor-worker --personality data [OPTIONS]\n\n\
+                 Per-machine data relay and shared-memory fast path for rings and queues.\n\
+                 Run with --help for full data relay options.\n"
             }
         }
     }
@@ -182,14 +192,20 @@ where
         } else if !after_double_dash && arg == "--personality" {
             i += 1;
             let Some(val) = raw.get(i) else {
-                return Err("--personality requires a value (worker|pager|switch|gpuio)".into());
+                return Err(
+                    "--personality requires a value (worker|pager|switch|gpuio|data)".into(),
+                );
             };
             personality = Personality::parse(val).ok_or_else(|| {
-                format!("unknown --personality `{val}` (expected worker, pager, switch, or gpuio)")
+                format!(
+                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, or data)"
+                )
             })?;
         } else if !after_double_dash && let Some(val) = arg.strip_prefix("--personality=") {
             personality = Personality::parse(val).ok_or_else(|| {
-                format!("unknown --personality `{val}` (expected worker, pager, switch, or gpuio)")
+                format!(
+                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, or data)"
+                )
             })?;
         } else {
             rest.push(arg.clone());
@@ -384,6 +400,13 @@ pub fn main_entry() -> i32 {
                 }
             },
             Personality::Gpuio => rvisor_warden_gpuio::run_broker_cli(&args),
+            Personality::Data => match rvisor_worker_data::run_data_relay_main(&args) {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("rvisor-worker-data: {err}");
+                    1
+                }
+            },
             Personality::Worker => unreachable!("RunPersonality is only produced for non-worker"),
         },
         Ok(CliAction::RunWorker(config)) => match crate::worker::run(config) {
@@ -422,6 +445,11 @@ mod tests {
             Personality::from_argv0("rvisor-warden-gpuio"),
             Personality::Gpuio
         );
+        assert_eq!(
+            Personality::from_argv0("/usr/local/bin/rvisor-worker-data"),
+            Personality::Data
+        );
+        assert_eq!(Personality::from_argv0("data"), Personality::Data);
     }
 
     #[test]
@@ -449,6 +477,19 @@ mod tests {
             CliAction::RunPersonality {
                 personality: Personality::Gpuio,
                 args: vec!["--socket".into(), "/tmp/g.sock".into()],
+            }
+        );
+
+        let data = parse_args(
+            "rvisor-worker",
+            ["--personality", "data", "--socket", "/tmp/d.sock"],
+        )
+        .unwrap();
+        assert_eq!(
+            data,
+            CliAction::RunPersonality {
+                personality: Personality::Data,
+                args: vec!["--socket".into(), "/tmp/d.sock".into()],
             }
         );
 
