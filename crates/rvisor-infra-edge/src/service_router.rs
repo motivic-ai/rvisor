@@ -480,6 +480,11 @@ pub struct ServiceRouterConfig {
     /// Freshness TTL for [`BalancingPolicy::LeastLoadedReported`] scores before falling back
     /// to [`BalancingPolicy::LeastInFlight`] (default: 30s).
     pub load_ttl: Duration,
+    /// Directory lookups this router may start per second for hosts the directory has not
+    /// cached; the burst is the same number (default: 50). Over budget an uncached host is
+    /// refused (`404` / no certificate) without a lookup. Concurrent misses for one host share
+    /// one lookup.
+    pub host_lookups_per_sec: u32,
 }
 
 impl ServiceRouterConfig {
@@ -521,6 +526,7 @@ impl Default for ServiceRouterConfig {
             upstream_h2_prior_knowledge: false,
             scale_from_zero: None,
             load_ttl: Duration::from_secs(30),
+            host_lookups_per_sec: 50,
         }
     }
 }
@@ -545,6 +551,7 @@ impl fmt::Debug for ServiceRouterConfig {
             )
             .field("scale_from_zero_enabled", &self.scale_from_zero.is_some())
             .field("load_ttl", &self.load_ttl)
+            .field("host_lookups_per_sec", &self.host_lookups_per_sec)
             .finish()
     }
 }
@@ -2247,6 +2254,98 @@ fn resolve_service_host(
     Ok(resolved)
 }
 
+/// The router's view of its host directory: cache hits pass straight through; a miss waits
+/// for any lookup already running for that host, rechecks the cache, and otherwise starts a
+/// lookup only if the token bucket allows.
+struct GatedHosts {
+    inner: Arc<dyn IngressDirectory>,
+    in_flight: Mutex<std::collections::HashSet<String>>,
+    lookup_done: Condvar,
+    bucket: Mutex<(f64, Instant)>,
+    per_sec: f64,
+}
+
+impl GatedHosts {
+    fn new(inner: Arc<dyn IngressDirectory>, per_sec: u32) -> Self {
+        let per_sec = f64::from(per_sec);
+        Self {
+            inner,
+            in_flight: Mutex::new(std::collections::HashSet::new()),
+            lookup_done: Condvar::new(),
+            bucket: Mutex::new((per_sec, Instant::now())),
+            per_sec,
+        }
+    }
+
+    fn take_token(&self) -> bool {
+        let mut b = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let refill = now.saturating_duration_since(b.1).as_secs_f64() * self.per_sec;
+        b.0 = (b.0 + refill).min(self.per_sec);
+        b.1 = now;
+        if b.0 >= 1.0 {
+            b.0 -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct InFlightLookup<'a> {
+    gate: &'a GatedHosts,
+    host: &'a str,
+}
+
+impl Drop for InFlightLookup<'_> {
+    fn drop(&mut self) {
+        let mut set = self
+            .gate
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(self.host);
+        self.gate.lookup_done.notify_all();
+    }
+}
+
+impl IngressDirectory for GatedHosts {
+    fn resolve_hostname(&self, hostname: &str) -> Result<ResolvedService, IngressResolveError> {
+        let _lookup = {
+            let mut set = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            while set.contains(hostname) {
+                set = self
+                    .lookup_done
+                    .wait(set)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(hit) = self.inner.resolve_hostname_cached(hostname) {
+                return hit;
+            }
+            if !self.take_token() {
+                return Err(IngressResolveError::NotFound);
+            }
+            set.insert(hostname.to_owned());
+            InFlightLookup {
+                gate: self,
+                host: hostname,
+            }
+        };
+        self.inner.resolve_hostname(hostname)
+    }
+
+    fn get_service_pool(&self, service_id: &str) -> Option<Arc<ServicePool>> {
+        self.inner.get_service_pool(service_id)
+    }
+
+    fn resolve_hostname_cached(
+        &self,
+        hostname: &str,
+    ) -> Option<Result<ResolvedService, IngressResolveError>> {
+        self.inner.resolve_hostname_cached(hostname)
+    }
+}
+
 /// The credential of a single `Authorization: Bearer <token>` header (RFC 6750, scheme
 /// case-insensitive). Repeated `Authorization` headers yield nothing.
 fn bearer_credential(headers: &http::HeaderMap) -> Option<&[u8]> {
@@ -2532,7 +2631,13 @@ pub struct ServiceRouter {
 impl ServiceRouter {
     /// Start a production [`ServiceRouter`] on its own dedicated Tokio runtime with
     /// `config.worker_threads` worker threads (clamped `>= 1`).
-    pub fn start(config: ServiceRouterConfig, pool: Arc<ServicePool>) -> io::Result<Self> {
+    pub fn start(mut config: ServiceRouterConfig, pool: Arc<ServicePool>) -> io::Result<Self> {
+        if let Some(inner) = config.service_hosts.take() {
+            config.service_hosts = Some(Arc::new(GatedHosts::new(
+                inner,
+                config.host_lookups_per_sec,
+            )));
+        }
         let (tls_acceptor, cert_resolver) = match &config.tls {
             Some(tls_cfg) => {
                 let (server_cfg, resolver) = build_rustls_server_config(

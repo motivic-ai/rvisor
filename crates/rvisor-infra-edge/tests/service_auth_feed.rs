@@ -282,9 +282,12 @@ fn feed_admits_issued_tokens_and_denies_after_revoke_non_200_and_staleness() {
             status,
             r#"{"error":"service_not_found","directory_version":3}"#.into(),
         );
-        until(Duration::from_millis(MAX_AGE_MS), "non-200 deny", || {
-            get(at, "/", Some(&good)) == 401
-        });
+        // Well inside `max_age`: only the clear on non-200 can deny this fast.
+        until(
+            Duration::from_millis(MAX_AGE_MS / 3),
+            "non-200 deny",
+            || get(at, "/", Some(&good)) == 401,
+        );
     }
 
     // API unreachable: the last snapshot holds until `max_age_ms` from its fetch start, then
@@ -480,4 +483,107 @@ fn service_tokens_are_stripped_before_the_replica() {
         "a non-service bearer header is forwarded unchanged: {}",
         heads[1]
     );
+}
+
+/// Never caches by itself unless `cache` is set; counts lookups, each taking `delay`.
+struct SlowDirectory {
+    lookups: AtomicUsize,
+    delay: Duration,
+    cache: bool,
+    cached: Mutex<std::collections::HashSet<String>>,
+}
+
+impl SlowDirectory {
+    fn new(delay: Duration, cache: bool) -> Arc<Self> {
+        Arc::new(Self {
+            lookups: AtomicUsize::new(0),
+            delay,
+            cache,
+            cached: Mutex::new(Default::default()),
+        })
+    }
+}
+
+impl IngressDirectory for SlowDirectory {
+    fn resolve_hostname(&self, hostname: &str) -> Result<ResolvedService, IngressResolveError> {
+        self.lookups.fetch_add(1, Ordering::AcqRel);
+        thread::sleep(self.delay);
+        if self.cache {
+            self.cached.lock().unwrap().insert(hostname.to_owned());
+        }
+        Err(IngressResolveError::NotFound)
+    }
+
+    fn get_service_pool(&self, _service_id: &str) -> Option<Arc<ServicePool>> {
+        None
+    }
+
+    fn resolve_hostname_cached(
+        &self,
+        hostname: &str,
+    ) -> Option<Result<ResolvedService, IngressResolveError>> {
+        self.cached
+            .lock()
+            .unwrap()
+            .contains(hostname)
+            .then_some(Err(IngressResolveError::NotFound))
+    }
+}
+
+fn router_with_hosts(dir: Arc<SlowDirectory>, per_sec: u32) -> ServiceRouter {
+    let hosts: Arc<dyn IngressDirectory> = dir;
+    let pool = Arc::new(ServicePool::new(
+        SERVICE.into(),
+        TENANT,
+        1,
+        BalancingPolicy::LeastInFlight,
+        false,
+    ));
+    ServiceRouter::start(
+        ServiceRouterConfig {
+            service_id: SERVICE.into(),
+            tenant_id: TENANT,
+            host_lookups_per_sec: per_sec,
+            ..ServiceRouterConfig::default()
+        }
+        .with_service_hosts(hosts),
+        pool,
+    )
+    .expect("start router")
+}
+
+#[test]
+fn concurrent_misses_for_one_host_share_one_lookup() {
+    let dir = SlowDirectory::new(Duration::from_millis(200), true);
+    let router = router_with_hosts(Arc::clone(&dir), 1000);
+    let at = router.local_addr();
+    let clients: Vec<_> = (0..8)
+        .map(|_| thread::spawn(move || get_host(at, "same.example", "/", None)))
+        .collect();
+    for c in clients {
+        assert_eq!(c.join().unwrap(), 404);
+    }
+    assert_eq!(dir.lookups.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn uncached_host_lookups_are_rate_limited_before_auth() {
+    let dir = SlowDirectory::new(Duration::ZERO, false);
+    let per_sec = 20;
+    let router = router_with_hosts(Arc::clone(&dir), per_sec);
+    let at = router.local_addr();
+    let window = Duration::from_millis(500);
+    let start = Instant::now();
+    let mut sent = 0usize;
+    while start.elapsed() < window {
+        assert_eq!(get_host(at, &format!("h{sent}.example"), "/", None), 404);
+        sent += 1;
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let lookups = dir.lookups.load(Ordering::Acquire);
+    // Burst `per_sec`, then `per_sec` per second, plus one token of rounding.
+    let ceiling = per_sec as usize + (elapsed * f64::from(per_sec)).ceil() as usize + 1;
+    println!("{lookups} lookups for {sent} distinct uncached hosts in {elapsed:.3} s");
+    assert!(lookups <= ceiling, "{lookups} lookups: more than {ceiling}");
+    assert!(sent > 2 * lookups, "the limit must have refused most hosts");
 }

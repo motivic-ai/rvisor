@@ -446,7 +446,8 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
         "",
     );
     assert_eq!(del.status, 200, "delete open route: {}", del.body);
-    until(MAX_AGE, "deleted service denied", || {
+    // Well inside `max_age`: only the clear on `404` can deny this fast.
+    until(MAX_AGE / 3, "deleted service denied", || {
         !open_feed.auth().allows(None, Instant::now())
     });
 
