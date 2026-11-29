@@ -407,6 +407,17 @@ impl TokenBucket {
         self.consume();
         Ok(())
     }
+
+    /// Refill up to `now` and return `true` when this bucket is back at full burst capacity
+    /// so pruning it loses zero rate-limit state.
+    pub(crate) fn is_idle_full(&mut self, now: Instant) -> bool {
+        if self.rate_per_sec == 0 || self.burst == 0 {
+            return false;
+        }
+        self.refill(now);
+        let max_micro = u64::from(self.burst).saturating_mul(MICRO_TOKENS_PER_UNIT);
+        self.tokens_micro >= max_micro
+    }
 }
 
 #[derive(Copy, Clone, Debug)]

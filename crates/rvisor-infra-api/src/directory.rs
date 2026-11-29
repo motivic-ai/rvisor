@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -536,6 +537,7 @@ struct IngressDirectoryInner {
     apps_domain: String,
     reserved_domains: BTreeSet<String>,
     directory_version: u64,
+    active_wildcard_cert_id: Option<u64>,
     custom_domains: BTreeMap<String, CustomDomainRecord>,
     routes: BTreeMap<String, IngressRouteRecord>,
     acme_http01: HashMap<(String, String), AcmeHttp01Challenge>,
@@ -603,6 +605,7 @@ impl IngressDirectory {
                 apps_domain: normalized,
                 reserved_domains,
                 directory_version: 1,
+                active_wildcard_cert_id: None,
                 custom_domains: BTreeMap::new(),
                 routes: BTreeMap::new(),
                 acme_http01: HashMap::new(),
@@ -625,6 +628,37 @@ impl IngressDirectory {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .directory_version
+    }
+
+    /// Return the active platform wildcard certificate ID advertised on wildcard route lookups.
+    pub fn active_wildcard_cert_id(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_wildcard_cert_id
+            .unwrap_or(PLATFORM_WILDCARD_CERT_ID)
+    }
+
+    /// Return the explicitly configured wildcard certificate ID if one was rotated or pinned.
+    pub fn explicit_wildcard_cert_id(&self) -> Option<u64> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_wildcard_cert_id
+    }
+
+    /// Rotate the active platform wildcard certificate ID advertised on platform wildcard lookups,
+    /// bumping `directory_version` so edges refresh cached entries cleanly.
+    pub fn set_active_wildcard_cert_id(&self, cert_id: u64) -> Result<u64, DirectoryError> {
+        if cert_id == 0 {
+            return Err(DirectoryError::InvalidInput(
+                "wildcard cert_id must be non-zero".to_owned(),
+            ));
+        }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.active_wildcard_cert_id = Some(cert_id);
+        guard.directory_version = guard.directory_version.saturating_add(1);
+        Ok(guard.directory_version)
     }
 
     /// Register an additional explicit control-plane reserved domain (e.g. `control.rvisor.dev`).
@@ -869,7 +903,7 @@ impl IngressDirectory {
         is_admin: bool,
         raw_host: &str,
         exposure_mode: ExposureMode,
-        target: IngressTarget,
+        mut target: IngressTarget,
         cert_id: Option<u64>,
     ) -> Result<IngressRouteRecord, DirectoryError> {
         let host = normalize_hostname(raw_host)?;
@@ -877,16 +911,20 @@ impl IngressDirectory {
             tenant_id: pool_tid,
             service_id,
             ..
-        } = &target
+        } = &mut target
         {
-            if service_id.trim().is_empty() {
+            let trimmed = service_id.trim();
+            if trimmed.is_empty() {
                 return Err(DirectoryError::InvalidInput(
                     "replica_pool target requires non-empty service_id".to_owned(),
                 ));
             }
-            if !is_admin && *pool_tid != tenant_id {
+            if trimmed.len() != service_id.len() {
+                *service_id = trimmed.to_owned();
+            }
+            if *pool_tid != tenant_id {
                 return Err(DirectoryError::Forbidden(
-                    "replica_pool target tenant_id does not match caller".to_owned(),
+                    "replica_pool target tenant_id does not match route owner".to_owned(),
                 ));
             }
         }
@@ -942,6 +980,29 @@ impl IngressDirectory {
             }
             DomainKind::Custom
         };
+
+        // Enforce exclusive per-tenant ownership of `ReplicaPool.service_id` across all routes
+        // so one tenant can never hijack or DoS another tenant's scale-from-zero wakeup.
+        // Multiple hostnames owned by the same tenant may share a `service_id`.
+        if let IngressTarget::ReplicaPool { service_id, .. } = &target {
+            for (other_host, other_route) in &guard.routes {
+                if other_host == &host {
+                    continue;
+                }
+                if let IngressTarget::ReplicaPool {
+                    service_id: other_sid,
+                    tenant_id: other_pool_tid,
+                    ..
+                } = &other_route.target
+                    && other_sid == service_id
+                    && (other_route.tenant_id != tenant_id || *other_pool_tid != tenant_id)
+                {
+                    return Err(DirectoryError::Forbidden(format!(
+                        "service_id `{service_id}` is already owned by another tenant"
+                    )));
+                }
+            }
+        }
 
         guard.directory_version = guard.directory_version.saturating_add(1);
         let ver = guard.directory_version;
@@ -1035,7 +1096,12 @@ impl IngressDirectory {
             DomainKind::PlatformWildcard => {
                 let (cert_tenant_id, cert_id) = match route.cert_id {
                     Some(cid) => (route.tenant_id, cid),
-                    None => (PLATFORM_WILDCARD_TENANT_ID, PLATFORM_WILDCARD_CERT_ID),
+                    None => (
+                        PLATFORM_WILDCARD_TENANT_ID,
+                        guard
+                            .active_wildcard_cert_id
+                            .unwrap_or(PLATFORM_WILDCARD_CERT_ID),
+                    ),
                 };
                 IngressLookupOutcome::Resolved(IngressLookupRecord {
                     hostname: host,
@@ -1098,7 +1164,9 @@ impl IngressDirectory {
     ///
     /// Enforces the exact same fail-closed custom-domain verification and reserved-domain
     /// checks as [`Self::lookup`]. When `preferred_hostname` is provided, only that
-    /// normalized hostname is matched.
+    /// normalized hostname is matched. When `preferred_hostname` is `None`, fails closed
+    /// if routes owned by more than one distinct tenant ever match `service_id`, and only
+    /// prefers a route with a `Ready` replica whose endpoint parses as a valid `SocketAddr`.
     pub fn lookup_service(
         &self,
         service_id: &str,
@@ -1106,6 +1174,12 @@ impl IngressDirectory {
     ) -> IngressServiceLookup {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let dir_ver = guard.directory_version;
+        let service_id = service_id.trim();
+        if service_id.is_empty() {
+            return IngressServiceLookup::NotFound {
+                directory_version: dir_ver,
+            };
+        }
 
         let matches_service = |route: &IngressRouteRecord| -> bool {
             is_route_routable(route, &guard)
@@ -1134,25 +1208,37 @@ impl IngressDirectory {
             };
         }
 
+        let mut owner_tenant: Option<TenantId> = None;
+        let mut ready_match: Option<&IngressRouteRecord> = None;
         let mut fallback: Option<&IngressRouteRecord> = None;
+
         for route in guard.routes.values() {
             if !matches_service(route) {
                 continue;
             }
-            if let IngressTarget::ReplicaPool { replicas, .. } = &route.target
-                && replicas.iter().any(|r| r.state == ReplicaState::Ready)
+            match owner_tenant {
+                None => owner_tenant = Some(route.tenant_id),
+                Some(prev_tid) if prev_tid != route.tenant_id => {
+                    return IngressServiceLookup::NotFound {
+                        directory_version: dir_ver,
+                    };
+                }
+                Some(_) => {}
+            }
+            if ready_match.is_none()
+                && let IngressTarget::ReplicaPool { replicas, .. } = &route.target
+                && replicas.iter().any(|r| {
+                    r.state == ReplicaState::Ready && r.endpoint.parse::<SocketAddr>().is_ok()
+                })
             {
-                return IngressServiceLookup::Found {
-                    route: route.clone(),
-                    directory_version: dir_ver,
-                };
+                ready_match = Some(route);
             }
             if fallback.is_none() {
                 fallback = Some(route);
             }
         }
 
-        match fallback {
+        match ready_match.or(fallback) {
             Some(route) => IngressServiceLookup::Found {
                 route: route.clone(),
                 directory_version: dir_ver,
@@ -1435,6 +1521,22 @@ impl CertificateKeySource {
         )
     }
 
+    /// Return the active platform wildcard `cert_id` stored for `*.<apps_domain>`, if any.
+    pub fn active_wildcard_cert_id(&self, apps_domain: &str) -> Option<u64> {
+        let base = normalize_hostname(apps_domain).ok()?;
+        let wild = format!("*.{base}");
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let &cid = guard
+            .by_hostname
+            .get(&(PLATFORM_WILDCARD_TENANT_ID, wild))?;
+        let mat = guard.by_key.get(&(PLATFORM_WILDCARD_TENANT_ID, cid))?;
+        if mat.tenant_id == PLATFORM_WILDCARD_TENANT_ID && mat.is_wildcard {
+            Some(cid)
+        } else {
+            None
+        }
+    }
+
     /// Public non-secret metadata lookup for `(tenant_id, cert_id)`.
     pub fn get_metadata(&self, tenant_id: TenantId, cert_id: u64) -> Option<CertificateMetadata> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
@@ -1505,6 +1607,27 @@ impl CertificateKeySource {
         };
 
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if lookup.domain_kind == DomainKind::PlatformWildcard
+            && lookup.cert_tenant_id == PLATFORM_WILDCARD_TENANT_ID
+        {
+            if let Some(explicit_cid) = directory.explicit_wildcard_cert_id()
+                && let Some(mat) = guard
+                    .by_key
+                    .get(&(PLATFORM_WILDCARD_TENANT_ID, explicit_cid))
+                && mat.tenant_id == PLATFORM_WILDCARD_TENANT_ID
+                && mat.is_wildcard
+            {
+                return Ok(mat.clone());
+            }
+            let wild = format!("*.{}", directory.apps_domain());
+            if let Some(&cid) = guard.by_hostname.get(&(PLATFORM_WILDCARD_TENANT_ID, wild))
+                && let Some(mat) = guard.by_key.get(&(PLATFORM_WILDCARD_TENANT_ID, cid))
+                && mat.tenant_id == PLATFORM_WILDCARD_TENANT_ID
+                && mat.is_wildcard
+            {
+                return Ok(mat.clone());
+            }
+        }
         if lookup.cert_id != 0
             && let Some(mat) = guard.by_key.get(&(lookup.cert_tenant_id, lookup.cert_id))
             && mat.tenant_id == lookup.cert_tenant_id
@@ -1518,18 +1641,6 @@ impl CertificateKeySource {
             && mat.tenant_id == lookup.cert_tenant_id
         {
             return Ok(mat.clone());
-        }
-        if lookup.domain_kind == DomainKind::PlatformWildcard
-            && lookup.cert_tenant_id == PLATFORM_WILDCARD_TENANT_ID
-        {
-            let wild = format!("*.{}", directory.apps_domain());
-            if let Some(&cid) = guard.by_hostname.get(&(PLATFORM_WILDCARD_TENANT_ID, wild))
-                && let Some(mat) = guard.by_key.get(&(PLATFORM_WILDCARD_TENANT_ID, cid))
-                && mat.tenant_id == PLATFORM_WILDCARD_TENANT_ID
-                && mat.is_wildcard
-            {
-                return Ok(mat.clone());
-            }
         }
         Err(DirectoryError::CertificateNotFound {
             tenant_id: lookup.cert_tenant_id,
@@ -2014,5 +2125,148 @@ mod tests {
             ),
             Err(DirectoryError::Forbidden(_))
         ));
+    }
+
+    #[test]
+    fn service_id_ownership_and_wildcard_cert_rotation() {
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let certs = CertificateKeySource::new();
+
+        // 1. Service ID ownership: trim whitespace, allow same-tenant multi-host sharing,
+        //    and strictly forbid cross-tenant collision.
+        let rec_a1 = dir
+            .upsert_route(
+                10,
+                false,
+                "shop.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                IngressTarget::ReplicaPool {
+                    service_id: "  web  ".to_owned(),
+                    tenant_id: 10,
+                    network_id: 10,
+                    balancing_policy: BalancingPolicy::RoundRobin,
+                    scale_from_zero: true,
+                    drain_timeout_ms: 5_000,
+                    replicas: vec![ReplicaEndpoint {
+                        job_id: JobId::new(0, 1),
+                        endpoint: "not-a-valid-sockaddr".to_owned(),
+                        state: ReplicaState::Ready,
+                        reported_load_score: 0,
+                    }],
+                },
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            rec_a1.target,
+            IngressTarget::ReplicaPool { ref service_id, .. } if service_id == "web"
+        ));
+
+        // Another tenant cannot claim the same service_id (even with whitespace padding).
+        assert!(matches!(
+            dir.upsert_route(
+                20,
+                false,
+                "evil.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                IngressTarget::ReplicaPool {
+                    service_id: " web ".to_owned(),
+                    tenant_id: 20,
+                    network_id: 20,
+                    balancing_policy: BalancingPolicy::RoundRobin,
+                    scale_from_zero: true,
+                    drain_timeout_ms: 5_000,
+                    replicas: vec![ReplicaEndpoint {
+                        job_id: JobId::new(0, 99),
+                        endpoint: "127.0.0.1:9999".to_owned(),
+                        state: ReplicaState::Ready,
+                        reported_load_score: 0,
+                    }],
+                },
+                None,
+            ),
+            Err(DirectoryError::Forbidden(_))
+        ));
+
+        // Same tenant can bind a second hostname to the same service_id, and lookup_service
+        // skips an unparseable sibling endpoint in favor of the healthy SocketAddr route.
+        dir.upsert_route(
+            10,
+            false,
+            "shop-alt.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            IngressTarget::ReplicaPool {
+                service_id: "web".to_owned(),
+                tenant_id: 10,
+                network_id: 10,
+                balancing_policy: BalancingPolicy::RoundRobin,
+                scale_from_zero: true,
+                drain_timeout_ms: 5_000,
+                replicas: vec![ReplicaEndpoint {
+                    job_id: JobId::new(0, 2),
+                    endpoint: "127.0.0.1:8082".to_owned(),
+                    state: ReplicaState::Ready,
+                    reported_load_score: 0,
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        match dir.lookup_service("web", None) {
+            IngressServiceLookup::Found { route, .. } => {
+                assert_eq!(route.hostname, "shop-alt.apps.rvisor.local");
+            }
+            other => panic!("expected Found healthy sibling route, got {other:?}"),
+        }
+
+        // 2. Wildcard cert rotation to cert_id != 1 (plus explicit rollback).
+        certs
+            .store_wildcard_certificate(
+                1,
+                "apps.rvisor.local",
+                "CERT-V1".to_owned(),
+                PrivateKeyBytes::new(b"KEY-V1"),
+                None,
+            )
+            .unwrap();
+        let mat1 = certs
+            .fetch_for_sni_signer(true, &dir, "shop.apps.rvisor.local")
+            .unwrap();
+        assert_eq!(mat1.cert_id, 1);
+        assert_eq!(mat1.private_key.as_bytes(), b"KEY-V1");
+
+        // Rotate to cert_id = 2 without even touching IngressDirectory -> resolves cert_id = 2.
+        certs
+            .store_wildcard_certificate(
+                2,
+                "apps.rvisor.local",
+                "CERT-V2".to_owned(),
+                PrivateKeyBytes::new(b"KEY-V2"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(certs.active_wildcard_cert_id("apps.rvisor.local"), Some(2));
+        let mat2 = certs
+            .fetch_for_sni_signer(true, &dir, "shop.apps.rvisor.local")
+            .unwrap();
+        assert_eq!(mat2.cert_id, 2);
+        assert_eq!(mat2.private_key.as_bytes(), b"KEY-V2");
+
+        // Explicit pin/rotation on IngressDirectory bumps directory_version and updates lookup.
+        let v_before = dir.directory_version();
+        let v_after = dir.set_active_wildcard_cert_id(2).unwrap();
+        assert!(v_after > v_before);
+        match dir.lookup("shop.apps.rvisor.local") {
+            IngressLookupOutcome::Resolved(rec) => assert_eq!(rec.cert_id, 2),
+            other => panic!("expected Resolved, got {other:?}"),
+        }
+
+        // Explicit rollback to cert_id = 1 resolves KEY-V1 again.
+        dir.set_active_wildcard_cert_id(1).unwrap();
+        let mat_rb = certs
+            .fetch_for_sni_signer(true, &dir, "shop.apps.rvisor.local")
+            .unwrap();
+        assert_eq!(mat_rb.cert_id, 1);
+        assert_eq!(mat_rb.private_key.as_bytes(), b"KEY-V1");
     }
 }

@@ -45,6 +45,9 @@ pub const DEFAULT_INGRESS_SIGN_RATE_PER_SEC: u32 = 100;
 /// Default per-tenant remote TLS signing burst capacity.
 pub const DEFAULT_INGRESS_SIGN_BURST: u32 = 20;
 
+/// Hard upper bound on concurrently tracked per-tenant buckets inside the remote sign rate limiter.
+pub const MAX_SIGN_RATE_LIMITER_BUCKETS: usize = 16_384;
+
 /// 64 ASCII space bytes (`0x20`) leading every TLS 1.3 `CertificateVerify` signing input
 /// (RFC 8446 §4.4.3).
 pub const TLS13_CERT_VERIFY_SPACES: [u8; 64] = [0x20; 64];
@@ -61,6 +64,12 @@ pub const TLS13_SERVER_CERT_VERIFY_SHA256_LEN: usize = 130;
 
 /// Expected signing payload length for SHA-384 handshake transcript hashes (`98 + 48 = 146` bytes).
 pub const TLS13_SERVER_CERT_VERIFY_SHA384_LEN: usize = 146;
+
+/// Exact RFC 4648 padded Base64 length for a 130-byte SHA-256 signing payload (`ceil(130 / 3) * 4`).
+const TLS13_SERVER_CERT_VERIFY_SHA256_B64_LEN: usize = 176;
+
+/// Exact RFC 4648 padded Base64 length for a 146-byte SHA-384 signing payload (`ceil(146 / 3) * 4`).
+const TLS13_SERVER_CERT_VERIFY_SHA384_B64_LEN: usize = 196;
 
 const WAKEUP_POLL_SLICE: Duration = Duration::from_millis(10);
 
@@ -372,26 +381,71 @@ impl Default for IngressSignRateLimit {
     }
 }
 
-/// Thread-safe per-tenant token-bucket limiter for `POST /v1/internal/ingress/sign`.
+struct SignBucketEntry {
+    bucket: TokenBucket,
+    last_seen: Instant,
+}
+
+/// Bounded, thread-safe per-tenant token-bucket limiter for `POST /v1/internal/ingress/sign`.
+///
+/// Enforces a hard upper bound on tracked buckets (`max_buckets`), pruning fully refilled
+/// idle buckets first and falling back to evicting the oldest-accessed entry when saturated.
 pub(crate) struct SignRateLimiter {
     config: IngressSignRateLimit,
-    buckets: Mutex<HashMap<TenantId, TokenBucket>>,
+    max_buckets: usize,
+    buckets: Mutex<HashMap<TenantId, SignBucketEntry>>,
 }
 
 impl SignRateLimiter {
     pub(crate) fn new(config: IngressSignRateLimit) -> Self {
+        Self::new_with_max_buckets(config, MAX_SIGN_RATE_LIMITER_BUCKETS)
+    }
+
+    pub(crate) fn new_with_max_buckets(config: IngressSignRateLimit, max_buckets: usize) -> Self {
         Self {
             config,
+            max_buckets: max_buckets.max(1),
             buckets: Mutex::new(HashMap::new()),
         }
     }
 
     pub(crate) fn try_acquire(&self, tenant_id: TenantId, now: Instant) -> Result<(), (u64, u64)> {
         let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        let bucket = guard
-            .entry(tenant_id)
-            .or_insert_with(|| TokenBucket::new(self.config.rate_per_sec, self.config.burst, now));
-        bucket.try_acquire(now)
+        if let Some(entry) = guard.get_mut(&tenant_id) {
+            entry.last_seen = now;
+            return entry.bucket.try_acquire(now);
+        }
+
+        if guard.len() >= self.max_buckets {
+            // 1. First prune buckets that have fully refilled back to burst capacity.
+            guard.retain(|_, entry| !entry.bucket.is_idle_full(now));
+
+            // 2. If still at capacity, evict the oldest-accessed entry deterministically.
+            while guard.len() >= self.max_buckets {
+                let oldest = guard
+                    .iter()
+                    .min_by_key(|(tid, entry)| (entry.last_seen, **tid))
+                    .map(|(&tid, _)| tid);
+                match oldest {
+                    Some(tid) => {
+                        guard.remove(&tid);
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        let entry = guard.entry(tenant_id).or_insert_with(|| SignBucketEntry {
+            bucket: TokenBucket::new(self.config.rate_per_sec, self.config.burst, now),
+            last_seen: now,
+        });
+        entry.last_seen = now;
+        entry.bucket.try_acquire(now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.buckets.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -691,7 +745,7 @@ fn handle_internal_ingress_wakeup(req: &HttpRequest, state: &ApiState) -> HttpRe
 
     let timeout_ms = match get_non_null(&obj, "timeout_ms") {
         Some(v) => match v.as_u64() {
-            Some(ms) => ms,
+            Some(ms) => ms.min(MAX_WAKEUP_TIMEOUT_MS),
             None => {
                 return error_with_dir_version(
                     400,
@@ -946,6 +1000,24 @@ fn handle_internal_ingress_sign(req: &HttpRequest, state: &ApiState) -> HttpResp
             dir_ver,
         );
     };
+    // Pre-check exact Base64 length before allocating a decoded buffer so oversized
+    // payloads are rejected immediately with zero heap allocation.
+    if payload_b64.len() != TLS13_SERVER_CERT_VERIFY_SHA256_B64_LEN
+        && payload_b64.len() != TLS13_SERVER_CERT_VERIFY_SHA384_B64_LEN
+    {
+        return error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_signing_payload",
+            &format!(
+                "invalid `payload_b64` length: expected {} (SHA-256) or {} (SHA-384), got {}",
+                TLS13_SERVER_CERT_VERIFY_SHA256_B64_LEN,
+                TLS13_SERVER_CERT_VERIFY_SHA384_B64_LEN,
+                payload_b64.len()
+            ),
+            dir_ver,
+        );
+    }
     let payload = match base64_decode(payload_b64) {
         Ok(bytes) => bytes,
         Err(msg) => {
@@ -979,6 +1051,18 @@ fn handle_internal_ingress_sign(req: &HttpRequest, state: &ApiState) -> HttpResp
             Err(resp) => return resp,
         };
 
+    // Verify a remote signer backend is configured BEFORE consuming a rate-limit token
+    // so `503 signer_not_configured` never drains tenant budget or inserts limiter buckets.
+    let Some(ref signer) = state.ingress_remote_signer else {
+        return error_with_dir_version(
+            503,
+            "Service Unavailable",
+            "signer_not_configured",
+            "no remote TLS signing backend is configured on this API server",
+            lookup.directory_version,
+        );
+    };
+
     // Enforce per-tenant token-bucket rate limit scoped to the verified route owner so
     // one tenant's TLS handshake flood can never starve another tenant.
     let bucket_tenant = lookup.tenant_id;
@@ -1003,16 +1087,6 @@ fn handle_internal_ingress_sign(req: &HttpRequest, state: &ApiState) -> HttpResp
         return HttpResponse::json(429, "Too Many Requests", &JsonValue::Object(err_obj))
             .with_header("Retry-After", retry_after_secs.to_string());
     }
-
-    let Some(ref signer) = state.ingress_remote_signer else {
-        return error_with_dir_version(
-            503,
-            "Service Unavailable",
-            "signer_not_configured",
-            "no remote TLS signing backend is configured on this API server",
-            lookup.directory_version,
-        );
-    };
 
     let sign_req = IngressSignRequest {
         hostname: lookup.hostname.clone(),
@@ -1520,6 +1594,49 @@ mod tests {
             limiter
                 .try_acquire(10, t0 + Duration::from_millis(100))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn sign_rate_limiter_bounds_bucket_map_via_idle_prune_and_lru_eviction() {
+        let limiter = SignRateLimiter::new_with_max_buckets(IngressSignRateLimit::new(10, 2), 4);
+        let t0 = Instant::now();
+
+        // Insert 4 distinct tenants at staggered timestamps, exhausting their burst tokens.
+        for i in 1..=4u64 {
+            let ts = t0 + Duration::from_millis(i);
+            assert!(limiter.try_acquire(i, ts).is_ok());
+            assert!(limiter.try_acquire(i, ts).is_ok());
+            assert!(limiter.try_acquire(i, ts).is_err());
+            assert!(limiter.bucket_count() <= 4);
+        }
+        assert_eq!(limiter.bucket_count(), 4);
+
+        // Touch tenant 1 at t0 + 10ms so tenant 2 becomes the oldest-accessed active bucket.
+        assert!(
+            limiter
+                .try_acquire(1, t0 + Duration::from_millis(10))
+                .is_err()
+        );
+
+        // Churn 16 additional tenants without idle refill: map stays strictly <= 4 entries.
+        for tid in 5..=20u64 {
+            let ts = t0 + Duration::from_millis(10 + tid);
+            assert!(limiter.try_acquire(tid, ts).is_ok());
+            assert!(
+                limiter.bucket_count() <= 4,
+                "bucket_count {} exceeded cap 4 at tid={tid}",
+                limiter.bucket_count()
+            );
+        }
+
+        // Advance time well past full refill (2 tokens @ 10/s = 200ms) -> idle buckets prune cleanly.
+        let t_idle = t0 + Duration::from_secs(2);
+        assert!(limiter.try_acquire(999, t_idle).is_ok());
+        assert_eq!(
+            limiter.bucket_count(),
+            1,
+            "all idle full buckets should have been pruned before inserting tenant 999"
         );
     }
 }
