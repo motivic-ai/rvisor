@@ -96,6 +96,7 @@ fn build_requests(
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             shape_class: 1,
             tenant_id: (i % 16) as u64 + 1,
             request_id: req_id,
@@ -108,6 +109,7 @@ fn build_requests(
             policy_id: 1,
             affinity_hint,
             job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
         };
         let mut b_req = BatchPlacementRequest::new(JobId::new(0, i as u64 + 1), req);
         if i % 16 == 0 {

@@ -83,6 +83,7 @@ fn make_request(
         record_version: RECORD_VERSION,
         blob_tag,
         kind: JobKind::Sandbox,
+        runtime: rvisor_protocol::JobRuntime::Rvisor,
         shape_class: 1,
         tenant_id: 77,
         request_id,
@@ -100,6 +101,7 @@ fn make_request(
         policy_id: 1,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
     }
 }
 

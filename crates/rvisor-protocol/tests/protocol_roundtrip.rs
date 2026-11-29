@@ -2,16 +2,17 @@
 
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
-    CancelResponse, CancelStatus, CreateFlags, CreateMode, DrainRequest, DrainResponse, ExitReason,
-    ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
-    JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest, JoinResponse, LeaderTerm,
-    LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION,
-    PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord, PreemptionOutcome,
-    RECORD_VERSION, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts, SpawnAdmitReply,
-    SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest,
-    TerminateResponse, TerminateStatus, WardenControlMessage, WardenSnapshot,
-    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
-    WardenTerminate, WireError, WorkerMessage, is_supported_record_version, is_supported_version,
+    CancelResponse, CancelStatus, CreateFlags, CreateMode, DEFAULT_FRAME_VERSION, DrainRequest,
+    DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch,
+    HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest,
+    JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION,
+    MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
+    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SPAWN_BARE_PROTOCOL_VERSION,
+    SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
+    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
+    WardenStartFromManifest, WardenStatus, WardenTerminate, WireError, WorkerMessage,
+    deterministic_cron_firing_id, is_supported_record_version, is_supported_version,
     negotiate_protocol_version,
 };
 
@@ -37,6 +38,7 @@ fn create_record_fixed_192_bytes_and_flags() {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
+        runtime: JobRuntime::Rvisor,
         shape_class: 7,
         tenant_id: 42,
         request_id: [0xAB; 16],
@@ -54,6 +56,7 @@ fn create_record_fixed_192_bytes_and_flags() {
             flags: 1,
         },
         job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
     };
 
     let bytes = req.encode().unwrap();
@@ -79,12 +82,12 @@ fn create_record_fixed_192_bytes_and_flags() {
     assert_eq!(JobCreateRequest::decode(&build_bytes).unwrap(), build_req);
 
     let mut unknown_kind = bytes;
-    unknown_kind[3] = 2;
+    unknown_kind[3] = 4;
     assert_eq!(
         JobCreateRequest::decode(&unknown_kind),
         Err(WireError::InvalidDiscriminant {
             field: "create_record.kind",
-            value: 2
+            value: 4
         })
     );
 
@@ -103,18 +106,58 @@ fn create_record_fixed_192_bytes_and_flags() {
     let rbytes = resume.encode().unwrap();
     assert_eq!(JobCreateRequest::decode(&rbytes).unwrap(), resume);
 
-    // Byte 146 is the runtime: only `rvisor` (0) exists and anything else is refused.
+    // Byte 146 is the runtime: `rvisor` (0), `bare` (1), and anything else is refused.
     assert_eq!(rbytes[146], JobRuntime::Rvisor as u8);
     assert_eq!(JobRuntime::Rvisor as u8, 0);
-    let mut other_runtime = rbytes;
-    other_runtime[146] = 1;
-    assert_eq!(
-        JobCreateRequest::decode(&other_runtime),
-        Err(WireError::InvalidDiscriminant {
-            field: "create_record.runtime",
-            value: 1
-        })
-    );
+    assert_eq!(JobRuntime::Bare as u8, 1);
+    assert_eq!(JobRuntime::default(), JobRuntime::Rvisor);
+    assert_eq!(JobRuntime::Rvisor.as_str(), "rvisor");
+    assert_eq!(JobRuntime::Bare.as_str(), "bare");
+    for value in [2u8, 0x7F, 0xFF] {
+        let mut unknown_runtime = rbytes;
+        unknown_runtime[146] = value;
+        assert_eq!(
+            JobCreateRequest::decode(&unknown_runtime),
+            Err(WireError::InvalidDiscriminant {
+                field: "create_record.runtime",
+                value: u64::from(value)
+            })
+        );
+    }
+
+    // A bare job starts from a spec blob only: it round-trips as a create without a manifest,
+    // and is refused on both encode and decode as a resume or with a manifest.
+    let mut bare = req;
+    bare.runtime = JobRuntime::Bare;
+    bare.manifest_digest = [0u8; 32];
+    let bare_bytes = bare.encode().unwrap();
+    assert_eq!(bare_bytes[146], JobRuntime::Bare as u8);
+    assert_eq!(JobCreateRequest::decode(&bare_bytes).unwrap(), bare);
+    let mut bare_manifest = bare;
+    bare_manifest.manifest_digest = [0x11; 32];
+    assert!(matches!(
+        bare_manifest.encode(),
+        Err(WireError::InvalidField(_))
+    ));
+    let mut bare_resume = resume;
+    bare_resume.runtime = JobRuntime::Bare;
+    bare_resume.manifest_digest = [0u8; 32];
+    assert!(matches!(
+        bare_resume.encode(),
+        Err(WireError::InvalidField(_))
+    ));
+    let mut decoded_bare_resume = rbytes;
+    decoded_bare_resume[146] = JobRuntime::Bare as u8;
+    assert!(matches!(
+        JobCreateRequest::decode(&decoded_bare_resume),
+        Err(WireError::InvalidField(_))
+    ));
+    let mut decoded_bare_manifest = bytes;
+    decoded_bare_manifest[146] = JobRuntime::Bare as u8;
+    assert!(matches!(
+        JobCreateRequest::decode(&decoded_bare_manifest),
+        Err(WireError::InvalidField(_))
+    ));
 
     // Reserved bytes must be zero.
     let mut dirty = rbytes;
@@ -128,6 +171,187 @@ fn create_record_fixed_192_bytes_and_flags() {
     assert_eq!(
         JobCreateRequest::decode(&dirty),
         Err(WireError::NonZeroReserved("create_record.reserved"))
+    );
+}
+
+fn compute_request(
+    kind: JobKind,
+    tier: JobTier,
+    batch_start_deadline_unix_ms: u64,
+) -> JobCreateRequest {
+    JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind,
+        runtime: JobRuntime::Rvisor,
+        shape_class: 3,
+        tenant_id: 9,
+        request_id: [0x5A; 16],
+        manifest_digest: [0x33; 32],
+        spec_digest: [0x44; 32],
+        cpu_millis: 1000,
+        memory_mib: 256,
+        deadline_unix_ms: 1_800_000_000_000,
+        flags: CreateFlags::new(CreateMode::Create, tier, PreemptionOutcome::Stop, false),
+        policy_id: 1,
+        affinity_hint: AffinityHint::default(),
+        job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms,
+    }
+}
+
+#[test]
+fn compute_kinds_round_trip_and_unknown_kinds_are_refused() {
+    assert_eq!(JobKind::Function as u8, 2);
+    assert_eq!(JobKind::Workflow as u8, 3);
+    for kind in [
+        JobKind::Sandbox,
+        JobKind::ImageBuild,
+        JobKind::Function,
+        JobKind::Workflow,
+    ] {
+        let req = compute_request(kind, JobTier::Spot, 0);
+        let bytes = req.encode().unwrap();
+        assert_eq!(bytes[3], kind as u8);
+        assert_eq!(JobKind::from_u8(kind as u8), Ok(kind));
+        assert_eq!(JobCreateRequest::decode(&bytes).unwrap(), req);
+    }
+    let bytes = compute_request(JobKind::Function, JobTier::Spot, 0)
+        .encode()
+        .unwrap();
+    for v in [4u8, 0x7F, 0xFF] {
+        let mut b = bytes;
+        b[3] = v;
+        assert_eq!(
+            JobCreateRequest::decode(&b),
+            Err(WireError::InvalidDiscriminant {
+                field: "create_record.kind",
+                value: u64::from(v)
+            })
+        );
+    }
+}
+
+#[test]
+fn batch_tier_carries_a_wall_clock_start_deadline_at_bytes_152_to_160() {
+    assert_eq!(JobTier::Batch as u8, 2);
+    assert!(!JobTier::OnDemand.is_reclaimable());
+    assert!(JobTier::Spot.is_reclaimable());
+    assert!(JobTier::Batch.is_reclaimable());
+
+    let deadline = 1_800_000_123_456u64;
+    let req = compute_request(JobKind::Workflow, JobTier::Batch, deadline);
+    let bytes = req.encode().unwrap();
+    assert_eq!(bytes.len(), JobCreateRequest::WIRE_LEN);
+    assert_eq!(bytes[113], JobTier::Batch as u8);
+    assert_eq!(&bytes[152..160], &deadline.to_le_bytes());
+    assert!(
+        bytes[147..152]
+            .iter()
+            .chain(&bytes[160..192])
+            .all(|&b| b == 0)
+    );
+    let decoded = JobCreateRequest::decode(&bytes).unwrap();
+    assert_eq!(decoded, req);
+    assert_eq!(decoded.flags.tier(), Ok(JobTier::Batch));
+
+    // Batch needs a start deadline.
+    let no_deadline = compute_request(JobKind::Workflow, JobTier::Batch, 0);
+    assert!(matches!(
+        no_deadline.encode(),
+        Err(WireError::InvalidField(_))
+    ));
+    let mut b = bytes;
+    b[152..160].fill(0);
+    assert!(matches!(
+        JobCreateRequest::decode(&b),
+        Err(WireError::InvalidField(_))
+    ));
+
+    // Every other tier must leave it zero, on encode and on decode.
+    for tier in [JobTier::OnDemand, JobTier::Spot] {
+        let bad = compute_request(JobKind::Sandbox, tier, deadline);
+        assert!(matches!(bad.encode(), Err(WireError::InvalidField(_))));
+        let mut b = compute_request(JobKind::Sandbox, tier, 0).encode().unwrap();
+        b[152..160].copy_from_slice(&deadline.to_le_bytes());
+        assert!(matches!(
+            JobCreateRequest::decode(&b),
+            Err(WireError::InvalidField(_))
+        ));
+    }
+
+    // Unknown tiers are refused.
+    let mut b = bytes;
+    b[113] = 3;
+    assert_eq!(
+        JobCreateRequest::decode(&b),
+        Err(WireError::InvalidDiscriminant {
+            field: "create_flags.tier",
+            value: 3
+        })
+    );
+
+    // The bytes around the field stay reserved.
+    for i in [147usize, 151, 160, 191] {
+        let mut b = bytes;
+        b[i] = 1;
+        assert_eq!(
+            JobCreateRequest::decode(&b),
+            Err(WireError::NonZeroReserved("create_record.reserved"))
+        );
+    }
+}
+
+#[test]
+fn v1_records_written_before_the_batch_field_still_decode() {
+    // A record from an older build: every byte from 147 on is zero, record version 1.
+    let req = compute_request(JobKind::Sandbox, JobTier::Spot, 0);
+    let mut old = [0u8; JobCreateRequest::WIRE_LEN];
+    old[0..2].copy_from_slice(&1u16.to_le_bytes());
+    old[2] = req.blob_tag.0;
+    old[3] = 0;
+    old[4..8].copy_from_slice(&req.shape_class.to_le_bytes());
+    old[8..16].copy_from_slice(&req.tenant_id.to_le_bytes());
+    old[16..32].copy_from_slice(&req.request_id);
+    old[32..64].copy_from_slice(&req.manifest_digest);
+    old[64..96].copy_from_slice(&req.spec_digest);
+    old[96..100].copy_from_slice(&req.cpu_millis.to_le_bytes());
+    old[100..104].copy_from_slice(&req.memory_mib.to_le_bytes());
+    old[104..112].copy_from_slice(&req.deadline_unix_ms.to_le_bytes());
+    old[112..116].copy_from_slice(&req.flags.raw().to_le_bytes());
+    old[116..120].copy_from_slice(&req.policy_id.to_le_bytes());
+    old[120..136].copy_from_slice(&req.affinity_hint.to_le_bytes());
+    assert_eq!(RECORD_VERSION, 1);
+    assert_eq!(JobCreateRequest::decode(&old).unwrap(), req);
+    assert_eq!(req.encode().unwrap(), old);
+}
+
+#[test]
+fn cron_firing_id_is_one_id_per_schedule_slot() {
+    let id = deterministic_cron_firing_id(0x0102_0304_0506_0708, 1_800_000_000);
+    // Python: hashlib.sha256(b"rvisor.cron-firing.v1" + struct.pack("<QQ", s, t)).digest()[:16]
+    assert_eq!(
+        id,
+        [
+            0x93, 0xb2, 0xc3, 0xd6, 0xb3, 0x3c, 0xbe, 0xe3, 0x95, 0x85, 0x37, 0x4b, 0x7e, 0xdc,
+            0x60, 0x98
+        ]
+    );
+    let mut packed = [0u8; 16];
+    packed[0..8].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+    packed[8..16].copy_from_slice(&1_800_000_000u64.to_le_bytes());
+    assert_ne!(id, packed);
+    assert_eq!(
+        id,
+        deterministic_cron_firing_id(0x0102_0304_0506_0708, 1_800_000_000)
+    );
+    assert_ne!(
+        id,
+        deterministic_cron_firing_id(0x0102_0304_0506_0708, 1_800_000_060)
+    );
+    assert_ne!(
+        id,
+        deterministic_cron_firing_id(0x0102_0304_0506_0709, 1_800_000_000)
     );
 }
 
@@ -161,6 +385,105 @@ fn placement_and_exit_records_fixed_64_bytes() {
     };
     let e_bytes = e.encode().unwrap();
     assert_eq!(ExitRecord::decode(&e_bytes).unwrap(), e);
+}
+
+/// Raising `PROTOCOL_VERSION` must not change a frame built without naming a version: a peer one
+/// version behind reads those before, or without, any negotiation.
+#[test]
+fn default_frames_stay_one_version_behind() {
+    assert_eq!(DEFAULT_FRAME_VERSION, PROTOCOL_VERSION - 1);
+    let previous_build_reads = |frame: &[u8]| {
+        let version = u16::from_le_bytes([frame[4], frame[5]]);
+        (MIN_SUPPORTED_PROTOCOL_VERSION..PROTOCOL_VERSION).contains(&version)
+    };
+
+    let terminate = WorkerMessage::TerminateRequest(TerminateRequest {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(2),
+        job_id: JobId::new(1, 3),
+        epoch: PlacementEpoch(1),
+        grace_ms: 4,
+    });
+    let frame = terminate.encode_frame(7).unwrap();
+    assert_eq!(
+        frame,
+        terminate
+            .encode_frame_with_version(DEFAULT_FRAME_VERSION, 7)
+            .unwrap()
+    );
+    assert!(previous_build_reads(&frame));
+    assert!(!previous_build_reads(
+        &terminate
+            .encode_frame_with_version(PROTOCOL_VERSION, 7)
+            .unwrap()
+    ));
+
+    let ready = WardenControlMessage::Ready;
+    let frame = ready.encode_frame(7).unwrap();
+    assert_eq!(
+        frame,
+        ready
+            .encode_frame_with_version(DEFAULT_FRAME_VERSION, 7)
+            .unwrap()
+    );
+    assert!(previous_build_reads(&frame));
+}
+
+#[test]
+fn spawn_source_bare_has_its_own_wire_tag() {
+    let item = SpawnItem {
+        request_id: [9; 16],
+        job_id: JobId::new(1, 1),
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        source: SpawnSource::Bare {
+            spec: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0xDD; 32],
+            ),
+        },
+        mode: SpawnMode::Clone,
+        limits: JobLimits::default(),
+        deadline_unix_ms: 1,
+    };
+    let batch = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        items: vec![item],
+    });
+    let frame = batch.encode_frame_with_version(3, 1).unwrap();
+    // Header, two terms, count, request id, job id, attempt, epoch, then the source tag.
+    let tag_at = FrameHeader::WIRE_LEN + 8 + 8 + 4 + 16 + 10 + 4 + 8;
+    assert_eq!(frame[tag_at], 2);
+    assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, batch);
+
+    // The tag exists from version 3: no older frame is built with it or read with it.
+    assert_eq!(SPAWN_BARE_PROTOCOL_VERSION, 3);
+    assert_eq!(batch.encode_frame(1), Err(WireError::UnsupportedVersion(2)));
+    for version in [1, 2] {
+        assert_eq!(
+            batch.encode_frame_with_version(version, 1),
+            Err(WireError::UnsupportedVersion(version))
+        );
+        let mut older = frame.clone();
+        older[4..6].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(
+            WorkerMessage::decode_frame(&older),
+            Err(WireError::InvalidDiscriminant {
+                field: "spawn_item.source",
+                value: 2
+            })
+        );
+    }
+    let mut unknown = frame.clone();
+    unknown[tag_at] = 3;
+    assert_eq!(
+        WorkerMessage::decode_frame(&unknown),
+        Err(WireError::InvalidDiscriminant {
+            field: "spawn_item.source",
+            value: 3
+        })
+    );
 }
 
 #[test]
@@ -231,6 +554,21 @@ fn worker_and_warden_messages_roundtrip() {
                     limits: JobLimits {
                         cpu_millis: 2000,
                         memory_mib: 1024,
+                    },
+                    deadline_unix_ms: 1_900_000_000_000,
+                },
+                SpawnItem {
+                    request_id: [3; 16],
+                    job_id: JobId::new(2, 102),
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    source: SpawnSource::Bare {
+                        spec: BlobId::new(idx_tag, [0xDD; 32]),
+                    },
+                    mode: SpawnMode::Clone,
+                    limits: JobLimits {
+                        cpu_millis: 500,
+                        memory_mib: 128,
                     },
                     deadline_unix_ms: 1_900_000_000_000,
                 },
@@ -444,6 +782,7 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
         kind: JobKind::Sandbox,
+        runtime: JobRuntime::Rvisor,
         shape_class: 0,
         tenant_id: 1,
         request_id: [1; 16],
@@ -456,6 +795,7 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         policy_id: 0,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
     };
     assert!(matches!(
         bad_tag_req.encode(),
@@ -470,8 +810,9 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
         SnapshotStatus, TelemetryBatch,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(PROTOCOL_VERSION, 3);
     assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(negotiate_protocol_version(1, 3), Some(3));
     assert_eq!(negotiate_protocol_version(1, 1), Some(1));
     assert_eq!(negotiate_protocol_version(1, 2), Some(2));
     assert_eq!(negotiate_protocol_version(2, 2), Some(2));

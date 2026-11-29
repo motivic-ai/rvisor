@@ -126,6 +126,7 @@ impl ApiRpcHandler {
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             shape_class: 0,
             tenant_id: effective_tenant_id,
             request_id: raw_request_id,
@@ -138,6 +139,7 @@ impl ApiRpcHandler {
             policy_id: 0,
             affinity_hint: AffinityHint::default(),
             job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
         };
 
         let quota_mode = self.state.tenants.quota_mode_for(effective_tenant_id);
@@ -1086,7 +1088,8 @@ const fn from_rpc_tier(t: edge::JobTier) -> rvisor_protocol::JobTier {
 const fn to_rpc_tier(t: rvisor_protocol::JobTier) -> edge::JobTier {
     match t {
         rvisor_protocol::JobTier::OnDemand => edge::JobTier::OnDemand,
-        rvisor_protocol::JobTier::Spot => edge::JobTier::Spot,
+        // `edge::JobTier` has no batch yet; a started batch job is reclaimable exactly like spot.
+        rvisor_protocol::JobTier::Spot | rvisor_protocol::JobTier::Batch => edge::JobTier::Spot,
     }
 }
 

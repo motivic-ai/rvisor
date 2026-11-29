@@ -138,6 +138,7 @@ fn make_create_request(
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
+        runtime: rvisor_protocol::JobRuntime::Rvisor,
         shape_class: 1,
         tenant_id: 42,
         request_id: req_id,
@@ -150,6 +151,7 @@ fn make_create_request(
         policy_id: 1,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
     }
 }
 

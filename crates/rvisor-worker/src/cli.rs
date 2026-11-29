@@ -17,6 +17,7 @@ pub enum Personality {
     Switch,
     Gpuio,
     Data,
+    Bare,
 }
 
 impl Personality {
@@ -28,6 +29,7 @@ impl Personality {
             "switch" => Some(Self::Switch),
             "gpuio" => Some(Self::Gpuio),
             "data" => Some(Self::Data),
+            "bare" => Some(Self::Bare),
             _ => None,
         }
     }
@@ -55,6 +57,7 @@ impl Personality {
             Self::Switch => "switch",
             Self::Gpuio => "gpuio",
             Self::Data => "data",
+            Self::Bare => "bare",
         }
     }
 
@@ -62,7 +65,7 @@ impl Personality {
     pub const fn usage(self) -> &'static str {
         match self {
             Self::Worker => {
-                "Usage: rvisor-worker [--personality <worker|pager|switch|gpuio|data>] [OPTIONS]\n\n\
+                "Usage: rvisor-worker [--personality <worker|pager|switch|gpuio|data|bare>] [OPTIONS]\n\n\
                  Per-machine worker bundle supervisor.\n\n\
                  Required options (worker personality):\n\
                    --control-plane <host:port>   Control-plane endpoint to join\n\
@@ -110,6 +113,12 @@ impl Personality {
                    or: rvisor-worker --personality data [OPTIONS]\n\n\
                  Per-machine data relay and shared-memory fast path for rings and queues.\n\
                  Run with --help for full data relay options.\n"
+            }
+            Self::Bare => {
+                "Usage: rvisor-worker --personality bare --control-socket <path> --blob-dir <dir> \
+                 --exit-journal <path> --job-dir <dir>\n\n\
+                 Started by the worker for one bare job: runs the job's executable with no \
+                 warden, kills it when the lease runs out, and speaks the warden control protocol.\n"
             }
         }
     }
@@ -307,18 +316,18 @@ where
             i += 1;
             let Some(val) = raw.get(i) else {
                 return Err(
-                    "--personality requires a value (worker|pager|switch|gpuio|data)".into(),
+                    "--personality requires a value (worker|pager|switch|gpuio|data|bare)".into(),
                 );
             };
             personality = Personality::parse(val).ok_or_else(|| {
                 format!(
-                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, or data)"
+                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, data, or bare)"
                 )
             })?;
         } else if !after_double_dash && let Some(val) = arg.strip_prefix("--personality=") {
             personality = Personality::parse(val).ok_or_else(|| {
                 format!(
-                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, or data)"
+                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, data, or bare)"
                 )
             })?;
         } else {
@@ -531,6 +540,7 @@ pub fn main_entry() -> i32 {
                     1
                 }
             },
+            Personality::Bare => crate::bare::run_bare_main(&args),
             Personality::Worker => unreachable!("RunPersonality is only produced for non-worker"),
         },
         Ok(CliAction::RunWorker(config)) => match crate::worker::run(config) {

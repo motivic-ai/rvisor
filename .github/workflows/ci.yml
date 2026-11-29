@@ -87,6 +87,28 @@ jobs:
           out=$(timeout 30 "target/fixtures/$dir/busybox" sh -c 'sleep 1; echo ok')
           test "$out" = ok
 
+      - name: Restore the pinned Ubuntu base tarball
+        if: steps.plan.outputs.warden != 'false'
+        uses: actions/cache@v4
+        with:
+          path: target/fixtures/*-linux-gnu/ubuntu-base.tar.gz
+          key: ubuntu-base-${{ matrix.arch }}-${{ hashFiles('crates/xtask/src/main.rs') }}
+          restore-keys: ubuntu-base-${{ matrix.arch }}-
+
+      - name: Unpack the pinned Ubuntu root filesystem and run its bash
+        if: steps.plan.outputs.warden != 'false'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cargo xtask fixtures --arch ${{ matrix.arch }} --ubuntu
+          case "${{ matrix.arch }}" in
+            x86_64) dir=x86_64-linux-gnu ;;
+            arm64) dir=aarch64-linux-gnu ;;
+          esac
+          cat "target/fixtures/$dir/ubuntu-rootfs.dropped"
+          out=$(timeout 30 sudo chroot "target/fixtures/$dir/ubuntu-rootfs" /bin/bash -c '. /etc/os-release; echo "$VERSION_ID"')
+          test "$out" = 24.04
+
       - name: Run default workspace tests (main stays green)
         if: steps.plan.outputs.tests != 'none'
         timeout-minutes: 10

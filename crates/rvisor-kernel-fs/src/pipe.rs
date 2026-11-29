@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::signal::{SIGPIPE, SigInfo};
 use rvisor_kernel_core::LockLevel;
 use rvisor_kernel_core::kind::{Task, WaitEntry, WaitQueue};
 use rvisor_kernel_table::{DeferredList, GlobalLock, Handle, PrivateOwner, RegisteredThread};
@@ -47,6 +48,36 @@ pub const PIPE_END_READ: u64 = 0;
 
 /// `FileDescMeta::backend_aux` tag identifying the write end of a pipe.
 pub const PIPE_END_WRITE: u64 = 1;
+
+/// `FileDescMeta::backend_aux` tag for a FIFO opened `O_RDWR`: both ends at once.
+pub const PIPE_END_BOTH: u64 = 2;
+
+/// The end tag's bits of `backend_aux`. A FIFO read end opened `O_NONBLOCK` before any
+/// writer keeps `(w_counter + 1) << 2` above them: no `POLLHUP` until a writer has come
+/// (Linux `f_version`).
+const PIPE_END_MASK: u64 = 3;
+
+#[inline]
+fn reads(aux: u64) -> bool {
+    aux & PIPE_END_MASK != PIPE_END_WRITE
+}
+
+#[inline]
+fn writes(aux: u64) -> bool {
+    aux & PIPE_END_MASK != PIPE_END_READ
+}
+
+/// A FIFO's identity: `(filesystem id, inode number)`.
+pub type FifoKey = (u64, u64);
+
+/// Result of [`PipeStore::fifo_open`]: the FIFO's pipe, the description's `backend_aux`,
+/// and, for a blocking open that found no partner, the partner's open counter to wait on.
+#[derive(Copy, Clone, Debug)]
+pub struct FifoOpen {
+    pub pipe_id: u64,
+    pub backend_aux: u64,
+    pub wait_for_partner: Option<u64>,
+}
 
 /// Panic-safe wait-queue detach guard ensuring zero leaked [`WaitEntry`] rows on
 /// normal return or unwind without holding an immutable `&RegisteredThread` borrow
@@ -198,11 +229,26 @@ struct PipeInner {
     ring: PipeRing,
     readers: u32,
     writers: u32,
+    /// Opens of each end so far (Linux `r_counter`/`w_counter`); a blocked FIFO open
+    /// waits for its partner's counter to move.
+    r_counter: u64,
+    w_counter: u64,
+}
+
+impl PipeInner {
+    fn partner_counter(&self, end: u64) -> u64 {
+        if end == PIPE_END_READ {
+            self.w_counter
+        } else {
+            self.r_counter
+        }
+    }
 }
 
 /// A single kernel pipe object shared by its read and write file descriptions.
 pub struct Pipe {
     id: u64,
+    fifo: Option<FifoKey>,
     lock: GlobalLock,
     inner: Mutex<PipeInner>,
     read_wq: Handle<WaitQueue>,
@@ -212,17 +258,22 @@ pub struct Pipe {
 impl Pipe {
     fn new(
         id: u64,
+        fifo: Option<FifoKey>,
         capacity: usize,
         read_wq: Handle<WaitQueue>,
         write_wq: Handle<WaitQueue>,
     ) -> Self {
+        let ends = u32::from(fifo.is_none());
         Self {
             id,
+            fifo,
             lock: GlobalLock::new(LockLevel::PipeOrSocket),
             inner: Mutex::new(PipeInner {
                 ring: PipeRing::new(capacity),
-                readers: 1,
-                writers: 1,
+                readers: ends,
+                writers: ends,
+                r_counter: 0,
+                w_counter: 0,
             }),
             read_wq,
             write_wq,
@@ -293,22 +344,25 @@ impl Pipe {
         Ok(target)
     }
 
-    /// Query non-blocking `POLL*` readiness for `end` (`PIPE_END_READ` or `PIPE_END_WRITE`).
+    /// Query non-blocking `POLL*` readiness for the description whose `backend_aux` is `end`.
     pub fn poll_readiness(&self, end: u64) -> PollEvents {
         let _guard = self.lock.read();
         let inner = self.inner.lock().unwrap();
         let mut ev = PollEvents::EMPTY;
-        if end == PIPE_END_READ {
+        if reads(end) {
             if !inner.ring.is_empty() {
                 ev |= PollEvents::IN;
             }
-            if inner.writers == 0 {
+            if inner.writers == 0 && end >> 2 != inner.w_counter + 1 {
                 ev |= PollEvents::HUP;
             }
-        } else if inner.readers == 0 {
-            ev |= PollEvents::ERR;
-        } else if !inner.ring.is_full() {
-            ev |= PollEvents::OUT;
+        }
+        if writes(end) {
+            if inner.readers == 0 {
+                ev |= PollEvents::ERR;
+            } else if !inner.ring.is_full() {
+                ev |= PollEvents::OUT;
+            }
         }
         ev
     }
@@ -458,7 +512,8 @@ impl Pipe {
     ///
     /// - Enforces atomic writes for `src.len() <= PIPE_BUF`.
     /// - Returns `Err(Errno::EPIPE)` when `readers == 0` and no bytes have been written yet
-    ///   (signaling caller to raise `SIGPIPE`).
+    ///   (signaling caller to raise `SIGPIPE`). When the readers go away after a partial
+    ///   write it returns the partial count and queues `SIGPIPE` itself, as Linux does.
     /// - Returns `Err(Errno::EINTR)` on signal interruption or `Err(Errno::ERESTARTNOINTR)`
     ///   on stop-the-world interruption when zero bytes were written; returns `Ok(written)`
     ///   if partial progress was already made on a `len > PIPE_BUF` write.
@@ -509,6 +564,10 @@ impl Pipe {
                     continue;
                 }
                 Err(Errno::EAGAIN) => {}
+                Err(Errno::EPIPE) if total_written > 0 => {
+                    let _ = tasks.queue_task_signal(task, SIGPIPE, SigInfo::default(), thread);
+                    break Ok(total_written);
+                }
                 Err(e) => {
                     break if total_written > 0 {
                         Ok(total_written)
@@ -540,46 +599,109 @@ impl Pipe {
         result
     }
 
-    /// Close one end (`PIPE_END_READ` or `PIPE_END_WRITE`), returning `true` if both
-    /// ends have now reached zero references and the pipe should be destroyed.
+    /// Close `end`, returning `true` if both ends have now reached zero references and
+    /// the pipe should be destroyed. Wakes go onto `deferred`.
     fn close_end(
         &self,
         end: u64,
         thread: &RegisteredThread,
         tasks: &TaskTables,
-        epoll: &EpollRegistry,
+        deferred: &mut DeferredList,
     ) -> bool {
-        let mut deferred = DeferredList::new();
-        let destroy = {
-            let _guard = self.lock.write();
-            let mut inner = self.inner.lock().unwrap();
-            if end == PIPE_END_READ {
-                inner.readers = inner.readers.saturating_sub(1);
-                if inner.readers == 0 {
-                    let _ = tasks.wait_table().notify(
-                        self.write_wq,
-                        PollEvents::ERR.bits(),
-                        thread,
-                        &mut deferred,
-                    );
-                }
-            } else {
-                inner.writers = inner.writers.saturating_sub(1);
-                if inner.writers == 0 {
-                    let _ = tasks.wait_table().notify(
-                        self.read_wq,
-                        (PollEvents::HUP | PollEvents::IN).bits(),
-                        thread,
-                        &mut deferred,
-                    );
-                }
+        let _guard = self.lock.write();
+        let mut inner = self.inner.lock().unwrap();
+        if reads(end) {
+            inner.readers = inner.readers.saturating_sub(1);
+            if inner.readers == 0 {
+                let _ = tasks.wait_table().notify(
+                    self.write_wq,
+                    PollEvents::ERR.bits(),
+                    thread,
+                    deferred,
+                );
             }
-            inner.readers == 0 && inner.writers == 0
-        };
-        if !deferred.is_empty() {
-            epoll.drain_deferred(thread, &mut deferred);
         }
-        destroy
+        if writes(end) {
+            inner.writers = inner.writers.saturating_sub(1);
+            if inner.writers == 0 {
+                let _ = tasks.wait_table().notify(
+                    self.read_wq,
+                    (PollEvents::HUP | PollEvents::IN).bits(),
+                    thread,
+                    deferred,
+                );
+            }
+        }
+        inner.readers == 0 && inner.writers == 0
+    }
+
+    /// Count a FIFO open of `end` and wake blocked openers of the other end. Returns the
+    /// description's `backend_aux` and the partner counter to wait on when a blocking
+    /// open found no partner.
+    fn fifo_open(
+        &self,
+        end: u64,
+        nonblock: bool,
+        thread: &RegisteredThread,
+        tasks: &TaskTables,
+        deferred: &mut DeferredList,
+    ) -> Result<(u64, Option<u64>), Errno> {
+        let _guard = self.lock.write();
+        let mut inner = self.inner.lock().unwrap();
+        if end == PIPE_END_WRITE && nonblock && inner.readers == 0 {
+            return Err(Errno::ENXIO);
+        }
+        if reads(end) {
+            inner.readers += 1;
+            inner.r_counter += 1;
+        }
+        if writes(end) {
+            inner.writers += 1;
+            inner.w_counter += 1;
+        }
+        for q in [self.read_wq, self.write_wq] {
+            let events = (PollEvents::IN | PollEvents::OUT).bits();
+            let _ = tasks.wait_table().notify(q, events, thread, deferred);
+        }
+        let partnerless = match end {
+            PIPE_END_READ => inner.writers == 0,
+            PIPE_END_WRITE => inner.readers == 0,
+            _ => false,
+        };
+        if !partnerless {
+            return Ok((end, None));
+        }
+        if !nonblock {
+            return Ok((end, Some(inner.partner_counter(end))));
+        }
+        let aux = if end == PIPE_END_READ {
+            end | ((inner.w_counter + 1) << 2)
+        } else {
+            end
+        };
+        Ok((aux, None))
+    }
+
+    fn partner_counter(&self, end: u64) -> u64 {
+        let _guard = self.lock.read();
+        self.inner.lock().unwrap().partner_counter(end)
+    }
+
+    /// Give up a blocked FIFO open of `end` unless the partner arrived after `seen`.
+    /// Returns `(kept, unused)`: `kept` keeps the open; otherwise its count is undone and
+    /// `unused` says no end is open any more.
+    fn fifo_abandon(&self, end: u64, seen: u64) -> (bool, bool) {
+        let _guard = self.lock.write();
+        let mut inner = self.inner.lock().unwrap();
+        if inner.partner_counter(end) != seen {
+            return (true, false);
+        }
+        if end == PIPE_END_READ {
+            inner.readers -= 1;
+        } else {
+            inner.writers -= 1;
+        }
+        (false, inner.readers == 0 && inner.writers == 0)
     }
 }
 
@@ -587,6 +709,9 @@ impl Pipe {
 pub struct PipeStore {
     next_id: AtomicU64,
     pipes: RwLock<HashMap<u64, Arc<Pipe>>>,
+    /// Live FIFO pipes by inode. Held across a FIFO's open count changes so an opener
+    /// never finds a pipe whose last user is concurrently destroying it.
+    fifos: Mutex<HashMap<FifoKey, u64>>,
     tasks: Arc<TaskTables>,
     epoll: Arc<EpollRegistry>,
 }
@@ -596,6 +721,7 @@ impl PipeStore {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             pipes: RwLock::new(HashMap::new()),
+            fifos: Mutex::new(HashMap::new()),
             tasks,
             epoll,
         })
@@ -612,6 +738,15 @@ impl PipeStore {
         thread: &RegisteredThread,
         capacity: usize,
     ) -> Result<u64, Errno> {
+        self.alloc_pipe(thread, capacity, None).map(|p| p.id)
+    }
+
+    fn alloc_pipe(
+        &self,
+        thread: &RegisteredThread,
+        capacity: usize,
+        fifo: Option<FifoKey>,
+    ) -> Result<Arc<Pipe>, Errno> {
         let cap = capacity.clamp(MIN_PIPE_CAPACITY, MAX_PIPE_CAPACITY);
         let read_wq = self
             .tasks
@@ -626,9 +761,150 @@ impl PipeStore {
             }
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let pipe = Arc::new(Pipe::new(id, cap, read_wq, write_wq));
-        self.pipes.write().unwrap().insert(id, pipe);
-        Ok(id)
+        let pipe = Arc::new(Pipe::new(id, fifo, cap, read_wq, write_wq));
+        self.pipes.write().unwrap().insert(id, Arc::clone(&pipe));
+        Ok(pipe)
+    }
+
+    /// Open `end` of the FIFO `key`, creating its pipe on first open (`ENXIO` for a
+    /// non-blocking write open without readers).
+    pub fn fifo_open(
+        &self,
+        thread: &RegisteredThread,
+        key: FifoKey,
+        end: u64,
+        nonblock: bool,
+    ) -> Result<FifoOpen, Errno> {
+        let mut deferred = DeferredList::new();
+        let res = {
+            let mut fifos = self.fifos.lock().unwrap();
+            let existing = fifos.get(&key).and_then(|id| self.get(*id));
+            let pipe = match existing {
+                Some(p) => p,
+                None if end == PIPE_END_WRITE && nonblock => return Err(Errno::ENXIO),
+                None => {
+                    let p = self.alloc_pipe(thread, DEFAULT_PIPE_CAPACITY, Some(key))?;
+                    fifos.insert(key, p.id);
+                    p
+                }
+            };
+            pipe.fifo_open(end, nonblock, thread, &self.tasks, &mut deferred)
+                .map(|(backend_aux, wait_for_partner)| FifoOpen {
+                    pipe_id: pipe.id,
+                    backend_aux,
+                    wait_for_partner,
+                })
+        };
+        self.epoll.drain_deferred(thread, &mut deferred);
+        res
+    }
+
+    /// Block a FIFO open of `end` (`PIPE_END_READ` or `PIPE_END_WRITE`) until the other end
+    /// is opened after `seen`. An interrupted wait (`EINTR`, or `ERESTARTNOINTR` for
+    /// stop-the-world) has undone this open's count, so restarting the open from scratch
+    /// repeats no side effect.
+    pub fn wait_fifo_partner(
+        &self,
+        pipe_id: u64,
+        end: u64,
+        seen: u64,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+    ) -> Result<(), Errno> {
+        let pipe = self.get(pipe_id).ok_or(Errno::ENXIO)?;
+        let queue = if end == PIPE_END_READ {
+            pipe.read_wq
+        } else {
+            pipe.write_wq
+        };
+        let task = owner.handle();
+        let entry = self
+            .tasks
+            .wait_table()
+            .attach(queue, WakeKind::Task { task }, 0, 0, thread)
+            .map_err(host_to_errno);
+        let interrupted = match entry {
+            Err(e) => e,
+            Ok(entry) => {
+                let guard = TaskWaitGuard::new(&self.tasks, queue, entry);
+                let res = loop {
+                    let ticket = self.tasks.prepare_wait(task);
+                    if pipe.partner_counter(end) != seen {
+                        break Ok(());
+                    }
+                    match self.tasks.wait_with_ticket(
+                        owner,
+                        thread,
+                        ticket,
+                        WaitKind::Interruptible,
+                        None,
+                    ) {
+                        WaitResult::Woken | WaitResult::TimedOut => continue,
+                        WaitResult::InterruptedBySignal => break Err(Errno::EINTR),
+                        WaitResult::InterruptedByStop => break Err(Errno::ERESTARTNOINTR),
+                    }
+                };
+                guard.detach(thread);
+                match res {
+                    Ok(()) => return Ok(()),
+                    Err(e) => e,
+                }
+            }
+        };
+        let destroy = {
+            let mut fifos = self.fifos.lock().unwrap();
+            let (kept, unused) = pipe.fifo_abandon(end, seen);
+            if kept {
+                return Ok(());
+            }
+            if unused && let Some(key) = pipe.fifo {
+                fifos.remove(&key);
+            }
+            unused
+        };
+        if destroy {
+            self.destroy_pipe(pipe_id, thread);
+        }
+        Err(interrupted)
+    }
+
+    /// Count one more open description of `end` of the live pipe `pipe_id` without
+    /// blocking or `ENXIO` (reopening an anonymous pipe through `/proc/<pid>/fd/N`).
+    pub fn open_end(&self, pipe_id: u64, end: u64, thread: &RegisteredThread) -> Result<(), Errno> {
+        let pipe = self.get(pipe_id).ok_or(Errno::ENOENT)?;
+        let mut deferred = DeferredList::new();
+        let res = {
+            let _fifos = pipe.fifo.map(|_| self.fifos.lock().unwrap());
+            pipe.fifo_open(end, false, thread, &self.tasks, &mut deferred)
+                .map(|_| ())
+        };
+        self.epoll.drain_deferred(thread, &mut deferred);
+        res
+    }
+
+    /// Drop one open file description's reference to `end` of `pipe_id`.
+    pub(crate) fn release_end(&self, pipe_id: u64, end: u64, thread: &RegisteredThread) {
+        let Some(pipe) = self.get(pipe_id) else {
+            return;
+        };
+        let mut deferred = DeferredList::new();
+        let destroy = match pipe.fifo {
+            None => pipe.close_end(end, thread, &self.tasks, &mut deferred),
+            Some(key) => {
+                let mut fifos = self.fifos.lock().unwrap();
+                let destroy = pipe.close_end(end, thread, &self.tasks, &mut deferred);
+                if destroy {
+                    fifos.remove(&key);
+                }
+                destroy
+            }
+        };
+        if !deferred.is_empty() {
+            self.epoll.drain_deferred(thread, &mut deferred);
+        }
+        if destroy {
+            self.destroy_pipe(pipe_id, thread);
+        }
     }
 
     /// Validate `pipe2(2)` flags (`O_NONBLOCK | O_CLOEXEC` only).
@@ -662,7 +938,7 @@ impl PipeStore {
         owner: &PrivateOwner<Task>,
         thread: &mut RegisteredThread,
     ) -> Result<usize, Errno> {
-        if end != PIPE_END_READ || !flags.is_readable() {
+        if !reads(end) || !flags.is_readable() {
             return Err(Errno::EBADF);
         }
         let pipe = self.get(pipe_id).ok_or(Errno::EBADF)?;
@@ -686,7 +962,7 @@ impl PipeStore {
         owner: &PrivateOwner<Task>,
         thread: &mut RegisteredThread,
     ) -> Result<usize, Errno> {
-        if end != PIPE_END_WRITE || !flags.is_writable() {
+        if !writes(end) || !flags.is_writable() {
             return Err(Errno::EBADF);
         }
         let pipe = self.get(pipe_id).ok_or(Errno::EBADF)?;
@@ -728,7 +1004,7 @@ impl PipeStore {
 
 impl FileOps for PipeStore {
     fn read(&self, ctx: &FileOpContext<'_>, buf: &mut [u8]) -> Result<usize, Errno> {
-        if ctx.backend_aux != PIPE_END_READ || !ctx.flags.is_readable() {
+        if !reads(ctx.backend_aux) || !ctx.flags.is_readable() {
             return Err(Errno::EBADF);
         }
         let pipe = self.get(ctx.backend_id).ok_or(Errno::EBADF)?;
@@ -736,7 +1012,7 @@ impl FileOps for PipeStore {
     }
 
     fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
-        if ctx.backend_aux != PIPE_END_WRITE || !ctx.flags.is_writable() {
+        if !writes(ctx.backend_aux) || !ctx.flags.is_writable() {
             return Err(Errno::EBADF);
         }
         let pipe = self.get(ctx.backend_id).ok_or(Errno::EBADF)?;
@@ -759,16 +1035,13 @@ impl FileOps for PipeStore {
     }
 
     fn release(&self, ctx: &FileOpContext<'_>) {
-        let should_destroy = match self.get(ctx.backend_id) {
-            Some(pipe) => pipe.close_end(ctx.backend_aux, ctx.thread, &self.tasks, &self.epoll),
-            None => false,
-        };
-        if should_destroy {
-            self.destroy_pipe(ctx.backend_id, ctx.thread);
-        }
+        self.release_end(ctx.backend_id, ctx.backend_aux, ctx.thread);
     }
 
     fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
+        if let Some(fs) = ctx.fs {
+            return fs.stat_inode(ctx.inode);
+        }
         let pipe = self.get(ctx.backend_id).ok_or(Errno::EBADF)?;
         Ok(Stat {
             dev: 0,
@@ -789,13 +1062,11 @@ impl FileOps for PipeStore {
 
     fn wait_queues(&self, ctx: &FileOpContext<'_>) -> Vec<Handle<WaitQueue>> {
         match self.get(ctx.backend_id) {
-            Some(pipe) => {
-                if ctx.backend_aux == PIPE_END_READ {
-                    vec![pipe.read_wq]
-                } else {
-                    vec![pipe.write_wq]
-                }
-            }
+            Some(pipe) => match ctx.backend_aux & PIPE_END_MASK {
+                PIPE_END_READ => vec![pipe.read_wq],
+                PIPE_END_WRITE => vec![pipe.write_wq],
+                _ => vec![pipe.read_wq, pipe.write_wq],
+            },
             None => Vec::new(),
         }
     }
