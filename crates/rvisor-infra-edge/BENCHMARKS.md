@@ -7433,7 +7433,7 @@ Before/after the switch receive-buffer fix (veth, `base`, 3 alternated pairs x 3
 
 ### Not measured here
 
-- A real NIC, two machines, or arm64. Requested on issue __REQ__.
+- A real NIC, two machines, or arm64. Requested on issue #550.
 - `RVISOR_NET_SWITCH_LOOP=run` (production's epoll loop) under these variants; the recorded runs busy-poll as in section 10.
 - More than one flow or more than one reactor with GRO; `sendmmsg`/`recvmmsg` again.
 - Guest TCP over the new path (`guest_tcp_3col` now runs with the new defaults; not re-run here).
