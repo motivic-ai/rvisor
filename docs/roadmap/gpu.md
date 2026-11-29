@@ -1,4 +1,4 @@
-# GPU Swath Roadmap for Handover (`gpu`)
+# GPU Swath Roadmap (`gpu`)
 
 Owns: `crates/rvisor-warden-gpu` (`#![forbid(unsafe_code)]`) and `crates/rvisor-warden-gpuio` (`unsafe` allowlisted).
 
@@ -13,64 +13,74 @@ Owns: `crates/rvisor-warden-gpu` (`#![forbid(unsafe_code)]`) and `crates/rvisor-
 
 - **Broker device-cgroup confinement and host GPU inventory (PR #264):** `rvisor_warden_gpuio::devcgroup` (`DeviceCgroup::create/confine/kill/adopt/remove`: cgroup v2 + hand-assembled `BPF_PROG_TYPE_CGROUP_DEVICE` allowlist, default deny, `BPF_F_ALLOW_MULTI`, refuses under an `ALLOW_OVERRIDE` ancestor, rule lists capped at `BPF_MAXINSNS`) and `rvisor_warden_gpu::inventory::host_gpu_inventory(root)` (driver version, cards, `/dev/nvidia*` majors/minors, MIG capability nodes, WSL2 `/dev/dxg`; per-GPU errors do not fail the inventory). Proved by: `cargo xtask test rvisor-warden-gpuio` and `cargo xtask test rvisor-warden-gpu inventory` -> exit `0`; the root-only cgroup tests by `cargo test -p rvisor-warden-gpuio --lib --test device_cgroup --config 'target.x86_64-unknown-linux-gnu.runner="sudo -n env RVISOR_DEVCG_REQUIRE=1"'` -> `9 passed`, none skipped (x86-64 WSL2 Linux 6.18, cgroup v2). Not verified on a host with `/dev/nvidia*`. Not yet called by `rvisor-worker` (issue #331).
 - **Native NVIDIA confirmation probe, committed and not yet run (PR #289):** `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh` builds and runs every step under a timeout and a 30-minute budget: CUDA unified memory natively and under `runsc --nvproxy` (systrap/ptrace/kvm), broker hop on real RM controls, cross-process `mmap` of an RM-mapped descriptor, UVM process binding, `cuda-checkpoint` and Custom Storage. Proved here only by: `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh --self-test` -> exit `0` (no `/dev/nvidia*` on this host; every NVIDIA row is unverified). The rental request is on issue #134.
+- **Struct-embedded FD translation and NVIDIA RM/UVM handlers (PR #306):** every broker `Ioctl` request (ring slot and UDS frame) can carry up to two `IoctlPatch`es (`Fd { offset, broker_fd }`, `Ptr { offset }`) that the broker validates and applies to a private copy ending at a guard page; wire protocol `N` = 3. `NvidiaProxy::ioctl_with_fds(.., &dyn GuestFdTable)` and `src/nvidia/staged.rs` port from gVisor nvproxy: `NV_ESC_REGISTER_FD`, `ALLOC_OS_EVENT` / `FREE_OS_EVENT`, `RM_ALLOC_MEMORY`, `RM_MAP_MEMORY` (ioctl half), `RM_DUP_OBJECT`, `RM_VID_HEAP_CONTROL` `ALLOC_SIZE`, `IOCTL_XFER_CMD`, real-layout `RM_CONTROL` (simple controls and the three `OS_UNIX` fd controls), real-layout `RM_ALLOC` for `NV01_EVENT_OS_EVENT`, `UVM_REGISTER_GPU`, `UVM_REGISTER_GPU_VASPACE`, `UVM_MM_INITIALIZE`. On an ABI-wired proxy an encoded frontend request must have `_IOC_SIZE == param_len`. Still denied: `UVM_REGISTER_CHANNEL`, `UVM_MAP_EXTERNAL_ALLOCATION` (address-space semantics wait on the native probe), every other real-layout `RM_ALLOC` class (root client, device, subdevice, channels), the enumeration controls in real layout, OS-descriptor memory, `NV_ESC_EXPORT_TO_DMABUF_FD`. Proved by: `cargo xtask test rvisor-warden-gpu fd_translation` -> `16 passed`; `cargo xtask test rvisor-warden-gpuio` -> exit `0`. No handler has run against a real NVIDIA driver.
 
 ## In flight
 
-- **PR #240 (branch `gpu-roadmap`, worktree `lead-gpu`):** This handover roadmap (`docs/roadmap/gpu.md` only). No code changes.
-- **No other open GPU pull requests, branches, or worktrees:** All prior feature worktrees (`gpu-abi`, `gpu-broker`, `gpu-framework`, `gpu-dxg`, `gpu-macos-cfg`) were merged to `main` and removed cleanly. `lead-gpu` had zero uncommitted changes before creating `gpu-roadmap`.
+- **PR #279 (`gpu-chardev-seam`), `[gpu][kernel]` guest character-device seam and GPU device files:** CI green, reviewed by a gpu-swath reviewer, findings answered. Adds to `rvisor-kernel-fs` the `GuestMemoryIo` trait and three default methods on `FileOps` (`ioctl_with_memory`, `on_open`, `abort_open`), and to `rvisor-warden-gpu` `chardev.rs` with `install_nvidia_devices` / `install_dxg_device`. A static x86-64 guest opens `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm` (mock driver) and the live `/dev/dxg` (real broker) and issues ioctls through the kernel. Waits on the kernel lead's sign-off of the kernel hunks (issue #250). Check: `RVISOR_REQUIRE_DXG=1 cargo xtask test rvisor-warden-gpu gpu_chardev` on that branch -> `4 passed`.
+- **PR #335 (`gpu-poll-wakeup`), `[gpu][kernel]` blocking `poll` / `epoll` on GPU device files:** stacked on #279. The broker signals the active warden through a pipe when it latches readiness; one `gpu-poll-wake` thread per proxy wakes the kernel waiters. One kernel line (`epoll.rs`: do not poll readiness on items `epoll_wait` cannot return). Reviewed, findings answered; being re-merged onto `main` after #306 (both took wire protocol `N` = 3).
+- **PR #366 (`gpu-probe-guard`):** a test in `rvisor-warden-gpuio` that runs the probe example's `--self-test` and `bash -n` on the script, so the probe stays runnable from `main` while it waits for hardware. Reviewed; waits on CI.
+- **Branch `gpu-class-contract`:** `[contract]` GPU slot classes in `HostProbe` (design package D9), in progress.
+- **Branch `gpu-device-mmap`:** `MapSource::Device` on `PtracePlatform`, the platform half of step 3, in progress.
 - **No background processes or containers left running.**
 
 ## Next steps, in order
 
-Ordered to reach a real CUDA guest workload (`nvidia-smi` -> CUDA kernel -> PyTorch) measured against native Linux and `runsc --nvproxy` soonest.
+Ordered to reach a real CUDA guest workload (`nvidia-smi` -> CUDA kernel -> PyTorch) measured against native Linux and `runsc --nvproxy` soonest. No GPU machine can be rented today (issue #134, 2026-11-29): steps marked *hardware* cannot finish until one exists, and what can be built against the mock driver and the control path of `/dev/dxg` comes first.
 
-1. **Native Linux GPU platform & checkpoint confirmation probe** *(size: small)*
-   - **Goal:** Run a standalone native-Linux CUDA + UVM probe confirming `runsc --platform=systrap --nvproxy` baseline, broker-hop latency on real `/dev/nvidiactl` + `/dev/nvidia0`, cross-process device-FD re-`mmap` semantics, and `cuda-checkpoint` (R570–R615 / Custom Storage) behavior.
-   - **Crates / files:** `crates/rvisor-warden-gpuio/examples/` (new standalone native probe example), `crates/rvisor-warden-gpu/BENCHMARKS.md`.
-   - **Done when:** `cargo run --release -p rvisor-warden-gpuio --example native_gpu_probe` (new target) exits `0` on a native NVIDIA Linux host and prints direct vs. broker `/dev/nvidiactl` ioctl p50/p95/p99, device-FD re-`mmap` result, and `cuCheckpointProcessLock` / Custom Storage probe results, with raw output committed to `BENCHMARKS.md`.
-   - **Depends on:** Rented native NVIDIA Linux machine (Issue #134 & Issue #229).
+1. **Run the native NVIDIA confirmation probe** *(size: small; hardware)*
+   - **Goal:** The probe is committed (PR #289). Run it once on a native NVIDIA host, commit the raw output, and settle the open decisions that rest on it (broker hop on real ioctls, cross-process re-`mmap` of a device descriptor, UVM process binding, `cuda-checkpoint` and Custom Storage).
+   - **Crates / files:** `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh`, `crates/rvisor-warden-gpu/BENCHMARKS.md` (section "Pending: native NVIDIA confirmation probe").
+   - **Done when:** `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh 2>&1 | tee native_gpu_probe.txt` has run on such a host, its output is in `BENCHMARKS.md` with the commit and the machine, and each row of "Decisions / Open" below that names the probe is either moved to "Made" or restated.
+   - **Depends on:** a rented native NVIDIA Linux machine (issue #134: the request, the install list and the driver order are there). Until then keep `--self-test` green (PR #366 puts it in the test suite).
 
-2. **Wire `rvisor-warden-gpu` + `GpuioBrokerTransport` into `rvisor-warden` via character-device VFS seam** *(size: medium; executable on current WSL2 host without bare-metal NVIDIA)*
-   - **Goal:** Route guest `open`/`ioctl`/`poll`/`close` on `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm`, and `/dev/dxg` from `rvisor-kernel-sys` through `rvisor-warden` into `NvidiaProxy` / `DxgProxy` + `GpuioBrokerTransport`.
-   - **Crates / files:** `crates/rvisor-kernel-fs/src/ops.rs` (`FileOps::ioctl` currently takes scalar `(cmd, arg)` without guest memory and has no `mmap` hook), `crates/rvisor-kernel-sys/src/sys/ioctl.rs`, `crates/rvisor-warden/Cargo.toml` (add `rvisor-warden-gpu` dependency), `crates/rvisor-warden/src/runtime.rs`, `crates/rvisor-warden/tests/` (new mock-NVIDIA + live `/dev/dxg` control-path integration test).
-   - **Done when:** `cargo xtask check` exits `0` and `cargo xtask test rvisor-warden gpu_chardev` passes a guest binary issuing `NV_ESC_CARD_INFO` (mock broker) and `LX_DXQUERYADAPTERINFO` (live `/dev/dxg` when present) end-to-end through `rvisor-warden`.
-   - **Depends on:** Kernel swath guest-memory-aware `FileKind::CHAR_DEV` ioctl/mmap seam (`rvisor-kernel-fs` PR #215 / follow-up `[to:kernel]` issue) and x86-64 Gate G1 warden execution (PR #217).
+2. **Land the character-device seam and wire it into `rvisor-warden`** *(size: medium; no hardware needed)*
+   - **Goal:** PR #279 (seam + GPU device files) and PR #335 (blocking `poll` / `epoll`) merged; then the warden registers the GPU device files in its `/dev` when a sandbox has GPUs, taking the broker socket from the worker.
+   - **Crates / files:** `crates/rvisor-kernel-fs/src/{ops.rs,vfs.rs,epoll.rs}`, `crates/rvisor-kernel-sys/src/sys/ioctl.rs`, `crates/rvisor-warden-gpu/src/chardev.rs`; then `crates/rvisor-warden/src/fs_mount.rs` (added by kernel PR #299), `crates/rvisor-warden/src/cli.rs`, `crates/rvisor-warden/Cargo.toml`, `crates/rvisor-warden/tests/` (new `gpu_chardev` test under the warden binary).
+   - **Done when:** `cargo xtask check` exits `0` and `cargo xtask test rvisor-warden gpu_chardev` passes a guest binary issuing `NV_ESC_CARD_INFO` (mock driver) and `LX_DXQUERYADAPTERINFO` (live `/dev/dxg` when present) under the `rvisor-warden` binary. The call the warden makes is in PR #279's body (`rvisor_warden_gpu::chardev::install_nvidia_devices` / `install_dxg_device`).
+   - **Depends on:** the kernel lead's sign-off on #279 (issue #250) and the warden VFS (kernel PR #299).
 
-3. **Implement `MapSource::Device` device-FD `mmap` in platform backends and `PinnedExtentTracker` MM hooks** *(size: large)*
-   - **Goal:** Support guest `mmap(2)` of broker-exported NVIDIA device and UVM descriptors (`guest_addr == file_offset` `MAP_FIXED` for `/dev/nvidia-uvm`) in stub processes (`systrap` / `ptrace`), and enforce `PinnedExtentTracker` eager-copy on guest `fork`, STW copy, and close cleanup in `rvisor-kernel-mm`.
-   - **Crates / files:** `crates/rvisor-kernel-platform/src/{systrap,ptrace}/` (currently return `PlatformError::Unsupported` for `MapSource::Device(_)`; see `ptrace/mod.rs:111`, `kvm/x86_64.rs:3585`), `crates/rvisor-kernel-mm/src/space.rs`, `crates/rvisor-warden/src/runtime.rs`, `crates/rvisor-warden-gpu/src/{broker_transport.rs,pinned.rs}`.
-   - **Done when:** `cargo xtask test rvisor-kernel-platform device_mmio` and `cargo xtask test rvisor-warden gpu_mmap_and_pin` exit `0` on Linux, proving stub injection maps a broker-exported FD at an exact offset and guest `fork` eagerly copies pinned extents without CoW aliasing.
-   - **Depends on:** Step 2; `platform` swath cooperation on `MapSource::Device` in `rvisor-kernel-platform` (PR #77 for arm64 `systrap`, x86-64 `systrap` already on `main`).
+3. **Resolve embedded descriptors through the calling task's descriptor table** *(size: small; no hardware needed)*
+   - **Goal:** `chardev.rs` calls `NvidiaProxy::ioctl` with identity descriptor numbers. The handlers of PR #306 need `ioctl_with_fds` with a `GuestFdTable` that maps a guest descriptor number in the calling task's table to the proxy's `GuestFd` (for `NV_ESC_REGISTER_FD`, `rmCtrlFd`, event and mapping descriptors). The seam's `ioctl_with_memory` does not hand the device the caller's descriptor table yet.
+   - **Crates / files:** `crates/rvisor-kernel-fs/src/ops.rs` (extend `GuestMemoryIo` or the ioctl hook with a descriptor lookup), `crates/rvisor-kernel-sys/src/sys/ioctl.rs`, `crates/rvisor-warden-gpu/src/chardev.rs`, `crates/rvisor-warden-gpu/tests/gpu_chardev.rs` (guest issues `NV_ESC_REGISTER_FD` and `UVM_REGISTER_GPU` with real descriptors against the ABI-wired proxy with real layouts; the mock's card-info layout is a simplified 32 B one, the driver's is 72 B).
+   - **Done when:** `RVISOR_REQUIRE_DXG=1 cargo xtask test rvisor-warden-gpu gpu_chardev` passes with a guest that registers one device descriptor on another and the mock driver sees broker descriptors only.
+   - **Depends on:** step 2's PRs (stack on `gpu-poll-wakeup` until they merge).
 
-4. **Implement remaining `Custom` NVIDIA frontend / RM / UVM handlers and broker-side struct-embedded FD translation** *(size: large)*
-   - **Goal:** Translate the pointer- and FD-bearing NVIDIA ioctls currently rejected fail-closed so real `nvidia-smi` and CUDA runtime initialization succeed against `nvidia.ko` and `nvidia-uvm.ko`.
-   - **Crates / files:** `crates/rvisor-warden-gpuio/src/{protocol.rs,server.rs,client.rs}` (struct-embedded FD translation slots for `rmCtrlFd` / `NV_ESC_REGISTER_FD` / `NV_ESC_ALLOC_OS_EVENT` / `NV_ESC_EXPORT_TO_DMABUF_FD`), `crates/rvisor-warden-gpu/src/{broker_transport.rs,nvidia.rs}` (handlers for `NV_ESC_IOCTL_XFER_CMD`, `NV_ESC_RM_VID_HEAP_CONTROL`, `NV_ESC_RM_ALLOC_MEMORY`, `NV_ESC_RM_MAP_MEMORY`, `NV_ESC_RM_DUP_OBJECT`, `NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD`, `UVM_REGISTER_GPU.rmCtrlFd`, `UVM_MAP_EXTERNAL_ALLOCATION`, `UVM_MM_INITIALIZE`, `UVM_REGISTER_CHANNEL`, `UVM_REGISTER_GPU_VASPACE`), `crates/rvisor-warden-gpu/tests/`.
-   - **Done when:** `cargo xtask test rvisor-warden-gpu` exits `0` with unit/mock tests for every newly enabled handler (preserving zero host-ID/FD leakage and TOCTOU immunity), and `cargo xtask check` + `aarch64-apple-darwin` clippy `-D warnings` stay exit `0`.
-   - **Depends on:** Step 1 (confirming live driver ioctl trace on target driver version) and Step 2.
+4. **Device-descriptor `mmap` in the guest (`MapSource::Device`) and pinned-extent hooks** *(size: large; platform half needs no hardware)*
+   - **Goal:** Guest `mmap(2)` of a GPU device file becomes a host `mmap` of the broker-exported descriptor inside the stub at the guest address (`offset == address` for `/dev/nvidia-uvm`); `PinnedExtentTracker` enforced on guest `fork`, stop-the-world copy and close in `rvisor-kernel-mm`.
+   - **Crates / files:** `crates/rvisor-kernel-platform/src/{ptrace,systrap,kvm}/` (all return `PlatformError::Unsupported` for `MapSource::Device` on `main`), `crates/rvisor-kernel-core/src/platform.rs` (how a `device_id` names a host descriptor), `crates/rvisor-kernel-fs/src/ops.rs` (an `mmap` hook for device kinds; today `mmap` of a device file is `ENODEV`), `crates/rvisor-kernel-sys/src/sys/mmap.rs`, `crates/rvisor-kernel-mm/src/space.rs`, `crates/rvisor-warden-gpu/src/{chardev.rs,pinned.rs,nvidia/staged.rs}` (the mmap-context bookkeeping gVisor does in `rmAllocMemorySystem` / `rmMapMemory`).
+   - **Done when:** `cargo xtask test rvisor-kernel-platform device_mmio` and `cargo xtask test rvisor-warden-gpu gpu_mmap_and_pin` exit `0` on Linux: a guest maps a broker-exported descriptor at an exact offset, reads and writes through it, and a guest `fork` copies pinned extents eagerly.
+   - **Depends on:** branch `gpu-device-mmap` (the `PtracePlatform` half, in flight) and the platform leads for the systrap backends (PRs #323, #350 are rewriting them); step 2 for the guest half. Whether a real NVIDIA descriptor can be mapped again in a second process is question 3 of the probe (step 1).
 
-5. **Mount host-matching NVIDIA userspace driver layer and run live `nvidia-smi` + CUDA / PyTorch 3-column benchmark against `runsc`** *(size: medium)*
-   - **Goal:** Mount host-matching `libcuda.so` / `libnvidia-ml.so` / `nvidia-smi` as a read-only image layer at spawn, run real `nvidia-smi` + CUDA compute + PyTorch inference inside `rvisor-warden`, and publish a 3-column scoreboard (native Linux, `runsc --nvproxy`, rvisor).
+5. **The remaining real-layout handlers** *(size: large; needs driver traces, so mostly hardware)*
+   - **Goal:** `nvidia-smi` and CUDA initialisation run through the proxy: real-layout `RM_ALLOC` for the root client, device, subdevice and channel classes; the enumeration controls (`GET_ATTACHED_IDS`, `GET_PROBED_IDS`, `GET_ID_INFO_V2`, `GET_UUID_FROM_GPU_ID`) filtered in real layout; `UVM_REGISTER_CHANNEL`, `UVM_MAP_EXTERNAL_ALLOCATION`; OS-descriptor memory (guest page pinning).
+   - **Crates / files:** `crates/rvisor-warden-gpu/src/nvidia/staged.rs`, `crates/rvisor-warden-gpu/src/nvidia.rs`, `crates/rvisor-warden-gpu/tools/extract_nvidia_abi.py`, `crates/rvisor-warden-gpu/tests/fd_translation.rs`.
+   - **Done when:** `cargo xtask test rvisor-warden-gpu` exits `0` with a mock test per newly enabled handler, and on a native host an `strace` of `nvidia-smi` shows no ioctl the proxy denies.
+   - **Depends on:** PR #306 (on `main`); the class list can be ported from gVisor nvproxy without hardware, the order and the UVM semantics need step 1 and a native host.
+
+6. **Driver userspace layer and the three-column GPU scoreboard** *(size: medium; hardware)*
+   - **Goal:** Mount host-matching `libcuda.so` / `libnvidia-ml.so` / `nvidia-smi` as a read-only image layer at spawn, run `nvidia-smi`, a CUDA kernel and PyTorch inference inside `rvisor-warden`, and publish native / `runsc --nvproxy` / rvisor from one run.
    - **Crates / files:** `crates/rvisor-warden/src/image.rs`, `crates/rvisor-bench/`, `crates/rvisor-warden-gpu/BENCHMARKS.md`, `e2e/`.
-   - **Done when:** Single committed command `cargo xtask bench gpu` (new scoreboard) exits `0` on a native NVIDIA Linux host and prints same-run native / `runsc --nvproxy` / rvisor numbers for `nvidia-smi` latency, CUDA kernel launch / ioctl overhead, and PyTorch inference throughput, plus `nvidia-smi` inside the sandbox lists only the assigned GPU(s).
-   - **Depends on:** Steps 1–4, M2 dynamic ELF + extent-FS mount on `main` (PR #215), and native NVIDIA Linux host (Issue #134 / #229).
+   - **Done when:** `cargo xtask bench gpu` (new scoreboard) exits `0` on a native NVIDIA host and prints same-run numbers for `nvidia-smi` latency, CUDA kernel launch / ioctl overhead and PyTorch throughput, and `nvidia-smi` inside the sandbox lists only the assigned GPUs.
+   - **Depends on:** steps 1–5, the M2 root filesystem and dynamic loader on `main` (kernel PRs #294, #299, storage PR #273), a native NVIDIA host for days of iteration (issue #134).
 
-6. **Wire persisted `GpuScrubManager`, host device cgroup confinement, and worker GPU inventory** *(size: medium; parallelizable with Steps 3–5)*
-   - **Goal:** Replace the in-memory `DefaultGpuCleanupAdapter` with crash-safe `GpuScrubManager` + `FileCleanMarkStore` in `rvisor-worker`, confine each spawned `rvisor-warden-gpuio` process inside a host device cgroup (`BPF_PROG_TYPE_CGROUP_DEVICE` / cgroup v1 `devices`), and enumerate host GPU model, driver version, and MIG slices.
-   - **Crates / files:** `crates/rvisor-worker/src/{hooks.rs,probe.rs}`, `crates/rvisor-worker/Cargo.toml` (add `rvisor-warden-gpu`), `crates/rvisor-warden-gpu/src/scrub.rs`.
-   - **Done when:** `cargo xtask test rvisor-worker` exits `0` including a crash-restart test proving GPUs without a persisted clean mark start `Dirty`, scrub + health-check before assignment, and a confined `gpuio` child receives `EPERM` opening an unassigned device node.
-   - **Depends on:** Control swath `rvisor-worker` (`GpuScrubAdapter` already on `main` via PR #159 / Issue #70).
+7. **Worker side: confined broker, persisted scrub state, GPU classes on join** *(size: medium; control swath's crates)*
+   - **Goal:** `rvisor-worker` spawns each broker unprivileged inside a `DeviceCgroup` built from the host inventory, replaces the in-memory `DefaultGpuCleanupAdapter` with `GpuScrubManager` + `FileCleanMarkStore`, and reports GPU slot classes on join.
+   - **Crates / files:** `crates/rvisor-worker/src/{hooks.rs,probe.rs}`, `crates/rvisor-worker/Cargo.toml`; the gpu side is on `main` (`rvisor_warden_gpuio::devcgroup`, `rvisor_warden_gpu::{inventory,scrub}`) or in PR #362 (`HostProbe::gpu_classes`).
+   - **Done when:** `cargo xtask test rvisor-worker` exits `0` including a crash-restart test (a GPU with no persisted clean mark starts `Dirty`) and a test where a confined broker child gets `EPERM` opening an unassigned device node.
+   - **Depends on:** the control lead (issues #331, #363, #70).
 
-7. **Live GPU snapshot/restore/clone (`cuda-checkpoint` + Custom Storage) and zero-downtime warden upgrade under CUDA + UVM** *(size: large)*
-   - **Goal:** Integrate `GpuSnapshotOrchestrator` into `rvisor-warden-snapshot` + `rvisor-warden` STW/fault-task parking, ship the in-sandbox `cuda-checkpoint` helper (headroom + bounded spill baseline, then CUDA 13.4+ Custom Storage sink), and verify blue-green warden replacement under live CUDA + UVM without GPU checkpointing.
+8. **GPU snapshot, restore and clone; warden upgrade under CUDA + UVM** *(size: large; hardware)*
+   - **Goal:** `GpuSnapshotOrchestrator` in `rvisor-warden-snapshot` + `rvisor-warden` (stop-the-world, parked fault tasks), the in-sandbox `cuda-checkpoint` helper (headroom and bounded spill first, then the Custom Storage sink), and blue-green warden replacement under live CUDA + UVM with no GPU checkpoint.
    - **Crates / files:** `crates/rvisor-warden-gpu/src/{snapshot.rs,nvidia.rs}`, `crates/rvisor-warden-snapshot/src/`, `crates/rvisor-warden/src/{snapshot.rs,runtime.rs}`, `crates/rvisor-bench/`.
-   - **Done when:** End-to-end native NVIDIA test snapshots a running CUDA model (container keeps running), clones onto a second GPU via UUID remap, refuses non-checkpointable state (UVM/graphics/MIG) cleanly pre-lock, upgrades the warden live under UVM with zero GPU checkpoint, and reports pause + clone-start vs. VRAM in `BENCHMARKS.md`.
-   - **Depends on:** Steps 5–6, M3 snapshot hardening (PRs #236, #237), M8 blue-green warden handover, and native NVIDIA R570–R615+ host.
+   - **Done when:** on a native NVIDIA host a running CUDA model is snapshotted and keeps running, a clone starts on a second GPU by UUID remap, non-checkpointable state is refused before any lock, the warden is replaced live under UVM, and pause and clone start against VRAM in use are in `BENCHMARKS.md`.
+   - **Depends on:** steps 6–7, M3 (kernel/storage PR #276), the blue-green warden handover, a native host with two identical GPUs on R580–R615+.
 
-8. **Physical MIG multi-tenancy and GPU-aware control-plane scheduling & autoscaling** *(size: large)*
-   - **Goal:** Validate two-tenant MIG isolation on datacenter hardware (`/proc/driver/nvidia/capabilities`, GI/CI cap minors, UUID pairs) and extend `rvisor-protocol` shape-class metadata beyond `HostProbe::gpu_count: u16` (card model, MIG slice profile, driver version) for scheduler filtering and autoscaler scaling.
-   - **Crates / files:** `crates/rvisor-protocol/` (`[contract]` PR), `crates/rvisor-infra-scheduler/`, `crates/rvisor-infra-autoscaler/`, `crates/rvisor-infra-api/`, `crates/rvisor-warden-gpu/src/nvidia.rs`.
-   - **Done when:** Two sandboxes on separate MIG slices of one A100/H100/B200 pass isolation checks (neither sees the other's slice or cap node) and scheduler/autoscaler integration tests place and scale by GPU model, MIG profile, and driver version.
-   - **Depends on:** Steps 5–6, `[contract]` protocol PR with `control` swath, and MIG-capable datacenter GPU hardware (A100/H100/B200).
+9. **MIG tenants and placement by GPU class** *(size: large; MIG needs hardware)*
+   - **Goal:** Two tenants on two MIG slices of one card, neither seeing the other's slice or capability node; the scheduler filters and the autoscaler scales by GPU class.
+   - **Crates / files:** `crates/rvisor-protocol/` (PR #362), `crates/rvisor-infra-scheduler/`, `crates/rvisor-infra-autoscaler/`, `crates/rvisor-infra-api/`, `crates/rvisor-warden-gpu/src/{nvidia.rs,inventory.rs}` (slot memory and MIG profile read from the driver to fill `GpuSlotDetail`).
+   - **Done when:** two sandboxes on separate MIG slices of one A100/H100/B200 pass isolation checks, and scheduler/autoscaler tests place and scale by card model, MIG profile and driver version against a mocked cloud.
+   - **Depends on:** PR #362 and the control lead (issue #363); a MIG-capable datacenter GPU for the isolation half.
 
 ## Decisions
 
@@ -92,18 +102,33 @@ Ordered to reach a real CUDA guest workload (`nvidia-smi` -> CUDA kernel -> PyTo
   - *Settled by:* Source inspection of `microsoft/WSL2-Linux-Kernel` (`drivers/hv/dxgkrnl/{dxgmodule.c,ioctl.c,dxgvmbus.c}`) + live RTX 5090 probe (`docs/research/gpu-landscape.md`): `dxgk_ioctl` enforces `process->tgid == current->tgid`, `dxgk_fops` has no `.mmap`, `dxg_map_iospace` calls `vm_mmap` directly into `current->mm`, and `cuCheckpointProcessLock` returns `801` (`CUDA_ERROR_NOT_SUPPORTED`).
   - *Reopen if:* Microsoft changes `dxgkrnl` to support cross-process `.mmap` / `dmabuf` export and WSL2 enables `cuda-checkpoint`.
 
+- **Struct-embedded descriptors and pointers travel as patches on the ioctl request (ring slot included), not as a UDS-only RPC:**
+  - *Settled by:* `crates/rvisor-warden-gpuio/BENCHMARKS.md` — section `## Struct-Embedded FD Translation Wire Design (IoctlPatch)` (`cargo run --release -p rvisor-warden-gpuio --example patch_bench -- --rounds 3`): the ring slot stays `64 B`; the no-patch hot path shows no measurable change (the spread on the shared host is wider than any gap); FD-bearing ioctls cost the same as plain ones on the ring and `114–142 us` over UDS at C=1 (at least 5x, no overlap).
+  - *Reopen if:* an ioctl needs more than two embedded values, or a bare-metal run shows the broker's private copy costing measurably on the hot path.
+- **Broker confinement is cgroup v2 only (`BPF_PROG_TYPE_CGROUP_DEVICE`), no cgroup v1 `devices` fallback; the broker must run unprivileged:**
+  - *Settled by:* simplicity and the root-run tests of PR #264 (not a benchmark): on a non-cgroup-v2 parent `DeviceCgroup::create` returns `Unsupported` and the worker refuses GPUs.
+  - *Reopen if:* a GPU fleet host is found that still runs the v1 hierarchy.
+- **Device ioctl parameter size comes from the request's `_IOC_SIZE`, and on an ABI-wired proxy it must equal the struct size (as gVisor):**
+  - *Settled by:* the review of PR #306, which reproduced a guest pointer reaching the driver when the two differed; regression test `ioc_size_must_equal_param_len_so_real_blocks_never_take_the_flat_path` in `crates/rvisor-warden-gpu/tests/fd_translation.rs`.
+  - *Reopen if:* never for the equality; the legacy flat layouts the mock tests still use can go once every test uses real layouts.
+
 ### Open
 
 - **Stub-process (`systrap`) vs. host-mode KVM for native GPU sandboxes (and whether broker must own stubs under KVM):**
-  - *Measurement to settle:* Step 1 (`native_gpu_probe`) on bare-metal NVIDIA Linux measuring whether a mapped `/dev/nvidia*` FD handed to a new process can be re-`mmap`ped, plus 3-column `systrap` vs. host-mode KVM vs. `runsc --nvproxy` latency/throughput under plain CUDA and `cudaMallocManaged` (UVM).
+  - *Measurement to settle:* Step 1 (the committed probe, rows `q1`, `q3`, `q4`) on bare-metal NVIDIA Linux measuring whether a mapped `/dev/nvidia*` FD handed to a new process can be re-`mmap`ped, plus 3-column `systrap` vs. host-mode KVM vs. `runsc --nvproxy` latency/throughput under plain CUDA and `cudaMallocManaged` (UVM).
 - **Baseline `cuda-checkpoint` (guest RAM headroom + spill window) vs. CUDA 13.4+ Custom Storage zero-guest-RAM sink:**
   - *Measurement to settle:* Step 1 + Step 7 on R615+ bare-metal NVIDIA Linux measuring snapshot pause, peak host RAM at 95% VRAM utilization, residual heap retention after restore, and whether target CPU threads must remain runnable between checkpoint return and `cuCheckpointOperationComplete`.
 - **Cross-variant GPU restore compatibility (exact card model/config vs. same chip family):**
   - *Measurement to settle:* Empirical `cuCheckpointProcessRestore` UUID-remap test across two distinct board variants of the same GPU architecture (currently pinned strictly to exact card model + PCI vendor/device ID + driver version in `GpuHardwareSpec`).
 - **GPU checkpoint pause semantics (pause non-CUDA processes only vs. full container pause via Custom Storage):**
   - *Measurement to settle:* Step 1 test verifying whether `cuda-checkpoint` Custom Storage permits freezing all target process threads during the helper's device-to-sink copy without deadlocking the driver restore thread (cf. upstream gVisor `SigsegvLock` restore-thread deadlock).
-- **Broker-side struct-embedded FD translation wire design:**
-  - *Measurement to settle:* Compare a compact descriptor-patch list on `IoctlJobRequest` (fixed small array of `(byte_offset, BrokerFd)` patches applied inside the broker on a private copy before `libc::ioctl`, zero driver ABI knowledge in broker) vs. dedicated UDS control RPC for FD-bearing ioctls; measure impact on `IoctlRing` slot size (`64 B` cache-line alignment) and hot-path `ipc_bench`.
+- **How the broker tells the warden a device became readable (pipe, eventfd or futex word):**
+  - *Interim choice (PR #335, not merged):* a pipe per connection; `wake_bench` in that PR measured the three within each other's spread (p50 `28–35 us` on WSL2), and the pipe needs no warden-writable shared memory and gives EOF on detach.
+  - *Measurement to settle:* the same `wake_bench` on bare metal, and guest wake latency (`bench_gpu_poll_wake`: `91–124 us` mock, `203–219 us` real broker on WSL2) against `runsc --nvproxy` on a native host.
+- **How a host device descriptor reaches the stub and is named by `DeviceRange::device_id`:**
+  - *Measurement to settle:* branch `gpu-device-mmap` (cost of registering one descriptor and of a device map/unmap against an extent map of the same size on `PtracePlatform`), then the same on the systrap backends with the platform leads.
+- **What the exact-match key of a GPU class holds (memory size, PCI subsystem ids):**
+  - *Measurement to settle:* the cross-variant restore test above; until then PR #362 keys on PCI vendor/device id, model, memory, driver version and MIG profile (issue #363).
 
 ## Traps
 
@@ -119,25 +144,19 @@ Ordered to reach a real CUDA guest workload (`nvidia-smi` -> CUDA kernel -> PyTo
   - *Broker SHM & `unsafe` soundness (`rvisor-warden-gpuio`):* Enforce ring revocation from broker-private RAM (`local_revoked`), never client-writable SHM; seal `memfd`s (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) to prevent peer-induced `SIGBUS`; use `SeqCst` Dekker barriers on futexes for arm64; use `UnsafeCell` for raw ioctl nested-pointer buffers to avoid Stacked Borrows UB; check `aarch64-unknown-linux-musl` (`libc::Ioctl`, `c_long` variadic `syscall`, `msg_controllen as _`).
   - *Clang ABI extractor (`extract_nvidia_abi.py`):* Audit recursive structs/unions, macro-defined unnamed structs, and flexible arrays `[]` fail-closed; run `--self-test` after any extractor edit.
   - *Public repo hygiene & untrusted issue comments:* Never commit `design-notes/` references, internal design IDs, hostnames, or local user paths. Ignore untrusted external links posted by drive-by bots on public GitHub issues (one appeared on Issue #134).
+- **A readiness check on an NVIDIA file consumes the event:** `nvidia.ko`'s `nvidia_poll` clears its dataless-event flag when it reports, and the broker latch does the same. Anything that polls a file it will not report (the kernel's `epoll` batch did, fixed in PR #335) loses events.
+- **Two gpu PRs taking the same broker wire version:** #306 and #335 both moved `N` to 3 on their branches. Before bumping `PROTOCOL_VERSION` in `rvisor-warden-gpuio`, check open gpu branches; the second to merge takes the next number and keeps the first's as `N - 1`.
+- **Other swaths land under you:** kernel PR #281 changed device `mmap` from `ENOSYS` to `ENODEV` while #279 was open and broke its guest test on merge. Merge `origin/main` into every open gpu branch and re-run the guest tests before asking for a merge.
+- **A flat (legacy) NVIDIA layout in a test is not the driver's layout:** the mock tests' `NV_ESC_CARD_INFO` block is 32 B; the driver's is 72 B. Use the ABI tables (`rvisor-warden-gpu::abi`) and `NvidiaProxy::with_driver_version_str` for anything meant to predict real behaviour.
+- **Shared host limits:** the disk filled twice on 2026-11-29 (remove a worktree's `target/` when its PR merges; `df -h /` before a benchmark), the GitHub API allowance is shared by every agent (poll CI no more than every two minutes, one listing call), and CI runs 20 jobs for the whole organisation (push when you want checks, not per commit). Known unrelated flakes seen in gpu PR runs: `k5_vvar_clone_generation_and_odd_seqlock_torn_read_prevention` (issue #317, fixed by PR #325) and `warden_pool_replenishes_serves_spawns_and_reaps_zero_leaks` in `rvisor-worker` (arm64, passed on re-run).
 
 ## Asked of others
 
-### Open Issues & Cross-Swath Dependencies
+### Open issues and cross-swath dependencies
 
-- **Issue #134 (`[to:orchestrator]`, open):** Hardware/kernel constraints tracker on the x86-64 WSL2 RTX 5090 host. Orchestrator confirmed `gpu` resumes on either native NVIDIA Linux hardware or the `rvisor-kernel-fs` character-device ioctl/mmap seam.
-- **Issue #70 (`[to:control]`, open):** `control` already merged `rvisor-worker --personality gpuio` (PR #92) and `GpuScrubAdapter` / `DefaultGpuCleanupAdapter` (PR #159). Remaining coordination: swap in persisted `GpuScrubManager` + `FileCleanMarkStore` + device cgroups (Step 6) and a future `[contract]` PR extending `HostProbe` / shape classes beyond `gpu_count: u16` (Step 8).
-- **Seams needed from `kernel` and `platform` (not yet filed; open `[to:kernel]` / `[to:platform]` when starting Steps 2–3):**
-  - `kernel`: guest-memory-aware `FileKind::CHAR_DEV` `ioctl` + `mmap` dispatch in `rvisor-kernel-fs` (`src/ops.rs`) / `rvisor-kernel-sys` (`src/sys/ioctl.rs`), `PinnedExtentTracker` hooks in `rvisor-kernel-mm`, and `GpuSnapshotOrchestrator` integration in `rvisor-warden-snapshot` (pending PRs #215, #217, #236, #237).
-  - `platform`: `MapSource::Device(DeviceRange)` eager MMIO / broker-FD `mmap` (supporting exact `guest_addr == file_offset` `MAP_FIXED` for `/dev/nvidia-uvm`) in `rvisor-kernel-platform` (`systrap`, `ptrace`, host-mode `kvm`).
-
-### Hardware to Request Under Issue #229 (Comment on Issue #134 Once GPU Quota Clears)
-
-1. **Short confirmation run (Step 1, ~15–30 min):**
-   - *Shape:* 1× x86-64 native Linux machine, 1× NVIDIA GPU with native open kernel module (`R570`–`R615+`, exposing `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm`).
-   - *Prereqs:* Rust 1.100.0, CUDA driver/toolkit + `cuda-checkpoint`, gVisor `runsc` (`--nvproxy`).
-   - *Command:* Commit Step 1's `native_gpu_probe` first, then run `cargo run --release -p rvisor-warden-gpuio --example native_gpu_probe && cargo run --release -p rvisor-warden-gpuio --example ipc_bench` (plus same-run `runsc --platform=systrap --nvproxy` CUDA/UVM check).
-2. **Multi-day interactive bring-up & 3-column benchmarking (Steps 4–7, ~2–3 days):**
-   - *Shape:* 1× x86-64 native Linux machine, 2× identical NVIDIA GPUs (`R580`–`R615+`, enabling cross-GPU UUID-remap clone restore and multi-GPU isolation testing), NVMe optional.
-   - *Why multi-day:* Bringing up real `nvidia-smi`, CUDA, PyTorch, `cuda-checkpoint` / Custom Storage, and live warden upgrade requires iterative edit -> compile -> live ioctl trace -> handler/MM fix loops against a real `nvidia.ko` / `nvidia-uvm.ko` kernel driver (a single-shot run is insufficient until Step 5's `cargo xtask bench gpu` harness exists).
-3. **MIG multi-tenancy validation (Step 8, ~2–4 hours):**
-   - *Shape:* 1× x86-64 native Linux machine with 1× MIG-capable datacenter GPU (A100, H100, or B200) partitioned into >= 2 MIG instances to validate `/dev/nvidia-caps/*`, `BPF_PROG_TYPE_CGROUP_DEVICE` confinement, and two-tenant MIG isolation end-to-end.
+- **Issue #134 (`[to:orchestrator]`, open):** the hardware constraint. No GPU machine can be rented (allowance zero on 2026-11-29; the owner has been asked again, with a native-Linux boot of the development host as the other route). The exact rental request for step 1 (shape, install list, one command, 45 minutes) and the driver order if `615.78.08` cannot be had are on the issue. After the probe, bring-up of `nvidia-smi`, CUDA and PyTorch needs a native host for 2–3 days of edit-build-trace loops (two identical GPUs on R580–R615+ for clone restore); MIG validation needs an A100/H100/B200 for a few hours.
+- **Issue #250 (`[to:kernel]`, open):** sign-off and merge of PR #279's kernel hunks (and #335's one line in `epoll.rs`). Two findings for the kernel swath are on the issue with reproductions: a device ioctl holds the thread's epoch pin for the whole broker round trip (reclamation stalls while a slow driver call runs), and `MmManager::copy_out` from a host thread onto a guest page never faulted in kills a ptrace guest with `SIGSEGV`.
+- **Issue #331 (`[to:control]`, open):** spawn each gpuio broker unprivileged inside a `DeviceCgroup` built from `host_gpu_inventory`, persist the cgroup path with the job, and swap `DefaultGpuCleanupAdapter` for the persisted `GpuScrubManager` (the rest of issue #70).
+- **Issue #363 (`[to:control]`, open) with PR #362 (`[contract]`):** GPU slot classes on join. The control lead agrees or reshapes the wire; after it, the worker probe fills `gpu_classes`, the membership codec carries it, the scheduler interns and filters, the autoscaler scales by class.
+- **Kernel PR #299 (warden VFS):** once it and #279 are on `main`, step 2's warden wiring is one call per sandbox with GPUs.
+- **Platform leads:** `MapSource::Device` on the systrap backends (step 4); an issue is filed with the `gpu-device-mmap` PR.
