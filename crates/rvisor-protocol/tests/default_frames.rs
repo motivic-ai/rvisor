@@ -16,8 +16,9 @@ use rvisor_protocol::{
     RECORD_VERSION, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode, SnapshotParts,
     SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem,
     SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest, TerminateResponse,
-    TerminateStatus, WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate,
-    WireError, WorkerMessage,
+    TerminateStatus, WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted,
+    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
+    WorkerMessage,
 };
 
 const GOLDEN: &str = include_str!("golden/default_frames_v2.txt");
@@ -330,6 +331,35 @@ fn warden_samples() -> Vec<(&'static str, WardenControlMessage)> {
             "warden_renew_lease_ack",
             WardenControlMessage::RenewLeaseAck,
         ),
+        (
+            "warden_start_from_manifest",
+            WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+                job_id: JobId::new(2, 101),
+                worker_id: 77,
+                attempt: Attempt(2),
+                epoch: PlacementEpoch(4),
+                manifest: BlobId::new(index, [0xCC; 32]),
+                spec_blob: BlobId::new(index, [0xAA; 32]),
+                mode: SpawnMode::Clone,
+                lease_deadline_ms: 12_000,
+            }),
+        ),
+        (
+            "warden_snapshot",
+            WardenControlMessage::Snapshot(WardenSnapshot {
+                epoch: PlacementEpoch(4),
+                mode: SnapshotMode::Fork,
+                parts: SnapshotParts::FS_AND_MEMORY,
+            }),
+        ),
+        (
+            "warden_snapshot_committed",
+            WardenControlMessage::SnapshotCommitted(WardenSnapshotCommitted {
+                manifest: BlobId::new(index, [0x5A; 32]),
+                captured_parts: SnapshotParts::FS_AND_MEMORY,
+                bytes_written: 16 * 1024 * 1024,
+            }),
+        ),
     ]
 }
 
@@ -376,7 +406,7 @@ fn default_frames_are_v2_and_byte_identical_to_the_golden_file() {
         assert_eq!(header.version, 2, "{line}");
         msg_types.push(header.msg_type);
     }
-    let every_type: Vec<u16> = (1..=18).chain(100..=110).collect();
+    let every_type: Vec<u16> = (1..=18).chain(100..=113).collect();
     msg_types.sort_unstable();
     assert_eq!(msg_types, every_type);
 }
@@ -411,14 +441,16 @@ fn the_class_list_version_exists_for_the_join_alone_and_no_session_negotiates_it
         assert_eq!(msg.encode_frame_with_version(V, 7), refused, "{name}");
     }
 
-    // Any other frame relabelled is refused at the header, as a build without the list refuses it.
+    // Relabelled, every frame fails the session header; only the join passes the worker header.
     for line in GOLDEN.lines().filter(|l| !l.starts_with('#')) {
         let (name, hex) = line.split_once(' ').unwrap();
         let mut frame = unhex(hex);
         frame[4] = V as u8;
-        let header = FrameHeader::decode(&frame);
         let payload = &frame[FrameHeader::WIRE_LEN..];
         let msg_type = u16::from_le_bytes([frame[6], frame[7]]);
+        let session = FrameHeader::decode(&frame);
+        assert_eq!(session, Err(WireError::UnsupportedVersion(V)), "{name}");
+        let header = FrameHeader::decode_worker(&frame);
         if name == "join_request" {
             assert_eq!(header.unwrap().version, V);
             continue;
@@ -430,6 +462,41 @@ fn the_class_list_version_exists_for_the_join_alone_and_no_session_negotiates_it
         } else {
             let got = WorkerMessage::decode_payload(V, msg_type, payload);
             assert_eq!(got, Err(WireError::UnsupportedVersion(V)), "{name}");
+        }
+    }
+}
+
+/// `FrameHeader::decode`, which the warden channel and every reader in the tree call, refuses
+/// a header by its version alone, before any payload, as on main; only `decode_worker` and the
+/// worker decoders let a join through at `JOIN_GPU_CLASSES_VERSION`.
+#[test]
+fn only_the_worker_header_reads_a_join_at_the_class_list_version() {
+    use rvisor_protocol::is_supported_version;
+    for version in 0..=V + 1 {
+        for msg_type in 0..=u16::MAX {
+            let header = FrameHeader {
+                version,
+                msg_type,
+                payload_len: 64,
+                correlation_id: 7,
+            }
+            .encode();
+            let at = format!("({version}, {msg_type})");
+            let refused = Some(WireError::UnsupportedVersion(version));
+            let session = is_supported_version(version);
+            let worker = session || (version == V && msg_type == 1);
+
+            assert_eq!(FrameHeader::decode(&header).is_ok(), session, "{at}");
+            assert_eq!(FrameHeader::decode_worker(&header).is_ok(), worker, "{at}");
+            if !session {
+                assert_eq!(FrameHeader::decode(&header).err(), refused, "{at}");
+                let warden = WardenControlMessage::decode_frame(&header).err();
+                assert_eq!(warden, refused, "{at}");
+            }
+            if !worker {
+                let got = WorkerMessage::decode_frame(&header).err();
+                assert_eq!(got, refused, "{at}");
+            }
         }
     }
 }

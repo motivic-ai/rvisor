@@ -39,7 +39,18 @@ impl FrameHeader {
         out
     }
 
+    /// Header of a frame at a session version. The warden channel reads only these.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        Self::decode_with(bytes, |version, _| is_supported_version(version))
+    }
+
+    /// Header on the worker channel: a session version, or a `JoinRequest` at
+    /// [`JOIN_GPU_CLASSES_VERSION`].
+    pub fn decode_worker(bytes: &[u8]) -> Result<Self, WireError> {
+        Self::decode_with(bytes, is_supported_frame)
+    }
+
+    fn decode_with(bytes: &[u8], supported: fn(u16, u16) -> bool) -> Result<Self, WireError> {
         if bytes.len() < Self::WIRE_LEN {
             return Err(WireError::BufferTooShort {
                 expected: Self::WIRE_LEN,
@@ -52,7 +63,7 @@ impl FrameHeader {
         }
         let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
         let msg_type = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
-        if !is_supported_frame(version, msg_type) {
+        if !supported(version, msg_type) {
             return Err(WireError::UnsupportedVersion(version));
         }
         let payload_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -857,7 +868,7 @@ impl WorkerMessage {
 
     /// Decode a complete frame (`FrameHeader` + payload) into `(header, message)`.
     pub fn decode_frame(bytes: &[u8]) -> Result<(FrameHeader, Self), WireError> {
-        let header = FrameHeader::decode(bytes)?;
+        let header = FrameHeader::decode_worker(bytes)?;
         let expected_total = FrameHeader::WIRE_LEN + header.payload_len as usize;
         if bytes.len() < expected_total {
             return Err(WireError::BufferTooShort {
