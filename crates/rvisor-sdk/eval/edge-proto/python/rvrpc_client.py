@@ -133,6 +133,7 @@ class RvrpClientConn:
         min_version: int = 1,
         max_version: int = 2,
         max_message_bytes: int = DEFAULT_MAX_MSG_BYTES,
+        enforce_client_max_send: bool = True,
         initial_stream_window: int = DEFAULT_STREAM_WINDOW,
         initial_conn_window: int = DEFAULT_CONN_WINDOW,
         connect_timeout: float = 5.0,
@@ -161,6 +162,7 @@ class RvrpClientConn:
         self._conn_send_window = initial_conn_window
         self._conn_recv_unacked = 0
         self.max_message_bytes = max_message_bytes
+        self._enforce_client_max_send = enforce_client_max_send
         self.negotiated_version: Optional[int] = None
         self._handshake_err: Optional[RvrpError] = None
         self.goaway_last_stream_id: Optional[int] = None
@@ -322,7 +324,7 @@ class RvrpClientConn:
         with self._cv:
             if self._transport_err is None:
                 self._transport_err = err_msg
-            for st in self._streams.values():
+            for st in list(self._streams.values()):
                 if not st.ended:
                     st.ended = True
                     st.q.put(("err", err_msg))
@@ -355,7 +357,7 @@ class RvrpClientConn:
         metadata: Optional[List[Tuple[str, str]]] = None,
     ) -> bytes:
         payload = _encode_open_payload(auth_token, metadata, body)
-        if len(payload) > self.max_message_bytes:
+        if self._enforce_client_max_send and len(payload) > self.max_message_bytes:
             raise RvrpError(
                 StatusCode.RESOURCE_EXHAUSTED,
                 f"request payload {len(payload)} exceeds max {self.max_message_bytes}",
@@ -483,7 +485,8 @@ class RvrpClientStream:
             rem = self._deadline - time.monotonic()
             if rem <= 0:
                 self._finished = True
-                self._conn._streams.pop(self.stream_id, None)
+                with self._conn._lock:
+                    self._conn._streams.pop(self.stream_id, None)
                 try:
                     self._conn._send_raw(
                         _pack_frame(
@@ -541,12 +544,14 @@ class RvrpClientStream:
                 continue
             if kind == "end":
                 self._finished = True
-                self._conn._streams.pop(self.stream_id, None)
+                with self._conn._lock:
+                    self._conn._streams.pop(self.stream_id, None)
                 code, msg = val
                 if code == StatusCode.OK:
                     return None
                 raise RvrpError(code, msg)
             if kind == "err":
                 self._finished = True
-                self._conn._streams.pop(self.stream_id, None)
+                with self._conn._lock:
+                    self._conn._streams.pop(self.stream_id, None)
                 raise RvrpError(StatusCode.UNAVAILABLE, val)

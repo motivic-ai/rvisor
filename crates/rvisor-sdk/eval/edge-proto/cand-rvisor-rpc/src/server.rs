@@ -279,6 +279,7 @@ pub struct RvrpServer {
     addr: SocketAddr,
     backend: Arc<MockBackend>,
     stop: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     conns: Arc<Mutex<Vec<Arc<ServerConnShared>>>>,
     accept_handle: Option<JoinHandle<()>>,
 }
@@ -302,19 +303,22 @@ impl RvrpServer {
             .map_err(|e| format!("set_nonblocking: {e}"))?;
 
         let stop = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
         let conns: Arc<Mutex<Vec<Arc<ServerConnShared>>>> = Arc::new(Mutex::new(Vec::new()));
 
         let stop_c = Arc::clone(&stop);
+        let draining_c = Arc::clone(&draining);
         let conns_c = Arc::clone(&conns);
         let backend_c = Arc::clone(&backend);
 
         let accept_handle = thread::Builder::new()
             .name("rvrpc-accept".to_owned())
             .spawn(move || {
-                let mut conn_threads = Vec::new();
-                while !stop_c.load(Ordering::Acquire) {
+                let mut conn_threads: Vec<JoinHandle<()>> = Vec::new();
+                while !stop_c.load(Ordering::Acquire) && !draining_c.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((std_tcp, _)) => {
+                            conn_threads.retain(|h| !h.is_finished());
                             let _ = std_tcp.set_nodelay(true);
                             if std_tcp.set_nonblocking(true).is_err() {
                                 continue;
@@ -345,6 +349,7 @@ impl RvrpServer {
                         Err(_) => break,
                     }
                 }
+                drop(listener);
                 for h in conn_threads {
                     let _ = h.join();
                 }
@@ -355,6 +360,7 @@ impl RvrpServer {
             addr,
             backend,
             stop,
+            draining,
             conns,
             accept_handle: Some(accept_handle),
         })
@@ -368,9 +374,11 @@ impl RvrpServer {
         &self.backend
     }
 
-    /// Initiate graceful drain (`GOAWAY`): stop accepting new streams on every open
-    /// connection while letting all currently active streams finish cleanly!
+    /// Initiate graceful drain (`GOAWAY`): stop accepting new TCP connections and
+    /// refuse new streams on every open connection while letting all currently
+    /// active streams finish cleanly.
     pub fn initiate_graceful_drain(&self) {
+        self.draining.store(true, Ordering::Release);
         let list = self.conns.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for conn in list {
             let mut g = conn.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -593,11 +601,27 @@ fn parse_server_frames(
             let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.max_message_bytes
         };
+        const HARD_WIRE_FRAME_LIMIT: usize = 16 * 1024 * 1024;
         let plen = hdr.payload_len as usize;
-        if plen > max_msg.saturating_add(4096) {
+        if plen > HARD_WIRE_FRAME_LIMIT {
+            return false;
+        }
+        if buf.len() - *pos < FRAME_HEADER_LEN + plen {
+            break;
+        }
+        let payload = &buf[*pos + FRAME_HEADER_LEN..*pos + FRAME_HEADER_LEN + plen];
+        *pos += FRAME_HEADER_LEN + plen;
+
+        // Enforce exact `max_message_bytes` on inbound RPC frames WITHOUT tearing down
+        // the connection so sibling/subsequent RPCs continue cleanly.
+        if (hdr.frame_type == FRAME_OPEN || hdr.frame_type == FRAME_DATA) && plen > max_msg {
             let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if hdr.stream_id != 0 {
-                let msg = format!("frame size {plen} exceeds max_message_bytes {max_msg}");
+                if let Some(st) = g.streams.remove(&hdr.stream_id) {
+                    st.cancelled.store(true, Ordering::Release);
+                    need_notify = true;
+                }
+                let msg = format!("message size {plen} exceeds max_message_bytes {max_msg}");
                 let f = RawFrame {
                     header: FrameHeader {
                         frame_type: FRAME_END_STREAM,
@@ -611,13 +635,8 @@ fn parse_server_frames(
                 };
                 enqueue_frame(&mut g.outbound, &f);
             }
-            return false;
+            continue;
         }
-        if buf.len() - *pos < FRAME_HEADER_LEN + plen {
-            break;
-        }
-        let payload = &buf[*pos + FRAME_HEADER_LEN..*pos + FRAME_HEADER_LEN + plen];
-        *pos += FRAME_HEADER_LEN + plen;
 
         match hdr.frame_type {
             FRAME_HELLO => {
@@ -870,6 +889,7 @@ fn handle_open_frame(
     };
     let backend_c = Arc::clone(backend);
     let truncate_after = cfg.truncate_after_chunks;
+    handler_threads.retain(|h| !h.is_finished());
     if let Ok(h) = thread::Builder::new()
         .name("rvrpc-stream".to_owned())
         .spawn(move || handle_stream_exec(stream, backend_c, truncate_after))

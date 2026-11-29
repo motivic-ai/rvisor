@@ -72,15 +72,19 @@ cargo build --release --workspace
 
 if [ "${MEASURE_CLEAN_BUILD:-1}" = "1" ]; then
   echo "-- Clean from-scratch --release compile time per arm (offline, cached registry) --"
+  _CLEAN_TD=""
+  trap '[ -n "${_CLEAN_TD:-}" ] && rm -rf "$_CLEAN_TD"' EXIT
   for arm in baseline-http-json cand-rvisor-rpc cand-grpc; do
-    td="$(mktemp -d "${TMPDIR:-/tmp}/rvisor-edge-clean-${arm}-$$-XXXXXX")"
+    _CLEAN_TD="$(mktemp -d "${TMPDIR:-/tmp}/rvisor-edge-clean-${arm}-$$-XXXXXX")"
     t0="$(date +%s%N)"
-    cargo build --release --offline --quiet -p "$arm" --target-dir "$td"
+    cargo build --release --offline --quiet -p "$arm" --target-dir "$_CLEAN_TD"
     t1="$(date +%s%N)"
-    rm -rf "$td"
+    rm -rf "$_CLEAN_TD"
+    _CLEAN_TD=""
     ms="$(( (t1 - t0) / 1000000 ))"
     printf "  %-20s clean --release compile: %d.%03d s\n" "$arm" "$((ms / 1000))" "$((ms % 1000))"
   done
+  trap - EXIT
 fi
 
 .venv/bin/python - <<'PY'

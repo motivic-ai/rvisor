@@ -740,6 +740,7 @@ struct ClientInner {
     local_stream_window: usize,
     local_conn_window: usize,
     max_message_bytes: usize,
+    enforce_client_max_send: bool,
     negotiated_version: Option<u16>,
     handshake_err: Option<RpcError>,
     goaway_last_stream_id: Option<u32>,
@@ -753,6 +754,9 @@ pub struct ClientConnectConfig {
     pub min_version: u16,
     pub max_version: u16,
     pub max_message_bytes: u32,
+    /// When `true` (default), reject oversized outbound payloads locally before writing.
+    /// Set to `false` in conformance tests to exercise server-side `max_message_bytes` enforcement.
+    pub enforce_client_max_send: bool,
     pub initial_stream_window: u32,
     pub initial_conn_window: u32,
     pub tls: Option<Arc<ClientConfig>>,
@@ -766,6 +770,7 @@ impl Default for ClientConnectConfig {
             min_version: MIN_PROTOCOL_VERSION,
             max_version: CURRENT_PROTOCOL_VERSION,
             max_message_bytes: DEFAULT_MAX_MSG_BYTES,
+            enforce_client_max_send: true,
             initial_stream_window: DEFAULT_STREAM_WINDOW,
             initial_conn_window: DEFAULT_CONN_WINDOW,
             tls: None,
@@ -864,6 +869,7 @@ impl ClientConn {
                 local_stream_window: cfg.initial_stream_window as usize,
                 local_conn_window: cfg.initial_conn_window as usize,
                 max_message_bytes: cfg.max_message_bytes as usize,
+                enforce_client_max_send: cfg.enforce_client_max_send,
                 negotiated_version: None,
                 handshake_err: None,
                 goaway_last_stream_id: None,
@@ -1000,7 +1006,7 @@ impl ClientConn {
 
         let inbox = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if payload.len() > g.max_message_bytes {
+            if g.enforce_client_max_send && payload.len() > g.max_message_bytes {
                 return Err(RpcError::new(
                     StatusCode::ResourceExhausted,
                     format!(
@@ -1084,7 +1090,7 @@ impl ClientConn {
 
         let inbox = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if payload.len() > g.max_message_bytes {
+            if g.enforce_client_max_send && payload.len() > g.max_message_bytes {
                 return Err(RpcError::new(
                     StatusCode::ResourceExhausted,
                     "OPEN metadata exceeds max_message_bytes",
@@ -1164,7 +1170,7 @@ impl ClientStream {
 
     fn send_with_flags(&mut self, data: &[u8], flags: u8) -> Result<(), RpcError> {
         let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if data.len() > g.max_message_bytes {
+        if g.enforce_client_max_send && data.len() > g.max_message_bytes {
             return Err(RpcError::new(
                 StatusCode::ResourceExhausted,
                 format!(

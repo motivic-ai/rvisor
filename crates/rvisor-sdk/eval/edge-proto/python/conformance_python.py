@@ -383,6 +383,24 @@ def py_grpc_11_versioning() -> None:
     dec.ParseFromString(raw)
     assert dec.job_seq == 42 and dec.epoch == 9 and dec.deduplicated
 
+    # Wire-level version check: unsupported /rvisor.edge.v99.EdgeService/GetSandbox -> UNIMPLEMENTED.
+    proc, h, p = start_server([str(REL / "cand-grpc"), "serve", "--listen", "127.0.0.1:0"])
+    try:
+        ch = grpc.insecure_channel(f"{h}:{p}")
+        v99_call = ch.unary_unary(
+            "/rvisor.edge.v99.EdgeService/GetSandbox",
+            request_serializer=pb.GetSandboxRequest.SerializeToString,
+            response_deserializer=pb.SandboxRecord.FromString,
+        )
+        try:
+            v99_call(pb.GetSandboxRequest(job_shard=0, job_seq=1))
+            raise AssertionError("v99 service path succeeded")
+        except grpc.RpcError as exc:
+            assert exc.code() == grpc.StatusCode.UNIMPLEMENTED, exc.code()
+        ch.close()
+    finally:
+        stop_server(proc)
+
 
 # ============================================================================
 # Python RVRP (pure stdlib, 0 wheels) conformance tests
@@ -575,14 +593,21 @@ def py_rvrpc_09_max_message_bytes() -> None:
         str(REL / "cand-rvisor-rpc"), "serve", "--listen", "127.0.0.1:0", "--max-msg-bytes", "4096",
     ])
     try:
-        conn = rvrpc_client.RvrpClientConn(h, p)
+        # Disable client pre-send check so the 16 KiB payload crosses TCP to exercise server enforcement.
+        conn = rvrpc_client.RvrpClientConn(h, p, enforce_client_max_send=False)
         cli = rvrpc_pb.EdgeServiceClient(conn, auth_token=AUTH_TOKEN)
         try:
             cli.create_sandbox(
                 rvrpc_pb.CreateSandboxRequest(
-                    b"\x11" * 16, b"\x22" * 32, b"\x33" * 32,
-                    rvrpc_pb.JobTier.ON_DEMAND, rvrpc_pb.PreemptionOutcome.MOVE,
-                    500, 256, True, "x" * 16384,
+                    request_id=b"\x11" * 16,
+                    spec_digest=b"\x22" * 32,
+                    image_digest=b"\x33" * 32,
+                    tier=rvrpc_pb.JobTier.ON_DEMAND,
+                    preemption=rvrpc_pb.PreemptionOutcome.MOVE,
+                    wait_ready=True,
+                    cpu_millis=500,
+                    memory_mib=256,
+                    name="x" * 16384,
                 )
             )
             raise AssertionError("oversized message succeeded")

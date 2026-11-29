@@ -281,7 +281,7 @@ def bench_http_json(
             "spec_digest": "22" * 32,
             "image_digest": "33" * 32,
             "tier": "on-demand",
-            "preemption": "move",
+            "preemption_outcome": "move",
             "cpu_millis": 500,
             "memory_mib": 256,
             "wait_ready": True,

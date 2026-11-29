@@ -1204,6 +1204,18 @@ fn rvrp_08_graceful_drain(_rt: &tokio::runtime::Runtime) -> Result<(), String> {
             "in-flight stream got only {got}/10 chunks during drain"
         ));
     }
+    // Listener is dropped on drain so new TCP connections must also fail cleanly.
+    thread::sleep(Duration::from_millis(20));
+    let new_conn = ClientConn::connect(
+        srv.addr(),
+        ClientConnectConfig {
+            connect_timeout: Duration::from_millis(300),
+            ..Default::default()
+        },
+    );
+    if new_conn.is_ok() {
+        return Err("expected new TCP connection after graceful drain to fail".to_owned());
+    }
     Ok(())
 }
 
@@ -1213,8 +1225,16 @@ fn rvrp_09_max_message_bytes(_rt: &tokio::runtime::Runtime) -> Result<(), String
         ..Default::default()
     };
     let srv = RvrpServer::start(srv_cfg)?;
-    let conn = ClientConn::connect(srv.addr(), ClientConnectConfig::default())
-        .map_err(|e| e.to_string())?;
+    // Disable client pre-send check (matching `GrpcClientConfig::max_encoding_message_size`)
+    // so the 16 KiB payload crosses TCP and exercises `RvrpServer` enforcement + reuse.
+    let conn = ClientConn::connect(
+        srv.addr(),
+        ClientConnectConfig {
+            enforce_client_max_send: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
     let cli = RvrpClient::new(conn);
     let opts = CallOptions::with_auth(EVAL_AUTH_TOKEN);
 
