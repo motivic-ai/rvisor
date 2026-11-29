@@ -700,6 +700,7 @@ impl Plane {
         Ok((digest.trim().to_owned(), elapsed))
     }
 
+    /// Terminate a sandbox that must still be running (the worker delivered the kill).
     fn terminate(&mut self, job: &str) -> Result<(), String> {
         let (status, resp) = http(
             self.api_addr,
@@ -707,7 +708,7 @@ impl Plane {
             &format!("/v1/sandboxes/{job}/terminate"),
             "grace_ms=0\n",
         )?;
-        if status != 200 {
+        if status != 200 || !resp.lines().any(|l| l.trim() == "status=delivered") {
             return Err(format!(
                 "terminate {job} failed ({status}): {}",
                 resp.trim()

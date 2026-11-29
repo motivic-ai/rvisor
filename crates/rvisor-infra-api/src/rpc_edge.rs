@@ -250,10 +250,14 @@ impl ApiRpcHandler {
         }
         let effective_tenant_id = job_req.tenant_id;
         let memory_mib = job_req.memory_mib;
-        let (Ok(tier), Ok(_)) = (job_req.flags.tier(), job_req.flags.preemption_outcome()) else {
+        let (
+            Ok(tier @ (rvisor_protocol::JobTier::OnDemand | rvisor_protocol::JobTier::Spot)),
+            Ok(_),
+        ) = (job_req.flags.tier(), job_req.flags.preemption_outcome())
+        else {
             return Err(RpcError::new(
                 StatusCode::Unimplemented,
-                "the resumed job's tier or preemption outcome is unknown to this API",
+                "the resumed job's tier or preemption outcome is not served by this API",
             ));
         };
 

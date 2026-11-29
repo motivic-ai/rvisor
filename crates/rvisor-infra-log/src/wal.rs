@@ -62,6 +62,8 @@ pub(crate) enum WalPayload {
     Placement(PlacementRecord),
     Exit(ExitRecord),
     TermAdvance(LeaderTerm),
+    /// Kind 5. An N-1 binary refuses a WAL holding one as corruption: no downgrade after the
+    /// first owner record (rollout rule at `ShardCommand::ManifestOwner`).
     ManifestOwner {
         tenant_id: TenantId,
         manifest: Digest,

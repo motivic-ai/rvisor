@@ -84,6 +84,10 @@ pub enum ShardCommand {
     /// Deterministically prune expired `RequestId` dedup entries at `now_unix_ms`.
     Compact { now_unix_ms: u64 },
     /// `manifest` is a committed snapshot of `job_id`; the job's tenant owns it.
+    /// Rollout rule: every replica of a group runs a build that knows this tag before any API
+    /// front serves snapshots. An N-1 replica refuses the tag and applies nothing, so it
+    /// diverges (it denies restores the others allow); no downgrade once one is committed.
+    /// Issue #401 tracks enforcing this with a shard capability.
     ManifestOwner { job_id: JobId, manifest: Digest },
 }
 

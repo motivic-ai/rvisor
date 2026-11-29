@@ -851,14 +851,15 @@ fn handle_create_sandbox(
         Err(err) => return backend_unavailable_response(&err, wants_json),
     }
     let effective_tenant_id = job_req.tenant_id;
-    let (Ok(tier), Ok(preemption)) = (job_req.flags.tier(), job_req.flags.preemption_outcome())
+    let (Ok(tier @ (JobTier::OnDemand | JobTier::Spot)), Ok(preemption)) =
+        (job_req.flags.tier(), job_req.flags.preemption_outcome())
     else {
         return HttpResponse::error(
             wants_json,
             501,
             "Not Implemented",
             "unsupported_tier",
-            "the resumed job's tier or preemption outcome is unknown to this API",
+            "the resumed job's tier or preemption outcome is not served by this API",
         );
     };
 
@@ -2122,6 +2123,7 @@ impl ResumeTarget {
                 worker_id: self.remembered_worker,
                 ..prev.affinity_hint
             },
+            batch_start_deadline_unix_ms: prev.batch_start_deadline_unix_ms,
             ..req
         }
     }

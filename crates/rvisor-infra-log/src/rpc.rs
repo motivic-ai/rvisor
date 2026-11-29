@@ -287,6 +287,8 @@ pub enum ControlMessage {
         roots: Vec<LiveJobRoot>,
     },
     /// `manifest` is a committed snapshot of `job_id`; the job's tenant owns it.
+    /// An N-1 log server closes the connection on messages 25 to 28, so an API front fails
+    /// closed (503) against it.
     RecordManifestOwner {
         job_id: JobId,
         manifest: Digest,
