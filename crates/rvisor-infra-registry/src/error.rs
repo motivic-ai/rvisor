@@ -64,7 +64,7 @@ pub enum RegistryError {
     BlobNotUploaded(BlobId),
     /// A registration found the snapshot's lease lapsed, so GC may have swept what it references.
     LeaseLapsed(BlobId),
-    /// A family's base image is still uploaded and the family still has live snapshots.
+    /// A family's base image is still uploaded, with everything it references, so it stays pinned.
     BaseImageInUse(FamilyId),
     /// Underlying blob store or envelope error.
     Blob(BlobError),
@@ -99,7 +99,7 @@ impl fmt::Display for RegistryError {
             ),
             Self::BaseImageInUse(fid) => write!(
                 f,
-                "family {} has live snapshots and its base image is still uploaded",
+                "the base image of family {} is still uploaded and whole; only a lost one can be unpinned",
                 fid.0
             ),
             Self::Blob(err) => write!(f, "blob error: {err}"),

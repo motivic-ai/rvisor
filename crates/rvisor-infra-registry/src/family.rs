@@ -560,6 +560,12 @@ impl FamilyRegistryState {
     }
 }
 
+fn unknown_family(snapshot_id: BlobId, fid: FamilyId) -> RegistryError {
+    RegistryError::InvalidInput(format!(
+        "cannot register snapshot {snapshot_id:?} into unknown/purged family {fid}"
+    ))
+}
+
 /// Thread-safe (and optionally crash-safe disk-persisted) registry of leased snapshots,
 /// family arenas, and tenant-isolated `BlobProfile` hints.
 pub struct FamilyRegistry {
@@ -625,17 +631,18 @@ impl FamilyRegistry {
     }
 
     /// Returns whether the whole closure was checked: only a snapshot that has been a root since
-    /// it was checked skips that. A snapshot of an unknown family is left for the registration
-    /// itself to refuse, and a lapsed one is left for it to refuse with
-    /// [`RegistryError::LeaseLapsed`].
+    /// it was checked skips that. A lapsed one is left for the registration to refuse with
+    /// [`RegistryError::LeaseLapsed`], under the write lock.
     fn require_snapshot_uploaded(
         &self,
         snapshot_id: BlobId,
         family_id: Option<FamilyId>,
         now: u64,
     ) -> Result<bool, RegistryError> {
-        if family_id.is_some_and(|fid| self.get_family(fid).is_none()) {
-            return Ok(true);
+        if let Some(fid) = family_id
+            && self.get_family(fid).is_none()
+        {
+            return Err(unknown_family(snapshot_id, fid));
         }
         match self.get_snapshot_lease(&snapshot_id) {
             None => self
@@ -776,34 +783,27 @@ impl FamilyRegistry {
             .expect("FamilyRegistry::create_family failed; use try_create_family for fallible error handling")
     }
 
-    /// Stop pinning `family_id`'s base image, so that a base image lost after registration no
-    /// longer aborts every global mark. Returns `false` for an unknown family. While the family
-    /// has live snapshots this is refused with [`RegistryError::BaseImageInUse`] unless the base
-    /// image, or an index blob it references, is gone from every store global mark reads, since
-    /// then there is nothing left for the pin to protect.
+    /// Stop pinning `family_id`'s base image once it is lost (it, or an index blob it references,
+    /// is gone from every store global mark reads), so that it no longer aborts every global
+    /// mark. Returns `false` for an unknown family. A base image that is still whole is refused
+    /// with [`RegistryError::BaseImageInUse`]: the pin is what keeps it for snapshots not yet
+    /// registered, and an idle family is reclaimed whole by family GC.
     pub fn try_clear_base_image(&self, family_id: FamilyId) -> Result<bool, RegistryError> {
-        self.try_expire_leases()?;
         let Some(fam) = self.get_family(family_id) else {
             return Ok(false);
         };
-        let lost = match fam.base_image {
-            Some(base) => match self.require_uploaded([base], None) {
-                Ok(()) => false,
-                Err(RegistryError::BlobNotUploaded(_)) => true,
-                Err(err) => return Err(err),
-            },
-            None => true,
+        let Some(base) = fam.base_image else {
+            return Ok(true);
         };
+        match self.require_uploaded([base], None) {
+            Ok(()) => return Err(RegistryError::BaseImageInUse(family_id)),
+            Err(RegistryError::BlobNotUploaded(_)) => {}
+            Err(err) => return Err(err),
+        }
         self.mutate_and_persist(|st| {
             let Some(fam) = st.families.get_mut(&family_id) else {
                 return Ok((false, false));
             };
-            if fam.base_image.is_none() {
-                return Ok((true, false));
-            }
-            if !lost && !fam.live_snapshots.is_empty() {
-                return Err(RegistryError::BaseImageInUse(family_id));
-            }
             fam.base_image = None;
             st.registry_writes += 1;
             Ok((true, true))
@@ -825,16 +825,15 @@ impl FamilyRegistry {
     ) -> Result<(), RegistryError> {
         validate_blob_id(&snapshot_id)?;
         validate_ttl_ms("snapshot lease", ttl_ms)?;
-        let now = self.clock.now_unix_ms();
-        let closure_checked = self.require_snapshot_uploaded(snapshot_id, family_id, now)?;
-        let new_expiry = now.saturating_add(ttl_ms);
+        let checked_at = self.clock.now_unix_ms();
+        let closure_checked = self.require_snapshot_uploaded(snapshot_id, family_id, checked_at)?;
         self.mutate_and_persist(|st| {
+            let now = self.clock.now_unix_ms();
+            let new_expiry = now.saturating_add(ttl_ms);
             if let Some(fid) = family_id
                 && !st.families.contains_key(&fid)
             {
-                return Err(RegistryError::InvalidInput(format!(
-                    "cannot register snapshot {snapshot_id:?} into unknown/purged family {fid}"
-                )));
+                return Err(unknown_family(snapshot_id, fid));
             }
             if let Some(pruned) = st.refuse_lapsed(snapshot_id, now, closure_checked) {
                 return Ok((Err(RegistryError::LeaseLapsed(snapshot_id)), pruned));
@@ -888,15 +887,14 @@ impl FamilyRegistry {
         added_delta_bytes: u64,
     ) -> Result<(), RegistryError> {
         validate_blob_id(&snapshot_id)?;
-        let now = self.clock.now_unix_ms();
-        let closure_checked = self.require_snapshot_uploaded(snapshot_id, family_id, now)?;
+        let checked_at = self.clock.now_unix_ms();
+        let closure_checked = self.require_snapshot_uploaded(snapshot_id, family_id, checked_at)?;
         self.mutate_and_persist(|st| {
+            let now = self.clock.now_unix_ms();
             if let Some(fid) = family_id
                 && !st.families.contains_key(&fid)
             {
-                return Err(RegistryError::InvalidInput(format!(
-                    "cannot pin snapshot {snapshot_id:?} into unknown/purged family {fid}"
-                )));
+                return Err(unknown_family(snapshot_id, fid));
             }
             if let Some(pruned) = st.refuse_lapsed(snapshot_id, now, closure_checked) {
                 return Ok((Err(RegistryError::LeaseLapsed(snapshot_id)), pruned));
@@ -945,9 +943,9 @@ impl FamilyRegistry {
         ttl_ms: u64,
     ) -> Result<bool, RegistryError> {
         validate_ttl_ms("snapshot lease", ttl_ms)?;
-        let now = self.clock.now_unix_ms();
-        let new_expiry = now.saturating_add(ttl_ms);
         self.mutate_and_persist(|st| {
+            let now = self.clock.now_unix_ms();
+            let new_expiry = now.saturating_add(ttl_ms);
             let Some(entry) = st.snapshots.get_mut(snapshot_id) else {
                 return Ok((false, false));
             };
