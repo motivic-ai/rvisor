@@ -63,7 +63,8 @@ pub use snapshot::{
     SnapshotOpenHandle, VOLUME_SNAPSHOT_MAGIC, VOLUME_SNAPSHOT_VERSION, VolumeMountSnapshot,
 };
 pub use transport::{
-    BlobReader, BlobUploader, RingVolumePeer, RingVolumeTransport, VolumeTransport,
+    BlobReader, BlobUploader, RelayVolumeTransport, RingVolumePeer, RingVolumeTransport,
+    VolumeTransport,
 };
 
 /// Kernel lock level corresponding to directory-lease local metadata state.
