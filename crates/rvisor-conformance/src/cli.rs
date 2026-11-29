@@ -563,7 +563,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     println!(
         "\nConformance run summary (runner={}, wall={}):\n\
          \x20 Binaries: {} total | {} passed | {} failed | {} skipped | {} crashed | {} timed_out | {} error\n\
-         \x20 Subtests: {} total | {} passed | {} failed | {} skipped | {} crashed",
+         \x20 Subtests: {} total | {} passed | {} failed | {} skipped | {} crashed | {} not_run",
         matrix.host.runner,
         format_duration_ms(matrix.wall_elapsed_ms),
         s.binaries_total,
@@ -577,7 +577,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         s.subtests_passed,
         s.subtests_failed,
         s.subtests_skipped,
-        s.subtests_crashed
+        s.subtests_crashed,
+        s.subtests_not_run
     );
 
     if let Some(json_path) = &matrix_json {
