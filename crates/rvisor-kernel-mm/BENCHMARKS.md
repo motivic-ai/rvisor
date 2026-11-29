@@ -812,13 +812,12 @@ kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanne
    ~0.3 MiB of touched pages for `1/1`, on all three platforms. Every backed page is scanned:
    `dirty_pages_scanned` 65 / 1025 / 4097.
 2. **`discard_zero_pages` on by default.** It returns the window pages (960 for `16/512`, 4032
-   for eager) and leaves only the touched pages committed. Its cost is background commit time,
-   not the stop-the-world pause: on the quieter `0e54c45` run it added 0.4–1.9 ms to a `16/512`
-   capture and 1.8–4.4 ms to `64/64` and eager on systrap; ptrace and KVM overlap there except
-   KVM `64/64`, and at `95d7d43` nearly every pair overlaps. On the dense 16 MiB guest it frees
-   the 60 KiB of zero pages (16460 -> 16400 KiB) and the totals overlap. About a millisecond of
-   background work for 3.75 MiB per sparse 16 MiB is worth it; turn it off per capture if commit
-   latency matters more than host memory.
+   for eager) and leaves only the touched pages committed. Its time cost is not decided at
+   `95d7d43`: every off/on range overlaps but one, by 0.1 ms. The quieter run at `0e54c45`,
+   before the merge with #237, separated it on systrap only (+0.4–1.9 ms for `16/512`,
+   +1.8–4.4 ms for `64/64` and eager). The default rests on the memory figure, a page count
+   that does not move with load: 960 pages (3.75 MiB) per sparse 16 MiB for `16/512`. Turn it
+   off per capture if commit latency matters more than host memory.
 3. **Still `16/512`, not eager.** Discard removes eager's memory cost but not its scan cost: a
    Full capture of the sparse 16 MiB region takes 16.6–33.2 ms for eager against 4.4–9.3 ms for
    `16/512` on systrap at `95d7d43` (17.2–21.6 vs 4.6–6.5 ms at `0e54c45`; no overlap in

@@ -754,9 +754,9 @@ fn bench_rvisor_backend(
         let full = orig
             .snapshot_live(&store, capture_options(job1, SnapshotMode::Full))
             .expect("live Full snapshot");
+        let full_wall = t_full.elapsed().as_secs_f64() * 1000.0;
         let memfd_after_full = memfd_committed_kib();
         m.full_scanned = full.stats.dirty_pages_scanned;
-        let full_wall = t_full.elapsed().as_secs_f64() * 1000.0;
         m.full_stw_ms.push(full.stats.stw_pause_ns as f64 / 1e6);
         m.full_bg_ms
             .push(full.stats.background_commit_ns as f64 / 1e6);
@@ -774,9 +774,9 @@ fn bench_rvisor_backend(
         let delta = orig
             .snapshot_live(&store, capture_options(job1, SnapshotMode::Delta))
             .expect("live Delta snapshot");
+        let delta_wall = t_delta.elapsed().as_secs_f64() * 1000.0;
         m.memfd_kib = [memfd_before, memfd_after_full, memfd_committed_kib()];
         m.delta_scanned = delta.stats.dirty_pages_scanned;
-        let delta_wall = t_delta.elapsed().as_secs_f64() * 1000.0;
         m.delta_stw_ms.push(delta.stats.stw_pause_ns as f64 / 1e6);
         m.delta_bg_ms
             .push(delta.stats.background_commit_ns as f64 / 1e6);
