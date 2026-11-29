@@ -302,3 +302,44 @@ fn free_follows_the_driver_and_a_failed_call_copies_nothing_out() {
     assert!(rig.free(client, client).0.is_err());
     assert_eq!(rig.dispatched(), before);
 }
+
+#[test]
+fn device_share_and_target_clients_must_be_this_guests() {
+    let rig = Rig::new();
+    let client = rig.client();
+    // The host instance is known once GET_ID_INFO_V2 ran.
+    let mut q = vec![0u8; 32];
+    q[..4].copy_from_slice(&rig.virtual_gpu_id().to_le_bytes());
+    rig.control(client, client, c::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, &q)
+        .ok();
+    use rvisor_warden_gpu::abi::structs::Nv0080AllocParameters;
+    let before = rig.dispatched();
+    for (share, target) in [(0xBAD0, 0), (0, 0xBAD1)] {
+        let p = Nv0080AllocParameters {
+            h_client_share: NvHandle(share),
+            h_target_client: NvHandle(target),
+            ..Default::default()
+        };
+        let a = rig.alloc(
+            client,
+            client,
+            0xD0,
+            c::NV01_DEVICE_0.raw(),
+            Some(&p.to_bytes()),
+        );
+        assert!(a.ret.is_err(), "{:?}", a.ret);
+    }
+    assert_eq!(rig.dispatched(), before);
+    let p = Nv0080AllocParameters {
+        h_client_share: NvHandle(client),
+        ..Default::default()
+    };
+    let a = rig.alloc(
+        client,
+        client,
+        0xD0,
+        c::NV01_DEVICE_0.raw(),
+        Some(&p.to_bytes()),
+    );
+    assert_eq!(a.handle(), 0xD0);
+}

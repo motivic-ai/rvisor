@@ -41,6 +41,7 @@ struct AllocHeader {
     class: u32,
     params: u64,
     rights: u64,
+    flags: u32,
     new_off: usize,
     params_off: usize,
     rights_off: usize,
@@ -57,6 +58,7 @@ impl AllocHeader {
                 class: p.h_class,
                 params: p.p_alloc_parms.0,
                 rights: p.p_rights_requested.0,
+                flags: p.flags,
                 new_off: offset_of!(Nvos64Parameters, h_object_new),
                 params_off: offset_of!(Nvos64Parameters, p_alloc_parms),
                 rights_off: offset_of!(Nvos64Parameters, p_rights_requested),
@@ -70,6 +72,7 @@ impl AllocHeader {
                 class: p.h_class,
                 params: p.p_alloc_parms.0,
                 rights: 0,
+                flags: 0,
                 new_off: offset_of!(Nvos21Parameters, h_object_new),
                 params_off: offset_of!(Nvos21Parameters, p_alloc_parms),
                 rights_off: 0,
@@ -193,6 +196,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let primary = read_guest(mem, addr, len)?;
         let h = AllocHeader::parse(&primary)?;
         let caps = capability_mask_to_driver_caps(fd.capabilities);
+        // With this flag the driver takes `paramsSize` as the length of a serialized blob
+        // in the class-sized buffer (`serverDeserializeAllocDown`); userspace never sets it.
+        if h.flags & c::NVOS64_FLAGS_FINN_SERIALIZED != 0 {
+            self.record_denied(super::DeniedCall::Alloc(h.class));
+            return self.alloc_status(addr, mem, &primary, &h, c::NV_ERR_INVALID_ARGUMENT);
+        }
 
         // `NV01_EVENT` is not allocatable: the class is the one in its parameters
         // (`_fixupAllocParams`). Read once; the handler reuses these bytes.

@@ -784,6 +784,11 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let primary = read_guest(mem, addr, len)?;
         let p = Nvos54Parameters::from_bytes(&primary).map_err(abi_err)?;
         let caps = capability_mask_to_driver_caps(fd.capabilities);
+        // As for NVOS64: a serialized blob the driver would size by `paramsSize`.
+        if p.flags & c::NVOS54_FLAGS_FINN_SERIALIZED != 0 {
+            self.record_denied(super::DeniedCall::Control(p.cmd));
+            return self.control_status(addr, mem, &primary, c::NV_ERR_INVALID_ARGUMENT);
+        }
         let spec = match abi.check_rm_control(p.cmd, caps, p.params_size) {
             Ok(spec) => spec,
             Err(AbiError::UnknownCommand(_)) if is_gsp_forwarded_control(p.cmd) => {

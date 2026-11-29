@@ -917,3 +917,146 @@ fn bus_info_hides_the_interrupt_line_and_shows_the_guest_pci_location() {
         );
     }
 }
+
+#[test]
+fn finn_serialized_blocks_are_refused_before_the_driver() {
+    use rvisor_warden_gpu::abi::NvHandle;
+    use rvisor_warden_gpu::abi::structs::Nvos64Parameters;
+    let rig = Rig::new();
+    let client = rig.client();
+    let before = rig.dispatched();
+    let p = Nvos54Parameters {
+        h_client: NvHandle(client),
+        h_object: NvHandle(client),
+        cmd: c::NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,
+        flags: c::NVOS54_FLAGS_FINN_SERIALIZED,
+        params: NvP64(B),
+        params_size: 4,
+        status: 0,
+    };
+    rig.put(real_rm::A, &p.to_bytes());
+    let req = real_rm::nv_iowr(c::NV_ESC_RM_CONTROL, 32);
+    assert_eq!(rig.ioctl(&rig.ctl, req, 32), Ok(0));
+    let out = Nvos54Parameters::from_bytes(&rig.get(real_rm::A, 32)).unwrap();
+    assert_eq!(out.status, c::NV_ERR_INVALID_ARGUMENT);
+
+    let a = Nvos64Parameters {
+        h_root: NvHandle(client),
+        h_object_parent: NvHandle(client),
+        h_object_new: NvHandle(0xCC00),
+        h_class: c::NV_CONFIDENTIAL_COMPUTE.raw(),
+        p_alloc_parms: NvP64(B),
+        params_size: 0x10_0000,
+        flags: c::NVOS64_FLAGS_FINN_SERIALIZED,
+        ..Default::default()
+    };
+    rig.put(real_rm::A, &a.to_bytes());
+    let req = real_rm::nv_iowr(c::NV_ESC_RM_ALLOC, 48);
+    assert_eq!(rig.ioctl(&rig.ctl, req, 48), Ok(0));
+    let out = Nvos64Parameters::from_bytes(&rig.get(real_rm::A, 48)).unwrap();
+    assert_eq!(out.status, c::NV_ERR_INVALID_ARGUMENT);
+    assert_eq!(rig.dispatched(), before);
+}
+
+#[test]
+fn gsp_controls_are_capped_at_one_mebibyte() {
+    use rvisor_warden_gpu::abi::NvHandle;
+    let rig = Rig::new();
+    let client = rig.client();
+    let before = rig.dispatched();
+    let p = Nvos54Parameters {
+        h_client: NvHandle(client),
+        h_object: NvHandle(0x5D),
+        cmd: 0x2080_8159,
+        flags: 0,
+        params: NvP64(B),
+        params_size: (1 << 20) + 1,
+        status: 0,
+    };
+    // Guest memory large enough that only the cap stands between the block and the driver.
+    let mem = rvisor_warden_gpu::passthrough::AtomicGuestMemory::new(real_rm::MEM_BASE, 3 << 20);
+    use rvisor_warden_gpu::passthrough::GuestMemory;
+    mem.write_bytes(real_rm::A, &p.to_bytes()).unwrap();
+    let req = real_rm::nv_iowr(c::NV_ESC_RM_CONTROL, 32);
+    let r = rig.proxy.ioctl(
+        rvisor_warden_gpu::nvidia::IoctlCaller::Guest,
+        rig.ctl.guest_fd,
+        req,
+        real_rm::A,
+        32,
+        &mem,
+    );
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(rig.dispatched(), before);
+}
+
+#[test]
+fn a_list_beyond_the_parameter_cap_never_reaches_the_driver() {
+    let rig = Rig::new();
+    let client = rig.client();
+    let before = rig.dispatched();
+    let q = Nv2080CtrlGrGetInfoParams {
+        gr_info_list_size: (1 << 20) / 8 + 1,
+        gr_info_list: NvP64(C),
+        ..Default::default()
+    };
+    let r = rig.control(client, 0x5D, c::NV2080_CTRL_CMD_GR_GET_INFO, &q.to_bytes());
+    assert_eq!((r.ret, r.out.status), (Ok(0), c::NV_ERR_INVALID_ARGUMENT));
+    assert_eq!(rig.dispatched(), before);
+}
+
+/// A driver status leaves the guest's parameters and buffers as the guest wrote them.
+#[test]
+fn nothing_is_copied_out_unless_the_driver_answers_nv_ok() {
+    let rig = Rig::new();
+    let client = rig.client();
+    rig.hook(|req, buf| {
+        ((req & 0xFF) as u32 == c::NV_ESC_RM_CONTROL).then(|| {
+            buf.iter_mut().skip(64).for_each(|b| *b = 0xEE);
+            let status = offset_of!(Nvos54Parameters, status);
+            buf[status..status + 4].copy_from_slice(&0x1Fu32.to_le_bytes());
+            0
+        })
+    });
+    // A list control, a nested one, and the build version's string buffers.
+    rig.put(C, &[0x11; 24]);
+    let q = Nv2080CtrlGrGetInfoParams {
+        gr_info_list_size: 3,
+        gr_info_list: NvP64(C),
+        ..Default::default()
+    };
+    let r = rig.control(client, 0x5D, c::NV2080_CTRL_CMD_GR_GET_INFO, &q.to_bytes());
+    assert_eq!(r.out.status, 0x1F);
+    assert_eq!(r.params, q.to_bytes());
+    assert_eq!(rig.get(C, 24), [0x11; 24]);
+
+    let q = Nv0000CtrlGpuGetIdInfoV2Params {
+        gpu_id: rig.virtual_gpu_id(),
+        ..Default::default()
+    };
+    let r = rig.control(
+        client,
+        client,
+        c::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,
+        &q.to_bytes(),
+    );
+    assert_eq!((r.out.status, r.params), (0x1F, q.to_bytes().to_vec()));
+
+    type P = Nv0000CtrlSystemGetBuildVersionParams;
+    let q = P {
+        size_of_strings: 16,
+        p_driver_version_buffer: NvP64(C),
+        p_version_buffer: NvP64(C + 0x100),
+        p_title_buffer: NvP64(C + 0x200),
+        ..Default::default()
+    };
+    rig.put(C, &[0x11; 16]);
+    let r = rig.control(
+        client,
+        client,
+        c::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION,
+        &q.to_bytes(),
+    );
+    assert_eq!((r.out.status, r.params), (0x1F, q.to_bytes().to_vec()));
+    assert_eq!(rig.get(C, 16), [0x11; 16]);
+}
