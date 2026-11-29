@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rvisor_infra_log::rpc::ControlMessage;
-use rvisor_infra_log::{FastBuildHasher, JobEntry, JobState, ShardLog, ShardLogConfig, SyncMode};
+use rvisor_infra_log::{
+    CreateOutcome, FastBuildHasher, JobEntry, ShardLog, ShardLogConfig, SyncMode,
+};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
     HashAlgorithm, JobCreateRequest, JobId, JobKind, JobTier, LeaderTerm, PlacementEpoch,
@@ -112,7 +114,7 @@ fn bench_in_memory() {
         dt.as_nanos() as f64 / dedup_iters as f64
     );
 
-    // 3. Full sandbox lifecycle (create + placement + exit = 3 records/sandbox).
+    // 3. Full job lifecycle (create + placement + exit = 3 records/job).
     let cycles = 100_000u64;
     let mut log2 = ShardLog::in_memory(0, term);
     let t0 = Instant::now();
@@ -300,10 +302,10 @@ fn bench_placement_lookups() {
 
 fn bench_rpc() {
     let iters = 500_000u64;
-    let msg = ControlMessage::SubmitCreate {
+    let msg = ControlMessage::AppendCreate {
+        leader_term: Some(LeaderTerm(1)),
         request: make_create(1),
-        image_digest: [0x33; 32],
-        wait_ready_ms: 5_000,
+        now_unix_ms: 5_000,
     };
     let t0 = Instant::now();
     for i in 0..iters {
@@ -313,19 +315,17 @@ fn bench_rpc() {
     }
     let dt = t0.elapsed();
     println!(
-        "RPC SubmitCreate encode+decode:{:>10.0} ops/s  ({:>6.1} ns/op, N={iters})",
+        "RPC AppendCreate encode+decode:{:>10.0} ops/s  ({:>6.1} ns/op, N={iters})",
         iters as f64 / dt.as_secs_f64(),
         dt.as_nanos() as f64 / iters as f64
     );
 
-    let reply = ControlMessage::SubmitCreateReply {
-        job_id: JobId::new(0, 42),
-        deduplicated: false,
-        state: JobState::Running,
-        worker_id: 7,
-        attempt: Attempt(1),
-        epoch: PlacementEpoch(1),
-        control_endpoint: "127.0.0.1:41000".into(),
+    let reply = ControlMessage::AppendCreateReply {
+        outcome: Some(CreateOutcome {
+            job_id: JobId::new(0, 42),
+            deduplicated: false,
+            log_index: 42,
+        }),
         error: None,
     };
     let t0 = Instant::now();

@@ -46,11 +46,11 @@ pub enum LogError {
     InvalidJobId(JobId),
     /// Referenced `JobId` does not exist in this shard.
     JobNotFound(JobId),
-    /// Placement or move attempted on a sandbox that is not live (already exited).
+    /// Placement or move attempted on a job that is not live (already exited).
     JobNotLive(JobId),
-    /// Move intent attempted on a sandbox that does not yet have a current placement.
+    /// Move intent attempted on a job that does not yet have a current placement.
     JobNotPlaced(JobId),
-    /// Placement or move epoch was lower than the sandbox's `next_epoch` counter.
+    /// Placement or move epoch was lower than the job's `next_epoch` counter.
     StalePlacementEpoch {
         job_id: JobId,
         expected_min: PlacementEpoch,
@@ -61,7 +61,7 @@ pub enum LogError {
         job_id: JobId,
         open_epoch: PlacementEpoch,
     },
-    /// Attempted to commit a `MoveIntent` whose worker/attempt/epoch did not match.
+    /// Attempted to commit or abort a `MoveIntent` whose worker/attempt/epoch did not match.
     MoveIntentMismatch {
         job_id: JobId,
         expected_worker: WorkerId,
@@ -71,9 +71,9 @@ pub enum LogError {
         got_attempt: Attempt,
         got_epoch: PlacementEpoch,
     },
-    /// `MoveAborted` submitted when no move intent is open for the sandbox.
+    /// `MoveAborted` submitted when no move intent is open for the job.
     NoOpenMoveIntent(JobId),
-    /// `ExitRecord` did not match the sandbox's current `(worker_id, attempt, epoch)`.
+    /// `ExitRecord` did not match the job's current `(worker_id, attempt, epoch)`.
     StaleExit {
         job_id: JobId,
         expected: Option<(WorkerId, Attempt, PlacementEpoch)>,
@@ -141,15 +141,15 @@ impl fmt::Display for LogError {
                 write!(f, "invalid job_id {}:{}", id.shard, id.sequence)
             }
             Self::JobNotFound(id) => {
-                write!(f, "sandbox {}:{} not found", id.shard, id.sequence)
+                write!(f, "job {}:{} not found", id.shard, id.sequence)
             }
             Self::JobNotLive(id) => {
-                write!(f, "sandbox {}:{} is not live", id.shard, id.sequence)
+                write!(f, "job {}:{} is not live", id.shard, id.sequence)
             }
             Self::JobNotPlaced(id) => {
                 write!(
                     f,
-                    "sandbox {}:{} has no active placement",
+                    "job {}:{} has no active placement",
                     id.shard, id.sequence
                 )
             }

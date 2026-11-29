@@ -1,30 +1,30 @@
-//! Versioned binary framed RPC protocol for internal control-plane services.
+//! Versioned binary framed RPC protocol for the request log client/server interface.
 //!
 //! Uses a distinct 4-byte frame magic (`b"RVSC"`) separate from the worker
-//! protocol's `b"RVSP"` magic so `rvisor-infra-scheduler` can multiplex worker
-//! connections and `rvisor-infra-api` control requests on a single TCP listener
-//! by peeking or reading the leading 4 magic bytes.
+//! protocol's `b"RVSP"` magic so a colocated `rvisor-infra-scheduler` can
+//! multiplex worker connections and log client requests on a single TCP listener
+//! by reading the leading 4 magic bytes.
 
 use std::fmt;
 use std::io::{Read, Write};
 
 use rvisor_protocol::{
-    Attempt, Digest, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, LeaderTerm,
+    Attempt, BlobId, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, LeaderTerm,
     LeaseTerm, PlacementEpoch, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
 };
 
-use crate::log::JobState;
+use crate::log::{CreateOutcome, ExitOutcome, JobState, LiveJobRoot, PlacementOutcome};
 
-/// 4-byte magic framing internal control-plane RPC messages (`"RVSC"`).
+/// 4-byte magic framing internal log client/server RPC messages (`"RVSC"`).
 pub const CONTROL_FRAME_MAGIC: [u8; 4] = *b"RVSC";
 
-/// Current internal control-plane RPC protocol version.
+/// Current internal log RPC protocol version.
 pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
 
-/// Oldest control-plane RPC protocol version accepted by this build.
+/// Oldest internal log RPC protocol version accepted by this build.
 pub const MIN_SUPPORTED_CONTROL_PROTOCOL_VERSION: u16 = 1;
 
-/// Maximum accepted frame payload size (16 MiB) when reading from a stream.
+/// Maximum permitted frame payload size (16 MiB) on both encode and decode.
 pub const MAX_CONTROL_FRAME_PAYLOAD: u32 = 16 * 1024 * 1024;
 
 /// Returns `true` if `version` is within the supported control RPC version window.
@@ -39,7 +39,7 @@ pub enum RpcError {
     Io(std::io::Error),
     /// Frame encoding or decoding error.
     Wire(WireError),
-    /// Declared frame payload exceeded [`MAX_CONTROL_FRAME_PAYLOAD`].
+    /// Frame payload exceeded [`MAX_CONTROL_FRAME_PAYLOAD`].
     FrameTooLarge { len: u32, max: u32 },
 }
 
@@ -73,7 +73,10 @@ impl From<std::io::Error> for RpcError {
 
 impl From<WireError> for RpcError {
     fn from(err: WireError) -> Self {
-        Self::Wire(err)
+        match err {
+            WireError::FrameTooLarge { len, max } => Self::FrameTooLarge { len, max },
+            other => Self::Wire(other),
+        }
     }
 }
 
@@ -139,17 +142,13 @@ impl ControlFrameHeader {
     }
 }
 
-/// Outcome of a [`ControlMessage::TerminateJob`] RPC call.
+/// Pending create or resume item returned by [`ControlMessage::PollPendingCreatesReply`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TerminateRpcStatus {
-    /// Termination request was delivered to the hosting worker.
-    Delivered,
-    /// Sandbox had already exited before termination.
-    AlreadyExited,
-    /// Sandbox ID is unknown to this shard.
-    NotFound,
-    /// Delivery or routing failed with a diagnostic error message.
-    Error(String),
+pub struct PendingCreate {
+    pub job_id: JobId,
+    pub log_index: u64,
+    pub request: JobCreateRequest,
+    pub next_epoch: PlacementEpoch,
 }
 
 /// Summary row returned in [`ControlMessage::ListJobsReply`].
@@ -166,7 +165,8 @@ pub struct JobSummary {
     pub exit_reason: Option<ExitReason>,
 }
 
-/// Summary row returned in [`ControlMessage::ListWorkersReply`].
+/// Summary row registered in the log server worker directory and returned in
+/// [`ControlMessage::ListWorkersReply`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkerSummary {
     pub worker_id: WorkerId,
@@ -183,35 +183,74 @@ pub struct WorkerSummary {
     pub active_jobs: u32,
 }
 
-/// All internal control-plane RPC messages framed with [`ControlFrameHeader`] (`"RVSC"`).
+/// All log client/server RPC messages framed with [`ControlFrameHeader`] (`"RVSC"`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ControlMessage {
     Ping,
     Pong {
         shard_id: ShardId,
         leader_term: LeaderTerm,
+        log_index: u64,
     },
-    SubmitCreate {
+    Ack,
+    AppendCreate {
+        leader_term: Option<LeaderTerm>,
         request: JobCreateRequest,
-        image_digest: Digest,
-        wait_ready_ms: u64,
+        now_unix_ms: u64,
     },
-    SubmitCreateReply {
-        job_id: JobId,
-        deduplicated: bool,
-        state: JobState,
-        worker_id: WorkerId,
-        attempt: Attempt,
-        epoch: PlacementEpoch,
-        control_endpoint: String,
+    AppendCreateReply {
+        outcome: Option<CreateOutcome>,
         error: Option<String>,
     },
-    TerminateJob {
-        job_id: JobId,
-        grace_ms: u32,
+    AppendPlacement {
+        leader_term: LeaderTerm,
+        record: PlacementRecord,
     },
-    TerminateJobReply {
-        status: TerminateRpcStatus,
+    AppendPlacementReply {
+        outcome: Option<PlacementOutcome>,
+        error: Option<String>,
+    },
+    AppendExit {
+        leader_term: LeaderTerm,
+        record: ExitRecord,
+    },
+    AppendExitReply {
+        outcome: Option<ExitOutcome>,
+        error: Option<String>,
+    },
+    PollPendingCreates {
+        after_log_index: u64,
+        wait_ms: u64,
+    },
+    PollPendingCreatesReply {
+        log_index: u64,
+        leader_term: LeaderTerm,
+        items: Vec<PendingCreate>,
+    },
+    ReportReady {
+        job_id: JobId,
+        attempt: Attempt,
+        epoch: PlacementEpoch,
+        ready: bool,
+        control_endpoint: String,
+        error_code: i32,
+        error_message: String,
+    },
+    WaitReady {
+        job_id: JobId,
+        wait_ms: u64,
+    },
+    WaitReadyReply {
+        found: bool,
+        job_id: JobId,
+        state: JobState,
+        placement: Option<PlacementRecord>,
+        ready: bool,
+        control_endpoint: String,
+        failed_code: i32,
+        failed_message: String,
+        exit: Option<ExitRecord>,
+        exit_count: u64,
     },
     QueryJob {
         job_id: JobId,
@@ -220,8 +259,12 @@ pub enum ControlMessage {
         found: bool,
         job_id: JobId,
         state: JobState,
+        create_request: Option<JobCreateRequest>,
         placement: Option<PlacementRecord>,
+        ready: bool,
         control_endpoint: String,
+        failed_code: i32,
+        failed_message: String,
         exit: Option<ExitRecord>,
         exit_count: u64,
     },
@@ -229,27 +272,51 @@ pub enum ControlMessage {
     ListJobsReply {
         jobs: Vec<JobSummary>,
     },
+    RegisterWorker {
+        worker: WorkerSummary,
+    },
+    UnregisterWorker {
+        worker_id: WorkerId,
+    },
     ListWorkers,
     ListWorkersReply {
         workers: Vec<WorkerSummary>,
+    },
+    LiveJobRoots,
+    LiveJobRootsReply {
+        roots: Vec<LiveJobRoot>,
     },
 }
 
 impl ControlMessage {
     const MSG_PING: u16 = 1;
     const MSG_PONG: u16 = 2;
-    const MSG_SUBMIT_CREATE: u16 = 3;
-    const MSG_SUBMIT_CREATE_REPLY: u16 = 4;
-    const MSG_TERMINATE_JOB: u16 = 5;
-    const MSG_TERMINATE_JOB_REPLY: u16 = 6;
-    const MSG_QUERY_JOB: u16 = 7;
-    const MSG_QUERY_JOB_REPLY: u16 = 8;
-    const MSG_LIST_JOBS: u16 = 9;
-    const MSG_LIST_JOBS_REPLY: u16 = 10;
-    const MSG_LIST_WORKERS: u16 = 11;
-    const MSG_LIST_WORKERS_REPLY: u16 = 12;
+    const MSG_ACK: u16 = 3;
+    const MSG_APPEND_CREATE: u16 = 4;
+    const MSG_APPEND_CREATE_REPLY: u16 = 5;
+    const MSG_APPEND_PLACEMENT: u16 = 6;
+    const MSG_APPEND_PLACEMENT_REPLY: u16 = 7;
+    const MSG_APPEND_EXIT: u16 = 8;
+    const MSG_APPEND_EXIT_REPLY: u16 = 9;
+    const MSG_POLL_PENDING_CREATES: u16 = 10;
+    const MSG_POLL_PENDING_CREATES_REPLY: u16 = 11;
+    const MSG_REPORT_READY: u16 = 12;
+    const MSG_WAIT_READY: u16 = 13;
+    const MSG_WAIT_READY_REPLY: u16 = 14;
+    const MSG_QUERY_JOB: u16 = 15;
+    const MSG_QUERY_JOB_REPLY: u16 = 16;
+    const MSG_LIST_JOBS: u16 = 17;
+    const MSG_LIST_JOBS_REPLY: u16 = 18;
+    const MSG_REGISTER_WORKER: u16 = 19;
+    const MSG_UNREGISTER_WORKER: u16 = 20;
+    const MSG_LIST_WORKERS: u16 = 21;
+    const MSG_LIST_WORKERS_REPLY: u16 = 22;
+    const MSG_LIVE_JOB_ROOTS: u16 = 23;
+    const MSG_LIVE_JOB_ROOTS_REPLY: u16 = 24;
 
     /// Encode this message with a versioned [`ControlFrameHeader`] into a byte vector.
+    ///
+    /// Rejects payloads exceeding [`MAX_CONTROL_FRAME_PAYLOAD`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
         let mut payload = Vec::new();
         let msg_type = match self {
@@ -257,74 +324,156 @@ impl ControlMessage {
             Self::Pong {
                 shard_id,
                 leader_term,
+                log_index,
             } => {
                 put_u16(&mut payload, *shard_id);
                 put_u64(&mut payload, leader_term.0);
+                put_u64(&mut payload, *log_index);
                 Self::MSG_PONG
             }
-            Self::SubmitCreate {
+            Self::Ack => Self::MSG_ACK,
+            Self::AppendCreate {
+                leader_term,
                 request,
-                image_digest,
-                wait_ready_ms,
+                now_unix_ms,
             } => {
+                match leader_term {
+                    None => payload.push(0),
+                    Some(term) => {
+                        payload.push(1);
+                        put_u64(&mut payload, term.0);
+                    }
+                }
                 payload.extend_from_slice(&request.encode()?);
-                payload.extend_from_slice(image_digest);
-                put_u64(&mut payload, *wait_ready_ms);
-                Self::MSG_SUBMIT_CREATE
+                put_u64(&mut payload, *now_unix_ms);
+                Self::MSG_APPEND_CREATE
             }
-            Self::SubmitCreateReply {
+            Self::AppendCreateReply { outcome, error } => {
+                match outcome {
+                    None => payload.push(0),
+                    Some(out) => {
+                        payload.push(1);
+                        payload.extend_from_slice(&out.job_id.to_le_bytes());
+                        payload.push(u8::from(out.deduplicated));
+                        put_u64(&mut payload, out.log_index);
+                    }
+                }
+                put_opt_str(&mut payload, error.as_deref())?;
+                Self::MSG_APPEND_CREATE_REPLY
+            }
+            Self::AppendPlacement {
+                leader_term,
+                record,
+            } => {
+                put_u64(&mut payload, leader_term.0);
+                payload.extend_from_slice(&record.encode()?);
+                Self::MSG_APPEND_PLACEMENT
+            }
+            Self::AppendPlacementReply { outcome, error } => {
+                match outcome {
+                    None => payload.push(0),
+                    Some(out) => {
+                        payload.push(1);
+                        payload.extend_from_slice(&out.record.encode()?);
+                        put_u64(&mut payload, out.next_epoch.0);
+                        put_u64(&mut payload, out.log_index);
+                    }
+                }
+                put_opt_str(&mut payload, error.as_deref())?;
+                Self::MSG_APPEND_PLACEMENT_REPLY
+            }
+            Self::AppendExit {
+                leader_term,
+                record,
+            } => {
+                put_u64(&mut payload, leader_term.0);
+                payload.extend_from_slice(&record.encode()?);
+                Self::MSG_APPEND_EXIT
+            }
+            Self::AppendExitReply { outcome, error } => {
+                match outcome {
+                    None => payload.push(0),
+                    Some(ExitOutcome::Recorded {
+                        record,
+                        exit_count,
+                        log_index,
+                    }) => {
+                        payload.push(1);
+                        payload.extend_from_slice(&record.encode()?);
+                        put_u64(&mut payload, *exit_count);
+                        put_u64(&mut payload, *log_index);
+                    }
+                    Some(ExitOutcome::Deduplicated { record, exit_count }) => {
+                        payload.push(2);
+                        payload.extend_from_slice(&record.encode()?);
+                        put_u64(&mut payload, *exit_count);
+                    }
+                    Some(ExitOutcome::NonTerminalMoved { record }) => {
+                        payload.push(3);
+                        payload.extend_from_slice(&record.encode()?);
+                    }
+                }
+                put_opt_str(&mut payload, error.as_deref())?;
+                Self::MSG_APPEND_EXIT_REPLY
+            }
+            Self::PollPendingCreates {
+                after_log_index,
+                wait_ms,
+            } => {
+                put_u64(&mut payload, *after_log_index);
+                put_u64(&mut payload, *wait_ms);
+                Self::MSG_POLL_PENDING_CREATES
+            }
+            Self::PollPendingCreatesReply {
+                log_index,
+                leader_term,
+                items,
+            } => {
+                put_u64(&mut payload, *log_index);
+                put_u64(&mut payload, leader_term.0);
+                let count = u32::try_from(items.len())
+                    .map_err(|_| WireError::InvalidField("poll_pending_creates_reply.len"))?;
+                put_u32(&mut payload, count);
+                for item in items {
+                    payload.extend_from_slice(&item.job_id.to_le_bytes());
+                    put_u64(&mut payload, item.log_index);
+                    payload.extend_from_slice(&item.request.encode()?);
+                    put_u64(&mut payload, item.next_epoch.0);
+                }
+                Self::MSG_POLL_PENDING_CREATES_REPLY
+            }
+            Self::ReportReady {
                 job_id,
-                deduplicated,
-                state,
-                worker_id,
                 attempt,
                 epoch,
+                ready,
                 control_endpoint,
-                error,
+                error_code,
+                error_message,
             } => {
                 payload.extend_from_slice(&job_id.to_le_bytes());
-                payload.push(u8::from(*deduplicated));
-                payload.push(*state as u8);
-                put_u64(&mut payload, *worker_id);
                 put_u32(&mut payload, attempt.0);
                 put_u64(&mut payload, epoch.0);
+                payload.push(u8::from(*ready));
                 put_str(&mut payload, control_endpoint)?;
-                match error {
-                    None => payload.push(0),
-                    Some(msg) => {
-                        payload.push(1);
-                        put_str(&mut payload, msg)?;
-                    }
-                }
-                Self::MSG_SUBMIT_CREATE_REPLY
+                payload.extend_from_slice(&error_code.to_le_bytes());
+                put_str(&mut payload, error_message)?;
+                Self::MSG_REPORT_READY
             }
-            Self::TerminateJob { job_id, grace_ms } => {
+            Self::WaitReady { job_id, wait_ms } => {
                 payload.extend_from_slice(&job_id.to_le_bytes());
-                put_u32(&mut payload, *grace_ms);
-                Self::MSG_TERMINATE_JOB
+                put_u64(&mut payload, *wait_ms);
+                Self::MSG_WAIT_READY
             }
-            Self::TerminateJobReply { status } => {
-                match status {
-                    TerminateRpcStatus::Delivered => payload.push(0),
-                    TerminateRpcStatus::AlreadyExited => payload.push(1),
-                    TerminateRpcStatus::NotFound => payload.push(2),
-                    TerminateRpcStatus::Error(msg) => {
-                        payload.push(3);
-                        put_str(&mut payload, msg)?;
-                    }
-                }
-                Self::MSG_TERMINATE_JOB_REPLY
-            }
-            Self::QueryJob { job_id } => {
-                payload.extend_from_slice(&job_id.to_le_bytes());
-                Self::MSG_QUERY_JOB
-            }
-            Self::QueryJobReply {
+            Self::WaitReadyReply {
                 found,
                 job_id,
                 state,
                 placement,
+                ready,
                 control_endpoint,
+                failed_code,
+                failed_message,
                 exit,
                 exit_count,
             } => {
@@ -338,7 +487,58 @@ impl ControlMessage {
                         payload.extend_from_slice(&p.encode()?);
                     }
                 }
+                payload.push(u8::from(*ready));
                 put_str(&mut payload, control_endpoint)?;
+                payload.extend_from_slice(&failed_code.to_le_bytes());
+                put_str(&mut payload, failed_message)?;
+                match exit {
+                    None => payload.push(0),
+                    Some(e) => {
+                        payload.push(1);
+                        payload.extend_from_slice(&e.encode()?);
+                    }
+                }
+                put_u64(&mut payload, *exit_count);
+                Self::MSG_WAIT_READY_REPLY
+            }
+            Self::QueryJob { job_id } => {
+                payload.extend_from_slice(&job_id.to_le_bytes());
+                Self::MSG_QUERY_JOB
+            }
+            Self::QueryJobReply {
+                found,
+                job_id,
+                state,
+                create_request,
+                placement,
+                ready,
+                control_endpoint,
+                failed_code,
+                failed_message,
+                exit,
+                exit_count,
+            } => {
+                payload.push(u8::from(*found));
+                payload.extend_from_slice(&job_id.to_le_bytes());
+                payload.push(*state as u8);
+                match create_request {
+                    None => payload.push(0),
+                    Some(req) => {
+                        payload.push(1);
+                        payload.extend_from_slice(&req.encode()?);
+                    }
+                }
+                match placement {
+                    None => payload.push(0),
+                    Some(p) => {
+                        payload.push(1);
+                        payload.extend_from_slice(&p.encode()?);
+                    }
+                }
+                payload.push(u8::from(*ready));
+                put_str(&mut payload, control_endpoint)?;
+                payload.extend_from_slice(&failed_code.to_le_bytes());
+                put_str(&mut payload, failed_message)?;
                 match exit {
                     None => payload.push(0),
                     Some(e) => {
@@ -379,31 +579,48 @@ impl ControlMessage {
                 }
                 Self::MSG_LIST_JOBS_REPLY
             }
+            Self::RegisterWorker { worker } => {
+                encode_worker_summary(&mut payload, worker)?;
+                Self::MSG_REGISTER_WORKER
+            }
+            Self::UnregisterWorker { worker_id } => {
+                put_u64(&mut payload, *worker_id);
+                Self::MSG_UNREGISTER_WORKER
+            }
             Self::ListWorkers => Self::MSG_LIST_WORKERS,
             Self::ListWorkersReply { workers } => {
                 let count = u32::try_from(workers.len())
                     .map_err(|_| WireError::InvalidField("list_workers.len"))?;
                 put_u32(&mut payload, count);
                 for w in workers {
-                    put_u64(&mut payload, w.worker_id);
-                    put_str(&mut payload, &w.identity)?;
-                    put_str(&mut payload, &w.listen_addr)?;
-                    payload.push(w.arch as u8);
-                    put_u64(&mut payload, w.lease_term.0);
-                    put_u32(&mut payload, w.total_cpu_millis);
-                    put_u32(&mut payload, w.free_cpu_millis);
-                    put_u32(&mut payload, w.total_memory_mib);
-                    put_u32(&mut payload, w.free_memory_mib);
-                    payload.push(u8::from(w.reclaimable));
-                    payload.push(u8::from(w.draining));
-                    put_u32(&mut payload, w.active_jobs);
+                    encode_worker_summary(&mut payload, w)?;
                 }
                 Self::MSG_LIST_WORKERS_REPLY
             }
+            Self::LiveJobRoots => Self::MSG_LIVE_JOB_ROOTS,
+            Self::LiveJobRootsReply { roots } => {
+                let count = u32::try_from(roots.len())
+                    .map_err(|_| WireError::InvalidField("live_job_roots.len"))?;
+                put_u32(&mut payload, count);
+                for r in roots {
+                    payload.extend_from_slice(&r.job_id.to_le_bytes());
+                    put_opt_blob_id(&mut payload, r.manifest_blob);
+                    put_opt_blob_id(&mut payload, r.spec_blob);
+                }
+                Self::MSG_LIVE_JOB_ROOTS_REPLY
+            }
         };
 
-        let payload_len =
-            u32::try_from(payload.len()).map_err(|_| WireError::InvalidField("payload_len"))?;
+        let payload_len = u32::try_from(payload.len()).map_err(|_| WireError::FrameTooLarge {
+            len: u32::MAX,
+            max: MAX_CONTROL_FRAME_PAYLOAD,
+        })?;
+        if payload_len > MAX_CONTROL_FRAME_PAYLOAD {
+            return Err(WireError::FrameTooLarge {
+                len: payload_len,
+                max: MAX_CONTROL_FRAME_PAYLOAD,
+            });
+        }
         let header = ControlFrameHeader {
             version: CONTROL_PROTOCOL_VERSION,
             msg_type,
@@ -419,6 +636,12 @@ impl ControlMessage {
     /// Decode a complete frame (`ControlFrameHeader` + payload) into `(header, message)`.
     pub fn decode_frame(bytes: &[u8]) -> Result<(ControlFrameHeader, Self), WireError> {
         let header = ControlFrameHeader::decode(bytes)?;
+        if header.payload_len > MAX_CONTROL_FRAME_PAYLOAD {
+            return Err(WireError::FrameTooLarge {
+                len: header.payload_len,
+                max: MAX_CONTROL_FRAME_PAYLOAD,
+            });
+        }
         let expected_total = ControlFrameHeader::WIRE_LEN
             .checked_add(header.payload_len as usize)
             .ok_or(WireError::InvalidField("payload_len"))?;
@@ -441,71 +664,183 @@ impl ControlMessage {
             Self::MSG_PONG => Self::Pong {
                 shard_id: cur.get_u16()?,
                 leader_term: LeaderTerm(cur.get_u64()?),
+                log_index: cur.get_u64()?,
             },
-            Self::MSG_SUBMIT_CREATE => {
+            Self::MSG_ACK => Self::Ack,
+            Self::MSG_APPEND_CREATE => {
+                let leader_term = match cur.get_u8()? {
+                    0 => None,
+                    1 => Some(LeaderTerm(cur.get_u64()?)),
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "append_create.leader_term_present",
+                            value: v as u64,
+                        });
+                    }
+                };
                 let req_bytes = cur.get_array::<{ JobCreateRequest::WIRE_LEN }>()?;
                 let request = JobCreateRequest::decode(&req_bytes)?;
-                let image_digest = cur.get_array::<32>()?;
-                let wait_ready_ms = cur.get_u64()?;
-                Self::SubmitCreate {
+                let now_unix_ms = cur.get_u64()?;
+                Self::AppendCreate {
+                    leader_term,
                     request,
-                    image_digest,
-                    wait_ready_ms,
+                    now_unix_ms,
                 }
             }
-            Self::MSG_SUBMIT_CREATE_REPLY => {
+            Self::MSG_APPEND_CREATE_REPLY => {
+                let outcome = match cur.get_u8()? {
+                    0 => None,
+                    1 => Some(CreateOutcome {
+                        job_id: JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?),
+                        deduplicated: cur.get_bool("append_create_reply.deduplicated")?,
+                        log_index: cur.get_u64()?,
+                    }),
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "append_create_reply.outcome_present",
+                            value: v as u64,
+                        });
+                    }
+                };
+                let error = cur.get_opt_str(
+                    "append_create_reply.error_present",
+                    "append_create_reply.error",
+                )?;
+                Self::AppendCreateReply { outcome, error }
+            }
+            Self::MSG_APPEND_PLACEMENT => {
+                let leader_term = LeaderTerm(cur.get_u64()?);
+                let p_bytes = cur.get_array::<{ PlacementRecord::WIRE_LEN }>()?;
+                let record = PlacementRecord::decode(&p_bytes)?;
+                Self::AppendPlacement {
+                    leader_term,
+                    record,
+                }
+            }
+            Self::MSG_APPEND_PLACEMENT_REPLY => {
+                let outcome = match cur.get_u8()? {
+                    0 => None,
+                    1 => {
+                        let p_bytes = cur.get_array::<{ PlacementRecord::WIRE_LEN }>()?;
+                        let record = PlacementRecord::decode(&p_bytes)?;
+                        let next_epoch = PlacementEpoch(cur.get_u64()?);
+                        let log_index = cur.get_u64()?;
+                        Some(PlacementOutcome {
+                            record,
+                            next_epoch,
+                            log_index,
+                        })
+                    }
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "append_placement_reply.outcome_present",
+                            value: v as u64,
+                        });
+                    }
+                };
+                let error = cur.get_opt_str(
+                    "append_placement_reply.error_present",
+                    "append_placement_reply.error",
+                )?;
+                Self::AppendPlacementReply { outcome, error }
+            }
+            Self::MSG_APPEND_EXIT => {
+                let leader_term = LeaderTerm(cur.get_u64()?);
+                let e_bytes = cur.get_array::<{ ExitRecord::WIRE_LEN }>()?;
+                let record = ExitRecord::decode(&e_bytes)?;
+                Self::AppendExit {
+                    leader_term,
+                    record,
+                }
+            }
+            Self::MSG_APPEND_EXIT_REPLY => {
+                let outcome = match cur.get_u8()? {
+                    0 => None,
+                    1 => {
+                        let e_bytes = cur.get_array::<{ ExitRecord::WIRE_LEN }>()?;
+                        let record = ExitRecord::decode(&e_bytes)?;
+                        let exit_count = cur.get_u64()?;
+                        let log_index = cur.get_u64()?;
+                        Some(ExitOutcome::Recorded {
+                            record,
+                            exit_count,
+                            log_index,
+                        })
+                    }
+                    2 => {
+                        let e_bytes = cur.get_array::<{ ExitRecord::WIRE_LEN }>()?;
+                        let record = ExitRecord::decode(&e_bytes)?;
+                        let exit_count = cur.get_u64()?;
+                        Some(ExitOutcome::Deduplicated { record, exit_count })
+                    }
+                    3 => {
+                        let e_bytes = cur.get_array::<{ ExitRecord::WIRE_LEN }>()?;
+                        let record = ExitRecord::decode(&e_bytes)?;
+                        Some(ExitOutcome::NonTerminalMoved { record })
+                    }
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "append_exit_reply.outcome_kind",
+                            value: v as u64,
+                        });
+                    }
+                };
+                let error =
+                    cur.get_opt_str("append_exit_reply.error_present", "append_exit_reply.error")?;
+                Self::AppendExitReply { outcome, error }
+            }
+            Self::MSG_POLL_PENDING_CREATES => Self::PollPendingCreates {
+                after_log_index: cur.get_u64()?,
+                wait_ms: cur.get_u64()?,
+            },
+            Self::MSG_POLL_PENDING_CREATES_REPLY => {
+                let log_index = cur.get_u64()?;
+                let leader_term = LeaderTerm(cur.get_u64()?);
+                let count = cur.get_u32()? as usize;
+                let mut items = Vec::with_capacity(count.min(4096));
+                for _ in 0..count {
+                    let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
+                    let item_log_index = cur.get_u64()?;
+                    let req_bytes = cur.get_array::<{ JobCreateRequest::WIRE_LEN }>()?;
+                    let request = JobCreateRequest::decode(&req_bytes)?;
+                    let next_epoch = PlacementEpoch(cur.get_u64()?);
+                    items.push(PendingCreate {
+                        job_id,
+                        log_index: item_log_index,
+                        request,
+                        next_epoch,
+                    });
+                }
+                Self::PollPendingCreatesReply {
+                    log_index,
+                    leader_term,
+                    items,
+                }
+            }
+            Self::MSG_REPORT_READY => {
                 let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
-                let deduplicated = cur.get_bool("submit_create_reply.deduplicated")?;
-                let state = JobState::from_u8(cur.get_u8()?)?;
-                let worker_id = cur.get_u64()?;
                 let attempt = Attempt(cur.get_u32()?);
                 let epoch = PlacementEpoch(cur.get_u64()?);
-                let control_endpoint = cur.get_str("submit_create_reply.control_endpoint")?;
-                let error = match cur.get_u8()? {
-                    0 => None,
-                    1 => Some(cur.get_str("submit_create_reply.error")?),
-                    v => {
-                        return Err(WireError::InvalidDiscriminant {
-                            field: "submit_create_reply.error_present",
-                            value: v as u64,
-                        });
-                    }
-                };
-                Self::SubmitCreateReply {
+                let ready = cur.get_bool("report_ready.ready")?;
+                let control_endpoint = cur.get_str("report_ready.control_endpoint")?;
+                let error_code = i32::from_le_bytes(cur.get_array::<4>()?);
+                let error_message = cur.get_str("report_ready.error_message")?;
+                Self::ReportReady {
                     job_id,
-                    deduplicated,
-                    state,
-                    worker_id,
                     attempt,
                     epoch,
+                    ready,
                     control_endpoint,
-                    error,
+                    error_code,
+                    error_message,
                 }
             }
-            Self::MSG_TERMINATE_JOB => Self::TerminateJob {
+            Self::MSG_WAIT_READY => Self::WaitReady {
                 job_id: JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?),
-                grace_ms: cur.get_u32()?,
+                wait_ms: cur.get_u64()?,
             },
-            Self::MSG_TERMINATE_JOB_REPLY => {
-                let status = match cur.get_u8()? {
-                    0 => TerminateRpcStatus::Delivered,
-                    1 => TerminateRpcStatus::AlreadyExited,
-                    2 => TerminateRpcStatus::NotFound,
-                    3 => TerminateRpcStatus::Error(cur.get_str("terminate_reply.error")?),
-                    v => {
-                        return Err(WireError::InvalidDiscriminant {
-                            field: "terminate_reply.status",
-                            value: v as u64,
-                        });
-                    }
-                };
-                Self::TerminateJobReply { status }
-            }
-            Self::MSG_QUERY_JOB => Self::QueryJob {
-                job_id: JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?),
-            },
-            Self::MSG_QUERY_JOB_REPLY => {
-                let found = cur.get_bool("query_sandbox_reply.found")?;
+            Self::MSG_WAIT_READY_REPLY => {
+                let found = cur.get_bool("wait_ready_reply.found")?;
                 let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
                 let state = JobState::from_u8(cur.get_u8()?)?;
                 let placement = match cur.get_u8()? {
@@ -516,12 +851,15 @@ impl ControlMessage {
                     }
                     v => {
                         return Err(WireError::InvalidDiscriminant {
-                            field: "query_sandbox_reply.placement_present",
+                            field: "wait_ready_reply.placement_present",
                             value: v as u64,
                         });
                     }
                 };
-                let control_endpoint = cur.get_str("query_sandbox_reply.control_endpoint")?;
+                let ready = cur.get_bool("wait_ready_reply.ready")?;
+                let control_endpoint = cur.get_str("wait_ready_reply.control_endpoint")?;
+                let failed_code = i32::from_le_bytes(cur.get_array::<4>()?);
+                let failed_message = cur.get_str("wait_ready_reply.failed_message")?;
                 let exit = match cur.get_u8()? {
                     0 => None,
                     1 => {
@@ -530,7 +868,71 @@ impl ControlMessage {
                     }
                     v => {
                         return Err(WireError::InvalidDiscriminant {
-                            field: "query_sandbox_reply.exit_present",
+                            field: "wait_ready_reply.exit_present",
+                            value: v as u64,
+                        });
+                    }
+                };
+                let exit_count = cur.get_u64()?;
+                Self::WaitReadyReply {
+                    found,
+                    job_id,
+                    state,
+                    placement,
+                    ready,
+                    control_endpoint,
+                    failed_code,
+                    failed_message,
+                    exit,
+                    exit_count,
+                }
+            }
+            Self::MSG_QUERY_JOB => Self::QueryJob {
+                job_id: JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?),
+            },
+            Self::MSG_QUERY_JOB_REPLY => {
+                let found = cur.get_bool("query_job_reply.found")?;
+                let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
+                let state = JobState::from_u8(cur.get_u8()?)?;
+                let create_request = match cur.get_u8()? {
+                    0 => None,
+                    1 => {
+                        let req_bytes = cur.get_array::<{ JobCreateRequest::WIRE_LEN }>()?;
+                        Some(JobCreateRequest::decode(&req_bytes)?)
+                    }
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "query_job_reply.create_request_present",
+                            value: v as u64,
+                        });
+                    }
+                };
+                let placement = match cur.get_u8()? {
+                    0 => None,
+                    1 => {
+                        let p_bytes = cur.get_array::<{ PlacementRecord::WIRE_LEN }>()?;
+                        Some(PlacementRecord::decode(&p_bytes)?)
+                    }
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "query_job_reply.placement_present",
+                            value: v as u64,
+                        });
+                    }
+                };
+                let ready = cur.get_bool("query_job_reply.ready")?;
+                let control_endpoint = cur.get_str("query_job_reply.control_endpoint")?;
+                let failed_code = i32::from_le_bytes(cur.get_array::<4>()?);
+                let failed_message = cur.get_str("query_job_reply.failed_message")?;
+                let exit = match cur.get_u8()? {
+                    0 => None,
+                    1 => {
+                        let e_bytes = cur.get_array::<{ ExitRecord::WIRE_LEN }>()?;
+                        Some(ExitRecord::decode(&e_bytes)?)
+                    }
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "query_job_reply.exit_present",
                             value: v as u64,
                         });
                     }
@@ -540,8 +942,12 @@ impl ControlMessage {
                     found,
                     job_id,
                     state,
+                    create_request,
                     placement,
+                    ready,
                     control_endpoint,
+                    failed_code,
+                    failed_message,
                     exit,
                     exit_count,
                 }
@@ -557,13 +963,13 @@ impl ControlMessage {
                     let worker_id = cur.get_u64()?;
                     let attempt = Attempt(cur.get_u32()?);
                     let epoch = PlacementEpoch(cur.get_u64()?);
-                    let control_endpoint = cur.get_str("sandbox_summary.control_endpoint")?;
+                    let control_endpoint = cur.get_str("job_summary.control_endpoint")?;
                     let exit_code = match cur.get_u8()? {
                         0 => None,
                         1 => Some(i32::from_le_bytes(cur.get_array::<4>()?)),
                         v => {
                             return Err(WireError::InvalidDiscriminant {
-                                field: "sandbox_summary.exit_code_present",
+                                field: "job_summary.exit_code_present",
                                 value: v as u64,
                             });
                         }
@@ -573,7 +979,7 @@ impl ControlMessage {
                         1 => Some(decode_exit_reason(cur.get_u8()?)?),
                         v => {
                             return Err(WireError::InvalidDiscriminant {
-                                field: "sandbox_summary.exit_reason_present",
+                                field: "job_summary.exit_reason_present",
                                 value: v as u64,
                             });
                         }
@@ -592,48 +998,37 @@ impl ControlMessage {
                 }
                 Self::ListJobsReply { jobs }
             }
+            Self::MSG_REGISTER_WORKER => Self::RegisterWorker {
+                worker: decode_worker_summary(&mut cur)?,
+            },
+            Self::MSG_UNREGISTER_WORKER => Self::UnregisterWorker {
+                worker_id: cur.get_u64()?,
+            },
             Self::MSG_LIST_WORKERS => Self::ListWorkers,
             Self::MSG_LIST_WORKERS_REPLY => {
                 let count = cur.get_u32()? as usize;
                 let mut workers = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
-                    let worker_id = cur.get_u64()?;
-                    let identity = cur.get_str("worker_summary.identity")?;
-                    let listen_addr = cur.get_str("worker_summary.listen_addr")?;
-                    let arch = match cur.get_u8()? {
-                        1 => HostArch::Arm64,
-                        2 => HostArch::X86_64,
-                        v => {
-                            return Err(WireError::InvalidDiscriminant {
-                                field: "worker_summary.arch",
-                                value: v as u64,
-                            });
-                        }
-                    };
-                    let lease_term = LeaseTerm(cur.get_u64()?);
-                    let total_cpu_millis = cur.get_u32()?;
-                    let free_cpu_millis = cur.get_u32()?;
-                    let total_memory_mib = cur.get_u32()?;
-                    let free_memory_mib = cur.get_u32()?;
-                    let reclaimable = cur.get_bool("worker_summary.reclaimable")?;
-                    let draining = cur.get_bool("worker_summary.draining")?;
-                    let active_jobs = cur.get_u32()?;
-                    workers.push(WorkerSummary {
-                        worker_id,
-                        identity,
-                        listen_addr,
-                        arch,
-                        lease_term,
-                        total_cpu_millis,
-                        free_cpu_millis,
-                        total_memory_mib,
-                        free_memory_mib,
-                        reclaimable,
-                        draining,
-                        active_jobs,
-                    });
+                    workers.push(decode_worker_summary(&mut cur)?);
                 }
                 Self::ListWorkersReply { workers }
+            }
+            Self::MSG_LIVE_JOB_ROOTS => Self::LiveJobRoots,
+            Self::MSG_LIVE_JOB_ROOTS_REPLY => {
+                let count = cur.get_u32()? as usize;
+                let mut roots = Vec::with_capacity(count.min(4096));
+                for _ in 0..count {
+                    let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
+                    let manifest_blob =
+                        cur.get_opt_blob_id("live_job_root.manifest_blob_present")?;
+                    let spec_blob = cur.get_opt_blob_id("live_job_root.spec_blob_present")?;
+                    roots.push(LiveJobRoot {
+                        job_id,
+                        manifest_blob,
+                        spec_blob,
+                    });
+                }
+                Self::LiveJobRootsReply { roots }
             }
             v => {
                 return Err(WireError::InvalidDiscriminant {
@@ -697,6 +1092,60 @@ pub fn read_frame_after_magic<R: Read>(
     Ok((header, msg))
 }
 
+fn encode_worker_summary(payload: &mut Vec<u8>, w: &WorkerSummary) -> Result<(), WireError> {
+    put_u64(payload, w.worker_id);
+    put_str(payload, &w.identity)?;
+    put_str(payload, &w.listen_addr)?;
+    payload.push(w.arch as u8);
+    put_u64(payload, w.lease_term.0);
+    put_u32(payload, w.total_cpu_millis);
+    put_u32(payload, w.free_cpu_millis);
+    put_u32(payload, w.total_memory_mib);
+    put_u32(payload, w.free_memory_mib);
+    payload.push(u8::from(w.reclaimable));
+    payload.push(u8::from(w.draining));
+    put_u32(payload, w.active_jobs);
+    Ok(())
+}
+
+fn decode_worker_summary(cur: &mut Cursor<'_>) -> Result<WorkerSummary, WireError> {
+    let worker_id = cur.get_u64()?;
+    let identity = cur.get_str("worker_summary.identity")?;
+    let listen_addr = cur.get_str("worker_summary.listen_addr")?;
+    let arch = match cur.get_u8()? {
+        1 => HostArch::Arm64,
+        2 => HostArch::X86_64,
+        v => {
+            return Err(WireError::InvalidDiscriminant {
+                field: "worker_summary.arch",
+                value: v as u64,
+            });
+        }
+    };
+    let lease_term = LeaseTerm(cur.get_u64()?);
+    let total_cpu_millis = cur.get_u32()?;
+    let free_cpu_millis = cur.get_u32()?;
+    let total_memory_mib = cur.get_u32()?;
+    let free_memory_mib = cur.get_u32()?;
+    let reclaimable = cur.get_bool("worker_summary.reclaimable")?;
+    let draining = cur.get_bool("worker_summary.draining")?;
+    let active_jobs = cur.get_u32()?;
+    Ok(WorkerSummary {
+        worker_id,
+        identity,
+        listen_addr,
+        arch,
+        lease_term,
+        total_cpu_millis,
+        free_cpu_millis,
+        total_memory_mib,
+        free_memory_mib,
+        reclaimable,
+        draining,
+        active_jobs,
+    })
+}
+
 fn decode_exit_reason(v: u8) -> Result<ExitReason, WireError> {
     match v {
         0 => Ok(ExitReason::Exited),
@@ -705,7 +1154,7 @@ fn decode_exit_reason(v: u8) -> Result<ExitReason, WireError> {
         3 => Ok(ExitReason::Killed),
         4 => Ok(ExitReason::Failed),
         other => Err(WireError::InvalidDiscriminant {
-            field: "sandbox_summary.exit_reason",
+            field: "job_summary.exit_reason",
             value: other as u64,
         }),
     }
@@ -728,6 +1177,29 @@ fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), WireError> {
     put_u16(out, len);
     out.extend_from_slice(s.as_bytes());
     Ok(())
+}
+
+fn put_opt_str(out: &mut Vec<u8>, s: Option<&str>) -> Result<(), WireError> {
+    match s {
+        None => {
+            out.push(0);
+            Ok(())
+        }
+        Some(v) => {
+            out.push(1);
+            put_str(out, v)
+        }
+    }
+}
+
+fn put_opt_blob_id(out: &mut Vec<u8>, blob: Option<BlobId>) {
+    match blob {
+        None => out.push(0),
+        Some(b) => {
+            out.push(1);
+            out.extend_from_slice(&b.to_bytes());
+        }
+    }
 }
 
 struct Cursor<'a> {
@@ -798,5 +1270,41 @@ impl<'a> Cursor<'a> {
         std::str::from_utf8(bytes)
             .map(ToOwned::to_owned)
             .map_err(|_| WireError::InvalidField(field))
+    }
+
+    fn get_opt_str(
+        &mut self,
+        present_field: &'static str,
+        value_field: &'static str,
+    ) -> Result<Option<String>, WireError> {
+        match self.get_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.get_str(value_field)?)),
+            v => Err(WireError::InvalidDiscriminant {
+                field: present_field,
+                value: v as u64,
+            }),
+        }
+    }
+
+    fn get_opt_blob_id(
+        &mut self,
+        present_field: &'static str,
+    ) -> Result<Option<BlobId>, WireError> {
+        match self.get_u8()? {
+            0 => Ok(None),
+            1 => {
+                let bytes = self.get_array::<{ BlobId::WIRE_LEN }>()?;
+                let blob = BlobId::from_bytes(bytes);
+                if !blob.is_zero() {
+                    blob.tag.algorithm()?;
+                }
+                Ok(Some(blob))
+            }
+            v => Err(WireError::InvalidDiscriminant {
+                field: present_field,
+                value: v as u64,
+            }),
+        }
     }
 }

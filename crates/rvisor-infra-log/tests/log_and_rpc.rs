@@ -12,17 +12,19 @@ use std::thread;
 
 use rvisor_infra_log::rpc::{
     CONTROL_FRAME_MAGIC, ControlFrameHeader, ControlMessage, JobSummary, MAX_CONTROL_FRAME_PAYLOAD,
-    RpcError, TerminateRpcStatus, WorkerSummary, read_control_frame, read_frame_after_magic,
+    PendingCreate, RpcError, WorkerSummary, read_control_frame, read_frame_after_magic,
     write_control_frame,
 };
 use rvisor_infra_log::{
-    ExitOutcome, JobState, LogError, ShardLog, ShardLogConfig, SyncMode, route_shard,
+    CreateOutcome, ExitOutcome, JobState, LiveJobRoot, LogError, PlacementOutcome, ShardLog,
+    ShardLogConfig, SharedShardLog, SyncMode, handle_control_stream, route_shard,
 };
 use rvisor_protocol::{
-    AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
-    FRAME_MAGIC, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest, JobId, JobKind,
-    JobTier, JoinRequest, LeaderTerm, LeaseTerm, PlacementEpoch, PlacementKind, PlacementRecord,
-    PreemptionOutcome, RECORD_VERSION, RequestId, WireError, WorkerMessage,
+    AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, ExitReason,
+    ExitRecord, FRAME_MAGIC, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
+    JobId, JobKind, JobTier, JoinRequest, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
+    PlacementKind, PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, WireError,
+    WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -689,47 +691,124 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
         ControlMessage::Pong {
             shard_id: 2,
             leader_term: LeaderTerm(7),
+            log_index: 42,
         },
-        ControlMessage::SubmitCreate {
+        ControlMessage::Ack,
+        ControlMessage::AppendCreate {
+            leader_term: None,
             request: make_create([0x55; 16], 123_456),
-            image_digest: [0x99; 32],
-            wait_ready_ms: 5_000,
+            now_unix_ms: 5_000,
         },
-        ControlMessage::SubmitCreateReply {
-            job_id: JobId::new(2, 9),
-            deduplicated: true,
-            state: JobState::Running,
-            worker_id: 100,
-            attempt: Attempt(1),
-            epoch: PlacementEpoch(1),
-            control_endpoint: "127.0.0.1:41234".into(),
+        ControlMessage::AppendCreate {
+            leader_term: Some(LeaderTerm(3)),
+            request: make_create([0x56; 16], 123_456),
+            now_unix_ms: 5_001,
+        },
+        ControlMessage::AppendCreateReply {
+            outcome: Some(CreateOutcome {
+                job_id: JobId::new(2, 9),
+                deduplicated: true,
+                log_index: 15,
+            }),
             error: None,
         },
-        ControlMessage::SubmitCreateReply {
-            job_id: JobId::ZERO,
-            deduplicated: false,
-            state: JobState::Pending,
-            worker_id: 0,
-            attempt: Attempt(0),
-            epoch: PlacementEpoch(0),
-            control_endpoint: String::new(),
-            error: Some("no eligible workers".into()),
+        ControlMessage::AppendCreateReply {
+            outcome: None,
+            error: Some("stale leader term".into()),
         },
-        ControlMessage::TerminateJob {
+        ControlMessage::AppendPlacement {
+            leader_term: LeaderTerm(3),
+            record: placement,
+        },
+        ControlMessage::AppendPlacementReply {
+            outcome: Some(PlacementOutcome {
+                record: placement,
+                next_epoch: PlacementEpoch(5),
+                log_index: 16,
+            }),
+            error: None,
+        },
+        ControlMessage::AppendPlacementReply {
+            outcome: None,
+            error: Some("job not found".into()),
+        },
+        ControlMessage::AppendExit {
+            leader_term: LeaderTerm(3),
+            record: exit,
+        },
+        ControlMessage::AppendExitReply {
+            outcome: Some(ExitOutcome::Recorded {
+                record: exit,
+                exit_count: 1,
+                log_index: 17,
+            }),
+            error: None,
+        },
+        ControlMessage::AppendExitReply {
+            outcome: Some(ExitOutcome::Deduplicated {
+                record: exit,
+                exit_count: 1,
+            }),
+            error: None,
+        },
+        ControlMessage::AppendExitReply {
+            outcome: Some(ExitOutcome::NonTerminalMoved { record: exit }),
+            error: None,
+        },
+        ControlMessage::AppendExitReply {
+            outcome: None,
+            error: Some("stale exit".into()),
+        },
+        ControlMessage::PollPendingCreates {
+            after_log_index: 10,
+            wait_ms: 250,
+        },
+        ControlMessage::PollPendingCreatesReply {
+            log_index: 15,
+            leader_term: LeaderTerm(3),
+            items: vec![PendingCreate {
+                job_id: JobId::new(2, 9),
+                log_index: 15,
+                request: make_create([0x57; 16], 200_000),
+                next_epoch: PlacementEpoch(1),
+            }],
+        },
+        ControlMessage::ReportReady {
             job_id: JobId::new(2, 9),
-            grace_ms: 2_500,
+            attempt: Attempt(3),
+            epoch: PlacementEpoch(4),
+            ready: true,
+            control_endpoint: "127.0.0.1:41234".into(),
+            error_code: 0,
+            error_message: String::new(),
         },
-        ControlMessage::TerminateJobReply {
-            status: TerminateRpcStatus::Delivered,
+        ControlMessage::WaitReady {
+            job_id: JobId::new(2, 9),
+            wait_ms: 5_000,
         },
-        ControlMessage::TerminateJobReply {
-            status: TerminateRpcStatus::AlreadyExited,
+        ControlMessage::WaitReadyReply {
+            found: true,
+            job_id: JobId::new(2, 9),
+            state: JobState::Running,
+            placement: Some(placement),
+            ready: true,
+            control_endpoint: "127.0.0.1:41234".into(),
+            failed_code: 0,
+            failed_message: String::new(),
+            exit: None,
+            exit_count: 0,
         },
-        ControlMessage::TerminateJobReply {
-            status: TerminateRpcStatus::NotFound,
-        },
-        ControlMessage::TerminateJobReply {
-            status: TerminateRpcStatus::Error("worker unreachable".into()),
+        ControlMessage::WaitReadyReply {
+            found: true,
+            job_id: JobId::new(2, 9),
+            state: JobState::Exited,
+            placement: None,
+            ready: false,
+            control_endpoint: String::new(),
+            failed_code: -1,
+            failed_message: "boom".into(),
+            exit: Some(exit),
+            exit_count: 1,
         },
         ControlMessage::QueryJob {
             job_id: JobId::new(2, 9),
@@ -738,8 +817,12 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             found: true,
             job_id: JobId::new(2, 9),
             state: JobState::Exited,
+            create_request: Some(make_create([0x58; 16], 123_456)),
             placement: Some(placement),
+            ready: false,
             control_endpoint: "/run/warden-9.sock".into(),
+            failed_code: 0,
+            failed_message: String::new(),
             exit: Some(exit),
             exit_count: 1,
         },
@@ -747,8 +830,12 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             found: false,
             job_id: JobId::new(2, 404),
             state: JobState::Pending,
+            create_request: None,
             placement: None,
+            ready: false,
             control_endpoint: String::new(),
+            failed_code: 0,
+            failed_message: String::new(),
             exit: None,
             exit_count: 0,
         },
@@ -779,6 +866,23 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                 },
             ],
         },
+        ControlMessage::RegisterWorker {
+            worker: WorkerSummary {
+                worker_id: 100,
+                identity: "worker-a".into(),
+                listen_addr: "127.0.0.1:40000".into(),
+                arch: HostArch::Arm64,
+                lease_term: LeaseTerm(5),
+                total_cpu_millis: 8_000,
+                free_cpu_millis: 6_000,
+                total_memory_mib: 16_384,
+                free_memory_mib: 12_288,
+                reclaimable: false,
+                draining: false,
+                active_jobs: 4,
+            },
+        },
+        ControlMessage::UnregisterWorker { worker_id: 100 },
         ControlMessage::ListWorkers,
         ControlMessage::ListWorkersReply {
             workers: vec![WorkerSummary {
@@ -795,6 +899,27 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                 draining: false,
                 active_jobs: 4,
             }],
+        },
+        ControlMessage::LiveJobRoots,
+        ControlMessage::LiveJobRootsReply {
+            roots: vec![
+                LiveJobRoot {
+                    job_id: JobId::new(2, 9),
+                    manifest_blob: Some(BlobId::new(
+                        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                        [0xAA; 32],
+                    )),
+                    spec_blob: Some(BlobId::new(
+                        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                        [0xBB; 32],
+                    )),
+                },
+                LiveJobRoot {
+                    job_id: JobId::new(2, 10),
+                    manifest_blob: None,
+                    spec_blob: None,
+                },
+            ],
         },
     ];
 
@@ -835,6 +960,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
     let pong = ControlMessage::Pong {
         shard_id: 1,
         leader_term: LeaderTerm(2),
+        log_index: 3,
     }
     .encode_frame(1)
     .unwrap();
@@ -878,6 +1004,8 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
 fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(3, LeaderTerm(4)));
+    let server_log = shared_log.clone();
 
     let server = thread::spawn(move || {
         let mut saw_control = false;
@@ -887,17 +1015,7 @@ fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
             let mut magic = [0u8; 4];
             stream.read_exact(&mut magic).unwrap();
             if magic == CONTROL_FRAME_MAGIC {
-                let (hdr, msg) = read_frame_after_magic(&mut stream, magic).unwrap();
-                assert_eq!(msg, ControlMessage::Ping);
-                write_control_frame(
-                    &mut stream,
-                    hdr.correlation_id,
-                    &ControlMessage::Pong {
-                        shard_id: 3,
-                        leader_term: LeaderTerm(4),
-                    },
-                )
-                .unwrap();
+                handle_control_stream(stream, true, &server_log).unwrap();
                 saw_control = true;
             } else if magic == FRAME_MAGIC {
                 let mut rest = [0u8; FrameHeader::WIRE_LEN - 4];
@@ -908,10 +1026,13 @@ fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
                 let hdr = FrameHeader::decode(&hdr_buf).unwrap();
                 let mut payload = vec![0u8; hdr.payload_len as usize];
                 stream.read_exact(&mut payload).unwrap();
-                let msg = WorkerMessage::decode_payload(hdr.msg_type, &payload).unwrap();
+                let msg =
+                    WorkerMessage::decode_payload(hdr.version, hdr.msg_type, &payload).unwrap();
                 assert!(matches!(msg, WorkerMessage::JoinRequest(_)));
                 let ack = WorkerMessage::ExitAck {
                     job_id: JobId::new(3, 1),
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
                 };
                 stream
                     .write_all(&ack.encode_frame(hdr.correlation_id).unwrap())
@@ -924,7 +1045,7 @@ fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
         assert!(saw_control && saw_worker);
     });
 
-    // Client 1: RVSC control RPC.
+    // Client 1: RVSC control RPC handled directly via `handle_control_stream(..., true, ...)`.
     {
         let mut s = TcpStream::connect(addr).unwrap();
         write_control_frame(&mut s, 42, &ControlMessage::Ping).unwrap();
@@ -935,6 +1056,7 @@ fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
             ControlMessage::Pong {
                 shard_id: 3,
                 leader_term: LeaderTerm(4),
+                log_index: 0,
             }
         );
     }
@@ -943,6 +1065,8 @@ fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
     {
         let mut s = TcpStream::connect(addr).unwrap();
         let join = WorkerMessage::JoinRequest(JoinRequest {
+            min_protocol_version: PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
             identity: "mux-worker".into(),
             listen_addr: "127.0.0.1:0".into(),
             probe: HostProbe {
@@ -956,6 +1080,8 @@ fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
                 gpu_count: 0,
                 kernel_major: 6,
                 kernel_minor: 6,
+                page_size_bytes: 4096,
+                user_va_bits: 47,
                 warden_build_digest: [0; 32],
             },
         });
@@ -965,11 +1091,13 @@ fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
         let hdr = FrameHeader::decode(&hdr_buf).unwrap();
         let mut payload = vec![0u8; hdr.payload_len as usize];
         s.read_exact(&mut payload).unwrap();
-        let resp = WorkerMessage::decode_payload(hdr.msg_type, &payload).unwrap();
+        let resp = WorkerMessage::decode_payload(hdr.version, hdr.msg_type, &payload).unwrap();
         assert_eq!(
             resp,
             WorkerMessage::ExitAck {
                 job_id: JobId::new(3, 1),
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
             }
         );
     }
@@ -1087,20 +1215,29 @@ fn rpc_rejects_invalid_discriminants_and_utf8() {
         })
     ));
 
-    // Invalid TerminateRpcStatus discriminant.
+    // Invalid AppendExitReply outcome_kind discriminant (msg_type = 9).
     assert!(matches!(
-        ControlMessage::decode_payload(6, &[42]),
+        ControlMessage::decode_payload(9, &[42]),
         Err(WireError::InvalidDiscriminant {
-            field: "terminate_reply.status",
+            field: "append_exit_reply.outcome_kind",
             value: 42
         })
     ));
 
-    // Invalid UTF-8 in TerminateRpcStatus::Error.
-    let bad_utf8 = [3u8, 2, 0, 0xFF, 0xFE];
+    // Invalid UTF-8 in AppendCreateReply error string (msg_type = 5: outcome=0, error=1, len=2, 0xFF, 0xFE).
+    let bad_utf8 = [0u8, 1, 2, 0, 0xFF, 0xFE];
     assert!(matches!(
-        ControlMessage::decode_payload(6, &bad_utf8),
-        Err(WireError::InvalidField("terminate_reply.error"))
+        ControlMessage::decode_payload(5, &bad_utf8),
+        Err(WireError::InvalidField("append_create_reply.error"))
+    ));
+
+    // Invalid bool discriminant uses "job" wire field name (QueryJobReply msg_type = 16).
+    assert!(matches!(
+        ControlMessage::decode_payload(16, &[9u8]),
+        Err(WireError::InvalidDiscriminant {
+            field: "query_job_reply.found",
+            value: 9
+        })
     ));
 
     // read_frame_after_magic rejects wrong magic immediately.
@@ -1109,4 +1246,889 @@ fn rpc_rejects_invalid_discriminants_and_utf8() {
         read_frame_after_magic(&mut empty, *b"RVSP"),
         Err(RpcError::Wire(WireError::InvalidMagic(m))) if m == *b"RVSP"
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Critic Regression Tests (#1 - #10)
+// ---------------------------------------------------------------------------
+
+fn test_crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn build_snapshot(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + payload.len());
+    out.extend_from_slice(b"RVSS");
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&test_crc32(payload).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn build_wal(shard_id: u16, initial_term: u64, records: &[(u64, u8, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RVWL");
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&shard_id.to_le_bytes());
+    out.extend_from_slice(&initial_term.to_le_bytes());
+    for (log_index, kind, payload) in records {
+        let mut body = Vec::with_capacity(12 + payload.len());
+        body.extend_from_slice(&log_index.to_le_bytes());
+        body.push(*kind);
+        body.extend_from_slice(&[0u8; 3]);
+        body.extend_from_slice(payload);
+        let crc = test_crc32(&body);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&body);
+    }
+    out
+}
+
+#[test]
+fn critic_1_resume_unknown_job_id_rejected_without_bricking_next_sequence() {
+    let shard = 2;
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(shard, term);
+
+    let huge_target = JobId::new(shard, u64::MAX - 1);
+    let err = log
+        .append_create(term, make_resume([0x11; 16], huge_target, 10_000), 1_000)
+        .unwrap_err();
+    assert!(matches!(err, LogError::JobNotFound(id) if id == huge_target));
+    assert_eq!(log.next_sequence(), 1);
+    assert_eq!(log.job_count(), 0);
+
+    let missing_target = JobId::new(shard, 42);
+    let err2 = log
+        .append_create(term, make_resume([0x12; 16], missing_target, 10_000), 1_000)
+        .unwrap_err();
+    assert!(matches!(err2, LogError::JobNotFound(id) if id == missing_target));
+    assert_eq!(log.next_sequence(), 1);
+
+    // Subsequent creates continue allocating monotonically from 1.
+    let c1 = log
+        .append_create(term, make_create([0x13; 16], 10_000), 1_000)
+        .unwrap();
+    let c2 = log
+        .append_create(term, make_create([0x14; 16], 10_000), 1_000)
+        .unwrap();
+    assert_eq!(c1.job_id, JobId::new(shard, 1));
+    assert_eq!(c2.job_id, JobId::new(shard, 2));
+    assert_eq!(log.next_sequence(), 3);
+}
+
+#[test]
+fn critic_3_from_snapshot_rejects_payload_len_and_count_overflows() {
+    // payload_len = u64::MAX and u64::MAX - 10 must return Corruption (never wrap or panic).
+    for bad_len in [u64::MAX, u64::MAX - 10, u64::MAX - 24] {
+        let mut hdr = [0u8; 24];
+        hdr[0..4].copy_from_slice(b"RVSS");
+        hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+        hdr[8..16].copy_from_slice(&bad_len.to_le_bytes());
+        let err = ShardLog::from_snapshot(&hdr).err().unwrap();
+        assert!(
+            matches!(err, LogError::Corruption(_)),
+            "expected Corruption for payload_len={bad_len}, got: {err:?}"
+        );
+    }
+
+    // Valid CRC with absurd dedup_count = u64::MAX.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&0u16.to_le_bytes()); // shard_id
+    payload.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    payload.extend_from_slice(&1u64.to_le_bytes()); // leader_term
+    payload.extend_from_slice(&1u64.to_le_bytes()); // next_sequence
+    payload.extend_from_slice(&0u64.to_le_bytes()); // log_index
+    payload.extend_from_slice(&u64::MAX.to_le_bytes()); // dedup_count
+    let snap = build_snapshot(&payload);
+    assert!(matches!(
+        ShardLog::from_snapshot(&snap).err().unwrap(),
+        LogError::Corruption(_)
+    ));
+
+    // Valid CRC with absurd job_count = u64::MAX.
+    let mut payload2 = Vec::new();
+    payload2.extend_from_slice(&0u16.to_le_bytes()); // shard_id
+    payload2.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    payload2.extend_from_slice(&1u64.to_le_bytes()); // leader_term
+    payload2.extend_from_slice(&1u64.to_le_bytes()); // next_sequence
+    payload2.extend_from_slice(&0u64.to_le_bytes()); // log_index
+    payload2.extend_from_slice(&0u64.to_le_bytes()); // dedup_count = 0
+    payload2.extend_from_slice(&u64::MAX.to_le_bytes()); // job_count = u64::MAX
+    let snap2 = build_snapshot(&payload2);
+    assert!(matches!(
+        ShardLog::from_snapshot(&snap2).err().unwrap(),
+        LogError::Corruption(_)
+    ));
+}
+
+#[test]
+fn critic_5_move_helpers_enforce_leader_term_and_wrong_shard_before_intent_checks() {
+    let shard = 1;
+    let term1 = LeaderTerm(1);
+    let term2 = LeaderTerm(2);
+    let term3 = LeaderTerm(3);
+    let mut log = ShardLog::in_memory(shard, term1);
+
+    let jid = log
+        .append_create(term1, make_create([0x21; 16], 10_000), 1_000)
+        .unwrap()
+        .job_id;
+    log.append_placement(
+        term1,
+        PlacementRecord::assigned(jid, 10, Attempt(1), PlacementEpoch(1), 1, 1),
+    )
+    .unwrap();
+
+    // Leader 1 opens a move intent at Term(1).
+    log.begin_move(term1, jid, 20, Attempt(1), 1, 2).unwrap();
+
+    // Leader 2 takes over at Term(2), auto-aborting the open move intent.
+    let aborted = log.advance_leader_term(term2).unwrap();
+    assert_eq!(aborted.len(), 1);
+    assert_eq!(log.open_move_intent(jid), None);
+
+    // Deposed leader 1 calling begin_move / commit_move / abort_move MUST receive
+    // StaleLeaderTerm (never NoOpenMoveIntent!).
+    assert!(matches!(
+        log.begin_move(term1, jid, 30, Attempt(1), 1, 3)
+            .unwrap_err(),
+        LogError::StaleLeaderTerm {
+            current: LeaderTerm(2),
+            got: LeaderTerm(1)
+        }
+    ));
+    assert!(matches!(
+        log.commit_move(term1, jid).unwrap_err(),
+        LogError::StaleLeaderTerm {
+            current: LeaderTerm(2),
+            got: LeaderTerm(1)
+        }
+    ));
+    assert!(matches!(
+        log.abort_move(term1, jid).unwrap_err(),
+        LogError::StaleLeaderTerm {
+            current: LeaderTerm(2),
+            got: LeaderTerm(1)
+        }
+    ));
+
+    // Future leader term also checked first.
+    assert!(matches!(
+        log.begin_move(term3, jid, 30, Attempt(1), 1, 3)
+            .unwrap_err(),
+        LogError::FutureLeaderTerm {
+            current: LeaderTerm(2),
+            got: LeaderTerm(3)
+        }
+    ));
+    assert!(matches!(
+        log.commit_move(term3, jid).unwrap_err(),
+        LogError::FutureLeaderTerm {
+            current: LeaderTerm(2),
+            got: LeaderTerm(3)
+        }
+    ));
+    assert!(matches!(
+        log.abort_move(term3, jid).unwrap_err(),
+        LogError::FutureLeaderTerm {
+            current: LeaderTerm(2),
+            got: LeaderTerm(3)
+        }
+    ));
+
+    // Wrong shard checked before missing job / missing move intent.
+    let wrong_jid = JobId::new(9, 1);
+    assert!(matches!(
+        log.begin_move(term2, wrong_jid, 30, Attempt(1), 1, 3)
+            .unwrap_err(),
+        LogError::WrongShard {
+            expected: 1,
+            got: 9
+        }
+    ));
+    assert!(matches!(
+        log.commit_move(term2, wrong_jid).unwrap_err(),
+        LogError::WrongShard {
+            expected: 1,
+            got: 9
+        }
+    ));
+    assert!(matches!(
+        log.abort_move(term2, wrong_jid).unwrap_err(),
+        LogError::WrongShard {
+            expected: 1,
+            got: 9
+        }
+    ));
+}
+
+#[test]
+fn critic_6_wal_replay_rejects_zero_index_non_monotonic_wrong_shard_and_moved_exit() {
+    let shard = 0;
+    let term = LeaderTerm(1);
+
+    // 1. WAL record with log_index == 0 rejected unconditionally.
+    {
+        let tmp = TempDir::new("rvisor-critic6-wal-zero");
+        let wal = build_wal(shard, 1, &[(0, 4, 2u64.to_le_bytes().to_vec())]);
+        fs::write(tmp.0.join("wal.log"), wal).unwrap();
+        assert!(matches!(
+            ShardLog::open(&tmp.0, shard, term).err().unwrap(),
+            LogError::Corruption(_)
+        ));
+    }
+
+    // 2. Non-monotonic skipped WAL records (<= snapshot_index) rejected.
+    {
+        let tmp = TempDir::new("rvisor-critic6-wal-nonmono-skip");
+        let mut log = ShardLog::in_memory(shard, term);
+        log.append_create(term, make_create([0x31; 16], 10_000), 1_000)
+            .unwrap();
+        log.append_create(term, make_create([0x32; 16], 10_000), 1_000)
+            .unwrap();
+        let snap = log.encode_snapshot().unwrap();
+        fs::write(tmp.0.join("snapshot.bin"), snap).unwrap();
+
+        // Two WAL records <= snapshot_index(2), but out of order: index 2 then index 1.
+        let wal = build_wal(
+            shard,
+            1,
+            &[
+                (2, 4, 2u64.to_le_bytes().to_vec()),
+                (1, 4, 3u64.to_le_bytes().to_vec()),
+            ],
+        );
+        fs::write(tmp.0.join("wal.log"), wal).unwrap();
+        assert!(matches!(
+            ShardLog::open(&tmp.0, shard, term).err().unwrap(),
+            LogError::Corruption(_)
+        ));
+    }
+
+    // 3. WAL record <= snapshot_index AFTER a post-snapshot record rejected.
+    {
+        let tmp = TempDir::new("rvisor-critic6-wal-late-skip");
+        let mut log = ShardLog::in_memory(shard, term);
+        log.append_create(term, make_create([0x33; 16], 10_000), 1_000)
+            .unwrap();
+        log.append_create(term, make_create([0x34; 16], 10_000), 1_000)
+            .unwrap();
+        let snap = log.encode_snapshot().unwrap();
+        fs::write(tmp.0.join("snapshot.bin"), snap).unwrap();
+
+        let wal = build_wal(
+            shard,
+            1,
+            &[
+                (3, 4, 2u64.to_le_bytes().to_vec()),
+                (2, 4, 3u64.to_le_bytes().to_vec()),
+            ],
+        );
+        fs::write(tmp.0.join("wal.log"), wal).unwrap();
+        assert!(matches!(
+            ShardLog::open(&tmp.0, shard, term).err().unwrap(),
+            LogError::Corruption(_)
+        ));
+    }
+
+    // 4. WAL Placement record for wrong shard rejected.
+    {
+        let tmp = TempDir::new("rvisor-critic6-wal-place-shard");
+        let mut create_payload = Vec::new();
+        create_payload.extend_from_slice(&JobId::new(shard, 1).to_le_bytes());
+        create_payload.extend_from_slice(&make_create([0x35; 16], 10_000).encode().unwrap());
+        let bad_place = PlacementRecord::assigned(
+            JobId::new(9, 1), // wrong shard!
+            10,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            1,
+        )
+        .encode()
+        .unwrap()
+        .to_vec();
+        let wal = build_wal(shard, 1, &[(1, 1, create_payload), (2, 2, bad_place)]);
+        fs::write(tmp.0.join("wal.log"), wal).unwrap();
+        assert!(matches!(
+            ShardLog::open(&tmp.0, shard, term).err().unwrap(),
+            LogError::Corruption(_)
+        ));
+    }
+
+    // 5. WAL Exit record for wrong shard AND ExitReason::Moved rejected.
+    for (label, exit_rec) in [
+        (
+            "wrong-shard",
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: JobId::new(7, 1),
+                reason: ExitReason::Exited,
+                worker_id: 10,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 2_000,
+            },
+        ),
+        (
+            "moved",
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: JobId::new(shard, 1),
+                reason: ExitReason::Moved,
+                worker_id: 10,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 2_000,
+            },
+        ),
+    ] {
+        let tmp = TempDir::new(&format!("rvisor-critic6-wal-exit-{label}"));
+        let mut create_payload = Vec::new();
+        create_payload.extend_from_slice(&JobId::new(shard, 1).to_le_bytes());
+        create_payload.extend_from_slice(&make_create([0x36; 16], 10_000).encode().unwrap());
+        let place = PlacementRecord::assigned(
+            JobId::new(shard, 1),
+            10,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            1,
+        )
+        .encode()
+        .unwrap()
+        .to_vec();
+        let bad_exit = exit_rec.encode().unwrap().to_vec();
+        let wal = build_wal(
+            shard,
+            1,
+            &[(1, 1, create_payload), (2, 2, place), (3, 3, bad_exit)],
+        );
+        fs::write(tmp.0.join("wal.log"), wal).unwrap();
+        assert!(
+            matches!(
+                ShardLog::open(&tmp.0, shard, term).err().unwrap(),
+                LogError::Corruption(_)
+            ),
+            "expected Corruption for WAL exit case {label}"
+        );
+    }
+}
+
+#[test]
+fn critic_6_from_snapshot_rejects_invariant_violations() {
+    let shard = 2u16;
+    let jid1 = JobId::new(shard, 1);
+    let req1 = make_create([0x41; 16], 10_000);
+    let assigned1 = PlacementRecord::assigned(jid1, 10, Attempt(1), PlacementEpoch(1), 1, 1);
+    let intent1 = PlacementRecord {
+        kind: PlacementKind::MoveIntent,
+        epoch: PlacementEpoch(2),
+        worker_id: 20,
+        ..assigned1
+    };
+
+    struct SnapJobSpec {
+        jid: JobId,
+        state: JobState,
+        next_epoch: u64,
+        exit_count: u64,
+        incarnation: u64,
+        req: JobCreateRequest,
+        cur_p: Option<PlacementRecord>,
+        open_m: Option<PlacementRecord>,
+        last_e: Option<ExitRecord>,
+    }
+
+    fn make_snap_bytes(
+        shard: u16,
+        next_sequence: u64,
+        dedup: &[([u8; 16], JobId, u64)],
+        jobs: &[SnapJobSpec],
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&shard.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&1u64.to_le_bytes()); // leader_term
+        p.extend_from_slice(&next_sequence.to_le_bytes());
+        p.extend_from_slice(&1u64.to_le_bytes()); // log_index
+        p.extend_from_slice(&(dedup.len() as u64).to_le_bytes());
+        for (req_id, jid, dl) in dedup {
+            p.extend_from_slice(req_id);
+            p.extend_from_slice(&jid.to_le_bytes());
+            p.extend_from_slice(&dl.to_le_bytes());
+        }
+        p.extend_from_slice(&(jobs.len() as u64).to_le_bytes());
+        for job in jobs {
+            p.extend_from_slice(&job.jid.to_le_bytes());
+            p.push(job.state as u8);
+            let mut flags = 0u8;
+            if job.cur_p.is_some() {
+                flags |= 0x01;
+            }
+            if job.open_m.is_some() {
+                flags |= 0x02;
+            }
+            if job.last_e.is_some() {
+                flags |= 0x04;
+            }
+            p.push(flags);
+            p.extend_from_slice(&job.next_epoch.to_le_bytes());
+            p.extend_from_slice(&job.exit_count.to_le_bytes());
+            p.extend_from_slice(&0u64.to_le_bytes()); // total_exits
+            p.extend_from_slice(&job.incarnation.to_le_bytes());
+            p.extend_from_slice(&1u64.to_le_bytes()); // created_log_index
+            p.extend_from_slice(&1u64.to_le_bytes()); // updated_log_index
+            p.extend_from_slice(&job.req.encode().unwrap());
+            if let Some(cp) = &job.cur_p {
+                p.extend_from_slice(&cp.encode().unwrap());
+            }
+            if let Some(om) = &job.open_m {
+                p.extend_from_slice(&om.encode().unwrap());
+            }
+            if let Some(le) = &job.last_e {
+                p.extend_from_slice(&le.encode().unwrap());
+            }
+        }
+        build_snapshot(&p)
+    }
+
+    // 1. next_sequence == 0
+    let s1 = make_snap_bytes(shard, 0, &[], &[]);
+    assert!(matches!(
+        ShardLog::from_snapshot(&s1).err().unwrap(),
+        LogError::Corruption(_)
+    ));
+
+    // 2. Pending job with open_move_intent.is_some()
+    let s2 = make_snap_bytes(
+        shard,
+        2,
+        &[],
+        &[SnapJobSpec {
+            jid: jid1,
+            state: JobState::Pending,
+            next_epoch: 3,
+            exit_count: 0,
+            incarnation: 1,
+            req: req1,
+            cur_p: None,
+            open_m: Some(intent1),
+            last_e: None,
+        }],
+    );
+    assert!(matches!(
+        ShardLog::from_snapshot(&s2).err().unwrap(),
+        LogError::Corruption(_)
+    ));
+
+    // 3. Duplicate job sequence
+    let s3 = make_snap_bytes(
+        shard,
+        2,
+        &[],
+        &[
+            SnapJobSpec {
+                jid: jid1,
+                state: JobState::Pending,
+                next_epoch: 1,
+                exit_count: 0,
+                incarnation: 1,
+                req: req1,
+                cur_p: None,
+                open_m: None,
+                last_e: None,
+            },
+            SnapJobSpec {
+                jid: jid1,
+                state: JobState::Pending,
+                next_epoch: 1,
+                exit_count: 0,
+                incarnation: 1,
+                req: req1,
+                cur_p: None,
+                open_m: None,
+                last_e: None,
+            },
+        ],
+    );
+    assert!(matches!(
+        ShardLog::from_snapshot(&s3).err().unwrap(),
+        LogError::Corruption(_)
+    ));
+
+    // 4. current_placement with wrong PlacementKind (MoveIntent instead of Assigned)
+    let s4 = make_snap_bytes(
+        shard,
+        2,
+        &[],
+        &[SnapJobSpec {
+            jid: jid1,
+            state: JobState::Placed,
+            next_epoch: 3,
+            exit_count: 0,
+            incarnation: 1,
+            req: req1,
+            cur_p: Some(intent1),
+            open_m: None,
+            last_e: None,
+        }],
+    );
+    assert!(matches!(
+        ShardLog::from_snapshot(&s4).err().unwrap(),
+        LogError::Corruption(_)
+    ));
+
+    // 5. current_placement with mismatched job_id
+    let wrong_job_place = PlacementRecord {
+        job_id: JobId::new(shard, 99),
+        ..assigned1
+    };
+    let s5 = make_snap_bytes(
+        shard,
+        2,
+        &[],
+        &[SnapJobSpec {
+            jid: jid1,
+            state: JobState::Placed,
+            next_epoch: 2,
+            exit_count: 0,
+            incarnation: 1,
+            req: req1,
+            cur_p: Some(wrong_job_place),
+            open_m: None,
+            last_e: None,
+        }],
+    );
+    assert!(matches!(
+        ShardLog::from_snapshot(&s5).err().unwrap(),
+        LogError::Corruption(_)
+    ));
+
+    // 6. open_move_intent with wrong PlacementKind (Assigned instead of MoveIntent)
+    let s6 = make_snap_bytes(
+        shard,
+        2,
+        &[],
+        &[SnapJobSpec {
+            jid: jid1,
+            state: JobState::Placed,
+            next_epoch: 3,
+            exit_count: 0,
+            incarnation: 1,
+            req: req1,
+            cur_p: Some(assigned1),
+            open_m: Some(assigned1),
+            last_e: None,
+        }],
+    );
+    assert!(matches!(
+        ShardLog::from_snapshot(&s6).err().unwrap(),
+        LogError::Corruption(_)
+    ));
+
+    // 7. open_move_intent with mismatched job_id
+    let wrong_intent = PlacementRecord {
+        job_id: JobId::new(shard, 99),
+        ..intent1
+    };
+    let s7 = make_snap_bytes(
+        shard,
+        2,
+        &[],
+        &[SnapJobSpec {
+            jid: jid1,
+            state: JobState::Placed,
+            next_epoch: 3,
+            exit_count: 0,
+            incarnation: 1,
+            req: req1,
+            cur_p: Some(assigned1),
+            open_m: Some(wrong_intent),
+            last_e: None,
+        }],
+    );
+    assert!(matches!(
+        ShardLog::from_snapshot(&s7).err().unwrap(),
+        LogError::Corruption(_)
+    ));
+
+    // 8. Dedup entry with wrong shard
+    let s8 = make_snap_bytes(shard, 2, &[([0x91; 16], JobId::new(9, 1), 10_000)], &[]);
+    assert!(matches!(
+        ShardLog::from_snapshot(&s8).err().unwrap(),
+        LogError::Corruption(_)
+    ));
+
+    // 9. Dedup entry with sequence == 0
+    let s9 = make_snap_bytes(shard, 2, &[([0x92; 16], JobId::new(shard, 0), 10_000)], &[]);
+    assert!(matches!(
+        ShardLog::from_snapshot(&s9).err().unwrap(),
+        LogError::Corruption(_)
+    ));
+
+    // 10. Dedup entry with sequence >= next_sequence
+    let s10 = make_snap_bytes(shard, 2, &[([0x93; 16], JobId::new(shard, 2), 10_000)], &[]);
+    assert!(matches!(
+        ShardLog::from_snapshot(&s10).err().unwrap(),
+        LogError::Corruption(_)
+    ));
+}
+
+#[test]
+fn critic_7_live_job_roots_tracks_pending_placed_zero_digests_exit_and_resume() {
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(0, term);
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+
+    // Job 1 (Pending): both manifest and spec non-zero.
+    let mut req1 = make_create([0x71; 16], 50_000);
+    req1.manifest_digest = [0xA1; 32];
+    req1.spec_digest = [0xB1; 32];
+    let j1 = log.append_create(term, req1, 1_000).unwrap().job_id;
+
+    // Job 2 (Placed): manifest zero, spec non-zero.
+    let mut req2 = make_create([0x72; 16], 50_000);
+    req2.manifest_digest = [0u8; 32];
+    req2.spec_digest = [0xB2; 32];
+    let j2 = log.append_create(term, req2, 1_000).unwrap().job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(j2, 10, Attempt(1), PlacementEpoch(1), 1, 1),
+    )
+    .unwrap();
+
+    // Job 3 (Placed): both digests zero (cold-boot empty tag).
+    let mut req3 = make_create([0x73; 16], 50_000);
+    req3.blob_tag = BlobTag(0);
+    req3.manifest_digest = [0u8; 32];
+    req3.spec_digest = [0u8; 32];
+    let j3 = log.append_create(term, req3, 1_000).unwrap().job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(j3, 10, Attempt(1), PlacementEpoch(1), 1, 2),
+    )
+    .unwrap();
+
+    let mut roots = log.live_job_roots();
+    roots.sort_by_key(|r| r.job_id);
+    assert_eq!(
+        roots,
+        vec![
+            LiveJobRoot {
+                job_id: j1,
+                manifest_blob: Some(BlobId::new(tag, [0xA1; 32])),
+                spec_blob: Some(BlobId::new(tag, [0xB1; 32])),
+            },
+            LiveJobRoot {
+                job_id: j2,
+                manifest_blob: None,
+                spec_blob: Some(BlobId::new(tag, [0xB2; 32])),
+            },
+            LiveJobRoot {
+                job_id: j3,
+                manifest_blob: None,
+                spec_blob: None,
+            },
+        ]
+    );
+
+    // Exited job is excluded from live_job_roots().
+    log.append_exit(
+        term,
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: j2,
+            reason: ExitReason::Exited,
+            worker_id: 10,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 2_000,
+        },
+    )
+    .unwrap();
+    let mut after_exit = log.live_job_roots();
+    after_exit.sort_by_key(|r| r.job_id);
+    assert_eq!(after_exit.len(), 2);
+    assert!(after_exit.iter().all(|r| r.job_id != j2));
+
+    // Resuming job 2 with new digests re-adds it with the updated roots!
+    let mut resume2 = make_resume([0x74; 16], j2, 50_000);
+    resume2.manifest_digest = [0xC2; 32];
+    resume2.spec_digest = [0xD2; 32];
+    log.append_create(term, resume2, 3_000).unwrap();
+
+    let mut after_resume = log.live_job_roots();
+    after_resume.sort_by_key(|r| r.job_id);
+    assert_eq!(after_resume.len(), 3);
+    assert_eq!(
+        after_resume[1],
+        LiveJobRoot {
+            job_id: j2,
+            manifest_blob: Some(BlobId::new(tag, [0xC2; 32])),
+            spec_blob: Some(BlobId::new(tag, [0xD2; 32])),
+        }
+    );
+}
+
+#[test]
+fn critic_8_move_aborted_validates_worker_attempt_and_epoch_against_open_intent() {
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(0, term);
+    let jid = log
+        .append_create(term, make_create([0x81; 16], 10_000), 1_000)
+        .unwrap()
+        .job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(jid, 10, Attempt(1), PlacementEpoch(1), 1, 1),
+    )
+    .unwrap();
+    let intent = log.begin_move(term, jid, 20, Attempt(2), 1, 2).unwrap();
+
+    // Wrong worker_id -> MoveIntentMismatch.
+    let bad_worker = PlacementRecord {
+        kind: PlacementKind::MoveAborted,
+        worker_id: 99,
+        ..intent
+    };
+    assert!(matches!(
+        log.append_placement(term, bad_worker).unwrap_err(),
+        LogError::MoveIntentMismatch { .. }
+    ));
+
+    // Wrong attempt -> MoveIntentMismatch.
+    let bad_attempt = PlacementRecord {
+        kind: PlacementKind::MoveAborted,
+        attempt: Attempt(9),
+        ..intent
+    };
+    assert!(matches!(
+        log.append_placement(term, bad_attempt).unwrap_err(),
+        LogError::MoveIntentMismatch { .. }
+    ));
+
+    // Wrong epoch -> MoveIntentMismatch.
+    let bad_epoch = PlacementRecord {
+        kind: PlacementKind::MoveAborted,
+        epoch: PlacementEpoch(99),
+        ..intent
+    };
+    assert!(matches!(
+        log.append_placement(term, bad_epoch).unwrap_err(),
+        LogError::MoveIntentMismatch { .. }
+    ));
+
+    // Intent is still open after rejected aborts.
+    assert_eq!(log.open_move_intent(jid), Some(intent));
+
+    // Exact match succeeds.
+    let exact_abort = PlacementRecord {
+        kind: PlacementKind::MoveAborted,
+        ..intent
+    };
+    log.append_placement(term, exact_abort).unwrap();
+    assert_eq!(log.open_move_intent(jid), None);
+}
+
+#[test]
+fn critic_9_rpc_enforces_max_control_frame_payload_on_encode_and_write() {
+    // 300 workers * ~60 KiB string = ~18 MiB > MAX_CONTROL_FRAME_PAYLOAD (16 MiB).
+    let big_str = "x".repeat(60_000);
+    let workers: Vec<WorkerSummary> = (0..300u64)
+        .map(|i| WorkerSummary {
+            worker_id: i + 1,
+            identity: big_str.clone(),
+            listen_addr: "127.0.0.1:40000".into(),
+            arch: HostArch::X86_64,
+            lease_term: LeaseTerm(1),
+            total_cpu_millis: 4000,
+            free_cpu_millis: 4000,
+            total_memory_mib: 8192,
+            free_memory_mib: 8192,
+            reclaimable: false,
+            draining: false,
+            active_jobs: 0,
+        })
+        .collect();
+    let msg = ControlMessage::ListWorkersReply { workers };
+
+    let err = msg.encode_frame(1).unwrap_err();
+    assert!(matches!(
+        err,
+        WireError::FrameTooLarge { len, max } if len > max && max == MAX_CONTROL_FRAME_PAYLOAD
+    ));
+
+    let mut out = Vec::new();
+    let rpc_err = write_control_frame(&mut out, 1, &msg).unwrap_err();
+    assert!(matches!(
+        rpc_err,
+        RpcError::FrameTooLarge { len, max } if len > max && max == MAX_CONTROL_FRAME_PAYLOAD
+    ));
+    assert!(out.is_empty());
+}
+
+#[test]
+fn critic_10_unsupported_record_versions_rejected_by_log_mutations() {
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(0, term);
+
+    let mut bad_create = make_create([0x9A; 16], 10_000);
+    bad_create.record_version = 99;
+    assert!(matches!(
+        log.append_create(term, bad_create, 1_000).unwrap_err(),
+        LogError::Wire(WireError::UnsupportedVersion(99))
+    ));
+
+    let jid = log
+        .append_create(term, make_create([0x9B; 16], 10_000), 1_000)
+        .unwrap()
+        .job_id;
+    let mut bad_place = PlacementRecord::assigned(jid, 1, Attempt(1), PlacementEpoch(1), 1, 1);
+    bad_place.record_version = 0;
+    assert!(matches!(
+        log.append_placement(term, bad_place).unwrap_err(),
+        LogError::Wire(WireError::UnsupportedVersion(0))
+    ));
+
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(jid, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+    )
+    .unwrap();
+    let mut bad_exit = ExitRecord {
+        record_version: 42,
+        job_id: jid,
+        reason: ExitReason::Exited,
+        worker_id: 1,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: 2_000,
+    };
+    assert!(matches!(
+        log.append_exit(term, bad_exit).unwrap_err(),
+        LogError::Wire(WireError::UnsupportedVersion(42))
+    ));
+    bad_exit.record_version = RECORD_VERSION;
+    assert!(log.append_exit(term, bad_exit).is_ok());
 }

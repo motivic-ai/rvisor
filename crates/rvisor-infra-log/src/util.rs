@@ -58,11 +58,13 @@ pub(crate) fn crc32_update(initial: u32, data: &[u8]) -> u32 {
 
 /// Fast per-instance keyed `BuildHasher` tailored to fixed-size keys (`u64`, `[u8; 16]`).
 ///
-/// Uses a random 64-bit seed drawn from `std::collections::hash_map::RandomState` at map
-/// construction time, then mixes fixed-width words with 128-bit multiply-fold (wyhash-style).
+/// Draws two independent random 64-bit seeds from `std::collections::hash_map::RandomState`
+/// at map construction time so no fixed input can force a zero multiplicand across seeds,
+/// then mixes fixed-width words with 128-bit multiply-fold (wyhash-style).
 #[derive(Clone, Copy, Debug)]
 pub struct FastBuildHasher {
-    seed: u64,
+    seed0: u64,
+    seed1: u64,
 }
 
 impl Default for FastBuildHasher {
@@ -72,11 +74,13 @@ impl Default for FastBuildHasher {
 }
 
 impl FastBuildHasher {
-    /// Construct a new hasher builder seeded from `RandomState`.
+    /// Construct a new hasher builder seeded from two independent `RandomState` instances.
     pub fn new() -> Self {
-        let rs = RandomState::new();
-        let seed = rs.hash_one(0x9E37_79B9_7F4A_7C15u64);
-        Self { seed }
+        let rs0 = RandomState::new();
+        let rs1 = RandomState::new();
+        let seed0 = rs0.hash_one(0x9E37_79B9_7F4A_7C15u64);
+        let seed1 = rs1.hash_one(0xBF58_476D_1CE4_E5B9u64);
+        Self { seed0, seed1 }
     }
 }
 
@@ -85,7 +89,10 @@ impl BuildHasher for FastBuildHasher {
 
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
-        FastHasher { state: self.seed }
+        FastHasher {
+            state: self.seed0,
+            seed1: self.seed1,
+        }
     }
 }
 
@@ -93,6 +100,7 @@ impl BuildHasher for FastBuildHasher {
 #[derive(Clone, Copy, Debug)]
 pub struct FastHasher {
     state: u64,
+    seed1: u64,
 }
 
 const K1: u64 = 0xA076_1D64_78BD_642F;
@@ -116,43 +124,45 @@ impl Hasher for FastHasher {
             16 => {
                 let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
                 let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-                self.state = wymix(self.state ^ lo ^ K1, hi ^ K2);
+                self.state = wymix(self.state ^ lo ^ K1, self.seed1 ^ hi ^ K2);
             }
             8 => {
                 let v = u64::from_le_bytes(bytes.try_into().unwrap());
-                self.state = wymix(self.state ^ v, K1);
+                self.state = wymix(self.state ^ v ^ K1, (self.seed1 ^ K2) | 1);
             }
             _ => {
                 let mut acc = self.state ^ (bytes.len() as u64).wrapping_mul(K2);
+                let mix1 = (self.seed1 ^ K1) | 1;
+                let mix2 = (self.seed1 ^ K2) | 1;
                 let (chunks, rem) = bytes.as_chunks::<8>();
                 for &c in chunks {
                     let v = u64::from_le_bytes(c);
-                    acc = wymix(acc ^ v, K1);
+                    acc = wymix(acc ^ v, mix1);
                 }
                 if !rem.is_empty() {
                     let mut tail = [0u8; 8];
                     tail[..rem.len()].copy_from_slice(rem);
                     let v = u64::from_le_bytes(tail);
-                    acc = wymix(acc ^ v, K2);
+                    acc = wymix(acc ^ v, mix2);
                 }
-                self.state = acc;
+                self.state = wymix(acc, mix2);
             }
         }
     }
 
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.state = wymix(self.state ^ i, K1);
+        self.state = wymix(self.state ^ i, (self.seed1 ^ K1) | 1);
     }
 
     #[inline]
     fn write_u32(&mut self, i: u32) {
-        self.state = wymix(self.state ^ (i as u64), K1);
+        self.state = wymix(self.state ^ (i as u64), (self.seed1 ^ K1) | 1);
     }
 
     #[inline]
     fn write_u16(&mut self, i: u16) {
-        self.state = wymix(self.state ^ (i as u64), K1);
+        self.state = wymix(self.state ^ (i as u64), (self.seed1 ^ K1) | 1);
     }
 }
 
@@ -187,5 +197,53 @@ mod tests {
         let c1 = crc32_update(0, b"12345");
         let c2 = crc32_update(c1, b"6789");
         assert_eq!(c2, 0xCBF4_3926);
+    }
+
+    #[test]
+    fn fast_hasher_does_not_collide_to_zero_on_k2_upper_bytes() {
+        let mut req_a = [0u8; 16];
+        req_a[0..8].copy_from_slice(&1u64.to_le_bytes());
+        req_a[8..16].copy_from_slice(&K2.to_le_bytes());
+
+        let mut req_b = [0u8; 16];
+        req_b[0..8].copy_from_slice(&2u64.to_le_bytes());
+        req_b[8..16].copy_from_slice(&K2.to_le_bytes());
+
+        let mut distinct_a = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let bh = FastBuildHasher::new();
+            let ha = bh.hash_one(req_a);
+            let hb = bh.hash_one(req_b);
+            assert_ne!(
+                ha, hb,
+                "16-byte keys with hi == K2 must not collide under random seeds"
+            );
+            assert!(
+                ha != 0 || hb != 0,
+                "16-byte keys with hi == K2 must not both collapse to 0"
+            );
+            distinct_a.insert(ha);
+        }
+        assert!(
+            distinct_a.len() > 1,
+            "hashes across independent FastBuildHasher instances must vary"
+        );
+    }
+
+    #[test]
+    fn fast_hasher_mixes_all_lengths_without_universal_zero_collision() {
+        let bh1 = FastBuildHasher::new();
+        let bh2 = FastBuildHasher::new();
+        assert_ne!(bh1.hash_one(K1), bh1.hash_one(K2));
+        assert_ne!(bh1.hash_one([0x11u8; 8]), bh1.hash_one([0x22u8; 8]));
+        assert_ne!(
+            bh1.hash_one(b"abc".as_slice()),
+            bh1.hash_one(b"abd".as_slice())
+        );
+        assert_ne!(bh1.hash_one([0x33u8; 24]), bh1.hash_one([0x44u8; 24]));
+        assert_ne!(
+            bh1.hash_one(K1.to_le_bytes()),
+            bh2.hash_one(K1.to_le_bytes())
+        );
     }
 }
