@@ -310,7 +310,7 @@ docker run --rm --init --platform linux/arm64 \
   timeout 600 cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
 ```
 
-On native arm64 Linux drop the `docker run ...` prefix.
+On native arm64 Linux drop the `docker run ...` prefix. The `#####` lines in the raw output below (load average before each run, exit status after) come from a wrapper loop around this command that was not committed.
 
 ### Five-Run Summary (`06e5555`, median and min–max)
 
@@ -330,8 +330,8 @@ Every run exited 0 and reported `faults=1024` lazy and `faults=0` eager for ever
 1. **Default `spin_ns = 50_000` stands.** Spin beats pure futex on `getpid` by about 33x at the medians (0.82 µs vs 27.4 µs) and on lazy faults by about 11x (5.7 µs vs 62.5 µs); the spreads do not overlap. This agrees with the K3 `trap_cost` decision above.
 2. **`writeio` minus `getpid` is the host write.** On spin it adds about 196 ns at the medians (1,018 vs 822 ns), close to what one native `write(2)` to `/dev/null` costs here (150 ns); native's own `writeio` minus `getpid` is 18 ns. On `spin_ns = 0` (+805 ns) and `PtracePlatform` (+752 ns) the difference is small next to the trap itself, and the `PtracePlatform` spreads overlap.
 3. **Eager anonymous `mmap` beats lazy 4 KiB demand faults on every arm64 backend, with non-overlapping spreads** (`mmap` + touch: spin 1.64 vs 5.69 µs/page, futex 1.24 vs 62.5, ptrace 1.78 vs 105 at the medians). This repeats the x86-64 reading below for `rvisor-kernel-mm`'s anonymous mapping policy on non-KVM platforms; nothing here decides that policy for the kernel swath. The eager cells of the three backends overlap each other, and their gaps are within the clock-trap error above, so they are not ranked.
-4. **The native page-fault cell is THP-backed.** With `enabled = [always]` the 4 MiB mapping faults as two 2 MiB huge pages, which is why it reads 0.07 µs/page. The rvisor rows fault on `memfd` backings (`LinuxHost::alloc_backing`), and `shmem_enabled = [never]`, so they are 4 KiB faults. Native and rvisor page-fault cells are not like for like on this VM; a mapping under 2 MiB would remove the THP effect but also changes the x86-64 numbers, which is the platform-x86 lead's call.
-5. **Absolute numbers move by about a third between sessions on this VM, more than the five-run spread.** An earlier session at `6473f15` (same code except that the rvisor runner then discarded fd 2 without a host write) gave native `getpid` 197.5 ns (196.2–203.3) and spin `getpid` 1,203.8 ns (1,192.3–1,344.5) under `loadavg` 0.74–3.58. This session's medians are 33% and 32% lower, below that session's minima. The orderings behind readings 1 and 3 held in both sessions. Use ratios within one run, not absolute cells across sessions.
+4. **The native page-fault cell is THP-backed.** With `enabled = [always]`, 0.07 µs/page is what the 4 MiB mapping faulting as two 2 MiB huge pages would cost; that is inferred from the cost, the fault count was not measured. The rvisor rows fault on `memfd` backings (`LinuxHost::alloc_backing`), and `shmem_enabled = [never]`, so they are 4 KiB faults. Native and rvisor page-fault cells are not like for like on this VM; a mapping under 2 MiB would remove the THP effect but also changes the x86-64 numbers, which is the platform-x86 lead's call.
+5. **Absolute numbers move by about a third between sessions on this VM, more than the five-run spread.** An earlier session at `6473f15` (same code except that the rvisor runner then discarded fd 2 without a host write; its raw output is in this pull request's commit `6d7a752` and is no longer in this file) gave native `getpid` 197.5 ns (196.2–203.3) and spin `getpid` 1,203.8 ns (1,192.3–1,344.5) under `loadavg` 0.74–3.58. This session's medians are 33% and 32% lower, below that session's minima. The orderings behind readings 1 and 3 held in both sessions. Use ratios within one run, not absolute cells across sessions.
 6. **No `runsc` comparison is possible on this host.** The `runsc` column and native-hardware arm64 numbers are in the next section, from a different machine; do not compare cells across the two.
 
 <details><summary>Raw output, all five runs (`06e5555`)</summary>
@@ -411,7 +411,7 @@ rvisor PtracePlatform                | syscall= 79202.62 ns (79.203 us) | writei
 
 ## Arm64 Three-Column Guest Scoreboard on Native Arm64 Linux with `runsc` (rented VM, not Docker)
 
-The first arm64 run of `runsc_scoreboard` with a `runsc` column. Run by the orchestrator on request (issue #14); the raw output was posted in [this comment](https://github.com/motivic-ai/rvisor/issues/14#issuecomment-7260962621), whose second half (from the `e8d4187` line on) is this bench. The first half of that comment is `cargo xtask bench runtime` on another branch and is not recorded here. Workloads and the clock-trap note are as in the section above.
+The first arm64 run of `runsc_scoreboard` with a `runsc` column. Run by the orchestrator on request (issue #14); the raw output was posted in [this comment](https://github.com/motivic-ai/rvisor/issues/14#issuecomment-7260962621), whose second half (from the `e8d4187` line on) is this bench. The first half of that comment is `cargo xtask bench runtime` on another branch and is not recorded here. Workloads are as in the section above. The clock-read trap inside each timed interval applies here too; from this run's `getpid` medians it adds about 0.03 µs/page on `PtracePlatform`, 0.01 on `spin_ns = 0` and under 0.01 on spin.
 
 This is a different machine from the Docker section above. No cell here is comparable with a cell there, and no ratio is taken between the two.
 
@@ -439,7 +439,7 @@ The loop did not print each invocation's exit status. The comment says the comma
 
 ### Five-Run Summary (`e8d4187`, median and min–max)
 
-Native and `runsc` have one page-fault cell (their kernel decides how the mapping is populated). rvisor has two: lazy (one platform `#PF` per page) and eager (the whole backing mapped at `mmap`). All page-fault cells are `mmap` + touch per page.
+Native and `runsc` have one page-fault cell (their kernel decides how the mapping is populated). rvisor has two: lazy (one platform `#PF` per page) and eager (the whole backing mapped at `mmap`). All page-fault cells are `mmap` + touch per page. The native cell is 4 KiB demand faults on this machine, so it sits with the demand-faulted cells (the Docker table above has it under the eager column).
 
 | Row | `getpid` ns | `writeio` ns | `mmap` + touch µs/page | rvisor eager `mmap` + touch µs/page |
 |---|---:|---:|---:|---:|
@@ -458,8 +458,8 @@ Every rvisor row reported `faults=1024` lazy and `faults=0` eager in every run. 
 
 The rvisor column here is a `Platform` backend plus the bench's 6-syscall runner, whose `getpid` returns a constant; the `runsc` column is a whole Sentry. These cells compare the trap and fault mechanisms. They are not a full-kernel syscall cost; the warden-level comparison is `cargo xtask bench runtime`. Ratios below are of the five-run medians.
 
-1. **Trap round trip: `SeccompTrapPlatform` with the default spin is ahead of `runsc --platform=systrap`.** `getpid` 2,353 vs 3,834 ns (0.61x), `writeio` 2,672 vs 4,566 ns (0.59x). Every rvisor run is below every `runsc` run on both. On arm64 the trap mechanism is not what stands between rvisor and `runsc` on syscall cost.
-2. **Default `spin_ns = 50_000` stands on native hardware.** Spin beats pure futex by 4.2x on `getpid` (2,353 vs 9,913 ns) and 2.5x on lazy faults (10.5 vs 26.3 µs/page); the spreads do not overlap. Without the spin, `SeccompTrapPlatform` is 2.6x behind `runsc --platform=systrap` on `getpid` (9,913 vs 3,834 ns), so reading 1 depends on the spin.
+1. **Trap round trip: `SeccompTrapPlatform` with the default spin is ahead of `runsc --platform=systrap`.** `getpid` 2,353 vs 3,834 ns (0.61x), `writeio` 2,672 vs 4,566 ns (0.59x). Every rvisor run is below every `runsc` run on both. This is a trap round trip plus a constant handler against `runsc`'s whole `getpid`: it bounds the mechanism and says nothing about the warden's syscall cost.
+2. **Default `spin_ns = 50_000` stands on native hardware.** Spin beats pure futex by 4.2x on `getpid` (2,353 vs 9,913 ns) and 2.5x on lazy faults (10.5 vs 26.3 µs/page); the spreads do not overlap. Without the spin, `SeccompTrapPlatform` is 2.6x behind `runsc --platform=systrap` on `getpid` (9,913 vs 3,834 ns), so reading 1 depends on the spin. The spin burns a host core while a vCPU waits, and this was one guest on four otherwise idle vCPUs, so readings 1 and 2 say nothing about vCPUs outnumbering host cores (open decision in the roadmap).
 3. **Lazy 4 KiB faults are where the platform is behind `runsc`.** One platform `#PF` per page costs 10.5 µs/page on the default backend against 2.29 for `runsc --platform=systrap` (4.6x) and 1.36 native (7.8x). Eager `mmap` is 1.85 µs/page, below `runsc --platform=systrap` in every run (0.81x) and 1.37x native. Eager beats lazy on every backend with non-overlapping spreads (5.7x on spin, 13x on futex, 25x on ptrace). This repeats the Docker and x86-64 readings for `rvisor-kernel-mm`'s anonymous mapping policy with a `runsc` column next to them; the policy itself is the kernel swath's and is not decided here. How many of the guest's 1,024 faults reach the Sentry under `runsc` was not measured. The eager cells of the three rvisor backends overlap and are not ranked.
 4. **`PtracePlatform` is 1.5x behind `runsc --platform=ptrace` on `getpid`** (30,183 vs 20,211 ns; the spreads do not overlap) and 21x behind it on lazy faults (48.1 vs 2.24 µs/page). Where the extra time goes was not investigated. `PtracePlatform` is the fallback backend, so nothing is decided from this; it is open.
 5. **`writeio` minus `getpid`** (the host write) at the medians: native 45 ns, rvisor spin 319 ns (292–395 run by run), `runsc --platform=systrap` 732 ns (690–856), rvisor `spin_ns = 0` 553 ns (298–646), `runsc --platform=ptrace` 877 ns (513–1,156). **The `PtracePlatform` row does not resolve it:** its `writeio` is below its `getpid` in four of five runs (−2,969 to +5,419 ns run by run, −966 at the medians), which cannot be a real cost since `writeio` does strictly more work. That row's `getpid` alone spans 26,320–30,473 ns and its lazy fault 43.6–63.7 µs/page, so the difference is inside that row's run-to-run noise and is not a measurement of the write.
@@ -712,7 +712,7 @@ Same scans as the x86-64 section further down (`/proc/self/pagemap` `pread64` in
 
 ### Environment
 
-Same container, commit and session as the scoreboard above (`06e5555`, runs 6–10). `benches/dirty_pages.rs` and `LinuxHost::dirty_pages` are unchanged since `65bec7c`.
+Same container, commit and session as the Docker scoreboard section, "Arm64 Three-Column Guest Scoreboard (`runsc_scoreboard`)" (`06e5555`, runs 6–10). `benches/dirty_pages.rs` and `LinuxHost::dirty_pages` are unchanged since `65bec7c`.
 
 ### Reproducible Command
 
@@ -724,7 +724,7 @@ docker run --rm --init --platform linux/arm64 \
   timeout 600 cargo bench -p rvisor-kernel-platform --bench dirty_pages
 ```
 
-On native arm64 Linux drop the `docker run ...` prefix.
+On native arm64 Linux drop the `docker run ...` prefix. The `#####` lines in the raw output come from the same uncommitted wrapper loop as the scoreboard's.
 
 ### Five-Run Summary (`06e5555`, all 30 rows, median and min–max, µs per scan)
 
@@ -768,9 +768,9 @@ On native arm64 Linux drop the `docker run ...` prefix.
 ### Decisions
 
 1. **Keep `PAGEMAP_SCAN` for `PrivateAnon` and `SharedMemfd`.** It was faster in every run for all 20 rows of these two backings, with medians from 1.12x (25% strided `SharedMemfd`) up to 112x (clean 64 MiB `PrivateAnon`). The margin at 25% strided is thin. In an earlier session (`6473f15`, under higher load) one run at 16 MiB `PrivateAnon` 25% strided lost (0.88x) and the median still won (1.18x).
-2. **`PrivateFile` is density-dependent on arm64.** `PAGEMAP_SCAN` wins clean, 1% sparse and 25% contiguous (1.16–1.34x medians, faster in every run). It loses 25% strided and 100% dense (0.87–0.92x, slower in every run). x86-64 splits similarly (section below): scan wins clean and sparse, is at parity on 25% contiguous, and loses strided and dense.
+2. **`PrivateFile` is density-dependent in this Docker VM.** `PAGEMAP_SCAN` wins clean, 1% sparse and 25% contiguous (1.16–1.34x medians, faster in every run). It loses 25% strided and 100% dense (0.87–0.92x, slower in every run). x86-64 splits similarly (section below): scan wins clean and sparse, is at parity on 25% contiguous, and loses strided and dense. The native arm64 record at the top of this file (a different machine and kernel) differs: there scan is level or ahead on every `PrivateFile` row (1.02x–1.76x run by run), several within the spread, and nothing is decided for `PrivateFile` there either.
 3. **`pread64` for `PrivateFile` stays as an interim choice, for simplicity.** Neither path wins across densities. Keeping `PrivateFile` on `pread64` keeps one code path for it, and keeps the `> 4 KiB` host page expansion trivial (`LinuxHost::dirty_pages`). The choice is not settled. It should be revisited with the dirty density the snapshot path actually sees on file-backed CoW mappings; a per-call choice by density is the alternative to measure.
-4. **`UFFD_FEATURE_WP_ASYNC` on arm64 is still unmeasured**; it needs a native arm64 Linux >= 6.10 host with userfaultfd (roadmap step 4).
+4. **`UFFD_FEATURE_WP_ASYNC` could not be measured in this VM** (no userfaultfd). It is measured on native arm64 Linux in the record at the top of this file.
 
 <details><summary>Raw output, all five runs (`06e5555`)</summary>
 
