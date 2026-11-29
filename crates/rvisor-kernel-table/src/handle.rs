@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_kernel_core::ObjectKind;
 
-use crate::plain::{AtomicRow, Plain};
+use crate::plain::{__seal, AtomicRow, DirectMapSafe, Plain, sealed};
 
 /// Typed 8-byte handle referencing a row of kind `K` within its table set.
 ///
@@ -138,8 +138,13 @@ impl<K: ObjectKind> fmt::Debug for Handle<K> {
     }
 }
 
+impl<K: ObjectKind> sealed::Sealed for Handle<K> {}
+impl<K: ObjectKind> DirectMapSafe for Handle<K> {}
+
 impl<K: ObjectKind> Plain for Handle<K> {
     const PLAIN_SIZE: usize = 8;
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_sealed::<Self>();
+    const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
     #[inline]
     fn zeroed() -> Self {
@@ -263,8 +268,13 @@ impl<K: ObjectKind> fmt::Debug for AtomicHandle<K> {
     }
 }
 
+impl<K: ObjectKind> sealed::Sealed for AtomicHandle<K> {}
+impl<K: ObjectKind> DirectMapSafe for AtomicHandle<K> {}
+
 impl<K: ObjectKind> AtomicRow for AtomicHandle<K> {
     const PLAIN_SIZE: usize = 8;
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_sealed::<Self>();
+    const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
     #[inline]
     fn new_zeroed() -> Self {
@@ -278,7 +288,7 @@ impl<K: ObjectKind> AtomicRow for AtomicHandle<K> {
 
     #[inline]
     fn snapshot_bytes(&self, dst: &mut [u8]) {
-        self.load(Ordering::Relaxed).write_plain(dst);
+        self.load(Ordering::Acquire).write_plain(dst);
     }
 
     #[inline]

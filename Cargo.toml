@@ -55,6 +55,7 @@ rvisor-lease = { path = "crates/rvisor-lease" }
 
 # Clients and tools
 rvisor-sdk = { path = "crates/rvisor-sdk" }
+rvisor-guest = { path = "crates/rvisor-guest" }
 
 # External dependencies (storage swath; zero proc-macros, pure Rust + libc)
 rotary-sha256 = "0.1.0"

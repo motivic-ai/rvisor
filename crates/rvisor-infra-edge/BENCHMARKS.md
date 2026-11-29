@@ -483,3 +483,119 @@ remote_signer_rpcs_completed=420
 | Switch SYN packet hold | 150 | 152.30 | 152.57 | +2.30 | 0 | TCP SYN held silently until clone attaches (<1s RTO); zero proxy hop once attached |
 | Proxy hold timeout (50ms cap) | 200 | 51.48 | 51.63 | +1.48 | 0 | Explicit TLS fatal internal_error alert (0x50) at deadline; held buffer freed |
 ```
+
+
+---
+
+## Wave 3B: Full 3-Crate M6 End-to-End Dataplane (`NetStack` <-> `SharedMemNicPort` <-> `Switch` <-> `EdgeRouter`)
+
+### Environment & Reproduction
+
+- **Commit**: `02b43899f09854d71dfc2abec81a86348ffa44cb` (`02b4389`)
+- **Command**:
+  ```bash
+  cargo bench -p rvisor-infra-edge --bench m6_e2e_bench
+  ```
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build Profile**: `bench` (`--release` optimized)
+- **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Hardware**: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores / 32 hardware threads, 768 KiB L1d, 512 KiB L1i, 16 MiB L2, 96 MiB L3), 78 GiB RAM
+- **Repetitions**: 3 consecutive back-to-back runs after compilation
+
+### Summary (3 Repeated Runs)
+
+#### 1. End-to-End Sandbox-to-Sandbox TCP Bulk (`NetStack` <-> `SharedMemNicPort` (`rvisor-ring`) <-> `Switch`)
+
+| Path / Mode | Transfer | Median | Min–Max Spread | Frames / Segments |
+|---|---:|---:|---:|---|
+| Same-worker 64 KiB GSO (Offloaded csum) | 32 MiB | **35.65 Gbps** (`7.53 ms`) | `35.13–36.33 Gbps` (`7.39–7.64 ms`) | 780 GSO frames, 0 segs |
+| Same-worker 64 KiB GSO (Software csum) | 32 MiB | **33.05 Gbps** (`8.12 ms`) | `30.21–33.12 Gbps` (`8.10–8.89 ms`) | 780 GSO frames, 0 segs |
+| Cross-worker UDP `RVTN` v2 plain | 8 MiB | **2.40 Gbps** (`27.97 ms`) | `2.06–2.47 Gbps` (`27.22–32.55 ms`) | 205 GSO -> 5,915 segs -> 195 GRO |
+| Cross-worker UDP `RVTN` v2 HMAC-SHA256 | 8 MiB | **0.83 Gbps** (`80.95 ms`) | `0.82–0.86 Gbps` (`77.98–81.92 ms`) | 205 GSO -> 5,915 segs -> 195 GRO |
+
+#### 2. End-to-End 64 B TCP + Egress NAT + `Switch` + `EdgeRouter` Round-Trip Latency
+
+| Mode | Samples | Median p50 / p99 | Min–Max Spread (p50; p99) |
+|---|---:|---:|---:|
+| In-proc 3-crate (`NetStack` NAT + `SharedMemNicPort` + `Switch` + `EdgeRouter::route_internet_packet_fast`) | 2,000 | **2.79 us / 7.72 us** | `2.75–2.83 us`; `7.02–8.00 us` |
+| Live UDP `RVTN` v2 HMAC-SHA256 (`Switch` <-> `EdgeUdpNode` loopback) | 500 | **2,216.64 us / 2,305.06 us** | `2,209.43–2,218.04 us`; `2,302.73–2,394.05 us` |
+
+#### 3. End-to-End Live Migration Cutover Pause (`NetStack` + TLS 1.3 + `SharedMemNicPort::drain_rx_from_checked` + Standby Restore)
+
+| Scale | Samples | Total Median p50 / p99 | Min–Max Spread (p50; p99) | Median Phase Breakdown (snap / drain / restore) |
+|---|---:|---:|---:|---:|
+| 1 TCP + 1 TLS 1.3 conn, 16 queued x 1,500 B RX | 200 | **6.98 us / 15.28 us** | `6.78–7.20 us`; `15.21–22.39 us` | `1.16 / 1.68 / 4.18 us` |
+| 64 TCP + 64 TLS 1.3 conns, 64 queued x 1,500 B RX | 100 | **37.97 us / 72.06 us** | `36.43–41.50 us`; `56.76–87.27 us` | `8.45 / 7.23 / 22.44 us` |
+
+### Decisions Guided by These Numbers
+
+1. **Full-stack same-worker GSO sustains 33.1–35.7 Gbps end-to-end**: Even across two full RFC 9293 `NetStack` instances, two `rvisor-ring` shared-memory SPSC NIC rings, and `Switch`, preserving 64 KiB GSO frames yields **35.65 Gbps** (offloaded) / **33.05 Gbps** (software checksum) — **14.9x faster** than cross-worker UDP segmentation (`2.40 Gbps`) and **43.0x faster** than cross-worker pure-Rust HMAC-SHA256 (`0.83 Gbps`).
+2. **3-crate userspace dataplane RTT is 2.79 us p50; `EdgeUdpNode` event-loop sleep dominates live loopback RTT**: The full `NetStack` (TCP + RFC 1624 NAT) + `SharedMemNicPort` + `Switch` + `EdgeRouter` round trip takes **2.79 us p50** (`7.72 us p99`). Adding live `EdgeUdpNode` loopback sockets adds `~2.2 ms` because `EdgeUdpNode`'s current background polling loop sleeps `1 ms` per idle poll on both outbound and return legs — replacing that 1 ms sleep with `epoll` / blocking `recv_from` is the highest-leverage latency optimization for future edge dataplane waves.
+3. **End-to-end live migration cutover pause stays under 40 us at 64 TCP + 64 TLS 1.3 connections**: Snapshotting `NetStack` + `TlsConnTable` (compact 120 B rows), draining 64 queued 1,500 B frames from `SharedMemNicPort` via exact byte cursor, and lazily restoring + committing standby takes **37.97 us p50** (**6.98 us p50** for 1 connection + 16 queued RX frames), confirming live cutover adds negligible pause time compared to WAN RTT.
+
+### What Was Not Measured Here
+
+- Multi-process warden/worker isolation across separate address spaces and bare-metal Linux NUMA scaling (measured in-process across threads on WSL2 Linux 6.18.58).
+- Kernel `UDP_SEGMENT` / `UDP_GRO` / `epoll` / `io_uring` NIC offload and hardware SHA-NI HMAC acceleration on physical NICs.
+- 3-column end-to-end guest comparison (`native Linux` vs `runsc` vs `rvisor`), which belongs in `rvisor-bench`.
+
+### Raw Output (3 Runs at `02b4389`)
+
+```text
+=== RUN 1 ===
+    Finished `bench` profile [optimized] target(s) in 0.01s
+     Running benches/m6_e2e_bench.rs (target/release/build/rvisor-infra-edge/79d73cad2d1c6f6f/out/m6_e2e_bench-79d73cad2d1c6f6f)
+=== Wave 3B: Full 3-Crate M6 End-to-End Dataplane Benchmark ===
+
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   35.13 Gbps |    7.64 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   30.21 Gbps |    8.89 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.40 Gbps |   27.97 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    0.83 Gbps |   80.95 ms | gso=  205 segs=  5915 gro=  195
+
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   2.83 us | p99=   8.00 us | mean=   3.19 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50=2218.04 us | p99=2302.73 us | mean=2217.36 us
+
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50=  6.78 us p99= 15.28 us | snap= 1.16 drain= 1.62 restore= 4.03 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 36.43 us p99= 87.27 us | snap= 8.28 drain= 6.80 restore=21.41 us
+
+=== RUN 2 ===
+    Finished `bench` profile [optimized] target(s) in 0.01s
+     Running benches/m6_e2e_bench.rs (target/release/build/rvisor-infra-edge/79d73cad2d1c6f6f/out/m6_e2e_bench-79d73cad2d1c6f6f)
+=== Wave 3B: Full 3-Crate M6 End-to-End Dataplane Benchmark ===
+
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   36.33 Gbps |    7.39 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   33.05 Gbps |    8.12 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.06 Gbps |   32.55 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    0.82 Gbps |   81.92 ms | gso=  205 segs=  5915 gro=  195
+
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   2.79 us | p99=   7.72 us | mean=   3.16 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50=2216.64 us | p99=2305.06 us | mean=2223.91 us
+
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50=  6.98 us p99= 22.39 us | snap= 1.13 drain= 1.68 restore= 4.18 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 37.97 us p99= 56.76 us | snap= 8.45 drain= 7.23 restore=22.44 us
+
+=== RUN 3 ===
+    Finished `bench` profile [optimized] target(s) in 0.01s
+     Running benches/m6_e2e_bench.rs (target/release/build/rvisor-infra-edge/79d73cad2d1c6f6f/out/m6_e2e_bench-79d73cad2d1c6f6f)
+=== Wave 3B: Full 3-Crate M6 End-to-End Dataplane Benchmark ===
+
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   35.65 Gbps |    7.53 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   33.12 Gbps |    8.10 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.47 Gbps |   27.22 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    0.86 Gbps |   77.98 ms | gso=  205 segs=  5915 gro=  195
+
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   2.75 us | p99=   7.02 us | mean=   3.06 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50=2209.43 us | p99=2394.05 us | mean=2219.44 us
+
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50=  7.20 us p99= 15.21 us | snap= 1.23 drain= 1.69 restore= 4.26 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 41.50 us p99= 72.06 us | snap= 9.01 drain= 7.70 restore=22.77 us
+```

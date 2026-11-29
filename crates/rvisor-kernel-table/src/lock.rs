@@ -21,12 +21,18 @@
 use core::cell::RefCell;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 
 use rvisor_kernel_core::{LockLevel, ObjectKind};
 
 use crate::handle::Handle;
 use crate::plain::CachePadded;
+use crate::quiescence::SnapshotEpochPin;
+
+pub(crate) mod sealed_lock {
+    pub trait Sealed {}
+}
 
 /// Unique identifier for a lock domain (a specific `LockColumn`, `ShardedLock`,
 /// or `GlobalLock` instance), preventing a guard from one lock from unlocking a
@@ -624,17 +630,177 @@ impl RowLock {
     #[cold]
     fn wake_all(&self) {
         let bucket = wait_bucket_for(self);
-        let _guard = bucket.mutex.lock().unwrap();
+        let _guard = bucket.mutex.lock().unwrap_or_else(|e| e.into_inner());
         bucket.cvar.notify_all();
     }
+
+    #[inline]
+    pub(crate) fn try_read_guard(&self) -> Option<SnapshotRowReadGuard<'_>> {
+        if self.try_read_raw() {
+            Some(SnapshotRowReadGuard { lock: self })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_write_guard(&self) -> Option<SnapshotRowWriteGuard<'_>> {
+        if self.try_write_raw() {
+            Some(SnapshotRowWriteGuard { lock: self })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_leaf_guard(&self) -> LeafReadGuard<'_> {
+        self.read_raw();
+        LeafReadGuard { lock: self }
+    }
+}
+
+/// RAII guard for a non-blocking shared read lock acquired during a snapshot
+/// read pass. Releases the underlying [`RowLock`] automatically on drop.
+pub(crate) struct SnapshotRowReadGuard<'a> {
+    lock: &'a RowLock,
+}
+
+impl Drop for SnapshotRowReadGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.unlock_read_raw();
+    }
+}
+
+/// RAII guard for a non-blocking exclusive lock on an internal leaf lock.
+pub(crate) struct SnapshotRowWriteGuard<'a> {
+    lock: &'a RowLock,
+}
+
+impl Drop for SnapshotRowWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.unlock_write_raw();
+    }
+}
+
+/// RAII guard for a blocking shared read lock on an internal leaf lock.
+pub(crate) struct LeafReadGuard<'a> {
+    lock: &'a RowLock,
+}
+
+impl Drop for LeafReadGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.unlock_read_raw();
+    }
+}
+
+/// Fixed-size sharded leaf lock array used internally by `OwnerColumn` and
+/// `OwnershipColumn` to synchronize rare attach/bind transitions against
+/// concurrent snapshot reads without touching persisted `MAP_PRIVATE` pages.
+pub(crate) struct ShardedLeafLocks {
+    shards: Box<[CachePadded<RowLock>]>,
+}
+
+const LEAF_LOCK_SHARDS: usize = 64;
+
+impl ShardedLeafLocks {
+    pub(crate) fn new() -> Self {
+        let mut shards = Vec::with_capacity(LEAF_LOCK_SHARDS);
+        for _ in 0..LEAF_LOCK_SHARDS {
+            shards.push(CachePadded::new(RowLock::new()));
+        }
+        Self {
+            shards: shards.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn shard_for(row_index: u32) -> usize {
+        let h = row_index.wrapping_mul(0x9E37_79B1);
+        ((h >> 16) as usize ^ (h as usize)) & (LEAF_LOCK_SHARDS - 1)
+    }
+
+    #[inline]
+    pub(crate) fn read_shard(&self, row_index: u32) -> LeafReadGuard<'_> {
+        self.shards[Self::shard_for(row_index)].read_leaf_guard()
+    }
+
+    #[inline]
+    pub(crate) fn try_write_shard(&self, row_index: u32) -> Option<SnapshotRowWriteGuard<'_>> {
+        self.shards[Self::shard_for(row_index)].try_write_guard()
+    }
+}
+
+/// Outcome of a non-blocking shared read-lock attempt on a lock domain during
+/// a snapshot read pass.
+pub(crate) enum SnapshotLockAttempt<'a> {
+    /// Acquired a shared read lock covering the target row.
+    Locked(SnapshotRowReadGuard<'a>),
+    /// No lock slot exists for the target row (backing lock chunk absent), so
+    /// no exclusive write guard can exist for this row.
+    NoSlot,
+    /// The lock covering the target row is currently write-locked (or has a
+    /// waiting writer).
+    Busy,
+}
+
+/// Internal trait implemented by all lock-domain owners (`GlobalLock`,
+/// `ShardedLock`, and `LockColumn`) so snapshot readers (`dump_full`,
+/// `dump_dirty_delta*`, `dirty_pages_for_snapshot`) can acquire non-blocking
+/// shared read locks without aliasing concurrent `&mut T` writers.
+pub(crate) trait LockDomainAccess: Send + Sync {
+    /// Pin the owning table's quiescence domain (for `LockColumn`s) so lock
+    /// chunks cannot be unmapped while a [`SnapshotRowReadGuard`] borrows a
+    /// `RowLock` inside them.
+    fn pin_quiescence(&self) -> Option<SnapshotEpochPin<'_>> {
+        None
+    }
+
+    /// For a table-wide [`GlobalLock`], attempt a single non-blocking shared
+    /// read lock covering all rows. Returns `None` for sharded/per-row locks.
+    fn try_read_global(&self) -> Option<Result<SnapshotRowReadGuard<'_>, ()>> {
+        None
+    }
+
+    /// Attempt a non-blocking shared read lock covering `row_index`.
+    fn try_read_row(&self, row_index: u32) -> SnapshotLockAttempt<'_>;
+}
+
+fn lock_domain_registry() -> &'static RwLock<HashMap<LockDomainId, Weak<dyn LockDomainAccess>>> {
+    static REG: OnceLock<RwLock<HashMap<LockDomainId, Weak<dyn LockDomainAccess>>>> =
+        OnceLock::new();
+    REG.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub(crate) fn register_lock_domain(domain: LockDomainId, access: Weak<dyn LockDomainAccess>) {
+    let mut map = lock_domain_registry()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    map.insert(domain, access);
+}
+
+pub(crate) fn unregister_lock_domain(domain: LockDomainId) {
+    let mut map = lock_domain_registry()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(&domain);
+}
+
+pub(crate) fn resolve_lock_domain(domain: LockDomainId) -> Option<Arc<dyn LockDomainAccess>> {
+    let map = lock_domain_registry()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    map.get(&domain).and_then(Weak::upgrade)
 }
 
 // ---------------------------------------------------------------------------
 // Lock guard traits (used by GuardedColumn, ContainerGuardedColumn, DualGuardedColumn)
 // ---------------------------------------------------------------------------
 
-/// Capability proving a shared (or exclusive) lock is currently held.
-pub trait ReadLockToken {
+/// Sealed capability proving a shared (or exclusive) lock is currently held.
+pub trait ReadLockToken: sealed_lock::Sealed {
     /// Lock domain this guard belongs to.
     fn lock_domain(&self) -> LockDomainId;
 
@@ -651,27 +817,60 @@ pub trait ReadLockToken {
     }
 }
 
-/// Capability proving an **exclusive** write lock is currently held.
+/// Sealed capability proving an **exclusive** write lock is currently held.
 pub trait WriteLockToken: ReadLockToken {}
 
 // ---------------------------------------------------------------------------
 // GlobalLock (table-wide lock, e.g. ProcessTree, FsRename)
 // ---------------------------------------------------------------------------
 
+struct GlobalLockInner {
+    domain: LockDomainId,
+    lock: CachePadded<RowLock>,
+}
+
+impl LockDomainAccess for GlobalLockInner {
+    #[inline]
+    fn try_read_global(&self) -> Option<Result<SnapshotRowReadGuard<'_>, ()>> {
+        Some(self.lock.try_read_guard().ok_or(()))
+    }
+
+    #[inline]
+    fn try_read_row(&self, _row_index: u32) -> SnapshotLockAttempt<'_> {
+        match self.lock.try_read_guard() {
+            Some(g) => SnapshotLockAttempt::Locked(g),
+            None => SnapshotLockAttempt::Busy,
+        }
+    }
+}
+
+impl Drop for GlobalLockInner {
+    fn drop(&mut self) {
+        unregister_lock_domain(self.domain);
+    }
+}
+
 /// Table-wide reader-writer lock sitting at a single [`LockLevel`].
 pub struct GlobalLock {
     level: LockLevel,
     domain: LockDomainId,
-    lock: CachePadded<RowLock>,
+    inner: Arc<GlobalLockInner>,
 }
 
 impl GlobalLock {
     /// Create a new table-wide lock at `level`.
     pub fn new(level: LockLevel) -> Self {
+        let domain = LockDomainId::next();
+        let inner = Arc::new(GlobalLockInner {
+            domain,
+            lock: CachePadded::new(RowLock::new()),
+        });
+        let weak: Weak<dyn LockDomainAccess> = Arc::downgrade(&inner) as Weak<dyn LockDomainAccess>;
+        register_lock_domain(domain, weak);
         Self {
             level,
-            domain: LockDomainId::next(),
-            lock: CachePadded::new(RowLock::new()),
+            domain,
+            inner,
         }
     }
 
@@ -700,7 +899,7 @@ impl GlobalLock {
             0,
             LockAcquirePolicy::StrictAscending,
         )?;
-        self.lock.read_raw();
+        self.inner.lock.read_raw();
         Ok(GlobalReadGuard {
             lock: self,
             _token: token,
@@ -722,7 +921,7 @@ impl GlobalLock {
             0,
             LockAcquirePolicy::StrictAscending,
         )?;
-        self.lock.write_raw();
+        self.inner.lock.write_raw();
         Ok(GlobalWriteGuard {
             lock: self,
             token: Some(token),
@@ -735,6 +934,8 @@ pub struct GlobalReadGuard<'a> {
     lock: &'a GlobalLock,
     _token: HeldLockToken,
 }
+
+impl sealed_lock::Sealed for GlobalReadGuard<'_> {}
 
 impl ReadLockToken for GlobalReadGuard<'_> {
     #[inline]
@@ -764,7 +965,7 @@ impl fmt::Debug for GlobalReadGuard<'_> {
 impl Drop for GlobalReadGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.lock.lock.unlock_read_raw();
+        self.lock.inner.lock.unlock_read_raw();
     }
 }
 
@@ -784,7 +985,7 @@ impl<'a> GlobalWriteGuard<'a> {
             .token
             .take()
             .expect("GlobalWriteGuard already consumed");
-        lock.lock.downgrade_raw();
+        lock.inner.lock.downgrade_raw();
         core::mem::forget(self);
         GlobalReadGuard {
             lock,
@@ -792,6 +993,8 @@ impl<'a> GlobalWriteGuard<'a> {
         }
     }
 }
+
+impl sealed_lock::Sealed for GlobalWriteGuard<'_> {}
 
 impl ReadLockToken for GlobalWriteGuard<'_> {
     #[inline]
@@ -823,7 +1026,7 @@ impl fmt::Debug for GlobalWriteGuard<'_> {
 impl Drop for GlobalWriteGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.lock.lock.unlock_write_raw();
+        self.lock.inner.lock.unlock_write_raw();
         // `self.token` drops immediately after releasing the lock.
     }
 }
@@ -832,13 +1035,43 @@ impl Drop for GlobalWriteGuard<'_> {
 // ShardedLock (hash-sharded lock table, e.g. FutexBucket or hash buckets)
 // ---------------------------------------------------------------------------
 
+struct ShardedLockInner {
+    domain: LockDomainId,
+    mask: usize,
+    shards: Box<[CachePadded<RowLock>]>,
+}
+
+impl ShardedLockInner {
+    #[inline]
+    fn shard_for(&self, key: u32) -> usize {
+        let h = key.wrapping_mul(0x9E37_79B1);
+        ((h >> 16) as usize ^ (h as usize)) & self.mask
+    }
+}
+
+impl LockDomainAccess for ShardedLockInner {
+    #[inline]
+    fn try_read_row(&self, row_index: u32) -> SnapshotLockAttempt<'_> {
+        let shard = self.shard_for(row_index);
+        match self.shards[shard].try_read_guard() {
+            Some(g) => SnapshotLockAttempt::Locked(g),
+            None => SnapshotLockAttempt::Busy,
+        }
+    }
+}
+
+impl Drop for ShardedLockInner {
+    fn drop(&mut self) {
+        unregister_lock_domain(self.domain);
+    }
+}
+
 /// Sharded reader-writer lock array at a single [`LockLevel`], with each shard
 /// padded to 64 bytes to prevent false sharing.
 pub struct ShardedLock {
     level: LockLevel,
     domain: LockDomainId,
-    mask: usize,
-    shards: Box<[CachePadded<RowLock>]>,
+    inner: Arc<ShardedLockInner>,
 }
 
 impl ShardedLock {
@@ -853,11 +1086,18 @@ impl ShardedLock {
         for _ in 0..shard_count {
             shards.push(CachePadded::new(RowLock::new()));
         }
-        Self {
-            level,
-            domain: LockDomainId::next(),
+        let domain = LockDomainId::next();
+        let inner = Arc::new(ShardedLockInner {
+            domain,
             mask: shard_count - 1,
             shards: shards.into_boxed_slice(),
+        });
+        let weak: Weak<dyn LockDomainAccess> = Arc::downgrade(&inner) as Weak<dyn LockDomainAccess>;
+        register_lock_domain(domain, weak);
+        Self {
+            level,
+            domain,
+            inner,
         }
     }
 
@@ -873,14 +1113,13 @@ impl ShardedLock {
 
     #[inline]
     pub fn shard_count(&self) -> usize {
-        self.shards.len()
+        self.inner.shards.len()
     }
 
     /// Map a row index (or bucket key) to its shard index.
     #[inline]
     pub fn shard_for(&self, key: u32) -> usize {
-        let h = key.wrapping_mul(0x9E37_79B1);
-        ((h >> 16) as usize ^ (h as usize)) & self.mask
+        self.inner.shard_for(key)
     }
 
     /// Acquire shared read access to the shard covering `key`.
@@ -896,14 +1135,14 @@ impl ShardedLock {
         &self,
         shard: usize,
     ) -> Result<ShardedReadGuard<'_>, LockOrderError> {
-        assert!(shard < self.shards.len());
+        assert!(shard < self.inner.shards.len());
         let token = HeldLockToken::acquire(
             self.level,
             self.domain,
             shard as u32,
             LockAcquirePolicy::StrictAscending,
         )?;
-        self.shards[shard].read_raw();
+        self.inner.shards[shard].read_raw();
         Ok(ShardedReadGuard {
             parent: self,
             shard,
@@ -924,14 +1163,14 @@ impl ShardedLock {
         &self,
         shard: usize,
     ) -> Result<ShardedWriteGuard<'_>, LockOrderError> {
-        assert!(shard < self.shards.len());
+        assert!(shard < self.inner.shards.len());
         let token = HeldLockToken::acquire(
             self.level,
             self.domain,
             shard as u32,
             LockAcquirePolicy::StrictAscending,
         )?;
-        self.shards[shard].write_raw();
+        self.inner.shards[shard].write_raw();
         Ok(ShardedWriteGuard {
             parent: self,
             shard,
@@ -946,7 +1185,7 @@ impl ShardedLock {
         shard_a: usize,
         shard_b: usize,
     ) -> (ShardedWriteGuard<'_>, Option<ShardedWriteGuard<'_>>) {
-        assert!(shard_a < self.shards.len() && shard_b < self.shards.len());
+        assert!(shard_a < self.inner.shards.len() && shard_b < self.inner.shards.len());
         if shard_a == shard_b {
             return (
                 self.try_write_shard_checked(shard_a)
@@ -969,7 +1208,7 @@ impl ShardedLock {
             LockAcquirePolicy::SameLevelAscendingIndex,
         )
         .unwrap_or_else(|e| panic!("{e}"));
-        self.shards[hi].write_raw();
+        self.inner.shards[hi].write_raw();
         let g_hi = ShardedWriteGuard {
             parent: self,
             shard: hi,
@@ -993,6 +1232,8 @@ impl ShardedReadGuard<'_> {
     }
 }
 
+impl sealed_lock::Sealed for ShardedReadGuard<'_> {}
+
 impl ReadLockToken for ShardedReadGuard<'_> {
     #[inline]
     fn lock_domain(&self) -> LockDomainId {
@@ -1011,7 +1252,7 @@ impl ReadLockToken for ShardedReadGuard<'_> {
 
     #[inline]
     fn locked_shard(&self) -> Option<(usize, usize)> {
-        Some((self.shard, self.parent.mask))
+        Some((self.shard, self.parent.inner.mask))
     }
 }
 
@@ -1027,7 +1268,7 @@ impl fmt::Debug for ShardedReadGuard<'_> {
 impl Drop for ShardedReadGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.parent.shards[self.shard].unlock_read_raw();
+        self.parent.inner.shards[self.shard].unlock_read_raw();
     }
 }
 
@@ -1054,7 +1295,7 @@ impl<'a> ShardedWriteGuard<'a> {
             .token
             .take()
             .expect("ShardedWriteGuard already consumed");
-        parent.shards[shard].downgrade_raw();
+        parent.inner.shards[shard].downgrade_raw();
         core::mem::forget(self);
         ShardedReadGuard {
             parent,
@@ -1063,6 +1304,8 @@ impl<'a> ShardedWriteGuard<'a> {
         }
     }
 }
+
+impl sealed_lock::Sealed for ShardedWriteGuard<'_> {}
 
 impl ReadLockToken for ShardedWriteGuard<'_> {
     #[inline]
@@ -1082,7 +1325,7 @@ impl ReadLockToken for ShardedWriteGuard<'_> {
 
     #[inline]
     fn locked_shard(&self) -> Option<(usize, usize)> {
-        Some((self.shard, self.parent.mask))
+        Some((self.shard, self.parent.inner.mask))
     }
 }
 
@@ -1100,6 +1343,6 @@ impl fmt::Debug for ShardedWriteGuard<'_> {
 impl Drop for ShardedWriteGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.parent.shards[self.shard].unlock_write_raw();
+        self.parent.inner.shards[self.shard].unlock_write_raw();
     }
 }
