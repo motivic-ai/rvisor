@@ -33,7 +33,9 @@ use std::time::{Duration, Instant};
 use rvisor_kernel_net::abi::AF_INET;
 use rvisor_kernel_net::tcp::{SocketAddr, TcpSocketId, TcpState};
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
-use rvisor_worker_switch::{EgressPolicy, HostUplinkConfig, IpCidr, MockUpstreamResolver};
+use rvisor_worker_switch::{
+    EgressPolicy, HostUplinkConfig, IpCidr, MockUpstreamResolver, SwitchStats,
+};
 use support::{Sandbox, World};
 
 const TRIALS: usize = 5;
@@ -69,39 +71,41 @@ fn main() {
 fn serve(listener: TcpListener) {
     for conn in listener.incoming() {
         let Ok(mut conn) = conn else { continue };
-        thread::spawn(move || {
-            let mut op = [0u8; 9];
-            if conn.read_exact(&mut op).is_err() {
-                return;
-            }
-            let len = u64::from_le_bytes(op[1..].try_into().unwrap()) as usize;
-            let mut buf = vec![0u8; CHUNK];
-            match op[0] {
-                b'u' => {
-                    let mut got = 0;
-                    while got < len {
-                        match conn.read(&mut buf) {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => got += n,
-                        }
-                    }
-                    let _ = conn.write_all(b"k");
+        let _ = thread::Builder::new()
+            .name("bench-server".to_owned())
+            .spawn(move || {
+                let mut op = [0u8; 9];
+                if conn.read_exact(&mut op).is_err() {
+                    return;
                 }
-                b'd' => {
-                    let mut sent = 0;
-                    while sent < len {
-                        let n = (len - sent).min(CHUNK);
-                        if conn.write_all(&buf[..n]).is_err() {
-                            return;
+                let len = u64::from_le_bytes(op[1..].try_into().unwrap()) as usize;
+                let mut buf = vec![0u8; CHUNK];
+                match op[0] {
+                    b'u' => {
+                        let mut got = 0;
+                        while got < len {
+                            match conn.read(&mut buf) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => got += n,
+                            }
                         }
-                        sent += n;
+                        let _ = conn.write_all(b"k");
                     }
-                    let _ = conn.shutdown(Shutdown::Write);
-                    let _ = conn.read(&mut buf);
+                    b'd' => {
+                        let mut sent = 0;
+                        while sent < len {
+                            let n = (len - sent).min(CHUNK);
+                            if conn.write_all(&buf[..n]).is_err() {
+                                return;
+                            }
+                            sent += n;
+                        }
+                        let _ = conn.shutdown(Shutdown::Write);
+                        let _ = conn.read(&mut buf);
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-        });
+            });
     }
 }
 
@@ -262,6 +266,7 @@ fn rvisor_client(world: &World, sb: &Sandbox, port: u16) -> Sample {
     let data = vec![0x5au8; CHUNK];
     let mut buf = vec![0u8; CHUNK];
     let sock = guest_connect(sb, remote);
+    let p0 = Probe::take(world, sb);
     let cpu0 = world.stats().cpu_ns;
     let t = Instant::now();
     guest_send_all(sb, sock, &op(b'u', BULK));
@@ -271,15 +276,18 @@ fn rvisor_client(world: &World, sb: &Sandbox, port: u16) -> Sample {
     assert_eq!(guest_recv(sb, sock, &mut buf, 1), 1);
     let up = t.elapsed();
     let cpu1 = world.stats().cpu_ns;
+    Probe::take(world, sb).report("upload", &p0);
     sb.close(sock);
 
     let sock = guest_connect(sb, remote);
+    let p2 = Probe::take(world, sb);
     let cpu2 = world.stats().cpu_ns;
     let t = Instant::now();
     guest_send_all(sb, sock, &op(b'd', BULK));
     assert_eq!(guest_recv(sb, sock, &mut buf, usize::MAX), BULK);
     let down = t.elapsed();
     let cpu3 = world.stats().cpu_ns;
+    Probe::take(world, sb).report("download", &p2);
     sb.close(sock);
 
     let per_gb =
@@ -293,6 +301,96 @@ fn rvisor_client(world: &World, sb: &Sandbox, port: u16) -> Sample {
         up_busy_pct: busy(cpu0, cpu1, up),
         down_busy_pct: busy(cpu2, cpu3, down),
         ..Sample::new(connect_us, up, down)
+    }
+}
+
+/// Where an rvisor transfer's time went: on-CPU and run-queue wait per thread name (Linux
+/// `schedstat`), frames each way through the switch, and the sandbox pump's stack calls.
+struct Probe {
+    at: Instant,
+    threads: Vec<(String, u64, u64)>,
+    switch: SwitchStats,
+    pump: [u64; 7],
+}
+
+impl Probe {
+    fn take(world: &World, sb: &Sandbox) -> Self {
+        let mut threads: Vec<(String, u64, u64)> = Vec::new();
+        for task in std::fs::read_dir("/proc/self/task")
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+            let stat = std::fs::read_to_string(task.path().join("schedstat")).unwrap_or_default();
+            let v: Vec<u64> = stat
+                .split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            let (run, wait) = (
+                v.first().copied().unwrap_or(0),
+                v.get(1).copied().unwrap_or(0),
+            );
+            match threads.iter_mut().find(|t| t.0 == comm.trim()) {
+                Some(t) => (t.1, t.2) = (t.1 + run, t.2 + wait),
+                None => threads.push((comm.trim().to_owned(), run, wait)),
+            }
+        }
+        let c = &sb.driver.counters;
+        let get = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+        Self {
+            at: Instant::now(),
+            threads,
+            switch: world.switch.stats(),
+            pump: [
+                get(&c.rx_batches),
+                get(&c.rx_frames),
+                get(&c.rx_bytes),
+                get(&c.rx_ns),
+                get(&c.tx_drains),
+                get(&c.tx_frames),
+                get(&c.tx_ns),
+            ],
+        }
+    }
+
+    fn report(&self, what: &str, before: &Self) {
+        let wall = (self.at - before.at).as_nanos().max(1) as f64;
+        let pct = |ns: u64| ns as f64 * 100.0 / wall;
+        let mut line = format!("probe {what}: wall {:.1} ms;", wall / 1e6);
+        for (name, run, wait) in &self.threads {
+            let (r0, w0) = before
+                .threads
+                .iter()
+                .find(|t| t.0 == *name)
+                .map_or((0, 0), |t| (t.1, t.2));
+            if run - r0 > 1_000_000 {
+                line += &format!(
+                    " {name} cpu {:.0}% runq {:.0}%;",
+                    pct(run - r0),
+                    pct(wait - w0)
+                );
+            }
+        }
+        let up = self.switch.egress_uplink_frames - before.switch.egress_uplink_frames;
+        let back = self.switch.egress_return_frames - before.switch.egress_return_frames;
+        let d: Vec<u64> = self
+            .pump
+            .iter()
+            .zip(before.pump)
+            .map(|(a, b)| a - b)
+            .collect();
+        line += &format!(
+            " frames guest->uplink {up}, uplink->guest {back}; pump rx {} batches {} frames {} B avg, stack rx {:.0}%; pump tx {} drains {} frames, stack tx {:.0}%",
+            d[0],
+            d[1],
+            d[2] / d[1].max(1),
+            pct(d[3]),
+            d[4],
+            d[5],
+            pct(d[6])
+        );
+        println!("{line}");
     }
 }
 

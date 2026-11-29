@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -52,11 +52,35 @@ pub struct StackDriver {
     pub stack: Arc<NetStack>,
     epoch: Instant,
     pending_tx: Mutex<VecDeque<CapturedFrame>>,
+    /// The pump's TX kick, run when receiving left frames to send (ACKs), as the warden's
+    /// `NetSubsystem::process_nic_rx` does.
+    tx_waker: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    pub counters: DriverCounters,
+}
+
+/// What the sandbox-side pump asked of its stack, for attributing time in benchmarks.
+#[derive(Default)]
+pub struct DriverCounters {
+    pub rx_batches: AtomicU64,
+    pub rx_frames: AtomicU64,
+    pub rx_bytes: AtomicU64,
+    pub rx_ns: AtomicU64,
+    pub tx_drains: AtomicU64,
+    pub tx_frames: AtomicU64,
+    pub tx_ns: AtomicU64,
 }
 
 impl StackDriver {
     pub fn now_us(&self) -> u64 {
         1_000_000 + self.epoch.elapsed().as_micros() as u64
+    }
+
+    fn wake_tx_if_pending(&self) {
+        if self.stack.has_pending_tx()
+            && let Some(wake) = self.tx_waker.get()
+        {
+            wake();
+        }
     }
 }
 
@@ -66,15 +90,30 @@ impl WardenNicDriver for StackDriver {
             .iter()
             .map(|&(m, bytes)| (NetNicMeta::new(m.flags, m.gso_mss, m.payload_len), bytes))
             .collect();
+        let t = Instant::now();
         let _ = self.stack.process_rx_batch(&batch, self.now_us());
+        let c = &self.counters;
+        c.rx_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        c.rx_batches.fetch_add(1, Ordering::Relaxed);
+        c.rx_frames
+            .fetch_add(frames.len() as u64, Ordering::Relaxed);
+        let bytes: usize = frames.iter().map(|(_, b)| b.len()).sum();
+        c.rx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.wake_tx_if_pending();
     }
 
     fn drain_tx_batch(
         &self,
         emit: &mut dyn FnMut(RingNicMeta, &[u8]) -> Result<(), ShmNicError>,
     ) -> usize {
+        let t = Instant::now();
         let mut sink = VecTxSink::new();
         let _ = self.stack.drain_tx_batch(&mut sink, self.now_us());
+        let c = &self.counters;
+        c.tx_drains.fetch_add(1, Ordering::Relaxed);
+        c.tx_frames
+            .fetch_add(sink.frames.len() as u64, Ordering::Relaxed);
         let mut pending = self.pending_tx.lock().unwrap();
         pending.extend(sink.frames);
         let mut emitted = 0;
@@ -91,11 +130,14 @@ impl WardenNicDriver for StackDriver {
             }
             emitted += 1;
         }
+        c.tx_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         emitted
     }
 
     fn poll_timers(&self) {
         let _ = self.stack.poll_timers(self.now_us());
+        self.wake_tx_if_pending();
     }
 
     fn next_timer_wait(&self) -> Option<Duration> {
@@ -297,16 +339,19 @@ impl World {
         let uplink = HostSocketUplink::attach(&switch, uplink).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let (sw, stop_bg) = (Arc::clone(&switch), Arc::clone(&stop));
-        let switch_loop = thread::spawn(move || {
-            while !stop_bg.load(Ordering::Acquire) {
-                if sw.poll_once() == 0 {
-                    match idle {
-                        Some(d) => thread::sleep(d),
-                        None => thread::yield_now(),
+        let switch_loop = thread::Builder::new()
+            .name("switch-loop".to_owned())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    if sw.poll_once() == 0 {
+                        match idle {
+                            Some(d) => thread::sleep(d),
+                            None => thread::yield_now(),
+                        }
                     }
                 }
-            }
-        });
+            })
+            .unwrap();
         Self {
             switch,
             uplink,
@@ -354,12 +399,15 @@ impl World {
             stack: Arc::clone(&stack),
             epoch: Instant::now(),
             pending_tx: Mutex::new(VecDeque::new()),
+            tx_waker: OnceLock::new(),
+            counters: DriverCounters::default(),
         });
         let pump = WardenShmNicPump::spawn_default(
             warden_nic,
             Arc::clone(&driver) as Arc<dyn WardenNicDriver>,
         )
         .unwrap();
+        let _ = driver.tx_waker.set(pump.tx_waker());
         Sandbox {
             job_id,
             stack,
