@@ -1,7 +1,7 @@
 //! What a guest `fork` costs the platform, and what it costs end to end.
 //!
-//! Part 1, platform level, for `SeccompTrapPlatform`, `PtracePlatform` and `KvmPlatform`
-//! in one run: the life cycle of an address space as a fork + exit uses it, each phase
+//! Part 1, platform level, for `SeccompTrapPlatform` (default spin and `spin_ns = 0`),
+//! `PtracePlatform` and `KvmPlatform` in one run: the life cycle of an address space as a fork + exit uses it, each phase
 //! timed on its own:
 //!   create (`new_address_space`) -> map 32 ranges of 4 shared backings -> `new_vcpu` ->
 //!   first `run` (to a `getpid` trap) -> second `run` -> unmap the 32 ranges (as
@@ -43,7 +43,9 @@ mod bench {
     use rvisor_kernel_core::{
         Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, RegionId, VcpuConfig,
     };
-    use rvisor_kernel_platform::{KvmPlatform, LinuxHost, PtracePlatform, SeccompTrapPlatform};
+    use rvisor_kernel_platform::{
+        KvmPlatform, LinuxHost, PtracePlatform, SeccompTrapConfig, SeccompTrapPlatform,
+    };
 
     const PAGE: u64 = 4096;
     const WARMUP: usize = 10;
@@ -207,9 +209,20 @@ mod bench {
         let ids: Vec<RegionId> = regions.iter().map(|r| r.id).collect();
 
         println!("=== Part 1: address-space life cycle per backend, one phase per row ===");
-        let systrap = SeccompTrapPlatform::new().expect("SeccompTrapPlatform::new");
-        bench_platform("SeccompTrapPlatform (spin_ns=50us)", &systrap, &ids, iters);
-        drop(systrap);
+        println!("load average at start: {}", loadavg());
+        for (label, config) in [
+            (
+                "SeccompTrapPlatform (spin_ns=50us)",
+                SeccompTrapConfig::default(),
+            ),
+            (
+                "SeccompTrapPlatform (spin_ns=0)",
+                SeccompTrapConfig::pure_futex(),
+            ),
+        ] {
+            let systrap = SeccompTrapPlatform::with_config(config).expect("SeccompTrapPlatform");
+            bench_platform(label, &systrap, &ids, iters);
+        }
         let ptrace = PtracePlatform::new().expect("PtracePlatform::new");
         bench_platform("PtracePlatform", &ptrace, &ids, iters);
         drop(ptrace);
@@ -220,6 +233,13 @@ mod bench {
         for r in regions {
             host.release_region(r.id).expect("release backing");
         }
+        println!("load average at end: {}", loadavg());
+    }
+
+    fn loadavg() -> String {
+        std::fs::read_to_string("/proc/loadavg")
+            .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+            .unwrap_or_else(|_| "unknown".into())
     }
 
     // -----------------------------------------------------------------------
@@ -331,13 +351,18 @@ mod bench {
     fn find_runsc() -> Option<(PathBuf, String)> {
         let bin = PathBuf::from(std::env::var_os("RUNSC").unwrap_or_else(|| "runsc".into()));
         let (out, _) = run_bounded(Command::new(&bin).arg("--version")).ok()?;
-        Some((bin, out.lines().next().unwrap_or_default().trim().to_owned()))
+        Some((
+            bin,
+            out.lines().next().unwrap_or_default().trim().to_owned(),
+        ))
     }
+
+    /// Builds the command that runs `argv` in a column's runtime.
+    type MakeCommand = Box<dyn Fn(&[&str]) -> Command>;
 
     struct Column {
         label: String,
-        /// Builds the command that runs `argv` in this column's runtime.
-        make: Box<dyn Fn(&[&str]) -> Command>,
+        make: MakeCommand,
     }
 
     fn columns(warden: Option<&Path>, runsc: Option<&Path>) -> Vec<Column> {
@@ -417,7 +442,9 @@ mod bench {
             }
         }
         for ((col, v), err) in cols.iter().zip(&mut values).zip(errors) {
-            let note = err.map(|e| format!(" | last error: {e}")).unwrap_or_default();
+            let note = err
+                .map(|e| format!(" | last error: {e}"))
+                .unwrap_or_default();
             println!("{:<26} | {}{note}", col.label, summary(v));
         }
     }
@@ -432,7 +459,10 @@ mod bench {
         let runsc = find_runsc();
 
         println!();
-        println!("=== Part 2: fork + child exit + wait, end to end (us per fork, {forks} forks per run, {n_rounds} rounds) ===");
+        println!(
+            "=== Part 2: fork + child exit + wait, end to end (us per fork, {forks} forks per run, {n_rounds} rounds) ==="
+        );
+        println!("load average at start: {}", loadavg());
         match &runsc {
             Some((_, version)) => println!("runsc: {version}, --rootless --network=none do"),
             None => println!("runsc: not found, column left out"),
@@ -482,6 +512,7 @@ mod bench {
                 wall_ms("i=0; while [ $i -lt 300 ]; do (:); i=$((i+1)); done"),
             );
         }
+        println!("load average at end: {}", loadavg());
     }
 
     pub fn run() {

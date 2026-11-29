@@ -49,7 +49,21 @@
 //!   always delivers onto the thread's own altstack, and a guard page under each one
 //!   keeps every frame inside its 64 KiB stride, so `(rsp - altstack array) >> 16` is
 //!   the slot, independent of guest-writable memory and guest registers. Thread creation
-//!   completes only once `/proc/<pid>/task/<tid>/status` reports the thread's vCPU filter.
+//!   completes only once `/proc/<pid>/task/<tid>/status` reports the thread's vCPU filter,
+//!   with one exception: slot 0, created inside `StubProcess::spawn`. Guest code reaches a
+//!   stub only through `run`, and `spawn` returns before the stub belongs to any space, so
+//!   at that point only sealed stub code has ever written its RW memory: Thread 0's `clone`
+//!   result in `mm_ret` is the thread id, and the slot's `STATE_STUB_READY` (published only
+//!   after its `prctl(PR_SET_SECCOMP)` succeeded) proves the vCPU filter. This holds for every
+//!   stub: a new space, a spare (below), and restore, which all start from `spawn`.
+//! - Each platform has a stub keeper thread, started on demand. `destroy_address_space`
+//!   unmaps the whole guest range on Thread 0 (so no frame stays mapped once it returns),
+//!   sends `SIGKILL`, and leaves `wait4` to the keeper; it reaps synchronously instead when a
+//!   concurrent call still holds the stub, a step fails, or [`MAX_DEAD_STUBS`] are already
+//!   waiting. Once a platform has asked for a second address space (a guest forks), the
+//!   keeper holds one spare stub that no space has ever owned, so the next
+//!   `new_address_space` takes it instead of forking; a spare unused for [`KEEPER_IDLE`] is
+//!   reaped. Platform drop reaps every stub the keeper holds.
 //! - `run` leases a vCPU thread (preferring the one holding this vCPU's FP state, which
 //!   is lock-free) and holds only that thread while guest code runs. MM RPCs take a
 //!   separate lock and go to Thread 0, so they never wait on a running vCPU; Linux
@@ -4219,6 +4233,8 @@ impl Drop for StubProcess {
 
 /// How long the keeper holds an unused spare stub before it reaps it and exits.
 const KEEPER_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Destroyed stubs waiting for the keeper beyond which `destroy_address_space` reaps itself.
+const MAX_DEAD_STUBS: usize = 16;
 
 #[derive(Default)]
 struct KeeperState {
@@ -4295,14 +4311,15 @@ impl StubKeeper {
         }
     }
 
-    /// Reap `stub` in the background (synchronously if no keeper thread can run).
+    /// Reap `stub` in the background (synchronously if no keeper thread can run or
+    /// [`MAX_DEAD_STUBS`] are already waiting).
     fn bury(self: &Arc<Self>, stub: StubProcess) {
         let mut st = self.lock();
         st.dead.push(stub);
-        let unburied = if self.wake(&mut st) {
-            None
-        } else {
+        let unburied = if st.dead.len() > MAX_DEAD_STUBS || !self.wake(&mut st) {
             st.dead.pop()
+        } else {
+            None
         };
         drop(st);
         drop(unburied);
@@ -4311,7 +4328,13 @@ impl StubKeeper {
     fn run(&self) {
         let mut st = self.lock();
         while !st.shutdown {
-            if st.filling {
+            // Collect the stubs that are already gone, so a run of spawns cannot starve reaping.
+            let gone: Vec<StubProcess> = st.dead.extract_if(.., |s| s.poll_stub_exited()).collect();
+            if !gone.is_empty() {
+                drop(st);
+                drop(gone);
+                st = self.lock();
+            } else if st.filling {
                 drop(st);
                 let made = StubProcess::spawn(self.config);
                 st = self.lock();

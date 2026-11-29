@@ -926,12 +926,31 @@ fn systrap_x86_64_clean_stub_reap_on_destroy_and_drop() {
         }
     }
 
-    // 1. Explicit destroy_address_space reaps synchronously.
+    /// Whether `pid` is still a child of this process (alive or a zombie), without reaping it.
+    fn is_our_child(pid: i32) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let rest = stat.rsplit_once(')')?.1.to_owned();
+                rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+            })
+            .is_some_and(|ppid| ppid == std::process::id())
+    }
+
+    // 1. Explicit destroy_address_space kills the stub and its keeper reaps it promptly.
     let plat = SeccompTrapPlatform::new().expect("create plat 1");
     let space1 = plat.new_address_space().expect("space 1");
     let pid1 = plat.stub_pid(space1).expect("pid 1");
     assert!(std::path::Path::new(&format!("/proc/{pid1}")).exists());
     plat.destroy_address_space(space1).expect("destroy space 1");
+    let start = std::time::Instant::now();
+    while is_our_child(pid1) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "stub pid {pid1} still unreaped 2 s after destroy"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     assert_pid_fully_reaped(pid1);
 
     // 2. Drop without calling destroy_address_space reaps synchronously.
@@ -940,6 +959,109 @@ fn systrap_x86_64_clean_stub_reap_on_destroy_and_drop() {
     assert!(std::path::Path::new(&format!("/proc/{pid2}")).exists());
     drop(plat);
     assert_pid_fully_reaped(pid2);
+
+    // 3. A storm of create + destroy (spare stubs in play) leaves a bounded number of
+    //    unreaped stubs at any time, and none once the platform is dropped.
+    let plat = SeccompTrapPlatform::new().expect("create plat 3");
+    let mut pids = Vec::new();
+    for _ in 0..64 {
+        let space = plat.new_address_space().expect("storm space");
+        pids.push(plat.stub_pid(space).expect("storm pid"));
+        plat.destroy_address_space(space).expect("storm destroy");
+        let unreaped = pids.iter().filter(|&&p| is_our_child(p)).count();
+        assert!(unreaped <= 17, "{unreaped} destroyed stubs still unreaped");
+    }
+    let held = plat.new_address_space().expect("space after storm");
+    pids.push(plat.stub_pid(held).expect("pid after storm"));
+    drop(plat);
+    for pid in pids {
+        assert_pid_fully_reaped(pid);
+    }
+}
+
+/// A stub handed out from the keeper's spare is as fresh as one forked on demand: no
+/// mapping outside `stub_reserved`, only fds 3 and 4, Thread 0 under the MM-thread filter
+/// and the slot-0 vCPU thread under both filters, and nothing left of a guest that ran
+/// in the space destroyed just before.
+#[test]
+fn systrap_x86_64_spare_stub_is_fresh() {
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let plat = SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("platform");
+    let mem = host
+        .alloc_backing(PAGE_SIZE as usize)
+        .expect("alloc_backing");
+    // `mov eax, 39; syscall` (getpid).
+    let code: [u8; 7] = [0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05];
+    // SAFETY: `mem.base` is a fresh writable page of the backing.
+    unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), mem.base as *mut u8, code.len()) };
+
+    let first = plat.new_address_space().expect("first space");
+    for round in 0..4 {
+        let space = plat.new_address_space().expect("space");
+        let pid = plat.stub_pid(space).expect("stub pid");
+
+        let maps = fs::read_to_string(format!("/proc/{pid}/maps")).expect("read stub maps");
+        for line in maps.lines() {
+            let lo = line
+                .split_once('-')
+                .and_then(|(lo, _)| u64::from_str_radix(lo, 16).ok())
+                .unwrap_or(0);
+            assert!(
+                lo >= X86_64_LAYOUT.stub_reserved.start,
+                "round {round}: fresh stub maps {line}"
+            );
+        }
+        let mut fds: Vec<String> = fs::read_dir(format!("/proc/{pid}/fd"))
+            .expect("read stub fds")
+            .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
+            .collect();
+        fds.sort();
+        assert_eq!(fds, ["3", "4"], "round {round}: fresh stub fds");
+        let mut counts: Vec<String> = fs::read_dir(format!("/proc/{pid}/task"))
+            .expect("read stub tasks")
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .map(|tid: i32| {
+                let status = fs::read_to_string(format!("/proc/{pid}/task/{tid}/status"))
+                    .expect("task status");
+                status
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+                    .unwrap_or("?")
+                    .trim()
+                    .to_owned()
+            })
+            .collect();
+        counts.sort();
+        // Kernels before 5.9 have no `Seccomp_filters` line.
+        if counts != ["?", "?"] {
+            assert_eq!(
+                counts,
+                ["1", "2"],
+                "round {round}: Thread 0 + slot 0 filters"
+            );
+        }
+
+        // Run guest code in this space, then destroy it while its stub is still warm.
+        map_backing(
+            &plat,
+            space,
+            0x40_0000,
+            mem.id,
+            0,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+        let mut regs = X86_64::init_user_regs(0x40_0000, 0x7eff_ff00_0000);
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        plat.destroy_address_space(space).expect("destroy space");
+    }
+    plat.destroy_address_space(first).expect("destroy first");
+    drop(plat);
+    host.release_region(mem.id).expect("release backing");
 }
 
 #[test]
