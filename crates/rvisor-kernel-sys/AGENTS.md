@@ -13,8 +13,10 @@ File and VFS syscalls (M2):
 - Legacy x86-64 wrappers (`stat`, `mkdir`, `rename`, ...) call the `pub(crate) fn *_impl` in their `*at` sibling file.
 - `getdents64` `d_off` is `rvisor_kernel_fs::dir_cookie(name)`, a stable name hash; entries come back in cookie order so unlink-during-iteration (busybox `rm -r`) sees every survivor once.
 - Files without F3 `FileContent` (TmpFs/MemFs): `MAP_SHARED` is `ENODEV`; `MAP_PRIVATE` is a `MappingKind::FileSnapshot` copy that `madvise` never discards. Shared maps of a read-only fd carry `MappingFlags::NO_MAYWRITE`, so `mprotect(PROT_WRITE)` is `EACCES`.
+- FIFOs (`mknodat` `S_IFIFO`) open as `FileKind::PIPE` descriptions on a per-inode pipe (`PipeStore::fifo_open`); `openat` goes through `Vfs::open_waiting`, which blocks a partnerless open *before* allocating the description and, when interrupted, undoes its reader/writer count under the pipe lock, so a stop-the-world restart re-runs the open with no side effect left behind. `Vfs::open` / `open_file_description` never wait.
+- `Pipe::write_blocking` queues `SIGPIPE` itself when readers vanish after a partial write (the full-`EPIPE` case is queued by the syscall layer).
 - Known gaps:
-  - `RENAME_EXCHANGE` is `EINVAL` (the VFS has no exchange).
+  - `RENAME_EXCHANGE` is `EINVAL` on read-through filesystems (`ExtentFs`), whose backing keeps the old names; tmpfs/memfs swap the two dentries in place.
   - `MAP_SHARED` of a file without `FileContent` (TmpFs/MemFs) is `ENODEV` until those files are `FileContent`-backed.
   - `MADV_DONTNEED` on a private snapshot keeps the guest's private writes (Linux re-reads the file); ELF-load and private-extent pages are likewise left alone.
   - Directories list in hash-cookie order, not creation order; each `getdents64` call rebuilds and hashes the whole listing (O(n^2) over a large directory), and two names with the same 62-bit cookie could skip one across a buffer boundary.
