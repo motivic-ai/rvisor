@@ -909,6 +909,14 @@ fn flush_hook_error_fails_ready_durable_replies_but_not_parked_ones() {
     server.shutdown();
 }
 
+fn assert_closed_by_server(raw: &mut TcpStream) {
+    match raw.read(&mut [0u8; 16]) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("expected the server to close the connection, got {other:?}"),
+    }
+}
+
 #[test]
 fn protocol_error_after_parked_durable_calls_flushes_once_and_closes() {
     // Finished in the hook: the reply is written before the connection closes.
@@ -920,7 +928,7 @@ fn protocol_error_after_parked_durable_calls_flushes_once_and_closes() {
     let (hdr, got) = read_raw_frame(&mut raw);
     assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, 1));
     assert_eq!(got, b"done:p");
-    assert_eq!(raw.read(&mut [0u8; 16]).unwrap_or(0), 0);
+    assert_closed_by_server(&mut raw);
     assert_eq!(*handler.flush_sizes.lock().unwrap(), [1]);
     server.shutdown();
 
@@ -929,7 +937,7 @@ fn protocol_error_after_parked_durable_calls_flushes_once_and_closes() {
     handler.hold_parked.store(true, Ordering::Release);
     let mut raw = raw_connect(&server);
     raw.write_all(&chunk).unwrap();
-    assert_eq!(raw.read(&mut [0u8; 16]).unwrap_or(0), 0);
+    assert_closed_by_server(&mut raw);
     assert_eq!(*handler.flush_sizes.lock().unwrap(), [0]);
     let (ticket, _) = handler.pending.lock().unwrap().pop().expect("parked call");
     assert!(ticket.is_cancelled());

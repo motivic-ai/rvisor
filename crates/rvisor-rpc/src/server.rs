@@ -299,23 +299,24 @@ pub trait RpcHandler: Send + Sync + 'static {
 
     /// End-of-read-chunk durability hook for pipelined `FLAG_DURABLE` bursts.
     ///
-    /// Called on the connection thread, once per read chunk, before the chunk's buffered
-    /// unary replies are sent, whenever at least one inline unary call in it carried
-    /// `FLAG_DURABLE` and either returned `Ok(UnaryAction::Ready)` or was parked with
-    /// [`LazyResponder::park`]. Services such as `rvisor-infra-data` can coalesce N durable
-    /// appends from one read chunk into a single group-commit `fdatasync`.
+    /// Called on the connection thread, once per chunk segment (below), before the
+    /// segment's buffered unary replies are sent, whenever at least one inline unary call
+    /// in it carried `FLAG_DURABLE` and either returned `Ok(UnaryAction::Ready)` or was
+    /// parked with [`LazyResponder::park`]. Services such as `rvisor-infra-data` can
+    /// coalesce N durable appends from one read chunk into a single group-commit `fdatasync`.
     ///
     /// A handler that must commit before it can build a reply parks its durable calls,
     /// commits them here and finishes their [`UnaryResponder`]s before returning. Those
-    /// replies are sent in the order they were finished, ahead of the chunk's `Ready`
+    /// replies are sent in the order they were finished, ahead of the segment's `Ready`
     /// replies, with no hop to another thread. Per-connection state can live in a
     /// `thread_local!`: every inline call and this hook run on the connection's own thread.
     ///
-    /// A chunk is also cut, and the hook run, before a `PING(ACK)`, an oversize-frame
-    /// error, a streaming or non-inline `OPEN` and a connection-closing protocol error,
-    /// so nothing overtakes the replies of the calls before it.
+    /// A chunk is cut into segments, and the hook run, before a `PING(ACK)`, an
+    /// oversize-frame error, a streaming or non-inline `OPEN` and a connection-closing
+    /// protocol error, so nothing overtakes the replies of the calls before it, and when
+    /// the buffered replies reach the reply-buffer cap.
     ///
-    /// Returning `Err(e)` turns the chunk's `Ready` `FLAG_DURABLE` `Ok` replies into
+    /// Returning `Err(e)` turns the segment's `Ready` `FLAG_DURABLE` `Ok` replies into
     /// `Err(e)`. Parked calls are not touched: their responders belong to the handler.
     ///
     /// A `FLAG_DURABLE` unary call whose `OPEN` lacks `FLAG_HALF_CLOSE` is not inline: it
