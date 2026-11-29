@@ -947,6 +947,7 @@ fn systrap_x86_64_spin_and_futex_smoke() {
     for config in [
         SeccompTrapConfig::pure_futex(),
         SeccompTrapConfig::with_spin_ns(SeccompTrapConfig::DEFAULT_SPIN_NS),
+        SeccompTrapConfig::adaptive_spin_ns(SeccompTrapConfig::DEFAULT_SPIN_NS),
     ] {
         let host = LinuxHost::new();
         let plat = SeccompTrapPlatform::with_config(config).expect("create platform");
@@ -988,11 +989,23 @@ fn systrap_x86_64_spin_and_futex_smoke() {
         )
         .expect("map stack");
 
+        // Pauses on the warden side and sporadic MM RPCs make spins time out and
+        // recover, so the adaptive back-off and the stub's spin hint change state.
         let mut regs = X86_64::init_user_regs(code_va, stack_va + PAGE_SIZE);
-        for i in 0..100u64 {
+        let extra_va = 0x0082_0000u64;
+        for i in 0..400u64 {
             assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
             assert_eq!(X86_64::syscall_nr(&regs), syscall::SYS_GETPID);
             X86_64::set_syscall_ret(&mut regs, i);
+            if i % 64 == 0 {
+                std::thread::sleep(Duration::from_micros(300));
+            }
+            if i % 16 == 0 {
+                map_backing(&plat, space, extra_va, mem.id, 0, PAGE_SIZE, Prot::READ)
+                    .expect("map extra");
+                plat.unmap(space, GuestRange::new(extra_va, PAGE_SIZE))
+                    .expect("unmap extra");
+            }
         }
 
         plat.destroy_vcpu(vcpu).expect("destroy_vcpu");

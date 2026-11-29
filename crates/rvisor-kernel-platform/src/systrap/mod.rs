@@ -30,31 +30,50 @@ pub struct SeccompTrapConfig {
     ///
     /// Setting `spin_ns = 0` disables busy-spinning completely (pure futex mode).
     pub spin_ns: u64,
+    /// Spin only while spinning pays: after `n` consecutive timed-out spins a warden
+    /// waiter sleeps without spinning for its next `2^n - 1` waits (`n` capped), and
+    /// the stub spins only while the warden does and the warden's last turnaround
+    /// fit in `spin_ns`. A fixed spin wastes the whole window whenever warden and stub
+    /// cannot run at once (one CPU, CPU quota, oversubscribed host; `BENCHMARKS.md`,
+    /// `systrap_wait`). x86-64 only; arm64 ignores it and always spins.
+    pub adaptive: bool,
 }
 
 impl SeccompTrapConfig {
-    /// Default spin window before futex fallback (empirically tuned via
-    /// head-to-head benchmarks).
+    /// Default spin window before futex fallback (`systrap_wait` in `BENCHMARKS.md`).
     pub const DEFAULT_SPIN_NS: u64 = 50_000;
 
     /// Pure-futex configuration (`spin_ns = 0`, zero busy-spinning).
     #[inline]
     pub const fn pure_futex() -> Self {
-        Self { spin_ns: 0 }
+        Self {
+            spin_ns: 0,
+            adaptive: false,
+        }
     }
 
-    /// Spin-then-futex configuration with an explicit spin window in nanoseconds.
+    /// Fixed spin-then-futex configuration with an explicit spin window in nanoseconds.
     #[inline]
     pub const fn with_spin_ns(spin_ns: u64) -> Self {
-        Self { spin_ns }
+        Self {
+            spin_ns,
+            adaptive: false,
+        }
+    }
+
+    /// Adaptive spin-then-futex configuration (see [`Self::adaptive`]).
+    #[inline]
+    pub const fn adaptive_spin_ns(spin_ns: u64) -> Self {
+        Self {
+            spin_ns,
+            adaptive: true,
+        }
     }
 }
 
 impl Default for SeccompTrapConfig {
     fn default() -> Self {
-        Self {
-            spin_ns: Self::DEFAULT_SPIN_NS,
-        }
+        Self::adaptive_spin_ns(Self::DEFAULT_SPIN_NS)
     }
 }
 
@@ -66,6 +85,8 @@ mod tests {
     fn config_constructors_and_default() {
         let def = SeccompTrapConfig::default();
         assert_eq!(def.spin_ns, SeccompTrapConfig::DEFAULT_SPIN_NS);
+        assert!(def.adaptive);
+        assert!(!SeccompTrapConfig::with_spin_ns(10_000).adaptive);
         assert_eq!(SeccompTrapConfig::pure_futex().spin_ns, 0);
         assert_eq!(SeccompTrapConfig::with_spin_ns(10_000).spin_ns, 10_000);
     }

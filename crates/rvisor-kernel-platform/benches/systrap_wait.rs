@@ -5,11 +5,16 @@
 //! producing the CPU contention itself: it pins itself to the first k CPUs it is allowed
 //! (k in 1, 2, 4, all) and, for each k, measures
 //! - `idle`: one sandbox, nothing else on the k CPUs,
+//! - `split` (k >= 2): one sandbox, its warden thread pinned to the first of the k CPUs and
+//!   its stub process to the last, so the two always have a CPU each (the idle-host case
+//!   on a host that is never idle),
 //! - `burn`: one sandbox beside [`BURNERS_PER_CPU`] busy threads per CPU,
 //! - `pack`: [`SANDBOXES_PER_CPU`] sandboxes per CPU, all running the same loop.
 //!
-//! Per cell it reports the latency of `Platform::run` (p50, p99, mean), and the CPU time the
-//! warden thread and the stub process spent per trap (thread CPU clock and
+//! Each cell runs every policy of [`policies`]: fixed spins, pure futex and adaptive spins
+//! (`SeccompTrapConfig::adaptive`). Per cell it reports the latency of one event (p50, p99,
+//! mean), and the CPU time the warden thread and the stub process spent per event (thread
+//! CPU clock and
 //! `/proc/<pid>/task/*/schedstat`). A `runsc --platform=systrap` row runs the `syscall` loop
 //! of `benches/guests/scoreboard_guest.c` under the same pinning and load (mean only: the
 //! guest times the whole loop; its CPU is the children's `getrusage` minus a `noop` run).
@@ -18,9 +23,12 @@
 //! - `tight`: `getpid` in a loop,
 //! - `compute`: ~200 us of guest computation before every `getpid`,
 //! - `burst`: ~2 ms of guest computation, then 64 `getpid`s,
-//! - `wblock`: 64 `getpid`s, then the warden thread sleeps 2 ms before resuming the guest.
+//! - `wblock`: 64 `getpid`s, then the warden thread sleeps 2 ms before resuming the guest,
+//! - `fault`: the guest stores to 64 pages in turn; each `#PF` is one event (`run` plus the
+//!   warden's `map` of the page), then a `getpid` after which the warden unmaps them,
+//! - `mm`: no guest code; one event is one `map`, `protect` or `unmap` RPC of a 4 KiB page.
 //!
-//! `cargo bench -p rvisor-kernel-platform --bench systrap_wait`
+//! `cargo bench -p rvisor-kernel-platform --bench systrap_wait [-- --cpus 1,2,4,32]`
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn main() {
@@ -44,9 +52,10 @@ mod bench {
     use std::time::{Duration, Instant};
 
     use rvisor_kernel_arch::Arch;
-    use rvisor_kernel_arch::x86_64::X86_64;
+    use rvisor_kernel_arch::x86_64::{UserRegs, X86_64};
     use rvisor_kernel_core::{
-        Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, RegionId, VcpuConfig,
+        Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, RegionId, SpaceId,
+        VcpuConfig, VcpuId,
     };
     use rvisor_kernel_platform::{LinuxHost, SeccompTrapConfig, SeccompTrapPlatform};
 
@@ -66,15 +75,20 @@ mod bench {
     const BURST_COMPUTE_ITERS: u32 = 10_000_000;
     const WARDEN_BLOCK: Duration = Duration::from_millis(2);
 
+    const FAULT_PAGES: u64 = 64;
+    const FAULT_VA: u64 = 0x80_0000;
+
     fn policies() -> Vec<(&'static str, SeccompTrapConfig)> {
         vec![
             ("spin 50us", SeccompTrapConfig::with_spin_ns(50_000)),
-            ("spin 20us", SeccompTrapConfig::with_spin_ns(20_000)),
             ("spin 10us", SeccompTrapConfig::with_spin_ns(10_000)),
             ("spin 5us", SeccompTrapConfig::with_spin_ns(5_000)),
             ("spin 2us", SeccompTrapConfig::with_spin_ns(2_000)),
-            ("spin 1us", SeccompTrapConfig::with_spin_ns(1_000)),
             ("futex", SeccompTrapConfig::pure_futex()),
+            ("adapt 50us", SeccompTrapConfig::adaptive_spin_ns(50_000)),
+            ("adapt 20us", SeccompTrapConfig::adaptive_spin_ns(20_000)),
+            ("adapt 10us", SeccompTrapConfig::adaptive_spin_ns(10_000)),
+            ("adapt 5us", SeccompTrapConfig::adaptive_spin_ns(5_000)),
         ]
     }
 
@@ -124,13 +138,17 @@ mod bench {
 
     /// Pins the calling thread; threads and processes it creates afterwards inherit the mask.
     fn pin_to(cpus: &[usize]) {
+        pin_tid(0, cpus);
+    }
+
+    fn pin_tid(tid: i32, cpus: &[usize]) {
         let mut mask = [0u64; CPU_MASK_WORDS];
         for &c in cpus {
             mask[c / 64] |= 1 << (c % 64);
         }
         let ret = syscall3(
             SYS_SCHED_SETAFFINITY,
-            0,
+            tid as usize,
             core::mem::size_of_val(&mask),
             mask.as_ptr() as usize,
         );
@@ -185,6 +203,8 @@ mod bench {
         Compute,
         Burst,
         WardenBlock,
+        Fault,
+        Mm,
     }
 
     impl Workload {
@@ -194,16 +214,27 @@ mod bench {
                 Workload::Compute => "compute",
                 Workload::Burst => "burst",
                 Workload::WardenBlock => "wblock",
+                Workload::Fault => "fault",
+                Workload::Mm => "mm",
             }
         }
 
         /// `.s: mov ecx, C; .c: dec rcx; jnz .c; mov ebx, B; .b: mov eax, 39; syscall;
-        /// dec rbx; jnz .b; jmp .s`
+        /// dec rbx; jnz .b; jmp .s`, or for `Fault` (the warden unmaps the window at the
+        /// `getpid`) `.l: mov byte [rdi], 1; add rdi, 4096; cmp rdi, rsi; jb .l;
+        /// mov rdi, rdx; mov eax, 39; syscall; jmp .l`
         fn code(self) -> Vec<u8> {
             let (compute, burst) = match self {
-                Workload::Tight | Workload::WardenBlock => (1, 1),
+                Workload::Tight | Workload::WardenBlock | Workload::Mm => (1, 1),
                 Workload::Compute => (COMPUTE_ITERS, 1),
                 Workload::Burst => (BURST_COMPUTE_ITERS, BURST_LEN),
+                Workload::Fault => {
+                    return vec![
+                        0xc6, 0x07, 0x01, 0x48, 0x81, 0xc7, 0x00, 0x10, 0x00, 0x00, 0x48, 0x39,
+                        0xf7, 0x72, 0xf1, 0x48, 0x89, 0xd7, 0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f,
+                        0x05, 0xeb, 0xe5,
+                    ];
+                }
             };
             let mut code = vec![0xb9];
             code.extend_from_slice(&compute.to_le_bytes());
@@ -218,6 +249,7 @@ mod bench {
     #[derive(Copy, Clone)]
     enum Load {
         Idle,
+        Split,
         Burn,
         Pack,
     }
@@ -226,6 +258,7 @@ mod bench {
         fn label(self) -> &'static str {
             match self {
                 Load::Idle => "idle",
+                Load::Split => "split",
                 Load::Burn => "burn",
                 Load::Pack => "pack",
             }
@@ -280,31 +313,82 @@ mod bench {
         stub_cpu_ns: u64,
     }
 
+    fn extent(region: RegionId, offset: u64, len: u64) -> MapSource {
+        MapSource::Extents(ExtentRun {
+            region,
+            offset,
+            len,
+        })
+    }
+
+    /// One sampled event: a guest trap, a page fault plus its `map`, or one MM RPC.
+    fn step(
+        plat: &SeccompTrapPlatform,
+        space: SpaceId,
+        vcpu: VcpuId,
+        regs: &mut UserRegs,
+        workload: Workload,
+        data: RegionId,
+        n: u64,
+    ) {
+        let rw = Prot::READ.union(Prot::WRITE);
+        match workload {
+            Workload::Mm => {
+                let range = GuestRange::new(FAULT_VA, PAGE);
+                match n % 3 {
+                    1 => plat.map(space, range, extent(data, 0, PAGE), rw),
+                    2 => plat.protect(space, range, Prot::READ),
+                    _ => plat.unmap(space, range),
+                }
+                .expect("mm rpc");
+            }
+            Workload::Fault => match plat.run(vcpu, space, regs) {
+                Ok(Exit::Fault { addr, .. }) => plat
+                    .map(
+                        space,
+                        GuestRange::new(addr, PAGE),
+                        extent(data, addr - FAULT_VA, PAGE),
+                        rw,
+                    )
+                    .expect("map faulting page"),
+                Ok(Exit::Syscall) => {
+                    plat.unmap(space, GuestRange::new(FAULT_VA, FAULT_PAGES * PAGE))
+                        .expect("unmap fault window");
+                    regs.rax = 1;
+                }
+                other => panic!("fault loop: {other:?}"),
+            },
+            _ => {
+                assert_eq!(plat.run(vcpu, space, regs), Ok(Exit::Syscall));
+                regs.rax = 1;
+            }
+        }
+    }
+
     fn run_sandbox(
         plat: &SeccompTrapPlatform,
         code: RegionId,
+        data: RegionId,
         workload: Workload,
+        split: Option<(usize, usize)>,
         start: &Barrier,
     ) -> SandboxResult {
         let space = plat.new_address_space().expect("new_address_space");
         plat.map(
             space,
             GuestRange::new(CODE_VA, PAGE),
-            MapSource::Extents(ExtentRun {
-                region: code,
-                offset: 0,
-                len: PAGE,
-            }),
+            extent(code, 0, PAGE),
             Prot::READ.union(Prot::EXEC),
         )
         .expect("map code");
         let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
         let stub = plat.stub_pid(space).expect("stub pid");
         let mut regs = X86_64::init_user_regs(CODE_VA, STACK_TOP);
-        let mut trap = |n: u64| {
-            assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
-            regs.rax = 1;
-            if workload == Workload::WardenBlock && n % u64::from(BURST_LEN) == 0 {
+        regs.rdi = FAULT_VA;
+        regs.rsi = FAULT_VA + FAULT_PAGES * PAGE;
+        regs.rdx = FAULT_VA;
+        let block = |n: u64| {
+            if workload == Workload::WardenBlock && n.is_multiple_of(u64::from(BURST_LEN)) {
                 std::thread::sleep(WARDEN_BLOCK);
             }
         };
@@ -314,7 +398,18 @@ mod bench {
         let warm = Instant::now();
         while warm.elapsed() < WARMUP {
             n += 1;
-            trap(n);
+            step(plat, space, vcpu, &mut regs, workload, data, n);
+            block(n);
+            if let (1, Some((warden_cpu, stub_cpu))) = (n, split) {
+                pin_to(&[warden_cpu]);
+                for tid in fs::read_dir(format!("/proc/{stub}/task")).expect("stub tasks") {
+                    let tid = tid.expect("stub task").file_name();
+                    pin_tid(
+                        tid.to_str().and_then(|t| t.parse().ok()).expect("tid"),
+                        &[stub_cpu],
+                    );
+                }
+            }
         }
 
         let mut samples = Vec::with_capacity(1 << 16);
@@ -327,12 +422,9 @@ mod bench {
             if t0.duration_since(begin) >= WINDOW {
                 break;
             }
-            assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+            step(plat, space, vcpu, &mut regs, workload, data, n);
             samples.push(t0.elapsed().as_nanos() as u64);
-            regs.rax = 1;
-            if workload == Workload::WardenBlock && n % u64::from(BURST_LEN) == 0 {
-                std::thread::sleep(WARDEN_BLOCK);
-            }
+            block(n);
         }
         let warden_cpu_ns = thread_cpu_ns() - warden0;
         let stub_cpu_ns = process_cpu_ns(stub) - stub0;
@@ -351,9 +443,10 @@ mod bench {
         cell: &str,
         policy: &str,
         config: SeccompTrapConfig,
-        code: RegionId,
+        (code, data): (RegionId, RegionId),
         workload: Workload,
         sandboxes: usize,
+        split: Option<(usize, usize)>,
     ) {
         let plat = Arc::new(SeccompTrapPlatform::with_config(config).expect("platform"));
         let start = Arc::new(Barrier::new(sandboxes));
@@ -361,7 +454,7 @@ mod bench {
             .map(|_| {
                 let plat = Arc::clone(&plat);
                 let start = Arc::clone(&start);
-                std::thread::spawn(move || run_sandbox(&plat, code, workload, &start))
+                std::thread::spawn(move || run_sandbox(&plat, code, data, workload, split, &start))
             })
             .collect();
         let results: Vec<_> = handles
@@ -453,7 +546,8 @@ mod bench {
     }
 
     fn compile_guest(dir: &Path) -> Result<PathBuf, String> {
-        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("benches/guests/scoreboard_guest.c");
+        let src =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("benches/guests/scoreboard_guest.c");
         let bin = dir.join("scoreboard_guest");
         let mut cc = Command::new("cc");
         cc.args(["-O2", "-static", "-nostdlib", "-no-pie"])
@@ -472,24 +566,29 @@ mod bench {
 
     /// Runs `n` concurrent `runsc do <guest> <args>`; returns their stdouts and the CPU time
     /// of everything they waited for.
-    fn runsc_do(dir: &Path, guest: &Path, args: &[&str], n: usize) -> Result<(Vec<String>, u64), String> {
+    fn runsc_do(
+        dir: &Path,
+        guest: &Path,
+        args: &[&str],
+        n: usize,
+    ) -> Result<(Vec<String>, u64), String> {
         let cpu0 = children_cpu_ns();
         let deadline = Instant::now() + RUNSC_TIMEOUT;
         let children: Vec<_> = (0..n)
             .map(|i| {
                 spawn(
                     Command::new("runsc")
-                        .arg(format!("--root={}", dir.join(format!("root-{i}")).display()))
+                        .arg(format!(
+                            "--root={}",
+                            dir.join(format!("root-{i}")).display()
+                        ))
                         .args(["--rootless", "--network=none", "--platform=systrap", "do"])
                         .arg(guest)
                         .args(args),
                 )
             })
             .collect();
-        let outs: Result<Vec<_>, _> = children
-            .into_iter()
-            .map(|c| finish(c?, deadline))
-            .collect();
+        let outs: Result<Vec<_>, _> = children.into_iter().map(|c| finish(c?, deadline)).collect();
         Ok((outs?, children_cpu_ns() - cpu0))
     }
 
@@ -529,34 +628,59 @@ mod bench {
     /// One CPU set: runs in a child process so the stub spawner thread and every stub
     /// inherit the pinning.
     fn cell(guest: Option<&Path>) {
-        let cpus = allowed_cpus().len();
+        let set = allowed_cpus();
+        let cpus = set.len();
         let host = LinuxHost::new();
         let tmp = TempDir::new();
-        for load in [Load::Idle, Load::Burn, Load::Pack] {
+        for load in [Load::Idle, Load::Split, Load::Burn, Load::Pack] {
+            let split = matches!(load, Load::Split).then(|| (set[0], set[cpus - 1]));
+            if split.is_some() && cpus < 2 {
+                continue;
+            }
             let workloads: &[Workload] = match load {
                 Load::Idle => &[
                     Workload::Tight,
                     Workload::Compute,
                     Workload::Burst,
                     Workload::WardenBlock,
+                    Workload::Fault,
+                    Workload::Mm,
                 ],
+                Load::Split => &[Workload::Tight, Workload::Burst, Workload::Mm],
                 _ => &[Workload::Tight],
             };
             let sandboxes = load.sandboxes(cpus);
-            let _burners = matches!(load, Load::Burn).then(|| Burners::start(cpus * BURNERS_PER_CPU));
+            let _burners =
+                matches!(load, Load::Burn).then(|| Burners::start(cpus * BURNERS_PER_CPU));
             for &workload in workloads {
-                let cell = format!("cpus={cpus:<2} {:<4} {:<7}", load.label(), workload.label());
+                let cell = format!("cpus={cpus:<2} {:<5} {:<7}", load.label(), workload.label());
                 let code = host.alloc_backing(PAGE as usize).expect("alloc code");
+                let data = host
+                    .alloc_backing((FAULT_PAGES * PAGE) as usize)
+                    .expect("alloc data");
                 let bytes = workload.code();
                 // SAFETY: `code.base` is a fresh writable page; `bytes` is far shorter.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), code.base as *mut u8, bytes.len());
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        code.base as *mut u8,
+                        bytes.len(),
+                    );
                 }
                 for (label, config) in policies() {
-                    rvisor_row(&cell, label, config, code.id, workload, sandboxes);
+                    rvisor_row(
+                        &cell,
+                        label,
+                        config,
+                        (code.id, data.id),
+                        workload,
+                        sandboxes,
+                        split,
+                    );
                 }
                 host.release_region(code.id).expect("release code");
-                if let (Workload::Tight, Some(guest)) = (workload, guest) {
+                host.release_region(data.id).expect("release data");
+                if let (Workload::Tight, Some(guest), None) = (workload, guest, split) {
                     runsc_row(&cell, &tmp.0, guest, sandboxes);
                 }
             }
@@ -594,7 +718,13 @@ mod bench {
         );
 
         let exe = std::env::current_exe().expect("current_exe");
-        let mut sizes = vec![1, 2, 4, allowed.len()];
+        let mut sizes = match args.iter().position(|a| a == "--cpus") {
+            Some(i) => args[i + 1]
+                .split(',')
+                .map(|k| k.parse().expect("--cpus k,k,..."))
+                .collect(),
+            None => vec![1, 2, 4, allowed.len()],
+        };
         sizes.retain(|&k| k <= allowed.len());
         sizes.dedup();
         for k in sizes {
@@ -611,7 +741,10 @@ mod bench {
                 })
                 .collect();
             println!();
-            println!("--- {k} CPU(s); SMT siblings of the first: {} ---", siblings.join(" "));
+            println!(
+                "--- {k} CPU(s); SMT siblings of the first: {} ---",
+                siblings.join(" ")
+            );
             pin_to(set);
             let mut cmd = Command::new(&exe);
             cmd.arg("--cell");
