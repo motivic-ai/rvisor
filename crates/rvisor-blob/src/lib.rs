@@ -11,6 +11,7 @@ pub mod error;
 pub mod frame;
 pub mod hash;
 pub mod key;
+pub mod s3;
 pub mod sigv4;
 pub mod split;
 pub mod store;
@@ -32,6 +33,9 @@ pub use hash::{
     ROOT_DOMAIN_PREFIX, hash_blob, hash_blob_with_leaf_size, hash_data, hash_index,
 };
 pub use key::{format_key, hex_decode_32, hex_encode, parse_key};
+pub use s3::{
+    HttpRequest, HttpResponse, HttpTransport, ObjectVersion, PlainHttpTransport, S3Config, S3Store,
+};
 pub use sigv4::{
     ParsedAuthorization, S3Credentials, SigV4Request, SignedHeaders, hmac_sha256, sign_request,
 };
