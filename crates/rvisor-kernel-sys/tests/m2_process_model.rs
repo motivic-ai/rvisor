@@ -1304,9 +1304,13 @@ mod live_x86_64 {
 
     #[test]
     fn live_kvm_process_model() {
-        if let Err(e) = KvmPlatform::with_registry(reg()) {
-            eprintln!("SKIPPED: KVM unavailable on this host ({e:?})");
-            return;
+        match KvmPlatform::with_registry(reg()) {
+            Ok(_) => {}
+            Err(PlatformError::Unsupported) => {
+                eprintln!("SKIPPED: KvmPlatform unsupported on this host");
+                return;
+            }
+            Err(err) => panic!("KvmPlatform::with_registry failed unexpectedly: {err}"),
         }
         check_modes(
             || Arc::new(KvmPlatform::with_registry(reg()).unwrap()),

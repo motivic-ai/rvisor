@@ -923,7 +923,9 @@ impl RunningSandbox {
                     // Drop `MmManager` explicitly before sampling `pool.live_frames()` so the
                     // shared trampoline extent is released as well. Because `teardown_gate` is
                     // now closed and `LiveSnapshotState` only holds a `Weak<MmManager>`, the
-                    // runner holds the sole strong reference here. `commit_gate` waits out an
+                    // runner holds the sole strong reference here unless `join_tasks` gave up
+                    // on leaked task threads (their `Kernel` keeps `mm` alive and the leak
+                    // shows in `live_frames_after_teardown`). `commit_gate` waits out an
                     // in-flight Phase 2 commit still holding frozen extent refs.
                     drop(mm);
                     let live_frames_after_teardown = thread.while_offline(|| {

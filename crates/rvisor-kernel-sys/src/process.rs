@@ -1058,11 +1058,15 @@ fn execve_inner(
         }
     }
     let waited = tasks.wait_for_group_threads_exit(ctx.owner, 1, ctx.thread);
-    kernel.end_exec(tg);
     if waited.is_err() || tasks.thread_group_live_tasks(tg).is_some_and(|n| n > 1) {
+        // Host failure mid de-thread: siblings still hold their zap `SIGKILL`,
+        // so the process cannot continue (Linux's `de_thread` failure is fatal too).
+        tasks.initiate_group_exit(tg, crate::signal::encode_signal_exit_status(SIGKILL, false));
+        kernel.end_exec(tg);
         let _ = ctx.mm.put_address_space(ctx.thread, new_as);
         return Err(Errno::EAGAIN);
     }
+    kernel.end_exec(tg);
 
     let old_as = tasks
         .swap_address_space(me, new_as)

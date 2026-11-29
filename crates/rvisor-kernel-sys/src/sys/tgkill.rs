@@ -2,7 +2,7 @@
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::SI_TKILL;
 
-use crate::sys::_task::{kick_receivers, signal_sent, user_siginfo};
+use crate::sys::_task::{KickTarget, kick_receivers, signal_sent, user_siginfo};
 use rvisor_kernel_arch::arm64::syscall::SYS_TGKILL as SYS_TGKILL_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_TGKILL as SYS_TGKILL_X86_64;
 
@@ -21,6 +21,6 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     }
     let info = user_siginfo(ctx, signo, SI_TKILL);
     let sent = ctx.tasks.tgkill(tgid as u32, tid as u32, signo, info, ctx.thread);
-    kick_receivers(ctx, None);
+    kick_receivers(ctx, KickTarget::Thread(tid as u32));
     signal_sent(sent)
 }

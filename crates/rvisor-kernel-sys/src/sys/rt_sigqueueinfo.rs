@@ -5,7 +5,7 @@
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SI_TKILL, SIGNAL_MAX};
 
-use crate::sys::_task::{kick_receivers, read_siginfo, self_tgid, signal_sent};
+use crate::sys::_task::{KickTarget, kick_receivers, read_siginfo, self_tgid, signal_sent};
 use rvisor_kernel_arch::arm64::syscall::SYS_RT_SIGQUEUEINFO as SYS_RT_SIGQUEUEINFO_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_RT_SIGQUEUEINFO as SYS_RT_SIGQUEUEINFO_X86_64;
 
@@ -33,6 +33,8 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     }
     info.signo = signo;
     let sent = ctx.tasks.kill_process(pid as u32, signo, info, ctx.thread);
-    kick_receivers(ctx, None);
+    if let Some(tg) = ctx.tasks.find_thread_group_by_pid(pid as u32) {
+        kick_receivers(ctx, KickTarget::Group(tg));
+    }
     signal_sent(sent)
 }

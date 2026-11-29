@@ -43,7 +43,7 @@ use crate::arch_regs::{
 use crate::process::{Kernel, VcpuRegistry};
 use crate::signal::{
     SignalDeliveryResult, arm_syscall_restart_for_arch, decode_group_exit_status,
-    deliver_pending_signals, encode_signal_exit_status, restart_record_matches,
+    deliver_pending_signals_sparing, encode_signal_exit_status, restart_record_matches,
 };
 use crate::{
     GuestMm, RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64,
@@ -516,7 +516,13 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                     continue;
                 }
                 sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
-                match deliver_pending_signals(
+                let me = owner.handle();
+                let zapped = || {
+                    services
+                        .kernel
+                        .is_some_and(|k| k.is_zapped(me, thread_group))
+                };
+                match deliver_pending_signals_sparing(
                     mm,
                     tasks,
                     &mut owner,
@@ -524,7 +530,9 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                     address_space,
                     thread,
                     None,
+                    &zapped,
                 ) {
+                    SignalDeliveryResult::None if zapped() => continue,
                     SignalDeliveryResult::None => {}
                     SignalDeliveryResult::DeliveredHandler { signo, layout } => {
                         stats.signals_delivered += 1;
@@ -760,7 +768,13 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                         // FP/SIMD state before `deliver_pending_signals` so a concurrently
                         // arriving signal never builds a sigframe from stale `TaskFpState`.
                         sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
-                        match deliver_pending_signals(
+                        let me = owner.handle();
+                        let zapped = || {
+                            services
+                                .kernel
+                                .is_some_and(|k| k.is_zapped(me, thread_group))
+                        };
+                        match deliver_pending_signals_sparing(
                             mm,
                             tasks,
                             &mut owner,
@@ -768,7 +782,15 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             address_space,
                             thread,
                             Some(kind),
+                            &zapped,
                         ) {
+                            SignalDeliveryResult::None if zapped() => {
+                                return Ok(RunLoopOutcome {
+                                    exit: TaskExit::Exited(0),
+                                    owner,
+                                    stats,
+                                });
+                            }
                             SignalDeliveryResult::None => {}
                             SignalDeliveryResult::DeliveredHandler { signo, layout } => {
                                 stats.signals_delivered += 1;

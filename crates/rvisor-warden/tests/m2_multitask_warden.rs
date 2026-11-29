@@ -155,10 +155,11 @@ fn warden_runs_threads_and_forked_processes_leak_free() {
     }
 }
 
-/// Stop-the-world reaches every task of a multi-task guest (two threads blocked
-/// in `futex`, a spinning child process, a parent in `wait4`), and a live
-/// snapshot of it is refused instead of describing only init's address space
-/// (multi-process snapshot is M3 work). The guest keeps running and dies cleanly.
+/// A live snapshot of a multi-task guest (two threads blocked in `futex`, a
+/// spinning child process, a parent in `wait4`) is refused before stop-the-world
+/// instead of describing only init's address space (multi-process snapshot is
+/// M3 work). The guest keeps running and dies cleanly. Stop-the-world parking
+/// of every task is covered by `live_*_stw_parks_every_task` in kernel-sys.
 #[test]
 fn live_snapshot_of_multitask_guest_is_refused_without_hanging() {
     let dir = TempDir::new();

@@ -97,18 +97,31 @@ pub(crate) fn timeval_bytes(nanos: u64) -> [u8; 16] {
     buf
 }
 
-/// Map a signal-queueing result to the syscall return (`0` whether queued or coalesced).
+/// Which vCPUs to kick after queueing a signal.
+pub(crate) enum KickTarget {
+    Group(Handle<ThreadGroup>),
+    Thread(u32),
+    All,
+}
+
 /// Kick the receiving vCPUs so a task running guest code sees a signal just
 /// queued (a task blocked in a wait is woken by the queue itself).
-pub(crate) fn kick_receivers(ctx: &SyscallCtx<'_>, tg: Option<Handle<ThreadGroup>>) {
-    if let Some(k) = ctx.kernel {
-        match tg {
-            Some(tg) => k.vcpus().kick_thread_group(ctx.tasks, tg),
-            None => k.vcpus().kick_all(),
+pub(crate) fn kick_receivers(ctx: &SyscallCtx<'_>, target: KickTarget) {
+    let Some(k) = ctx.kernel else {
+        return;
+    };
+    match target {
+        KickTarget::Group(tg) => k.vcpus().kick_thread_group(ctx.tasks, tg),
+        KickTarget::Thread(tid) => {
+            if let Some(task) = ctx.tasks.find_task_by_tid(tid) {
+                k.vcpus().kick_task(task);
+            }
         }
+        KickTarget::All => k.vcpus().kick_all(),
     }
 }
 
+/// Map a signal-queueing result to the syscall return (`0` whether queued or coalesced).
 pub(crate) fn signal_sent(res: Result<bool, Errno>) -> SyscallOutcome {
     match res {
         Ok(_) => SyscallOutcome::Return(0),
