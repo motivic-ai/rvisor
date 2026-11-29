@@ -334,9 +334,14 @@ fn check_frame(uc: *const u8) {
         fail("frame: no FP_XSTATE_MAGIC2 at fpstate + xstate_size");
     }
     let (bv, comp) = (rd64(fp, 512), rd64(fp, 520));
-    if bv & !xfeat != 0 || bv & 3 != 3 || comp != 0 || (528..576).any(|o| unsafe { *fp.add(o) } != 0)
+    if bv & !xfeat != 0
+        || bv & 3 != 3
+        || comp != 0
+        || (528..576).any(|o| unsafe { *fp.add(o) } != 0)
     {
-        fail(&format!("frame: header xstate_bv {bv:#x} xcomp_bv {comp:#x}"));
+        fail(&format!(
+            "frame: header xstate_bv {bv:#x} xcomp_bv {comp:#x}"
+        ));
     }
 }
 
@@ -414,7 +419,10 @@ fn sync_round(name: &str, rounds: u64) {
         }
     }
     if HITS.load(SeqCst) - before != rounds as u32 {
-        return fail(&format!("{name}: {} handler runs", HITS.load(SeqCst) - before));
+        return fail(&format!(
+            "{name}: {} handler runs",
+            HITS.load(SeqCst) - before
+        ));
     }
     say(&format!("ok {name}\n"));
 }
@@ -475,7 +483,9 @@ fn altstack_round() {
     sigaction(SIGUSR1, 0);
     match (same(&a, &o, true), ALT_BAD.load(SeqCst)) {
         (Ok(()), 0) => say(&format!("ok altstack (AT_MINSIGSTKSZ {min})\n")),
-        (Ok(()), _) => fail(&format!("altstack: frame outside an AT_MINSIGSTKSZ ({min}) stack")),
+        (Ok(()), _) => fail(&format!(
+            "altstack: frame outside an AT_MINSIGSTKSZ ({min}) stack"
+        )),
         (Err(e), _) => fail(&format!("altstack: {e}")),
     }
 }
