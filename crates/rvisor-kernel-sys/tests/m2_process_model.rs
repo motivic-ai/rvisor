@@ -549,26 +549,36 @@ impl Env {
     /// `argv` and `AT_EXECFN` on the initial stack of the image `t` just exec'ed.
     fn exec_image(&self, t: &NewTask) -> (Vec<Vec<u8>>, Vec<u8>) {
         let a = t.address_space;
-        let word = |addr: u64| {
-            let mut b = [0u8; 8];
-            self.mm.copy_in(a, addr, &mut b).unwrap();
-            u64::from_le_bytes(b)
-        };
         let sp = self.tasks.general_regs(&t.owner).sp;
-        let argc = word(sp);
-        let argv = (0..argc)
-            .map(|i| self.c_string(a, word(sp + 8 + 8 * i)))
+        let argv = (0..self.word(a, sp))
+            .map(|i| self.c_string(a, self.word(a, sp + 8 + 8 * i)))
             .collect();
-        let mut at = sp + 8 * (argc + 2);
-        while word(at) != 0 {
+        let execfn = self.aux(t, 31).expect("AT_EXECFN missing");
+        (argv, self.c_string(a, execfn))
+    }
+
+    fn word(&self, a: Handle<AddressSpace>, addr: u64) -> u64 {
+        let mut b = [0u8; 8];
+        self.mm.copy_in(a, addr, &mut b).unwrap();
+        u64::from_le_bytes(b)
+    }
+
+    /// Value of auxv entry `key` on the initial stack of the image `t` just exec'ed.
+    fn aux(&self, t: &NewTask, key: u64) -> Option<u64> {
+        let a = t.address_space;
+        let sp = self.tasks.general_regs(&t.owner).sp;
+        let mut at = sp + 8 * (self.word(a, sp) + 2);
+        while self.word(a, at) != 0 {
             at += 8;
         }
         at += 8;
-        while word(at) != 31 {
-            assert_ne!(word(at), 0, "AT_EXECFN missing");
-            at += 16;
+        loop {
+            match self.word(a, at) {
+                0 => return None,
+                k if k == key => return Some(self.word(a, at + 8)),
+                _ => at += 16,
+            }
         }
-        (argv, self.c_string(a, word(at + 8)))
     }
 
     fn comm(&self, t: &NewTask) -> Vec<u8> {
@@ -1414,6 +1424,74 @@ fn interpreter_scripts_rewrite_argv_like_binfmt_script() {
         }
         assert_eq!(files.get_fd_flags(script_cloexec as u32), Err(Errno::EBADF));
         drop(files);
+        env.teardown(init);
+    }
+}
+
+const DYN_VADDR: u64 = 0x2000_0000;
+
+/// One page of `ET_EXEC` at [`DYN_VADDR`] whose `PT_INTERP` names `interp`.
+fn dynamic_exe(arch: ArchKind, interp: &[u8]) -> Vec<u8> {
+    let mut img = vec![0u8; PAGE as usize];
+    let put = |img: &mut Vec<u8>, at: usize, v: &[u8]| img[at..at + v.len()].copy_from_slice(v);
+    let machine: u16 = if arch == ArchKind::Arm64 { 183 } else { 62 };
+    put(&mut img, 0, b"\x7fELF\x02\x01\x01");
+    put(&mut img, 16, &2u16.to_le_bytes());
+    put(&mut img, 18, &machine.to_le_bytes());
+    put(&mut img, 20, &1u32.to_le_bytes());
+    put(&mut img, 24, &(DYN_VADDR + 0x200).to_le_bytes());
+    put(&mut img, 32, &64u64.to_le_bytes());
+    for (at, v) in [(52, 64u16), (54, 56), (56, 2)] {
+        put(&mut img, at, &v.to_le_bytes());
+    }
+    let interp_len = interp.len() as u64 + 1;
+    for (i, (p_type, flags, off, size, align)) in [
+        (3u32, 4u32, 0x100u64, interp_len, 1u64),
+        (1, 5, 0, PAGE, PAGE),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ph = 64 + 56 * i;
+        put(&mut img, ph, &p_type.to_le_bytes());
+        put(&mut img, ph + 4, &flags.to_le_bytes());
+        for (at, v) in [(8, off), (16, DYN_VADDR + off), (24, DYN_VADDR + off)] {
+            put(&mut img, ph + at, &v.to_le_bytes());
+        }
+        for (at, v) in [(32, size), (40, size), (48, align)] {
+            put(&mut img, ph + at, &v.to_le_bytes());
+        }
+    }
+    put(&mut img, 0x100, interp);
+    img
+}
+
+/// gVisor `exec_binary.cc` `InterpreterScriptTest.*` with an `ELFInterpreter`: a
+/// script's interpreter may itself be dynamically linked; both images load.
+#[test]
+fn script_interpreter_may_be_dynamically_linked() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let ld = proc_model_fixture(arch);
+        env.put_file(&init, b"/ld.so", &ld);
+        env.put_file(&init, b"/dyn", &dynamic_exe(arch, b"/ld.so"));
+        env.put_file(&init, b"/script", b"#!/dyn -x\n");
+        let before = init.address_space;
+        assert_eq!(
+            env.execveat(&mut init, AT_FDCWD, b"/script", &[b"a0", b"y"], 0),
+            SyscallOutcome::NoWriteReturn,
+            "{arch:?}"
+        );
+        assert_eq!(env.mm.refcount(before), None, "old image released");
+        let (argv, execfn) = env.exec_image(&init);
+        assert_eq!(argv, strs(&[b"/dyn", b"-x", b"/script", b"y"]));
+        assert_eq!(execfn, b"/script");
+        assert_eq!(env.aux(&init, 9), Some(DYN_VADDR + 0x200), "AT_ENTRY");
+        assert_eq!(
+            env.tasks.general_regs(&init.owner).pc,
+            elf_entry(&ld),
+            "the dynamic interpreter's own interpreter runs first"
+        );
         env.teardown(init);
     }
 }

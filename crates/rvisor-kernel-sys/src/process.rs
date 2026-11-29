@@ -15,8 +15,10 @@ use rvisor_kernel_abi::fcntl::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
-use rvisor_kernel_fs::abi::{FD_CLOEXEC, is_reg};
-use rvisor_kernel_fs::{FdTable, OpenFlags, PathHandle, PinnedFile, Vfs};
+use rvisor_kernel_fs::abi::{FD_CLOEXEC, is_reg, is_symlink};
+use rvisor_kernel_fs::{
+    FdTable, LookupFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath, Vfs,
+};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
@@ -911,11 +913,39 @@ impl ExecFile {
         nofollow: bool,
     ) -> Result<Self, Errno> {
         let flags = if nofollow {
-            OpenFlags(OpenFlags::RDONLY.0 | OpenFlags::NOFOLLOW.0)
+            LookupFlags::EMPTY
         } else {
-            OpenFlags::RDONLY
+            LookupFlags::FOLLOW_LAST_SYMLINK
         };
-        let file = vfs.open_file_description(thread, fs_ctx, path, flags, 0)?;
+        let target = vfs.lookup_path(thread, fs_ctx, path, flags)?;
+        Self::from_path(vfs, thread, fs_ctx, target)
+    }
+
+    /// Linux `may_open` + `do_open_execat`: only a regular file with an execute
+    /// bit (the guest is root) is opened, so a FIFO or device is never opened.
+    fn from_path(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        target: PinnedPath,
+    ) -> Result<Self, Errno> {
+        let mode = vfs
+            .mounts()
+            .get_fs_for_thread(thread, target.mount)
+            .ok_or(Errno::ENOENT)
+            .and_then(|fs| fs.stat_inode(target.inode))
+            .map(|st| st.mode);
+        let refused = match mode {
+            Err(e) => Some(e),
+            Ok(m) if is_symlink(m) => Some(Errno::ELOOP),
+            Ok(m) if !is_reg(m) || m & 0o111 == 0 => Some(Errno::EACCES),
+            Ok(_) => None,
+        };
+        if let Some(e) = refused {
+            vfs.unpin_path(thread, target);
+            return Err(e);
+        }
+        let file = vfs.open_pinned_path(thread, fs_ctx, target, OpenFlags::RDONLY)?;
         Self::from_file(vfs, thread, file)
     }
 
@@ -951,8 +981,7 @@ impl ExecFile {
                 .ok_or(Errno::ENOENT),
         };
         vfs.unpin_file(thread, pinned);
-        let file = vfs.open_pinned_path(thread, fs_ctx, path?, OpenFlags::RDONLY)?;
-        Self::from_file(vfs, thread, file)
+        Self::from_path(vfs, thread, fs_ctx, path?)
     }
 
     fn from_file(vfs: &Vfs, thread: &RegisteredThread, file: PinnedFile) -> Result<Self, Errno> {
@@ -980,11 +1009,6 @@ impl ExecFile {
     }
 
     fn load(&mut self, vfs: &Vfs, thread: &RegisteredThread, fd: u32) -> Result<(), Errno> {
-        // Linux `do_open_execat`: a regular file with an execute bit (the guest is root).
-        let st = vfs.fstat(thread, &self.scratch, fd)?;
-        if !is_reg(st.mode) || st.mode & 0o111 == 0 {
-            return Err(Errno::EACCES);
-        }
         let mut n = 0;
         while n < self.head.len() {
             match vfs.pread(thread, &self.scratch, fd, n as u64, &mut self.head[n..])? {
