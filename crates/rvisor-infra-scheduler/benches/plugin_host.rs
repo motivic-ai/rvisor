@@ -108,6 +108,7 @@ fn build_requests(
             policy_id: 1,
             affinity_hint,
             job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
         };
         let mut b_req = BatchPlacementRequest::new(JobId::new(0, i as u64 + 1), req);
         if i % 16 == 0 {
