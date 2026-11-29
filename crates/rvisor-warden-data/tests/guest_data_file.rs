@@ -54,50 +54,45 @@ fn guest_runs_data_ops_through_rvisor_data_file() {
     .expect("bind data server")
     .spawn();
 
-    for (read_spin, tag) in [
-        (Duration::ZERO, "park"),
-        (Duration::from_micros(50), "spin"),
+    let tag = "guest";
+    let out = run_rvisor(
+        Arc::clone(&platform),
+        &elf,
+        &argv(tag),
+        &sock,
+        Duration::from_secs(60),
+    )
+    .unwrap_or_else(|e| panic!("{tag}: {e}"));
+    for line in [
+        "dict_put n=40 ",
+        "dict_get n=40 ",
+        "dict_get_loop n=40 ",
+        "ring_append msgs=64 ",
+        "queue_put_get msgs=128 ",
+        "DATA_GUEST_OK transport=file",
     ] {
-        let out = run_rvisor(
-            Arc::clone(&platform),
-            &elf,
-            &argv(tag),
-            &sock,
-            read_spin,
-            Duration::from_secs(60),
-        )
-        .unwrap_or_else(|e| panic!("{tag}: {e}"));
-        for line in [
-            "dict_put n=40 ",
-            "dict_get n=40 ",
-            "dict_get_loop n=40 ",
-            "ring_append msgs=64 ",
-            "queue_put_get msgs=128 ",
-            "DATA_GUEST_OK transport=file",
-        ] {
-            assert!(out.contains(line), "{tag}: missing {line:?} in:\n{out}");
-        }
-
-        let mut client = DataClient::connect_unix(&sock).expect("host client");
-        let dict = client
-            .create_or_open(&CreateOrOpenReq::named(
-                ObjectKind::Dict,
-                "guest-bench",
-                format!("{tag}-dict"),
-            ))
-            .expect("open guest dict");
-        assert!(!dict.created, "{tag}: guest dict should already exist");
-        let got = client
-            .dict_get(dict.object_id, &[b"k00000043"], false)
-            .expect("dict_get");
-        let item = got[0].as_ref().expect("guest key present");
-        let mut want = vec![0u8; 64];
-        want[..8].copy_from_slice(&43u64.to_le_bytes());
-        for (i, b) in want.iter_mut().enumerate().skip(8) {
-            *b = 43u8.wrapping_add(i as u8);
-        }
-        assert_eq!(item.value, want, "{tag}: host sees the guest's value");
+        assert!(out.contains(line), "{tag}: missing {line:?} in:\n{out}");
     }
+
+    let mut client = DataClient::connect_unix(&sock).expect("host client");
+    let dict = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "guest-bench",
+            format!("{tag}-dict"),
+        ))
+        .expect("open guest dict");
+    assert!(!dict.created, "{tag}: guest dict should already exist");
+    let got = client
+        .dict_get(dict.object_id, &[b"k00000043"], false)
+        .expect("dict_get");
+    let item = got[0].as_ref().expect("guest key present");
+    let mut want = vec![0u8; 64];
+    want[..8].copy_from_slice(&43u64.to_le_bytes());
+    for (i, b) in want.iter_mut().enumerate().skip(8) {
+        *b = 43u8.wrapping_add(i as u8);
+    }
+    assert_eq!(item.value, want, "{tag}: host sees the guest's value");
     server.shutdown();
 }
 
@@ -120,15 +115,8 @@ fn guest_blocked_in_read_is_parked_offline_and_killable() {
 
     let started = Instant::now();
     let timeout = Duration::from_secs(3);
-    let err = run_rvisor(
-        platform,
-        &elf,
-        &argv("mute"),
-        &sock,
-        Duration::ZERO,
-        timeout,
-    )
-    .expect_err("guest cannot finish without a reply");
+    let err = run_rvisor(platform, &elf, &argv("mute"), &sock, timeout)
+        .expect_err("guest cannot finish without a reply");
     assert!(
         err.contains("interruptible wait: true, epoch advancing: true"),
         "{err}"

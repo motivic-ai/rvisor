@@ -58,8 +58,6 @@ mod bench {
     const QUEUE_BATCH: usize = 64;
     const MSG_BYTES: usize = 64;
     const RUN_TIMEOUT: Duration = Duration::from_secs(180);
-    /// The hand-off spin window of `SeccompTrapPlatform`: past it the guest thread sleeps anyway.
-    const READ_SPIN: Duration = Duration::from_micros(50);
     const RUNSC_FLAGS: [&str; 4] = [
         "--rootless",
         "--network=none",
@@ -218,7 +216,6 @@ mod bench {
         platform: Result<Arc<P>, String>,
         elf: &[u8],
         sock: &Path,
-        read_spin: Duration,
         tag: &str,
     ) -> Result<Sample, String> {
         let platform = platform?;
@@ -229,14 +226,7 @@ mod bench {
             tag,
         ));
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-        parse(&run_rvisor(
-            platform,
-            elf,
-            &argv,
-            sock,
-            read_spin,
-            RUN_TIMEOUT,
-        )?)
+        parse(&run_rvisor(platform, elf, &argv, sock, RUN_TIMEOUT)?)
     }
 
     pub fn run() {
@@ -266,7 +256,7 @@ mod bench {
             "workload: dict {DICT_ITERS} put+get round trips ({MSG_BYTES} B values, 10% warm-up) | ring {RING_FRAMES} appends x {RING_BATCH} msgs, pipeline {RING_PIPE} | queue {QUEUE_ROUNDS} rounds x {QUEUE_BATCH} msgs (put then get, single_reader auto-ack) | {MSG_BYTES} B msgs"
         );
         println!(
-            "transport: native/runsc = guest connects the unix socket; rvisor = guest opens {} (DataFile -> same socket; a blocking read parks at once, or first retries for {READ_SPIN:?} in the \"read spin\" column)",
+            "transport: native/runsc = guest connects the unix socket; rvisor = guest opens {} (DataFile -> same socket; a blocking read parks the task)",
             String::from_utf8_lossy(DATA_FILE_PATH)
         );
         match &runsc_version {
@@ -281,7 +271,6 @@ mod bench {
             "native Linux",
             "runsc --platform=systrap",
             "rvisor SeccompTrap",
-            "rvisor SeccompTrap read spin",
             "rvisor Ptrace",
             "rvisor KVM (nested)",
         ];
@@ -328,10 +317,9 @@ mod bench {
                         ),
                         Err(e) => Err(format!("runsc unavailable: {e}")),
                     },
-                    2 => rvisor_run(systrap(), &elf, &sock, Duration::ZERO, &tag),
-                    3 => rvisor_run(systrap(), &elf, &sock, READ_SPIN, &tag),
-                    4 => rvisor_run(ptrace(), &elf, &sock, Duration::ZERO, &tag),
-                    _ => rvisor_run(kvm(), &elf, &sock, Duration::ZERO, &tag),
+                    2 => rvisor_run(systrap(), &elf, &sock, &tag),
+                    3 => rvisor_run(ptrace(), &elf, &sock, &tag),
+                    _ => rvisor_run(kvm(), &elf, &sock, &tag),
                 };
                 drop(server);
                 match res {

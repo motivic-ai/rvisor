@@ -80,8 +80,7 @@ impl Env {
         vfs.mount_root(&thread, root.filesystem(), MountFlags::EMPTY)
             .unwrap();
         let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
-        let spin = Duration::from_micros(50);
-        let file = DataFile::install(&vfs, &thread, fs_ctx, DATA_FILE_DIR, sock, spin).unwrap();
+        let file = DataFile::install(&vfs, &thread, fs_ctx, DATA_FILE_DIR, sock).unwrap();
         Self {
             domain,
             tasks,

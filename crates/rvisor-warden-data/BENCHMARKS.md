@@ -35,9 +35,7 @@ Columns differ only in transport:
   The guest runs under `load_static_elf64` + `run_task_loop_with_services`, with a `Vfs` (MemFs
   root) and an `FdTable` and no network: the `rvisor-warden` binary has no file table yet.
   The rows are:
-  - `SeccompTrapPlatform` (like-for-like with runsc systrap), with a blocking read that parks
-    at once (the default, `read_spin = 0`);
-  - the same with "read spin", where a blocking read first retries the socket for 50 us;
+  - `SeccompTrapPlatform` (like-for-like with runsc systrap);
   - `PtracePlatform`;
   - `KvmPlatform`, labelled nested because KVM here runs nested under WSL2/Hyper-V.
 
@@ -54,24 +52,26 @@ The invocation was run 3 times back to back, for 9 trials per column.
 - Commit `48c2d13`, `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
 - AMD Ryzen 9 9950X3D 16C/32T, 78 GiB RAM, x86-64, Ubuntu 24.04 under WSL2, Linux
   6.18.58.1-microsoft-standard-WSL2. KVM is nested (WSL2/Hyper-V).
+- The measured `DataFile` path is the one on this branch now. With `read_spin = 0` (the rows in
+  the table), `read` at `48c2d13` made the same single non-blocking call that it makes today.
 - `runsc version release-20261123.2` (spec 1.2.1), `--platform=systrap`.
 - The host was shared and overloaded: other agents were compiling throughout. The 1-minute load
   average was 108.9, 109.7 and 101.2 at the start of each invocation, on 32 hardware threads.
 
 ### Results (9 trials at `48c2d13`: median [min-max])
 
-| metric | native Linux | runsc systrap | rvisor SeccompTrap | rvisor SeccompTrap read spin | rvisor Ptrace | rvisor KVM (nested) |
-|---|---|---|---|---|---|---|
-| Dict put p50 (us) | 15.3 [14.4-17.0] | 90.1 [78.3-98.3] | 341 [57.6-414] | 364 [57.9-387] | 74.8 [71.3-81.2] | 88.2 [77.5-91.1] |
-| Dict put p99 (us) | 86 [58.2-508] | 3203 [344-5222] | 7736 [492-20228] | 5037 [2716-23404] | 353 [175-5636] | 399 [232-11114] |
-| Dict get p50 (us) | 14.2 [13.0-15.9] | 86.5 [76.2-95.9] | 340 [55.1-407] | 361 [53.5-387] | 72.2 [69.1-79.1] | 84.3 [74.4-88.0] |
-| Dict get p99 (us) | 60.6 [48.7-1301] | 3600 [343-6155] | 6886 [466-23282] | 4673 [2501-27906] | 332 [158-6635] | 372 [238-11588] |
-| Dict get mean, no clock (us) | 26.5 [14.9-46.4] | 180 [97.4-288] | 117 [45.0-1986] | 214 [103-450] | 84.4 [61.4-458] | 99.0 [66.4-237] |
-| Ring append (M msgs/s) | 3.00 [1.72-5.13] | 0.558 [0.267-1.17] | 0.413 [0.127-1.84] | 0.520 [0.210-3.45] | 0.983 [0.226-1.39] | 1.19 [0.552-1.48] |
-| Ring append (MiB/s) | 183 [105-313] | 34.1 [16.3-71.4] | 25.2 [7.73-112] | 31.8 [12.8-211] | 60.0 [13.8-84.8] | 72.4 [33.7-90.4] |
-| Queue put+get (M msgs/s) | 0.728 [0.372-1.59] | 0.212 [0.091-0.349] | 0.103 [0.021-0.387] | 0.104 [0.048-0.263] | 0.305 [0.076-0.455] | 0.282 [0.172-0.364] |
-| Queue put+get (MiB/s) | 44.5 [22.7-97.1] | 13.0 [5.56-21.3] | 6.29 [1.30-23.6] | 6.36 [2.93-16.1] | 18.6 [4.66-27.8] | 17.2 [10.5-22.2] |
-| guest clock_gettime (ns) | 21 [19-33] | 51975 [18193-74683] | 172128 [3734-502679] | 146895 [3747-352937] | 21610 [14051-147851] | 24339 [12596-59169] |
+| metric | native Linux | runsc systrap | rvisor SeccompTrap | rvisor Ptrace | rvisor KVM (nested) |
+|---|---|---|---|---|---|
+| Dict put p50 (us) | 15.3 [14.4-17.0] | 90.1 [78.3-98.3] | 341 [57.6-414] | 74.8 [71.3-81.2] | 88.2 [77.5-91.1] |
+| Dict put p99 (us) | 86 [58.2-508] | 3203 [344-5222] | 7736 [492-20228] | 353 [175-5636] | 399 [232-11114] |
+| Dict get p50 (us) | 14.2 [13.0-15.9] | 86.5 [76.2-95.9] | 340 [55.1-407] | 72.2 [69.1-79.1] | 84.3 [74.4-88.0] |
+| Dict get p99 (us) | 60.6 [48.7-1301] | 3600 [343-6155] | 6886 [466-23282] | 332 [158-6635] | 372 [238-11588] |
+| Dict get mean, no clock (us) | 26.5 [14.9-46.4] | 180 [97.4-288] | 117 [45.0-1986] | 84.4 [61.4-458] | 99.0 [66.4-237] |
+| Ring append (M msgs/s) | 3.00 [1.72-5.13] | 0.558 [0.267-1.17] | 0.413 [0.127-1.84] | 0.983 [0.226-1.39] | 1.19 [0.552-1.48] |
+| Ring append (MiB/s) | 183 [105-313] | 34.1 [16.3-71.4] | 25.2 [7.73-112] | 60.0 [13.8-84.8] | 72.4 [33.7-90.4] |
+| Queue put+get (M msgs/s) | 0.728 [0.372-1.59] | 0.212 [0.091-0.349] | 0.103 [0.021-0.387] | 0.305 [0.076-0.455] | 0.282 [0.172-0.364] |
+| Queue put+get (MiB/s) | 44.5 [22.7-97.1] | 13.0 [5.56-21.3] | 6.29 [1.30-23.6] | 18.6 [4.66-27.8] | 17.2 [10.5-22.2] |
+| guest clock_gettime (ns) | 21 [19-33] | 51975 [18193-74683] | 172128 [3734-502679] | 21610 [14051-147851] | 24339 [12596-59169] |
 
 The cells are recomputed from the per-trial lines of all three invocations below. Each
 invocation's own summary covers only its 3 trials.
@@ -82,20 +82,21 @@ Almost nothing. At a load average of about 100 to 110 on 32 threads, the spreads
 the gaps between the sandboxed columns:
 
 - Native Linux beats every sandboxed column on Dict round trips. Dict get p50 is 13.0-15.9 us
-  natively, against 69.1 us or more in every other column, so those spreads are disjoint.
+  natively, against 55.1 us or more in every other column, so those spreads are disjoint.
 - rvisor against runsc systrap: not decided. The rvisor SeccompTrap Dict get p50 (55.1-407 us)
   overlaps runsc (76.2-95.9 us). So do the Ptrace row (69.1-79.1 us) and the nested KVM row
   (74.4-88.0 us). Ring append and Queue put+get overlap in every rvisor row as well.
-- Read spin against parking at once: not decided. Every row overlaps. The default stays
-  `read_spin = 0`, which parks at once as a pipe does, because it is the simpler behaviour and
-  burns no CPU. The column stays in the bench so the choice can be measured on a quieter host.
+- A bounded read spin (a blocking read retried the socket for 50 us before parking) was
+  measured at `48c2d13` as a sixth column. It overlapped parking at once in every row, so it was
+  removed. Its rows are left in the raw output below, as recorded, so the claim can be
+  reproduced from that commit.
 - The SeccompTrap rows are dominated by the platform itself under overload, not by the data
   file. The guest clock_gettime row involves no data file, and it costs 3.7-503 us on SeccompTrap
   against 14-148 us on Ptrace in the same runs. At `49cf18b`, under a load of 33-50, the same row
   was 1.9-2.8 us on SeccompTrap. The `SeccompTrapPlatform` hand-off sleeps past its spin window
   when the host has no free core.
 
-These numbers carry no "interim" status: they are the measurement at the final code, and they
+These numbers carry no "interim" status: they measure the code path on this branch, and they
 decide nothing beyond native being faster. To settle the rvisor | runsc comparison, the same
 command has to be re-run on a quieter host.
 

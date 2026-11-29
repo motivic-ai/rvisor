@@ -335,13 +335,12 @@ impl<P: Platform> Drop for Teardown<'_, P> {
 }
 
 /// Run `elf` on `platform` with `/run/rvisor/data` forwarding to the data server at `sock`
-/// (blocking reads spin for `read_spin` first), returning the guest's stdout once it exits 0.
+/// returning the guest's stdout once it exits 0.
 pub fn run_rvisor<P: Platform + 'static>(
     platform: Arc<P>,
     elf: &[u8],
     argv: &[&str],
     sock: &Path,
-    read_spin: Duration,
     timeout: Duration,
 ) -> Result<String, String> {
     let _console = console_lock();
@@ -391,7 +390,7 @@ pub fn run_rvisor<P: Platform + 'static>(
         vfs.create_anon_fd(&td.thread, &fds, stdio_kind, OpenFlags::RDWR, 0, 0)
             .map_err(|e| err("install stdio fd", &e))?;
     }
-    let data_file = DataFile::install(&vfs, &td.thread, fs_ctx, DATA_FILE_DIR, sock, read_spin)
+    let data_file = DataFile::install(&vfs, &td.thread, fs_ctx, DATA_FILE_DIR, sock)
         .map_err(|e| err("DataFile::install", &e))?;
 
     let as_handle = mm
