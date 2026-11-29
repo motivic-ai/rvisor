@@ -40,7 +40,7 @@ impl JobKind {
 ///
 /// Only `Rvisor` exists: one sandbox under one warden. The byte is reserved so that other runtimes
 /// (a virtual machine, a plain supervised process) can be added without changing the record's
-/// layout. Until one exists the record has no field for it: encoding writes `0` and decoding
+/// layout. Until one exists the struct has no field for it: encoding writes `0` and decoding
 /// refuses anything else.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
@@ -329,7 +329,8 @@ impl JobCreateRequest {
         }
         let blob_tag = BlobTag(bytes[2]);
         let kind = JobKind::from_u8(bytes[3])?;
-        JobRuntime::from_u8(bytes[146])?;
+        // Stops compiling when a second runtime exists, which is when the struct needs the field.
+        let JobRuntime::Rvisor = JobRuntime::from_u8(bytes[146])?;
         if bytes[147..192].iter().any(|&b| b != 0) {
             return Err(WireError::NonZeroReserved("create_record.reserved"));
         }
