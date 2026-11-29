@@ -579,6 +579,7 @@ fn device_mmio_nvidia_uvm_maps_in_the_stub_at_offset_equal_to_address() {
     const UVM_VALIDATE_VA_RANGE: u64 = 0x48;
     const MULTI_PROCESS_SHARING_MODE: u64 = 0x2;
     const NV_OK: u32 = 0;
+    const NV_ERR_INVALID_ADDRESS: u32 = 0x1e;
     const UVM_VA: u64 = 0x3b00_0000_0000;
     const UVM_LEN: u64 = 2 << 20;
 
@@ -654,19 +655,31 @@ fn device_mmio_nvidia_uvm_maps_in_the_stub_at_offset_equal_to_address() {
         device(register(&private), UVM_VA, UVM_LEN),
         RW,
     );
-    eprintln!("map without the sharing flag: {refused:?}");
+    // EOPNOTSUPP: the driver refuses another process's `mmap` without the flag.
+    assert_eq!(refused, Err(PlatformError::Backend(95)));
     assert!(uvm_vmas().is_empty());
 
-    let mapped = sb
-        .plat
-        .map(sb.space, at, device(register(&shared), UVM_VA, UVM_LEN), RW);
-    eprintln!("map with the sharing flag: {mapped:?}");
+    sb.plat
+        .map(sb.space, at, device(register(&shared), UVM_VA, UVM_LEN), RW)
+        .expect("map with the sharing flag");
     let vmas = uvm_vmas();
-    eprintln!("stub maps: {vmas:?}");
-    eprintln!("validate while mapped: {:#x}", validate(&shared));
+    assert_eq!(vmas.len(), 1, "{vmas:?}");
+    let fields: Vec<&str> = vmas[0].split_whitespace().collect();
+    assert_eq!(fields[0], format!("{:x}-{:x}", UVM_VA, UVM_VA + UVM_LEN));
+    assert_eq!(fields[1], "rw-s");
+    assert_eq!(u64::from_str_radix(fields[2], 16), Ok(UVM_VA));
+    // The driver sees the stub's range in the address space the warden initialised.
+    assert_eq!(validate(&shared), NV_OK);
+
+    // What the guest sees in a range with no allocation is the driver's business.
     eprintln!("guest load: {:x?}", sb.load(sb.space, UVM_VA));
-    eprintln!("guest store: {:x?}", sb.store(sb.space, UVM_VA, 1));
-    eprintln!("unmap: {:?}", sb.plat.unmap(sb.space, at));
-    eprintln!("stub maps after unmap: {:?}", uvm_vmas());
-    eprintln!("validate after unmap: {:#x}", validate(&shared));
+    eprintln!("guest store: {:x?}", sb.store(sb.space, UVM_VA, 0x5a5a));
+    eprintln!("guest load after store: {:x?}", sb.load(sb.space, UVM_VA));
+    let far = UVM_VA + UVM_LEN - PAGE;
+    eprintln!("guest load, last page: {:x?}", sb.load(sb.space, far));
+
+    sb.plat.unmap(sb.space, at).expect("unmap");
+    assert!(uvm_vmas().is_empty());
+    assert_eq!(sb.load(sb.space, UVM_VA), Err(fault(UVM_VA)));
+    assert_eq!(validate(&shared), NV_ERR_INVALID_ADDRESS);
 }
