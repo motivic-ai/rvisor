@@ -382,6 +382,7 @@ pub fn install_termination_flag() -> Arc<AtomicBool> {
 pub struct LocalStack {
     api_addr: SocketAddr,
     api_url: String,
+    rpc_url: Option<String>,
     data_addr: Option<SocketAddr>,
     data_url: Option<String>,
     guest: Option<LocalGuest>,
@@ -432,6 +433,7 @@ impl LocalStack {
                 Ok(real_parts) => Self {
                     api_addr: real_parts.api_addr,
                     api_url: format!("http://{}", real_parts.api_addr),
+                    rpc_url: real_parts.rpc_url(),
                     data_addr: None,
                     data_url: None,
                     guest: real_parts.guest,
@@ -471,6 +473,9 @@ impl LocalStack {
         }
         if let Some(ref env_file) = opts.env_file {
             let mut content = format!("RVISOR_API_URL={}\n", stack.api_url);
+            if let Some(ref rpc_url) = stack.rpc_url {
+                content.push_str(&format!("RVISOR_RPC_URL={rpc_url}\n"));
+            }
             if let Some(ref key) = opts.api_key {
                 content.push_str(&format!("RVISOR_API_KEY={key}\n"));
             }
@@ -494,6 +499,11 @@ impl LocalStack {
 
     pub fn api_url(&self) -> &str {
         &self.api_url
+    }
+
+    /// `rvrp://` endpoint of `rvisor-infra-api --rpc-listen` (real direct mode only).
+    pub fn rpc_url(&self) -> Option<&str> {
+        self.rpc_url.as_deref()
     }
 
     pub fn data_addr(&self) -> Option<SocketAddr> {
@@ -522,7 +532,7 @@ impl LocalStack {
     }
 
     /// Print the startup banner (stderr) and canonical `RVISOR_API_URL=...` (and optional
-    /// `RVISOR_DATA_URL=...`) lines (stdout).
+    /// `RVISOR_RPC_URL=...` / `RVISOR_DATA_URL=...`) lines (stdout).
     pub fn print_ready_banner(&self) {
         if self.backend.is_sim() {
             eprintln!(
@@ -542,10 +552,16 @@ impl LocalStack {
                 self.state_dir.display()
             );
         }
+        if let Some(ref rpc_url) = self.rpc_url {
+            eprintln!("[rvisor local] RVRP v2 sandbox lifecycle endpoint at {rpc_url}");
+        }
         if let Some(ref data_url) = self.data_url {
             eprintln!("[rvisor local] data service (RVDT v1) at {data_url}");
         }
         println!("RVISOR_API_URL={}", self.api_url);
+        if let Some(ref rpc_url) = self.rpc_url {
+            println!("RVISOR_RPC_URL={rpc_url}");
+        }
         if let Some(ref data_url) = self.data_url {
             println!("RVISOR_DATA_URL={data_url}");
         }
@@ -648,6 +664,7 @@ impl LocalStack {
         Ok(Self {
             api_addr,
             api_url,
+            rpc_url: None,
             data_addr: None,
             data_url: None,
             guest: None,
@@ -671,6 +688,7 @@ impl LocalStack {
         Ok(Self {
             api_addr: parts.api_addr,
             api_url: format!("http://{}", parts.api_addr),
+            rpc_url: parts.rpc_url(),
             data_addr: None,
             data_url: None,
             guest: parts.guest,
@@ -700,6 +718,7 @@ impl LocalStack {
 
 struct RealParts {
     api_addr: SocketAddr,
+    rpc_addr: Option<SocketAddr>,
     backend: EffectiveBackend,
     children: Vec<ChildGuard>,
     docker_cid: Option<DockerCidGuard>,
@@ -813,6 +832,12 @@ fn seed_fixture_blobs(blob_dir: &Path, fixtures_dir: &Path) -> Result<LocalGuest
     })
 }
 
+impl RealParts {
+    fn rpc_url(&self) -> Option<String> {
+        self.rpc_addr.map(|a| format!("rvrp://{a}"))
+    }
+}
+
 fn start_real_components(
     opts: &LocalUpOptions,
     state_dir: &Path,
@@ -841,6 +866,7 @@ fn start_real_components(
         )?;
         return Ok(RealParts {
             api_addr: spec.api_addr,
+            rpc_addr: None,
             backend: EffectiveBackend::RealMacosDocker,
             children: vec![child],
             docker_cid: Some(docker_cid),
@@ -879,6 +905,7 @@ fn start_real_components(
         )?;
         return Ok(RealParts {
             api_addr,
+            rpc_addr: None,
             backend: EffectiveBackend::RealLocalStack,
             children: vec![child],
             docker_cid: None,
@@ -959,7 +986,9 @@ fn start_real_components(
         .arg("--state-dir")
         .arg(&api_state)
         .arg("--addr-file")
-        .arg(&api_addr_file);
+        .arg(&api_addr_file)
+        .arg("--rpc-listen")
+        .arg(SocketAddr::new(opts.bind_host, 0).to_string());
     if let Some(ref key) = opts.api_key {
         api_cmd.arg("--api-key").arg(key);
     } else if !opts.bind_host.is_loopback() {
@@ -974,6 +1003,8 @@ fn start_real_components(
         shutdown,
     )?;
     let api_addr = client_addr_for_bind(bound_api_addr);
+    let rpc_addr = wait_for_rpc_listen(&mut api_child, opts.startup_timeout, shutdown)?
+        .map(client_addr_for_bind);
 
     let mut worker_child = match worker_bins {
         WorkerBins::Warden {
@@ -1019,6 +1050,7 @@ fn start_real_components(
 
     Ok(RealParts {
         api_addr,
+        rpc_addr,
         backend: EffectiveBackend::RealDirect,
         children: vec![sched_child, api_child, worker_child],
         docker_cid: None,
@@ -1149,6 +1181,43 @@ fn wait_for_addr_or_stdout(
             format!(" (stderr: {})", stderr.trim())
         }
     ))
+}
+
+/// `rvisor-infra-api` prints `listening=<addr>` and then `rpc_listen=<addr>`; a server without
+/// RVRP prints only the first, and the stack stays HTTP-only.
+fn wait_for_rpc_listen(
+    child: &mut ChildGuard,
+    timeout: Duration,
+    shutdown: Option<&AtomicBool>,
+) -> Result<Option<SocketAddr>, String> {
+    let deadline = Instant::now() + timeout;
+    let mut grace = None;
+    loop {
+        let stdout = child.stdout_snapshot();
+        if let Some(addr) = stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("rpc_listen=")?.parse().ok())
+        {
+            return Ok(Some(addr));
+        }
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err("interrupted by shutdown signal while starting `rvisor-infra-api`".into());
+        }
+        let now = Instant::now();
+        if grace.is_none() && stdout.contains("listening=") {
+            grace = Some(now + Duration::from_millis(500));
+        }
+        if grace.is_some_and(|g| now >= g)
+            || now >= deadline
+            || matches!(child.try_wait(), Ok(Some(_)))
+        {
+            eprintln!(
+                "[rvisor local] `rvisor-infra-api` did not report `rpc_listen=`; RVRP disabled (HTTP only)."
+            );
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Extract a bound `SocketAddr` from an addr-file or stdout line such as
@@ -1343,6 +1412,7 @@ pub struct SmokeReport {
     pub backend: EffectiveBackend,
     pub strict_g1: bool,
     pub api_url: String,
+    pub rpc_url: Option<String>,
     pub job_id: String,
     pub idempotent_retry_matched: bool,
     pub workers_count: usize,
@@ -1365,6 +1435,12 @@ impl SmokeReport {
         obj.insert("simulator".into(), JsonValue::Bool(self.backend.is_sim()));
         obj.insert("strict_g1".into(), JsonValue::Bool(self.strict_g1));
         obj.insert("api_url".into(), JsonValue::from(self.api_url.as_str()));
+        obj.insert(
+            "rpc_url".into(),
+            self.rpc_url
+                .as_deref()
+                .map_or(JsonValue::Null, JsonValue::from),
+        );
         obj.insert("job_id".into(), JsonValue::from(self.job_id.as_str()));
         obj.insert(
             "idempotent_retry_matched".into(),
@@ -1430,6 +1506,9 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
     let mut cfg = ClientConfig::new(stack.api_url());
     if let Some(ref key) = opts.api_key {
         cfg = cfg.with_api_key(key);
+    }
+    if let Some(rpc_url) = stack.rpc_url() {
+        cfg = cfg.with_rpc_url(rpc_url);
     }
     let client = Client::new(cfg).map_err(|e| e.to_string())?;
 
@@ -1607,6 +1686,7 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
         backend: stack.backend(),
         strict_g1: stack.strict_g1(),
         api_url: stack.api_url().to_owned(),
+        rpc_url: stack.rpc_url().map(ToOwned::to_owned),
         job_id: rvisor_sdk::format_job_id(job_id),
         idempotent_retry_matched: true,
         workers_count: workers.len(),

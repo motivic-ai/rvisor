@@ -3578,6 +3578,82 @@ fn pipelined_durable_burst_mixed_sign_regional_counter_survives_restart() {
 }
 
 #[test]
+fn pipelined_durable_burst_from_one_connection_shares_one_fdatasync() {
+    use rvisor_infra_data::BoundAddress;
+    use rvisor_infra_data::proto::{FLAG_DURABLE, FrameHeader, write_frame};
+    use std::io::Read;
+    use std::net::TcpStream;
+
+    let tmp = TempDirGuard::new("burst-one-sync");
+    let log = Arc::new(
+        LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::clone(&log) as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .unwrap()
+        .spawn();
+    let mut c = DataClient::connect(srv.bound_addr()).unwrap();
+    let mut object = |kind, name| {
+        c.create_or_open(&CreateOrOpenReq::named(kind, "one-sync", name))
+            .unwrap()
+            .object_id
+    };
+    let cnt = object(ObjectKind::Counter, "c");
+    let dict = object(ObjectKind::Dict, "d");
+
+    let BoundAddress::Tcp(sa) = srv.bound_addr() else {
+        panic!("expected tcp");
+    };
+    let mut stream = TcpStream::connect(sa).unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    // The first burst also logs each object's creation; the later ones are the steady state.
+    for round in 0..3 {
+        let before = log.sync_count();
+        let mut wire = Vec::new();
+        for sid in 1..=16u64 {
+            let mut w = BinWriter::with_capacity(32);
+            let op = if sid % 2 == 0 {
+                w.write_u64(cnt);
+                w.write_i64(1);
+                Opcode::CounterAdd
+            } else {
+                w.write_u64(dict);
+                w.write_u32(1);
+                w.write_bytes(format!("k{sid}").as_bytes());
+                w.write_bytes(b"v");
+                Opcode::DictPut
+            };
+            let hdr = FrameHeader::request(op, FLAG_DURABLE, sid, w.len() as u32);
+            write_frame(&mut wire, &hdr, w.as_slice()).unwrap();
+        }
+        stream.write_all(&wire).unwrap();
+        let mut hdr_buf = [0u8; 24];
+        for sid in 1..=16u64 {
+            reader.read_exact(&mut hdr_buf).unwrap();
+            let hdr = RawFrameHeader::decode(&hdr_buf).validate(true).unwrap();
+            assert_eq!((hdr.stream_id, hdr.status), (sid, StatusCode::Ok));
+            let mut body = vec![0u8; hdr.payload_len as usize];
+            reader.read_exact(&mut body).unwrap();
+        }
+        if round > 0 {
+            assert_eq!(log.sync_count() - before, 1, "burst {round}");
+        }
+    }
+}
+
+#[test]
 fn pipelined_durable_burst_wal_failure_no_mutation_b3_b4() {
     use rvisor_infra_data::proto::{FLAG_DURABLE, FrameHeader, write_frame};
     use std::io::Read;
