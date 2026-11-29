@@ -193,16 +193,16 @@ world-readable, which is how the q1 runs would fail). None of that exercises
 
 ## Native NVIDIA confirmation probe: first run (2026-11-29, driver 580.95.05)
 
-- **Command:** `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh 2>&1 | tee native_gpu_probe.txt`, from a clean clone of `main` at `cd82f28`, with `PATH=/usr/local/cuda/bin:$PATH CUDA_HOME=/usr/local/cuda`. One run (the rounds and repeats are the script's own), exit status 0, every step `exit=0`, 55 s wall. Run by the orchestrator; the output was posted on issue #134.
+- **Command:** `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh 2>&1 | tee native_gpu_probe.txt`, from a clean clone of `main` at `cd82f28`, with `PATH=/usr/local/cuda/bin:$PATH CUDA_HOME=/usr/local/cuda`. One run (the rounds and repeats are the script's own), exit status 0, every step `exit=0`; 55 s between the start and finish times reported on issue #134. Run by the orchestrator; the output was posted on issue #134.
 - **Machine:** a rented KVM virtual machine with the GPU passed through: 15 vCPUs (AMD Ryzen 7 9700X underneath), 47 GiB RAM, one NVIDIA GeForce RTX 5090 (32 GiB), Ubuntu 22.04.5, Linux 6.8.0-59-generic, NVIDIA open kernel module 580.95.05, `/dev/kvm` present, root. Toolchain: rustc 1.100.0, release profile; CUDA toolkit 13.0 (`nvcc` 13.0.88); `cuda-checkpoint` 580.95.05; `runsc release-20261123.2`.
 - **ABI profile:** 580.95.05 has no profile of its own; the probe used the R580 profile (`580.196.11`) as a same-branch fallback, labelled unqualified. Every RM and UVM call the probe makes returned `NV_OK` with it.
-- **A virtual machine, not bare metal:** the microsecond numbers below are from a VM on a host shared with other tenants. The same-run deltas are the result; the absolute values would move on bare metal.
+- **A virtual machine, not bare metal:** the microsecond numbers below are from a KVM guest. The same-run deltas are the result; the absolute values would move on bare metal.
 
 ### What it measured
 
 | question | result |
 |---|---|
-| `q1` unified memory + kernel launch, wall time, 3 runs each | native 1377–1462 ms; `runsc --nvproxy` systrap 1414–1421 ms, ptrace 1419–1426 ms, kvm 1732–1759 ms; all correct (`mismatches=0`) |
+| `q1` unified memory + kernel launch, wall time, 3 runs each | native 1377–1462 ms; `runsc --nvproxy` systrap 1414–1421 ms, ptrace 1419–1426 ms, kvm 1732–1759 ms; every run `exit=0`; the three native runs print `mismatches=0`, and the program exits 1 on a mismatch, which is what the `runsc` runs' `exit=0` rests on |
 | `q2` broker hop on a real RM control (`NV0000_CTRL_CMD_SYSTEM_GET_FEATURES`, 4 B), p50, 3 rounds x 2,000 calls | direct 1.09 us (1.09–1.10); broker SHM ring 1.32 us (1.32–1.33), +0.23 us; broker UDS 10.86 us (10.63–11.13), +9.77 us |
 | `q2` same, `GET_BUILD_VERSION_V2` (1032 B) | direct 0.44 us; ring 0.68 us, +0.24 us; UDS 9.66 us (5.17–9.67) |
 | `q3` `RM_MAP_MEMORY` then `mmap` in a second process that got the descriptor over `SCM_RIGHTS` | works for system memory (`NV01_MEMORY_SYSTEM`, mapping fd `/dev/nvidiactl`) and video memory (`NV01_MEMORY_LOCAL_USER`, mapping fd `/dev/nvidia0`), with the map ioctl issued in-process and through the broker; bytes written on either side are seen on the other; a third process can map the same descriptor again |
@@ -216,11 +216,11 @@ world-readable, which is how the q1 runs would fail). None of that exercises
 
 ### What it decides
 
-- **A broker in its own process can carry the device ioctls.** The ring adds 0.23–0.24 us to a real RM control in the same run with no overlap between the direct and ring spreads; that is about a fifth of the cheapest control measured (1.09 us) and far below a guest trap. The hybrid transport (ring for ioctls, UDS for control) stands; the UDS fallback costs 5–10 us per call and stays a fallback.
+- **A broker in its own process can carry the device ioctls.** The ring adds a fixed 0.23–0.24 us to a real RM control in the same run, with no overlap between the direct and ring spreads: 21% on the 1.09 us control and 55% on the 0.44 us one. The hybrid transport (ring for ioctls, UDS for control) stands; the UDS fallback costs 5–10 us per call and stays a fallback. What that hop is as a share of a real CUDA workload's ioctl time is not measured here.
 - **The stub maps, the broker issues.** A descriptor on which another process issued `RM_MAP_MEMORY` can be passed and mapped, so `MapSource::Device` with the broker exporting the descriptor is the mechanism for device memory, for system and video memory alike.
-- **UVM needs the multi-process sharing flag,** set by whoever issues `UVM_INITIALIZE` (the broker). Without it a second process cannot map the UVM descriptor at all. With it the mapping process's range is valid in the issuer's va_space, which is what `UVM_REGISTER_CHANNEL` and `UVM_MAP_EXTERNAL_ALLOCATION` need. The proxy already forces the flag and hides it from the guest.
+- **UVM needs the multi-process sharing flag,** set by whoever issues `UVM_INITIALIZE` (the broker). Without it a second process cannot map the UVM descriptor at all. With it the mapping process's range is valid in the issuer's va_space. The proxy already forces the flag and hides it from the guest. Inferred, not exercised by the probe: that this is enough for `UVM_REGISTER_CHANNEL` and `UVM_MAP_EXTERNAL_ALLOCATION` issued by the broker.
 - **The default checkpoint works on R580 and its pause grows with device memory in use** (268 ms at 256 MiB, 651 ms at 2048 MiB on this card); unified memory is refused cleanly before any state is lost, as the snapshot gate assumes.
-- **`runsc --nvproxy` adds nothing measurable to this workload on systrap or ptrace** (inside native's own spread) and about 300 ms on its KVM platform. The workload is dominated by CUDA start-up, so it is an existence proof, not a throughput comparison.
+- **`runsc --nvproxy` runs the unified-memory program correctly on all three of its platforms.** Its cost on systrap and ptrace is not resolved by this run: the six sandboxed runs (1414–1426 ms) sit inside native's spread (1377–1462 ms) only because of one slow first native run, and are 36–49 ms above the two warm native runs (1377, 1378 ms). On its KVM platform it is about 360 ms slower by medians (1737 ms against 1378 ms); the machine is itself a KVM guest, so that is nested virtualisation. The workload is dominated by CUDA start-up: an existence proof, not a throughput comparison.
 
 ### Not answered by this run
 
