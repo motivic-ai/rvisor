@@ -2429,7 +2429,7 @@ step=tls_split exit=0
 
 - **Command:** `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench --no-run` at each tree, then the two executables alternately with `--bench netstack`: before, after, before, after, 5 pairs in one script.
 - **Before:** `origin/main` `084d206`. Its `rvisor-kernel-net` is identical to the PR's base `ca60258`.
-- **After:** `45554df`. Only `rvisor-kernel-net` and `rvisor-warden` differ between the two, and only `rvisor-kernel-net` is in this binary.
+- **After:** the bound as committed in `45554df`. The binary was built from the same change before it was rebased (its commit `5f9953a` is on no branch any more). `45554df` also carries `main`'s #507 (loopback delivery, which this section's NIC path does not use). Against before, only `rvisor-kernel-net` and `rvisor-warden` differ, and only `rvisor-kernel-net` is in this binary.
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
 - **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, 1-minute load average 64–67 during the 10 runs.
 
