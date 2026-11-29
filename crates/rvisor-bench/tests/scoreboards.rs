@@ -135,6 +135,32 @@ fn runtime_scoreboard_measures_native_and_handles_missing_runsc_and_warden_truth
         report.native.snapshot_ms,
         MetricCell::Empty { .. }
     ));
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        assert!(
+            report.workload_kind.contains("freestanding-static-elf"),
+            "expected freestanding probe on Linux x86_64/aarch64, got: {}",
+            report.workload_kind
+        );
+        assert!(matches!(
+            report.native.syscall_ns,
+            MetricCell::Measured { .. }
+        ));
+        assert!(matches!(
+            report.native.page_fault_us,
+            MetricCell::Measured {
+                detail: Some(ref d),
+                ..
+            } if d.contains("mmap+fault=")
+        ));
+        assert!(matches!(
+            report.native.memory_kib,
+            MetricCell::Measured { .. }
+        ));
+    }
     assert!(matches!(report.runsc.startup_ms, MetricCell::Empty { .. }));
     assert!(matches!(report.rvisor.startup_ms, MetricCell::Empty { .. }));
 

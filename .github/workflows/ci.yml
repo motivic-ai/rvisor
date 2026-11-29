@@ -76,6 +76,29 @@ jobs:
         timeout-minutes: 5
         run: cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture
 
+      - name: Run 3-column runtime scoreboard with live arm64 rvisor-warden
+        if: matrix.arch == 'arm64'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cargo build --release --bin rvisor-warden
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          cargo xtask bench runtime \
+            --startup-iters 3 \
+            --syscall-iters 2000 \
+            --pagefault-pages 64 \
+            --warden-bin target/release/rvisor-warden \
+            --save "$tmpdir/arm64-runtime.json"
+          python3 - "$tmpdir/arm64-runtime.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          rv = data["columns"]["rvisor"]
+          for metric in ("startup_ms", "syscall_ns", "page_fault_us", "memory_kib"):
+              assert rv[metric]["status"] == "measured", f"expected measured {metric}, got {rv[metric]}"
+          print("Verified live arm64 rvisor-warden runtime scoreboard: startup_ms, syscall_ns, page_fault_us, memory_kib all measured.")
+          PY
+
       - name: Verify arm64 gate fixtures handle SIGTERM and exit 0
         if: matrix.arch == 'arm64'
         run: |
