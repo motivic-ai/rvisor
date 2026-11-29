@@ -11,7 +11,9 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -947,21 +949,33 @@ impl NullWorkerState {
 
 enum InboundEvent {
     Frame(FrameHeader, WorkerMessage),
+    DirectFrame {
+        hdr: FrameHeader,
+        msg: WorkerMessage,
+        reply_tx: mpsc::SyncSender<Vec<OutboundFrame>>,
+    },
     Disconnected,
     Error(io::Error),
 }
+
+const DIRECT_PEER_TIMEOUT: Duration = Duration::from_secs(5);
+const DIRECT_PEER_POLL: Duration = Duration::from_millis(50);
+const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
 
 /// Connect to the control plane, complete one-round-trip `join`, and run the
 /// null-worker protocol loop until EOF/disconnect.
 pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
     // Bind our advertised listen socket first so `--listen 127.0.0.1:0` resolves
-    // to a real ephemeral address and remains reserved while the worker runs.
-    let _listener = TcpListener::bind(&config.listen_addr)
+    // to a real ephemeral address and accepts direct API TerminateRequest calls.
+    let listener = TcpListener::bind(&config.listen_addr)
         .map_err(|e| format!("bind listen address `{}`: {e}", config.listen_addr))?;
-    let bound_listen = _listener
+    let bound_listen = listener
         .local_addr()
         .map_err(|e| format!("read bound listen address: {e}"))?
         .to_string();
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set listener nonblocking: {e}"))?;
 
     let mut stream = TcpStream::connect(&config.control_plane)
         .map_err(|e| format!("connect control plane `{}`: {e}", config.control_plane))?;
@@ -998,21 +1012,104 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
         .try_clone()
         .map_err(|e| format!("clone control-plane socket: {e}"))?;
     let (tx, rx) = mpsc::channel::<InboundEvent>();
+    let cp_tx = tx.clone();
     let reader = thread::spawn(move || {
         loop {
             match read_frame_or_eof(&mut read_stream) {
                 Ok(Some((hdr, msg))) => {
-                    if tx.send(InboundEvent::Frame(hdr, msg)).is_err() {
+                    if cp_tx.send(InboundEvent::Frame(hdr, msg)).is_err() {
                         break;
                     }
                 }
                 Ok(None) => {
-                    let _ = tx.send(InboundEvent::Disconnected);
+                    let _ = cp_tx.send(InboundEvent::Disconnected);
                     break;
                 }
                 Err(e) => {
-                    let _ = tx.send(InboundEvent::Error(e));
+                    let _ = cp_tx.send(InboundEvent::Error(e));
                     break;
+                }
+            }
+        }
+    });
+
+    // 2b. Accept direct inbound control calls (e.g. `rvisor-infra-api` sending
+    //     `WorkerMessage::TerminateRequest` directly to `listen_addr`).
+    let stop_listener = Arc::new(AtomicBool::new(false));
+    let listener_stop = Arc::clone(&stop_listener);
+    let direct_tx = tx;
+    let listen_thread = thread::spawn(move || {
+        while !listener_stop.load(AtomicOrdering::Acquire) {
+            match listener.accept() {
+                Ok((mut peer, _)) => {
+                    let _ = peer.set_nonblocking(false);
+                    let _ = peer.set_nodelay(true);
+                    let _ = peer.set_read_timeout(Some(DIRECT_PEER_POLL));
+                    let _ = peer.set_write_timeout(Some(DIRECT_PEER_TIMEOUT));
+                    let mut peer_buf = Vec::with_capacity(256);
+                    let mut idle_deadline = Instant::now() + DIRECT_PEER_TIMEOUT;
+                    while !listener_stop.load(AtomicOrdering::Acquire) {
+                        if Instant::now() >= idle_deadline {
+                            break;
+                        }
+                        let mut first_byte = [0u8; 1];
+                        match peer.read(&mut first_byte) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::WouldBlock
+                                        | ErrorKind::TimedOut
+                                        | ErrorKind::Interrupted
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                        let _ = peer.set_read_timeout(Some(DIRECT_PEER_TIMEOUT));
+                        let frame_res = read_frame_after_first_byte(&mut peer, first_byte[0]);
+                        let _ = peer.set_read_timeout(Some(DIRECT_PEER_POLL));
+                        idle_deadline = Instant::now() + DIRECT_PEER_TIMEOUT;
+                        match frame_res {
+                            Ok((hdr, msg)) => {
+                                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                                if direct_tx
+                                    .send(InboundEvent::DirectFrame { hdr, msg, reply_tx })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                match reply_rx.recv_timeout(DIRECT_PEER_TIMEOUT) {
+                                    Ok(mut replies) => {
+                                        if flush_outbound(
+                                            &mut peer,
+                                            hdr.version,
+                                            &mut replies,
+                                            &mut peer_buf,
+                                        )
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = peer.shutdown(Shutdown::Both);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(ACCEPT_POLL_SLEEP);
+                }
+                Err(_) => {
+                    if listener_stop.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(ACCEPT_POLL_SLEEP);
                 }
             }
         }
@@ -1020,6 +1117,7 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
 
     // 3. Main actor / timer loop.
     let mut out = Vec::with_capacity(16);
+    let mut direct_out = Vec::with_capacity(4);
     let mut write_buf = Vec::with_capacity(512);
     let result: Result<(), String> = loop {
         let now = Instant::now();
@@ -1067,14 +1165,47 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
                         break Err(format!("write control-plane frame: {e}"));
                     }
                 }
+                InboundEvent::DirectFrame { hdr, msg, reply_tx } => {
+                    direct_out.clear();
+                    state.handle_message(hdr, msg, Instant::now(), &mut direct_out);
+                    let mut replies = Vec::with_capacity(1);
+                    for frame in direct_out.drain(..) {
+                        if matches!(
+                            frame.message,
+                            WorkerMessage::TerminateResponse(_)
+                                | WorkerMessage::CancelResponse(_)
+                                | WorkerMessage::DrainResponse(_)
+                                | WorkerMessage::SpawnAdmitReply(_)
+                        ) && frame.correlation_id == hdr.correlation_id
+                        {
+                            replies.push(frame);
+                        } else {
+                            out.push(frame);
+                        }
+                    }
+                    let _ = reply_tx.send(replies);
+                    if let Err(e) = flush_outbound(
+                        &mut stream,
+                        negotiated_protocol_version,
+                        &mut out,
+                        &mut write_buf,
+                    ) {
+                        if is_disconnect_err(&e) {
+                            break Ok(());
+                        }
+                        break Err(format!("write control-plane frame: {e}"));
+                    }
+                }
                 InboundEvent::Disconnected => break Ok(()),
                 InboundEvent::Error(e) => break Err(format!("read control-plane frame: {e}")),
             }
         }
     };
 
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    stop_listener.store(true, AtomicOrdering::Release);
+    let _ = stream.shutdown(Shutdown::Both);
     let _ = reader.join();
+    let _ = listen_thread.join();
     result
 }
 
@@ -1130,7 +1261,24 @@ pub fn read_frame_or_eof(
         }
     }
 
-    let hdr = FrameHeader::decode(&hdr_buf)
+    decode_frame_from_header(stream, &hdr_buf).map(Some)
+}
+
+fn read_frame_after_first_byte(
+    stream: &mut TcpStream,
+    first_byte: u8,
+) -> io::Result<(FrameHeader, WorkerMessage)> {
+    let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+    hdr_buf[0] = first_byte;
+    stream.read_exact(&mut hdr_buf[1..])?;
+    decode_frame_from_header(stream, &hdr_buf)
+}
+
+fn decode_frame_from_header(
+    stream: &mut TcpStream,
+    hdr_buf: &[u8; FrameHeader::WIRE_LEN],
+) -> io::Result<(FrameHeader, WorkerMessage)> {
+    let hdr = FrameHeader::decode(hdr_buf)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     let payload_len = hdr.payload_len as usize;
     let max_payload = MAX_FRAME_PAYLOAD_LEN as usize;
@@ -1141,11 +1289,17 @@ pub fn read_frame_or_eof(
         ));
     }
 
-    let mut payload = vec![0u8; payload_len];
-    stream.read_exact(&mut payload)?;
+    let mut payload = Vec::with_capacity(payload_len.min(64 * 1024));
+    let n = stream.take(payload_len as u64).read_to_end(&mut payload)?;
+    if n != payload_len {
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            format!("truncated frame payload: read {n} of {payload_len} bytes"),
+        ));
+    }
     let msg = WorkerMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
-    Ok(Some((hdr, msg)))
+    Ok((hdr, msg))
 }
 
 fn is_disconnect_err(e: &io::Error) -> bool {

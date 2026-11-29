@@ -700,3 +700,116 @@ fn list_subcommand_reports_implemented_n5_commands() {
         "list still says unimplemented: {stdout}"
     );
 }
+
+#[test]
+fn null_worker_direct_terminate_on_listen_addr_delivers_response_and_exit_report() {
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    let nw = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-bench"))
+            .arg("null-worker")
+            .arg("--control-plane")
+            .arg(cp_addr.to_string())
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--identity")
+            .arg("nw-direct-term")
+            .arg("--capacity")
+            .arg("4")
+            .arg("--cpu-millis")
+            .arg("2000")
+            .arg("--memory-mib")
+            .arg("512"),
+    );
+
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+    let (hdr, msg) = read_frame(&mut conn);
+    let worker_listen_addr = match msg {
+        WorkerMessage::JoinRequest(req) => {
+            assert_eq!(req.identity, "nw-direct-term");
+            assert_ne!(req.listen_addr, "127.0.0.1:0");
+            req.listen_addr
+        }
+        other => panic!("expected JoinRequest, got {other:?}"),
+    };
+
+    let join_resp = WorkerMessage::JoinResponse(JoinResponse {
+        negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+        worker_id: 99,
+        lease_term: LeaseTerm(7),
+        lease_duration_ms: 30_000,
+        fence_margin_ms: 5_000,
+        tunnel_key: [0u8; 32],
+        telemetry_interval_ms: 5_000,
+    });
+    conn.write_all(&join_resp.encode_frame(hdr.correlation_id).unwrap())
+        .unwrap();
+
+    // Place a job via the scheduler control-plane connection.
+    let spawn = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(3),
+        lease_term: LeaseTerm(7),
+        items: vec![make_item(0xAA, 77, 1, 250, 64)],
+    });
+    conn.write_all(&spawn.encode_frame(10).unwrap()).unwrap();
+    let (_, admit) = read_frame(&mut conn);
+    assert!(matches!(
+        admit,
+        WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
+    ));
+    let (_, ready) = read_frame(&mut conn);
+    assert!(matches!(
+        ready,
+        WorkerMessage::SpawnReadyEvent(ev)
+            if matches!(ev.outcome, ReadyOutcome::Ready { .. }) && ev.job_id == JobId::new(0, 77)
+    ));
+
+    // Connect directly to the worker's advertised --listen socket (as rvisor-infra-api does)
+    // and send TerminateRequest.
+    let mut direct =
+        TcpStream::connect(&worker_listen_addr).expect("connect to worker listen_addr");
+    direct
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    direct
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let term = WorkerMessage::TerminateRequest(TerminateRequest {
+        leader_term: LeaderTerm(3),
+        lease_term: LeaseTerm(7),
+        job_id: JobId::new(0, 77),
+        epoch: PlacementEpoch(1),
+        grace_ms: 1_000,
+    });
+    direct.write_all(&term.encode_frame(42).unwrap()).unwrap();
+    let (term_hdr, term_resp) = read_frame(&mut direct);
+    assert_eq!(term_hdr.correlation_id, 42);
+    assert!(matches!(
+        term_resp,
+        WorkerMessage::TerminateResponse(r)
+            if r.job_id == JobId::new(0, 77) && r.status == TerminateStatus::Delivered
+    ));
+    drop(direct);
+
+    // Control plane receives the corresponding ExitReport and ACKs it.
+    let (_, exit_msg) = read_frame(&mut conn);
+    match exit_msg {
+        WorkerMessage::ExitReport(ev) => {
+            assert_eq!(ev.record.job_id, JobId::new(0, 77));
+            assert_eq!(ev.record.attempt, Attempt(1));
+            assert_eq!(ev.record.epoch, PlacementEpoch(1));
+            let ack = WorkerMessage::ExitAck {
+                job_id: ev.record.job_id,
+                attempt: ev.record.attempt,
+                epoch: ev.record.epoch,
+            };
+            conn.write_all(&ack.encode_frame(43).unwrap()).unwrap();
+        }
+        other => panic!("expected ExitReport on control plane, got {other:?}"),
+    }
+
+    drop(conn);
+    let status = nw.wait_exit(Duration::from_secs(3));
+    assert!(status.success(), "null-worker exited with {status}");
+}
