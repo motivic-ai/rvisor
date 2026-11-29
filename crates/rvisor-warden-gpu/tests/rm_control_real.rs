@@ -1124,3 +1124,37 @@ fn embedded_client_handles_must_be_this_guests() {
     assert_eq!(rig.dispatched(), before);
     assert_eq!(dbg(client).handle(), 0xDB);
 }
+
+#[test]
+fn a_control_names_one_of_this_guests_clients_and_the_fabric_uuid_is_hidden() {
+    use rvisor_warden_gpu::abi::structs::Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580 as F;
+    let rig = Rig::new();
+    let client = rig.client();
+    let before = rig.dispatched();
+    let r = rig.control(
+        0xBAD0,
+        0xBAD0,
+        c::NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,
+        &[0; 4],
+    );
+    assert_eq!((r.ret, r.out.status), (Ok(0), c::NV_ERR_INVALID_CLIENT));
+    assert_eq!(rig.dispatched(), before);
+
+    let uuid = offset_of!(F, cluster_uuid);
+    rig.hook(move |req, buf| {
+        ((req & 0xFF) as u32 == c::NV_ESC_RM_CONTROL).then(|| {
+            buf[NESTED..NESTED + F::SIZE].fill(0x5A);
+            0
+        })
+    });
+    let out = rig
+        .control(
+            client,
+            0x5D,
+            c::NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO,
+            &[0; F::SIZE],
+        )
+        .ok();
+    assert!(out[uuid..uuid + 16].iter().all(|&b| b == 0));
+    assert_eq!(out[uuid + 16], 0x5A);
+}
