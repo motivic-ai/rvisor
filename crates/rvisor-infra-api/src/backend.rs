@@ -221,10 +221,9 @@ impl LogBackend {
 
         let deadline = Instant::now() + Duration::from_millis(clamped_ms);
         loop {
-            let remaining_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
-            let slice_ms = remaining_ms.min(WAIT_READY_SLICE_MS);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+            let slice_ms = remaining_ms.clamp(1, WAIT_READY_SLICE_MS);
             let st = self.wait_ready_once(job_id, slice_ms)?;
             if is_ready_wait_terminal(&st)
                 || stop.load(Ordering::Acquire)

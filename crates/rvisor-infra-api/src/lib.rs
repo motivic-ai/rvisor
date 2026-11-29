@@ -50,6 +50,8 @@ pub struct ApiConfig {
     pub api_key: Option<String>,
     /// Hard cap on concurrently serviced HTTP client connections.
     pub max_connections: usize,
+    /// Overall per-request read deadline covering headers + body (prevents slowloris stalls).
+    pub request_read_timeout: Duration,
     /// Per-RPC connect/read/write timeout when calling a remote `LogServer`.
     pub log_rpc_timeout: Duration,
     /// Connect/read/write timeout when delivering direct `TerminateRequest` frames to workers.
@@ -66,6 +68,7 @@ impl ApiConfig {
             backend,
             api_key: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            request_read_timeout: http::DEFAULT_REQUEST_READ_TIMEOUT,
             log_rpc_timeout: DEFAULT_LOG_RPC_TIMEOUT,
             worker_rpc_timeout: DEFAULT_WORKER_RPC_TIMEOUT,
             terminate_wait_timeout: DEFAULT_TERMINATE_WAIT_TIMEOUT,
@@ -81,6 +84,12 @@ impl ApiConfig {
     /// Override the maximum concurrent HTTP client connections.
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.max(1);
+        self
+    }
+
+    /// Override the overall per-request HTTP header+body read timeout.
+    pub fn with_request_read_timeout(mut self, timeout: Duration) -> Self {
+        self.request_read_timeout = timeout;
         self
     }
 
@@ -145,6 +154,7 @@ impl ApiServer {
         let stop = Arc::new(AtomicBool::new(false));
         let active_clients = Arc::new((Mutex::new(0usize), Condvar::new()));
         let max_connections = config.max_connections.max(1);
+        let request_read_timeout = config.request_read_timeout;
 
         let state = Arc::new(ApiState {
             backend: LogBackend::from_config(config.backend, config.log_rpc_timeout),
@@ -184,9 +194,12 @@ impl ApiServer {
                                         active_clients: client_slots,
                                     };
                                     if stream.set_nonblocking(false).is_ok() {
-                                        http::serve_connection(stream, &client_stop, |req| {
-                                            dispatch_request(req, &client_state)
-                                        });
+                                        http::serve_connection(
+                                            stream,
+                                            &client_stop,
+                                            request_read_timeout,
+                                            |req| dispatch_request(req, &client_state),
+                                        );
                                     }
                                 });
                             if spawn_res.is_err() {

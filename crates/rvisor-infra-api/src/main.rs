@@ -115,24 +115,48 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     }))
 }
 
-fn resolve_socket_addr(raw: &str, label: &str) -> Result<SocketAddr, String> {
-    raw.to_socket_addrs()
+fn resolve_socket_addrs(raw: &str, label: &str) -> Result<Vec<SocketAddr>, String> {
+    let mut addrs: Vec<SocketAddr> = raw
+        .to_socket_addrs()
         .map_err(|e| format!("invalid {label} address `{raw}`: {e}"))?
-        .next()
-        .ok_or_else(|| format!("could not resolve {label} address `{raw}`"))
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("could not resolve {label} address `{raw}`"));
+    }
+    // Prefer IPv4 candidates before IPv6 (e.g. `localhost` -> 127.0.0.1 first) while
+    // retaining all resolved addresses for multi-family probing.
+    addrs.sort_by_key(|a| a.is_ipv6());
+    Ok(addrs)
+}
+
+fn resolve_api_key(cli_key: Option<&str>, env_key: Option<&str>) -> Option<String> {
+    cli_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_key.map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToOwned::to_owned)
 }
 
 fn select_backend(cli: &CliArgs) -> Result<ApiBackend, String> {
     if let Some(ref log_raw) = cli.log {
         // Explicit --log ALWAYS talks to the remote LogServer (never falls back to embedded).
-        let addr = resolve_socket_addr(log_raw, "--log")?;
-        return Ok(ApiBackend::RemoteLog(addr));
+        let addrs = resolve_socket_addrs(log_raw, "--log")?;
+        if addrs.len() > 1 {
+            for &candidate in &addrs {
+                if probe_remote_log(candidate, SCHEDULER_PROBE_TIMEOUT) {
+                    return Ok(ApiBackend::RemoteLog(candidate));
+                }
+            }
+        }
+        return Ok(ApiBackend::RemoteLog(addrs[0]));
     }
 
     if let Some(ref sched_raw) = cli.scheduler {
-        let addr = resolve_socket_addr(sched_raw, "--scheduler")?;
-        if probe_remote_log(addr, SCHEDULER_PROBE_TIMEOUT) {
-            return Ok(ApiBackend::RemoteLog(addr));
+        let addrs = resolve_socket_addrs(sched_raw, "--scheduler")?;
+        for &candidate in &addrs {
+            if probe_remote_log(candidate, SCHEDULER_PROBE_TIMEOUT) {
+                return Ok(ApiBackend::RemoteLog(candidate));
+            }
         }
         if let Some(ref dir) = cli.state_dir {
             let log = ShardLog::open(dir, 0, LeaderTerm(1)).map_err(|e| {
@@ -140,7 +164,7 @@ fn select_backend(cli: &CliArgs) -> Result<ApiBackend, String> {
             })?;
             return Ok(ApiBackend::EmbeddedLog(SharedShardLog::new(log)));
         }
-        return Ok(ApiBackend::RemoteLog(addr));
+        return Ok(ApiBackend::RemoteLog(addrs[0]));
     }
 
     let dir = cli
@@ -192,8 +216,8 @@ fn main() {
         }
     };
 
-    let listen_addr = match resolve_socket_addr(&cli.listen, "--listen") {
-        Ok(a) => a,
+    let listen_addr = match resolve_socket_addrs(&cli.listen, "--listen") {
+        Ok(addrs) => addrs[0],
         Err(msg) => {
             eprintln!("rvisor-infra-api: {msg}");
             std::process::exit(2);
@@ -208,7 +232,8 @@ fn main() {
         }
     };
 
-    let api_key = cli.api_key.or_else(|| env::var(ENV_API_KEY).ok());
+    let env_api_key = env::var(ENV_API_KEY).ok();
+    let api_key = resolve_api_key(cli.api_key.as_deref(), env_api_key.as_deref());
     let config = ApiConfig::new(listen_addr, backend).with_api_key(api_key);
 
     let mut server = match ApiServer::start(config) {
@@ -234,4 +259,26 @@ fn main() {
     let _ = io::stdout().flush();
 
     server.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_cli_api_key_falls_back_to_env_key() {
+        assert_eq!(
+            resolve_api_key(Some(""), Some("env-token")),
+            Some("env-token".to_owned())
+        );
+        assert_eq!(
+            resolve_api_key(Some("   "), Some("env-token")),
+            Some("env-token".to_owned())
+        );
+        assert_eq!(
+            resolve_api_key(Some("cli-token"), Some("env-token")),
+            Some("cli-token".to_owned())
+        );
+        assert_eq!(resolve_api_key(Some(""), Some("  ")), None);
+    }
 }

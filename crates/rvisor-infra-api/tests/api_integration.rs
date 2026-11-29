@@ -1180,3 +1180,285 @@ fn cli_scheduler_probe_connects_to_live_rvsc_and_pool_handles_concurrent_wait_re
             .contains(r#""error":"worker_unreachable""#)
     );
 }
+
+fn send_raw_bytes(addr: SocketAddr, bytes: &[u8], shutdown_write: bool) -> RawHttpResp {
+    let mut stream = TcpStream::connect(addr).expect("connect raw");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(bytes).expect("write raw bytes");
+    if shutdown_write {
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    }
+    let mut reader = BufReader::new(stream);
+    read_one_http_response(&mut reader)
+}
+
+#[test]
+fn partial_stalled_request_does_not_hang_shutdown_and_slowloris_returns_408() {
+    // 1. Stalled partial request `"G"` must not block `ApiServer::shutdown()`.
+    {
+        let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let mut api = ApiServer::start(ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log),
+        ))
+        .expect("start api");
+        let addr = api.local_addr();
+
+        let mut stalled = TcpStream::connect(addr).expect("connect stalled");
+        stalled.write_all(b"G").expect("send partial byte");
+        thread::sleep(Duration::from_millis(25));
+
+        let start = Instant::now();
+        api.shutdown();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "shutdown hung on stalled partial request ({:?})",
+            start.elapsed()
+        );
+    }
+
+    // 2. Slowloris byte-by-byte trickle exceeds overall `request_read_timeout` -> 408 Request Timeout.
+    {
+        let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let api = ApiServer::start(
+            ApiConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                ApiBackend::EmbeddedLog(shared_log),
+            )
+            .with_request_read_timeout(Duration::from_millis(200)),
+        )
+        .expect("start api");
+        let addr = api.local_addr();
+
+        let mut trickle = TcpStream::connect(addr).expect("connect slowloris");
+        trickle
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        trickle.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        // Drip 1 byte every 25ms (faster than the 50ms poll interval) past the 200ms deadline.
+        for b in b"Host: example.com\r\nX-Slow: aaaaaaaaaaaaaaaa" {
+            if trickle.write_all(&[*b]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let mut reader = BufReader::new(trickle);
+        let resp = read_one_http_response(&mut reader);
+        assert_eq!(
+            resp.status, 408,
+            "expected 408 Request Timeout, got {}",
+            resp.body
+        );
+    }
+}
+
+#[test]
+fn strict_http11_framing_rejects_truncated_eof_chunked_smuggling_and_missing_host() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let api = ApiServer::start(ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(shared_log),
+    ))
+    .expect("start api");
+    let addr = api.local_addr();
+
+    // 1. Truncated `\r`+EOF in headers must NOT be treated as blank line terminator!
+    let r = send_raw_bytes(addr, b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r", true);
+    assert_eq!(r.status, 400, "truncated header CR+EOF must be 400");
+
+    // 2. Truncated `\r`+EOF in chunked trailer must NOT be accepted!
+    let r = send_raw_bytes(
+        addr,
+        b"POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r",
+        true,
+    );
+    assert_eq!(r.status, 400, "truncated chunk trailer CR+EOF must be 400");
+
+    // 3. Bare `\n` on chunk size line, chunk payload terminator, or chunk trailer -> 400
+    for (label, raw) in [
+        (
+            "bare LF chunk size",
+            &b"POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\n{}\r\n0\r\n\r\n"[..],
+        ),
+        (
+            "bare LF after chunk payload",
+            &b"POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\n0\r\n\r\n"[..],
+        ),
+        (
+            "bare LF trailer terminator",
+            &b"POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\n"[..],
+        ),
+        (
+            "leading space in chunk size",
+            &b"POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n 2\r\n{}\r\n0\r\n\r\n"[..],
+        ),
+        (
+            "trailing tab in chunk size",
+            &b"POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\t\r\n{}\r\n0\r\n\r\n"[..],
+        ),
+        (
+            "unicode NBSP in chunk size",
+            "POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n\u{00A0}2\r\n{}\r\n0\r\n\r\n".as_bytes(),
+        ),
+        (
+            "bare CR in chunk extension",
+            &b"POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2;a\rb\r\n{}\r\n0\r\n\r\n"[..],
+        ),
+        (
+            "malformed chunk trailer line",
+            &b"POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nNotAValidHeader\r\n\r\n"[..],
+        ),
+        (
+            "unicode NBSP in Content-Length",
+            "POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nContent-Length: 2\u{00A0}\r\n\r\n{}".as_bytes(),
+        ),
+        (
+            "empty leading comma in Transfer-Encoding",
+            &b"POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: , chunked\r\n\r\n0\r\n\r\n"[..],
+        ),
+        (
+            "empty trailing comma in Transfer-Encoding",
+            &b"POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked,\r\n\r\n0\r\n\r\n"[..],
+        ),
+        (
+            "Transfer-Encoding on HTTP/1.0",
+            &b"POST /v1/sandboxes HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+        ),
+        (
+            "missing Host header on HTTP/1.1",
+            &b"GET /healthz HTTP/1.1\r\nConnection: close\r\n\r\n"[..],
+        ),
+        (
+            "duplicate Host headers on HTTP/1.1",
+            &b"GET /healthz HTTP/1.1\r\nHost: a\r\nHost: b\r\nConnection: close\r\n\r\n"[..],
+        ),
+    ] {
+        let resp = send_raw_bytes(addr, raw, false);
+        assert_eq!(resp.status, 400, "case `{label}` expected 400, got {} ({})", resp.status, resp.body);
+    }
+
+    // 4. Oversized chunk trailers (> 64 KiB total) -> 431
+    let mut big_trailer_req = Vec::new();
+    big_trailer_req.extend_from_slice(
+        b"POST /v1/sandboxes HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+    );
+    let val = "a".repeat(2000);
+    for i in 0..40 {
+        big_trailer_req.extend_from_slice(format!("X-Trailer-{i}: {val}\r\n").as_bytes());
+    }
+    big_trailer_req.extend_from_slice(b"\r\n");
+    let big_resp = send_raw_bytes(addr, &big_trailer_req, false);
+    assert_eq!(big_resp.status, 431, "oversized trailers must return 431");
+
+    // 5. HTTP/1.0 without Host succeeds, and Expect: 100-continue on HTTP/1.0 emits no 100 interim.
+    let h10 = send_raw_bytes(
+        addr,
+        b"GET /healthz HTTP/1.0\r\nExpect: 100-continue\r\n\r\n",
+        false,
+    );
+    assert_eq!(h10.status, 200);
+    assert_eq!(h10.body, "ok\n");
+}
+
+#[test]
+fn auth_www_authenticate_header_multiplicity_and_empty_cli_api_key_fallback() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log),
+        )
+        .with_api_key(Some("secret-token".into())),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+
+    // 1. 401 includes `WWW-Authenticate: Bearer`
+    let unauth = http_send(addr, "GET", "/v1/sandboxes", &[], "");
+    assert_eq!(unauth.status, 401);
+    assert_eq!(unauth.header("www-authenticate"), Some("Bearer"));
+
+    // 2. Duplicate Authorization headers rejected with 401 + WWW-Authenticate: Bearer
+    let dup_auth = http_send(
+        addr,
+        "GET",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", "Bearer secret-token"),
+            ("Authorization", "Bearer secret-token"),
+        ],
+        "",
+    );
+    assert_eq!(dup_auth.status, 401);
+    assert_eq!(dup_auth.header("www-authenticate"), Some("Bearer"));
+
+    // 3. Conflicting duplicate Idempotency-Key headers -> 400
+    let dup_idem = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", "Bearer secret-token"),
+            ("Idempotency-Key", "0102030405060708090a0b0c0d0e0f10"),
+            ("Idempotency-Key", "ffffffffffffffffffffffffffffffff"),
+        ],
+        "",
+    );
+    assert_eq!(dup_idem.status, 400);
+
+    // 4. Multiple Accept headers negotiate JSON even when second Accept has application/json
+    let multi_accept = http_send(
+        addr,
+        "GET",
+        "/healthz",
+        &[("Accept", "text/plain"), ("Accept", "application/json")],
+        "",
+    );
+    assert_eq!(multi_accept.status, 200);
+    assert_eq!(
+        multi_accept.header("content-type"),
+        Some("application/json")
+    );
+    assert_eq!(multi_accept.body.trim(), r#"{"status":"ok"}"#);
+
+    // 5. CLI `--api-key ""` falls back to `RVISOR_API_KEY` env var
+    let tmp = TempDir::new("rvisor-api-empty-key-fallback");
+    let state_dir = tmp.0.join("state");
+    let addr_file = tmp.0.join("api.addr");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let _child = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--addr-file")
+            .arg(&addr_file)
+            .arg("--api-key")
+            .arg("")
+            .env("RVISOR_API_KEY", "env-fallback-key"),
+    );
+
+    let bin_addr = wait_for_addr_file(&addr_file, Duration::from_secs(3));
+    let rejected = http_send(bin_addr, "GET", "/v1/sandboxes", &[], "");
+    assert_eq!(rejected.status, 401);
+    assert_eq!(rejected.header("www-authenticate"), Some("Bearer"));
+
+    let accepted = http_send(
+        bin_addr,
+        "GET",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", "Bearer env-fallback-key"),
+            ("Accept", "application/json"),
+        ],
+        "",
+    );
+    assert_eq!(accepted.status, 200);
+}

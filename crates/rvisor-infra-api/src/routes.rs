@@ -21,7 +21,7 @@ use rvisor_protocol::{
 };
 
 use crate::backend::{BackendError, LogBackend};
-use crate::http::{HttpRequest, HttpResponse};
+use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::worker_rpc::send_terminate_request;
 
@@ -70,7 +70,7 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
     }
 
     if let Some(ref expected_key) = state.api_key
-        && !is_authorized(req.header("authorization"), expected_key)
+        && !is_authorized(req, expected_key)
     {
         return HttpResponse::error(
             wants_json,
@@ -78,7 +78,8 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
             "Unauthorized",
             "unauthorized",
             "missing or invalid Authorization: Bearer <key>",
-        );
+        )
+        .with_header("WWW-Authenticate", "Bearer");
     }
 
     if req.path == "/v1/sandboxes" {
@@ -178,18 +179,26 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
     HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route")
 }
 
-fn is_authorized(auth_header: Option<&str>, expected_key: &str) -> bool {
-    let Some(raw) = auth_header else {
+fn is_authorized(req: &HttpRequest, expected_key: &str) -> bool {
+    let mut auth_headers = req.headers_named("authorization");
+    let Some(raw) = auth_headers.next() else {
         return false;
     };
-    let trimmed = raw.trim();
-    let Some((scheme, token)) = trimmed.split_once(char::is_whitespace) else {
+    if auth_headers.next().is_some() {
+        // Reject duplicate Authorization headers.
+        return false;
+    }
+    let trimmed = trim_ascii_ows(raw);
+    let Some((scheme, rest)) = trimmed.split_once([' ', '\t']) else {
         return false;
     };
     if !scheme.eq_ignore_ascii_case("bearer") {
         return false;
     }
-    let token = token.trim();
+    let token = trim_ascii_ows(rest);
+    if token.is_empty() || token.bytes().any(|b| b == b' ' || b == b'\t') {
+        return false;
+    }
     constant_time_eq(token.as_bytes(), expected_key.as_bytes())
 }
 
@@ -201,7 +210,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 struct ParsedCreate {
@@ -252,8 +261,8 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, String> {
         .trim();
 
     let content_is_json = req
-        .header("content-type")
-        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+        .headers_named("content-type")
+        .any(|ct| ct.to_ascii_lowercase().contains("application/json"));
 
     if !body_str.is_empty() {
         if body_str.starts_with('{') || content_is_json {
@@ -263,14 +272,14 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, String> {
         }
     }
 
-    if let Some(hdr_key) = req.header("idempotency-key") {
-        let trimmed = hdr_key.trim();
+    for hdr_key in req.headers_named("idempotency-key") {
+        let trimmed = trim_ascii_ows(hdr_key);
         if !trimmed.is_empty() {
             let parsed_hdr = parse_request_id(trimmed)?;
-            if let Some(body_id) = out.request_id {
-                if body_id != parsed_hdr {
+            if let Some(existing) = out.request_id {
+                if existing != parsed_hdr {
                     return Err(
-                        "conflicting `request_id` body field and `Idempotency-Key` header"
+                        "conflicting `request_id` body field or duplicate `Idempotency-Key` headers"
                             .to_owned(),
                     );
                 }
@@ -626,11 +635,20 @@ fn handle_create_sandbox(req: &HttpRequest, state: &ApiState, wants_json: bool) 
 }
 
 fn map_log_create_error(msg: &str, wants_json: bool) -> HttpResponse {
-    if msg.contains("not found") {
-        HttpResponse::error(wants_json, 404, "Not Found", "not_found", msg)
-    } else if msg.contains("already live") || msg.contains("request_id conflict") {
-        HttpResponse::error(wants_json, 409, "Conflict", "conflict", msg)
-    } else if msg.contains("leader term") {
+    // Match server-side storage/internal/consensus errors FIRST so OS error text
+    // (for example, `io error: No such file or directory (not found)`) is never
+    // misclassified as a client 4xx status.
+    if msg.starts_with("io error:") {
+        HttpResponse::error(wants_json, 503, "Service Unavailable", "log_io_error", msg)
+    } else if msg.starts_with("log corruption:") || msg.starts_with("counter overflow:") {
+        HttpResponse::error(
+            wants_json,
+            500,
+            "Internal Server Error",
+            "log_internal_error",
+            msg,
+        )
+    } else if msg.starts_with("stale leader term:") || msg.starts_with("future leader term:") {
         HttpResponse::error(
             wants_json,
             503,
@@ -638,6 +656,12 @@ fn map_log_create_error(msg: &str, wants_json: bool) -> HttpResponse {
             "leader_unavailable",
             msg,
         )
+    } else if msg.starts_with("job ") && msg.ends_with(" not found") {
+        HttpResponse::error(wants_json, 404, "Not Found", "not_found", msg)
+    } else if (msg.starts_with("job ") && msg.ends_with(" is already live"))
+        || msg.starts_with("request_id conflict:")
+    {
+        HttpResponse::error(wants_json, 409, "Conflict", "conflict", msg)
     } else {
         HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg)
     }
@@ -775,8 +799,8 @@ fn parse_terminate_grace_ms(req: &HttpRequest) -> Result<u32, String> {
     }
 
     let content_is_json = req
-        .header("content-type")
-        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+        .headers_named("content-type")
+        .any(|ct| ct.to_ascii_lowercase().contains("application/json"));
 
     if body_str.starts_with('{') || content_is_json {
         let val = parse_json(body_str).map_err(|e| format!("invalid JSON: {e}"))?;
@@ -914,10 +938,13 @@ fn wait_for_placement_for_terminate(
 ) -> Result<TerminateWait, BackendError> {
     let deadline = Instant::now() + state.terminate_wait_timeout;
     loop {
-        let remaining_ms = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u64;
-        let slice_ms = remaining_ms.min(TERMINATE_PLACE_SLICE_MS);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+        let slice_ms = if state.terminate_wait_timeout.is_zero() {
+            0
+        } else {
+            remaining_ms.clamp(1, TERMINATE_PLACE_SLICE_MS)
+        };
         let st = state.backend.wait_ready_once(job_id, slice_ms)?;
         if !st.found {
             return Ok(TerminateWait::NotFound);
@@ -1519,4 +1546,88 @@ fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_log_create_error_classifies_storage_failures_as_5xx_not_4xx() {
+        let io_not_found =
+            map_log_create_error("io error: No such file or directory (not found)", true);
+        assert_eq!(io_not_found.status, 503);
+        assert!(String::from_utf8_lossy(&io_not_found.body).contains(r#""error":"log_io_error""#));
+
+        let corruption =
+            map_log_create_error("log corruption: snapshot file not found or bad CRC", true);
+        assert_eq!(corruption.status, 500);
+        assert!(
+            String::from_utf8_lossy(&corruption.body).contains(r#""error":"log_internal_error""#)
+        );
+
+        let overflow = map_log_create_error("counter overflow: job_sequence", true);
+        assert_eq!(overflow.status, 500);
+
+        let stale_leader = map_log_create_error("stale leader term: current=2, got=1", true);
+        assert_eq!(stale_leader.status, 503);
+
+        let future_leader = map_log_create_error("future leader term: current=1, got=3", true);
+        assert_eq!(future_leader.status, 503);
+
+        let missing_job = map_log_create_error("job 0:99 not found", true);
+        assert_eq!(missing_job.status, 404);
+
+        let live_job = map_log_create_error("job 0:3 is already live", true);
+        assert_eq!(live_job.status, 409);
+
+        let req_conflict =
+            map_log_create_error("request_id conflict: existing=0:1, requested=0:2", true);
+        assert_eq!(req_conflict.status, 409);
+
+        let expired = map_log_create_error("request expired: now=200 > deadline=100", true);
+        assert_eq!(expired.status, 400);
+    }
+
+    #[test]
+    fn is_authorized_rejects_duplicates_and_unicode_whitespace() {
+        let make_req = |headers: Vec<(&str, &str)>| HttpRequest {
+            method: "GET".into(),
+            path: "/v1/sandboxes".into(),
+            query: None,
+            headers: headers
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+            body: Vec::new(),
+            keep_alive: false,
+        };
+
+        assert!(is_authorized(
+            &make_req(vec![("Authorization", "Bearer secret-key")]),
+            "secret-key"
+        ));
+        assert!(is_authorized(
+            &make_req(vec![("Authorization", "bearer\tsecret-key")]),
+            "secret-key"
+        ));
+        // Duplicate Authorization headers must be rejected even if both carry the right token.
+        assert!(!is_authorized(
+            &make_req(vec![
+                ("Authorization", "Bearer secret-key"),
+                ("Authorization", "Bearer secret-key"),
+            ]),
+            "secret-key"
+        ));
+        // Non-ASCII Unicode whitespace must not split scheme and token.
+        assert!(!is_authorized(
+            &make_req(vec![("Authorization", "Bearer\u{00A0}secret-key")]),
+            "secret-key"
+        ));
+        // Trailing garbage token must be rejected.
+        assert!(!is_authorized(
+            &make_req(vec![("Authorization", "Bearer secret-key extra")]),
+            "secret-key"
+        ));
+    }
 }
