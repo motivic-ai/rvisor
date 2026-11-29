@@ -139,6 +139,9 @@ struct BackingRegion {
     reusable: bool,
     /// Sorted, disjoint, coalesced free subranges within `[0, total_pages)` (empty if `!reusable`).
     free_ranges: Vec<PageRange>,
+    /// Pages `>= used_end` were never handed out, so they are still host zero-fill
+    /// and uncommitted; reuse must not zero (and thereby commit) them.
+    used_end: u32,
     /// Fast summary flag indicating whether any bit in `dirty_bits` may be set.
     has_dirty: AtomicBool,
     /// Lock-free atomic dirty bitmap: 1 bit per 4 KiB page (`dirty_bits[p / 64] & (1 << (p % 64))`).
@@ -155,6 +158,7 @@ impl BackingRegion {
             live_pages: total_pages,
             reusable,
             free_ranges: Vec::new(),
+            used_end: total_pages,
             has_dirty: AtomicBool::new(false),
             dirty_bits,
         }
@@ -367,7 +371,10 @@ impl PoolState {
     }
 
     /// Best-fit carve of `page_count` pages from a live anonymous backing region's free list.
-    fn take_free_range(&mut self, page_count: u32) -> Option<(RegionId, u32, HostRegion)> {
+    ///
+    /// Returns `(region, start_page, host_region, dirty_pages)`, where only the first
+    /// `dirty_pages` pages were ever handed out before and need zeroing.
+    fn take_free_range(&mut self, page_count: u32) -> Option<(RegionId, u32, HostRegion, u32)> {
         let &(free_len, region_id, start_page) = self
             .free_index
             .range((page_count, RegionId(0), 0)..)
@@ -397,7 +404,9 @@ impl PoolState {
         self.live_frames += page_count as usize;
         self.reused_allocs += 1;
 
-        Some((region_id, start_page, region.host_region))
+        let used_pages = region.used_end.saturating_sub(start_page).min(page_count);
+        region.used_end = region.used_end.max(start_page + page_count);
+        Some((region_id, start_page, region.host_region, used_pages))
     }
 
     /// Removes all free-list entries belonging to a region that is about to be released.
@@ -501,15 +510,18 @@ impl ExtentPool {
             state.take_free_range(page_count)
         };
 
-        if let Some((region_id, start_page, host_region)) = reused {
+        if let Some((region_id, start_page, host_region, used_pages)) = reused {
             let byte_offset = (start_page as usize) * PAGE_SIZE;
             let dst_ptr = core::ptr::with_exposed_provenance_mut::<u8>(host_region.base)
                 .wrapping_add(byte_offset);
+            let zero_len = (used_pages as usize) * PAGE_SIZE;
+            debug_assert!(zero_len <= byte_len);
             // SAFETY: `region.live_pages` was already incremented under `state.write()`,
             // preventing `region_id` from being released; `[start_page, start_page + page_count)`
             // was removed from the free list and has no published ExtentId yet; `host_region.base`
-            // is 8-byte aligned and `byte_len` is a multiple of 4096 (hence multiple of 8).
-            unsafe { raw_zero_guest(dst_ptr, byte_len) };
+            // is 8-byte aligned and `zero_len <= byte_len` is a multiple of 4096 (hence of 8).
+            // Pages past `used_pages` were never handed out and are still host zero-fill.
+            unsafe { raw_zero_guest(dst_ptr, zero_len) };
 
             let mut state = self.state.write().expect("ExtentPool lock poisoned");
             if let Some(region) = state.regions.get(&region_id) {
@@ -541,6 +553,7 @@ impl ExtentPool {
         let extent = state.alloc_extent_id();
         let mut region = BackingRegion::new(host_region, alloc_pages, true);
         region.live_pages = page_count;
+        region.used_end = page_count;
         state.regions.insert(region_id, region);
         if alloc_pages > page_count {
             state.add_free_range(

@@ -77,8 +77,9 @@ pub(crate) trait LiveSnapshotOps: Send + Sync {
 /// Concrete platform-typed live snapshot state attached to a [`crate::runtime::RunningSandbox`].
 ///
 /// Holds a [`Weak`] reference to `MmManager<P>` gated by `teardown_gate` so the
-/// runner thread retains sole strong ownership of `MmManager<P>` during teardown
-/// and `ExtentPool::live_frames()` deterministically reaches `0`.
+/// runner thread retains sole strong ownership of `MmManager<P>` during teardown.
+/// `commit_gate` is read-held from Phase 1 until the frozen extent holds drop, and
+/// the runner write-locks it before sampling `ExtentPool::live_frames()`.
 pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) platform: Arc<P>,
     pub(crate) tasks: Arc<TaskTables>,
@@ -90,6 +91,7 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) stw: StopTheWorldCoordinator,
     pub(crate) exited: Arc<AtomicBool>,
     pub(crate) teardown_gate: Arc<RwLock<bool>>,
+    pub(crate) commit_gate: Arc<RwLock<()>>,
     pub(crate) lineage: Mutex<SnapshotLineage>,
     pub(crate) clock_rebase: ClockRebase,
     pub(crate) profile_recorder: Option<Arc<BlobProfileRecorder>>,
@@ -113,7 +115,7 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
         // Phase 1 (STW): acquire read gate, upgrade Weak<MmManager>, pause guest,
         // write-protect & freeze extents, capture live task regs/FP/restart state,
         // resume guest immediately, then drop `mm` and `gate` before hashing/uploading.
-        let frozen = {
+        let (frozen, _commit) = {
             if self.exited.load(Ordering::Acquire) {
                 return Err(WardenError::SandboxExited);
             }
@@ -124,6 +126,7 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
             let Some(mm) = self.mm.upgrade() else {
                 return Err(WardenError::SandboxExited);
             };
+            let commit = self.commit_gate.read().unwrap_or_else(|e| e.into_inner());
             let spaces = [(self.as_raw_id, self.as_handle)];
             let input = CaptureInput {
                 tasks: &self.tasks,
@@ -145,7 +148,7 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
             if frozen.live_tasks_count() == 0 {
                 return Err(WardenError::SandboxExited);
             }
-            frozen
+            (frozen, commit)
         };
 
         // Phase 2 (world running): hash frozen extents, filter false dirt, pack blobs,
