@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
-use rvisor_infra_log::{JobQueryStatus, JobReadyStatus, JobState};
+use rvisor_infra_log::{JobQueryStatus, JobReadyStatus, JobState, stage_trace};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
     ExitRecord, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobTier, PlacementEpoch,
@@ -711,6 +711,7 @@ fn handle_create_sandbox(
     state: &ApiState,
     wants_json: bool,
 ) -> HttpResponse {
+    let accept_ns = stage_trace::stamp();
     let parsed = match parse_create_request(req) {
         Ok(p) => p,
         Err(CreateParseError::InvalidRequest(msg)) => {
@@ -827,6 +828,11 @@ fn handle_create_sandbox(
             .append_create_to_shard(target_shard, job_req, now_ms)
         {
             Ok(Ok(out)) => {
+                if !out.deduplicated {
+                    let committed_ns = stage_trace::stamp();
+                    stage_trace::emit_at("api_accept", out.job_id, accept_ns);
+                    stage_trace::emit_at("create_committed", out.job_id, committed_ns);
+                }
                 // Defense-in-depth (B5): on any deduplicated create for a Tenant principal,
                 // verify fail-closed that the existing job actually belongs to `auth_tid`
                 // BEFORE committing known_requests or returning any sandbox view.
