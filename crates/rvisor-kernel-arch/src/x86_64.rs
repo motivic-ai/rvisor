@@ -239,6 +239,22 @@ pub const FP_STATE_ALIGN: u64 = 64;
 pub const XFEATURE_MASK_FP: u64 = 1 << 0;
 pub const XFEATURE_MASK_SSE: u64 = 1 << 1;
 pub const XFEATURE_MASK_FPSSE: u64 = XFEATURE_MASK_FP | XFEATURE_MASK_SSE;
+pub const XFEATURE_MASK_YMM: u64 = 1 << 2;
+pub const XFEATURE_MASK_OPMASK: u64 = 1 << 5;
+pub const XFEATURE_MASK_ZMM_HI256: u64 = 1 << 6;
+pub const XFEATURE_MASK_HI16_ZMM: u64 = 1 << 7;
+pub const XFEATURE_MASK_PKRU: u64 = 1 << 9;
+/// The state components a guest may load into a host thread: x87, SSE, AVX and AVX-512.
+/// PKRU, AMX, CET and anything newer are never taken from guest data.
+pub const XFEATURE_MASK_VECTOR: u64 = XFEATURE_MASK_FPSSE
+    | XFEATURE_MASK_YMM
+    | XFEATURE_MASK_OPMASK
+    | XFEATURE_MASK_ZMM_HI256
+    | XFEATURE_MASK_HI16_ZMM;
+/// Byte offset of `xstate_bv` in a standard-format XSAVE image (first word of the header).
+pub const XSAVE_XSTATE_BV_OFFSET: usize = 512;
+/// Bytes of the FXSAVE area that hold registers (`fcw` through `xmm15`); `416..512` is reserved.
+pub const FXSAVE_REGS_SIZE: usize = 416;
 
 /// `ucontext.uc_flags` bits (`uapi/asm/ucontext.h`).
 pub const UC_FP_XSTATE: u64 = 0x1;
@@ -841,6 +857,22 @@ pub const XSTATE_MIN_SIZE: usize = FpState::FXSAVE_SIZE + XSTATE_HEADER_SIZE;
 /// 512 (FXSAVE) + 64 (`xstate_hdr`) + 4 (`FP_XSTATE_MAGIC2`) = 580 bytes.
 pub const FPSTATE_TOTAL_SIZE: usize = XSTATE_MIN_SIZE + FP_XSTATE_MAGIC2_SIZE;
 
+/// `xstate_size` of the `_fpstate` a signal frame carries for a platform whose FP state
+/// has `layout`: the whole image for an XSAVE layout, the 576-byte baseline for FXSAVE.
+pub const fn sigframe_xstate_size(layout: FpStateLayout) -> usize {
+    if layout.size as usize > XSTATE_MIN_SIZE {
+        layout.size as usize
+    } else {
+        XSTATE_MIN_SIZE
+    }
+}
+
+/// The most stack an `rt_sigframe` with an `_fpstate` of `xstate_size` bytes takes below
+/// the top of an alternate stack (`AT_MINSIGSTKSZ`).
+pub const fn rt_sigframe_max_size(xstate_size: usize) -> u64 {
+    (RT_SIGFRAME_HEADER_SIZE + xstate_size + FP_XSTATE_MAGIC2_SIZE) as u64 + FP_STATE_ALIGN + 16
+}
+
 /// Built Linux x86-64 `rt_sigframe` ready to write into guest stack memory at `frame_sp`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BuiltSignalFrame {
@@ -852,7 +884,7 @@ pub struct BuiltSignalFrame {
     pub siginfo_addr: u64,
     /// Guest address of 64-byte-aligned `_fpstate` (stored in `uc_mcontext.fpstate`).
     pub fpstate_addr: u64,
-    /// Contiguous frame bytes covering `[frame_sp, fpstate_addr + FPSTATE_TOTAL_SIZE)`.
+    /// Contiguous frame bytes covering `[frame_sp, fpstate_addr + xstate_size + 4)`.
     pub bytes: Vec<u8>,
     /// General register state prepared for entering the signal handler.
     pub handler_regs: Regs,
@@ -876,7 +908,8 @@ pub const fn is_guest_user_addr(addr: u64) -> bool {
 /// - `[frame_sp + 312 .. frame_sp + 440)`: `siginfo_t` (`SigInfo`, 128 bytes)
 /// - `[fpstate_addr .. fpstate_addr + 580)`: 64-byte-aligned `struct _xstate`:
 ///   FXSAVE (0..464) + `_fpx_sw_bytes` (`FP_XSTATE_MAGIC1`, 464..512) +
-///   64-byte `XstateHeader` (512..576) + trailing `FP_XSTATE_MAGIC2` (576..580)
+///   64-byte `XstateHeader` (512..576) + trailing `FP_XSTATE_MAGIC2` (576..580).
+///   This is the FXSAVE-only frame; [`build_rt_sigframe_xsave`] carries the extended state.
 ///
 /// Respects the 128-byte System V AMD64 red zone on the normal stack (skipping
 /// the red zone ONLY when switching onto an enabled `SA_ONSTACK` altstack), enforces
@@ -890,6 +923,52 @@ pub fn build_rt_sigframe(
     sigmask: SigSet,
     altstack: SignalStack,
 ) -> Result<BuiltSignalFrame, SignalFrameError> {
+    build_frame(regs, FrameFp::Fxsave(fp), action, info, sigmask, altstack)
+}
+
+/// [`build_rt_sigframe`] with the whole XSAVE state: `_fpstate` is `xsave`, a
+/// standard-format (not compacted) XSAVE image as `Platform::get_fp_state` returns it for
+/// an [`xsave_fp_layout`], followed by `FP_XSTATE_MAGIC2`. That is the frame Linux writes
+/// on a host whose signal frames have `xstate_size == xsave.len()` and
+/// `xfeatures == xfeatures`.
+pub fn build_rt_sigframe_xsave(
+    regs: &Regs,
+    xsave: &[u8],
+    xfeatures: u64,
+    action: &KernelSigAction,
+    info: &SigInfo,
+    sigmask: SigSet,
+    altstack: SignalStack,
+) -> Result<BuiltSignalFrame, SignalFrameError> {
+    if xsave.len() < XSTATE_MIN_SIZE || u32::try_from(xsave.len() + FP_XSTATE_MAGIC2_SIZE).is_err()
+    {
+        return Err(SignalFrameError::InvalidFpState);
+    }
+    let fp = FrameFp::Xsave {
+        image: xsave,
+        xfeatures,
+    };
+    build_frame(regs, fp, action, info, sigmask, altstack)
+}
+
+enum FrameFp<'a> {
+    Fxsave(&'a FpState),
+    Xsave { image: &'a [u8], xfeatures: u64 },
+}
+
+fn build_frame(
+    regs: &Regs,
+    fp: FrameFp<'_>,
+    action: &KernelSigAction,
+    info: &SigInfo,
+    sigmask: SigSet,
+    altstack: SignalStack,
+) -> Result<BuiltSignalFrame, SignalFrameError> {
+    let xstate_size = match fp {
+        FrameFp::Fxsave(_) => XSTATE_MIN_SIZE,
+        FrameFp::Xsave { image, .. } => image.len(),
+    };
+    let fpstate_total = xstate_size + FP_XSTATE_MAGIC2_SIZE;
     if info.signo < FIRST_STD_SIGNAL || info.signo > SIGNAL_MAX {
         return Err(SignalFrameError::InvalidSignal(info.signo));
     }
@@ -928,17 +1007,18 @@ pub fn build_rt_sigframe(
             .ok_or(SignalFrameError::StackOverflow)?
     };
 
-    // Place 64-byte-aligned _fpstate (FXSAVE + 64B xstate_hdr + trailing FP_XSTATE_MAGIC2) below base_sp.
-    let fpstate_raw = base_sp.checked_sub(FPSTATE_TOTAL_SIZE as u64).ok_or(
-        if switch_to_altstack || on_altstack {
-            SignalFrameError::AltStackTooSmall
-        } else {
-            SignalFrameError::StackOverflow
-        },
-    )?;
+    // Place 64-byte-aligned _fpstate (XSAVE image + trailing FP_XSTATE_MAGIC2) below base_sp.
+    let fpstate_raw =
+        base_sp
+            .checked_sub(fpstate_total as u64)
+            .ok_or(if switch_to_altstack || on_altstack {
+                SignalFrameError::AltStackTooSmall
+            } else {
+                SignalFrameError::StackOverflow
+            })?;
     let fpstate_addr = fpstate_raw & !(FP_STATE_ALIGN - 1);
     let fpstate_end = fpstate_addr
-        .checked_add(FPSTATE_TOTAL_SIZE as u64)
+        .checked_add(fpstate_total as u64)
         .ok_or(SignalFrameError::StackOverflow)?;
 
     // Place pretcode + ucontext + siginfo below fpstate with (frame_sp + 8) % 16 == 0.
@@ -1035,30 +1115,38 @@ pub fn build_rt_sigframe(
 
     // Write `struct _xstate`:
     // - 0..464: FXSAVE state
-    // - 464..512: `_fpx_sw_bytes` (`magic1 = FP_XSTATE_MAGIC1`, `xstate_size = 576`, `extended_size = 580`)
-    // - 512..576: 64-byte `XstateHeader` (`xfeatures = XFEATURE_MASK_FPSSE`, `xcomp_bv = 0`, reserved zero)
-    // - 576..580: `FP_XSTATE_MAGIC2`
+    // - 464..512: `_fpx_sw_bytes` (`magic1 = FP_XSTATE_MAGIC1`, `xstate_size`, `extended_size = xstate_size + 4`)
+    // - 512..576: 64-byte `XstateHeader` (`xfeatures` always has FP | SSE, as Linux sets them; rest zero)
+    // - 576..xstate_size: extended state components (XSAVE layout only)
+    // - xstate_size..+4: `FP_XSTATE_MAGIC2`
     let fp_off = (fpstate_addr - frame_sp) as usize;
-    let fp_raw = fp.to_le_bytes();
-    bytes[fp_off..fp_off + FP_SW_FRAME_OFFSET].copy_from_slice(&fp_raw[..FP_SW_FRAME_OFFSET]);
+    let fpstate = &mut bytes[fp_off..fp_off + fpstate_total];
+    let (frame_xfeatures, xstate_bv) = match fp {
+        FrameFp::Fxsave(fp) => {
+            fpstate[..FP_SW_FRAME_OFFSET].copy_from_slice(&fp.to_le_bytes()[..FP_SW_FRAME_OFFSET]);
+            (XFEATURE_MASK_FPSSE, XFEATURE_MASK_FPSSE)
+        }
+        FrameFp::Xsave { image, xfeatures } => {
+            fpstate[..xstate_size].copy_from_slice(image);
+            let bv = read_u64_le(image, XSAVE_XSTATE_BV_OFFSET) & xfeatures;
+            (xfeatures, bv | XFEATURE_MASK_FPSSE)
+        }
+    };
     let sw_bytes = FpxSwBytes {
         magic1: FP_XSTATE_MAGIC1,
-        extended_size: FPSTATE_TOTAL_SIZE as u32,
-        xfeatures: XFEATURE_MASK_FPSSE,
-        xstate_size: XSTATE_MIN_SIZE as u32,
+        extended_size: fpstate_total as u32,
+        xfeatures: frame_xfeatures,
+        xstate_size: xstate_size as u32,
         padding: [0; 7],
     };
-    bytes[fp_off + FP_SW_FRAME_OFFSET..fp_off + FpState::FXSAVE_SIZE]
-        .copy_from_slice(&sw_bytes.to_le_bytes());
+    fpstate[FP_SW_FRAME_OFFSET..FpState::FXSAVE_SIZE].copy_from_slice(&sw_bytes.to_le_bytes());
     let xstate_hdr = XstateHeader {
-        xfeatures: XFEATURE_MASK_FPSSE,
+        xfeatures: xstate_bv,
         xcomp_bv: 0,
         reserved: [0; 6],
     };
-    bytes[fp_off + FpState::FXSAVE_SIZE..fp_off + XSTATE_MIN_SIZE]
-        .copy_from_slice(&xstate_hdr.to_le_bytes());
-    bytes[fp_off + XSTATE_MIN_SIZE..fp_off + FPSTATE_TOTAL_SIZE]
-        .copy_from_slice(&FP_XSTATE_MAGIC2.to_le_bytes());
+    fpstate[FpState::FXSAVE_SIZE..XSTATE_MIN_SIZE].copy_from_slice(&xstate_hdr.to_le_bytes());
+    fpstate[xstate_size..].copy_from_slice(&FP_XSTATE_MAGIC2.to_le_bytes());
 
     // Prepare handler entry registers (preserving TLS fs_base/gs_base and ds/es).
     let mut handler_regs = *regs;
@@ -1215,6 +1303,7 @@ fn parse_and_sanitize_fpstate(fp_bytes: &[u8]) -> Result<FpState, SignalFrameErr
         .try_into()
         .unwrap();
     let sw = FpxSwBytes::from_le_bytes(sw_arr);
+    let mut restore = XFEATURE_MASK_FPSSE;
     if sw.magic1 == FP_XSTATE_MAGIC1 {
         let xstate_size = sw.xstate_size as usize;
         let extended_size = sw.extended_size as usize;
@@ -1238,17 +1327,80 @@ fn parse_and_sanitize_fpstate(fp_bytes: &[u8]) -> Result<FpState, SignalFrameErr
         if magic2 != FP_XSTATE_MAGIC2 {
             return Err(SignalFrameError::InvalidFpState);
         }
+        // XRSTOR initialises a component whose `xstate_bv` bit the handler cleared.
+        restore = hdr.xfeatures & sw.xfeatures;
     } else if sw.magic1 != 0 {
         return Err(SignalFrameError::InvalidFpState);
     }
 
     let fx_arr: &[u8; FpState::FXSAVE_SIZE] = fp_bytes[..FpState::FXSAVE_SIZE].try_into().unwrap();
     let mut fp = FpState::from_le_bytes(fx_arr);
+    if restore & XFEATURE_MASK_FP == 0 {
+        let init = FpState::default_user();
+        (fp.fcw, fp.fsw, fp.ftw, fp.fop) = (init.fcw, 0, 0, 0);
+        (fp.rip, fp.rdp, fp.st_space) = (0, 0, init.st_space);
+    }
+    if restore & XFEATURE_MASK_SSE == 0 {
+        fp.xmm_space = [[0; 2]; 16];
+    }
     // Keep hardware- and software-reserved areas zero for deterministic snapshot bytes.
     fp._reserved = [0; 12];
     fp.sw_reserved = [0; 12];
     fp.sanitize_mxcsr();
     Ok(fp)
+}
+
+/// A standard-format XSAVE image of `size` bytes (at least [`XSTATE_MIN_SIZE`]) for
+/// `Platform::set_fp_state`: x87 and SSE from `fx`, every other component from `ext` (an
+/// image of the same layout) or in its initial configuration when `ext` is `None`.
+pub fn xsave_image(fx: &FpState, ext: Option<&[u8]>, size: usize) -> Vec<u8> {
+    let mut out = vec![0u8; size.max(XSTATE_MIN_SIZE)];
+    let mut xstate_bv = XFEATURE_MASK_FPSSE;
+    if let Some(ext) = ext.filter(|e| e.len() >= XSTATE_MIN_SIZE) {
+        let end = ext.len().min(out.len());
+        out[XSTATE_MIN_SIZE..end].copy_from_slice(&ext[XSTATE_MIN_SIZE..end]);
+        xstate_bv |= read_u64_le(ext, XSAVE_XSTATE_BV_OFFSET);
+    }
+    out[..FXSAVE_REGS_SIZE].copy_from_slice(&fx.to_le_bytes()[..FXSAVE_REGS_SIZE]);
+    out[XSAVE_XSTATE_BV_OFFSET..XSAVE_XSTATE_BV_OFFSET + 8]
+        .copy_from_slice(&xstate_bv.to_le_bytes());
+    out
+}
+
+/// The XSAVE image `rt_sigreturn` loads for a guest `_fpstate` (`fpstate`, `None` when
+/// `uc_mcontext.fpstate` is null) that [`parse_rt_sigframe_split`] accepted and reduced to
+/// `fx`, on a platform whose FP state has `layout`.
+///
+/// As Linux does: an `_fpstate` without `FP_XSTATE_MAGIC1`, or one larger than this
+/// host's (`xstate_size > layout.size`, a frame from a host with more state), restores
+/// x87 and SSE only and initialises the rest; otherwise the components named by both the
+/// frame's `xstate_bv` and its `_fpx_sw_bytes.xfeatures` are restored and the rest
+/// initialised. Bits `layout.feature_mask` lacks are dropped rather than faulting.
+pub fn xsave_image_from_sigframe(
+    fpstate: Option<&[u8]>,
+    fx: &FpState,
+    layout: FpStateLayout,
+) -> Vec<u8> {
+    let size = layout.size as usize;
+    let frame = fpstate
+        .filter(|f| f.len() >= XSTATE_MIN_SIZE)
+        .and_then(|f| {
+            let sw_arr: &[u8; FpxSwBytes::SIZE] = f[FP_SW_FRAME_OFFSET..FpState::FXSAVE_SIZE]
+                .try_into()
+                .unwrap();
+            let sw = FpxSwBytes::from_le_bytes(sw_arr);
+            let xstate_size = sw.xstate_size as usize;
+            (sw.magic1 == FP_XSTATE_MAGIC1
+                && (XSTATE_MIN_SIZE..=size.min(f.len())).contains(&xstate_size))
+            .then(|| (&f[..xstate_size], sw.xfeatures & layout.feature_mask))
+        });
+    let mut out = xsave_image(fx, frame.map(|(f, _)| f), size);
+    if let Some((f, restore)) = frame {
+        let xstate_bv = read_u64_le(f, XSAVE_XSTATE_BV_OFFSET) & restore | XFEATURE_MASK_FPSSE;
+        out[XSAVE_XSTATE_BV_OFFSET..XSAVE_XSTATE_BV_OFFSET + 8]
+            .copy_from_slice(&xstate_bv.to_le_bytes());
+    }
+    out
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
