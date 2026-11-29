@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use rvisor_blob::MemoryStore;
 use rvisor_infra_log::raft::{NodeId, RaftError, RaftNode, ReplicatedLog, StateMachine};
@@ -151,6 +151,8 @@ pub struct RaftDataLog<L: ReplicatedLog + ?Sized> {
     log: Arc<L>,
     peer_addrs: RwLock<HashMap<NodeId, String>>,
     snapshot_provider: Option<SnapshotProvider>,
+    /// `None` runs one `ReadIndex` round per barrier (kept for the comparison bench).
+    barrier: Option<ReadBarrier>,
 }
 
 impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftDataLog<L> {
@@ -173,7 +175,14 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             log,
             peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: None,
+            barrier: Some(ReadBarrier::default()),
         }
+    }
+
+    /// Whether concurrent barriers share one `ReadIndex` round (default `true`).
+    pub fn with_read_coalescing(mut self, on: bool) -> Self {
+        self.barrier = on.then(ReadBarrier::default);
+        self
     }
 
     /// Attach a `NodeId -> client service address` lookup table used to populate
@@ -332,6 +341,51 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
             log: node,
             peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: Some(provider),
+            barrier: Some(ReadBarrier::default()),
+        }
+    }
+}
+
+/// Shares one `ReadIndex` round among concurrent callers. A caller only accepts a round that
+/// started after it arrived, so the round still orders after every write it must observe.
+#[derive(Default)]
+struct ReadBarrier {
+    rounds: Mutex<Rounds>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct Rounds {
+    started: u64,
+    finished: u64,
+    running: bool,
+    last: Option<Result<u64, DataError>>,
+}
+
+impl ReadBarrier {
+    fn run(&self, round: impl FnOnce() -> Result<u64, DataError>) -> Result<u64, DataError> {
+        let mut st = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
+        let need = st.started + 1;
+        loop {
+            if st.finished >= need
+                && let Some(res) = &st.last
+            {
+                return res.clone();
+            }
+            if !st.running {
+                st.running = true;
+                st.started += 1;
+                let id = st.started;
+                drop(st);
+                let res = round();
+                let mut st = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
+                st.running = false;
+                st.finished = id;
+                st.last = Some(res.clone());
+                self.done.notify_all();
+                return res;
+            }
+            st = self.done.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -413,7 +467,10 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
     }
 
     fn linearize_barrier(&self) -> Result<u64, DataError> {
-        self.read_index()
+        match &self.barrier {
+            Some(b) => b.run(|| self.read_index()),
+            None => self.read_index(),
+        }
     }
 
     fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {

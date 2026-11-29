@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! 3-node Raft regional replication: durable write and leader read throughput and latency.
-//! `CounterGet` pays a ReadIndex round per read; `CounterGetStale` is the leader-local read.
+//! `CounterGet` waits for a shared ReadIndex round, `CounterGetUncoalesced` runs one round per
+//! read, and `CounterGetStale` is the leader-local read.
 //!
 //! The hand-rolled `ReplicateLogBatch` path this was compared against was removed after the
 //! measurement recorded in `BENCHMARKS.md`.
@@ -63,13 +64,15 @@ enum Op {
     CounterAdd,
     RingAppend,
     CounterGet,
+    CounterGetUncoalesced,
     CounterGetStale,
 }
 
-const OPS: [Op; 4] = [
+const OPS: [Op; 5] = [
     Op::CounterAdd,
     Op::RingAppend,
     Op::CounterGet,
+    Op::CounterGetUncoalesced,
     Op::CounterGetStale,
 ];
 
@@ -99,7 +102,7 @@ fn serve(svc: DataService) -> DataServerHandle {
         .spawn()
 }
 
-fn start_raft() -> Group {
+fn start_raft(coalesce_reads: bool) -> Group {
     let dir = TempDirGuard::new("raft");
     let bounds: Vec<BoundRaftNode<DataRaftStateMachine>> = (0..3)
         .map(|_| BoundRaftNode::bind_ephemeral().expect("bind raft"))
@@ -121,7 +124,9 @@ fn start_raft() -> Group {
             RaftNode::spawn(cfg, DataRaftStateMachine::new("local", 1), Some(b))
                 .expect("spawn raft"),
         );
-        let log = Arc::new(RaftDataLog::from_node(Arc::clone(&node)));
+        let log = Arc::new(
+            RaftDataLog::from_node(Arc::clone(&node)).with_read_coalescing(coalesce_reads),
+        );
         logs.push(Arc::clone(&log));
         let svc = DataService::with_raft_log(
             DataServiceConfig::default(),
@@ -223,7 +228,9 @@ impl Writer {
 /// `clients` threads, each on its own object, issue one op at a time; writes are durable.
 fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
     let kind = match op {
-        Op::CounterAdd | Op::CounterGet | Op::CounterGetStale => ObjectKind::Counter,
+        Op::CounterAdd | Op::CounterGet | Op::CounterGetUncoalesced | Op::CounterGetStale => {
+            ObjectKind::Counter
+        }
         Op::RingAppend => ObjectKind::Ring,
     };
     let start = Arc::new(Barrier::new(clients + 1));
@@ -242,7 +249,9 @@ fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
                     Op::RingAppend => w
                         .call(|c| c.ring_append_batch(obj, &[PAYLOAD], true))
                         .is_some(),
-                    Op::CounterGet => w.call(|c| c.counter_get(obj, false)).is_some(),
+                    Op::CounterGet | Op::CounterGetUncoalesced => {
+                        w.call(|c| c.counter_get(obj, false)).is_some()
+                    }
                     Op::CounterGetStale => w.call(|c| c.counter_get(obj, true)).is_some(),
                 };
                 start.wait();
@@ -301,7 +310,7 @@ fn bench_3node_raft() {
     for trial in 1..=TRIALS {
         for op in OPS {
             for clients in CLIENTS {
-                let group = start_raft();
+                let group = start_raft(op != Op::CounterGetUncoalesced);
                 let cell = run_cell(&group, op, clients);
                 println!(
                     "trial={trial} op={op:?} clients={clients} ops/s={:.0} p50_us={} p99_us={} redirects={} errors={}",

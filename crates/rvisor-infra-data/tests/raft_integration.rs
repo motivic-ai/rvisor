@@ -1251,6 +1251,28 @@ fn raft_cli_three_process_leader_kill_failover() {
         }
     }
 
+    // Session "keep" is heartbeated and closed on the new leader; "lapse" must expire there.
+    let new_ephemeral = |cli: &mut FailoverClient, sid: u64, delta: i64| {
+        let obj = cli
+            .call(|c| {
+                c.create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Counter, "app", sid))
+            })
+            .expect("create session-ephemeral counter")
+            .object_id;
+        cli.call(|c| c.counter_add(obj, delta, false))
+            .expect("write session-ephemeral counter");
+        obj
+    };
+    let (keep_sid, _) = cli
+        .call(|c| c.open_session(30_000, "keep"))
+        .expect("open session keep");
+    let keep_obj = new_ephemeral(&mut cli, keep_sid, 7);
+    let lapse_opened = Instant::now();
+    let (lapse_sid, _) = cli
+        .call(|c| c.open_session(LAPSE_TTL_MS, "lapse"))
+        .expect("open session lapse");
+    let lapse_obj = new_ephemeral(&mut cli, lapse_sid, 1);
+
     let t1 = acquire_lock(&mut cli, lock.object_id, "holder-1");
     release_lock(&mut cli, lock.object_id, "holder-1", t1);
     let holder2_sent = Instant::now();
@@ -1342,6 +1364,21 @@ fn raft_cli_three_process_leader_kill_failover() {
         );
     }
 
+    assert_eq!(cli.call_idempotent(|c| c.counter_get(keep_obj, false)), 7);
+    cli.call_idempotent(|c| c.heartbeat_session(keep_sid, 0));
+    let lapse_val = cli.call(|c| c.counter_get(lapse_obj, false));
+    assert!(
+        Instant::now() >= lapse_opened + Duration::from_millis(LAPSE_TTL_MS) || lapse_val == Ok(1),
+        "live session's ephemeral counter lost at failover: {lapse_val:?}"
+    );
+    cli.call_idempotent(|c| c.close_session(keep_sid));
+    wait_not_found(&mut cli, keep_obj, "closed session's ephemeral counter");
+    wait_not_found(&mut cli, lapse_obj, "lapsed session's ephemeral counter");
+    assert!(
+        cli.call(|c| c.heartbeat_session(lapse_sid, 0)).is_err(),
+        "lapsed session still accepts heartbeats"
+    );
+
     // holder-2's lease survives the failover: the new leader refuses holder-3 while it is live.
     let holder2_live_until = holder2_sent + Duration::from_millis(LOCK_TTL_MS);
     loop {
@@ -1389,6 +1426,18 @@ fn raft_cli_three_process_leader_kill_failover() {
 }
 
 const LOCK_TTL_MS: u64 = 15_000;
+const LAPSE_TTL_MS: u64 = 5_000;
+
+fn wait_not_found(cli: &mut FailoverClient, obj: u64, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match cli.call(|c| c.counter_get(obj, false)) {
+            Err(DataError::NotFound(_)) => return,
+            other => assert!(Instant::now() < deadline, "{what} never reaped: {other:?}"),
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// Acquire a free lock for `holder`, resending only after an ambiguous failure and recognising
 /// a grant that an earlier ambiguous attempt committed.

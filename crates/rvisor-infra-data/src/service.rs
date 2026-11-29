@@ -36,7 +36,8 @@ use crate::util::{
 };
 
 const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVDS";
-const DATA_SNAPSHOT_VERSION: u16 = 1;
+/// v2 adds each object's session and standalone expiry, then the session table; v1 still restores.
+const DATA_SNAPSHOT_VERSION: u16 = 2;
 
 // WAL command record discriminants
 const WAL_CMD_CREATE_OBJECT: u8 = 1;
@@ -59,6 +60,15 @@ const WAL_CMD_FUTURE_RESOLVE: u8 = 17;
 const WAL_CMD_FUTURE_SUBSCRIBE: u8 = 18;
 const WAL_CMD_FUTURE_ACK: u8 = 19;
 const WAL_CMD_RING_APPEND_INLINE: u8 = 20;
+thread_local! {
+    /// Whether the request running on this thread handed a log entry to `DataLog::append`.
+    static PROPOSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Session commands are written only in Raft mode.
+const WAL_CMD_SESSION_OPEN: u8 = 21;
+const WAL_CMD_SESSION_HEARTBEAT: u8 = 22;
+const WAL_CMD_SESSION_CLOSE: u8 = 23;
 
 /// Configuration for [`DataService`].
 #[derive(Clone, Debug)]
@@ -744,31 +754,20 @@ impl DataService {
     /// Periodic maintenance tick: expire sessions + ephemeral objects, queue visibility timeouts,
     /// and lock TTL leases.
     pub fn tick_reaper(&self) {
+        // Only the Raft leader reaps; its deletions reach followers through the log.
+        if self.log.is_replicated() && !self.log.is_leader() {
+            return;
+        }
         let now_ms = self.clock.now_ms();
 
         // 1. Reap expired sessions and their ephemeral objects.
-        let expired_from_sessions = {
-            let mut sess = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            sess.reap_expired(now_ms)
-        };
-        if !expired_from_sessions.is_empty() {
-            let mut removed = Vec::new();
-            {
-                let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
-                for oid in expired_from_sessions {
-                    if let Some(entry) = cat.by_id.remove(&oid) {
-                        if !entry.meta.ephemeral {
-                            cat.by_name
-                                .remove(&(entry.meta.namespace.clone(), entry.meta.name.clone()));
-                        }
-                        removed.push(entry);
-                    }
-                }
-            }
-            for e in removed {
-                e.close_and_wake();
-                let _ = self.persist_delete_if_logged(&e);
-            }
+        let expired = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expired_ids(now_ms);
+        for sid in expired {
+            let _ = self.close_session(sid);
         }
 
         // 2. Snapshot current entries without holding catalog lock while ticking individual objects.
@@ -900,6 +899,7 @@ impl DataService {
     }
 
     fn commit_wal_bytes(&self, wal_payload: &[u8]) -> Result<u64, DataError> {
+        PROPOSED.set(true);
         let idx = self.log.append(wal_payload)?;
         if self.log.is_replicated() {
             let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
@@ -1031,6 +1031,7 @@ impl DataService {
             &entry.create_params,
             read_token,
             write_token,
+            entry.meta.standalone_expires_at_ms,
         );
         self.commit_wal_bytes(w.as_slice())?;
         *logged = true;
@@ -1142,6 +1143,33 @@ impl DataService {
 
     /// Connection-scoped wire request dispatcher isolating `inflight_streams` by `(conn_id, stream_id)`.
     pub fn dispatch_frame_for_conn(
+        &self,
+        conn_id: u64,
+        opcode: Opcode,
+        flags: u16,
+        stream_id: u64,
+        req_payload: Vec<u8>,
+        out: &mut BinWriter,
+    ) -> (Result<(), DataError>, Vec<u8>) {
+        if !(self.log.is_replicated() && is_replicated_mutating_opcode(opcode)) {
+            return self.dispatch_frame_inner(conn_id, opcode, flags, stream_id, req_payload, out);
+        }
+        // A mutation answered without proposing (a CAS mismatch, a contended lock, an existing
+        // object) was judged on local state, which a deposed leader may hold stale.
+        PROPOSED.set(false);
+        let (res, payload) =
+            self.dispatch_frame_inner(conn_id, opcode, flags, stream_id, req_payload, out);
+        if !PROPOSED.get()
+            && !matches!(res, Err(DataError::NotLeader { .. }))
+            && let Err(err) = self.log.linearize_barrier()
+        {
+            out.clear();
+            return (Err(err), payload);
+        }
+        (res, payload)
+    }
+
+    fn dispatch_frame_inner(
         &self,
         conn_id: u64,
         opcode: Opcode,
@@ -2076,11 +2104,24 @@ impl DataService {
         let label = r.read_string()?;
         r.finish()?;
         let now_ms = self.clock.now_ms();
-        let (sid, exp) = self
+        let (sid, ttl_ms, exp) = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .open(ttl_ms, label, now_ms);
+            .reserve(ttl_ms, now_ms);
+        if self.log.is_replicated() {
+            let mut w = BinWriter::with_capacity(32 + label.len());
+            w.write_u8(WAL_CMD_SESSION_OPEN);
+            w.write_u64(sid);
+            w.write_u64(ttl_ms);
+            w.write_u64(exp);
+            w.write_str(&label);
+            self.commit_wal_bytes(w.as_slice())?;
+        }
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sid, ttl_ms, exp, label);
         out.write_u64(sid);
         out.write_u64(exp);
         Ok(())
@@ -2096,11 +2137,23 @@ impl DataService {
         let ttl_ms = r.read_u64()?;
         r.finish()?;
         let now_ms = self.clock.now_ms();
-        let exp = self
+        let (ttl_ms, exp) = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .heartbeat(session_id, ttl_ms, now_ms)?;
+            .renewal(session_id, ttl_ms, now_ms)?;
+        if self.log.is_replicated() {
+            let mut w = BinWriter::with_capacity(32);
+            w.write_u8(WAL_CMD_SESSION_HEARTBEAT);
+            w.write_u64(session_id);
+            w.write_u64(ttl_ms);
+            w.write_u64(exp);
+            self.commit_wal_bytes(w.as_slice())?;
+        }
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_expiry(session_id, ttl_ms, exp);
         out.write_u64(exp);
         Ok(())
     }
@@ -2109,12 +2162,45 @@ impl DataService {
         let mut r = BinReader::new(payload);
         let session_id = r.read_u64()?;
         r.finish()?;
+        let reaped = self.close_session(session_id)?;
+        out.write_u32(reaped);
+        Ok(())
+    }
+
+    /// Close `session_id` and delete its ephemeral objects. In Raft mode one replicated
+    /// `WAL_CMD_SESSION_CLOSE` covers the objects too.
+    fn close_session(&self, session_id: u64) -> Result<u32, DataError> {
+        let replicated = self.log.is_replicated();
+        if replicated {
+            let open = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(session_id);
+            if !open {
+                return Ok(0);
+            }
+            let mut w = BinWriter::with_capacity(16);
+            w.write_u8(WAL_CMD_SESSION_CLOSE);
+            w.write_u64(session_id);
+            self.commit_wal_bytes(w.as_slice())?;
+        }
+        let removed = self.remove_session_objects(session_id);
+        let reaped = removed.len() as u32;
+        if !replicated {
+            for e in &removed {
+                self.persist_delete_if_logged(e)?;
+            }
+        }
+        Ok(reaped)
+    }
+
+    fn remove_session_objects(&self, session_id: u64) -> Vec<Arc<ObjectEntry>> {
         let ephemeral_oids = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .close(session_id);
-
         let mut removed = Vec::with_capacity(ephemeral_oids.len());
         {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
@@ -2124,13 +2210,10 @@ impl DataService {
                 }
             }
         }
-        let reaped = removed.len() as u32;
-        for e in removed {
+        for e in &removed {
             e.close_and_wake();
-            self.persist_delete_if_logged(&e)?;
         }
-        out.write_u32(reaped);
-        Ok(())
+        removed
     }
 
     fn handle_create_or_open(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
@@ -2322,7 +2405,7 @@ impl DataService {
         // Persist named or always-durable objects to WAL + quorum immediately; roll back catalog
         // insertion if WAL/quorum persistence fails!
         if created
-            && (!entry.meta.ephemeral || entry.meta.durable_default)
+            && (!entry.meta.ephemeral || entry.meta.durable_default || self.log.is_replicated())
             && !is_remote_global
             && let Err(err) = self.ensure_object_logged(&entry)
         {
@@ -4446,6 +4529,21 @@ impl DataService {
                 PrimitiveBody::Future(fut) => fut.encode_snapshot(&self.spiller, &mut body_w)?,
             }
             w.write_bytes(body_w.as_slice());
+            w.write_u64(entry.meta.session_id);
+            w.write_u64(entry.meta.standalone_expires_at_ms.unwrap_or(0));
+        }
+
+        {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = sessions.entries();
+            w.write_u64(sessions.next_session_id());
+            w.write_u32(entries.len() as u32);
+            for s in entries {
+                w.write_u64(s.session_id);
+                w.write_u64(s.ttl_ms);
+                w.write_u64(s.expires_at_ms);
+                w.write_str(&s.label);
+            }
         }
 
         let checksum = crc32c(w.as_slice());
@@ -4486,7 +4584,7 @@ impl DataService {
             )));
         }
         let version = r.read_u16()?;
-        if version != DATA_SNAPSHOT_VERSION {
+        if version != 1 && version != DATA_SNAPSHOT_VERSION {
             return Err(DataError::InvalidFrame(format!(
                 "unsupported data snapshot version: {version}"
             )));
@@ -4546,6 +4644,13 @@ impl DataService {
                     br.finish()?;
                 }
             }
+            let (session_id, standalone_expires_at_ms) = if version >= 2 {
+                let sid = r.read_u64()?;
+                let exp = r.read_u64()?;
+                (sid, (exp != 0).then_some(exp))
+            } else {
+                (0, None)
+            };
 
             let ephemeral = req.name.is_empty();
             let durable_default = req.durable_default || req.kind.always_durable();
@@ -4558,8 +4663,8 @@ impl DataService {
                 namespace: req.namespace.clone(),
                 name: req.name.clone(),
                 ephemeral,
-                session_id: 0,
-                standalone_expires_at_ms: None,
+                session_id,
+                standalone_expires_at_ms,
                 consistency: req.consistency,
                 durable_default,
                 home_region: if req.home_region.is_empty() {
@@ -4575,6 +4680,22 @@ impl DataService {
             }
             by_id.insert(object_id, entry);
         }
+
+        let mut sessions = SessionTable::new();
+        if version >= 2 {
+            sessions.raise_next_session_id(r.read_u64()?);
+            let count = r.read_checked_count(28)?;
+            for _ in 0..count {
+                let session_id = r.read_u64()?;
+                let ttl_ms = r.read_u64()?;
+                let expires_at_ms = r.read_u64()?;
+                let label = r.read_string()?;
+                sessions.insert(session_id, ttl_ms, expires_at_ms, label);
+            }
+            for e in by_id.values().filter(|e| e.meta.session_id != 0) {
+                let _ = sessions.attach_ephemeral(e.meta.session_id, e.meta.object_id, 0);
+            }
+        }
         r.finish()?;
 
         let old_entries: Vec<Arc<ObjectEntry>> = {
@@ -4582,6 +4703,9 @@ impl DataService {
             let old = std::mem::replace(&mut cat.by_id, by_id);
             cat.by_name = by_name;
             cat.next_object_id = next_object_id.max(1);
+            if version >= 2 {
+                *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = sessions;
+            }
             old.into_values().collect()
         };
         self.any_durable_default
@@ -4606,16 +4730,29 @@ impl DataService {
                 let req = CreateOrOpenReq::decode(&mut r)?;
                 let read_token = r.read_u128()?;
                 let write_token = r.read_u128()?;
+                let standalone_expires_at_ms = if r.remaining() == 0 {
+                    None
+                } else {
+                    Some(r.read_u64()?)
+                };
                 r.finish()?;
 
                 let body = build_primitive_body(&req, self.cfg.region_id, read_token, write_token)?;
                 let ephemeral = req.name.is_empty();
+                let session_id = if ephemeral { req.session_id } else { 0 };
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
                 if object_id >= cat.next_object_id {
                     cat.next_object_id = object_id + 1;
                 }
                 if cat.by_id.contains_key(&object_id) {
                     return Ok(());
+                }
+                if session_id != 0 {
+                    let _ = self
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .attach_ephemeral(session_id, object_id, 0);
                 }
                 let durable_default = req.durable_default || req.kind.always_durable();
                 if durable_default {
@@ -4627,8 +4764,8 @@ impl DataService {
                     namespace: req.namespace.clone(),
                     name: req.name.clone(),
                     ephemeral,
-                    session_id: 0,
-                    standalone_expires_at_ms: None,
+                    session_id,
+                    standalone_expires_at_ms,
                     consistency: req.consistency,
                     durable_default,
                     home_region: if req.home_region.is_empty() {
@@ -4644,15 +4781,47 @@ impl DataService {
                     cat.by_name.insert((req.namespace, req.name), object_id);
                 }
             }
+            WAL_CMD_SESSION_OPEN => {
+                let session_id = r.read_u64()?;
+                let ttl_ms = r.read_u64()?;
+                let expires_at_ms = r.read_u64()?;
+                let label = r.read_string()?;
+                r.finish()?;
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(session_id, ttl_ms, expires_at_ms, label);
+            }
+            WAL_CMD_SESSION_HEARTBEAT => {
+                let session_id = r.read_u64()?;
+                let ttl_ms = r.read_u64()?;
+                let expires_at_ms = r.read_u64()?;
+                r.finish()?;
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_expiry(session_id, ttl_ms, expires_at_ms);
+            }
+            WAL_CMD_SESSION_CLOSE => {
+                let session_id = r.read_u64()?;
+                r.finish()?;
+                self.remove_session_objects(session_id);
+            }
             WAL_CMD_DELETE_OBJECT => {
                 let object_id = r.read_u64()?;
                 r.finish()?;
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = cat.by_id.remove(&object_id)
-                    && !entry.meta.ephemeral
-                {
+                let Some(entry) = cat.by_id.remove(&object_id) else {
+                    return Ok(());
+                };
+                if !entry.meta.ephemeral {
                     cat.by_name
                         .remove(&(entry.meta.namespace.clone(), entry.meta.name.clone()));
+                } else if entry.meta.session_id != 0 {
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .detach_ephemeral(entry.meta.session_id, object_id);
                 }
             }
             WAL_CMD_RING_APPEND => {
@@ -5000,19 +5169,27 @@ fn encode_wal_create_object(
     req: &CreateOrOpenReq,
     read_token: u128,
     write_token: u128,
+    standalone_expires_at_ms: Option<u64>,
 ) {
     w.write_u8(WAL_CMD_CREATE_OBJECT);
     w.write_u64(object_id);
     req.encode(w);
     w.write_u128(read_token);
     w.write_u128(write_token);
+    // Optional trailing field, so records written before it existed still decode.
+    if let Some(exp) = standalone_expires_at_ms {
+        w.write_u64(exp);
+    }
 }
 
 #[inline]
 const fn is_replicated_mutating_opcode(opcode: Opcode) -> bool {
     matches!(
         opcode,
-        Opcode::CreateOrOpenObject
+        Opcode::OpenSession
+            | Opcode::HeartbeatSession
+            | Opcode::CloseSession
+            | Opcode::CreateOrOpenObject
             | Opcode::DeleteObject
             | Opcode::RingAppend
             | Opcode::QueuePut

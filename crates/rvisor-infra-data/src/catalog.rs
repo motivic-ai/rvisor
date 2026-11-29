@@ -279,25 +279,35 @@ impl SessionTable {
     }
 
     pub fn open(&mut self, ttl_ms: u64, label: String, now_ms: u64) -> (u64, u64) {
-        let effective_ttl = if ttl_ms == 0 {
+        let (session_id, ttl_ms, expires_at_ms) = self.reserve(ttl_ms, now_ms);
+        self.insert(session_id, ttl_ms, expires_at_ms, label);
+        (session_id, expires_at_ms)
+    }
+
+    /// Allocate a session ID and its `(ttl_ms, expires_at_ms)` without opening it yet.
+    pub fn reserve(&mut self, ttl_ms: u64, now_ms: u64) -> (u64, u64, u64) {
+        let ttl_ms = if ttl_ms == 0 {
             DEFAULT_SESSION_TTL_MS
         } else {
             ttl_ms
         };
         let session_id = self.next_session_id;
         self.next_session_id += 1;
-        let expires_at_ms = now_ms.saturating_add(effective_ttl);
+        (session_id, ttl_ms, now_ms.saturating_add(ttl_ms))
+    }
+
+    pub fn insert(&mut self, session_id: u64, ttl_ms: u64, expires_at_ms: u64, label: String) {
+        self.next_session_id = self.next_session_id.max(session_id.saturating_add(1));
         self.sessions.insert(
             session_id,
             SessionEntry {
                 session_id,
                 label,
-                ttl_ms: effective_ttl,
+                ttl_ms,
                 expires_at_ms,
                 ephemeral_objects: HashSet::with_hasher(FastBuildHasher::new()),
             },
         );
-        (session_id, expires_at_ms)
     }
 
     pub fn heartbeat(
@@ -306,20 +316,55 @@ impl SessionTable {
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<u64, DataError> {
+        let (ttl_ms, expires_at_ms) = self.renewal(session_id, ttl_ms, now_ms)?;
+        self.set_expiry(session_id, ttl_ms, expires_at_ms);
+        Ok(expires_at_ms)
+    }
+
+    /// The `(ttl_ms, expires_at_ms)` a heartbeat at `now_ms` would set, without setting it.
+    pub fn renewal(
+        &self,
+        session_id: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<(u64, u64), DataError> {
         let entry = self
             .sessions
-            .get_mut(&session_id)
+            .get(&session_id)
             .ok_or_else(|| DataError::NotFound(format!("session {session_id} not found")))?;
         if entry.expires_at_ms <= now_ms {
             return Err(DataError::NotFound(format!(
                 "session {session_id} has expired"
             )));
         }
-        if ttl_ms != 0 {
+        let ttl_ms = if ttl_ms == 0 { entry.ttl_ms } else { ttl_ms };
+        Ok((ttl_ms, now_ms.saturating_add(ttl_ms)))
+    }
+
+    pub fn set_expiry(&mut self, session_id: u64, ttl_ms: u64, expires_at_ms: u64) {
+        if let Some(entry) = self.sessions.get_mut(&session_id) {
             entry.ttl_ms = ttl_ms;
+            entry.expires_at_ms = expires_at_ms;
         }
-        entry.expires_at_ms = now_ms.saturating_add(entry.ttl_ms);
-        Ok(entry.expires_at_ms)
+    }
+
+    pub fn contains(&self, session_id: u64) -> bool {
+        self.sessions.contains_key(&session_id)
+    }
+
+    pub fn next_session_id(&self) -> u64 {
+        self.next_session_id
+    }
+
+    pub fn raise_next_session_id(&mut self, next: u64) {
+        self.next_session_id = self.next_session_id.max(next);
+    }
+
+    /// All sessions in ascending ID order.
+    pub fn entries(&self) -> Vec<&SessionEntry> {
+        let mut v: Vec<&SessionEntry> = self.sessions.values().collect();
+        v.sort_unstable_by_key(|s| s.session_id);
+        v
     }
 
     pub fn close(&mut self, session_id: u64) -> Vec<u64> {
@@ -354,22 +399,13 @@ impl SessionTable {
         }
     }
 
-    /// Reap all sessions whose `expires_at_ms <= now_ms` and return all ephemeral `object_id`s
-    /// they owned.
-    pub fn reap_expired(&mut self, now_ms: u64) -> Vec<u64> {
-        let expired_ids: Vec<u64> = self
-            .sessions
+    /// IDs of all sessions whose `expires_at_ms <= now_ms`.
+    pub fn expired_ids(&self, now_ms: u64) -> Vec<u64> {
+        self.sessions
             .iter()
             .filter(|(_, s)| s.expires_at_ms <= now_ms)
             .map(|(&id, _)| id)
-            .collect();
-        let mut reaped_objects = Vec::new();
-        for sid in expired_ids {
-            if let Some(s) = self.sessions.remove(&sid) {
-                reaped_objects.extend(s.ephemeral_objects);
-            }
-        }
-        reaped_objects
+            .collect()
     }
 }
 
