@@ -169,6 +169,22 @@ pub(crate) fn resolve_map_source(
 /// `layout.user_mappable` is accepted, never the reserved vDSO pages.
 /// `dev.cache_mode` is not applied here: the host driver's own `mmap` handler
 /// picks the caching attribute of a descriptor mapping.
+///
+/// What a caller has to know:
+/// - `dev.len` is not checked against the device (a character device has no
+///   size). Where the driver backs nothing, the host raises `SIGBUS` and
+///   `Platform::run` returns `Exit::Fault` with unknown access at an address
+///   that is mapped with enough protection. That is a bus error for the guest,
+///   not an extent fault to fix up and retry.
+/// - A `map` that fails before the driver is asked (a bad id, `EACCES`) leaves
+///   what was at `at` in place. One that fails inside the driver's own `mmap`
+///   handler may already have replaced it.
+/// - The driver decides whether a descriptor can be mapped from the stub at
+///   all. On NVIDIA 580.95.05 a descriptor that another process issued
+///   `NV_ESC_RM_MAP_MEMORY` on can; `/dev/nvidia-uvm` only if `UVM_INITIALIZE`
+///   carried `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE`, else `EOPNOTSUPP`
+///   (`crates/rvisor-warden-gpu/BENCHMARKS.md`, "Native NVIDIA confirmation
+///   probe: first run").
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 pub(crate) fn resolve_device_range(

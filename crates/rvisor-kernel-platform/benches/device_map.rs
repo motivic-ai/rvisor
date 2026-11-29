@@ -4,12 +4,15 @@
 //! One optimized invocation on one host measures:
 //! 1. `Platform::map` + `Platform::unmap` of a registered device descriptor
 //!    against an extent run of the same size (both untouched shared `memfd`s).
-//! 2. `BackingRegistry::register_device` / `unregister_device`.
+//! 2. `BackingRegistry::register_device` / `unregister_device` on `/dev/zero`.
 //! 3. A model of the descriptor hand-off, in a helper process that serves
 //!    `mmap` / `munmap` requests over a `SOCK_SEQPACKET` pair as a stub does:
 //!    the descriptor passed with every map request (`SCM_RIGHTS`, closed after
 //!    `mmap`: what the x86-64 `ptrace` stub does) against the descriptor
 //!    installed once and held by the mapping process.
+//!
+//! Alternatives alternate inside one loop, and which goes first flips every
+//! iteration.
 //!
 //! Run in an optimized build with:
 //! `cargo bench -p rvisor-kernel-platform --bench device_map`
@@ -70,9 +73,12 @@ mod bench {
     const OP_UNMAP: u64 = 3;
     const OP_INSTALL: u64 = 4;
 
-    fn syscall(nr: usize, a: [usize; 6]) -> isize {
+    /// # Safety
+    ///
+    /// The arguments must be valid for system call `nr`.
+    unsafe fn syscall(nr: usize, a: [usize; 6]) -> isize {
         let ret: isize;
-        // SAFETY: every caller passes pointers that are valid for the call.
+        // SAFETY: the caller upholds the system call's own requirements.
         unsafe {
             asm!(
                 "syscall",
@@ -98,10 +104,9 @@ mod bench {
     }
 
     fn memfd(len: u64) -> File {
-        let fd = syscall(
-            SYS_MEMFD_CREATE,
-            [c"rvisor-device-map-bench".as_ptr() as usize, 1, 0, 0, 0, 0],
-        );
+        let name = c"rvisor-device-map-bench";
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        let fd = unsafe { syscall(SYS_MEMFD_CREATE, [name.as_ptr() as usize, 1, 0, 0, 0, 0]) };
         let file = File::from(owned(fd, "memfd_create"));
         file.set_len(len).expect("size memfd");
         file
@@ -161,10 +166,13 @@ mod bench {
             controllen: if fd.is_some() { size_of::<CmsgFd>() } else { 0 },
             flags: 0,
         };
-        let sent = syscall(
-            SYS_SENDMSG,
-            [sock as usize, &raw const msg as usize, 0, 0, 0, 0],
-        );
+        // SAFETY: `msg`, and the `iov`, `words` and `cmsg` it points to, live across the call.
+        let sent = unsafe {
+            syscall(
+                SYS_SENDMSG,
+                [sock as usize, &raw const msg as usize, 0, 0, 0, 0],
+            )
+        };
         assert_eq!(sent, 32, "sendmsg");
     }
 
@@ -192,10 +200,13 @@ mod bench {
             flags: 0,
         };
         // MSG_CMSG_CLOEXEC, as the stub passes.
-        let got = syscall(
-            SYS_RECVMSG,
-            [sock as usize, &raw mut msg as usize, 0x4000_0000, 0, 0, 0],
-        );
+        // SAFETY: `msg` points to writable `iov`, `words` and `cmsg` that live across the call.
+        let got = unsafe {
+            syscall(
+                SYS_RECVMSG,
+                [sock as usize, &raw mut msg as usize, 0x4000_0000, 0, 0, 0],
+            )
+        };
         if got <= 0 {
             return None;
         }
@@ -206,21 +217,28 @@ mod bench {
 
     /// The helper process: fd 0 is its request socket, as in a stub.
     pub fn model_stub() -> ! {
+        // The helper is only ever asked to map and unmap at `ADDR`, which nothing
+        // else in it uses, and to close descriptors it was sent.
         let mmap = |addr: u64, len: u64, fd: RawFd, offset: u64| {
-            // PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED.
-            syscall(
-                SYS_MMAP,
-                [
-                    addr as usize,
-                    len as usize,
-                    0x3,
-                    0x11,
-                    fd as usize,
-                    offset as usize,
-                ],
-            )
+            let args = [
+                addr as usize,
+                len as usize,
+                0x3,  // PROT_READ | PROT_WRITE
+                0x11, // MAP_SHARED | MAP_FIXED
+                fd as usize,
+                offset as usize,
+            ];
+            // SAFETY: see above; the range holds no Rust object.
+            unsafe { syscall(SYS_MMAP, args) }
         };
-        let close = |fd: RawFd| syscall(SYS_CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+        let munmap = |addr: u64, len: u64| {
+            // SAFETY: see above.
+            unsafe { syscall(SYS_MUNMAP, [addr as usize, len as usize, 0, 0, 0, 0]) }
+        };
+        let close = |fd: RawFd| {
+            // SAFETY: `fd` came over the socket and nothing else owns it.
+            unsafe { syscall(SYS_CLOSE, [fd as usize, 0, 0, 0, 0, 0]) }
+        };
         let mut held: RawFd = -1;
         while let Some(([op, addr, len, offset], fd)) = recv(0) {
             let ret = match (op, fd) {
@@ -230,7 +248,7 @@ mod bench {
                     ret
                 }
                 (OP_MAP_HELD, None) => mmap(addr, len, held, offset),
-                (OP_UNMAP, None) => syscall(SYS_MUNMAP, [addr as usize, len as usize, 0, 0, 0, 0]),
+                (OP_UNMAP, None) => munmap(addr, len),
                 (OP_INSTALL, Some(fd)) => {
                     if held >= 0 {
                         close(held);
@@ -255,10 +273,13 @@ mod bench {
         fn spawn() -> Self {
             let mut fds = [-1i32; 2];
             // AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC.
-            let rc = syscall(
-                SYS_SOCKETPAIR,
-                [1, 5 | 0x8_0000, 0, fds.as_mut_ptr() as usize, 0, 0],
-            );
+            // SAFETY: `fds` is a writable array of two descriptors.
+            let rc = unsafe {
+                syscall(
+                    SYS_SOCKETPAIR,
+                    [1, 5 | 0x8_0000, 0, fds.as_mut_ptr() as usize, 0, 0],
+                )
+            };
             assert_eq!(rc, 0, "socketpair");
             let sock = owned(fds[0] as isize, "socketpair");
             let theirs = owned(fds[1] as isize, "socketpair");
@@ -335,7 +356,7 @@ mod bench {
                 offset: 0,
                 len,
             });
-            let device_id = registry.register_device(memfd(ADDR + len).into());
+            let device_id = registry.register_device_unchecked(memfd(ADDR + len).into());
             let device = MapSource::Device(DeviceRange {
                 device_id,
                 offset: ADDR,
@@ -344,8 +365,12 @@ mod bench {
             });
 
             let mut samples: [Samples; 4] = Default::default();
-            for _ in 0..WARMUP + ITERS {
-                for (i, src) in [extents, device].into_iter().enumerate() {
+            for iter in 0..WARMUP + ITERS {
+                let mut order = [(0, extents), (1, device)];
+                if iter % 2 == 1 {
+                    order.reverse();
+                }
+                for (i, src) in order {
                     samples[2 * i]
                         .time(|| plat.map(space, at, src, RW))
                         .expect("map");
@@ -367,7 +392,7 @@ mod bench {
 
     fn bench_registry() {
         let registry = BackingRegistry::new();
-        let dev = memfd(4096);
+        let dev = File::open("/dev/zero").expect("open /dev/zero");
         let mut register = Duration::ZERO;
         let mut unregister = Duration::ZERO;
         for _ in 0..REGISTER_BATCHES {
@@ -377,7 +402,7 @@ mod bench {
             let start = Instant::now();
             let ids: Vec<u32> = fds
                 .into_iter()
-                .map(|fd| registry.register_device(fd))
+                .map(|fd| registry.register_device(fd).expect("register_device"))
                 .collect();
             register += start.elapsed();
             let start = Instant::now();
@@ -404,12 +429,13 @@ mod bench {
             let dev = memfd(ADDR + len);
             let fd = dev.as_raw_fd();
             let mut samples: [Samples; 4] = Default::default();
-            for _ in 0..WARMUP + ITERS {
+            for iter in 0..WARMUP + ITERS {
                 assert_eq!(install.time(|| stub.call(OP_INSTALL, 0, Some(fd))), 0);
-                for (i, (op, fd)) in [(OP_MAP_PASSED, Some(fd)), (OP_MAP_HELD, None)]
-                    .into_iter()
-                    .enumerate()
-                {
+                let mut order = [(0, OP_MAP_PASSED, Some(fd)), (1, OP_MAP_HELD, None)];
+                if iter % 2 == 1 {
+                    order.reverse();
+                }
+                for (i, op, fd) in order {
                     assert_eq!(samples[2 * i].time(|| stub.call(op, len, fd)), ADDR);
                     assert_eq!(
                         samples[2 * i + 1].time(|| stub.call(OP_UNMAP, len, None)),

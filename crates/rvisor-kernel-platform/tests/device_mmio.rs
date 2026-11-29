@@ -10,7 +10,7 @@
 ))]
 
 use std::fs::{self, File};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -135,17 +135,13 @@ impl Sandbox {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        let c_name = std::ffi::CString::new(dev_name.clone()).expect("memfd name");
-        let fd = guest::memfd_create(&c_name);
-        assert!(fd >= 0, "memfd_create failed: {fd}");
-        // SAFETY: `memfd_create` returned a fresh descriptor that nothing else owns.
-        let dev = File::from(unsafe { OwnedFd::from_raw_fd(fd as i32) });
-        dev.set_len(DEV_ADDR + DEV_LEN).expect("size device");
+        let dev = memfd(&dev_name, DEV_ADDR + DEV_LEN);
 
         let registry = Arc::new(BackingRegistry::new());
         let host = LinuxHost::with_registry(Arc::clone(&registry));
         let plat = PtracePlatform::with_registry(Arc::clone(&registry)).expect("PtracePlatform");
-        let device_id = registry.register_device(dev.try_clone().expect("dup device").into());
+        let device_id =
+            registry.register_device_unchecked(dev.try_clone().expect("dup device").into());
         let vcpu = plat
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(1),
@@ -204,6 +200,17 @@ impl Sandbox {
             .map(str::to_owned)
             .collect()
     }
+}
+
+/// A sparse `memfd` of `len` bytes.
+fn memfd(name: &str, len: u64) -> File {
+    let c_name = std::ffi::CString::new(name).expect("memfd name");
+    let fd = guest::memfd_create(&c_name);
+    assert!(fd >= 0, "memfd_create failed: {fd}");
+    // SAFETY: `memfd_create` returned a fresh descriptor that nothing else owns.
+    let file = File::from(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+    file.set_len(len).expect("size memfd");
+    file
 }
 
 fn new_space(host: &LinuxHost, plat: &PtracePlatform) -> SpaceId {
@@ -351,6 +358,35 @@ fn device_mmio_protect_and_partial_unmap() {
 }
 
 #[test]
+fn device_mmio_mapping_past_the_end_of_the_device_is_a_bus_fault() {
+    let sb = Sandbox::new();
+    let page = |i: u64| DEV_ADDR + i * PAGE;
+    let short = memfd(&format!("{}-short", sb.dev_name), page(1));
+    let id = sb.plat.registry().register_device_unchecked(short.into());
+
+    // The length is not checked against the device: four pages map, one is backed.
+    sb.plat
+        .map(
+            sb.space,
+            GuestRange::new(DEV_ADDR, DEV_LEN),
+            device(id, DEV_ADDR, DEV_LEN),
+            RW,
+        )
+        .expect("map past the end");
+    assert_eq!(sb.load(sb.space, page(0)), Ok(0));
+
+    // Past the end the host raises SIGBUS, reported as a fault with unknown
+    // access at an address that is still mapped read-write.
+    assert_eq!(sb.load(sb.space, page(2)), Err(fault(page(2))));
+    assert_eq!(sb.store(sb.space, page(2), 1), fault(page(2)));
+    let vmas = sb.stub_device_vmas(sb.space);
+    assert_eq!(vmas.len(), 1, "{vmas:?}");
+    assert!(vmas[0].contains(" rw-s "), "{vmas:?}");
+    assert_eq!(sb.store(sb.space, page(0), 5), Exit::Syscall);
+    assert_eq!(sb.load(sb.space, page(0)), Ok(5));
+}
+
+#[test]
 fn device_mmio_teardown_with_live_mappings_and_no_descriptor_leak() {
     let mut sb = Sandbox::new();
     let at = GuestRange::new(DEV_ADDR, DEV_LEN);
@@ -361,6 +397,21 @@ fn device_mmio_teardown_with_live_mappings_and_no_descriptor_leak() {
     sb.map_device(sb.space, at, RW).expect("map in first space");
     sb.map_device(other, at, RW).expect("map in second space");
     assert_eq!(sb.store(sb.space, DEV_ADDR, 0xaaaa), Exit::Syscall);
+    assert_eq!(sb.load(other, DEV_ADDR), Ok(0xaaaa));
+
+    // A map the host refuses (a read-only descriptor mapped writable) leaves the
+    // mapping that was there, and no descriptor behind in the stub.
+    let read_only = File::open(format!("/proc/self/fd/{}", sb.dev.as_raw_fd()))
+        .expect("reopen device read-only");
+    let read_only_id = registry.register_device_unchecked(read_only.into());
+    for _ in 0..3 {
+        assert_eq!(
+            sb.plat
+                .map(other, at, device(read_only_id, DEV_ADDR, DEV_LEN), RW),
+            Err(PlatformError::Backend(13))
+        );
+    }
+    assert!(registry.unregister_device(read_only_id));
     assert_eq!(sb.load(other, DEV_ADDR), Ok(0xaaaa));
 
     // x86-64 stubs have their own descriptor table: the control socket and nothing else.
@@ -400,9 +451,13 @@ fn device_mmio_teardown_with_live_mappings_and_no_descriptor_leak() {
     assert!(sb.stub_device_vmas(other).is_empty());
     assert_eq!(sb.load(other, DEV_ADDR), Err(fault(DEV_ADDR)));
 
-    // Dropping the platform with a mapping of a real character device present reaps the stub.
+    // Dropping the platform with a mapping present reaps the stub. `/dev/zero`
+    // passes the character-device check; mapped shared it is ordinary shared
+    // memory, not a driver mapping.
     let zero = File::open("/dev/zero").expect("open /dev/zero");
-    let zero_id = registry.register_device(zero.into());
+    let zero_id = registry
+        .register_device(zero.into())
+        .expect("register /dev/zero");
     sb.plat
         .map(other, at, device(zero_id, 0, DEV_LEN), Prot::READ)
         .expect("map /dev/zero");
@@ -431,7 +486,14 @@ fn device_mmio_rejects_bad_ranges_and_reserved_holes() {
         map(at, device(id + 1, DEV_ADDR, DEV_LEN)),
         Err(PlatformError::InvalidArgument)
     );
-    // Length mismatch, unaligned offset, offset past what `mmap` can express.
+    // Without the unchecked entry only a character device can be registered.
+    let not_a_device = sb.dev.try_clone().expect("dup device");
+    let refused = sb.plat.registry().register_device(not_a_device.into());
+    assert_eq!(
+        refused.map_err(|err| err.kind()),
+        Err(std::io::ErrorKind::InvalidInput)
+    );
+    // Length mismatch, unaligned offset, offset that overflows.
     assert_eq!(
         map(at, device(id, DEV_ADDR, PAGE)),
         Err(PlatformError::InvalidArgument)
@@ -444,6 +506,14 @@ fn device_mmio_rejects_bad_ranges_and_reserved_holes() {
         map(at, device(id, u64::MAX - DEV_LEN + 1, DEV_LEN)),
         Err(PlatformError::InvalidArgument)
     );
+    // The end of the range has to fit `off_t`: `1 << 63` is one byte too far.
+    let one = GuestRange::new(DEV_ADDR, PAGE);
+    assert_eq!(
+        map(one, device(id, (1 << 63) - PAGE, PAGE)),
+        Err(PlatformError::InvalidArgument)
+    );
+    map(one, device(id, (1 << 63) - 2 * PAGE, PAGE)).expect("map at the largest offset");
+    sb.plat.unmap(sb.space, one).expect("unmap largest offset");
     // Rule H2: the reserved holes stay closed to device mappings, including the
     // vDSO pages that extent mappings may fill.
     let trampoline = layout.sigreturn_trampoline_page;
