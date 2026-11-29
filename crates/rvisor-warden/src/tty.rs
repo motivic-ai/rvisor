@@ -10,6 +10,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::host;
@@ -63,11 +64,20 @@ impl TtySize {
 /// Master-side output moved per pump pass before input is looked at again.
 const OUTPUT_BURST: usize = 64 * 1024;
 const MASTER: u32 = 0;
+/// After the warden's stdin ends, the terminal hangs up once the guest has read
+/// what was sent and its output has been quiet this long...
+const HANGUP_QUIET: Duration = Duration::from_millis(200);
+/// ...or this long after the end of stdin, whichever comes first.
+const HANGUP_MAX: Duration = Duration::from_secs(10);
+/// Teardown waits this long for the pump to write out the last output; a stdout
+/// nobody reads loses it.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct PumpState {
     dirty: bool,
     stop: bool,
+    attached: bool,
     resize: Option<TtySize>,
 }
 
@@ -91,14 +101,22 @@ impl PumpWake {
         self.cv.notify_one();
     }
 
-    /// Block until poked; returns `(stop, pending resize)`.
-    fn wait(&self) -> (bool, Option<TtySize>) {
+    /// Block until poked or `timeout`; returns `(stop, attached, pending resize)`.
+    fn wait(&self, timeout: Option<Duration>) -> (bool, bool, Option<TtySize>) {
         let mut st = self.lock();
-        while !st.dirty {
-            st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+        if !st.dirty {
+            st = match timeout {
+                Some(t) => {
+                    self.cv
+                        .wait_timeout(st, t)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self.cv.wait(st).unwrap_or_else(PoisonError::into_inner),
+            };
         }
         st.dirty = false;
-        (st.stop, st.resize.take())
+        (st.stop, st.attached, st.resize.take())
     }
 }
 
@@ -209,22 +227,30 @@ impl TtyConsole {
         let _ = vfs
             .pty_registry()
             .set_session(self.pty_id, tgid, tgid as i32);
+        self.wake.poke(|st| st.attached = true);
     }
 
     pub(crate) fn handle(&self) -> TtyHandle {
         TtyHandle(Arc::clone(&self.wake))
     }
 
-    /// Stop the pump, write what the master still holds, close the master.
-    /// Call once every guest task is gone.
+    /// Stop the pump once it has written what the master still holds, and close
+    /// the master. Call once every guest task is gone. A stdout that does not
+    /// drain within [`SHUTDOWN_GRACE`] keeps the rest and the pump thread.
     pub(crate) fn shutdown(mut self, vfs: &Vfs, thread: &RegisteredThread) {
         self.wake.poke(|st| st.stop = true);
         if let Some(pump) = self.pump.take() {
-            let _ = pump.join();
-        }
-        let mut chunk = vec![0u8; 4096];
-        while let Ok(n @ 1..) = vfs.read(thread, &self.master, MASTER, &mut chunk) {
-            host().write_console(&chunk[..n]);
+            let deadline = Instant::now() + SHUTDOWN_GRACE;
+            while !pump.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if pump.is_finished() {
+                let _ = pump.join();
+            } else {
+                eprintln!(
+                    "rvisor-warden: stdout is not draining; dropping the terminal's last output"
+                );
+            }
         }
         vfs.close_all_fds(thread, &self.master);
     }
@@ -232,17 +258,19 @@ impl TtyConsole {
 
 /// Host stdin -> master input, master output -> host console, until stopped.
 /// Never holds a kernel lock across host I/O and is offline for quiescence
-/// while it waits or writes to the host.
+/// while it waits or writes to the host. When the warden's stdin ends it hangs
+/// up the terminal, as a closed terminal does (`SIGHUP`/`SIGCONT` to the
+/// session), once init owns it and the guest has read and answered the input.
 fn pump(vfs: &Vfs, master: &FdTable, wake: &PumpWake) {
     let mut thread = vfs.quiescence().register();
     let mut chunk = vec![0u8; 4096];
     let mut input: Vec<u8> = Vec::new();
-    let mut input_open = true;
+    let mut eof: Option<Instant> = None;
+    let mut hung_up = false;
+    let mut quiet_since = Instant::now();
     loop {
-        let (stop, resize) = thread.while_offline(|| wake.wait());
-        if stop {
-            return;
-        }
+        let timeout = (eof.is_some() && !hung_up).then_some(HANGUP_QUIET / 4);
+        let (stop, attached, resize) = thread.while_offline(|| wake.wait(timeout));
         if let Some(size) = resize {
             let _ = vfs.pty_ioctl(
                 &thread,
@@ -252,14 +280,9 @@ fn pump(vfs: &Vfs, master: &FdTable, wake: &PumpWake) {
             );
         }
         loop {
-            if input.is_empty() && input_open {
+            if input.is_empty() && eof.is_none() {
                 match stdin_read(&mut chunk) {
-                    Ok(0) => {
-                        // The other end of the warden's stdin is gone: hang up, as a
-                        // closed terminal does (`SIGHUP`/`SIGCONT` to the session).
-                        input_open = false;
-                        let _ = vfs.close(&thread, master, MASTER);
-                    }
+                    Ok(0) => eof = Some(Instant::now()),
                     Ok(n) => input.extend_from_slice(&chunk[..n]),
                     Err(_) => {}
                 }
@@ -273,8 +296,9 @@ fn pump(vfs: &Vfs, master: &FdTable, wake: &PumpWake) {
                 Err(_) => input.clear(),
             }
         }
+        let burst = if stop { usize::MAX } else { OUTPUT_BURST };
         let mut moved = 0;
-        while moved < OUTPUT_BURST {
+        while moved < burst {
             match vfs.read(&thread, master, MASTER, &mut chunk) {
                 Ok(n @ 1..) => {
                     thread.while_offline(|| host().write_console(&chunk[..n]));
@@ -283,8 +307,27 @@ fn pump(vfs: &Vfs, master: &FdTable, wake: &PumpWake) {
                 _ => break,
             }
         }
+        if stop {
+            return;
+        }
         if moved >= OUTPUT_BURST {
             wake.poke(|_| {});
+        }
+        if let Some(ended) = eof
+            && !hung_up
+        {
+            let unread = matches!(
+                vfs.pty_ioctl(&thread, master, MASTER, PtyIoctl::TiocOutq),
+                Ok(PtyIoctlResult::U32(1..))
+            );
+            if moved > 0 || unread || !input.is_empty() || !attached {
+                quiet_since = Instant::now();
+            }
+            if attached && (quiet_since.elapsed() >= HANGUP_QUIET || ended.elapsed() >= HANGUP_MAX)
+            {
+                hung_up = true;
+                let _ = vfs.close(&thread, master, MASTER);
+            }
         }
         thread.quiesce();
     }
@@ -295,9 +338,36 @@ mod host_terminal {
     use std::io::stdin;
     use std::sync::{Mutex, Once, PoisonError};
 
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::fd::AsFd;
+    use rustix::io::Errno as HostErrno;
     use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
 
     use super::*;
+
+    fn wait_ready(fd: &impl AsFd, events: PollFlags) {
+        let _ = poll(&mut [PollFd::new(fd, events)], None);
+    }
+
+    /// An inherited `O_NONBLOCK` stdin has no data yet: wait until it has.
+    pub fn wait_stdin() {
+        wait_ready(&stdin(), PollFlags::IN);
+    }
+
+    /// Write all of `bytes` to the warden's stdout, waiting out an inherited
+    /// `O_NONBLOCK`; any other error (the reader is gone) drops the rest.
+    pub fn write_stdout_all(mut bytes: &[u8]) {
+        let out = std::io::stdout();
+        while !bytes.is_empty() {
+            match rustix::io::write(&out, bytes) {
+                Ok(0) => return,
+                Ok(n) => bytes = &bytes[n..],
+                Err(HostErrno::INTR) => {}
+                Err(HostErrno::AGAIN) => wait_ready(&out, PollFlags::OUT),
+                Err(_) => return,
+            }
+        }
+    }
 
     /// Termios to put back on the warden's stdin, while it is in raw mode.
     static SAVED: Mutex<Option<Termios>> = Mutex::new(None);
@@ -368,7 +438,17 @@ mod host_terminal {
 
 #[cfg(not(unix))]
 mod host_terminal {
+    use std::io::Write;
+
     use super::TtySize;
+
+    pub fn wait_stdin() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    pub fn write_stdout_all(bytes: &[u8]) {
+        let _ = std::io::stdout().write_all(bytes);
+    }
 
     pub fn restore_host_terminal() {}
 
@@ -390,3 +470,4 @@ mod host_terminal {
 }
 
 pub use host_terminal::{HostTerminal, restore_host_terminal};
+pub(crate) use host_terminal::{wait_stdin, write_stdout_all};

@@ -271,17 +271,10 @@ impl Kernel {
         self.vcpus.kick_all();
     }
 
-    /// Report a job-control stop (`Some(signo)`) or continue of `tg` to its parent.
-    pub(crate) fn job_state_changed(
-        &self,
-        tg: Handle<ThreadGroup>,
-        stopped_by: Option<i32>,
-        thread: &RegisteredThread,
-    ) {
-        match stopped_by {
-            Some(signo) => self.tasks.notify_group_stopped(tg, signo, thread),
-            None => self.tasks.notify_group_continued(tg, thread),
-        }
+    /// The group stop of `tg` began: kick its vCPUs so running threads stop, and
+    /// its parent's so it sees `SIGCHLD`.
+    pub(crate) fn group_stop_started(&self, tg: Handle<ThreadGroup>) {
+        self.vcpus.kick_thread_group(&self.tasks, tg);
         if let Some((parent, _)) = self.tasks.thread_group_tree_info(tg)
             && parent.is_valid()
         {
@@ -475,6 +468,9 @@ impl Kernel {
             .map(|(_, sid)| sid);
         let tgid = tasks.task_meta(thread, task).map(|m| m.tgid);
         let res = tasks.exit_task_with_status(owner, status, thread);
+        if !res.was_last_in_group && !tasks.is_group_exiting(thread_group) {
+            tasks.exit_group_stop(thread_group, thread);
+        }
         if res.was_last_in_group {
             if parent.is_valid() {
                 self.vcpus.kick_thread_group(tasks, parent);

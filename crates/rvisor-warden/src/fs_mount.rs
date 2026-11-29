@@ -957,6 +957,10 @@ impl StdinPump {
             let n = match stdin.read(&mut chunk) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    crate::tty::wait_stdin();
+                    continue;
+                }
                 Err(_) => 0,
             };
             let wakers: Vec<Arc<dyn StdinWake>> = {

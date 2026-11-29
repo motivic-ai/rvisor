@@ -126,10 +126,11 @@ pub(crate) fn next_vcpu_id() -> VcpuId {
 /// the warden's `stdout` (flushing after each write so readiness markers like
 /// `ready\n` are never delayed in pipes).
 fn stdout_console_sink() -> ConsoleSink {
+    static ONE_WRITER: Mutex<()> = Mutex::new(());
     Arc::new(|bytes| {
-        let mut out = io::stdout().lock();
-        let _ = out.write_all(bytes);
-        let _ = out.flush();
+        let _ = io::stdout().lock().flush();
+        let _one = ONE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        crate::tty::write_stdout_all(bytes);
     })
 }
 

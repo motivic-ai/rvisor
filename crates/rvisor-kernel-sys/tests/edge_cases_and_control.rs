@@ -1566,16 +1566,19 @@ fn sigstop_stays_stopped_across_stw_and_unrelated_signal_until_sigcont() {
         assert!(guest_resumed.load(Ordering::Acquire));
         assert!(out.stats.stop_parks >= 1);
         assert_eq!(out.stats.signals_delivered, 1);
-        // Verify original `SIGCONT` blocked bit is still preserved (and uncaught SIGCONT consumed).
+        // The original `SIGCONT` blocked bit is preserved. The continue happens when
+        // `SIGCONT` is generated; an uncaught one stays pending only while blocked
+        // (Linux `sig_ignored`).
         assert_eq!(
             env.tasks.blocked_mask(env.owner_ref()),
             initial_mask.union(SigSet::of(SIGUSR1))
         );
-        assert!(
-            !env.tasks
+        assert_eq!(
+            env.tasks
                 .pending_signals(env.owner_ref(), &env.thread)
                 .contains(SIGCONT),
-            "uncaught SIGCONT must be consumed when resuming from stop"
+            block_sigcont,
+            "an uncaught SIGCONT is pending after the continue only while blocked"
         );
         env.teardown();
     }

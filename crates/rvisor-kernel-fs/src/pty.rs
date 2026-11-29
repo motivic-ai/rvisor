@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
-    SIG_IGN, SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH, SigInfo,
+    SI_KERNEL, SIG_IGN, SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH,
+    SigInfo,
 };
 use rvisor_kernel_core::LockLevel;
 use rvisor_kernel_core::kind::{Task, WaitQueue};
@@ -1119,6 +1120,14 @@ impl Pty {
     }
 }
 
+/// Terminal signals come from the kernel (`SI_KERNEL`), as on Linux.
+fn kernel_siginfo() -> SigInfo {
+    SigInfo {
+        code: SI_KERNEL,
+        ..SigInfo::default()
+    }
+}
+
 /// Queue each signal to its process group, then tell `sink`.
 fn deliver_signals_unlocked(
     tasks: &TaskTables,
@@ -1137,7 +1146,7 @@ fn deliver_signals_unlocked(
     );
     for &ev in signals {
         if ev.pgrp > 0 {
-            let _ = tasks.kill_process_group(ev.pgrp as u32, ev.signo, SigInfo::default(), thread);
+            let _ = tasks.kill_process_group(ev.pgrp as u32, ev.signo, kernel_siginfo(), thread);
         }
         if let Some(s) = sink {
             s.on_signal(ev);
@@ -1373,7 +1382,7 @@ impl PtyRegistry {
             for signo in [SIGHUP, SIGCONT] {
                 let _ = self
                     .tasks
-                    .kill_process(session, signo, SigInfo::default(), thread);
+                    .kill_process(session, signo, kernel_siginfo(), thread);
                 if let Some(s) = &sink {
                     s.on_signal(PtySignalEvent {
                         pty_index: pty.index,
@@ -1539,6 +1548,12 @@ impl PtyRegistry {
                     Ok(PtyIoctlResult::U32(avail.min(u32::MAX as usize) as u32))
                 }
                 PtyIoctl::TcFlush(queue) => {
+                    // The master's input is the slave's output and the reverse.
+                    let queue = if is_master && queue < 2 {
+                        1 - queue
+                    } else {
+                        queue
+                    };
                     master_out = queue != 1;
                     if queue != 0 {
                         let _ = self.tasks.wait_table().notify(

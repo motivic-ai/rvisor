@@ -9,12 +9,15 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_abi::signal::{SIGKILL, SIGUSR1, SIGUSR2, SigInfo, SigSet};
+use rvisor_kernel_abi::signal::{
+    KernelSigAction, SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SIGTTOU, SIGUSR1, SIGUSR2,
+    SigInfo, SigSet,
+};
 use rvisor_kernel_core::kind::AddressSpace;
 use rvisor_kernel_table::{Handle, QuiescenceDomain};
 use rvisor_kernel_task::{
     FUTEX_BITSET_MATCH_ANY, ForkOptions, FutexError, FutexKey, FutexMemError, GroupResources,
-    GuestFutexMemory, RLIM_INFINITY, RLIMIT_NOFILE, RLIMIT_STACK, RLimit, TaskHandleSet,
+    GroupStop, GuestFutexMemory, RLIM_INFINITY, RLIMIT_NOFILE, RLIMIT_STACK, RLimit, TaskHandleSet,
     TaskTables, ThreadCloneOptions,
 };
 
@@ -262,4 +265,152 @@ fn setsid_rejects_a_pid_that_still_names_a_process_group() {
     tasks.exit_task(b.owner, 0, &thread);
     tasks.exit_task(a.owner, 0, &thread);
     tasks.exit_task(init.owner, 0, &thread);
+}
+
+/// Linux `prepare_signal`: generating `SIGCONT` ends a group stop and discards
+/// pending stop signals of the group and of every thread, task-directed ones
+/// included; generating a stop signal discards a pending `SIGCONT`.
+#[test]
+fn sigcont_generation_continues_the_group_and_cancels_pending_stops() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let th = tasks
+        .clone_thread_with_options(&init.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let tg = init.thread_group;
+    let info = SigInfo::default();
+    let pending = |owner| tasks.pending_signals(owner, &thread);
+
+    tasks.notify_group_stopped(tg, SIGSTOP, &thread);
+    assert!(tasks.is_group_stopped(tg));
+    tasks.stop_other_threads(tg, init.task);
+    assert!(pending(&th.owner).contains(SIGSTOP));
+    tasks
+        .queue_group_signal(tg, SIGTSTP, info, &thread)
+        .unwrap();
+    tasks
+        .queue_task_signal(init.task, SIGTTOU, info, &thread)
+        .unwrap();
+
+    tasks
+        .queue_group_signal(tg, SIGCONT, info, &thread)
+        .unwrap();
+    assert!(!tasks.is_group_stopped(tg));
+    for owner in [&init.owner, &th.owner] {
+        let p = pending(owner);
+        for s in [SIGSTOP, SIGTSTP, SIGTTOU, SIGCONT] {
+            assert!(!p.contains(s), "signal {s} still pending");
+        }
+    }
+
+    // Task-directed: `tgkill(SIGSTOP)` then `tgkill(SIGCONT)` leaves nothing.
+    tasks
+        .queue_task_signal(th.task, SIGSTOP, info, &thread)
+        .unwrap();
+    tasks
+        .queue_task_signal(th.task, SIGCONT, info, &thread)
+        .unwrap();
+    assert!(!pending(&th.owner).contains(SIGSTOP));
+
+    // A caught `SIGCONT` stays queued for its handler until a stop signal.
+    let handler = KernelSigAction {
+        handler: 0x4000,
+        flags: 0,
+        restorer: 0,
+        mask: SigSet::EMPTY,
+    };
+    tasks
+        .sigaction(tg, SIGCONT, Some(handler), &thread)
+        .unwrap();
+    tasks
+        .queue_task_signal(th.task, SIGCONT, info, &thread)
+        .unwrap();
+    assert!(pending(&th.owner).contains(SIGCONT));
+    tasks
+        .queue_group_signal(tg, SIGTSTP, info, &thread)
+        .unwrap();
+    assert!(!pending(&th.owner).contains(SIGCONT));
+}
+
+/// Only the first stop of a group reports, and only once every thread stopped.
+#[test]
+fn group_stop_reports_once_when_every_thread_stopped() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let child = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let _th = tasks
+        .clone_thread_with_options(&child.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let tg = child.thread_group;
+    let handler = KernelSigAction {
+        handler: 0x4000,
+        flags: 0,
+        restorer: 0,
+        mask: SigSet::EMPTY,
+    };
+    tasks
+        .sigaction(init.thread_group, SIGCHLD, Some(handler), &thread)
+        .unwrap();
+    let sigchld = || {
+        tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD)
+    };
+
+    tasks
+        .queue_group_signal(tg, SIGSTOP, SigInfo::default(), &thread)
+        .unwrap();
+    let sig = tasks
+        .dequeue_deliverable_signal(&child.owner, &thread)
+        .unwrap();
+    assert_eq!(sig.signo, SIGSTOP);
+    assert_eq!(
+        tasks.enter_group_stop(tg, SIGSTOP, true, &thread),
+        GroupStop::Started
+    );
+    assert!(!sigchld(), "reported before the second thread stopped");
+    assert_eq!(
+        tasks.enter_group_stop(tg, SIGSTOP, true, &thread),
+        GroupStop::Joined
+    );
+    assert!(sigchld());
+    while tasks
+        .dequeue_deliverable_signal(&init.owner, &thread)
+        .is_some()
+    {}
+    assert_eq!(
+        tasks.enter_group_stop(tg, SIGSTOP, true, &thread),
+        GroupStop::Joined
+    );
+    tasks.notify_group_stopped(tg, SIGSTOP, &thread);
+    assert!(!sigchld(), "a repeated stop must not report again");
+
+    // A `SIGCONT` between dequeue and stop cancels the stop.
+    tasks
+        .queue_group_signal(tg, SIGCONT, SigInfo::default(), &thread)
+        .unwrap();
+    assert!(sigchld(), "the continue is reported");
+    tasks
+        .queue_group_signal(tg, SIGTSTP, SigInfo::default(), &thread)
+        .unwrap();
+    let sig = tasks
+        .dequeue_deliverable_signal(&child.owner, &thread)
+        .unwrap();
+    assert_eq!(sig.signo, SIGTSTP);
+    tasks
+        .queue_group_signal(tg, SIGCONT, SigInfo::default(), &thread)
+        .unwrap();
+    assert_eq!(
+        tasks.enter_group_stop(tg, SIGTSTP, true, &thread),
+        GroupStop::Cancelled
+    );
+    assert!(!tasks.is_group_stopped(tg));
 }

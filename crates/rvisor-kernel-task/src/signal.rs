@@ -124,7 +124,9 @@ pub const fn default_signal_action(signo: i32) -> DefaultSignalAction {
 
 /// Returns `true` if `action` causes `signo` to be ignored.
 ///
-/// `SIGKILL` and `SIGSTOP` are **never** ignored regardless of `action`.
+/// `SIGKILL` and `SIGSTOP` are **never** ignored regardless of `action`. A default
+/// `SIGCONT` is ignored (Linux `sig_kernel_ignore`): its continue happens when it
+/// is generated.
 #[inline]
 pub const fn is_disposition_ignored(signo: i32, action: KernelSigAction) -> bool {
     if is_uncatchable(signo) {
@@ -133,7 +135,11 @@ pub const fn is_disposition_ignored(signo: i32, action: KernelSigAction) -> bool
     if action.handler == SIG_IGN {
         return true;
     }
-    action.handler == SIG_DFL && matches!(default_signal_action(signo), DefaultSignalAction::Ignore)
+    action.handler == SIG_DFL
+        && matches!(
+            default_signal_action(signo),
+            DefaultSignalAction::Ignore | DefaultSignalAction::Continue
+        )
 }
 
 define_plain! {

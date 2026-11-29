@@ -9,7 +9,8 @@
 //! worker's shape), and the warden stdio behaviours the worker relies on.
 //!
 //! Busybox is the static musl fixture from `cargo xtask fixtures`; without it
-//! these tests skip loudly (fail under `CI`).
+//! these tests skip loudly (fail under `CI` and `cargo xtask test`). The
+//! two-thread guest is `tests/guests/job_control.rs`, built here with `rustc`.
 
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -17,7 +18,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -29,19 +30,26 @@ const WAIT: Duration = Duration::from_secs(30);
 const O_NOCTTY: i32 = 0o400;
 const APPLETS: &[&str] = &["sh", "tty", "stty", "sleep", "cat", "ls"];
 
+/// The busybox fixture. Missing, it fails the test under `CI` or `cargo xtask
+/// test` (which names the fixture directory) and skips it otherwise.
 fn busybox() -> Option<Vec<u8>> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let subdir = if cfg!(target_arch = "x86_64") {
-        "x86_64-linux-musl"
+    let (var, subdir) = if cfg!(target_arch = "x86_64") {
+        ("RVISOR_X86_64_FIXTURES_DIR", "x86_64-linux-musl")
     } else {
-        "aarch64-linux-musl"
+        ("RVISOR_FIXTURES_DIR", "aarch64-linux-musl")
     };
-    let bin = root.join("target/fixtures").join(subdir).join("busybox");
+    let configured = std::env::var_os(var).map(PathBuf::from);
+    let dir = configured.clone().unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures")
+            .join(subdir)
+    });
+    let bin = dir.join("busybox");
     match std::fs::read(&bin) {
         Ok(b) => Some(b),
-        Err(_) if std::env::var_os("CI").is_some() => {
+        Err(_) if std::env::var_os("CI").is_some() || configured.is_some() => {
             panic!(
-                "{} missing: CI must run `cargo xtask fixtures` first",
+                "{} missing: run `cargo xtask fixtures` first",
                 bin.display()
             )
         }
@@ -53,6 +61,38 @@ fn busybox() -> Option<Vec<u8>> {
             None
         }
     }
+}
+
+/// `tests/guests/job_control.rs`, compiled once per test process.
+fn job_control_elf() -> &'static [u8] {
+    static ELF: OnceLock<Vec<u8>> = OnceLock::new();
+    ELF.get_or_init(|| {
+        let dir = TempDir::new();
+        let out = dir.0.join("job_control");
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/guests/job_control.rs");
+        let target = if cfg!(target_arch = "aarch64") {
+            "aarch64-unknown-linux-musl"
+        } else {
+            "x86_64-unknown-linux-musl"
+        };
+        let child = Command::new("rustc")
+            .args(["--edition=2024", "--target", target])
+            .args(["-C", "linker=rust-lld", "-C", "target-feature=+crt-static"])
+            .args(["-C", "relocation-model=static", "-O", "-o"])
+            .arg(&out)
+            .arg(&src)
+            .stdin(Stdio::null())
+            .stderr(File::create(dir.stderr()).unwrap())
+            .spawn()
+            .expect("spawn rustc for the job-control guest");
+        let mut rustc = Warden {
+            child,
+            stderr: dir.stderr(),
+        };
+        let status = rustc.wait_exit(Duration::from_secs(120));
+        assert!(status.success(), "rustc: {}", rustc.stderr_text());
+        std::fs::read(&out).unwrap()
+    })
 }
 
 struct TempDir(PathBuf);
@@ -81,6 +121,9 @@ impl TempDir {
         for applet in APPLETS {
             std::os::unix::fs::symlink("busybox", bin.join(applet)).unwrap();
         }
+        std::fs::write(bin.join("jobctl"), job_control_elf()).unwrap();
+        std::fs::set_permissions(bin.join("jobctl"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
         dir
     }
 
@@ -591,4 +634,188 @@ fn control_socket_mode_leaves_stdio_alone_before_start() {
     let mut left = Vec::new();
     ours.read_to_end(&mut left).unwrap();
     assert_eq!(left, b"not for the warden\n");
+}
+
+/// The reviewer's hang: `SIGSTOP`, `WUNTRACED`, both threads frozen, `SIGCONT`,
+/// `WCONTINUED`, both threads counting, 20 times.
+#[test]
+fn job_control_stops_and_continues_every_thread() {
+    let Some(elf) = busybox() else { return };
+    let dir = TempDir::with_busybox(&elf);
+    let mut warden = Warden::spawn(
+        &dir,
+        &["--run", "/bin/jobctl", "--", "stopcont"],
+        Stdio::null(),
+        Stdio::piped(),
+    );
+    let mut out = String::new();
+    let mut stdout = warden.child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        let _ = stdout.read_to_string(&mut out);
+        out
+    });
+    let status = warden.wait_exit(Duration::from_secs(60));
+    let out = reader.join().unwrap();
+    assert_eq!(status.code(), Some(0), "{out}{}", warden.stderr_text());
+    assert!(out.contains("iter 19 ok\nstopcont done"), "{out}");
+}
+
+/// `^Z` on a foreground job with a ticking second thread stops the ticks too.
+#[test]
+fn tty_ctrl_z_stops_every_thread_of_the_job() {
+    let Some(elf) = busybox() else { return };
+    let dir = TempDir::with_busybox(&elf);
+    let (mut warden, mut sh, _master) = shell_on_host_pty(&dir);
+    sh.expect(PROMPT);
+    sh.send(b"/bin/jobctl ticker\r");
+    sh.expect("tick3");
+    sh.send(b"\x1a");
+    sh.expect("Stopped");
+    sh.expect(PROMPT);
+    thread::sleep(Duration::from_millis(1000));
+    let stopped = sh.run("echo still", "\r");
+    assert!(
+        !stopped.contains("tick"),
+        "ticks while stopped: {stopped:?}"
+    );
+    sh.send(b"fg\r");
+    sh.expect("tick");
+    sh.send(b"\x03");
+    sh.expect(PROMPT);
+    sh.send(b"exit 4\r");
+    assert_eq!(warden.wait_exit(WAIT).code(), Some(4));
+}
+
+/// `printf 'echo hello\n' | rvisor-warden --tty --run /bin/sh`: the input is
+/// read and answered before the end of stdin hangs the terminal up.
+#[test]
+fn tty_piped_input_is_answered_before_the_hangup() {
+    let Some(elf) = busybox() else { return };
+    let dir = TempDir::with_busybox(&elf);
+    let mut warden = Warden::spawn(
+        &dir,
+        &["--tty", "--run", "/bin/sh"],
+        Stdio::piped(),
+        Stdio::piped(),
+    );
+    let mut stdin = warden.child.stdin.take().unwrap();
+    stdin.write_all(b"echo hello\n").unwrap();
+    drop(stdin);
+    let mut out = String::new();
+    let mut stdout = warden.child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        let _ = stdout.read_to_string(&mut out);
+        out
+    });
+    let status = warden.wait_exit(WAIT);
+    let out = reader.join().unwrap();
+    assert!(
+        out.contains("echo hello\r\nhello\r\n"),
+        "{status:?} {out:?}"
+    );
+}
+
+/// A stdin pipe left `O_NONBLOCK` with its writer open is not end of file, with
+/// or without a terminal.
+#[test]
+fn nonblocking_stdin_is_waited_on_not_taken_as_eof() {
+    let Some(elf) = busybox() else { return };
+    let dir = TempDir::with_busybox(&elf);
+    for tty in [false, true] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        rustix::io::ioctl_fionbio(&reader, true).unwrap();
+        let args: &[&str] = if tty {
+            &["--tty", "--run", "/bin/sh"]
+        } else {
+            &["--run", "/bin/sh", "--", "-c", "cat; echo done"]
+        };
+        let mut warden = Warden::spawn(&dir, args, Stdio::from(reader), Stdio::piped());
+        let stdout = warden.child.stdout.take().unwrap();
+        let mut sh = Screen::new(stdout, Box::new(writer));
+        thread::sleep(Duration::from_millis(1000));
+        assert!(
+            warden.child.try_wait().unwrap().is_none(),
+            "tty={tty}: {}",
+            sh.all()
+        );
+        sh.send(b"echo abc\n");
+        sh.expect(if tty { "abc\r\n" } else { "abc\n" });
+        sh.input = None;
+        let status = warden.wait_exit(WAIT);
+        if tty {
+            assert_eq!(status.code(), Some(128 + 1));
+        } else {
+            sh.expect("done\n");
+            assert_eq!(status.code(), Some(0));
+        }
+    }
+}
+
+/// A stdout pipe left `O_NONBLOCK` and read slowly loses no guest output.
+#[test]
+fn nonblocking_stdout_loses_no_output() {
+    let Some(elf) = busybox() else { return };
+    let dir = TempDir::with_busybox(&elf);
+    let script = "i=0; while [ $i -lt 3000 ]; do echo line $i; i=$((i+1)); done; exit 5";
+    for tty in [false, true] {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        rustix::io::ioctl_fionbio(&writer, true).unwrap();
+        let mut args = vec!["--run", "/bin/sh", "--", "-c", script];
+        if tty {
+            args.insert(0, "--tty");
+        }
+        let mut warden = Warden::spawn(&dir, &args, Stdio::null(), Stdio::from(writer));
+        let slow = thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => return out,
+                    Ok(n) => out.extend_from_slice(&chunk[..n]),
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        assert_eq!(warden.wait_exit(WAIT).code(), Some(5), "tty={tty}");
+        let out = String::from_utf8_lossy(&slow.join().unwrap()).into_owned();
+        assert_eq!(out.matches("line ").count(), 3000, "tty={tty}");
+        assert!(out.contains("line 2999"), "tty={tty}");
+    }
+}
+
+/// A stdout whose reader never reads does not keep a finished warden alive.
+#[test]
+fn tty_teardown_does_not_wait_for_a_stalled_stdout() {
+    let Some(elf) = busybox() else { return };
+    let dir = TempDir::with_busybox(&elf);
+    let (_reader, writer) = std::io::pipe().unwrap();
+    let mut warden = Warden::spawn(
+        &dir,
+        &[
+            "--tty",
+            "--run",
+            "/bin/sh",
+            "--",
+            "-c",
+            "while :; do echo spam spam spam; done",
+        ],
+        Stdio::null(),
+        Stdio::from(writer),
+    );
+    thread::sleep(Duration::from_millis(1000));
+    for _ in 0..2 {
+        kill_process(warden.pid(), Signal::TERM).unwrap();
+        thread::sleep(Duration::from_millis(200));
+    }
+    let status = warden.wait_exit(Duration::from_secs(15));
+    assert!(
+        status.code().is_some(),
+        "{status:?}: {}",
+        warden.stderr_text()
+    );
+    assert!(
+        warden.stderr_text().contains("not draining"),
+        "{}",
+        warden.stderr_text()
+    );
 }
