@@ -4,8 +4,8 @@ use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
     CancelResponse, CancelStatus, CreateFlags, CreateMode, DrainRequest, DrainResponse, ExitReason,
     ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
-    JobId, JobKind, JobLimits, JobTier, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm,
-    MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION,
+    JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest, JoinResponse, LeaderTerm,
+    LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION,
     PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord, PreemptionOutcome,
     RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
     SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
@@ -58,14 +58,20 @@ fn create_record_fixed_192_bytes_and_flags() {
     assert_eq!(bytes.len(), 192);
     assert_eq!(JobCreateRequest::decode(&bytes).unwrap(), req);
 
+    // The on-demand tier keeps discriminant 0 and stays the default.
+    assert_eq!(JobTier::OnDemand as u8, 0);
+    assert_eq!(JobTier::default(), JobTier::OnDemand);
+
     // Byte 3 is the job kind: a sandbox encodes as 0 and an unknown kind is refused.
     assert_eq!(bytes[3], JobKind::Sandbox as u8);
     assert_eq!(
         JobCreateRequest::decode(&bytes).unwrap().kind,
         JobKind::Sandbox
     );
+    // The image-build kind is reserved at 1 and refused until something implements it.
+    assert_eq!(JobKind::RESERVED_IMAGE_BUILD, 1);
     let mut unknown_kind = bytes;
-    unknown_kind[3] = 1;
+    unknown_kind[3] = JobKind::RESERVED_IMAGE_BUILD;
     assert_eq!(
         JobCreateRequest::decode(&unknown_kind),
         Err(WireError::InvalidDiscriminant {
@@ -82,14 +88,33 @@ fn create_record_fixed_192_bytes_and_flags() {
     let mut resume = bad;
     resume.flags = CreateFlags::new(
         CreateMode::Resume,
-        JobTier::General,
+        JobTier::OnDemand,
         PreemptionOutcome::Move,
         false,
     );
     let rbytes = resume.encode().unwrap();
     assert_eq!(JobCreateRequest::decode(&rbytes).unwrap(), resume);
 
+    // Byte 146 is the runtime: only `rvisor` (0) exists and anything else is refused.
+    assert_eq!(rbytes[146], JobRuntime::Rvisor as u8);
+    assert_eq!(JobRuntime::Rvisor as u8, 0);
+    let mut other_runtime = rbytes;
+    other_runtime[146] = 1;
+    assert_eq!(
+        JobCreateRequest::decode(&other_runtime),
+        Err(WireError::InvalidDiscriminant {
+            field: "create_record.runtime",
+            value: 1
+        })
+    );
+
     // Reserved bytes must be zero.
+    let mut dirty = rbytes;
+    dirty[147] = 1;
+    assert_eq!(
+        JobCreateRequest::decode(&dirty),
+        Err(WireError::NonZeroReserved("create_record.reserved"))
+    );
     let mut dirty = rbytes;
     dirty[191] = 1;
     assert_eq!(

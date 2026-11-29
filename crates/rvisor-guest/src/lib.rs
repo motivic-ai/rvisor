@@ -398,9 +398,10 @@ mod tests {
 
     #[test]
     fn meta_helpers_and_path_traversal_rejection() {
-        assert_eq!(parse_job_tier("general"), Some(JobTier::General));
+        assert_eq!(parse_job_tier("on-demand"), Some(JobTier::OnDemand));
         assert_eq!(parse_job_tier("SPOT"), Some(JobTier::Spot));
         assert_eq!(parse_job_tier("batch"), None);
+        assert_eq!(parse_job_tier("general"), None);
 
         assert_eq!(parse_job_id("7:42"), Some(JobId::new(7, 42)));
         assert_eq!(

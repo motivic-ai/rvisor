@@ -243,7 +243,7 @@ class _MockControlPlane:
                             "attempt": 1,
                             "epoch": 1,
                             "control_endpoint": f"sim://worker-1/{jid}",
-                            "tier": payload.get("tier", "general"),
+                            "tier": payload.get("tier", "on-demand"),
                             "preemption_outcome": payload.get("preemption_outcome", "move"),
                             "image": payload.get("image"),
                             "spec_digest": payload.get("spec_digest"),

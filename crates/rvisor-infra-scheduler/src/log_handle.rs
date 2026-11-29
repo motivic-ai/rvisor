@@ -1,0 +1,422 @@
+//! Unified log interface abstracting embedded colocated [`SharedShardLog`] and
+//! standalone remote `rvisor-infra-log` TCP [`LogClient`] connections.
+//!
+//! Both modes drive the exact same scheduler placement, refusal-retry, readiness,
+//! cancellation, and exit loops.
+
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rvisor_infra_log::rpc::{RpcError, WorkerSummary};
+use rvisor_infra_log::{
+    ExitOutcome, LogClient, LogError, PendingCreatesBatch, PlacementOutcome, ReadyReport,
+    SharedShardLog,
+};
+use rvisor_protocol::{
+    ExitRecord, JobId, LeaderTerm, PlacementEpoch, PlacementRecord, ShardId, WorkerId,
+};
+
+const REMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Result of attempting to commit an [`ExitRecord`] to the request log.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExitAppendResult {
+    /// Freshly recorded terminal exit (`exit_count == 1`).
+    Recorded {
+        record: ExitRecord,
+        exit_count: u64,
+        log_index: u64,
+    },
+    /// Idempotent duplicate of an already-recorded terminal exit (`exit_count == 1`).
+    Deduplicated { record: ExitRecord, exit_count: u64 },
+    /// Non-terminal [`rvisor_protocol::ExitReason::Moved`] accepted without terminating job.
+    NonTerminalMoved { record: ExitRecord },
+    /// Exit named an older/superseded `(worker_id, attempt, epoch)` or already-exited
+    /// different incarnation; scheduler should still reply `ExitAck` so the worker
+    /// retires its obsolete outbox entry without disturbing any newer live placement.
+    StalePlacement,
+    /// Log rejected the write because the scheduler's `LeaderTerm` is stale/mismatched.
+    StaleLeaderTerm,
+    /// Unexpected log rejection or I/O failure; do not ack so the worker retries.
+    Error(String),
+}
+
+/// Result of attempting to commit a [`PlacementRecord`] to the request log.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PlacementAppendResult {
+    /// Placement committed cleanly.
+    Committed(PlacementOutcome),
+    /// Job is no longer live (already exited or not found).
+    JobNotLive(String),
+    /// Log rejected due to stale or future `LeaderTerm`.
+    LeaderTermMismatch(String),
+    /// Log rejected due to stale `PlacementEpoch` (carrying the minimum valid epoch if known).
+    StaleEpoch {
+        expected_min: Option<PlacementEpoch>,
+        message: String,
+    },
+    /// Other rejection or transport error.
+    Error(String),
+}
+
+/// Internal remote log handle keeping long-poll operations isolated from fast
+/// mutations (`append_placement`, `append_exit`, `report_ready`, `register_worker`)
+/// so a blocking `poll_pending_creates` never stalls worker events or exits.
+pub struct RemoteLogHandle {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    poll_client: Mutex<Option<LogClient>>,
+    ops_client: Mutex<Option<LogClient>>,
+}
+
+impl RemoteLogHandle {
+    /// Resolve `addr` and verify initial connectivity via `ping()`.
+    pub fn connect(addr: &str) -> io::Result<(Self, (ShardId, LeaderTerm, u64))> {
+        let mut last_err = None;
+        for sa in addr.to_socket_addrs()? {
+            match LogClient::connect(sa, REMOTE_RPC_TIMEOUT) {
+                Ok(mut client) => match client.ping() {
+                    Ok(pong) => {
+                        let handle = Self {
+                            addr: sa,
+                            stop: Arc::new(AtomicBool::new(false)),
+                            poll_client: Mutex::new(None),
+                            ops_client: Mutex::new(Some(client)),
+                        };
+                        return Ok((handle, pong));
+                    }
+                    Err(err) => {
+                        last_err = Some(io::Error::other(err.to_string()));
+                    }
+                },
+                Err(err) => {
+                    last_err = Some(io::Error::other(err.to_string()));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("failed to resolve remote log address '{addr}'"),
+            )
+        }))
+    }
+
+    fn signal_shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        // Drop any idle cached clients without blocking if an RPC is currently in flight;
+        // in-flight calls observe `stop` on return and will not reconnect or retry.
+        if let Ok(mut guard) = self.ops_client.try_lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.poll_client.try_lock() {
+            *guard = None;
+        }
+    }
+
+    fn with_client<T, F>(&self, slot: &Mutex<Option<LogClient>>, mut f: F) -> Result<T, RpcError>
+    where
+        F: FnMut(&mut LogClient) -> Result<T, RpcError>,
+    {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(RpcError::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "remote log handle shutting down",
+            )));
+        }
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        for attempt in 0..2 {
+            if self.stop.load(Ordering::Acquire) {
+                *guard = None;
+                return Err(RpcError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "remote log handle shutting down",
+                )));
+            }
+            if guard.is_none() {
+                *guard = Some(LogClient::connect(self.addr, REMOTE_RPC_TIMEOUT)?);
+            }
+            let client = guard.as_mut().expect("client populated above");
+            match f(client) {
+                Ok(val) => {
+                    if self.stop.load(Ordering::Acquire) {
+                        *guard = None;
+                    }
+                    return Ok(val);
+                }
+                Err(err) => {
+                    // Drop potentially broken stream and retry at most once on transient I/O
+                    // errors, unless shutdown has been signaled.
+                    *guard = None;
+                    if attempt == 1
+                        || self.stop.load(Ordering::Acquire)
+                        || !matches!(err, RpcError::Io(_))
+                    {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        unreachable!("loop returns on second attempt")
+    }
+}
+
+/// Shared handle to either an embedded colocated [`SharedShardLog`] or a standalone
+/// remote `rvisor-infra-log` TCP server.
+pub enum LogHandle {
+    Embedded(SharedShardLog),
+    Remote(RemoteLogHandle),
+}
+
+impl LogHandle {
+    /// Return the embedded [`SharedShardLog`] if running in colocated mode.
+    pub fn embedded(&self) -> Option<&SharedShardLog> {
+        match self {
+            Self::Embedded(log) => Some(log),
+            Self::Remote(_) => None,
+        }
+    }
+
+    /// Returns `true` when backed by a colocated [`SharedShardLog`].
+    pub fn is_embedded(&self) -> bool {
+        matches!(self, Self::Embedded(_))
+    }
+
+    /// Signal shutdown to wake blocked embedded long-pollers/RPC handlers and stop
+    /// remote log retries cleanly.
+    pub fn signal_shutdown(&self) {
+        match self {
+            Self::Embedded(log) => log.signal_shutdown(),
+            Self::Remote(remote) => remote.signal_shutdown(),
+        }
+    }
+
+    /// Query `(shard_id, leader_term, log_index)` from the backing log.
+    pub fn ping(&self) -> Result<(ShardId, LeaderTerm, u64), String> {
+        match self {
+            Self::Embedded(log) => Ok(log.ping()),
+            Self::Remote(remote) => remote
+                .with_client(&remote.ops_client, |c| c.ping())
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Long-poll for pending creates committed after `after_log_index`.
+    pub fn poll_pending_creates(
+        &self,
+        after_log_index: u64,
+        wait_ms: u64,
+    ) -> Result<PendingCreatesBatch, String> {
+        match self {
+            Self::Embedded(log) => Ok(log.poll_pending_creates(after_log_index, wait_ms)),
+            Self::Remote(remote) => remote
+                .with_client(&remote.poll_client, |c| {
+                    c.poll_pending_creates(after_log_index, wait_ms)
+                })
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Commit a [`PlacementRecord`] under strict `leader_term` fencing.
+    pub fn append_placement(
+        &self,
+        leader_term: LeaderTerm,
+        record: PlacementRecord,
+    ) -> PlacementAppendResult {
+        match self {
+            Self::Embedded(log) => match log.append_placement(leader_term, record) {
+                Ok(outcome) => PlacementAppendResult::Committed(outcome),
+                Err(err @ (LogError::JobNotLive(_) | LogError::JobNotFound(_))) => {
+                    PlacementAppendResult::JobNotLive(err.to_string())
+                }
+                Err(
+                    err @ (LogError::StaleLeaderTerm { .. } | LogError::FutureLeaderTerm { .. }),
+                ) => PlacementAppendResult::LeaderTermMismatch(err.to_string()),
+                Err(err @ LogError::StalePlacementEpoch { expected_min, .. }) => {
+                    PlacementAppendResult::StaleEpoch {
+                        expected_min: Some(expected_min),
+                        message: err.to_string(),
+                    }
+                }
+                Err(err) => PlacementAppendResult::Error(err.to_string()),
+            },
+            Self::Remote(remote) => {
+                match remote.with_client(&remote.ops_client, |c| {
+                    c.append_placement(leader_term, record)
+                }) {
+                    Ok(Ok(outcome)) => PlacementAppendResult::Committed(outcome),
+                    Ok(Err(msg)) => classify_remote_placement_error(msg),
+                    Err(err) => PlacementAppendResult::Error(err.to_string()),
+                }
+            }
+        }
+    }
+
+    /// Commit an [`ExitRecord`] under strict `leader_term` fencing.
+    pub fn append_exit(&self, leader_term: LeaderTerm, record: ExitRecord) -> ExitAppendResult {
+        match self {
+            Self::Embedded(log) => match log.append_exit(leader_term, record) {
+                Ok(ExitOutcome::Recorded {
+                    record,
+                    exit_count,
+                    log_index,
+                }) => ExitAppendResult::Recorded {
+                    record,
+                    exit_count,
+                    log_index,
+                },
+                Ok(ExitOutcome::Deduplicated { record, exit_count }) => {
+                    ExitAppendResult::Deduplicated { record, exit_count }
+                }
+                Ok(ExitOutcome::NonTerminalMoved { record }) => {
+                    ExitAppendResult::NonTerminalMoved { record }
+                }
+                Err(LogError::StaleExit { .. }) => ExitAppendResult::StalePlacement,
+                Err(LogError::StaleLeaderTerm { .. } | LogError::FutureLeaderTerm { .. }) => {
+                    ExitAppendResult::StaleLeaderTerm
+                }
+                Err(err) => ExitAppendResult::Error(err.to_string()),
+            },
+            Self::Remote(remote) => {
+                match remote.with_client(&remote.ops_client, |c| c.append_exit(leader_term, record))
+                {
+                    Ok(Ok(ExitOutcome::Recorded {
+                        record,
+                        exit_count,
+                        log_index,
+                    })) => ExitAppendResult::Recorded {
+                        record,
+                        exit_count,
+                        log_index,
+                    },
+                    Ok(Ok(ExitOutcome::Deduplicated { record, exit_count })) => {
+                        ExitAppendResult::Deduplicated { record, exit_count }
+                    }
+                    Ok(Ok(ExitOutcome::NonTerminalMoved { record })) => {
+                        ExitAppendResult::NonTerminalMoved { record }
+                    }
+                    Ok(Err(msg)) => classify_remote_exit_error(msg),
+                    Err(err) => ExitAppendResult::Error(err.to_string()),
+                }
+            }
+        }
+    }
+
+    /// Report ephemeral readiness or startup failure for a job placement.
+    pub fn report_ready(&self, report: ReadyReport) -> Result<(), String> {
+        match self {
+            Self::Embedded(log) => {
+                log.report_ready(report);
+                Ok(())
+            }
+            Self::Remote(remote) => remote
+                .with_client(&remote.ops_client, |c| c.report_ready(report.clone()))
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Register or update a worker entry in the log's ephemeral worker directory.
+    pub fn register_worker(&self, worker: WorkerSummary) -> Result<(), String> {
+        match self {
+            Self::Embedded(log) => {
+                log.register_worker(worker);
+                Ok(())
+            }
+            Self::Remote(remote) => remote
+                .with_client(&remote.ops_client, |c| c.register_worker(worker.clone()))
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Remove a worker entry from the log's ephemeral worker directory.
+    pub fn unregister_worker(&self, worker_id: WorkerId) -> Result<(), String> {
+        match self {
+            Self::Embedded(log) => {
+                log.unregister_worker(worker_id);
+                Ok(())
+            }
+            Self::Remote(remote) => remote
+                .with_client(&remote.ops_client, |c| c.unregister_worker(worker_id))
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Look up the current live [`PlacementRecord`] for `job_id`.
+    pub fn placement(&self, job_id: JobId) -> Result<Option<PlacementRecord>, String> {
+        match self {
+            Self::Embedded(log) => Ok(log.placement(job_id)),
+            Self::Remote(remote) => remote
+                .with_client(&remote.ops_client, |c| c.query_job(job_id))
+                .map(|status| status.placement)
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+fn classify_remote_placement_error(msg: String) -> PlacementAppendResult {
+    if msg.starts_with("job ") && (msg.ends_with(" is not live") || msg.ends_with(" not found")) {
+        PlacementAppendResult::JobNotLive(msg)
+    } else if msg.starts_with("stale leader term") || msg.starts_with("future leader term") {
+        PlacementAppendResult::LeaderTermMismatch(msg)
+    } else if msg.starts_with("stale placement epoch") {
+        let expected_min = parse_expected_min_epoch(&msg);
+        PlacementAppendResult::StaleEpoch {
+            expected_min,
+            message: msg,
+        }
+    } else {
+        PlacementAppendResult::Error(msg)
+    }
+}
+
+fn parse_expected_min_epoch(msg: &str) -> Option<PlacementEpoch> {
+    // Matches `LogError::StalePlacementEpoch` display format:
+    // "stale placement epoch for <shard>:<seq>: expected >= <min>, got <got>"
+    let (_, after) = msg.split_once("expected >= ")?;
+    let num_str = after.split([',', ' ']).next()?;
+    num_str.parse::<u64>().ok().map(PlacementEpoch)
+}
+
+fn classify_remote_exit_error(msg: String) -> ExitAppendResult {
+    if msg.starts_with("stale exit for ") {
+        ExitAppendResult::StalePlacement
+    } else if msg.starts_with("stale leader term") || msg.starts_with("future leader term") {
+        ExitAppendResult::StaleLeaderTerm
+    } else {
+        ExitAppendResult::Error(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_error_classification_is_strictly_anchored() {
+        assert!(matches!(
+            classify_remote_placement_error("job 0:5 is not live".into()),
+            PlacementAppendResult::JobNotLive(_)
+        ));
+        assert!(matches!(
+            classify_remote_placement_error("job 0:5 not found".into()),
+            PlacementAppendResult::JobNotLive(_)
+        ));
+        // Unanchored error mentioning "not found" must NOT be misclassified as JobNotLive.
+        assert!(matches!(
+            classify_remote_placement_error("io error: file not found".into()),
+            PlacementAppendResult::Error(_)
+        ));
+        assert!(matches!(
+            classify_remote_placement_error(
+                "stale placement epoch for 0:1: expected >= 7, got 3".into()
+            ),
+            PlacementAppendResult::StaleEpoch {
+                expected_min: Some(PlacementEpoch(7)),
+                ..
+            }
+        ));
+    }
+}
