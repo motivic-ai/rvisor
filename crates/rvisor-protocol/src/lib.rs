@@ -13,18 +13,18 @@ pub mod warden;
 pub mod worker;
 
 pub use ids::{
-    Attempt, BlobClass, BlobId, BlobTag, Digest, HashAlgorithm, LeaderTerm, LeaseTerm,
-    PlacementEpoch, PolicyId, RequestId, SandboxId, ShapeClassId, ShardId, TenantId, WorkerId,
+    Attempt, BlobClass, BlobId, BlobTag, Digest, HashAlgorithm, JobId, LeaderTerm, LeaseTerm,
+    PlacementEpoch, PolicyId, RequestId, ShapeClassId, ShardId, TenantId, WorkerId,
 };
 pub use records::{
-    AffinityHint, CreateFlags, CreateMode, ExitReason, ExitRecord, JobTier, PlacementKind,
-    PlacementRecord, PreemptionOutcome, SandboxCreateRequest,
+    AffinityHint, CreateFlags, CreateMode, ExitReason, ExitRecord, JobCreateRequest, JobKind,
+    JobTier, PlacementKind, PlacementRecord, PreemptionOutcome,
 };
 pub use warden::{WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate};
 pub use worker::{
     AdmitDecision, CancelRequest, CancelResponse, CancelStatus, DrainRequest, DrainResponse,
-    ExitReport, FrameHeader, HostArch, HostProbe, JoinRequest, JoinResponse, ReadyOutcome,
-    RefusalReason, SandboxLimits, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
+    ExitReport, FrameHeader, HostArch, HostProbe, JobLimits, JoinRequest, JoinResponse,
+    ReadyOutcome, RefusalReason, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
     SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
     WorkerMessage,
 };

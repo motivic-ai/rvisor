@@ -8,7 +8,10 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+lz4_flex = { workspace = true }
+rotary-sha256 = { workspace = true }
 rvisor-protocol = { workspace = true }
+sha2 = { workspace = true }
 
 [lints]
 workspace = true
