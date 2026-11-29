@@ -2010,7 +2010,8 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
     // 2. `_IOWR('F', NV_ESC_RM_CONTROL, ...)` MUST run RM control validation
     //    and output filtering (never bypass into `_ => Ok(())`)!
     // -----------------------------------------------------------------------
-    let rm_ctrl_iowr = nv_iowr(nv_abi_const::NV_ESC_RM_CONTROL, 32);
+    // `_IOC_SIZE` must equal the (flat) block length on ABI-wired proxies.
+    let rm_ctrl_iowr = |len: usize| nv_iowr(nv_abi_const::NV_ESC_RM_CONTROL, len as u32);
 
     // 2a. Valid GET_ATTACHED_IDS via `_IOWR('F', NV_ESC_RM_CONTROL, ...)` MUST
     //     filter out unassigned host GPU 0x100 and emit ONLY VIRTUAL_GPU_ID_BASE!
@@ -2029,7 +2030,7 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
         .ioctl(
             IoctlCaller::Guest,
             ctl.guest_fd,
-            rm_ctrl_iowr,
+            rm_ctrl_iowr(attached_buf.len()),
             0x55_1000,
             attached_buf.len(),
             mem.as_ref(),
@@ -2071,7 +2072,7 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
         proxy.ioctl(
             IoctlCaller::Guest,
             ctl.guest_fd,
-            rm_ctrl_iowr,
+            rm_ctrl_iowr(bad_id_buf.len()),
             0x55_1400,
             bad_id_buf.len(),
             mem.as_ref(),
@@ -2129,12 +2130,7 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
     //    closed under DriverAbi (both bare and `_IOWR('F', ...)` forms)!
     // -----------------------------------------------------------------------
     for (nr, sz) in [
-        (nv_abi_const::NV_ESC_IOCTL_XFER_CMD, 16usize),
-        (nv_abi_const::NV_ESC_RM_VID_HEAP_CONTROL, 184),
-        (nv_abi_const::NV_ESC_RM_ALLOC_MEMORY, 56),
-        (nv_abi_const::NV_ESC_RM_DUP_OBJECT, 28),
-        (nv_abi_const::NV_ESC_RM_MAP_MEMORY, 56),
-        (nv_abi_const::NV_ESC_REGISTER_FD, 4),
+        (nv_abi_const::NV_ESC_RM_VID_HEAP_CONTROL, 184usize),
         (nv_abi_const::NV_ESC_RM_SHARE, 24),
     ] {
         for req in [u64::from(nr), nv_iowr(nr, sz as u32)] {
@@ -2155,8 +2151,32 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
         }
     }
 
-    // Untranslated UVM Custom commands (`UVM_MAP_EXTERNAL_ALLOCATION`, `UVM_MM_INITIALIZE`,
-    // `UVM_REGISTER_CHANNEL`, `UVM_REGISTER_GPU_VASPACE`) MUST fail closed!
+    // Descriptor-bearing commands are translated now (see `fd_translation.rs`); a zeroed
+    // struct (fd 0 / unassigned UUID / wrong size) must still fail before the broker.
+    let before_fd_cmds = proxy.passthrough().dispatched_ioctl_count();
+    for (nr, sz) in [
+        (nv_abi_const::NV_ESC_IOCTL_XFER_CMD, 16usize),
+        (nv_abi_const::NV_ESC_RM_ALLOC_MEMORY, 56),
+        (nv_abi_const::NV_ESC_RM_DUP_OBJECT, 28),
+        (nv_abi_const::NV_ESC_RM_MAP_MEMORY, 56),
+        (nv_abi_const::NV_ESC_REGISTER_FD, 4),
+    ] {
+        for req in [u64::from(nr), nv_iowr(nr, sz as u32)] {
+            assert!(
+                proxy
+                    .ioctl(
+                        IoctlCaller::Guest,
+                        ctl.guest_fd,
+                        req,
+                        0x55_2000,
+                        sz,
+                        mem.as_ref()
+                    )
+                    .is_err(),
+                "zeroed frontend ioctl 0x{req:x} must fail closed"
+            );
+        }
+    }
     for (cmd, sz) in [
         (nv_abi_const::UVM_MAP_EXTERNAL_ALLOCATION, 64usize),
         (nv_abi_const::UVM_MM_INITIALIZE, 8),
@@ -2164,30 +2184,29 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
         (nv_abi_const::UVM_REGISTER_GPU_VASPACE, 32),
     ] {
         assert!(
-            matches!(
-                proxy.ioctl(
+            proxy
+                .ioctl(
                     IoctlCaller::Guest,
                     uvm.guest_fd,
                     u64::from(cmd),
                     0x55_2000,
                     sz,
                     mem.as_ref(),
-                ),
-                Err(PassthroughError::IoctlDenied { .. })
-            ),
-            "untranslated UVM ioctl 0x{cmd:x} must fail closed under DriverAbi"
+                )
+                .is_err(),
+            "zeroed UVM ioctl 0x{cmd:x} must fail closed"
         );
     }
+    assert_eq!(proxy.passthrough().dispatched_ioctl_count(), before_fd_cmds);
 
     // -----------------------------------------------------------------------
     // 4. `NV_ESC_RM_ALLOC` oversized payload (> `spec.max_payload` == 48 B)
     //    MUST be rejected with `ParamTooLarge` BEFORE touching broker!
     // -----------------------------------------------------------------------
-    let rm_alloc_iowr = nv_iowr(nv_abi_const::NV_ESC_RM_ALLOC, 48);
     for (req, bad_len) in [
         (NV_ESC_RM_ALLOC, 49usize),
         (NV_ESC_RM_ALLOC, 4096),
-        (rm_alloc_iowr, 64),
+        (nv_iowr(nv_abi_const::NV_ESC_RM_ALLOC, 64), 64),
     ] {
         assert!(
             matches!(
@@ -2217,8 +2236,10 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
     // -----------------------------------------------------------------------
     proxy.arm_gate_after_locks(true).unwrap();
 
-    mem.write_bytes(0x55_3000, assigned_gpu.uuid.as_bytes())
-        .unwrap();
+    let mut reg_gpu = [0u8; 40];
+    reg_gpu[0..16].copy_from_slice(assigned_gpu.uuid.as_bytes());
+    reg_gpu[24..28].copy_from_slice(&(-1i32).to_le_bytes());
+    mem.write_bytes(0x55_3000, &reg_gpu).unwrap();
     let p_uvm = Arc::clone(&proxy);
     let m_uvm = Arc::clone(&mem);
     let uvm_done = Arc::new(AtomicBool::new(false));
@@ -2230,7 +2251,7 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
                 uvm.guest_fd,
                 u64::from(nv_abi_const::UVM_REGISTER_GPU),
                 0x55_3000,
-                16,
+                40,
                 m_uvm.as_ref(),
             )
             .unwrap();
@@ -2627,9 +2648,9 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
         Err(PassthroughError::DeviceNotAssigned(_))
     ));
 
-    // 2. Non-negative `rmCtrlFd` (0 or 42) must fail closed so untrusted FD numbers
-    // never reach `nvidia-uvm`'s `fget(params->rmCtrlFd)` in the broker process.
-    for bad_fd in [0i32, 42i32] {
+    // 2. A `rmCtrlFd` that is not an open frontend descriptor (0, 42, the UVM fd) fails
+    // closed so untrusted FD numbers never reach `nvidia-uvm`'s `fget(params->rmCtrlFd)`.
+    for bad_fd in [0i32, 42i32, uvm.guest_fd.0 as i32] {
         reg[0..16].copy_from_slice(mig_uuid.as_bytes());
         reg[24..28].copy_from_slice(&bad_fd.to_le_bytes());
         mem.write_bytes(0x56_0000, &reg).unwrap();
@@ -2643,7 +2664,7 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
                     40,
                     &mem,
                 ),
-                Err(PassthroughError::ValidationFailed(_))
+                Err(PassthroughError::ValidationFailed(_) | PassthroughError::UnknownGuestFd(_))
             ),
             "UVM_REGISTER_GPU must reject rmCtrlFd={bad_fd} fail-closed"
         );
@@ -2663,8 +2684,8 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
         Err(PassthroughError::ValidationFailed(_))
     ));
 
-    // 3. Assigned `mig_uuid` + `rmCtrlFd == -1` succeeds and keeps `WRITE_ONLY`
-    // (guest buffer still contains `mig_uuid`, never overwritten with `host_uuid`).
+    // 3. Assigned `mig_uuid` + `rmCtrlFd == -1` succeeds; copy-out restores the guest's
+    // `mig_uuid` (never the translated `host_uuid`).
     reg[0..16].copy_from_slice(mig_uuid.as_bytes());
     reg[24..28].copy_from_slice(&(-1i32).to_le_bytes());
     mem.write_bytes(0x56_0000, &reg).unwrap();
@@ -2683,7 +2704,7 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
     assert_eq!(
         &after[0..16],
         mig_uuid.as_bytes(),
-        "WRITE_ONLY must not copy translated host_uuid back into guest memory"
+        "copy-out must not leak the translated host_uuid into guest memory"
     );
 
     // 4. `UVM_UNREGISTER_CHANNEL` is excluded from `is_safe_uvm_simple` (R550..R580
@@ -2726,6 +2747,52 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
         ),
         Err(PassthroughError::ValidationFailed(_))
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpuio_broker_transport_ioctl_staged_patches_fd_on_broker_copy_and_restores_bytes() {
+    use rvisor_warden_gpu::passthrough::{FdPatch, StagedIoctl};
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    const FIONREAD: u64 = 0x541B;
+    let dir = TempDir::new("gpuio-staged");
+    let child = BrokerChild::spawn(&dir, next_test_arena_base(), 2 * 1024 * 1024, "/dev");
+    let t = GpuioBrokerTransport::attach_active(child.socket_path()).unwrap();
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"abc").unwrap();
+    let pipe = t.import_borrowed_fd(reader.as_fd()).unwrap();
+    let null = t.open_device("/dev/null", 2).unwrap();
+
+    // `FIONREAD` writes the readable byte count at offset 0 of the broker's private copy;
+    // the descriptor field (4..8) and nested pointer field (8..16) come back as given.
+    let mut primary = vec![0xEEu8; 16];
+    primary[4..8].copy_from_slice(&77i32.to_le_bytes());
+    let mut staged = StagedIoctl {
+        primary: primary.clone(),
+        nested: Some((8, vec![1, 2, 3, 4])),
+        fd_patch: Some(FdPatch {
+            offset: 4,
+            fd: null,
+        }),
+    };
+    assert_eq!(t.ioctl_staged(pipe, FIONREAD, &mut staged).unwrap(), 0);
+    assert_eq!(&staged.primary[0..4], &3i32.to_le_bytes());
+    assert_eq!(&staged.primary[4..], &primary[4..]);
+    assert_eq!(staged.nested, Some((8, vec![1, 2, 3, 4])));
+
+    staged.fd_patch = Some(FdPatch {
+        offset: 4,
+        fd: BrokerFdId(9999),
+    });
+    assert!(matches!(
+        t.ioctl_staged(pipe, FIONREAD, &mut staged),
+        Err(PassthroughError::UnknownBrokerFd(BrokerFdId(9999)))
+    ));
+    staged.fd_patch = None;
+    assert_eq!(t.ioctl_staged(pipe, FIONREAD, &mut staged).unwrap(), 0);
+    t.detach().unwrap();
 }
 
 #[cfg(target_os = "linux")]

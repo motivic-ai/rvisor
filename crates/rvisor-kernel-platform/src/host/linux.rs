@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::unix::io::IntoRawFd;
+use std::os::unix::io::{AsRawFd, IntoRawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
@@ -168,7 +168,14 @@ impl LinuxHost {
 
     /// Register a read-only [`File`] descriptor for use with [`Host::map_readonly_private`]
     /// and read-only/private `Platform::map` backings (`RegionId(source_id)`).
+    ///
+    /// Rejects descriptors not opened `O_RDONLY`, so no mapping of the source can write
+    /// through to the file.
     pub fn register_readonly_file(&self, file: File) -> Result<u64, HostError> {
+        let flags = sys::fcntl_getfl(file.as_raw_fd()).map_err(errno_to_host)?;
+        if flags & sys::O_ACCMODE != sys::O_RDONLY {
+            return Err(HostError::InvalidArgument);
+        }
         let meta = file.metadata().map_err(io_err_to_host)?;
         let file_len = usize::try_from(meta.len()).map_err(|_| HostError::InvalidArgument)?;
         let raw_fd = file.into_raw_fd();

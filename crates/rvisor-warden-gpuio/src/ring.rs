@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering, f
 use std::thread;
 
 use crate::error::{BrokerError, BrokerErrorCode, Result};
-use crate::protocol::{BrokerFd, IoctlResult};
+use crate::protocol::{BrokerFd, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlResult, MAX_IOCTL_PATCHES};
 use crate::sys;
 
 /// Number of decoupled completion slots and submission queue cells (must be power of two `<= 64`).
@@ -75,7 +75,8 @@ struct IoctlSlot {
     error_code: AtomicU32,
     errno: AtomicI32,
     ret: AtomicI32,
-    _pad: [u32; 4],
+    /// [`IoctlPatch`] words, read by the broker only when `flags` has `IOCTL_FLAG_PATCHED`.
+    patch: [AtomicU32; 2 * MAX_IOCTL_PATCHES],
 }
 
 const _: () = assert!(mem::size_of::<IoctlSlot>() == 64);
@@ -109,6 +110,21 @@ pub struct IoctlJobRequest {
     pub arena_offset: u64,
     pub arena_len: u32,
     pub flags: u32,
+    pub patches: [IoctlPatch; MAX_IOCTL_PATCHES],
+}
+
+impl IoctlJobRequest {
+    /// Request with no patches.
+    pub const fn plain(fd: BrokerFd, request: u64, arena_offset: u64, arena_len: u32) -> Self {
+        Self {
+            fd,
+            request,
+            arena_offset,
+            arena_len,
+            flags: 0,
+            patches: [IoctlPatch::NONE; MAX_IOCTL_PATCHES],
+        }
+    }
 }
 
 /// Shared-memory lock-free ioctl ring mapped in both broker and active warden.
@@ -302,6 +318,12 @@ impl IoctlRing {
         slot.arena_offset.store(req.arena_offset, Ordering::Relaxed);
         slot.arena_len.store(req.arena_len, Ordering::Relaxed);
         slot.flags.store(req.flags, Ordering::Relaxed);
+        if req.flags & IOCTL_FLAG_PATCHED != 0 {
+            for (i, p) in req.patches.iter().enumerate() {
+                slot.patch[2 * i].store(p.word0, Ordering::Relaxed);
+                slot.patch[2 * i + 1].store(p.word1, Ordering::Relaxed);
+            }
+        }
         slot.done_futex.store(WAIT_NONE, Ordering::Relaxed);
         slot.state.store(SLOT_SUBMITTED, Ordering::Release);
 
@@ -500,13 +522,21 @@ impl IoctlRing {
                         continue;
                     }
 
-                    let req = IoctlJobRequest {
-                        fd: BrokerFd(slot.fd.load(Ordering::Relaxed)),
-                        request: slot.request.load(Ordering::Relaxed),
-                        arena_offset: slot.arena_offset.load(Ordering::Relaxed),
-                        arena_len: slot.arena_len.load(Ordering::Relaxed),
+                    let mut req = IoctlJobRequest {
                         flags: slot.flags.load(Ordering::Relaxed),
+                        ..IoctlJobRequest::plain(
+                            BrokerFd(slot.fd.load(Ordering::Relaxed)),
+                            slot.request.load(Ordering::Relaxed),
+                            slot.arena_offset.load(Ordering::Relaxed),
+                            slot.arena_len.load(Ordering::Relaxed),
+                        )
                     };
+                    if req.flags & IOCTL_FLAG_PATCHED != 0 {
+                        for (i, p) in req.patches.iter_mut().enumerate() {
+                            p.word0 = slot.patch[2 * i].load(Ordering::Relaxed);
+                            p.word1 = slot.patch[2 * i + 1].load(Ordering::Relaxed);
+                        }
+                    }
                     return Some(ClaimedRingJob { slot, req });
                 }
             } else if diff < 0 {
@@ -660,13 +690,7 @@ mod tests {
 
         for i in 1..=8u64 {
             let res = client_ring
-                .submit_and_wait(IoctlJobRequest {
-                    fd: BrokerFd(5),
-                    request: i,
-                    arena_offset: 0,
-                    arena_len: 64,
-                    flags: 0,
-                })
+                .submit_and_wait(IoctlJobRequest::plain(BrokerFd(5), i, 0, 64))
                 .unwrap();
             assert_eq!(res.ret, i as i32 * 10);
         }
@@ -723,13 +747,7 @@ mod tests {
         let cr_slow = Arc::clone(&client_ring);
         let slow_thread = thread::spawn(move || {
             cr_slow
-                .submit_and_wait(IoctlJobRequest {
-                    fd: BrokerFd(1),
-                    request: 9999,
-                    arena_offset: 0,
-                    arena_len: 0,
-                    flags: 0,
-                })
+                .submit_and_wait(IoctlJobRequest::plain(BrokerFd(1), 9999, 0, 0))
                 .unwrap()
                 .ret
         });
@@ -741,13 +759,7 @@ mod tests {
         // Stream 192 fast ioctls (3x ring capacity!) while slot 0 remains blocked!
         for i in 1..=192u64 {
             let res = client_ring
-                .submit_and_wait(IoctlJobRequest {
-                    fd: BrokerFd(1),
-                    request: i,
-                    arena_offset: 0,
-                    arena_len: 0,
-                    flags: 0,
-                })
+                .submit_and_wait(IoctlJobRequest::plain(BrokerFd(1), i, 0, 0))
                 .unwrap();
             assert_eq!(res.ret, i as i32);
         }

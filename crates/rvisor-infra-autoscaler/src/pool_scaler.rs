@@ -91,7 +91,8 @@ pub struct PoolScalerConfig {
     pub scaleup_window: Duration,
     /// Demand must stay below capacity this long before scaling down.
     pub scaledown_window: Duration,
-    /// A sample older than this holds the pool where it is.
+    /// A sample older than this holds the pool where it is, and a gap between samples longer
+    /// than this restarts the windows.
     pub stale_after: Duration,
     /// Functions only: an oldest queued input older than this adds one replica over the
     /// concurrency target, once the replicas already wanted are ready.
@@ -214,6 +215,13 @@ impl PoolScaler {
             };
         }
 
+        if self
+            .samples
+            .back()
+            .is_some_and(|&(at, _)| now.saturating_duration_since(at) > self.config.stale_after)
+        {
+            self.samples.clear();
+        }
         let demand = self.demand_replicas(signals);
         let horizon = self.config.scaleup_window.max(self.config.scaledown_window);
         self.samples.push_back((now, demand));
