@@ -35,15 +35,54 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;
 
-/// Current fixed-layout log record version.
+/// Current fixed-layout persisted log record version.
 pub const RECORD_VERSION: u16 = 1;
+
+/// Oldest persisted log record version readable by this build.
+///
+/// Kept independent from [`MIN_SUPPORTED_PROTOCOL_VERSION`] so advancing wire
+/// protocols never breaks decoding of historical persisted log records.
+pub const MIN_SUPPORTED_RECORD_VERSION: u16 = 1;
+
+/// Maximum permitted wire frame payload size (16 MiB), guarding decoders
+/// against unbounded allocations on untrusted or corrupt headers.
+pub const MAX_FRAME_PAYLOAD_LEN: u32 = 16 * 1024 * 1024;
 
 /// Magic bytes framing worker and warden binary protocol messages (`"RVSP"`).
 pub const FRAME_MAGIC: [u8; 4] = *b"RVSP";
 
-/// Returns `true` if `version` is within the supported `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]` window.
+/// Returns `true` if `version` is within the supported wire protocol window
+/// `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
 pub const fn is_supported_version(version: u16) -> bool {
     version >= MIN_SUPPORTED_PROTOCOL_VERSION && version <= PROTOCOL_VERSION
+}
+
+/// Returns `true` if `version` is within the supported persisted log record
+/// window `[MIN_SUPPORTED_RECORD_VERSION, RECORD_VERSION]`.
+pub const fn is_supported_record_version(version: u16) -> bool {
+    version >= MIN_SUPPORTED_RECORD_VERSION && version <= RECORD_VERSION
+}
+
+/// Negotiate the highest wire protocol version mutually supported by this build
+/// and a peer advertising `[peer_min, peer_max]`.
+///
+/// Returns `None` if the peer range is inverted (`peer_min > peer_max`) or
+/// disjoint from `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
+pub const fn negotiate_protocol_version(peer_min: u16, peer_max: u16) -> Option<u16> {
+    if peer_min > peer_max {
+        return None;
+    }
+    let low = if peer_min > MIN_SUPPORTED_PROTOCOL_VERSION {
+        peer_min
+    } else {
+        MIN_SUPPORTED_PROTOCOL_VERSION
+    };
+    let high = if peer_max < PROTOCOL_VERSION {
+        peer_max
+    } else {
+        PROTOCOL_VERSION
+    };
+    if low <= high { Some(high) } else { None }
 }
 
 /// Errors produced when encoding or decoding fixed-layout records and protocol frames.
@@ -55,6 +94,8 @@ pub enum WireError {
     InvalidMagic([u8; 4]),
     /// Protocol or record version is outside the supported range.
     UnsupportedVersion(u16),
+    /// Frame payload length exceeded [`MAX_FRAME_PAYLOAD_LEN`].
+    FrameTooLarge { len: u32, max: u32 },
     /// Enum discriminant or tag value is unrecognized.
     InvalidDiscriminant { field: &'static str, value: u64 },
     /// Reserved bytes or flags bits were non-zero.
@@ -76,6 +117,9 @@ impl core::fmt::Display for WireError {
             }
             Self::InvalidMagic(m) => write!(f, "invalid frame magic: {m:?}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported wire version: {v}"),
+            Self::FrameTooLarge { len, max } => {
+                write!(f, "wire frame payload too large: {len} > {max}")
+            }
             Self::InvalidDiscriminant { field, value } => {
                 write!(f, "invalid discriminant for {field}: {value}")
             }
