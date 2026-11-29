@@ -3276,6 +3276,20 @@ fn bench_4_ring_and_queue_vs_nats() {
     }
 }
 
+/// The `k`-th of the `n!` orders of `0..n`: consecutive `k` vary both which index runs first and
+/// which directly precedes which.
+fn nth_order(n: usize, k: usize) -> Vec<usize> {
+    let mut left: Vec<usize> = (0..n).collect();
+    let mut k = k % (1..=n).product::<usize>();
+    let mut order = Vec::with_capacity(n);
+    while !left.is_empty() {
+        let f: usize = (1..left.len()).product();
+        order.push(left.remove(k / f));
+        k %= f;
+    }
+    order
+}
+
 // ============================================================================
 // Benchmark 5: durable write rows only, rvisor WAL against Valkey appendfsync=always
 // ============================================================================
@@ -3319,19 +3333,24 @@ fn bench_5_durable_writes() {
     let trial: usize = env::var("RVISOR_BENCH_TRIAL")
         .ok()
         .and_then(|t| t.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as usize)
+        });
     let servers = rvisor.len() + 1;
     let mut rows_run = trial;
     let mut order = || {
-        let first = rows_run % servers;
         rows_run += 1;
-        (0..servers).map(move |i| (first + i) % servers)
+        nth_order(servers, rows_run - 1)
     };
 
     println!(
         "\n=== [5] Durable writes: rvisor WAL buffered and fdatasync vs Valkey appendfsync=always ==="
     );
-    println!("(server order rotates one place per row, starting at RVISOR_BENCH_TRIAL={trial})");
+    println!(
+        "(row r runs the (RVISOR_BENCH_TRIAL + r)-th server order; RVISOR_BENCH_TRIAL={trial})"
+    );
     for conns in [1usize, 16] {
         let (p1, p16, batches, cycles) = if conns == 1 {
             (2_000, 300, 300, 500)

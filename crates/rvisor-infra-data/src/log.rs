@@ -485,9 +485,12 @@ impl GroupCommitHandle {
 
     fn is_synced(&self, target_seq: u64) -> Result<bool, DataError> {
         let s = lock(&self.sync);
+        if s.synced_seq >= target_seq {
+            return Ok(true);
+        }
         match s.poisoned {
             Some(ref err) => Err(poisoned_err(err)),
-            None => Ok(s.synced_seq >= target_seq),
+            None => Ok(false),
         }
     }
 
@@ -1502,14 +1505,30 @@ mod tests {
             .collect()
     }
 
-    fn fresh_dir(tag: &str) -> PathBuf {
+    /// A fresh directory, removed on drop so a failing test leaves nothing behind.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    fn fresh_dir(tag: &str) -> TempDir {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("rvisor-wal-unit-{tag}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create unit dir");
-        dir
+        TempDir(dir)
     }
 
     #[test]
@@ -1517,14 +1536,16 @@ mod tests {
         let dir = fresh_dir("version");
         let wal = dir.join("data.wal");
         {
-            let log = LocalWalDataLog::open(&dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+            let log =
+                LocalWalDataLog::open(&*dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
             log.append(b"record").unwrap();
         }
         let mut bytes = fs::read(&wal).unwrap();
         bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
         fs::write(&wal, &bytes).unwrap();
         {
-            let log = LocalWalDataLog::open(&dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+            let log =
+                LocalWalDataLog::open(&*dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
             assert_eq!(log.replay_from(1).unwrap().len(), 1);
         }
         let mut bytes = fs::read(&wal).unwrap();
@@ -1532,9 +1553,9 @@ mod tests {
 
         bytes[4..6].copy_from_slice(&(DATA_WAL_VERSION + 1).to_le_bytes());
         fs::write(&wal, &bytes).unwrap();
-        let err = LocalWalDataLog::open(&dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap_err();
+        let err =
+            LocalWalDataLog::open(&*dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap_err();
         assert!(err.to_string().contains("unsupported WAL version"), "{err}");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1561,7 +1582,6 @@ mod tests {
         );
 
         drop(gc);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn rw_file(path: &Path) -> File {
@@ -1584,7 +1604,6 @@ mod tests {
         assert_eq!(gc.synced_seq_fast(), seq);
         gc.wait_synced(seq).unwrap();
         drop(gc);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Every writer checks, as `wait_synced` returns, that its record is already in the file;
@@ -1631,7 +1650,6 @@ mod tests {
             .collect();
         assert_eq!(file_seqs, (1..=total).collect::<Vec<_>>());
         drop(gc);
-        let _ = fs::remove_dir_all(&dir);
         (total, syncs)
     }
 
@@ -1662,7 +1680,6 @@ mod tests {
         }
         assert_eq!(lock(&gc.io).coalesces, 0);
         drop(gc);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1681,7 +1698,6 @@ mod tests {
         let waited = lock(&gc.io).coalesces - before;
         assert!(waited <= 2, "lone writer waited for company {waited} times");
         drop(gc);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1689,7 +1705,7 @@ mod tests {
         let wal_bytes = |mode| {
             let dir = fresh_dir("format");
             {
-                let log = LocalWalDataLog::open(&dir, mode).unwrap();
+                let log = LocalWalDataLog::open(&*dir, mode).unwrap();
                 log.append(b"one").unwrap();
                 log.append_enqueue_prefixed(b"pre", b"fixed").unwrap();
                 log.append_batch(&[b"a".to_vec(), vec![7u8; 5_000]])
@@ -1698,9 +1714,7 @@ mod tests {
                 log.append(b"").unwrap();
                 log.flush().unwrap();
             }
-            let bytes = fs::read(dir.join("data.wal")).unwrap();
-            let _ = fs::remove_dir_all(&dir);
-            bytes
+            fs::read(dir.join("data.wal")).unwrap()
         };
         let buffered = wal_bytes(DurabilityMode::WalBuffered);
         assert_eq!(&buffered[..6], b"RVDW\x02\x00");
@@ -1731,16 +1745,18 @@ mod tests {
             assert!(matches!(err, DataError::Io(_)), "{err:?}");
             assert!(err.to_string().contains("os error 22"), "{err}");
         }
-        let mut written = [0u8; 4];
-        pipe_out.read_exact(&mut written).unwrap();
-        assert_eq!(&written, b"lost");
         assert_eq!(gc.synced_seq_fast(), ok_seq);
         assert!(gc.current_sync_seq().is_err());
         assert!(gc.enqueue(b"later").is_err());
         assert!(gc.pause_and_drain().is_err());
         drop(gc);
+        let mut written = Vec::new();
+        pipe_out.read_to_end(&mut written).unwrap();
+        assert!(
+            !written.is_empty() && written.chunks(4).all(|c| c == b"lost"),
+            "{written:?}"
+        );
         assert_eq!(fs::read(&path).unwrap(), b"durable");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn fail_every_later_write(gc: &GroupCommitHandle, path: &Path) {
@@ -1760,10 +1776,11 @@ mod tests {
         let lost = gc.enqueue(b"lost").unwrap();
         assert!(gc.wait_synced(lost).is_err());
         gc.wait_synced(ok_seq).unwrap();
+        assert!(gc.is_synced(ok_seq).unwrap());
         assert!(gc.wait_synced(lost).is_err());
+        assert!(gc.is_synced(lost).is_err());
         drop(gc);
         assert_eq!(fs::read(&path).unwrap(), b"durable");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1801,7 +1818,6 @@ mod tests {
         assert!(gc.pause_and_drain().is_err());
         drop(gc);
         assert_eq!(fs::read(&path).unwrap(), b"durable");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1829,6 +1845,5 @@ mod tests {
         assert_eq!(fs::read(&old_path).unwrap(), b"A");
         assert_eq!(fs::read(&new_path).unwrap(), b"B");
         drop(gc);
-        let _ = fs::remove_dir_all(&dir);
     }
 }
