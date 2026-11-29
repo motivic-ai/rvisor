@@ -668,7 +668,12 @@ pub enum DeniedCall {
     Alloc(u32),
     /// `/dev/nvidia-uvm` command.
     Uvm(u32),
+    /// Every refusal once [`MAX_DENIED_KINDS`] distinct calls are counted.
+    Other,
 }
+
+/// Distinct refused calls counted one by one; the guest chooses the keys.
+pub const MAX_DENIED_KINDS: usize = 256;
 
 /// Identifies whether an ioctl originates from untrusted guest threads or the
 /// trusted checkpoint/restore helper.
@@ -1294,7 +1299,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 
     fn record_denied(&self, call: DeniedCall) {
         let mut denied = self.denied.lock().unwrap_or_else(|e| e.into_inner());
-        *denied.entry(call).or_default() += 1;
+        let full = denied.len() >= MAX_DENIED_KINDS && !denied.contains_key(&call);
+        *denied
+            .entry(if full { DeniedCall::Other } else { call })
+            .or_default() += 1;
     }
 
     /// Return the resolved generated [`DriverAbi`] if this proxy was configured

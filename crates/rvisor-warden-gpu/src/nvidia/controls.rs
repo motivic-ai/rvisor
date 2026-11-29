@@ -640,7 +640,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         type P = Nv0000CtrlGpuGetActiveDeviceIdsParams;
         type D = Nv0000CtrlGpuActiveDevice;
         if self.has_mig_assignment() {
-            return self.control_status(call.addr, mem, call.primary, c::NV_ERR_NOT_SUPPORTED);
+            return self.deny_control(call.addr, mem, call.primary, call.p.cmd);
         }
         let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
         self.run_nested(call, mem, Ok(guest), |out| {
@@ -774,6 +774,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let count = u32_at(&guest, 0) as usize;
         let bytes = count * elem;
         if bytes > crate::abi::MAX_IOCTL_PAYLOAD_SIZE as usize {
+            self.record_denied(super::DeniedCall::Control(call.p.cmd));
             return self.control_status(call.addr, mem, call.primary, c::NV_ERR_INVALID_ARGUMENT);
         }
         let mut block = StagedBlock::new(call.primary.to_vec());

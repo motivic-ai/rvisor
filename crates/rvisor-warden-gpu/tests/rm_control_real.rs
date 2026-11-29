@@ -799,3 +799,19 @@ fn subdevice_gpu_id_is_virtual_and_disable_channels_takes_no_event_pointer() {
     assert!(r.ret.is_err());
     assert_eq!(rig.dispatched(), before);
 }
+
+#[test]
+fn the_denial_counter_keeps_a_bounded_number_of_distinct_calls() {
+    use rvisor_warden_gpu::nvidia::MAX_DENIED_KINDS;
+    let rig = Rig::new();
+    let client = rig.client();
+    let n = MAX_DENIED_KINDS as u32 + 50;
+    for i in 0..n {
+        let r = rig.control(client, client, 0x2080_7000 + i, &[]);
+        assert_eq!(r.out.status, c::NV_ERR_NOT_SUPPORTED);
+    }
+    let denied = rig.proxy.denied_calls();
+    assert_eq!(denied.len(), MAX_DENIED_KINDS + 1);
+    assert_eq!(denied.iter().map(|&(_, k)| k).sum::<u64>(), u64::from(n));
+    assert!(denied.contains(&(DeniedCall::Other, 50)));
+}
