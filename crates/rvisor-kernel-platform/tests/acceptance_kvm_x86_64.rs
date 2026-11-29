@@ -919,13 +919,14 @@ fn kvm_x86_64_revoke_and_kick_racing_a_faulting_vcpu_report_the_real_fault() {
     if try_kvm().is_none() {
         return;
     }
-    run_bounded(Duration::from_secs(120), revoke_and_kick_rounds);
+    run_bounded(Duration::from_secs(90), revoke_and_kick_rounds);
 }
 
 fn revoke_and_kick_rounds(step: &dyn Fn(String)) {
     const ROUNDS: usize = 20;
     const KICK_DELAY_STEP: Duration = Duration::from_nanos(250);
 
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut total_kicks = 0u64;
     for round in 0..ROUNDS {
         // 1. `protect(READ)` revokes a vCPU writing the page in a loop on another thread.
@@ -936,9 +937,12 @@ fn revoke_and_kick_rounds(step: &dyn Fn(String)) {
         std::thread::spawn(move || {
             let _ = tx.send(kvm.run(vcpu, space, &mut r));
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let writer_deadline = Instant::now() + Duration::from_secs(5);
         while vm.counter() == 0 {
-            assert!(Instant::now() < deadline, "round {round}: writer never ran");
+            assert!(
+                Instant::now() < writer_deadline,
+                "round {round}: writer never ran"
+            );
             std::thread::yield_now();
         }
         vm.kvm
@@ -958,10 +962,11 @@ fn revoke_and_kick_rounds(step: &dyn Fn(String)) {
         // 2. The first fault of a read-only probe races kicks. A kick is sent `delay` after
         //    `run` returned for the one before it, and `delay` grows with every kick: the
         //    kicks sweep the entry and the exception delivery, and the vCPU outruns them
-        //    in the end. Kicks with no pause between them starve `run` for as long as the
-        //    kicker is not preempted.
+        //    in the end. A kick sent with no pause after the one before lands before the
+        //    vCPU has got from entry to its first fault for as long as the kicker is not
+        //    preempted, so unpaced kicks can hold `run` off that fault indefinitely.
         let vm = WriterVm::new(round + 1, Prot::READ);
-        let storm_started = Instant::now();
+        let started = Instant::now();
         let (tx, rx) = mpsc::channel();
         let (kvm, vcpu, space, regs) = (Arc::clone(&vm.kvm), vm.vcpu, vm.space, vm.regs());
         std::thread::spawn(move || {
@@ -975,6 +980,12 @@ fn revoke_and_kick_rounds(step: &dyn Fn(String)) {
         });
         let (mut kicks, mut delay) = (0u64, Duration::ZERO);
         let exit = loop {
+            assert!(
+                Instant::now() < deadline,
+                "round {round}: no fault after {kicks} kicked returns in {:?}, last delay \
+                 {delay:?} (starved, not stuck)",
+                started.elapsed()
+            );
             let kick_at = Instant::now() + delay;
             while Instant::now() < kick_at {
                 std::hint::spin_loop();
@@ -987,7 +998,11 @@ fn revoke_and_kick_rounds(step: &dyn Fn(String)) {
             let exit = loop {
                 match rx.try_recv() {
                     Ok(exit) => break exit,
-                    Err(TryRecvError::Empty) => std::hint::spin_loop(),
+                    Err(TryRecvError::Empty) => assert!(
+                        Instant::now() < deadline,
+                        "round {round}: `run` did not return after kick {kicks}, sent \
+                         {delay:?} after the one before (stuck in `run`)"
+                    ),
                     Err(TryRecvError::Disconnected) => panic!("round {round}: runner died"),
                 }
             };
@@ -998,8 +1013,8 @@ fn revoke_and_kick_rounds(step: &dyn Fn(String)) {
             delay += KICK_DELAY_STEP.max(delay / 32);
         };
         println!(
-            "round {round}: fault after {kicks} kicks, last delay {delay:?}, {:?}",
-            storm_started.elapsed()
+            "round {round}: fault after {kicks} kicked returns, last delay {delay:?}, {:?}",
+            started.elapsed()
         );
         assert_eq!(
             exit,
@@ -1010,6 +1025,100 @@ fn revoke_and_kick_rounds(step: &dyn Fn(String)) {
         total_kicks += kicks;
     }
     assert!(total_kicks > 0, "no kick landed in {ROUNDS} rounds");
+}
+
+struct Progress {
+    events: u64,
+    advanced: u64,
+    kicked: u64,
+}
+
+const PROGRESS_WINDOWS: u64 = 10;
+
+/// Runs the writer loop for `PROGRESS_WINDOWS` windows of 25 ms while the main thread kicks
+/// the vCPU (or, with `shootdown`, re-protects the probe page unchanged, which bumps the TLB
+/// generation and waits for the vCPU to leave the guest) `period` after the event before,
+/// and counts the windows in which the guest's counter advanced. The runner calls `run`
+/// again with the registers it got back after every `Exit::Kicked`, as the kernel does.
+fn writer_progress(seq: usize, period: Duration, shootdown: bool) -> Progress {
+    let vm = WriterVm::new(seq, Prot::READ.union(Prot::WRITE));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let (kvm, vcpu, space, mut r) = (Arc::clone(&vm.kvm), vm.vcpu, vm.space, vm.regs());
+    let stop_runner = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        let mut kicked = 0u64;
+        let res = loop {
+            match kvm.run(vcpu, space, &mut r) {
+                Ok(Exit::Kicked) if stop_runner.load(Ordering::SeqCst) => break Ok(kicked),
+                Ok(Exit::Kicked) => kicked += 1,
+                other => break Err(other),
+            }
+        };
+        let _ = tx.send(res);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vm.counter() == 0 {
+        assert!(Instant::now() < deadline, "writer never ran");
+        std::thread::yield_now();
+    }
+    let (mut events, mut advanced, mut last) = (0u64, 0u64, vm.counter());
+    for _ in 0..PROGRESS_WINDOWS {
+        let end = Instant::now() + Duration::from_millis(25);
+        while Instant::now() < end {
+            let at = Instant::now() + period;
+            while Instant::now() < at {
+                std::hint::spin_loop();
+            }
+            if shootdown {
+                vm.kvm
+                    .protect(vm.space, vm.probe(), Prot::READ.union(Prot::WRITE))
+                    .expect("protect");
+            } else {
+                vm.kvm.kick(vm.vcpu).expect("kick");
+            }
+            events += 1;
+        }
+        let now = vm.counter();
+        advanced += u64::from(now != last);
+        last = now;
+    }
+    stop.store(true, Ordering::SeqCst);
+    vm.kvm.kick(vm.vcpu).expect("kick");
+    let kicked = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("run did not return after the last kick")
+        .expect("writer exit");
+    Progress {
+        events,
+        advanced,
+        kicked,
+    }
+}
+
+/// Kicks, and TLB shootdowns, 100 us apart (more often than the kernel kicks today) leave
+/// a guest loop advancing when `run` resumes it after each `Exit::Kicked`. Windows without
+/// progress come from the host descheduling the vCPU thread; a starved vCPU has none.
+#[test]
+fn kvm_x86_64_kicks_and_shootdowns_100us_apart_leave_a_guest_loop_advancing() {
+    if try_kvm().is_none() {
+        return;
+    }
+    for seq in [0, 1] {
+        for shootdown in [false, true] {
+            let p = writer_progress(seq, Duration::from_micros(100), shootdown);
+            let case = format!("sync_regs={} shootdown={shootdown}", seq == 0);
+            println!(
+                "{case}: advanced in {} of {PROGRESS_WINDOWS} windows, {} events, {} kicked returns",
+                p.advanced, p.events, p.kicked
+            );
+            assert!(
+                p.advanced * 2 >= PROGRESS_WINDOWS,
+                "{case}: guest advanced in only {} of {PROGRESS_WINDOWS} 25 ms windows",
+                p.advanced
+            );
+        }
+    }
 }
 
 #[test]
