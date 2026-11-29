@@ -447,9 +447,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
 
     loop {
         // 0. A sibling's `execve` killed this thread.
-        if let Some(k) = services.kernel
-            && k.is_zapped(owner.handle())
-        {
+        if is_zapped(&services, &owner) {
             let _ = sync_fp_from_platform(platform, vcpu, tasks, &mut owner);
             drain_task_deferred_with_hooks(tasks, &mut owner, thread, hooks, &mut stats);
             return Ok(RunLoopOutcome {
@@ -745,6 +743,14 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
                         }
                     }
+                    SyscallOutcome::Restart(_) if is_zapped(&services, &owner) => {
+                        let _ = sync_fp_from_platform(platform, vcpu, tasks, &mut owner);
+                        return Ok(RunLoopOutcome {
+                            exit: TaskExit::Exited(0),
+                            owner,
+                            stats,
+                        });
+                    }
                     SyscallOutcome::Restart(kind) => {
                         // Slow interrupted-blocking-syscall path: always capture live vCPU
                         // FP/SIMD state before `deliver_pending_signals` so a concurrently
@@ -842,6 +848,13 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
             }
         }
     }
+}
+
+/// A sibling's `execve` killed this thread (its wakeup is a task-directed `SIGKILL`
+/// that must not be delivered: that would take the whole group down).
+#[inline]
+fn is_zapped(services: &RunLoopServices<'_>, owner: &PrivateOwner<Task>) -> bool {
+    services.kernel.is_some_and(|k| k.is_zapped(owner.handle()))
 }
 
 #[inline]

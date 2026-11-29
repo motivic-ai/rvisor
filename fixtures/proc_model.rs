@@ -7,6 +7,7 @@
 //! - `exit-group`: `exit(5)` while a second thread spins in guest code.
 //! - `spin`: two threads blocked in `futex`, a spinning child process, and `waitpid` (killed by the host).
 //! - `exec`: fork, child execs `/bin/proc-model exec-target hello`, parent expects 42.
+//! - `exec-threaded`: a thread blocks in `futex` while the main thread execs `exec-target`.
 //! - `exec-target`: prints `target <argv[2]> <envp[0]>` and exits 42.
 
 #![no_main]
@@ -155,18 +156,22 @@ fn mode_spin() -> c_int {
     wait_code(pid)
 }
 
+fn exec_target() {
+    let path = c"/bin/proc-model".as_ptr();
+    let argv = [
+        c"proc-model".as_ptr(),
+        c"exec-target".as_ptr(),
+        c"hello".as_ptr(),
+        std::ptr::null(),
+    ];
+    let envp = [c"K=V".as_ptr(), std::ptr::null()];
+    unsafe { execve(path, argv.as_ptr(), envp.as_ptr()) };
+}
+
 fn mode_exec() -> c_int {
     let pid = unsafe { fork() };
     if pid == 0 {
-        let path = c"/bin/proc-model".as_ptr();
-        let argv = [
-            c"proc-model".as_ptr(),
-            c"exec-target".as_ptr(),
-            c"hello".as_ptr(),
-            std::ptr::null(),
-        ];
-        let envp = [c"K=V".as_ptr(), std::ptr::null()];
-        unsafe { execve(path, argv.as_ptr(), envp.as_ptr()) };
+        exec_target();
         unsafe { _exit(50) };
     }
     if pid < 0 || wait_code(pid) != 42 {
@@ -174,6 +179,15 @@ fn mode_exec() -> c_int {
     }
     say(b"exec ok\n");
     0
+}
+
+fn mode_exec_threaded() -> c_int {
+    let mut t = 0usize;
+    if unsafe { pthread_create(&mut t, std::ptr::null(), block, std::ptr::null_mut()) } != 0 {
+        return 70;
+    }
+    exec_target();
+    71
 }
 
 fn mode_exec_target(argv: &[&[u8]], envp: *const *const c_char) -> c_int {
@@ -187,7 +201,11 @@ fn mode_exec_target(argv: &[&[u8]], envp: *const *const c_char) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn main(argc: c_int, argv: *const *const c_char, envp: *const *const c_char) -> c_int {
+pub extern "C" fn main(
+    argc: c_int,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> c_int {
     let args: Vec<&[u8]> = (0..argc as usize)
         .map(|i| unsafe { CStr::from_ptr(*argv.add(i)) }.to_bytes())
         .collect();
@@ -198,6 +216,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char, envp: *const *co
         Some(b"exit-group") => mode_exit_group(),
         Some(b"spin") => mode_spin(),
         Some(b"exec") => mode_exec(),
+        Some(b"exec-threaded") => mode_exec_threaded(),
         Some(b"exec-target") => mode_exec_target(&args, envp),
         _ => 2,
     }

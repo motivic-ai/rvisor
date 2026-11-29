@@ -257,7 +257,7 @@ impl Kernel {
                 .contains(&task)
     }
 
-    fn zap(&self, task: Handle<Task>) {
+    fn zap(&self, task: Handle<Task>, thread: &RegisteredThread) {
         if self
             .zapped
             .lock()
@@ -266,7 +266,10 @@ impl Kernel {
         {
             self.zapped_count.fetch_add(1, Ordering::AcqRel);
         }
-        self.tasks.wake_task(task);
+        // Breaks any blocking wait; the run loop exits before delivering it.
+        let _ = self
+            .tasks
+            .queue_task_signal(task, SIGKILL, SigInfo::default(), thread);
         self.vcpus.kick_task(task);
     }
 
@@ -970,7 +973,7 @@ fn execve_inner(
         .unwrap_or_default()
     {
         if t != me {
-            kernel.zap(t);
+            kernel.zap(t, ctx.thread);
         }
     }
     let _ = tasks.wait_for_group_threads_exit(ctx.owner, 1, ctx.thread);
