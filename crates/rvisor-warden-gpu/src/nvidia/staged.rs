@@ -23,7 +23,7 @@ use crate::abi::structs::{
 use crate::abi::{AbiError, ClassId, DriverAbi, HandlerKind, IoctlKind, NvUuid};
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
 use crate::passthrough::{
-    BrokerFdId, BrokerTransport, FdPatch, GuestFdTable, GuestMemory, PassthroughError,
+    BrokerFdId, BrokerTransport, FdPatch, GuestFd, GuestFdTable, GuestMemory, PassthroughError,
     PassthroughFd, StagedIoctl, VirtualDeviceKind, staged_nested_offset,
 };
 
@@ -434,7 +434,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             .ok_or_else(|| invalid(format!("unknown RM client 0x{client:x}")))
     }
 
-    fn precheck_new_object(&self, client: u32, parent: u32, object: u32) -> Result<()> {
+    pub(super) fn precheck_new_object(&self, client: u32, parent: u32, object: u32) -> Result<()> {
         self.require_client(client)?;
         let c = RmClientHandle(client);
         self.with_object_tree(|t| {
@@ -452,7 +452,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         })
     }
 
-    fn track_object(
+    pub(super) fn track_object(
         &self,
         client: u32,
         parent: u32,
@@ -588,15 +588,30 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let mut primary = read_guest(mem, addr, len)?;
         let p = NvIoctlNvos02ParametersWithFd::from_bytes(&primary).map_err(abi_err)?;
         let q = p.params;
+        if q.h_class == c::NV01_MEMORY_SYSTEM_OS_DESCRIPTOR {
+            return self.rm_alloc_os_descriptor(fd, request, addr, mem, primary);
+        }
         let class = ClassId::new(q.h_class);
         let fd_offset = offset_of!(NvIoctlNvos02ParametersWithFd, fd);
+        let mut mmap_ctx = None;
         let (fd_patch, kind) = if class == c::NV01_MEMORY_SYSTEM {
-            let map = self.embedded_fd(fds, p.fd, FdClass::Frontend)?;
+            let map = self.embedded_entry(fds, p.fd, FdClass::Frontend)?;
+            // "If the system memory is going to be mapped immediately, create the mmap
+            // context for it now" (gVisor `rmAllocMemorySystem`).
+            let field = |shift: u32, mask: u32| (q.flags >> shift) & mask;
+            if field(c::NVOS02_FLAGS_ALLOC_SHIFT, c::NVOS02_FLAGS_ALLOC_MASK)
+                != c::NVOS02_FLAGS_ALLOC_NONE
+                && field(c::NVOS02_FLAGS_MAPPING_SHIFT, c::NVOS02_FLAGS_MAPPING_MASK)
+                    != c::NVOS02_FLAGS_MAPPING_NO_MAP
+            {
+                self.check_no_mmap_context(map.guest_fd)?;
+                mmap_ctx = Some(map.guest_fd);
+            }
             // System memory: checkpointable, no VRAM.
             (
                 Some(FdPatch {
                     offset: fd_offset,
-                    fd: map,
+                    fd: map.broker_fd,
                 }),
                 RmObjectKind::DeviceMemory { bytes: 0 },
             )
@@ -629,14 +644,17 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let out = NvIoctlNvos02ParametersWithFd::from_bytes(&staged.primary).map_err(abi_err)?;
         if out.params.status == 0 {
             self.track_object(q.h_root.0, q.h_object_parent.0, q.h_object_new.0, kind)?;
+            if let Some(map) = mmap_ctx {
+                self.set_mmap_context(map, q.limit.saturating_add(1));
+            }
         }
         staged.primary[fd_offset..fd_offset + 4].copy_from_slice(&orig_fd.to_le_bytes());
         mem.write_bytes(addr, &staged.primary)?;
         Ok(ret)
     }
 
-    /// `NV_ESC_RM_MAP_MEMORY`, ioctl half only. gVisor `frontend.go` `rmMapMemory`; the
-    /// mmap-context bookkeeping it does for the later `mmap` belongs to step 3.
+    /// `NV_ESC_RM_MAP_MEMORY`, ioctl half, with the mmap context the later `mmap` of the
+    /// mapping fd uses. gVisor `frontend.go` `rmMapMemory`.
     fn rm_map_memory<M: GuestMemory>(
         &self,
         fd: &PassthroughFd,
@@ -649,16 +667,38 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         exact_frontend_len(request, len, NvIoctlNvos33ParametersWithFd::SIZE)?;
         let primary = read_guest(mem, addr, len)?;
         let p = NvIoctlNvos33ParametersWithFd::from_bytes(&primary).map_err(abi_err)?;
-        let map = self.embedded_fd(fds, p.fd, FdClass::Frontend)?;
+        let map = self.embedded_entry(fds, p.fd, FdClass::Frontend)?;
+        self.check_no_mmap_context(map.guest_fd)?;
         let mut staged = StagedIoctl {
             primary,
             nested: None,
             fd_patch: Some(FdPatch {
                 offset: offset_of!(NvIoctlNvos33ParametersWithFd, fd),
-                fd: map,
+                fd: map.broker_fd,
             }),
         };
-        self.finish(fd, request, addr, mem, &mut staged, 0)
+        let ret = self.finish(fd, request, addr, mem, &mut staged, 0)?;
+        let out = NvIoctlNvos33ParametersWithFd::from_bytes(&staged.primary).map_err(abi_err)?;
+        if ret >= 0 && out.params.status == 0 {
+            self.set_mmap_context(map.guest_fd, out.params.length);
+        }
+        Ok(ret)
+    }
+
+    /// A frontend fd backs one mapping (gVisor: "attempted to reuse FD").
+    fn check_no_mmap_context(&self, fd: GuestFd) -> Result<()> {
+        if self.mmap_length(fd).is_some() {
+            return Err(invalid(format!(
+                "frontend fd {} already has a mapping",
+                fd.0
+            )));
+        }
+        Ok(())
+    }
+
+    fn set_mmap_context(&self, fd: GuestFd, len: u64) {
+        let mut contexts = self.mmap_contexts.lock().unwrap_or_else(|e| e.into_inner());
+        contexts.insert(fd, len);
     }
 
     /// `NV_ESC_RM_DUP_OBJECT`. gVisor `frontend.go` `rmDupObject`, `object.go` `objDup`.

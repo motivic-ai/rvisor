@@ -31,6 +31,8 @@ use rvisor_warden_gpu::passthrough::{
 
 pub const ARENA_BASE: u64 = 0x0000_7F00_0000_0000;
 pub const ARENA_LEN: usize = 4 << 20;
+/// Where the broker maps region extents.
+pub const MAP_BASE: u64 = 0x0000_6000_0000_0000;
 pub const MEM_BASE: u64 = 0x10_0000;
 pub const MEM_LEN: usize = 0x2_0000;
 /// Guest address of the ioctl block.
@@ -95,6 +97,8 @@ pub struct FakeRm {
     pub attached: Mutex<Vec<u32>>,
     /// Pointers handed to the driver that were not inside the staged block.
     pub stray_pointers: AtomicU32,
+    /// Live broker mappings of region extents, by id.
+    pub maps: Mutex<BTreeMap<u64, (ExtentRun, Prot, u64)>>,
     hook: Mutex<Option<Hook>>,
 }
 
@@ -133,6 +137,7 @@ impl FakeRm {
             devices: Mutex::new(Vec::new()),
             attached: Mutex::new(Vec::new()),
             stray_pointers: AtomicU32::new(0),
+            maps: Mutex::new(BTreeMap::new()),
             hook: Mutex::new(None),
         }
     }
@@ -389,10 +394,23 @@ impl BrokerTransport for FakeRm {
     fn export_fd(&self, _: BrokerFdId) -> Result<u32, PassthroughError> {
         Err(PassthroughError::InvalidArgument("unused".into()))
     }
-    fn map_transient(&self, _: ExtentRun, _: Prot) -> Result<TransientMapping, PassthroughError> {
-        Err(PassthroughError::InvalidArgument("unused".into()))
+    fn map_transient(
+        &self,
+        extent: ExtentRun,
+        prot: Prot,
+    ) -> Result<TransientMapping, PassthroughError> {
+        let mut maps = self.maps.lock().unwrap();
+        let id = maps.keys().last().map_or(1, |k| k + 1);
+        let broker_va = MAP_BASE + id * 0x1000_0000;
+        maps.insert(id, (extent, prot, broker_va));
+        Ok(TransientMapping {
+            id: TransientMapId(id),
+            broker_va,
+            len: extent.len,
+        })
     }
-    fn unmap_transient(&self, _: TransientMapId) -> Result<(), PassthroughError> {
+    fn unmap_transient(&self, id: TransientMapId) -> Result<(), PassthroughError> {
+        self.maps.lock().unwrap().remove(&id.0);
         Ok(())
     }
     fn arm_poll(&self, _: BrokerFdId, _: u32) -> Result<(), PassthroughError> {

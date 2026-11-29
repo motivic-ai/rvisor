@@ -264,6 +264,16 @@ pub trait GuestMemory: Send + Sync {
 
     /// Copy `data` into guest virtual memory starting at `addr`.
     fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), PassthroughError>;
+
+    /// The region extent backing the page-aligned guest range `[addr, addr + len)`, for a
+    /// driver call that pins those pages from the broker (`write`: the pin needs write
+    /// access). The range stays backed by this extent while the guest keeps it mapped.
+    fn backing(&self, addr: u64, len: u64, write: bool) -> Result<ExtentRun, PassthroughError> {
+        let _ = (addr, len, write);
+        Err(PassthroughError::InvalidArgument(
+            "guest memory has no region backing".into(),
+        ))
+    }
 }
 
 /// Maps a descriptor number a guest embedded in an ioctl struct to the passthrough
