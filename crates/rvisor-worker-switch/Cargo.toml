@@ -22,3 +22,7 @@ workspace = true
 [[bench]]
 name = "nic_ring_bench"
 harness = false
+
+[[bench]]
+name = "m6_e2e_bench"
+harness = false
