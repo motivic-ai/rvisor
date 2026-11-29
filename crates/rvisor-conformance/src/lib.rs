@@ -10,7 +10,7 @@
 //!   `tier1`/`vfs-proc`, `tier2`/`threads-readiness-pty`), and category tags.
 //! - [`elf`]: Pure-Rust ELF header/program-header inspector verifying zero `PT_INTERP`.
 //! - [`builder`]: Reproducible fully-static C++ builder (`abseil-cpp` + `googletest` + gVisor tests).
-//! - [`gtest`]: GoogleTest `--gtest_output=json` and stdout parser.
+//! - [`gtest`]: per-case results from GoogleTest stdout and `--gtest_list_tests`.
 //! - [`runner`]: Parallel isolated runner (`native`, `rvisor` direct & control-socket, `runsc`) with RAII process-tree reaping.
 //! - [`matrix`]: Single-runner and 3-column (`native` | `runsc` | `rvisor`) JSON & Markdown pass matrices plus baseline regression diffing.
 //! - [`triage`]: Kernel work queue: native `strace` census of syscalls missing from `rvisor-kernel-sys`.
