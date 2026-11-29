@@ -3,9 +3,9 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
-/// Slice-by-4 IEEE 802.3 CRC-32 lookup tables (polynomial `0xEDB8_8320`).
-const CRC32_TABLES: [[u32; 256]; 4] = {
-    let mut tables = [[0u32; 256]; 4];
+/// Slice-by-8 IEEE 802.3 CRC-32 lookup tables (polynomial `0xEDB8_8320`).
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -22,7 +22,7 @@ const CRC32_TABLES: [[u32; 256]; 4] = {
         i += 1;
     }
     let mut t = 1usize;
-    while t < 4 {
+    while t < 8 {
         let mut j = 0usize;
         while j < 256 {
             let prev = tables[t - 1][j];
@@ -39,16 +39,26 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
     crc32_update(0, data)
 }
 
+/// Alias for [`crc32`] computing standard IEEE 802.3 CRC-32 over `data`.
+pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
+    crc32(data)
+}
+
 /// Update an existing IEEE 802.3 CRC-32 checksum with `data`.
 pub(crate) fn crc32_update(initial: u32, data: &[u8]) -> u32 {
     let mut crc = !initial;
-    let (chunks, remainder) = data.as_chunks::<4>();
+    let (chunks, remainder) = data.as_chunks::<8>();
     for &chunk in chunks {
-        let word = u32::from_le_bytes(chunk) ^ crc;
-        crc = CRC32_TABLES[3][(word & 0xFF) as usize]
-            ^ CRC32_TABLES[2][((word >> 8) & 0xFF) as usize]
-            ^ CRC32_TABLES[1][((word >> 16) & 0xFF) as usize]
-            ^ CRC32_TABLES[0][((word >> 24) & 0xFF) as usize];
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][((lo >> 24) & 0xFF) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][((hi >> 24) & 0xFF) as usize];
     }
     for &b in remainder {
         crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ b as u32) & 0xFF) as usize];
