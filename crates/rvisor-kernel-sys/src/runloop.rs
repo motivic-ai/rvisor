@@ -40,6 +40,7 @@ use crate::arch_regs::{
     load_x86_64_fp_state, load_x86_64_general_regs, store_x86_64_fp_state,
     store_x86_64_general_regs, syscall_insn_len,
 };
+use crate::process::Kernel;
 use crate::signal::{
     SignalDeliveryResult, arm_syscall_restart_for_arch, decode_group_exit_status,
     deliver_pending_signals, encode_signal_exit_status, restart_record_matches,
@@ -370,9 +371,10 @@ pub fn run_task_loop(
 #[derive(Copy, Clone, Default)]
 pub struct RunLoopServices<'a> {
     pub vfs: Option<&'a Vfs>,
-    pub fd_table: Option<&'a FdTable>,
+    pub fd_table: Option<&'a Arc<FdTable>>,
     pub fs_ctx: Option<Handle<FsContext>>,
     pub net: Option<&'a Arc<NetSubsystem>>,
+    pub kernel: Option<&'a Arc<Kernel>>,
 }
 
 /// Drive a guest task through [`Platform::run`] with observability [`RunLoopHooks`].
@@ -412,10 +414,10 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
     mm: &dyn GuestMm,
     tasks: &TaskTables,
     vcpu: VcpuId,
-    space: SpaceId,
+    mut space: SpaceId,
     mut owner: PrivateOwner<Task>,
     thread_group: Handle<ThreadGroup>,
-    address_space: Handle<AddressSpace>,
+    mut address_space: Handle<AddressSpace>,
     thread: &mut RegisteredThread,
     hooks: &mut H,
     services: RunLoopServices<'_>,
@@ -429,6 +431,19 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
     sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
 
     loop {
+        // 0. A sibling's `execve` killed this thread.
+        if let Some(k) = services.kernel
+            && k.is_zapped(owner.handle())
+        {
+            let _ = sync_fp_from_platform(platform, vcpu, tasks, &mut owner);
+            drain_task_deferred_with_hooks(tasks, &mut owner, thread, hooks, &mut stats);
+            return Ok(RunLoopOutcome {
+                exit: TaskExit::Exited(0),
+                owner,
+                stats,
+            });
+        }
+
         // 1. Safe point: park for stop-the-world or per-task stop if requested.
         //    Keep `park_if_stop_requested` INSIDE the request check so a stop
         //    request racing after the check cannot park without first capturing
@@ -454,6 +469,14 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                     decode_group_exit_status(raw)
                 });
             return Ok(RunLoopOutcome { exit, owner, stats });
+        }
+
+        // 2b. A `CLONE_VFORK` parent waits for its child to exec or exit.
+        if let Some(k) = services.kernel
+            && k.has_vfork_child(owner.handle())
+            && !k.wait_vfork(&mut owner, thread_group, thread)
+        {
+            continue;
         }
 
         // 3. Deliver any pending unblocked signal before entering guest execution.
@@ -628,11 +651,18 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                         fd_table: services.fd_table,
                         fs_ctx: services.fs_ctx,
                         net: services.net,
+                        kernel: services.kernel,
                     };
                     let outcome = match guest_arch {
                         ArchKind::Arm64 => dispatch_syscall_arm64(nr_usize, &mut ctx, &args),
                         ArchKind::X86_64 => dispatch_syscall_x86_64(nr_usize, &mut ctx, &args),
                     };
+                    if ctx.address_space != address_space {
+                        address_space = ctx.address_space;
+                        if let Ok(s) = mm.platform_space(address_space) {
+                            space = s;
+                        }
+                    }
                     (outcome, ctx.fp_restored)
                 };
 
@@ -834,7 +864,7 @@ fn notify_signal_delivered_hooks<H: RunLoopHooks>(
 /// Pull live FP/SIMD state from `vcpu` into `TaskFpState` using the platform's
 /// architecture-native layout (528-byte arm64 FPSIMD or 512-byte x86-64 FXSAVE).
 #[inline]
-fn sync_fp_from_platform(
+pub(crate) fn sync_fp_from_platform(
     platform: &dyn Platform,
     vcpu: VcpuId,
     tasks: &TaskTables,

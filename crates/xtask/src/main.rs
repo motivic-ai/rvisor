@@ -645,6 +645,7 @@ fn build_arm64_fixtures_with_targets(root: &Path, installed: &[String]) -> Resul
             "fixtures/spinloop_raw_sigaction.rs",
             "spinloop-raw-sigaction",
         ),
+        ("fixtures/proc_model.rs", "proc-model"),
     ];
 
     if installed.iter().any(|t| t == MUSL_ARM64_TARGET) {
@@ -697,6 +698,7 @@ fn build_x86_64_fixtures_with_targets(
             "fixtures/spinloop_raw_sigaction.rs",
             "spinloop-raw-sigaction",
         ),
+        ("fixtures/proc_model.rs", "proc-model"),
     ];
 
     if installed.iter().any(|t| t == MUSL_X86_64_TARGET) {

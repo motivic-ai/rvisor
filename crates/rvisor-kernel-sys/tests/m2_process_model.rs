@@ -1,0 +1,1264 @@
+#![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
+
+//! M2 process model: `clone`, `clone3`, `fork`, `vfork`, `wait4`, `waitid`,
+//! `execve`, thread exit, and multi-task execution.
+//!
+//! - Platform-free tests drive syscalls directly against a guest-less
+//!   [`NullPlatform`] for both `arm64` and `x86_64` guests.
+//! - Live tests run the musl-static `proc-model` fixture (`fixtures/proc_model.rs`)
+//!   on every native platform of the host, one host thread and vCPU per guest task.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
+use rvisor_kernel_abi::signal::{
+    KernelSigAction, SIG_DFL, SIG_IGN, SIGCHLD, SIGKILL, SIGUSR1, SIGUSR2,
+};
+use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64, syscall as a64};
+use rvisor_kernel_arch::x86_64::{FXSAVE_FP_LAYOUT, X86_64_LAYOUT, syscall as x64};
+use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs};
+use rvisor_kernel_core::kind::{AddressSpace, Task};
+use rvisor_kernel_core::{
+    DirtyFrames, Exit, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot, SpaceId,
+    VcpuConfig, VcpuId, init_host,
+};
+use rvisor_kernel_frames::ExtentPool;
+use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, OpenFlags, Vfs};
+use rvisor_kernel_mm::{MmConfig, MmManager};
+use rvisor_kernel_platform::{BackingRegistry, ConsoleSink, LinuxHost};
+use rvisor_kernel_sys::process::{
+    CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_NEWNS,
+    CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM,
+};
+use rvisor_kernel_sys::{
+    GuestMm, Kernel, KernelConfig, NewTask, SyscallArgs, SyscallCtx, SyscallOutcome, TaskExit,
+    TaskSpawner, dispatch_syscall_arm64, dispatch_syscall_x86_64, run_guest_task,
+};
+use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
+use rvisor_kernel_task::{
+    SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables, WNOHANG,
+};
+
+const ARCHES: [ArchKind; 2] = [ArchKind::Arm64, ArchKind::X86_64];
+const PAGE: u64 = 4096;
+
+// ============================================================================
+// Host + console capture
+// ============================================================================
+
+struct HostState {
+    host: &'static LinuxHost,
+    registry: Arc<BackingRegistry>,
+}
+
+fn host_state() -> &'static HostState {
+    static STATE: OnceLock<HostState> = OnceLock::new();
+    STATE.get_or_init(|| {
+        let registry = Arc::new(BackingRegistry::new());
+        let host: &'static LinuxHost =
+            Box::leak(Box::new(LinuxHost::with_registry(Arc::clone(&registry))));
+        init_host(host).expect("m2_process_model owns the process-wide Host");
+        HostState { host, registry }
+    })
+}
+
+/// Serializes console capture across tests and restores the sink on drop.
+struct Console {
+    buf: Arc<Mutex<Vec<u8>>>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Console {
+    fn capture() -> Self {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink_buf = Arc::clone(&buf);
+        let sink: ConsoleSink =
+            Arc::new(move |b: &[u8]| sink_buf.lock().unwrap().extend_from_slice(b));
+        host_state().host.set_console_sink(Some(sink));
+        Self { buf, _lock: lock }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned()
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        host_state().host.set_console_sink(None);
+    }
+}
+
+// ============================================================================
+// Fixture
+// ============================================================================
+
+fn musl_target(arch: ArchKind) -> (&'static str, &'static str) {
+    match arch {
+        ArchKind::Arm64 => ("aarch64-unknown-linux-musl", "aarch64-linux-musl"),
+        ArchKind::X86_64 => ("x86_64-unknown-linux-musl", "x86_64-linux-musl"),
+    }
+}
+
+/// `proc-model` fixture for `arch`: prebuilt by `cargo xtask fixtures`, or
+/// compiled on demand with `rustc` into a fresh temporary file.
+fn proc_model_fixture(arch: ArchKind) -> Arc<Vec<u8>> {
+    static CACHE: Mutex<Vec<(ArchKind, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, b)) = cache.iter().find(|(a, _)| *a == arch) {
+        return Arc::clone(b);
+    }
+    let (target, subdir) = musl_target(arch);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let prebuilt = root.join("target/fixtures").join(subdir).join("proc-model");
+    let src = root.join("fixtures/proc_model.rs");
+    let fresh = |p: &PathBuf| {
+        let (Ok(b), Ok(s)) = (std::fs::metadata(p), std::fs::metadata(&src)) else {
+            return false;
+        };
+        b.modified().ok() >= s.modified().ok()
+    };
+    let bytes = if fresh(&prebuilt) {
+        std::fs::read(&prebuilt).expect("read proc-model fixture")
+    } else {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let out = std::env::temp_dir().join(format!(
+            "rvisor-proc-model-{subdir}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let output = std::process::Command::new("rustc")
+            .current_dir(&root)
+            .args([
+                "--edition=2024",
+                "--target",
+                target,
+                "-C",
+                "linker=rust-lld",
+            ])
+            .args([
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-O",
+                "-o",
+            ])
+            .arg(&out)
+            .arg(&src)
+            .output()
+            .expect("invoke rustc for proc-model fixture (or run `cargo xtask fixtures`)");
+        let bytes = std::fs::read(&out);
+        let _ = std::fs::remove_file(&out);
+        assert!(
+            output.status.success(),
+            "building proc-model for {target} failed: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        bytes.expect("read compiled proc-model")
+    };
+    let bytes = Arc::new(bytes);
+    cache.push((arch, Arc::clone(&bytes)));
+    bytes
+}
+
+// ============================================================================
+// Guest-less platform for dispatch-level tests
+// ============================================================================
+
+struct NullPlatform {
+    arch: ArchKind,
+    next_space: AtomicU64,
+}
+
+impl NullPlatform {
+    fn new(arch: ArchKind) -> Arc<Self> {
+        Arc::new(Self {
+            arch,
+            next_space: AtomicU64::new(1),
+        })
+    }
+}
+
+impl Platform for NullPlatform {
+    fn caps(&self) -> PlatformCaps {
+        PlatformCaps {
+            arch: self.arch,
+            cpu_feature_masking: false,
+            native_dirty_tracking: false,
+            precise_fault_access: false,
+            device_mapping: false,
+            vcpu_thread_movable: true,
+            fp_state: match self.arch {
+                ArchKind::Arm64 => Arm64::DEFAULT_FP_LAYOUT,
+                ArchKind::X86_64 => FXSAVE_FP_LAYOUT,
+            },
+        }
+    }
+    fn layout(&self) -> AddressSpaceLayout {
+        match self.arch {
+            ArchKind::Arm64 => ARM64_LAYOUT,
+            ArchKind::X86_64 => X86_64_LAYOUT,
+        }
+    }
+    fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
+        Ok(SpaceId(self.next_space.fetch_add(1, Ordering::Relaxed)))
+    }
+    fn destroy_address_space(&self, _: SpaceId) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<VcpuId, PlatformError> {
+        Ok(cfg.id)
+    }
+    fn destroy_vcpu(&self, _: VcpuId) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn map(&self, _: SpaceId, _: GuestRange, _: MapSource, _: Prot) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn protect(&self, _: SpaceId, _: GuestRange, _: Prot) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn unmap(&self, _: SpaceId, _: GuestRange) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn run(&self, _: VcpuId, _: SpaceId, _: &mut Regs) -> Result<Exit, PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+    fn get_fp_state(&self, _: VcpuId, _: &mut [u8]) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn set_fp_state(&self, _: VcpuId, _: &[u8]) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn kick(&self, _: VcpuId) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn set_dirty_tracking(&self, _: bool) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+    fn take_dirty(&self) -> Option<DirtyFrames> {
+        None
+    }
+}
+
+/// Records spawned tasks instead of running them.
+#[derive(Default)]
+struct CaptureSpawner {
+    spawned: Mutex<Vec<NewTask>>,
+}
+
+impl TaskSpawner for CaptureSpawner {
+    fn spawn(&self, _kernel: Arc<Kernel>, task: NewTask) -> Result<(), NewTask> {
+        self.spawned.lock().unwrap().push(task);
+        Ok(())
+    }
+}
+
+struct Env {
+    arch: ArchKind,
+    pool: Arc<ExtentPool>,
+    tasks: Arc<TaskTables>,
+    mm: Arc<MmManager<NullPlatform>>,
+    vfs: Arc<Vfs>,
+    _root: MemFs,
+    kernel: Option<Arc<Kernel>>,
+    spawner: Arc<CaptureSpawner>,
+    thread: RegisteredThread,
+    deferred: DeferredList,
+    _quiescence: Arc<QuiescenceDomain>,
+}
+
+impl Env {
+    fn new(arch: ArchKind) -> (Self, NewTask) {
+        let _ = host_state();
+        let quiescence = QuiescenceDomain::new();
+        let pool = Arc::new(ExtentPool::new());
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let platform = NullPlatform::new(arch);
+        let mm = Arc::new(
+            MmManager::new(
+                tasks.table_set(),
+                Arc::clone(&pool),
+                Arc::clone(&platform),
+                MmConfig::default(),
+            )
+            .unwrap(),
+        );
+        let vfs = Vfs::with_tasks(Arc::clone(&tasks)).unwrap();
+        let thread = quiescence.register();
+        let root = MemFs::new(
+            Arc::clone(&quiescence),
+            &thread,
+            Arc::clone(vfs.mem_store()),
+        )
+        .unwrap();
+        vfs.mount_root(&thread, root.filesystem(), MountFlags::EMPTY)
+            .unwrap();
+        let spawner = Arc::new(CaptureSpawner::default());
+        let kernel = Kernel::new(KernelConfig {
+            platform: platform as Arc<dyn Platform>,
+            mm: Arc::clone(&mm) as Arc<dyn GuestMm>,
+            tasks: Arc::clone(&tasks),
+            vfs: Some(Arc::clone(&vfs)),
+            net: None,
+            spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
+        });
+        let as_handle = mm.create_address_space(&thread).unwrap();
+        let SpawnedTask {
+            owner,
+            thread_group,
+            ..
+        } = tasks
+            .spawn_init_process(
+                &thread,
+                TaskHandleSet {
+                    address_space: as_handle,
+                    ..TaskHandleSet::default()
+                },
+            )
+            .unwrap();
+        let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
+        let init = NewTask {
+            owner,
+            thread_group,
+            address_space: as_handle,
+            files: Some(FdTable::with_default_limit()),
+            fs_ctx: Some(fs_ctx),
+        };
+        let env = Self {
+            arch,
+            pool,
+            tasks,
+            mm,
+            vfs,
+            _root: root,
+            kernel: Some(kernel),
+            spawner,
+            thread,
+            deferred: DeferredList::new(),
+            _quiescence: quiescence,
+        };
+        (env, init)
+    }
+
+    fn kernel(&self) -> &Arc<Kernel> {
+        self.kernel.as_ref().unwrap()
+    }
+
+    fn nr(&self, name: &str) -> u64 {
+        let (a, x) = match name {
+            "clone" => (a64::SYS_CLONE, x64::SYS_CLONE),
+            "clone3" => (a64::SYS_CLONE3, x64::SYS_CLONE3),
+            "execve" => (a64::SYS_EXECVE, x64::SYS_EXECVE),
+            "wait4" => (a64::SYS_WAIT4, x64::SYS_WAIT4),
+            "waitid" => (95, x64::SYS_WAITID),
+            "getpid" => (a64::SYS_GETPID, 39),
+            "getppid" => (a64::SYS_GETPPID, x64::SYS_GETPPID),
+            "gettid" => (a64::SYS_GETTID, x64::SYS_GETTID),
+            "rt_sigaction" => (a64::SYS_RT_SIGACTION, 13),
+            other => panic!("unknown syscall {other}"),
+        };
+        match self.arch {
+            ArchKind::Arm64 => a,
+            ArchKind::X86_64 => x,
+        }
+    }
+
+    fn sys(&mut self, t: &mut NewTask, name: &str, args: [u64; 6]) -> SyscallOutcome {
+        let nr = self.nr(name);
+        let mut ctx = SyscallCtx {
+            mm: self.mm.as_ref(),
+            tasks: &self.tasks,
+            owner: &mut t.owner,
+            thread_group: t.thread_group,
+            address_space: t.address_space,
+            thread: &mut self.thread,
+            deferred: &mut self.deferred,
+            syscall_nr: nr,
+            orig_arg0: args[0],
+            fp_restored: false,
+            vfs: Some(&self.vfs),
+            fd_table: t.files.as_ref(),
+            fs_ctx: t.fs_ctx,
+            net: None,
+            kernel: self.kernel.as_ref(),
+        };
+        let a = SyscallArgs { args };
+        let out = match self.arch {
+            ArchKind::Arm64 => dispatch_syscall_arm64(nr as usize, &mut ctx, &a),
+            ArchKind::X86_64 => dispatch_syscall_x86_64(nr as usize, &mut ctx, &a),
+        };
+        t.address_space = ctx.address_space;
+        self.tasks
+            .drain_deferred_list(&mut self.deferred, &self.thread, |_| {});
+        out
+    }
+
+    /// `clone(flags, stack, ptid, ctid, tls)` in the guest's own register order.
+    fn clone(
+        &mut self,
+        t: &mut NewTask,
+        flags: u64,
+        stack: u64,
+        ptid: u64,
+        ctid: u64,
+        tls: u64,
+    ) -> SyscallOutcome {
+        let args = match self.arch {
+            ArchKind::Arm64 => [flags, stack, ptid, tls, ctid, 0],
+            ArchKind::X86_64 => [flags, stack, ptid, ctid, tls, 0],
+        };
+        self.sys(t, "clone", args)
+    }
+
+    fn take_spawned(&self) -> NewTask {
+        let mut v = self.spawner.spawned.lock().unwrap();
+        assert_eq!(v.len(), 1, "exactly one task spawned");
+        v.pop().unwrap()
+    }
+
+    fn mmap(&self, as_handle: Handle<AddressSpace>, len: u64, flags: u32) -> u64 {
+        self.mm
+            .mmap_anonymous_abi(
+                &self.thread,
+                as_handle,
+                0,
+                len,
+                PROT_READ | PROT_WRITE,
+                flags | MAP_ANONYMOUS,
+            )
+            .unwrap()
+    }
+
+    fn write(&self, as_handle: Handle<AddressSpace>, addr: u64, bytes: &[u8]) {
+        self.mm.copy_out(as_handle, addr, bytes).unwrap();
+    }
+
+    fn read_u32(&self, as_handle: Handle<AddressSpace>, addr: u64) -> u32 {
+        let mut b = [0u8; 4];
+        self.mm.copy_in(as_handle, addr, &mut b).unwrap();
+        u32::from_le_bytes(b)
+    }
+
+    fn exit(&self, t: NewTask, exit: TaskExit) {
+        self.kernel().finish_task(
+            t.owner,
+            t.thread_group,
+            exit,
+            t.files,
+            t.fs_ctx,
+            &self.thread,
+        );
+    }
+
+    fn tid(&self, t: &NewTask) -> u32 {
+        self.tasks
+            .task_meta(&self.thread, t.owner.handle())
+            .unwrap()
+            .tid
+    }
+
+    fn put_file(&self, t: &NewTask, path: &[u8], bytes: &[u8]) {
+        let files = t.files.as_ref().unwrap();
+        let fd = self
+            .vfs
+            .open(
+                &self.thread,
+                t.fs_ctx.unwrap(),
+                files,
+                path,
+                OpenFlags(OpenFlags::WRONLY.0 | OpenFlags::CREAT.0 | OpenFlags::TRUNC.0),
+                0o755,
+            )
+            .unwrap();
+        assert_eq!(
+            self.vfs.write(&self.thread, files, fd, bytes).unwrap(),
+            bytes.len()
+        );
+        self.vfs.close(&self.thread, files, fd).unwrap();
+    }
+
+    fn teardown(mut self, init: NewTask) {
+        let init_tg = init.thread_group;
+        self.exit(init, TaskExit::GroupExited(0));
+        for t in std::mem::take(&mut *self.spawner.spawned.lock().unwrap()) {
+            self.exit(
+                t,
+                TaskExit::Signaled {
+                    signo: SIGKILL,
+                    core_dump: false,
+                },
+            );
+        }
+        let _ = self
+            .tasks
+            .reap_thread_group(init_tg, &self.thread, &mut self.deferred);
+        self.tasks
+            .drain_deferred_list(&mut self.deferred, &self.thread, |_| {});
+        self.kernel = None;
+        let pool = Arc::clone(&self.pool);
+        drop(self);
+        assert_eq!(pool.live_frames(), 0, "frames leaked after teardown");
+    }
+}
+
+fn ret(out: SyscallOutcome) -> u64 {
+    match out {
+        SyscallOutcome::Return(v) => v,
+        other => panic!("expected Return, got {other:?}"),
+    }
+}
+
+// ============================================================================
+// Platform-free: fork / clone / wait4 / waitid / execve
+// ============================================================================
+
+#[test]
+fn fork_cow_isolates_private_pages_and_keeps_map_shared_shared() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let priv_va = env.mmap(init.address_space, 2 * PAGE, MAP_PRIVATE);
+        let shared_va = env.mmap(init.address_space, PAGE, MAP_SHARED);
+        env.write(init.address_space, priv_va, &0xAAu32.to_le_bytes());
+        // Caught SIGCHLD, so the child's exit queues it (SIG_DFL would discard it).
+        env.tasks
+            .sigaction(
+                init.thread_group,
+                SIGCHLD,
+                Some(KernelSigAction {
+                    handler: 0x40_1000,
+                    ..KernelSigAction::default()
+                }),
+                &env.thread,
+            )
+            .unwrap();
+        let parent_pc = env.tasks.general_regs(&init.owner).pc;
+
+        let child_tid = ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0)) as u32;
+        let mut child = env.take_spawned();
+        assert_eq!(env.tid(&child), child_tid);
+        assert_ne!(
+            child.address_space, init.address_space,
+            "fork copies the address space"
+        );
+        assert_ne!(child.thread_group, init.thread_group);
+        let regs = *env.tasks.general_regs(&child.owner);
+        assert_eq!(regs.x[0], 0, "child sees clone() == 0");
+        assert_eq!(regs.pc, parent_pc);
+
+        // Writes after fork stay private in both directions, including first-touch pages.
+        env.write(init.address_space, priv_va, &0xBBu32.to_le_bytes());
+        assert_eq!(env.read_u32(child.address_space, priv_va), 0xAA);
+        env.write(child.address_space, priv_va + PAGE, &0xCCu32.to_le_bytes());
+        assert_eq!(env.read_u32(init.address_space, priv_va + PAGE), 0);
+        assert_eq!(env.read_u32(init.address_space, priv_va), 0xBB);
+        // MAP_SHARED stays shared.
+        env.write(child.address_space, shared_va, &0xDDu32.to_le_bytes());
+        assert_eq!(env.read_u32(init.address_space, shared_va), 0xDD);
+
+        assert_eq!(
+            ret(env.sys(&mut child, "getppid", [0; 6])),
+            u64::from(env.tid(&init))
+        );
+        assert_eq!(
+            ret(env.sys(&mut child, "getpid", [0; 6])),
+            u64::from(child_tid)
+        );
+
+        env.exit(child, TaskExit::Exited(3));
+        let pending = env.tasks.pending_signals(&init.owner, &env.thread);
+        assert!(pending.contains(SIGCHLD), "parent got SIGCHLD");
+
+        let status_va = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
+        assert_eq!(
+            ret(env.sys(&mut init, "wait4", [u64::MAX, status_va, 0, 0, 0, 0])),
+            u64::from(child_tid)
+        );
+        assert_eq!(env.read_u32(init.address_space, status_va), 3 << 8);
+        assert_eq!(
+            env.sys(&mut init, "wait4", [u64::MAX, status_va, 0, 0, 0, 0]),
+            SyscallOutcome::Error(Errno::ECHILD)
+        );
+        env.teardown(init);
+    }
+}
+
+#[test]
+fn clone_thread_shares_address_space_and_sets_tids() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let page = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
+        let (ptid, ctid, stack, tls) = (page, page + 8, page + 0x800, 0x7000_1000u64);
+        env.write(init.address_space, ctid, &0xFFFF_FFFFu32.to_le_bytes());
+        let flags = CLONE_VM
+            | CLONE_FS
+            | CLONE_FILES
+            | CLONE_SIGHAND
+            | CLONE_THREAD
+            | CLONE_SETTLS
+            | CLONE_PARENT_SETTID
+            | CLONE_CHILD_SETTID
+            | CLONE_CHILD_CLEARTID;
+        let tid = ret(env.clone(&mut init, flags, stack, ptid, ctid, tls)) as u32;
+        let mut child = env.take_spawned();
+
+        assert_eq!(child.address_space, init.address_space);
+        assert_eq!(child.thread_group, init.thread_group);
+        assert_eq!(env.mm.refcount(init.address_space), Some(2));
+        assert!(Arc::ptr_eq(
+            child.files.as_ref().unwrap(),
+            init.files.as_ref().unwrap()
+        ));
+        assert_eq!(env.read_u32(init.address_space, ptid), tid);
+        assert_eq!(env.read_u32(init.address_space, ctid), tid);
+        let regs = *env.tasks.general_regs(&child.owner);
+        assert_eq!((regs.x[0], regs.sp, regs.tpidr_el0), (0, stack, tls));
+        assert_eq!(ret(env.sys(&mut child, "gettid", [0; 6])), u64::from(tid));
+        assert_eq!(
+            ret(env.sys(&mut child, "getpid", [0; 6])),
+            u64::from(env.tid(&init))
+        );
+
+        env.exit(child, TaskExit::Exited(0));
+        assert_eq!(
+            env.read_u32(init.address_space, ctid),
+            0,
+            "CLONE_CHILD_CLEARTID cleared"
+        );
+        assert_eq!(env.mm.refcount(init.address_space), Some(1));
+        assert!(
+            !env.tasks
+                .pending_signals(&init.owner, &env.thread)
+                .contains(SIGCHLD),
+            "thread exit sends no SIGCHLD"
+        );
+        env.teardown(init);
+    }
+}
+
+#[test]
+fn clone_rejects_invalid_flags_and_clone3_sizes() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        for flags in [
+            CLONE_THREAD | CLONE_VM,
+            CLONE_SIGHAND,
+            CLONE_NEWNS | SIGCHLD as u64,
+        ] {
+            assert_eq!(
+                env.clone(&mut init, flags, 0, 0, 0, 0),
+                SyscallOutcome::Error(Errno::EINVAL),
+                "{arch:?} flags {flags:#x}"
+            );
+        }
+        let args_va = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
+        assert_eq!(
+            env.sys(&mut init, "clone3", [args_va, 8, 0, 0, 0, 0]),
+            SyscallOutcome::Error(Errno::EINVAL)
+        );
+        // clone3 { exit_signal = SIGCHLD } forks.
+        env.write(
+            init.address_space,
+            args_va + 32,
+            &(SIGCHLD as u64).to_le_bytes(),
+        );
+        let tid = ret(env.sys(&mut init, "clone3", [args_va, 64, 0, 0, 0, 0]));
+        let child = env.take_spawned();
+        assert_eq!(u64::from(env.tid(&child)), tid);
+        assert_ne!(child.address_space, init.address_space);
+        env.exit(child, TaskExit::Exited(0));
+        assert_eq!(ret(env.sys(&mut init, "wait4", [tid, 0, 0, 0, 0, 0])), tid);
+        assert!(env.spawner.spawned.lock().unwrap().is_empty());
+
+        let saved = env.kernel.take();
+        assert_eq!(
+            env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0),
+            SyscallOutcome::Error(Errno::ENOSYS),
+            "clone needs a Kernel"
+        );
+        env.kernel = saved;
+        env.teardown(init);
+    }
+}
+
+#[test]
+fn wait_wnohang_reparents_orphans_to_init_and_waitid_reports_siginfo() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let init_pid = env.tid(&init);
+        let page = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
+        assert_eq!(
+            env.sys(
+                &mut init,
+                "wait4",
+                [u64::MAX, 0, u64::from(WNOHANG), 0, 0, 0]
+            ),
+            SyscallOutcome::Error(Errno::ECHILD)
+        );
+
+        let a_pid = ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+        let mut a = env.take_spawned();
+        assert_eq!(
+            env.sys(
+                &mut init,
+                "wait4",
+                [u64::MAX, 0, u64::from(WNOHANG), 0, 0, 0]
+            ),
+            SyscallOutcome::Return(0)
+        );
+        let g_pid = ret(env.clone(&mut a, SIGCHLD as u64, 0, 0, 0, 0));
+        let mut g = env.take_spawned();
+        assert_eq!(ret(env.sys(&mut g, "getppid", [0; 6])), a_pid);
+
+        env.exit(a, TaskExit::GroupExited(4));
+        assert_eq!(
+            ret(env.sys(&mut g, "getppid", [0; 6])),
+            u64::from(init_pid),
+            "orphan reparented to init"
+        );
+        env.exit(
+            g,
+            TaskExit::Signaled {
+                signo: SIGUSR1,
+                core_dump: false,
+            },
+        );
+
+        // waitid(P_PID, a, WEXITED | WNOWAIT) leaves `a` waitable.
+        const WEXITED: u64 = 4;
+        const WNOWAIT: u64 = 0x0100_0000;
+        assert_eq!(
+            ret(env.sys(
+                &mut init,
+                "waitid",
+                [1, a_pid, page, WEXITED | WNOWAIT, 0, 0]
+            )),
+            0
+        );
+        assert_eq!(env.read_u32(init.address_space, page), SIGCHLD as u32);
+        assert_eq!(env.read_u32(init.address_space, page + 8), 1, "CLD_EXITED");
+        assert_eq!(
+            u64::from(env.read_u32(init.address_space, page + 16)),
+            a_pid
+        );
+        assert_eq!(env.read_u32(init.address_space, page + 24), 4);
+        assert_eq!(
+            ret(env.sys(&mut init, "wait4", [a_pid, page, 0, 0, 0, 0])),
+            a_pid
+        );
+        assert_eq!(env.read_u32(init.address_space, page), 4 << 8);
+        assert_eq!(
+            ret(env.sys(&mut init, "waitid", [0, 0, page, WEXITED, 0, 0])),
+            0
+        );
+        assert_eq!(
+            u64::from(env.read_u32(init.address_space, page + 16)),
+            g_pid
+        );
+        assert_eq!(env.read_u32(init.address_space, page + 8), 2, "CLD_KILLED");
+        assert_eq!(env.read_u32(init.address_space, page + 24), SIGUSR1 as u32);
+        assert_eq!(
+            env.sys(&mut init, "waitid", [0, 0, page, 0, 0, 0]),
+            SyscallOutcome::Error(Errno::EINVAL)
+        );
+        env.teardown(init);
+    }
+}
+
+#[test]
+fn execve_replaces_image_resets_handlers_and_closes_cloexec() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let elf = proc_model_fixture(arch);
+        env.put_file(&init, b"/proc-model", &elf);
+        env.put_file(&init, b"/not-elf", b"#!/bin/sh\n");
+
+        let files = Arc::clone(init.files.as_ref().unwrap());
+        let open = |flags: OpenFlags| {
+            env.vfs
+                .open(
+                    &env.thread,
+                    init.fs_ctx.unwrap(),
+                    &files,
+                    b"/not-elf",
+                    flags,
+                    0,
+                )
+                .unwrap()
+        };
+        let keep_fd = open(OpenFlags::RDONLY);
+        let cloexec_fd = open(OpenFlags(OpenFlags::RDONLY.0 | OpenFlags::CLOEXEC.0));
+
+        let page = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
+        let act = |handler: u64| {
+            let mut b = [0u8; 32];
+            b[0..8].copy_from_slice(&handler.to_le_bytes());
+            b
+        };
+        env.write(init.address_space, page, &act(0x40_1000));
+        assert_eq!(
+            ret(env.sys(
+                &mut init,
+                "rt_sigaction",
+                [SIGUSR1 as u64, page, 0, 8, 0, 0]
+            )),
+            0
+        );
+        env.write(init.address_space, page, &act(SIG_IGN));
+        assert_eq!(
+            ret(env.sys(
+                &mut init,
+                "rt_sigaction",
+                [SIGUSR2 as u64, page, 0, 8, 0, 0]
+            )),
+            0
+        );
+
+        // path, argv = [path, "x"], envp = ["A=1"]
+        let (path, s_x, s_env, argv, envp) = (
+            page + 0x100,
+            page + 0x200,
+            page + 0x300,
+            page + 0x400,
+            page + 0x500,
+        );
+        env.write(init.address_space, path, b"/proc-model\0");
+        env.write(init.address_space, s_x, b"x\0");
+        env.write(init.address_space, s_env, b"A=1\0");
+        for (i, p) in [path, s_x, 0].into_iter().enumerate() {
+            env.write(init.address_space, argv + 8 * i as u64, &p.to_le_bytes());
+        }
+        for (i, p) in [s_env, 0].into_iter().enumerate() {
+            env.write(init.address_space, envp + 8 * i as u64, &p.to_le_bytes());
+        }
+
+        assert_eq!(
+            env.sys(&mut init, "execve", [0x10, argv, envp, 0, 0, 0]),
+            SyscallOutcome::Error(Errno::EFAULT)
+        );
+        env.write(init.address_space, page + 0x900, b"/missing\0");
+        assert_eq!(
+            env.sys(&mut init, "execve", [page + 0x900, argv, envp, 0, 0, 0]),
+            SyscallOutcome::Error(Errno::ENOENT)
+        );
+        env.write(init.address_space, page + 0x900, b"/not-elf\0");
+        assert_eq!(
+            env.sys(&mut init, "execve", [page + 0x900, argv, envp, 0, 0, 0]),
+            SyscallOutcome::Error(Errno::ENOEXEC)
+        );
+
+        let old_as = init.address_space;
+        let frames_before = env.pool.live_frames();
+        assert_eq!(
+            env.sys(&mut init, "execve", [path, argv, envp, 0, 0, 0]),
+            SyscallOutcome::NoWriteReturn
+        );
+        assert_ne!(init.address_space, old_as);
+        assert_eq!(env.mm.refcount(old_as), None, "old image released");
+        assert_eq!(
+            env.tasks
+                .task_handles(&env.thread, init.owner.handle())
+                .unwrap()
+                .address_space,
+            init.address_space
+        );
+        assert!(env.pool.live_frames() > 0 && env.pool.live_frames() != frames_before);
+
+        let regs = *env.tasks.general_regs(&init.owner);
+        let entry = elf_entry(&elf);
+        assert_eq!(regs.pc, entry, "entry point of the new image");
+        let mut argc = [0u8; 8];
+        env.mm
+            .copy_in(init.address_space, regs.sp, &mut argc)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(argc), 2, "argc on the new stack");
+
+        let tg = init.thread_group;
+        let usr1 = env.tasks.sigaction(tg, SIGUSR1, None, &env.thread).unwrap();
+        let usr2 = env.tasks.sigaction(tg, SIGUSR2, None, &env.thread).unwrap();
+        assert_eq!(usr1.handler, SIG_DFL, "caught handler reset");
+        assert_eq!(usr2.handler, SIG_IGN, "ignored stays ignored");
+        assert!(files.get_fd_flags(keep_fd).is_ok());
+        assert_eq!(files.get_fd_flags(cloexec_fd), Err(Errno::EBADF));
+        drop(files);
+        env.teardown(init);
+    }
+}
+
+fn elf_entry(elf: &[u8]) -> u64 {
+    u64::from_le_bytes(elf[24..32].try_into().unwrap())
+}
+
+// ============================================================================
+// Live: real musl guests, one host thread + vCPU per task
+// ============================================================================
+
+/// Runs each task on its own `std::thread`, creating and destroying its vCPU there.
+struct ThreadSpawner<P: Platform + 'static> {
+    platform: Arc<P>,
+    quiescence: Arc<QuiescenceDomain>,
+    live: Arc<(Mutex<usize>, Condvar)>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl<P: Platform + 'static> ThreadSpawner<P> {
+    fn new(platform: Arc<P>, quiescence: Arc<QuiescenceDomain>) -> Arc<Self> {
+        Arc::new(Self {
+            platform,
+            quiescence,
+            live: Arc::new((Mutex::new(0), Condvar::new())),
+            handles: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.live;
+        let mut live = lock.lock().unwrap();
+        while *live != 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            live = cv.wait_timeout(live, deadline - now).unwrap().0;
+        }
+        drop(live);
+        for h in std::mem::take(&mut *self.handles.lock().unwrap()) {
+            h.join().expect("task thread panicked");
+        }
+        true
+    }
+}
+
+impl<P: Platform + 'static> TaskSpawner for ThreadSpawner<P> {
+    fn spawn(&self, kernel: Arc<Kernel>, task: NewTask) -> Result<(), NewTask> {
+        static NEXT_VCPU: AtomicU32 = AtomicU32::new(1);
+        *self.live.0.lock().unwrap() += 1;
+        let platform = Arc::clone(&self.platform);
+        let quiescence = Arc::clone(&self.quiescence);
+        let live = Arc::clone(&self.live);
+        let id = VcpuId(1_000 + NEXT_VCPU.fetch_add(1, Ordering::Relaxed));
+        let h = std::thread::Builder::new()
+            .name("m2-task".into())
+            .spawn(move || {
+                let mut thread = quiescence.register();
+                match platform.new_vcpu(&VcpuConfig {
+                    id,
+                    cpu_features: Default::default(),
+                }) {
+                    Ok(vcpu) => {
+                        let _ = run_guest_task(&kernel, task, vcpu, &mut thread);
+                        let _ = platform.destroy_vcpu(vcpu);
+                    }
+                    Err(_) => kernel.discard_task(task, &thread),
+                }
+                drop(kernel);
+                drop(thread);
+                *live.0.lock().unwrap() -= 1;
+                live.1.notify_all();
+            })
+            .expect("spawn task thread");
+        self.handles.lock().unwrap().push(h);
+        Ok(())
+    }
+}
+
+/// A live sandbox: VFS with `/bin/proc-model`, init task running on a real platform.
+struct Live<P: Platform + 'static> {
+    pool: Arc<ExtentPool>,
+    tasks: Arc<TaskTables>,
+    quiescence: Arc<QuiescenceDomain>,
+    kernel: Option<Arc<Kernel>>,
+    spawner: Arc<ThreadSpawner<P>>,
+    init_tg: Handle<rvisor_kernel_core::kind::ThreadGroup>,
+    _root: MemFs,
+}
+
+impl<P: Platform + 'static> Live<P> {
+    fn boot(platform: Arc<P>, mode: &str) -> Self {
+        let arch = platform.caps().arch;
+        let quiescence = QuiescenceDomain::new();
+        let pool = Arc::new(ExtentPool::with_min_slab_pages(512));
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let mm = Arc::new(
+            MmManager::new(
+                tasks.table_set(),
+                Arc::clone(&pool),
+                Arc::clone(&platform),
+                MmConfig::default(),
+            )
+            .unwrap(),
+        );
+        let vfs = Vfs::with_tasks(Arc::clone(&tasks)).unwrap();
+        let thread = quiescence.register();
+        let root = MemFs::new(
+            Arc::clone(&quiescence),
+            &thread,
+            Arc::clone(vfs.mem_store()),
+        )
+        .unwrap();
+        vfs.mount_root(&thread, root.filesystem(), MountFlags::EMPTY)
+            .unwrap();
+        let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
+        let files = FdTable::with_default_limit();
+        vfs.mkdir(&thread, fs_ctx, b"/bin", 0o755).unwrap();
+        let elf = proc_model_fixture(arch);
+        {
+            let fd = vfs
+                .open(
+                    &thread,
+                    fs_ctx,
+                    &files,
+                    b"/bin/proc-model",
+                    OpenFlags(OpenFlags::WRONLY.0 | OpenFlags::CREAT.0),
+                    0o755,
+                )
+                .unwrap();
+            assert_eq!(vfs.write(&thread, &files, fd, &elf).unwrap(), elf.len());
+            vfs.close(&thread, &files, fd).unwrap();
+        }
+
+        let spawner = ThreadSpawner::new(Arc::clone(&platform), Arc::clone(&quiescence));
+        let kernel = Kernel::new(KernelConfig {
+            platform: Arc::clone(&platform) as Arc<dyn Platform>,
+            mm: Arc::clone(&mm) as Arc<dyn GuestMm>,
+            tasks: Arc::clone(&tasks),
+            vfs: Some(Arc::clone(&vfs)),
+            net: None,
+            spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
+        });
+
+        let as_handle = mm.create_address_space(&thread).unwrap();
+        let SpawnedTask {
+            mut owner,
+            thread_group,
+            ..
+        } = tasks
+            .spawn_init_process(
+                &thread,
+                TaskHandleSet {
+                    address_space: as_handle,
+                    ..TaskHandleSet::default()
+                },
+            )
+            .unwrap();
+        let argv: [&[u8]; 2] = [b"/bin/proc-model", mode.as_bytes()];
+        let mut spec = rvisor_kernel_sys::ElfLoadSpec::new(&argv, &[b"HOME=/"]);
+        spec.execfn = Some(b"/bin/proc-model");
+        let loaded =
+            rvisor_kernel_sys::load_static_elf64(&mm, &thread, as_handle, &elf, &spec).unwrap();
+        loaded.install_into_task(&tasks, &mut owner);
+        drop(thread);
+
+        kernel
+            .spawn(NewTask {
+                owner,
+                thread_group,
+                address_space: as_handle,
+                files: Some(files),
+                fs_ctx: Some(fs_ctx),
+            })
+            .unwrap_or_else(|_| panic!("spawn init"));
+        Self {
+            pool,
+            tasks,
+            quiescence,
+            kernel: Some(kernel),
+            spawner,
+            init_tg: thread_group,
+            _root: root,
+        }
+    }
+
+    fn kernel(&self) -> &Arc<Kernel> {
+        self.kernel.as_ref().unwrap()
+    }
+
+    /// Wait for every task, reap init, and return init's exit after checking frames.
+    fn finish(mut self, timeout: Duration) -> TaskExit {
+        if !self.spawner.wait_idle(timeout) {
+            let thread = self.quiescence.register();
+            self.kernel().kill_all(&thread);
+            drop(thread);
+            assert!(
+                self.spawner.wait_idle(Duration::from_secs(20)),
+                "tasks did not die"
+            );
+            panic!("guest did not finish within {timeout:?}");
+        }
+        let exit = self.kernel().init_exit().expect("init exited");
+        assert!(self.kernel().vcpus().is_empty());
+        let thread = self.quiescence.register();
+        let mut deferred = DeferredList::new();
+        let _ = self
+            .tasks
+            .reap_thread_group(self.init_tg, &thread, &mut deferred);
+        self.tasks
+            .drain_deferred_list(&mut deferred, &thread, |_| {});
+        drop(thread);
+        self.kernel = None;
+        let pool = Arc::clone(&self.pool);
+        drop(self);
+        assert_eq!(pool.live_frames(), 0, "frames leaked after teardown");
+        exit
+    }
+}
+
+fn run_mode<P: Platform + 'static>(platform: Arc<P>, mode: &str) -> (TaskExit, String) {
+    let console = Console::capture();
+    let live = Live::boot(platform, mode);
+    let exit = live.finish(Duration::from_secs(60));
+    (exit, console.text())
+}
+
+/// `exit-group` exits while a sibling thread spins in guest code. Systrap runs
+/// one vCPU per address space at a time without preemption, so the spinner can
+/// starve the exiting thread there; it is checked on the other platforms only.
+fn check_modes<P: Platform + 'static>(make: impl Fn() -> Arc<P>, spinning_siblings: bool) {
+    for (mode, want_exit, want_out) in [
+        ("fork", TaskExit::GroupExited(0), "fork ok\n"),
+        ("vfork", TaskExit::GroupExited(0), "vfork ok\n"),
+        ("threads", TaskExit::GroupExited(0), "threads ok\n"),
+        ("exit-group", TaskExit::GroupExited(5), ""),
+        (
+            "exec",
+            TaskExit::GroupExited(0),
+            "target hello K=V\nexec ok\n",
+        ),
+    ] {
+        if mode == "exit-group" && !spinning_siblings {
+            continue;
+        }
+        let (exit, out) = run_mode(make(), mode);
+        assert_eq!((exit, out.as_str()), (want_exit, want_out), "mode {mode}");
+    }
+}
+
+/// Stop-the-world sees and parks every task of a multi-thread, multi-process guest.
+fn check_stw_parks_every_task<P: Platform + 'static>(platform: Arc<P>) {
+    let console = Console::capture();
+    let live = Live::boot(platform, "spin");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(console.text().contains("spinning") && live.kernel().vcpus().len() == 4) {
+        assert!(
+            Instant::now() < deadline,
+            "guest never reached 4 running tasks"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stw = StopTheWorldCoordinator::new();
+    let registry = Arc::clone(live.kernel().vcpus());
+    let guard = stw
+        .stop_the_world(
+            &live.tasks,
+            &live.quiescence,
+            Duration::from_secs(20),
+            |t: Handle<Task>| registry.kick_task(t),
+        )
+        .expect("stop the world");
+    let parked: HashSet<_> = guard.parked_tasks().iter().copied().collect();
+    assert_eq!(parked.len(), 4, "every task parked");
+    guard.resume();
+
+    let thread = live.quiescence.register();
+    live.kernel().kill_all(&thread);
+    drop(thread);
+    let exit = live.finish(Duration::from_secs(30));
+    assert_eq!(
+        exit,
+        TaskExit::Signaled {
+            signo: SIGKILL,
+            core_dump: false
+        }
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+mod live_x86_64 {
+    use super::*;
+    use rvisor_kernel_platform::{KvmPlatform, PtracePlatform, SeccompTrapPlatform};
+
+    fn reg() -> Arc<BackingRegistry> {
+        Arc::clone(&host_state().registry)
+    }
+
+    #[test]
+    fn live_ptrace_process_model() {
+        check_modes(
+            || Arc::new(PtracePlatform::with_registry(reg()).unwrap()),
+            true,
+        );
+    }
+
+    #[test]
+    fn live_systrap_process_model() {
+        check_modes(
+            || Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()),
+            false,
+        );
+    }
+
+    #[test]
+    fn live_kvm_process_model() {
+        if !std::path::Path::new("/dev/kvm").exists() {
+            eprintln!("skipping: /dev/kvm absent");
+            return;
+        }
+        check_modes(
+            || Arc::new(KvmPlatform::with_registry(reg()).unwrap()),
+            true,
+        );
+    }
+
+    #[test]
+    fn live_systrap_stw_parks_every_task() {
+        check_stw_parks_every_task(Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()));
+    }
+
+    #[test]
+    fn live_ptrace_stw_parks_every_task() {
+        check_stw_parks_every_task(Arc::new(PtracePlatform::with_registry(reg()).unwrap()));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod live_arm64 {
+    use super::*;
+    use rvisor_kernel_platform::{PtracePlatform, SeccompTrapPlatform};
+
+    fn reg() -> Arc<BackingRegistry> {
+        Arc::clone(&host_state().registry)
+    }
+
+    #[test]
+    fn live_ptrace_process_model() {
+        check_modes(
+            || Arc::new(PtracePlatform::with_registry(reg()).unwrap()),
+            true,
+        );
+    }
+
+    #[test]
+    fn live_systrap_process_model() {
+        check_modes(
+            || Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()),
+            false,
+        );
+    }
+
+    #[test]
+    fn live_systrap_stw_parks_every_task() {
+        check_stw_parks_every_task(Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()));
+    }
+}
