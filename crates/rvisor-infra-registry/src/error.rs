@@ -60,6 +60,8 @@ pub enum RegistryError {
     InvalidInput(String),
     /// Requested registry item does not exist.
     NotFound(String),
+    /// A registration named a blob that is in no store global mark reads roots from.
+    BlobNotUploaded(BlobId),
     /// Underlying blob store or envelope error.
     Blob(BlobError),
     /// A live root provider failed during mark; GC aborts fail-closed and deletes nothing.
@@ -81,6 +83,11 @@ impl fmt::Display for RegistryError {
             Self::InvalidGcConfig(msg) => write!(f, "invalid GC configuration: {msg}"),
             Self::InvalidInput(msg) => write!(f, "invalid registry input: {msg}"),
             Self::NotFound(msg) => write!(f, "registry entry not found: {msg}"),
+            Self::BlobNotUploaded(id) => write!(
+                f,
+                "blob {} is not in the store; upload it before registering it",
+                format_key(id).unwrap_or_else(|_| format!("{id:?}"))
+            ),
             Self::Blob(err) => write!(f, "blob error: {err}"),
             Self::RootSource { source, message } => {
                 write!(f, "root source '{source}' failed: {message}")
