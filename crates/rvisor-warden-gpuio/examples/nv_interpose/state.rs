@@ -29,7 +29,7 @@ use rvisor_warden_gpu::passthrough::{
     BrokerTransport, CapabilityMask, GuestFd, GuestMemory, PassthroughError, VirtualDeviceKind,
 };
 
-use crate::{ARMED, FDS, FLAGS, GUEST_MASK, entry, guest, real_close, real_openat, stats};
+use crate::{ARMED, FDS, FLAGS, GUEST_MASK, PASS, entry, guest, real_close, real_openat, stats};
 
 const ARENA_BASE: u64 = 0x0000_3a00_0000_0000;
 const ARENA_STRIDE: u64 = 1 << 30;
@@ -78,6 +78,8 @@ struct Config {
     gpus: Option<Vec<u32>>,
     log: Option<String>,
     log_all: bool,
+    passthrough: bool,
+    broker_cpu: Option<usize>,
 }
 
 fn config() -> &'static Config {
@@ -94,6 +96,8 @@ fn config() -> &'static Config {
                 .map(|v| v.split(',').filter_map(|m| m.trim().parse().ok()).collect()),
             log: var("RVISOR_NV_LOG"),
             log_all: var("RVISOR_NV_LOG_ALL").is_some(),
+            passthrough: var("RVISOR_NV_PASSTHROUGH").is_some(),
+            broker_cpu: var("RVISOR_NV_BROKER_CPU").and_then(|v| v.parse().ok()),
         }
     })
 }
@@ -209,13 +213,7 @@ extern "C" fn forked_child() {
     crate::standin::forked_child();
 }
 
-fn ensure() -> Result<&'static State, c_int> {
-    if let Some(st) = get() {
-        return Ok(st);
-    }
-    if FAILED.load(Relaxed) {
-        return Err(libc::ENODEV);
-    }
+fn init_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // SAFETY: both handlers are `extern "C"` functions that live as long as the library.
@@ -225,6 +223,20 @@ fn ensure() -> Result<&'static State, c_int> {
             libc::atexit(at_exit);
         }
     });
+}
+
+pub fn passthrough() -> bool {
+    config().passthrough
+}
+
+fn ensure() -> Result<&'static State, c_int> {
+    if let Some(st) = get() {
+        return Ok(st);
+    }
+    if FAILED.load(Relaxed) {
+        return Err(libc::ENODEV);
+    }
+    init_once();
     let t0 = Instant::now();
     match State::start() {
         Ok(st) => {
@@ -292,6 +304,14 @@ fn spawn_broker(cfg: &Config) -> Result<(Child, GpuioBrokerTransport), String> {
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| format!("spawn {}: {e}", cfg.broker))?;
+        if let Some(cpu) = cfg.broker_cpu {
+            // SAFETY: `set` is a zeroed CPU set this block owns; the pid is our child's.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(cpu, &mut set);
+                libc::sched_setaffinity(child.id() as libc::pid_t, size_of_val(&set), &set);
+            }
+        }
         let mut ready = String::new();
         let stdout = child.stdout.as_mut().ok_or("broker stdout not piped")?;
         let _ = BufReader::new(stdout).read_line(&mut ready);
@@ -457,6 +477,7 @@ impl State {
         } else {
             (0, 0)
         };
+        rvisor_warden_gpuio::ring::take_thread_ring_ns();
         let t0 = Instant::now();
         let res = match len {
             Some(len) => std::panic::catch_unwind(|| {
@@ -477,7 +498,13 @@ impl State {
             }),
         };
         let ns = t0.elapsed().as_nanos() as u64;
-        stats::record(node, request, sub, ns);
+        stats::record(
+            node,
+            request,
+            sub,
+            ns,
+            rvisor_warden_gpuio::ring::take_thread_ring_ns(),
+        );
         let out = match &res {
             Ok(ret) if *ret >= 0 => Ok(*ret),
             Ok(ret) => Err(-*ret),
@@ -586,9 +613,37 @@ fn sub_of(node: Node, request: u64, arg: u64) -> (u32, u32) {
     (word(sub), word(nested))
 }
 
-/// Opens `node` in the proxy and returns an `O_PATH` placeholder for it.
-pub fn open(node: Node, path: *const c_char, flags: c_int) -> Result<c_int, c_int> {
+/// A device ioctl issued for real in pass-through mode.
+pub fn note_pass_ioctl(node: Node, request: u64, arg: u64, took: std::time::Duration) {
+    if stats::enabled() {
+        let (sub, _) = sub_of(node, request, arg);
+        stats::record(node, request, sub, took.as_nanos() as u64, 0);
+    }
+}
+
+/// Opens `node` in the proxy and returns an `O_PATH` placeholder for it; in pass-through
+/// mode opens it for real and marks it.
+pub fn open(
+    node: Node,
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mode: libc::mode_t,
+) -> Result<c_int, c_int> {
     let _table = TABLE.lock();
+    if passthrough() {
+        init_once();
+        let fd = real_openat(dirfd, path, flags, mode);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        if let Some(slot) = usize::try_from(fd).ok().and_then(|i| FDS.get(i)) {
+            slot.store(node.bits() << 28 | PASS, Relaxed);
+        }
+        return Ok(fd);
+    }
     let st = ensure()?;
     let t0 = Instant::now();
     let fd = st

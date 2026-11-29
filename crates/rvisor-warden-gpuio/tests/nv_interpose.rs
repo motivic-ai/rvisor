@@ -18,6 +18,7 @@ use rvisor_warden_gpu::abi::constants as c;
 use rvisor_warden_gpu::abi::{DriverAbi, DriverVersion, IoctlKind};
 
 const VICTIM_ENV: &str = "NV_INTERPOSE_VICTIM_ROOT";
+const PASS_VICTIM_ENV: &str = "NV_INTERPOSE_PASS_VICTIM_ROOT";
 const PAGE: usize = 4096;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -440,8 +441,40 @@ fn victim_under_the_interposer() {
     }
 }
 
+/// Pass-through mode: the same hooks, no proxy; every call reaches the stand-in file.
+fn pass_victim(root: &Path) {
+    let version = frontend(c::NV_ESC_CHECK_VERSION_STR, 72);
+    let mut block = [0u8; 72];
+    let arg = block.as_mut_ptr().cast::<c_void>();
+    let ctl = open(root, "nvidiactl");
+    assert!(ctl >= 0, "open nvidiactl: errno {}", errno());
+    // SAFETY: plain descriptor calls on a descriptor this function owns.
+    unsafe {
+        assert_eq!(
+            libc::fcntl(ctl, libc::F_GETFL) & libc::O_ACCMODE,
+            libc::O_RDWR
+        );
+        let raw = libc::syscall(libc::SYS_ioctl, ctl, version, arg);
+        assert_eq!((raw, errno()), (-1, libc::ENOTTY), "a real descriptor");
+    }
+    assert_eq!(ioctl(ctl, version, arg), libc::ENOTTY);
+    assert_eq!(
+        ioctl(ctl, frontend(0xEE, 16), arg),
+        libc::ENOTTY,
+        "no proxy to refuse"
+    );
+    assert!(open(root, "nvidia-modeset") >= 0);
+    println!("pass-victim: PASS");
+}
+
 #[test]
-fn device_calls_go_through_the_proxy_and_the_broker() {
+fn pass_victim_under_the_interposer() {
+    if let Some(root) = std::env::var_os(PASS_VICTIM_ENV) {
+        pass_victim(Path::new(&root));
+    }
+}
+
+fn interposer_lib() -> String {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut build = Command::new(cargo);
     build
@@ -465,17 +498,53 @@ fn device_calls_go_through_the_proxy_and_the_broker() {
         status.success(),
         "cargo build --example nv_interpose: {status}"
     );
-    let lib = messages
+    messages
         .split('"')
         .find(|s| s.ends_with("/libnv_interpose.so"))
-        .expect("cargo reports the built library");
+        .expect("cargo reports the built library")
+        .to_owned()
+}
+
+#[test]
+fn pass_through_mode_times_the_driver_calls_without_the_proxy() {
+    let lib = interposer_lib();
+    let fx = stand_in_root();
+    let stats = fx.0.join("stats");
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "pass_victim_under_the_interposer", "--nocapture"])
+        .env(PASS_VICTIM_ENV, &fx.0)
+        .env("LD_PRELOAD", &lib)
+        .env("RVISOR_NV_PASSTHROUGH", "1")
+        .env("RVISOR_NV_DEV_ROOT", &fx.0)
+        .env("RVISOR_NV_STATS", &stats)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    let mut child = Reaped(cmd.spawn().expect("spawn the victim"));
+    let pid = child.0.id();
+    let (status, out) = collect(&mut child, "pass victim");
+    assert!(
+        status.success() && out.contains("pass-victim: PASS"),
+        "pass victim: {status}\n{out}"
+    );
+    let stats = fs::read_to_string(format!("{}.{pid}", stats.display())).expect("stats file");
+    assert!(
+        stats.starts_with(&format!("nvstat 1 pid={pid} mode=passthrough ioctls=2 ")),
+        "{stats}"
+    );
+    let version = format!("K ctl {:#x} 0x0 count=1 ", c::NV_ESC_CHECK_VERSION_STR);
+    assert!(stats.contains(&version), "{stats}");
+}
+
+#[test]
+fn device_calls_go_through_the_proxy_and_the_broker() {
+    let lib = interposer_lib();
 
     let fx = stand_in_root();
     let (stats, log) = (fx.0.join("stats"), fx.0.join("log"));
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", "victim_under_the_interposer", "--nocapture"])
         .env(VICTIM_ENV, &fx.0)
-        .env("LD_PRELOAD", lib)
+        .env("LD_PRELOAD", &lib)
         .env(
             "RVISOR_NV_BROKER",
             env!("CARGO_BIN_EXE_rvisor-warden-gpuio"),

@@ -23,7 +23,9 @@
 //! `RVISOR_NV_DEV_ROOT` (root holding `dev/` and `proc/`, default `/`), `RVISOR_NV_GPUS`
 //! (host minors to assign, comma separated, default all), `RVISOR_NV_STATS` (per-ioctl
 //! timing written to `<value>.<pid>` at exit), `RVISOR_NV_LOG` (file that gets one line per
-//! refused or failed call; with `RVISOR_NV_LOG_ALL=1` one per call).
+//! refused or failed call; with `RVISOR_NV_LOG_ALL=1` one per call), `RVISOR_NV_BROKER_CPU`
+//! (pin the broker to that CPU), `RVISOR_NV_PASSTHROUGH=1` (no proxy: device calls go to
+//! the driver through the same hooks and are timed, the floor of interposition alone).
 #![cfg(target_os = "linux")]
 #![allow(clippy::missing_safety_doc)]
 // The variadic libc functions are defined with fixed arity: on Linux x86-64 and arm64 a
@@ -46,6 +48,8 @@ use state::{Node, State};
 const NFD: usize = 4096;
 const GUEST_MASK: u32 = (1 << 28) - 1;
 const ARMED: u32 = 1 << 30;
+/// A device descriptor opened for real in pass-through mode (`RVISOR_NV_PASSTHROUGH`).
+const PASS: u32 = 1 << 31;
 const POLL_SLICE_MS: c_int = 1;
 
 /// Per descriptor number: 0, or the proxy's `GuestFd` with the node in bits 28..30.
@@ -58,6 +62,11 @@ fn entry(fd: c_int) -> u32 {
         .ok()
         .and_then(|i| FDS.get(i))
         .map_or(0, |e| e.load(Relaxed))
+}
+
+/// The entry of `fd` when the proxy serves it, else 0.
+fn proxied(fd: c_int) -> u32 {
+    Some(entry(fd)).filter(|e| e & PASS == 0).unwrap_or(0)
 }
 
 fn guest(entry: u32) -> GuestFd {
@@ -120,7 +129,7 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
         // SAFETY: `open` takes a NUL-terminated path; libc would read it the same way.
         let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
         if let Some(node) = state::node_of(bytes) {
-            return match state::open(node, path, flags) {
+            return match state::open(node, dirfd, path, flags, mode) {
                 Ok(fd) => fd,
                 Err(errno) => {
                     let path = String::from_utf8_lossy(bytes);
@@ -230,7 +239,7 @@ pub unsafe extern "C" fn dup3(fd: c_int, to: c_int, flags: c_int) -> c_int {
 }
 
 fn fcntl_any(fd: c_int, cmd: c_int, arg: c_ulong) -> c_int {
-    if entry(fd) != 0 {
+    if proxied(fd) != 0 {
         let flags = &FLAGS[fd as usize];
         match cmd {
             libc::F_GETFL => return flags.load(Relaxed) as c_int,
@@ -261,12 +270,16 @@ pub unsafe extern "C" fn fcntl64(fd: c_int, cmd: c_int, arg: c_ulong) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int {
+    type Ioctl = unsafe extern "C" fn(c_int, c_ulong, *mut c_void) -> c_int;
     let e = entry(fd);
+    if e & PASS != 0 {
+        let t0 = Instant::now();
+        let ret = real!(ioctl(fd, request, arg): Ioctl, -1);
+        state::note_pass_ioctl(node(e), u64::from(request as u32), arg as u64, t0.elapsed());
+        return ret;
+    }
     let Some(st) = (e != 0).then(state::get).flatten() else {
-        return real!(
-            ioctl(fd, request, arg): unsafe extern "C" fn(c_int, c_ulong, *mut c_void) -> c_int,
-            -1
-        );
+        return real!(ioctl(fd, request, arg): Ioctl, -1);
     };
     match st.ioctl(node(e), guest(e), u64::from(request as u32), arg as u64) {
         Ok(ret) => ret,
@@ -295,7 +308,7 @@ fn map(
     fd: c_int,
     off: off_t,
 ) -> *mut c_void {
-    let e = entry(fd);
+    let e = proxied(fd);
     let Some(st) = (e != 0).then(state::get).flatten() else {
         return real!(mmap(addr, len, prot, flags, fd, off): Mmap, libc::MAP_FAILED);
     };
@@ -344,7 +357,7 @@ fn poll_mixed(st: &State, fds: &mut [pollfd], timeout: Option<Duration>) -> c_in
     let deadline = timeout.map(|t| Instant::now() + t);
     let mut rest: Vec<pollfd> = fds.to_vec();
     for p in &mut rest {
-        if entry(p.fd) != 0 {
+        if proxied(p.fd) != 0 {
             p.fd = -1;
         }
     }
@@ -355,7 +368,7 @@ fn poll_mixed(st: &State, fds: &mut [pollfd], timeout: Option<Duration>) -> c_in
         };
         let mut ready = 0;
         for p in fds.iter_mut() {
-            let e = entry(p.fd);
+            let e = proxied(p.fd);
             p.revents = 0;
             if e != 0 {
                 p.revents = st.poll(p.fd, e) & (p.events | libc::POLLERR | libc::POLLHUP);
@@ -384,7 +397,7 @@ fn poll_any(fds: *mut pollfd, n: nfds_t, timeout: Option<Duration>) -> Option<c_
     }
     // SAFETY: `poll` takes `n` entries at `fds`; libc would read and write them the same way.
     let set = unsafe { std::slice::from_raw_parts_mut(fds, n as usize) };
-    if !set.iter().any(|p| entry(p.fd) != 0) {
+    if !set.iter().any(|p| proxied(p.fd) != 0) {
         return None;
     }
     Some(poll_mixed(state::get()?, set, timeout))
@@ -444,7 +457,7 @@ pub unsafe extern "C" fn epoll_ctl(
     fd: c_int,
     event: *mut libc::epoll_event,
 ) -> c_int {
-    if entry(fd) != 0 {
+    if proxied(fd) != 0 {
         state::log(format_args!("refused epoll_ctl op={op} on device fd {fd}"));
         return fail(libc::EPERM);
     }

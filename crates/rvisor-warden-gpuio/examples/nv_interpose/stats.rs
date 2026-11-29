@@ -12,8 +12,10 @@ use std::time::Duration;
 use crate::state::{Node, Spin};
 
 type Kind = (&'static str, u64, u32);
+/// `(ns in the call, ns of it in ring submissions)` per call.
+type Samples = Vec<(u64, u64)>;
 
-static SAMPLES: Spin<Option<HashMap<Kind, Vec<u64>>>> = Spin::new(None);
+static SAMPLES: Spin<Option<HashMap<Kind, Samples>>> = Spin::new(None);
 /// `[count, ns]` of guest-memory copies, device `mmap`s, device opens, broker starts and
 /// stand-in region backings (the last inside the ioctl that asked for it).
 static EXTRA: [[AtomicU64; 2]; 5] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 5];
@@ -57,7 +59,7 @@ pub fn note_standin(took: Duration) {
     note(4, took);
 }
 
-pub fn record(node: Node, request: u64, sub: u32, ns: u64) {
+pub fn record(node: Node, request: u64, sub: u32, ns: u64, ring_ns: u64) {
     if !enabled() {
         return;
     }
@@ -68,7 +70,10 @@ pub fn record(node: Node, request: u64, sub: u32, ns: u64) {
     };
     let mut samples = SAMPLES.lock();
     let kinds = samples.get_or_insert_with(HashMap::new);
-    kinds.entry((node.name(), nr, sub)).or_default().push(ns);
+    kinds
+        .entry((node.name(), nr, sub))
+        .or_default()
+        .push((ns, ring_ns));
 }
 
 pub fn forked_child() {
@@ -87,17 +92,22 @@ pub extern "C" fn write() {
         }
     }
     let Some(path) = path() else { return };
-    let mut kinds: Vec<(Kind, Vec<u64>)> = match SAMPLES.lock().as_ref() {
+    let mut kinds: Vec<(Kind, Vec<(u64, u64)>)> = match SAMPLES.lock().as_ref() {
         Some(kinds) => kinds.iter().map(|(k, v)| (*k, v.clone())).collect(),
         None => return,
     };
-    let total = |v: &[u64]| v.iter().sum::<u64>();
+    let total = |v: &[(u64, u64)]| v.iter().map(|s| s.0).sum::<u64>();
     kinds.sort_by_key(|(k, v)| (std::cmp::Reverse(total(v)), *k));
     let extra = |slot: usize| (EXTRA[slot][0].load(Relaxed), EXTRA[slot][1].load(Relaxed));
+    let mode = if crate::state::passthrough() {
+        "passthrough"
+    } else {
+        "interposed"
+    };
     let (pid, mut out) = (std::process::id(), String::new());
     let _ = writeln!(
         out,
-        "nvstat 1 pid={pid} mode=interposed ioctls={} ioctl_ns={}",
+        "nvstat 1 pid={pid} mode={mode} ioctls={} ioctl_ns={}",
         kinds.iter().map(|(_, v)| v.len()).sum::<usize>(),
         kinds.iter().map(|(_, v)| total(v)).sum::<u64>(),
     );
@@ -111,17 +121,24 @@ pub extern "C" fn write() {
         let (count, ns) = extra(slot);
         let _ = writeln!(out, "X {name} count={count} total_ns={ns}");
     }
-    for ((node, nr, sub), mut v) in kinds {
-        v.sort_unstable();
-        let rank = |p: f64| v[((v.len() as f64 * p) as usize).min(v.len() - 1)];
+    // After the recorder's fields: the time of the ring submissions inside the calls.
+    for ((node, nr, sub), v) in kinds {
+        let mut call: Vec<u64> = v.iter().map(|s| s.0).collect();
+        let mut ring: Vec<u64> = v.iter().map(|s| s.1).collect();
+        call.sort_unstable();
+        ring.sort_unstable();
+        let rank = |v: &[u64], p: f64| v[((v.len() as f64 * p) as usize).min(v.len() - 1)];
         let _ = writeln!(
             out,
-            "K {node} {nr:#x} {sub:#x} count={} total_ns={} p50_ns={} p99_ns={} max_ns={}",
-            v.len(),
-            total(&v),
-            rank(0.50),
-            rank(0.99),
-            v[v.len() - 1],
+            "K {node} {nr:#x} {sub:#x} count={} total_ns={} p50_ns={} p99_ns={} max_ns={} \
+             ring_total_ns={} ring_p50_ns={}",
+            call.len(),
+            call.iter().sum::<u64>(),
+            rank(&call, 0.50),
+            rank(&call, 0.99),
+            call[call.len() - 1],
+            ring.iter().sum::<u64>(),
+            rank(&ring, 0.50),
         );
     }
     if let Some(st) = crate::state::get() {
