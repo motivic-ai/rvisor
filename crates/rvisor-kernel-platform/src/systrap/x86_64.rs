@@ -92,13 +92,16 @@
 //!   - Limitation (as in gVisor): a patched page behaves as if the guest's page had been
 //!     CoW'd at patch time. Writes the warden makes into the backing in place, not through
 //!     a mapping, are not seen by the copy until the page's mapping changes. Known cases:
-//!     kernel `write(2)` into a mapped page-cache frame; a future `PTRACE_POKETEXT`; and a
-//!     private page that is writable and executable in its VMA, write-protected by fork
-//!     and later unshared, so it is mapped `R|X` here: once a hot site in it is patched,
-//!     a syscall out-buffer the kernel writes into the same page (kernel-mm `copy_out`
-//!     writes an unshared frame in place) does not reach the guest. The guest's own writes
-//!     to such a page fault and drop the patch. The platform cannot see VMA protections;
-//!     the fix is in kernel-mm (issue 360).
+//!     (1) kernel-mm `write_file` (`write(2)`) and `ftruncate`'s end-of-file tail zeroing
+//!     into a mapped page-cache frame, and a future `PTRACE_POKETEXT`; (2) a private page
+//!     that is writable and executable in its VMA but mapped `R|X` here because kernel-mm
+//!     write-protected it (fork, or a live snapshot's `write_protect_address_space`) and
+//!     it is unshared again: once a hot site in it is patched, anything kernel-mm
+//!     `copy_out`/`zero_user` writes into that page (syscall out-buffers, signal frames,
+//!     `clear_child_tid`, robust-futex words) goes to the unshared frame in place and does
+//!     not reach the guest. The guest's own writes to such a page fault and drop the
+//!     patch. The platform sees installed protections, not VMA protections; both fixes
+//!     are in kernel-mm (issue 360).
 //!   - Identity: 64-bit Linux has no per-thread descriptor (`set_thread_area` is
 //!     compat-only, the LDT is per mm), so a guest `gs_base` of 0 is virtualised as
 //!     "hardware `%gs` = this thread's [`VcpuShm`]". `__rvisor_stub_ut_entry` checks
@@ -118,7 +121,8 @@
 //!     from the RO page, as the frame path clamps with the frame's mask; a thread racing
 //!     that buffer can still `#GP` its own stub on either path. `XSTATE_BV = 3` puts every
 //!     other enabled XSAVE component, PKRU included, in its init state on both paths;
-//!     `FpState` carries none of them.
+//!     `FpState` carries none of them (the PKRU part is from the SDM, not observed: the
+//!     development host has no PKU).
 //!   - Signals are unblocked on the patched path. `KICK_SIG` landing in stub code is
 //!     latched in `VcpuShm::ut_kick` and reported as `Exit::Kicked` at the next resume (or
 //!     cleared by `CMD_DRAIN_KICK`); from the command loop's return to the guest (the latch
