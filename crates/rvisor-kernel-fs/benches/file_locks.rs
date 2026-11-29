@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::Instant;
 
-use rvisor_kernel_fs::{LockOwner, LockRange, RangeLocks};
+use rvisor_kernel_fs::{LockOwner, LockRange, MAX_LOCK_RECORDS, RangeLocks};
 
 const TRIALS: usize = 5;
 const OPS: usize = 200_000;
@@ -187,14 +187,16 @@ fn own<S: LockSet>(n: u64) -> S {
     s
 }
 
-fn time(mut op: impl FnMut()) -> f64 {
+/// Median ns per call; past 1,024 locks fewer calls (`OPS * 1024 / n`) so a trial stays short.
+fn time(n: u64, mut op: impl FnMut()) -> f64 {
+    let ops = OPS.min(OPS * 1024 / n as usize);
     let mut trials: Vec<f64> = (0..TRIALS)
         .map(|_| {
             let t = Instant::now();
-            for _ in 0..OPS {
+            for _ in 0..ops {
                 op();
             }
-            t.elapsed().as_nanos() as f64 / OPS as f64
+            t.elapsed().as_nanos() as f64 / ops as f64
         })
         .collect();
     trials.sort_by(f64::total_cmp);
@@ -207,7 +209,7 @@ fn run<S: LockSet>(workload: &str, n: u64) -> f64 {
     match workload {
         "others" => {
             let mut s: S = others(n);
-            time(|| {
+            time(n, || {
                 let b = byte(2 * rng.below(n) + 1);
                 assert!(!s.conflict(b, true, me));
                 s.set(b, Some(true), me);
@@ -217,7 +219,7 @@ fn run<S: LockSet>(workload: &str, n: u64) -> f64 {
         "own" => {
             let mut s: S = own(n.max(2));
             let owner = LockOwner::Posix(1);
-            time(|| {
+            time(n, || {
                 let b = byte(2 * rng.below(n.max(2) - 1) + 1);
                 assert!(!s.conflict(b, true, owner));
                 s.set(b, Some(true), owner);
@@ -226,7 +228,7 @@ fn run<S: LockSet>(workload: &str, n: u64) -> f64 {
         }
         _ => {
             let s: S = others(n);
-            time(|| {
+            time(n, || {
                 black_box(s.conflict(byte(rng.below(2 * n)), true, me));
             })
         }
@@ -272,7 +274,7 @@ fn main() {
     check_agreement();
     println!("rvisor-kernel-fs file lock set benchmark");
     println!(
-        "Host OS/arch: {} / {}, {TRIALS} trials x {OPS} ops, median ns/op",
+        "Host OS/arch: {} / {}, {TRIALS} trials x {OPS} ops (x 1024/n past 1024), median ns/op",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
@@ -281,7 +283,7 @@ fn main() {
         "workload", "n", "vec", "segments"
     );
     for workload in ["others", "own", "getlk"] {
-        for n in [1u64, 4, 16, 64, 256, 1024] {
+        for n in [1u64, 4, 16, 64, 256, 1024, MAX_LOCK_RECORDS as u64] {
             let v = run::<RangeLocks>(workload, n);
             let g = run::<Segments>(workload, n);
             println!("{workload:<8} {n:>6} {v:>10.1} {g:>10.1}");
