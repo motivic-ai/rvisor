@@ -43,8 +43,8 @@ pub use directory::{
     CertificateMetadata, CustomDomainRecord, DEFAULT_APPS_DOMAIN, DirectoryError, DomainKind,
     DomainOwnership, ExposureMode, IngressDirectory, IngressLookupOutcome, IngressLookupRecord,
     IngressRouteRecord, IngressServiceLookup, IngressTarget, IngressTlsMode,
-    PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, ReplicaEndpoint,
-    ReplicaState, TenantAliasDirectory,
+    MAX_RELEASED_LABELS_PER_TENANT, PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID,
+    PrivateKeyBytes, RELEASED_LABEL_HOLD, ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
 };
 pub use internal_ingress::{
     DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_WAKEUP_TIMEOUT_MS,
@@ -67,9 +67,10 @@ pub use router::{
 };
 pub use service_auth::{
     DEFAULT_SERVICE_AUTH_REQUIRED, IssuedServiceToken, MAX_SERVICE_TOKENS_PER_TENANT,
-    SERVICE_TOKEN_HASH_DOMAIN, ServiceAuthDecision, ServiceAuthError, ServiceAuthMode,
-    ServiceAuthSnapshot, ServiceTokenHash, ServiceTokenMetadata, ServiceTokenScope,
-    ServiceTokenStore, authorize_service_request, service_auth_snapshot, service_token_hash,
+    SERVICE_AUTH_SNAPSHOT_MAX_AGE_MS, SERVICE_TOKEN_HASH_DOMAIN, ServiceAuthDecision,
+    ServiceAuthError, ServiceAuthMode, ServiceAuthSnapshot, ServiceTokenHash, ServiceTokenMetadata,
+    ServiceTokenScope, ServiceTokenStore, authorize_service_request, service_auth_snapshot,
+    service_token_hash,
 };
 pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,

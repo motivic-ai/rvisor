@@ -4,7 +4,7 @@
 //! of it is kept. The per-service router either pulls [`ServiceAuthSnapshot`] and checks
 //! locally with [`service_token_hash`], or asks `POST /v1/internal/ingress/service-auth/verify`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
@@ -26,6 +26,9 @@ pub const MAX_SERVICE_TOKEN_LABEL_LEN: usize = 128;
 /// Domain prefix of [`service_token_hash`]: `SHA-256(domain || salt || token)`.
 pub const SERVICE_TOKEN_HASH_DOMAIN: &[u8] = b"rvisor-service-token-v1\0";
 const SERVICE_TOKEN_PREFIX: &str = "rvst_";
+/// A router must deny every request once its snapshot is older than this; it bounds how long a
+/// revoked token keeps working at a router.
+pub const SERVICE_AUTH_SNAPSHOT_MAX_AGE_MS: u64 = 5_000;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ServiceAuthMode {
@@ -172,22 +175,49 @@ struct StoredToken {
 }
 
 #[derive(Default)]
-struct StoreInner {
-    tokens: HashMap<String, StoredToken>,
-    per_tenant: HashMap<TenantId, usize>,
+struct TenantTokens {
+    ids: HashSet<String>,
+    /// Store-wide sequence number of this tenant's last change; never repeats while non-empty.
     version: u64,
 }
 
+#[derive(Default)]
+struct StoreInner {
+    tokens: HashMap<String, StoredToken>,
+    tenants: HashMap<TenantId, TenantTokens>,
+    seq: u64,
+}
+
 impl StoreInner {
+    fn insert(&mut self, token_id: String, stored: StoredToken) {
+        self.seq += 1;
+        let t = self.tenants.entry(stored.metadata.tenant_id).or_default();
+        t.ids.insert(token_id.clone());
+        t.version = self.seq;
+        self.tokens.insert(token_id, stored);
+    }
+
     fn remove(&mut self, token_id: &str) {
-        if let Some(t) = self.tokens.remove(token_id)
-            && let Some(n) = self.per_tenant.get_mut(&t.metadata.tenant_id)
-        {
-            *n -= 1;
-            if *n == 0 {
-                self.per_tenant.remove(&t.metadata.tenant_id);
+        let Some(stored) = self.tokens.remove(token_id) else {
+            return;
+        };
+        self.seq += 1;
+        let tid = stored.metadata.tenant_id;
+        if let Some(t) = self.tenants.get_mut(&tid) {
+            t.ids.remove(token_id);
+            t.version = self.seq;
+            if t.ids.is_empty() {
+                self.tenants.remove(&tid);
             }
         }
+    }
+
+    fn of_tenant(&self, tenant_id: TenantId) -> impl Iterator<Item = &StoredToken> {
+        self.tenants
+            .get(&tenant_id)
+            .into_iter()
+            .flat_map(|t| t.ids.iter())
+            .filter_map(|id| self.tokens.get(id))
     }
 }
 
@@ -212,9 +242,11 @@ impl ServiceTokenStore {
         Self::default()
     }
 
-    /// Bumped on every issue and revoke, so a router can tell its snapshot is stale.
-    pub fn version(&self) -> u64 {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).version
+    /// Changes on every issue and revoke of `tenant_id`'s tokens and on nobody else's, so one
+    /// tenant's churn never makes another tenant's routers refetch. `0` when it holds none.
+    pub fn version(&self, tenant_id: TenantId) -> u64 {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.tenants.get(&tenant_id).map_or(0, |t| t.version)
     }
 
     pub fn issue(
@@ -253,7 +285,7 @@ impl ServiceTokenStore {
         };
 
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let count = guard.per_tenant.get(&tenant_id).copied().unwrap_or(0);
+        let count = guard.tenants.get(&tenant_id).map_or(0, |t| t.ids.len());
         if count >= MAX_SERVICE_TOKENS_PER_TENANT {
             return Err(ServiceAuthError::TooManyTokens(tenant_id));
         }
@@ -262,9 +294,7 @@ impl ServiceTokenStore {
                 "service token id collision".to_owned(),
             ));
         }
-        guard.tokens.insert(token_id, stored);
-        guard.per_tenant.insert(tenant_id, count + 1);
-        guard.version += 1;
+        guard.insert(token_id, stored);
         Ok(IssuedServiceToken { metadata, token })
     }
 
@@ -275,9 +305,8 @@ impl ServiceTokenStore {
     ) -> Vec<ServiceTokenMetadata> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<_> = guard
-            .tokens
-            .values()
-            .filter(|t| t.metadata.tenant_id == tenant_id && &t.metadata.scope == scope)
+            .of_tenant(tenant_id)
+            .filter(|t| &t.metadata.scope == scope)
             .map(|t| t.metadata.clone())
             .collect();
         out.sort_by(|a, b| {
@@ -295,7 +324,6 @@ impl ServiceTokenStore {
             .is_some_and(|t| t.metadata.tenant_id == tenant_id && &t.metadata.scope == scope);
         if owned {
             guard.remove(token_id);
-            guard.version += 1;
         }
         owned
     }
@@ -304,19 +332,14 @@ impl ServiceTokenStore {
     pub fn revoke_service(&self, tenant_id: TenantId, service_id: &str) -> usize {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let doomed: Vec<String> = guard
-            .tokens
-            .values()
-            .filter(|t| {
-                t.metadata.tenant_id == tenant_id
-                    && matches!(&t.metadata.scope, ServiceTokenScope::Service(s) if s == service_id)
-            })
+            .of_tenant(tenant_id)
+            .filter(
+                |t| matches!(&t.metadata.scope, ServiceTokenScope::Service(s) if s == service_id),
+            )
             .map(|t| t.metadata.token_id.clone())
             .collect();
         for id in &doomed {
             guard.remove(id);
-        }
-        if !doomed.is_empty() {
-            guard.version += 1;
         }
         doomed.len()
     }
@@ -342,11 +365,8 @@ impl ServiceTokenStore {
     pub fn hashes_for(&self, tenant_id: TenantId, service_id: &str) -> Vec<ServiceTokenHash> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<_> = guard
-            .tokens
-            .values()
-            .filter(|t| {
-                t.metadata.tenant_id == tenant_id && scope_covers(&t.metadata.scope, service_id)
-            })
+            .of_tenant(tenant_id)
+            .filter(|t| scope_covers(&t.metadata.scope, service_id))
             .map(|t| ServiceTokenHash {
                 token_id: t.metadata.token_id.clone(),
                 salt: t.salt,
@@ -389,6 +409,7 @@ pub fn authorize_service_request(
     service_id: &str,
     presented: Option<&str>,
 ) -> ServiceAuthDecision {
+    let service_id = service_id.trim();
     let Some((tenant_id, mode, _)) = directory.service_auth(service_id) else {
         return ServiceAuthDecision::Denied("service_not_found");
     };
@@ -415,13 +436,14 @@ pub fn service_auth_snapshot(
     tokens: &ServiceTokenStore,
     service_id: &str,
 ) -> Option<ServiceAuthSnapshot> {
-    let token_version = tokens.version();
+    let service_id = service_id.trim();
     let (tenant_id, auth_mode, directory_version) = directory.service_auth(service_id)?;
+    let token_version = tokens.version(tenant_id);
     Some(ServiceAuthSnapshot {
-        service_id: service_id.trim().to_owned(),
+        service_id: service_id.to_owned(),
         tenant_id,
         auth_mode,
-        tokens: tokens.hashes_for(tenant_id, service_id.trim()),
+        tokens: tokens.hashes_for(tenant_id, service_id),
         token_version,
         directory_version,
     })
@@ -439,11 +461,17 @@ pub(crate) fn dispatch_services(
     if let Err(resp) = require_authenticated(auth, true) {
         return resp;
     }
-    let (tenant_id, scope, token_id) = match resolve_token_target(req, auth, state) {
+    let TokenTarget {
+        tenant_id,
+        scope,
+        token_id,
+        may_issue,
+    } = match resolve_token_target(req, auth, state) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
     match (req.method.as_str(), token_id) {
+        ("POST", None) if !may_issue => not_found("service not found"),
         ("POST", None) => handle_issue(req, state, tenant_id, scope),
         ("GET" | "HEAD", None) => {
             let items: Vec<JsonValue> = state
@@ -476,13 +504,22 @@ pub(crate) fn dispatch_services(
     }
 }
 
-/// Map the path to `(owning tenant, scope, token id)`. A tenant only reaches services it owns;
-/// an admin acts for the owner (service scope) or the `tenant_id` query (workspace scope).
+struct TokenTarget<'a> {
+    tenant_id: TenantId,
+    scope: ServiceTokenScope,
+    token_id: Option<&'a str>,
+    /// Whether `tenant_id` may mint here: it owns the service now (always true for workspace).
+    may_issue: bool,
+}
+
+/// Map the path to the tenant whose tokens are addressed. A tenant always addresses its own
+/// tokens, so it can list and revoke service tokens even after the service is gone; it can only
+/// mint on a service it owns. An admin acts for the owner, or the `tenant_id` query.
 fn resolve_token_target<'a>(
     req: &'a HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
-) -> Result<(TenantId, ServiceTokenScope, Option<&'a str>), HttpResponse> {
+) -> Result<TokenTarget<'a>, HttpResponse> {
     let bad_route = || HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
     let token_id_of = |rest: Option<&'a str>| match rest {
         None => Ok(None),
@@ -497,21 +534,25 @@ fn resolve_token_target<'a>(
             "" => None,
             t => token_id_of(Some(t.strip_prefix('/').ok_or_else(bad_route)?))?,
         };
+        let service_id = service_id.trim();
         let owner = state
             .ingress
             .service_auth(service_id)
-            .map(|(tid, _, _)| tid)
-            .filter(|tid| match auth {
-                AuthIdentity::Tenant(caller) => caller == *tid,
-                AuthIdentity::Admin => true,
-                AuthIdentity::Unauthenticated => false,
-            })
-            .ok_or_else(|| not_found("service not found"))?;
-        return Ok((
-            owner,
-            ServiceTokenScope::Service(service_id.trim().to_owned()),
+            .map(|(tid, _, _)| tid);
+        let tenant_id = match auth {
+            AuthIdentity::Tenant(caller) => caller,
+            AuthIdentity::Admin => match owner {
+                Some(tid) => tid,
+                None => admin_tenant(req).map_err(|_| not_found("service not found"))?,
+            },
+            AuthIdentity::Unauthenticated => return Err(bad_route()),
+        };
+        return Ok(TokenTarget {
+            tenant_id,
+            scope: ServiceTokenScope::Service(service_id.to_owned()),
             token_id,
-        ));
+            may_issue: owner == Some(tenant_id),
+        });
     }
 
     let rest = req
@@ -524,22 +565,22 @@ fn resolve_token_target<'a>(
     };
     let tenant_id = match auth {
         AuthIdentity::Tenant(tid) => tid,
-        AuthIdentity::Admin => req
-            .query_param("tenant_id")
-            .and_then(|s| s.trim().parse::<TenantId>().ok())
-            .filter(|tid| *tid != 0)
-            .ok_or_else(|| {
-                HttpResponse::error(
-                    true,
-                    400,
-                    "Bad Request",
-                    "invalid_request",
-                    "admin must pass `tenant_id` for workspace service tokens",
-                )
-            })?,
+        AuthIdentity::Admin => admin_tenant(req)?,
         AuthIdentity::Unauthenticated => return Err(bad_route()),
     };
-    Ok((tenant_id, ServiceTokenScope::Workspace, token_id))
+    Ok(TokenTarget {
+        tenant_id,
+        scope: ServiceTokenScope::Workspace,
+        token_id,
+        may_issue: true,
+    })
+}
+
+fn admin_tenant(req: &HttpRequest) -> Result<TenantId, HttpResponse> {
+    req.query_param("tenant_id")
+        .and_then(|s| s.trim().parse::<TenantId>().ok())
+        .filter(|tid| *tid != 0)
+        .ok_or_else(|| bad_request("admin must pass `tenant_id`"))
 }
 
 fn handle_issue(
@@ -650,6 +691,10 @@ pub(crate) fn handle_internal_service_auth_snapshot(
     obj.insert("tokens".into(), JsonValue::Array(tokens));
     obj.insert("token_version".into(), JsonValue::from(snap.token_version));
     obj.insert(
+        "max_age_ms".into(),
+        JsonValue::from(SERVICE_AUTH_SNAPSHOT_MAX_AGE_MS),
+    );
+    obj.insert(
         "directory_version".into(),
         JsonValue::from(snap.directory_version),
     );
@@ -710,10 +755,6 @@ pub(crate) fn handle_internal_service_auth_verify(
         "directory_version".into(),
         JsonValue::from(state.ingress.directory_version()),
     );
-    out.insert(
-        "token_version".into(),
-        JsonValue::from(state.service_tokens.version()),
-    );
     HttpResponse::json(200, "OK", &JsonValue::Object(out))
 }
 
@@ -761,13 +802,21 @@ mod tests {
         assert!(store.verify(1, "web", "rvst_.x").is_none());
         assert!(!format!("{a_svc:?}").contains(&a_svc.token));
 
-        let v = store.version();
+        let v = store.version(1);
+        let other = store.issue(9, ServiceTokenScope::Workspace, "").unwrap();
+        assert_eq!(
+            store.version(1),
+            v,
+            "another tenant's churn leaves tenant 1 alone"
+        );
         assert!(store.revoke(
             1,
             &ServiceTokenScope::Service("web".into()),
             &a_svc.metadata.token_id
         ));
-        assert!(store.version() > v);
+        assert!(store.version(1) > v);
+        assert!(store.revoke(9, &ServiceTokenScope::Workspace, &other.metadata.token_id));
+        assert_eq!(store.version(9), 0);
         assert!(store.verify(1, "web", &a_svc.token).is_none());
         assert!(!store.revoke(
             1,
@@ -810,7 +859,7 @@ mod tests {
             tenant_id: 3,
             auth_mode: ServiceAuthMode::BearerToken,
             tokens: store.hashes_for(3, "s"),
-            token_version: store.version(),
+            token_version: store.version(3),
             directory_version: 1,
         };
         assert!(snap.verify(Some(&t.token)));

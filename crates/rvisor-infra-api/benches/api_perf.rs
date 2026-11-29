@@ -653,6 +653,7 @@ fn populate_ingress_routes(
                     network_id: 10_000 + tid,
                     port: 8443,
                     tls_mode: IngressTlsMode::Terminate,
+                    auth_mode: Default::default(),
                 },
                 Some(cert_id),
             )
@@ -675,6 +676,7 @@ fn populate_ingress_routes(
                     network_id: 10_000 + tid,
                     port: 8443,
                     tls_mode: IngressTlsMode::Terminate,
+                    auth_mode: Default::default(),
                 },
                 None,
             )

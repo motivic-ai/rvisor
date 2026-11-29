@@ -61,6 +61,7 @@ fn directory_with(routes: usize) -> IngressDirectory {
                 network_id: 1,
                 port: 8443,
                 tls_mode: IngressTlsMode::Terminate,
+                auth_mode: Default::default(),
             },
             None,
         )
@@ -106,7 +107,7 @@ fn main() {
         tenant_id: 7,
         auth_mode: ServiceAuthMode::BearerToken,
         tokens: store.hashes_for(7, "web"),
-        token_version: store.version(),
+        token_version: store.version(7),
         directory_version: 1,
     };
 

@@ -4360,6 +4360,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
                 network_id: 10,
                 port: 8443,
                 tls_mode: rvisor_infra_api::IngressTlsMode::Terminate,
+                auth_mode: Default::default(),
             },
             None,
         )
@@ -4435,6 +4436,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
                     network_id: tid,
                     port: 8443,
                     tls_mode: rvisor_infra_api::IngressTlsMode::Terminate,
+                    auth_mode: Default::default(),
                 },
                 Some(cid),
             )
@@ -5096,6 +5098,7 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
                 network_id: 10,
                 port: 8443,
                 tls_mode: rvisor_infra_api::IngressTlsMode::Terminate,
+                auth_mode: Default::default(),
             },
             None,
         )

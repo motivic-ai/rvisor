@@ -328,6 +328,7 @@ fn ring_signer_signs_every_scheme_and_signatures_verify() {
                     network_id: 10,
                     port: 8443,
                     tls_mode: IngressTlsMode::Terminate,
+                    auth_mode: Default::default(),
                 },
                 Some(cid),
             )
@@ -523,11 +524,14 @@ fn service_tokens_issue_revoke_verify_and_isolate_tenants() {
     assert_eq!(r.status, 201, "body={}", r.body);
     let ws_tok = json_str(&r.body, "token").unwrap();
 
-    // Tenant B cannot see or mint tokens on A's service.
+    // Tenant B cannot mint on A's service and only ever sees its own (none) there.
     assert_eq!(issue(&kb, "/v1/services/web/tokens").status, 404);
-    assert_eq!(
-        http(addr, "GET", "/v1/services/web/tokens", Some(&kb), "").status,
-        404
+    let b_list = http(addr, "GET", "/v1/services/web/tokens", Some(&kb), "");
+    assert_eq!(b_list.status, 200);
+    assert!(
+        b_list.body.contains(r#""tokens":[]"#),
+        "body={}",
+        b_list.body
     );
     assert_eq!(issue(&ka, "/v1/services/missing/tokens").status, 404);
     assert_eq!(
@@ -604,6 +608,33 @@ fn service_tokens_issue_revoke_verify_and_isolate_tenants() {
     assert_eq!(snap.status, 200, "body={}", snap.body);
     assert!(!snap.body.contains(&web_tok) && !snap.body.contains(&ws_tok));
     assert_eq!(json_bool(&snap.body, "auth_required"), Some(true));
+    assert!(
+        snap.body.contains(r#""max_age_ms":5000"#),
+        "body={}",
+        snap.body
+    );
+    let token_version = |b: &str| {
+        let at = b.find(r#""token_version":"#).unwrap() + 16;
+        b[at..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let before = token_version(&snap.body);
+    assert_eq!(issue(&kb, "/v1/service-tokens").status, 201);
+    let again = http(
+        addr,
+        "GET",
+        "/v1/internal/ingress/service-auth?service_id=web",
+        Some(SIGNER),
+        "",
+    );
+    assert_eq!(
+        token_version(&again.body),
+        before,
+        "B's churn must not move A's version"
+    );
     let id_at = snap
         .body
         .find(&format!(r#""token_id":"{web_id}""#))
@@ -780,6 +811,19 @@ fn mixed_route_auth_modes_fail_closed() {
             .unwrap();
     }
     assert!(!allowed(addr, "mixed", None));
+    // Lookup reports the service's effective mode even on the host whose route says public.
+    let look = http(
+        addr,
+        "GET",
+        "/v1/ingress/lookup?host=m1.apps.rvisor.local",
+        Some(ADMIN),
+        "",
+    );
+    assert_eq!(look.status, 200, "body={}", look.body);
+    assert_eq!(
+        json_str(&look.body, "auth_mode").as_deref(),
+        Some("bearer_token")
+    );
     api.ingress()
         .upsert_route(
             10,
@@ -791,4 +835,171 @@ fn mixed_route_auth_modes_fail_closed() {
         )
         .unwrap();
     assert!(allowed(addr, "mixed", None));
+    let look = http(
+        addr,
+        "GET",
+        "/v1/ingress/lookup?host=m1.apps.rvisor.local",
+        Some(ADMIN),
+        "",
+    );
+    assert_eq!(json_str(&look.body, "auth_mode").as_deref(), Some("public"));
+
+    // A single-job exposure records its mode too, defaulting to the constant.
+    api.ingress()
+        .upsert_route(
+            10,
+            true,
+            "one.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            IngressTarget::SingleJob {
+                job_id: JobId::new(0, 9),
+                network_id: 10,
+                port: 8443,
+                tls_mode: IngressTlsMode::Terminate,
+                auth_mode: ServiceAuthMode::default(),
+            },
+            None,
+        )
+        .unwrap();
+    let look = http(
+        addr,
+        "GET",
+        "/v1/ingress/lookup?host=one.apps.rvisor.local",
+        Some(ADMIN),
+        "",
+    );
+    assert_eq!(
+        json_str(&look.body, "auth_mode").as_deref(),
+        Some("bearer_token")
+    );
+}
+
+#[test]
+fn freed_platform_label_is_held_for_its_last_owner() {
+    let (tenants, ka, kb) = two_tenants();
+    let api = embedded_api(tenants);
+    let addr = api.local_addr();
+    for (host, sid) in [
+        ("shop.apps.rvisor.local", "shop"),
+        ("api-a.apps.rvisor.local", "api"),
+    ] {
+        api.ingress()
+            .upsert_route(
+                10,
+                false,
+                host,
+                ExposureMode::SharedProxy,
+                pool(sid, 10, ServiceAuthMode::BearerToken),
+                None,
+            )
+            .unwrap();
+    }
+    let ws = json_str(
+        &http(addr, "POST", "/v1/service-tokens", Some(&ka), "").body,
+        "token",
+    )
+    .unwrap();
+    assert!(allowed(addr, "shop", Some(&ws)));
+    let r = http(
+        addr,
+        "DELETE",
+        "/v1/ingress/routes?host=shop.apps.rvisor.local",
+        Some(&ka),
+        "",
+    );
+    assert_eq!(r.status, 200, "body={}", r.body);
+
+    // B cannot take the label A's clients still send A's workspace token to.
+    let steal = r#"{"hostname":"shop.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"b-shop","network_id":20}}"#;
+    let r = http(addr, "POST", "/v1/ingress/routes", Some(&kb), steal);
+    assert_eq!(r.status, 409, "body={}", r.body);
+    assert!(allowed(addr, "api", Some(&ws)));
+
+    // A can take it back at any time; the hold ends with that.
+    let back = r#"{"hostname":"shop.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"shop","network_id":10}}"#;
+    assert_eq!(
+        http(addr, "POST", "/v1/ingress/routes", Some(&ka), back).status,
+        201
+    );
+
+    // Once the hold runs out the label is free again.
+    api.ingress()
+        .set_released_label_hold(Duration::from_millis(30));
+    http(
+        addr,
+        "DELETE",
+        "/v1/ingress/routes?host=shop.apps.rvisor.local",
+        Some(&ka),
+        "",
+    );
+    assert_eq!(
+        http(addr, "POST", "/v1/ingress/routes", Some(&kb), steal).status,
+        409
+    );
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        http(addr, "POST", "/v1/ingress/routes", Some(&kb), steal).status,
+        201
+    );
+}
+
+#[test]
+fn retargeted_service_drops_tokens_and_owner_can_still_manage_them() {
+    let (tenants, ka, _kb) = two_tenants();
+    let api = embedded_api(tenants);
+    let addr = api.local_addr();
+    let route = |sid: &str| {
+        format!(
+            r#"{{"hostname":"web.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"{sid}","network_id":10}}}}"#
+        )
+    };
+    assert_eq!(
+        http(addr, "POST", "/v1/ingress/routes", Some(&ka), &route("web")).status,
+        201
+    );
+    let tok = json_str(
+        &http(addr, "POST", "/v1/services/web/tokens", Some(&ka), "").body,
+        "token",
+    )
+    .unwrap();
+    // A padded id gives the same answer from verify as from the snapshot.
+    assert!(allowed(addr, " web ", Some(&tok)));
+
+    // Repointing the only route at another service drops `web`'s tokens.
+    assert_eq!(
+        http(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            Some(&ka),
+            &route("web2")
+        )
+        .status,
+        201
+    );
+    assert_eq!(api.service_tokens().hashes_for(10, "web").len(), 0);
+    assert_eq!(
+        http(addr, "POST", "/v1/ingress/routes", Some(&ka), &route("web")).status,
+        201
+    );
+    assert!(!allowed(addr, "web", Some(&tok)));
+
+    // Tokens of a service that no longer exists can still be listed and revoked by their owner.
+    let orphan = api
+        .service_tokens()
+        .issue(
+            10,
+            rvisor_infra_api::ServiceTokenScope::Service("gone".into()),
+            "",
+        )
+        .unwrap();
+    let list = http(addr, "GET", "/v1/services/gone/tokens", Some(&ka), "");
+    assert_eq!(list.status, 200);
+    assert!(list.body.contains(&orphan.metadata.token_id));
+    let del = format!("/v1/services/gone/tokens/{}", orphan.metadata.token_id);
+    assert_eq!(http(addr, "DELETE", &del, Some(&ka), "").status, 200);
+    assert_eq!(
+        http(addr, "POST", "/v1/services/gone/tokens", Some(&ka), "").status,
+        404
+    );
 }

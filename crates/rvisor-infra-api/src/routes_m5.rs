@@ -1375,12 +1375,29 @@ fn handle_ingress_upsert_route(
         }
     }
 
+    let previous = state.ingress.get_route(host);
     match state
         .ingress
         .upsert_route(tenant_id, is_admin, host, exposure_mode, target, cert_id)
     {
-        Ok(rec) => HttpResponse::json(201, "Created", &ingress_route_to_json(&rec)),
+        Ok(rec) => {
+            if let Some(old) = previous {
+                drop_tokens_if_service_gone(state, &old);
+            }
+            HttpResponse::json(201, "Created", &ingress_route_to_json(&rec))
+        }
         Err(err) => map_directory_error(&err),
+    }
+}
+
+/// Service-scoped tokens die with the service: once no route names it, by delete or retarget.
+fn drop_tokens_if_service_gone(state: &ApiState, old: &IngressRouteRecord) {
+    if let IngressTarget::ReplicaPool { service_id, .. } = &old.target
+        && state.ingress.service_auth(service_id).is_none()
+    {
+        state
+            .service_tokens
+            .revoke_service(old.tenant_id, service_id);
     }
 }
 
@@ -1447,13 +1464,7 @@ fn handle_ingress_delete_route(
     let tenant_id = resolve_caller_tenant_id(auth, req, None);
     match state.ingress.delete_route(tenant_id, is_admin, host) {
         Ok(Some(rec)) => {
-            if let IngressTarget::ReplicaPool { service_id, .. } = &rec.target
-                && state.ingress.service_auth(service_id).is_none()
-            {
-                state
-                    .service_tokens
-                    .revoke_service(rec.tenant_id, service_id);
-            }
+            drop_tokens_if_service_gone(state, &rec);
             let mut obj = JsonObject::new();
             obj.insert("deleted".into(), JsonValue::from(true));
             obj.insert("hostname".into(), JsonValue::from(rec.hostname));
@@ -1820,6 +1831,10 @@ fn parse_ingress_target_json(
         .unwrap_or("single_job")
         .trim()
         .to_ascii_lowercase();
+    let auth_mode = match get_non_null(target_obj, "auth_mode") {
+        Some(v) => ServiceAuthMode::parse(v.as_str().ok_or("`auth_mode` must be a string")?)?,
+        None => ServiceAuthMode::default(),
+    };
 
     match kind.as_str() {
         "single_job" | "single-job" => {
@@ -1843,6 +1858,7 @@ fn parse_ingress_target_json(
                 network_id,
                 port,
                 tls_mode,
+                auth_mode,
             })
         }
         "replica_pool" | "replica-pool" => {
@@ -1898,13 +1914,6 @@ fn parse_ingress_target_json(
                     });
                 }
             }
-            let auth_mode = match get_non_null(target_obj, "auth_mode") {
-                Some(v) => ServiceAuthMode::parse(
-                    v.as_str()
-                        .ok_or_else(|| "`auth_mode` must be a string".to_owned())?,
-                )?,
-                None => ServiceAuthMode::default(),
-            };
             Ok(IngressTarget::ReplicaPool {
                 service_id,
                 tenant_id: pool_tid,
@@ -2112,8 +2121,10 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
             network_id,
             port,
             tls_mode,
+            auth_mode,
         } => {
             obj.insert("kind".into(), JsonValue::from("single_job"));
+            obj.insert("auth_mode".into(), JsonValue::from(auth_mode.as_str()));
             obj.insert("job_id".into(), JsonValue::from(format_job_id(*job_id)));
             obj.insert("network_id".into(), JsonValue::from(*network_id));
             obj.insert("port".into(), JsonValue::from(u64::from(*port)));
