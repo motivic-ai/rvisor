@@ -1384,6 +1384,35 @@
     },
     "variant_count": 2
    },
+   "NV2080_CTRL_NVLINK_DEVICE_INFO": {
+    "by_tag": {
+     "550.54.15": {
+      "align": 8,
+      "size": 48
+     },
+     "570.133.07": {
+      "align": 8,
+      "size": 56
+     },
+     "580.196.11": {
+      "align": 8,
+      "size": 56
+     },
+     "595.112.13": {
+      "align": 8,
+      "size": 56
+     },
+     "615.78.08": {
+      "align": 8,
+      "size": 56
+     },
+     "620.70.10": {
+      "align": 8,
+      "size": 56
+     }
+    },
+    "variant_count": 2
+   },
    "NV2080_CTRL_NVLINK_GET_BW_MODE_PARAMS": {
     "by_tag": {
      "550.54.15": null,
@@ -1553,6 +1582,58 @@
      "620.70.10": {
       "align": 8,
       "size": 24
+     }
+    },
+    "variant_count": 3
+   },
+   "NV2080_CTRL_NVLINK_LINK_MASK": {
+    "by_tag": {
+     "550.54.15": null,
+     "570.133.07": null,
+     "580.196.11": {
+      "align": 8,
+      "size": 16
+     },
+     "595.112.13": {
+      "align": 8,
+      "size": 16
+     },
+     "615.78.08": {
+      "align": 8,
+      "size": 16
+     },
+     "620.70.10": {
+      "align": 8,
+      "size": 24
+     }
+    },
+    "variant_count": 3
+   },
+   "NV2080_CTRL_NVLINK_LINK_STATUS_INFO": {
+    "by_tag": {
+     "550.54.15": {
+      "align": 8,
+      "size": 184
+     },
+     "570.133.07": {
+      "align": 8,
+      "size": 208
+     },
+     "580.196.11": {
+      "align": 8,
+      "size": 208
+     },
+     "595.112.13": {
+      "align": 8,
+      "size": 216
+     },
+     "615.78.08": {
+      "align": 8,
+      "size": 216
+     },
+     "620.70.10": {
+      "align": 8,
+      "size": 216
      }
     },
     "variant_count": 3
@@ -6194,8 +6275,47 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "enabledLinkMask",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bSublinkStateInst",
+       "offset": 4,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [
+        32
+       ],
+       "base_c_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO[32]",
+       "canonical_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO[32]",
+       "is_union": false,
+       "name": "linkInfo",
+       "offset": 8,
+       "record_ref": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "size": 5888
+      }
+     ],
      "is_union": false,
      "size": 5896
     },
@@ -7623,6 +7743,114 @@
      "is_union": false,
      "size": 4
     },
+    "NV2080_CTRL_NVLINK_DEVICE_INFO": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "deviceIdFlags",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "domain",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "bus",
+       "offset": 8,
+       "size": 2
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "device",
+       "offset": 10,
+       "size": 2
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "function",
+       "offset": 12,
+       "size": 2
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "pciDeviceId",
+       "offset": 16,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "deviceType",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "align": 1,
+       "array_dims": [
+        16
+       ],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8[16]",
+       "canonical_type": "NvU8[16]",
+       "name": "deviceUUID",
+       "offset": 32,
+       "size": 16
+      }
+     ],
+     "is_union": false,
+     "size": 48
+    },
     "NV2080_CTRL_NVLINK_GET_L1_THRESHOLD_PARAMS": {
      "align": 4,
      "audit": {
@@ -7654,6 +7882,336 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 8
+    },
+    "NV2080_CTRL_NVLINK_LINK_STATUS_INFO": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "capsTbl",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "phyType",
+       "offset": 4,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "subLinkWidth",
+       "offset": 5,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "linkState",
+       "offset": 8,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "rxSublinkStatus",
+       "offset": 12,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "txSublinkStatus",
+       "offset": 13,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bLaneReversal",
+       "offset": 14,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nvlinkVersion",
+       "offset": 15,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nciVersion",
+       "offset": 16,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "phyVersion",
+       "offset": 17,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkClockKHz",
+       "offset": 20,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkCommonClockSpeedKHz",
+       "offset": 24,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkRefClkSpeedKHz",
+       "offset": 28,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkCommonClockSpeedMhz",
+       "offset": 32,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLineRateMbps",
+       "offset": 36,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkClockMhz",
+       "offset": 40,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nvlinkRefClkType",
+       "offset": 44,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkDataRateKiBps",
+       "offset": 48,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkRefClkSpeedMhz",
+       "offset": 52,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "connected",
+       "offset": 56,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "loopProperty",
+       "offset": 57,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "remoteDeviceLinkNumber",
+       "offset": 58,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "localDeviceLinkNumber",
+       "offset": 59,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "remoteLinkSid",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "localLinkSid",
+       "offset": 72,
+       "size": 8
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "laneRxdetStatusMask",
+       "offset": 80,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "is_union": false,
+       "name": "remoteDeviceInfo",
+       "offset": 88,
+       "record_ref": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "size": 48
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "is_union": false,
+       "name": "localDeviceInfo",
+       "offset": 136,
+       "record_ref": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "size": 48
+      }
+     ],
+     "is_union": false,
+     "size": 184
     },
     "NV2080_CTRL_OS_UNIX_VIDMEM_PERSISTENCE_STATUS_PARAMS": {
      "align": 1,
@@ -22372,8 +22930,47 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "enabledLinkMask",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bSublinkStateInst",
+       "offset": 4,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [
+        64
+       ],
+       "base_c_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO[64]",
+       "canonical_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO[64]",
+       "is_union": false,
+       "name": "linkInfo",
+       "offset": 8,
+       "record_ref": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "size": 13312
+      }
+     ],
      "is_union": false,
      "size": 13320
     },
@@ -23849,6 +24446,125 @@
      "is_union": false,
      "size": 4
     },
+    "NV2080_CTRL_NVLINK_DEVICE_INFO": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "deviceIdFlags",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "domain",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "bus",
+       "offset": 8,
+       "size": 2
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "device",
+       "offset": 10,
+       "size": 2
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "function",
+       "offset": 12,
+       "size": 2
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "pciDeviceId",
+       "offset": 16,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "deviceType",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "align": 1,
+       "array_dims": [
+        16
+       ],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8[16]",
+       "canonical_type": "NvU8[16]",
+       "name": "deviceUUID",
+       "offset": 32,
+       "size": 16
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "fabricRecoveryStatusMask",
+       "offset": 48,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 56
+    },
     "NV2080_CTRL_NVLINK_GET_BW_MODE_PARAMS": {
      "align": 1,
      "audit": {
@@ -23944,6 +24660,369 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 16
+    },
+    "NV2080_CTRL_NVLINK_LINK_STATUS_INFO": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "capsTbl",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "phyType",
+       "offset": 4,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "subLinkWidth",
+       "offset": 5,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "linkState",
+       "offset": 8,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "rxSublinkStatus",
+       "offset": 12,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "txSublinkStatus",
+       "offset": 13,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bLaneReversal",
+       "offset": 14,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nvlinkVersion",
+       "offset": 15,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nciVersion",
+       "offset": 16,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "phyVersion",
+       "offset": 17,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkClockKHz",
+       "offset": 20,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkCommonClockSpeedKHz",
+       "offset": 24,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkRefClkSpeedKHz",
+       "offset": 28,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkCommonClockSpeedMhz",
+       "offset": 32,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLineRateMbps",
+       "offset": 36,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkClockMhz",
+       "offset": 40,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nvlinkRefClkType",
+       "offset": 44,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkDataRateKiBps",
+       "offset": 48,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkRefClkSpeedMhz",
+       "offset": 52,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "connected",
+       "offset": 56,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "loopProperty",
+       "offset": 57,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "remoteDeviceLinkNumber",
+       "offset": 58,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "localDeviceLinkNumber",
+       "offset": 59,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "remoteLinkSid",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "localLinkSid",
+       "offset": 72,
+       "size": 8
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "laneRxdetStatusMask",
+       "offset": 80,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkMinL1Threshold",
+       "offset": 84,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkMaxL1Threshold",
+       "offset": 88,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkL1ThresholdUnits",
+       "offset": 92,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "is_union": false,
+       "name": "remoteDeviceInfo",
+       "offset": 96,
+       "record_ref": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "size": 56
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "is_union": false,
+       "name": "localDeviceInfo",
+       "offset": 152,
+       "record_ref": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "size": 56
+      }
+     ],
+     "is_union": false,
+     "size": 208
     },
     "NV2080_CTRL_OS_UNIX_VIDMEM_PERSISTENCE_STATUS_PARAMS": {
      "align": 1,
@@ -38977,8 +40056,71 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "enabledLinkMask",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_LINK_MASK",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_LINK_MASK",
+       "c_type": "NV2080_CTRL_NVLINK_LINK_MASK",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_LINK_MASK",
+       "is_union": false,
+       "name": "enabledLinks",
+       "offset": 8,
+       "record_ref": "NV2080_CTRL_NVLINK_LINK_MASK",
+       "size": 16
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bSublinkStateInst",
+       "offset": 24,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bNvleModeEnabled",
+       "offset": 25,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [
+        64
+       ],
+       "base_c_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO[64]",
+       "canonical_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO[64]",
+       "is_union": false,
+       "name": "linkInfo",
+       "offset": 32,
+       "record_ref": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "size": 13312
+      }
+     ],
      "is_union": false,
      "size": 13344
     },
@@ -40502,6 +41644,125 @@
      "is_union": false,
      "size": 4
     },
+    "NV2080_CTRL_NVLINK_DEVICE_INFO": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "deviceIdFlags",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "domain",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "bus",
+       "offset": 8,
+       "size": 2
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "device",
+       "offset": 10,
+       "size": 2
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "function",
+       "offset": 12,
+       "size": 2
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "pciDeviceId",
+       "offset": 16,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "deviceType",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "align": 1,
+       "array_dims": [
+        16
+       ],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8[16]",
+       "canonical_type": "NvU8[16]",
+       "name": "deviceUUID",
+       "offset": 32,
+       "size": 16
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "fabricRecoveryStatusMask",
+       "offset": 48,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 56
+    },
     "NV2080_CTRL_NVLINK_GET_BW_MODE_PARAMS": {
      "align": 1,
      "audit": {
@@ -40613,6 +41874,411 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 16
+    },
+    "NV2080_CTRL_NVLINK_LINK_MASK": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "lenMasks",
+       "offset": 0,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [
+        1
+       ],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64[1]",
+       "canonical_type": "NvU64[1]",
+       "name": "masks",
+       "offset": 8,
+       "size": 8
+      }
+     ],
+     "is_union": false,
+     "size": 16
+    },
+    "NV2080_CTRL_NVLINK_LINK_STATUS_INFO": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "capsTbl",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "phyType",
+       "offset": 4,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "subLinkWidth",
+       "offset": 5,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "linkState",
+       "offset": 8,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "rxSublinkStatus",
+       "offset": 12,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "txSublinkStatus",
+       "offset": 13,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bLaneReversal",
+       "offset": 14,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nvlinkVersion",
+       "offset": 15,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nciVersion",
+       "offset": 16,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "phyVersion",
+       "offset": 17,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkClockKHz",
+       "offset": 20,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkCommonClockSpeedKHz",
+       "offset": 24,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkRefClkSpeedKHz",
+       "offset": 28,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkCommonClockSpeedMhz",
+       "offset": 32,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLineRateMbps",
+       "offset": 36,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkClockMhz",
+       "offset": 40,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nvlinkRefClkType",
+       "offset": 44,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkDataRateKiBps",
+       "offset": 48,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkRefClkSpeedMhz",
+       "offset": 52,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "connected",
+       "offset": 56,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "loopProperty",
+       "offset": 57,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "remoteDeviceLinkNumber",
+       "offset": 58,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "localDeviceLinkNumber",
+       "offset": 59,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "remoteLinkSid",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "localLinkSid",
+       "offset": 72,
+       "size": 8
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "laneRxdetStatusMask",
+       "offset": 80,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkMinL1Threshold",
+       "offset": 84,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkMaxL1Threshold",
+       "offset": 88,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkL1ThresholdUnits",
+       "offset": 92,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "is_union": false,
+       "name": "remoteDeviceInfo",
+       "offset": 96,
+       "record_ref": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "size": 56
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "is_union": false,
+       "name": "localDeviceInfo",
+       "offset": 152,
+       "record_ref": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "size": 56
+      }
+     ],
+     "is_union": false,
+     "size": 208
     },
     "NV2080_CTRL_OS_UNIX_VIDMEM_PERSISTENCE_STATUS_PARAMS": {
      "align": 1,
@@ -55780,8 +57446,82 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "enabledLinkMask",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_LINK_MASK",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_LINK_MASK",
+       "c_type": "NV2080_CTRL_NVLINK_LINK_MASK",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_LINK_MASK",
+       "is_union": false,
+       "name": "enabledLinks",
+       "offset": 8,
+       "record_ref": "NV2080_CTRL_NVLINK_LINK_MASK",
+       "size": 16
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bSublinkStateInst",
+       "offset": 24,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bNvleModeEnabled",
+       "offset": 25,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [
+        64
+       ],
+       "base_c_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO[64]",
+       "canonical_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO[64]",
+       "is_union": false,
+       "name": "linkInfo",
+       "offset": 32,
+       "record_ref": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "size": 13824
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "enabledNvlpwMask",
+       "offset": 13856,
+       "size": 8
+      }
+     ],
      "is_union": false,
      "size": 13864
     },
@@ -57352,6 +59092,125 @@
      "is_union": false,
      "size": 4
     },
+    "NV2080_CTRL_NVLINK_DEVICE_INFO": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "deviceIdFlags",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "domain",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "bus",
+       "offset": 8,
+       "size": 2
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "device",
+       "offset": 10,
+       "size": 2
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "function",
+       "offset": 12,
+       "size": 2
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "pciDeviceId",
+       "offset": 16,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "deviceType",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "align": 1,
+       "array_dims": [
+        16
+       ],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8[16]",
+       "canonical_type": "NvU8[16]",
+       "name": "deviceUUID",
+       "offset": 32,
+       "size": 16
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "fabricRecoveryStatusMask",
+       "offset": 48,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 56
+    },
     "NV2080_CTRL_NVLINK_GET_BW_MODE_PARAMS": {
      "align": 2,
      "audit": {
@@ -57463,6 +59322,422 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 16
+    },
+    "NV2080_CTRL_NVLINK_LINK_MASK": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "lenMasks",
+       "offset": 0,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [
+        1
+       ],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64[1]",
+       "canonical_type": "NvU64[1]",
+       "name": "masks",
+       "offset": 8,
+       "size": 8
+      }
+     ],
+     "is_union": false,
+     "size": 16
+    },
+    "NV2080_CTRL_NVLINK_LINK_STATUS_INFO": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "capsTbl",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "phyType",
+       "offset": 4,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "subLinkWidth",
+       "offset": 5,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "linkState",
+       "offset": 8,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "rxSublinkStatus",
+       "offset": 12,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "txSublinkStatus",
+       "offset": 13,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bLaneReversal",
+       "offset": 14,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nvlinkVersion",
+       "offset": 15,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nciVersion",
+       "offset": 16,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "phyVersion",
+       "offset": 17,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkClockKHz",
+       "offset": 20,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkCommonClockSpeedKHz",
+       "offset": 24,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkRefClkSpeedKHz",
+       "offset": 28,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkCommonClockSpeedMhz",
+       "offset": 32,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLineRateMbps",
+       "offset": 36,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkClockMhz",
+       "offset": 40,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nvlinkRefClkType",
+       "offset": 44,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkDataRateKiBps",
+       "offset": 48,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkRefClkSpeedMhz",
+       "offset": 52,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "connected",
+       "offset": 56,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "loopProperty",
+       "offset": 57,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "remoteDeviceLinkNumber",
+       "offset": 58,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "localDeviceLinkNumber",
+       "offset": 59,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "remoteLinkSid",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "localLinkSid",
+       "offset": 72,
+       "size": 8
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "laneRxdetStatusMask",
+       "offset": 80,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkMinL1Threshold",
+       "offset": 84,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkMaxL1Threshold",
+       "offset": 88,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkL1ThresholdUnits",
+       "offset": 92,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "is_union": false,
+       "name": "remoteDeviceInfo",
+       "offset": 96,
+       "record_ref": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "size": 56
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "is_union": false,
+       "name": "localDeviceInfo",
+       "offset": 152,
+       "record_ref": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "size": 56
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlpwIdx",
+       "offset": 208,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 216
     },
     "NV2080_CTRL_OS_UNIX_VIDMEM_PERSISTENCE_STATUS_PARAMS": {
      "align": 1,
@@ -72720,8 +74995,82 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "enabledLinkMask",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_LINK_MASK",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_LINK_MASK",
+       "c_type": "NV2080_CTRL_NVLINK_LINK_MASK",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_LINK_MASK",
+       "is_union": false,
+       "name": "enabledLinks",
+       "offset": 8,
+       "record_ref": "NV2080_CTRL_NVLINK_LINK_MASK",
+       "size": 16
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bSublinkStateInst",
+       "offset": 24,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bNvleModeEnabled",
+       "offset": 25,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [
+        64
+       ],
+       "base_c_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO[64]",
+       "canonical_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO[64]",
+       "is_union": false,
+       "name": "linkInfo",
+       "offset": 32,
+       "record_ref": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "size": 13824
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "enabledNvlpwMask",
+       "offset": 13856,
+       "size": 8
+      }
+     ],
      "is_union": false,
      "size": 13864
     },
@@ -74292,6 +76641,125 @@
      "is_union": false,
      "size": 4
     },
+    "NV2080_CTRL_NVLINK_DEVICE_INFO": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "deviceIdFlags",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "domain",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "bus",
+       "offset": 8,
+       "size": 2
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "device",
+       "offset": 10,
+       "size": 2
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "function",
+       "offset": 12,
+       "size": 2
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "pciDeviceId",
+       "offset": 16,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "deviceType",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "align": 1,
+       "array_dims": [
+        16
+       ],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8[16]",
+       "canonical_type": "NvU8[16]",
+       "name": "deviceUUID",
+       "offset": 32,
+       "size": 16
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "fabricRecoveryStatusMask",
+       "offset": 48,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 56
+    },
     "NV2080_CTRL_NVLINK_GET_BW_MODE_PARAMS": {
      "align": 2,
      "audit": {
@@ -74419,6 +76887,422 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 24
+    },
+    "NV2080_CTRL_NVLINK_LINK_MASK": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "lenMasks",
+       "offset": 0,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [
+        1
+       ],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64[1]",
+       "canonical_type": "NvU64[1]",
+       "name": "masks",
+       "offset": 8,
+       "size": 8
+      }
+     ],
+     "is_union": false,
+     "size": 16
+    },
+    "NV2080_CTRL_NVLINK_LINK_STATUS_INFO": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "capsTbl",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "phyType",
+       "offset": 4,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "subLinkWidth",
+       "offset": 5,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "linkState",
+       "offset": 8,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "rxSublinkStatus",
+       "offset": 12,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "txSublinkStatus",
+       "offset": 13,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bLaneReversal",
+       "offset": 14,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nvlinkVersion",
+       "offset": 15,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nciVersion",
+       "offset": 16,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "phyVersion",
+       "offset": 17,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkClockKHz",
+       "offset": 20,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkCommonClockSpeedKHz",
+       "offset": 24,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkRefClkSpeedKHz",
+       "offset": 28,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkCommonClockSpeedMhz",
+       "offset": 32,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLineRateMbps",
+       "offset": 36,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkClockMhz",
+       "offset": 40,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nvlinkRefClkType",
+       "offset": 44,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkDataRateKiBps",
+       "offset": 48,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkRefClkSpeedMhz",
+       "offset": 52,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "connected",
+       "offset": 56,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "loopProperty",
+       "offset": 57,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "remoteDeviceLinkNumber",
+       "offset": 58,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "localDeviceLinkNumber",
+       "offset": 59,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "remoteLinkSid",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "localLinkSid",
+       "offset": 72,
+       "size": 8
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "laneRxdetStatusMask",
+       "offset": 80,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkMinL1Threshold",
+       "offset": 84,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkMaxL1Threshold",
+       "offset": 88,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkL1ThresholdUnits",
+       "offset": 92,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "is_union": false,
+       "name": "remoteDeviceInfo",
+       "offset": 96,
+       "record_ref": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "size": 56
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "is_union": false,
+       "name": "localDeviceInfo",
+       "offset": 152,
+       "record_ref": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "size": 56
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlpwIdx",
+       "offset": 208,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 216
     },
     "NV2080_CTRL_OS_UNIX_VIDMEM_PERSISTENCE_STATUS_PARAMS": {
      "align": 1,
@@ -89506,8 +92390,104 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "enabledLinkMask",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_LINK_MASK",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_LINK_MASK",
+       "c_type": "NV2080_CTRL_NVLINK_LINK_MASK",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_LINK_MASK",
+       "is_union": false,
+       "name": "enabledLinks",
+       "offset": 8,
+       "record_ref": "NV2080_CTRL_NVLINK_LINK_MASK",
+       "size": 24
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bSublinkStateInst",
+       "offset": 32,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bNvleModeEnabled",
+       "offset": 33,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bNvleSelectiveEncryptionEnabled",
+       "offset": 34,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [
+        128
+       ],
+       "base_c_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO[128]",
+       "canonical_type": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO[128]",
+       "is_union": false,
+       "name": "linkInfo",
+       "offset": 40,
+       "record_ref": "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
+       "size": 27648
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "enabledNvlpwMask",
+       "offset": 27688,
+       "size": 8
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bNvleModeReady",
+       "offset": 27696,
+       "size": 1
+      }
+     ],
      "is_union": false,
      "size": 27704
     },
@@ -91078,6 +94058,125 @@
      "is_union": false,
      "size": 4
     },
+    "NV2080_CTRL_NVLINK_DEVICE_INFO": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "deviceIdFlags",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "domain",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "bus",
+       "offset": 8,
+       "size": 2
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "device",
+       "offset": 10,
+       "size": 2
+      },
+      {
+       "align": 2,
+       "array_dims": [],
+       "base_c_type": "NvU16",
+       "base_canonical_type": "unsigned short",
+       "c_type": "NvU16",
+       "canonical_type": "unsigned short",
+       "name": "function",
+       "offset": 12,
+       "size": 2
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "pciDeviceId",
+       "offset": 16,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "deviceType",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "align": 1,
+       "array_dims": [
+        16
+       ],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8[16]",
+       "canonical_type": "NvU8[16]",
+       "name": "deviceUUID",
+       "offset": 32,
+       "size": 16
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "fabricRecoveryStatusMask",
+       "offset": 48,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 56
+    },
     "NV2080_CTRL_NVLINK_GET_BW_MODE_PARAMS": {
      "align": 2,
      "audit": {
@@ -91205,6 +94304,422 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 24
+    },
+    "NV2080_CTRL_NVLINK_LINK_MASK": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "lenMasks",
+       "offset": 0,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [
+        2
+       ],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64[2]",
+       "canonical_type": "NvU64[2]",
+       "name": "masks",
+       "offset": 8,
+       "size": 16
+      }
+     ],
+     "is_union": false,
+     "size": 24
+    },
+    "NV2080_CTRL_NVLINK_LINK_STATUS_INFO": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "capsTbl",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "phyType",
+       "offset": 4,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "subLinkWidth",
+       "offset": 5,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "linkState",
+       "offset": 8,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "rxSublinkStatus",
+       "offset": 12,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "txSublinkStatus",
+       "offset": 13,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bLaneReversal",
+       "offset": 14,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nvlinkVersion",
+       "offset": 15,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nciVersion",
+       "offset": 16,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "phyVersion",
+       "offset": 17,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkClockKHz",
+       "offset": 20,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkCommonClockSpeedKHz",
+       "offset": 24,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkRefClkSpeedKHz",
+       "offset": 28,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkCommonClockSpeedMhz",
+       "offset": 32,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLineRateMbps",
+       "offset": 36,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkClockMhz",
+       "offset": 40,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "nvlinkRefClkType",
+       "offset": 44,
+       "size": 1
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkLinkDataRateKiBps",
+       "offset": 48,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkRefClkSpeedMhz",
+       "offset": 52,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "connected",
+       "offset": 56,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "loopProperty",
+       "offset": 57,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "remoteDeviceLinkNumber",
+       "offset": 58,
+       "size": 1
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvU8",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvU8",
+       "canonical_type": "unsigned char",
+       "name": "localDeviceLinkNumber",
+       "offset": 59,
+       "size": 1
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "remoteLinkSid",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NvU64",
+       "base_canonical_type": "unsigned long long",
+       "c_type": "NvU64",
+       "canonical_type": "unsigned long long",
+       "name": "localLinkSid",
+       "offset": 72,
+       "size": 8
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "laneRxdetStatusMask",
+       "offset": 80,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkMinL1Threshold",
+       "offset": 84,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkMaxL1Threshold",
+       "offset": 88,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlinkL1ThresholdUnits",
+       "offset": 92,
+       "size": 4
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "is_union": false,
+       "name": "remoteDeviceInfo",
+       "offset": 96,
+       "record_ref": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "size": 56
+      },
+      {
+       "align": 8,
+       "array_dims": [],
+       "base_c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "base_canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "c_type": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "canonical_type": "struct NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "is_union": false,
+       "name": "localDeviceInfo",
+       "offset": 152,
+       "record_ref": "NV2080_CTRL_NVLINK_DEVICE_INFO",
+       "size": 56
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "nvlpwIdx",
+       "offset": 208,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 216
     },
     "NV2080_CTRL_OS_UNIX_VIDMEM_PERSISTENCE_STATUS_PARAMS": {
      "align": 1,
