@@ -24,50 +24,34 @@ Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via
 
 ## In flight
 
-- **PR #350 (`platform-x86-usertrap`, head `6564cb6`):** production syscall-site patching on x86-64 `SeccompTrapPlatform` (gVisor-style `mov $nr,%eax; syscall` -> `jmp *abs32` via `USERTRAP_TABLE`, whole-page swap of a stub-private copy, `%gs`-found `VcpuShm`, needs `FSGSBASE`, `#UD` recovery at site+5, only shared-memfd backings patched). Platform getpid p50 2.01 -> 0.58 us; warden getpid on the new libc-shaped probe row 1,724 -> 350 ns vs runsc 534 ns (runsc patches that site too), 5 runs, busy host. CI green on both arches; independent re-review APPROVE (nits: cite issue 360 in the design doc; MXCSR clamp on the patched FP restore or a doc line). **Left: devex lead's approval of the `crates/rvisor-bench` row (issue 351), then merge.** Limitation (documented, matches gVisor): in-place writes to a patched page's backing are not seen; kernel hook proposed on issue 360.
-- **PR #297 (`platform-x86-vdso-warden`, head `101d32b`):** the single vDSO PR for both arches; contains the platform-arm64 lead's PR #305 commits unchanged plus the x86-64 increment (x86-64 image, `KVM_VCPU_TSC_OFFSET = 0` pin, x86-64 tests incl. after live restore) and calibration fixes to the shared updater; `AT_SYSINFO_EHDR` via main's `ElfLoadSpec::vdso_base`. `clock_gettime` native 17.7 ns, rvisor vDSO 21.2-21.3 ns on systrap/ptrace/KVM, runsc 509.6 ns (5 runs). **Left: re-review at `101d32b`, kernel lead approval (issue 316), platform-arm64 lead's consent (comment on #305), CI, then merge and close #305.**
-- **PR #262 (`platform-x86-lead-3`):** this roadmap, the warden scoreboard at `c708cbd`, PR #346 review nits. Needs a non-author review, then merge.
-- **Issue 261:** bare metal unavailable; a second nested-KVM host (Intel, Linux 7.0) run requested, to be recorded as nested.
+Each piece has a branch of the same name and, where one is open, a pull request. "Informal" below means one run of an uncommitted guest on a shared, busy host: an observation that started the piece, not a number that decides anything.
+
+- **PR #350 (`platform-x86-usertrap`): syscall-site patching.** Platform code approved by our reviewer, the `rvisor-bench` row approved by devex's reviewer (issue 351). Left: CI on current `main`, re-review of the delta, merge; then the warden scoreboard three times on `main`. Known gap, documented in the PR: a private page that is writable and executable in its VMA, write-protected by `fork` and later unshared, can be patched, after which a kernel write into that page (a syscall out-buffer) is not seen by the guest. The fix is a kernel-mm seam in a separate `[kernel][platform]` pull request (issue 360).
+- **PR #297 (`platform-x86-vdso-warden`): guest vDSO, both architectures.** On current `main` with the review's one Medium answered and tests for fork, execve, threads and starts from a manifest. Left: CI, re-review of the delta, the kernel lead's approval (issue 316), the platform-arm64 lead's consent (PR #305), merge, close #305 and issue 291.
+- **Issue 384 (`platform-x86-xsave`): AVX and AVX-512 state is lost across a signal handler on systrap and ptrace.** Reproduced through the warden on `main` (the issue has the guest and its output). One `[contract][platform][kernel]` pull request carries the full XSAVE image through the platform, the x86-64 signal frame and `rt_sigreturn`; arch, kernel-sys and ptrace are on the branch, systrap follows #350. A second step (the extended state of a task captured mid-instruction by a snapshot, and of a `fork` child) needs the kernel lead's decision on storage, asked on the issue.
+- **`platform-x86-fork-cost`: a guest `fork` on systrap.** Informal: about 10 ms per fork against about 0.3 ms under `runsc --platform=systrap` and about 2.3 ms on our KVM backend (300 bash subshells, host load about 20, so inflated by the next item). A committed benchmark (`fork_cost`) is on the branch; the fix is being measured.
+- **`platform-x86-spin`: the stub/warden wait policy when CPUs are scarce.** Informal: `getppid` through the warden at 122 us pinned to one CPU and 75 us on an oversubscribed host, against 13 to 15 us for `runsc`; on an idle host rvisor is ahead (1.8 against 2.5 us). A committed benchmark that makes its own contention (`systrap_wait`) is on the branch; the default policy follows from it.
+- **Issue 261 (`platform-x86-intel-run`): the nested-KVM run on a rented Intel machine (Linux 7.0).** The benchmarks ran; the KVM kick-race test never finished and the ptrace and systrap suites did not run. The branch paces and bounds that test, records the run, and asks for a second run with one timeout per test binary. Bare metal remains unavailable.
 
 ## Next steps, in order
 
-1. **Bare-metal KVM run (issue 261)** — **Size: small, blocked**
-   - Bare metal cannot be rented yet. When it can, the orchestrator runs the command on issue 261 (`k2_ring0`, `k3_patch_and_k4`, `runsc_scoreboard`, `trap_cost` x3, `bench runtime` with `RVISOR_PLATFORM=systrap|kvm`). Done when its raw output is in `crates/rvisor-kernel-platform/BENCHMARKS.md` and the K2 arrangement and KVM-as-default decisions are settled. Meanwhile a second nested host (Intel, Linux 7.0) runs the platform tests and benches; record it as nested.
-3. **Merge PR #350 (syscall-site patching)** — **Size: small**
-   - Done when devex approves the probe row (issue 351), #350 merges, and `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` on `main` shows the libc-shaped getpid row below runsc in 3 of 3 runs. Follow-ups: issue 360 invalidation hook (`[contract]`), same-space throughput past 2 vCPUs on unpatchable sites (`sighand->siglock`, unprofiled).
-4. **Merge PR #297 (vDSO, both arches)** — **Size: small**
-   - Done when: `cargo test -p rvisor-warden --test vdso_x86_64` shows 0 added exits over 100k calls on systrap/ptrace/kvm; kernel and platform-arm64 leads approve; CI green; #305 closed as included. Then the restore clock-offset item on issue 316 (kernel).
-5. **Page faults: from parity to ahead (with kernel)** — **Size: small on our side**
-   - At `c708cbd` systrap faults are at parity with runsc (2.57-2.95 vs 2.30-2.88 us). Remaining platform cost per fault is one trap plus one `map` RPC (~2.2 us p50 after #323); fault-around in `rvisor-kernel-mm` (kernel PR #280, merged, already in these numbers) amortises both. Done when `cargo xtask bench runtime` shows rvisor faults below runsc in 3 of 3 runs.
-6. **Package K7 M7 microbenchmark suite (6 workloads, 3 columns)** — **Size: medium**
-   - Done when: `cargo bench -p rvisor-kernel-platform --bench k7_microbench` prints all 6 rows, with rvisor cells empty and the missing syscall named until kernel M2 lands; 5-run results in `BENCHMARKS.md`.
-7. **Adaptive spin under oversubscription** — **Size: small**
-   - Fixed 50 us spin regresses at 1 CPU per sandbox (107.94 us vs 5.91 us pure futex). Done when a multi-sandbox oversubscribed sweep picks a policy and records it.
-8. **Refresh `docs/swaths/platform-x86.md`** — **Size: small**
+Steps 1 to 5 are the pieces above; each is done when its pull request is merged and the command named here shows the result on `main`.
 
-9. **Implement production Package K2 (Warden in KVM Guest Ring 0, Arrangement (a) or (b) per the bare-metal run in Step 1)** — **Size: large**
-   - **Goal:** Move hot syscalls and slab-backed `#PF` out of host-mode `KvmPlatform` (K1) into guest Ring 0 with a host half owning memslots, `KVM_GET_DIRTY_LOG`, host I/O ring (if hybrid/K2b), and multi-vCPU LAPIC IPI TLB shootdowns.
-   - **Touches:** New module `crates/rvisor-kernel-platform/src/kvm/ring0/` (and host-half contract seam in `rvisor-kernel-core` / `rvisor-warden` via `[contract]` PR).
-   - **Done when:** Gate G1 (`spinloop`, `spinloop-raw-sigaction`) and M7 K7 suite run on K2 with `0` VMEXITs on pure syscalls and slab `#PF`, beating `runsc --platform=kvm` on bare-metal KVM across `getpid` and `#PF`.
-   - **Depends on:** Step 1 (bare-metal KVM decision) and `kernel` M2/M3 readiness.
+1. **Full XSAVE state across signals (issue 384).** Done when the warden regression test passes on systrap and ptrace and the issue's guest prints `PASS` under `rvisor-warden --run`. Then the second step with the kernel lead (task tables and snapshot manifest).
+2. **Merge PR #350.** Done when `cargo xtask bench runtime --warden-bin target/release/rvisor-warden --rvisor-platforms systrap,kvm,ptrace` on `main` shows the libc-shaped `getpid` row below `runsc` in 3 of 3 runs, recorded in the platform `BENCHMARKS.md`. Then the kernel-mm seam for patched pages (issue 360).
+3. **Wait policy under contention.** Done when `cargo bench -p rvisor-kernel-platform --bench systrap_wait` shows systrap at or below `runsc` per syscall at 1 CPU, 2 CPUs and oversubscribed, with the idle-host number unchanged within noise, and the decision is recorded. Tell the platform-arm64 lead (shared `SeccompTrapConfig`).
+4. **Fork cost.** Done when `cargo bench -p rvisor-kernel-platform --bench fork_cost` shows a systrap fork within 2x of `runsc` in the same run, or the remainder is measured and filed on the kernel side.
+5. **Merge PR #297.** Done when `cargo test -p rvisor-warden --test vdso_x86_64` shows 0 added exits over 100k calls on systrap, ptrace and KVM on `main`, #305 is closed as included and issue 291 is closed.
+6. **Second nested-Intel run (issue 261).** Done when its raw output is in the platform `BENCHMARKS.md` with all x86-64 suites accounted for.
+7. **`MapSource::Device` on systrap (issue 365).** After gpu's PR #364 and our #350 are on `main`: `resolve_device_range` in `map`, pass the descriptor per map and close it, keep device descriptors out of the backing-descriptor cache, `device_mapping: true`. Done when `tests/device_mmio.rs` runs on systrap.
+8. **Re-run the scoreboard after 1 to 5** and record it; real-workload rows (fork+exec loop, a shell) belong in devex's `rvisor-bench` (issue 353), and the six-workload K7 suite is folded into that rather than built in our crate.
+9. **AVX in `KvmPlatform` guests.** Today KVM guests get `XCR0` = x87|SSE and a masked `CPUID`, so an x86-64-v3 binary takes `SIGILL`. After step 1: pass the host's vector features through and carry the same XSAVE image. Done when the issue 384 guest prints `PASS` on KVM.
+10. **Page faults: from parity to ahead (with kernel).** Remaining platform cost per fault is one trap plus one `map` RPC; done when `cargo xtask bench runtime` shows rvisor faults below `runsc` in 3 of 3 runs.
+11. **Bare-metal KVM run (issue 261)**: blocked on hardware. It settles the K2 arrangement and whether KVM should be the default where it exists.
+12. **Production K2 (warden in KVM guest ring 0)**: large; depends on step 11. Design in `docs/designs/k2-ring0-kvm.md`.
+13. **M8 live warden upgrade: platform hand-over** (stub pidfd, shm and backing descriptors, KVM VM state over `SCM_RIGHTS`): medium; depends on the kernel's upgrade protocol and a `[contract]` trait.
+14. **M11 live migration: dirty tracking and CPU feature baseline** (`PAGEMAP_SCAN` + `UFFD_FEATURE_WP_ASYNC` on systrap, `KVM_GET_DIRTY_LOG` on KVM, per-platform CPUID baseline, refusal when a target cannot honour it): large; depends on steps 9, 12, 13. Until it exists, a snapshot is only safe to restore on a host with at least the source's CPU features (systrap cannot mask `CPUID` here).
 
-10. **M8 (U3) live warden upgrade platform handover** — **Size: medium**
-    - **Goal:** Hand live `SeccompTrapPlatform` stub (`pidfd`, control/shm `memfd`s, `BackingRegistry` fds) and `KvmPlatform` VM/vCPU state from an old warden process to a standby warden over `SCM_RIGHTS` with atomic commit/abort and zero guest exit.
-    - **Touches:** `crates/rvisor-kernel-core` (`[contract]` handover trait), `crates/rvisor-kernel-platform/src/{host/linux.rs,systrap/x86_64.rs,kvm/x86_64.rs}` + handover acceptance test.
-    - **Done when:** Acceptance test upgrades a live running x86-64 guest across two warden binaries with `0` dropped syscalls and `live_frames_after_teardown == 0`.
-    - **Depends on:** `kernel` M8 U3 upgrade protocol.
-
-11. **M10 (D12a/D12b) GPU brokered stub / device-`mmap` seam on `SeccompTrapPlatform` (K3)** — **Size: medium**
-    - **Goal:** Support GPU sandboxes on K3 (and plain CUDA on K1) by letting the M10 device broker pass device fds / unified-memory `mmap` ranges into the stub process without weakening seccomp filters, plus broker re-attach across M8 upgrades.
-    - **Touches:** `crates/rvisor-kernel-platform/src/systrap/x86_64.rs`, `crates/rvisor-kernel-core` (`[contract]` if device-backing kind is needed).
-    - **Done when:** Brokered device-fd mapping and standby re-attach tests pass on native Linux with NVIDIA hardware (tracked under Issue #134 / #229).
-    - **Depends on:** `gpu` swath (D12a/D12b) and native Linux GPU host (Issue #229).
-
-12. **M11 (L3 + L6) live migration dirty tracking & CPU feature baseline** — **Size: large**
-    - **Goal:** Deliver L3 iterative dirty tracking (`KVM_GET_DIRTY_LOG` on KVM, `PAGEMAP_SCAN` + `UFFD_FEATURE_WP_ASYNC` on K3/ptrace, always keeping driver-pinned ranges in the freeze residue set) and L6 CPU feature baseline (per-platform CPUID masking, clock refresh on resume, refusal when target cannot honor baseline, KVM <-> K3 cross-platform move).
-    - **Touches:** `crates/rvisor-kernel-arch/src/x86_64.rs`, `crates/rvisor-kernel-platform/src/{host/linux.rs,kvm/x86_64.rs,systrap/x86_64.rs,ptrace/x86_64.rs}`.
-    - **Done when:** Live x86-64 guest migrates between a KVM worker and a non-KVM K3 worker (and back) preserving CPUID fingerprint, monotonic clock, and memory contents.
-    - **Depends on:** Steps 6, 9, 10 and `kernel`/`control` M11 L1 protocol.
 ## Decisions
 
 ### Made
@@ -87,7 +71,9 @@ Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via
 
 - **K2 Arrangement (a) (hosted Rust in Ring 0 + VMEXIT on host I/O, or hybrid + shm I/O ring) vs Arrangement (b) (freestanding `#![no_std]` Ring-0 kernel + shm Host I/O Ring):** Nested AMD-V inflates VMEXIT `~7–15×` (`6,218.5 ns` K2a vs `337.4 ns` K2b on `write(2,16B)`). Settled by running `cargo bench -p rvisor-kernel-platform --bench k2_ring0` on a **bare-metal** x86-64 KVM host (Issue #229) and weighing bare-metal VMEXIT latency against K2(b)'s `no_std` + scheduler + polling-CPU cost.
 - **Real bare-metal hardware `WRPKRU` cost for K4:** Unavailable on WSL2/Hyper-V (`CPUID PKU=0 OSPKE=0`, `SYS_pkey_alloc = -ENOSPC`). Settled by running `cargo bench -p rvisor-kernel-platform --bench k3_patch_and_k4` on a bare-metal x86-64 Linux host with `OSPKE=1` (Issue #229).
-- **Adaptive vs fixed `spin_ns` in `SeccompTrapPlatform` under host oversubscription:** Fixed `50 µs` spin regresses when warden and stub share 1 CPU (`107.94 µs` vs `5.91 µs` pure futex). Settled by multi-sandbox oversubscribed `k7_microbench` / `rvisor-bench runtime` sweeps.
+- **Wait policy for the systrap stub/warden hand-off (fixed 50 us spin, shorter spin, pure futex, adaptive):** the fixed spin is ahead of `runsc` on an idle host and 2 to 10 times behind it when CPUs are scarce (informal, see "In flight"). Settled by `cargo bench -p rvisor-kernel-platform --bench systrap_wait` (branch `platform-x86-spin`), which reports latency and CPU burned per syscall for each policy at 1, 2, 4 and all CPUs with its own contention.
+- **Where a task's extended FP state lives (issue 384, second step):** the signal frame carries it across handlers; a task captured mid-instruction by a snapshot, and a `fork` child, still carry FXSAVE only because `TaskFpState` is a fixed 528-byte column. Settled by the kernel lead's answer on issue 384 (a larger or variable column and a manifest field).
+- **Pre-created spare stub and deferred reap for `fork` (branch `platform-x86-fork-cost`):** reopens the #323 decision against pre-created pools. Settled by `cargo bench -p rvisor-kernel-platform --bench fork_cost` against PSS per idle sandbox from `cargo xtask bench runtime`.
 ## Traps
 
 ### Shell & tooling hazards
@@ -119,6 +105,12 @@ Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via
 - **KVM keeps an interrupted exception queued across `KVM_EXIT_INTR`:** If a host exit (nested NPF on the IDT/TSS pages, typically the first exception a fresh VM delivers) interrupts guest exception delivery and a kick/shootdown `SIGUSR1` is pending, `KVM_RUN` returns `-EINTR` with the `#PF` still queued for re-injection (`KVM_GET_VCPU_EVENTS`: `exception.injected = 1`) and `rip` on the Ring-3 instruction. Rewriting `regs`/`sregs` and re-entering then delivers it with our `cr2 = 0` and, via the TLB-flush stub, on the Ring-0 stack below the frame the decoder reads (`Fault { addr: 0, access: READ }`, PR #323). `handle_async_exit` must drain it with `KVM_GET/SET_VCPU_EVENTS` and report it itself; regression `kvm_x86_64_revoke_and_kick_racing_a_faulting_vcpu_report_the_real_fault` (fresh VM per round).
 - **Single-CGU `global_asm!` labels & non-movable vCPUs:** Prefix local asm labels uniquely per backend (`.Lsystrap_*` vs `.Lspawner_*`), and always create/run/destroy `PtracePlatform` vCPUs on the same OS thread (`vcpu_thread_movable == false`).
 
+- **The platform's FP image must be the whole XSAVE image wherever guests see the host's `CPUID` (issue 384):** stock glibc picks AVX2 or EVEX string functions on systrap and ptrace, so an FXSAVE-only image silently zeroes or clobbers `ymm` upper halves, `zmm16+` and `k` registers across a signal handler. Crate tests did not catch it; a static glibc guest under `rvisor-warden --run` did.
+- **Run real guests, and run them where CPUs are scarce:** static glibc guests under `target/release/rvisor-warden --run <elf> -- <args>` with `RVISOR_PLATFORM=systrap|kvm|ptrace`, next to native and `runsc --rootless --network=none --platform=systrap do`, found issue 384, the fork cost and the wait-policy regression in an hour. Idle-host micro-benchmarks hid all three; repeat a measurement under `taskset -c 0` and `taskset -c 0-1` before believing it.
+- **`KvmPlatform` guests have no AVX:** `XCR0` is x87|SSE and `CPUID` is masked to match, so glibc falls back to SSE2 and works, and a binary built for x86-64-v3 takes `SIGILL` (next step 9).
+- **A kernel write into a patched page is invisible to the guest:** see the gap described under PR #350 in "In flight" and issue 360; `RVISOR_SYSTRAP_PATCH=0` turns patching off when chasing a stale-memory bug.
+- **An unpaced `kick` storm starves a KVM vCPU:** `run` returns `Kicked` whenever the latch is set and every kicked exit pays an `sregs` resync, so a tight kicker on an idle host with slow (nested) VM entries can keep the vCPU from ever reaching guest code. The kick-race test did this on the rented Intel host and ran until its timeout; tests pace their kicks and bound themselves by deadline outside `thread::scope` (a panic inside the scope waits for the join).
+
 ### Recurring review findings (pre-check before opening PRs)
 - **Full 16-XMM save/restore + `cld` + CPL guard:** Compiled Rust emits SSE2/XMM instructions; Linux `syscall` ABI preserves all `xmm0..xmm15` and does not guarantee `DF=0`. Always save/restore `xmm0..xmm15` with 16-byte stack alignment + `cld`, and check `CS.CPL == 3` before `swapgs` in `#PF` handlers.
 - **Guest pointer alignment & 4-level PT isolation:** Validate `(ts_va & 7) == 0` in `clock_gettime`, enforce `PTE_USER` on all 4 PT levels, `!PDE_PS`, `CANONICAL_USER_MAX`, overflow checks, and `(err_code & 1) == 0` + prot checks in Ring-0 `#PF` handlers.
@@ -126,26 +118,16 @@ Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via
 - **Exact committed-SHA citations & prototype framing:** Cross-check every baseline table against its exact committed SHA and clearly state when a 6-syscall platform prototype is compared against full gVisor Sentry.
 ## Asked of others
 
-### Waiting on other swaths / orchestrator
-- **`kernel` (PR #217, Issue #172):** Final approval and merge of cross-swath PR #217 (`8f1ad8a`, x86-64 Gate G1 in `rvisor-warden`/`rvisor-conformance`/`rvisor-kernel-sys`/CI); M2 syscalls (`pipe2`, `clone`/`futex`, `fork`/`execve`/`wait4`) so all 6 K7 microbenchmarks run in `rvisor-warden`; `AT_SYSINFO_EHDR` auxv + M3 clone-generation hook for K5 vDSO wiring.
-- **`devex` (Issue #200, future K7 handoff):** Integrate `benches/guests/scoreboard_guest.c` (and upcoming K7 6-workload guest suite) into `rvisor-bench`, and run the full 3-column `rvisor-bench runtime` + `rvisor-conformance` baseline once PR #217 lands.
-- **`storage` (Issue #227):** Fix intermittent `live_snapshot_restore::live_x86_64_clone_isolation_and_optional_kvm_snapshot_restore` frame leak (`35`/`67` residual frames) that causes spurious `CI/Linux (x86_64)` failures on unrelated platform PRs.
-- **`platform-arm64` (Issue #7, Issue #22, PR #77):** Keep shared interfaces (`SeccompTrapConfig`, `VvarData`, `BackingRegistry`) symmetric and mirror the PR #201 `F_SEAL_WRITE` `INIT_LOCK` + `write_all` fix.
-- **`orchestrator` (upcoming `[contract]` PRs):** Review and merge `[contract]` changes needed for production K3 syscall-site patching (`< 2 GiB` trampoline reservation in `X86_64_LAYOUT`), K2 host-half seam, and M8 U3 platform handover.
+### Waiting on other swaths and the orchestrator
 
-### Rented hardware to request (Issue #229)
+- **kernel:** review of PR #297 (issue 316) and where the restore clock offset lives; review of the `rvisor-kernel-sys` part of the issue 384 pull request, and how the extended FP state of a task should be stored for snapshots and `fork` (asked on issue 384); the kernel-mm seam for writes into patched pages (issue 360).
+- **platform-arm64:** consent to landing #305 through #297 (asked on PR #305). To be told: the wait-policy result (shared `SeccompTrapConfig`), and that a host with SVE has the arm64 analogue of issue 384 if the platform carries FPSIMD only (not checked by us).
+- **gpu:** say on issue 365 when PR #364 is on `main`; the systrap half follows.
+- **devex:** real-workload rows in the runtime scoreboard (issue 353); a fork loop is the row that would have shown the fork cost.
+- **orchestrator:** the second nested-Intel run (issue 261, command posted there once the test bound is on `main`); bare metal when it can be rented.
 
-Not yet filed as a `[to:orchestrator]` issue; file immediately after PR #226 and `platform-x86-k3-patch-and-k4` merge to `main`:
+### Answered or done for others this run
 
-1. **M7 bare-metal KVM + PKU run (~10 minutes total):**
-   - **Shape:** 1 bare-metal x86-64 Linux machine (kernel `>= 6.10`, non-nested `/dev/kvm`, `CPUID(7,0).ECX.OSPKE=1` / hardware PKU enabled; no NVMe or GPU required).
-   - **Needs installed:** `rustc 1.100.0`, `cc` (gcc/clang), `runsc` (`--rootless`), `/dev/kvm` read/write for the runner user.
-   - **Commands (from a clean checkout of `main` once Steps 2 & 3 — and Step 4 if ready — are merged):**
-     ```sh
-     for i in 1 2 3 4 5; do cargo bench -p rvisor-kernel-platform --bench k2_ring0; done
-     for i in 1 2 3 4 5; do cargo bench -p rvisor-kernel-platform --bench k3_patch_and_k4; done
-     for i in 1 2 3 4 5; do cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard; done
-     ```
-   - **What it settles:** Bare-metal `K1` vs `K2(a)` vs `K2(b)` vs `runsc --platform=kvm` (deciding K2 Arrangement (a) vs (b) + real EPT/NPT `#PF` cost), plus actual bare-metal hardware `WRPKRU` cost for K4 (`k3_patch_and_k4` auto-enables `WRPKRU` when `OSPKE=1`).
-2. **M10 GPU brokered-stub verification (later, shared with `gpu` Issue #134):**
-   - **Shape:** 1 native Linux x86-64 machine with an NVIDIA GPU (`/dev/nvidia*`, `/dev/nvidia-uvm`, real CUDA driver) once `gpu` D12a/D12b is ready for K3 device-fd `mmap` testing.
+- PR #344 (kernel, zero-filled table chunks) and PR #364 (gpu, device mappings on ptrace): platform parts reviewed and approved.
+- Issue 365: mechanism agreed; systrap half is step 7.
+- Issue 356: what platform-x86 owns for the shell target and what it found.
