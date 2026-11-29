@@ -863,54 +863,21 @@ single-vCPU getpid trap                      | p50=    0.79 us | p99=    1.44 us
 usertrap counters (first space)              | patched sites=1 sigsys exits=28 patched exits=6888597
 ```
 
-## Warden (`cargo xtask bench runtime`), five interleaved pairs
+## Warden (`cargo xtask bench runtime`)
 
-`getpid` ns/call, same invocation for all three columns:
+Full record (command, machine, raw output) in `crates/rvisor-bench/BENCHMARKS.md`, section "Runtime scoreboard with the libc-shaped `getpid` row" (commit `6edcb41`, five interleaved off/on pairs, load 19–20). `getpid` ns/call, median (min–max):
 
-| Pair (load) | native off / on | runsc off-run / on-run | rvisor off / on |
-|---|---|---|---|
-| 1 (50.2) | 107.4 / 96.2 | 3,886.0 / 5,978.0 | 2,339.3 / 2,018.4 |
-| 2 (49.3) | 92.7 / 89.6 | 2,791.7 / 2,657.9 | 1,712.7 / 1,801.2 |
-| 3 (46.7) | 90.6 / 89.0 | 2,683.9 / 2,728.0 | 1,798.8 / 1,947.6 |
-| 4 (44.6) | 86.5 / 100.1 | 2,789.0 / 9,023.9 | 1,901.0 / 2,227.0 |
-| 5 (45.8) | 99.8 / 94.1 | 2,718.9 / 3,053.0 | 1,909.8 / 1,691.0 |
-| median (min–max) | 92.7 / 94.1 | 2,789.0 (2,683.9–3,886.0) / 3,053.0 (2,657.9–9,023.9) | **1,901.0 (1,712.7–2,339.3) / 1,947.6 (1,691.0–2,227.0)** |
+| Row | native | runsc | rvisor off | rvisor on |
+|---|---|---|---|---|
+| `getpid` (`mov %rsi,%rax; syscall`, not patchable) | 86.7 | 2,574.9 (2,478.6–2,729.8) | 1,796.9 (1,616.6–1,945.6) | 1,925.8 (1,839.0–1,998.5) |
+| `getpid`, libc-shaped `mov $39, %eax; syscall` | 86.8 | 534.4 (456.6–693.3) | 1,724.2 (1,692.2–1,790.0) | **350.3 (319.2–576.7)** |
 
-Start-up, page fault, memory, snapshot and restore are unchanged within spread (raw output below). The `runsc` column does not depend on the switch; its two columns are just its runs beside each rvisor run.
-
-**Patching does not move this scoreboard.** gcc `-O2` compiles the probe's `raw_syscall0(SYS_GETPID)` loop (`crates/rvisor-bench/src/runtime.rs`) as `mov $0x27,%edi` before the loop and `mov %rdi,%rax; syscall` inside it. That is not the `b8 imm32 0f 05` shape that rvisor or gVisor patches, so all three columns measure the trap path. glibc's wrappers do emit `mov $nr, %eax; syscall`. An uncommitted variant of the probe with `asm("mov $39, %%eax; syscall")` in the loop (three runs, load ~45, not a decision basis) gave native 95–112 ns, runsc 682–2,034 ns, rvisor 2,016–3,360 ns with patching off and 660–1,113 ns with it on. The probe belongs to `devex`; changing it is raised with the lead.
-
-### Representative raw output (pair 2)
-
-```text
-pair 2 off 13:21:24 load: 49.33 34.54 26.46
-=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
-host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
-| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
-|---|---|---|---|
-| Start-up (p50) | 0.30 ms (min=0.26, max=0.35) | 44.85 ms (min=38.57, max=47.74) | 4.32 ms (min=4.07, max=4.64) |
-| Syscall (`getpid`) | 92.74 ns/call | 2791.67 ns/call | 1712.73 ns/call |
-| Page fault (4 KiB anon) | 1.42 us/4KiB (mmap+fault=1.42 us/4KiB) | 2.49 us/4KiB (mmap+fault=2.68 us/4KiB) | 2.71 us/4KiB (mmap+fault=2.73 us/4KiB) |
-| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50298.00 KiB (procs=8, anon=14060 KiB, rss=68628 KiB, guest_rss=1860 KiB) | 4744.00 KiB (procs=2, anon=1672 KiB, rss=6540 KiB) |
-| Snapshot | (no meaning for native host process) | 14.38 ms (min=13.82, max=14.72, pages=1024, ckpt=4158 KiB, unshare -Urm) | 13.87 ms (min=13.85, max=14.48, pages=1024, stw=0.32 ms, data=4116 KiB) |
-| Restore | (no meaning for native host process) | 38.61 ms (min=37.34, max=41.03, background=true, unshare -Urm) | 2.06 ms (min=1.93, max=2.08, lazy) |
-
-pair 2 on 13:21:27 load: 49.33 34.54 26.46
-=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
-host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
-| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
-|---|---|---|---|
-| Start-up (p50) | 0.26 ms (min=0.23, max=0.30) | 40.62 ms (min=39.46, max=41.52) | 3.91 ms (min=3.64, max=4.21) |
-| Syscall (`getpid`) | 89.60 ns/call | 2657.88 ns/call | 1801.18 ns/call |
-| Page fault (4 KiB anon) | 1.35 us/4KiB (mmap+fault=1.36 us/4KiB) | 2.43 us/4KiB (mmap+fault=2.65 us/4KiB) | 2.58 us/4KiB (mmap+fault=2.59 us/4KiB) |
-| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50998.00 KiB (procs=8, anon=14764 KiB, rss=69520 KiB, guest_rss=1824 KiB) | 4717.00 KiB (procs=2, anon=1672 KiB, rss=6512 KiB) |
-| Snapshot | (no meaning for native host process) | 13.98 ms (min=13.86, max=15.61, pages=1024, ckpt=4158 KiB, unshare -Urm) | 13.62 ms (min=11.38, max=13.88, pages=1024, stw=0.31 ms, data=4116 KiB) |
-| Restore | (no meaning for native host process) | 38.21 ms (min=36.09, max=38.96, background=true, unshare -Urm) | 1.96 ms (min=1.93, max=2.02, lazy) |
-```
+`runsc --platform=systrap` patches the libc-shaped site too (534 ns against 2,575 ns on the unpatchable row), so that row is like-for-like: patched against patched. An earlier set of five pairs at `00810a1` had only the unpatchable row (load 44–50): rvisor 1,901.0 (1,712.7–2,339.3) off and 1,947.6 (1,691.0–2,227.0) on, `runsc` 2,789.0.
 
 ## Decisions driven by these measurements
 
 1. **Adopt syscall-site patching, on by default on `FSGSBASE` hosts.** Platform single-vCPU `getpid` p50 drops from 2.01 µs (1.85–2.05) to 0.58 µs (0.34–1.07); the ranges do not overlap in any run. Throughput of several vCPUs in one space, which flattened near 0.6 M/s with one `SIGSYS` + `rt_sigreturn` per syscall (process-wide `sighand->siglock`), rises to a median of 2.5 M/s at 8 vCPUs. The worst on-run (0.63) still overlaps the best off-run (0.67) at 8 vCPUs, so the size of the multi-vCPU gain is not settled on this host.
 2. **`map` / `protect` / `unmap` cost is unchanged within spread** (the patched-page index adds a mutex and a range lookup to writable `map`s once a space has patched pages).
-3. **Warden-level gain: not measured by the committed scoreboard** (its hot site is not patchable, see above). Settled once the probe's loop has the glibc shape and the scoreboard is re-run with `runsc` in the same run.
+3. **Warden `getpid` through a patchable site: 1,724 → 350 ns (median), against 534 ns for patched `runsc`** in the same runs. The off/on ranges are far apart. rvisor's worst on-run (577 ns) overlaps `runsc`'s range (457–693 ns), so "faster than patched `runsc`" holds for the medians and four of five runs, not every run.
 4. **The fast path is still about 0.3 µs pinned, not the prototype's tens of ns.** Each syscall moves the full register block (four cache lines) plus the state line between cores, both ways, and runs the warden's `run` bookkeeping. Not profiled on this host.
+5. **Unpatchable sites may pay a little for hit counting** (rvisor `mov %rsi,%rax; syscall` row: 1,797 ns off, 1,926 ns on; the ranges overlap). Each `SIGSYS` exit takes the space's usertrap mutex and a hash lookup, even after a site is marked unpatchable. Not settled; a per-thread cache of unpatchable sites would remove it if a quieter run confirms the gap.

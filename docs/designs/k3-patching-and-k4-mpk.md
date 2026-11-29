@@ -1,6 +1,6 @@
 # Non-KVM Syscall Acceleration: K3 Syscall-Site Patching (`usertrap`) and K4 (In-Process MPK/PKU)
 
-**Status:** Production K3 patching is built in `SeccompTrapPlatform` (section 3, `systrap_mt` numbers in `BENCHMARKS.md`, section "syscall-site patching (`usertrap`): off vs on"). Its warden-level gain is not yet measured (section 3, "Measured"). K4 stays a prototype measurement.
+**Status:** Production K3 patching is built in `SeccompTrapPlatform` and measured in the platform and in the warden beside `runsc` (section 3, "Measured"). K4 stays a prototype measurement.
 **Owner swath:** `platform` (`rvisor-kernel-platform`).
 **Companion benchmark:** `crates/rvisor-kernel-platform/benches/k3_patch_and_k4.rs` (`cargo bench -p rvisor-kernel-platform --bench k3_patch_and_k4`). Results: `crates/rvisor-kernel-platform/BENCHMARKS.md`, section "Without KVM".
 
@@ -43,7 +43,7 @@ Follows gVisor's `usertrap` (`pkg/sentry/platform/systrap/usertrap/usertrap_amd6
 - **Spinning.** The patched path uses the same command loop as the trap path: spin for `spin_ns`, then futex, on both sides.
 - **Isolation.** The patched path executes no new syscall (only the vCPU-window `futex` the trap path already reaches). It adds no writable or executable mapping the guest can change. Every shared page stays untrusted: anything a guest forges there (exit kind, registers, the kick latch, MM RPC completion until PR #323's fix) misroutes only its own syscalls or kills its own stub. The pool is per space.
 
-**Measured** (`BENCHMARKS.md`, commit `00810a1`, five runs on a loaded host): platform single-vCPU `getpid` p50 2.01 µs (1.85–2.05) off, 0.58 µs (0.34–1.07) on. Eight vCPUs in one space: 0.59 M/s off, 2.52 M/s on (median; ranges touch at the low end). The committed warden scoreboard (`cargo xtask bench runtime`) is unchanged at 1.90 µs off and 1.95 µs on, against `runsc` 2.79 µs in the same runs. gcc compiles its probe's loop to `mov %rdi,%rax; syscall`, which neither rvisor nor gVisor patches. The warden-level gain is therefore unsettled until the probe uses the glibc shape (`mov $nr, %eax; syscall`) and is re-run beside `runsc`. An uncommitted probe with that shape gave rvisor 0.66–1.11 µs on and 2.0–3.4 µs off, and `runsc` 0.68–2.03 µs (three runs, not a decision basis).
+**Measured.** Platform (`crates/rvisor-kernel-platform/BENCHMARKS.md`, `systrap_mt`, commit `00810a1`, five runs on a loaded host): single-vCPU `getpid` p50 is 2.01 µs (1.85–2.05) off and 0.58 µs (0.34–1.07) on. Eight vCPUs in one space run 0.59 M/s off and 2.52 M/s on (medians; the ranges touch at the low end). Warden (`crates/rvisor-bench/BENCHMARKS.md`, `cargo xtask bench runtime`, commit `6edcb41`, five interleaved pairs, load 19–20): the scoreboard's new libc-shaped `getpid` row (`mov $39, %eax; syscall`) measures 1,724 ns off and **350 ns** on (319–577), against `runsc --platform=systrap` 534 ns (457–693), which patches that site too. The scoreboard's original row compiles to `mov %rsi,%rax; syscall`, which neither runtime patches; it stays at about 1.8–1.9 µs for rvisor and 2.6 µs for `runsc`. The section-3 "done when" holds for patchable sites (median well below 1.86 µs). Unpatchable sites may cost slightly more with patching on (hit counting; not settled).
 
 ## 4. K4 (in-process + MPK/PKU) and its security trade-off
 
