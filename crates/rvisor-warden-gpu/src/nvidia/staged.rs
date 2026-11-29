@@ -59,7 +59,7 @@ pub(super) fn abi_err(e: AbiError) -> PassthroughError {
 }
 
 /// `_IOWR('F', nr, size)`, the request gVisor's `frontendIoctlCmd` issues.
-fn nv_iowr(nr: u32, size: u32) -> u64 {
+pub(super) fn nv_iowr(nr: u32, size: u32) -> u64 {
     (3u64 << 30) | (u64::from(size) << 16) | (u64::from(c::NV_IOCTL_MAGIC) << 8) | u64::from(nr)
 }
 

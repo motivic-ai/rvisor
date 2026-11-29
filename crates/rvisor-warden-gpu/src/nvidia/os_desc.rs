@@ -21,7 +21,7 @@ use crate::abi::constants as c;
 use crate::abi::structs::{NvIoctlNvos02ParametersWithFd, Nvos02Parameters};
 use crate::object_tree::{CascadeFreeReport, RmObjectKind};
 use crate::passthrough::{
-    BrokerFdId, BrokerTransport, GuestMemory, GuestPin, PassthroughFd, StagedIoctl, TransientMapId,
+    BrokerTransport, GuestMemory, GuestPin, PassthroughFd, StagedIoctl, TransientMapId,
 };
 use crate::pinned::{
     AddressSpaceId, ExtentMemoryOps, PINNED_PAGE_SIZE, PinId, PinnedError, PinnedExtentTracker,
@@ -132,8 +132,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 extent.len
             )));
         }
-        // The driver frees the object, and unpins, when the descriptor owning the client
-        // closes (`rmclientValidate` lets other descriptors of the process use it).
+        // The driver frees the object when the descriptor owning the client closes
+        // (`rmclientValidate` lets other descriptors of the process use it). A duplicate
+        // under another descriptor's client can outlive that, so release follows the
+        // handles, never the tracker's `owner_fd`.
         let owner = self.client_fd(q.h_root.0).unwrap_or(fd.broker_fd);
         let key = (q.h_root.0, q.h_object_new.0);
         let id = self
@@ -198,7 +200,13 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let out = &mut staged.primary;
         if u32::from_le_bytes(out[STATUS..STATUS + 4].try_into().unwrap()) == 0 {
             let kind = RmObjectKind::HostPinnedMemory { pin_id: id };
-            self.track_object(q.h_root.0, q.h_object_parent.0, q.h_object_new.0, kind)?;
+            if let Err(e) =
+                self.track_object(q.h_root.0, q.h_object_parent.0, q.h_object_new.0, kind)
+            {
+                self.free_untracked(fd, q.h_root.0, q.h_object_new.0);
+                self.unpin_extent(id);
+                return Err(e);
+            }
             let mut d = self.os_desc.lock().unwrap_or_else(|e| e.into_inner());
             d.owners.insert(key, id);
             d.pins.insert(
@@ -269,21 +277,6 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         for r in released {
             self.unpin_extent(r.id);
             let _ = self.passthrough.broker().unmap_transient(r.mapping);
-        }
-    }
-
-    /// Pins left on `owner` once the clients it owned are freed.
-    pub(super) fn release_pins_of(&self, owner: BrokerFdId) {
-        let ids: Vec<PinId> = self
-            .with_pinned_extents_mut(|t| t.unpin_all_for_fd(owner).iter().map(|p| p.id).collect());
-        let released: Vec<OsDescPin> = {
-            let mut d = self.os_desc.lock().unwrap_or_else(|e| e.into_inner());
-            let gone: Vec<OsDescPin> = ids.iter().filter_map(|id| d.pins.remove(id)).collect();
-            d.owners.retain(|_, id| !ids.contains(id));
-            gone
-        };
-        for p in released {
-            let _ = self.passthrough.broker().unmap_transient(p.mapping);
         }
     }
 

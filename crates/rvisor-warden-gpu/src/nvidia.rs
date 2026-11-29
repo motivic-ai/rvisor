@@ -1624,7 +1624,6 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 self.release_os_descriptors(&report);
             }
         }
-        self.release_pins_of(closed.broker_fd);
         self.uvm_sharing_added
             .lock()
             .unwrap_or_else(|e| e.into_inner())
