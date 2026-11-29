@@ -312,6 +312,25 @@ fn r7a_core_syscalls_registered_one_file_each_and_unknown_enosys() {
 
 #[test]
 fn r7a_run_loop_executes_arm64_guest_to_exit_group_on_linux() {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let env = TestKernelEnv::with_platform(common::ptrace_platform());
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let env = {
+        let host = common::mock_host();
+        TestKernelEnv::with_platform(common::Arm64MockPlatform::new(host))
+    };
+
+    run_arm64_guest_to_exit_group(env);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn r7a_run_loop_executes_arm64_guest_to_exit_group_on_seccomp_trap() {
+    run_arm64_guest_to_exit_group(TestKernelEnv::with_platform(common::systrap_platform()));
+}
+
+fn run_arm64_guest_to_exit_group<P: Platform>(mut env: TestKernelEnv<P>) {
     // Real AArch64 static ELF64 program:
     //   movz x8, #172      ; SYS_getpid
     //   svc  #0
@@ -333,15 +352,6 @@ fn r7a_run_loop_executes_arm64_guest_to_exit_group_on_linux() {
         rvisor_kernel_arch::arm64::SVC_0_INSN,
     ];
     let elf_bytes = common::build_minimal_arm64_elf(&code, entry_va);
-
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let mut env = TestKernelEnv::with_platform(common::ptrace_platform());
-
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let mut env = {
-        let host = common::mock_host();
-        TestKernelEnv::with_platform(common::Arm64MockPlatform::new(host))
-    };
 
     let loaded = load_static_elf64(
         &env.mm,
