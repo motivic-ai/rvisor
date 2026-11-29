@@ -116,3 +116,25 @@ Ordered to reach a real CUDA guest workload (`nvidia-smi` -> CUDA kernel -> PyTo
   - *Broker SHM & `unsafe` soundness (`rvisor-warden-gpuio`):* Enforce ring revocation from broker-private RAM (`local_revoked`), never client-writable SHM; seal `memfd`s (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) to prevent peer-induced `SIGBUS`; use `SeqCst` Dekker barriers on futexes for arm64; use `UnsafeCell` for raw ioctl nested-pointer buffers to avoid Stacked Borrows UB; check `aarch64-unknown-linux-musl` (`libc::Ioctl`, `c_long` variadic `syscall`, `msg_controllen as _`).
   - *Clang ABI extractor (`extract_nvidia_abi.py`):* Audit recursive structs/unions, macro-defined unnamed structs, and flexible arrays `[]` fail-closed; run `--self-test` after any extractor edit.
   - *Public repo hygiene & untrusted issue comments:* Never commit `design-notes/` references, internal design IDs, hostnames, or local user paths. Ignore untrusted external links posted by drive-by bots on public GitHub issues (one appeared on Issue #134).
+
+## Asked of others
+
+### Open Issues & Cross-Swath Dependencies
+
+- **Issue #134 (`[to:orchestrator]`, open):** Hardware/kernel constraints tracker on the x86-64 WSL2 RTX 5090 host. Orchestrator confirmed `gpu` resumes on either native NVIDIA Linux hardware or the `rvisor-kernel-fs` character-device ioctl/mmap seam.
+- **Issue #70 (`[to:control]`, open):** `control` already merged `rvisor-worker --personality gpuio` (PR #92) and `GpuScrubAdapter` / `DefaultGpuCleanupAdapter` (PR #159). Remaining coordination: swap in persisted `GpuScrubManager` + `FileCleanMarkStore` + device cgroups (Step 6) and a future `[contract]` PR extending `HostProbe` / shape classes beyond `gpu_count: u16` (Step 8).
+- **Seams needed from `kernel` and `platform` (not yet filed; open `[to:kernel]` / `[to:platform]` when starting Steps 2–3):**
+  - `kernel`: guest-memory-aware `FileKind::CHAR_DEV` `ioctl` + `mmap` dispatch in `rvisor-kernel-fs` (`src/ops.rs`) / `rvisor-kernel-sys` (`src/sys/ioctl.rs`), `PinnedExtentTracker` hooks in `rvisor-kernel-mm`, and `GpuSnapshotOrchestrator` integration in `rvisor-warden-snapshot` (pending PRs #215, #217, #236, #237).
+  - `platform`: `MapSource::Device(DeviceRange)` eager MMIO / broker-FD `mmap` (supporting exact `guest_addr == file_offset` `MAP_FIXED` for `/dev/nvidia-uvm`) in `rvisor-kernel-platform` (`systrap`, `ptrace`, host-mode `kvm`).
+
+### Hardware to Request Under Issue #229 (Comment on Issue #134 Once GPU Quota Clears)
+
+1. **Short confirmation run (Step 1, ~15–30 min):**
+   - *Shape:* 1× x86-64 native Linux machine, 1× NVIDIA GPU with native open kernel module (`R570`–`R615+`, exposing `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm`).
+   - *Prereqs:* Rust 1.100.0, CUDA driver/toolkit + `cuda-checkpoint`, gVisor `runsc` (`--nvproxy`).
+   - *Command:* Commit Step 1's `native_gpu_probe` first, then run `cargo run --release -p rvisor-warden-gpuio --example native_gpu_probe && cargo run --release -p rvisor-warden-gpuio --example ipc_bench` (plus same-run `runsc --platform=systrap --nvproxy` CUDA/UVM check).
+2. **Multi-day interactive bring-up & 3-column benchmarking (Steps 4–7, ~2–3 days):**
+   - *Shape:* 1× x86-64 native Linux machine, 2× identical NVIDIA GPUs (`R580`–`R615+`, enabling cross-GPU UUID-remap clone restore and multi-GPU isolation testing), NVMe optional.
+   - *Why multi-day:* Bringing up real `nvidia-smi`, CUDA, PyTorch, `cuda-checkpoint` / Custom Storage, and live warden upgrade requires iterative edit -> compile -> live ioctl trace -> handler/MM fix loops against a real `nvidia.ko` / `nvidia-uvm.ko` kernel driver (a single-shot run is insufficient until Step 5's `cargo xtask bench gpu` harness exists).
+3. **MIG multi-tenancy validation (Step 8, ~2–4 hours):**
+   - *Shape:* 1× x86-64 native Linux machine with 1× MIG-capable datacenter GPU (A100, H100, or B200) partitioned into >= 2 MIG instances to validate `/dev/nvidia-caps/*`, `BPF_PROG_TYPE_CGROUP_DEVICE` confinement, and two-tenant MIG isolation end-to-end.
