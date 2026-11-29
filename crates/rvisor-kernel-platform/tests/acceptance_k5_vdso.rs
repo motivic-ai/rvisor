@@ -599,7 +599,18 @@ fn k5_vvar_clone_generation_and_odd_seqlock_torn_read_prevention() {
         }
     });
 
-    for k in 0..10_000u64 {
+    // On a loaded runner the reader may not be scheduled before 10,000 writes finish:
+    // wait for its first read, then keep writing until it has verified more snapshots.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while reads.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+        thread::yield_now();
+    }
+    let reads_before = reads.load(Ordering::Relaxed);
+    let mut k = 0u64;
+    while k < 10_000
+        || (reads.load(Ordering::Relaxed) < reads_before + 100
+            && std::time::Instant::now() < deadline)
+    {
         let mono = 10_000_000_000u64 + k * 1_000_000;
         updater
             .calibrate(mono, mono + 777, 1_000 + k, 100_000_000)
@@ -607,6 +618,7 @@ fn k5_vvar_clone_generation_and_odd_seqlock_torn_read_prevention() {
         if k % 50 == 0 {
             updater.bump_clone_generation();
         }
+        k += 1;
     }
 
     stop.store(true, Ordering::Relaxed);
