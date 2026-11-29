@@ -11,5 +11,8 @@ readme.workspace = true
 libc = { workspace = true }
 rvisor-protocol = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rvisor-warden-gpu = { workspace = true }
+
 [lints]
 workspace = true

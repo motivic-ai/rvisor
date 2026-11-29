@@ -13,6 +13,7 @@
 //! - [`gtest`]: GoogleTest `--gtest_output=json` and stdout parser.
 //! - [`runner`]: Parallel isolated runner (`native`, `rvisor` direct & control-socket, `runsc`) with RAII process-tree reaping.
 //! - [`matrix`]: Single-runner and 3-column (`native` | `runsc` | `rvisor`) JSON & Markdown pass matrices plus baseline regression diffing.
+//! - [`triage`]: Kernel work queue: native `strace` census of syscalls missing from `rvisor-kernel-sys`.
 //! - [`json`]: Minimal zero-dependency RFC 8259 JSON parser and serializer.
 //! - [`cli`]: CLI driver invoked by `rvisor-conformance` and `cargo xtask conform`.
 
@@ -25,3 +26,4 @@ pub mod gtest;
 pub mod json;
 pub mod matrix;
 pub mod runner;
+pub mod triage;

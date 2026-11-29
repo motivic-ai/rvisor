@@ -1,10 +1,11 @@
 # `rvisor-bench` Benchmarks & Scoreboard Baselines
 
-This document records reproducible optimised (`--release`) baseline measurements for the scoreboards in `crates/rvisor-bench/` (`runtime`, `join --live`, and `drain --sim`). Every command below runs from a clean checkout via `cargo xtask bench ...`, which builds `rvisor-bench` with `--release`.
+This document records reproducible optimised (`--release`) baseline measurements for the scoreboards in `crates/rvisor-bench/` (`create`, `runtime`, `join --live`, and `drain --sim`). Every command below runs from a clean checkout via `cargo xtask bench ...`, which builds `rvisor-bench` with `--release`.
 
 ## Environment & Metadata
 
-- **Freestanding runtime + `runsc` `unshare -Urm` checkpoint/restore commit (current):** `35910e6f881c380e8f0193264d979949a39c3be3` (`storage-bench-snapshot-row`, Issue #140)
+- **First x86-64 `rvisor` column, platform matrix (current):** `f5133cf` (`devex-bench-platform-matrix`, PR #251, on `main` `61f006a` with #217 and #236)
+- **Freestanding runtime + `runsc` `unshare -Urm` checkpoint/restore commit:** `35910e6f881c380e8f0193264d979949a39c3be3` (`storage-bench-snapshot-row`, Issue #140)
 - **Prior freestanding runtime scoreboard commit:** `8819dc8120e3e7a4db93940c3b43284490d7ce90` (`devex-bench-freestanding-probe`, Issue #200)
 - **Prior glibc runtime + `join --live` + `drain --sim` commit:** `1b90afcce5d86dd623c273596eac4ff26148e569` (`devex-bench-scoreboards`)
 - **Toolchain & profile:** `rustc 1.100.0` (pinned in `rust-toolchain.toml`), `cargo xtask bench` (`--release` profile); freestanding zero-libc static ELF64 probe (`~9.8 KiB`) compiled on the fly with `gcc 13.3.0` (`-O2 -ffreestanding -static -nostdlib -no-pie -fno-stack-protector -fno-builtin`); prior `1b90afc` runtime runs used glibc 2.39 `-O2 -static`
@@ -12,7 +13,273 @@ This document records reproducible optimised (`--release`) baseline measurements
 - **Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
 - **gVisor comparator:** `runsc version release-20261123.2` (`spec: 1.2.1`), `--platform=systrap` (`--rootless --ignore-cgroups --network=none do -quiet` for startup/syscall/fault/memory; unprivileged `unshare -Urm` OCI `create`/`start`/`checkpoint`/`restore --background=true --detach` for snapshot/restore)
 
+## End-to-end create scoreboard (`cargo xtask bench create`, M5 demo 2)
+
+- **Command:** `cargo xtask bench create` (defaults: `--creates 100 --warmup 5 --trials 3 --pool-size 4 --platform systrap --runsc-platform systrap`). xtask builds `rvisor-infra-scheduler`, `rvisor-infra-api`, `rvisor-worker` and `rvisor-warden` with `--release`, then runs `rvisor-bench create`; one invocation runs all three trials back to back, every column in each trial. Each control-plane column also makes one unmeasured create first, which waits out the worker's join.
+- **Commit:** `6d1d5065a4b78084e6fbb284252a64793cca10d1` (the raw output below was recorded at this commit, which includes main's blocking API accept); `rustc 1.100.0`, `--release`; probe compiled by `gcc 13.3.0` as above.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host: load average 40 at start and 29 at end of the run (other agents compiling).
+- **rvisor platform:** `RVISOR_PLATFORM=systrap` (SeccompTrapPlatform). KVM not run: `/dev/kvm` here is nested.
+- **runsc:** `release-20261123.2`, `--platform=systrap`, `--rootless --ignore-cgroups --network=none do -quiet`.
+
+What runs: the freestanding static probe from `runtime`, mode `hello` (`write(1, "hello\n")`, `exit_group(0)`). Columns: the binary natively, under `runsc do`, under `rvisor-warden --run`, and created through the real control plane (scheduler with embedded log, API, one worker, real wardens), once with cold warden spawn and once with a 4-warden pre-started pool. Control-plane creates are sequential `POST /v1/sandboxes` with `wait_ready=true` on a fresh loopback connection each. "Create returned" is that call's latency on the bench's monotonic clock (decision 3: create returns when the sandbox is interactive). The worker runs with `--inherit-warden-stdout` so the bench sees the guest's `hello` line on the worker's stdout. Each control-plane row prints `pool hits h/n`, from per-job `pool_hit` / `pool_miss` stamps taken at worker admission.
+
+Stage breakdown: with `RVISOR_STAGE_TRACE=<file>` set, the API, scheduler and worker append `<stage> <job> <unix_ns>` lines (`rvisor_infra_log::stage_trace`, copied in `rvisor_worker::stage_trace`). Unset, each call site costs one `OnceLock` load. Set, it is one `write(2)` per stage per job. Cross-process alignment: every process stamps `CLOCK_REALTIME` on the same host, and the bench's own stamps (`post`, `create_returned`, `first_output`, `exit_observed`) use the same clock. Each trial prints how far realtime drifted from monotonic over the trial (at most 0.4 us here), so no clock step happened during the run. A column whose stage traces are missing (for example binaries built without trace support) fails as "not measured" rather than printing empty cells.
+
+### Headline (p50 / p99 ms, n=100 per trial; range is the spread across 3 trials)
+
+| | native | runsc (systrap) | rvisor `--run` (systrap) | rvisor via control plane, cold | rvisor via control plane, pool=4 (100/100 hits) |
+|---|---|---|---|---|---|
+| create returned (interactive) | (no create step) | (no create step) | (no create step) | **16.7 .. 20.3** p50; p99 25.6 .. 37.1 | 14.8 .. 20.1 p50; p99 50.6 .. 91.5 |
+| first guest output (from spawn / from POST) | 0.21 .. 0.27 | 38.4 .. 49.7 | 3.1 .. 4.2 | 16.3 .. 19.8 | 13.9 .. 19.1 |
+
+Exit times, which are not comparable across these columns: process exit for native 0.31 .. 0.33, runsc 42.6 .. 55.5 and `--run` 4.3 .. 5.9. For the control plane the time is from POST until the exit is committed to the log: cold 36.2 .. 43.4, pool 33.4 .. 45.5.
+
+The 200 ms target holds with room to spare for cold creates: p99 26–37 ms over 3 trials. A real guest created through the whole control plane prints its first output sooner (p50 16–20 ms from POST) than `runsc do` running the same binary directly (38–50 ms). These are not like-for-like: `runsc do` builds a whole gVisor sandbox from a host rootfs, while rvisor boots a static ELF. The pool served every create (100/100 hits per trial), but its p50 range (14.8–20.1) overlaps the cold range (16.7–20.3), and the columns run in a fixed order (cold, then pool) under varying host load. Nothing is decided about the pool. At n=100, p99 is the second-largest sample, so the pool's p99 values (51–92 ms) reflect one or two outliers.
+
+### Where the cold create's ~17–20 ms goes (p50 of per-create deltas, trials 1..3)
+
+| stage | from | p50 delta ms | where |
+|---|---|---|---|
+| api_accept | post | 0.23 / 0.18 / 0.16 | API blocking accept, one thread spawn per connection (main removed the 5 ms accept poll, which cost ~4.5 ms in the first recording) |
+| create_committed | api_accept | 2.91 / 2.56 / 2.51 | shard log append + durable commit, acked to the API |
+| sched_seen | create_committed | ~0 | scheduler long-poll wakes on commit |
+| placed | sched_seen | 3.25 / 2.84 / 2.72 | placement decision + placement record commit |
+| pushed + worker_recv | placed | ~0.15 | SpawnBatch enqueue and loopback transit |
+| boot_sent | worker_recv | 8.66 / 7.30 / 6.74 | worker journal persist, warden spawn, control-socket connect, StartColdBoot |
+| warden_ready | boot_sent | 4.02 / 3.67 / 3.43 | warden loads the image and boots the guest |
+| ready_committed + create_returned | warden_ready | ~0.4 | readiness into the log, API long-poll wakes |
+| exit path | first_output -> exit_committed | ~20 | warden teardown ~6, warden exit wait ~5.6, worker journal + ExitReport ~5.5, exit commit ~2.6 |
+
+The bench's 1 ms `GET /v1/sandboxes/<job>` polling for `exit_observed` runs inside the exit window, between `create_returned` and `exit_committed`, so it competes with the exit path for the API and log. It does not overlap any stage before `create_returned`.
+
+### Decisions and fixes from this work
+
+1. **Fixed (rvisor-worker):** after the warden's `Exited` frame, the worker kept its read end of the control socket open while it waited for the warden process to exit. The warden, meanwhile, waits up to `EXITED_FLUSH_WAIT` (50 ms) for clients to disconnect. Each side waited on the other, and every sandbox exit paid ~60 ms. The worker now drops the socket before it waits for the child, and polls the child at 1 ms instead of 10 ms. Interim, uncommitted runs measured `warden_exited -> exit_recorded` p50 at 60.7 ms before the fix, 10.2 ms after, and 5.6 ms with the 1 ms poll. The committed run above shows 5.5–5.6 ms. Only the committed run is a measurement; the before numbers are illustration, and the fix is correct by construction.
+2. **Follow-up, kernel:** the remaining ~5.6 ms between `warden_exited` and `exit_recorded` matches the warden's 5 ms `EXITED_FLUSH_POLL`. The warden only notices the client disconnect on its next poll.
+3. **Largest remaining create stage:** `worker_recv -> boot_sent` (6.7–8.7 ms cold), which covers the worker journal persist plus warden spawn. The pool shortens the spawn part; measuring the split between the two is the next step.
+
+### Not measured here
+
+- `--platform kvm` for rvisor or runsc: this WSL2 host's `/dev/kvm` is nested, so its timings are not realistic.
+- Concurrent creates, multiple workers or shards (this measures sequential single-create latency), and keep-alive API clients.
+- Clone/restore-based creates (`SpawnSource::Manifest`): not yet wired through the worker.
+- Exec through the warden control endpoint (F9) does not exist yet. "First guest output" is the guest's own console write, observed on the worker's stdout.
+- Interleaved cold/pool columns. Proc-column exit times are polled at 50 us, so do not read the native column below 0.1 ms.
+
+### Verbatim raw output (commit `6d1d506`, `cargo xtask bench create`)
+
+```text
+=== rvisor end-to-end create scoreboard (M5 demo 2) ===
+host: linux/x86_64 (32 CPUs) | guest: static freestanding probe `hello` (write + exit_group) | creates=100 warmup=5 (+1 join create per plane) trials=3 | rvisor RVISOR_PLATFORM=systrap | runsc runsc version release-20261123.2 --platform=systrap | pool_size=4
+
+--- trial 1 (realtime-vs-monotonic drift over trial: +0.3 us) ---
+| column | create returned (ready) p50 / p99 ms | first guest output p50 / p99 ms | exit p50 / p99 ms |
+|---|---|---|---|
+| native | (no create step) | 0.21 / 0.37 | 0.31 / 0.44 (process exit) |
+| runsc | (no create step) | 41.59 / 79.67 | 47.01 / 103.89 (process exit) |
+| rvisor --run | (no create step) | 4.16 / 5.23 | 5.93 / 7.45 (process exit) |
+| rvisor plane cold | 20.29 / 32.82 | 19.79 / 32.10 | 43.42 / 57.69 (exit committed) |
+| rvisor plane pool=4 | 14.75 / 91.54 | 13.90 / 90.94 | 33.39 / 190.65 (exit committed) |
+
+rvisor plane cold: create p99 32.82 ms vs 200 ms target -> within (n=100, pool hits 0/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.23 / 0.62 | 0.23 / 0.62 |
+| create_committed | api_accept | 2.91 / 8.36 | 3.15 / 8.59 |
+| sched_seen | create_committed | 0.00 / 0.27 | 3.11 / 8.55 |
+| placed | sched_seen | 3.25 / 7.51 | 6.62 / 13.05 |
+| pushed | placed | 0.06 / 0.45 | 6.69 / 13.13 |
+| worker_recv | pushed | 0.12 / 2.32 | 6.80 / 13.28 |
+| boot_sent | worker_recv | 8.66 / 16.16 | 15.86 / 28.35 |
+| warden_ready | boot_sent | 4.02 / 5.29 | 19.89 / 32.17 |
+| ready_committed | warden_ready | 0.17 / 0.38 | 20.04 / 32.47 |
+| create_returned | ready_committed | 0.30 / 0.97 | 20.29 / 32.82 |
+| first_output | boot_sent | 3.97 / 5.34 | 19.79 / 32.10 |
+| warden_exited | first_output | 7.42 / 12.72 | 27.12 / 41.50 |
+| exit_recorded | warden_exited | 5.60 / 6.71 | 32.94 / 47.12 |
+| exit_sent | exit_recorded | 6.66 / 13.49 | 40.25 / 55.11 |
+| exit_committed | exit_sent | 2.92 / 7.36 | 43.42 / 57.69 |
+| exit_observed | exit_committed | 0.27 / 0.58 | 43.65 / 58.18 |
+
+rvisor plane pool=4: create p99 91.54 ms vs 200 ms target -> within (n=100, pool hits 100/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.17 / 0.24 | 0.17 / 0.24 |
+| create_committed | api_accept | 2.43 / 25.45 | 2.57 / 25.67 |
+| sched_seen | create_committed | -0.01 / 0.05 | 2.56 / 25.62 |
+| placed | sched_seen | 2.69 / 29.90 | 5.39 / 52.10 |
+| pushed | placed | 0.05 / 1.53 | 5.58 / 52.18 |
+| worker_recv | pushed | 0.10 / 2.84 | 5.88 / 52.28 |
+| boot_sent | worker_recv | 5.44 / 39.28 | 11.30 / 87.93 |
+| warden_ready | boot_sent | 2.72 / 3.46 | 13.98 / 91.02 |
+| ready_committed | warden_ready | 0.13 / 1.47 | 14.52 / 91.19 |
+| create_returned | ready_committed | 0.23 / 0.31 | 14.75 / 91.54 |
+| first_output | boot_sent | 2.64 / 3.26 | 13.90 / 90.94 |
+| warden_exited | first_output | 5.69 / 43.43 | 20.02 / 133.55 |
+| exit_recorded | warden_exited | 5.57 / 7.94 | 25.88 / 140.22 |
+| exit_sent | exit_recorded | 5.50 / 51.01 | 31.17 / 166.38 |
+| exit_committed | exit_sent | 2.48 / 26.44 | 33.39 / 190.65 |
+| exit_observed | exit_committed | 0.20 / 0.50 | 33.61 / 190.91 |
+
+--- trial 2 (realtime-vs-monotonic drift over trial: -0.4 us) ---
+| column | create returned (ready) p50 / p99 ms | first guest output p50 / p99 ms | exit p50 / p99 ms |
+|---|---|---|---|
+| native | (no create step) | 0.22 / 0.34 | 0.32 / 0.46 (process exit) |
+| runsc | (no create step) | 38.36 / 55.69 | 42.64 / 143.59 (process exit) |
+| rvisor --run | (no create step) | 3.23 / 3.87 | 4.46 / 5.56 (process exit) |
+| rvisor plane cold | 17.85 / 25.59 | 17.01 / 25.04 | 37.75 / 47.10 (exit committed) |
+| rvisor plane pool=4 | 20.05 / 55.63 | 19.10 / 50.68 | 45.49 / 117.19 (exit committed) |
+
+rvisor plane cold: create p99 25.59 ms vs 200 ms target -> within (n=100, pool hits 0/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.18 / 0.29 | 0.18 / 0.29 |
+| create_committed | api_accept | 2.56 / 4.47 | 2.74 / 4.66 |
+| sched_seen | create_committed | -0.02 / 0.05 | 2.70 / 4.70 |
+| placed | sched_seen | 2.84 / 6.15 | 5.65 / 8.92 |
+| pushed | placed | 0.05 / 1.50 | 5.80 / 8.97 |
+| worker_recv | pushed | 0.10 / 3.09 | 6.08 / 10.99 |
+| boot_sent | worker_recv | 7.30 / 12.26 | 13.61 / 20.81 |
+| warden_ready | boot_sent | 3.67 / 4.33 | 17.04 / 25.13 |
+| ready_committed | warden_ready | 0.15 / 1.51 | 17.61 / 25.31 |
+| create_returned | ready_committed | 0.24 / 0.39 | 17.85 / 25.59 |
+| first_output | boot_sent | 3.57 / 4.23 | 17.01 / 25.04 |
+| warden_exited | first_output | 6.03 / 9.72 | 23.28 / 31.05 |
+| exit_recorded | warden_exited | 5.59 / 7.74 | 29.35 / 37.64 |
+| exit_sent | exit_recorded | 5.63 / 10.39 | 35.23 / 44.07 |
+| exit_committed | exit_sent | 2.46 / 4.69 | 37.75 / 47.10 |
+| exit_observed | exit_committed | 0.21 / 0.39 | 37.92 / 47.36 |
+
+rvisor plane pool=4: create p99 55.63 ms vs 200 ms target -> within (n=100, pool hits 100/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.21 / 3.11 | 0.21 / 3.11 |
+| create_committed | api_accept | 3.45 / 17.31 | 3.61 / 17.58 |
+| sched_seen | create_committed | -0.02 / 0.11 | 3.70 / 16.12 |
+| placed | sched_seen | 3.37 / 13.08 | 7.40 / 25.81 |
+| pushed | placed | 0.06 / 5.66 | 7.87 / 29.72 |
+| worker_recv | pushed | 0.12 / 11.70 | 8.99 / 34.68 |
+| boot_sent | worker_recv | 6.91 / 22.22 | 16.46 / 45.41 |
+| warden_ready | boot_sent | 3.13 / 11.69 | 19.09 / 54.93 |
+| ready_committed | warden_ready | 0.18 / 12.64 | 19.65 / 55.38 |
+| create_returned | ready_committed | 0.28 / 2.00 | 20.05 / 55.63 |
+| first_output | boot_sent | 3.03 / 8.14 | 19.10 / 50.68 |
+| warden_exited | first_output | 7.78 / 32.53 | 26.93 / 78.17 |
+| exit_recorded | warden_exited | 6.01 / 16.55 | 34.04 / 84.21 |
+| exit_sent | exit_recorded | 7.75 / 27.32 | 41.38 / 102.82 |
+| exit_committed | exit_sent | 3.04 / 12.57 | 45.49 / 117.19 |
+| exit_observed | exit_committed | 0.25 / 1.80 | 45.75 / 117.57 |
+
+--- trial 3 (realtime-vs-monotonic drift over trial: -0.4 us) ---
+| column | create returned (ready) p50 / p99 ms | first guest output p50 / p99 ms | exit p50 / p99 ms |
+|---|---|---|---|
+| native | (no create step) | 0.27 / 4.61 | 0.33 / 5.46 (process exit) |
+| runsc | (no create step) | 49.65 / 95.16 | 55.54 / 127.18 (process exit) |
+| rvisor --run | (no create step) | 3.08 / 3.40 | 4.26 / 4.69 (process exit) |
+| rvisor plane cold | 16.66 / 37.05 | 16.26 / 36.62 | 36.20 / 83.46 (exit committed) |
+| rvisor plane pool=4 | 18.55 / 50.62 | 17.68 / 51.63 | 40.30 / 114.59 (exit committed) |
+
+rvisor plane cold: create p99 37.05 ms vs 200 ms target -> within (n=100, pool hits 0/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.16 / 0.28 | 0.16 / 0.28 |
+| create_committed | api_accept | 2.51 / 23.41 | 2.67 / 23.59 |
+| sched_seen | create_committed | -0.01 / 0.05 | 2.66 / 23.55 |
+| placed | sched_seen | 2.72 / 5.68 | 5.55 / 25.95 |
+| pushed | placed | 0.04 / 0.19 | 5.61 / 25.99 |
+| worker_recv | pushed | 0.09 / 0.13 | 5.70 / 26.07 |
+| boot_sent | worker_recv | 6.74 / 12.15 | 12.88 / 33.12 |
+| warden_ready | boot_sent | 3.43 / 3.85 | 16.33 / 36.71 |
+| ready_committed | warden_ready | 0.11 / 0.19 | 16.44 / 36.82 |
+| create_returned | ready_committed | 0.22 / 0.36 | 16.66 / 37.05 |
+| first_output | boot_sent | 3.36 / 3.78 | 16.26 / 36.62 |
+| warden_exited | first_output | 5.84 / 9.14 | 22.15 / 44.82 |
+| exit_recorded | warden_exited | 5.52 / 6.59 | 27.70 / 50.33 |
+| exit_sent | exit_recorded | 5.18 / 10.57 | 33.25 / 80.74 |
+| exit_committed | exit_sent | 2.58 / 5.66 | 36.20 / 83.46 |
+| exit_observed | exit_committed | 0.20 / 0.38 | 36.36 / 83.64 |
+
+rvisor plane pool=4: create p99 50.62 ms vs 200 ms target -> within (n=100, pool hits 100/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.17 / 0.76 | 0.17 / 0.76 |
+| create_committed | api_accept | 3.33 / 8.74 | 3.50 / 8.93 |
+| sched_seen | create_committed | -0.02 / 0.28 | 3.47 / 9.06 |
+| placed | sched_seen | 3.23 / 9.96 | 6.91 / 19.03 |
+| pushed | placed | 0.05 / 2.93 | 7.06 / 19.07 |
+| worker_recv | pushed | 0.09 / 7.48 | 7.73 / 21.70 |
+| boot_sent | worker_recv | 6.61 / 21.04 | 14.41 / 45.47 |
+| warden_ready | boot_sent | 2.71 / 5.92 | 17.82 / 50.13 |
+| ready_committed | warden_ready | 0.12 / 4.27 | 18.29 / 50.32 |
+| create_returned | ready_committed | 0.23 / 0.86 | 18.55 / 50.63 |
+| first_output | boot_sent | 2.60 / 9.82 | 17.68 / 51.63 |
+| warden_exited | first_output | 6.92 / 16.39 | 24.50 / 59.78 |
+| exit_recorded | warden_exited | 5.64 / 10.48 | 30.90 / 65.98 |
+| exit_sent | exit_recorded | 6.03 / 22.06 | 37.23 / 92.54 |
+| exit_committed | exit_sent | 2.68 / 13.78 | 40.30 / 114.59 |
+| exit_observed | exit_committed | 0.21 / 3.52 | 40.48 / 114.83 |
+
+--- spread of p50 across trials (min .. max ms) ---
+native: first output 0.21 .. 0.27 | exit 0.31 .. 0.33
+runsc: first output 38.36 .. 49.65 | exit 42.64 .. 55.54
+rvisor --run: first output 3.08 .. 4.16 | exit 4.26 .. 5.93
+rvisor plane cold: create returned 16.66 .. 20.29 | exit 36.20 .. 43.42
+rvisor plane pool=4: create returned 14.75 .. 20.05 | exit 33.39 .. 45.49
+```
+
 ## Summary Tables
+
+### 0. First x86-64 `rvisor` Column, One Column per Warden Platform (`f5133cf`, 3 Back-to-Back Runs)
+
+Command (same machine and toolchain as below; load average 30-33 on 32 threads from other agents' builds at the start of each run, so read spreads, not single values):
+
+```bash
+cargo build --release --bin rvisor-warden
+for i in 1 2 3; do
+  cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 \
+    --warden-bin target/release/rvisor-warden --rvisor-platforms systrap,kvm,ptrace
+done
+```
+
+3-run ranges (`/dev/kvm` here is nested virtualisation under WSL2, so the `kvm` column is not representative of bare-metal KVM):
+
+| Metric | `native` | `runsc` `release-20261123.2` systrap | `rvisor` systrap | `rvisor` kvm (nested) | `rvisor` ptrace |
+|---|---|---|---|---|---|
+| Start-up (p50) | `0.34–0.36 ms` | `59.15–106.31 ms` | `4.84–6.09 ms` | `47.49–72.35 ms` | `4.40–6.81 ms` |
+| Syscall (`getpid`) | `95–114 ns` | `3,573–11,823 ns` | `1,942–2,414 ns` | `9,672–13,646 ns` | `14,999–22,844 ns` |
+| Page fault (4 KiB anon) | `1.19–1.72 us` | `2.51–3.25 us` | `14.83–248.15 us` | `23.80–40.91 us` | `43.83–136.78 us` |
+| Host PSS | `20–24 KiB` | `25,342–50,705 KiB` | `4,514–4,716 KiB` | `4,444–4,565 KiB` | `4,396–4,566 KiB` |
+| Snapshot (4 MiB dirty) | n/a | `15.07–29.14 ms` | `23.69–47.75 ms` (stw `8.0–12.6 ms`) | `10.95–28.18 ms` (stw `0.29–0.56 ms`) | `59.19–105.16 ms` (stw `38–93 ms`) |
+| Restore | n/a | `42.99–54.45 ms` (background) | `2.62–4.88 ms` (lazy) | `2.72–3.79 ms` (lazy) | `1.88–2.55 ms` (lazy) |
+
+What the spreads settle (gap wider than spread, all three runs):
+
+- `rvisor` start-up (systrap or ptrace) is roughly 9–24x faster than `runsc`, host PSS 5–11x lower, and lazy restore roughly 9–29x faster than `runsc`'s background restore. The direction is settled; the magnitude is not, on this loaded host.
+- On x86-64, systrap is the fastest warden platform for syscalls (`1.9–2.4 us` vs `9.7–13.6 us` nested KVM and `15–23 us` ptrace), which supports the warden's `auto` -> SeccompTrap default on this host. Not settled for bare-metal KVM (not available, issue 229).
+- Page faults under `rvisor` are 5–80x slower than under `runsc` on every platform: the clearest gap in the table, reported to the kernel and platform swaths.
+
+Not settled: snapshot (`runsc` and `rvisor` ranges overlap), `getpid` against `runsc` (no overlap, but `runsc`'s own spread is 3x). The quiet-machine rerun is §0a.
+
+### 0a. Quiet Rented x86-64 Machine, Same Command (`07a05b5`, 3 Runs, Issue 272)
+
+Run by the orchestrator, unattended, on one rented x86-64 VM: 8 vCPUs (Intel Xeon Platinum 8488C, 4 cores x 2 threads), 32 GiB, network block storage, Ubuntu 24.04, Linux 7.0, nothing else running, unprivileged user, `rustc 1.100.0`, `runsc release-20261123.2` (gVisor package repository), no `/dev/kvm` (so the `kvm` column is empty: `platform operation unsupported`). Command as in §0 with `--rvisor-platforms systrap,ptrace,kvm`, at commit `07a05b55bfd58bc1c59b4a1c85ac2e797cde5bb4`.
+
+| Metric | `native` | `runsc` systrap | `rvisor` systrap | `rvisor` ptrace |
+|---|---|---|---|---|
+| Start-up (p50) | `0.09 ms` | `18.77–27.29 ms` | `2.60–2.64 ms` | `2.46–2.48 ms` |
+| Syscall (`getpid`) | `85–86 ns` | `3,378–3,502 ns` | `1,744–1,808 ns` | `10,787–11,105 ns` |
+| Page fault (4 KiB anon) | `0.96–1.24 us` | `1.49–1.65 us` | `9.97–10.42 us` | `35.97–137.22 us` |
+| Host PSS | `16–24 KiB` | `47,184–47,592 KiB` | `4,797–4,882 KiB` | `4,770–4,834 KiB` |
+| Snapshot (4 MiB dirty) | n/a | `10.88–52.75 ms` | `7.59–7.80 ms` (stw `1.41–1.48 ms`) | `15.12–17.66 ms` (stw `8.3–8.7 ms`) |
+| Restore | n/a | `20.74–30.19 ms` (background) | `1.45–1.66 ms` (lazy) | `1.50–1.61 ms` (lazy) |
+
+Settled on this machine (no overlap across the three runs). Most spreads are much tighter than on the shared host; `runsc` snapshot (`10.88–52.75 ms`) and ptrace page faults (`36–137 us`) stay wide, so for those two rows only the direction is settled, not the ratio:
+
+- `rvisor` systrap against `runsc` systrap: start-up 7–10x faster, `getpid` 1.9–2.0x faster, host PSS 9.7–9.9x lower, snapshot 1.4–7x faster, lazy restore 12–21x faster.
+- Page faults are 6–7x slower than `runsc` (`~10.2 us` vs `~1.55 us`), the one row where `rvisor` loses (issue 277).
+- Systrap is the x86-64 default for a reason: ptrace starts 0.1–0.2 ms sooner but its syscalls are 6x and its faults 3.5–14x slower.
+
+Not measured: KVM (no `/dev/kvm` on the rented VM; nested KVM only on the shared host, §0).
 
 ### 1. Three-Column Runtime Scoreboard — Freestanding Probe + `runsc` OCI Checkpoint/Restore (`35910e6`, 3 Back-to-Back Runs, Issue #140)
 
@@ -145,10 +412,92 @@ Drives `NullWorkerState` directly in-process across 100 spot jobs (34 `Move`, 33
 
 ## Not Measured Here
 
-- **x86-64 `rvisor` column (`rvisor-warden`):** `rvisor-warden` on `main` awaits PR #217 (x86-64 `--run` support) and `--snapshot-roundtrip` CLI wiring; once both land, run `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` to populate all six rows of the `rvisor` column in the same invocation alongside `native` and `runsc`.
+- **Bare-metal KVM:** the `rvisor` kvm column in §0 is nested KVM under WSL2; the quiet rented VM in §0a has no `/dev/kvm`; bare metal is not available (issue 229).
 - **KVM platform (`runsc --platform=kvm`):** This WSL2 host exposes `/dev/kvm` only via nested virtualisation, which yields unrealistic KVM exit timings.
 - **Live control-plane join (`membership_commit`, `scheduler_push`) and live M5 spot drain:** Measured here against an in-process mock / `NullWorkerState`; live N1+N2+N3+N4 join and M5 C6 drain will be recorded once those daemons are wired end-to-end.
 - **Native arm64 timings on this host:** This machine is x86-64; native arm64 runtime + live `rvisor-warden` numbers run directly on GitHub Actions `ubuntu-24.04-arm` CI.
+
+## Verbatim Raw Output — Quiet Rented x86-64 Machine (Commit `07a05b5`, Issue 272)
+
+```text
+### run 1
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (8 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=ptrace) | rvisor (RVISOR_PLATFORM=kvm) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.09 ms (min=0.09, max=0.14) | 27.29 ms (min=24.06, max=52.71) | 2.64 ms (min=2.50, max=2.83) | 2.46 ms (min=2.37, max=2.49) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Syscall (`getpid`) | 86.12 ns/call | 3377.65 ns/call | 1743.92 ns/call | 10786.88 ns/call | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Page fault (4 KiB anon) | 1.24 us/4KiB (mmap+fault=1.24 us/4KiB) | 1.65 us/4KiB (mmap+fault=1.70 us/4KiB) | 10.35 us/4KiB (mmap+fault=10.37 us/4KiB) | 118.03 us/4KiB (mmap+fault=118.08 us/4KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 47250.00 KiB (procs=8, anon=11124 KiB, rss=65492 KiB, guest_rss=600 KiB) | 4882.00 KiB (procs=2, anon=1636 KiB, rss=6624 KiB) | 4834.00 KiB (procs=2, anon=1636 KiB, rss=6572 KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Snapshot | (no meaning for native host process) | 52.75 ms (min=39.78, max=208.64, pages=1024, ckpt=4159 KiB, unshare -Urm) | 7.69 ms (min=7.39, max=8.01, pages=1024, stw=1.46 ms, data=4112 KiB) | 15.12 ms (min=14.43, max=17.69, pages=1024, stw=8.54 ms, data=4112 KiB) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+| Restore | (no meaning for native host process) | 30.19 ms (min=28.34, max=34.89, background=true, unshare -Urm) | 1.66 ms (min=1.60, max=1.89, lazy) | 1.55 ms (min=1.46, max=1.64, lazy) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+### run 2
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (8 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=ptrace) | rvisor (RVISOR_PLATFORM=kvm) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.09 ms (min=0.08, max=0.14) | 19.89 ms (min=19.53, max=20.64) | 2.60 ms (min=2.50, max=2.77) | 2.48 ms (min=2.36, max=2.58) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Syscall (`getpid`) | 86.46 ns/call | 3431.36 ns/call | 1807.62 ns/call | 10977.94 ns/call | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Page fault (4 KiB anon) | 1.18 us/4KiB (mmap+fault=1.18 us/4KiB) | 1.52 us/4KiB (mmap+fault=1.56 us/4KiB) | 10.42 us/4KiB (mmap+fault=10.44 us/4KiB) | 137.22 us/4KiB (mmap+fault=137.26 us/4KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=16 KiB, rss=24 KiB, guest_rss=20 KiB) | 47184.00 KiB (procs=8, anon=11504 KiB, rss=65420 KiB, guest_rss=228 KiB) | 4797.00 KiB (procs=2, anon=1636 KiB, rss=6536 KiB) | 4770.00 KiB (procs=2, anon=1636 KiB, rss=6508 KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Snapshot | (no meaning for native host process) | 11.29 ms (min=10.96, max=12.35, pages=1024, ckpt=4159 KiB, unshare -Urm) | 7.59 ms (min=7.31, max=8.05, pages=1024, stw=1.48 ms, data=4112 KiB) | 17.36 ms (min=15.17, max=17.51, pages=1024, stw=8.67 ms, data=4112 KiB) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+| Restore | (no meaning for native host process) | 20.99 ms (min=20.64, max=22.02, background=true, unshare -Urm) | 1.56 ms (min=1.54, max=1.60, lazy) | 1.50 ms (min=1.35, max=1.56, lazy) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+### run 3
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (8 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=ptrace) | rvisor (RVISOR_PLATFORM=kvm) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.09 ms (min=0.08, max=0.26) | 18.77 ms (min=18.14, max=19.81) | 2.60 ms (min=2.49, max=2.77) | 2.48 ms (min=2.26, max=2.57) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Syscall (`getpid`) | 85.39 ns/call | 3502.33 ns/call | 1796.46 ns/call | 11104.78 ns/call | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Page fault (4 KiB anon) | 0.96 us/4KiB (mmap+fault=0.96 us/4KiB) | 1.49 us/4KiB (mmap+fault=1.53 us/4KiB) | 9.97 us/4KiB (mmap+fault=9.99 us/4KiB) | 35.97 us/4KiB (mmap+fault=36.02 us/4KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=8 KiB, rss=16 KiB, guest_rss=12 KiB) | 47592.00 KiB (procs=8, anon=11464 KiB, rss=65964 KiB, guest_rss=1496 KiB) | 4866.00 KiB (procs=2, anon=1636 KiB, rss=6608 KiB) | 4786.00 KiB (procs=2, anon=1636 KiB, rss=6524 KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Snapshot | (no meaning for native host process) | 10.88 ms (min=10.68, max=11.03, pages=1024, ckpt=4159 KiB, unshare -Urm) | 7.80 ms (min=7.48, max=7.98, pages=1024, stw=1.41 ms, data=4112 KiB) | 17.66 ms (min=14.81, max=18.43, pages=1024, stw=8.28 ms, data=4112 KiB) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+| Restore | (no meaning for native host process) | 20.74 ms (min=20.70, max=21.16, background=true, unshare -Urm) | 1.45 ms (min=1.40, max=1.78, lazy) | 1.61 ms (min=1.45, max=1.74, lazy) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+```
+
+## Verbatim Raw Output — First x86-64 `rvisor` Column, Platform Matrix (Commit `f5133cf`)
+
+```text
+### run 1 loadavg: 30.13 52.53 36.43 22/1190 464616
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.36 ms (min=0.32, max=0.46) | 106.31 ms (min=52.35, max=1510.59) | 4.84 ms (min=4.05, max=5.28) | 56.12 ms (min=43.87, max=71.32) | 6.81 ms (min=5.28, max=11.86) |
+| Syscall (`getpid`) | 114.27 ns/call | 11823.06 ns/call | 1941.91 ns/call | 13428.09 ns/call | 22722.93 ns/call |
+| Page fault (4 KiB anon) | 1.72 us/4KiB (mmap+fault=1.73 us/4KiB) | 2.90 us/4KiB (mmap+fault=3.09 us/4KiB) | 24.16 us/4KiB (mmap+fault=24.17 us/4KiB) | 40.91 us/4KiB (mmap+fault=40.95 us/4KiB) | 108.25 us/4KiB (mmap+fault=108.29 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 25513.00 KiB (procs=8, anon=13256 KiB, rss=67004 KiB, guest_rss=108 KiB) | 4716.00 KiB (procs=2, anon=1640 KiB, rss=6512 KiB) | 4444.00 KiB (procs=1, anon=1688 KiB, rss=6244 KiB) | 4566.00 KiB (procs=2, anon=1636 KiB, rss=6328 KiB) |
+| Snapshot | (no meaning for native host process) | 17.19 ms (min=17.13, max=19.21, pages=1024, ckpt=4158 KiB, unshare -Urm) | 34.98 ms (min=30.61, max=37.32, pages=1024, stw=8.03 ms, data=4116 KiB) | 28.18 ms (min=19.38, max=30.20, pages=1024, stw=0.56 ms, data=4116 KiB) | 59.26 ms (min=44.44, max=89.17, pages=1024, stw=38.10 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 48.03 ms (min=46.90, max=52.61, background=true, unshare -Urm) | 3.26 ms (min=2.46, max=3.38, lazy) | 3.79 ms (min=3.77, max=5.29, lazy) | 2.55 ms (min=2.34, max=2.99, lazy) |
+### run 2 loadavg: 30.94 51.25 36.35 37/1340 484608
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.35 ms (min=0.27, max=0.39) | 59.15 ms (min=47.23, max=63.79) | 6.09 ms (min=5.24, max=8.34) | 47.49 ms (min=39.28, max=63.27) | 4.40 ms (min=4.18, max=4.72) |
+| Syscall (`getpid`) | 95.31 ns/call | 3572.71 ns/call | 2200.86 ns/call | 9672.03 ns/call | 14998.56 ns/call |
+| Page fault (4 KiB anon) | 1.19 us/4KiB (mmap+fault=1.19 us/4KiB) | 2.51 us/4KiB (mmap+fault=2.73 us/4KiB) | 14.83 us/4KiB (mmap+fault=14.84 us/4KiB) | 23.80 us/4KiB (mmap+fault=23.83 us/4KiB) | 43.83 us/4KiB (mmap+fault=43.86 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=16 KiB, rss=24 KiB, guest_rss=20 KiB) | 25342.00 KiB (procs=8, anon=13276 KiB, rss=67204 KiB, guest_rss=1912 KiB) | 4715.00 KiB (procs=2, anon=1640 KiB, rss=6512 KiB) | 4565.00 KiB (procs=1, anon=1688 KiB, rss=6360 KiB) | 4396.00 KiB (procs=2, anon=1640 KiB, rss=6192 KiB) |
+| Snapshot | (no meaning for native host process) | 15.07 ms (min=15.04, max=16.37, pages=1024, ckpt=4158 KiB, unshare -Urm) | 23.69 ms (min=17.46, max=30.53, pages=1024, stw=8.77 ms, data=4116 KiB) | 10.95 ms (min=10.85, max=13.88, pages=1024, stw=0.29 ms, data=4116 KiB) | 59.19 ms (min=48.14, max=96.60, pages=1024, stw=43.84 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 42.99 ms (min=42.57, max=50.19, background=true, unshare -Urm) | 2.62 ms (min=2.17, max=4.60, lazy) | 2.90 ms (min=2.85, max=13.07, lazy) | 2.53 ms (min=2.18, max=2.98, lazy) |
+### run 3 loadavg: 32.94 50.98 36.42 31/1304 494076
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.34 ms (min=0.27, max=0.37) | 60.93 ms (min=54.07, max=92.58) | 5.98 ms (min=5.22, max=6.58) | 72.35 ms (min=51.27, max=115.56) | 5.13 ms (min=4.85, max=5.29) |
+| Syscall (`getpid`) | 111.54 ns/call | 5652.16 ns/call | 2413.80 ns/call | 13646.11 ns/call | 22843.84 ns/call |
+| Page fault (4 KiB anon) | 1.48 us/4KiB (mmap+fault=1.48 us/4KiB) | 3.25 us/4KiB (mmap+fault=3.43 us/4KiB) | 248.15 us/4KiB (mmap+fault=248.38 us/4KiB) | 33.61 us/4KiB (mmap+fault=33.63 us/4KiB) | 136.78 us/4KiB (mmap+fault=136.81 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50705.00 KiB (procs=8, anon=14408 KiB, rss=69228 KiB, guest_rss=440 KiB) | 4514.00 KiB (procs=2, anon=1640 KiB, rss=6312 KiB) | 4541.00 KiB (procs=1, anon=1688 KiB, rss=6340 KiB) | 4485.00 KiB (procs=2, anon=1640 KiB, rss=6276 KiB) |
+| Snapshot | (no meaning for native host process) | 29.14 ms (min=18.65, max=39.11, pages=1024, ckpt=4158 KiB, unshare -Urm) | 47.75 ms (min=29.78, max=55.21, pages=1024, stw=12.56 ms, data=4116 KiB) | 14.06 ms (min=12.57, max=21.26, pages=1024, stw=0.38 ms, data=4116 KiB) | 105.16 ms (min=93.13, max=145.45, pages=1024, stw=92.89 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 54.45 ms (min=50.35, max=62.94, background=true, unshare -Urm) | 4.88 ms (min=2.72, max=5.17, lazy) | 2.72 ms (min=2.70, max=3.17, lazy) | 1.88 ms (min=1.76, max=2.23, lazy) |
+```
 
 ## Verbatim Raw Output — Freestanding Runtime + `runsc` OCI Checkpoint/Restore (Commit `35910e6f881c380e8f0193264d979949a39c3be3`)
 

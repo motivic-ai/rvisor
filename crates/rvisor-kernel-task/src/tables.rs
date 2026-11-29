@@ -29,6 +29,7 @@ use crate::clock::{ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks}
 use crate::futex::FutexTable;
 use crate::process::{ExitStatus, PROC_STATE_ALIVE, ProcessLifecycleState};
 use crate::regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
+use crate::resources::{GroupResources, TaskIdentity};
 use crate::restart::{RESTART_FLAG_ACTIVE, RestartKind, RestartRecord};
 use crate::signal::{
     DEFAULT_MAX_RT_PENDING, DeliveredSignal, MINSIGSTKSZ_ARM64, PendingSignalQueue, QueuedSigInfo,
@@ -92,6 +93,10 @@ define_atomic_row! {
         pub pending_summary: AtomicU64,
         /// Lock-free mirror of the task's blocked `SigSet` (uncatchables always 0).
         pub blocked_mask: AtomicU64,
+        /// Signals a `rt_sigtimedwait` caller is waiting for (Linux `real_blocked`):
+        /// they count as blocked for the "drop ignored signal" checks while the
+        /// waiter has them unblocked.
+        pub sigwait_mask: AtomicU64,
         /// `TASK_FLAG_*` bitmask.
         pub state_flags: AtomicU32,
         /// Recorded task exit code.
@@ -262,6 +267,7 @@ pub struct TaskTables {
     pub(crate) task_tg_owner: OwnerColumn<Task, ThreadGroup>,
     pub(crate) task_tg_links: ContainerGuardedColumn<ThreadGroup, Task, ListLinks<Task>>,
     pub(crate) task_pending: ContainerGuardedColumn<ThreadGroup, Task, PendingSignalQueue>,
+    pub(crate) task_identity: AtomicColumn<Task, TaskIdentity>,
 
     // ThreadGroup table and columns
     pub(crate) thread_groups: Table<ThreadGroup>,
@@ -272,6 +278,7 @@ pub struct TaskTables {
     pub(crate) tg_tasks: GuardedColumn<ThreadGroup, ListHead<Task>>,
     pub(crate) tg_sig_state: GuardedColumn<ThreadGroup, GroupSignalState>,
     pub(crate) tg_atomics: AtomicColumn<ThreadGroup, CachePadded<ThreadGroupAtomics>>,
+    pub(crate) tg_resources: GuardedColumn<ThreadGroup, GroupResources>,
 
     // Shareable SignalHandlers table (`CLONE_SIGHAND`, counted)
     signal_handlers: Table<SignalHandlers>,
@@ -334,6 +341,8 @@ impl TaskTables {
         let tg_sig_state =
             thread_groups.add_guarded_column::<GroupSignalState>(tg_signal_lock.domain())?;
         let tg_atomics = thread_groups.add_atomic_column::<CachePadded<ThreadGroupAtomics>>()?;
+        let tg_resources =
+            thread_groups.add_guarded_column::<GroupResources>(tg_signal_lock.domain())?;
 
         // Task table
         let tasks = table_set.create_table::<Task>(config);
@@ -350,6 +359,7 @@ impl TaskTables {
             tasks.add_container_guarded_column::<ThreadGroup, ListLinks<Task>>(&tg_signal_lock)?;
         let task_pending = tasks
             .add_container_guarded_column::<ThreadGroup, PendingSignalQueue>(&tg_signal_lock)?;
+        let task_identity = tasks.add_atomic_column::<TaskIdentity>()?;
 
         // Shareable SignalHandlers table (`LockLevel::SignalHandlers` nested inside `ThreadGroupSignal`)
         let signal_handlers = table_set.create_table::<SignalHandlers>(config);
@@ -393,6 +403,7 @@ impl TaskTables {
             task_tg_owner,
             task_tg_links,
             task_pending,
+            task_identity,
             thread_groups,
             tg_signal_lock,
             tg_meta,
@@ -401,6 +412,7 @@ impl TaskTables {
             tg_tasks,
             tg_sig_state,
             tg_atomics,
+            tg_resources,
             signal_handlers,
             sh_lock,
             sh_refcount,
@@ -882,6 +894,12 @@ impl TaskTables {
         let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
         let tgid = tid;
         let eff_blocked = inherited_blocked.without_uncatchable();
+        let resources = if parent_tg.is_valid() {
+            self.group_resources(parent_tg)
+        } else {
+            None
+        }
+        .unwrap_or_else(GroupResources::linux_default);
 
         let mut tg_draft = match self.thread_groups.alloc_draft(thread) {
             Ok(d) => d,
@@ -953,6 +971,7 @@ impl TaskTables {
             a.group_exiting.store(0, Ordering::Relaxed);
             a.live_tasks.store(1, Ordering::Relaxed);
         });
+        self.tg_resources.init(&mut tg_draft, resources);
 
         self.init_task_draft(&mut task_draft, tg_preview, tid, tgid, handles, eff_blocked);
 
@@ -1067,6 +1086,7 @@ impl TaskTables {
         self.task_atomics.init(draft, |a| {
             a.pending_summary.store(0, Ordering::Relaxed);
             a.blocked_mask.store(blocked.0, Ordering::Relaxed);
+            a.sigwait_mask.store(0, Ordering::Relaxed);
             a.state_flags.store(TASK_FLAG_ALIVE, Ordering::Relaxed);
             a.exit_code.store(0, Ordering::Relaxed);
         });
@@ -1079,6 +1099,12 @@ impl TaskTables {
         self.task_private.init(draft, priv_state);
         self.task_tg_links.init(draft, ListLinks::unlinked());
         self.task_pending.init(draft, PendingSignalQueue::zeroed());
+        self.task_identity.init(draft, |id| {
+            id.comm_lo.store(0, Ordering::Relaxed);
+            id.comm_hi.store(0, Ordering::Relaxed);
+            id.pdeathsig.store(0, Ordering::Relaxed);
+            id._pad.store(0, Ordering::Relaxed);
+        });
     }
 
     /// Exit a task cleanly, freeing its private pending signal queue and
@@ -1864,6 +1890,15 @@ impl TaskTables {
         }
     }
 
+    /// Record the set a `rt_sigtimedwait` caller is waiting for (empty when done),
+    /// so senders never discard a default-ignored signal from it.
+    #[inline]
+    pub fn set_sigwait_set(&self, owner: &PrivateOwner<Task>, set: SigSet) {
+        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, owner.handle()) {
+            a.sigwait_mask.store(set.0, Ordering::Release);
+        }
+    }
+
     /// Implement Linux `rt_sigprocmask(how, set, oldset)` for the owning task.
     ///
     /// Always strips `SIGKILL` (9) and `SIGSTOP` (19) and returns the previous
@@ -1915,6 +1950,16 @@ impl TaskTables {
     }
 
     /// Query and/or update a task's alternate signal stack (`sigaltstack(2)`).
+    ///
+    /// Matches Linux descending-stack `on_sig_stack()` and `do_sigaltstack()` semantics:
+    /// - `on_stack` holds iff `(ss_sp, ss_sp + ss_size]` contains `current_sp`
+    ///   (`current_sp > ss_sp && current_sp - ss_sp <= ss_size`), matching descending stacks
+    ///   on `arm64` and `x86_64`.
+    /// - Rejects any modification while executing on the altstack with [`Errno::EPERM`].
+    /// - Accepts `0`, `SS_DISABLE`, or `SS_ONSTACK` (ignored on input per POSIX/Linux,
+    ///   acting as enable), rejecting `SS_DISABLE | SS_ONSTACK` and any unknown flag bits
+    ///   with [`Errno::EINVAL`].
+    /// - Rejects enabling a stack smaller than `MINSIGSTKSZ_ARM64` with [`Errno::ENOMEM`].
     pub fn sigaltstack(
         &self,
         owner: &mut PrivateOwner<Task>,
@@ -1924,8 +1969,8 @@ impl TaskTables {
         let cur = self.task_private.get(owner).signal_stack();
         let on_stack = (cur.flags & SS_DISABLE) == 0
             && cur.size > 0
-            && current_sp >= cur.sp
-            && current_sp < cur.sp.saturating_add(cur.size);
+            && current_sp > cur.sp
+            && (current_sp - cur.sp) <= cur.size;
 
         let mut old = cur;
         if on_stack {
@@ -1936,11 +1981,11 @@ impl TaskTables {
             if on_stack {
                 return Err(Errno::EPERM);
             }
-            if (ss.flags & !SS_DISABLE) != 0 {
+            if ss.flags != 0 && ss.flags != SS_DISABLE && ss.flags != SS_ONSTACK {
                 return Err(Errno::EINVAL);
             }
             let st = self.task_private.get_mut(owner);
-            if (ss.flags & SS_DISABLE) != 0 {
+            if ss.flags == SS_DISABLE {
                 st.sigaltstack_sp = 0;
                 st.sigaltstack_size = 0;
                 st.sigaltstack_flags = SS_DISABLE;
@@ -2198,6 +2243,16 @@ impl TaskTables {
             .map_or(SigSet::EMPTY, |a| {
                 SigSet(a.blocked_mask.load(Ordering::Acquire)).without_uncatchable()
             });
+        // Load `blocked_mask` again after `sigwait_mask`: a waiter ending
+        // `rt_sigtimedwait` restores `blocked_mask` before clearing `sigwait_mask`,
+        // so seeing the cleared sigwait set orders the second load after the restore.
+        let (sigwait, blocked_after) = self.task_atomics.get_guarded(&self.tasks, task).map_or(
+            (SigSet::EMPTY, SigSet::EMPTY),
+            |a| {
+                let sigwait = SigSet(a.sigwait_mask.load(Ordering::Acquire));
+                (sigwait, SigSet(a.blocked_mask.load(Ordering::Acquire)))
+            },
+        );
 
         if force && !is_uncatchable(signo) {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
@@ -2222,7 +2277,12 @@ impl TaskTables {
                     }
                 }
             }
-        } else if !force && !is_uncatchable(signo) && !blocked.contains(signo) {
+        } else if !force
+            && !is_uncatchable(signo)
+            && !blocked.contains(signo)
+            && !sigwait.contains(signo)
+            && !blocked_after.contains(signo)
+        {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
             let bit = SigSet::of(signo).0;
             if self
@@ -2352,7 +2412,12 @@ impl TaskTables {
                         .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
                         .map_or(Handle::INVALID, |l| l.next);
                     if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur)
-                        && SigSet(a.blocked_mask.load(Ordering::Acquire)).contains(signo)
+                        && SigSet(
+                            a.blocked_mask.load(Ordering::Acquire)
+                                | a.sigwait_mask.load(Ordering::Acquire)
+                                | a.blocked_mask.load(Ordering::Acquire),
+                        )
+                        .contains(signo)
                     {
                         any_blocks = true;
                         break;
@@ -2626,6 +2691,35 @@ impl TaskTables {
         }
 
         delivered
+    }
+
+    /// Dequeue the lowest pending signal in `set` (task queue first, then the
+    /// group queue) regardless of the blocked mask and disposition, for
+    /// `rt_sigtimedwait(2)`. `SIGKILL`/`SIGSTOP` are never taken: a pending
+    /// `SIGKILL` makes this return `None` so normal delivery terminates the group.
+    pub fn dequeue_signal_in_set(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &RegisteredThread,
+        set: SigSet,
+    ) -> Option<SigInfo> {
+        let set = set.without_uncatchable();
+        let pending = self.pending_signals(owner, thread);
+        if pending.contains(SIGKILL) || (pending.0 & set.0) == 0 {
+            return None;
+        }
+        let task = owner.handle();
+        let tg = self.task_meta(thread, task)?.thread_group;
+        let popped = {
+            let mut tg_guard = self.tg_signal_lock.write(&self.thread_groups, tg)?;
+            self.pop_next_signal_locked(&mut tg_guard, tg, task, SigSet(!set.0), thread)
+        };
+        let (signo, info, _, item) = popped?;
+        if let Some(item) = item {
+            let _ = self.signal_items.free(thread, item);
+        }
+        debug_assert!(set.contains(signo));
+        Some(info)
     }
 
     /// Pop the highest-priority unblocked signal from either the task queue or
@@ -2959,5 +3053,216 @@ impl TaskTables {
         self.signal_items.flush_for_snapshot(thread);
         self.wait_table.flush_for_snapshot(thread);
         self.futex_table.flush_for_snapshot(thread);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use rvisor_kernel_abi::errno::Errno;
+    use rvisor_kernel_abi::signal::{SS_DISABLE, SS_ONSTACK, SignalStack};
+    use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, with_scoped_host};
+    use rvisor_kernel_table::QuiescenceDomain;
+
+    use super::{TaskHandleSet, TaskTables};
+    use crate::signal::MINSIGSTKSZ_ARM64;
+
+    #[repr(C, align(4096))]
+    struct TestPage([AtomicU8; 4096]);
+
+    struct ScopedUnitHost {
+        next_id: AtomicU64,
+        regions: Mutex<HashMap<RegionId, Arc<Vec<TestPage>>>>,
+    }
+
+    impl ScopedUnitHost {
+        fn new() -> Self {
+            Self {
+                next_id: AtomicU64::new(1),
+                regions: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl Host for ScopedUnitHost {
+        fn page_size(&self) -> usize {
+            4096
+        }
+        fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+            let pages = len.div_ceil(4096);
+            let mut vec = Vec::with_capacity(pages);
+            for _ in 0..pages {
+                vec.push(TestPage([const { AtomicU8::new(0) }; 4096]));
+            }
+            let arc = Arc::new(vec);
+            let base = arc.as_ptr().expose_provenance();
+            let id = RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
+            self.regions.lock().unwrap().insert(id, arc);
+            Ok(HostRegion {
+                id,
+                base,
+                len: pages * 4096,
+            })
+        }
+        fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+            self.alloc_region(len)
+        }
+        fn map_readonly_private(&self, _: u64, _: u64, _: usize) -> Result<HostRegion, HostError> {
+            Err(HostError::Unsupported)
+        }
+        fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+            self.regions.lock().unwrap().remove(&region);
+            Ok(())
+        }
+        fn discard_pages(&self, _: RegionId, _: usize, _: usize) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn dirty_pages(
+            &self,
+            _: RegionId,
+            _: usize,
+            _: usize,
+            bitmap_out: &mut [u64],
+        ) -> Result<usize, HostError> {
+            bitmap_out.fill(0);
+            Ok(0)
+        }
+        fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+            buf.fill(0x5A);
+            Ok(())
+        }
+        fn monotonic_nanos(&self) -> u64 {
+            1_000
+        }
+        fn boottime_nanos(&self) -> u64 {
+            1_000
+        }
+        fn realtime_nanos(&self) -> u64 {
+            1_000
+        }
+        fn write_console(&self, _: &[u8]) {}
+    }
+
+    #[test]
+    fn sigaltstack_linux_boundaries_and_ss_onstack_input() {
+        static HOST: OnceLock<ScopedUnitHost> = OnceLock::new();
+        with_scoped_host(HOST.get_or_init(ScopedUnitHost::new), || {
+            let domain = QuiescenceDomain::new();
+            let thread = domain.register();
+            let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+            let spawned = tasks
+                .spawn_init_process(&thread, TaskHandleSet::default())
+                .unwrap();
+            let mut owner = spawned.owner;
+
+            let ss_sp = 0x5000_0000u64;
+            let ss_size = MINSIGSTKSZ_ARM64 * 2;
+            let ss_top = ss_sp + ss_size;
+
+            // 1. Input `SS_ONSTACK` is accepted (ignored on input per Linux/POSIX) and enables the stack.
+            let old = tasks
+                .sigaltstack(
+                    &mut owner,
+                    Some(SignalStack {
+                        sp: ss_sp,
+                        flags: SS_ONSTACK,
+                        _pad: 0,
+                        size: ss_size,
+                    }),
+                    0x7000_0000,
+                )
+                .unwrap();
+            assert_eq!(old.flags, SS_DISABLE);
+
+            // Stored flags must NOT persist SS_ONSTACK when queried off-stack.
+            let off_q = tasks.sigaltstack(&mut owner, None, 0x7000_0000).unwrap();
+            assert_eq!(off_q.sp, ss_sp);
+            assert_eq!(off_q.size, ss_size);
+            assert_eq!(off_q.flags, 0);
+
+            // 2. Descending-stack half-open boundary `(ss_sp, ss_sp + ss_size]`:
+            //    - `sp == ss_sp` is NOT on stack.
+            let at_base = tasks.sigaltstack(&mut owner, None, ss_sp).unwrap();
+            assert_eq!(at_base.flags & SS_ONSTACK, 0, "sp == ss_sp is not on stack");
+
+            //    - `sp == ss_sp + 1` IS on stack.
+            let above_base = tasks.sigaltstack(&mut owner, None, ss_sp + 1).unwrap();
+            assert_eq!(above_base.flags & SS_ONSTACK, SS_ONSTACK);
+
+            //    - `sp == ss_sp + ss_size` IS on stack (initial top of descending stack).
+            let at_top = tasks.sigaltstack(&mut owner, None, ss_top).unwrap();
+            assert_eq!(
+                at_top.flags & SS_ONSTACK,
+                SS_ONSTACK,
+                "sp == ss_sp + ss_size must report SS_ONSTACK"
+            );
+
+            //    - `sp == ss_sp + ss_size + 1` is NOT on stack.
+            let past_top = tasks.sigaltstack(&mut owner, None, ss_top + 1).unwrap();
+            assert_eq!(past_top.flags & SS_ONSTACK, 0);
+
+            // 3. Modifying (including `SS_DISABLE`) while at `sp == ss_sp + ss_size` fails with EPERM.
+            assert_eq!(
+                tasks.sigaltstack(
+                    &mut owner,
+                    Some(SignalStack {
+                        sp: 0,
+                        flags: SS_DISABLE,
+                        _pad: 0,
+                        size: 0,
+                    }),
+                    ss_top,
+                ),
+                Err(Errno::EPERM)
+            );
+
+            // 4. `SS_DISABLE | SS_ONSTACK` is invalid (`EINVAL`); undersized `SS_ONSTACK` -> `ENOMEM`.
+            assert_eq!(
+                tasks.sigaltstack(
+                    &mut owner,
+                    Some(SignalStack {
+                        sp: ss_sp,
+                        flags: SS_DISABLE | SS_ONSTACK,
+                        _pad: 0,
+                        size: ss_size,
+                    }),
+                    ss_sp,
+                ),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(
+                tasks.sigaltstack(
+                    &mut owner,
+                    Some(SignalStack {
+                        sp: ss_sp,
+                        flags: SS_ONSTACK,
+                        _pad: 0,
+                        size: MINSIGSTKSZ_ARM64 - 1,
+                    }),
+                    ss_sp,
+                ),
+                Err(Errno::ENOMEM)
+            );
+
+            // 5. Disabling at `sp == ss_sp` (off-stack boundary) succeeds.
+            let prev = tasks
+                .sigaltstack(
+                    &mut owner,
+                    Some(SignalStack {
+                        sp: 0,
+                        flags: SS_DISABLE,
+                        _pad: 0,
+                        size: 0,
+                    }),
+                    ss_sp,
+                )
+                .unwrap();
+            assert_eq!(prev.flags, 0);
+            let after_disable = tasks.sigaltstack(&mut owner, None, ss_top).unwrap();
+            assert_eq!(after_disable.flags, SS_DISABLE);
+        });
     }
 }
