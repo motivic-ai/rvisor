@@ -2421,8 +2421,29 @@ fn snapshot_after_lazy_restore_preserves_untouched_pages_in_delta_and_full() {
         pages * PAGE_SIZE_U64
     );
 
-    // Verify BOTH s2_delta and s3_full contain exact expected bytes for ALL 32 pages!
-    for snap in [&s2_delta, &s3_full] {
+    // Regression: taking ANOTHER Delta (s4) AFTER Full (s3) on the same lazily-restored
+    // sandbox MUST keep all remaining untouched lazy pages intact (never silently deleting them).
+    let mod21 = page_pattern(501, 21);
+    mm2.copy_out(as2, va + 21 * PAGE_SIZE_U64, &mod21).unwrap();
+    let s4_delta_after_full = SnapshotEngine::capture_snapshot(
+        &cap2,
+        &store,
+        CaptureOptions::durable_delta(JobId::new(1, 1), HostArch::Arm64),
+        &mut restored.lineage,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        s4_delta_after_full.stats.memory_data_bytes_written,
+        PAGE_SIZE_U64
+    );
+
+    // Verify s2_delta, s3_full, AND s4_delta_after_full contain exact expected bytes for ALL 32 pages!
+    for (snap, has_mod21) in [
+        (&s2_delta, false),
+        (&s3_full, false),
+        (&s4_delta_after_full, true),
+    ] {
         let reader = rvisor_warden_snapshot::ExtentTreeReader::new(
             Arc::clone(&store),
             snap.manifest.memory_tree_root.unwrap(),
@@ -2435,6 +2456,7 @@ fn snapshot_after_lazy_restore_preserves_untouched_pages_in_delta_and_full() {
             let exp = match p {
                 3 => mod3,
                 17 => mod17,
+                21 if has_mod21 => mod21,
                 _ => page_pattern(5, p),
             };
             assert_eq!(got.as_slice(), exp.as_slice(), "mismatch on page {p}");
@@ -2560,4 +2582,128 @@ fn munmap_removes_extents_and_aborted_frozen_snapshot_releases_all_holds() {
 
     mm.destroy_address_space(&reg, as_h).unwrap();
     assert_eq!(pool.live_frames(), 1, "only trampoline frame should remain");
+}
+
+#[test]
+fn restore_handles_high_and_max_sandbox_epoch_resume_sync_and_arch_mismatch() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let reg_schema = SchemaRegistry::new();
+    let (fs_blob, _) = store.put_data(b"fs-root").unwrap();
+
+    let put_manifest = |epoch: u64, arch: HostArch| -> BlobId {
+        let m = SnapshotManifest {
+            format_version: 1,
+            schema_epoch: 1,
+            min_build: 1,
+            arch,
+            job_id: JobId::new(1, 99),
+            parts: SnapshotParts::FS_ONLY,
+            mode: SnapshotMode::Full,
+            durable: true,
+            family_id: 7,
+            parent_manifest: None,
+            sandbox_epoch: epoch,
+            saved_clocks: SavedClocks {
+                monotonic_ns: 10,
+                realtime_ns: 20,
+                boottime_ns: 30,
+            },
+            table_entries: Vec::new(),
+            memory_tree_root: None,
+            memory_spaces: Vec::new(),
+            file_contents: Vec::new(),
+            fs_roots: vec![FsRootRef {
+                mount_path: "/".into(),
+                fs_kind: "extentfs".into(),
+                root_blob: fs_blob,
+                lease_epoch: 0,
+            }],
+            gpu_meta: None,
+            transient_secrets: None,
+            live_tasks: Vec::new(),
+        };
+        m.commit(store.as_ref()).unwrap().0
+    };
+
+    let q = QuiescenceDomain::new();
+    let reg = q.register();
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let clk = ClockRebase::new();
+
+    // 1. Resume syncs TaskTables::sandbox_epoch to a high manifest epoch in O(1).
+    let high_epoch = 1u64 << 50;
+    let m_high = put_manifest(high_epoch, HostArch::Arm64);
+    let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+    let mut r_in = RestoreInput::<MockPlatform> {
+        schema_registry: &reg_schema,
+        clock_rebase: &clk,
+        tasks: Some(&tasks),
+        mm: None,
+        thread: Some(&reg),
+        deferred: None,
+        tables: &mut empty_tables,
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let resumed =
+        SnapshotEngine::restore_snapshot(&store, &m_high, RestoreOptions::resume(1), &mut r_in)
+            .unwrap();
+    assert_eq!(resumed.sandbox_epoch, high_epoch);
+    assert_eq!(tasks.sandbox_epoch(), high_epoch);
+
+    // 2. Clone advances O(1) strictly past `high_epoch`.
+    let cloned = SnapshotEngine::restore_snapshot(
+        &store,
+        &m_high,
+        RestoreOptions::clone_sandbox(1, JobId::new(1, 100), None),
+        &mut r_in,
+    )
+    .unwrap();
+    assert_eq!(cloned.sandbox_epoch, high_epoch + 1);
+    assert_eq!(tasks.sandbox_epoch(), high_epoch + 1);
+
+    // 3. Clone with `sandbox_epoch == u64::MAX` returns InvalidManifest immediately (no hang/panic).
+    let m_max = put_manifest(u64::MAX, HostArch::Arm64);
+    let max_err = match SnapshotEngine::restore_snapshot(
+        &store,
+        &m_max,
+        RestoreOptions::clone_sandbox(1, JobId::new(1, 101), None),
+        &mut r_in,
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("clone with sandbox_epoch == u64::MAX must fail"),
+    };
+    assert!(matches!(max_err, SnapshotError::InvalidManifest(_)));
+
+    // 4. Cross-arch restore (`X86_64` manifest into `Arm64` MockPlatform) fails with InvalidManifest.
+    let pool = Arc::new(ExtentPool::new());
+    let plat = MockPlatform::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let mm = MmManager::new(&ts, Arc::clone(&pool), plat, MmConfig::default()).unwrap();
+    let m_x86 = put_manifest(2, HostArch::X86_64);
+    let mut empty_tables_mm: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+    let mut r_in_mm = RestoreInput {
+        schema_registry: &reg_schema,
+        clock_rebase: &clk,
+        tasks: Some(&tasks),
+        mm: Some(&mm),
+        thread: Some(&reg),
+        deferred: None,
+        tables: &mut empty_tables_mm,
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let arch_err = match SnapshotEngine::restore_snapshot(
+        &store,
+        &m_x86,
+        RestoreOptions::resume(1),
+        &mut r_in_mm,
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("cross-arch restore must fail"),
+    };
+    assert!(matches!(arch_err, SnapshotError::InvalidManifest(_)));
 }

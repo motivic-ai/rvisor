@@ -610,11 +610,16 @@ impl RunningSandbox {
             dst.robust_list_len = task_state.private_state.robust_list_len;
             dst.sigaltstack_sp = task_state.private_state.sigaltstack_sp;
             dst.sigaltstack_size = task_state.private_state.sigaltstack_size;
-            dst.blocked_mask = task_state.private_state.blocked_mask;
             dst.saved_sigmask = task_state.private_state.saved_sigmask;
             dst.sigaltstack_flags = task_state.private_state.sigaltstack_flags;
             dst.has_saved_sigmask = task_state.private_state.has_saved_sigmask;
         }
+        // Keep `task_private.blocked_mask` and `task_atomics.blocked_mask` in sync
+        // and strip uncatchable `SIGKILL`/`SIGSTOP` bits.
+        tasks.set_blocked_mask(
+            &mut owner,
+            rvisor_kernel_abi::signal::SigSet(task_state.private_state.blocked_mask),
+        );
 
         let info = LiveRestoreInfo {
             manifest_id: restored.manifest_id,

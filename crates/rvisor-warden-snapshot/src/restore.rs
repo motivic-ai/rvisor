@@ -668,6 +668,26 @@ impl SnapshotEngine {
         let manifest = SnapshotManifest::load(store.as_ref(), manifest_id)?;
         SchemaRegistry::check_build_compat(manifest.min_build, options.current_build)?;
 
+        if let Some(mm) = input.mm {
+            let plat_arch = mm.platform().caps().arch;
+            let arch_matches = matches!(
+                (manifest.arch, plat_arch),
+                (
+                    rvisor_protocol::HostArch::Arm64,
+                    rvisor_kernel_arch::ArchKind::Arm64
+                ) | (
+                    rvisor_protocol::HostArch::X86_64,
+                    rvisor_kernel_arch::ArchKind::X86_64
+                )
+            );
+            if !arch_matches {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "snapshot manifest arch {:?} does not match target platform arch {:?}",
+                    manifest.arch, plat_arch
+                )));
+            }
+        }
+
         let mut lineage = SnapshotLineage::with_family(manifest.family_id);
         lineage.last_manifest = Some(*manifest_id);
         lineage.last_memory_tree_root = manifest.memory_tree_root;
@@ -923,11 +943,15 @@ impl SnapshotEngine {
         let mut clone_waiter_deferred_wakes = 0usize;
         let sandbox_epoch = if is_clone {
             if let Some(tasks) = input.tasks {
-                // Ensure epoch strictly exceeds BOTH the table's current epoch AND manifest's saved epoch.
-                let mut bumped = tasks.bump_sandbox_epoch();
-                while bumped <= manifest.sandbox_epoch {
-                    bumped = tasks.bump_sandbox_epoch();
-                }
+                // Atomically advance epoch in O(1) to strictly exceed BOTH the
+                // table's current epoch AND manifest's saved epoch (rejecting u64::MAX).
+                let bumped = tasks
+                    .advance_sandbox_epoch_past(manifest.sandbox_epoch)
+                    .ok_or_else(|| {
+                        SnapshotError::InvalidManifest(
+                            "manifest sandbox_epoch overflow on clone".into(),
+                        )
+                    })?;
                 if let (Some(thread), Some(deferred)) =
                     (input.thread, input.deferred.as_deref_mut())
                 {
@@ -941,9 +965,16 @@ impl SnapshotEngine {
                 }
                 bumped
             } else {
-                manifest.sandbox_epoch.saturating_add(1)
+                manifest.sandbox_epoch.checked_add(1).ok_or_else(|| {
+                    SnapshotError::InvalidManifest(
+                        "manifest sandbox_epoch overflow on clone".into(),
+                    )
+                })?
             }
         } else {
+            if let Some(tasks) = input.tasks {
+                tasks.sync_sandbox_epoch(manifest.sandbox_epoch);
+            }
             manifest.sandbox_epoch
         };
 

@@ -137,12 +137,12 @@ impl std::error::Error for WardenError {
             Self::Elf(err) => Some(err),
             Self::RunLoop(err) => Some(err),
             Self::Snapshot(err) => Some(err),
+            Self::ThreadSpawn(err) => Some(err),
             Self::Cli(_)
             | Self::ImageResolve(_)
             | Self::UnsupportedPlatform { .. }
             | Self::Host(_)
             | Self::SandboxExited
-            | Self::ThreadSpawn(_)
             | Self::Internal(_) => None,
         }
     }

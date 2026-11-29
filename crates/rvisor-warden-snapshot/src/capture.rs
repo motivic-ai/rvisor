@@ -1700,7 +1700,12 @@ fn commit_memory_full(
     entries.sort_by_key(|e| (e.object_id, e.page_start));
     stats.memory_data_blobs_written = written_blobs.len() as u64;
     lineage.clean_pages = new_clean;
-    lineage.lazy_backed_objects.clear();
+    // Retain still-live lazily restored objects: `MmManager` still holds unfaulted
+    // `SnapshotExtentBacking` VMAs after a Full snapshot, so clearing this set
+    // would cause subsequent snapshots to delete or omit unfaulted live pages.
+    lineage
+        .lazy_backed_objects
+        .retain(|oid| live_mapped_ranges.contains_key(oid));
 
     let writer = ExtentTreeWriter::new(store.as_ref(), options.tree_config)?;
     let (root, tree_stats) = writer.build_from_sorted(&entries)?;
