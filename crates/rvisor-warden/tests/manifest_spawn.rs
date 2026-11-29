@@ -482,7 +482,7 @@ struct ControlPlane {
     conn: TcpStream,
     version: u16,
     lease_term: LeaseTerm,
-    exits: Vec<ExitRecord>,
+    backlog: Vec<WorkerMessage>,
 }
 
 impl ControlPlane {
@@ -505,7 +505,7 @@ impl ControlPlane {
             conn,
             version,
             lease_term: LeaseTerm(1),
-            exits: Vec::new(),
+            backlog: Vec::new(),
         };
         let (corr, msg) = cp.read();
         assert!(matches!(msg, WorkerMessage::JoinRequest(_)), "{msg:?}");
@@ -542,30 +542,43 @@ impl ControlPlane {
         (h.correlation_id, msg)
     }
 
-    /// Read until `pick` returns `Some`, answering lease renewals and acking exits on the way.
+    /// Return the first message `pick` accepts, from earlier unmatched messages
+    /// first, then from the wire. Renewals are answered and exits acked on arrival;
+    /// everything else unmatched is kept, since concurrent spawns report in any order.
     fn wait_for<T>(&mut self, mut pick: impl FnMut(&WorkerMessage) -> Option<T>) -> T {
+        if let Some((i, found)) = self
+            .backlog
+            .iter()
+            .enumerate()
+            .find_map(|(i, m)| pick(m).map(|t| (i, t)))
+        {
+            self.backlog.remove(i);
+            return found;
+        }
         loop {
             let (corr, msg) = self.read();
-            if let Some(found) = pick(&msg) {
-                return found;
-            }
-            match msg {
-                WorkerMessage::LeaseRenewRequest(req) => self.send(
-                    &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+            match &msg {
+                WorkerMessage::LeaseRenewRequest(req) => {
+                    let resp = WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
                         worker_id: req.worker_id,
                         lease_term: self.lease_term,
                         lease_duration_ms: 120_000,
                         fence_margin_ms: 5_000,
                         accepted: true,
-                    }),
-                    corr,
-                ),
+                    });
+                    self.send(&resp, corr);
+                    continue;
+                }
                 WorkerMessage::ExitReport(rep) => {
-                    self.ack_exit(&rep.record);
-                    self.exits.push(rep.record);
+                    let rec = rep.record;
+                    self.ack_exit(&rec);
                 }
                 _ => {}
             }
+            if let Some(found) = pick(&msg) {
+                return found;
+            }
+            self.backlog.push(msg);
         }
     }
 
@@ -636,23 +649,14 @@ impl ControlPlane {
     }
 
     fn exit_of(&mut self, job_id: JobId, epoch: PlacementEpoch) -> ExitRecord {
-        if let Some(i) = self
-            .exits
-            .iter()
-            .position(|r| r.job_id == job_id && r.epoch == epoch)
-        {
-            return self.exits.remove(i);
-        }
-        let rec = self.wait_for(|m| match m {
+        self.wait_for(|m| match m {
             WorkerMessage::ExitReport(rep)
                 if rep.record.job_id == job_id && rep.record.epoch == epoch =>
             {
                 Some(rep.record)
             }
             _ => None,
-        });
-        self.ack_exit(&rec);
-        rec
+        })
     }
 
     fn terminate(&mut self, job_id: JobId, epoch: PlacementEpoch) {
