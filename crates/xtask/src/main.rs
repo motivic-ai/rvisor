@@ -22,6 +22,7 @@ use std::thread;
 const DEV_IMAGE_TAG: &str = "rvisor-dev:arm64";
 const DEV_DOCKERFILE: &str = "docker/dev.Dockerfile";
 const MUSL_ARM64_TARGET: &str = "aarch64-unknown-linux-musl";
+const MUSL_X86_64_TARGET: &str = "x86_64-unknown-linux-musl";
 
 /// Crates permitted to contain `unsafe` code (repo rule 5).
 const UNSAFE_ALLOWLIST: &[&str] = &[
@@ -60,7 +61,7 @@ fn main() {
         "linux-test" => cmd_linux_test(&root, &args[1..]),
         "conform" => cmd_conform(&root, &args[1..]),
         "bench" => cmd_bench(&root, &args[1..]),
-        "fixtures" => cmd_fixtures(&root),
+        "fixtures" => cmd_fixtures(&root, &args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -84,9 +85,9 @@ fn print_usage() {
          \x20 test <crate> [filter...]               Run <crate>'s tests including acceptance tests\n\
          \x20 linux-test <crate> [filter...] [--unconfined] [--rebuild]\n\
          \x20                                        Run <crate>'s tests on Linux (native or arm64 dev container)\n\
-         \x20 conform [test]                         Run conformance suite (rvisor-conformance)\n\
+         \x20 conform [args...]                      Run conformance suite (rvisor-conformance)\n\
          \x20 bench <name> [args...]                 Run benchmark or scoreboard (e.g. `bench join`)\n\
-         \x20 fixtures                               Build musl-static arm64 gate test fixtures"
+         \x20 fixtures [--arch arm64|x86_64|all]     Build musl-static gate test fixtures"
     );
 }
 
@@ -176,14 +177,17 @@ fn cmd_test(root: &Path, args: &[String]) -> Result<(), String> {
         return Err("usage: cargo xtask test <crate> [filter...]".into());
     };
     let filters = &args[1..];
-    let fixtures_dir = ensure_fixtures_if_needed(root, crate_name)?;
+    let fixtures = ensure_fixtures_if_needed(root, crate_name)?;
     ensure_conformance_bins_if_needed(root, crate_name)?;
 
     let cargo_args = build_cargo_test_args(root, crate_name, filters);
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root).args(&cargo_args);
-    if let Some(dir) = fixtures_dir {
-        cmd.env("RVISOR_FIXTURES_DIR", dir);
+    if let Some(dirs) = fixtures {
+        cmd.env("RVISOR_FIXTURES_DIR", &dirs.arm64);
+        if let Some(x86_64_dir) = &dirs.x86_64 {
+            cmd.env("RVISOR_X86_64_FIXTURES_DIR", x86_64_dir);
+        }
     }
 
     run_checked(&mut cmd, &format!("cargo test -p {crate_name}"))
@@ -213,12 +217,15 @@ fn cmd_linux_test(root: &Path, args: &[String]) -> Result<(), String> {
     let cargo_args = build_cargo_test_args(root, &crate_name, &filters);
 
     if cfg!(target_os = "linux") {
-        let fixtures_dir = ensure_fixtures_if_needed(root, &crate_name)?;
+        let fixtures = ensure_fixtures_if_needed(root, &crate_name)?;
         ensure_conformance_bins_if_needed(root, &crate_name)?;
         let mut cmd = Command::new("cargo");
         cmd.current_dir(root).args(&cargo_args);
-        if let Some(dir) = fixtures_dir {
-            cmd.env("RVISOR_FIXTURES_DIR", dir);
+        if let Some(dirs) = fixtures {
+            cmd.env("RVISOR_FIXTURES_DIR", &dirs.arm64);
+            if let Some(x86_64_dir) = &dirs.x86_64 {
+                cmd.env("RVISOR_X86_64_FIXTURES_DIR", x86_64_dir);
+            }
         }
         return run_checked(&mut cmd, &format!("native linux test -p {crate_name}"));
     }
@@ -240,11 +247,17 @@ fn cmd_linux_test(root: &Path, args: &[String]) -> Result<(), String> {
             "-e",
             "CARGO_TARGET_DIR=/work/target/linux-arm64",
         ]);
-        if fixtures_host.is_some() {
+        if let Some(dirs) = &fixtures_host {
             docker.args([
                 "-e",
                 "RVISOR_FIXTURES_DIR=/work/target/fixtures/aarch64-linux-musl",
             ]);
+            if dirs.x86_64.is_some() {
+                docker.args([
+                    "-e",
+                    "RVISOR_X86_64_FIXTURES_DIR=/work/target/fixtures/x86_64-linux-musl",
+                ]);
+            }
         }
         if unconfined {
             docker.args(["--security-opt", "seccomp=unconfined"]);
@@ -290,19 +303,105 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
     run_checked(&mut cmd, "cargo xtask bench")
 }
 
-fn cmd_fixtures(root: &Path) -> Result<(), String> {
-    let out_dir = build_fixtures(root)?;
-    println!(
-        "==> Built musl-static arm64 fixtures in {}",
-        out_dir.display()
-    );
+struct FixtureDirs {
+    arm64: PathBuf,
+    x86_64: Option<PathBuf>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FixtureArch {
+    Arm64,
+    X86_64,
+    All,
+    Auto,
+}
+
+fn parse_fixture_arch(args: &[String]) -> Result<FixtureArch, String> {
+    let mut arch = FixtureArch::Auto;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--arch" => {
+                i += 1;
+                let Some(val) = args.get(i).map(String::as_str) else {
+                    return Err("`--arch` requires one of: arm64, x86_64, all".into());
+                };
+                arch = match val {
+                    "arm64" | "aarch64" => FixtureArch::Arm64,
+                    "x86_64" | "amd64" => FixtureArch::X86_64,
+                    "all" | "both" => FixtureArch::All,
+                    other => {
+                        return Err(format!(
+                            "unknown fixture arch `{other}` (expected arm64, x86_64, or all)"
+                        ));
+                    }
+                };
+            }
+            other => {
+                return Err(format!(
+                    "unknown `fixtures` argument `{other}` (usage: cargo xtask fixtures [--arch arm64|x86_64|all])"
+                ));
+            }
+        }
+        i += 1;
+    }
+    Ok(arch)
+}
+
+fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
+    let arch = parse_fixture_arch(args)?;
+    match arch {
+        FixtureArch::Arm64 => {
+            let out_dir = build_arm64_fixtures(root)?;
+            println!(
+                "==> Built musl-static arm64 fixtures in {}",
+                out_dir.display()
+            );
+        }
+        FixtureArch::X86_64 => {
+            let out_dir = build_x86_64_fixtures(root)?;
+            println!(
+                "==> Built musl-static x86_64 fixtures in {}",
+                out_dir.display()
+            );
+        }
+        FixtureArch::All => {
+            let arm_dir = build_arm64_fixtures(root)?;
+            let x86_dir = build_x86_64_fixtures(root)?;
+            println!(
+                "==> Built musl-static arm64 fixtures in {}",
+                arm_dir.display()
+            );
+            println!(
+                "==> Built musl-static x86_64 fixtures in {}",
+                x86_dir.display()
+            );
+        }
+        FixtureArch::Auto => {
+            let dirs = build_fixtures(root)?;
+            println!(
+                "==> Built musl-static arm64 fixtures in {}",
+                dirs.arm64.display()
+            );
+            if let Some(x86_dir) = dirs.x86_64 {
+                println!(
+                    "==> Built musl-static x86_64 fixtures in {}",
+                    x86_dir.display()
+                );
+            } else {
+                println!(
+                    "==> Skipped x86_64 fixture (`{MUSL_X86_64_TARGET}` not installed; run `rustup target add {MUSL_X86_64_TARGET}` to enable)"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
-fn ensure_fixtures_if_needed(root: &Path, crate_name: &str) -> Result<Option<PathBuf>, String> {
+fn ensure_fixtures_if_needed(root: &Path, crate_name: &str) -> Result<Option<FixtureDirs>, String> {
     let needs_fixtures = matches!(
         crate_name,
-        "rvisor-kernel-sys" | "rvisor-warden" | "rvisor-conformance"
+        "rvisor-kernel-platform" | "rvisor-kernel-sys" | "rvisor-warden" | "rvisor-conformance"
     );
     if needs_fixtures {
         Ok(Some(build_fixtures(root)?))
@@ -343,7 +442,17 @@ fn shell_escape(arg: &str) -> String {
     out
 }
 
-fn build_fixtures(root: &Path) -> Result<PathBuf, String> {
+fn build_fixtures(root: &Path) -> Result<FixtureDirs, String> {
+    let arm64 = build_arm64_fixtures(root)?;
+    let x86_64 = if has_rust_target(MUSL_X86_64_TARGET) {
+        Some(build_x86_64_fixtures(root)?)
+    } else {
+        None
+    };
+    Ok(FixtureDirs { arm64, x86_64 })
+}
+
+fn build_arm64_fixtures(root: &Path) -> Result<PathBuf, String> {
     let out_dir = root
         .join("target")
         .join("fixtures")
@@ -359,25 +468,9 @@ fn build_fixtures(root: &Path) -> Result<PathBuf, String> {
         ),
     ];
 
-    let can_cross_compile = has_musl_arm64_target();
-    if can_cross_compile {
+    if has_rust_target(MUSL_ARM64_TARGET) {
         for (src_rel, bin_name) in fixtures {
-            let src = root.join(src_rel);
-            let dst = out_dir.join(bin_name);
-            let mut cmd = Command::new("rustc");
-            cmd.current_dir(root).args([
-                "--edition=2024",
-                "--target",
-                MUSL_ARM64_TARGET,
-                "-C",
-                "linker=rust-lld",
-                "-C",
-                "target-feature=+crt-static",
-                "-O",
-                "-o",
-            ]);
-            cmd.arg(&dst).arg(&src);
-            run_checked(&mut cmd, &format!("build fixture {bin_name}"))?;
+            compile_musl_fixture(root, MUSL_ARM64_TARGET, src_rel, &out_dir.join(bin_name))?;
         }
         return Ok(out_dir);
     }
@@ -404,6 +497,8 @@ fn build_fixtures(root: &Path) -> Result<PathBuf, String> {
                 "linker=rust-lld",
                 "-C",
                 "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
                 "-O",
                 "-o",
                 &format!("/work/target/fixtures/aarch64-linux-musl/{bin_name}"),
@@ -419,7 +514,59 @@ fn build_fixtures(root: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-fn has_musl_arm64_target() -> bool {
+fn build_x86_64_fixtures(root: &Path) -> Result<PathBuf, String> {
+    let out_dir = root
+        .join("target")
+        .join("fixtures")
+        .join("x86_64-linux-musl");
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+
+    if has_rust_target(MUSL_X86_64_TARGET) {
+        compile_musl_fixture(
+            root,
+            MUSL_X86_64_TARGET,
+            "fixtures/spinloop.rs",
+            &out_dir.join("spinloop"),
+        )?;
+        return Ok(out_dir);
+    }
+
+    Err(format!(
+        "Rust target `{MUSL_X86_64_TARGET}` is not installed. Run `rustup target add {MUSL_X86_64_TARGET}`."
+    ))
+}
+
+fn compile_musl_fixture(
+    root: &Path,
+    target: &str,
+    src_rel: &str,
+    dst: &Path,
+) -> Result<(), String> {
+    let src = root.join(src_rel);
+    let mut cmd = Command::new("rustc");
+    cmd.current_dir(root).args([
+        "--edition=2024",
+        "--target",
+        target,
+        "-C",
+        "linker=rust-lld",
+        "-C",
+        "target-feature=+crt-static",
+        "-C",
+        "relocation-model=static",
+        "-O",
+        "-o",
+    ]);
+    cmd.arg(dst).arg(&src);
+    let label = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("fixture");
+    run_checked(&mut cmd, &format!("build fixture {target}/{label}"))
+}
+
+fn has_rust_target(target: &str) -> bool {
     let Ok(output) = Command::new("rustup")
         .args(["target", "list", "--installed"])
         .output()
@@ -431,7 +578,7 @@ fn has_musl_arm64_target() -> bool {
     }
     String::from_utf8_lossy(&output.stdout)
         .lines()
-        .any(|line| line.trim() == MUSL_ARM64_TARGET)
+        .any(|line| line.trim() == target)
 }
 
 fn ensure_dev_image(root: &Path, force_rebuild: bool) -> Result<(), String> {
@@ -495,20 +642,35 @@ fn verify_repo_policies(root: &Path) -> Result<(), String> {
             }
         }
 
-        // Rule H1: kernel crates abi..sys must not depend on rvisor-kernel-platform.
-        if KERNEL_H1_CRATES.contains(&name) {
+        // Rule 1 & Rule H1: kernel crates abi..sys must follow strict top-down DAG order
+        // and must never depend on rvisor-kernel-platform.
+        if let Some(pos) = KERNEL_H1_CRATES.iter().position(|&k| k == name) {
             let cargo_toml = crate_dir.join("Cargo.toml");
             let text = fs::read_to_string(&cargo_toml)
                 .map_err(|e| format!("failed to read {}: {e}", cargo_toml.display()))?;
-            if depends_on_crate(&text, "rvisor-kernel-platform") {
-                return Err(format!(
-                    "Rule H1 violation: {} must not depend on `rvisor-kernel-platform`",
-                    cargo_toml.display()
-                ));
-            }
+            check_kernel_dag_toml(&cargo_toml, pos, &text)?;
         }
     }
 
+    Ok(())
+}
+
+fn check_kernel_dag_toml(cargo_toml: &Path, pos: usize, text: &str) -> Result<(), String> {
+    if depends_on_crate(text, "rvisor-kernel-platform") {
+        return Err(format!(
+            "Rule H1 violation: {} must not depend on `rvisor-kernel-platform`",
+            cargo_toml.display()
+        ));
+    }
+    for &later in &KERNEL_H1_CRATES[pos..] {
+        if depends_on_crate(text, later) {
+            return Err(format!(
+                "Rule 1 kernel DAG violation: {} (`{}`) must not depend on lower/same-tier crate `{later}`",
+                cargo_toml.display(),
+                KERNEL_H1_CRATES[pos]
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -662,6 +824,34 @@ mod tests {
         let toml = "[dependencies]\nrvisor-kernel-core = { workspace = true }\nrvisor-kernel-platform = { workspace = true }\n";
         assert!(depends_on_crate(toml, "rvisor-kernel-platform"));
         assert!(!depends_on_crate(toml, "rvisor-kernel-table"));
+        assert!(check_kernel_dag_toml(Path::new("Cargo.toml"), 3, toml).is_err());
+
+        // Strict kernel DAG: table (index 3) may depend on core (index 2) but not mm (index 6).
+        let ok_toml = "[dependencies]\nrvisor-kernel-core = { workspace = true }\n";
+        assert!(check_kernel_dag_toml(Path::new("Cargo.toml"), 3, ok_toml).is_ok());
+        let bad_dag = "[dependencies]\nrvisor-kernel-mm = { workspace = true }\n";
+        assert!(check_kernel_dag_toml(Path::new("Cargo.toml"), 3, bad_dag).is_err());
+        // dev-dependencies are exempt from runtime DAG checks.
+        let dev_dep_toml = "[dev-dependencies]\nrvisor-kernel-platform = { workspace = true }\n";
+        assert!(check_kernel_dag_toml(Path::new("Cargo.toml"), 3, dev_dep_toml).is_ok());
+    }
+
+    #[test]
+    fn parse_fixture_arch_handles_flags() {
+        assert_eq!(parse_fixture_arch(&[]).unwrap(), FixtureArch::Auto);
+        assert_eq!(
+            parse_fixture_arch(&["--arch".into(), "arm64".into()]).unwrap(),
+            FixtureArch::Arm64
+        );
+        assert_eq!(
+            parse_fixture_arch(&["--arch".into(), "x86_64".into()]).unwrap(),
+            FixtureArch::X86_64
+        );
+        assert_eq!(
+            parse_fixture_arch(&["--arch".into(), "all".into()]).unwrap(),
+            FixtureArch::All
+        );
+        assert!(parse_fixture_arch(&["--arch".into(), "riscv64".into()]).is_err());
     }
 
     #[test]

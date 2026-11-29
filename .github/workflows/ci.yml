@@ -29,7 +29,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: aarch64-unknown-linux-musl
+          targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
 
       - name: Run repository checks (policies, fmt, check, clippy)
         run: cargo xtask check
@@ -37,8 +37,8 @@ jobs:
       - name: Run default workspace tests (main stays green)
         run: cargo test --workspace
 
-      - name: Build musl-static arm64 gate fixtures
-        run: cargo xtask fixtures
+      - name: Build musl-static arm64 and x86_64 gate fixtures
+        run: cargo xtask fixtures --arch all
 
       - name: Run join scoreboard
         run: cargo xtask bench join
@@ -56,3 +56,16 @@ jobs:
             wait "$pid"
             echo "$bin exited 0 cleanly"
           done
+
+      - name: Verify x86_64 gate fixture handles SIGTERM and exits 0
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          bin="target/fixtures/x86_64-linux-musl/spinloop"
+          echo "Testing $bin"
+          "$bin" &
+          pid=$!
+          sleep 0.1
+          kill -TERM "$pid"
+          wait "$pid"
+          echo "$bin exited 0 cleanly"
