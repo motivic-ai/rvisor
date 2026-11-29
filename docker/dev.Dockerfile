@@ -15,6 +15,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 RUN rustup component add rustfmt clippy \
-    && rustup target add aarch64-unknown-linux-musl
+    && rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
 
 WORKDIR /work
