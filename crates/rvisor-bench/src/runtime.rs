@@ -446,7 +446,7 @@ static int run_main(int argc, char **argv) {
         if ((uint64_t)mapped >= (uint64_t)-4095LL) return 2;
         volatile uint8_t *buf = (volatile uint8_t *)(uintptr_t)mapped;
         for (uint64_t i = 0; i < pages; i++) {
-            buf[i * 4096ULL] = (uint8_t)((i ^ 0x5AU) & 0xffU);
+            buf[i * 4096ULL] = (uint8_t)(((i ^ 0x5AU) & 0xffU) | 1U);
         }
         p = append_str(p, "ready pages=");
         p = append_u64(p, pages);
@@ -602,12 +602,13 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "snapshot") == 0) {
         long pages = (argc >= 3) ? strtol(argv[2], NULL, 10) : 1024;
         if (pages < 1) pages = 1;
+        if ((unsigned long long)pages > (1ULL << 40)) return 3;
         size_t len = (size_t)pages * 4096ULL;
         char *buf = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (buf == MAP_FAILED) return 2;
         volatile char *vbuf = (volatile char *)buf;
         for (long i = 0; i < pages; i++) {
-            vbuf[(size_t)i * 4096ULL] = (char)((i ^ 0x5A) & 0xff);
+            vbuf[(size_t)i * 4096ULL] = (char)(((i ^ 0x5A) & 0xff) | 1);
         }
         printf("ready pages=%ld\n", pages);
         fflush(stdout);
