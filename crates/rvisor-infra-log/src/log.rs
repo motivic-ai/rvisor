@@ -1871,34 +1871,7 @@ impl ShardLog {
 }
 
 fn validate_create_request(req: &JobCreateRequest) -> Result<(), LogError> {
-    if !is_supported_record_version(req.record_version) {
-        return Err(LogError::Wire(WireError::UnsupportedVersion(
-            req.record_version,
-        )));
-    }
-    let has_digest = req.manifest_digest != [0u8; 32] || req.spec_digest != [0u8; 32];
-    if !(req.blob_tag.0 == 0 && !has_digest) {
-        req.blob_tag.algorithm()?;
-        if !req.blob_tag.is_index() {
-            return Err(LogError::Wire(WireError::InvalidField(
-                "create_record.blob_tag must have BlobClass::Index",
-            )));
-        }
-    }
-    req.flags.validate()?;
-    match req.flags.mode() {
-        CreateMode::Create if !req.job_id.is_zero() => {
-            return Err(LogError::Wire(WireError::InvalidField(
-                "job_id must be zero for CreateMode::Create",
-            )));
-        }
-        CreateMode::Resume if req.job_id.is_zero() => {
-            return Err(LogError::Wire(WireError::InvalidField(
-                "job_id must be non-zero for CreateMode::Resume",
-            )));
-        }
-        _ => {}
-    }
+    req.encode()?;
     Ok(())
 }
 
