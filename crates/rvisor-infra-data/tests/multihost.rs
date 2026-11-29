@@ -574,7 +574,7 @@ fn run_node() -> Result<(), String> {
             s.split_ascii_whitespace().last().map(str::to_owned)
         })
         .unwrap_or_else(|| "none".into());
-    eprintln!("bench node {id} ready on {local}, nats-server {nats_version}");
+    eprintln!("bench node {id} ready, nats-server {nats_version}");
 
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + RENDEZVOUS;

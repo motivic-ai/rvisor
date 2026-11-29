@@ -245,6 +245,155 @@ trial=3 op=CounterGetStale clients=1 ops/s=10176 p50_us=94 p99_us=161 redirects=
 trial=3 op=CounterGetStale clients=16 ops/s=580339 p50_us=17 p99_us=130 redirects=0 errors=0
 ```
 
+## Multi-Host Harness: Loopback Baseline (Raft vs NATS JetStream R3)
+
+The harness for the rented-machine run in [`MULTIHOST.md`](MULTIHOST.md), run here with all three nodes on one host over loopback. It is the WSL2 baseline for that run, not a multi-host number. Nothing is decided from it.
+
+- **Commit:** `5ca00c1` (branch `data-raft-multihost`). Later commits on the branch change only docs and the wording of one log line.
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`. `nats-server` v2.10.7 (Ubuntu package `2.10.7-1ubuntu0.3`).
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. `fdatasync` lands on a WSL2 VHDX, not real NVMe. The host was shared with other agents' builds and tests (load average 9.0 at the start, 17.9 at the end, on 32 threads).
+- **Command** (one invocation, 3 trials, 4 min 59 s wall time, exit 0):
+  ```sh
+  cargo test --release -p rvisor-infra-data --test multihost -- --ignored --exact --nocapture multihost_local
+  ```
+- **What it measures:** three node agents (the test binary re-run as `multihost_node`) each start a fresh `rvisor-infra-data --node-id N --durability fdatasync` per rvisor cell, or a fresh `nats-server` per NATS cell (`sync_interval: always`, clustered, one file stream with `num_replicas: 3`). The two systems never run at once, and the order alternates per trial. Every client owns one object (rvisor) or one subject of the one stream (NATS), so each side is a single Raft group, and every client talks to the leader. A call is one durable request: `CounterAdd 1`, a `RingAppend` of `batch` items (NATS: `batch` publishes in flight, then their acks), or a get of one 64 B value. 200 ms warm-up, 2 s measured. `DictGet` is the linearizable read (one `ReadIndex` round), `DictGetStale` sets `FLAG_STALE_OK` (the leader answers from its own state). NATS `STREAM.MSG.GET` is answered by the stream leader from its own store, so it sits in the `DictGetStale` row. `redirects` counts `NotLeader` replies, `unknown` counts timeouts and dropped connections after a request was sent. Those requests may have applied and are never resent.
+- **Failover:** 4 writers alternate a durable `CounterAdd` on one counter with a durable `RingAppend` of a unique payload on one ring. After 1 s the leader's agent SIGKILLs its `rvisor-infra-data`. `failover_ms` runs from the kill being reaped to the first acknowledged write sent after it. The audit reads both objects back. A loss is an acknowledged ring payload missing at its sequence number, or a counter below its acknowledged adds. A duplicate is a payload stored twice or never sent, or a counter above acknowledged plus unresolved adds.
+
+### Result (min-max over 3 trials)
+
+| op | size B | batch | clients | system | calls/s | msgs/s | p50 us | p99 us | redirects | unknown | errors |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| CounterAdd | 8 | 1 | 1 | rvisor | 354-497 | 354-497 | 1892-2495 | 4600-7731 | 0 | 0 | 0 |
+| CounterAdd | 8 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - |
+| CounterAdd | 8 | 1 | 16 | rvisor | 1587-3010 | 1587-3010 | 4353-4896 | 12846-18738 | 458 | 27 | 0 |
+| CounterAdd | 8 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - |
+| RingAppend | 64 | 1 | 1 | rvisor | 385-474 | 385-474 | 1963-2087 | 4320-8417 | 0 | 0 | 0 |
+| RingAppend | 64 | 1 | 1 | nats-js-r3 | 343-494 | 343-494 | 1866-2317 | 6080-8774 | 0 | 0 | 0 |
+| RingAppend | 64 | 1 | 16 | rvisor | 2534-4189 | 2534-4189 | 3764-5188 | 4532-17732 | 0 | 0 | 0 |
+| RingAppend | 64 | 1 | 16 | nats-js-r3 | 237-532 | 237-532 | 28568-66199 | 49965-130291 | 0 | 0 | 0 |
+| RingAppend | 64 | 64 | 1 | rvisor | 417-524 | 26679-33523 | 1793-2071 | 2902-6471 | 0 | 0 | 0 |
+| RingAppend | 64 | 64 | 1 | nats-js-r3 | 7-8 | 462-543 | 125323-125894 | 137708-337050 | 0 | 0 | 0 |
+| RingAppend | 64 | 64 | 16 | rvisor | 2139-3973 | 136871-254259 | 3957-6070 | 5450-20723 | 0 | 0 | 0 |
+| RingAppend | 64 | 64 | 16 | nats-js-r3 | 6-9 | 396-586 | 1762386-2665453 | 1869013-3140850 | 0 | 0 | 0 |
+| RingAppend | 1024 | 1 | 1 | rvisor | 468-557 | 468-557 | 1768-1951 | 2222-7144 | 0 | 0 | 0 |
+| RingAppend | 1024 | 1 | 1 | nats-js-r3 | 317-476 | 317-476 | 1966-2480 | 3552-11033 | 0 | 0 | 0 |
+| RingAppend | 1024 | 1 | 16 | rvisor | 3211-3941 | 3211-3941 | 3989-4277 | 5807-12536 | 0 | 0 | 0 |
+| RingAppend | 1024 | 1 | 16 | nats-js-r3 | 412-498 | 412-498 | 30358-35731 | 78935-101964 | 0 | 0 | 0 |
+| RingAppend | 1024 | 64 | 1 | rvisor | 80-400 | 5093-25609 | 2507-9717 | 4263-48790 | 0 | 0 | 0 |
+| RingAppend | 1024 | 64 | 1 | nats-js-r3 | 3-7 | 200-456 | 143995-339505 | 162934-570938 | 0 | 0 | 0 |
+| RingAppend | 1024 | 64 | 16 | rvisor | 928-1799 | 59400-115150 | 7411-11476 | 19308-21332 | 224 | 21 | 0 |
+| RingAppend | 1024 | 64 | 16 | nats-js-r3 | 5-8 | 316-496 | 2039001-3214799 | 2590708-3711519 | 0 | 0 | 0 |
+| DictGet | 64 | 1 | 1 | rvisor | 2448-3039 | 2448-3039 | 368-397 | 489-724 | 0 | 0 | 0 |
+| DictGet | 64 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - |
+| DictGet | 64 | 1 | 16 | rvisor | 26852-28855 | 26852-28855 | 550-567 | 658-2128 | 0 | 0 | 0 |
+| DictGet | 64 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - |
+| DictGetStale | 64 | 1 | 1 | rvisor | 11212-42866 | 11212-42866 | 20-86 | 109-142 | 0 | 0 | 0 |
+| DictGetStale | 64 | 1 | 1 | nats-js-r3 | 4461-5290 | 4461-5290 | 151-217 | 341-787 | 0 | 0 | 0 |
+| DictGetStale | 64 | 1 | 16 | rvisor | 161841-399553 | 161841-399553 | 19-112 | 148-180 | 0 | 0 | 0 |
+| DictGetStale | 64 | 1 | 16 | nats-js-r3 | 17062-19547 | 17062-19547 | 742-818 | 2193-4257 | 0 | 0 | 0 |
+- CounterAdd on NATS: NATS 2.10 has no atomic add: a KV counter is a read plus a revision-checked write, retried under contention (stream counters arrived in 2.12).
+- DictGet on NATS: NATS has no linearizable read: MSG.GET is answered by the stream leader from its own store without a quorum round, so it is measured as DictGetStale.
+
+| failover trial | killed | new leader | failover ms | acked writes | unknown | losses | duplicates |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 2 | 173.98 | 854 | 4 | 0 | 0 |
+| 2 | 1 | 3 | 155.48 | 940 | 4 | 0 | 0 |
+| 3 | 2 | 1 | 243.22 | 1266 | 4 | 0 | 0 |
+
+### Observed, not settled
+
+- **Durable writes at 16 clients:** rvisor is ahead of NATS by more than the spread in every `RingAppend` cell. Unbatched 64 B: 2534-4189 vs 237-532 msgs/s. Unbatched 1 KiB: 3211-3941 vs 412-498. Batched 64 B: 136871-254259 vs 396-586. At 1 client, unbatched, the spreads overlap (64 B 385-474 vs 343-494, 1 KiB 468-557 vs 317-476).
+- **NATS does not group-commit here.** Its msgs/s stays near 200-590 whether 1 or 1024 publishes are in flight, and at 1 client a batch of 64 x 64 B takes p50 125-126 ms against 1.9-2.3 ms for one publish, about 64 times as long. That fits one fsync per message under `sync_interval: always` on this VHDX. It was not profiled, and real NVMe may move it. NATS without `sync_interval: always` (its default flushes every 2 minutes) is not durable per ack, so it is not measured.
+- **Reads:** leader-local reads beat NATS `MSG.GET` outside the spread at both client counts (1 client 11212-42866 vs 4461-5290 ops/s, 16 clients 161841-399553 vs 17062-19547). The linearizable `DictGet` (26852-28855 ops/s at 16 clients) is also above NATS's leader read, but they promise different things.
+- **Step-downs:** two cells changed leader mid-run, trial 2 `CounterAdd` at 16 clients (458 redirects, 27 unknown, 1587 ops/s against 3004-3010 in the other trials) and trial 1 `RingAppend` 1 KiB x 64 at 16 clients (224 redirects, 21 unknown). These are the `fdatasync`-stall step-downs of issue 301. No NATS cell reported an error.
+- **Failover:** 155-243 ms to the next acknowledged write, no acknowledged write lost and none applied twice in 3 trials. Each trial left exactly 4 outcomes unknown, one in flight per writer at the kill.
+- **Spread:** wide wherever the shared host interfered (`DictGetStale` at 1 client 11212-42866, `RingAppend` 1 KiB x 64 at 1 client 5093-25609 msgs/s). Gaps smaller than that are not results.
+
+### Raw output (`5ca00c1`)
+
+```text
+=== rvisor-infra-data Raft vs NATS JetStream R3, 3 nodes ===
+trials=3 warmup_ms=200 run_ms=2000 durability=fdatasync nats-server=v2.10.7 nats_sync_interval=always
+[node=1] RTT pings=1000 p50_us=98.6 p99_us=194.6 max_us=236.4
+[node=2] RTT pings=1000 p50_us=95.5 p99_us=190.7 max_us=268.4
+[node=3] RTT pings=1000 p50_us=97.9 p99_us=195.7 max_us=238.4
+trial=1 system=rvisor op=CounterAdd size=8 batch=1 clients=1 calls/s=354 msgs/s=354 p50_us=2495 p99_us=7731 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=CounterAdd size=8 batch=1 clients=16 calls/s=3004 msgs/s=3004 p50_us=4896 p99_us=12846 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=RingAppend size=64 batch=1 clients=1 calls/s=474 msgs/s=474 p50_us=1963 p99_us=4320 redirects=0 unknown=0 errors=0
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 calls/s=366 msgs/s=366 p50_us=2305 p99_us=8639 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=RingAppend size=64 batch=1 clients=16 calls/s=2534 msgs/s=2534 p50_us=5188 p99_us=17732 redirects=0 unknown=0 errors=0
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 calls/s=448 msgs/s=448 p50_us=33627 p99_us=92807 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=RingAppend size=64 batch=64 clients=1 calls/s=417 msgs/s=26708 p50_us=2005 p99_us=6318 redirects=0 unknown=0 errors=0
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 calls/s=8 msgs/s=490 p50_us=125323 p99_us=253112 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=RingAppend size=64 batch=64 clients=16 calls/s=2471 msgs/s=158132 p50_us=4440 p99_us=14835 redirects=0 unknown=0 errors=0
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 calls/s=6 msgs/s=412 p50_us=2630986 p99_us=3140850 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=RingAppend size=1024 batch=1 clients=1 calls/s=486 msgs/s=486 p50_us=1951 p99_us=4473 redirects=0 unknown=0 errors=0
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 calls/s=453 msgs/s=453 p50_us=1966 p99_us=8083 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=RingAppend size=1024 batch=1 clients=16 calls/s=3481 msgs/s=3481 p50_us=4277 p99_us=8422 redirects=0 unknown=0 errors=0
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 calls/s=412 msgs/s=412 p50_us=35731 p99_us=85068 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=RingAppend size=1024 batch=64 clients=1 calls/s=231 msgs/s=14775 p50_us=3250 p99_us=7653 redirects=0 unknown=0 errors=0
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 calls/s=4 msgs/s=227 p50_us=299441 p99_us=570938 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=RingAppend size=1024 batch=64 clients=16 calls/s=928 msgs/s=59400 p50_us=11476 p99_us=19673 redirects=224 unknown=21 errors=0
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 calls/s=8 msgs/s=496 p50_us=2179014 p99_us=2590708 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=DictGet size=64 batch=1 clients=1 calls/s=2448 msgs/s=2448 p50_us=397 p99_us=517 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=DictGet size=64 batch=1 clients=16 calls/s=27902 msgs/s=27902 p50_us=567 p99_us=688 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=DictGetStale size=64 batch=1 clients=1 calls/s=11212 msgs/s=11212 p50_us=86 p99_us=140 redirects=0 unknown=0 errors=0
+trial=1 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 calls/s=4461 msgs/s=4461 p50_us=217 p99_us=343 redirects=0 unknown=0 errors=0
+trial=1 system=rvisor op=DictGetStale size=64 batch=1 clients=16 calls/s=226389 msgs/s=226389 p50_us=58 p99_us=175 redirects=0 unknown=0 errors=0
+trial=1 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 calls/s=17301 msgs/s=17301 p50_us=771 p99_us=4257 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=CounterAdd size=8 batch=1 clients=1 calls/s=469 msgs/s=469 p50_us=2011 p99_us=4951 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=CounterAdd size=8 batch=1 clients=16 calls/s=1587 msgs/s=1587 p50_us=4353 p99_us=18738 redirects=458 unknown=27 errors=0
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 calls/s=343 msgs/s=343 p50_us=2317 p99_us=8774 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=RingAppend size=64 batch=1 clients=1 calls/s=385 msgs/s=385 p50_us=2069 p99_us=8417 redirects=0 unknown=0 errors=0
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 calls/s=237 msgs/s=237 p50_us=66199 p99_us=130291 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=RingAppend size=64 batch=1 clients=16 calls/s=3130 msgs/s=3130 p50_us=4608 p99_us=11847 redirects=0 unknown=0 errors=0
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 calls/s=7 msgs/s=462 p50_us=125894 p99_us=337050 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=RingAppend size=64 batch=64 clients=1 calls/s=417 msgs/s=26679 p50_us=2071 p99_us=6471 redirects=0 unknown=0 errors=0
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 calls/s=6 msgs/s=396 p50_us=2665453 p99_us=3001782 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=RingAppend size=64 batch=64 clients=16 calls/s=2139 msgs/s=136871 p50_us=6070 p99_us=20723 redirects=0 unknown=0 errors=0
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 calls/s=317 msgs/s=317 p50_us=2480 p99_us=11033 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=RingAppend size=1024 batch=1 clients=1 calls/s=468 msgs/s=468 p50_us=1787 p99_us=7144 redirects=0 unknown=0 errors=0
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 calls/s=486 msgs/s=486 p50_us=30730 p99_us=101964 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=RingAppend size=1024 batch=1 clients=16 calls/s=3211 msgs/s=3211 p50_us=4212 p99_us=12536 redirects=0 unknown=0 errors=0
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 calls/s=3 msgs/s=200 p50_us=339505 p99_us=456340 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=RingAppend size=1024 batch=64 clients=1 calls/s=80 msgs/s=5093 p50_us=9717 p99_us=48790 redirects=0 unknown=0 errors=0
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 calls/s=7 msgs/s=474 p50_us=2039001 p99_us=3152807 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=RingAppend size=1024 batch=64 clients=16 calls/s=1799 msgs/s=115150 p50_us=7411 p99_us=19308 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=DictGet size=64 batch=1 clients=1 calls/s=3039 msgs/s=3039 p50_us=368 p99_us=724 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=DictGet size=64 batch=1 clients=16 calls/s=26852 msgs/s=26852 p50_us=562 p99_us=2128 redirects=0 unknown=0 errors=0
+trial=2 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 calls/s=5290 msgs/s=5290 p50_us=151 p99_us=787 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=DictGetStale size=64 batch=1 clients=1 calls/s=42866 msgs/s=42866 p50_us=20 p99_us=109 redirects=0 unknown=0 errors=0
+trial=2 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 calls/s=19547 msgs/s=19547 p50_us=742 p99_us=2193 redirects=0 unknown=0 errors=0
+trial=2 system=rvisor op=DictGetStale size=64 batch=1 clients=16 calls/s=161841 msgs/s=161841 p50_us=112 p99_us=180 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=CounterAdd size=8 batch=1 clients=1 calls/s=497 msgs/s=497 p50_us=1892 p99_us=4600 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=CounterAdd size=8 batch=1 clients=16 calls/s=3010 msgs/s=3010 p50_us=4767 p99_us=13219 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=RingAppend size=64 batch=1 clients=1 calls/s=424 msgs/s=424 p50_us=2087 p99_us=8027 redirects=0 unknown=0 errors=0
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 calls/s=494 msgs/s=494 p50_us=1866 p99_us=6080 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=RingAppend size=64 batch=1 clients=16 calls/s=4189 msgs/s=4189 p50_us=3764 p99_us=4532 redirects=0 unknown=0 errors=0
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 calls/s=532 msgs/s=532 p50_us=28568 p99_us=49965 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=RingAppend size=64 batch=64 clients=1 calls/s=524 msgs/s=33523 p50_us=1793 p99_us=2902 redirects=0 unknown=0 errors=0
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 calls/s=8 msgs/s=543 p50_us=125507 p99_us=137708 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=RingAppend size=64 batch=64 clients=16 calls/s=3973 msgs/s=254259 p50_us=3957 p99_us=5450 redirects=0 unknown=0 errors=0
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 calls/s=9 msgs/s=586 p50_us=1762386 p99_us=1869013 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=RingAppend size=1024 batch=1 clients=1 calls/s=557 msgs/s=557 p50_us=1768 p99_us=2222 redirects=0 unknown=0 errors=0
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 calls/s=476 msgs/s=476 p50_us=2030 p99_us=3552 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=RingAppend size=1024 batch=1 clients=16 calls/s=3941 msgs/s=3941 p50_us=3989 p99_us=5807 redirects=0 unknown=0 errors=0
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 calls/s=498 msgs/s=498 p50_us=30358 p99_us=78935 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=RingAppend size=1024 batch=64 clients=1 calls/s=400 msgs/s=25609 p50_us=2507 p99_us=4263 redirects=0 unknown=0 errors=0
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 calls/s=7 msgs/s=456 p50_us=143995 p99_us=162934 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=RingAppend size=1024 batch=64 clients=16 calls/s=1666 msgs/s=106612 p50_us=8663 p99_us=21332 redirects=0 unknown=0 errors=0
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 calls/s=5 msgs/s=316 p50_us=3214799 p99_us=3711519 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=DictGet size=64 batch=1 clients=1 calls/s=2621 msgs/s=2621 p50_us=372 p99_us=489 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=DictGet size=64 batch=1 clients=16 calls/s=28855 msgs/s=28855 p50_us=550 p99_us=658 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=DictGetStale size=64 batch=1 clients=1 calls/s=12199 msgs/s=12199 p50_us=77 p99_us=142 redirects=0 unknown=0 errors=0
+trial=3 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 calls/s=4478 msgs/s=4478 p50_us=216 p99_us=341 redirects=0 unknown=0 errors=0
+trial=3 system=rvisor op=DictGetStale size=64 batch=1 clients=16 calls/s=399553 msgs/s=399553 p50_us=19 p99_us=148 redirects=0 unknown=0 errors=0
+trial=3 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 calls/s=17062 msgs/s=17062 p50_us=818 p99_us=2969 redirects=0 unknown=0 errors=0
+[trial=1] FAILOVER writers=4 killed=1 new_leader=2 failover_ms=173.98 max_ack_gap_ms=175.33 acked=854 unknown=4 redirects=32 errors=0 counter=427 ring_items=429 losses=0 duplicates=0
+[trial=2] FAILOVER writers=4 killed=1 new_leader=3 failover_ms=155.48 max_ack_gap_ms=154.32 acked=940 unknown=4 redirects=32 errors=0 counter=471 ring_items=471 losses=0 duplicates=0
+[trial=3] FAILOVER writers=4 killed=2 new_leader=1 failover_ms=243.22 max_ack_gap_ms=236.00 acked=1266 unknown=4 redirects=44 errors=0 counter=634 ring_items=634 losses=0 duplicates=0
+```
+
 ## Raw Output
 
 ```text
