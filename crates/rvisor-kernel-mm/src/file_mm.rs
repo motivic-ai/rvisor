@@ -1985,6 +1985,9 @@ impl<P: Platform> MmManager<P> {
                 } else {
                     let safe_prot = self.safe_installed_prot(vma.prot, vma.flags, page_slice);
                     if !cur_prot.contains(safe_prot) {
+                        if safe_prot.write() {
+                            let _ = self.pool.mark_slice_dirty(page_slice);
+                        }
                         self.platform
                             .protect(slot.platform_space, page_range, safe_prot)?;
                         let (backed, installed) = {

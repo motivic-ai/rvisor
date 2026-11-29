@@ -24,9 +24,9 @@
 //!    measures cold lazy restore vs warm `BlobProfile`-preloaded restore (with
 //!    zero artificial guest sleep wait because the captured `nanosleep` deadline
 //!    has elapsed before the restore timer starts) and `RestoreMode::Clone`.
-//! 4. **`runsc` checkpoint / restore comparator:** executed automatically when
-//!    running with root privileges (required by `runsc create`); otherwise
-//!    reports the exact documented host reason with an empty cell per `AGENTS.md`.
+//! 4. **`runsc` checkpoint / restore cells:** left explicitly empty on unprivileged
+//!    runs because `runsc release-20261123.2` rejects `--rootless` with `create` /
+//!    `checkpoint` / `restore` (matching `AGENTS.md` § "gVisor is the comparison point").
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

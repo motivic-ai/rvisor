@@ -7,6 +7,7 @@
 //! over shared-memory `rvisor-ring` IPC.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_blob::{BlobId, BlobStore};
@@ -87,6 +88,7 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) as_raw_id: u64,
     pub(crate) vcpu: VcpuId,
     pub(crate) stw: StopTheWorldCoordinator,
+    pub(crate) exited: Arc<AtomicBool>,
     pub(crate) teardown_gate: Arc<RwLock<bool>>,
     pub(crate) lineage: Mutex<SnapshotLineage>,
     pub(crate) clock_rebase: ClockRebase,
@@ -106,8 +108,11 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
         // write-protect & freeze extents, capture live task regs/FP/restart state,
         // resume guest immediately, then drop `mm` and `gate` before hashing/uploading.
         let frozen = {
+            if self.exited.load(Ordering::Acquire) {
+                return Err(WardenError::SandboxExited);
+            }
             let gate = self.teardown_gate.read().unwrap_or_else(|e| e.into_inner());
-            if !*gate {
+            if !*gate || self.exited.load(Ordering::Acquire) {
                 return Err(WardenError::SandboxExited);
             }
             let Some(mm) = self.mm.upgrade() else {

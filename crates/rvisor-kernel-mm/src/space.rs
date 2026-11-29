@@ -621,6 +621,15 @@ impl<P: Platform> MmManager<P> {
         Ok(())
     }
 
+    /// Return the initial program break base (`brk_start`) installed by [`Self::init_brk`].
+    pub fn brk_start(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        let map_r = self
+            .mapping_lock
+            .read(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        Ok(map_r.read(&self.mapping_meta).brk_start)
+    }
+
     /// Return the current program break value (`brk(0)`).
     pub fn current_brk(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
         let map_r = self
@@ -1074,19 +1083,19 @@ impl<P: Platform> MmManager<P> {
 
         // Split ActiveRun boundaries and compute safe platform protection changes without holding `slot.active`
         // across `Platform::protect`.
-        let (idx_range, updates): (core::ops::Range<usize>, Vec<(usize, GuestRange, Prot)>) = {
+        let (idx_range, updates) = {
             let mut active = slot
                 .active
                 .try_write()
                 .expect("active_lock guarantees exclusivity");
             let range = active.split_boundaries(start, end);
-            let mut ops = Vec::new();
+            let mut ops: Vec<(usize, GuestRange, ExtentSlice, Prot)> = Vec::new();
             for i in range.clone() {
                 let run = active.runs()[i];
                 if let Some(cur_inst) = run.installed_prot {
                     let safe_prot = self.safe_mprotect_installed_prot(new_prot, cur_inst, run);
                     if safe_prot != cur_inst {
-                        ops.push((i, run.guest_range(), safe_prot));
+                        ops.push((i, run.guest_range(), run.slice, safe_prot));
                     }
                 }
             }
@@ -1094,7 +1103,10 @@ impl<P: Platform> MmManager<P> {
         };
 
         // Apply Platform::protect with AddressSpaceMapping already released.
-        for &(_, guest_range, safe_prot) in &updates {
+        for &(_, guest_range, slice, safe_prot) in &updates {
+            if safe_prot.write() {
+                let _ = self.pool.mark_slice_dirty(slice);
+            }
             self.platform
                 .protect(slot.platform_space, guest_range, safe_prot)?;
         }
@@ -1105,7 +1117,7 @@ impl<P: Platform> MmManager<P> {
                 .active
                 .try_write()
                 .expect("active_lock guarantees exclusivity");
-            for (i, _, safe_prot) in updates {
+            for (i, _, _, safe_prot) in updates {
                 active.runs_mut()[i].installed_prot = Some(safe_prot);
             }
             for i in idx_range.clone() {
@@ -1230,6 +1242,9 @@ impl<P: Platform> MmManager<P> {
 
         let installed_prot = if eager_map && prot != Prot::NONE {
             let run = self.pool.extent_run(slice)?;
+            if prot.write() {
+                let _ = self.pool.mark_slice_dirty(slice);
+            }
             if let Err(e) = self
                 .platform
                 .map_extent(slot.platform_space, range, run, prot)
@@ -2097,7 +2112,11 @@ impl<P: Platform> MmManager<P> {
                 } else {
                     let safe_prot = self.safe_installed_prot(vma.prot, vma.flags, page_slice);
                     if !cur_prot.contains(safe_prot) {
-                        // Upgrade missing non-write permissions (e.g. PROT_NONE -> READ, READ -> READ|EXEC).
+                        // Upgrade missing non-write permissions (e.g. PROT_NONE -> READ, READ -> READ|EXEC,
+                        // or PROT_NONE -> READ|WRITE on an unshared writable VMA).
+                        if safe_prot.write() {
+                            let _ = self.pool.mark_slice_dirty(page_slice);
+                        }
                         self.platform
                             .protect(slot.platform_space, page_range, safe_prot)?;
                         let (backed, installed) = {

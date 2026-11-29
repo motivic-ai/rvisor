@@ -330,6 +330,13 @@ pub struct SnapshotExtentBacking {
     tree: Arc<ExtentTreeReader>,
     object_id: u64,
     base_page_offset: u64,
+    /// Upper bound on valid `file_page` indices for this VMA / `FileContent` so
+    /// multi-page fetch-unit / warm-cache batching never crosses VMA/file boundaries.
+    max_file_pages: u64,
+    /// Optional fallback `(object_id, base_page_offset)` used for `MAP_PRIVATE`
+    /// file-backed VMAs so CoW-broken private pages in `self.object_id` override
+    /// untouched pages from the underlying `FileContent` object.
+    fallback: Option<(u64, u64)>,
     fetch_unit_pages: u32,
     warm_cache: Option<Arc<WarmPageCache>>,
     recorder: Option<Arc<BlobProfileRecorder>>,
@@ -352,11 +359,26 @@ impl SnapshotExtentBacking {
             tree,
             object_id,
             base_page_offset,
+            max_file_pages: u64::MAX,
+            fallback: None,
             fetch_unit_pages: fetch_unit_pages.max(1),
             warm_cache,
             recorder,
             stats: BackingStatsAtomic::default(),
         }
+    }
+
+    /// Cap multi-page batching strictly to `[0, max_file_pages)`.
+    pub fn with_max_file_pages(mut self, max_file_pages: u64) -> Self {
+        self.max_file_pages = max_file_pages;
+        self
+    }
+
+    /// Configure a fallback backing object `(object_id, base_page_offset)` consulted
+    /// when a page has no private override in `self.object_id`.
+    pub fn with_fallback_object(mut self, object_id: u64, base_page_offset: u64) -> Self {
+        self.fallback = Some((object_id, base_page_offset));
+        self
     }
 
     #[inline]
@@ -377,26 +399,29 @@ impl SnapshotExtentBacking {
     }
 }
 
-impl FileBacking for SnapshotExtentBacking {
-    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<Option<PageInExtent>, MmError> {
-        self.stats.page_in_calls.fetch_add(1, Ordering::Relaxed);
-        let logical_page = self
-            .base_page_offset
-            .checked_add(file_page)
-            .ok_or(MmError::BackingIo)?;
-
+impl SnapshotExtentBacking {
+    fn page_in_for_object(
+        &self,
+        object_id: u64,
+        logical_page: u64,
+        file_page: u64,
+        max_batch: u32,
+        pool: &ExtentPool,
+    ) -> Result<Option<PageInExtent>, MmError> {
         // Fast path: check BlobProfile warm preload cache (0 BlobStore reads!).
-        // Coalesce consecutive warm-cached pages up to `fetch_unit_pages` so warm
-        // hits enjoy the same multi-page batching as cold fetch-unit reads.
+        // Coalesce consecutive warm-cached pages up to `max_batch` (bounded by VMA/file
+        // size and `fetch_unit_pages`) so warm hits enjoy multi-page batching without
+        // crossing VMA or file boundaries.
         if let Some(ref cache) = self.warm_cache
-            && let Some(first_slice) = cache.get(self.object_id, logical_page)
+            && let Some(first_slice) = cache.get(object_id, logical_page)
         {
-            let max_pages = self.fetch_unit_pages.max(1);
-            let mut warm_pages = Vec::with_capacity(max_pages as usize);
+            let mut warm_pages = Vec::with_capacity(max_batch as usize);
             warm_pages.push(first_slice);
-            for delta in 1..max_pages {
-                if let Some(next_slice) = cache.get(self.object_id, logical_page + u64::from(delta))
-                {
+            for delta in 1..max_batch {
+                let Some(next_page) = logical_page.checked_add(u64::from(delta)) else {
+                    break;
+                };
+                if let Some(next_slice) = cache.get(object_id, next_page) {
                     warm_pages.push(next_slice);
                 } else {
                     break;
@@ -416,7 +441,7 @@ impl FileBacking for SnapshotExtentBacking {
                 }
             }
             if let Some(ref rec) = self.recorder {
-                rec.record(self.object_id, logical_page, count);
+                rec.record(object_id, logical_page, count);
             }
             self.stats
                 .warm_cache_hits
@@ -434,31 +459,27 @@ impl FileBacking for SnapshotExtentBacking {
         // Direct O(log N) lookup in the snapshot's single ExtentTree root (zero parent chain!).
         let entry = self
             .tree
-            .lookup_page(self.object_id, logical_page)
+            .lookup_page(object_id, logical_page)
             .map_err(|_| MmError::BackingIo)?;
         let Some(entry) = entry else {
-            self.stats.zero_faults.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
 
         let entry_end = entry.end_page().ok_or(MmError::BackingIo)?;
-        let avail_pages = (entry_end - logical_page).min(self.fetch_unit_pages as u64) as u32;
+        let avail_pages = (entry_end - logical_page).min(u64::from(max_batch)) as u32;
         let sub = entry
-            .slice_pages(logical_page, logical_page + (avail_pages as u64))
+            .slice_pages(logical_page, logical_page + u64::from(avail_pages))
             .map_err(|_| MmError::BackingIo)?;
 
         match sub.backing {
-            ExtentBacking::Zero { .. } => {
-                self.stats.zero_faults.fetch_add(1, Ordering::Relaxed);
-                Ok(None)
-            }
+            ExtentBacking::Zero { .. } => Ok(None),
             ExtentBacking::Blob {
                 blob_id,
                 blob_offset,
                 len,
             } => {
                 if let Some(ref rec) = self.recorder {
-                    rec.record(self.object_id, logical_page, avail_pages);
+                    rec.record(object_id, logical_page, avail_pages);
                 }
                 let raw = self
                     .store
@@ -485,6 +506,40 @@ impl FileBacking for SnapshotExtentBacking {
             }
             ExtentBacking::Peer { .. } => Err(MmError::BackingIo),
         }
+    }
+}
+
+impl FileBacking for SnapshotExtentBacking {
+    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<Option<PageInExtent>, MmError> {
+        self.stats.page_in_calls.fetch_add(1, Ordering::Relaxed);
+        if file_page >= self.max_file_pages {
+            self.stats.zero_faults.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let remaining_pages = self.max_file_pages - file_page;
+        let max_batch = remaining_pages.min(u64::from(self.fetch_unit_pages)) as u32;
+        let logical_page = self
+            .base_page_offset
+            .checked_add(file_page)
+            .ok_or(MmError::BackingIo)?;
+
+        if let Some(ext) =
+            self.page_in_for_object(self.object_id, logical_page, file_page, max_batch, pool)?
+        {
+            return Ok(Some(ext));
+        }
+
+        // For MAP_PRIVATE file-backed VMAs, fall back to the underlying FileContent object
+        // (1 page at a time so adjacent CoW private pages in `self.object_id` are never shadowed).
+        if let Some((fb_oid, fb_base)) = self.fallback {
+            let fb_page = fb_base.checked_add(file_page).ok_or(MmError::BackingIo)?;
+            if let Some(ext) = self.page_in_for_object(fb_oid, fb_page, file_page, 1, pool)? {
+                return Ok(Some(ext));
+            }
+        }
+
+        self.stats.zero_faults.fetch_add(1, Ordering::Relaxed);
+        Ok(None)
     }
 }
 
@@ -697,15 +752,19 @@ impl SnapshotEngine {
                 // Recreate FileContents with lazy SnapshotExtentBacking.
                 let mut fc_by_oid: HashMap<u64, Handle<FileContent>> = HashMap::new();
                 for fc_desc in &manifest.file_contents {
-                    let backing = Arc::new(SnapshotExtentBacking::new(
-                        Arc::clone(store),
-                        Arc::clone(&tree),
-                        fc_desc.object_id,
-                        0,
-                        options.fetch_unit_pages,
-                        Some(Arc::clone(&cache)),
-                        profile_recorder.clone(),
-                    ));
+                    let max_file_pages = fc_desc.size.div_ceil(PAGE_SIZE_U64);
+                    let backing = Arc::new(
+                        SnapshotExtentBacking::new(
+                            Arc::clone(store),
+                            Arc::clone(&tree),
+                            fc_desc.object_id,
+                            0,
+                            options.fetch_unit_pages,
+                            Some(Arc::clone(&cache)),
+                            profile_recorder.clone(),
+                        )
+                        .with_max_file_pages(max_file_pages),
+                    );
                     let fc_handle = mm.create_file_content_with_backing(
                         thread,
                         fc_desc.size,
@@ -733,30 +792,31 @@ impl SnapshotEngine {
                             continue;
                         }
                         let prot = Prot(vma.prot);
-                        if let Some(fid) = vma.file_object_id
+                        // MAP_SHARED file-backed VMAs bind directly to the restored FileContent.
+                        // MAP_PRIVATE file-backed VMAs may carry CoW-broken private pages under
+                        // `space_desc.object_id`, so they restore via SnapshotExtentBacking with
+                        // fallback to `fid` below.
+                        if vma_flags.is_shared()
+                            && let Some(fid) = vma.file_object_id
                             && let Some(&fc_handle) = fc_by_oid.get(&fid)
                         {
-                            let abi_flags = if vma_flags.is_shared() {
-                                MAP_SHARED | MAP_FIXED
-                            } else {
-                                MAP_PRIVATE | MAP_FIXED
-                            };
                             mm.mmap_file(
                                 thread,
                                 as_handle,
                                 vma.start,
                                 vma.len,
                                 prot,
-                                abi_flags,
+                                MAP_SHARED | MAP_FIXED,
                                 fc_handle,
                                 vma.file_offset,
                             )?;
                             continue;
                         }
 
-                        // Anonymous / brk / ELF / private-extent VMA restored lazily!
+                        // Anonymous / brk / ELF / MAP_PRIVATE file-backed VMA restored lazily!
                         let base_page_offset = vma.start / PAGE_SIZE_U64;
-                        let backing = Arc::new(SnapshotExtentBacking::new(
+                        let max_vma_pages = vma.len.div_ceil(PAGE_SIZE_U64);
+                        let mut backing_raw = SnapshotExtentBacking::new(
                             Arc::clone(store),
                             Arc::clone(&tree),
                             space_desc.object_id,
@@ -764,7 +824,15 @@ impl SnapshotEngine {
                             options.fetch_unit_pages,
                             Some(Arc::clone(&cache)),
                             profile_recorder.clone(),
-                        ));
+                        )
+                        .with_max_file_pages(max_vma_pages);
+                        if let Some(fid) = vma.file_object_id
+                            && fc_by_oid.contains_key(&fid)
+                        {
+                            backing_raw = backing_raw
+                                .with_fallback_object(fid, vma.file_offset / PAGE_SIZE_U64);
+                        }
+                        let backing = Arc::new(backing_raw);
                         let lazy_fc = mm.create_file_content_with_backing(
                             thread,
                             vma.len,

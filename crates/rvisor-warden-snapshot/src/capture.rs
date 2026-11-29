@@ -903,11 +903,16 @@ impl SnapshotEngine {
                         )?;
                     }
 
-                    let brk_start = vmas
-                        .iter()
-                        .filter(|v| v.flags.is_brk())
-                        .map(|v| v.start)
-                        .min()
+                    let brk_start = mm
+                        .brk_start(as_handle)
+                        .ok()
+                        .filter(|&b| b != 0)
+                        .or_else(|| {
+                            vmas.iter()
+                                .filter(|v| v.flags.is_brk())
+                                .map(|v| v.start)
+                                .min()
+                        })
                         .unwrap_or(brk_current);
                     memory_spaces.push(MemorySpaceDesc {
                         object_id: oid,

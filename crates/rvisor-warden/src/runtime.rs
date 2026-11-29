@@ -4,7 +4,7 @@
 //! and guaranteed leak-free teardown.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -692,6 +692,7 @@ impl RunningSandbox {
         drop(setup_thread);
 
         let vcpu_id = next_vcpu_id();
+        let exited = Arc::new(AtomicBool::new(false));
         let teardown_gate = Arc::new(RwLock::new(true));
         let (vcpu_init_tx, vcpu_init_rx) = mpsc::sync_channel::<
             Result<(VcpuId, TaskControl), rvisor_kernel_core::PlatformError>,
@@ -701,8 +702,25 @@ impl RunningSandbox {
         let runner_platform = Arc::clone(&platform);
         let runner_quiescence = Arc::clone(&quiescence);
         let runner_tasks = Arc::clone(&tasks);
+        let runner_exited = Arc::clone(&exited);
         let runner_gate = Arc::clone(&teardown_gate);
         let runner_mm_weak = Arc::downgrade(&mm);
+
+        // RAII guard ensuring that if `thread::Builder::spawn` fails before the closure
+        // executes, all kernel objects (Task, ThreadGroup, AddressSpace, lazy FileContents,
+        // and MmManager) are cleanly torn down on drop.
+        let mut spawn_guard = PreSpawnCleanupGuard {
+            inner: Some(PreSpawnState {
+                quiescence: Arc::clone(&quiescence),
+                tasks: Arc::clone(&tasks),
+                mm,
+                owner,
+                thread_group,
+                as_handle,
+                lazy_backing_files,
+                restored_files,
+            }),
+        };
 
         // `PtracePlatform` pins each `VcpuId` to the OS thread that called `new_vcpu`
         // (`caps().vcpu_thread_movable == false`), so create, run, and destroy the
@@ -711,6 +729,16 @@ impl RunningSandbox {
             match thread::Builder::new()
                 .name("warden-vcpu-0".into())
                 .spawn(move || {
+                    let PreSpawnState {
+                        quiescence: _,
+                        tasks: _,
+                        mm,
+                        owner,
+                        thread_group,
+                        as_handle,
+                        lazy_backing_files,
+                        restored_files,
+                    } = spawn_guard.take();
                     let mut thread = runner_quiescence.register();
                     let vcpu = match runner_platform.new_vcpu(&VcpuConfig {
                         id: vcpu_id,
@@ -718,6 +746,7 @@ impl RunningSandbox {
                     }) {
                         Ok(v) => v,
                         Err(err) => {
+                            runner_exited.store(true, Ordering::Release);
                             teardown_task_and_mm(
                                 &runner_tasks,
                                 mm.as_ref(),
@@ -768,6 +797,7 @@ impl RunningSandbox {
                                 outcome.exit.code_or_signal(),
                                 &thread,
                             );
+                            runner_exited.store(true, Ordering::Release);
                             close_teardown_gate(&runner_gate, &mut thread);
                             teardown_mm_and_files(
                                 &runner_tasks,
@@ -781,6 +811,7 @@ impl RunningSandbox {
                             (Ok(outcome.exit), Some(outcome.stats))
                         }
                         Err(err) => {
+                            runner_exited.store(true, Ordering::Release);
                             close_teardown_gate(&runner_gate, &mut thread);
                             teardown_mm_and_files(
                                 &runner_tasks,
@@ -841,6 +872,7 @@ impl RunningSandbox {
             as_raw_id,
             vcpu,
             stw: StopTheWorldCoordinator::new(),
+            exited,
             teardown_gate,
             lineage: Mutex::new(lineage),
             clock_rebase,
@@ -1044,6 +1076,48 @@ fn teardown_mm_and_files<P: Platform>(
     tasks.drain_deferred_list(&mut deferred, thread, |_| {});
     let _ = mm.destroy_address_space(thread, as_handle);
     destroy_file_contents(mm, lazy_backing_files, restored_files, thread);
+}
+
+struct PreSpawnState<P: Platform> {
+    quiescence: Arc<QuiescenceDomain>,
+    tasks: Arc<TaskTables>,
+    mm: Arc<MmManager<P>>,
+    owner: PrivateOwner<Task>,
+    thread_group: Handle<ThreadGroup>,
+    as_handle: Handle<AddressSpace>,
+    lazy_backing_files: Vec<Handle<FileContent>>,
+    restored_files: Vec<(u64, Handle<FileContent>)>,
+}
+
+struct PreSpawnCleanupGuard<P: Platform> {
+    inner: Option<PreSpawnState<P>>,
+}
+
+impl<P: Platform> PreSpawnCleanupGuard<P> {
+    fn take(&mut self) -> PreSpawnState<P> {
+        self.inner.take().expect("PreSpawnCleanupGuard armed")
+    }
+}
+
+impl<P: Platform> Drop for PreSpawnCleanupGuard<P> {
+    fn drop(&mut self) {
+        if let Some(state) = self.inner.take() {
+            let thread = state.quiescence.register();
+            teardown_task_and_mm(
+                &state.tasks,
+                state.mm.as_ref(),
+                Some(state.owner),
+                -1,
+                state.thread_group,
+                state.as_handle,
+                &state.lazy_backing_files,
+                &state.restored_files,
+                &thread,
+            );
+            drop(state.mm);
+            drop(thread);
+        }
+    }
 }
 
 struct VcpuCleanupGuard<P: Platform> {
