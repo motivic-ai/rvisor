@@ -1277,9 +1277,9 @@ Run by the orchestrator on a rented machine; raw output posted on issue 255 and 
 | CounterAdd 16c, P=16 | 561,112–630,218 ops/s | Valkey 419,915–450,745 | rvisor ahead by 1.24–1.50x |
 | Lock 16c | 22,762–25,014 cyc/s | Valkey 16,745–16,861 | rvisor ahead by 1.35–1.49x |
 | DictPut 64 B, 16c, B=64 | 1,270,666–1,290,056 keys/s | Valkey MSET 1,351,801–1,401,061 | Valkey ahead by 5–10%, disjoint |
-| Ring append durable (all sizes/batches) | 95,869–2,612,502 msgs/s | NATS JS File `sync_interval=always` 5,842–8,770 | rvisor ahead by one to two orders of magnitude (per-row cells in the raw output) |
+| Ring append durable (all sizes/batches) | 95,869–2,612,502 msgs/s | NATS JS File `sync_interval=always` 5,842–8,770 | rvisor ahead by 14–305x per row (cells in the raw output) |
 
-What this settles, against the WSL2 numbers above: on a real disk the group-commit path wins once there is concurrency (16 clients, pipelining) and loses by about 10 µs per op at one client with one op in flight (trial 1 DictPut p50 151 µs against 145 µs), and on 64-key batches. The single-client and batch gaps are the next hill-climb on durable writes; the WSL2 host cannot measure them (its `fdatasync` costs 1–1.5 ms). The "25.75x" before/after in the Wave 3 section was measured on WSL2 only.
+What this settles, against the WSL2 numbers above: on a real disk the group-commit path wins once there is concurrency (16 clients, pipelining) and loses by 6–20 µs p50 per op at one client with one op in flight (DictPut 6.2–15.3 µs, CounterAdd 11.8–19.8 µs across the three trials), and on 64-key batches. The single-client and batch gaps are the next hill-climb on durable writes; the WSL2 host cannot measure them (its `fdatasync` costs 1–1.5 ms). The "25.75x" before/after in the Wave 3 section was measured on WSL2 only.
 
 
 #### Trial, raw
