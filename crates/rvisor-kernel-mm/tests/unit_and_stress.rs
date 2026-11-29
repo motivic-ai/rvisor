@@ -1047,6 +1047,8 @@ fn copy_out_upgrades_unshared_write_protected_pages_before_writing_in_place() {
     assert_eq!(mm.installed_prot(child, shared).unwrap(), None);
     mm.write_guest_u64(child, shared, 0x77).unwrap();
     assert_eq!(mm.installed_prot(child, shared).unwrap(), Some(rwx));
+    let cspace = mm.platform_space(child).unwrap();
+    assert_eq!(platform.lookup_page(cspace, shared).unwrap().prot, rwx);
     assert_eq!(mm.read_guest_u64(parent, shared).unwrap(), 0x77);
     mm.destroy_address_space(&thread, child).unwrap();
 

@@ -95,10 +95,10 @@
 //!     (1) kernel-mm `write_file` (`write(2)`) and `ftruncate`'s end-of-file tail zeroing
 //!     into a mapped page-cache frame, and a future `PTRACE_POKETEXT`. These need a
 //!     `Platform` hook that kernel-mm calls (issue 360). Kernel writes through `copy_out`
-//!     and `zero_user` are not affected: before writing an executable page that is
-//!     installed without write here (fork or a live snapshot write-protected it), or a
-//!     `MAP_SHARED` one not installed in the writing space, kernel-mm takes a write fault,
-//!     and its `protect` or writable `map` drops the copy.
+//!     and `zero_user` are not affected: before writing an executable page that the
+//!     writing space has installed without write (fork or a live snapshot write-protected
+//!     it), or a `MAP_SHARED` one it has not installed, kernel-mm takes a write fault, and
+//!     its `protect` or writable `map` drops the copy.
 //!   - Identity: 64-bit Linux has no per-thread descriptor (`set_thread_area` is
 //!     compat-only, the LDT is per mm), so a guest `gs_base` of 0 is virtualised as
 //!     "hardware `%gs` = this thread's [`VcpuShm`]". `__rvisor_stub_ut_entry` checks
