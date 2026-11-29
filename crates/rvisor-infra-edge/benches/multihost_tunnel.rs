@@ -56,8 +56,9 @@ const PEER_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 51);
 const PEER_PORT: u16 = 4000;
 const IP_UDP_HDR: usize = 28;
 const RTT_PAYLOAD: usize = 64;
-// Inner 1380 B + 48 B RVTN header + 32 B HMAC + 28 B outer IP/UDP = 1488 B, under a 1500 B MTU.
-const BULK_PAYLOAD: usize = 1352;
+// Inner 1292 B + 48 B RVTN header + 32 B HMAC + 28 B outer IP/UDP = 1400 B on the wire.
+const BULK_PAYLOAD: usize = 1264;
+const TUNNEL_OUTER: usize = BULK_PAYLOAD + 2 * IP_UDP_HDR + 80;
 const TCP_CHUNK: usize = 64 * 1024;
 
 const CONNECT_DEADLINE: Duration = Duration::from_secs(600);
@@ -66,6 +67,8 @@ const IDLE_DEADLINE: Duration = Duration::from_secs(300);
 const PHASE_DEADLINE: Duration = Duration::from_secs(120);
 const RTT_TIMEOUT: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_millis(50);
+const SPIN_IDLE: Duration = Duration::from_millis(10);
+const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 
 type Res<T> = Result<T, String>;
 
@@ -81,14 +84,14 @@ impl<T, E: Display> Ctx<T> for Result<T, E> {
 
 fn main() -> ExitCode {
     let role = env::var("RVISOR_NET_ROLE").unwrap_or_default();
-    let result = match role.as_str() {
-        "" => single_host(),
+    let result = Params::from_env().and_then(|p| match role.as_str() {
+        "" => single_host(&p),
         "switch" => env_addr("RVISOR_LISTEN")
             .and_then(|a| TcpListener::bind(a).ctx("bind RVISOR_LISTEN"))
             .and_then(serve_switch),
-        "edge" => env_addr("RVISOR_NET_PEER_ADDR").and_then(|a| drive(a, "multi-host")),
+        "edge" => env_addr("RVISOR_NET_PEER_ADDR").and_then(|a| drive(a, "multi-host", &p)),
         other => Err(format!("unknown RVISOR_NET_ROLE `{other}` (switch|edge)")),
-    };
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -105,17 +108,23 @@ fn env_addr(name: &str) -> Res<SocketAddr> {
 }
 
 fn env_num(name: &str, default: u64) -> Res<u64> {
-    match env::var(name) {
-        Ok(v) => v.parse().map_err(|_| format!("{name} is not a number")),
-        Err(_) => Ok(default),
+    let n = match env::var(name) {
+        Ok(v) => v
+            .parse()
+            .map_err(|_| format!("{name} is not a number: `{v}`"))?,
+        Err(_) => default,
+    };
+    if n == 0 {
+        return Err(format!("{name} must be at least 1"));
     }
+    Ok(n)
 }
 
-fn single_host() -> Res<()> {
+fn single_host(p: &Params) -> Res<()> {
     let listener = TcpListener::bind("127.0.0.1:0").ctx("bind loopback control")?;
     let addr = listener.local_addr().ctx("control addr")?;
     let server = thread::spawn(move || serve_switch(listener));
-    let driven = drive(addr, "single-host loopback");
+    let driven = drive(addr, "single-host loopback", p);
     let served = server
         .join()
         .map_err(|_| "switch role panicked".to_owned())?;
@@ -134,6 +143,40 @@ fn udp_socket(ip: IpAddr) -> Res<UdpSocket> {
 
 fn bufs(s: &UdpSocket) -> (usize, usize) {
     configure_udp_socket_buffers(s, 0, 0)
+}
+
+fn host_mtu(ip: IpAddr) -> usize {
+    let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+    if ip.is_loopback() {
+        return read("/sys/class/net/lo/mtu".to_owned())
+            .trim()
+            .parse()
+            .unwrap_or(0);
+    }
+    let Ok(dir) = std::fs::read_dir("/sys/class/net") else {
+        return 0;
+    };
+    dir.flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "lo" && read(format!("/sys/class/net/{n}/operstate")).trim() != "down")
+        .filter_map(|n| read(format!("/sys/class/net/{n}/mtu")).trim().parse().ok())
+        .min()
+        .unwrap_or(0)
+}
+
+// Cumulative kernel drop counter of the bound UDP socket on `port`, from /proc/net/udp{,6}.
+fn udp_drops(port: u16) -> Option<u64> {
+    let want = format!(":{port:04X}");
+    ["/proc/net/udp", "/proc/net/udp6"].iter().find_map(|path| {
+        std::fs::read_to_string(path)
+            .ok()?
+            .lines()
+            .skip(1)
+            .find_map(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                (f.get(1)?.ends_with(&want)).then(|| f.last()?.parse().ok())?
+            })
+    })
 }
 
 struct Ctl {
@@ -171,6 +214,23 @@ impl Ctl {
     fn call(&mut self, line: &str, expect: &str, n: usize) -> Res<Vec<u64>> {
         self.send(line)?;
         fields(&self.recv()?, expect, n)
+    }
+
+    fn call_within(
+        &mut self,
+        line: &str,
+        expect: &str,
+        n: usize,
+        limit: Duration,
+    ) -> Res<Vec<u64>> {
+        self.writer
+            .set_read_timeout(Some(limit))
+            .ctx("control timeout")?;
+        let r = self.call(line, expect, n);
+        self.writer
+            .set_read_timeout(Some(IDLE_DEADLINE))
+            .ctx("control timeout")?;
+        r
     }
 }
 
@@ -270,7 +330,7 @@ fn serve_switch(listener: TcpListener) -> Res<()> {
         .ctx("register sandbox")?;
 
     let udp_echo = udp_socket(local_ip)?;
-    udp_echo.set_read_timeout(Some(POLL)).ctx("echo timeout")?;
+    udp_echo.set_nonblocking(true).ctx("echo nonblocking")?;
     let tcp = TcpListener::bind((local_ip, 0)).ctx("bind tcp")?;
     tcp.set_nonblocking(true).ctx("tcp nonblocking")?;
     let udp_port = udp_echo.local_addr().ctx("echo addr")?.port();
@@ -287,7 +347,8 @@ fn serve_switch(listener: TcpListener) -> Res<()> {
         s.spawn(|| tcp_loop(&tcp, stop));
         let r = (|| {
             ctl.send(&format!(
-                "READY {tunnel_port} {udp_port} {tcp_port} {tun_rcv} {tun_snd}"
+                "READY {tunnel_port} {udp_port} {tcp_port} {tun_rcv} {tun_snd} {}",
+                host_mtu(local_ip)
             ))?;
             switch_commands(&mut ctl, switch, local_ip, edge_ip, &guest_tx)
         })();
@@ -321,10 +382,11 @@ fn switch_commands(
                 let (tx, rx) = mpsc::channel();
                 guest.send((secs, tx)).ctx("guest gone")?;
                 let sent = rx
-                    .recv_timeout(Duration::from_secs(secs) + PHASE_DEADLINE)
+                    .recv_timeout(Duration::from_secs(secs) + DRAIN_DEADLINE)
                     .ctx("guest blast")?;
                 let mut after = switch.stats().tunnel_tx_datagrams;
-                loop {
+                let drain_end = Instant::now() + DRAIN_DEADLINE;
+                while Instant::now() < drain_end {
                     thread::sleep(POLL);
                     let now = switch.stats().tunnel_tx_datagrams;
                     if now == after {
@@ -405,13 +467,48 @@ fn guest_blast(nic: &mut WardenShmNicHandle, pkt: &[u8], secs: u64) -> u64 {
     }
 }
 
+// Spins like the switch and guest while traffic flows; sleeps only after SPIN_IDLE without any.
 fn udp_echo_loop(sock: &UdpSocket, stop: &AtomicBool) {
     let mut buf = [0u8; 2048];
+    let mut last = Instant::now();
     while !stop.load(Ordering::Acquire) {
-        if let Ok((n, src)) = sock.recv_from(&mut buf) {
-            let _ = sock.send_to(&buf[..n], src);
+        match sock.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                let _ = sock.send_to(&buf[..n], src);
+                last = Instant::now();
+            }
+            Err(_) => idle(last),
         }
     }
+}
+
+fn idle(last: Instant) {
+    if last.elapsed() < SPIN_IDLE {
+        std::hint::spin_loop();
+    } else {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn spin_read_exact(s: &mut TcpStream, buf: &mut [u8]) -> std::io::Result<()> {
+    let (mut got, mut last) = (0, Instant::now());
+    while got < buf.len() {
+        match s.read(&mut buf[got..]) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                got += n;
+                last = Instant::now();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if last.elapsed() > IDLE_DEADLINE {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                idle(last);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn blast_udp(local_ip: IpAddr, dst: SocketAddr, secs: u64) -> Res<u64> {
@@ -452,9 +549,19 @@ fn serve_tcp(mut s: TcpStream) -> std::io::Result<()> {
     let arg = u32::from_le_bytes([mode[1], mode[2], mode[3], mode[4]]);
     match mode[0] {
         b'E' => {
+            s.set_nonblocking(true)?;
             let mut buf = [0u8; RTT_PAYLOAD];
-            while s.read_exact(&mut buf).is_ok() {
-                s.write_all(&buf)?;
+            while spin_read_exact(&mut s, &mut buf).is_ok() {
+                let mut sent = 0;
+                while sent < buf.len() {
+                    match s.write(&buf[sent..]) {
+                        Ok(n) => sent += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::hint::spin_loop()
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         }
         b'B' => {
@@ -496,6 +603,22 @@ struct Params {
     bulk_secs: u64,
 }
 
+impl Params {
+    fn from_env() -> Res<Self> {
+        let rounds = env_num("RVISOR_NET_RTT_ROUNDS", 10_000)? as usize;
+        let bulk_secs = env_num("RVISOR_NET_BULK_SECS", 2)?;
+        if bulk_secs > 60 {
+            return Err("RVISOR_NET_BULK_SECS must be at most 60".to_owned());
+        }
+        Ok(Self {
+            trials: env_num("RVISOR_NET_TRIALS", 3)? as usize,
+            rounds,
+            warmup: rounds / 10,
+            bulk_secs,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Rtt {
     p50_us: f64,
@@ -519,17 +642,10 @@ struct Trials {
 
 const COLS: [&str; 3] = ["native UDP", "tunnel (RVTN v2 HMAC)", "native TCP"];
 
-fn drive(switch_ctl: SocketAddr, mode: &str) -> Res<()> {
-    let rounds = env_num("RVISOR_NET_RTT_ROUNDS", 10_000)? as usize;
-    let p = Params {
-        trials: env_num("RVISOR_NET_TRIALS", 3)? as usize,
-        rounds,
-        warmup: rounds / 10,
-        bulk_secs: env_num("RVISOR_NET_BULK_SECS", 2)?,
-    };
+fn drive(switch_ctl: SocketAddr, mode: &str, p: &Params) -> Res<()> {
     println!("=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===");
     println!(
-        "mode={mode} trials={} rtt_rounds={} warmup={} bulk_secs={} rtt_payload={RTT_PAYLOAD}B bulk_payload={BULK_PAYLOAD}B cpus={}",
+        "mode={mode} trials={} rtt_rounds={} warmup={} bulk_secs={} rtt_payload={RTT_PAYLOAD}B bulk_payload={BULK_PAYLOAD}B tunnel_outer={TUNNEL_OUTER}B cpus={}",
         p.trials,
         p.rounds,
         p.warmup,
@@ -584,7 +700,7 @@ fn drive(switch_ctl: SocketAddr, mode: &str) -> Res<()> {
             grant.port_count
         ),
         "READY",
-        5,
+        6,
     )?;
     let tunnel = SocketAddr::new(switch_ip, ready[0] as u16);
     let udp_echo = SocketAddr::new(switch_ip, ready[1] as u16);
@@ -614,9 +730,23 @@ fn drive(switch_ctl: SocketAddr, mode: &str) -> Res<()> {
         ready[3] as usize,
         ready[4] as usize,
     ];
-    if all_bufs.iter().any(|&b| b < DEFAULT_UDP_SOCKET_BUF_BYTES) {
+    // Linux reports twice the granted size, so an unclamped 4 MiB request reads back as 8 MiB.
+    if all_bufs
+        .iter()
+        .any(|&b| b < 2 * DEFAULT_UDP_SOCKET_BUF_BYTES)
+    {
         println!(
-            "WARNING: a socket buffer is below the {DEFAULT_UDP_SOCKET_BUF_BYTES} B production request; raise net.core.rmem_max and net.core.wmem_max"
+            "WARNING: a socket buffer was clamped below the {DEFAULT_UDP_SOCKET_BUF_BYTES} B production request; raise net.core.rmem_max and net.core.wmem_max to at least {DEFAULT_UDP_SOCKET_BUF_BYTES}"
+        );
+    }
+    let (edge_mtu, switch_mtu) = (host_mtu(local_ip), ready[5] as usize);
+    println!(
+        "mtu: edge host {edge_mtu}, switch host {switch_mtu} (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram {TUNNEL_OUTER} B, native UDP bulk datagram {} B",
+        BULK_PAYLOAD + IP_UDP_HDR
+    );
+    if edge_mtu.min(switch_mtu) < TUNNEL_OUTER {
+        println!(
+            "WARNING: an MTU is below the {TUNNEL_OUTER} B tunnel bulk datagram; the tunnel column will be IP-fragmented and native UDP will not"
         );
     }
 
@@ -627,17 +757,17 @@ fn drive(switch_ctl: SocketAddr, mode: &str) -> Res<()> {
     for t in 1..=p.trials {
         println!("--- trial {t}/{} ---", p.trials);
         let rtt = [
-            udp_rtt(&client, udp_echo, &p, 0, |seq| {
+            udp_rtt(&client, udp_echo, p, 0, |seq| {
                 let mut b = vec![0x5A; RTT_PAYLOAD];
                 b[..8].copy_from_slice(&seq.to_le_bytes());
                 b
             })?,
-            udp_rtt(&peer, inet, &p, IP_UDP_HDR, |seq| {
+            udp_rtt(&peer, inet, p, IP_UDP_HDR, |seq| {
                 let mut b = [0x5A; RTT_PAYLOAD];
                 b[..8].copy_from_slice(&seq.to_le_bytes());
                 build_ipv4_udp_packet(PEER_IP, SHARED_IP, PEER_PORT, shared_port, &b)
             })?,
-            tcp_rtt(tcp, &p)?,
+            tcp_rtt(tcp, p)?,
         ];
         for (i, r) in rtt.iter().enumerate() {
             println!(
@@ -648,6 +778,13 @@ fn drive(switch_ctl: SocketAddr, mode: &str) -> Res<()> {
         }
         let native_rx = udp_socket(local_ip)?;
         let native_port = native_rx.local_addr().ctx("bulk addr")?.port();
+        let peer_port = peer.local_addr().ctx("peer addr")?.port();
+        let tunnel_port = edge.tunnel_addr().port();
+        let drops_before = [
+            udp_drops(native_port),
+            udp_drops(tunnel_port),
+            udp_drops(peer_port),
+        ];
         let bulk = [
             udp_bulk(
                 &mut ctl,
@@ -683,6 +820,16 @@ fn drive(switch_ctl: SocketAddr, mode: &str) -> Res<()> {
             );
             all.bulk[i].push(*b);
         }
+        let d = |i: usize, port| match (drops_before[i], udp_drops(port)) {
+            (Some(a), Some(b)) => (b - a).to_string(),
+            _ => "n/a".to_owned(),
+        };
+        println!(
+            "  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver {}, edge tunnel socket {}, tunnel peer socket {}",
+            d(0, native_port),
+            d(1, tunnel_port),
+            d(2, peer_port)
+        );
     }
     ctl.call("BYE", "BYE", 0)?;
 
@@ -787,7 +934,14 @@ fn tcp_rtt(dst: SocketAddr, p: &Params) -> Res<Rtt> {
     let msg = [0x5Au8; RTT_PAYLOAD];
     let mut back = [0u8; RTT_PAYLOAD];
     let mut samples = Vec::with_capacity(p.rounds);
+    let end = Instant::now() + PHASE_DEADLINE;
     for i in 0..p.warmup + p.rounds {
+        if Instant::now() > end {
+            return Err(format!(
+                "tcp rtt: phase deadline after {} samples",
+                samples.len()
+            ));
+        }
         let t0 = Instant::now();
         s.write_all(&msg).ctx("tcp rtt write")?;
         s.read_exact(&mut back).ctx("tcp rtt read")?;
@@ -821,7 +975,7 @@ fn udp_bulk(ctl: &mut Ctl, sock: &UdpSocket, cmd: &str, len: usize, secs: u64) -
             }
             (n, first.map_or(Duration::ZERO, |f| last - f))
         });
-        let reply = ctl.call(cmd, "DONE", 2);
+        let reply = ctl.call_within(cmd, "DONE", 2, Duration::from_secs(secs) + PHASE_DEADLINE);
         done.store(true, Ordering::Release);
         let (received, span) = rx.join().map_err(|_| "bulk receiver panicked".to_owned())?;
         let reply = reply?;
