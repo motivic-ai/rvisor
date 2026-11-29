@@ -64,6 +64,7 @@ fn guest_runs_data_ops_through_rvisor_data_file() {
         for line in [
             "dict_put n=40 ",
             "dict_get n=40 ",
+            "dict_get_loop n=40 ",
             "ring_append msgs=64 ",
             "queue_put_get msgs=128 ",
             "DATA_GUEST_OK transport=file",

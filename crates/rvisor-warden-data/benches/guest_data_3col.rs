@@ -63,6 +63,7 @@ mod bench {
         ("dict_put", "p99_ns", "Dict put p99 (us)"),
         ("dict_get", "p50_ns", "Dict get p50 (us)"),
         ("dict_get", "p99_ns", "Dict get p99 (us)"),
+        ("dict_get_loop", "mean_ns", "Dict get mean, no clock (us)"),
         ("ring_append", "msgs_per_s", "Ring append (M msgs/s)"),
         ("ring_append", "mib_per_s", "Ring append (MiB/s)"),
         ("queue_put_get", "msgs_per_s", "Queue put+get (M msgs/s)"),
@@ -142,7 +143,7 @@ mod bench {
 
     fn scaled(metric: &str, v: f64) -> f64 {
         match metric {
-            "p50_ns" | "p99_ns" => v / 1e3,
+            "p50_ns" | "p99_ns" | "mean_ns" => v / 1e3,
             "msgs_per_s" => v / 1e6,
             _ => v,
         }
@@ -229,8 +230,8 @@ mod bench {
             "runsc --platform=systrap",
             "rvisor SeccompTrap Forward",
             "rvisor SeccompTrap Coalesce",
-            "rvisor Ptrace Coalesce",
-            "rvisor KVM Coalesce",
+            "rvisor Ptrace Forward",
+            "rvisor KVM Forward",
         ];
         let mut cols: Vec<Column> = labels
             .iter()
@@ -278,8 +279,8 @@ mod bench {
                     },
                     2 => rvisor_run(systrap(), &elf, &sock, WriteMode::Forward, &tag),
                     3 => rvisor_run(systrap(), &elf, &sock, WriteMode::Coalesce, &tag),
-                    4 => rvisor_run(ptrace(), &elf, &sock, WriteMode::Coalesce, &tag),
-                    _ => rvisor_run(kvm(), &elf, &sock, WriteMode::Coalesce, &tag),
+                    4 => rvisor_run(ptrace(), &elf, &sock, WriteMode::Forward, &tag),
+                    _ => rvisor_run(kvm(), &elf, &sock, WriteMode::Forward, &tag),
                 };
                 match res {
                     Ok(s) => {

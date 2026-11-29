@@ -270,6 +270,24 @@ fn dict(c: &mut Conn, tag: &str, iters: usize, msg: usize) -> Res<()> {
         }
         t0 = t2;
     }
+    let key = format!("k{:08}", warm + iters - 1);
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let id = c.begin(OP_DICT_GET);
+        put_u64(&mut c.tx, oid);
+        put_u32(&mut c.tx, 1);
+        put_bytes(&mut c.tx, key.as_bytes());
+        c.send()?;
+        let mut r = Rd {
+            b: c.recv(id)?,
+            o: 0,
+        };
+        if r.u32()? != 1 || r.u8()? != 1 {
+            return Err(format!("DictGet {key} missing"));
+        }
+    }
+    let mean = t0.elapsed().as_nanos() as u64 / iters as u64;
+    println!("dict_get_loop n={iters} mean_ns={mean}");
     println!(
         "dict_put n={iters} p50_ns={} p99_ns={}",
         pct(&mut puts, 50),
