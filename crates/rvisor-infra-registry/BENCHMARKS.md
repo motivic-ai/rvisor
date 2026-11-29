@@ -886,7 +886,7 @@ Set up once, by hand (the harness makes no bucket-admin or IAM calls and writes 
     "Expiration": {"Days": 1}, "NoncurrentVersionExpiration": {"NoncurrentDays": 1},
     "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}}]}
   ```
-- Credentials limited to those two buckets. The unversioned bucket needs the two version actions as well, because cleanup and the leftover check go through `ListObjectVersions` and delete `null` versions (so a bucket that is versioned by mistake is still emptied). `CopyObject` is `s3:GetObject` on the source plus `s3:PutObject` on the destination. This policy has not been exercised against AWS; if a listing answers `HTTP 403 AccessDenied`, drop the `Condition`.
+- Credentials limited to those two buckets. The unversioned bucket needs the two version actions as well, because cleanup and the leftover check go through `ListObjectVersions` and delete `null` versions (so a bucket that is versioned by mistake is still emptied). `CopyObject` is `s3:GetObject` on the source plus `s3:PutObject` on the destination. `s3:ListBucket` carries no prefix condition on purpose: AWS answers `HeadObject` on a missing key with `404` only when the caller has `s3:ListBucket` on the bucket, and `403` otherwise; a HEAD has no `s3:prefix`, so a prefix condition would not match it, and staging GC phase 2 HEADs keys that are absent by design. The object actions are confined to `rvisor-bench/*` by `Resource`; an unconditioned list on two dedicated buckets shows only key names. This is reasoned from AWS's documented `HeadObject` behaviour and has not been tried against AWS. If the AWS column fails with any `HTTP 403`, including a bare `HTTP 403 Forbidden` on a HEAD (no S3 code: a HEAD response has no body), check this policy first.
   ```json
   {"Version": "2012-10-17", "Statement": [
     {"Effect": "Allow",
@@ -894,10 +894,9 @@ Set up once, by hand (the harness makes no bucket-admin or IAM calls and writes 
      "Resource": ["arn:aws:s3:::<versioned>/rvisor-bench/*", "arn:aws:s3:::<unversioned>/rvisor-bench/*"]},
     {"Effect": "Allow",
      "Action": ["s3:ListBucket", "s3:ListBucketVersions"],
-     "Resource": ["arn:aws:s3:::<versioned>", "arn:aws:s3:::<unversioned>"],
-     "Condition": {"StringLike": {"s3:prefix": "rvisor-bench/*"}}}]}
+     "Resource": ["arn:aws:s3:::<versioned>", "arn:aws:s3:::<unversioned>"]}]}
   ```
-- The credentials are read once and never refreshed, so they must stay valid for the whole run including cleanup: at least the `timeout` given to the largest scale below. `AWS_SESSION_TOKEN` is optional (long-lived keys need none); with `sts assume-role`, ask for `--duration-seconds 43200` where the role allows it (role chaining caps a session at 1 h, which is only enough for `1000`).
+- The credentials are read once per process and never refreshed, so the session must cover everything the block runs after it is issued: the build (up to 3,600 s), the `1000` run (1,800 s), the `100000` run (10,800 s) and up to two purges (7,200 s each), 30,600 s (8.5 h) in the worst case, plus the image pull. `AWS_SESSION_TOKEN` is optional (long-lived keys need none); with `sts assume-role`, ask for `--duration-seconds 43200` where the role allows it (role chaining caps a session at 1 h, which is only enough for `1000`). The optional `1000000` run needs another 43,200 s plus its purge: run it with a fresh session or long-lived keys.
 - `rustc 1.100.0` (installed by `rustup` from `rust-toolchain.toml`), `gcc`, `git`, `bash`. Docker is optional: without it, or if rustfs fails to start, the rustfs column stays empty and the other two still run.
 
 The command, from nothing. Export the variables it names in the environment first, by whatever means keeps them out of the log:
@@ -919,6 +918,7 @@ The command, from nothing. Export the variables it names in the environment firs
 # Runtime of the AWS column, estimated, not measured: ~3 min, ~15 min, ~1.5-2 h. The two local
 #   columns run first: 25-45 s and 982-1,122 s at the first two scales on the development host.
 # Leftovers: a run that fails or is killed is followed by purge_aws_run_prefix on its prefix.
+# The 100000 run starts when the AWS column passed at 1000, whatever the rustfs column did.
 (
 set -u +x
 for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION RVISOR_S3_BUCKET_VERSIONED RVISOR_S3_BUCKET_UNVERSIONED; do
@@ -930,7 +930,7 @@ grep -m1 'model name' /proc/cpuinfo; grep MemTotal /proc/meminfo
 if docker --version; then timeout 900 docker pull rustfs/rustfs:latest; else echo "no docker: the rustfs column stays empty"; fi
 BENCH="cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench"
 timeout 3600 $BENCH --no-run || exit 2
-run() { # run <objects> <timeout in seconds>
+run() { # run <objects> <timeout in seconds>; succeeds when the AWS column passed
   RVISOR_S3_BENCH_OBJECTS=$1 timeout -k 60 "$2" $BENCH bench_0 -- --ignored --nocapture --test-threads=1 2>&1 | tee "bench-$1.log"
   status=${PIPESTATUS[0]}
   echo "bench_0 with $1 objects: exit $status"
@@ -941,7 +941,7 @@ run() { # run <objects> <timeout in seconds>
       echo "purge of $prefix: exit $?"
     fi
   fi
-  return "$status"
+  grep -q '^  \[AWS S3\] leftover under run prefix: ver 0/0/0, unv 0/0/0 ' "bench-$1.log"
 }
 run 1000 1800 && run 100000 10800
 # Only if budgeted (1,412,855 requests, most of a day): run 1000000 43200
@@ -950,7 +950,7 @@ run 1000 1800 && run 100000 10800
 
 What it does and what to expect:
 
-- Each `run` executes all three columns in one process, so they share the machine and the run. Exit `0` means every column that ran left nothing under its prefix. Exit `124` is the `timeout`.
+- Each `run` executes all three columns in one process, so they share the machine and the run. Exit `0` means every column that ran left nothing under its prefix. Exit `124` is the `timeout`; `137` is a run that ignored the `SIGTERM` and was killed 60 s later. A failed rustfs column (for example `HTTP 503` on a loaded host) fails `bench_0` too, but the block decides on the AWS column alone: `run` succeeds when the log shows `[AWS S3] leftover under run prefix: ver 0/0/0, unv 0/0/0`, so a flaky local column never skips the `100000` AWS run.
 - **Missing variables.** The block checks the five variables before it clones anything. The harness checks them again: with either `RVISOR_S3_BUCKET_*` variable set, a missing one of the five panics before any column runs (`AWS column requested by [...] but not run: AWS_REGION unset`), so a half-set environment never yields a run with an empty AWS column. With neither bucket variable set, the AWS column is printed as `empty, not run: ... unset` and the local columns run as usual.
 - **Leftovers.** A column that fails purges its own prefix from a drop guard. If the process is killed instead (the `timeout`, a signal), or the guard fails too, the block runs `purge_aws_run_prefix` on the `rvisor-bench/<hex>` prefix that the header line printed: it deletes every version and delete marker under that prefix in both buckets and exits non-zero unless both are empty. To do the same by hand, with the same environment:
   `RVISOR_S3_BENCH_PURGE_PREFIX=rvisor-bench/<hex> cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench purge_aws_run_prefix -- --ignored --nocapture`
@@ -966,6 +966,7 @@ What it does and what to expect:
 
   PUT, CopyObject and both lists bill at the PUT tier, GET and HEAD at the GET tier, and single DELETEs are free; count DeleteObjects (a POST) at the PUT tier to be safe. That is 2,657 / 112,436 / 1,110,446 PUT-tier requests at the first three scales; price them from the current S3 price sheet for the region.
 - **Runtime.** Measured on the development host, for the two local columns together: 25–45 s at `1000` (103–201 s when the host was overloaded, round 3), 982 s and 1,122 s at `100000` (rustfs spends most of it inside `DeleteObjects`, 4–7 ms per object). Not measured, estimated at ~50 ms per request from inside the region, each on a new TCP+TLS connection (`Connection: close`): the AWS column takes ~3 min at `1000`, ~15 min at `100000`, ~1.5–2 h at `1000000`; from outside AWS, several times that. The local columns at `1000000` are not measured either; by the per-object cost above, rustfs alone would take about 3 h. The `timeout` values in the block leave at least 3× over these figures.
+- **A bare `HTTP 400` or `HTTP 403` on a HEAD.** A HEAD response has no body, so the error carries no S3 code. A `400` there is most likely an expired session token (`ExpiredToken`); a `403` is most likely the policy (no `s3:ListBucket`, see above), clock skew (`RequestTimeTooSkewed`) or a key without access. The first AWS request is a PUT, which does carry the code, so a wrong region, skew or bad keys usually show up there first.
 - **No retries in the measured phases.** One transient S3 error (`HTTP 500`/`503`, a reset connection) fails the AWS column; the request counts sent so far are still printed, the prefix is purged, and the scale has to be run again.
 
 

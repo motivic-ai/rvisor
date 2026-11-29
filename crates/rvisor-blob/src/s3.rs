@@ -1668,7 +1668,9 @@ impl S3Store {
     }
 
     /// Permanently delete every object version and delete marker under `prefix`, which is
-    /// relative to the store prefix (`""` purges the whole store prefix). A store without a
+    /// relative to the store prefix (`""` purges the whole store prefix). `prefix` is a plain
+    /// string prefix: `"x1"` also matches `x10/...`, so end it in `/` to purge one directory
+    /// (the match never leaves the store prefix). A store without a
     /// prefix is refused, so a purge can never reach outside a configured prefix. Lists via
     /// `ListObjectVersions` even on an unversioned bucket (versions there are `null`), so a
     /// bucket that turns out to be versioned is still emptied. Lists one page of up to 1000,
