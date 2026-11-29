@@ -273,6 +273,7 @@ else
     for p in cuda_plain cuda_uvm; do
         [ -x "$WORK/$p" ] && record_runsc "$p" 120 "$WORK/$p"
     done
+    $SUDO umount "$WORK/runsc/root/null-netns" 2>/dev/null
     $SUDO rm -rf "$WORK/runsc"
 fi
 

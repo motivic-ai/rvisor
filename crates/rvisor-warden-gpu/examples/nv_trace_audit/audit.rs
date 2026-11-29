@@ -678,6 +678,23 @@ impl Audit<'_> {
             Ok(r) => {
                 self.return_mismatch += usize::from(i64::from(r) != ret);
                 let mem = self.mem.regions.lock().unwrap();
+                // A refusal by status: the proxy answered an RM call itself, with an error.
+                let after: Vec<Region> = regions
+                    .iter()
+                    .zip(mem.iter())
+                    .map(|(r, (_, got))| Region {
+                        post: got.clone(),
+                        ..r.clone()
+                    })
+                    .collect();
+                if !reached
+                    && let Some(status) = decode(node, request, &after).status.filter(|s| *s != 0)
+                {
+                    return (
+                        format!("DENIED (status {status:#x}, without the driver)"),
+                        None,
+                    );
+                }
                 let diff: Vec<String> = regions
                     .iter()
                     .zip(mem.iter())
@@ -1266,7 +1283,7 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
             let _ = writeln!(
                 o,
                 "gVisor column: {}; (a) denied here, gVisor allows; (b) denied by both; \
-                 (c) denied by both and in neither table; the proxy refuses with EINVAL",
+                 (c) denied by both and in neither table",
                 g.source
             );
         }
