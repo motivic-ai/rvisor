@@ -337,17 +337,22 @@ Comparison with the network swath's numbers for the same workload. In the same s
 
 ### 0c. Storage Swath's 3-Column Harnesses, One Command (`e5b8bfb`, 3 Back-to-Back Runs, Roadmap Step 6, Issue 140)
 
-`cargo xtask bench storage` runs the storage swath's two harnesses unchanged, each with the release command its crate's `BENCHMARKS.md` documents, after a `--no-run` build, under `timeout -k 30 1800`:
+`cargo xtask bench storage` runs the storage swath's two harnesses unchanged, each with the release command its crate's `BENCHMARKS.md` documents, after a `--no-run` build, under `timeout 1800`:
 
 - `cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1` (rootfs and volume VFS workloads, cold start from blobs; source of record: `crates/rvisor-image/BENCHMARKS.md`)
 - `cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1` (cold start, live 16 MiB full/delta snapshot, lazy and eager restore, `runsc` checkpoint/restore under `unshare -Urm`; source of record: `crates/rvisor-warden/BENCHMARKS.md`)
 
 Both run even if the first fails, and the command exits non-zero if either did. `RVISOR_WARDEN_BIN` and `RVISOR_WARDEN_EXTRA_ARGS` pass through to `storage_runsc_bench` from the environment. The runs below did not set them, so that harness's `rvisor` column is empty with its own reason (`rvisor-warden guest rootfs/volume/pager runtime not yet wired`).
 
+A harness that runs past 1800 s is reported as `timed out after 1800 s`. `timeout` puts the harness in its own process group, so a Ctrl-C at the terminal stops `xtask` but not the harness, which then runs until it ends or the timeout fires. The measured commit `e5b8bfb` used `timeout -k 30 1800`. The kill-after was dropped in review because the SIGKILL it sends to its own group was reported as an out-of-memory kill. For a run that ends in time, the only other change is that the harness's stderr reaches the terminal directly instead of through `xtask`'s relay.
+
 Command (machine, toolchain and `runsc` as in §0; the guest workload is built with `musl-gcc` over gcc 13.3.0; code at `e5b8bfb` on `main` `e0866d8`, with the root `Cargo.toml` of PR #436 applied locally because `main` at `e0866d8` did not parse (two `rustix` keys); nothing else differs):
 
 ```bash
-for i in 1 2 3; do uptime; cargo xtask bench storage; done
+for i in 1 2 3; do
+  { echo "=== STORAGE RUN $i ==="; uptime; } > run$i.log
+  timeout 4000 cargo xtask bench storage >> run$i.log 2>&1; echo "exit=$?" >> run$i.log; uptime >> run$i.log
+done
 ```
 
 All three exited 0, and each harness reported `1 passed`. The 1-minute load average at the start of the runs was `64.5`, `53.3` and `54.1` on 32 threads, and `85.2` at the end. Each harness takes the median of its own 3 trials per invocation. The ranges below are the spread of those medians across the three invocations, for a few headline rows. Every row is in the raw output below.
@@ -364,6 +369,8 @@ All three exited 0, and each harness reported `1 passed`. The 1-minute load aver
 | Lazy restore, time to `RESUMED` | — | `87.83–121.52 ms` | `11.01–21.19 ms` | `7.83–34.18 ms` |
 
 Nothing is decided here. The host was loaded and the third run's spreads are several times the first two's. KVM is nested under WSL2, so its timings are not realistic. The storage swath's files remain the source of record for these workloads. This section shows that the one command runs both harnesses on this host.
+
+Check at `51cc30c` (after the review fix, on `main` `5daf4d5`): the same loop, 3 more runs. All exited 0 with both harnesses `1 passed`. The 1-minute load average at the start of each run was `95.5`, `73.3` and `72.9`. Their numbers are not recorded here. A reviewer's single run on the same host, at load average 111–138, failed in `snapshot_runsc_bench` (`live Delta snapshot: Snapshot(Mm(InvalidAddressSpace))`). That is issue #483: 1 failure in 8 invocations here, and `bench storage` reported it and exited 1.
 
 ### 1. Three-Column Runtime Scoreboard — Freestanding Probe + `runsc` OCI Checkpoint/Restore (`35910e6`, 3 Back-to-Back Runs, Issue #140)
 
@@ -922,7 +929,7 @@ Speed (secondary):
 
 ## Verbatim Raw Output — `cargo xtask bench storage` (Commit `e5b8bfb`, 3 Runs)
 
-Removed: cargo's `Compiling`, `Executable` and `Blocking waiting` lines, the workspace's `unused workspace dependency` warning, and blank lines. Nothing else.
+`run1.log`, `run2.log` and `run3.log` from the loop in §0c, concatenated. Removed: cargo's `Compiling`, `Executable` and `Blocking waiting` lines, the workspace's `unused workspace dependency` warning, and blank lines. Nothing else.
 
 <details><summary>raw output, 3 runs</summary>
 
