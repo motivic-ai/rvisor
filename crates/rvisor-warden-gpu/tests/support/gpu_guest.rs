@@ -345,7 +345,7 @@ fn bench_steps(iters: usize, rounds: usize) -> Result<(), c_int> {
     let adapter = dxg_enum_first(dxg)?;
     let mut adapter_type = 0u32;
     for round in 1..=rounds {
-        measure("getppid", round, iters, || unsafe { getppid() } > 0)?;
+        measure("getppid", round, iters, || unsafe { getppid() } >= 0)?;
         measure("LX_DXQUERYADAPTERINFO", round, iters, || {
             query_adapter_type(dxg, adapter.handle, &mut adapter_type) == 0
         })?;

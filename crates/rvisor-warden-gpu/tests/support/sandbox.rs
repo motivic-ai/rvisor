@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Shared harness for `tests/gpu_chardev.rs` and `examples/bench_gpu_chardev`: builds the
 //! static musl guest, runs it on `PtracePlatform` with a real `Vfs` + `/dev`, and owns the
 //! `rvisor-warden-gpuio` broker child.
