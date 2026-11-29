@@ -1,7 +1,8 @@
 """A sandbox's console over `GET /v1/sandboxes/<id>/attach`, upgraded to `rvisor-console/1`.
 
 After the `101` both directions carry frames `[type: u8][len: u32 LE][payload]`,
-`len <= 65536`. Either side ignores a type it does not know.
+`len <= 65536`. Either side ignores a type it does not know. A server sends an empty
+`Output` frame on a stream that carried nothing for a while (a heartbeat).
 """
 
 from __future__ import annotations
@@ -71,12 +72,25 @@ class SandboxOutput:
 
 class ConsoleSession:
     """An attached console. `recv` belongs to one thread; the send methods may be called
-    from any thread, and each frame is written whole."""
+    from any thread, and each frame is written whole.
 
-    def __init__(self, sock: socket.socket, initial: bytes = b"") -> None:
+    With `heartbeat_timeout` (seconds), once the server has sent a heartbeat, a `recv` that
+    sees no frame for that long raises `TransportError`: a server that sends no heartbeats
+    is never declared dead for being quiet.
+    """
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        initial: bytes = b"",
+        heartbeat_timeout: float | None = None,
+    ) -> None:
         self._sock = sock
+        self._send_sock = sock.dup()
         self._buf = bytearray(initial)
         self._send_lock = threading.Lock()
+        self._heartbeat_timeout = heartbeat_timeout if heartbeat_timeout else None
+        self.heartbeat_armed = False
 
     def fileno(self) -> int:
         return self._sock.fileno()
@@ -104,6 +118,11 @@ class ConsoleSession:
                 if length > MAX_FRAME_PAYLOAD:
                     raise TransportError(f"console frame of {length} bytes exceeds {MAX_FRAME_PAYLOAD}")
                 self._fill(_HEADER.size + length)
+            except socket.timeout as exc:
+                raise TransportError(
+                    f"no frame from the server for {self._heartbeat_timeout} s although it sends "
+                    "heartbeats: the connection is dead"
+                ) from exc
             except OSError as exc:
                 raise TransportError(f"console stream failed: {exc}") from exc
             payload = bytes(self._buf[_HEADER.size : _HEADER.size + length])
@@ -119,12 +138,15 @@ class ConsoleSession:
                 return ConsoleExit(reason, code)
             if frame_type == FRAME_OUTPUT and payload:
                 return payload
+            if frame_type == FRAME_OUTPUT and self._heartbeat_timeout and not self.heartbeat_armed:
+                self._sock.settimeout(self._heartbeat_timeout)
+                self.heartbeat_armed = True
 
     def _send(self, frame_type: int, payload: bytes = b"") -> None:
         frame = _HEADER.pack(frame_type, len(payload)) + payload
         try:
             with self._send_lock:
-                self._sock.sendall(frame)
+                self._send_sock.sendall(frame)
         except OSError as exc:
             raise TransportError(f"console stream failed: {exc}") from exc
 
@@ -147,6 +169,7 @@ class ConsoleSession:
         except OSError:
             pass
         self._sock.close()
+        self._send_sock.close()
 
     def __enter__(self) -> ConsoleSession:
         return self

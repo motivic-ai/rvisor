@@ -88,6 +88,20 @@ class _ConsoleStub:
                 data = self.output[offset:]
                 extra = f"X-Rvisor-Output-Offset: {offset}\r\nX-Rvisor-Output-Next: {offset + len(data)}\r\n"
                 return self._reply(conn, 200, data, "application/octet-stream", extra)
+            if path in ("/v1/sandboxes/0:4/attach", "/v1/sandboxes/0:5/attach"):
+                conn.sendall(
+                    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+                    b"Upgrade: rvisor-console/1\r\n\r\n" + _frame(16, struct.pack("<Q", 0))
+                )
+                if path.startswith("/v1/sandboxes/0:4"):
+                    # A heartbeat between two outputs, another, then silence on an open stream.
+                    conn.sendall(_frame(17, b"a") + _frame(17) + _frame(17, b"b") + _frame(17))
+                    conn.recv(1)
+                else:
+                    # No heartbeats at all, quiet for a while, then the exit.
+                    time.sleep(0.6)
+                    conn.sendall(_frame(18, struct.pack("<Bi", 0, 0)))
+                return None
             if path == "/v1/sandboxes/0:2/attach":
                 return self._reply(conn, 409, b'{"error":"no_console","message":"no console"}')
             if path == "/v1/sandboxes/0:1/attach" or path == "/v1/sandboxes/0:3/attach":
@@ -189,6 +203,24 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(session.recv(), b"hello$ ")
             with self.assertRaises(TransportError):
                 session.recv()
+
+    def test_a_heartbeat_is_no_bytes_and_arms_the_liveness_timeout(self) -> None:
+        with self.client.attach_console("0:4", heartbeat_timeout=0.3) as session:
+            self.assertEqual(session.recv(), ConsoleStart(0))
+            self.assertEqual(session.recv(), b"a")
+            self.assertFalse(session.heartbeat_armed)
+            self.assertEqual(session.recv(), b"b")
+            self.assertTrue(session.heartbeat_armed)
+            started = time.monotonic()
+            with self.assertRaises(TransportError) as caught:
+                session.recv()
+            self.assertIn("connection is dead", str(caught.exception))
+            self.assertGreaterEqual(time.monotonic() - started, 0.25)
+
+    def test_a_server_without_heartbeats_is_not_declared_dead_for_being_quiet(self) -> None:
+        with self.client.attach_console("0:5", heartbeat_timeout=0.2) as session:
+            self.assertEqual(session.recv(), ConsoleStart(0))
+            self.assertEqual(session.recv(), ConsoleExit(0, 0))
 
     def test_exit_status_is_what_a_shell_reports(self) -> None:
         self.assertEqual(ConsoleExit(0, 7).status, 7)

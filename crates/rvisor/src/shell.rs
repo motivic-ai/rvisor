@@ -19,6 +19,8 @@ use rvisor_sdk::{
 };
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
 
+use crate::cli::{EXIT_CONNECTION_LOST, retry_unavailable};
+
 const EXIT_SIGNALS: [i32; 4] = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
 
 static SAVED_TERMIOS: Mutex<Option<Termios>> = Mutex::new(None);
@@ -168,13 +170,7 @@ impl Signals {
         thread::spawn(move || {
             loop {
                 if let Some(signal) = self.exit_signal() {
-                    claim_exit();
-                    restore_terminal();
-                    writer.shutdown();
-                    if let Some(ephemeral) = &ephemeral {
-                        ephemeral.terminate();
-                    }
-                    process::exit(128 + signal);
+                    leave(&writer, ephemeral.as_deref(), 128 + signal, None);
                 }
                 if self.winch.swap(false, Ordering::AcqRel) {
                     let _ = resized.send(());
@@ -196,10 +192,67 @@ fn send_window_size(writer: &ConsoleWriter) {
     }
 }
 
-fn pump_stdin(writer: ConsoleWriter) {
+/// End the session from a thread other than the one reading frames: restore the terminal,
+/// close the stream, terminate `ephemeral` and exit the process with `code`.
+fn leave(
+    writer: &ConsoleWriter,
+    ephemeral: Option<&Ephemeral>,
+    code: i32,
+    note: Option<&str>,
+) -> ! {
+    claim_exit();
+    restore_terminal();
+    writer.shutdown();
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+    if let Some(ephemeral) = ephemeral {
+        ephemeral.terminate();
+    }
+    process::exit(code);
+}
+
+/// ssh's escape: `~.` at the start of a line ends the session, `~~` sends one `~`, and a `~`
+/// before anything else is sent with what follows it.
+struct Escape {
+    line_start: bool,
+    tilde: bool,
+}
+
+impl Escape {
+    /// Append to `out` what to send for `input`; `true` when the user asked to leave.
+    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> bool {
+        for &b in input {
+            if std::mem::take(&mut self.tilde) {
+                match b {
+                    b'.' => return true,
+                    b'~' => {
+                        out.push(b'~');
+                        self.line_start = false;
+                        continue;
+                    }
+                    _ => out.push(b'~'),
+                }
+            } else if self.line_start && b == b'~' {
+                self.tilde = true;
+                continue;
+            }
+            out.push(b);
+            self.line_start = b == b'\r' || b == b'\n';
+        }
+        false
+    }
+}
+
+fn pump_stdin(writer: ConsoleWriter, escape: Option<(JobId, Option<Arc<Ephemeral>>)>) {
     thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         let mut buf = [0u8; 4096];
+        let mut escaper = Escape {
+            line_start: true,
+            tilde: false,
+        };
+        let mut out = Vec::with_capacity(buf.len() + 1);
         loop {
             match stdin.read(&mut buf) {
                 Ok(0) => {
@@ -207,7 +260,29 @@ fn pump_stdin(writer: ConsoleWriter) {
                     return;
                 }
                 Ok(n) => {
-                    if writer.send_stdin(&buf[..n]).is_err() {
+                    let bytes = match &escape {
+                        None => &buf[..n],
+                        Some((id, ephemeral)) => {
+                            out.clear();
+                            if escaper.feed(&buf[..n], &mut out) {
+                                let _ = writer.send_stdin(&out);
+                                let id = format_job_id(*id);
+                                let note = if ephemeral.is_some() {
+                                    format!("rvisor: closed (~.); terminating sandbox {id}")
+                                } else {
+                                    format!("rvisor: detached from sandbox {id} (~.)")
+                                };
+                                leave(
+                                    &writer,
+                                    ephemeral.as_deref(),
+                                    EXIT_CONNECTION_LOST,
+                                    Some(&note),
+                                );
+                            }
+                            &out
+                        }
+                    };
+                    if !bytes.is_empty() && writer.send_stdin(bytes).is_err() {
                         return;
                     }
                 }
@@ -238,17 +313,29 @@ pub(crate) fn interact(
     let ephemeral = ephemeral.map(Arc::new);
     let _terminate = ephemeral.clone().map(TerminateOnDrop);
     let exited = ephemeral.clone();
-    let mut session = client.attach_console(id, options)?;
+    let mut session = retry_unavailable(|| client.attach_console(id, options))?;
     let writer = session.writer();
     let raw_mode = if raw { Some(RawMode::enter()?) } else { None };
-    signals.watch(writer.clone(), ephemeral);
-    pump_stdin(writer.clone());
+    signals.watch(writer.clone(), ephemeral.clone());
+    pump_stdin(writer.clone(), raw.then(|| (id, ephemeral)));
     let _claim = ClaimExitOnDrop;
 
     let mut stdout = io::stdout().lock();
     let mut started = false;
     loop {
-        match session.recv()? {
+        let event = match session.recv() {
+            Ok(event) => event,
+            Err(Error::Transport(e)) => {
+                drop(raw_mode);
+                eprintln!(
+                    "rvisor: lost the console of sandbox {}: {e}",
+                    format_job_id(id)
+                );
+                return Ok(EXIT_CONNECTION_LOST);
+            }
+            Err(e) => return Err(e),
+        };
+        match event {
             ConsoleEvent::Start { .. } => {
                 if !std::mem::replace(&mut started, true) {
                     send_window_size(&writer);
