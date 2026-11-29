@@ -16,7 +16,7 @@
 //! # fn main() -> Result<(), rvisor_guest::GuestError> {
 //! let guest = GuestInterface::open_default()?;
 //! let info = guest.sandbox_info()?;
-//! println!("sandbox={:?} cloned={}", info.sandbox_id, info.events.cloned());
+//! println!("job={:?} cloned={}", info.job_id, info.events.cloned());
 //!
 //! let mut hold = guest.acquire_hold(HoldRequest::new("migrate", 5_000))?;
 //! hold.ack("evt-1")?;
@@ -45,7 +45,7 @@ pub use error::GuestError;
 pub use events::{EventChange, EventDelta, EventWatcher, Events};
 pub use hold::{HoldGuard, HoldRequest};
 pub use maintenance::{MaintenanceEvent, MaintenanceKind};
-pub use meta::{SandboxInfo, parse_job_tier, parse_sandbox_id};
+pub use meta::{SandboxInfo, parse_job_id, parse_job_tier};
 pub use transaction::{ForkRequest, Role, SnapshotRequest, TransactionResult};
 
 /// Default in-container path to the warden-served guest interface directory.
@@ -270,14 +270,14 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use rvisor_protocol::{JobTier, SandboxId};
+    use rvisor_protocol::{JobId, JobTier};
 
     use crate::cgroup::{CpuMax, Limit};
     use crate::events::Events;
     use crate::hold::HoldRequest;
     use crate::json::JsonValue;
     use crate::maintenance::{MaintenanceKind, parse_maintenance};
-    use crate::meta::{parse_job_tier, parse_sandbox_id};
+    use crate::meta::{parse_job_id, parse_job_tier};
     use crate::transaction::{
         ForkRequest, Role, SnapshotRequest, TransactionResult, execute_transaction_io,
     };
@@ -402,12 +402,12 @@ mod tests {
         assert_eq!(parse_job_tier("SPOT"), Some(JobTier::Spot));
         assert_eq!(parse_job_tier("batch"), None);
 
-        assert_eq!(parse_sandbox_id("7:42"), Some(SandboxId::new(7, 42)));
+        assert_eq!(parse_job_id("7:42"), Some(JobId::new(7, 42)));
         assert_eq!(
-            parse_sandbox_id("000a00000000000000ff"),
-            Some(SandboxId::new(0x000a, 0xff))
+            parse_job_id("000a00000000000000ff"),
+            Some(JobId::new(0x000a, 0xff))
         );
-        assert_eq!(parse_sandbox_id("sb-opaque-name"), None);
+        assert_eq!(parse_job_id("sb-opaque-name"), None);
 
         let guest = GuestInterface::from_paths("/nonexistent-guest", "/nonexistent-cgroup");
         for bad_key in ["", ".", "..", "../events", "a/b", "a\\b", "nul\0byte"] {

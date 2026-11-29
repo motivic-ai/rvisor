@@ -13,7 +13,7 @@ use rvisor_guest::{
     CpuMax, ForkRequest, GuestError, GuestInterface, HoldRequest, Limit, MaintenanceEvent,
     MaintenanceKind, Role, SnapshotRequest,
 };
-use rvisor_protocol::{JobTier, SandboxId};
+use rvisor_protocol::{JobId, JobTier};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -143,8 +143,8 @@ fn sandbox_info_reads_meta_events_and_maintenance() {
     assert!(guest.is_inside_sandbox());
 
     let info = guest.sandbox_info().expect("sandbox_info");
-    assert_eq!(info.sandbox_id.as_deref(), Some("3:42"));
-    assert_eq!(info.parsed_sandbox_id(), Some(SandboxId::new(3, 42)));
+    assert_eq!(info.job_id.as_deref(), Some("3:42"));
+    assert_eq!(info.parsed_job_id(), Some(JobId::new(3, 42)));
     assert_eq!(info.template.as_deref(), Some("ubuntu-slim"));
     assert_eq!(info.region.as_deref(), Some("us-east-1"));
     assert_eq!(info.tier.as_deref(), Some("spot"));

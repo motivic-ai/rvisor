@@ -197,7 +197,7 @@ fn cmd_info(guest: &GuestInterface, args: &[String], json: bool) -> Result<(), C
         return Ok(());
     }
 
-    println!("sandbox_id: {}", info.sandbox_id.as_deref().unwrap_or("-"));
+    println!("job_id: {}", info.job_id.as_deref().unwrap_or("-"));
     println!("template: {}", info.template.as_deref().unwrap_or("-"));
     println!("region: {}", info.region.as_deref().unwrap_or("-"));
     println!("tier: {}", info.tier.as_deref().unwrap_or("-"));
@@ -205,7 +205,12 @@ fn cmd_info(guest: &GuestInterface, args: &[String], json: bool) -> Result<(), C
     let extra_meta: Vec<(&String, &String)> = info
         .meta
         .iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "sandbox_id" | "template" | "region" | "tier"))
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "job_id" | "sandbox_id" | "template" | "region" | "tier"
+            )
+        })
         .collect();
     if !extra_meta.is_empty() {
         println!("meta:");

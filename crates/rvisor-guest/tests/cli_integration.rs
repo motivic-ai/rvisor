@@ -143,7 +143,7 @@ fn cli_info_and_meta_text_and_json_and_env_override() {
         stderr_str(&info_json)
     );
     let out = stdout_str(&info_json);
-    assert!(out.contains("\"sandbox_id\": \"1:99\""));
+    assert!(out.contains("\"job_id\": \"1:99\""));
     assert!(out.contains("\"template\": \"python-3.12\""));
     assert!(out.contains("\"region\": \"eu-west-1\""));
     assert!(out.contains("\"tier\": \"general\""));
@@ -158,7 +158,7 @@ fn cli_info_and_meta_text_and_json_and_env_override() {
         .unwrap();
     assert!(info_env.status.success());
     let text = stdout_str(&info_env);
-    assert!(text.contains("sandbox_id: 1:99"));
+    assert!(text.contains("job_id: 1:99"));
     assert!(text.contains("m-10 migrate 12000ms"));
 
     // `meta` all keys + single key.
