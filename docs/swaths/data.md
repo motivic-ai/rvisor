@@ -4,7 +4,7 @@
 **Coordinated cross-swath surfaces:**
 - `devex`: Python SDK data primitives (`python/src/rvisor/{data,data_client,sdk,errors}.py`), `rvisor local up` launching `rvisor-infra-data` (`crates/rvisor/src/local.rs`), `e2e/run_e2e.py --tier data`, and unified binary framing (`crates/rvisor-rpc`, PR #185).
 - `storage`: `rvisor-ring` shared-memory fast path, `rvisor-blob` >64 KiB large-value spilling (`DataService::live_blob_roots()`), and lease evaluation on `rvisor-infra-volume` (Issue #110, PR #178).
-- `control`: `rvisor-worker --personality data` (PR #182), `rvisor-infra-log::raft` Multi-Raft binding (Issue #113, Wave 3), and future `JobRuntime::Bare` supervision.
+- `control`: `rvisor-worker --personality data` (PR #182), `rvisor-infra-log::raft` Multi-Raft binding (Issue #113, Wave 3), and future `bare` supervised-process runtime (`runtime` byte reserved in `rvisor-protocol`).
 
 ---
 
@@ -34,7 +34,7 @@
 
 | Crate | Tier | Stability & Interfaces |
 |---|---|---|
-| `rvisor-lease` | Shared | `LeaseEngine`, `Clock`/`SystemClock`/`ManualClock`, `FencingToken`, `LeaseMode::{Exclusive, Reentrant, Shared}`, `AcquireOutcome`, `LeaseStatus::{Valid, Expired, Taken, NotHeld}`, two-part recall/progress/pause timers, `on_leader_change`, canonical `RVLC`/`RVLS` codecs, `VolumeLeaseAdapter`. |
+| `rvisor-lease` | Shared | `LeaseEngine`, `Clock`/`SystemClock`/`ManualClock`, `FencingToken`, `LeaseMode::{Exclusive, Reentrant, Shared}`, `AcquireOutcome`, `LeaseCheckOk` / `LeaseCheckError::{Expired, Taken, NotHeld}`, two-part recall/progress/pause timers, `on_leader_change`, canonical `RVLC`/`RVLS` codecs, `VolumeLeaseAdapter`. |
 | `rvisor-infra-data` | Infra | Standalone binary `rvisor-infra-data --listen <tcp\|unix://...> --state-dir <dir> --addr-file <path> --durability <memory\|buffered\|fdatasync> [--region <name>] [--peer <addr>] [--remote-region <name=addr>]`. Exposes `DataService::live_blob_roots()` for `rvisor-infra-registry` GC pinning of >64 KiB spilled blobs. Speaks `RVDT` v1 (`WIRE_PROTOCOL.md`) on TCP and Unix sockets. |
 | `rvisor-worker-data` | Worker | `run_data_relay_main(&[String])` (wired into `rvisor-worker --personality data` via PR #182), `WorkerDataDaemon`, `LocalShmQueueProducer`/`LocalShmQueueConsumer` over `rvisor_ring::ShmRing`, `LocalMultiReaderQueue`, `LocalRing`. Zero dependency on `rvisor-infra-data`. |
 | `rvisor-warden-data` | Warden | `WardenDataClient` over `rvisor_ring::RingPair`, `LeaseGuardian` (monotonic local expiry guard for stopping guest before distributed lease expiry), `DataSessionSnapshot` (strips 100% of leases and queue claims on snapshot/clone so restored sandboxes cannot split-brain). Zero dependency on `rvisor-infra-data`. |
@@ -74,8 +74,8 @@ All benchmarks below ran in `--release` (`opt-level = 3`) on `rustc 1.100.0 (0ef
 
 ### 3. Network Data Service (`rvisor-infra-data`, TCP Loopback)
 - **Internal scoreboard (`crates/rvisor-infra-data/BENCHMARKS.md`, commit `f387bf0`, 3 runs):**
-  - `Ring` append (`durable=false`, `64 B, B=1024, pipe=8`): **18.99–19.36 M msgs/s** (1.16–1.18 GiB/s; >18× target); fetch: **13.75–13.94 M msgs/s**.
-  - `Ring` append (`1 KiB, B=256, pipe=8`): **1.72–1.75 M msgs/s** (1.68–1.71 GiB/s); fetch: **1.68–1.73 M msgs/s**.
+  - `Ring` append (`durable=false`, `64 B, B=1024, pipe=8`): **18.99–19.36 M msgs/s** (`1,158.9–1,181.7 MiB/s`; >18× target); fetch: **13.75–13.94 M msgs/s**.
+  - `Ring` append (`1 KiB, B=256, pipe=8`): **1.72–1.75 M msgs/s** (`1,683.7–1,713.7 MiB/s`); fetch: **1.68–1.73 M msgs/s**.
   - `Queue` (`64 B, B=256`): single-reader fast path **1.43–1.46 M msgs/s** vs multi-reader + explicit ack **911–934 k msgs/s** (**1.56×–1.60×** faster).
   - `Counter` durable `WAL fdatasync` (16-thread group-commit): **4,186–5,039 ops/s** vs 1-thread **843–876 ops/s** (**4.78×–5.79×** coalescing speedup).
 
@@ -95,7 +95,7 @@ Measured in the same run on the same machine over loopback TCP with separate OS 
 | `Queue` 1-reader `single_reader` (`64 B, B=256`, e2e) | **987 k–1.00 M msgs/s** | NATS JS Limits: 305–334 k / WorkQueue: 202–213 k | **3.04× / 4.76×** |
 | `Queue` 4 competing + ack (`64 B, B=256`, e2e) | **1.07–1.16 M msgs/s** | NATS JS WorkQueue 4r: 207–237 k msgs/s | **5.35×** |
 | **Gap #1 (Wave 3 target):** `CounterAdd` (`16c, P=16`, `fdatasync`) | 3.3–5.5 k ops/s | Valkey 7.2 `appendfsync=always`: **100.9–129.0 k ops/s** | `0.04×` (per-frame sync) |
-| **Gap #2 (Wave 3 target):** `DictPut`/`CounterAdd`/`Lock` (`16c, P=1`, `fdatasync`) | 5.7–6.0 k / 4.9–5.6 k / 2.2–3.0 k | Valkey `appendfsync=always`: 8.3–9.4 k / 8.7–9.4 k / 3.2–3.4 k | `0.55×–0.85×` |
+| **Gap #2 (Wave 3 target):** `DictPut`/`CounterAdd`/`Lock` (`16c, P=1`, `fdatasync`) | 5.7–6.0 k ops/s / 4.9–5.6 k ops/s / 2.2–3.0 k cyc/s | Valkey `appendfsync=always`: 8.3–9.4 k ops/s / 8.7–9.4 k ops/s / 3.2–3.4 k cyc/s | `0.55×–0.85×` |
 | **Gap #3 (Wave 3 target):** `Ring` append WAL buf (`4 KiB, B=1024`) | 110.5–122.1 k msgs/s | NATS JS File (`sync=2m`): 176.9–201.7 k msgs/s | `0.60×` (byte CRC32C) |
 
 ### 5. Unified Binary Protocol (`rvisor-rpc` / `RVRP` v2 vs `RVDT` v1, PR #185)
@@ -115,8 +115,8 @@ Measured in the same run on the same machine over loopback TCP with separate OS 
   - Bare-metal Linux NVMe `fdatasync` latency (WSL2 virtualized VHDX adds ~1.15 ms baseline `fdatasync` jitter).
   - Real multi-node cross-AZ / cross-region WAN replication and CRDT sync over physical NICs (tested over local loopback TCP and Unix sockets).
   - Bare-metal `aarch64` benchmarks (`arm64` unit/integration tests are verified on GitHub Actions `Linux (arm64)` CI runners).
-  - Live supervision under `JobRuntime::Bare` (reserved in `rvisor-protocol`; `rvisor-infra-data` currently runs as a static binary launched by `rvisor local up` and tested directly).
+  - Live supervision under a future `bare` supervised-process `JobRuntime` (`runtime` byte reserved in `rvisor-protocol`; `rvisor-infra-data` currently runs as a static binary launched by `rvisor local up` and tested directly).
 - **Open questions / next steps:**
   1. Finish Wave 3 (`data-wave3-lease-raft-hillclimb`): merge `rvisor_lease::LeaseEngine` refactor, `rvisor_infra_log::raft` 3-node Multi-Raft binding, pipelined `WAL fdatasync` burst coalescing + adaptive group-commit + slice-by-8 CRC32C, and re-measure against Valkey 7.2 and NATS 2.10.
   2. Coordinate with `devex` on the 5 additive `rvisor-rpc` runtime hooks so `rvisor-infra-data` and `python/src/rvisor/data_client.py` cut over to unified `RVRP` v2 framing with zero throughput regression.
-  3. Coordinate with `control` when `JobRuntime::Bare` lands so `rvisor-infra-data` nodes are scheduled and supervised as non-reclaimable bare jobs.
+  3. Coordinate with `control` when a `bare` supervised-process `JobRuntime` lands so `rvisor-infra-data` nodes are scheduled and supervised as non-reclaimable bare jobs.
