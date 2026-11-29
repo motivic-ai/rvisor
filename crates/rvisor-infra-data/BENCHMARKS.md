@@ -892,10 +892,11 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
 
 ## `RVDT` v1 vs `RVRP` v2 after the parked-durable flush hook (PR #425) — roadmap decision 4, re-measured
 
-**Outcome: stay on `RVDT` v1.** With durable bursts committed in `flush_durable_batch`, the durable rows
-and two of the hot rows come out level, but the long-poll wake is still a loss (behind in 11 of 12 pairs)
-and `DictGet 16c B=64` is undecided (behind in 10 of 12, spread far wider than the gap). The gate is
-"level on every row"; two rows are not.
+**Outcome: stay on `RVDT` v1.** No row was shown level. The long-poll wake leans behind in 28 of 36
+same-trial pairs (11 of 12 in the two full runs), and every other row is undecided: balanced or
+lopsided pair counts with spreads wider than any gap. The gate is "level on every row", so the decision
+follows directly. The readings use the vocabulary of the section above: "loss" for 12 of 12 behind,
+"probable small loss" for 11 of 12, "undecided" where the pairs show no direction against the spread.
 
 - **Command:**
   ```sh
@@ -908,25 +909,27 @@ and `DictGet 16c B=64` is undecided (behind in 10 of 12, spread far wider than t
 - **Machine:** x86-64 AMD Ryzen 9 9950X3D 16C/32T, 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. `fdatasync` goes to the WSL2 VHDX, not real NVMe. Shared host: 1-minute load average 42–58 during the four runs (32 logical CPUs), so absolute rates swing by 2–3× between trials and only same-trial pairs are read.
 - **What runs:** as in the section above (same clients, same workloads, variant order rotated per trial), with these variants:
   - `RVDT`: the current `DataServer`.
-  - `RVRP`: `RvrpServer` + `DataRpcHandler`. Burst-eligible writes flagged `FLAG_DURABLE` on the wire park on the connection thread and are committed together in `flush_durable_batch` at the end of their read chunk (one `dispatch_durable_burst`, one `fdatasync`), finished there with no thread hop. Any other call on the connection commits them first. Long-poll and other blocking calls still park on the per-connection worker.
-  - `RVRP-worker` (durable rows): wire-durable writes park on the worker, the shape the earlier section measured (two hops per wave). Same run, so it is the before column.
+  - `RVRP`: `RvrpServer` + `DataRpcHandler`. Burst-eligible writes flagged `FLAG_DURABLE` on the wire park on the connection thread and are committed together in `flush_durable_batch` at the end of their read chunk (one `dispatch_durable_burst`, one `fdatasync` at best; the 64-write and 4 MiB caps, chunk cuts and one-by-one fallback writes add more), finished there with no thread hop. Any other call on the connection commits them first. Long-poll and other blocking calls still park on the per-connection worker.
+  - `RVRP-worker` (durable rows): wire-durable writes park on the worker, the shape the earlier section measured (two hops per wave). It runs in the same trials, so it is the only before/after comparison in this record.
   - `RVRP-inl-fetch` (long-poll row): `RingFetch` runs inline on the connection's event loop, its wait included, so the connection thread wakes from the ring's condition variable itself, as an `RVDT` connection thread does.
-  - `RVRP-inline` is gone: the hook makes the burst reachable without blocking the event loop per call.
+  - `RVRP-inline` is dropped: with the hook, a burst no longer needs the event loop blocked per call.
 - One change to the parked path besides the hook: the worker now counts a call off its queue before finishing the responder, not after. Before, a client could see the reply, send its next call, and find the finished call still counted as queued, which sent that call to the worker too. `RVRP-worker` carries this change, so it is not byte-for-byte the code of the earlier section.
 
 ### Summary (ratio = variant / `RVDT` in the same trial; median = mean of the middle two of 6; "behind" counts pairs in runs A and B)
 
-| Workload | before: `RVRP` / `RVDT`, `794bc90` (other day) | `RVRP-worker` / `RVDT`, A ; B | `RVRP` / `RVDT`, run A | `RVRP` / `RVDT`, run B | `RVRP` behind | Reading |
+| Workload | other day: `RVRP` / `RVDT`, `794bc90` | `RVRP-worker` / `RVDT`, A ; B | `RVRP` / `RVDT`, run A | `RVRP` / `RVDT`, run B | `RVRP` behind | Reading |
 |---|---|---|---|---|---:|---|
-| `DictGet` 64 B, 16c, B=64, mem | med 0.91 / 0.93, behind 9/12 | | 0.60–1.16 (med 0.91) | 0.50–1.12 (med 0.79) | 10/12 | undecided: spread far wider than the gap (path not touched by this change) |
-| `DictGet` 64 B, 1c, P=1, mem | med 0.92 / 0.96, behind 11/12 | | 0.69–1.08 (med 0.98) | 0.72–2.49 (med 0.99) | 6/12 | level |
-| `RingAppend` 64 B, 1c, B=1024, pipe=8, mem | med 0.94 / 0.99, behind 11/12 | | 0.55–1.09 (med 0.99) | 0.91–1.12 (med 0.96) | 7/12 | level |
-| `CounterAdd` 16c, P=16, WAL `fdatasync` | med 0.83 / 0.85, behind 11/12 | med 0.74 ; 0.96, behind 10/12 | 0.41–1.25 (med 0.98) | 0.67–1.23 (med 0.82) | 7/12 | level on the pairs, not sized (spread 0.41–1.25) |
-| `CounterAdd` 16c, P=1, WAL `fdatasync` | med 0.89 / 1.04, behind 9/12 | med 0.89 ; 0.84, behind 8/12 | 0.45–1.91 (med 0.98) | 0.57–1.34 (med 1.00) | 5/12 | level |
-| `RingFetch` long-poll wake, 1c | med 0.86 / 0.84, behind 12/12 | | 0.42–0.85 (med 0.63) | 0.46–1.14 (med 0.77) | **11/12** | **loss** |
-| `RingFetch` long-poll wake, `RVRP-inl-fetch` | | | 0.68–1.19 (med 0.95) | 0.59–1.79 (med 0.87) | 8/12 | probable small loss |
+| `DictGet` 64 B, 16c, B=64, mem | med 0.91 / 0.93, behind 9/12 | | 0.60–1.16 (med 0.91) | 0.50–1.12 (med 0.79) | 10/12 | undecided, leaning behind (spread 0.50–1.16; path not touched by this change) |
+| `DictGet` 64 B, 1c, P=1, mem | med 0.92 / 0.96, behind 11/12 | | 0.69–1.08 (med 0.98) | 0.72–2.49 (med 0.99) | 6/12 | undecided (spread 0.69–2.49) |
+| `RingAppend` 64 B, 1c, B=1024, pipe=8, mem | med 0.94 / 0.99, behind 11/12 | | 0.55–1.09 (med 0.99) | 0.91–1.12 (med 0.96) | 7/12 | undecided (spread 0.55–1.12) |
+| `CounterAdd` 16c, P=16, WAL `fdatasync` | med 0.83 / 0.85, behind 11/12 | med 0.74 ; 0.96, behind 10/12 | 0.41–1.25 (med 0.98) | 0.67–1.23 (med 0.82) | 7/12 | undecided (spread 0.41–1.25) |
+| `CounterAdd` 16c, P=1, WAL `fdatasync` | med 0.89 / 1.04, behind 9/12 | med 0.89 ; 0.84, behind 8/12 | 0.45–1.91 (med 0.98) | 0.57–1.34 (med 1.00) | 5/12 | undecided (spread 0.45–1.91) |
+| `RingFetch` long-poll wake, 1c | med 0.86 / 0.84, behind 12/12 | | 0.42–0.85 (med 0.63) | 0.46–1.14 (med 0.77) | **11/12** (28/36 over A–D) | **probable small loss** |
+| `RingFetch` long-poll wake, `RVRP-inl-fetch` | | | 0.68–1.19 (med 0.95) | 0.59–1.79 (med 0.87) | 8/12 (24/36 over A–D) | undecided, leaning behind |
 
 `CounterAdd P=1` run B prints `ahead 4/6`: one trial's two rates are equal at the printed precision and `RVRP` is ahead unrounded.
+
+The "other day" column is the record above, taken at load average 15–25 against 42–58 here. `DictGet 1c P=1` and `RingAppend` moved from 11/12 behind to 6–7/12 with their code path unchanged, so cross-day noise is as large as anything this change could have moved, and that column does not read as before/after. The `RVRP-worker` column, from the same trials, does.
 
 Same-trial pairs between the `RVRP` variants (from the per-trial rates in the raw output):
 
@@ -940,9 +943,9 @@ Same-trial pairs between the `RVRP` variants (from the per-trial rates in the ra
 
 Reading it:
 
-- **The hook did what it was for.** Committing the burst on the connection thread beat the worker shape in 9 of 12 `P=16` pairs and 8 of 12 `P=1` pairs, and both durable rows now sit level with `RVDT` on the pairs (behind 7/12 and 5/12). The `P=16` spread (0.41–1.25) is still wider than any gap, so "level" there means no direction was shown, not a sized tie.
-- **Long-poll wake is still the loss:** `RVRP` is behind `RVDT` in 11 of 12 pairs in runs A and B and 28 of 36 over all four runs; p50 wake 75.0–241.8 µs against `RVDT` 54.4–188.1 µs (runs A and B). The path: the parked `RingFetch` waits on the per-connection worker thread; the appender's connection thread notifies the ring; the worker wakes (hop 1), finishes the responder, which queues the reply and wakes the event loop through its `mio` waker (hop 2); the event loop writes the socket. When the append lands before the fetch has reached the worker, the event-loop-to-worker handoff (hop 0) is on the measured path too. `RVDT` pays one wake: its connection thread waits on the ring itself and writes its own reply.
-- **Removing the hops closes part of the gap, not all of it.** `RVRP-inl-fetch` (no worker, the event loop waits) beat parked `RVRP` in 26 of 36 pairs (12 of 12 in runs A and B), but is still behind `RVDT` in 24 of 36 (medians 0.87–0.95; p50 58.8–197.7 µs). Where the rest goes was not located in this run; nothing here separates the event loop's own per-wake cost from noise at this load.
+- **Hook against the worker shape, same trials:** the hook path was ahead in 9 of 12 `P=16` pairs (0.69–1.33) and 8 of 12 `P=1` pairs (0.69–1.46). Undecided, leaning ahead. Against `RVDT` both durable rows are undecided (behind 7/12 and 5/12, spreads 0.41–1.25 and 0.45–1.91).
+- **Long-poll wake, probable small loss:** `RVRP` is behind `RVDT` in 11 of 12 pairs in runs A and B and 28 of 36 over all four runs; p50 wake 75.0–241.8 µs against `RVDT` 54.4–188.1 µs (runs A and B). The path: the parked `RingFetch` waits on the per-connection worker thread; the appender's connection thread notifies the ring; the worker wakes (hop 1), finishes the responder, which queues the reply and wakes the event loop through its `mio` waker (hop 2); the event loop writes the socket. When the append lands before the fetch has reached the worker, the event-loop-to-worker handoff (hop 0) is on the measured path too. `RVDT` pays one wake: its connection thread waits on the ring itself and writes its own reply.
+- **Inline fetch:** `RVRP-inl-fetch` (no worker, the event loop waits) was ahead of parked `RVRP` in 26 of 36 pairs (12 of 12 in runs A and B), and behind `RVDT` in 24 of 36 (medians 0.87–0.95; p50 58.8–197.7 µs): undecided against `RVDT`, leaning behind. Where the rest of the gap goes was not located; nothing here separates the event loop's own per-wake cost from noise at this load.
 - **Not explained:** why `DictGet 16c B=64` leans behind (10/12); this change does not touch the inline hot path except for one empty-vector check per call.
 - **Not verified here:** bare-metal NVMe `fdatasync`, an idle host, arm64, TLS, Unix sockets (TCP loopback only), more than 16 connections, and `rvisor-rpc`'s unshipped direct-socket-write experiment (issue #321, ask 2) on this row.
 

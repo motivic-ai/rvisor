@@ -454,15 +454,20 @@ impl DataRpcHandler {
         }
     }
 
+    // Bench-only knobs for `tests/rvrp_bench.rs`; not for a served handler.
+
     /// Park wire-durable burst writes on the connection worker, as before the flush hook,
-    /// instead of committing them in `flush_durable_batch`. Measurement knob.
+    /// instead of committing them in `flush_durable_batch`.
+    #[doc(hidden)]
     pub fn durable_on_worker(mut self, on: bool) -> Self {
         self.durable_on_worker = on;
         self
     }
 
     /// Run `RingFetch` (including its long-poll wait) inline on the event loop, blocking the
-    /// connection until it returns, instead of parking it on the worker. Measurement knob.
+    /// connection until it returns, instead of parking it on the worker. A `CancelStream` on
+    /// the same connection cannot reach a fetch run this way.
+    #[doc(hidden)]
     pub fn inline_ring_fetch(mut self, on: bool) -> Self {
         self.inline_ring_fetch = on;
         self

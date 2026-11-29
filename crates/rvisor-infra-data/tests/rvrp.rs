@@ -3,8 +3,11 @@
 //! `DataService` behind `RvrpServer`: inline and parked calls, structured errors, pipelined
 //! durable bursts, and long-poll wakeups, driven with `rvisor_rpc::SyncClientConn`.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,15 +15,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::MemoryStore;
-use rvisor_infra_data::rpc::{from_rpc_error, method_id};
+use rvisor_infra_data::rpc::{from_rpc_error, method_id, rpc_flags};
 use rvisor_infra_data::{
     BinReader, BinWriter, BoundAddress, CreateOrOpenReq, CreateOrOpenResp, DataError, DataLog,
     DataLogEntry, DataRpcHandler, DataRpcServer, DataService, DataServiceConfig, DurabilityMode,
-    ListenEndpoint, LocalWalDataLog, ObjectKind, Opcode, SystemClock,
+    FLAG_DURABLE, ListenEndpoint, LocalWalDataLog, ObjectKind, Opcode, SystemClock,
 };
 use rvisor_protocol::LeaderTerm;
 use rvisor_rpc::{
-    CallOptions, ClientConn, ClientConnectConfig, RpcError, SyncClientConn, UnaryCall,
+    CallOptions, ClientConn, ClientConnectConfig, FLAG_ACK, FLAG_END_STREAM, FLAG_HALF_CLOSE,
+    FLAG_NO_META, FRAME_CANCEL, FRAME_DATA, FRAME_END_STREAM, FRAME_HELLO, FRAME_OPEN, FRAME_PING,
+    FrameHeader as RpcHeader, HelloPayload, RpcError, StatusCode as RpcStatus, SyncClientConn,
+    UnaryCall,
 };
 
 struct TempDir(PathBuf);
@@ -284,28 +290,37 @@ fn unary_call_split_across_frames_is_rejected() {
     assert_eq!(err.code, rvisor_rpc::StatusCode::InvalidArgument, "{err:?}");
 }
 
-/// Local WAL whose syncs fail while `fail` is set: appends still reach the WAL, but no call
-/// may be acknowledged or applied.
+/// Local WAL whose next sync fails once `fail_next_sync` is set, and which then stays
+/// poisoned like `LocalWalDataLog`: every later append and sync fails.
 struct FailSyncLog {
     inner: LocalWalDataLog,
-    fail: AtomicBool,
+    fail_next_sync: AtomicBool,
+    poisoned: AtomicBool,
 }
 
 impl FailSyncLog {
     fn check(&self) -> Result<(), DataError> {
-        if self.fail.load(Ordering::SeqCst) {
+        if self.poisoned.load(Ordering::SeqCst) {
             return Err(DataError::Io("injected fdatasync failure".into()));
         }
         Ok(())
+    }
+
+    fn sync(&self) -> Result<(), DataError> {
+        if self.fail_next_sync.swap(false, Ordering::SeqCst) {
+            self.poisoned.store(true, Ordering::SeqCst);
+        }
+        self.check()
     }
 }
 
 impl DataLog for FailSyncLog {
     fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
-        self.check()?;
+        self.sync()?;
         self.inner.append(payload)
     }
     fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
+        self.check()?;
         self.inner.append_enqueue(payload)
     }
     fn append_enqueue_prefixed(
@@ -313,17 +328,19 @@ impl DataLog for FailSyncLog {
         prefix: &[u8],
         payload: &[u8],
     ) -> Result<(u64, u64), DataError> {
+        self.check()?;
         self.inner.append_enqueue_prefixed(prefix, payload)
     }
     fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+        self.check()?;
         self.inner.append_batch_enqueue(payloads)
     }
     fn wait_synced(&self, tok: u64) -> Result<(), DataError> {
-        self.check()?;
+        self.sync()?;
         self.inner.wait_synced(tok)
     }
     fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
-        self.check()?;
+        self.sync()?;
         self.inner.append_batch(payloads)
     }
     fn replay_from(&self, from_index: u64) -> Result<Vec<DataLogEntry>, DataError> {
@@ -421,7 +438,8 @@ fn failed_burst_sync_fails_every_call_and_applies_none() {
     let dir = TempDir::new("fail-sync");
     let log = Arc::new(FailSyncLog {
         inner: LocalWalDataLog::open(&dir.0, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
-        fail: AtomicBool::new(false),
+        fail_next_sync: AtomicBool::new(false),
+        poisoned: AtomicBool::new(false),
     });
     let server = start(service_on(Arc::clone(&log) as Arc<dyn DataLog>));
     let mut c = connect(&server);
@@ -435,7 +453,7 @@ fn failed_burst_sync_fails_every_call_and_applies_none() {
     let durable = CallOptions::default().with_durable(true);
     let plain = CallOptions::default();
 
-    log.fail.store(true, Ordering::SeqCst);
+    log.fail_next_sync.store(true, Ordering::SeqCst);
     let mut calls: Vec<UnaryCall<'_>> = (0..4)
         .map(|_| UnaryCall::new(method_id(Opcode::CounterAdd), &add, &durable))
         .collect();
@@ -460,15 +478,17 @@ fn failed_burst_sync_fails_every_call_and_applies_none() {
         "the read after the burst sees nothing applied"
     );
 
-    log.fail.store(false, Ordering::SeqCst);
     let resp = call(&mut c, Opcode::CounterGet, get.as_slice(), false).expect("get");
     assert_eq!(i64::from_le_bytes(resp[..8].try_into().unwrap()), 0);
     for key in ["k5", "k6"] {
         let resp = call(&mut c, Opcode::DictGet, &dict_get_body(dict, key), false).expect("get");
         assert!(!dict_present(&resp), "{key} applied after a failed sync");
     }
-    let resp = call(&mut c, Opcode::CounterAdd, &counter_add_body(cnt, 7), true).expect("add");
-    assert_eq!(i64::from_le_bytes(resp[..8].try_into().unwrap()), 7);
+    // The WAL stays poisoned: later durable writes fail too, and reads still see nothing.
+    let err = call(&mut c, Opcode::CounterAdd, &counter_add_body(cnt, 7), true).unwrap_err();
+    assert!(err.to_string().contains("injected"), "{err:?}");
+    let resp = call(&mut c, Opcode::CounterGet, get.as_slice(), false).expect("get");
+    assert_eq!(i64::from_le_bytes(resp[..8].try_into().unwrap()), 0);
 }
 
 #[test]
@@ -521,4 +541,228 @@ fn durable_default_writes_without_the_wire_flag_complete() {
     let replies = c.call_unary_batch(&calls).expect("batch");
     let values: Vec<i64> = replies.iter().map(i64_of).collect();
     assert_eq!(values, (1..=8).collect::<Vec<_>>());
+}
+
+fn wal_server(dir: &TempDir) -> (DataRpcServer, Arc<LocalWalDataLog>) {
+    let log =
+        Arc::new(LocalWalDataLog::open(&dir.0, DurabilityMode::WalFdatasyncGroupCommit).unwrap());
+    (start(service_on(Arc::clone(&log) as Arc<dyn DataLog>)), log)
+}
+
+#[test]
+fn burst_frame_cap_commits_mid_chunk_in_order() {
+    let dir = TempDir::new("frame-cap");
+    let (server, log) = wal_server(&dir);
+    let mut c = connect(&server);
+    let cnt = create(&mut c, ObjectKind::Counter, "c");
+    call(&mut c, Opcode::CounterAdd, &counter_add_body(cnt, 0), true).expect("warm");
+    let add = counter_add_body(cnt, 1);
+    let mut get = BinWriter::new();
+    get.write_u64(cnt);
+    let durable = CallOptions::default().with_durable(true);
+    let plain = CallOptions::default();
+    let mut calls: Vec<UnaryCall<'_>> = (0..150)
+        .map(|_| UnaryCall::new(method_id(Opcode::CounterAdd), &add, &durable))
+        .collect();
+    calls.push(UnaryCall::new(
+        method_id(Opcode::CounterGet),
+        get.as_slice(),
+        &plain,
+    ));
+    let before = log.sync_count();
+    let replies = c.call_unary_batch(&calls).expect("batch");
+    let values: Vec<i64> = replies.iter().map(i64_of).collect();
+    let mut expect: Vec<i64> = (1..=150).collect();
+    expect.push(150);
+    assert_eq!(values, expect);
+    // 150 writes in bursts of at most 64 need at least three commits.
+    assert!(
+        log.sync_count() - before >= 3,
+        "{}",
+        log.sync_count() - before
+    );
+}
+
+#[test]
+fn durable_writes_over_the_burst_byte_cap_all_commit() {
+    let dir = TempDir::new("byte-cap");
+    let (server, log) = wal_server(&dir);
+    let mut c = connect(&server);
+    let dict = create(&mut c, ObjectKind::Dict, "d");
+    let val = vec![0x5a; 1024 * 1024];
+    let puts: Vec<Vec<u8>> = (0..6)
+        .map(|i| dict_put_body(dict, &format!("k{i}"), &val))
+        .collect();
+    let durable = CallOptions::default().with_durable(true);
+    let calls: Vec<UnaryCall<'_>> = puts
+        .iter()
+        .map(|p| UnaryCall::new(method_id(Opcode::DictPut), p, &durable))
+        .collect();
+    let before = log.sync_count();
+    let replies = c.call_unary_batch(&calls).expect("batch");
+    assert!(replies.iter().all(Result::is_ok));
+    // 6 MiB in bursts of at most 4 MiB need at least two commits.
+    assert!(
+        log.sync_count() - before >= 2,
+        "{}",
+        log.sync_count() - before
+    );
+    for i in 0..6 {
+        let key = format!("k{i}");
+        let resp = call(&mut c, Opcode::DictGet, &dict_get_body(dict, &key), false).expect("get");
+        assert!(dict_present(&resp), "{key}");
+    }
+}
+
+/// One `RVRP` connection written frame by frame, so a test can put `PING` and `CANCEL`
+/// between pipelined calls in one write.
+struct RawConn {
+    stream: TcpStream,
+    out: Vec<u8>,
+}
+
+impl RawConn {
+    fn connect(server: &DataRpcServer) -> Self {
+        let BoundAddress::Tcp(addr) = server.bound_addr() else {
+            unreachable!()
+        };
+        let stream = TcpStream::connect(addr).expect("connect");
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut c = Self {
+            stream,
+            out: Vec::new(),
+        };
+        let hello = HelloPayload {
+            min_version: rvisor_rpc::MIN_PROTOCOL_VERSION,
+            max_version: rvisor_rpc::CURRENT_PROTOCOL_VERSION,
+            max_message_bytes: 16 * 1024 * 1024,
+            initial_stream_window: rvisor_rpc::DEFAULT_STREAM_WINDOW,
+            initial_conn_window: rvisor_rpc::DEFAULT_CONN_WINDOW,
+        }
+        .encode();
+        c.frame(FRAME_HELLO, 0, 0, 0, 0, &hello);
+        c.send();
+        let (hdr, _) = c.read();
+        assert!(hdr.frame_type == FRAME_HELLO && hdr.flags & FLAG_ACK != 0);
+        c
+    }
+
+    fn frame(&mut self, frame_type: u8, flags: u8, method_id: u16, sid: u32, aux: u32, p: &[u8]) {
+        let hdr = RpcHeader {
+            frame_type,
+            flags,
+            method_id,
+            stream_id: sid,
+            payload_len: p.len() as u32,
+            aux,
+        };
+        self.out.extend_from_slice(&hdr.encode());
+        self.out.extend_from_slice(p);
+    }
+
+    fn open(&mut self, sid: u32, op: Opcode, data_flags: u16, body: &[u8]) {
+        let flags = FLAG_HALF_CLOSE | FLAG_NO_META | rpc_flags(data_flags);
+        self.frame(FRAME_OPEN, flags, method_id(op), sid, u32::MAX, body);
+    }
+
+    fn send(&mut self) {
+        self.stream.write_all(&self.out).expect("write");
+        self.out.clear();
+    }
+
+    fn read(&mut self) -> (RpcHeader, Vec<u8>) {
+        let mut h = [0u8; 16];
+        self.stream.read_exact(&mut h).expect("read header");
+        let hdr = RpcHeader::decode(&h);
+        let mut body = vec![0u8; hdr.payload_len as usize];
+        self.stream.read_exact(&mut body).expect("read body");
+        (hdr, body)
+    }
+
+    /// Read until every stream in `sids` has its reply and, if `ping`, the `PING(ACK)`;
+    /// returns `Ok(body)` or `Err(status)` per stream.
+    fn replies(&mut self, sids: &[u32], mut ping: bool) -> HashMap<u32, Result<Vec<u8>, u32>> {
+        let mut got = HashMap::new();
+        while got.len() < sids.len() || ping {
+            let (hdr, body) = self.read();
+            match hdr.frame_type {
+                FRAME_PING if hdr.flags & FLAG_ACK != 0 => ping = false,
+                FRAME_DATA if hdr.flags & FLAG_END_STREAM != 0 && hdr.aux == 0 => {
+                    got.insert(hdr.stream_id, Ok(body));
+                }
+                FRAME_END_STREAM => {
+                    got.insert(hdr.stream_id, Err(hdr.aux));
+                }
+                other => panic!("unexpected frame type {other}"),
+            }
+        }
+        got
+    }
+}
+
+fn i64_body(reply: &Result<Vec<u8>, u32>) -> i64 {
+    i64::from_le_bytes(reply.as_ref().expect("ok reply")[..8].try_into().unwrap())
+}
+
+#[test]
+fn burst_cut_by_a_ping_commits_both_segments_in_order() {
+    let dir = TempDir::new("ping-cut");
+    let (server, log) = wal_server(&dir);
+    let mut c = connect(&server);
+    let cnt = create(&mut c, ObjectKind::Counter, "c");
+    call(&mut c, Opcode::CounterAdd, &counter_add_body(cnt, 0), true).expect("warm");
+    let add = counter_add_body(cnt, 1);
+    let mut get = BinWriter::new();
+    get.write_u64(cnt);
+    let mut raw = RawConn::connect(&server);
+    for sid in [1, 3, 5] {
+        raw.open(sid, Opcode::CounterAdd, FLAG_DURABLE, &add);
+    }
+    raw.frame(FRAME_PING, 0, 0, 0, 42, &[]);
+    for sid in [7, 9, 11] {
+        raw.open(sid, Opcode::CounterAdd, FLAG_DURABLE, &add);
+    }
+    raw.open(13, Opcode::CounterGet, 0, get.as_slice());
+    let before = log.sync_count();
+    raw.send();
+    let got = raw.replies(&[1, 3, 5, 7, 9, 11, 13], true);
+    let values: Vec<i64> = [1, 3, 5, 7, 9, 11, 13]
+        .iter()
+        .map(|sid| i64_body(&got[sid]))
+        .collect();
+    assert_eq!(values, [1, 2, 3, 4, 5, 6, 6]);
+    // The PING ends a segment, so each half commits on its own.
+    assert!(
+        log.sync_count() - before >= 2,
+        "{}",
+        log.sync_count() - before
+    );
+}
+
+#[test]
+fn cancel_of_a_held_burst_member_is_not_applied() {
+    let dir = TempDir::new("cancel-member");
+    let server = start(wal_service(&dir));
+    let mut c = connect(&server);
+    let cnt = create(&mut c, ObjectKind::Counter, "c");
+    let add = counter_add_body(cnt, 1);
+    let mut get = BinWriter::new();
+    get.write_u64(cnt);
+    let mut raw = RawConn::connect(&server);
+    raw.open(1, Opcode::CounterAdd, FLAG_DURABLE, &add);
+    raw.open(3, Opcode::CounterAdd, FLAG_DURABLE, &add);
+    raw.frame(FRAME_CANCEL, 0, 0, 1, RpcStatus::Cancelled as u32, &[]);
+    raw.open(5, Opcode::CounterAdd, FLAG_DURABLE, &add);
+    raw.open(7, Opcode::CounterGet, 0, get.as_slice());
+    raw.send();
+    let got = raw.replies(&[1, 3, 5, 7], false);
+    assert_eq!(got[&1], Err(RpcStatus::Cancelled as u32));
+    assert_eq!(
+        [3, 5, 7].map(|sid| i64_body(&got[&sid])),
+        [1, 2, 2],
+        "the cancelled write is not applied"
+    );
 }
