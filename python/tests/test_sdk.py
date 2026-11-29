@@ -527,7 +527,12 @@ class _MockControlPlane:
                         self._send_json(404, {"error": "not_found", "routable": False, "directory_version": dver})
                         return
                     if dom is not None and dom["ownership_state"] != "verified":
-                        self._send_json(403, {"error": "blocked_unverified", "routable": False, "directory_version": dver})
+                        err_code = (
+                            "domain_revoked"
+                            if dom["ownership_state"] == "revoked"
+                            else "domain_not_verified"
+                        )
+                        self._send_json(403, {"error": err_code, "routable": False, "directory_version": dver})
                         return
                     self._send_json(
                         200,
@@ -784,7 +789,11 @@ class _MockControlPlane:
 
                 if path.startswith("/v1/tenants/") and path.endswith("/keys"):
                     tid_s = path.removeprefix("/v1/tenants/").removesuffix("/keys")
-                    tid = int(tid_s)
+                    try:
+                        tid = int(tid_s)
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid_tenant_id", "message": "bad tenant_id"})
+                        return
                     with parent._lock:
                         if tid not in parent.tenants:
                             self._send_json(404, {"error": "not_found", "message": "missing tenant"})
@@ -872,7 +881,10 @@ class _MockControlPlane:
                             self._send_json(404, {"error": "not_found", "message": "domain not found"})
                             return
                         if dom.get("txt_token") != tok:
-                            self._send_json(400, {"error": "invalid_request", "message": "txt_token mismatch"})
+                            self._send_json(
+                                403,
+                                {"error": "invalid_verification_token", "message": "txt_token mismatch"},
+                            )
                             return
                         parent._dir_version += 1
                         now_ms = int(time.time() * 1000)
@@ -915,6 +927,17 @@ class _MockControlPlane:
                 force_close = self._record("PUT", self.path, body)
                 if not self._check_auth():
                     return
+                if path == "/v1/frontend" or path.startswith("/v1/frontend/"):
+                    self._send_json(
+                        405,
+                        {
+                            "error": "method_not_allowed",
+                            "message": "/v1/frontend/* is read-only; use GET",
+                        },
+                        force_close=force_close,
+                        extra_headers={"Allow": "GET, HEAD"},
+                    )
+                    return
                 payload: dict[str, Any] = json.loads(body.decode("utf-8")) if body else {}
                 if path.startswith("/v1/aliases/"):
                     alias = path.removeprefix("/v1/aliases/")
@@ -939,6 +962,17 @@ class _MockControlPlane:
                 path = self.path.split("?", 1)[0]
                 force_close = self._record("DELETE", self.path, b"")
                 if not self._check_auth():
+                    return
+                if path == "/v1/frontend" or path.startswith("/v1/frontend/"):
+                    self._send_json(
+                        405,
+                        {
+                            "error": "method_not_allowed",
+                            "message": "/v1/frontend/* is read-only; use GET",
+                        },
+                        force_close=force_close,
+                        extra_headers={"Allow": "GET, HEAD"},
+                    )
                     return
                 if path.startswith("/v1/aliases/"):
                     alias = path.removeprefix("/v1/aliases/")
@@ -1588,8 +1622,9 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 self.assertTrue(deleted.deleted)
                 with self.assertRaises(rvisor.NotFoundError):
                     rvisor.aliases.get("web-primary")
-                with self.assertRaises(ValueError):
-                    rvisor.aliases.get("../etc/passwd")
+                for bad in ("../etc/passwd", ".", "..", "a/b", "a?b=1"):
+                    with self.assertRaises(ValueError):
+                        rvisor.aliases.get(bad)
 
                 created_t = rvisor.tenants.create(42, name="acme", issue_key=True)
                 self.assertEqual(created_t.tenant_id, 42)

@@ -63,6 +63,20 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
+            // Close stdin first so supervisors launched with `--exit-on-stdin-eof`
+            // (such as `rvisor local up`) can tear down grandchild daemons cleanly
+            // via `LocalStack::drop` before we fall back to SIGKILL.
+            drop(child.stdin.take());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => break,
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -944,6 +958,23 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
             .and_then(JsonValue::as_bool),
         Some(true)
     );
+    assert_eq!(
+        lk_json
+            .as_object()
+            .unwrap()
+            .get("target")
+            .and_then(JsonValue::as_object)
+            .and_then(|t| t.get("port"))
+            .and_then(JsonValue::as_u64),
+        Some(8080)
+    );
+    let r_lk_text = run_cli(&url, Some(admin_key), &["ingress", "lookup", host]);
+    assert!(r_lk_text.status.success());
+    let r_lk_stdout = String::from_utf8_lossy(&r_lk_text.stdout);
+    assert!(
+        r_lk_stdout.contains("port=8080") && !r_lk_stdout.contains("Some("),
+        "unexpected lookup text output: {r_lk_stdout}"
+    );
     let r_del = run_cli(
         &url,
         Some(admin_key),
@@ -957,9 +988,15 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
     );
     assert!(d_rev.status.success());
 
-    // Usage error exit code 2 on forbidden URL chars.
-    let bad_alias = run_cli(&url, Some(admin_key), &["alias", "get", "../bad"]);
-    assert_eq!(bad_alias.status.code(), Some(2));
+    // Usage error exit code 2 on forbidden URL chars and path traversal segments.
+    for bad in ["../bad", ".", ".."] {
+        let bad_alias = run_cli(&url, Some(admin_key), &["alias", "get", bad]);
+        assert_eq!(
+            bad_alias.status.code(),
+            Some(2),
+            "expected exit 2 for alias {bad:?}"
+        );
+    }
 
     drop(stack.inner_mut().stdin.take());
     let status = stack.inner_mut().wait().expect("wait real local up");

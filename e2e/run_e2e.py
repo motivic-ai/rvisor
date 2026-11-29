@@ -10,6 +10,9 @@ Tiers:
                 404 handling, context manager cleanup, and `rvisor.App()` lifecycle.
   - `frontend`: Read-only `/v1/frontend/*` JSON display surface (`sandboxes`, `sandbox`,
                 `workers`, `quotas`) and `405 Method Not Allowed` write rejection (Issue #98 / M5).
+  - `m5`:       M5 multi-tenant control plane: `/v1/aliases*`, `/v1/tenants*` (with fail-closed
+                `401` + issued tenant key + `403` admin boundary checks), and `/v1/ingress/*`
+                custom domain verification & routing (clean SKIP on HTTP 501 unless `--strict`).
   - `m2`:       `sb.exec(...)` and `sb.exec(..., snapshot=True)` (clean SKIP on HTTP 501 unless `--strict`).
   - `m3`:       `sb.snapshot(...)`, `rvisor.Sandbox(image=snap)`, `sb.fork()`, and `rvisor.Sandbox.resume(...)`
                 (clean SKIP on HTTP 501 unless `--strict`).
@@ -322,7 +325,7 @@ def run_frontend_tier(*, strict: bool) -> list[CaseResult]:
 
 def run_m5_tier(*, strict: bool) -> list[CaseResult]:
     results: list[CaseResult] = []
-    suffix = f"{os.getpid()}-{int(time.time() * 1000) % 100000}"
+    suffix = secrets.token_hex(4)
 
     def case_aliases_crud() -> str:
         alias = f"e2e-alias-{suffix}"
@@ -348,7 +351,7 @@ def run_m5_tier(*, strict: bool) -> list[CaseResult]:
             return f"alias={alias} -> {sb.id} (set/get/list/delete ok)"
 
     def case_tenants_keys_and_quotas() -> str:
-        tid = 40000 + (os.getpid() % 10000)
+        tid = 40000 + secrets.randbelow(50000)
         created = rvisor.tenants.create(tid, name=f"e2e-{tid}", issue_key=True)
         if created.tenant_id != tid or not created.api_key:
             raise AssertionError(f"unexpected created tenant: {created}")
@@ -368,7 +371,7 @@ def run_m5_tier(*, strict: bool) -> list[CaseResult]:
             raise AssertionError(f"unexpected tenant quotas: {quotas}")
         auth_note = ""
         if os.environ.get("RVISOR_API_KEY"):
-            api_url = rvisor.resolve_api_url() if hasattr(rvisor, "resolve_api_url") else os.environ["RVISOR_API_URL"]
+            api_url = resolve_api_url()
             # Unauthenticated caller must fail-closed with HTTP 401 on /v1/aliases.
             with rvisor.connect(api_url, api_key="") as unauth:
                 try:

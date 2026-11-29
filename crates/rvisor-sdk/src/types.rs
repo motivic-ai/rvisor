@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1771,6 +1772,11 @@ pub fn validate_path_segment(value: &str, field: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Err(Error::InvalidInput(format!("{field} must not be empty")));
     }
+    if trimmed == "." || trimmed == ".." {
+        return Err(Error::InvalidInput(format!(
+            "{field} must not be `.` or `..`"
+        )));
+    }
     if trimmed
         .bytes()
         .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b'&'))
@@ -1940,7 +1946,7 @@ impl DeleteAliasResponse {
 }
 
 /// Request payload for `POST /v1/tenants`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct CreateTenantRequest {
     pub tenant_id: u64,
     pub name: Option<String>,
@@ -1948,6 +1954,19 @@ pub struct CreateTenantRequest {
     pub enabled: Option<bool>,
     pub issue_key: bool,
     pub api_key: Option<String>,
+}
+
+impl fmt::Debug for CreateTenantRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateTenantRequest")
+            .field("tenant_id", &self.tenant_id)
+            .field("name", &self.name)
+            .field("quota_mode", &self.quota_mode)
+            .field("enabled", &self.enabled)
+            .field("issue_key", &self.issue_key)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl CreateTenantRequest {
@@ -2050,13 +2069,25 @@ impl ApiKeyMetadata {
 }
 
 /// Newly issued API key response from `POST /v1/tenants/<id>/keys`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct IssuedApiKey {
     pub key_id: String,
     pub tenant_id: u64,
     pub label: String,
     pub api_key: String,
     pub created_at_unix_ms: u64,
+}
+
+impl fmt::Debug for IssuedApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedApiKey")
+            .field("key_id", &self.key_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("label", &self.label)
+            .field("api_key", &"<redacted>")
+            .field("created_at_unix_ms", &self.created_at_unix_ms)
+            .finish()
+    }
 }
 
 impl IssuedApiKey {
@@ -2111,7 +2142,7 @@ impl IssuedApiKey {
 }
 
 /// Tenant record returned by `/v1/tenants` and `/v1/tenants/<id>`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct TenantRecord {
     pub tenant_id: u64,
     pub name: String,
@@ -2123,6 +2154,23 @@ pub struct TenantRecord {
     pub key_id: Option<String>,
     pub api_key: Option<String>,
     pub keys: Vec<ApiKeyMetadata>,
+}
+
+impl fmt::Debug for TenantRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TenantRecord")
+            .field("tenant_id", &self.tenant_id)
+            .field("name", &self.name)
+            .field("quota_mode", &self.quota_mode)
+            .field("enabled", &self.enabled)
+            .field("on_demand", &self.on_demand)
+            .field("spot", &self.spot)
+            .field("created_at_unix_ms", &self.created_at_unix_ms)
+            .field("key_id", &self.key_id)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("keys", &self.keys)
+            .finish()
+    }
 }
 
 impl TenantRecord {
@@ -2498,14 +2546,18 @@ impl IngressLookupResponse {
         if let Some(ref em) = self.exposure_mode {
             obj.insert("exposure_mode".into(), JsonValue::from(em.as_str()));
         }
-        if let Some(ref tk) = self.target_kind {
-            obj.insert("target_kind".into(), JsonValue::from(tk.as_str()));
-        }
-        if let Some(jid) = self.job_id {
-            obj.insert("job_id".into(), JsonValue::from(format_job_id(jid)));
-        }
-        if let Some(p) = self.port {
-            obj.insert("port".into(), JsonValue::from(u64::from(p)));
+        if self.target_kind.is_some() || self.job_id.is_some() || self.port.is_some() {
+            let mut target = JsonObject::new();
+            if let Some(ref tk) = self.target_kind {
+                target.insert("kind".into(), JsonValue::from(tk.as_str()));
+            }
+            if let Some(jid) = self.job_id {
+                target.insert("job_id".into(), JsonValue::from(format_job_id(jid)));
+            }
+            if let Some(p) = self.port {
+                target.insert("port".into(), JsonValue::from(u64::from(p)));
+            }
+            obj.insert("target".into(), JsonValue::Object(target));
         }
         if let Some(cid) = self.cert_id {
             obj.insert("cert_id".into(), JsonValue::from(cid));

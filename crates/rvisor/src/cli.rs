@@ -1452,10 +1452,10 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 println!("{}", rec.to_json_value().to_json_string());
             } else {
                 println!(
-                    "route {} -> {} (port={:?}, exposure={}, version={})",
+                    "route {} -> {} (port={}, exposure={}, version={})",
                     rec.hostname,
                     rec.job_id.map_or_else(|| "-".to_owned(), format_job_id),
-                    rec.port,
+                    rec.port.map_or_else(|| "-".to_owned(), |p| p.to_string()),
                     rec.exposure_mode,
                     rec.directory_version
                 );
@@ -1492,12 +1492,12 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 println!("{}", resp.to_json_value().to_json_string());
             } else {
                 println!(
-                    "hostname={} routable={} exposure={} job_id={} port={:?} ownership={} version={}",
+                    "hostname={} routable={} exposure={} job_id={} port={} ownership={} version={}",
                     resp.hostname,
                     resp.routable,
                     resp.exposure_mode.as_deref().unwrap_or("-"),
                     resp.job_id.map_or_else(|| "-".to_owned(), format_job_id),
-                    resp.port,
+                    resp.port.map_or_else(|| "-".to_owned(), |p| p.to_string()),
                     resp.ownership_state.as_deref().unwrap_or("-"),
                     resp.directory_version
                 );
@@ -1954,7 +1954,7 @@ fn print_subcommand_help(cmd: &str) {
         "tenant" | "tenants" => println!(
             "Usage:\n\
              \x20 rvisor tenant list [--json]\n\
-             \x20 rvisor tenant create <TENANT_ID> [--name NAME] [--quota-mode home_shard|replicated] [--issue-key] [--initial-api-key KEY] [--json]\n\
+             \x20 rvisor tenant create <TENANT_ID> [--name NAME] [--quota-mode home_shard|split_across_shards] [--issue-key] [--initial-api-key KEY] [--json]\n\
              \x20 rvisor tenant get <TENANT_ID> [--json]\n\
              \x20 rvisor tenant keys <TENANT_ID> [--json]\n\
              \x20 rvisor tenant issue-key <TENANT_ID> [--label LABEL] [--custom-key KEY] [--json]\n\
@@ -1962,7 +1962,7 @@ fn print_subcommand_help(cmd: &str) {
         ),
         "ingress" => println!(
             "Usage:\n\
-             \x20 rvisor ingress route-set <HOSTNAME> --job-id <SHARD:SEQ> [--port 8080] [--network-id ID] [--exposure shared_proxy] [--tls-mode terminate] [--cert-id ID] [--json]\n\
+             \x20 rvisor ingress route-set <HOSTNAME> --job-id <SHARD:SEQ> [--port 8080] [--network-id ID] [--exposure shared_proxy|public_ipv6|dedicated_url] [--tls-mode terminate|passthrough] [--cert-id ID] [--json]\n\
              \x20 rvisor ingress route-delete <HOSTNAME> [--json]\n\
              \x20 rvisor ingress lookup <HOSTNAME> [--json]\n\
              \x20 rvisor ingress domain-register <HOSTNAME> [--json]\n\

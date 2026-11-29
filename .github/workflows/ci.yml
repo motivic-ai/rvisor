@@ -68,6 +68,7 @@ jobs:
           target/debug/rvisor local smoke --mode sim
           target/debug/rvisor local smoke --mode sim --strict-g1
           target/debug/rvisor local smoke --mode real --worker null --strict-g1 --bin-dir target/debug
+          cargo test -p rvisor --test cli_and_local_stack cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack
           PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,frontend,m5,data,perf --perf-iters 15
 
       - name: Run Gate G1 Package I1 end-to-end suite (arm64 Linux live warden)

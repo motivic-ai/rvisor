@@ -545,6 +545,11 @@ impl Client {
 
     /// `GET /v1/tenants/<tenant_id>` — fetch one tenant record and its API key metadata.
     pub fn get_tenant(&self, tenant_id: u64) -> Result<TenantRecord> {
+        if tenant_id == 0 {
+            return Err(Error::InvalidInput(
+                "tenant_id must be a non-zero unsigned integer".into(),
+            ));
+        }
         let path = format!("/v1/tenants/{tenant_id}");
         let resp = self.transport.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
@@ -559,6 +564,11 @@ impl Client {
         label: Option<&str>,
         custom_key: Option<&str>,
     ) -> Result<IssuedApiKey> {
+        if tenant_id == 0 {
+            return Err(Error::InvalidInput(
+                "tenant_id must be a non-zero unsigned integer".into(),
+            ));
+        }
         let path = format!("/v1/tenants/{tenant_id}/keys");
         let mut obj = JsonObject::new();
         if let Some(l) = label {
@@ -579,6 +589,11 @@ impl Client {
 
     /// `GET /v1/tenants/<tenant_id>/keys` — list API key metadata for a tenant.
     pub fn list_tenant_keys(&self, tenant_id: u64) -> Result<Vec<ApiKeyMetadata>> {
+        if tenant_id == 0 {
+            return Err(Error::InvalidInput(
+                "tenant_id must be a non-zero unsigned integer".into(),
+            ));
+        }
         let path = format!("/v1/tenants/{tenant_id}/keys");
         let resp = self.transport.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
@@ -596,6 +611,11 @@ impl Client {
 
     /// `GET /v1/tenants/<tenant_id>/quotas` — fetch live quota snapshot for one tenant.
     pub fn get_tenant_quotas(&self, tenant_id: u64) -> Result<TenantQuotaSnapshot> {
+        if tenant_id == 0 {
+            return Err(Error::InvalidInput(
+                "tenant_id must be a non-zero unsigned integer".into(),
+            ));
+        }
         let path = format!("/v1/tenants/{tenant_id}/quotas");
         let resp = self.transport.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;

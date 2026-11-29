@@ -296,9 +296,9 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         IssuedApiKey, TenantRecord, UpsertIngressRouteRequest, validate_path_segment,
     };
 
-    // URL path/query injection rejection.
+    // URL path/query injection rejection (including bare `.` and `..` path traversal).
     for bad in [
-        "", "   ", "../etc", "a/b", "a?b=1", "a#frag", "a%20b", "a&b", "a b", "a\nb",
+        "", "   ", ".", "..", "../etc", "a/b", "a?b=1", "a#frag", "a%20b", "a&b", "a b", "a\nb",
     ] {
         assert!(
             matches!(
@@ -436,6 +436,42 @@ fn m5_types_roundtrip_and_path_segment_validation() {
     assert!(lookup.routable);
     assert_eq!(lookup.job_id, Some(JobId::new(0, 5)));
     assert_eq!(lookup.port, Some(8080));
+    assert_eq!(
+        IngressLookupResponse::from_json_value(&lookup.to_json_value()).unwrap(),
+        lookup
+    );
+
+    // API keys must be redacted in Debug formatting.
+    let mut secret_req = CreateTenantRequest::new(9);
+    secret_req.api_key = Some("rvk_super_secret_req".into());
+    assert!(!format!("{secret_req:?}").contains("rvk_super_secret_req"));
+    assert!(format!("{secret_req:?}").contains("<redacted>"));
+    assert!(!format!("{issued:?}").contains("rvk_secret"));
+    assert!(format!("{issued:?}").contains("<redacted>"));
+    let mut secret_trec = trec.clone();
+    secret_trec.api_key = Some("rvk_super_secret_trec".into());
+    assert!(!format!("{secret_trec:?}").contains("rvk_super_secret_trec"));
+    assert!(format!("{secret_trec:?}").contains("<redacted>"));
+
+    // Client rejects tenant_id == 0 before issuing any network request.
+    let dummy_client =
+        rvisor_sdk::Client::new(rvisor_sdk::ClientConfig::new("http://127.0.0.1:1")).unwrap();
+    assert!(matches!(
+        dummy_client.get_tenant(0),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        dummy_client.issue_tenant_key(0, None, None),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        dummy_client.list_tenant_keys(0),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        dummy_client.get_tenant_quotas(0),
+        Err(Error::InvalidInput(_))
+    ));
 
     let dom = CustomDomainRecord {
         hostname: "app.example.com".into(),

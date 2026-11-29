@@ -784,6 +784,8 @@ def validate_path_segment(value: str, field_name: str = "segment") -> str:
     trimmed = value.strip()
     if not trimmed:
         raise ValueError(f"{field_name} must not be empty")
+    if trimmed in (".", ".."):
+        raise ValueError(f"{field_name} must not be '.' or '..'")
     for ch in trimmed:
         code = ord(ch)
         if code <= 0x20 or code >= 0x7F or ch in "/\\?#%&":
