@@ -176,6 +176,7 @@ pub fn rm_control_bytes(client: u32, object: u32, cmd: u32, size: usize) -> Vec<
     .to_bytes()
 }
 
+pub const RM_CONTROL_REQUEST: u64 = nv_iowr(c::NV_ESC_RM_CONTROL, s::Nvos54Parameters::SIZE);
 pub const NVOS54_PARAMS_AT: usize = offset_of!(s::Nvos54Parameters, params);
 pub const NVOS54_STATUS_AT: usize = offset_of!(s::Nvos54Parameters, status);
 
@@ -189,7 +190,7 @@ pub fn rm_control(
 ) -> Result<(), String> {
     let mut b = rm_control_bytes(client, object, cmd, params.len());
     let op = format!("RM_CONTROL cmd={cmd:#x}");
-    let req = nv_iowr(c::NV_ESC_RM_CONTROL, s::Nvos54Parameters::SIZE);
+    let req = RM_CONTROL_REQUEST;
     let nested = Nested {
         ptr_at: NVOS54_PARAMS_AT,
         buf: params,

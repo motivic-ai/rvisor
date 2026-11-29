@@ -169,7 +169,7 @@ fn rm_hop(abi: &DriverAbi, rounds: usize, iters: usize) -> Result<(), String> {
             return Err(format!("{} is not a flat control", spec.name));
         };
         let hop_spec = |root: u32| HopSpec {
-            request: nv::nv_iowr(c::NV_ESC_RM_CONTROL, nv::NVOS54_STATUS_AT + 4),
+            request: nv::RM_CONTROL_REQUEST,
             arg: nv::rm_control_bytes(root, root, cmd, size as usize),
             nested: Some((nv::NVOS54_PARAMS_AT, vec![0; size as usize])),
             status_at: Some(nv::NVOS54_STATUS_AT),
