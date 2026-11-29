@@ -1,84 +1,64 @@
 # Non-KVM Syscall Acceleration: K3 Syscall-Site Patching (`usertrap`) and K4 (In-Process MPK/PKU)
 
-**Status:** Working K3 syscall-site patching prototype + K4 hardware PKU/MPK probe & in-process lower-bound measurement (bare-metal PKU/OSPKE confirmation pending host with `CR4.PKE=1`).  
-**Owner swath:** `platform` (`rvisor-kernel-platform`).  
-**Companion benchmark:** `crates/rvisor-kernel-platform/benches/k3_patch_and_k4.rs` (`cargo bench -p rvisor-kernel-platform --bench k3_patch_and_k4`).
+**Status:** Prototype measurement only. The decision below is **interim**: it says which direction to build, not how much it wins in the real warden.
+**Owner swath:** `platform` (`rvisor-kernel-platform`).
+**Companion benchmark:** `crates/rvisor-kernel-platform/benches/k3_patch_and_k4.rs` (`cargo bench -p rvisor-kernel-platform --bench k3_patch_and_k4`). Results: `crates/rvisor-kernel-platform/BENCHMARKS.md`, section "Without KVM".
 
 ---
 
-## 1. Motivation: Where the 1.51 µs Goes Without KVM
+## 1. Motivation
 
-On hosts without KVM, `rvisor SeccompTrapPlatform` (unpatched `SECCOMP_RET_TRAP` + shared-memory spin loop) already beats gVisor's `runsc --platform=systrap` (`1.51 µs` vs `2.11 µs` on `SYS_getpid`, `BENCHMARKS.md`).
+Unpatched `SeccompTrapPlatform` handles every guest `syscall` as `SECCOMP_RET_TRAP` -> host kernel builds a signal frame and delivers `SIGSYS` -> stub handler hands registers to the warden over shared memory -> `rt_sigreturn`. It measures about 1.5 µs per `getpid` at the platform layer and 1.86 µs in the full warden (`cargo xtask bench runtime`), against 2.1-2.8 µs for `runsc --platform=systrap`. How that time splits between signal delivery, the shared-memory handshake and `rt_sigreturn` has **not** been measured.
 
-However, ~1.0–1.2 µs of that `1.51 µs` is pure Linux kernel signal overhead inside the stub process:
-1. `syscall` hits the stub's seccomp BPF filter (`SECCOMP_RET_TRAP`) -> Linux kernel constructs an ~800-byte `rt_sigframe` on `STUB_ALTSTACK` and delivers `SIGSYS` (~450–550 ns).
-2. Stub <-> warden cross-core shared-memory spin handshake (~150–300 ns).
-3. Stub handler returns -> executes Linux `SYS_rt_sigreturn` to unwind the signal frame (~450–550 ns).
+Two ways to avoid `SIGSYS` + `rt_sigreturn` without KVM:
 
-Two techniques in M7 eliminate `SIGSYS` + `rt_sigreturn` without requiring KVM:
-- **K3 Syscall-Site Patching (`usertrap`):** Keeps the **full host OS process boundary** between guest stub and warden, but dynamically patches hot guest `syscall` sites on stub-private `MAP_PRIVATE` CoW text pages into a `jmp rel32` to a pure-userspace stub trampoline that speaks the exact same shared-memory spin protocol to the warden (**0 `SIGSYS`**, **0 `rt_sigreturn`**, **0 host kernel transitions** on hot sites).
-- **K4 (In-Process Patched Trampoline + x86-64 MPK/PKU):** Collapses guest and warden into **one host OS process**, eliminating cross-process IPC entirely, and attempts to separate warden memory behind Intel/AMD hardware Memory Protection Keys (`WRPKRU`).
+- **K3 syscall-site patching (`usertrap`)**: rewrite hot guest syscall sites, inside the separate stub process, into a jump to stub code that speaks the shared-memory protocol directly. The guest stays in its own process.
+- **K4 (in-process + MPK/PKU)**: run the guest in the warden's process and hide warden memory behind protection keys.
 
----
+## 2. What the prototype measures, and what it does not
 
-## 2. K3 Syscall-Site Binary Patching (`usertrap`) Design
+The benchmark's patched row is a hand-built stand-in, not the production design. Known limits (independent review on PR #253):
 
-### 2.1 Forward-Relocation Patching (Zero Red-Zone Clobber)
+1. **Not like-for-like.** The unpatched row runs the full `SeccompTrapPlatform::run` path; the patched row is a hand-written register loop against six handlers that return constants, and there is no control run of the same prototype with patching off. So the ratio between them cannot all be credited to removing `SIGSYS`. The `runsc` row runs the full Sentry, unpatched (the guest's hot site, `mov %rdi,%rax; syscall`, is a shape gVisor's patching skips).
+2. **Patching shape is unsafe for production.** The prototype relocates the instruction *after* `syscall` and jumps with `e9 rel32`. Nothing checks whether a branch targets that following instruction, and only the patching thread's saved `rip` is fixed up, so a second thread waiting at the same site would resume inside the new `jmp`.
+3. **Layout.** The trampoline and its shared page sit at `0x80_0000`, ordinary guest address space outside every reserved hole of `X86_64_LAYOUT`.
+4. **Weaker stub.** The prototype stub is a `fork()` of the warden: it inherits warden memory, fds and writable views of the backing memfds, its seccomp filter allows `mprotect`/`rt_sigreturn` from any address above 4 GiB, and its `SIGSYS` handler applies a patch request read from guest-writable shared memory. The production `SeccompTrapPlatform` stub has none of these properties, so the prototype's "boundary preserved" holds only for the production design below, not for the code measured.
+5. **Both sides spin without bound**, so each patched vCPU burns two cores. Under heavy host load the patched row moved from 48-90 ns (quiet) to 213-1,036 ns (review runs at load average 31 on 32 threads).
+6. The trampoline's `cmp` changes `rflags`; registers modified are `rax`, `rcx`, `r11` and the flags.
 
-On x86-64, `syscall` (`0f 05`) is 2 bytes while a near jump (`jmp rel32`, `e9 <disp32>`) is 5 bytes. Using `call rel32` would push 8 bytes onto guest `RSP`, clobbering the 128-byte System V red zone. Instead, matching gVisor's `systrap/usertrap` design:
+What it does show: once the trap is a plain jump plus a shared-memory handshake with a spinning peer, the platform floor drops from microseconds to tens or hundreds of nanoseconds on this host.
 
-1. **Hot-site detection:** A guest `syscall` initially traps via `SECCOMP_RET_TRAP` (`SIGSYS`). After a hit threshold (e.g., 4 traps at the same `RIP`), the warden inspects the instruction immediately **following** `syscall` on the same 4 KiB page.
-2. **Safe relocation check:** If the following instruction is >= 3 bytes, position-independent (no RIP-relative ModRM `mod=0, rm=5`, no branch/call/jump), and does not cross a page boundary (e.g., `48 83 c6 01` `add $1, %rsi` or `48 01 c2` `add %rax, %rdx` — standard GCC/Clang/musl/glibc idioms), the `[syscall_va .. syscall_va + 2 + post_len)` window is >= 5 bytes and safe to patch. Any site that fails this check (e.g., `syscall; nop` or `syscall; jmp`) is left untouched and falls back transparently to `SECCOMP_RET_TRAP` (`SIGSYS`).
-3. **Per-site 32-byte micro-stub + RIP-relative `common_usertrap`:**
-   - The stub maps a 32-bit-reachable RX trampoline table (within ±2 GiB of guest `.text`) adjacent to `VcpuShmPage` (64 KiB away), so `common_usertrap` reads/writes `VcpuShmPage` using **`[rip + disp32]`** operands with **zero stack pushes, zero red-zone touches, and zero clobbered argument/callee-saved registers** (strictly honoring the Linux x86-64 `syscall` ABI: only `rax`, `rcx`, `r11` are modified).
-   - At the call site, `[syscall_va .. syscall_va + 2 + post_len)` is replaced with `e9 <rel32 to slot>` + `90` NOP padding.
-   - `slot`: sets `rcx = next_rip` (architectural post-`syscall` RIP), loads `r11 = &slot_resume`, jumps to `common_usertrap`.
-   - `common_usertrap`: writes syscall args + `rcx` + `rsp` to `VcpuShmPage`, publishes `STATE_STUB_EXIT` (`Release` store), spins (`pause`) waiting for warden's `STATE_WARDEN_CMD`, loads `rax = ret`, verifies warden did not redirect `RIP` (otherwise falls back cleanly to signal/slow path), and executes `jmp r11` -> `slot_resume` -> executes the relocated post-syscall instruction verbatim -> `jmp resume_va`.
-4. **Snapshot & Rule H2 Preservation (`B:F7.2`):**
-   - Guest `.text` pages in the stub are mapped **`MAP_PRIVATE`** over the shared backing `memfd` (never `MAP_SHARED`).
-   - Patching a text page in the stub (`mprotect(RW)` -> write patch -> `mprotect(RX)`, preserving W^X) triggers a stub-private Linux CoW page copy; **the warden's shared backing `memfd` remains 100% byte-for-byte unpatched**.
-   - Therefore, snapshots read from `ExtentPool` backing `memfd`s NEVER leak platform-specific trampoline bytes, preserving Rule H2 and cross-platform restore/move portability (`B:F7.2`).
-5. **Security Boundary Preserved:**
-   - The guest still executes in a separate jailed OS process under `SECCOMP_RET_TRAP` / `SECCOMP_RET_KILL_PROCESS` (with `mprotect` allowed only from the stub's sealed trusted code window or MM thread, never from guest `.text`).
-   - Even a fully compromised guest thread can never read or write warden memory.
+## 3. Production K3 design (to build in `SeccompTrapPlatform`)
 
----
+Follow gVisor's `usertrap` (`pkg/sentry/platform/systrap/usertrap/usertrap_amd64.go`):
 
-## 3. K4 (In-Process Patched Trampoline + x86-64 MPK/PKU) & Security Trade-Off
+- Patch only the 7-byte pair `mov $nr, %eax; syscall` (`b8 imm32 0f 05`) into `jmp *abs32` (`ff 24 25 <disp32>`). The jump table lives in `USERTRAP_TABLE = [0x6_0000, 0x7_0000)` inside `X86_64_LAYOUT.low_reserved` (`[contract]` PR #259): below 2 GiB, above the host's default `mmap_min_addr`, never a guest mapping. Each table slot points at per-site stub code in `stub_reserved` that knows the syscall number and return address.
+- Bits 16..24 of every table address are `0x06`, an invalid opcode in 64-bit mode: a guest jumping to the old `syscall` offset (`site + 5`) executes `06` and takes `#UD`, which the platform recognises from its patch map and turns into the original syscall. Write the patch in stages with a leading `0x06` byte so racing threads fault rather than run a torn instruction.
+- Patched bytes go only into stub-private copies of text pages (`MAP_PRIVATE`), so backing memfds and snapshots stay unpatched (Rule H2 portability); a later guest `mprotect(PROT_WRITE)` on a patched page drops the private copy.
+- Per-thread state is found without touching guest registers or stack (gVisor uses `%gs`; it depends on the multi-vCPU stub thread model being built now).
+- Patching decisions are made by the warden, never from requests read out of guest-writable memory; the vCPU thread's seccomp filter keeps `mprotect` off the vCPU thread.
+- Spin with a bound and fall back to futex, as the unpatched path does.
 
-### 3.1 Hardware Availability Probe
+Done when the warden's `getpid` (`cargo xtask bench runtime --warden-bin target/release/rvisor-warden`) drops well below the unpatched 1.86 µs with the existing acceptance tests passing, measured in the same run as `runsc`.
 
-K4 relies on x86-64 **Memory Protection Keys for User Pages (PKU/MPK)**:
-- `CPUID(leaf=7, subleaf=0).ECX` bit 3 (`PKU`) advertises silicon support.
-- `CPUID(leaf=7, subleaf=0).ECX` bit 4 (`OSPKE`) indicates the host kernel enabled `CR4.PKE` so `RDPKRU`/`WRPKRU` execute without `#UD` (`SIGILL`).
-- Linux `SYS_pkey_alloc(0, 0)` (syscall `330`) allocates a hardware protection key (`1..15`).
+## 4. K4 (in-process + MPK/PKU) and its security trade-off
 
-On the x86-64 WSL2/Hyper-V development machine (`AMD Ryzen 9 9950X3D`, `Linux 6.18.58.1-microsoft-standard-WSL2`), **Hyper-V masks `PKU` and `OSPKE` off** (`CPUID(7,0).ECX: PKU=0, OSPKE=0`, `SYS_pkey_alloc(0, 0) -> -1 (ENOSPC, errno 28)`). Therefore:
-- Real hardware `WRPKRU` domain switching **cannot be measured on this VM** and its cell is left explicitly empty with the exact reason.
-- `benches/k3_patch_and_k4.rs` automatically executes real `WRPKRU` when run on a bare-metal Linux host with `OSPKE=1`, and on hosts without `OSPKE` measures the **K4 in-process patched-trampoline lower bound (explicitly labeled WITHOUT `WRPKRU`)** to bound the maximum possible gain over K3 patching.
+- **Hardware here:** Hyper-V masks PKU on this host (`CPUID(7,0).ECX PKU=0 OSPKE=0`, `SYS_pkey_alloc(0, 0)` returns `ENOSPC`), so real `WRPKRU` cost cannot be measured; the benchmark runs it automatically on a host with `OSPKE=1`. What is measured is a lower bound: the guest in-process with patched sites calling a Rust handler, saving 16 XMM registers, **without** `WRPKRU` and **without** isolation (3.6 ns). The XMM save ignores AVX upper halves, and with real keys the prototype would protect only its one state page, so a future `WRPKRU` row would measure cost, not isolation.
+- **`WRPKRU` is unprivileged:** any guest JIT, native extension or ROP gadget containing `0f 01 ef` can clear the key and read or write all warden memory. Preventing that means scanning and rewriting every executable page, which breaks JITs and self-modifying code.
+- **One process:** a compromised guest thread owns the whole sandbox kernel (tables, host fds, credentials), and live warden upgrade (M8) can no longer swap a separate warden process.
+- **Conclusion:** not for multi-tenant hosts without an outer VM boundary.
 
-### 3.2 Plain Security Trade-Off of K4 (Must Be Read Beside Any K4 Number)
+## 5. Measurement summary (`931ae5a`, 5 quiet runs, `--release`; guest then 9,728 B)
 
-Moving syscall handling into the guest's own process behind x86-64 MPK/PKU gives up the OS process boundary between guest and warden:
-
-1. **`WRPKRU` is an unprivileged Ring-3 instruction (`B:F7.1`):** Any guest code that contains or dynamically emits the 3-byte opcode `0f 01 ef` (`wrpkru`) — JIT compilers (V8, PyPy, JVM, Cranelift/Wasm), Python `ctypes`/native extensions, or ROP/JOP gadgets in existing libraries — can execute `wrpkru` with `EAX = 0` and immediately unlock **full read/write access to all warden memory**. Defending against `wrpkru` requires scanning and binary-rewriting every executable page (breaking JITs and self-modifying code and creating a brittle x86-64 variable-length-decoding attack surface).
-2. **One compromised guest thread owns the entire sandbox kernel (`B:F7.3`):** Because guest and warden share one virtual address space and one host process, a guest escape into warden memory corrupts all `rvisor-kernel-table` state, open host fds, network/volume capabilities, and control-socket credentials for the entire sandbox. Only the outer host jail (seccomp, user/mount/net namespaces, worker/pager protocol checks) remains between the guest and the host.
-3. **M8 live upgrade hazard (`B:F7.3`):** Upgrading the warden under a running sandbox can no longer swap an independent warden process over `SCM_RIGHTS` `memfd`s; every running guest process has warden code mapped inside its own address space and must be paused and patched/re-execed in place.
-4. **Architectural conclusion:** K4 is **NOT suitable for multi-tenant hosts** where sandboxes share a kernel without an outer VM boundary (`milestones.md` M7 Decision 2). K4 can only be considered if an outer VM/hardware boundary is the tenant boundary and the owner explicitly accepts guest-and-warden as a single trust domain.
-
----
-
-## 4. Measurement Summary (`931ae5a`, 5 Quiet Runs, `--release`)
-
-| Runtime / Mechanism | `getpid` median (min–max) | Trust Boundary |
+| Runtime / mechanism | `getpid` median (min-max) | Trust boundary |
 |---|---:|---|
-| native Linux | **78.8 ns** (78.2–79.8) | host kernel |
-| `runsc --platform=systrap` (`release-20261123.2; spec: 1.2.1`) | **2,246.7 ns** (2,140.3–2,285.6) | separate stub process |
-| `rvisor K3 unpatched` (`SeccompTrapPlatform`) | **1,513.8 ns** (1,456.0–1,539.7) | separate stub process |
-| `rvisor K3 + syscall-site patching` (`usertrap`) | **78.6 ns** (48.6–89.5) | **separate stub process (preserved)** |
-| `rvisor K4` (in-process + hardware `WRPKRU`) | *(empty — unavailable: `PKU=0 OSPKE=0`, `pkey_alloc=-ENOSPC`)* | **SINGLE process (guest+warden shared)** |
-| `rvisor K4` lower bound (in-process + 16-XMM save, NO `WRPKRU`) | **3.6 ns** (3.6–3.6) | **SINGLE process (NO memory isolation)** |
+| native Linux | 78.8 ns (78.2-79.8) | host kernel |
+| `runsc --platform=systrap` (`release-20261123.2`), unpatched | 2,246.7 ns (2,140.3-2,285.6) | separate stub process, full Sentry |
+| rvisor K3 unpatched (`SeccompTrapPlatform`) | 1,513.8 ns (1,456.0-1,539.7) | separate stub process |
+| rvisor K3 patched, prototype (see section 2) | 78.6 ns (48.6-89.5) | prototype stub (weaker than production) |
+| rvisor K4 with hardware `WRPKRU` | empty: `PKU=0 OSPKE=0` on this VM | single process |
+| rvisor K4 lower bound, no `WRPKRU` | 3.6 ns (3.6-3.6) | single process, no isolation |
 
-**Decision:** **Adopt K3 syscall-site patching (`usertrap`) for non-KVM `SeccompTrapPlatform`, and reject K4 for multi-tenant sandboxes.** K3 patching delivers a **`19.3×` speedup** over unpatched `SeccompTrapPlatform` (`78.6 ns` vs `1,513.8 ns`) and **`28.6×`** over `runsc --platform=systrap` (`2,246.7 ns`) on the trap + IPC floor while preserving the separate jailed seccomp stub process and leaving `MAP_PRIVATE` backing `memfd`s unmutated (`B:F7.2`). K4 saves at most ~45–75 ns even at its zero-isolation lower bound while exposing warden memory to unprivileged `WRPKRU` (`B:F7.1`) and collapsing the sandbox trust boundary (`B:F7.3`).
+`scoreboard_guest.c` has changed on `main` since `931ae5a` (now 9,760 B, 16 sites patched in K4); the table is not re-measured at the new guest.
 
-*(See `crates/rvisor-kernel-platform/BENCHMARKS.md` "Without KVM: K3 Syscall-Site Patching (`usertrap`) & K4 (In-Process MPK/PKU)" for full 5-run details, caveats, hardware probe output, and representative raw logs.)*
+**Interim decision:** build production K3 patching (section 3) for non-KVM hosts; do not build K4 for multi-tenant hosts. Settled when the production patching lands and is measured in the warden against `runsc` in one run. Reopen K4 only for single-tenant or outer-VM deployments after a bare-metal `OSPKE=1` measurement and an explicit security sign-off.

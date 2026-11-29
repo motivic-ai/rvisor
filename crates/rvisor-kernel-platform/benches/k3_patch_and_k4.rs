@@ -1,7 +1,7 @@
 //! Without-KVM syscall comparison benchmark:
 //!   `native Linux` | `runsc --platform=systrap` |
 //!   `rvisor SeccompTrapPlatform (unpatched SECCOMP_RET_TRAP)` |
-//!   `rvisor K3 + syscall-site patching (isolated seccomp stub, 0 SIGSYS on hot sites)` |
+//!   `rvisor K3 + syscall-site patching (forked prototype stub, 0 SIGSYS on hot sites)` |
 //!   `rvisor K4 (x86-64 MPK/PKU hardware probe + in-process patched trampoline lower bound)`
 //!
 //! Executes the exact same freestanding static ELF64 guest binary
@@ -1595,17 +1595,28 @@ mod x86_64_k3_k4 {
                         (*shm).state.store(STATE_STUB_DEAD, Ordering::Release);
                     }
                     let mut st: c_int = 0;
-                    // SAFETY: Wait for tracked child PID.
-                    unsafe {
-                        let _ = syscall(
-                            SYS_WAIT4,
-                            child_guard.0 as c_long,
-                            &mut st as *mut c_int,
-                            0i64,
-                            0i64,
-                        );
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        // SAFETY: Non-blocking wait (`WNOHANG = 1`) for the tracked child PID.
+                        let r = unsafe {
+                            syscall(
+                                SYS_WAIT4,
+                                child_guard.0 as c_long,
+                                &mut st as *mut c_int,
+                                1i64,
+                                0i64,
+                            )
+                        };
+                        if r == child_guard.0 as c_long {
+                            child_guard.0 = 0;
+                            break;
+                        }
+                        if r < 0 || Instant::now() >= deadline {
+                            // `child_guard`'s Drop sends SIGKILL and reaps.
+                            return Err("K3 patched stub did not exit within 5 s".to_string());
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
                     }
-                    child_guard.0 = 0;
                     if a0 != 0 {
                         return Err(format!("K3 patched guest exited with code {a0}"));
                     }
@@ -2415,7 +2426,7 @@ mod x86_64_k3_k4 {
             .unwrap_or_else(|| "wall-err".into());
         let k3_note = match &k3_patched {
             Ok(r) => format!(
-                "isolated seccomp stub; patched_sites={}, sigsys_traps={}, patched_calls={}, MAP_PRIVATE CoW verified={}, {}",
+                "prototype (not like-for-like, unbounded spin); patched_sites={}, sigsys_traps={}, patched_calls={}, MAP_PRIVATE CoW verified={}, {}",
                 r.patched_sites,
                 r.sigsys_traps,
                 r.patched_syscalls,
@@ -2425,7 +2436,7 @@ mod x86_64_k3_k4 {
             Err(e) => format!("error: {e}"),
         };
         println!(
-            "| rvisor K3 + syscall-site patching (`usertrap`) | {} | **separate stub process (preserved)** | {} |",
+            "| rvisor K3 + syscall-site patching (`usertrap`) | {} | forked prototype stub (not production isolation) | {} |",
             fmt_ns(&k3_patched_ns),
             k3_note
         );
