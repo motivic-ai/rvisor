@@ -277,6 +277,7 @@ version = "0.1.0"
 dependencies = [
  "rvisor-infra-log",
  "rvisor-protocol",
+ "rvisor-worker-switch",
 ]
 
 [[package]]
@@ -488,6 +489,7 @@ dependencies = [
 name = "rvisor-warden-gpuio"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rvisor-protocol",
 ]
 
