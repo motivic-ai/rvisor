@@ -26,9 +26,9 @@ use rvisor_blob::MemoryStore;
 use rvisor_infra_data::proto::{BinReader, BinWriter, read_raw_frame, write_frame};
 use rvisor_infra_data::rpc::{method_id, rpc_flags};
 use rvisor_infra_data::{
-    BoundAddress, CreateOrOpenReq, CreateOrOpenResp, DataRpcServer, DataServer, DataServerHandle,
-    DataService, DataServiceConfig, DurabilityMode, FLAG_DURABLE, FrameHeader, ListenEndpoint,
-    LocalWalDataLog, ObjectKind, Opcode, StatusCode, SystemClock,
+    BoundAddress, CreateOrOpenReq, CreateOrOpenResp, DataRpcHandler, DataRpcServer, DataServer,
+    DataServerHandle, DataService, DataServiceConfig, DurabilityMode, FLAG_DURABLE, FrameHeader,
+    ListenEndpoint, LocalWalDataLog, ObjectKind, Opcode, StatusCode, SystemClock,
 };
 use rvisor_rpc::{
     FLAG_ACK, FLAG_END_STREAM, FLAG_HALF_CLOSE, FLAG_NO_META, FRAME_DATA, FRAME_END_STREAM,
@@ -37,7 +37,7 @@ use rvisor_rpc::{
 
 const IO_BUF: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
-const TRIALS: usize = 3;
+const TRIALS: usize = 6;
 
 struct TempDir(PathBuf);
 
@@ -215,6 +215,9 @@ impl Wire for Rvrp {
 enum Proto {
     Rvdt,
     Rvrp,
+    /// `RVRP` with burst-eligible durable writes run inline on the event loop (no parking,
+    /// no thread hop, no burst coalescing): isolates the cost of the parked path.
+    RvrpInline,
 }
 
 impl Proto {
@@ -222,6 +225,7 @@ impl Proto {
         match self {
             Self::Rvdt => "RVDT",
             Self::Rvrp => "RVRP",
+            Self::RvrpInline => "RVRP-inline",
         }
     }
 }
@@ -237,7 +241,11 @@ impl Server {
         let ep = ListenEndpoint::Tcp("127.0.0.1:0".into());
         match proto {
             Proto::Rvdt => Self::Rvdt(DataServer::bind(ep, svc).expect("bind rvdt").spawn()),
-            Proto::Rvrp => Self::Rvrp(DataRpcServer::start(ep, svc, 1024).expect("bind rvrp")),
+            Proto::Rvrp | Proto::RvrpInline => {
+                let handler =
+                    DataRpcHandler::new(svc).inline_durable_writes(proto == Proto::RvrpInline);
+                Self::Rvrp(DataRpcServer::start(ep, handler, 1024).expect("bind rvrp"))
+            }
         }
     }
 
@@ -505,7 +513,7 @@ fn ring_fetch_longpoll(proto: Proto) -> Res {
 
 fn row(label: &str, unit: &str, proto: Proto, r: Res) {
     println!(
-        "  {label:<38} {:<5} {:>12.0} {unit:<7} p50={:>8.1}us p99={:>9.1}us",
+        "  {label:<38} {:<11} {:>12.0} {unit:<7} p50={:>8.1}us p99={:>9.1}us",
         proto.name(),
         r.rate,
         r.p50_us,
@@ -516,25 +524,34 @@ fn row(label: &str, unit: &str, proto: Proto, r: Res) {
 #[test]
 #[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn rvdt_vs_rvrp_same_run() {
-    type Case = (&'static str, &'static str, fn(Proto) -> Res);
+    // (label, unit, workload, also run RVRP-inline)
+    type Case = (&'static str, &'static str, fn(Proto) -> Res, bool);
     let cases: &[Case] = &[
-        ("DictGet 64B 16c B=64 mem", "keys/s", dict_get_batch),
-        ("DictGet 64B 1c P=1 mem", "ops/s", dict_get_single),
+        ("DictGet 64B 16c B=64 mem", "keys/s", dict_get_batch, false),
+        ("DictGet 64B 1c P=1 mem", "ops/s", dict_get_single, false),
         (
             "RingAppend 64B 1c B=1024 pipe=8 mem",
             "msgs/s",
             ring_append_pipe,
+            false,
         ),
-        ("CounterAdd 16c P=16 fdatasync", "ops/s", |p| {
-            counter_add_durable(p, 16, 16, 60)
-        }),
-        ("CounterAdd 16c P=1 fdatasync", "ops/s", |p| {
-            counter_add_durable(p, 16, 1, 200)
-        }),
+        (
+            "CounterAdd 16c P=16 fdatasync",
+            "ops/s",
+            |p| counter_add_durable(p, 16, 16, 60),
+            true,
+        ),
+        (
+            "CounterAdd 16c P=1 fdatasync",
+            "ops/s",
+            |p| counter_add_durable(p, 16, 1, 200),
+            true,
+        ),
         (
             "RingFetch long-poll wake 1c",
             "wakes/s",
             ring_fetch_longpoll,
+            false,
         ),
     ];
     let only = env::var("RVRP_BENCH_CASE").unwrap_or_default();
@@ -546,42 +563,55 @@ fn rvdt_vs_rvrp_same_run() {
         .iter()
         .filter(|c| c.0.contains(only.as_str()))
         .collect();
-    let mut rates = vec![Vec::new(); selected.len()];
+    let mut rates = vec![Vec::<[f64; 3]>::new(); selected.len()];
     println!("=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===");
     for trial in 0..trials {
         println!("--- trial {}/{trials} ---", trial + 1);
-        let order = if trial % 2 == 0 {
-            [Proto::Rvdt, Proto::Rvrp]
-        } else {
-            [Proto::Rvrp, Proto::Rvdt]
-        };
-        for (i, (label, unit, f)) in selected.iter().enumerate() {
-            let mut pair = [0.0; 2];
+        for (i, (label, unit, f, inline)) in selected.iter().enumerate() {
+            let mut order = vec![Proto::Rvdt, Proto::Rvrp];
+            if *inline {
+                order.push(Proto::RvrpInline);
+            }
+            let n = order.len();
+            order.rotate_left(trial % n);
+            let mut rate = [f64::NAN; 3];
             for proto in order {
                 let r = f(proto);
                 row(label, unit, proto, r);
-                pair[proto as usize] = r.rate;
+                rate[proto as usize] = r.rate;
             }
-            rates[i].push(pair);
+            rates[i].push(rate);
         }
     }
     println!(
-        "--- summary: min-max over {trials} trials; ratio = RVRP/RVDT of each same-trial pair ---"
+        "--- summary over {trials} trials: min-max rate; ratio = variant/RVDT within each trial ---"
     );
-    for ((label, unit, _), pairs) in selected.iter().zip(&rates) {
-        let range = |k: usize| {
-            let v = pairs.iter().map(|p| p[k]);
-            (v.clone().fold(f64::MAX, f64::min), v.fold(0.0, f64::max))
+    for ((label, unit, _, inline), trials) in selected.iter().zip(&rates) {
+        let variants: &[Proto] = if *inline {
+            &[Proto::Rvdt, Proto::Rvrp, Proto::RvrpInline]
+        } else {
+            &[Proto::Rvdt, Proto::Rvrp]
         };
-        let (dlo, dhi) = range(0);
-        let (rlo, rhi) = range(1);
-        let mut ratios: Vec<f64> = pairs.iter().map(|p| p[1] / p[0]).collect();
-        ratios.sort_by(f64::total_cmp);
-        println!(
-            "  {label:<38} RVDT {dlo:>11.0}-{dhi:<11.0} RVRP {rlo:>11.0}-{rhi:<11.0} {unit:<7} ratio {:.2}-{:.2} (median {:.2})",
-            ratios[0],
-            ratios[ratios.len() - 1],
-            ratios[ratios.len() / 2]
-        );
+        for &proto in variants {
+            let k = proto as usize;
+            let lo = trials.iter().map(|t| t[k]).fold(f64::MAX, f64::min);
+            let hi = trials.iter().map(|t| t[k]).fold(0.0, f64::max);
+            let mut ratios: Vec<f64> = trials.iter().map(|t| t[k] / t[0]).collect();
+            ratios.sort_by(f64::total_cmp);
+            let ratio = if proto == Proto::Rvdt {
+                String::new()
+            } else {
+                format!(
+                    "ratio {:.2}-{:.2} (median {:.2})",
+                    ratios[0],
+                    ratios[ratios.len() - 1],
+                    ratios[ratios.len() / 2]
+                )
+            };
+            println!(
+                "  {label:<38} {:<11} {lo:>11.0}-{hi:<11.0} {unit:<7} {ratio}",
+                proto.name()
+            );
+        }
     }
 }

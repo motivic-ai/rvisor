@@ -362,11 +362,28 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1 << 32);
 /// [`RpcHandler`] exposing a [`DataService`] over `RVRP` v2.
 pub struct DataRpcHandler {
     service: Arc<DataService>,
+    inline_durable_writes: bool,
 }
 
 impl DataRpcHandler {
     pub fn new(service: Arc<DataService>) -> Self {
-        Self { service }
+        Self {
+            service,
+            inline_durable_writes: false,
+        }
+    }
+
+    /// Run burst-eligible durable writes inline on the event loop (blocking it for the
+    /// group-commit wait, one call at a time) instead of parking them. Measurement knob.
+    pub fn inline_durable_writes(mut self, inline: bool) -> Self {
+        self.inline_durable_writes = inline;
+        self
+    }
+
+    fn parks(&self, opcode: Opcode, flags: u16, body: &[u8]) -> bool {
+        self.service.may_block_or_slow_op(opcode, flags, body)
+            && !(self.inline_durable_writes
+                && self.service.is_durable_burst_candidate(opcode, flags, body))
     }
 
     fn call(
@@ -399,7 +416,7 @@ impl DataRpcHandler {
                 .is_some_and(|w| w.pending.load(Ordering::Acquire) > 0);
             if let Some(responder) = responder
                 && !always_inline
-                && (queued || self.service.may_block_or_slow_op(opcode, flags, body))
+                && (queued || self.parks(opcode, flags, body))
             {
                 let worker = conn.worker.get_or_insert_with(|| {
                     ConnWorker::spawn(Arc::clone(&self.service), conn.conn_id)
@@ -488,10 +505,11 @@ impl DataRpcServer {
     /// Bind `endpoint` and start serving `service`.
     pub fn start(
         endpoint: ListenEndpoint,
-        service: Arc<DataService>,
+        handler: DataRpcHandler,
         max_connections: usize,
     ) -> Result<Self, DataError> {
-        let handler: Arc<dyn RpcHandler> = Arc::new(DataRpcHandler::new(Arc::clone(&service)));
+        let service = Arc::clone(&handler.service);
+        let handler: Arc<dyn RpcHandler> = Arc::new(handler);
         let mut cfg = RvrpServerConfig {
             max_message_bytes: MAX_DATA_FRAME_LEN,
             max_connections: Some(max_connections.max(1)),

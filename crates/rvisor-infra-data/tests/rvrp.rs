@@ -15,8 +15,8 @@ use rvisor_blob::MemoryStore;
 use rvisor_infra_data::rpc::{from_rpc_error, method_id};
 use rvisor_infra_data::{
     BinReader, BinWriter, BoundAddress, CreateOrOpenReq, CreateOrOpenResp, DataError,
-    DataRpcServer, DataService, DataServiceConfig, DurabilityMode, ListenEndpoint, LocalWalDataLog,
-    ObjectKind, Opcode, SystemClock,
+    DataRpcHandler, DataRpcServer, DataService, DataServiceConfig, DurabilityMode, ListenEndpoint,
+    LocalWalDataLog, ObjectKind, Opcode, SystemClock,
 };
 use rvisor_rpc::{CallOptions, ClientConnectConfig, SyncClientConn, UnaryCall};
 
@@ -44,7 +44,7 @@ impl Drop for TempDir {
 fn start(service: DataService) -> DataRpcServer {
     DataRpcServer::start(
         ListenEndpoint::Tcp("127.0.0.1:0".into()),
-        Arc::new(service),
+        DataRpcHandler::new(Arc::new(service)),
         64,
     )
     .expect("start rvrp data server")
