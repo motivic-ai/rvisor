@@ -174,6 +174,13 @@ impl TaskWaiter {
         if self.generation.load(Ordering::Acquire) != expected_gen {
             return false;
         }
+        // Dekker fence pairing with `block_on_waiter`'s `flag.store(true, Release); fence(SeqCst)`:
+        // caller has already published `pending_summary` / `group_exiting` with `Release`.
+        // If the task is not blocked in an interruptible wait, skip the mutex completely.
+        fence(Ordering::SeqCst);
+        if !self.in_interruptible_wait.load(Ordering::Acquire) {
+            return false;
+        }
         let mut inner = self.inner.lock().unwrap();
         if self.generation.load(Ordering::Acquire) != expected_gen {
             return false;
@@ -480,8 +487,10 @@ impl TaskWaiterTable {
             WaitKind::Interruptible => &waiter.in_interruptible_wait,
             WaitKind::Short => &waiter.in_short_wait,
         };
-        // SeqCst store pairs with `wake_all_interruptible_for_stop`'s SeqCst fence.
-        flag.store(true, Ordering::SeqCst);
+        // Release store + SeqCst fence pairs with `wake_signal` and
+        // `wake_all_interruptible_for_stop` (Dekker total fence order on x86-64 and arm64).
+        flag.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
         let _flag_guard = WaitFlagGuard { flag };
 
         let mut guard = waiter.inner.lock().unwrap();

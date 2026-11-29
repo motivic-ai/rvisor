@@ -30,7 +30,8 @@ use crate::restart::{RESTART_FLAG_ACTIVE, RestartKind, RestartRecord};
 use crate::signal::{
     DEFAULT_MAX_RT_PENDING, DeliveredSignal, MINSIGSTKSZ_ARM64, PendingSignalQueue, QueuedSigInfo,
     SignalActionTable, SignalDisposition, SignalQueueItem, default_signal_action,
-    is_disposition_ignored, is_rt_signal, is_std_signal, is_uncatchable, is_valid_signal,
+    is_default_siginfo, is_disposition_ignored, is_rt_signal, is_std_signal, is_uncatchable,
+    is_valid_signal,
 };
 use crate::wait::{SleepResult, TaskWaiterTable, WaitKind, WaitResult, WaitTicket};
 use crate::wait_queue::{DeferredAction, DeferredItem, WaitTable, WakeKind};
@@ -256,6 +257,7 @@ pub struct TaskTables {
     signal_handlers: Table<SignalHandlers>,
     sh_lock: LockColumn<SignalHandlers>,
     sh_refcount: AtomicColumn<SignalHandlers, CachePadded<AtomicU32>>,
+    sh_ignored: AtomicColumn<SignalHandlers, CachePadded<AtomicU64>>,
     sh_actions: GuardedColumn<SignalHandlers, SignalActionTable>,
 
     // Table-backed pending signal items (`SigInfo`)
@@ -319,6 +321,7 @@ impl TaskTables {
         let signal_handlers = table_set.create_table::<SignalHandlers>(config);
         let sh_lock = signal_handlers.add_padded_lock_column(LockLevel::SignalHandlers)?;
         let sh_refcount = signal_handlers.add_atomic_column::<CachePadded<AtomicU32>>()?;
+        let sh_ignored = signal_handlers.add_atomic_column::<CachePadded<AtomicU64>>()?;
         let sh_actions =
             signal_handlers.add_guarded_column::<SignalActionTable>(sh_lock.domain())?;
 
@@ -365,6 +368,7 @@ impl TaskTables {
             signal_handlers,
             sh_lock,
             sh_refcount,
+            sh_ignored,
             sh_actions,
             signal_items,
             si_owner,
@@ -1675,9 +1679,18 @@ impl TaskTables {
                 let table = sh_guard.write(&self.sh_actions);
                 let prev = table.get(signo);
                 table.set(signo, act);
+                let ignored = is_disposition_ignored(signo, act);
+                if let Some(ign) = self.sh_ignored.get_guarded(&self.signal_handlers, sh) {
+                    let bit = SigSet::of(signo).0;
+                    if ignored {
+                        ign.fetch_or(bit, Ordering::Release);
+                    } else {
+                        ign.fetch_and(!bit, Ordering::Release);
+                    }
+                }
                 drop(sh_guard);
 
-                if is_disposition_ignored(signo, act) {
+                if ignored {
                     self.discard_signal_in_group_locked(
                         &mut tg_guard,
                         tg,
@@ -1750,9 +1763,12 @@ impl TaskTables {
                 sh_guard.read(&self.sh_actions).reset_for_execve()
             };
 
+            let ignored_mask = reset_table.ignored_mask();
             self.sh_actions.init(&mut sh_draft, reset_table);
             self.sh_refcount
                 .init(&sh_draft, |rc| rc.store(1, Ordering::Relaxed));
+            self.sh_ignored
+                .init(&sh_draft, |ign| ign.store(ignored_mask, Ordering::Relaxed));
             let new_sh = sh_draft.publish();
 
             tg_guard.write(&self.tg_sig_state).signal_handlers = new_sh;
@@ -1829,14 +1845,22 @@ impl TaskTables {
         };
         let tg = meta.thread_group;
 
-        // Pre-allocate SignalQueueItem draft outside locks; auto-aborts on drop if unused.
-        let mut item_draft = self
-            .signal_items
-            .alloc_draft(thread)
-            .map_err(|_| Errno::ENOMEM)?;
-        self.si_info
-            .init(&mut item_draft, QueuedSigInfo::from_abi(*info));
-        self.si_links.init(&mut item_draft, ListLinks::unlinked());
+        // Pre-allocate SignalQueueItem draft outside locks ONLY for RT signals or
+        // standard signals carrying non-default SigInfo (avoids slot alloc/free on
+        // the common standard-signal bitset fast path).
+        let needs_item = is_rt_signal(signo) || !is_default_siginfo(info);
+        let item_draft = if needs_item {
+            let mut draft = self
+                .signal_items
+                .alloc_draft(thread)
+                .map_err(|_| Errno::ENOMEM)?;
+            self.si_info
+                .init(&mut draft, QueuedSigInfo::from_abi(*info));
+            self.si_links.init(&mut draft, ListLinks::unlinked());
+            Some(draft)
+        } else {
+            None
+        };
 
         let max_rt = self.max_rt_pending();
         let mut tg_guard = self
@@ -1862,24 +1886,32 @@ impl TaskTables {
                 let table = sh_guard.write(&self.sh_actions);
                 let act = table.get(signo);
                 if act.handler == SIG_IGN || force_was_blocked {
-                    table.set(
-                        signo,
-                        KernelSigAction {
-                            handler: SIG_DFL,
-                            flags: 0,
-                            restorer: 0,
-                            mask: SigSet::EMPTY,
-                        },
-                    );
+                    let dfl = KernelSigAction {
+                        handler: SIG_DFL,
+                        flags: 0,
+                        restorer: 0,
+                        mask: SigSet::EMPTY,
+                    };
+                    table.set(signo, dfl);
+                    if let Some(ign) = self.sh_ignored.get_guarded(&self.signal_handlers, sh) {
+                        let bit = SigSet::of(signo).0;
+                        if is_disposition_ignored(signo, dfl) {
+                            ign.fetch_or(bit, Ordering::Release);
+                        } else {
+                            ign.fetch_and(!bit, Ordering::Release);
+                        }
+                    }
                 }
             }
         } else if !force && !is_uncatchable(signo) && !blocked.contains(signo) {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
-            if let Some(sh_guard) = self.sh_lock.read(&self.signal_handlers, sh) {
-                let action = sh_guard.read(&self.sh_actions).get(signo);
-                if is_disposition_ignored(signo, action) {
-                    return Ok(false);
-                }
+            let bit = SigSet::of(signo).0;
+            if self
+                .sh_ignored
+                .get_guarded(&self.signal_handlers, sh)
+                .is_some_and(|ign| (ign.load(Ordering::Acquire) & bit) != 0)
+            {
+                return Ok(false);
             }
         }
 
@@ -1891,24 +1923,29 @@ impl TaskTables {
         let bit = SigSet::of(signo).0;
         if is_std_signal(signo) {
             if (pending.pending_std & bit) != 0 {
-                // Coalesce duplicate standard signal; draft auto-aborts on drop.
+                // Coalesce duplicate standard signal; optional draft auto-aborts on drop.
                 return Ok(false);
             }
-            let item = item_draft.publish();
-            pending.items.push_back_container(
-                &mut tg_guard,
-                &self.si_owner,
-                &self.signal_items,
-                &self.si_links,
-                item,
-            );
+            if let Some(draft) = item_draft {
+                let item = draft.publish();
+                pending.items.push_back_container(
+                    &mut tg_guard,
+                    &self.si_owner,
+                    &self.signal_items,
+                    &self.si_links,
+                    item,
+                );
+                pending.std_info_mask |= bit as u32;
+            }
             pending.pending_std |= bit;
         } else {
             debug_assert!(is_rt_signal(signo));
             if pending.rt_count >= max_rt {
                 return Err(Errno::EAGAIN);
             }
-            let item = item_draft.publish();
+            let item = item_draft
+                .expect("RT signals always allocate a queue item")
+                .publish();
             pending.items.push_back_container(
                 &mut tg_guard,
                 &self.si_owner,
@@ -1956,13 +1993,18 @@ impl TaskTables {
         }
         info.signo = signo;
 
-        let mut item_draft = self
-            .signal_items
-            .alloc_draft(thread)
-            .map_err(|_| Errno::ENOMEM)?;
-        self.si_info
-            .init(&mut item_draft, QueuedSigInfo::from_abi(info));
-        self.si_links.init(&mut item_draft, ListLinks::unlinked());
+        let needs_item = is_rt_signal(signo) || !is_default_siginfo(&info);
+        let item_draft = if needs_item {
+            let mut draft = self
+                .signal_items
+                .alloc_draft(thread)
+                .map_err(|_| Errno::ENOMEM)?;
+            self.si_info.init(&mut draft, QueuedSigInfo::from_abi(info));
+            self.si_links.init(&mut draft, ListLinks::unlinked());
+            Some(draft)
+        } else {
+            None
+        };
 
         let max_rt = self.max_rt_pending();
         let mut tg_guard = self
@@ -1977,12 +2019,11 @@ impl TaskTables {
         // drop immediately without queuing or waking sleepers.
         if !is_uncatchable(signo) {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
+            let bit = SigSet::of(signo).0;
             let ignored = self
-                .sh_lock
-                .read(&self.signal_handlers, sh)
-                .is_some_and(|g| {
-                    is_disposition_ignored(signo, g.read(&self.sh_actions).get(signo))
-                });
+                .sh_ignored
+                .get_guarded(&self.signal_handlers, sh)
+                .is_some_and(|ign| (ign.load(Ordering::Acquire) & bit) != 0);
             if ignored {
                 let mut any_blocks = false;
                 let mut cur = tasks_head;
@@ -2011,21 +2052,26 @@ impl TaskTables {
             if (pending.pending_std & bit) != 0 {
                 return Ok(false);
             }
-            let item = item_draft.publish();
-            pending.items.push_back_container(
-                &mut tg_guard,
-                &self.si_owner,
-                &self.signal_items,
-                &self.si_links,
-                item,
-            );
+            if let Some(draft) = item_draft {
+                let item = draft.publish();
+                pending.items.push_back_container(
+                    &mut tg_guard,
+                    &self.si_owner,
+                    &self.signal_items,
+                    &self.si_links,
+                    item,
+                );
+                pending.std_info_mask |= bit as u32;
+            }
             pending.pending_std |= bit;
         } else {
             debug_assert!(is_rt_signal(signo));
             if pending.rt_count >= max_rt {
                 return Err(Errno::EAGAIN);
             }
-            let item = item_draft.publish();
+            let item = item_draft
+                .expect("RT signals always allocate a queue item")
+                .publish();
             pending.items.push_back_container(
                 &mut tg_guard,
                 &self.si_owner,
@@ -2162,22 +2208,25 @@ impl TaskTables {
             return None;
         }
 
-        let mut freed_items = Vec::new();
+        // Stack-backed fast path for freeing at most 1 item with zero heap allocation.
+        let mut first_freed: Option<Handle<SignalQueueItem>> = None;
+        let mut extra_freed: Vec<Handle<SignalQueueItem>> = Vec::new();
         let delivered = {
             let mut tg_guard = self.tg_signal_lock.write(&self.thread_groups, tg)?;
 
             loop {
-                let (signo, info, from_group_queue) = match self.pop_next_signal_locked(
-                    &mut tg_guard,
-                    tg,
-                    task,
-                    blocked,
-                    thread,
-                    &mut freed_items,
-                ) {
-                    Some(found) => found,
-                    None => break None,
-                };
+                let (signo, info, from_group_queue, popped_item) =
+                    match self.pop_next_signal_locked(&mut tg_guard, tg, task, blocked, thread) {
+                        Some(found) => found,
+                        None => break None,
+                    };
+                if let Some(item) = popped_item {
+                    if first_freed.is_none() {
+                        first_freed = Some(item);
+                    } else {
+                        extra_freed.push(item);
+                    }
+                }
 
                 // Look up disposition under LockLevel::SignalHandlers (nested inside ThreadGroupSignal).
                 let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
@@ -2208,15 +2257,19 @@ impl TaskTables {
                         && action.handler != SIG_IGN
                         && (action.flags & SA_RESETHAND) != 0
                     {
-                        table.set(
-                            signo,
-                            KernelSigAction {
-                                handler: SIG_DFL,
-                                flags: 0,
-                                restorer: 0,
-                                mask: SigSet::EMPTY,
-                            },
-                        );
+                        let dfl = KernelSigAction {
+                            handler: SIG_DFL,
+                            flags: 0,
+                            restorer: 0,
+                            mask: SigSet::EMPTY,
+                        };
+                        table.set(signo, dfl);
+                        if is_disposition_ignored(signo, dfl)
+                            && let Some(ign) =
+                                self.sh_ignored.get_guarded(&self.signal_handlers, sh)
+                        {
+                            ign.fetch_or(SigSet::of(signo).0, Ordering::Release);
+                        }
                     }
                 }
 
@@ -2240,7 +2293,10 @@ impl TaskTables {
             }
         };
 
-        for item in freed_items {
+        if let Some(item) = first_freed {
+            let _ = self.signal_items.free(thread, item);
+        }
+        for item in extra_freed {
             let _ = self.signal_items.free(thread, item);
         }
 
@@ -2256,8 +2312,7 @@ impl TaskTables {
         task: Handle<Task>,
         blocked: SigSet,
         thread: &RegisteredThread,
-        freed_items: &mut Vec<Handle<SignalQueueItem>>,
-    ) -> Option<(i32, SigInfo, bool)> {
+    ) -> Option<(i32, SigInfo, bool, Option<Handle<SignalQueueItem>>)> {
         let mut task_q = *self
             .task_pending
             .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, task)
@@ -2277,27 +2332,17 @@ impl TaskTables {
         };
 
         if use_group {
-            let info = self.dequeue_signo_from_queue_locked(
-                tg_guard,
-                &mut group_q,
-                signo,
-                thread,
-                freed_items,
-            );
+            let (info, popped) =
+                self.dequeue_signo_from_queue_locked(tg_guard, &mut group_q, signo, thread);
             tg_guard.write(&self.tg_sig_state).pending = group_q;
             if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
                 a.pending_summary
                     .store(group_q.pending_mask().0, Ordering::Release);
             }
-            Some((signo, info, true))
+            Some((signo, info, true, popped))
         } else {
-            let info = self.dequeue_signo_from_queue_locked(
-                tg_guard,
-                &mut task_q,
-                signo,
-                thread,
-                freed_items,
-            );
+            let (info, popped) =
+                self.dequeue_signo_from_queue_locked(tg_guard, &mut task_q, signo, thread);
             *self
                 .task_pending
                 .write(tg_guard, &self.task_tg_owner, &self.tasks, task) = task_q;
@@ -2305,7 +2350,7 @@ impl TaskTables {
                 a.pending_summary
                     .store(task_q.pending_mask().0, Ordering::Release);
             }
-            Some((signo, info, false))
+            Some((signo, info, false, popped))
         }
     }
 
@@ -2315,13 +2360,20 @@ impl TaskTables {
         queue: &mut PendingSignalQueue,
         signo: i32,
         thread: &RegisteredThread,
-        freed_items: &mut Vec<Handle<SignalQueueItem>>,
-    ) -> SigInfo {
-        let mut target_item = Handle::INVALID;
+    ) -> (SigInfo, Option<Handle<SignalQueueItem>>) {
+        let bit = SigSet::of(signo).0;
         let mut found_info = SigInfo {
             signo,
             ..SigInfo::default()
         };
+
+        // Fast path: standard signal with default SigInfo (no SignalQueueItem allocated).
+        if is_std_signal(signo) && (queue.std_info_mask & (bit as u32)) == 0 {
+            queue.pending_std &= !bit;
+            return (found_info, None);
+        }
+
+        let mut target_item = Handle::INVALID;
         let mut another_same_rt = false;
         {
             let pin = thread.pin();
@@ -2349,7 +2401,7 @@ impl TaskTables {
             }
         }
 
-        if target_item.is_valid() {
+        let popped = if target_item.is_valid() {
             queue.items.remove_container(
                 tg_guard,
                 &self.si_owner,
@@ -2357,12 +2409,14 @@ impl TaskTables {
                 &self.si_links,
                 target_item,
             );
-            freed_items.push(target_item);
-        }
+            Some(target_item)
+        } else {
+            None
+        };
 
-        let bit = SigSet::of(signo).0;
         if is_std_signal(signo) {
             queue.pending_std &= !bit;
+            queue.std_info_mask &= !(bit as u32);
         } else {
             queue.rt_count = queue.rt_count.saturating_sub(1);
             if !another_same_rt {
@@ -2370,7 +2424,7 @@ impl TaskTables {
             }
         }
 
-        found_info
+        (found_info, popped)
     }
 
     fn discard_signal_in_group_locked(
@@ -2427,6 +2481,12 @@ impl TaskTables {
         thread: &RegisteredThread,
         discarded_items: &mut Vec<Handle<SignalQueueItem>>,
     ) {
+        let bit = SigSet::of(signo).0;
+        if is_std_signal(signo) && (queue.std_info_mask & (bit as u32)) == 0 {
+            queue.pending_std &= !bit;
+            return;
+        }
+
         let mut to_remove = Vec::new();
         {
             let pin = thread.pin();
@@ -2460,9 +2520,9 @@ impl TaskTables {
             discarded_items.push(item);
         }
 
-        let bit = SigSet::of(signo).0;
         if is_std_signal(signo) {
             queue.pending_std &= !bit;
+            queue.std_info_mask &= !(bit as u32);
         } else {
             queue.pending_rt &= !bit;
         }
@@ -2510,10 +2570,13 @@ impl TaskTables {
         actions: SignalActionTable,
         thread: &RegisteredThread,
     ) -> Result<Handle<SignalHandlers>, HostError> {
+        let ignored_mask = actions.ignored_mask();
         let mut draft = self.signal_handlers.alloc_draft(thread)?;
         self.sh_actions.init(&mut draft, actions);
         self.sh_refcount
             .init(&draft, |rc| rc.store(1, Ordering::Relaxed));
+        self.sh_ignored
+            .init(&draft, |ign| ign.store(ignored_mask, Ordering::Relaxed));
         Ok(draft.publish())
     }
 

@@ -241,6 +241,20 @@ impl SignalActionTable {
         self.actions[(signo - 1) as usize] = PlainSigAction::from_abi(action);
     }
 
+    /// Compute the 64-bit mask of all signals currently ignored under this
+    /// action table (either `SIG_IGN` or `SIG_DFL` with default action Ignore).
+    ///
+    /// `SIGKILL` and `SIGSTOP` bits are always `0`.
+    pub fn ignored_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for signo in 1..=64 {
+            if is_disposition_ignored(signo, self.get(signo)) {
+                mask |= SigSet::of(signo).0;
+            }
+        }
+        mask
+    }
+
     /// Build the post-`execve` handler table: every caught user handler is
     /// reset to `SIG_DFL` (clearing `flags`/`restorer`/`mask`), while `SIG_IGN`
     /// dispositions are preserved per POSIX/Linux `execve(2)` semantics.
@@ -328,13 +342,24 @@ impl From<QueuedSigInfo> for SigInfo {
     }
 }
 
+/// Returns `true` if `info` carries only default/zero auxiliary fields (no
+/// custom `errno`, `code`, or payload bytes), allowing standard signals
+/// (`1..=31`) to coalesce purely in the 64-bit bitset with zero table slot
+/// allocation.
+#[inline]
+pub fn is_default_siginfo(info: &SigInfo) -> bool {
+    info.errno == 0 && info.code == 0 && info.fields == [0u8; 112]
+}
+
 define_plain! {
     /// Pending signal queue header embedded in both `Task` (directed) and
     /// `ThreadGroup` (shared) rows (48 bytes, zero padding).
     ///
-    /// Standard signals (`1..=31`) coalesce via `pending_std`; real-time signals
-    /// (`32..=64`) preserve FIFO ordering and individual [`SigInfo`] payloads
-    /// via table-backed [`SignalQueueItem`] rows linked into `items`.
+    /// Standard signals (`1..=31`) coalesce via `pending_std` (allocating a
+    /// `SignalQueueItem` only when carrying non-default [`SigInfo`], tracked in
+    /// `std_info_mask`); real-time signals (`32..=64`) preserve FIFO ordering
+    /// and individual [`SigInfo`] payloads via table-backed [`SignalQueueItem`]
+    /// rows linked into `items`.
     #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
     pub struct PendingSignalQueue {
         /// Bitset of pending standard signals (`1..=31`, bit `signo - 1`).
@@ -345,7 +370,8 @@ define_plain! {
         pub items: ListHead<SignalQueueItem>,
         /// Number of currently queued RT signal entries (enforces `RLIMIT_SIGPENDING`).
         pub rt_count: u32,
-        pub _pad: u32,
+        /// Bitset of standard signals (`1..=31`) that have a queued custom `SigInfo` item.
+        pub std_info_mask: u32,
     }
 }
 

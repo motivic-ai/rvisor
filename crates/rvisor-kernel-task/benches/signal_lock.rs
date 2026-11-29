@@ -198,14 +198,29 @@ impl OptionASignalLock {
     }
 
     #[inline]
-    fn queue_and_deliver(&self, tg: Handle<ThreadGroup>, signo: i32) -> u64 {
+    fn queue_signal(&self, tg: Handle<ThreadGroup>, signo: i32) {
         let bit = SigSet::of(signo).0;
         self.with_locked_sighand(tg, |actions, pend| {
-            pend.fetch_or(bit, Ordering::Relaxed);
+            if actions.get(signo).handler != rvisor_kernel_abi::signal::SIG_IGN {
+                pend.fetch_or(bit, Ordering::Release);
+            }
+        });
+    }
+
+    #[inline]
+    fn dequeue_signal(&self, tg: Handle<ThreadGroup>, signo: i32) -> u64 {
+        let bit = SigSet::of(signo).0;
+        self.with_locked_sighand(tg, |actions, pend| {
             let h = actions.get(signo).handler;
-            pend.fetch_and(!bit, Ordering::Relaxed);
+            pend.fetch_and(!bit, Ordering::Release);
             h
         })
+    }
+
+    #[inline]
+    fn queue_and_deliver(&self, tg: Handle<ThreadGroup>, signo: i32) -> u64 {
+        self.queue_signal(tg, signo);
+        self.dequeue_signal(tg, signo)
     }
 
     #[inline]
