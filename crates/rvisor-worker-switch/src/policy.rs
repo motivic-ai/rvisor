@@ -159,6 +159,28 @@ pub enum IpCidr {
     V6 { addr: Ipv6Addr, prefix_len: u8 },
 }
 
+/// `10.0.0.0/8`, `fd00::/8`, or a bare address for its host prefix.
+impl std::str::FromStr for IpCidr {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (ip, len) = s
+            .split_once('/')
+            .map_or((s, None), |(ip, len)| (ip, Some(len)));
+        let ip: IpAddr = ip.parse().map_err(|e| format!("`{s}`: {e}"))?;
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        let len = match len {
+            Some(len) => len.parse().ok().filter(|&l| l <= max),
+            None => Some(max),
+        }
+        .ok_or_else(|| format!("`{s}`: prefix length must be 0..={max}"))?;
+        Ok(match ip {
+            IpAddr::V4(addr) => Self::v4(addr, len),
+            IpAddr::V6(addr) => Self::v6(addr, len),
+        })
+    }
+}
+
 impl IpCidr {
     pub const fn v4(addr: Ipv4Addr, prefix_len: u8) -> Self {
         Self::V4 { addr, prefix_len }
@@ -1554,6 +1576,25 @@ pub fn build_tls_client_hello(sni: &str, key_share_padding_bytes: usize) -> Vec<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cidr_from_str() {
+        use std::str::FromStr;
+        assert_eq!(
+            IpCidr::from_str("10.1.0.0/16"),
+            Ok(IpCidr::v4(Ipv4Addr::new(10, 1, 0, 0), 16))
+        );
+        assert_eq!(
+            IpCidr::from_str("127.0.0.1"),
+            Ok(IpCidr::v4(Ipv4Addr::LOCALHOST, 32))
+        );
+        assert_eq!(
+            IpCidr::from_str("fd00::/8"),
+            Ok(IpCidr::v6("fd00::".parse().unwrap(), 8))
+        );
+        assert!(IpCidr::from_str("10.0.0.0/33").is_err());
+        assert!(IpCidr::from_str("example.com").is_err());
+    }
+
     use super::*;
     use crate::address::{build_ipv4_tcp_packet, parse_ip_packet};
 
