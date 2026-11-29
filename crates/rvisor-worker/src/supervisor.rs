@@ -80,6 +80,7 @@ struct SandboxControlInner {
     terminated: bool,
     closed: bool,
     stop_after_snapshot: bool,
+    exit_finalized: bool,
     exit_reason: Option<ExitReason>,
 }
 
@@ -208,11 +209,19 @@ impl SandboxControl {
     /// Deliver `WardenControlMessage::Terminate` (or queue it if the warden is
     /// still starting) and arm the hard-kill grace deadline.
     pub fn request_terminate(&self, grace_ms: u32) -> TerminateDelivery {
-        let ver = self.protocol_version();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
             return TerminateDelivery::AlreadyGone;
         }
+        self.terminate_locked(&mut guard, grace_ms)
+    }
+
+    fn terminate_locked(
+        &self,
+        guard: &mut SandboxControlInner,
+        grace_ms: u32,
+    ) -> TerminateDelivery {
+        let ver = self.protocol_version();
         let grace =
             Duration::from_millis(u64::from(grace_ms)).saturating_add(TERMINATE_HARD_KILL_SLACK);
         if let Some(deadline) = Instant::now().checked_add(grace) {
@@ -326,18 +335,39 @@ impl SandboxControl {
 
     /// Kill the sandbox right after a `Stop`/`Move` snapshot (grace 0) and mark its
     /// coming forced exit as [`ExitReason::Moved`]: the job continues from the manifest.
-    pub fn stop_after_snapshot(&self) -> TerminateDelivery {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stop_after_snapshot = true;
-        self.request_terminate(0)
+    /// Returns `false`, changing nothing, if the sandbox is already being terminated
+    /// or is gone: that exit is someone else's and must not be rewritten.
+    pub fn stop_after_snapshot(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || guard.terminated {
+            return false;
+        }
+        guard.stop_after_snapshot = true;
+        self.terminate_locked(&mut guard, 0);
+        true
+    }
+
+    /// Give up on a stop whose exit did not arrive in time: unless the exit is
+    /// already being recorded, drop the `Moved` rewrite so the late exit is terminal.
+    /// Returns the exit reason if it was already being recorded.
+    pub fn abandon_stop(&self, finish_wait: Duration) -> Option<ExitReason> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.exit_finalized {
+            guard.stop_after_snapshot = false;
+            return None;
+        }
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, finish_wait, |g| g.exit_reason.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        guard.exit_reason
     }
 
     /// Apply the snapshot-stop rewrite to the final exit record, then publish it
     /// to [`Self::wait_exited`] waiters. Call after the worker recorded the exit.
     pub(crate) fn finalize_exit(&self, record: &mut ExitRecord) {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.exit_finalized = true;
         if guard.stop_after_snapshot
             && matches!(record.reason, ExitReason::Killed | ExitReason::Signaled)
         {
@@ -1563,5 +1593,48 @@ mod tests {
                 panic!("Idle warden must NOT be treated as StillAlive/Running");
             }
         }
+    }
+
+    fn killed_record() -> ExitRecord {
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: JobId::new(1, 1),
+            reason: ExitReason::Killed,
+            worker_id: 1,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 9,
+            exited_at_unix_ms: 0,
+        }
+    }
+
+    #[test]
+    fn stop_after_snapshot_leaves_an_earlier_terminate_alone() {
+        let control = SandboxControl::new();
+        let _ = control.request_terminate(5_000);
+        assert!(!control.stop_after_snapshot());
+        let mut rec = killed_record();
+        control.finalize_exit(&mut rec);
+        assert_eq!(rec.reason, ExitReason::Killed);
+    }
+
+    #[test]
+    fn abandoned_stop_records_the_late_exit_as_killed() {
+        let control = SandboxControl::new();
+        assert!(control.stop_after_snapshot());
+        assert_eq!(control.abandon_stop(Duration::from_millis(1)), None);
+        let mut rec = killed_record();
+        control.finalize_exit(&mut rec);
+        assert_eq!(rec.reason, ExitReason::Killed);
+
+        let control = SandboxControl::new();
+        assert!(control.stop_after_snapshot());
+        let mut rec = killed_record();
+        control.finalize_exit(&mut rec);
+        control.mark_exited(rec.reason);
+        assert_eq!(
+            control.abandon_stop(Duration::from_millis(1)),
+            Some(ExitReason::Moved)
+        );
     }
 }

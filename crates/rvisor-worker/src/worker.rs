@@ -2489,8 +2489,14 @@ fn execute_snapshot_fenced(
                     };
                     invoke_snapshot_committed_hook(shared, event);
                     if matches!(req.mode, SnapshotMode::Stop | SnapshotMode::Move) {
-                        let _ = control.stop_after_snapshot();
-                        match control.wait_exited(STOP_EXIT_WAIT) {
+                        let exit = if control.stop_after_snapshot() {
+                            control
+                                .wait_exited(STOP_EXIT_WAIT)
+                                .or_else(|| control.abandon_stop(STOP_EXIT_WAIT))
+                        } else {
+                            Some(ExitReason::Killed)
+                        };
+                        match exit {
                             Some(ExitReason::Moved) => {}
                             Some(reason) => {
                                 return SnapshotResponse {
@@ -2501,7 +2507,7 @@ fn execute_snapshot_fenced(
                                     manifest: BlobId::ZERO,
                                     dirty_bytes: 0,
                                     message: format!(
-                                        "sandbox exited on its own ({reason:?}) before the stop"
+                                        "sandbox exited or was terminated ({reason:?}) before the stop"
                                     ),
                                 };
                             }
@@ -2888,10 +2894,15 @@ fn run_pass_scheduler_once(shared: &Arc<WorkerShared>) {
             else {
                 break;
             };
-            scope.spawn(move || {
-                let _slot = slot;
-                run_pass(shared, worker_id, job_id, epoch, dirty_bytes, &control);
-            });
+            let spawned = thread::Builder::new()
+                .name(format!("pass-{}-{}", job_id.shard, job_id.sequence))
+                .spawn_scoped(scope, move || {
+                    let _slot = slot;
+                    run_pass(shared, worker_id, job_id, epoch, dirty_bytes, &control);
+                });
+            if spawned.is_err() {
+                break;
+            }
         }
     });
 }
