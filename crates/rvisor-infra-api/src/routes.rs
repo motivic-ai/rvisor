@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
-use rvisor_infra_log::{JobQueryStatus, JobReadyStatus, JobState};
+use rvisor_infra_log::{JobQueryStatus, JobReadyStatus, JobState, stage_trace};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
     ExitRecord, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobTier, PlacementEpoch,
@@ -27,6 +27,7 @@ use crate::internal_ingress::{self, IngressRemoteSigner, IngressWakeupHandler, S
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::membership_bridge::{MembershipApiBridge, MembershipApiError, MembershipWorkerView};
 use crate::routes_m5;
+use crate::service_auth::{self, ServiceTokenStore};
 use crate::tenancy::{
     AuthIdentity, QuotaDenial, TenantRegistry, constant_time_eq, fill_random_bytes,
     salted_key_hash, scope_request_id_for_tenant,
@@ -74,6 +75,7 @@ pub(crate) struct ApiState {
     pub(crate) aliases: TenantAliasDirectory,
     pub(crate) ingress: IngressDirectory,
     pub(crate) certs: CertificateKeySource,
+    pub(crate) service_tokens: ServiceTokenStore,
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
     pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
     pub(crate) ingress_sign_limiter: SignRateLimiter,
@@ -136,6 +138,12 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
 
     if req.path == "/v1/ingress" || req.path.starts_with("/v1/ingress/") {
         return routes_m5::dispatch_ingress(req, auth, state);
+    }
+    if req.path.starts_with("/v1/services/")
+        || req.path == "/v1/service-tokens"
+        || req.path.starts_with("/v1/service-tokens/")
+    {
+        return service_auth::dispatch_services(req, auth, state);
     }
 
     if req.path == "/v1/sandboxes" {
@@ -703,6 +711,7 @@ fn handle_create_sandbox(
     state: &ApiState,
     wants_json: bool,
 ) -> HttpResponse {
+    let accept_ns = stage_trace::stamp();
     let parsed = match parse_create_request(req) {
         Ok(p) => p,
         Err(CreateParseError::InvalidRequest(msg)) => {
@@ -721,6 +730,23 @@ fn handle_create_sandbox(
             );
         }
     };
+    // Rollout rule: every decoder of create records (log replicas, schedulers, API fronts) must run
+    // a build that knows `Function`, `Workflow` and `Batch` before any such record is accepted, and
+    // nothing may be downgraded once one is committed. An N-1 follower skips the record and its
+    // sequence diverges; an N-1 scheduler stalls its poller; N-1 WAL replay refuses at startup.
+    // Step 6 must enforce this mechanically before lifting these refusals.
+    match parsed.tier {
+        JobTier::OnDemand | JobTier::Spot => {}
+        JobTier::Batch => {
+            return HttpResponse::error(
+                wants_json,
+                501,
+                "Not Implemented",
+                "unsupported_job_tier",
+                "JobTier::Batch scheduling is not yet enabled",
+            );
+        }
+    }
 
     let effective_tenant_id = match auth {
         AuthIdentity::Tenant(auth_tid) => {
@@ -783,6 +809,7 @@ fn handle_create_sandbox(
         policy_id: parsed.policy_id,
         affinity_hint: AffinityHint::default(),
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),
+        batch_start_deadline_unix_ms: 0,
     };
 
     let quota_mode = state.tenants.quota_mode_for(effective_tenant_id);
@@ -819,6 +846,11 @@ fn handle_create_sandbox(
             .append_create_to_shard(target_shard, job_req, now_ms)
         {
             Ok(Ok(out)) => {
+                if !out.deduplicated {
+                    let committed_ns = stage_trace::stamp();
+                    stage_trace::emit_at("api_accept", out.job_id, accept_ns);
+                    stage_trace::emit_at("create_committed", out.job_id, committed_ns);
+                }
                 // Defense-in-depth (B5): on any deduplicated create for a Tenant principal,
                 // verify fail-closed that the existing job actually belongs to `auth_tid`
                 // BEFORE committing known_requests or returning any sandbox view.
@@ -2085,14 +2117,24 @@ fn parse_bool_str(input: &str, field: &str) -> Result<bool, String> {
 }
 
 fn parse_job_kind(s: &str) -> Result<JobKind, CreateParseError> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "sandbox" => Ok(JobKind::Sandbox),
-        "image-build" | "image_build" => Err(CreateParseError::UnsupportedJobKind(
-            "JobKind::ImageBuild execution is not yet enabled on workers".to_owned(),
-        )),
-        other => Err(CreateParseError::InvalidJobKind(format!(
-            "invalid job kind `{other}`: expected `sandbox`"
-        ))),
+    let kind = match s.trim().to_ascii_lowercase().as_str() {
+        "sandbox" => JobKind::Sandbox,
+        "image-build" | "image_build" => JobKind::ImageBuild,
+        "function" => JobKind::Function,
+        "workflow" => JobKind::Workflow,
+        other => {
+            return Err(CreateParseError::InvalidJobKind(format!(
+                "invalid job kind `{other}`: expected `sandbox`"
+            )));
+        }
+    };
+    match kind {
+        JobKind::Sandbox => Ok(kind),
+        JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
+            Err(CreateParseError::UnsupportedJobKind(format!(
+                "JobKind::{kind:?} execution is not yet enabled on workers"
+            )))
+        }
     }
 }
 
@@ -2110,8 +2152,9 @@ fn parse_job_tier(s: &str) -> Result<JobTier, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "on-demand" => Ok(JobTier::OnDemand),
         "spot" => Ok(JobTier::Spot),
+        "batch" => Ok(JobTier::Batch),
         other => Err(format!(
-            "invalid tier `{other}`: expected `on-demand` or `spot`"
+            "invalid tier `{other}`: expected `on-demand`, `spot` or `batch`"
         )),
     }
 }
@@ -2131,6 +2174,7 @@ pub(crate) const fn job_tier_str(tier: JobTier) -> &'static str {
     match tier {
         JobTier::OnDemand => "on-demand",
         JobTier::Spot => "spot",
+        JobTier::Batch => "batch",
     }
 }
 
@@ -2345,6 +2389,25 @@ mod tests {
                 }
             }
         }
+
+        for (raw, name) in [
+            (r#"{"kind":"function"}"#, "JobKind::Function"),
+            (r#"{"kind":"Workflow"}"#, "JobKind::Workflow"),
+        ] {
+            match parse_create_request(&make_json_req(raw)) {
+                Err(CreateParseError::UnsupportedJobKind(msg)) => {
+                    assert!(msg.contains(name), "expected {name} in `{msg}`");
+                }
+                _ => panic!("expected UnsupportedJobKind for {raw}"),
+            }
+        }
+
+        // `"batch"` parses as a tier; the create handler refuses it until batch scheduling exists.
+        let batch = parse_create_request(&make_json_req(r#"{"tier":"batch"}"#))
+            .ok()
+            .expect("batch tier should parse");
+        assert_eq!(batch.tier, JobTier::Batch);
+        assert_eq!(job_tier_str(JobTier::Batch), "batch");
 
         // Unknown strings and non-strings return `InvalidJobKind` (400).
         for raw in [

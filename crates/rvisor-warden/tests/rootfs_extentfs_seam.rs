@@ -631,7 +631,11 @@ mod live {
         };
         let snap =
             sandbox.snapshot_live(&store, CaptureOptions::durable_full(JobId::new(1, 1), arch));
-        assert!(matches!(snap, Err(WardenError::RootfsSnapshotUnsupported)));
+        let refusal = snap.expect_err("an image root is not captured").to_string();
+        assert!(
+            refusal.contains("root filesystem is not captured"),
+            "{refusal}"
+        );
         let deadline = Instant::now() + GUEST_TIMEOUT;
         let done = loop {
             if let Some(c) = sandbox.recv_completion_timeout(Duration::from_millis(50)) {

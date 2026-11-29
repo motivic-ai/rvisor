@@ -1232,6 +1232,21 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         self.driver_abi
     }
 
+    /// Parameter block length of UVM ioctl `cmd` (UVM requests carry no `_IOC_SIZE`).
+    pub fn uvm_param_len(&self, cmd: u64) -> Option<usize> {
+        if let Some(abi) = self.driver_abi {
+            let spec = abi.uvm_ioctl(u32::try_from(cmd).ok()?)?;
+            return Some(spec.max_payload as usize);
+        }
+        match cmd {
+            UVM_INITIALIZE => Some(UvmInitializeParams::WIRE_LEN),
+            UVM_DEINITIALIZE => Some(0),
+            UVM_REGISTER_GPU => Some(16),
+            UVM_ALLOC_MANAGED | UVM_FREE_MANAGED => Some(UvmManagedAllocParams::WIRE_LEN),
+            _ => None,
+        }
+    }
+
     /// Validate a frontend escape against the attached [`DriverAbi`] (if any).
     pub fn check_abi_frontend_ioctl(
         &self,

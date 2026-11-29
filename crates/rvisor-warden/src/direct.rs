@@ -44,11 +44,11 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
         None => RootSource::Empty,
     };
     run_direct_with_launcher(args, |boot| {
-        RunningSandbox::launch_with_fs(
-            args.platform,
-            boot,
-            SandboxFsConfig::with_root(root.clone()),
-        )
+        let fs = SandboxFsConfig {
+            stderr_passthrough: true,
+            ..SandboxFsConfig::with_root(root.clone())
+        };
+        RunningSandbox::launch_with_fs(args.platform, boot, fs)
     })
 }
 
