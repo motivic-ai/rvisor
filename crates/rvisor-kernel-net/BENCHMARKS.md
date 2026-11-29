@@ -13,7 +13,7 @@ This file is the consolidated benchmark index for all four `rvisor-kernel-net` p
 | **T9** | Production TLS 1.3 warden/worker split (`ring 0.17`, remote signer, record layer, lazy vs eager restore) | `cargo bench -p rvisor-kernel-net --bench tls_split` | Linux 6.18.58 (3x) | `3c274f3` | [docs/t9-production-benchmarks.md](docs/t9-production-benchmarks.md) (design eval on Linux 6.6.87: [docs/t9-tls-split-evaluation.md](docs/t9-tls-split-evaluation.md)) |
 | **T3 & T4** | `AF_UNIX` stream throughput, 10,000-socket cycle-collector GC pause, `NETLINK_ROUTE` dump latency | `cargo test -p rvisor-kernel-net --release --test acceptance_t3_t4 bench_t3_t4 -- --nocapture` | Linux 6.18.58 (3x, re-measured from `7a9e433`) | `b9cd313` | [Below](#packages-t3--t4-af_unix-gc--netlink_route-benchmarks) |
 | **Step 2** | `NetStack` TX path: frames routed under the emitting lock so `tx_queue` keeps per-flow order (section 6 of `t2_tcp_bench`) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench` (`-- netstack` for section 6 alone) | Linux 6.18.58 (3x A/B interleaved) | `35695e6` | [Below](#network-roadmap-step-2-netstack-tx-path-and-tx_queue-order) |
-| **Window scale + RACK** | Receive window scale sized for the autotuned buffer (section 7: one flow over an emulated bandwidth-delay product), RACK on every ACK (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bdp` (`-- bulk`, `-- netstack` for sections 1 and 6) | Linux 6.18.58 (3x A/B interleaved) | `762a04a` | [Below](#receive-window-scale-and-rack-on-every-ack) |
+| **Window scale + RACK** | Receive window scale sized for the autotuned buffer (section 7: one flow over an emulated bandwidth-delay product), RACK on every ACK (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bdp` (`-- bulk`, `-- netstack` for sections 1 and 6) | Linux 6.18.58 (3x A/B interleaved) | `6118a2f` | [Below](#receive-window-scale-and-rack-on-every-ack) |
 
 ---
 
@@ -1349,9 +1349,11 @@ Two TCP changes, both in `src/tcp/` (`shard.rs`, `rack.rs`, one line in `engine.
 
 - **Command**: `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bdp` (section 7, new),
   `-- bulk` (section 1 only, new flag) and `-- netstack` (section 6). Two binaries built back to
-  back from the same benchmark source: "main" is `80bf3a4` with `crates/rvisor-kernel-net/src/tcp`
-  from `origin/main` `6dad86e` (the only source this change touches), "after" is `762a04a`. Run
-  interleaved main/after, 3 runs of each section, then 4 more pairs of section 6.
+  back from the same benchmark source: "main" is `d377246` with `crates/rvisor-kernel-net/src/tcp`
+  from `origin/main` `6dad86e` (the only source this change touches), "after" is `6118a2f`. Run
+  interleaved main/after, 3 runs of each section, then 4 more pairs of section 6. Measured before
+  the branch was rebased from `6dad86e` onto `549c68b`; `main` changed nothing in
+  `crates/rvisor-kernel-net` in between, so the measured sources are those of the commits named.
 - **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
 - **Machine**: x86-64 AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under
   WSL2, Linux 6.18.58. Shared with other agents: load average 20-30 during these runs.
@@ -1398,8 +1400,8 @@ show no regression beyond the noise. One cost was found and removed on the way: 
 helpers (`enter_fast_recovery`, `retransmit_range`) inlined into `on_segment`, the section 1 64 B
 p50 rose by 0.03-0.04 us in every one of 8 interleaved pairs (software 0.731-0.742 vs main
 0.692-0.702, offloaded 0.551-0.561 vs 0.511-0.521, outliers aside); marked `#[cold]` and
-`#[inline(never)]` (`762a04a`) they sit at main's values (0.711-0.712 and 0.521-0.531). In that
-8-pair run (`-- bulk`, interleaved main / inlined / `762a04a`, raw p50 below) "inlined" is the
+`#[inline(never)]` (`6118a2f`) they sit at main's values (0.711-0.712 and 0.521-0.531). In that
+8-pair run (`-- bulk`, interleaved main / inlined / `6118a2f`, raw p50 below) "inlined" is the
 same tree without the two attributes.
 
 <details>
@@ -1408,28 +1410,28 @@ same tree without the two attributes.
 ```text
 main   0.701    0.520  
 inlined   0.731    0.551  
-762a04a   0.712    0.521  
+6118a2f   0.712    0.521  
 main   0.701    0.511  
 inlined   0.732    0.561  
-762a04a   1.093    0.852  
+6118a2f   1.093    0.852  
 main   1.062    0.862  
 inlined   0.731    0.551  
-762a04a   0.711    0.531  
+6118a2f   0.711    0.531  
 main   0.702    0.521  
 inlined   0.742    0.561  
-762a04a   0.711    0.521  
+6118a2f   0.711    0.521  
 main   0.702    0.521  
 inlined   0.731    0.551  
-762a04a   0.711    0.521  
+6118a2f   0.711    0.521  
 main   0.692    0.521  
 inlined   0.741    0.561  
-762a04a   0.711    0.521  
+6118a2f   0.711    0.521  
 main   0.692    0.521  
 inlined   0.731    0.551  
-762a04a   1.042    0.852  
+6118a2f   1.042    0.852  
 main   0.692    0.521  
 inlined   0.732    0.561  
-762a04a   0.711    0.521
+6118a2f   0.711    0.521
 ```
 
 </details>

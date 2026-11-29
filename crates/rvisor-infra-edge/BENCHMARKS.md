@@ -1839,7 +1839,7 @@ Invocation 4, `75416b5`:
 
 </details>
 
-#### 6a.2 Receive window scale sized for autotuning, and RACK on every ACK (`762a04a`)
+#### 6a.2 Receive window scale sized for autotuning, and RACK on every ACK (`6118a2f`)
 
 Follow-up to PR `#303` in `rvisor-kernel-net` (`src/tcp/`): the receive window scale is chosen
 for the largest buffer autotuning can reach (shift 7 instead of 3), and RFC 8985 RACK runs on
@@ -1850,9 +1850,12 @@ go-back-N after an RTO starting above `HighRxt`. Details and the `t2_tcp_bench` 
 
 - **Command**: `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` (3 trials per
   invocation), each invocation wrapped in `timeout 900`.
-- **Binaries**: built back to back: "main" is `762a04a` with `crates/rvisor-kernel-net/src` from
-  `origin/main` `6dad86e`, "after" is `762a04a`. Run interleaved main/after in three batches of
-  3, 3 and 10 pairs: 16 invocations = 48 trials per row each.
+- **Binaries**: built back to back: "main" is `6118a2f` with `crates/rvisor-kernel-net/src` from
+  `origin/main` `6dad86e`, "after" is `6118a2f`. Run interleaved main/after in three batches of
+  3, 3 and 10 pairs: 16 invocations = 48 trials per row each. Both were built on base
+  `6dad86e`, before the branch was rebased onto `549c68b`, which changed `rvisor-ring`,
+  `rvisor-worker-switch` and `rvisor-infra-edge` (relay nonces, PR `#324`); these rows are for the
+  old base.
 - **Toolchain / machine / comparator**: as in 6a (`rustc 1.100.0`, `bench` profile, x86-64 AMD
   Ryzen 9 9950X3D, Ubuntu 24.04 under WSL2, Linux 6.18.58, nested `/dev/kvm`,
   `runsc version release-20261123.2`). Load average 11-38 across the batches.
