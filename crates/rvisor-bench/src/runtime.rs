@@ -436,6 +436,33 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
+    if (str_eq(argv[1], "snapshot")) {
+        uint64_t pages = (argc >= 3) ? parse_u64(argv[2], 1024ULL) : 1024ULL;
+        if (pages > (1ULL << 40)) return 3;
+        uint64_t len = pages * 4096ULL;
+        int64_t mapped = raw_syscall6(
+            SYS_MMAP, 0, (int64_t)len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0
+        );
+        if ((uint64_t)mapped >= (uint64_t)-4095LL) return 2;
+        volatile uint8_t *buf = (volatile uint8_t *)(uintptr_t)mapped;
+        for (uint64_t i = 0; i < pages; i++) {
+            buf[i * 4096ULL] = (uint8_t)((i ^ 0x5AU) & 0xffU);
+        }
+        p = append_str(p, "ready pages=");
+        p = append_u64(p, pages);
+        *p++ = '\n';
+        write_stdout(out, (uint64_t)(p - out));
+        struct timespec_k req;
+        req.tv_sec = 0;
+        req.tv_nsec = 50000000L;
+        for (int i = 0; i < 200; i++) {
+            int64_t sr = raw_syscall2(SYS_NANOSLEEP, (int64_t)&req, 0);
+            if (sr < 0) break;
+        }
+        raw_syscall2(SYS_MUNMAP, mapped, (int64_t)len);
+        return 0;
+    }
+
     return 1;
 }
 
@@ -570,6 +597,25 @@ int main(int argc, char **argv) {
         fflush(stdout);
         char buf[16];
         (void)read(0, buf, sizeof(buf));
+        return 0;
+    }
+    if (strcmp(argv[1], "snapshot") == 0) {
+        long pages = (argc >= 3) ? strtol(argv[2], NULL, 10) : 1024;
+        if (pages < 1) pages = 1;
+        size_t len = (size_t)pages * 4096ULL;
+        char *buf = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (buf == MAP_FAILED) return 2;
+        volatile char *vbuf = (volatile char *)buf;
+        for (long i = 0; i < pages; i++) {
+            vbuf[(size_t)i * 4096ULL] = (char)((i ^ 0x5A) & 0xff);
+        }
+        printf("ready pages=%ld\n", pages);
+        fflush(stdout);
+        struct timespec req = {0, 50000000L};
+        for (int i = 0; i < 200; i++) {
+            if (nanosleep(&req, NULL) < 0) break;
+        }
+        munmap(buf, len);
         return 0;
     }
     return 1;
@@ -880,6 +926,8 @@ impl RuntimeBenchReport {
                 ("syscall_ns", &col.syscall_ns, "ns"),
                 ("page_fault_us", &col.page_fault_us, "us"),
                 ("memory_kib", &col.memory_kib, "KiB"),
+                ("snapshot_ms", &col.snapshot_ms, "ms"),
+                ("restore_ms", &col.restore_ms, "ms"),
             ] {
                 let field_key = format!("\"{field}\":");
                 let Some(metric_obj) = extract_json_object(col_obj, &field_key) else {
@@ -1012,12 +1060,10 @@ pub fn run_runtime_scoreboard(cfg: &RuntimeBenchConfig) -> Result<RuntimeBenchRe
                 cmd
             },
         );
-        col.snapshot_ms = MetricCell::empty(
-            "unavailable under rootless `runsc do` (requires full OCI bundle + checkpoint/restore)",
-        );
-        col.restore_ms = MetricCell::empty(
-            "unavailable under rootless `runsc do` (requires full OCI bundle + checkpoint/restore)",
-        );
+        let (snap_cell, rest_cell) =
+            measure_runsc_snapshot_restore(&runsc_path, &platform, &probe, cfg, tmp.path());
+        col.snapshot_ms = snap_cell;
+        col.restore_ms = rest_cell;
         col
     } else {
         RuntimeColumn::unavailable(
@@ -1054,8 +1100,10 @@ pub fn run_runtime_scoreboard(cfg: &RuntimeBenchConfig) -> Result<RuntimeBenchRe
                     cmd
                 },
             );
-            col.snapshot_ms = MetricCell::empty("warden snapshot CLI not wired in --run mode");
-            col.restore_ms = MetricCell::empty("warden restore CLI not wired in --run mode");
+            let (snap_cell, rest_cell) =
+                measure_rvisor_snapshot_restore(warden_bin, &probe, cfg, tmp.path());
+            col.snapshot_ms = snap_cell;
+            col.restore_ms = rest_cell;
             col
         }
     } else {
@@ -1610,6 +1658,333 @@ where
         snapshot_ms,
         restore_ms,
     }
+}
+
+const SNAPSHOT_BENCH_TRIALS: usize = 3;
+
+/// Measure `runsc` OCI `checkpoint` and `restore --background=true --detach` inside an
+/// unprivileged Linux user+mount namespace (`unshare -Urm`) on the exact same static probe
+/// binary (`probe snapshot <pagefault_pages>`).
+///
+/// Running standard `runsc create`/`checkpoint`/`restore` inside `unshare -Urm` (without
+/// `--rootless`, which `runsc create` explicitly rejects) requires neither `root` nor
+/// `/etc/docker/daemon.json` edits. All container stdio is redirected to files so daemonized
+/// sentry/gofer children never hold open parent pipe descriptors, and an `EXIT` trap always
+/// forces container deletion.
+fn measure_runsc_snapshot_restore(
+    runsc_path: &Path,
+    platform: &str,
+    probe: &ProbeArtifact,
+    cfg: &RuntimeBenchConfig,
+    tmp_dir: &Path,
+) -> (MetricCell, MetricCell) {
+    if !cfg!(target_os = "linux") {
+        let reason = "runsc OCI checkpoint/restore requires Linux";
+        return (MetricCell::empty(reason), MetricCell::empty(reason));
+    }
+    let ProbeArtifact::FullStatic { path: bin_path, .. } = probe else {
+        let reason = "requires static C probe (`snapshot` mode)";
+        return (MetricCell::empty(reason), MetricCell::empty(reason));
+    };
+
+    let pages = cfg.pagefault_pages;
+    let pages_s = pages.to_string();
+    let oci_config = format!(
+        concat!(
+            "{{\n",
+            "  \"ociVersion\": \"1.0.0\",\n",
+            "  \"process\": {{\n",
+            "    \"terminal\": false,\n",
+            "    \"user\": {{ \"uid\": 0, \"gid\": 0 }},\n",
+            "    \"args\": [\"/probe\", \"snapshot\", \"{pages}\"],\n",
+            "    \"env\": [\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"],\n",
+            "    \"cwd\": \"/\",\n",
+            "    \"capabilities\": {{ \"bounding\": [], \"effective\": [], \"inheritable\": [], \"permitted\": [] }},\n",
+            "    \"rlimits\": [{{ \"type\": \"RLIMIT_NOFILE\", \"hard\": 1024, \"soft\": 1024 }}],\n",
+            "    \"noNewPrivileges\": true\n",
+            "  }},\n",
+            "  \"root\": {{ \"path\": \"rootfs\", \"readonly\": false }},\n",
+            "  \"hostname\": \"rvisor-bench\",\n",
+            "  \"mounts\": [\n",
+            "    {{ \"destination\": \"/proc\", \"type\": \"proc\", \"source\": \"proc\" }},\n",
+            "    {{ \"destination\": \"/dev\", \"type\": \"tmpfs\", \"source\": \"tmpfs\" }},\n",
+            "    {{ \"destination\": \"/tmp\", \"type\": \"tmpfs\", \"source\": \"tmpfs\" }}\n",
+            "  ],\n",
+            "  \"linux\": {{\n",
+            "    \"namespaces\": [\n",
+            "      {{ \"type\": \"pid\" }},\n",
+            "      {{ \"type\": \"ipc\" }},\n",
+            "      {{ \"type\": \"uts\" }},\n",
+            "      {{ \"type\": \"mount\" }}\n",
+            "    ]\n",
+            "  }}\n",
+            "}}\n"
+        ),
+        pages = pages_s
+    );
+
+    const SCRIPT: &str = r#"
+set -eu
+RUNSC="$1"
+PLAT="$2"
+ROOT="$3"
+BUNDLE="$4"
+CKPT="$5"
+OUT1="$6"
+OUT2="$7"
+ERRF="$8"
+C1="rvb-src"
+C2="rvb-dst"
+cleanup() {
+  "$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none delete -force "$C1" >/dev/null 2>&1 || true
+  "$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none delete -force "$C2" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+"$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none create --bundle "$BUNDLE" "$C1" >"$OUT1" 2>"$ERRF"
+"$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none start "$C1" >>"$ERRF" 2>&1
+
+READY=0
+i=0
+while [ "$i" -lt 2500 ]; do
+  if grep -q "ready" "$OUT1" 2>/dev/null; then
+    READY=1
+    break
+  fi
+  sleep 0.002
+  i=$((i + 1))
+done
+if [ "$READY" -ne 1 ]; then
+  echo "guest did not print ready within timeout" >&2
+  cat "$ERRF" >&2 || true
+  exit 1
+fi
+
+T0=$(date +%s%N)
+"$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none checkpoint --image-path="$CKPT" "$C1" >>"$ERRF" 2>&1
+T1=$(date +%s%N)
+
+CKPT_BYTES=0
+for f in "$CKPT"/*; do
+  if [ -f "$f" ]; then
+    SZ=$(wc -c < "$f")
+    CKPT_BYTES=$((CKPT_BYTES + SZ))
+  fi
+done
+
+"$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none delete -force "$C1" >>"$ERRF" 2>&1
+
+T2=$(date +%s%N)
+"$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none restore --bundle "$BUNDLE" --image-path="$CKPT" --background=true --detach "$C2" >"$OUT2" 2>>"$ERRF"
+T3=$(date +%s%N)
+
+STATE=$("$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none state "$C2" 2>>"$ERRF")
+echo "$STATE" | grep -q '"status": "running"'
+
+CKPT_NS=$((T1 - T0))
+REST_NS=$((T3 - T2))
+echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS ckpt_bytes=$CKPT_BYTES"
+"#;
+
+    let mut snap_samples = Vec::with_capacity(SNAPSHOT_BENCH_TRIALS);
+    let mut rest_samples = Vec::with_capacity(SNAPSHOT_BENCH_TRIALS);
+    let mut last_ckpt_bytes = 0u64;
+
+    for trial in 0..SNAPSHOT_BENCH_TRIALS {
+        let trial_dir = tmp_dir.join(format!("runsc-ckpt-t{trial}"));
+        let bundle_dir = trial_dir.join("bundle");
+        let rootfs_dir = bundle_dir.join("rootfs");
+        let root_dir = trial_dir.join("root");
+        let ckpt_dir = trial_dir.join("ckpt");
+        let out1 = trial_dir.join("out1.log");
+        let out2 = trial_dir.join("out2.log");
+        let errf = trial_dir.join("err.log");
+
+        let setup_res = (|| -> Result<(), String> {
+            fs::create_dir_all(&rootfs_dir).map_err(|e| format!("create rootfs dir: {e}"))?;
+            fs::create_dir_all(&root_dir).map_err(|e| format!("create root dir: {e}"))?;
+            fs::create_dir_all(&ckpt_dir).map_err(|e| format!("create ckpt dir: {e}"))?;
+            fs::copy(bin_path, rootfs_dir.join("probe"))
+                .map_err(|e| format!("copy probe into bundle: {e}"))?;
+            fs::write(bundle_dir.join("config.json"), &oci_config)
+                .map_err(|e| format!("write OCI config.json: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = setup_res {
+            let msg = format!("OCI bundle setup failed: {err}");
+            return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
+        }
+
+        let mut cmd = Command::new("unshare");
+        cmd.args(["-Urm", "--", "sh", "-c", SCRIPT, "_"])
+            .arg(runsc_path)
+            .arg(platform)
+            .arg(&root_dir)
+            .arg(&bundle_dir)
+            .arg(&ckpt_dir)
+            .arg(&out1)
+            .arg(&out2)
+            .arg(&errf);
+
+        match run_cmd_capture(cmd, Duration::from_secs(20)) {
+            Ok((stdout, _)) => {
+                let ckpt_ns = parse_kv_f64(&stdout, "ckpt_ns=");
+                let rest_ns = parse_kv_f64(&stdout, "restore_ns=");
+                let ckpt_bytes = parse_kv_f64(&stdout, "ckpt_bytes=");
+                match (ckpt_ns, rest_ns) {
+                    (Some(c), Some(r)) if c > 0.0 && r > 0.0 => {
+                        snap_samples.push(c / 1_000_000.0);
+                        rest_samples.push(r / 1_000_000.0);
+                        if let Some(b) = ckpt_bytes {
+                            last_ckpt_bytes = b as u64;
+                        }
+                    }
+                    _ => {
+                        let msg = format!(
+                            "unexpected runsc checkpoint/restore output: {}",
+                            stdout.trim()
+                        );
+                        return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
+                    }
+                }
+            }
+            Err(err) => {
+                let err_detail = fs::read_to_string(&errf)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let full_err = match err_detail {
+                    Some(d) => format!("{err}; {d}"),
+                    None => err,
+                };
+                let short = full_err.lines().next().unwrap_or(&full_err);
+                let msg = format!("unshare -Urm OCI checkpoint unavailable: {short}");
+                return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
+            }
+        }
+    }
+
+    snap_samples.sort_by(|a, b| a.total_cmp(b));
+    rest_samples.sort_by(|a, b| a.total_cmp(b));
+    let snap_p50 = percentile(&snap_samples, 50.0);
+    let snap_min = snap_samples.first().copied().unwrap_or(0.0);
+    let snap_max = snap_samples.last().copied().unwrap_or(0.0);
+    let rest_p50 = percentile(&rest_samples, 50.0);
+    let rest_min = rest_samples.first().copied().unwrap_or(0.0);
+    let rest_max = rest_samples.last().copied().unwrap_or(0.0);
+    let ckpt_kib = last_ckpt_bytes / 1024;
+
+    (
+        MetricCell::measured(
+            snap_p50,
+            "ms",
+            Some(format!(
+                "min={snap_min:.2}, max={snap_max:.2}, pages={pages}, ckpt={ckpt_kib} KiB, unshare -Urm"
+            )),
+        ),
+        MetricCell::measured(
+            rest_p50,
+            "ms",
+            Some(format!(
+                "min={rest_min:.2}, max={rest_max:.2}, background=true, unshare -Urm"
+            )),
+        ),
+    )
+}
+
+/// Measure live `rvisor-warden` snapshot and lazy restore via
+/// `rvisor-warden --run <probe> --snapshot-roundtrip <blob-dir> -- snapshot <pages>`.
+///
+/// Falls back cleanly to empty cells with an explicit reason if the supplied `rvisor-warden`
+/// binary does not support `--snapshot-roundtrip` yet.
+fn measure_rvisor_snapshot_restore(
+    warden_bin: &Path,
+    probe: &ProbeArtifact,
+    cfg: &RuntimeBenchConfig,
+    tmp_dir: &Path,
+) -> (MetricCell, MetricCell) {
+    let ProbeArtifact::FullStatic { path: bin_path, .. } = probe else {
+        let reason = "requires static C probe (`snapshot` mode)";
+        return (MetricCell::empty(reason), MetricCell::empty(reason));
+    };
+
+    let pages = cfg.pagefault_pages;
+    let pages_s = pages.to_string();
+    let mut snap_samples = Vec::with_capacity(SNAPSHOT_BENCH_TRIALS);
+    let mut rest_samples = Vec::with_capacity(SNAPSHOT_BENCH_TRIALS);
+    let mut stw_samples = Vec::with_capacity(SNAPSHOT_BENCH_TRIALS);
+    let mut last_data_bytes = 0u64;
+
+    for trial in 0..SNAPSHOT_BENCH_TRIALS {
+        let blob_dir = tmp_dir.join(format!("warden-ckpt-t{trial}"));
+        let mut cmd = Command::new(warden_bin);
+        cmd.arg("--run")
+            .arg(bin_path)
+            .arg("--snapshot-roundtrip")
+            .arg(&blob_dir)
+            .arg("--")
+            .arg("snapshot")
+            .arg(&pages_s);
+
+        match run_cmd_capture(cmd, Duration::from_secs(30)) {
+            Ok((stdout, _)) => {
+                let s_ms = parse_kv_f64(&stdout, "snapshot_ms=");
+                let r_ms = parse_kv_f64(&stdout, "restore_ms=");
+                match (s_ms, r_ms) {
+                    (Some(s), Some(r)) => {
+                        snap_samples.push(s);
+                        rest_samples.push(r);
+                        if let Some(stw) = parse_kv_f64(&stdout, "stw_ms=") {
+                            stw_samples.push(stw);
+                        }
+                        if let Some(b) = parse_kv_f64(&stdout, "data_bytes=") {
+                            last_data_bytes = b as u64;
+                        }
+                    }
+                    _ => {
+                        let msg = format!(
+                            "unexpected warden --snapshot-roundtrip output: {}",
+                            stdout.trim()
+                        );
+                        return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
+                    }
+                }
+            }
+            Err(err) => {
+                let short = err.lines().next().unwrap_or(&err);
+                let msg = format!("warden snapshot CLI unavailable ({short})");
+                return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
+            }
+        }
+    }
+
+    snap_samples.sort_by(|a, b| a.total_cmp(b));
+    rest_samples.sort_by(|a, b| a.total_cmp(b));
+    stw_samples.sort_by(|a, b| a.total_cmp(b));
+
+    let snap_p50 = percentile(&snap_samples, 50.0);
+    let snap_min = snap_samples.first().copied().unwrap_or(0.0);
+    let snap_max = snap_samples.last().copied().unwrap_or(0.0);
+    let rest_p50 = percentile(&rest_samples, 50.0);
+    let rest_min = rest_samples.first().copied().unwrap_or(0.0);
+    let rest_max = rest_samples.last().copied().unwrap_or(0.0);
+    let mut snap_detail = format!("min={snap_min:.2}, max={snap_max:.2}, pages={pages}");
+    if !stw_samples.is_empty() {
+        let stw_p50 = percentile(&stw_samples, 50.0);
+        snap_detail.push_str(&format!(", stw={stw_p50:.2} ms"));
+    }
+    if last_data_bytes > 0 {
+        snap_detail.push_str(&format!(", data={} KiB", last_data_bytes / 1024));
+    }
+
+    (
+        MetricCell::measured(snap_p50, "ms", Some(snap_detail)),
+        MetricCell::measured(
+            rest_p50,
+            "ms",
+            Some(format!("min={rest_min:.2}, max={rest_max:.2}, lazy")),
+        ),
+    )
 }
 
 fn parse_kv_f64(stdout: &str, prefix: &str) -> Option<f64> {
