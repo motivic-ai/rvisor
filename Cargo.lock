@@ -285,8 +285,11 @@ dependencies = [
 name = "rvisor-infra-edge"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rvisor-infra-log",
+ "rvisor-kernel-net",
  "rvisor-protocol",
+ "rvisor-ring",
  "rvisor-worker-switch",
 ]
 
