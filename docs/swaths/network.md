@@ -3,7 +3,7 @@
 **Crates owned:** `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all strictly `#![forbid(unsafe_code)]` across every crate root, test, benchmark, and evaluation harness)
 **Permanent test suite on `main`:** 0 ignored tests across the 3 crates; the command that proves it is in `docs/roadmap/network.md` section 1, which is the current source of truth for state, in-flight work and next steps. This handbook keeps the longer history.
 
-**Cross-swath tracking issues** (read at 2026-11-29 22:05Z; `docs/roadmap/network.md` section 6 is kept current):
+**Cross-swath tracking issues** (read at 2026-11-29 22:07Z; `docs/roadmap/network.md` section 6 is kept current):
 - `#12` (`[to:control]`) — open: the worker registers each sandbox with the switch and hands the warden its NIC (PR `#486`, in review); `export_sandbox_state` / `import_sandbox_state` from the worker; `egress_block_used` in the exit record
 - `#249` (`[to:kernel]`) — `NetSubsystem` and the switch NIC in the `rvisor-warden` binary: PR `#265`; kernel's reviewer asked for one blocking fix (an unbounded transmit queue when no NIC is attached), in progress (issue `#494`)
 - `#278` (`[to:network]`) — `ServiceRouter` consumes the API's service auth and domain state: PR `#349`; the scoped router credential is issue `#433` (`[to:control]`)
