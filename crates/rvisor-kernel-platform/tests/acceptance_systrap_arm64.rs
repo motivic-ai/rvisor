@@ -846,7 +846,6 @@ fn systrap_arm64_precise_esr_fault_access_signals_and_pstate_validation() {
     let plat = Arc::new(SeccompTrapPlatform::new().expect("create SeccompTrapPlatform"));
     let space = plat.new_address_space().expect("new_address_space");
     let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
-    let stub_pid = plat.stub_pid(space).expect("stub_pid");
 
     let mem = host
         .alloc_backing(4 * PAGE_SIZE as usize)
@@ -1029,11 +1028,12 @@ fn systrap_arm64_precise_esr_fault_access_signals_and_pstate_validation() {
     // 7. `SIGFPE`, non-seccomp `SIGSYS` (`si_code != SYS_SECCOMP` -> Exit::Signal(SIGSYS),
     //    NEVER misclassified as Exit::Syscall!), and user-sent `SIGSEGV` (`si_code <= 0`,
     //    `esr == 0` -> Exit::Signal(SIGSEGV), NOT Exit::Fault!).
+    let vcpu_pid = plat.debug_vcpu_slot(space, vcpu).expect("vcpu slot").tid;
     for target_sig in [SIGFPE, SIGSYS, SIGSEGV] {
         let sender = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(8));
-            // SAFETY: `stub_pid` is our live child stub process.
-            assert_eq!(unsafe { kill(stub_pid, target_sig) }, 0);
+            // SAFETY: `vcpu_pid` is the live vCPU process of our child stub.
+            assert_eq!(unsafe { kill(vcpu_pid, target_sig) }, 0);
         });
         regs = Arm64::init_user_regs(code_va + 20, stack_va + PAGE_SIZE);
         let exit = plat.run(vcpu, space, &mut regs).expect("run signal test");
@@ -1710,15 +1710,18 @@ fn systrap_arm64_kick_prelatched_double_inflight_and_delivery_order_race() {
     assert!(fault_count > 0 && sys_count > 0 && kick_count > 0);
 
     // 2b. Verify Linux queues 3 external SIGRTMAX (64) without coalescing, and multi-RT drain!
-    let stub_pid = plat.stub_pid(space).expect("stub pid");
     let mut drain_r = Arm64::init_user_regs(code_va + 0x40, stack_va + PAGE_SIZE);
     let _ = plat.run(vcpu_a, space, &mut drain_r);
+    let vcpu_pid = plat
+        .debug_vcpu_slot(space, vcpu_a)
+        .expect("vcpu_a slot")
+        .tid;
 
-    // SAFETY: `stub_pid` is our live unreaped stub process; signal 64 is `KICK_SIG`.
+    // SAFETY: `vcpu_pid` is the live vCPU process of our stub; signal 64 is `KICK_SIG`.
     unsafe {
-        assert_eq!(kill(stub_pid, 64), 0);
-        assert_eq!(kill(stub_pid, 64), 0);
-        assert_eq!(kill(stub_pid, 64), 0);
+        assert_eq!(kill(vcpu_pid, 64), 0);
+        assert_eq!(kill(vcpu_pid, 64), 0);
+        assert_eq!(kill(vcpu_pid, 64), 0);
     }
     let mut external_kicks = 0usize;
     for _ in 0..10 {
@@ -2062,11 +2065,11 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
     assert!(r.pt.x[25] >= layout.mm_code_start && r.pt.x[25] < layout.vcpu_code_start);
     assert_eq!(r.pt.pc, r.pt.x[25] + 4);
 
-    // The first run spawned exactly one vCPU thread, also under seccomp.
-    assert_eq!(
-        stub_threads(stub_pid).len(),
-        3,
-        "MM + spawner + 1 vCPU thread"
+    // The first run spawned exactly one vCPU thread: its own process under seccomp.
+    assert_eq!(stub_threads(stub_pid).len(), 2, "MM + spawner");
+    assert_vcpu_process(
+        stub_pid,
+        plat.debug_vcpu_slot(space, vcpu).expect("slot").tid,
     );
 
     // 4. RO write faults: MM RPC header, spawn request, no-clone filter, AND this vCPU's
@@ -2115,7 +2118,9 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
     let mut r = Arm64::init_user_regs(code_va + 0x080, stack_va + PAGE_SIZE);
     r.pt.x[8] = syscall::SYS_GETPID;
     assert_eq!(plat.run(vcpu_b, space, &mut r), Ok(Exit::Syscall));
-    assert_eq!(stub_threads(stub_pid).len(), 4);
+    assert_eq!(stub_threads(stub_pid).len(), 2);
+    let tid_b = plat.debug_vcpu_slot(space, vcpu_b).expect("slot b").tid;
+    assert_vcpu_process(stub_pid, tid_b);
     plat.destroy_vcpu(vcpu_b).expect("destroy vcpu_b");
 
     plat.destroy_address_space(space)
@@ -2125,7 +2130,7 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
     //    when guest invokes ANY forbidden syscall via an `svc #0` gadget inside `[vcpu_code_start .. code_end)`.
     //    `clone`/`seccomp` with the spawner's exact arguments are killed too: every vCPU
     //    thread revoked them for itself with the no-clone filter.
-    for (nr, name, arg0, arg1) in [
+    for (nr, name, args, arg2) in [
         (222u64, "SYS_MMAP", None, 7),
         (226, "SYS_MPROTECT", None, 7),
         (215, "SYS_MUNMAP", None, 7),
@@ -2135,8 +2140,14 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
         (56, "SYS_OPENAT", None, 7),
         (277, "SYS_SECCOMP", None, 7),
         (220, "SYS_CLONE", None, 7),
-        (220, "SYS_CLONE(CLONE_VCPU_FLAGS)", Some(0x0009_0F00u64), 0),
-        (277, "SYS_SECCOMP(SET_MODE_FILTER, 0)", Some(1), 0),
+        (
+            220,
+            "SYS_CLONE(CLONE_VCPU_FLAGS)",
+            Some((0x0008_0700u64, 0)),
+            0,
+        ),
+        (167, "SYS_PRCTL(PR_SET_PDEATHSIG, SIGKILL)", Some((1, 9)), 0),
+        (277, "SYS_SECCOMP(SET_MODE_FILTER, 0)", Some((1, 0)), 0),
     ] {
         let s = plat.new_address_space().expect("new_address_space");
         let lay = plat.debug_stub_layout(s).expect("layout");
@@ -2165,9 +2176,9 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
         r.pt.x[19] = lay.vcpu_code_start;
         r.pt.x[20] = lay.code_end;
         r.pt.x[21] = nr;
-        r.pt.x[22] = arg0.unwrap_or(lay.code_start);
-        r.pt.x[23] = if arg0.is_some() { 0 } else { PAGE_SIZE };
-        r.pt.x[24] = arg1;
+        r.pt.x[22] = args.map_or(lay.code_start, |a| a.0);
+        r.pt.x[23] = args.map_or(PAGE_SIZE, |a| a.1);
+        r.pt.x[24] = arg2;
         assert_eq!(
             plat.run(vcpu, s, &mut r),
             Err(PlatformError::Backend(Errno::ESRCH.raw())),
@@ -2738,6 +2749,53 @@ fn stub_threads(stub_pid: i32) -> Vec<String> {
     tids
 }
 
+fn status_field(status: &str, key: &str) -> String {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+/// A vCPU thread is its own single-thread process, a child of the stub, under the stub's
+/// seccomp filters plus its own no-clone filter.
+fn assert_vcpu_process(stub_pid: i32, tid: i32) {
+    let st = fs::read_to_string(format!("/proc/{tid}/status")).expect("read vCPU status");
+    assert_eq!(status_field(&st, "Tgid:"), tid.to_string(), "{st}");
+    assert_eq!(status_field(&st, "PPid:"), stub_pid.to_string(), "{st}");
+    assert_eq!(status_field(&st, "Threads:"), "1", "{st}");
+    assert_eq!(status_field(&st, "Seccomp:"), "2", "{st}");
+    let spawner = stub_threads(stub_pid)
+        .into_iter()
+        .find(|t| *t != stub_pid.to_string())
+        .expect("spawner thread");
+    let sp = fs::read_to_string(format!("/proc/{stub_pid}/task/{spawner}/status"))
+        .expect("read spawner status");
+    let filters = |s: &str| {
+        status_field(s, "Seccomp_filters:")
+            .parse::<u32>()
+            .expect("Seccomp_filters")
+    };
+    assert_eq!(filters(&st), filters(&sp) + 1, "no-clone filter stacked");
+}
+
+/// After the stub is reaped its vCPU processes are dead (gone, or a zombie awaiting the reaper).
+fn assert_vcpu_process_gone(tid: i32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = fs::read_to_string(format!("/proc/{tid}/status")).unwrap_or_default();
+        if st.is_empty() || status_field(&st, "State:").starts_with('Z') {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "vCPU process {tid} survived its stub:\n{st}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Join `handle`, kicking `vcpus` and failing if it does not finish by `deadline`.
 fn join_or_kick<T>(
     plat: &SeccompTrapPlatform,
@@ -2838,9 +2896,9 @@ fn systrap_arm64_smp_vcpus_in_one_space_run_concurrently_without_kick() {
         assert_ne!(s0.index, s1.index);
         assert_ne!(s0.tid, s1.tid);
         assert!(s0.altstack_hi <= s1.altstack_lo || s1.altstack_hi <= s0.altstack_lo);
-        let tids = stub_threads(stub_pid);
-        assert_eq!(tids.len(), 4, "MM + spawner + 2 vCPU threads: {tids:?}");
-        assert!(tids.contains(&s0.tid.to_string()) && tids.contains(&s1.tid.to_string()));
+        assert_eq!(stub_threads(stub_pid).len(), 2, "MM + spawner");
+        assert_vcpu_process(stub_pid, s0.tid);
+        assert_vcpu_process(stub_pid, s1.tid);
 
         // Ping-pong needs BOTH vCPUs inside guest code at the same time, every round.
         for round in 0..50 {
@@ -2894,7 +2952,7 @@ fn systrap_arm64_smp_vcpus_in_one_space_run_concurrently_without_kick() {
             (s1.index, s1.tid),
             "freed slot is reused"
         );
-        assert_eq!(stub_threads(stub_pid).len(), 4);
+        assert_eq!(stub_threads(stub_pid).len(), 2);
         let mut out = [0u8; FpState::SIZE];
         plat.get_fp_state(vcpu2, &mut out).expect("get fp vcpu2");
         assert_eq!(
@@ -2908,6 +2966,8 @@ fn systrap_arm64_smp_vcpus_in_one_space_run_concurrently_without_kick() {
         plat.destroy_address_space(space)
             .expect("destroy_address_space");
         assert_pid_fully_reaped(stub_pid);
+        assert_vcpu_process_gone(s0.tid);
+        assert_vcpu_process_gone(s1.tid);
         host.release_region(mem.id).expect("release mem");
     }
 }

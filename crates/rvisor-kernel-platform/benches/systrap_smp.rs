@@ -49,9 +49,13 @@ mod arm64_bench {
     }
 
     fn setup(config: SeccompTrapConfig, host: &LinuxHost) -> Setup {
-        let plat = Arc::new(SeccompTrapPlatform::with_registry_and_config(host.registry(), config)
-            .expect("SeccompTrapPlatform"));
-        let mem = host.alloc_backing(2 * PAGE as usize).expect("alloc_backing");
+        let plat = Arc::new(
+            SeccompTrapPlatform::with_registry_and_config(host.registry(), config)
+                .expect("SeccompTrapPlatform"),
+        );
+        let mem = host
+            .alloc_backing(2 * PAGE as usize)
+            .expect("alloc_backing");
         // SAFETY: `mem.base` points to two writable pages owned by `host`.
         unsafe {
             core::ptr::copy_nonoverlapping(
@@ -108,7 +112,7 @@ mod arm64_bench {
                 };
                 std::thread::spawn(move || {
                     let mut regs = Arm64::init_user_regs(CODE_VA, STACK_VA + PAGE);
-                    let mut trap = |regs: &mut _| {
+                    let trap = |regs: &mut _| {
                         assert_eq!(plat.run(vcpu, space, regs), Ok(Exit::Syscall));
                     };
                     for _ in 0..WARMUP {
@@ -161,7 +165,11 @@ mod arm64_bench {
                             "round={round} config={} vcpus={n} mode={} ns_per_trap={ns:.1} \
                              aggregate_mtraps_s={mtps:.3}",
                             configs[ci].0,
-                            if same { "same_space" } else { "separate_spaces" },
+                            if same {
+                                "same_space"
+                            } else {
+                                "separate_spaces"
+                            },
                         );
                         samples[ci][ni][mi].push((ns, mtps));
                     }
@@ -191,7 +199,11 @@ mod arm64_bench {
                         "| {} | {} | {} | {:.0} ({ns_lo:.0}-{ns_hi:.0}) | {:.3} ({mt_lo:.3}-{mt_hi:.3}) |",
                         configs[ci].0,
                         VCPU_COUNTS[ni],
-                        if mi == 0 { "same space" } else { "separate spaces" },
+                        if mi == 0 {
+                            "same space"
+                        } else {
+                            "separate spaces"
+                        },
                         median(&mut ns),
                         median(&mut mt),
                     );
@@ -204,7 +216,9 @@ mod arm64_bench {
                 s.plat.destroy_vcpu(*v).expect("destroy_vcpu");
             }
             for sp in std::iter::once(s.shared).chain(s.separate) {
-                s.plat.destroy_address_space(sp).expect("destroy_address_space");
+                s.plat
+                    .destroy_address_space(sp)
+                    .expect("destroy_address_space");
             }
         }
     }

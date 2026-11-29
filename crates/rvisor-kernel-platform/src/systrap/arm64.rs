@@ -1,11 +1,16 @@
 //! Linux arm64 (`aarch64`) `SECCOMP_RET_TRAP` (`SeccompTrapPlatform`) execution backend.
 //!
 //! Architecture overview (strict peer of `systrap/x86_64.rs`):
-//! - Each guest [`SpaceId`] owns an isolated two-thread stub child process
-//!   whose entire runtime footprint (sealed RX PIC assembly text, read-only
-//!   MM request & user-notif handoff page, RW shared-memory control page,
-//!   `PROT_NONE` guard pages, 64 KiB `sigaltstack`, MM thread stack, and vCPU
-//!   bootstrap stack) lives strictly inside [`ARM64_LAYOUT.stub_reserved`]
+//! - Each guest [`SpaceId`] owns an isolated stub child process: an MM thread,
+//!   a register-only spawner thread, and one vCPU thread per bound vCPU slot
+//!   (up to `MAX_VCPU_SLOTS`), each vCPU thread its own thread group sharing the
+//!   stub's mm (`CLONE_VM` without `CLONE_THREAD | CLONE_SIGHAND`, so traps on
+//!   different vCPUs never share a `siglock`). vCPUs in one space run truly
+//!   concurrently; MM RPCs serialize only against each other. The entire runtime
+//!   footprint (sealed RX PIC assembly text, read-only MM request page and
+//!   per-slot user-notif handoff, RW shared-memory control pages, `PROT_NONE`
+//!   guard pages, per-slot 64 KiB `sigaltstack`s, MM and spawner stacks) lives
+//!   strictly inside [`ARM64_LAYOUT.stub_reserved`]
 //!   (`[0x0000_7f00_0000_0000, 0x0001_0000_0000_0000)`, probing 4096 slots at
 //!   256 MiB stride in `[0x7f00_0000_0000, 0x8000_0000_0000)`). All mappings
 //!   outside the stub window are unmapped before seccomp installation and guest
@@ -38,12 +43,14 @@
 //!      allowing ONLY `{futex, mmap, mprotect, munmap, recvmsg, close, exit_group}`
 //!      and killing the process (`SECCOMP_RET_KILL_PROCESS`) otherwise.
 //!   3. vCPU-thread runtime (`[__rvisor_arm64_stub_vcpu_start .. __rvisor_arm64_stub_code_end)`):
-//!      executed by Thread 1 (runs guest code). Its dedicated seccomp filter is
+//!      executed by the spawner and every vCPU thread (runs guest code). Its dedicated seccomp filter is
 //!      installed via `SYS_seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, ...)`:
 //!      - Requires `AUDIT_ARCH_AARCH64` (else `SECCOMP_RET_KILL_PROCESS`).
 //!      - Inside `ip_hi == stub_hi && (vcpu_start + 4) <= ip_lo < code_end`:
-//!        allows ONLY `{rt_sigreturn, futex, rt_sigtimedwait, exit_group}`, else
-//!        `SECCOMP_RET_KILL_PROCESS`.
+//!        allows ONLY `{rt_sigreturn, futex, rt_sigtimedwait, exit_group, getppid}` plus
+//!        exact-argument `clone`, `prctl(PR_SET_PDEATHSIG, SIGKILL)` and `seccomp`
+//!        (which each vCPU thread revokes for itself with a stacked no-clone filter),
+//!        else `SECCOMP_RET_KILL_PROCESS`.
 //!      - Outside that exact window (including guest code, TBI0 tagged PCs such as
 //!        `0x0100_0000_0040_0000`, bootstrap code, and MM code):
 //!        - Normal guest `svc #0` takes the fast `SECCOMP_RET_TRAP` path.
@@ -181,9 +188,13 @@ const CLONE_THREAD_FLAGS: usize = sys::CLONE_VM
     | sys::CLONE_SIGHAND
     | sys::CLONE_THREAD
     | sys::CLONE_SETTLS;
-/// Exact `clone` flags the stub spawner thread uses for vCPU threads (`movz/movk 0x0009_0F00`).
-const CLONE_VCPU_FLAGS: usize = CLONE_THREAD_FLAGS;
-const _: () = assert!(CLONE_VCPU_FLAGS == 0x0009_0F00);
+/// Exact `clone` flags the stub spawner thread uses for vCPU threads (`movz/movk 0x0008_0700`):
+/// `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SETTLS`, exit signal 0. Without
+/// `CLONE_THREAD | CLONE_SIGHAND` every vCPU thread is its own thread group with its own
+/// `sighand`, so SIGSYS delivery and `rt_sigreturn` never contend on one `siglock`.
+const CLONE_VCPU_FLAGS: usize =
+    sys::CLONE_VM | sys::CLONE_FS | sys::CLONE_FILES | sys::CLONE_SETTLS;
+const _: () = assert!(CLONE_VCPU_FLAGS == 0x0008_0700);
 
 // Exhaustively verify every candidate slot inside `ARM64_LAYOUT.stub_reserved` at compile time:
 // - strictly within `stub_reserved` and below `LINUX_TASK_SIZE_MAX`,
@@ -406,14 +417,16 @@ const MAX_BPF_INSNS: usize = 64;
 const NOCLONE_BPF_INSNS: usize = 16;
 
 /// Minimal syscall allowlist for vCPU-filtered threads inside `[vcpu_start + 4 .. code_end)`.
-/// Zero MM, fd, exec, or prctl syscalls are allowed. Besides these, the vCPU filter admits
-/// only `clone(CLONE_VCPU_FLAGS, ..)` and `seccomp(SECCOMP_SET_MODE_FILTER, 0, ..)` for the
-/// spawner thread, and every spawned vCPU thread stacks the no-clone filter that kills both.
+/// Zero MM, fd, or exec syscalls are allowed. Besides these, the vCPU filter admits only
+/// `clone(CLONE_VCPU_FLAGS, ..)`, `prctl(PR_SET_PDEATHSIG, SIGKILL)` and
+/// `seccomp(SECCOMP_SET_MODE_FILTER, 0, ..)` for the spawner and the first instructions of a
+/// fresh vCPU thread, which then stacks the no-clone filter that kills all three.
 const VCPU_ALLOWED_SYSCALLS: &[u32] = &[
     sys::SYS_RT_SIGRETURN as u32,    // 139
     sys::SYS_FUTEX as u32,           // 98
     sys::SYS_RT_SIGTIMEDWAIT as u32, // 137 (drain raced KICK_SIG)
     sys::SYS_EXIT_GROUP as u32,      // 94
+    sys::SYS_GETPPID as u32,         // 173 (fresh vCPU thread checks its spawner is alive)
 ];
 
 /// Minimal syscall allowlist for the dedicated MM thread (all signals blocked,
@@ -539,7 +552,8 @@ struct MmReqPage {
     // Cache line 1 (0x080..0x100): spawner-thread request
     spawn_seq: AtomicU32,
     spawn_slot: u32,
-    _pad_cl1: [u8; 0x78],
+    stub_pid: u32,
+    _pad_cl1: [u8; 0x74],
 
     // 0x100..0x190: no-clone filter every spawned vCPU thread installs on itself
     noclone_fprog: SockFprog,
@@ -672,6 +686,7 @@ const _: () = {
     assert!(offset_of!(MmReqPage, mm_arg4) == 0x038);
     assert!(offset_of!(MmReqPage, spawn_seq) == 0x080);
     assert!(offset_of!(MmReqPage, spawn_slot) == 0x084);
+    assert!(offset_of!(MmReqPage, stub_pid) == 0x088);
     assert!(offset_of!(MmReqPage, noclone_fprog) == 0x100);
     assert!(offset_of!(MmReqPage, noclone_filters) == 0x110);
     assert!(offset_of!(SlotRo, run_gen) == 0x00);
@@ -709,7 +724,7 @@ const _: () = {
     assert!(offset_of!(Regs, tpidr_el0) == 272);
     assert!(offset_of!(Regs, orig_x0) == 280);
     assert!(offset_of!(VcpuShm, fp_buf) == 0x300);
-    assert!(VCPU_ALLOWED_SYSCALLS.len() + 39 <= MAX_BPF_INSNS);
+    assert!(VCPU_ALLOWED_SYSCALLS.len() + 48 <= MAX_BPF_INSNS);
     assert!(MM_ALLOWED_SYSCALLS.len() + 10 <= MAX_BPF_INSNS);
 
     assert!(offset_of!(SpawnRequest, state) == 0);
@@ -1257,9 +1272,10 @@ global_asm!(
     // SECTION 3: vCPU-thread runtime (`__rvisor_arm64_stub_vcpu_start .. __rvisor_arm64_stub_code_end`)
     // Executed by the spawner thread and every vCPU thread under `vcpu_bpf_filters`.
     // Allowed syscalls ONLY: rt_sigreturn(139), futex(98), rt_sigtimedwait(137),
-    // exit_group(94), plus `clone(CLONE_VCPU_FLAGS)` and `seccomp(SET_MODE_FILTER, 0)`
-    // which every vCPU thread revokes for itself with the no-clone filter.
-    // ZERO mmap/mprotect/munmap/recvmsg/close/prctl syscalls.
+    // exit_group(94), getppid(173), plus `clone(CLONE_VCPU_FLAGS)`,
+    // `prctl(PR_SET_PDEATHSIG, SIGKILL)` and `seccomp(SET_MODE_FILTER, 0)`, which every
+    // vCPU thread revokes for itself with the no-clone filter.
+    // ZERO mmap/mprotect/munmap/recvmsg/close syscalls.
     // =======================================================================
     ".balign 16",
     ".globl __rvisor_arm64_stub_vcpu_start",
@@ -1358,8 +1374,8 @@ global_asm!(
     "add x1, x19, x1",
     "add x1, x1, x25, lsl #{ALTSTACK_SHIFT}",
     "add x1, x1, #{ALTSTACK_STRIDE}",       // child sp = top of slot altstack
-    "movz x0, #0x0F00",                     // CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND
-    "movk x0, #0x0009, lsl #16",            // |CLONE_THREAD|CLONE_SETTLS (tls = 0)
+    "movz x0, #0x0700",                     // CLONE_VM|CLONE_FS|CLONE_FILES, exit signal 0
+    "movk x0, #0x0008, lsl #16",            // |CLONE_SETTLS (tls = 0); own thread group
     "mov x2, #0",
     "mov x3, #0",
     "mov x4, #0",
@@ -1383,14 +1399,26 @@ global_asm!(
     "b .Lst_arm64_vspawn_wait",
 
     // -----------------------------------------------------------------------
-    // Fresh vCPU thread (x0 = 0 from clone): registers inherited from the spawner,
-    // all signals blocked, no altstack, sp = slot altstack top.
-    // 1. Revoke clone + seccomp for this thread with the stub-RO no-clone filter.
-    // 2. Build a minimal `rt_sigframe` whose `uc_stack` names the slot altstack, so the
+    // Fresh vCPU thread (x0 = 0 from clone): its own thread group with a copy of the
+    // stub's handlers, registers inherited from the spawner, all signals blocked, no
+    // altstack, sp = slot altstack top.
+    // 1. Die with the stub: `PR_SET_PDEATHSIG(SIGKILL)`, then `getppid() == stub_pid`.
+    // 2. Revoke clone + prctl + seccomp for this thread with the stub-RO no-clone filter.
+    // 3. Build a minimal `rt_sigframe` whose `uc_stack` names the slot altstack, so the
     //    first `CMD_RESUME` enters the guest through `rt_sigreturn` exactly like a
     //    returning signal handler (restoring `sigaltstack` and the guest signal mask).
     // -----------------------------------------------------------------------
     ".Lst_arm64_spawn_child:",
+    "mov x0, #1",                           // PR_SET_PDEATHSIG
+    "mov x1, #9",                           // SIGKILL
+    "mov x8, #167",                         // SYS_PRCTL
+    "svc #0",
+    "cbnz x0, .Lst_arm64_sig_bad_slot",
+    "mov x8, #173",                         // SYS_GETPPID
+    "svc #0",
+    "ldr w9, [x21, #{OFF_MM_STUB_PID}]",
+    "cmp w0, w9",
+    "b.ne .Lst_arm64_sig_bad_slot",
     "mov x0, #{SECCOMP_SET_MODE_FILTER}",
     "mov x1, #0",
     "add x2, x21, #{OFF_MM_NOCLONE_FPROG}",
@@ -2168,6 +2196,7 @@ global_asm!(
     OFF_MM_ARG4 = const offset_of!(MmReqPage, mm_arg4),
     OFF_MM_SPAWN_SEQ = const offset_of!(MmReqPage, spawn_seq),
     OFF_MM_SPAWN_SLOT = const offset_of!(MmReqPage, spawn_slot),
+    OFF_MM_STUB_PID = const offset_of!(MmReqPage, stub_pid),
     OFF_MM_NOCLONE_FPROG = const offset_of!(MmReqPage, noclone_fprog),
     OFF_SLOT_RUN_GEN = const offset_of!(SlotRo, run_gen),
     OFF_SLOT_NOTIF_GEN = const offset_of!(SlotRo, notif_gen),
@@ -2476,9 +2505,11 @@ fn build_vcpu_bpf(
 ) -> ([SockFilter; MAX_BPF_INSNS], u16) {
     let n = VCPU_ALLOWED_SYSCALLS.len();
     let clone_nr_idx = 8 + n;
-    let seccomp_nr_idx = clone_nr_idx + 1;
+    let prctl_nr_idx = clone_nr_idx + 1;
+    let seccomp_nr_idx = prctl_nr_idx + 1;
     let clone_chk_idx = seccomp_nr_idx + 1;
-    let seccomp_chk_idx = clone_chk_idx + 4;
+    let prctl_chk_idx = clone_chk_idx + 4;
+    let seccomp_chk_idx = prctl_chk_idx + 8;
     let kill_idx = seccomp_chk_idx + 8;
     let guest_idx = kill_idx + 1;
     let trap_normal_idx = guest_idx + 3;
@@ -2572,6 +2603,12 @@ fn build_vcpu_bpf(
         jf: 0,
         k: sys::SYS_CLONE as u32,
     };
+    f[prctl_nr_idx] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (prctl_chk_idx - prctl_nr_idx - 1) as u8,
+        jf: 0,
+        k: sys::SYS_PRCTL as u32,
+    };
     f[seccomp_nr_idx] = SockFilter {
         code: BPF_JMP_JEQ_K,
         jt: (seccomp_chk_idx - seccomp_nr_idx - 1) as u8,
@@ -2579,13 +2616,22 @@ fn build_vcpu_bpf(
         k: sys::SYS_SECCOMP as u32,
     };
     // clone: args[0] == CLONE_VCPU_FLAGS exactly.
-    let checks: [(usize, u32, u32); 6] = [
+    let checks: [(usize, u32, u32); 10] = [
         (
             clone_chk_idx,
             SECCOMP_DATA_ARGS0_LO,
             CLONE_VCPU_FLAGS as u32,
         ),
         (clone_chk_idx + 2, SECCOMP_DATA_ARGS0_HI, 0),
+        // prctl: args[0] == PR_SET_PDEATHSIG and args[1] == SIGKILL.
+        (
+            prctl_chk_idx,
+            SECCOMP_DATA_ARGS0_LO,
+            sys::PR_SET_PDEATHSIG as u32,
+        ),
+        (prctl_chk_idx + 2, SECCOMP_DATA_ARGS0_HI, 0),
+        (prctl_chk_idx + 4, SECCOMP_DATA_ARGS1_LO, SIGKILL as u32),
+        (prctl_chk_idx + 6, SECCOMP_DATA_ARGS1_HI, 0),
         // seccomp: args[0] == SECCOMP_SET_MODE_FILTER and args[1] (flags) == 0.
         (
             seccomp_chk_idx,
@@ -2603,7 +2649,8 @@ fn build_vcpu_bpf(
             jf: 0,
             k: off,
         };
-        let last = idx == clone_chk_idx + 2 || idx == seccomp_chk_idx + 6;
+        let last =
+            idx == clone_chk_idx + 2 || idx == prctl_chk_idx + 6 || idx == seccomp_chk_idx + 6;
         f[idx + 1] = SockFilter {
             code: BPF_JMP_JEQ_K,
             jt: if last { (allow_idx - idx - 2) as u8 } else { 0 },
@@ -2826,16 +2873,16 @@ fn build_mm_bpf(
     (f, total as u16)
 }
 
-/// Build the no-clone filter every spawned vCPU thread stacks on itself: `clone` and
-/// `seccomp` inside `[base + vcpu_start_off + 4 .. base + vcpu_end_off)` kill the process;
-/// everything else returns `SECCOMP_RET_ALLOW` so the vCPU filter alone decides.
+/// Build the no-clone filter every spawned vCPU thread stacks on itself: `clone`, `prctl`
+/// and `seccomp` inside `[base + vcpu_start_off + 4 .. base + vcpu_end_off)` kill the
+/// process; everything else returns `SECCOMP_RET_ALLOW` so the vCPU filter alone decides.
 fn build_noclone_bpf(
     base: u64,
     vcpu_start_off: u32,
     vcpu_end_off: u32,
 ) -> ([SockFilter; NOCLONE_BPF_INSNS], u16) {
-    let kill_idx = 8;
-    let allow_idx = 9;
+    let kill_idx = 9;
+    let allow_idx = 10;
     let lo = base as u32;
     let mut f = [SockFilter::default(); NOCLONE_BPF_INSNS];
     let ld = |k| SockFilter {
@@ -2873,8 +2920,14 @@ fn build_noclone_bpf(
     };
     f[7] = SockFilter {
         code: BPF_JMP_JEQ_K,
+        jt: (kill_idx - 8) as u8,
+        jf: 0,
+        k: sys::SYS_PRCTL as u32,
+    };
+    f[8] = SockFilter {
+        code: BPF_JMP_JEQ_K,
         jt: 0,
-        jf: (allow_idx - 8) as u8,
+        jf: (allow_idx - 9) as u8,
         k: sys::SYS_SECCOMP as u32,
     };
     f[kill_idx] = SockFilter {
@@ -3030,6 +3083,38 @@ fn pidfd_send_signal(pidfd: i32, sig: i32) -> Result<(), i32> {
         )
     })
     .map(|_| ())
+}
+
+/// Non-blocking: has the process behind `pidfd` exited (`POLLIN`)?
+fn pidfd_exited(pidfd: &OwnedFd) -> bool {
+    const SYS_PPOLL: usize = 73;
+    const POLLIN: i16 = 1;
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    let mut pfd = PollFd {
+        fd: pidfd.as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    };
+    let ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `pfd` and `ts` are valid for the duration of the call; zero timeout never blocks.
+    let r = sys::decode_ret(unsafe {
+        sys::syscall4(
+            SYS_PPOLL,
+            (&raw mut pfd) as usize,
+            1,
+            (&raw const ts) as usize,
+            0,
+        )
+    });
+    matches!(r, Ok(n) if n > 0) && (pfd.revents & POLLIN) != 0
 }
 
 fn create_socketpair() -> Result<(OwnedFd, OwnedFd), PlatformError> {
@@ -3572,7 +3657,7 @@ fn notif_watcher_loop(shared: &NotifWatcherShared) {
     }
 }
 
-/// Synchronized `USER_NOTIF` handler (lock order: `slot.notif_mu` -> `stub.reap_lock`).
+/// Synchronized `USER_NOTIF` handler (serialized with `run()` exit by `slot.notif_mu`).
 ///
 /// `req.pid` names the notifying vCPU thread. Holding that slot's `notif_mu` across
 /// `NOTIF_ID_VALID`, `notif_x0`/`notif_pc`/`notif_gen` publication, and the
@@ -3623,7 +3708,7 @@ fn handle_user_notif(stub: &StubProcess, notif_fd: i32, req: &SeccompNotif) {
         core::ptr::write_volatile(&raw mut (*ro).notif_pc, req.data.instruction_pointer);
     }
     stub.slot_notif_gen(slot.index).store(g, Ordering::Release);
-    let _ = stub.send_thread_signal(slot.tid, KICK_SIG);
+    let _ = slot.signal(KICK_SIG);
 }
 
 // ---------------------------------------------------------------------------
@@ -3652,15 +3737,25 @@ struct StubExitState {
     errno: i32,
 }
 
-/// One vCPU thread inside a stub, bound to at most one vCPU at a time.
+/// One vCPU thread (its own thread group sharing the stub's mm) inside a stub, bound to
+/// at most one vCPU at a time.
 struct Slot {
     index: u32,
     tid: i32,
+    /// Process handle of the vCPU thread: kicks never reach a recycled tid, and `POLLIN`
+    /// reports its death.
+    pidfd: OwnedFd,
     /// Held across `run()` and every vCPU-thread RPC on this slot.
     run: Mutex<SlotRun>,
     /// Serializes `run_gen` transitions against `NotifWatcher` so late notifications
     /// can never send a stray `KICK_SIG (64)` after `run()` exits.
     notif_mu: Mutex<()>,
+}
+
+impl Slot {
+    fn signal(&self, sig: i32) -> Result<(), i32> {
+        pidfd_send_signal(self.pidfd.as_raw_fd(), sig)
+    }
 }
 
 struct SlotRun {
@@ -3686,7 +3781,7 @@ struct MmInner {
 
 /// Lock order:
 /// `vcpu.binding` -> `stub.mm_lock` -> `stub.slots`, and
-/// `slot.run` -> `vcpu.kick_mu` -> `slot.notif_mu` -> `stub.reap_lock`; `vcpu.inner` is a leaf.
+/// `slot.run` -> `vcpu.kick_mu` -> `slot.notif_mu`; `vcpu.inner` and `stub.reap_lock` are leaves.
 /// `mm_lock` is never held across `run()`, so `map`/`protect`/`unmap` proceed while vCPUs
 /// execute; Linux `mmap`/`mprotect`/`munmap` in the stub return only after the TLB
 /// shootdown that hides the previous mapping from every vCPU thread.
@@ -3697,10 +3792,9 @@ struct StubProcess {
     /// Kernel process handle (Linux 5.3+) preventing PID-reuse signal delivery even
     /// at the kernel level; always combined with `reap_lock`.
     pidfd: Option<OwnedFd>,
-    /// Gates ALL `kill`/`tgkill`/`pidfd_send_signal` and `wait4` operations on `pid` so
-    /// `kick()`, `NotifWatcher`, `poll_stub_exited()`, and `terminate_and_reap()`
-    /// can never race on or signal a reaped PID (an unreaped thread-group leader also
-    /// pins every `tgkill(pid, tid)` to this stub's own threads).
+    /// Gates every signal and `wait4` on `pid` so `poll_stub_exited()` and
+    /// `terminate_and_reap()` can never race on or signal a reaped PID. vCPU threads are
+    /// signalled through their own `Slot::pidfd`.
     reap_lock: Mutex<bool>,
     notif_watcher: Arc<NotifWatcherShared>,
     /// Monotonic token registered with `NotifWatcherShared` (`NOTIF_TOKEN_NONE = 0` when unregistered).
@@ -3819,6 +3913,9 @@ impl StubProcess {
                 return Err(e);
             }
         };
+        // SAFETY: `mm_req_ptr` is our RW mapping of the stub-RO page; vCPU threads read
+        // `stub_pid` only after the first spawn request.
+        unsafe { core::ptr::write_volatile(&raw mut (*mm_req_ptr).stub_pid, pid as u32) };
         // Parent no longer needs the child's socket end or the temporary RO fd.
         drop(child_sock);
         drop(ro_ro);
@@ -3853,7 +3950,7 @@ impl StubProcess {
         //   installs `mm_bpf_fprog`, and publishes `mm_ack_seq == 0`.
         let hdr = stub.global_hdr();
         if let Err(e) =
-            stub.wait_for_state_inner(hdr, STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS))
+            stub.wait_for_state_inner(hdr, STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS), None)
         {
             stub.terminate_and_reap();
             return Err(e);
@@ -4027,6 +4124,7 @@ impl StubProcess {
         hdr: *mut ShmHeader,
         expected: u32,
         max_wait_ns: Option<u64>,
+        slot: Option<&OwnedFd>,
     ) -> Result<(), PlatformError> {
         // SAFETY: `hdr` is a header page inside `shm_ptr`, mapped for the lifetime of `self`.
         let (state, warden_sleeping) = unsafe {
@@ -4111,6 +4209,10 @@ impl StubProcess {
             // wake the thread if our command is still unconsumed (`stub_sleeping = 0` defense).
             if err == Errno::ETIMEDOUT.raw() || err == Errno::EINTR.raw() {
                 if self.poll_stub_exited() {
+                    return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+                }
+                if slot.is_some_and(pidfd_exited) {
+                    self.terminate_and_reap();
                     return Err(PlatformError::Backend(Errno::ESRCH.raw()));
                 }
                 if s3 == STATE_WARDEN_CMD {
@@ -4239,20 +4341,6 @@ impl StubProcess {
         decode_stub_dead_error(code)
     }
 
-    /// Send `sig` to stub thread `tid` under `reap_lock`. While the thread-group leader
-    /// `pid` is unreaped it cannot be reused, and `tgkill` only reaches threads of `pid`,
-    /// so a signal can never land outside this stub.
-    fn send_thread_signal(&self, tid: i32, sig: i32) -> Result<(), i32> {
-        let reaped = self
-            .reap_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *reaped {
-            return Err(Errno::ESRCH.raw());
-        }
-        sys::tgkill(self.pid, tid, sig)
-    }
-
     /// Non-blocking check whether the stub child has exited; reaps under `reap_lock`.
     fn poll_stub_exited(&self) -> bool {
         let mut reaped = self
@@ -4374,7 +4462,13 @@ impl StubProcess {
             core::ptr::write_volatile(&raw mut (*hdr).rpc_ret, 0);
         }
         self.signal_cmd_to_stub(hdr);
-        self.wait_for_state_inner(hdr, STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS))?;
+        let s = self.slot_at(slot);
+        self.wait_for_state_inner(
+            hdr,
+            STATE_STUB_READY,
+            Some(INTERNAL_RPC_TIMEOUT_NS),
+            s.as_ref().map(|s| &s.pidfd),
+        )?;
         // SAFETY: The vCPU thread published `STATE_STUB_READY` after writing `rpc_ret`.
         Ok(unsafe { core::ptr::read_volatile(&raw const (*hdr).rpc_ret) })
     }
@@ -4484,10 +4578,22 @@ impl StubProcess {
             .ok()
             .filter(|&t| t > 0)
             .ok_or(PlatformError::Backend(Errno::EIO.raw()))?;
-        self.wait_for_state_inner(hdr, STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS))?;
+        // The new process is an unreaped child of the spawner, so `tid` cannot be recycled
+        // while the stub lives; checking the stub after `pidfd_open` pins the identity.
+        let pidfd = try_pidfd_open(tid).ok_or(PlatformError::Unsupported)?;
+        if self.poll_stub_exited() {
+            return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+        }
+        self.wait_for_state_inner(
+            hdr,
+            STATE_STUB_READY,
+            Some(INTERNAL_RPC_TIMEOUT_NS),
+            Some(&pidfd),
+        )?;
         Ok(Arc::new(Slot {
             index,
             tid,
+            pidfd,
             run: Mutex::new(SlotRun {
                 fp_owner: None,
                 run_gen: 0,
@@ -4531,8 +4637,13 @@ impl StubProcess {
             .clone()
     }
 
-    /// Kill (`SIGKILL`) and synchronously reap (`wait4`) the stub child under `reap_lock`. Idempotent.
+    /// Kill (`SIGKILL`) every vCPU process and the stub, and synchronously reap (`wait4`)
+    /// the stub child under `reap_lock`. Idempotent. vCPU processes are children of the
+    /// spawner thread; once the stub is gone they are reparented to the reaper with `SIGCHLD`.
     fn terminate_and_reap(&self) {
+        for slot in self.all_slots() {
+            let _ = slot.signal(SIGKILL);
+        }
         let mut reaped = self
             .reap_lock
             .lock()
@@ -4587,9 +4698,9 @@ struct VcpuKickState {
     pending: bool,
     /// True while a thread is currently inside `Platform::run` for this vCPU.
     running: bool,
-    /// Stub and vCPU thread currently executing this vCPU. Populated ONLY after acquiring
+    /// vCPU thread currently executing this vCPU. Populated ONLY after acquiring
     /// `slot.run` and ALWAYS cleared before releasing it.
-    active: Option<(Arc<StubProcess>, i32)>,
+    active: Option<Arc<Slot>>,
 }
 
 struct VcpuInner {
@@ -4907,6 +5018,28 @@ impl Platform for SeccompTrapPlatform {
         // doesn't generate spurious `EPOLLHUP` wakeups on `NotifWatcher`.
         stub.unregister_notif();
         stub.terminate_and_reap();
+
+        let bound: Vec<VcpuId> = stub
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_vcpu
+            .keys()
+            .copied()
+            .collect();
+        for vcpu in bound {
+            let Ok(state) = self.get_vcpu(vcpu) else {
+                continue;
+            };
+            let mut binding = state
+                .binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            binding.spaces.retain(|&s| s != space);
+            if binding.last.as_ref().is_some_and(|(s, _)| *s == space) {
+                binding.last = None;
+            }
+        }
         Ok(())
     }
 
@@ -5156,9 +5289,9 @@ impl Platform for SeccompTrapPlatform {
 
     fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
         let vcpu_state = self.get_vcpu(vcpu)?;
-        // Hold `kick_mu` across the thread-directed `KICK_SIG` (lock order: `kick_mu` -> `reap_lock`)
+        // Hold `kick_mu` across the pidfd-directed `KICK_SIG`
         // so `run()` exit + `rpc_drain_kick_locked()` can never run before `KICK_SIG` is enqueued,
-        // and `tgkill` under `reap_lock` can never signal a reaped stub.
+        // and the slot pidfd can never signal a recycled tid.
         let mut ks = vcpu_state
             .kick_mu
             .lock()
@@ -5167,8 +5300,8 @@ impl Platform for SeccompTrapPlatform {
             return Ok(());
         }
         ks.pending = true;
-        if let Some((ref stub, tid)) = ks.active {
-            match stub.send_thread_signal(tid, KICK_SIG) {
+        if let Some(ref slot) = ks.active {
+            match slot.signal(KICK_SIG) {
                 Ok(()) => {}
                 Err(e) if e == Errno::ESRCH.raw() => {}
                 Err(e) => return Err(errno_to_platform_error(e)),
@@ -5278,7 +5411,7 @@ impl SeccompTrapPlatform {
         vcpu_state: &VcpuState,
         space: SpaceId,
         stub: &Arc<StubProcess>,
-        slot: &Slot,
+        slot: &Arc<Slot>,
         regs: &mut Regs,
     ) -> Result<Exit, PlatformError> {
         let mut run = slot
@@ -5312,7 +5445,7 @@ impl SeccompTrapPlatform {
                 ks.pending = false;
                 return Ok(Exit::Kicked);
             }
-            ks.active = Some((Arc::clone(stub), slot.tid));
+            ks.active = Some(Arc::clone(slot));
         }
 
         // Publish odd `run_gen` in the slot's stub-RO `SlotRo` under `notif_mu` before `CMD_RESUME`.
@@ -5332,7 +5465,7 @@ impl SeccompTrapPlatform {
         let hdr = stub.slot_hdr(slot.index);
         stub.write_resume_cmd(slot.index, regs);
         stub.signal_cmd_to_stub(hdr);
-        let wait_res = stub.wait_for_state_inner(hdr, STATE_STUB_EXIT, None);
+        let wait_res = stub.wait_for_state_inner(hdr, STATE_STUB_EXIT, None, Some(&slot.pidfd));
 
         // Transition `run_gen` to even under `notif_mu` so `NotifWatcher` cannot send a late
         // `KICK_SIG (64)` after we exit, and snapshot whether `NotifWatcher` fired for `odd_gen`.
@@ -5727,8 +5860,7 @@ mod tests {
         // Enqueue 3 real-time KICK_SIG (64) signals on the parked vCPU thread (Linux queues
         // all 3 without coalescing), then invoke `rpc_drain_kick_locked` ONCE.
         for _ in 0..3 {
-            stub.send_thread_signal(slot.tid, KICK_SIG)
-                .expect("send KICK_SIG");
+            slot.signal(KICK_SIG).expect("send KICK_SIG");
         }
         {
             let mut run = slot
@@ -5866,17 +5998,42 @@ mod tests {
                     "expected KILL_PROCESS for forbidden vCPU nr={forbidden} at ip={ip:#x}"
                 );
             }
-            // Spawner-only: `clone` with exactly `CLONE_VCPU_FLAGS`, `seccomp(SET_MODE_FILTER, 0)`.
+            // Spawner-only: `clone` with exactly `CLONE_VCPU_FLAGS`,
+            // `prctl(PR_SET_PDEATHSIG, SIGKILL)` and `seccomp(SET_MODE_FILTER, 0)`.
             let flags = CLONE_VCPU_FLAGS as u64;
             assert_eq!(
                 eval_bpf(prog, 220, AUDIT_ARCH_AARCH64, ip, flags),
                 SECCOMP_RET_ALLOW
             );
-            for bad in [flags | (1 << 32), flags & !(sys::CLONE_THREAD as u64), 0x11] {
+            for bad in [
+                flags | (1 << 32),
+                flags | (sys::CLONE_THREAD | sys::CLONE_SIGHAND) as u64,
+                flags & !(sys::CLONE_VM as u64),
+                flags | SIGKILL as u64,
+                0x11,
+            ] {
                 assert_eq!(
                     eval_bpf(prog, 220, AUDIT_ARCH_AARCH64, ip, bad),
                     SECCOMP_RET_KILL_PROCESS,
                     "clone flags {bad:#x} must be killed"
+                );
+            }
+            assert_eq!(
+                eval_bpf_args(prog, 167, AUDIT_ARCH_AARCH64, ip, 1, 9),
+                SECCOMP_RET_ALLOW
+            );
+            for (a0, a1) in [
+                (1u64, 0u64),
+                (1, 10),
+                (1, 9 | (1 << 32)),
+                (2, 9),
+                (22, 9),
+                (0, 0),
+            ] {
+                assert_eq!(
+                    eval_bpf_args(prog, 167, AUDIT_ARCH_AARCH64, ip, a0, a1),
+                    SECCOMP_RET_KILL_PROCESS,
+                    "prctl({a0:#x}, {a1:#x}) must be killed"
                 );
             }
             assert_eq!(
@@ -5925,12 +6082,14 @@ mod tests {
         let vcpu_end = stub_base + end_off;
         let flags = CLONE_VCPU_FLAGS as u64;
 
-        // Inside the vCPU window: clone and seccomp die on vCPU threads; the rest is unchanged.
+        // Inside the vCPU window: clone, prctl and seccomp die on vCPU threads; the rest is
+        // unchanged.
         for ip in [vcpu_start + 4, vcpu_end - 4] {
             assert_eq!(
                 eval_stack(&both, 220, ip, flags, 0),
                 SECCOMP_RET_KILL_PROCESS
             );
+            assert_eq!(eval_stack(&both, 167, ip, 1, 9), SECCOMP_RET_KILL_PROCESS);
             assert_eq!(eval_stack(&both, 277, ip, 1, 0), SECCOMP_RET_KILL_PROCESS);
             for &nr in VCPU_ALLOWED_SYSCALLS {
                 assert_eq!(eval_stack(&both, nr, ip, 0, 0), SECCOMP_RET_ALLOW);
@@ -5946,7 +6105,7 @@ mod tests {
             (vcpu_start + 8) | (0x01u64 << 56),
             (vcpu_start + 8) ^ (1u64 << 32),
         ] {
-            for nr in [172u32, 220, 277] {
+            for nr in [172u32, 167, 220, 277] {
                 for x0 in [
                     0u64,
                     flags,
