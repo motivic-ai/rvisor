@@ -16,6 +16,7 @@
 pub mod abi;
 #[cfg(target_os = "linux")]
 pub mod broker_transport;
+pub mod chardev;
 pub mod dxg;
 pub mod nvidia;
 pub mod object_tree;

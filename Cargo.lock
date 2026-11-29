@@ -1275,7 +1275,15 @@ dependencies = [
 name = "rvisor-warden-gpu"
 version = "0.1.0"
 dependencies = [
+ "rvisor-kernel-abi",
  "rvisor-kernel-core",
+ "rvisor-kernel-frames",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-mm",
+ "rvisor-kernel-platform",
+ "rvisor-kernel-sys",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
  "rvisor-protocol",
  "rvisor-warden-gpuio",
 ]

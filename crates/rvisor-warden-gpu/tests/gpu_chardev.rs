@@ -1,0 +1,307 @@
+#![forbid(unsafe_code)]
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+//! Guest character-device seam end to end: a real static musl x86-64 guest on
+//! `PtracePlatform` opens `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm`, and
+//! `/dev/dxg`, and its `open`/`ioctl`/`poll`/`close` reach `NvidiaProxy` (mock driver
+//! behind `MockNvidiaBroker`; no NVIDIA driver on this host) and `DxgProxy` over a real
+//! `rvisor-warden-gpuio` broker child (live `/dev/dxg`, skipped when absent).
+
+#[path = "support/sandbox.rs"]
+mod sandbox;
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use rvisor_kernel_fs::{
+    FdTable, Filesystem, MemFs, MountFlags, OpenFlags, PollEvents, Vfs, major, minor,
+};
+use rvisor_kernel_sys::TaskExit;
+use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
+use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
+use rvisor_warden_gpu::chardev::{
+    NVIDIA_CTL_MINOR, NVIDIA_MAJOR, install_dxg_device, install_nvidia_devices,
+};
+use rvisor_warden_gpu::dxg::{DXG_DEVICE_PATH, DxgProxy};
+use rvisor_warden_gpu::nvidia::{GpuUuid, HostGpuConfig, MockNvidiaBroker, NvidiaProxy};
+use rvisor_warden_gpu::passthrough::CapabilityMask;
+
+use sandbox::{BrokerChild, PASS_MARKER, SideView, TempDir, broker_args, compile_guest, run_guest};
+
+// Must match `support/gpu_guest.rs`.
+const HOST_GPU_IDS: [u32; 2] = [0x0000_0A00, 0x0000_0B00];
+const ASSIGNED_PCI_DEVICE_ID: u16 = 0x2B85;
+const TOCTOU_ADDR: u64 = 0x2000_0000;
+const VIRTUAL_GPU_ID: u32 = 0x0001_0000;
+const NV_ESC_ATTACH_GPUS_TO_FD_NR: u64 = 0xD4;
+
+const ARENA_BASE: u64 = 0x0000_3A00_0000_0000;
+const ARENA_SIZE: usize = 4 * 1024 * 1024;
+const GUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn host_gpu(host_gpu_id: u32, host_minor: u32, pci_device_id: u16) -> HostGpuConfig {
+    HostGpuConfig {
+        host_minor,
+        host_gpu_id,
+        pci_domain: 0,
+        pci_bus: 0x41 + host_minor as u8,
+        pci_slot: 0,
+        pci_function: 0,
+        pci_vendor_id: 0x10DE,
+        pci_device_id,
+        model_name: "mock".into(),
+        driver_version: "580.196.11".into(),
+        uuid: GpuUuid::from_bytes([host_minor as u8; 16]),
+        total_vram_bytes: 32 << 30,
+        mig_slice: None,
+    }
+}
+
+/// Two host GPUs; only the second is assigned to the sandbox.
+fn mock_nvidia_proxy() -> Arc<NvidiaProxy<MockNvidiaBroker>> {
+    let gpus = vec![
+        host_gpu(HOST_GPU_IDS[0], 3, 0x1111),
+        host_gpu(HOST_GPU_IDS[1], 7, ASSIGNED_PCI_DEVICE_ID),
+    ];
+    let broker = MockNvidiaBroker::new(gpus.clone());
+    Arc::new(NvidiaProxy::new(
+        broker,
+        vec![gpus[1].clone()],
+        CapabilityMask::DEFAULT_COMPUTE,
+    ))
+}
+
+/// Re-exec target running the real broker CLI in its own process (distinct TGID).
+#[test]
+fn subproc_gpuio_broker_helper() {
+    let Ok(args) = std::env::var("RVISOR_GPU_CHARDEV_BROKER_ARGS") else {
+        return;
+    };
+    std::process::exit(rvisor_warden_gpuio::run_broker_cli(args.split('\x1f')));
+}
+
+fn spawn_broker(dir: &TempDir) -> BrokerChild {
+    let socket = dir.0.join("gpuio.sock");
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "subproc_gpuio_broker_helper",
+        "--nocapture",
+        "--quiet",
+    ])
+    .env(
+        "RVISOR_GPU_CHARDEV_BROKER_ARGS",
+        broker_args(&socket, ARENA_BASE, ARENA_SIZE).join("\x1f"),
+    );
+    BrokerChild::spawn(cmd, socket)
+}
+
+struct HostVfs {
+    vfs: Arc<Vfs>,
+    thread: RegisteredThread,
+    fs_ctx: Handle<rvisor_kernel_core::kind::FsContext>,
+    fds: Arc<FdTable>,
+    dev: Arc<Filesystem>,
+    _root: MemFs,
+}
+
+fn host_vfs() -> HostVfs {
+    sandbox::init_linux_host();
+    let quiescence = QuiescenceDomain::new();
+    let vfs = Vfs::new(Arc::clone(&quiescence)).unwrap();
+    let thread = quiescence.register();
+    let root = MemFs::new(quiescence, &thread, Arc::clone(vfs.mem_store())).unwrap();
+    vfs.mount_root(&thread, root.filesystem(), MountFlags::EMPTY)
+        .unwrap();
+    let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
+    vfs.mkdir(&thread, fs_ctx, b"/dev", 0o755).unwrap();
+    let (devfs, _devpts) = vfs.mount_devfs(&thread, fs_ctx, b"/dev").unwrap();
+    HostVfs {
+        vfs,
+        thread,
+        fs_ctx,
+        fds: FdTable::with_default_limit(),
+        dev: devfs.filesystem(),
+        _root: root,
+    }
+}
+
+#[test]
+fn nvidia_device_files_virtual_numbers_poll_latch_path_and_release() {
+    let env = host_vfs();
+    let proxy = mock_nvidia_proxy();
+    install_nvidia_devices(&env.vfs, &env.thread, &env.dev, Arc::clone(&proxy)).unwrap();
+    let open = |path: &[u8], flags| {
+        env.vfs
+            .open(&env.thread, env.fs_ctx, &env.fds, path, flags, 0)
+    };
+
+    let ctl = open(b"/dev/nvidiactl", OpenFlags::RDWR).unwrap();
+    let st = env.vfs.fstat(&env.thread, &env.fds, ctl).unwrap();
+    assert_eq!(
+        (major(st.rdev), minor(st.rdev)),
+        (NVIDIA_MAJOR, NVIDIA_CTL_MINOR)
+    );
+    let gpu0 = open(b"/dev/nvidia0", OpenFlags::RDWR).unwrap();
+    let st = env.vfs.fstat(&env.thread, &env.fds, gpu0).unwrap();
+    assert_eq!((major(st.rdev), minor(st.rdev)), (NVIDIA_MAJOR, 0));
+    assert!(open(b"/dev/nvidia1", OpenFlags::RDWR).is_err());
+    let broker = proxy.passthrough().broker();
+    assert_eq!(broker.open_fd_count(), 2);
+
+    // Poll readiness comes from the broker's latched host events, then clears.
+    let ctl_entry = proxy
+        .passthrough()
+        .open_fds()
+        .into_iter()
+        .find(|f| f.virtual_minor == NVIDIA_CTL_MINOR)
+        .unwrap();
+    assert_eq!(
+        env.vfs.poll_readiness(&env.thread, &env.fds, ctl).unwrap(),
+        PollEvents::EMPTY
+    );
+    broker.inject_poll_event(ctl_entry.broker_fd, PollEvents::PRI.0);
+    assert_eq!(
+        env.vfs.poll_readiness(&env.thread, &env.fds, ctl).unwrap(),
+        PollEvents::PRI
+    );
+    assert_eq!(
+        env.vfs.poll_readiness(&env.thread, &env.fds, ctl).unwrap(),
+        PollEvents::EMPTY
+    );
+
+    // O_PATH opens never reach the broker; closing one never closes a broker descriptor.
+    let path_fd = open(b"/dev/nvidiactl", OpenFlags::PATH).unwrap();
+    assert_eq!(broker.open_fd_count(), 2);
+    env.vfs.close(&env.thread, &env.fds, path_fd).unwrap();
+    assert_eq!(broker.open_fd_count(), 2);
+
+    // A dup shares the open file description; the broker fd goes with the last close.
+    let dup = env.vfs.dup(&env.thread, &env.fds, gpu0).unwrap();
+    env.vfs.close(&env.thread, &env.fds, gpu0).unwrap();
+    assert_eq!(broker.open_fd_count(), 2);
+    env.vfs.close(&env.thread, &env.fds, dup).unwrap();
+    env.vfs.close(&env.thread, &env.fds, ctl).unwrap();
+    assert_eq!(broker.open_fd_count(), 0);
+    assert!(proxy.passthrough().open_fds().is_empty());
+}
+
+/// Stands in for a second guest thread (no `clone` yet): once the guest has faulted in
+/// the ID page, keep flipping it between valid and unassigned GPU IDs.
+fn flip_attach_ids(view: SideView<'_>) {
+    let ids = |v: u32| [v.to_le_bytes(); 4].concat();
+    let (valid, forged) = (ids(VIRTUAL_GPU_ID), ids(HOST_GPU_IDS[0]));
+    while !view.stdout_contains("IDS READY") {
+        if view.stop.load(Ordering::Acquire) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    while !view.stop.load(Ordering::Acquire) {
+        let _ = view.mm.copy_out(view.space, TOCTOU_ADDR, &valid);
+        let _ = view.mm.copy_out(view.space, TOCTOU_ADDR, &forged);
+    }
+}
+
+#[test]
+fn live_guest_nvidia_mock_and_dxg_through_chardev_seam() {
+    let elf = compile_guest();
+    let nvidia = mock_nvidia_proxy();
+
+    // The mock driver records whether it ever saw an untranslated or unassigned GPU ID.
+    let attach_calls = Arc::new(AtomicU64::new(0));
+    let calls = Arc::clone(&attach_calls);
+    nvidia
+        .passthrough()
+        .broker()
+        .set_audit_hook(Arc::new(move |request, bytes| {
+            if request & 0xFF != NV_ESC_ATTACH_GPUS_TO_FD_NR {
+                return true;
+            }
+            calls.fetch_add(1, Ordering::Relaxed);
+            // 0 and NV0000_CTRL_GPU_INVALID_ID pass through untranslated by design.
+            bytes.as_chunks::<4>().0.iter().all(|w| {
+                let id = u32::from_le_bytes(*w);
+                id == HOST_GPU_IDS[1] || id == 0 || id == u32::MAX
+            })
+        }));
+
+    let live_dxg = Path::new(DXG_DEVICE_PATH).exists();
+    let dir = TempDir::new("rvisor-gpu-chardev");
+    let mut broker = live_dxg.then(|| spawn_broker(&dir));
+    let dxg = broker.as_ref().map(|b| {
+        let transport = GpuioBrokerTransport::attach_active(&b.socket_path).unwrap();
+        let (luid, _) = sandbox::pick_dxg_luid(&transport);
+        (Arc::new(DxgProxy::new(transport, vec![luid])), luid)
+    });
+    if !live_dxg {
+        eprintln!("/dev/dxg absent: running the NVIDIA mock half only");
+    }
+
+    let run = run_guest(
+        &elf,
+        &[b"/bin/gpu_guest", b"test"],
+        GUEST_TIMEOUT,
+        |vfs, thread, dev| {
+            install_nvidia_devices(vfs, thread, dev, Arc::clone(&nvidia)).unwrap();
+            if let Some((proxy, _)) = &dxg {
+                install_dxg_device(vfs, thread, dev, Arc::clone(proxy)).unwrap();
+            }
+        },
+        flip_attach_ids,
+    );
+
+    eprintln!("guest stdout:\n{}", run.stdout);
+    assert!(!run.timed_out, "guest timed out; stdout: {}", run.stdout);
+    assert_eq!(
+        run.exit,
+        TaskExit::GroupExited(0),
+        "nonzero exit pinpoints the failing guest step; stdout: {}",
+        run.stdout
+    );
+    assert!(run.stdout.contains(PASS_MARKER), "stdout: {}", run.stdout);
+
+    let toctou = run
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("TOCTOU "))
+        .expect("TOCTOU line");
+    let count = |key: &str| -> u64 {
+        toctou
+            .split_whitespace()
+            .find_map(|kv| kv.strip_prefix(key))
+            .and_then(|v| v.parse().ok())
+            .unwrap()
+    };
+    let (accepted, rejected) = (count("accepted="), count("rejected="));
+    assert!(
+        accepted > 0 && rejected > 0,
+        "host mutator never raced the guest: {toctou}"
+    );
+    let broker_mock = nvidia.passthrough().broker();
+    assert_eq!(broker_mock.audit_violations(), 0);
+    assert_eq!(attach_calls.load(Ordering::Relaxed), accepted);
+    assert_eq!(
+        broker_mock.open_fd_count(),
+        0,
+        "guest close leaked broker fds"
+    );
+
+    if let Some((proxy, luid)) = dxg {
+        let want = format!("DXG luid={:08x}:{:08x}", luid.b, luid.a);
+        assert!(run.stdout.contains(&want), "stdout: {}", run.stdout);
+        assert_eq!(
+            proxy.broker_fd(),
+            None,
+            "last guest close must close /dev/dxg"
+        );
+        let proxy = Arc::into_inner(proxy).expect("sole DxgProxy owner");
+        proxy.into_broker().detach().unwrap();
+        assert!(broker.as_mut().unwrap().wait_exit().success());
+    } else {
+        assert!(run.stdout.contains("DXG absent"), "stdout: {}", run.stdout);
+    }
+}

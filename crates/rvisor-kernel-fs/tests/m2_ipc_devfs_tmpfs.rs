@@ -26,13 +26,14 @@ use rvisor_kernel_abi::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGUSR1, SIGWI
 use rvisor_kernel_core::kind::{FsContext, Task};
 use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{
-    AttrTree, CreateInodeSpec, DEFAULT_PIPE_CAPACITY, ECHO, ECHONL, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE,
-    EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLERR, EPOLLET, EPOLLHUP,
-    EPOLLIN, EPOLLONESHOT, EpollEvent, EpollWaitOutcome, EventCounterAttr, FD_CLOEXEC, FIONREAD,
-    FdTable, FileKind, FileOpContext, FileOps, GuestMemoryIo, ICANON, MemFs, MountFlags, O_CLOEXEC, O_NONBLOCK, OPOST, OpenFlags, PIPE_BUF,
-    PollEvents, PollFd, PollOutcome, PtyIoctl, PtyIoctlResult, PtySignalEvent, PtySignalSink,
-    S_IFCHR, S_IFIFO, S_IFMT, S_ISVTX, SeekFrom, TIOCGPGRP, TIOCGPTN, TIOCSPGRP, TIOCSPTLCK,
-    Termios, TmpFsConfig, UtimeSpec, VERASE, VMIN, VTIME, Vfs, Winsize, major, makedev, minor,
+    AttrTree, CreateInodeSpec, DEFAULT_PIPE_CAPACITY, ECHO, ECHONL, EFD_CLOEXEC, EFD_NONBLOCK,
+    EFD_SEMAPHORE, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLERR, EPOLLET,
+    EPOLLHUP, EPOLLIN, EPOLLONESHOT, EpollEvent, EpollWaitOutcome, EventCounterAttr, FD_CLOEXEC,
+    FIONREAD, FdTable, FileKind, FileOpContext, FileOps, GuestMemoryIo, ICANON, MemFs, MountFlags,
+    O_CLOEXEC, O_NONBLOCK, OPOST, OpenFlags, PIPE_BUF, PollEvents, PollFd, PollOutcome, PtyIoctl,
+    PtyIoctlResult, PtySignalEvent, PtySignalSink, S_IFCHR, S_IFIFO, S_IFMT, S_ISVTX, SeekFrom,
+    TIOCGPGRP, TIOCGPTN, TIOCSPGRP, TIOCSPTLCK, Termios, TmpFsConfig, UtimeSpec, VERASE, VMIN,
+    VTIME, Vfs, Winsize, major, makedev, minor,
 };
 use rvisor_kernel_table::{
     Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, held_lock_count,
@@ -3870,13 +3871,19 @@ fn devfs_custom_char_dev_open_hook_guest_memory_ioctl_and_release() {
     env.vfs
         .register_file_ops(SEAM_KIND, Arc::clone(&ops) as Arc<dyn FileOps>);
     let fs = devfs.filesystem();
-    for (name, tag) in [(&b"seam"[..], SEAM_NODE_OK), (b"seam-denied", SEAM_NODE_DENIED)] {
+    for (name, tag) in [
+        (&b"seam"[..], SEAM_NODE_OK),
+        (b"seam-denied", SEAM_NODE_DENIED),
+    ] {
         let spec = CreateInodeSpec::char_dev(0o666, makedev(240, tag as u32), SEAM_KIND, tag);
         fs.create_entry(&env.thread, fs.root_dentry(), name, &spec, false)
             .unwrap();
     }
 
-    let open = |path: &[u8], flags| env.vfs.open(&env.thread, env.fs_ctx, &env.fds, path, flags, 0);
+    let open = |path: &[u8], flags| {
+        env.vfs
+            .open(&env.thread, env.fs_ctx, &env.fds, path, flags, 0)
+    };
     let mem = FlatGuestMemory {
         base: 0x1000,
         bytes: Mutex::new(vec![0u8; 64]),
@@ -3903,7 +3910,10 @@ fn devfs_custom_char_dev_open_hook_guest_memory_ioctl_and_release() {
     );
 
     // Hook errors fail the open; O_PATH opens never reach the hook and cannot ioctl.
-    assert_eq!(open(b"/dev/seam-denied", OpenFlags::RDWR), Err(Errno::ENXIO));
+    assert_eq!(
+        open(b"/dev/seam-denied", OpenFlags::RDWR),
+        Err(Errno::ENXIO)
+    );
     let path_fd = open(b"/dev/seam", OpenFlags::PATH).unwrap();
     assert_eq!(ops.opens.load(Ordering::Acquire), 2);
     assert_eq!(
@@ -3925,9 +3935,6 @@ fn devfs_custom_char_dev_open_hook_guest_memory_ioctl_and_release() {
     }
     let mut released = ops.releases.lock().unwrap().clone();
     released.sort_unstable();
-    assert_eq!(
-        released,
-        vec![(100, SEAM_NODE_OK), (101, SEAM_NODE_OK)]
-    );
+    assert_eq!(released, vec![(100, SEAM_NODE_OK), (101, SEAM_NODE_OK)]);
     env.vfs.close(&env.thread, &env.fds, path_fd).unwrap();
 }
