@@ -2,15 +2,24 @@
 
 use core::mem::{align_of, size_of};
 use rvisor_kernel_arch::Arch;
-use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64, FpState, Regs, UserPtRegs};
+use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64, FpState, GeneralRegs, Regs, UserPtRegs};
 
 #[test]
 fn arm64_reg_layouts_match_linux_uapi() {
     // struct user_pt_regs: 31*8 + sp + pc + pstate = 272 bytes
     assert_eq!(size_of::<UserPtRegs>(), 272);
+    // GeneralRegs: UserPtRegs (272) + tpidr_el0 (8) + orig_x0 (8) = 288 bytes, zero padding
+    assert_eq!(size_of::<GeneralRegs>(), 288);
     // struct user_fpsimd_state: 32*16 + fpsr + fpcr + 8-byte align tail = 528 bytes
     assert_eq!(size_of::<FpState>(), 528);
     assert_eq!(align_of::<FpState>(), 16);
+    // Regs lives in zero-padding task table rows: no implicit padding between general and fp
+    assert_eq!(
+        size_of::<Regs>(),
+        size_of::<GeneralRegs>() + size_of::<FpState>()
+    );
+    assert_eq!(size_of::<Regs>(), 816);
+    assert_eq!(align_of::<Regs>(), 16);
 
     let mut regs = Regs::default();
     Arm64::set_tls(&mut regs, 0x1234_5678_9ABC_DEF0);
