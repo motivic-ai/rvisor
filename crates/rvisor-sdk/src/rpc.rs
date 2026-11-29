@@ -274,10 +274,11 @@ pub(crate) fn proto_error(e: RpcError) -> Error {
     Error::Protocol(format!("RVRP decode: {e}"))
 }
 
-pub(crate) const fn to_rpc_tier(t: JobTier) -> edge::JobTier {
+pub(crate) const fn to_rpc_tier(t: JobTier) -> Option<edge::JobTier> {
     match t {
-        JobTier::OnDemand => edge::JobTier::OnDemand,
-        JobTier::Spot => edge::JobTier::Spot,
+        JobTier::OnDemand => Some(edge::JobTier::OnDemand),
+        JobTier::Spot => Some(edge::JobTier::Spot),
+        JobTier::Batch => None,
     }
 }
 
@@ -410,6 +411,12 @@ mod tests {
             )
             .is_transport()
         );
+    }
+
+    #[test]
+    fn batch_tier_has_no_rvrp_form() {
+        assert!(matches!(to_rpc_tier(JobTier::Spot), Some(edge::JobTier::Spot)));
+        assert!(to_rpc_tier(JobTier::Batch).is_none());
     }
 
     #[test]

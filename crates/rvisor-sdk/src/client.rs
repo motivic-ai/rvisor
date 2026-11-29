@@ -347,13 +347,14 @@ impl Client {
     pub fn create_sandbox(&self, req: &CreateSandboxRequest) -> Result<SandboxInfo> {
         let request_id = req.request_id.unwrap_or_else(generate_request_id);
         if let Some(rpc) = &self.rpc
+            && let Some(tier) = to_rpc_tier(req.tier)
             && rpc_can_create(req)
         {
             let body = edge::CreateSandboxRequest {
                 request_id,
                 spec_digest: req.spec_digest.unwrap_or_default(),
                 image_digest: req.image_digest.unwrap_or_default(),
-                tier: to_rpc_tier(req.tier),
+                tier,
                 preemption: to_rpc_preemption(req.preemption_outcome),
                 wait_ready: req.wait_ready.unwrap_or(false),
                 cpu_millis: req.cpu_millis.unwrap_or(0),

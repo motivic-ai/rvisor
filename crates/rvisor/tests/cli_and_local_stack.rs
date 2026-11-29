@@ -340,6 +340,15 @@ fn local_up_sim_and_full_cli_lifecycle() {
     let missing = run_cli(&url, Some("test-secret-key"), &["get", "0:999999"]);
     assert_eq!(missing.status.code(), Some(3));
 
+    // `batch` parses but is refused by name until batch scheduling exists (HTTP 501 -> exit 4).
+    let batch = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &["create", "--tier", "batch"],
+    );
+    assert_eq!(batch.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&batch.stderr).contains("JobTier::Batch"));
+
     // Closing stdin causes `--exit-on-stdin-eof` to shut down cleanly.
     drop(stack.inner_mut().stdin.take());
     let status = stack
