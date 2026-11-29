@@ -22,21 +22,24 @@
 //!   before pivoting to the PIC stub entry inside `stub_reserved`. The child
 //!   does NOT share `CLONE_FILES` with the warden, places its Unix socket at
 //!   `STUB_SOCK_FD (3)`, closes fds `0, 1, 2`, and runs `close_range(4, ~0, 0)`
-//!   (with bounded `RLIMIT_NOFILE` fallback).
+//!   (with bounded `RLIMIT_NOFILE` fallback). After boot the warden installs the MM
+//!   reply memfd as `STUB_REPLY_FD (4)`; backing fds the MM thread keeps for later maps
+//!   live at `FD_CACHE_BASE..+FD_CACHE_SLOTS` (16..80), at warden-chosen numbers.
 //! - The shared PIC stub code `memfd` is populated via `sys::write_all` (never
 //!   mapped `MAP_SHARED | PROT_WRITE`, so `i_mmap_writable == 0` permanently
 //!   even under concurrent `fork`/`clone`) and sealed with
 //!   `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL` before any stub
 //!   maps it `MAP_SHARED | PROT_READ | PROT_EXEC` (`VM_MAYWRITE` cleared).
-//!   The per-space [`MmReqPage`] (`mm_seq`, `mm_cmd`, `spin_ticks`, `mm_arg0..4`,
+//!   The per-space [`MmReqPage`] (`mm_seq`, `mm_cmd`, `spin_ticks`, `mm_arg0..5`,
 //!   spawn request, stub pid, no-clone filter) and the per-slot [`SlotRo`]
 //!   (`USER_NOTIF` handoff `run_gen`/`notif_gen`/`notif_x0`/`notif_pc`)
 //!   are likewise mapped `PROT_READ` only in the stub via an `O_RDONLY`
 //!   `/proc/self/fd/<fd>` (`VM_MAYWRITE` cleared) and RW in the warden.
 //! - Trust: every vCPU of a space can run guest code while the warden waits on any other
 //!   stub thread, and all RW stub memory is guest-writable. So nothing that reaches outside
-//!   the space comes from RW memory: MM RPC completions arrive as datagrams the MM thread
-//!   sends from registers on `STUB_SOCK_FD` (vCPU threads cannot send), the MM thread
+//!   the space comes from RW memory: an MM RPC completes on one byte the MM thread
+//!   `pwrite64`s from a sealed-code table into the reply memfd, which the stub never
+//!   maps and only the MM filter lets anyone write (only on that fd), the MM thread
 //!   reads its inputs only from stub-RO memory and its received fd number is fixed, and
 //!   vCPU process identities come from `pidfd_open` plus `/proc/<tid>/status` (`PPid`,
 //!   `Tgid`). RW exit reports (`state`, `regs`, `sig_*`) remain guest-forgeable: a
@@ -52,7 +55,8 @@
 //!      executed exclusively by Thread 0 (all signals permanently blocked, never
 //!      runs guest code). Its dedicated seccomp filter requires
 //!      `AUDIT_ARCH_AARCH64` and exact `ip_hi == stub_hi && (mm_start + 4) <= ip_lo < vcpu_start`,
-//!      allowing ONLY `{futex, mmap, mprotect, munmap, recvmsg, close, exit_group}`
+//!      allowing ONLY `{futex, mmap, mprotect, munmap, recvmsg, close, dup3, exit_group}`
+//!      and `pwrite64` on `STUB_REPLY_FD`,
 //!      and killing the process (`SECCOMP_RET_KILL_PROCESS`) otherwise.
 //!   3. vCPU-thread runtime (`[__rvisor_arm64_stub_vcpu_start .. __rvisor_arm64_stub_code_end)`):
 //!      executed by the spawner and every vCPU thread (runs guest code). Its dedicated seccomp filter is
@@ -1085,7 +1089,7 @@ global_asm!(
     // Executed exclusively by Thread 0 under `mm_bpf_filters`.
     // Registers: x19 = stub_base, x20 = shm (RW), x21 = mm_req (RO), w23 = last_seq.
     // Allowed syscalls ONLY: futex(98), mmap(222), mprotect(226), munmap(215),
-    // recvmsg(212), sendto(206), close(57), exit_group(94).
+    // recvmsg(212), close(57), dup3(24), exit_group(94), pwrite64(68) on fd 4 only.
     // =======================================================================
     ".balign 16",
     ".globl __rvisor_arm64_stub_mm_start",
@@ -6567,11 +6571,25 @@ mod tests {
                     SECCOMP_RET_ALLOW
                 );
             }
-            for &forbidden in &[56u32, 63, 64, 137, 139, 167, 211, 220, 221, 277] {
+            for &forbidden in &[56u32, 63, 64, 137, 139, 167, 206, 211, 220, 221, 277] {
                 assert_eq!(
                     eval_bpf(prog, forbidden, AUDIT_ARCH_AARCH64, ip, 0),
                     SECCOMP_RET_KILL_PROCESS
                 );
+            }
+            // pwrite64 only on the reply memfd; the fd's high half is ignored by the kernel.
+            let pwrite = sys::SYS_PWRITE64 as u32;
+            assert_eq!(
+                eval_bpf(prog, pwrite, AUDIT_ARCH_AARCH64, ip, STUB_REPLY_FD as u64),
+                SECCOMP_RET_ALLOW
+            );
+            for fd in [0u64, 3, 5, FD_CACHE_BASE, 4 | (1 << 32)] {
+                let want = if fd as u32 == 4 {
+                    SECCOMP_RET_ALLOW
+                } else {
+                    SECCOMP_RET_KILL_PROCESS
+                };
+                assert_eq!(eval_bpf(prog, pwrite, AUDIT_ARCH_AARCH64, ip, fd), want);
             }
             assert_eq!(
                 eval_bpf(prog, 222, 0xC000_003E, ip, 0),
