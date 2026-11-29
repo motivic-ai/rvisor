@@ -1,13 +1,14 @@
 //! Linux x86-64 `SECCOMP_RET_TRAP` (`SeccompTrapPlatform`) execution backend.
 //!
 //! Architecture overview:
-//! - Each guest [`SpaceId`] owns an isolated two-thread stub child process
-//!   whose entire runtime footprint (sealed RX PIC assembly text, read-only
-//!   MM request page, RW shared-memory control page, `PROT_NONE` guard pages,
-//!   64 KiB `sigaltstack`, MM thread stack, and vCPU bootstrap stack) lives
-//!   strictly inside [`X86_64_LAYOUT.stub_reserved`]
-//!   (`[0x0000_7f00_0000_0000, 0x0000_8000_0000_0000)`). All mappings outside
-//!   the stub window are unmapped before seccomp installation and guest entry.
+//! - Each guest [`SpaceId`] owns an isolated stub child process: Thread 0 (MM
+//!   thread, serves map/protect/unmap and clones vCPU threads) plus one vCPU
+//!   thread per concurrently running vCPU, up to [`MAX_VCPU_THREADS`]. Its
+//!   entire footprint (sealed RX PIC text, read-only [`MmReqPage`], RW
+//!   [`ProcShm`], per-thread RW [`VcpuShm`] pages, per-thread 64 KiB
+//!   `sigaltstack`s, MM stack, `PROT_NONE` gaps) lives strictly inside
+//!   [`X86_64_LAYOUT.stub_reserved`]. All mappings outside the stub window are
+//!   unmapped before seccomp installation and guest entry.
 //! - Stub processes are forked by a process-lifetime raw-cloned spawner thread
 //!   (`CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SETTLS(0)`)
 //!   with all maskable signals blocked and `rseq == NULL`. Zero compiled Rust
@@ -17,36 +18,61 @@
 //!   `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL` before any stub
 //!   maps it `MAP_SHARED | PROT_READ | PROT_EXEC`, so Linux clears `VM_MAYWRITE`
 //!   and rejects any guest `mprotect(..., PROT_WRITE)` attempt with `EACCES`.
-//!   The per-space [`MmReqPage`] (`mm_seq`, `mm_cmd`, `mm_arg0..4`, immutable
-//!   `has_fsgsbase` and `spin_tsc`) is likewise mapped `PROT_READ` only in the
-//!   stub via an `O_RDONLY` fd (`VM_MAYWRITE` cleared) and `PROT_READ | PROT_WRITE`
-//!   in the warden, preventing guest-side MM RPC forgery or spin-timeout tampering.
+//!   The per-space [`MmReqPage`] (MM RPC arguments, immutable `has_fsgsbase` and
+//!   `spin_tsc`, and every in-memory argument of the vCPU-thread boot path) is
+//!   mapped `PROT_READ` only in the stub via an `O_RDONLY` fd (`VM_MAYWRITE`
+//!   cleared) and `PROT_READ | PROT_WRITE` in the warden.
 //! - The PIC stub text is partitioned into three strictly ordered regions:
 //!   1. Bootstrap-only (`[__rvisor_stub_code_start .. __rvisor_stub_mm_start)`):
-//!      never included in any runtime seccomp IP allowlist.
-//!   2. MM-thread runtime (`[__rvisor_stub_mm_start .. __rvisor_stub_vcpu_start)`):
-//!      executed exclusively by Thread 0 (all signals permanently blocked, never
-//!      runs guest code). Its dedicated seccomp filter kills the process
-//!      (`SECCOMP_RET_KILL_PROCESS`) on any syscall outside `[mm_start + 2 .. vcpu_start)`,
-//!      any non-x86-64 arch, or any syscall outside `{futex, mmap, mprotect,
-//!      munmap, recvmsg, close, exit_group}`.
-//!   3. vCPU-thread runtime (`[__rvisor_stub_vcpu_start .. __rvisor_stub_code_end)`):
-//!      executed by Thread 1 (runs guest code). Its dedicated seccomp filter
-//!      traps (`SECCOMP_RET_TRAP`) any syscall outside `[vcpu_start + 2 .. code_end)`,
-//!      and for syscalls inside `[vcpu_start + 2 .. code_end)` requires
-//!      `AUDIT_ARCH_X86_64` and allows ONLY `{rt_sigreturn, futex,
-//!      rt_sigtimedwait, exit_group}` (plus `arch_prctl` only on hosts without
-//!      `FSGSBASE`), killing the process (`SECCOMP_RET_KILL_PROCESS`) otherwise.
-//!      Neither `mmap`, `mprotect`, `munmap`, `recvmsg`, nor `close` is allowed
-//!      on the vCPU thread.
+//!      Thread 0 before any filter exists; never allowed by a runtime filter.
+//!   2. MM-thread runtime (`[__rvisor_stub_mm_start .. __rvisor_stub_vcpu_start)`).
+//!   3. vCPU-thread runtime (`[__rvisor_stub_vcpu_start .. __rvisor_stub_code_end)`).
+//! - Seccomp filters are per thread, inherited at `clone`, and can only be added to.
+//!   Thread 0 installs the MM-thread filter at bootstrap: `[mm_start + 2 .. vcpu_start)`
+//!   allows `{futex, mmap, mprotect, munmap, recvmsg, close, dup3, exit_group,
+//!   sigaltstack, rt_sigsuspend}`, `clone` with exactly [`VCPU_CLONE_FLAGS`] and
+//!   `prctl(PR_SET_SECCOMP)`; `[vcpu_start + 2 .. code_end)` allows only
+//!   `{rt_sigreturn, futex, rt_sigtimedwait, exit_group}` (plus `arch_prctl` without
+//!   `FSGSBASE`) and kills the process otherwise; everything else traps, which on
+//!   Thread 0 (every signal blocked) kills the process.
+//! - vCPU threads are created only by Thread 0 (`CMD_CLONE_VCPU`, a warden RPC through
+//!   the RO page), so they inherit the MM-thread filter. The new thread runs register-
+//!   and RO-page-only code: `sigaltstack`, then `rt_sigsuspend` until the warden's
+//!   process-directed `BOOT_SIG` (blocked on every other thread) enters the signal
+//!   handler, which dispatches on the kernel-supplied signal number and installs the
+//!   vCPU filter from the RO page. That filter withdraws the MM-window permissions
+//!   (traps outside `[vcpu_start + 2 .. code_end)`), so on a vCPU thread the stack of
+//!   both filters enforces exactly the old single vCPU filter and guest code can never
+//!   reach `clone`. Every stub thread runs under seccomp from its first instruction
+//!   after bootstrap.
+//! - The signal handler finds its thread's [`VcpuShm`] slot from `rsp`: the kernel
+//!   always delivers onto the thread's own altstack, so `(rsp - altstack array) >> 16`
+//!   is the slot, independent of guest-writable memory and guest registers.
+//! - `run` leases a vCPU thread (preferring the one holding this vCPU's FP state, which
+//!   is lock-free) and holds only that thread while guest code runs. MM RPCs take a
+//!   separate lock and go to Thread 0, so they never wait on a running vCPU; Linux
+//!   `mprotect`/`munmap` flush the TLB of every CPU running the mm before returning,
+//!   so no vCPU thread can observe the old mapping once the RPC returns.
+//! - Backing fds are sent to the stub once and kept at warden-chosen fd numbers
+//!   (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`); the stub always receives `SCM_RIGHTS` on
+//!   fd 0 and never trusts the fd number in its guest-writable cmsg buffer.
 //! - Asynchronous kicks use `KICK_SIG = 64` (`SIGRTMAX`), strictly above every
-//!   synchronous trap signal (`SIGILL=4 .. SIGSYS=31`), and `.Lst_cmd_drain_kick_loop`
-//!   loops `rt_sigtimedwait` until `-EAGAIN` so queued RT kicks are drained
-//!   completely before releasing `rpc_lock`.
+//!   synchronous trap signal (`SIGILL=4 .. SIGSYS=31`), sent with `tgkill` to the
+//!   kicked vCPU's own thread (tid read from `/proc/<pid>/task`, never from shared
+//!   memory), and `.Lst_cmd_drain_kick_loop` drains queued kicks before the thread
+//!   is released to another vCPU.
 //! - Warden and stub exchange registers, signal/fault metadata, FP state (on
 //!   demand only, never on the hot `run` path), and memory-mapping RPCs over
 //!   raw-pointer-accessed shared memory using a Dekker-ordered spin-before-
 //!   futex handshake (`FUTEX_WAIT` / `FUTEX_WAKE`, zero `ptrace` on hot path).
+//! - Future syscall-site patching (`usertrap`) needs a thread's [`VcpuShm`] from guest
+//!   context without the guest stack or registers. x86-64 has no per-thread
+//!   descriptor 64-bit code can install (`set_thread_area` is compat-only and returns
+//!   `ENOSYS` from 64-bit code; the LDT is per mm), so the identity must come from the
+//!   `%gs` base as in gVisor, pointing at the slot's page. With `FSGSBASE` a guest can
+//!   `wrgsbase` at will, so the patched path must validate the page (inside the
+//!   `VcpuShm` array, self-consistent) and fall back to the trapping path otherwise;
+//!   guests that use `%gs` lose the fast path, not correctness or isolation.
 
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
