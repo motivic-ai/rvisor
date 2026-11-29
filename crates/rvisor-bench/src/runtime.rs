@@ -487,12 +487,13 @@ static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
             unsigned int elen = 4;
             r = raw_syscall6(SYS_GETSOCKOPT, cfd, SOL_SOCKET, SO_ERROR, (int64_t)&err, (int64_t)&elen, 0);
             if (r < 0 || err != 0) return tcp_fail("connect", r < 0 ? r : -err);
+            r = tcp_ctl(epfd, EPOLL_CTL_MOD, cfd, EPOLLIN, 2);
+            if (r < 0) return tcp_fail("epoll_ctl", r);
             connected = 1;
         }
     }
     r = tcp_nodelay(sfd);
     if (r == 0) r = tcp_ctl(epfd, EPOLL_CTL_DEL, lfd, 0, 0);
-    if (r == 0) r = tcp_ctl(epfd, EPOLL_CTL_MOD, cfd, EPOLLIN, 2);
     if (r == 0) r = tcp_ctl(epfd, EPOLL_CTL_ADD, sfd, EPOLLIN, 3);
     if (r < 0) return tcp_fail("epoll_ctl", r);
 
@@ -1988,7 +1989,14 @@ where
         Duration::from_secs(60),
     ) {
         Ok((out, _)) => out,
-        Err(e) => return (MetricCell::empty(e.clone()), MetricCell::empty(e)),
+        Err(e) => {
+            let e = if e.contains("tcp_error=") {
+                e
+            } else {
+                format!("probe `tcp` mode failed: {e}")
+            };
+            return (MetricCell::empty(e.clone()), MetricCell::empty(e));
+        }
     };
     let kv = |k| parse_kv_f64(&out, k);
     match (
@@ -2380,5 +2388,41 @@ mod tests {
         assert_eq!(parse_kv_f64("syscall_ns=NaN\n", "syscall_ns="), None);
         assert_eq!(parse_kv_f64("syscall_ns=inf\n", "syscall_ns="), None);
         assert_eq!(parse_kv_f64("syscall_ns=-inf\n", "syscall_ns="), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measure_tcp_parses_probe_output_and_keeps_the_probe_reason_for_empty_cells() {
+        let run = |script: &'static str| {
+            measure_tcp(Path::new("unused"), &move |_: &Path, _: &[&str]| {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", script]);
+                cmd
+            })
+        };
+        let reason = |cell: &MetricCell| match cell {
+            MetricCell::Empty { reason } => reason.clone(),
+            other => panic!("expected an empty cell, got {other:?}"),
+        };
+
+        let (rtt, bulk) = run(
+            "echo tcp_rtt_p50_ns=11000 tcp_rtt_p99_ns=29000 iters=1000 bulk_bytes=16777216 bulk_ns=8000000",
+        );
+        assert_eq!(
+            rtt,
+            MetricCell::measured(11.0, "us", Some("p99=29.00 us, n=1000".to_owned()))
+        );
+        assert_eq!(
+            bulk,
+            MetricCell::measured(16777.216, "Mbps", Some("8.00 ms".to_owned()))
+        );
+
+        let (rtt, bulk) = run("echo tcp_error=socket errno=38; exit 4");
+        assert!(reason(&rtt).ends_with("tcp_error=socket errno=38"));
+        assert_eq!(reason(&rtt), reason(&bulk));
+
+        let (rtt, bulk) = run("exit 1");
+        assert!(reason(&rtt).starts_with("probe `tcp` mode failed: "));
+        assert_eq!(reason(&rtt), reason(&bulk));
     }
 }

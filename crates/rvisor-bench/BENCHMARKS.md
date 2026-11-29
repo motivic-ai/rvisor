@@ -284,7 +284,7 @@ Not measured: KVM (no `/dev/kvm` on the rented VM; nested KVM only on the shared
 
 ### 0b. In-Sandbox Loopback TCP Rows (`2274b13`, 3 Back-to-Back Runs, Roadmap Step 6, Issue 192)
 
-New rows in `cargo xtask bench runtime`. The same freestanding probe binary (`tcp 50 1000 16777216`) runs under every column. It opens one loopback TCP pair inside the sandbox, single-threaded, over nonblocking sockets and `epoll_pwait`. That is the same syscall pattern as the network swath's `guest_tcp_3col` loopback guest (`crates/rvisor-infra-edge/benches/guest_tcp_3col.rs`). The probe reports the p50 and p99 RTT of 1,000 64 B ping-pongs, after 50 warm-up rounds, and the time to move 16 MiB one way in 16 KiB writes. `runsc` runs with `--network=none`, which still gives the sandbox its netstack loopback.
+New rows in `cargo xtask bench runtime`. The same freestanding probe binary (`tcp 50 1000 16777216`) runs under every column. It opens one loopback TCP pair inside the sandbox, single-threaded, over nonblocking sockets and `epoll_pwait`. That is the same syscall pattern as the network swath's `guest_tcp_3col` loopback guest (`crates/rvisor-infra-edge/benches/guest_tcp_3col.rs`). The probe reports the p50 and p99 RTT of 1,000 64 B ping-pongs, after 50 warm-up rounds, and the time to move 16 MiB one way in 16 KiB writes. The probe reads the clock with a raw `clock_gettime` syscall (it has no vDSO), so every RTT sample contains one clock syscall, which traps in the `runsc` and `rvisor` columns; the columns stay like-for-like, but the sample is the round trip plus that. `runsc` runs with `--network=none`, which still gives the sandbox its netstack loopback.
 
 Command (machine, toolchain and `runsc` as in §0; `df -h /` showed 79 GiB free; load average 17-19 on 32 threads at the start of each run):
 
@@ -304,7 +304,7 @@ done
 | Loopback TCP 64 B RTT p50 | `11.21–13.27 us` (p99 `29–84 us`) | `107.03–134.09 us` (p99 `478–648 us`) | empty: `tcp_error=socket errno=38` |
 | Loopback TCP bulk, 16 MiB one way | `13,950–28,676 Mbps` | `475–1,843 Mbps` | empty: `tcp_error=socket errno=38` |
 
-The `rvisor` cells are empty because `rvisor-warden --run` on `main` builds no `NetSubsystem`, so `socket(2)` returns `ENOSYS`. PR #265 (network/kernel, open) adds it. That still holds on `main` `d4f58dd` (after the process model, #312, and the file syscalls, #281): one run of the same command on this branch merged with it exited 0 with all six `rvisor` TCP cells `tcp_error=socket errno=38`, native `11.29 us` / `21,242 Mbps` and `runsc` `95.89 us` / `491 Mbps`. That run is a check that the rows still run, at another commit, and is not part of the ranges above. To check the probe against that warden, one extra invocation at the same commit, immediately after the three runs, passed `--warden-bin` a warden built from #265's head `481eb9d`. That warden is not on `main`, so this run is interim and is not a settled result:
+The `rvisor` cells are empty because `rvisor-warden --run` on `main` builds no `NetSubsystem`, so `socket(2)` returns `ENOSYS`. PR #265 (network/kernel, open) adds it. To check the probe against that warden, one extra invocation at the same commit, immediately after the three runs, passed `--warden-bin` a warden built from #265's head `481eb9d`. That warden is not on `main`, so this run is interim and is not a settled result:
 
 | Metric (one run, #265 warden) | `native` | `runsc` systrap | `rvisor` systrap | `rvisor` kvm (nested) | `rvisor` ptrace |
 |---|---|---|---|---|---|
@@ -318,7 +318,7 @@ Settled by the three runs (no overlap between the ranges):
 
 Not settled: anything about `rvisor` (the warden on `main` cannot run the rows; the #265 run is a single interim run).
 
-Comparison with the network swath's numbers for the same workload. In the same session, at this commit, `cargo xtask bench net` (one invocation of 3 interleaved trials, load average 16.8 at its start) reported for its loopback workload, as median `[min–max]`:
+Comparison with the network swath's numbers for the same workload. In the same session, at this commit, `cargo xtask bench net` (one invocation of 3 interleaved trials, load average 16.8 at its start) reported for its loopback workload, as median `[min–max]` (its raw output was not kept; the network swath's own record of this bench is `crates/rvisor-infra-edge/BENCHMARKS.md`):
 
 | Workload 1, in-sandbox loopback (`guest_tcp_3col`, in-process harness, 4 MiB bulk) | 64 B RTT p50 | Bulk |
 |---|---|---|
@@ -328,8 +328,8 @@ Comparison with the network swath's numbers for the same workload. In the same s
 | rvisor `KvmPlatform` | `67.75 us` `[66.11–68.08]` | `4,195.3 Mbps` `[1,799.9–4,393.4]` |
 | rvisor `PtracePlatform` | `209.47 us` `[204.85–227.55]` | `1,078.4 Mbps` `[1,056.0–1,613.6]` |
 
-- **RTT agrees.** Native and `runsc` overlap or nearly overlap between the two harnesses. The interim #265 warden values (`16.68`, `67.50`, `232.80 us`) sit inside or next to the network bench's in-process ranges, and next to its warden rows in issue 192 (systrap `20.88 us`, kvm `83.59 us`, measured on PR #334, which is not on `main`). The probe is C and the network guest is Rust and musl, but they make the same syscalls per round trip, so the difference in guest code does not show at this resolution.
-- **Bulk differs, mostly through the transfer size.** This row moves 16 MiB and the network bench moves 4 MiB. `runsc` is the most sensitive to that. A diagnostic run of the same probe under `runsc` with 4 MiB gave `131`, `132` and `634 Mbps`, which matches the network bench's `134–162 Mbps`. With 16 MiB it gave `443`, `454` and `832 Mbps`. So on this host `runsc`'s loopback bulk rate depends on the size and is bimodal; read it as a direction only. Two further differences: `guest_tcp_3col` runs `rvisor` in-process (the guest under a platform backend inside the bench process, not the `rvisor-warden` binary), and native bulk swings 2x between runs in both harnesses.
+- **RTT agrees.** Native and `runsc` overlap or nearly overlap between the two harnesses. The interim #265 warden values (`16.68`, `67.50`, `232.80 us`) sit inside or next to the network bench's in-process ranges, and next to its warden rows in issue 192 (systrap `16.51 us`, kvm `67.64 us` as that comment reads after an edit on 2026-11-29; measured on PR #334, which is not on `main`). The probe is C and the network guest is Rust and musl; they use the same socket and epoll calls per round trip, and whether the network guest's clock read also traps was not checked. The difference in guest code does not show at this resolution.
+- **Bulk differs, and why is not decided.** This row moves 16 MiB and the network bench moves 4 MiB; `guest_tcp_3col` runs `rvisor` in-process (the guest under a platform backend inside the bench process, not the `rvisor-warden` binary); and native bulk swings 2x between runs in both harnesses. The probe run by hand under `runsc` gave `131`, `132` and `634 Mbps` with 4 MiB and `443`, `454` and `832 Mbps` with 16 MiB. The command of those six runs was not recorded, so they are a claim and not a measurement, and the two sets overlap each other and the 3-run range above (`475–1,843 Mbps`). Read `runsc` bulk as a direction only.
 - Workload 2 (sandbox to sandbox through the switch) and Layers 1–4 need a host-side switch and peer. They stay in `guest_tcp_3col`, which `cargo xtask bench net` now runs in one command.
 
 ### 1. Three-Column Runtime Scoreboard — Freestanding Probe + `runsc` OCI Checkpoint/Restore (`35910e6`, 3 Back-to-Back Runs, Issue #140)
