@@ -44,11 +44,10 @@ Snapshot at `origin/main` `12ef452` (2026-11-29). Swath owns: `crates/rvisor`, `
 
 Ordered to get a real x86-64 guest workload running and measured 3-column (`native | runsc | rvisor`) soonest, then down `design-notes/milestones.md` in decreasing detail.
 
-1. **Populate x86-64 6-row 3-column runtime scoreboard (`native | runsc | rvisor`) & CI gate** — **Size: small**
-   - **Goal:** Measure live x86-64 `rvisor-warden` across all 6 metrics (startup, `getpid`, page fault, host PSS, 4 MiB snapshot, restore) in the same invocation as `native` and `runsc`, record 3-run spreads, and mirror the arm64 CI runtime scoreboard check on `Linux (x86_64)`.
-   - **Touches:** `crates/rvisor-bench/BENCHMARKS.md`, `.github/workflows/ci.yml`, `docs/swaths/devex.md`.
-   - **Depends on:** PR #217 (`rvisor-warden` x86-64 Gate G1) and PR #236 (`rvisor-warden --run --snapshot-roundtrip`) merged on `main`.
-   - **Done when:** `cargo build --release --bin rvisor-warden && cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --warden-bin target/release/rvisor-warden` exits 0 with all 6 `rvisor` rows `measured` alongside `native` and `runsc`, and 3-run raw output + spread is committed to `crates/rvisor-bench/BENCHMARKS.md`.
+1. **x86-64 6-row 3-column runtime scoreboard** — **Done in PR #251**
+   - All six `rvisor` rows measured on x86-64 for systrap, kvm (nested) and ptrace in one invocation (`--rvisor-platforms`): shared-host 3 runs in `crates/rvisor-bench/BENCHMARKS.md` §0, quiet rented 8-vCPU 3 runs in §0a (issue 272). CI requires all six rows on both arches (arm64 snapshot rows first verified by this PR's CI run).
+   - Left: a KVM column on a machine with `/dev/kvm` (only nested KVM can be rented, issue 229). Page faults are the losing row (issue 277, kernel/platform-x86).
+   - Check: `cargo build --release --bin rvisor-warden && cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --warden-bin target/release/rvisor-warden --rvisor-platforms systrap,kvm,ptrace` exits 0 with every `rvisor` row measured.
 
 2. **Populate x86-64 `rvisor` column in `rvisor-conformance` (kernel work queue)** — **Size: small**
    - **Goal:** Run the 3-column (`native | runsc | rvisor`) gVisor syscall conformance harness against live x86-64 `rvisor-warden` (`g1-adjacent`, `vfs-proc`, and full 263-bin sweep) and commit baselines.
@@ -56,11 +55,7 @@ Ordered to get a real x86-64 guest workload running and measured 3-column (`nati
    - **Depends on:** PR #217 merged on `main` (PR #215 M2 VFS/procfs for `vfs-proc` pass rate).
    - **Done when:** `cargo build --release --bin rvisor-warden && cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 60` exits 0 with non-empty `rvisor` binary/subtest counts and latency committed to `crates/rvisor-conformance/BENCHMARKS.md`.
 
-3. **Mark `[contract]` PR #231 ready for orchestrator merge** — **Size: small**
-   - **Goal:** Confirm 2/2 CI green on `contract-rvisor-rpc-hooks` (`b42017a`), mark PR #231 ready, and notify orchestrator + `data` lead (unblocking `rvisor-infra-data` migration onto unified `RVRP` v2).
-   - **Touches:** PR #231 (`crates/rvisor-rpc/`, already approved by reviewer `de80c244`).
-   - **Depends on:** CI completion on `b42017a` (orchestrator merges `[contract]` PRs).
-   - **Done when:** `gh pr checks 231` shows both `Linux (x86_64)` and `Linux (arm64)` `pass`, and `gh pr view 231 --json isDraft` returns `{"isDraft":false}` (or PR #231 is `MERGED`).
+3. **`[contract]` PR #231** — **Done on the devex side**: CI green on both arches at `b42017a`, marked ready, `data` confirmed on #111 that nothing is missing. Waits on the orchestrator to merge. Check: `gh pr view 231 --json state`.
 
 4. **Wire production `rvisor-rpc` (`RVRP` v2) into `rvisor-sdk`, `rvisor` CLI + local stack, Python SDK, and live E2E** — **Size: medium**
    - **Goal:** Route `create`/`get`/`list`/`terminate`, `stream_exec`, and `ping` over `RVRP` v2 (`rvrp://`/`rvrps://`, `RVISOR_RPC_URL`, `RVISOR_RPC_CA_CERT`, `RVISOR_RPC_SERVER_NAME`) against `rvisor-infra-api --rpc-listen` while keeping HTTP/1.1 for `/v1/frontend/*`, `/v1/aliases*`, `/v1/tenants*`, `/v1/ingress/*`, and legacy servers; export `RVISOR_RPC_URL` from `rvisor local up`.
