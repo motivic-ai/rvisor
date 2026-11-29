@@ -31,6 +31,13 @@ Why these flags:
 - **Isolated target directory:** `CARGO_TARGET_DIR=/work/target/linux-arm64` keeps Linux artifacts separate from macOS host artifacts and separate per git worktree.
 - **No fixed names, ports, or host `/tmp` mounts:** Each invocation runs a fresh `--rm` container with isolated `/tmp`, PID, and network namespaces so parallel agents on one machine do not collide.
 
+## Fixture Downloads
+
+`cargo xtask fixtures` downloads its pinned inputs with `curl` (in the image) and checks each one's SHA-256 before use. Without network in the container, seed the cache from the host: put the files at the paths below under the repository's `target/fixtures/`, with the names and digests pinned in `crates/xtask/src/main.rs`; a file whose digest matches is used and nothing is downloaded.
+
+- `downloads/<arch>-busybox-static-1.37.0-r14.apk` (`<arch>` is `aarch64` or `x86_64`)
+- `<arch>-linux-gnu/ubuntu-base.tar.gz` for `fixtures --ubuntu`
+
 ## Known Dev-VM Limits on macOS
 
 - Default Docker Desktop Linux VM RAM on macOS is ~7.7 GiB. If parallel builds exhaust VM memory and a compiler is OOM-killed (`SIGKILL` / exit 137), `cargo xtask` reports that plainly.
