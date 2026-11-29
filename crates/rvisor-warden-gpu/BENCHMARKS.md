@@ -875,6 +875,7 @@ ckpt uvm (expect refusal): exit=0
 ckpt custom 256 MiB: exit=0
 ckpt custom 256 MiB, target frozen during copies: exit=0
 ipc_bench: exit=0
+```
 
 ## Native NVIDIA ioctl trace and offline proxy audit
 
