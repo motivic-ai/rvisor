@@ -628,7 +628,7 @@ fn cli_and_sdk_frontend_readonly_surface() {
 
     let fe_one = client.frontend_sandbox(job_id).expect("frontend_sandbox");
     assert_eq!(fe_one.surface, "frontend_readonly_v1");
-    assert_eq!(fe_one.sandbox.tenant_id, Some(0));
+    assert_eq!(fe_one.sandbox.tenant_id, Some(1));
     assert_eq!(fe_one.sandbox.cpu_millis, Some(750));
     assert_eq!(fe_one.sandbox.memory_mib, Some(512));
 
@@ -637,11 +637,18 @@ fn cli_and_sdk_frontend_readonly_surface() {
     assert_eq!(fe_workers.summary.total, 1);
     assert_eq!(fe_workers.summary.ready, 1);
 
-    let fe_quotas = client.frontend_quotas(Some(0)).expect("frontend_quotas");
+    let fe_quotas = client.frontend_quotas(Some(1)).expect("frontend_quotas");
     assert_eq!(fe_quotas.surface, "frontend_readonly_v1");
     assert_eq!(fe_quotas.quotas.len(), 1);
+    assert_eq!(fe_quotas.quotas[0].tenant_id, 1);
     assert_eq!(fe_quotas.quotas[0].on_demand.active_jobs, 1);
     assert_eq!(fe_quotas.quotas[0].on_demand.active_memory_mib, 512);
+
+    // tenant_id=0 is forbidden on the real server (`DEFAULT_TENANT_ID = 1`), so 404.
+    assert!(matches!(
+        client.frontend_quotas(Some(0)),
+        Err(rvisor_sdk::Error::NotFound { .. })
+    ));
 
     // CLI commands (`frontend sandboxes|sandbox|workers|quotas` and `quotas` shorthand)
     let cli_sbs = run_cli(&url, None, &["--json", "frontend", "sandboxes"]);
@@ -663,7 +670,7 @@ fn cli_and_sdk_frontend_readonly_surface() {
     assert!(cli_workers.status.success());
     assert!(String::from_utf8_lossy(&cli_workers.stdout).contains("frontend_readonly_v1"));
 
-    let cli_quotas = run_cli(&url, None, &["--json", "quotas", "--tenant-id", "0"]);
+    let cli_quotas = run_cli(&url, None, &["--json", "quotas", "--tenant-id", "1"]);
     assert!(cli_quotas.status.success());
     let cli_quotas_json = parse_json(std::str::from_utf8(&cli_quotas.stdout).unwrap()).unwrap();
     assert_eq!(
@@ -675,6 +682,15 @@ fn cli_and_sdk_frontend_readonly_surface() {
             .map(<[_]>::len),
         Some(1)
     );
+
+    // Bare `?tenant_id` without value must return 400 Bad Request (`invalid_request`).
+    let mut bad_q = TcpStream::connect(server.addr()).expect("connect sim");
+    bad_q
+        .write_all(b"GET /v1/frontend/quotas?tenant_id HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("write bad query");
+    let mut bad_raw = String::new();
+    bad_q.read_to_string(&mut bad_raw).expect("read 400");
+    assert!(bad_raw.starts_with("HTTP/1.1 400 "), "response: {bad_raw}");
 
     // Read-only enforcement: POST /v1/frontend/sandboxes returns 405 with Allow: GET, HEAD.
     let mut stream = TcpStream::connect(server.addr()).expect("connect sim");

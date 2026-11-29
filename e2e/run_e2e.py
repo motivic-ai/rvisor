@@ -31,6 +31,7 @@ import os
 import platform
 import secrets
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -260,10 +261,12 @@ def run_frontend_tier(*, strict: bool) -> list[CaseResult]:
                 raise AssertionError(f"unexpected detail surface: {detail.surface!r}")
             if detail.sandbox.id != sb.id:
                 raise AssertionError(f"detail job_id mismatch: {detail.sandbox.id} != {sb.id}")
-            if detail.sandbox.cpu_millis not in (None, 500):
-                raise AssertionError(f"unexpected cpu_millis: {detail.sandbox.cpu_millis}")
-            if detail.sandbox.memory_mib not in (None, 256):
-                raise AssertionError(f"unexpected memory_mib: {detail.sandbox.memory_mib}")
+            if detail.sandbox.tenant_id != 1:
+                raise AssertionError(f"expected default tenant_id=1, got {detail.sandbox.tenant_id}")
+            if detail.sandbox.cpu_millis != 500:
+                raise AssertionError(f"expected cpu_millis=500, got {detail.sandbox.cpu_millis}")
+            if detail.sandbox.memory_mib != 256:
+                raise AssertionError(f"expected memory_mib=256, got {detail.sandbox.memory_mib}")
             return (
                 f"surface={listing.surface}, total={listing.summary.total}, "
                 f"shards={listing.summary.shard_count}, detail={detail.sandbox.id}"
@@ -464,6 +467,7 @@ class _ManagedLocalStack:
                 stdin=subprocess.PIPE,
                 stdout=self._log_fh,
                 stderr=subprocess.STDOUT,
+                start_new_session=(os.name == "posix"),
             )
 
             deadline = time.monotonic() + startup_timeout
@@ -488,7 +492,6 @@ class _ManagedLocalStack:
             if not self.api_url:
                 logs = self._read_logs()
                 rc = self._proc.poll()
-                self.close()
                 raise RuntimeError(
                     f"`rvisor local up --mode {mode} --worker {worker}` failed to start "
                     f"(rc={rc}):\n{logs}"
@@ -507,30 +510,42 @@ class _ManagedLocalStack:
             return ""
 
     def close(self) -> None:
-        if self._proc is not None:
-            try:
-                if self._proc.stdin is not None:
-                    self._proc.stdin.close()
-            except OSError:
-                pass
-            if self._proc.poll() is None:
+        proc = self._proc
+        self._proc = None
+        try:
+            if proc is not None:
                 try:
-                    self._proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    self._proc.terminate()
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                if proc.poll() is None:
                     try:
-                        self._proc.wait(timeout=3.0)
+                        proc.wait(timeout=3.0)
                     except subprocess.TimeoutExpired:
-                        self._proc.kill()
-                        self._proc.wait(timeout=2.0)
-            self._proc = None
-        if self._log_fh is not None:
-            try:
-                self._log_fh.close()
-            except OSError:
-                pass
-            self._log_fh = None
-        self._tmpdir.cleanup()
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            if os.name == "posix":
+                                try:
+                                    os.killpg(proc.pid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+                            else:
+                                proc.kill()
+                            try:
+                                proc.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                pass
+        finally:
+            if self._log_fh is not None:
+                try:
+                    self._log_fh.close()
+                except OSError:
+                    pass
+                self._log_fh = None
+            self._tmpdir.cleanup()
 
 
 class _ManagedDataServer:

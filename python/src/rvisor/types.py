@@ -521,13 +521,14 @@ class FrontendSandboxesSummary:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FrontendSandboxesSummary:
+        sc = _opt_int(data, "shard_count")
         return cls(
             total=_opt_int(data, "total") or 0,
             pending=_opt_int(data, "pending") or 0,
             placed=_opt_int(data, "placed") or 0,
             running=_opt_int(data, "running") or 0,
             exited=_opt_int(data, "exited") or 0,
-            shard_count=_opt_int(data, "shard_count") or 1,
+            shard_count=1 if sc is None else sc,
         )
 
 
@@ -736,12 +737,14 @@ class TenantQuotaSnapshot:
             raise ValueError("quota snapshot missing 'tenant_id'")
         raw_od = data.get("on_demand")
         raw_sp = data.get("spot")
+        enabled_opt = _opt_bool(data, "enabled")
+        sc = _opt_int(data, "shard_count")
         return cls(
             tenant_id=tid,
             name=_opt_str(data, "name") or "default",
             quota_mode=_opt_str(data, "quota_mode") or "home_shard",
-            enabled=bool(data.get("enabled", True)),
-            shard_count=_opt_int(data, "shard_count") or 1,
+            enabled=True if enabled_opt is None else enabled_opt,
+            shard_count=1 if sc is None else sc,
             home_shard=_opt_int(data, "home_shard"),
             on_demand=(
                 TierQuotaUsage.from_dict(raw_od)

@@ -504,9 +504,16 @@ class Client:
     def frontend_quotas(self, *, tenant_id: int | None = None) -> FrontendQuotasResponse:
         """Read-only JSON display of tenant quotas (`GET /v1/frontend/quotas`)."""
         if tenant_id is not None:
-            if isinstance(tenant_id, bool) or int(tenant_id) < 0:
-                raise ValueError(f"tenant_id must be a non-negative integer, got {tenant_id!r}")
-            path = f"/v1/frontend/quotas?tenant_id={int(tenant_id)}"
+            if (
+                not isinstance(tenant_id, int)
+                or isinstance(tenant_id, bool)
+                or tenant_id < 0
+                or tenant_id > 0xFFFF_FFFF_FFFF_FFFF
+            ):
+                raise ValueError(
+                    f"tenant_id must be a u64 integer (0..2^64-1), got {tenant_id!r}"
+                )
+            path = f"/v1/frontend/quotas?tenant_id={tenant_id}"
         else:
             path = "/v1/frontend/quotas"
         resp = self._request("GET", path)

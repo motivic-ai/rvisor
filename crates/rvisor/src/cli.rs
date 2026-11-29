@@ -976,9 +976,17 @@ fn parse_local_opts(
                 let raw = next_value(args, &mut i, "--mode")?;
                 opts.mode = LocalMode::parse(&raw).map_err(CliExit::usage)?;
             }
+            arg if arg.starts_with("--mode=") => {
+                let raw = &arg["--mode=".len()..];
+                opts.mode = LocalMode::parse(raw).map_err(CliExit::usage)?;
+            }
             "--worker" => {
                 let raw = next_value(args, &mut i, "--worker")?;
                 opts.worker = WorkerKind::parse(&raw).map_err(CliExit::usage)?;
+            }
+            arg if arg.starts_with("--worker=") => {
+                let raw = &arg["--worker=".len()..];
+                opts.worker = WorkerKind::parse(raw).map_err(CliExit::usage)?;
             }
             "--bind-host" => {
                 let raw = next_value(args, &mut i, "--bind-host")?;

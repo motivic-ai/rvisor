@@ -1209,7 +1209,7 @@ impl WaitOptions {
 }
 
 /// Read-only `/v1/frontend/sandboxes` summary counters (Issue #98 / M5 C2/C8).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrontendSandboxesSummary {
     pub total: u64,
     pub pending: u64,
@@ -1217,6 +1217,19 @@ pub struct FrontendSandboxesSummary {
     pub running: u64,
     pub exited: u64,
     pub shard_count: u32,
+}
+
+impl Default for FrontendSandboxesSummary {
+    fn default() -> Self {
+        Self {
+            total: 0,
+            pending: 0,
+            placed: 0,
+            running: 0,
+            exited: 0,
+            shard_count: 1,
+        }
+    }
 }
 
 impl FrontendSandboxesSummary {

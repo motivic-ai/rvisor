@@ -226,10 +226,13 @@ impl SimState {
     }
 }
 
+const DEFAULT_SIM_TENANT_ID: u64 = 1;
+const DEFAULT_SIM_CPU_MILLIS: u32 = 1000;
+const DEFAULT_SIM_MEMORY_MIB: u32 = 512;
+
 struct ParsedRequest {
     method: String,
     path: String,
-    #[allow(dead_code)]
     query: Option<String>,
     http_minor: u8,
     headers: Vec<(String, String)>,
@@ -892,9 +895,10 @@ fn read_chunked_request_body<R: BufRead>(
 }
 
 fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> RawResponse {
-    let wants_json = req.wants_json();
     let path = req.path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
+    let is_frontend = path == "/v1/frontend" || path.starts_with("/v1/frontend/");
+    let wants_json = is_frontend || req.wants_json();
 
     if path == "/healthz" {
         if req.method != "GET" && req.method != "HEAD" {
@@ -1240,8 +1244,8 @@ fn handle_create_sandbox(
             state.sandbox_resources.insert(
                 id,
                 (
-                    fields.cpu_millis.unwrap_or(1000),
-                    fields.memory_mib.unwrap_or(256),
+                    fields.cpu_millis.unwrap_or(DEFAULT_SIM_CPU_MILLIS),
+                    fields.memory_mib.unwrap_or(DEFAULT_SIM_MEMORY_MIB),
                 ),
             );
             format_sandbox_response(&info, 201, "Created", wants_json)
@@ -1364,7 +1368,7 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
             }
             let mut val = sb.to_json_value();
             if let JsonValue::Object(ref mut map) = val {
-                map.insert("tenant_id".into(), JsonValue::from(0u64));
+                map.insert("tenant_id".into(), JsonValue::from(DEFAULT_SIM_TENANT_ID));
             }
             items.push(val);
         }
@@ -1415,11 +1419,11 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
             .sandbox_resources
             .get(&id)
             .copied()
-            .unwrap_or((1000, 256));
+            .unwrap_or((DEFAULT_SIM_CPU_MILLIS, DEFAULT_SIM_MEMORY_MIB));
         let mut val = sb.to_json_value();
         if let JsonValue::Object(ref mut map) = val {
             map.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
-            map.insert("tenant_id".into(), JsonValue::from(0u64));
+            map.insert("tenant_id".into(), JsonValue::from(DEFAULT_SIM_TENANT_ID));
             map.insert("cpu_millis".into(), JsonValue::from(cpu_millis));
             map.insert("memory_mib".into(), JsonValue::from(memory_mib));
         }
@@ -1459,9 +1463,11 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
         let requested_tid = if let Some(ref q) = req.query {
             let mut found = None;
             for pair in q.split('&') {
-                if let Some((k, v)) = pair.split_once('=')
-                    && k == "tenant_id"
-                {
+                if pair.is_empty() {
+                    continue;
+                }
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                if k == "tenant_id" {
                     match v.trim().parse::<u64>() {
                         Ok(tid) => found = Some(tid),
                         Err(_) => {
@@ -1482,7 +1488,7 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
         };
 
         if let Some(tid) = requested_tid
-            && tid != 0
+            && tid != DEFAULT_SIM_TENANT_ID
         {
             return RawResponse::error(
                 true,
@@ -1501,7 +1507,12 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
             if sb.is_exited() {
                 continue;
             }
-            let mem = u64::from(state.sandbox_resources.get(id).map_or(256, |(_, m)| *m));
+            let mem = u64::from(
+                state
+                    .sandbox_resources
+                    .get(id)
+                    .map_or(DEFAULT_SIM_MEMORY_MIB, |(_, m)| *m),
+            );
             match sb.tier.unwrap_or(JobTier::OnDemand) {
                 JobTier::OnDemand => {
                     on_demand_jobs += 1;
@@ -1541,7 +1552,7 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
         };
 
         let mut tenant = JsonObject::new();
-        tenant.insert("tenant_id".into(), JsonValue::from(0u64));
+        tenant.insert("tenant_id".into(), JsonValue::from(DEFAULT_SIM_TENANT_ID));
         tenant.insert("name".into(), JsonValue::from("default"));
         tenant.insert("quota_mode".into(), JsonValue::from("home_shard"));
         tenant.insert("enabled".into(), JsonValue::from(true));
@@ -2041,8 +2052,14 @@ fn handle_fork(
         image: src_image,
         exit: None,
     };
+    let src_resources = state
+        .sandbox_resources
+        .get(&source_id)
+        .copied()
+        .unwrap_or((DEFAULT_SIM_CPU_MILLIS, DEFAULT_SIM_MEMORY_MIB));
     state.idempotency.insert(req_key, new_id);
     state.sandboxes.insert(new_id, info.clone());
+    state.sandbox_resources.insert(new_id, src_resources);
     format_sandbox_response(&info, 201, "Created", wants_json)
 }
 
