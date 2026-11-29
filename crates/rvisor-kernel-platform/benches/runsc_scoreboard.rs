@@ -1,8 +1,8 @@
-//! Three-column x86-64 guest syscall & page-fault scoreboard:
+//! Three-column Linux guest syscall & page-fault scoreboard (x86-64 and arm64):
 //!   `native Linux` | `runsc` (gVisor) | `rvisor` (`Platform` backends)
 //!
 //! Compiles `benches/guests/scoreboard_guest.c` once into an isolated temporary
-//! directory (`-O2 -static -nostdlib -no-pie -fno-stack-protector`, ~9.5 KiB
+//! directory (`-O2 -static -nostdlib -no-pie -fno-stack-protector`, freestanding
 //! ELF64 using only `write`, `mmap`, `munmap`, `getpid`, `clock_gettime`,
 //! `exit_group`) and executes that exact same static ELF64 binary in one run on
 //! the same host across:
@@ -10,25 +10,34 @@
 //! 2. **`runsc`** (`--platform=systrap`, `--platform=kvm`, `--platform=ptrace`),
 //!    recording the exact `runsc --version` and leaving any unavailable cell
 //!    empty with the exact reason.
-//! 3. **`rvisor`** (`SeccompTrapPlatform`, `KvmPlatform`, `PtracePlatform`) via
+//! 3. **`rvisor`** (all platform backends available on this host architecture) via
 //!    a minimal 6-syscall ELF64 loader + lazy/eager anonymous MM shim (distinct
 //!    from full `rvisor-warden`, labeled explicitly in output).
 //!
 //! Run in an optimized build with:
 //! `cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard`
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn main() {
-    eprintln!("runsc_scoreboard benchmark currently requires Linux x86_64");
+    eprintln!("runsc_scoreboard benchmark requires Linux x86_64 or aarch64");
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn main() {
-    x86_64_scoreboard::run();
+    linux_scoreboard::run();
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod x86_64_scoreboard {
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod linux_scoreboard {
     use std::collections::HashSet;
     use std::fs;
     use std::io::Read;
@@ -38,25 +47,107 @@ mod x86_64_scoreboard {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use rvisor_kernel_arch::Arch;
-    use rvisor_kernel_arch::x86_64::{CpuFeatures, X86_64};
+    use rvisor_kernel_arch::{Arch, Regs};
     use rvisor_kernel_core::{
-        Access, Exit, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform, PlatformError,
-        Prot, SpaceId, VcpuConfig, VcpuId,
+        Access, Exit, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform, Prot, SpaceId,
+        VcpuConfig, VcpuId,
     };
-    use rvisor_kernel_platform::{
-        KvmPlatform, LinuxHost, PtracePlatform, SeccompTrapConfig, SeccompTrapPlatform,
-    };
+    use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
+
+    #[cfg(target_arch = "x86_64")]
+    mod arch_ops {
+        use super::*;
+        use rvisor_kernel_arch::x86_64::{CpuFeatures, X86_64};
+
+        pub const ARCH_LABEL: &str = "x86-64";
+        pub const SYS_WRITE: u64 = 1;
+        pub const SYS_MMAP: u64 = 9;
+        pub const SYS_MUNMAP: u64 = 11;
+        pub const SYS_GETPID: u64 = 39;
+        pub const SYS_CLOCK_GETTIME: u64 = 228;
+        pub const SYS_EXIT_GROUP: u64 = 231;
+
+        pub fn default_cpu_features() -> CpuFeatures {
+            CpuFeatures::default()
+        }
+
+        pub fn init_user_regs(entry: u64, sp: u64) -> Regs {
+            X86_64::init_user_regs(entry, sp)
+        }
+
+        pub fn syscall_nr(regs: &Regs) -> u64 {
+            regs.orig_rax
+        }
+
+        pub fn arg0(regs: &Regs) -> u64 {
+            regs.rdi
+        }
+
+        pub fn arg1(regs: &Regs) -> u64 {
+            regs.rsi
+        }
+
+        pub fn arg2(regs: &Regs) -> u64 {
+            regs.rdx
+        }
+
+        pub fn set_ret(regs: &mut Regs, val: u64) {
+            regs.rax = val;
+        }
+
+        pub fn pc(regs: &Regs) -> u64 {
+            regs.rip
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    mod arch_ops {
+        use super::*;
+        use rvisor_kernel_arch::arm64::{Arm64, CpuFeatures};
+
+        pub const ARCH_LABEL: &str = "arm64";
+        pub const SYS_WRITE: u64 = 64;
+        pub const SYS_MMAP: u64 = 222;
+        pub const SYS_MUNMAP: u64 = 215;
+        pub const SYS_GETPID: u64 = 172;
+        pub const SYS_CLOCK_GETTIME: u64 = 113;
+        pub const SYS_EXIT_GROUP: u64 = 94;
+
+        pub fn default_cpu_features() -> CpuFeatures {
+            CpuFeatures::default()
+        }
+
+        pub fn init_user_regs(entry: u64, sp: u64) -> Regs {
+            Arm64::init_user_regs(entry, sp)
+        }
+
+        pub fn syscall_nr(regs: &Regs) -> u64 {
+            regs.pt.x[8]
+        }
+
+        pub fn arg0(regs: &Regs) -> u64 {
+            regs.pt.x[0]
+        }
+
+        pub fn arg1(regs: &Regs) -> u64 {
+            regs.pt.x[1]
+        }
+
+        pub fn arg2(regs: &Regs) -> u64 {
+            regs.pt.x[2]
+        }
+
+        pub fn set_ret(regs: &mut Regs, val: u64) {
+            regs.pt.x[0] = val;
+        }
+
+        pub fn pc(regs: &Regs) -> u64 {
+            regs.pt.pc
+        }
+    }
 
     const PAGE: usize = 4096;
     const PAGE_U64: u64 = 4096;
-
-    const SYS_WRITE: u64 = 1;
-    const SYS_MMAP: u64 = 9;
-    const SYS_MUNMAP: u64 = 11;
-    const SYS_GETPID: u64 = 39;
-    const SYS_CLOCK_GETTIME: u64 = 228;
-    const SYS_EXIT_GROUP: u64 = 231;
 
     const PT_LOAD: u32 = 1;
     const PF_X: u32 = 1;
@@ -582,12 +673,12 @@ mod x86_64_scoreboard {
         let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(vcpu_id),
-                cpu_features: CpuFeatures::default(),
+                cpu_features: arch_ops::default_cpu_features(),
             })
             .map_err(|e| format!("new_vcpu: {e:?}"))?;
         guard.vcpu = Some(vcpu);
 
-        let mut regs = X86_64::init_user_regs(e_entry, sp);
+        let mut regs = arch_ops::init_user_regs(e_entry, sp);
         let mut next_mmap_va = 0x0000_0001_0000_0000u64; // 2 MiB-aligned anonymous bump allocator
         let mut stdout_buf = Vec::new();
         let mut fault_count = 0u64;
@@ -596,27 +687,27 @@ mod x86_64_scoreboard {
 
         let run_res: Result<(), String> = loop {
             match platform.run(vcpu, space, &mut regs) {
-                Ok(Exit::Syscall) => match regs.orig_rax {
-                    SYS_GETPID => {
-                        regs.rax = 1234;
+                Ok(Exit::Syscall) => match arch_ops::syscall_nr(&regs) {
+                    arch_ops::SYS_GETPID => {
+                        arch_ops::set_ret(&mut regs, 1234);
                     }
-                    SYS_CLOCK_GETTIME => {
+                    arch_ops::SYS_CLOCK_GETTIME => {
                         let ns = host.monotonic_nanos();
                         let sec = (ns / 1_000_000_000) as i64;
                         let nsec = (ns % 1_000_000_000) as i64;
                         let mut ts_bytes = [0u8; 16];
                         ts_bytes[0..8].copy_from_slice(&sec.to_le_bytes());
                         ts_bytes[8..16].copy_from_slice(&nsec.to_le_bytes());
-                        if guest_write_bytes(&guard.vmas, regs.rsi, &ts_bytes) {
-                            regs.rax = 0;
+                        if guest_write_bytes(&guard.vmas, arch_ops::arg1(&regs), &ts_bytes) {
+                            arch_ops::set_ret(&mut regs, 0);
                         } else {
-                            regs.rax = (-14i64) as u64; // -EFAULT
+                            arch_ops::set_ret(&mut regs, (-14i64) as u64); // -EFAULT
                         }
                     }
-                    SYS_MMAP => {
-                        let req_len = regs.rsi;
+                    arch_ops::SYS_MMAP => {
+                        let req_len = arch_ops::arg1(&regs);
                         let Ok(req_usize) = usize::try_from(req_len) else {
-                            regs.rax = (-22i64) as u64; // -EINVAL
+                            arch_ops::set_ret(&mut regs, (-22i64) as u64); // -EINVAL
                             continue;
                         };
                         let Some(len_usize) = req_usize
@@ -624,11 +715,11 @@ mod x86_64_scoreboard {
                             .map(|n| (n / PAGE) * PAGE)
                             .filter(|&n| n > 0)
                         else {
-                            regs.rax = (-22i64) as u64; // -EINVAL
+                            arch_ops::set_ret(&mut regs, (-22i64) as u64); // -EINVAL
                             continue;
                         };
                         let len = len_usize as u64;
-                        let prot = linux_prot_to_rvisor(regs.rdx);
+                        let prot = linux_prot_to_rvisor(arch_ops::arg2(&regs));
                         let reg = match host.alloc_backing(len_usize) {
                             Ok(r) => r,
                             Err(e) => break Err(format!("mmap alloc_backing: {e:?}")),
@@ -660,11 +751,11 @@ mod x86_64_scoreboard {
                             prot,
                             region: reg,
                         });
-                        regs.rax = va;
+                        arch_ops::set_ret(&mut regs, va);
                     }
-                    SYS_MUNMAP => {
-                        let addr = regs.rdi;
-                        let len = usize::try_from(regs.rsi)
+                    arch_ops::SYS_MUNMAP => {
+                        let addr = arch_ops::arg0(&regs);
+                        let len = usize::try_from(arch_ops::arg1(&regs))
                             .ok()
                             .and_then(|n| n.checked_add(PAGE - 1))
                             .map(|n| ((n / PAGE) * PAGE) as u64)
@@ -679,28 +770,28 @@ mod x86_64_scoreboard {
                             demand_mapped_pages.retain(|&p| p < v.start || p >= v.start + v.len);
                             let _ = platform.unmap(space, GuestRange::new(v.start, v.len));
                             let _ = host.release_region(v.region.id);
-                            regs.rax = 0;
+                            arch_ops::set_ret(&mut regs, 0);
                         } else {
-                            regs.rax = (-22i64) as u64; // -EINVAL
+                            arch_ops::set_ret(&mut regs, (-22i64) as u64); // -EINVAL
                         }
                     }
-                    SYS_WRITE => {
-                        let fd = regs.rdi;
-                        let buf = regs.rsi;
-                        let count = regs.rdx as usize;
+                    arch_ops::SYS_WRITE => {
+                        let fd = arch_ops::arg0(&regs);
+                        let buf = arch_ops::arg1(&regs);
+                        let count = arch_ops::arg2(&regs) as usize;
                         if fd == 1 || fd == 2 {
                             if let Some(slice) = guest_slice(&guard.vmas, buf, count) {
                                 stdout_buf.extend_from_slice(slice);
-                                regs.rax = count as u64;
+                                arch_ops::set_ret(&mut regs, count as u64);
                             } else {
-                                regs.rax = (-14i64) as u64;
+                                arch_ops::set_ret(&mut regs, (-14i64) as u64);
                             }
                         } else {
-                            regs.rax = (-9i64) as u64;
+                            arch_ops::set_ret(&mut regs, (-9i64) as u64);
                         }
                     }
-                    SYS_EXIT_GROUP => {
-                        exit_code = Some(regs.rdi as i32);
+                    arch_ops::SYS_EXIT_GROUP => {
+                        exit_code = Some(arch_ops::arg0(&regs) as i32);
                         break Ok(());
                     }
                     other => break Err(format!("unexpected guest syscall nr={other}")),
@@ -716,8 +807,8 @@ mod x86_64_scoreboard {
                             .is_some_and(|v_end| page_va >= v.start && page_end <= v_end)
                     }) else {
                         break Err(format!(
-                            "unhandled guest fault addr={addr:#x} access={access:?} rip={:#x}",
-                            regs.rip
+                            "unhandled guest fault addr={addr:#x} access={access:?} pc={:#x}",
+                            arch_ops::pc(&regs)
                         ));
                     };
                     if access == Access::WRITE && !v.prot.contains(Prot::WRITE) {
@@ -727,8 +818,8 @@ mod x86_64_scoreboard {
                     // (e.g., RO/NX violation on PtracePlatform where `access == Access::UNKNOWN`).
                     if !demand_mapped_pages.insert(page_va) {
                         break Err(format!(
-                            "repeated guest fault on already-mapped page {page_va:#x} (access={access:?}, rip={:#x})",
-                            regs.rip
+                            "repeated guest fault on already-mapped page {page_va:#x} (access={access:?}, pc={:#x})",
+                            arch_ops::pc(&regs)
                         ));
                     }
                     let offset = page_va - v.start;
@@ -762,14 +853,17 @@ mod x86_64_scoreboard {
     }
 
     pub fn run() {
-        let tmp = TempDir::new("x86-64");
+        let tmp = TempDir::new(arch_ops::ARCH_LABEL);
         let guest_bin = compile_guest(&tmp.0);
         let elf_bytes = fs::read(&guest_bin).expect("read compiled guest ELF64");
         let iters_str = SYSCALL_ITERS.to_string();
         let pages_str = PAGEFAULT_PAGES.to_string();
 
         let runsc_info = detect_runsc();
-        println!("=== 3-Column x86-64 Guest Scoreboard (native Linux | runsc | rvisor) ===");
+        println!(
+            "=== 3-Column {} Guest Scoreboard (native Linux | runsc | rvisor) ===",
+            arch_ops::ARCH_LABEL
+        );
         println!(
             "guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, {} bytes)",
             elf_bytes.len()
@@ -878,16 +972,6 @@ mod x86_64_scoreboard {
         println!("--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---");
         let host = LinuxHost::new();
 
-        let ptrace = PtracePlatform::new().expect("PtracePlatform::new");
-        let systrap_spin = SeccompTrapPlatform::new().expect("SeccompTrapPlatform::new");
-        let systrap_futex = SeccompTrapPlatform::with_config(SeccompTrapConfig::pure_futex())
-            .expect("SeccompTrapPlatform::pure_futex");
-        let kvm_opt = match KvmPlatform::new() {
-            Ok(k) => Some(k),
-            Err(PlatformError::Unsupported) => None,
-            Err(e) => panic!("unexpected KvmPlatform::new error: {e:?}"),
-        };
-
         let run_rvisor_backend = |label: &str, plat: &dyn Platform, base_id: u32| {
             let (sys_out, _) = run_elf_on_platform(
                 &host,
@@ -931,14 +1015,37 @@ mod x86_64_scoreboard {
             );
         };
 
-        run_rvisor_backend("rvisor SeccompTrap (spin_ns=50us)", &systrap_spin, 10);
-        run_rvisor_backend("rvisor SeccompTrap (spin_ns=0)", &systrap_futex, 20);
-        if let Some(ref kvm) = kvm_opt {
-            let kvm_label = format!("rvisor KvmPlatform ({kvm_tag})");
-            run_rvisor_backend(&kvm_label, kvm, 30);
-        } else {
+        let ptrace = PtracePlatform::new().expect("PtracePlatform::new");
+        #[cfg(target_arch = "x86_64")]
+        {
+            use rvisor_kernel_core::PlatformError;
+            use rvisor_kernel_platform::{KvmPlatform, SeccompTrapConfig, SeccompTrapPlatform};
+
+            let systrap_spin = SeccompTrapPlatform::new().expect("SeccompTrapPlatform::new");
+            let systrap_futex = SeccompTrapPlatform::with_config(SeccompTrapConfig::pure_futex())
+                .expect("SeccompTrapPlatform::pure_futex");
+            let kvm_opt = match KvmPlatform::new() {
+                Ok(k) => Some(k),
+                Err(PlatformError::Unsupported) => None,
+                Err(e) => panic!("unexpected KvmPlatform::new error: {e:?}"),
+            };
+
+            run_rvisor_backend("rvisor SeccompTrap (spin_ns=50us)", &systrap_spin, 10);
+            run_rvisor_backend("rvisor SeccompTrap (spin_ns=0)", &systrap_futex, 20);
+            if let Some(ref kvm) = kvm_opt {
+                let kvm_label = format!("rvisor KvmPlatform ({kvm_tag})");
+                run_rvisor_backend(&kvm_label, kvm, 30);
+            } else {
+                println!(
+                    "{:<36} | skipped (/dev/kvm unavailable)",
+                    "rvisor KvmPlatform"
+                );
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
             println!(
-                "{:<36} | skipped (/dev/kvm unavailable)",
+                "{:<36} | skipped (arm64 KVM unavailable on this host)",
                 "rvisor KvmPlatform"
             );
         }

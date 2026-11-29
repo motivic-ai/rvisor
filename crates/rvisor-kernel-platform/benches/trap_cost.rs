@@ -1,29 +1,37 @@
-//! Head-to-head Linux x86-64 platform trap-cost and MM-operation benchmark.
+//! Head-to-head Linux platform trap-cost and MM-operation benchmark (x86-64 and arm64).
 //!
 //! Compares in one optimized invocation on the same host:
-//! 1. Native Linux raw `SYS_getpid` (`syscall` instruction).
+//! 1. Native Linux raw `SYS_getpid` (`syscall` / `svc #0` instruction).
 //! 2. [`PtracePlatform`] (`PTRACE_SYSEMU`).
-//! 3. [`SeccompTrapPlatform`] pure-futex (`spin_ns = 0`).
-//! 4. [`SeccompTrapPlatform`] default spin-then-futex (`spin_ns = 50_000`).
-//! 5. [`KvmPlatform`] (`LSTAR` + `KVM_SYNC_X86_REGS`), skipped cleanly if `/dev/kvm` is absent.
+//! 3. [`SeccompTrapPlatform`] pure-futex (`spin_ns = 0`) and spin-then-futex (`spin_ns = 50_000`)
+//!    (when available on the target architecture).
+//! 4. `KvmPlatform` (on x86-64 when `/dev/kvm` is present).
 //!
 //! Also measures the full 4 KiB page-fault round trip
 //! (`#PF -> Platform::map 4 KiB -> Platform::run resume -> next #PF`) and
 //! `Platform::map`, `Platform::protect`, and `Platform::unmap` (4 KiB)
 //! across every available backend, plus `KvmPlatform` bulk MM (256 MiB and 4 GiB)
-//! comparing 4 KiB leaf PTEs against 2 MiB leaf PDEs (`PDE_PS`).
+//! comparing 4 KiB leaf PTEs against 2 MiB leaf PDEs (`PDE_PS`) on x86-64.
 //!
 //! Run in an optimized build with:
 //! `cargo bench -p rvisor-kernel-platform --bench trap_cost`
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn main() {
-    eprintln!("trap_cost benchmark currently requires Linux x86_64");
+    eprintln!("trap_cost benchmark requires Linux x86_64 or aarch64");
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn main() {
     x86_64_bench::run();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn main() {
+    arm64_bench::run();
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -613,5 +621,418 @@ mod x86_64_bench {
 
         host.release_region(backing.id)
             .expect("release sparse backing");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod arm64_bench {
+    use core::arch::asm;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use rvisor_kernel_arch::Arch;
+    use rvisor_kernel_arch::arm64::{Arm64, CpuFeatures};
+    use rvisor_kernel_core::{
+        Access, Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, VcpuConfig, VcpuId,
+    };
+    use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
+
+    const PAGE: usize = 4096;
+    const PAGE_U64: u64 = 4096;
+    const SYS_GETPID: u64 = 172;
+    const SYS_EXIT: u64 = 93;
+
+    const NATIVE_ITERS: usize = 100_000;
+    const TRAP_WARMUP: usize = 500;
+    const TRAP_ITERS: usize = 2_000;
+    const FAULT_PAGES: usize = 257;
+    const FAULT_MEASURED_PER_ROUND: usize = FAULT_PAGES - 1;
+    const FAULT_WARMUP_ROUNDS: usize = 1;
+    const FAULT_ROUNDS: usize = 3;
+    const MM_WARMUP: usize = 50;
+    const MM_ITERS: usize = 500;
+
+    /// Guest arm64 machine code loop:
+    /// ```asm
+    /// .loop:
+    ///     mov  x8, #172     ; 0xD280_1588 (SYS_getpid)
+    ///     svc  #0           ; 0xD400_0001
+    ///     b    .loop        ; 0x17FF_FFFE (-8 bytes)
+    /// ```
+    const GUEST_GETPID_LOOP_INSNS: [u32; 3] = [0xD280_1588, 0xD400_0001, 0x17FF_FFFE];
+
+    /// Guest arm64 demand-fault loop:
+    /// Inputs: `x0 = base_va` (page-aligned unmapped window), `x1 = page_count`, `x2 = 1`.
+    /// ```asm
+    /// .loop:
+    ///     strb w2, [x0]            ; 0x3900_0002 -> #PF(WRITE)
+    ///     add  x0, x0, #4096       ; 0x9140_0400 (add x0, x0, #1, lsl #12)
+    ///     subs x1, x1, #1          ; 0xF100_0421
+    ///     b.ne .loop               ; 0x54FF_FFA1 (-12 bytes)
+    ///     mov  x8, #93             ; 0xD280_0BA8 (SYS_exit)
+    ///     svc  #0                  ; 0xD400_0001
+    ///     udf  #0                  ; 0x0000_0000
+    /// ```
+    const GUEST_PAGE_FAULT_LOOP_INSNS: [u32; 7] = [
+        0x3900_0002,
+        0x9140_0400,
+        0xF100_0421,
+        0x54FF_FFA1,
+        0xD280_0BA8,
+        0xD400_0001,
+        0x0000_0000,
+    ];
+
+    fn encode_insns(insns: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(insns.len() * 4);
+        for &w in insns {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn native_sys_getpid() -> i64 {
+        let ret: i64;
+        // SAFETY: `SYS_getpid` (172) is a read-only Linux syscall with no memory side effects.
+        unsafe {
+            asm!(
+                "svc #0",
+                inlateout("x8") SYS_GETPID as i64 => _,
+                lateout("x0") ret,
+                options(nostack, preserves_flags)
+            );
+        }
+        ret
+    }
+
+    struct Stats {
+        mean_ns: f64,
+        p50_ns: f64,
+        p95_ns: f64,
+        p99_ns: f64,
+    }
+
+    fn summarize(samples_ns: &mut [u64]) -> Stats {
+        samples_ns.sort_unstable();
+        let n = samples_ns.len();
+        let sum: u128 = samples_ns.iter().map(|&v| u128::from(v)).sum();
+        let mean_ns = (sum as f64) / (n as f64);
+        let p50_ns = samples_ns[n / 2] as f64;
+        let p95_ns = samples_ns[(n * 95) / 100] as f64;
+        let p99_ns = samples_ns[(n * 99) / 100] as f64;
+        Stats {
+            mean_ns,
+            p50_ns,
+            p95_ns,
+            p99_ns,
+        }
+    }
+
+    fn bench_native_getpid() -> f64 {
+        for _ in 0..10_000 {
+            black_box(native_sys_getpid());
+        }
+        let t0 = Instant::now();
+        for _ in 0..NATIVE_ITERS {
+            black_box(native_sys_getpid());
+        }
+        let elapsed = t0.elapsed().as_nanos() as f64;
+        elapsed / (NATIVE_ITERS as f64)
+    }
+
+    fn bench_platform_traps(
+        name: &str,
+        host: &LinuxHost,
+        platform: &dyn Platform,
+        vcpu_id: u32,
+        iters: usize,
+    ) -> Stats {
+        let code = encode_insns(&GUEST_GETPID_LOOP_INSNS);
+        let code_reg = host.alloc_backing(PAGE).expect("alloc code backing");
+        // SAFETY: `code_reg.base` points to `PAGE` freshly allocated writable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), code_reg.base as *mut u8, code.len());
+        }
+
+        let space = platform.new_address_space().expect("new_address_space");
+        let code_va = 0x0000_0000_0040_0000u64;
+        platform
+            .map(
+                space,
+                GuestRange::new(code_va, PAGE_U64),
+                MapSource::Extents(ExtentRun {
+                    region: code_reg.id,
+                    offset: 0,
+                    len: PAGE_U64,
+                }),
+                Prot::READ.union(Prot::EXEC),
+            )
+            .expect("map guest code");
+
+        let vcpu = platform
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(vcpu_id),
+                cpu_features: CpuFeatures::default(),
+            })
+            .expect("new_vcpu");
+
+        let mut regs = Arm64::init_user_regs(code_va, 0x0000_0000_0050_0000);
+
+        for _ in 0..TRAP_WARMUP {
+            let exit = platform.run(vcpu, space, &mut regs).expect("warmup run");
+            assert_eq!(exit, Exit::Syscall, "{name}: expected Exit::Syscall");
+            assert_eq!(regs.pt.x[8], SYS_GETPID, "{name}: expected SYS_getpid");
+            regs.pt.x[0] = 1234;
+        }
+
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let exit = platform.run(vcpu, space, &mut regs).expect("measured run");
+            let dt = t0.elapsed().as_nanos() as u64;
+            assert_eq!(exit, Exit::Syscall, "{name}: expected Exit::Syscall");
+            assert_eq!(regs.pt.x[8], SYS_GETPID, "{name}: expected SYS_getpid");
+            regs.pt.x[0] = 1234;
+            samples.push(dt);
+        }
+
+        platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        platform
+            .destroy_address_space(space)
+            .expect("destroy_address_space");
+        host.release_region(code_reg.id).expect("release code");
+
+        summarize(&mut samples)
+    }
+
+    fn bench_platform_page_faults(
+        name: &str,
+        host: &LinuxHost,
+        platform: &dyn Platform,
+        vcpu_id: u32,
+    ) -> Stats {
+        let code = encode_insns(&GUEST_PAGE_FAULT_LOOP_INSNS);
+        let code_reg = host.alloc_backing(PAGE).expect("alloc fault code backing");
+        let data_len = FAULT_PAGES * PAGE;
+        let data_reg = host
+            .alloc_backing(data_len)
+            .expect("alloc fault data backing");
+
+        // SAFETY: `code_reg.base` and `data_reg.base` point to freshly allocated writable regions.
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), code_reg.base as *mut u8, code.len());
+            for p in 0..FAULT_PAGES {
+                core::ptr::write_volatile((data_reg.base + p * PAGE) as *mut u8, 0);
+            }
+        }
+
+        let space = platform.new_address_space().expect("new_address_space");
+        let code_va = 0x0000_0000_0040_0000u64;
+        let fault_base_va = 0x0000_0000_0080_0000u64;
+        let fault_len_u64 = data_len as u64;
+
+        platform
+            .map(
+                space,
+                GuestRange::new(code_va, PAGE_U64),
+                MapSource::Extents(ExtentRun {
+                    region: code_reg.id,
+                    offset: 0,
+                    len: PAGE_U64,
+                }),
+                Prot::READ.union(Prot::EXEC),
+            )
+            .expect("map fault loop code");
+
+        let vcpu = platform
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(vcpu_id),
+                cpu_features: CpuFeatures::default(),
+            })
+            .expect("new_vcpu");
+
+        let expected_access = if platform.caps().precise_fault_access {
+            Access::WRITE
+        } else {
+            Access::UNKNOWN
+        };
+
+        let mut samples = Vec::with_capacity(FAULT_ROUNDS * FAULT_MEASURED_PER_ROUND);
+
+        for round in 0..(FAULT_WARMUP_ROUNDS + FAULT_ROUNDS) {
+            let measure = round >= FAULT_WARMUP_ROUNDS;
+            let mut regs = Arm64::init_user_regs(code_va, 0x0000_0000_0050_0000);
+            regs.pt.x[0] = fault_base_va;
+            regs.pt.x[1] = FAULT_PAGES as u64;
+            regs.pt.x[2] = 1;
+
+            let mut exit = platform.run(vcpu, space, &mut regs).expect("initial fault");
+            for page_idx in 0..FAULT_PAGES {
+                let expected_va = fault_base_va + (page_idx as u64) * PAGE_U64;
+                assert_eq!(
+                    exit,
+                    Exit::Fault {
+                        addr: expected_va,
+                        access: expected_access,
+                    },
+                    "{name}: expected #PF({expected_access:?}) at {expected_va:#x}"
+                );
+                let t0 = Instant::now();
+                platform
+                    .map(
+                        space,
+                        GuestRange::new(expected_va, PAGE_U64),
+                        MapSource::Extents(ExtentRun {
+                            region: data_reg.id,
+                            offset: (page_idx as u64) * PAGE_U64,
+                            len: PAGE_U64,
+                        }),
+                        Prot::READ.union(Prot::WRITE),
+                    )
+                    .expect("demand-map faulting page");
+                exit = platform
+                    .run(vcpu, space, &mut regs)
+                    .expect("resume after map");
+                let dt = t0.elapsed().as_nanos() as u64;
+                if measure && page_idx + 1 < FAULT_PAGES {
+                    samples.push(dt);
+                }
+            }
+            assert_eq!(exit, Exit::Syscall, "{name}: expected final SYS_exit");
+            assert_eq!(regs.pt.x[8], SYS_EXIT, "{name}: expected SYS_exit");
+
+            // SAFETY: `data_reg.base` owns `FAULT_PAGES * PAGE` readable/writable bytes.
+            unsafe {
+                for p in 0..FAULT_PAGES {
+                    let ptr = (data_reg.base + p * PAGE) as *mut u8;
+                    assert_eq!(
+                        core::ptr::read_volatile(ptr),
+                        1,
+                        "{name}: guest store missing on page {p}"
+                    );
+                    core::ptr::write_volatile(ptr, 0);
+                }
+            }
+            platform
+                .unmap(space, GuestRange::new(fault_base_va, fault_len_u64))
+                .expect("unmap fault window between rounds");
+        }
+
+        platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        platform
+            .destroy_address_space(space)
+            .expect("destroy_address_space");
+        host.release_region(data_reg.id).expect("release data");
+        host.release_region(code_reg.id).expect("release code");
+
+        summarize(&mut samples)
+    }
+
+    fn bench_platform_mm(host: &LinuxHost, platform: &dyn Platform) -> (Stats, Stats, Stats) {
+        let data_reg = host.alloc_backing(PAGE).expect("alloc data backing");
+        let space = platform.new_address_space().expect("new_address_space");
+        let target_va = 0x0000_0000_0060_0000u64;
+        let range = GuestRange::new(target_va, PAGE_U64);
+        let src = MapSource::Extents(ExtentRun {
+            region: data_reg.id,
+            offset: 0,
+            len: PAGE_U64,
+        });
+
+        for _ in 0..MM_WARMUP {
+            platform
+                .map(space, range, src, Prot::READ.union(Prot::WRITE))
+                .expect("warmup map");
+            platform
+                .protect(space, range, Prot::READ)
+                .expect("warmup protect");
+            platform.unmap(space, range).expect("warmup unmap");
+        }
+
+        let mut map_samples = Vec::with_capacity(MM_ITERS);
+        let mut prot_samples = Vec::with_capacity(MM_ITERS);
+        let mut unmap_samples = Vec::with_capacity(MM_ITERS);
+
+        for _ in 0..MM_ITERS {
+            let t0 = Instant::now();
+            platform
+                .map(space, range, src, Prot::READ.union(Prot::WRITE))
+                .expect("map");
+            map_samples.push(t0.elapsed().as_nanos() as u64);
+
+            let t1 = Instant::now();
+            platform.protect(space, range, Prot::READ).expect("protect");
+            prot_samples.push(t1.elapsed().as_nanos() as u64);
+
+            let t2 = Instant::now();
+            platform.unmap(space, range).expect("unmap");
+            unmap_samples.push(t2.elapsed().as_nanos() as u64);
+        }
+
+        platform
+            .destroy_address_space(space)
+            .expect("destroy_address_space");
+        host.release_region(data_reg.id).expect("release data");
+
+        (
+            summarize(&mut map_samples),
+            summarize(&mut prot_samples),
+            summarize(&mut unmap_samples),
+        )
+    }
+
+    fn print_trap_row(label: &str, s: &Stats) {
+        println!(
+            "{label:<36} | mean={:8.2} us | p50={:8.2} us | p95={:8.2} us | p99={:8.2} us",
+            s.mean_ns / 1_000.0,
+            s.p50_ns / 1_000.0,
+            s.p95_ns / 1_000.0,
+            s.p99_ns / 1_000.0,
+        );
+    }
+
+    fn print_mm_row(label: &str, map: &Stats, prot: &Stats, unmap: &Stats) {
+        println!(
+            "{label:<36} | map p50={:7.2} us (mean {:7.2}) | protect p50={:7.2} us (mean {:7.2}) | unmap p50={:7.2} us (mean {:7.2})",
+            map.p50_ns / 1_000.0,
+            map.mean_ns / 1_000.0,
+            prot.p50_ns / 1_000.0,
+            prot.mean_ns / 1_000.0,
+            unmap.p50_ns / 1_000.0,
+            unmap.mean_ns / 1_000.0,
+        );
+    }
+
+    pub fn run() {
+        let host = LinuxHost::new();
+
+        println!(
+            "=== arm64 Syscall Trap Cost (SYS_getpid, warmup={TRAP_WARMUP}, n={TRAP_ITERS}) ==="
+        );
+        let native_ns = bench_native_getpid();
+        println!(
+            "{:<36} | mean={:8.3} us ({:.1} ns/call, n={NATIVE_ITERS})",
+            "native Linux SYS_getpid",
+            native_ns / 1_000.0,
+            native_ns,
+        );
+
+        let ptrace = PtracePlatform::new().expect("PtracePlatform::new");
+        let ptrace_traps = bench_platform_traps("ptrace", &host, &ptrace, 1, TRAP_ITERS);
+        print_trap_row("PtracePlatform (PTRACE_SYSEMU)", &ptrace_traps);
+
+        println!();
+        println!(
+            "=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup={FAULT_WARMUP_ROUNDS}x{FAULT_MEASURED_PER_ROUND}, n={} faults) ===",
+            FAULT_ROUNDS * FAULT_MEASURED_PER_ROUND
+        );
+        let ptrace_pf = bench_platform_page_faults("ptrace-pf", &host, &ptrace, 11);
+        print_trap_row("PtracePlatform (fault+map+resume)", &ptrace_pf);
+
+        println!();
+        println!("=== arm64 Platform MM Operations (4 KiB, warmup={MM_WARMUP}, n={MM_ITERS}) ===");
+        let (pm, pp, pu) = bench_platform_mm(&host, &ptrace);
+        print_mm_row("PtracePlatform", &pm, &pp, &pu);
     }
 }

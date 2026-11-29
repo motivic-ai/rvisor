@@ -1,13 +1,15 @@
 /*
- * Freestanding static x86-64 guest benchmark binary for the 3-column
- * (native Linux | runsc | rvisor) syscall and page-fault scoreboard.
+ * Freestanding static Linux guest benchmark binary (x86-64 and arm64) for the
+ * 3-column (native Linux | runsc | rvisor) syscall and page-fault scoreboard.
  *
  * Compiled with:
  *   cc -O2 -static -nostdlib -no-pie -fno-stack-protector -fno-builtin -o scoreboard_guest scoreboard_guest.c
  *
- * Uses ONLY 6 raw Linux x86-64 syscalls (all implemented in Gate G1 rvisor-kernel-sys):
- *   SYS_write (1), SYS_mmap (9), SYS_munmap (11), SYS_getpid (39),
- *   SYS_clock_gettime (228), SYS_exit_group (231).
+ * Uses ONLY 6 raw Linux syscalls (all implemented in Gate G1 rvisor-kernel-sys):
+ *   x86-64:  SYS_write (1),  SYS_mmap (9),   SYS_munmap (11),  SYS_getpid (39),
+ *            SYS_clock_gettime (228), SYS_exit_group (231).
+ *   aarch64: SYS_write (64), SYS_mmap (222), SYS_munmap (215), SYS_getpid (172),
+ *            SYS_clock_gettime (113), SYS_exit_group (94).
  *
  * Zero libc startup noise (no brk/arch_prctl/ioctl/fstat/rseq/openat), so the exact
  * same ~9.5 KiB static ELF64 binary executes identically under native Linux, gVisor
@@ -21,12 +23,23 @@
 
 #include <stdint.h>
 
+#if defined(__x86_64__)
 #define SYS_WRITE         1L
 #define SYS_MMAP          9L
 #define SYS_MUNMAP        11L
 #define SYS_GETPID        39L
 #define SYS_CLOCK_GETTIME 228L
 #define SYS_EXIT_GROUP    231L
+#elif defined(__aarch64__)
+#define SYS_WRITE         64L
+#define SYS_MMAP          222L
+#define SYS_MUNMAP        215L
+#define SYS_GETPID        172L
+#define SYS_CLOCK_GETTIME 113L
+#define SYS_EXIT_GROUP    94L
+#else
+#error "scoreboard_guest.c supports Linux x86_64 and aarch64"
+#endif
 
 #define CLOCK_MONOTONIC   1L
 #define PROT_READ         1L
@@ -38,6 +51,8 @@ struct timespec_k {
     int64_t tv_sec;
     int64_t tv_nsec;
 };
+
+#if defined(__x86_64__)
 
 static inline int64_t raw_syscall0(int64_t nr) {
     int64_t ret;
@@ -104,6 +119,86 @@ static inline int64_t raw_syscall6(
     );
     return ret;
 }
+
+#elif defined(__aarch64__)
+
+static inline int64_t raw_syscall0(int64_t nr) {
+    register int64_t x8 __asm__("x8") = nr;
+    register int64_t x0 __asm__("x0");
+    __asm__ volatile(
+        "svc #0"
+        : "=r"(x0)
+        : "r"(x8)
+        : "memory"
+    );
+    return x0;
+}
+
+static inline int64_t raw_syscall1(int64_t nr, int64_t a0) {
+    register int64_t x8 __asm__("x8") = nr;
+    register int64_t x0 __asm__("x0") = a0;
+    __asm__ volatile(
+        "svc #0"
+        : "+r"(x0)
+        : "r"(x8)
+        : "memory"
+    );
+    return x0;
+}
+
+static inline int64_t raw_syscall2(int64_t nr, int64_t a0, int64_t a1) {
+    register int64_t x8 __asm__("x8") = nr;
+    register int64_t x0 __asm__("x0") = a0;
+    register int64_t x1 __asm__("x1") = a1;
+    __asm__ volatile(
+        "svc #0"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1)
+        : "memory"
+    );
+    return x0;
+}
+
+static inline int64_t raw_syscall3(int64_t nr, int64_t a0, int64_t a1, int64_t a2) {
+    register int64_t x8 __asm__("x8") = nr;
+    register int64_t x0 __asm__("x0") = a0;
+    register int64_t x1 __asm__("x1") = a1;
+    register int64_t x2 __asm__("x2") = a2;
+    __asm__ volatile(
+        "svc #0"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2)
+        : "memory"
+    );
+    return x0;
+}
+
+static inline int64_t raw_syscall6(
+    int64_t nr,
+    int64_t a0,
+    int64_t a1,
+    int64_t a2,
+    int64_t a3,
+    int64_t a4,
+    int64_t a5
+) {
+    register int64_t x8 __asm__("x8") = nr;
+    register int64_t x0 __asm__("x0") = a0;
+    register int64_t x1 __asm__("x1") = a1;
+    register int64_t x2 __asm__("x2") = a2;
+    register int64_t x3 __asm__("x3") = a3;
+    register int64_t x4 __asm__("x4") = a4;
+    register int64_t x5 __asm__("x5") = a5;
+    __asm__ volatile(
+        "svc #0"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+        : "memory"
+    );
+    return x0;
+}
+
+#endif
 
 static uint64_t mono_ns(void) {
     struct timespec_k ts;
@@ -272,6 +367,7 @@ void c_start(uint64_t *sp) {
     __builtin_unreachable();
 }
 
+#if defined(__x86_64__)
 __attribute__((naked, noreturn))
 void _start(void) {
     __asm__ volatile(
@@ -282,3 +378,17 @@ void _start(void) {
         "ud2\n"
     );
 }
+#elif defined(__aarch64__)
+__asm__(
+    ".text\n"
+    ".global _start\n"
+    ".type _start, %function\n"
+    "_start:\n"
+    "    mov x29, xzr\n"
+    "    mov x30, xzr\n"
+    "    mov x0, sp\n"
+    "    and sp, x0, #-16\n"
+    "    bl c_start\n"
+    "    udf #0\n"
+);
+#endif
