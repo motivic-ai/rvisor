@@ -266,6 +266,14 @@ pub trait GuestMemory: Send + Sync {
     fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), PassthroughError>;
 }
 
+/// Blocking source of broker poll-readiness notifications. It does not borrow the
+/// transport, so a thread waiting on it never keeps the broker connection open.
+pub trait PollNotifier: Send {
+    /// Blocks until the broker may have latched readiness on some armed descriptor;
+    /// `false` once no further notification can arrive (the broker connection ended).
+    fn wait(&mut self) -> bool;
+}
+
 /// Safe abstraction over the per-sandbox device broker (`rvisor-warden-gpuio` or mock).
 ///
 /// The broker knows no driver ABI: it holds host device descriptors, maps the
@@ -311,6 +319,11 @@ pub trait BrokerTransport: Send + Sync {
 
     /// Take (read and clear) the latched poll readiness bits for `fd`.
     fn take_poll_latch(&self, fd: BrokerFdId) -> Result<u32, PassthroughError>;
+
+    /// Notifications that some [`Self::arm_poll`] latch may be set, if this broker sends them.
+    fn poll_notifier(&self) -> Option<Box<dyn PollNotifier>> {
+        None
+    }
 
     /// Fixed base virtual address where the broker maps its shared parameter arena.
     fn arena_base(&self) -> u64;

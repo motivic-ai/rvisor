@@ -179,6 +179,14 @@ impl BrokerChild {
     pub fn wait_exit(&mut self) -> std::process::ExitStatus {
         self.child.wait_with_timeout(Duration::from_secs(5))
     }
+
+    /// Kill and reap the broker now (a broker crash).
+    pub fn kill(&mut self) {
+        if let Some(mut child) = self.child.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 /// Broker CLI arguments for a `/dev/dxg`-only broker.
@@ -308,8 +316,26 @@ pub struct SideView<'a> {
 impl SideView<'_> {
     /// Whether the guest has written `needle` to stdout so far.
     pub fn stdout_contains(&self, needle: &str) -> bool {
+        self.stdout_count(needle) > 0
+    }
+
+    /// How many times the guest has written `needle` to stdout so far.
+    pub fn stdout_count(&self, needle: &str) -> usize {
         let out = self.stdout.lock().unwrap_or_else(|e| e.into_inner());
-        out.windows(needle.len()).any(|w| w == needle.as_bytes())
+        out.windows(needle.len())
+            .filter(|w| *w == needle.as_bytes())
+            .count()
+    }
+
+    /// Wait until the guest has written `needle` `count` times; `false` if it exited first.
+    pub fn wait_stdout(&self, needle: &str, count: usize) -> bool {
+        while self.stdout_count(needle) < count {
+            if self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            thread::sleep(Duration::from_micros(100));
+        }
+        true
     }
 }
 

@@ -7,25 +7,29 @@
 //! description releases the broker descriptor ([`FileOps::release`]).
 //! Guest-visible device numbers are virtual (`nvidia0..N`, fixed majors).
 //!
-//! Not yet supported: blocking `poll`/`select` and `epoll` on NVIDIA files. The broker
-//! only latches readiness for `TakePollLatch` and never notifies the warden, so there is
-//! nothing to wake a waiter: a blocking `poll` sleeps until its timeout (forever for
-//! `-1`) even after the broker latched an event, and `epoll_ctl(ADD)` fails with `EPERM`
-//! (Linux accepts it). `/dev/dxg`
-//! has no `.poll` in `dxgkrnl`, so its `EPERM` matches Linux.
+//! Blocking `poll`/`select` and `epoll` on NVIDIA files: readiness is the broker's poll
+//! latch, taken (read and cleared) by every readiness check, like `nvidia_poll`'s dataless
+//! event flag. One host thread per installed proxy blocks on the broker's
+//! [`PollNotifier`] and wakes every registered waiter, which then re-checks. Without a
+//! notifier (an `N - 1` broker) blocking `poll` only returns on its timeout and
+//! `epoll_ctl(ADD)` fails with `EPERM`. When the broker connection ends the thread wakes
+//! the waiters a last time and exits; their re-check then reports `POLLERR`.
+//! `/dev/dxg` has no `.poll` in `dxgkrnl`, so its `EPERM` matches Linux.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_fs::{
     CreateInodeSpec, FileKind, FileOpContext, FileOps, Filesystem, GuestMemoryIo, O_ACCMODE,
-    OpenFlags, PollEvents, Stat, Vfs, makedev,
+    OpenFlags, PollEvents, ReadinessListener, Stat, Vfs, makedev,
 };
 use rvisor_kernel_table::RegisteredThread;
 
 use crate::dxg::{DxgError, DxgProxy};
 use crate::nvidia::{IoctlCaller, NvidiaProxy};
-use crate::passthrough::{BrokerTransport, GuestFd, GuestMemory, PassthroughError};
+use crate::passthrough::{BrokerTransport, GuestFd, GuestMemory, PassthroughError, PollNotifier};
 
 /// File kind of `/dev/nvidiactl`, `/dev/nvidia<N>`, and `/dev/nvidia-uvm`.
 pub const NVIDIA_FILE_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE + 16);
@@ -48,14 +52,21 @@ const NVIDIA_POLL_EVENTS: u32 = PollEvents::IN.0 | PollEvents::PRI.0;
 
 /// Register [`NVIDIA_FILE_KIND`] in `vfs` and create `nvidiactl`, `nvidia-uvm`,
 /// and `nvidia0..N` (one per assigned GPU) in `dev`, the sandbox's devfs.
+/// Starts the readiness thread when the broker sends poll notifications.
 pub fn install_nvidia_devices<B: BrokerTransport + 'static>(
     vfs: &Vfs,
     thread: &RegisteredThread,
     dev: &Filesystem,
     proxy: Arc<NvidiaProxy<B>>,
-) -> Result<(), Errno> {
+) -> Result<Arc<NvidiaDeviceFile<B>>, Errno> {
     let gpus = proxy.assigned_gpus().len() as u32;
-    vfs.register_file_ops(NVIDIA_FILE_KIND, Arc::new(NvidiaDeviceFile { proxy }));
+    let waiters = proxy
+        .passthrough()
+        .broker()
+        .poll_notifier()
+        .and_then(spawn_poll_waker);
+    let file = Arc::new(NvidiaDeviceFile { proxy, waiters });
+    vfs.register_file_ops(NVIDIA_FILE_KIND, Arc::clone(&file) as Arc<dyn FileOps>);
     let ctl = makedev(NVIDIA_MAJOR, NVIDIA_CTL_MINOR);
     add_node(thread, dev, b"nvidiactl", ctl, NVIDIA_FILE_KIND, NODE_CTL)?;
     let uvm = makedev(NVIDIA_UVM_MAJOR, 0);
@@ -72,7 +83,66 @@ pub fn install_nvidia_devices<B: BrokerTransport + 'static>(
             u64::from(minor),
         )?;
     }
-    Ok(())
+    Ok(file)
+}
+
+/// Readiness listeners of blocked `poll`/`epoll` callers on NVIDIA files.
+#[derive(Default)]
+struct PollWaiters {
+    next: AtomicU64,
+    list: Mutex<Vec<(u64, Arc<dyn ReadinessListener>)>>,
+}
+
+impl PollWaiters {
+    fn add(&self, listener: Arc<dyn ReadinessListener>) -> u64 {
+        let token = self.next.fetch_add(1, Ordering::Relaxed);
+        self.list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((token, listener));
+        token
+    }
+
+    fn remove(&self, token: u64) {
+        self.list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(t, _)| *t != token);
+    }
+
+    fn len(&self) -> usize {
+        self.list.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Wake every waiter outside the list lock; each re-checks its own descriptor.
+    fn wake_all(&self) {
+        let snapshot: Vec<_> = self
+            .list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, l)| Arc::clone(l))
+            .collect();
+        for listener in snapshot {
+            listener.on_ready(PollEvents::EMPTY);
+        }
+    }
+}
+
+/// One thread per proxy: wake all waiters per broker notification, and once more at the end.
+fn spawn_poll_waker(mut notifier: Box<dyn PollNotifier>) -> Option<Arc<PollWaiters>> {
+    let waiters = Arc::new(PollWaiters::default());
+    let bg = Arc::clone(&waiters);
+    thread::Builder::new()
+        .name("gpu-poll-wake".into())
+        .spawn(move || {
+            while notifier.wait() {
+                bg.wake_all();
+            }
+            bg.wake_all();
+        })
+        .ok()?;
+    Some(waiters)
 }
 
 /// Register [`DXG_FILE_KIND`] in `vfs` and create `dxg` in `dev`, the sandbox's devfs.
@@ -108,6 +178,14 @@ fn add_node(
 /// keyed by its [`GuestFd`] side-table id in `backend_id`; the node tag sits in `backend_aux`.
 pub struct NvidiaDeviceFile<B: BrokerTransport> {
     proxy: Arc<NvidiaProxy<B>>,
+    waiters: Option<Arc<PollWaiters>>,
+}
+
+impl<B: BrokerTransport> NvidiaDeviceFile<B> {
+    /// Number of registered `poll`/`epoll` waiters (for teardown checks).
+    pub fn poll_waiter_count(&self) -> usize {
+        self.waiters.as_ref().map_or(0, |w| w.len())
+    }
 }
 
 impl<B: BrokerTransport> FileOps for NvidiaDeviceFile<B> {
@@ -193,6 +271,25 @@ impl<B: BrokerTransport> FileOps for NvidiaDeviceFile<B> {
             Ok(bits) => PollEvents(bits),
             Err(_) => PollEvents::ERR,
         }
+    }
+
+    fn register_waiter(
+        &self,
+        _ctx: &FileOpContext<'_>,
+        listener: Arc<dyn ReadinessListener>,
+    ) -> Result<u64, Errno> {
+        let waiters = self.waiters.as_ref().ok_or(Errno::EPERM)?;
+        Ok(waiters.add(listener))
+    }
+
+    fn unregister_waiter(&self, _ctx: &FileOpContext<'_>, token: u64) {
+        if let Some(waiters) = &self.waiters {
+            waiters.remove(token);
+        }
+    }
+
+    fn supports_epoll(&self, ctx: &FileOpContext<'_>) -> bool {
+        self.waiters.is_some() && !ctx.flags.contains(OpenFlags::PATH)
     }
 }
 

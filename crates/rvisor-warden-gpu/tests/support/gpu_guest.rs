@@ -1,5 +1,6 @@
 // Static musl x86-64 guest for `gpu_chardev` and `bench_gpu_chardev`, built on demand
-// with `rustc`. `argv[1]` is `nvidia`, `dxg`, or `bench`; nonzero exit codes pinpoint the failing step.
+// with `rustc`. `argv[1]` is `nvidia`, `dxg`, `bench`, `pollwait`, `brokerdeath`, or
+// `pollbench`; nonzero exit codes pinpoint the failing step.
 #![no_main]
 
 use std::ffi::{c_int, c_void};
@@ -13,6 +14,8 @@ const ENOSYS: c_int = 38;
 const EOPNOTSUPP: c_int = 95;
 const EPOLL_CTL_ADD: c_int = 1;
 const POLLIN: i16 = 1;
+const POLLERR: i16 = 8;
+const EPOLLIN: u32 = 1;
 const PROT_RW: c_int = 3;
 const MAP_PRIVATE: c_int = 0x02;
 const MAP_FIXED: c_int = 0x10;
@@ -30,6 +33,8 @@ const NV_ESC_CARD_INFO: u32 = iowr(NV_MAGIC, 0xC8, (NV_MAX_DEVICES * NV_CARD_INF
 const NV_ESC_CARD_INFO_SHORT: u32 = iowr(NV_MAGIC, 0xC8, 512);
 const NV_ESC_UNKNOWN: u32 = iowr(NV_MAGIC, 0xEE, 16);
 const NV_ESC_ATTACH_GPUS_TO_FD: u32 = iowr(NV_MAGIC, 0xD4, 16);
+// Passthrough escape the poll tests use as the "dequeue the event" step (drains a socket device).
+const NV_ESC_CHECK_VERSION_STR: u32 = iowr(NV_MAGIC, 0xD2, 72);
 const VIRTUAL_GPU_ID: u32 = 0x0001_0000;
 
 // Must match `gpu_chardev.rs`.
@@ -56,13 +61,13 @@ struct EpollEvent {
     data: u64,
 }
 
-/// `epoll_ctl(EPOLL_CTL_ADD, fd)` must fail with `EPERM` (no epoll wakeups for these files yet).
-fn epoll_add_is_eperm(fd: c_int) -> bool {
+/// `epoll_ctl(EPOLL_CTL_ADD, fd)` result in a fresh epoll instance.
+fn epoll_add(fd: c_int) -> c_int {
     let epfd = unsafe { epoll_create1(0) };
-    let mut ev = EpollEvent { events: POLLIN as u32, data: 0 };
-    let denied = epfd >= 0 && expect_errno(unsafe { epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut ev) }, EPERM).is_ok();
+    let mut ev = EpollEvent { events: EPOLLIN, data: 0 };
+    let ret = if epfd < 0 { -2 } else { unsafe { epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut ev) } };
     unsafe { close(epfd) };
-    denied
+    ret
 }
 
 #[repr(C)]
@@ -112,6 +117,7 @@ unsafe extern "C" {
     fn getppid() -> c_int;
     fn epoll_create1(flags: c_int) -> c_int;
     fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut EpollEvent) -> c_int;
+    fn epoll_wait(epfd: c_int, events: *mut EpollEvent, max: c_int, timeout: c_int) -> c_int;
     fn __errno_location() -> *mut c_int;
 }
 
@@ -207,7 +213,7 @@ fn nvidia_steps() -> Result<(), c_int> {
     // File-backed mmap is ENOSYS in the kernel today; expect ENODEV once #281 lands.
     let mapped = unsafe { mmap(std::ptr::null_mut(), 4096, PROT_RW, MAP_PRIVATE, gpu0, 0) };
     expect_errno(mapped as isize as c_int, ENOSYS).map_err(|()| 25)?;
-    if !epoll_add_is_eperm(ctl) {
+    if epoll_add(ctl) != 0 {
         return Err(26);
     }
 
@@ -306,9 +312,7 @@ fn dxg_steps() -> Result<(), c_int> {
     let mut alloc = [0u8; 0x48];
     expect_errno(ioctl_ptr(dxg, LX_DXCREATEALLOCATION, alloc.as_mut_ptr()), EOPNOTSUPP)
         .map_err(|()| 45)?;
-    if !epoll_add_is_eperm(dxg) {
-        return Err(47);
-    }
+    expect_errno(epoll_add(dxg), EPERM).map_err(|()| 47)?;
     say(&format!(
         "DXG luid={:08x}:{:08x} type={adapter_type:#x}\n",
         adapter.luid_high, adapter.luid_low
@@ -375,6 +379,146 @@ fn bench_steps(iters: usize, rounds: usize) -> Result<(), c_int> {
     Ok(())
 }
 
+/// A blocking wait must have slept at least this long (the host raises after 200 ms).
+const MIN_BLOCK_NS: u64 = 50_000_000;
+const EARLY_SLEEP_MS: c_int = 300;
+const CTL_DATA: u64 = 0xC71;
+const GPU_DATA: u64 = 0x6D0;
+
+/// `poll` with no descriptors (musl's `nanosleep` needs `clock_nanosleep`, which rvisor lacks).
+fn sleep_ms(ms: c_int) {
+    unsafe { poll(std::ptr::null_mut(), 0, ms) };
+}
+
+/// Dequeue the event, as libcuda does after a wakeup (a no-op on the mock driver).
+fn ack(fd: c_int) {
+    let mut buf = [0u8; 72];
+    ioctl_ptr(fd, NV_ESC_CHECK_VERSION_STR, buf.as_mut_ptr());
+}
+
+fn poll2(ctl: c_int, gpu0: c_int, timeout: c_int) -> (c_int, i16, i16) {
+    let mut fds = [
+        PollFd { fd: ctl, events: POLLIN, revents: -1 },
+        PollFd { fd: gpu0, events: POLLIN, revents: -1 },
+    ];
+    let n = unsafe { poll(fds.as_mut_ptr(), 2, timeout) };
+    (n, fds[0].revents, fds[1].revents)
+}
+
+fn epoll_wait_one(epfd: c_int, timeout: c_int) -> (c_int, u32, u64) {
+    let mut evs = [EpollEvent { events: 0, data: 0 }, EpollEvent { events: 0, data: 0 }];
+    let n = unsafe { epoll_wait(epfd, evs.as_mut_ptr(), 2, timeout) };
+    (n, evs[0].events, evs[0].data)
+}
+
+/// The host raises one `POLLIN` on `nvidiactl` after each marker: 200 ms after the
+/// `BLOCK` ones (the guest is asleep in the wait), right away after the `EARLY` ones
+/// (the guest only starts waiting 300 ms later). Each event is seen exactly once, on
+/// `nvidiactl` only. The guest exits with both descriptors still in an epoll set.
+fn pollwait_steps() -> Result<(), c_int> {
+    let ctl = open_dev(b"/dev/nvidiactl\0");
+    let gpu0 = open_dev(b"/dev/nvidia0\0");
+    if ctl < 0 || gpu0 < 0 {
+        return Err(60);
+    }
+    if poll2(ctl, gpu0, 0) != (0, 0, 0) {
+        return Err(61);
+    }
+
+    say("POLL BLOCK\n");
+    let t0 = now_ns();
+    if poll2(ctl, gpu0, -1) != (1, POLLIN, 0) {
+        return Err(62);
+    }
+    if now_ns() - t0 < MIN_BLOCK_NS {
+        return Err(63);
+    }
+    ack(ctl);
+    if poll2(ctl, gpu0, 0) != (0, 0, 0) {
+        return Err(64);
+    }
+
+    say("POLL EARLY\n");
+    sleep_ms(EARLY_SLEEP_MS);
+    if poll2(ctl, gpu0, -1) != (1, POLLIN, 0) {
+        return Err(65);
+    }
+    ack(ctl);
+    if poll2(ctl, gpu0, 0) != (0, 0, 0) {
+        return Err(66);
+    }
+
+    let epfd = unsafe { epoll_create1(0) };
+    let mut ev_ctl = EpollEvent { events: EPOLLIN, data: CTL_DATA };
+    let mut ev_gpu = EpollEvent { events: EPOLLIN, data: GPU_DATA };
+    if epfd < 0
+        || unsafe { epoll_ctl(epfd, EPOLL_CTL_ADD, ctl, &mut ev_ctl) } != 0
+        || unsafe { epoll_ctl(epfd, EPOLL_CTL_ADD, gpu0, &mut ev_gpu) } != 0
+    {
+        return Err(67);
+    }
+    if epoll_wait_one(epfd, 0).0 != 0 {
+        return Err(68);
+    }
+
+    say("EPOLL BLOCK\n");
+    let t0 = now_ns();
+    if epoll_wait_one(epfd, -1) != (1, EPOLLIN, CTL_DATA) {
+        return Err(69);
+    }
+    if now_ns() - t0 < MIN_BLOCK_NS {
+        return Err(70);
+    }
+    ack(ctl);
+    if epoll_wait_one(epfd, 0).0 != 0 {
+        return Err(71);
+    }
+
+    say("EPOLL EARLY\n");
+    sleep_ms(EARLY_SLEEP_MS);
+    if epoll_wait_one(epfd, -1) != (1, EPOLLIN, CTL_DATA) {
+        return Err(72);
+    }
+    ack(ctl);
+    if epoll_wait_one(epfd, 0).0 != 0 {
+        return Err(73);
+    }
+    Ok(())
+}
+
+/// Blocks in `poll(-1)` until the host kills the broker; the wakeup must report `POLLERR`.
+fn brokerdeath_steps() -> Result<(), c_int> {
+    let ctl = open_dev(b"/dev/nvidiactl\0");
+    if ctl < 0 {
+        return Err(80);
+    }
+    say("DEATH BLOCK\n");
+    let mut fds = [PollFd { fd: ctl, events: POLLIN, revents: 0 }];
+    if unsafe { poll(fds.as_mut_ptr(), 1, -1) } != 1 || fds[0].revents & POLLERR == 0 {
+        return Err(81);
+    }
+    Ok(())
+}
+
+/// Per wakeup, prints `WOKE <monotonic ns>` right after `poll(-1)` returns, then acks.
+fn pollbench_steps(iters: usize) -> Result<(), c_int> {
+    let ctl = open_dev(b"/dev/nvidiactl\0");
+    if ctl < 0 {
+        return Err(90);
+    }
+    say("BENCH READY\n");
+    for _ in 0..iters {
+        let mut fds = [PollFd { fd: ctl, events: POLLIN, revents: 0 }];
+        if unsafe { poll(fds.as_mut_ptr(), 1, -1) } != 1 || fds[0].revents != POLLIN {
+            return Err(91);
+        }
+        let woke = now_ns();
+        ack(ctl);
+        say(&format!("WOKE {woke}\n"));
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
     let arg = |i: usize| -> &[u8] {
@@ -390,6 +534,9 @@ pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
         b"nvidia" => nvidia_steps(),
         b"dxg" => dxg_steps(),
         b"bench" => bench_steps(parse(2, 2000), parse(3, 3)),
+        b"pollwait" => pollwait_steps(),
+        b"brokerdeath" => brokerdeath_steps(),
+        b"pollbench" => pollbench_steps(parse(2, 300)),
         _ => Err(2),
     };
     match result {

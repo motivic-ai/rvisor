@@ -7,9 +7,14 @@
 //! behind `MockNvidiaBroker`; no NVIDIA driver on this host) and `DxgProxy` over a real
 //! `rvisor-warden-gpuio` broker child (live `/dev/dxg`; skipped with a `SKIP` line on
 //! stdout when absent, a failure under `RVISOR_REQUIRE_DXG=1`).
+//!
+//! Blocking `poll`/`epoll_wait` on NVIDIA files wake on host events raised by the mock
+//! driver and, end to end, by a real broker child watching socket-pair "devices".
 
 #[path = "support/sandbox.rs"]
 mod sandbox;
+#[path = "support/socket_nvidia.rs"]
+mod socket_nvidia;
 
 use std::path::Path;
 use std::process::Command;
@@ -17,8 +22,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_fs::{
-    FdTable, Filesystem, MemFs, MountFlags, OpenFlags, PollEvents, Vfs, major, minor,
+    EPOLL_CTL_ADD, EPOLLIN, EpollEvent, FdTable, Filesystem, MemFs, MountFlags, OpenFlags,
+    PollEvents, Vfs, major, minor,
 };
 use rvisor_kernel_sys::TaskExit;
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
@@ -28,11 +35,12 @@ use rvisor_warden_gpu::chardev::{
 };
 use rvisor_warden_gpu::dxg::{DXG_DEVICE_PATH, DxgProxy};
 use rvisor_warden_gpu::nvidia::{GpuUuid, HostGpuConfig, MockNvidiaBroker, NvidiaProxy};
-use rvisor_warden_gpu::passthrough::CapabilityMask;
+use rvisor_warden_gpu::passthrough::{BrokerFdId, BrokerTransport, CapabilityMask};
 
 use sandbox::{
     BrokerChild, GuestRun, PASS_MARKER, SideView, TempDir, broker_args, compile_guest, run_guest,
 };
+use socket_nvidia::SocketNvidiaTransport;
 
 // Must match `support/gpu_guest.rs`.
 const HOST_GPU_IDS: [u32; 2] = [0x0000_0A00, 0x0000_0B00];
@@ -42,8 +50,13 @@ const VIRTUAL_GPU_ID: u32 = 0x0001_0000;
 const NV_ESC_ATTACH_GPUS_TO_FD_NR: u64 = 0xD4;
 
 const ARENA_BASE: u64 = 0x0000_3A00_0000_0000;
+/// Per-test arena bases for the socket-device broker tests (disjoint from `ARENA_BASE`).
+const POLL_ARENA_BASE: u64 = 0x0000_3A40_0000_0000;
+const DEATH_ARENA_BASE: u64 = 0x0000_3A80_0000_0000;
 const ARENA_SIZE: usize = 4 * 1024 * 1024;
 const GUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// A missed wakeup leaves the guest in `poll(-1)` until this watchdog kills it.
+const POLL_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn host_gpu(host_gpu_id: u32, host_minor: u32, pci_device_id: u16) -> HostGpuConfig {
     HostGpuConfig {
@@ -63,18 +76,34 @@ fn host_gpu(host_gpu_id: u32, host_minor: u32, pci_device_id: u16) -> HostGpuCon
     }
 }
 
-/// Two host GPUs; only the second is assigned to the sandbox.
-fn mock_nvidia_proxy() -> Arc<NvidiaProxy<MockNvidiaBroker>> {
-    let gpus = vec![
+fn host_gpus() -> Vec<HostGpuConfig> {
+    vec![
         host_gpu(HOST_GPU_IDS[0], 3, 0x1111),
         host_gpu(HOST_GPU_IDS[1], 7, ASSIGNED_PCI_DEVICE_ID),
-    ];
-    let broker = MockNvidiaBroker::new(gpus.clone());
+    ]
+}
+
+/// Two host GPUs; only the second is assigned to the sandbox.
+fn mock_nvidia_proxy() -> Arc<NvidiaProxy<MockNvidiaBroker>> {
+    nvidia_proxy(MockNvidiaBroker::new(host_gpus()))
+}
+
+fn nvidia_proxy<B: BrokerTransport>(broker: B) -> Arc<NvidiaProxy<B>> {
     Arc::new(NvidiaProxy::new(
         broker,
-        vec![gpus[1].clone()],
+        vec![host_gpus()[1].clone()],
         CapabilityMask::DEFAULT_COMPUTE,
     ))
+}
+
+fn ctl_broker_fd<B: BrokerTransport>(proxy: &NvidiaProxy<B>) -> BrokerFdId {
+    proxy
+        .passthrough()
+        .open_fds()
+        .into_iter()
+        .find(|f| f.virtual_minor == NVIDIA_CTL_MINOR)
+        .expect("guest opened /dev/nvidiactl")
+        .broker_fd
 }
 
 /// Re-exec target running the real broker CLI in its own process (distinct TGID).
@@ -86,7 +115,7 @@ fn subproc_gpuio_broker_helper() {
     std::process::exit(rvisor_warden_gpuio::run_broker_cli(args.split('\x1f')));
 }
 
-fn spawn_broker(dir: &TempDir) -> BrokerChild {
+fn spawn_broker(dir: &TempDir, arena_base: u64) -> BrokerChild {
     let socket = dir.0.join("gpuio.sock");
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args([
@@ -97,7 +126,7 @@ fn spawn_broker(dir: &TempDir) -> BrokerChild {
     ])
     .env(
         "RVISOR_GPU_CHARDEV_BROKER_ARGS",
-        broker_args(&socket, ARENA_BASE, ARENA_SIZE).join("\x1f"),
+        broker_args(&socket, arena_base, ARENA_SIZE).join("\x1f"),
     );
     BrokerChild::spawn(cmd, socket)
 }
@@ -156,17 +185,11 @@ fn nvidia_device_files_virtual_numbers_poll_latch_path_and_release() {
     assert_eq!(broker.open_fd_count(), 2);
 
     // Poll readiness comes from the broker's latched host events, then clears.
-    let ctl_entry = proxy
-        .passthrough()
-        .open_fds()
-        .into_iter()
-        .find(|f| f.virtual_minor == NVIDIA_CTL_MINOR)
-        .unwrap();
     assert_eq!(
         env.vfs.poll_readiness(&env.thread, &env.fds, ctl).unwrap(),
         PollEvents::EMPTY
     );
-    broker.inject_poll_event(ctl_entry.broker_fd, PollEvents::PRI.0);
+    broker.inject_poll_event(ctl_broker_fd(&proxy), PollEvents::PRI.0);
     assert_eq!(
         env.vfs.poll_readiness(&env.thread, &env.fds, ctl).unwrap(),
         PollEvents::PRI
@@ -190,6 +213,129 @@ fn nvidia_device_files_virtual_numbers_poll_latch_path_and_release() {
     env.vfs.close(&env.thread, &env.fds, ctl).unwrap();
     assert_eq!(broker.open_fd_count(), 0);
     assert!(proxy.passthrough().open_fds().is_empty());
+}
+
+#[test]
+fn nvidia_epoll_add_needs_broker_poll_notifications() {
+    let epoll_add = |proxy| {
+        let env = host_vfs();
+        install_nvidia_devices(&env.vfs, &env.thread, &env.dev, proxy).unwrap();
+        let ctl = env
+            .vfs
+            .open(
+                &env.thread,
+                env.fs_ctx,
+                &env.fds,
+                b"/dev/nvidiactl",
+                OpenFlags::RDWR,
+                0,
+            )
+            .unwrap();
+        let epfd = env.vfs.epoll_create1(&env.thread, &env.fds, 0).unwrap();
+        let ev = EpollEvent {
+            events: EPOLLIN,
+            data: 0,
+        };
+        env.vfs
+            .epoll_ctl(&env.thread, &env.fds, epfd, EPOLL_CTL_ADD, ctl, Some(ev))
+    };
+    assert_eq!(epoll_add(mock_nvidia_proxy()), Ok(()));
+    // An `N - 1` broker sends no notifications: Linux-incompatible, but nothing could wake it.
+    let n_minus_1 = MockNvidiaBroker::new(host_gpus()).without_poll_notifier();
+    assert_eq!(epoll_add(nvidia_proxy(n_minus_1)), Err(Errno::EPERM));
+}
+
+/// Host side of the guest's `pollwait` steps: one `POLLIN` on `nvidiactl` per marker.
+fn raise_pollwait_events(view: SideView<'_>, raise: impl Fn()) {
+    for (marker, delay_ms) in [
+        ("POLL BLOCK", 200),
+        ("POLL EARLY", 0),
+        ("EPOLL BLOCK", 200),
+        ("EPOLL EARLY", 0),
+    ] {
+        if !view.wait_stdout(marker, 1) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        raise();
+    }
+}
+
+#[test]
+fn live_guest_blocking_poll_and_epoll_wake_on_mock_driver_events() {
+    let elf = compile_guest();
+    let proxy = mock_nvidia_proxy();
+    let mut file = None;
+    let run = run_guest(
+        &elf,
+        &[b"/bin/gpu_guest", b"pollwait"],
+        POLL_TIMEOUT,
+        |vfs, thread, dev| {
+            file = Some(install_nvidia_devices(vfs, thread, dev, Arc::clone(&proxy)).unwrap());
+        },
+        |view| {
+            raise_pollwait_events(view, || {
+                let broker = proxy.passthrough().broker();
+                broker.inject_poll_event(ctl_broker_fd(&proxy), PollEvents::IN.0);
+            });
+        },
+    );
+    assert_guest_passed(&run);
+    assert_eq!(file.unwrap().poll_waiter_count(), 0, "exit leaked waiters");
+    assert_eq!(proxy.passthrough().broker().open_fd_count(), 0);
+}
+
+#[test]
+fn live_guest_blocking_poll_and_epoll_wake_through_gpuio_broker() {
+    let elf = compile_guest();
+    let dir = TempDir::new("rvisor-gpu-poll");
+    let mut broker = spawn_broker(&dir, POLL_ARENA_BASE);
+    let proxy = nvidia_proxy(SocketNvidiaTransport::attach(&broker.socket_path));
+    let mut file = None;
+    let run = run_guest(
+        &elf,
+        &[b"/bin/gpu_guest", b"pollwait"],
+        POLL_TIMEOUT,
+        |vfs, thread, dev| {
+            file = Some(install_nvidia_devices(vfs, thread, dev, Arc::clone(&proxy)).unwrap());
+        },
+        |view| {
+            raise_pollwait_events(view, || {
+                proxy.passthrough().broker().raise(ctl_broker_fd(&proxy));
+            });
+        },
+    );
+    assert_guest_passed(&run);
+    assert_eq!(file.take().unwrap().poll_waiter_count(), 0);
+    assert!(proxy.passthrough().open_fds().is_empty());
+    drop(proxy);
+    assert!(
+        broker.wait_exit().success(),
+        "last close must end the broker"
+    );
+}
+
+#[test]
+fn live_guest_blocked_poll_reports_pollerr_when_broker_dies() {
+    let elf = compile_guest();
+    let dir = TempDir::new("rvisor-gpu-poll-death");
+    let mut broker = spawn_broker(&dir, DEATH_ARENA_BASE);
+    let proxy = nvidia_proxy(SocketNvidiaTransport::attach(&broker.socket_path));
+    let run = run_guest(
+        &elf,
+        &[b"/bin/gpu_guest", b"brokerdeath"],
+        POLL_TIMEOUT,
+        |vfs, thread, dev| {
+            install_nvidia_devices(vfs, thread, dev, Arc::clone(&proxy)).unwrap();
+        },
+        |view| {
+            if view.wait_stdout("DEATH BLOCK", 1) {
+                std::thread::sleep(Duration::from_millis(200));
+                broker.kill();
+            }
+        },
+    );
+    assert_guest_passed(&run);
 }
 
 /// Stands in for a second guest thread (no `clone` yet): once the guest has faulted in
@@ -248,7 +394,9 @@ fn live_guest_nvidia_mock_through_chardev_seam() {
         &elf,
         &[b"/bin/gpu_guest", b"nvidia"],
         GUEST_TIMEOUT,
-        |vfs, thread, dev| install_nvidia_devices(vfs, thread, dev, Arc::clone(&nvidia)).unwrap(),
+        |vfs, thread, dev| {
+            install_nvidia_devices(vfs, thread, dev, Arc::clone(&nvidia)).unwrap();
+        },
         flip_attach_ids,
     );
     assert_guest_passed(&run);
@@ -289,7 +437,7 @@ fn live_guest_dxg_through_chardev_seam() {
     }
     let elf = compile_guest();
     let dir = TempDir::new("rvisor-gpu-chardev");
-    let mut broker = spawn_broker(&dir);
+    let mut broker = spawn_broker(&dir, ARENA_BASE);
     let transport = GpuioBrokerTransport::attach_active(&broker.socket_path).unwrap();
     let (luid, _) = sandbox::pick_dxg_luid(&transport);
     let proxy = Arc::new(DxgProxy::new(transport, vec![luid]));

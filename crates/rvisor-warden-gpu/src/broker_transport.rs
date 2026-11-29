@@ -6,6 +6,8 @@
 //! `rvisor-warden-gpuio`. This module is strictly `#![forbid(unsafe_code)]`.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -18,9 +20,25 @@ use rvisor_warden_gpuio::{
 };
 
 use crate::passthrough::{
-    BrokerFdId, BrokerTransport, MAX_IOCTL_PARAM_BYTES, PassthroughError, TransientMapId,
-    TransientMapping,
+    BrokerFdId, BrokerTransport, MAX_IOCTL_PARAM_BYTES, PassthroughError, PollNotifier,
+    TransientMapId, TransientMapping,
 };
+
+/// Read end of the broker's `PollNotifier` pipe: a byte per latch, EOF when the connection ends.
+struct PipeNotifier(File);
+
+impl PollNotifier for PipeNotifier {
+    fn wait(&mut self) -> bool {
+        let mut buf = [0u8; 64];
+        loop {
+            match self.0.read(&mut buf) {
+                Ok(n) => return n > 0,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+    }
+}
 
 /// Linux `PROT_READ` bitmask value (architecture-independent POSIX/Linux ABI).
 const LINUX_PROT_READ: u32 = 0x1;
@@ -544,6 +562,11 @@ impl BrokerTransport for GpuioBrokerTransport {
         self.client
             .arm_poll(BrokerFd(fd.0), events)
             .map_err(|e| map_broker_error("arm_poll", e, self.arena_capacity()))
+    }
+
+    fn poll_notifier(&self) -> Option<Box<dyn PollNotifier>> {
+        let pipe = self.client.poll_notifier().ok()??;
+        Some(Box::new(PipeNotifier(File::from(pipe))))
     }
 
     fn take_poll_latch(&self, fd: BrokerFdId) -> Result<u32, PassthroughError> {

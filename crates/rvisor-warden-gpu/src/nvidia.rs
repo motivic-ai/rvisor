@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_core::{ExtentRun, Prot};
@@ -36,7 +36,7 @@ use crate::object_tree::{
 use crate::passthrough::{
     BrokerFdId, BrokerTransport, CapabilityIoctlFilter, CapabilityMask, GuestFd, GuestMemory,
     IoctlCopyPolicy, IoctlTranslator, MAX_IOCTL_PARAM_BYTES, PassthroughDevice, PassthroughError,
-    PassthroughFd, TransientMapId, TransientMapping, VirtualDeviceKind,
+    PassthroughFd, PollNotifier, TransientMapId, TransientMapping, VirtualDeviceKind,
 };
 use crate::pinned::PinId;
 
@@ -2732,6 +2732,39 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
 // Deterministic Mock NVIDIA Broker (for end-to-end testing without host GPUs)
 // ---------------------------------------------------------------------------
 
+/// [`MockNvidiaBroker`] notification state: a sequence bumped per injected event and a
+/// closed flag set when the mock is dropped.
+#[derive(Default)]
+struct MockPollNotify {
+    state: Mutex<(u64, bool)>,
+    cv: Condvar,
+}
+
+impl MockPollNotify {
+    fn update(&self, f: impl FnOnce(&mut (u64, bool))) {
+        f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        self.cv.notify_all();
+    }
+}
+
+struct MockPollNotifier {
+    shared: Arc<MockPollNotify>,
+    seen: u64,
+}
+
+impl PollNotifier for MockPollNotifier {
+    fn wait(&mut self) -> bool {
+        let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .shared
+            .cv
+            .wait_while(guard, |(seq, closed)| *seq == self.seen && !*closed)
+            .unwrap_or_else(|e| e.into_inner());
+        self.seen = guard.0;
+        !guard.1
+    }
+}
+
 /// Recorded audit entry of one ioctl received by [`MockNvidiaBroker`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordedBrokerIoctl {
@@ -2756,6 +2789,7 @@ pub struct MockNvidiaBroker {
     open_fds: RwLock<BTreeMap<BrokerFdId, String>>,
     transient_maps: RwLock<BTreeMap<TransientMapId, (ExtentRun, Prot)>>,
     poll_latches: Mutex<BTreeMap<BrokerFdId, u32>>,
+    poll_notify: Option<Arc<MockPollNotify>>,
     ioctl_log: Mutex<Vec<RecordedBrokerIoctl>>,
     record_log: AtomicBool,
     audit_hook: RwLock<Option<DriverByteAuditHook>>,
@@ -2784,6 +2818,7 @@ impl MockNvidiaBroker {
             open_fds: RwLock::new(BTreeMap::new()),
             transient_maps: RwLock::new(BTreeMap::new()),
             poll_latches: Mutex::new(BTreeMap::new()),
+            poll_notify: Some(Arc::default()),
             ioctl_log: Mutex::new(Vec::new()),
             record_log: AtomicBool::new(true),
             audit_hook: RwLock::new(None),
@@ -2792,6 +2827,13 @@ impl MockNvidiaBroker {
             last_uvm_init_flags: AtomicU64::new(0),
             checkpoint_helper_calls: AtomicU64::new(0),
         }
+    }
+
+    /// Behave like an `N - 1` broker that never sends poll-readiness notifications.
+    #[must_use]
+    pub fn without_poll_notifier(mut self) -> Self {
+        self.poll_notify = None;
+        self
     }
 
     /// Add additional MIG slices visible to the host driver (e.g. belonging to another tenant).
@@ -2853,11 +2895,25 @@ impl MockNvidiaBroker {
             .len()
     }
 
-    /// Inject a simulated edge-triggered poll event onto `fd`.
+    /// Inject a simulated edge-triggered poll event onto `fd`, then notify like the broker.
     pub fn inject_poll_event(&self, fd: BrokerFdId, events: u32) {
-        let mut latches = self.poll_latches.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = latches.entry(fd).or_insert(0);
-        *entry |= events;
+        *self
+            .poll_latches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(fd)
+            .or_insert(0) |= events;
+        if let Some(notify) = &self.poll_notify {
+            notify.update(|(seq, _)| *seq += 1);
+        }
+    }
+}
+
+impl Drop for MockNvidiaBroker {
+    fn drop(&mut self) {
+        if let Some(notify) = &self.poll_notify {
+            notify.update(|(_, closed)| *closed = true);
+        }
     }
 }
 
@@ -3149,6 +3205,12 @@ impl BrokerTransport for MockNvidiaBroker {
             .entry(fd)
             .or_insert(0);
         Ok(())
+    }
+
+    fn poll_notifier(&self) -> Option<Box<dyn PollNotifier>> {
+        let shared = Arc::clone(self.poll_notify.as_ref()?);
+        let seen = shared.state.lock().unwrap_or_else(|e| e.into_inner()).0;
+        Some(Box::new(MockPollNotifier { shared, seen }))
     }
 
     fn take_poll_latch(&self, fd: BrokerFdId) -> Result<u32, PassthroughError> {
