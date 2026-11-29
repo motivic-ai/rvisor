@@ -179,3 +179,31 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 5. **Real-hardware arm64 & bare-metal KVM numbers (not verified on WSL2 x86-64):**
    - **Question:** Does `rvisor` (`KvmPlatform` non-nested and arm64 Graviton) beat `runsc` on real bare-metal KVM and 16 KiB-page / 128 B-cache-line arm64?
    - **Measurement that settles it:** Same-run `guest_tcp_3col` + `t2_tcp_bench` + `tls_split` on rented bare-metal x86-64/arm64 hosts (Issue `#229`).
+
+---
+
+## 5. Traps
+
+1. **Shell backticks inside double-quoted CLI args (`gh ... --body "..."`) hang forever:** Never put backticks inside `"..."` on a command line — bash executes them as command substitution, and `x86_64` is a real Linux command (`setarch` alias) that opens an interactive shell and blocks forever. Always pass `--body-file - <<'EOF'` (single-quoted heredoc delimiter).
+2. **Unrelated CI flakes on `Linux (x86_64)`:** Default workspace CI regularly fails on non-network tests (do not chase them as network regressions; verify your crate passed in the job log and run `gh run rerun <run_id> --failed`):
+   - `rvisor-warden::live_snapshot_restore` (`ExtentPool` leak assertions — Issue `#227`),
+   - `rvisor-kernel-task::f7_threads_futex_and_s3_stw` (`regression_futex_unqueue_vs_concurrent_requeue_stress` / Issue `#150`),
+   - `rvisor-kernel-platform::acceptance_k5_vdso` (`k5_vvar_clone_generation_and_odd_seqlock_torn_read_prevention`),
+   - `rvisor-infra-registry::registry_gc` (`dedupe_vs_gc_chaos_stress_short_lived_passes`),
+   - `rvisor-infra-log` raft cluster test (Issue `#149`).
+3. **`runsc --rootless --network=sandbox do` silently falls back to `hostinet` (`mtu 0`):** If you run `runsc --rootless --network=sandbox do ...`, gVisor does NOT use its Go userspace netstack (`AF_PACKET`). To benchmark gVisor's real userspace netstack without sudo, use `unshare -Urn --pid --fork --mount-proc --kill-child` + 2-netns `veth mtu 1500` + OCI `runsc --platform=systrap --ignore-cgroups --network=sandbox run` with `{"type": "network", "path": "/proc/self/ns/net"}` in `config.json`, AND verify `/proc/net/dev` byte counts and `TCP_INFO` `snd_mss == 1420` (as implemented in `VethSandboxGuard` in PR `#191`).
+4. **`runsc --network=sandbox` deletes the kernel IPv4 address from `veth1` on attach:** Re-running a second trial or `native Linux (veth)` trial on the same `veth1` fails unless you restore `10.200.0.2/24` on `veth1` before every trial (`VethSandboxGuard` already handles this).
+5. **Host `net.core.rmem_default = 212,992` B silently drops UDP tunnel packets under high-BDP TCP bursts:** Leaving `std::net::UdpSocket` at default buffers caused `+8,166` `/proc/net/snmp` `Udp: RcvbufErrors` and a `20×` TCP retransmission storm under 4 MiB bursts. Always call `configure_udp_socket_buffers(..., DEFAULT_UDP_SOCKET_BUF_BYTES, DEFAULT_UDP_SOCKET_BUF_BYTES)` (`4 MiB` -> `8,388,608 B` kernel-doubled effective on this host where `rmem_max=wmem_max=4 MiB`) on every UDP tunnel socket, including test/bench peer sockets.
+6. **Weak memory ordering & unlocked test-pump pauses pass on x86-64 and fail on `Linux (arm64)` CI:**
+   - Use `Release`/`Acquire` (not `Relaxed`) on stats/counter handoffs read immediately after an atomic signal (`rvisor-worker-switch` PR `#179` caught on arm64).
+   - Never pause a background test NIC pump with an unlocked `AtomicBool::store(false)` — an in-flight tick can race ahead of a blocking syscall test. Hold a `Mutex<bool>` across each tick (PR `#183` `612db90` fix).
+7. **`rvisor-kernel-net` `stack/mod.rs` shard-to-`tx_queue` reordering race at 4+ Gbps:** `NetStack::tcp_send` (vCPU thread) and `NetStack::process_rx_batch` (NIC RX thread) stage frames in thread-local `VecTxSink`s and release the TCP shard lock before pushing into `NetStack::tx_queue`, causing ACK-triggered segments to overtake earlier `tcp_send` segments and trigger spurious guest fast-retransmits on high-rate L1/L2/L3 (Step 2 above).
+8. **Standalone `rvisor-infra-api` binary quirks (Issue `#105`):**
+   - Takes `--api-key` and `--ingress-signer-token`, and currently hardcodes `ingress_remote_signer: None` (`POST /v1/internal/ingress/sign` returns `503 signer_not_configured` until `control` wires a signer key flag).
+   - `bounded_consistent_hash` expects `"key": "default"` (not `"source"`), `certs/fetch` expects server-returned `hostname`/`tenant_id`/`cert_id`, and `403 forbidden` must fail closed without poisoning the negative cache (all fixed in `api_client.rs` in PR `#225`).
+9. **WSL2 host limits & unverified hardware characteristics:** This x86-64 host (`Linux 6.18.58.1-microsoft-standard-WSL2`, AMD Ryzen 9 9950X3D, 78 GiB RAM, nested `/dev/kvm`) cannot verify non-nested bare-metal KVM, native arm64 (16 KiB pages, 128 B cache lines, Graviton AES/NEON), physical NIC `AF_XDP`/`UDP_SEGMENT`/`UDP_GRO`/`io_uring`, multi-socket NUMA, or real WAN Raft/tunnel RTT. Never extrapolate WSL2 loopback numbers to bare-metal or multi-host claims.
+10. **Git / `gh` worktree & squash-merge traps:**
+    - `gh pr merge --squash --delete-branch` merges on GitHub then exits non-zero trying to delete a local branch checked out in a worktree; always remove the worktree (`git worktree remove ...`) then `git branch -D ...`.
+    - When stacking branch B on branch A and branch A is squash-merged to `main`, `git merge origin/main` in B produces `add/add` conflicts; use `git rebase --onto origin/main <A-tip>` instead.
+    - Every crate root, `tests/*.rs`, and `benches/*.rs` in the network swath must start with `#![forbid(unsafe_code)]`; `cargo xtask check` enforces the allowlist. (In `guest_tcp_3col.rs` and `live_guest_4layer_e2e.rs`, `unsafe` appears only inside raw string literals compiled externally as the guest musl ELF.)
+    - Always check `cargo tree -p <crate>` when adding external workspace deps to ensure **0 proc-macros** and **0 CMake / `aws-lc`** builds (`tokio` without `macros`, `tokio-rustls` with `default-features = false, features = ["ring", "tls12"]`).
