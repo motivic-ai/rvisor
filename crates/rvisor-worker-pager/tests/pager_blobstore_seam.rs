@@ -356,4 +356,15 @@ fn pager_cache_blobstore_direct_in_process_roundtrip() {
     adapter.release_all_pins();
     assert!(!cache.is_pinned(&id));
     assert!(adapter.stats().pager_resolves >= 2);
+
+    // Invalid BlobTag must fail with InvalidBlobTag rather than Io.
+    let bad_id = rvisor_blob::BlobId::from_bytes([0xFF; 33]);
+    assert!(matches!(
+        adapter.get(&bad_id),
+        Err(BlobError::InvalidBlobTag(_))
+    ));
+    assert!(matches!(
+        adapter.get_range(&bad_id, 0, 4),
+        Err(BlobError::InvalidBlobTag(_))
+    ));
 }

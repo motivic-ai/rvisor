@@ -11,15 +11,17 @@
 //! # Local FD & Fetch-Unit Span Cache
 //! On [`PagerClientBlobStore`], each `resolve_blob` IPC returns a read-only open cache [`File`]
 //! covering a verified fetch-unit span `[present_offset, present_offset + present_len)`. Caching
-//! up to `max_open_fds` (default `256`) open [`File`] handles together with their merged verified
-//! spans lets subsequent 4 KiB page-fault reads inside the same 256 KiB fetch unit execute direct
-//! `pread(2)` (`FileExt::read_exact_at`) against the host page cache with **zero extra ring IPC
-//! round-trips** and bounded file descriptor usage.
+//! up to `max_open_fds` (default `256`) open [`File`] handles together with their `(dev, ino)`
+//! inode identity and merged verified spans lets subsequent 4 KiB page-fault reads inside the
+//! same 256 KiB fetch unit execute direct `pread(2)` (`FileExt::read_exact_at`) against the host
+//! page cache with **zero extra ring IPC round-trips** and bounded file descriptor usage. If a
+//! backing cache file is evicted or quarantined and recreated with a new `(dev, ino)` or
+//! `total_len`, stale spans are discarded immediately.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -54,6 +56,9 @@ pub struct PagerStoreStats {
 #[derive(Debug)]
 struct CachedFdEntry {
     file: File,
+    /// `(st_dev, st_ino)` of `file`, used to invalidate stale spans if the daemon evicted or
+    /// quarantined and recreated the sparse cache file.
+    file_identity: Option<(u64, u64)>,
     total_len: u64,
     /// Sorted, disjoint, coalesced verified byte intervals `[start, end)`.
     present_spans: Vec<(u64, u64)>,
@@ -94,6 +99,10 @@ impl CachedFdEntry {
         }
         self.present_spans = merged;
     }
+}
+
+fn file_identity(file: &File) -> Option<(u64, u64)> {
+    file.metadata().ok().map(|m| (m.dev(), m.ino()))
 }
 
 #[derive(Debug)]
@@ -162,9 +171,17 @@ impl FdCache {
         present_len: u64,
     ) {
         let tick = self.next_tick();
+        let new_ident = file_identity(&file);
         let span_end = present_offset.saturating_add(present_len).min(total_len);
         if let Some(entry) = self.entries.get_mut(&id) {
+            let same_inode = new_ident.is_some()
+                && entry.file_identity == new_ident
+                && entry.total_len == total_len;
+            if !same_inode {
+                entry.present_spans.clear();
+            }
             entry.file = file;
+            entry.file_identity = new_ident;
             entry.total_len = total_len;
             entry.merge_span(present_offset, span_end);
             entry.last_used_tick = tick;
@@ -181,6 +198,7 @@ impl FdCache {
         }
         let mut entry = CachedFdEntry {
             file,
+            file_identity: new_ident,
             total_len,
             present_spans: Vec::new(),
             last_used_tick: tick,
@@ -198,7 +216,42 @@ impl FdCache {
     }
 }
 
+/// Validate that a pager `Resolved` reply's verified span covers `[req_offset, req_offset + req_len)`.
+fn validate_present_span(
+    req_offset: u64,
+    req_len: u64,
+    present_offset: u64,
+    present_len: u64,
+    total_len: u64,
+) -> Result<(u64, u64), BlobError> {
+    let req_end = req_offset
+        .checked_add(req_len)
+        .ok_or(BlobError::OutOfBounds {
+            offset: req_offset,
+            len: req_len,
+            total: total_len,
+        })?;
+    if req_end > total_len {
+        return Err(BlobError::OutOfBounds {
+            offset: req_offset,
+            len: req_len,
+            total: total_len,
+        });
+    }
+    let present_end = present_offset.saturating_add(present_len).min(total_len);
+    if req_len > 0 && (present_offset > req_offset || present_end < req_end) {
+        return Err(BlobError::InvalidFormat(format!(
+            "pager resolved span [{present_offset}, {present_end}) does not cover requested range [{req_offset}, {req_end}) (total_len={total_len})"
+        )));
+    }
+    Ok((req_end, present_end))
+}
+
 /// Thread-safe [`BlobStore`] backed by a [`PagerClient`] session over `rvisor-ring`.
+///
+/// Lock order: whenever both locks are acquired (mutations in `resolve_via_ipc` and
+/// `unpin_blob`), `client` is always acquired strictly before `fd_cache`. Fast-path read
+/// lookups lock only `fd_cache` and drop it before ever touching `client`.
 ///
 /// - `get` / `get_range` / `head`: resolve through `PagerDaemon` (pinning the blob and
 ///   verifying Merkle leaves), caching verified fetch-unit spans and read-only cache FDs locally
@@ -263,12 +316,15 @@ impl PagerClientBlobStore {
     }
 
     /// Unpin `blob_id` at the pager daemon and evict any locally cached open FD for it.
+    ///
+    /// Serializes with `resolve_via_ipc` under strict `client -> fd_cache` lock order so a
+    /// concurrent resolve can never re-insert a stale FD after unpinning.
     pub fn unpin_blob(&self, blob_id: BlobId) -> Result<(), PagerError> {
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
         self.fd_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&blob_id);
-        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
         client.unpin_blob(blob_id)
     }
 
@@ -290,12 +346,12 @@ impl PagerClientBlobStore {
         len: u64,
     ) -> Result<(File, u64, u64, u64), BlobError> {
         self.pager_resolves.fetch_add(1, Ordering::Relaxed);
-        let resolved = {
-            let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
-            client
-                .resolve_blob(id, offset, len)
-                .map_err(|e| pager_err_to_blob_err(e, id))?
-        };
+        // Hold `client` across `fd_cache.record_resolved` (strict `client -> fd_cache` lock order)
+        // so `unpin_blob` cannot interleave between daemon resolution and local cache insertion.
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = client
+            .resolve_blob(id, offset, len)
+            .map_err(|e| pager_err_to_blob_err(e, id, Some((offset, len))))?;
         let total_len = resolved.total_len;
         let present_offset = resolved.present_offset;
         let present_len = resolved.present_len;
@@ -324,7 +380,7 @@ impl BlobStore for PagerClientBlobStore {
             let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
             client
                 .put_memfd(id.tag.class(), &memfd, 0, data.len() as u64)
-                .map_err(|e| pager_err_to_blob_err(e, *id))?
+                .map_err(|e| pager_err_to_blob_err(e, *id, None))?
         };
         if uploaded_id != *id {
             return Err(BlobError::BlobIdMismatch {
@@ -361,21 +417,39 @@ impl BlobStore for PagerClientBlobStore {
         if total_usize == 0 {
             return Ok(Vec::new());
         }
+
+        let mut buf = vec![0u8; total_usize];
         let first_end = present_offset.saturating_add(present_len).min(total_len);
-        if present_offset == 0 && first_end == total_len {
-            let mut buf = vec![0u8; total_usize];
-            file.read_exact_at(&mut buf, 0)?;
-            self.bytes_read
-                .fetch_add(buf.len() as u64, Ordering::Relaxed);
-            return Ok(buf);
+        if present_offset == 0 && first_end > 0 {
+            let first_usize = first_end as usize;
+            // Read the verified prefix immediately from `file` so an interleaved eviction before
+            // the tail resolve can never expose sparse zeroes in `[0, first_end)`.
+            file.read_exact_at(&mut buf[..first_usize], 0)?;
+            if first_end < total_len {
+                let tail_len = total_len - first_end;
+                let (tail_file, tail_off, tail_present_len, tail_total) =
+                    self.resolve_via_ipc(*id, first_end, tail_len)?;
+                if tail_total != total_len {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "pager blob total_len changed mid-read: {total_len} -> {tail_total}"
+                    )));
+                }
+                validate_present_span(first_end, tail_len, tail_off, tail_present_len, tail_total)?;
+                tail_file.read_exact_at(&mut buf[first_usize..], first_end)?;
+            }
+        } else {
+            // Probe did not cover offset 0: request the full `[0, total_len)` explicitly and verify.
+            let (full_file, full_off, full_present_len, full_total) =
+                self.resolve_via_ipc(*id, 0, total_len)?;
+            if full_total != total_len {
+                return Err(BlobError::InvalidFormat(format!(
+                    "pager blob total_len changed mid-read: {total_len} -> {full_total}"
+                )));
+            }
+            validate_present_span(0, total_len, full_off, full_present_len, full_total)?;
+            full_file.read_exact_at(&mut buf, 0)?;
         }
 
-        // Larger than one fetch unit: resolve the remaining tail and read all bytes.
-        let remaining_start = first_end;
-        let remaining_len = total_len - remaining_start;
-        let (file_full, _, _, _) = self.resolve_via_ipc(*id, remaining_start, remaining_len)?;
-        let mut buf = vec![0u8; total_usize];
-        file_full.read_exact_at(&mut buf, 0)?;
         self.bytes_read
             .fetch_add(buf.len() as u64, Ordering::Relaxed);
         Ok(buf)
@@ -395,21 +469,9 @@ impl BlobStore for PagerClientBlobStore {
             return Ok(bytes);
         }
 
-        let (file, _, _, total_len) = self.resolve_via_ipc(*id, offset, len as u64)?;
-        let end = offset
-            .checked_add(len as u64)
-            .ok_or(BlobError::OutOfBounds {
-                offset,
-                len: len as u64,
-                total: total_len,
-            })?;
-        if end > total_len {
-            return Err(BlobError::OutOfBounds {
-                offset,
-                len: len as u64,
-                total: total_len,
-            });
-        }
+        let (file, present_offset, present_len, total_len) =
+            self.resolve_via_ipc(*id, offset, len as u64)?;
+        validate_present_span(offset, len as u64, present_offset, present_len, total_len)?;
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -539,48 +601,98 @@ impl PagerCacheBlobStore {
 
 impl BlobStore for PagerCacheBlobStore {
     fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        let _alg = id.tag.algorithm()?;
         self.pager_puts.fetch_add(1, Ordering::Relaxed);
         self.cache.store().put(id, data)
     }
 
     fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        let _alg = id.tag.algorithm()?;
         self.pager_resolves.fetch_add(1, Ordering::Relaxed);
         let first = self
             .cache
             .resolve(self.job_id, *id, 0, 0)
-            .map_err(|e| pager_err_to_blob_err(e, *id))?;
-        let total_usize = usize::try_from(first.total_len).map_err(|_| {
-            BlobError::InvalidFormat(format!("blob size {} overflows usize", first.total_len))
+            .map_err(|e| pager_err_to_blob_err(e, *id, Some((0, 0))))?;
+        let total_len = first.total_len;
+        let total_usize = usize::try_from(total_len).map_err(|_| {
+            BlobError::InvalidFormat(format!("blob size {total_len} overflows usize"))
         })?;
         if total_usize == 0 {
             return Ok(Vec::new());
         }
+
+        let mut buf = vec![0u8; total_usize];
         let first_end = first
             .present_offset
             .saturating_add(first.present_len)
-            .min(first.total_len);
-        let file = if first.present_offset == 0 && first_end == first.total_len {
-            first.file
+            .min(total_len);
+        if first.present_offset == 0 && first_end > 0 {
+            let first_usize = first_end as usize;
+            first.file.read_exact_at(&mut buf[..first_usize], 0)?;
+            if first_end < total_len {
+                let tail_len = total_len - first_end;
+                self.pager_resolves.fetch_add(1, Ordering::Relaxed);
+                let tail = self
+                    .cache
+                    .resolve(self.job_id, *id, first_end, tail_len)
+                    .map_err(|e| pager_err_to_blob_err(e, *id, Some((first_end, tail_len))))?;
+                if tail.total_len != total_len {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "pager blob total_len changed mid-read: {total_len} -> {}",
+                        tail.total_len
+                    )));
+                }
+                validate_present_span(
+                    first_end,
+                    tail_len,
+                    tail.present_offset,
+                    tail.present_len,
+                    tail.total_len,
+                )?;
+                tail.file
+                    .read_exact_at(&mut buf[first_usize..], first_end)?;
+            }
         } else {
             self.pager_resolves.fetch_add(1, Ordering::Relaxed);
-            self.cache
-                .resolve(self.job_id, *id, first_end, first.total_len - first_end)
-                .map_err(|e| pager_err_to_blob_err(e, *id))?
-                .file
-        };
-        let mut buf = vec![0u8; total_usize];
-        file.read_exact_at(&mut buf, 0)?;
+            let full = self
+                .cache
+                .resolve(self.job_id, *id, 0, total_len)
+                .map_err(|e| pager_err_to_blob_err(e, *id, Some((0, total_len))))?;
+            if full.total_len != total_len {
+                return Err(BlobError::InvalidFormat(format!(
+                    "pager blob total_len changed mid-read: {total_len} -> {}",
+                    full.total_len
+                )));
+            }
+            validate_present_span(
+                0,
+                total_len,
+                full.present_offset,
+                full.present_len,
+                full.total_len,
+            )?;
+            full.file.read_exact_at(&mut buf, 0)?;
+        }
+
         self.bytes_read
             .fetch_add(buf.len() as u64, Ordering::Relaxed);
         Ok(buf)
     }
 
     fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        let _alg = id.tag.algorithm()?;
         self.pager_resolves.fetch_add(1, Ordering::Relaxed);
         let resolved = self
             .cache
             .resolve(self.job_id, *id, offset, len as u64)
-            .map_err(|e| pager_err_to_blob_err(e, *id))?;
+            .map_err(|e| pager_err_to_blob_err(e, *id, Some((offset, len as u64))))?;
+        validate_present_span(
+            offset,
+            len as u64,
+            resolved.present_offset,
+            resolved.present_len,
+            resolved.total_len,
+        )?;
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -592,10 +704,12 @@ impl BlobStore for PagerCacheBlobStore {
     }
 
     fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        let _alg = id.tag.algorithm()?;
         self.cache.store().head(id)
     }
 
     fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        let _alg = id.tag.algorithm()?;
         self.cache.store().delete(id, expected_version)
     }
 
@@ -604,7 +718,8 @@ impl BlobStore for PagerCacheBlobStore {
     }
 }
 
-fn pager_err_to_blob_err(err: PagerError, id: BlobId) -> BlobError {
+fn pager_err_to_blob_err(err: PagerError, id: BlobId, range: Option<(u64, u64)>) -> BlobError {
+    let (offset, len) = range.unwrap_or((0, 0));
     match err {
         PagerError::Blob(b) => b,
         PagerError::Io(e) => BlobError::Io(e),
@@ -613,13 +728,15 @@ fn pager_err_to_blob_err(err: PagerError, id: BlobId) -> BlobError {
         PagerError::OutOfBounds { offset, len, total } => {
             BlobError::OutOfBounds { offset, len, total }
         }
-        PagerError::VerificationFailed(msg) => BlobError::InvalidFormat(msg),
+        PagerError::VerificationFailed(msg)
+        | PagerError::InvalidRequest(msg)
+        | PagerError::Protocol(msg) => BlobError::InvalidFormat(msg),
         PagerError::Remote { code, message } => match code {
             ErrorCode::NotFound => BlobError::NotFound(id),
             ErrorCode::Unauthorized => BlobError::Unauthorized(message),
             ErrorCode::OutOfBounds => BlobError::OutOfBounds {
-                offset: 0,
-                len: 0,
+                offset,
+                len,
                 total: 0,
             },
             ErrorCode::VerificationFailed | ErrorCode::InvalidRequest => {
