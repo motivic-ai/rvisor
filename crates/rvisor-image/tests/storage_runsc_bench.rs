@@ -6,7 +6,11 @@
 //! Linux ELF workload binary back-to-back on the same host across:
 //! 1. **native Linux** (host kernel directly)
 //! 2. **`runsc`** (gVisor comparator, `--platform=systrap`, recording exact `runsc --version`)
-//! 3. **`rvisor`** (optional `RVISOR_WARDEN_BIN`, or empty with explicit reason until wired)
+//! 3. **`rvisor`** (when `RVISOR_WARDEN_BIN` is set): `rvisor-warden --platform <p> --image <id>
+//!    --blob-dir <store> -- /bin/storage_workload ...` boots the fixture's `RVIM` image (which
+//!    holds the workload binary too) as the guest's `/`; `RVISOR_WARDEN_PLATFORM` defaults to
+//!    `systrap`. Unset, the column is empty with the reason; a metric the warden cannot produce
+//!    is an empty cell with the failing call.
 //!
 //! Covers three storage guest workloads:
 //! 1. **Image rootfs (`rootfs`)**: tree materialized from a real `rvisor-blob` + `rvisor-image`
@@ -23,7 +27,8 @@
 //!
 //! Run the full 3-run release benchmark with one command:
 //! ```sh
-//! cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1
+//! RVISOR_WARDEN_BIN=<path to rvisor-warden> \
+//!   cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! Under `debug_assertions` (e.g. `cargo xtask test rvisor-image`), counts and payload sizes
@@ -407,6 +412,24 @@ static int cmd_volume(
         return 3;
     }
 
+    /* A runtime without fcntl record locks skips phases 1-2 and reports why. */
+    struct flock probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.l_type = F_WRLCK;
+    probe.l_whence = SEEK_SET;
+    probe.l_len = 4096;
+    int have_locks = fcntl_lock_retry(lfd, F_SETLKW, &probe) == 0;
+    if (have_locks) {
+        probe.l_type = F_UNLCK;
+        if (fcntl_lock_retry(lfd, F_SETLK, &probe) != 0) { perror("fcntl UNLCK probe"); close(lfd); return 4; }
+    } else {
+        int e = errno;
+        printf("vol_lock_write_unlock_us_error=fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno %d (%s)\n", e, strerror(e));
+        printf("vol_lock_write_fsync_us_error=fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno %d (%s)\n", e, strerror(e));
+        lock_iters = 0;
+        lock_fsync_iters = 0;
+    }
+
     /* 1. SQLite-style fcntl(F_SETLKW, F_WRLCK) -> 4 KiB pwrite -> fcntl(F_UNLCK). */
     uint64_t t0 = now_ns();
     for (long i = 0; i < lock_iters; i++) {
@@ -537,8 +560,10 @@ static int cmd_volume(
     double total_io_mib = (2.0 * (double)seq_bytes_total) / (1024.0 * 1024.0);
     double seq_rw_mibs = total_io_mib / ((double)dt_seq_rw / 1e9);
 
-    printf("vol_lock_write_unlock_us=%.4f\n", ((double)dt_lock / 1000.0) / (double)lock_iters);
-    printf("vol_lock_write_fsync_us=%.4f\n", ((double)dt_lock_fs / 1000.0) / (double)lock_fsync_iters);
+    if (have_locks) {
+        printf("vol_lock_write_unlock_us=%.4f\n", ((double)dt_lock / 1000.0) / (double)lock_iters);
+        printf("vol_lock_write_fsync_us=%.4f\n", ((double)dt_lock_fs / 1000.0) / (double)lock_fsync_iters);
+    }
     printf("vol_tree_files=%ld\n", created);
     printf("vol_create_tree_ms=%.4f\n", (double)dt_tree / 1e6);
     printf("vol_seq_rw_mibs=%.3f\n", seq_rw_mibs);
@@ -924,9 +949,15 @@ fn materialize_image_node(
     Ok(())
 }
 
+const GUEST_WORKLOAD: &str = "/bin/storage_workload";
+const GUEST_FIXTURE: &str = "/fixture";
+const GUEST_RW: &str = "/rw";
+
 struct ImageFixture {
     rootfs_dir: PathBuf,
     coldstart_payload_path: PathBuf,
+    store_dir: PathBuf,
+    payload_blob_paths: Vec<PathBuf>,
     payload_bytes: usize,
     payload_xor: u64,
     expected_rand_xor: u64,
@@ -939,21 +970,30 @@ struct ImageFixture {
     materialize_ms: f64,
 }
 
-/// Build a source tree, ingest it through `rvisor_blob::LocalDirStore` + `rvisor_image::ingest_dir`
-/// into an `RVIM` image, then materialize both the rootfs tree and cold-start payload file back out
-/// via `rvisor_image::ImageReader`.
+/// Build a source tree (`/bin/storage_workload`, `/fixture/{usr/lib/payload.bin,etc/..}`, `/rw`),
+/// ingest it through `rvisor_blob::LocalDirStore` + `rvisor_image::ingest_dir` into an `RVIM`
+/// image, then materialize the tree and the cold-start payload file back out via
+/// `rvisor_image::ImageReader`. Native and `runsc` read the materialized `fixture/`; the warden
+/// boots the image itself.
 fn prepare_rvim_fixture(
     base_dir: &Path,
+    workload_bin: &Path,
     payload_bytes: usize,
     etc_dirs: usize,
     files_per_dir: usize,
     rootfs_rand_ops: usize,
 ) -> Result<ImageFixture, String> {
-    let src_dir = base_dir.join("rvim_src");
+    let src_root = base_dir.join("rvim_src");
+    let src_dir = src_root.join("fixture");
     let store_dir = base_dir.join("blob_store");
-    let rootfs_dir = base_dir.join("rootfs_tree");
+    let tree_dir = base_dir.join("rootfs_tree");
+    let rootfs_dir = tree_dir.join("fixture");
     fs::create_dir_all(src_dir.join("usr/lib"))
         .map_err(|e| format!("mkdir usr/lib failed: {e}"))?;
+    fs::create_dir_all(src_root.join("bin")).map_err(|e| format!("mkdir bin failed: {e}"))?;
+    fs::create_dir_all(src_root.join("rw")).map_err(|e| format!("mkdir rw failed: {e}"))?;
+    fs::copy(workload_bin, src_root.join("bin/storage_workload"))
+        .map_err(|e| format!("copy workload into image source failed: {e}"))?;
 
     let payload = build_deterministic_payload(payload_bytes);
     let payload_xor = xor_checksum_le64(&payload);
@@ -981,7 +1021,7 @@ fn prepare_rvim_fixture(
     let t_ingest = Instant::now();
     let ingest = ingest_dir(
         &store,
-        &src_dir,
+        &src_root,
         ImageConfig::default(),
         &IngestOptions::default(),
     )
@@ -991,13 +1031,25 @@ fn prepare_rvim_fixture(
     let t_mat = Instant::now();
     let reader =
         ImageReader::load(&store, &ingest.image_id).map_err(|e| format!("ImageReader: {e}"))?;
-    materialize_image_node(&reader, &store, reader.root_inode(), &rootfs_dir)?;
+    materialize_image_node(&reader, &store, reader.root_inode(), &tree_dir)?;
 
     // Also materialize the cold-start payload file directly from ImageReader + LocalDirStore.
     let payload_ino = reader
-        .resolve_path("/usr/lib/payload.bin")
+        .resolve_path(&format!("{GUEST_FIXTURE}/usr/lib/payload.bin"))
         .map_err(|e| format!("resolve_path payload: {e}"))?
         .ok_or_else(|| "payload missing from ingested RVIM image".to_owned())?;
+    let mut payload_blob_paths = Vec::new();
+    for ext in reader
+        .file_extents(payload_ino)
+        .map_err(|e| format!("file_extents payload: {e}"))?
+    {
+        let p = store
+            .blob_path(&ext.blob_id)
+            .map_err(|e| format!("blob_path: {e}"))?;
+        if !payload_blob_paths.contains(&p) {
+            payload_blob_paths.push(p);
+        }
+    }
     let read_back = reader
         .read_file(&store, payload_ino)
         .map_err(|e| format!("read_file payload: {e}"))?;
@@ -1017,17 +1069,19 @@ fn prepare_rvim_fixture(
     let materialize_ms = t_mat.elapsed().as_secs_f64() * 1000.0;
 
     // Remove staging src_dir so only materialized rootfs + store remain.
-    let _ = fs::remove_dir_all(&src_dir);
+    let _ = fs::remove_dir_all(&src_root);
 
     Ok(ImageFixture {
         rootfs_dir,
         coldstart_payload_path,
+        store_dir,
+        payload_blob_paths,
         payload_bytes,
         payload_xor,
         expected_rand_xor,
         nested_files: etc_dirs * files_per_dir,
         nested_bytes,
-        image_id_hex: hex_encode(&ingest.image_id.digest),
+        image_id_hex: hex_encode(&ingest.image_id.to_bytes()),
         inode_count: reader.inode_count(),
         blob_ref_count: reader.refs().len(),
         ingest_ms,
@@ -1110,25 +1164,46 @@ impl BenchParams {
     }
 }
 
-#[derive(Clone, Debug)]
+/// One run's metrics by key; a metric the runtime could not produce has a gap with the reason.
+#[derive(Clone, Debug, Default)]
 struct RunSample {
-    rootfs_seq_read_mibs: f64,
-    rootfs_seq_read_ms: f64,
-    rootfs_rand_read_us: f64,
-    rootfs_walk_ms: f64,
-    rootfs_small_write_us: f64,
-    rootfs_small_fsync_us: f64,
-    vol_lock_write_unlock_us: f64,
-    vol_lock_write_fsync_us: f64,
-    vol_create_tree_ms: f64,
-    vol_seq_rw_mibs: f64,
-    coldstart_cold_wall_ms: f64,
-    coldstart_cold_read_ms: f64,
-    coldstart_warm_wall_ms: f64,
-    coldstart_warm_read_ms: f64,
+    values: BTreeMap<&'static str, f64>,
+    gaps: BTreeMap<&'static str, String>,
 }
 
-#[derive(Clone, Copy, Debug)]
+impl RunSample {
+    fn get(&self, key: &str) -> f64 {
+        self.values.get(key).copied().unwrap_or(f64::NAN)
+    }
+
+    /// Take every metric of `workload` from the workload's `key=value` output; a
+    /// `<key>_error=<reason>` line marks that one metric as a gap.
+    fn take(&mut self, workload: WorkloadKind, map: &BTreeMap<String, String>) -> Result<(), String> {
+        for spec in METRICS.iter().filter(|m| m.workload == workload) {
+            match map.get(&format!("{}_error", spec.key)) {
+                Some(reason) => {
+                    self.gaps.insert(spec.key, reason.clone());
+                }
+                None => {
+                    self.values.insert(spec.key, kv_f64(map, spec.key)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A failed workload leaves all of its metrics as gaps with the failure.
+    fn record(&mut self, workload: WorkloadKind, result: Result<(), String>) {
+        if let Err(e) = result {
+            for spec in METRICS.iter().filter(|m| m.workload == workload) {
+                self.values.remove(spec.key);
+                self.gaps.entry(spec.key).or_insert_with(|| e.clone());
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WorkloadKind {
     Rootfs,
     Volume,
@@ -1145,11 +1220,48 @@ enum RunnerKind {
     },
     RvisorWarden {
         bin: PathBuf,
-        extra_args: Vec<String>,
+        platform: String,
+        image_id_hex: String,
+        blob_dir: PathBuf,
+        payload_blob_paths: Vec<PathBuf>,
     },
 }
 
+/// Where one runner's guest sees the fixture, and which host files back its reads (for the
+/// page-cache warm-up and the cold-start eviction, both done natively on the host).
+struct GuestPaths {
+    ro_dir: String,
+    rw_dir: String,
+    vol_dir: String,
+    coldstart_payload: String,
+    rootfs_backing: Vec<PathBuf>,
+    coldstart_backing: Vec<PathBuf>,
+}
+
 impl RunnerKind {
+    fn guest_paths(&self, fixture: &ImageFixture, scratch: &Path) -> GuestPaths {
+        match self {
+            Self::RvisorWarden {
+                payload_blob_paths, ..
+            } => GuestPaths {
+                ro_dir: GUEST_FIXTURE.to_owned(),
+                rw_dir: GUEST_RW.to_owned(),
+                vol_dir: "/tmp".to_owned(),
+                coldstart_payload: format!("{GUEST_FIXTURE}/usr/lib/payload.bin"),
+                rootfs_backing: payload_blob_paths.clone(),
+                coldstart_backing: payload_blob_paths.clone(),
+            },
+            _ => GuestPaths {
+                ro_dir: fixture.rootfs_dir.display().to_string(),
+                rw_dir: scratch.join("rootfs_rw").display().to_string(),
+                vol_dir: scratch.join("vol").display().to_string(),
+                coldstart_payload: fixture.coldstart_payload_path.display().to_string(),
+                rootfs_backing: vec![fixture.rootfs_dir.join("usr/lib/payload.bin")],
+                coldstart_backing: vec![fixture.coldstart_payload_path.clone()],
+            },
+        }
+    }
+
     fn build_command(
         &self,
         workload_kind: WorkloadKind,
@@ -1203,12 +1315,23 @@ impl RunnerKind {
                 cmd.arg(workload_bin).args(args);
                 cmd
             }
-            Self::RvisorWarden { bin, extra_args } => {
+            Self::RvisorWarden {
+                bin,
+                platform,
+                image_id_hex,
+                blob_dir,
+                ..
+            } => {
                 let mut cmd = Command::new(bin);
-                cmd.args(extra_args).arg("--run").arg(workload_bin);
-                if !args.is_empty() {
-                    cmd.arg("--").args(args);
-                }
+                cmd.arg("--platform")
+                    .arg(platform)
+                    .arg("--image")
+                    .arg(image_id_hex)
+                    .arg("--blob-dir")
+                    .arg(blob_dir)
+                    .arg("--")
+                    .arg(GUEST_WORKLOAD)
+                    .args(args);
                 cmd
             }
         }
@@ -1243,33 +1366,56 @@ fn execute_one_run(
     fixture: &ImageFixture,
     scratch_root: &Path,
     params: &BenchParams,
-) -> Result<RunSample, String> {
-    let run_rootfs_rw = scratch_root.join("rootfs_rw");
-    let run_vol_dir = scratch_root.join("vol");
-    fs::create_dir_all(&run_rootfs_rw).map_err(|e| format!("mkdir rootfs_rw: {e}"))?;
-    fs::create_dir_all(&run_vol_dir).map_err(|e| format!("mkdir vol: {e}"))?;
+) -> RunSample {
+    let paths = runner.guest_paths(fixture, scratch_root);
+    let mut s = RunSample::default();
+    let r = fs::create_dir_all(scratch_root.join("rootfs_rw"))
+        .and_then(|()| fs::create_dir_all(scratch_root.join("vol")))
+        .map_err(|e| format!("mkdir scratch: {e}"));
+    if let Err(e) = r {
+        for w in [WorkloadKind::Rootfs, WorkloadKind::Volume, WorkloadKind::Coldstart] {
+            s.record(w, Err(e.clone()));
+        }
+        return s;
+    }
+    let r = run_rootfs(runner, workload_bin, fixture, &paths, params, &mut s);
+    s.record(WorkloadKind::Rootfs, r);
+    let r = run_volume(runner, workload_bin, scratch_root, &paths, params, &mut s);
+    s.record(WorkloadKind::Volume, r);
+    let r = run_coldstart(runner, workload_bin, fixture, &paths, params, &mut s);
+    s.record(WorkloadKind::Coldstart, r);
+    s
+}
 
-    // Warm the rootfs payload file into host page cache before Workload 1 so all 3 runs measure
-    // steady-state rootfs I/O consistently (Workload 3 measures cold vs warm cache explicitly).
-    let rootfs_payload_path = fixture.rootfs_dir.join("usr/lib/payload.bin");
-    let _ = run_cmd_capture(
-        RunnerKind::Native.build_command(
-            WorkloadKind::Coldstart,
-            workload_bin,
-            None,
-            &[
-                "coldstart".to_owned(),
-                rootfs_payload_path.display().to_string(),
-            ],
-        ),
-        Duration::from_secs(30),
-    )?;
+/// Run the workload natively in `mode` (`coldstart` reads a file into the host page cache,
+/// `evict` drops it with `POSIX_FADV_DONTNEED`) on each host file.
+fn native_touch(workload_bin: &Path, mode: &str, files: &[PathBuf]) -> Result<(), String> {
+    for f in files {
+        let args = [mode.to_owned(), f.display().to_string()];
+        run_cmd_capture(
+            RunnerKind::Native.build_command(WorkloadKind::Coldstart, workload_bin, None, &args),
+            Duration::from_secs(30),
+        )?;
+    }
+    Ok(())
+}
 
-    // --- Workload 1: Image rootfs ---
+fn run_rootfs(
+    runner: &RunnerKind,
+    workload_bin: &Path,
+    fixture: &ImageFixture,
+    paths: &GuestPaths,
+    params: &BenchParams,
+    s: &mut RunSample,
+) -> Result<(), String> {
+    // Warm the payload's host backing file(s) so all runs measure steady-state rootfs I/O
+    // (Workload 3 measures cold vs warm cache explicitly).
+    native_touch(workload_bin, "coldstart", &paths.rootfs_backing)?;
+
     let rootfs_args = vec![
         "rootfs".to_owned(),
-        fixture.rootfs_dir.display().to_string(),
-        run_rootfs_rw.display().to_string(),
+        paths.ro_dir.clone(),
+        paths.rw_dir.clone(),
         params.rootfs_rand_ops.to_string(),
         params.rootfs_small_writes.to_string(),
         params.rootfs_small_fsyncs.to_string(),
@@ -1315,11 +1461,21 @@ fn execute_one_run(
             fixture.nested_bytes
         ));
     }
+    s.take(WorkloadKind::Rootfs, &rmap)
+}
 
-    // --- Workload 2: Shared volume ---
+fn run_volume(
+    runner: &RunnerKind,
+    workload_bin: &Path,
+    scratch_root: &Path,
+    paths: &GuestPaths,
+    params: &BenchParams,
+    s: &mut RunSample,
+) -> Result<(), String> {
+    let run_vol_dir = scratch_root.join("vol");
     let vol_args = vec![
         "volume".to_owned(),
-        run_vol_dir.display().to_string(),
+        paths.vol_dir.clone(),
         params.vol_lock_iters.to_string(),
         params.vol_lock_fsync_iters.to_string(),
         params.vol_tree_dirs.to_string(),
@@ -1343,11 +1499,19 @@ fn execute_one_run(
             "volume tree file count mismatch: got {got_tree_files}, expected {expected_tree_files}"
         ));
     }
+    s.take(WorkloadKind::Volume, &vmap)
+}
 
-    // --- Workload 3: Cold start from blobs (cold vs warm host page cache) ---
-    let payload_arg = fixture.coldstart_payload_path.display().to_string();
-    let cs_args = vec!["coldstart".to_owned(), payload_arg.clone()];
-    let evict_args = vec!["evict".to_owned(), payload_arg];
+fn run_coldstart(
+    runner: &RunnerKind,
+    workload_bin: &Path,
+    fixture: &ImageFixture,
+    paths: &GuestPaths,
+    params: &BenchParams,
+    s: &mut RunSample,
+) -> Result<(), String> {
+    let expected_xor_hex = format!("{:016x}", fixture.payload_xor);
+    let cs_args = vec!["coldstart".to_owned(), paths.coldstart_payload.clone()];
 
     // Warmup one invocation of the runner itself so the runner binary is hot in cache while only
     // the backing payload file switches between cold (`POSIX_FADV_DONTNEED`) and warm page cache.
@@ -1359,15 +1523,7 @@ fn execute_one_run(
     let mut cold_walls = Vec::with_capacity(params.coldstart_iters);
     let mut cold_reads = Vec::with_capacity(params.coldstart_iters);
     for _ in 0..params.coldstart_iters {
-        let _ = run_cmd_capture(
-            RunnerKind::Native.build_command(
-                WorkloadKind::Coldstart,
-                workload_bin,
-                None,
-                &evict_args,
-            ),
-            Duration::from_secs(15),
-        )?;
+        native_touch(workload_bin, "evict", &paths.coldstart_backing)?;
         let (out, wall) = run_cmd_capture(
             runner.build_command(WorkloadKind::Coldstart, workload_bin, None, &cs_args),
             Duration::from_secs(60),
@@ -1389,10 +1545,7 @@ fn execute_one_run(
     let mut warm_reads = Vec::with_capacity(params.coldstart_iters);
     for _ in 0..params.coldstart_iters {
         // Pre-read payload natively so host page cache is warm before every timed iteration.
-        let _ = run_cmd_capture(
-            RunnerKind::Native.build_command(WorkloadKind::Coldstart, workload_bin, None, &cs_args),
-            Duration::from_secs(15),
-        )?;
+        native_touch(workload_bin, "coldstart", &paths.coldstart_backing)?;
         let (out, wall) = run_cmd_capture(
             runner.build_command(WorkloadKind::Coldstart, workload_bin, None, &cs_args),
             Duration::from_secs(60),
@@ -1410,22 +1563,15 @@ fn execute_one_run(
         warm_reads.push(kv_f64(&cmap, "coldstart_read_ms")?);
     }
 
-    Ok(RunSample {
-        rootfs_seq_read_mibs: kv_f64(&rmap, "rootfs_seq_read_mibs")?,
-        rootfs_seq_read_ms: kv_f64(&rmap, "rootfs_seq_read_ms")?,
-        rootfs_rand_read_us: kv_f64(&rmap, "rootfs_rand_read_us")?,
-        rootfs_walk_ms: kv_f64(&rmap, "rootfs_walk_ms")?,
-        rootfs_small_write_us: kv_f64(&rmap, "rootfs_small_write_us")?,
-        rootfs_small_fsync_us: kv_f64(&rmap, "rootfs_small_fsync_us")?,
-        vol_lock_write_unlock_us: kv_f64(&vmap, "vol_lock_write_unlock_us")?,
-        vol_lock_write_fsync_us: kv_f64(&vmap, "vol_lock_write_fsync_us")?,
-        vol_create_tree_ms: kv_f64(&vmap, "vol_create_tree_ms")?,
-        vol_seq_rw_mibs: kv_f64(&vmap, "vol_seq_rw_mibs")?,
-        coldstart_cold_wall_ms: median_f64(&cold_walls),
-        coldstart_cold_read_ms: median_f64(&cold_reads),
-        coldstart_warm_wall_ms: median_f64(&warm_walls),
-        coldstart_warm_read_ms: median_f64(&warm_reads),
-    })
+    for (key, vals) in [
+        ("coldstart_cold_wall_ms", &cold_walls),
+        ("coldstart_cold_read_ms", &cold_reads),
+        ("coldstart_warm_wall_ms", &warm_walls),
+        ("coldstart_warm_read_ms", &warm_reads),
+    ] {
+        s.values.insert(key, median_f64(vals));
+    }
+    Ok(())
 }
 
 fn resolve_runsc_bin() -> Option<PathBuf> {
@@ -1471,166 +1617,239 @@ fn probe_runsc_version(runsc_bin: &Path) -> Option<String> {
     )
 }
 
-fn resolve_warden_runner() -> Option<RunnerKind> {
-    let raw = env::var("RVISOR_WARDEN_BIN").ok()?;
+fn resolve_warden_runner(fixture: &ImageFixture) -> Result<RunnerKind, String> {
+    let raw = env::var("RVISOR_WARDEN_BIN").map_err(|_| "RVISOR_WARDEN_BIN not set".to_owned())?;
     let bin = PathBuf::from(raw.trim());
     if !bin.is_file() {
-        return None;
+        return Err(format!("RVISOR_WARDEN_BIN `{}` is not a file", bin.display()));
     }
-    let extra_args = env::var("RVISOR_WARDEN_EXTRA_ARGS")
-        .ok()
-        .map(|s| s.split_whitespace().map(str::to_owned).collect())
-        .unwrap_or_default();
-    Some(RunnerKind::RvisorWarden { bin, extra_args })
+    Ok(RunnerKind::RvisorWarden {
+        bin,
+        platform: env::var("RVISOR_WARDEN_PLATFORM").unwrap_or_else(|_| "systrap".to_owned()),
+        image_id_hex: fixture.image_id_hex.clone(),
+        blob_dir: fixture.store_dir.clone(),
+        payload_blob_paths: fixture.payload_blob_paths.clone(),
+    })
 }
 
-enum ColumnResult {
-    Measured { runs: Vec<RunSample> },
-    Empty { reason: String },
+enum Column {
+    Runs(Vec<RunSample>),
+    Empty(String),
+}
+
+impl Column {
+    /// The metric's values across runs, or why there are none.
+    fn values(&self, key: &str) -> Result<Vec<f64>, String> {
+        let runs = match self {
+            Self::Runs(runs) => runs,
+            Self::Empty(reason) => return Err(reason.clone()),
+        };
+        if let Some(reason) = runs.iter().find_map(|r| r.gaps.get(key)) {
+            return Err(reason.clone());
+        }
+        Ok(runs.iter().map(|r| r.get(key)).collect())
+    }
 }
 
 struct MetricSpec {
+    key: &'static str,
     label: &'static str,
+    workload: WorkloadKind,
     unit: &'static str,
     higher_is_better: bool,
     decimals: usize,
-    extract: fn(&RunSample) -> f64,
+    /// What the `rvisor` cell measured when it is not the same thing as the other columns.
+    rvisor_note: &'static str,
 }
+
+const OVERLAY_NOTE: &str = " (into the image's in-memory copy-up overlay)";
+const TMPFS_NOTE: &str = " (warden tmpfs /tmp, not a shared volume)";
 
 const METRICS: &[MetricSpec] = &[
     MetricSpec {
+        key: "rootfs_seq_read_mibs",
         label: "rootfs_seq_read_mibs (4 MiB, 64 KiB chunks)",
+        workload: WorkloadKind::Rootfs,
         unit: "MiB/s",
         higher_is_better: true,
         decimals: 1,
-        extract: |s| s.rootfs_seq_read_mibs,
+        rvisor_note: "",
     },
     MetricSpec {
+        key: "rootfs_seq_read_ms",
         label: "rootfs_seq_read_ms (4 MiB total)",
+        workload: WorkloadKind::Rootfs,
         unit: "ms",
         higher_is_better: false,
         decimals: 3,
-        extract: |s| s.rootfs_seq_read_ms,
+        rvisor_note: "",
     },
     MetricSpec {
+        key: "rootfs_rand_read_us",
         label: "rootfs_rand_read_us (1000 x 4 KiB pread)",
+        workload: WorkloadKind::Rootfs,
         unit: "us/op",
         higher_is_better: false,
         decimals: 2,
-        extract: |s| s.rootfs_rand_read_us,
+        rvisor_note: "",
     },
     MetricSpec {
+        key: "rootfs_walk_ms",
         label: "rootfs_walk_ms (200 nested files lstat)",
+        workload: WorkloadKind::Rootfs,
         unit: "ms",
         higher_is_better: false,
         decimals: 3,
-        extract: |s| s.rootfs_walk_ms,
+        rvisor_note: "",
     },
     MetricSpec {
+        key: "rootfs_small_write_us",
         label: "rootfs_small_write_us (200 x 4 KiB create+write)",
+        workload: WorkloadKind::Rootfs,
         unit: "us/file",
         higher_is_better: false,
         decimals: 2,
-        extract: |s| s.rootfs_small_write_us,
+        rvisor_note: OVERLAY_NOTE,
     },
     MetricSpec {
+        key: "rootfs_small_fsync_us",
         label: "rootfs_small_fsync_us (50 x 4 KiB write+fsync)",
+        workload: WorkloadKind::Rootfs,
         unit: "us/file",
         higher_is_better: false,
         decimals: 1,
-        extract: |s| s.rootfs_small_fsync_us,
+        rvisor_note: " (into the image's in-memory copy-up overlay; fsync reaches no disk)",
     },
     MetricSpec {
+        key: "vol_lock_write_unlock_us",
         label: "vol_lock_write_unlock_us (200 x fcntl+pwrite)",
+        workload: WorkloadKind::Volume,
         unit: "us/txn",
         higher_is_better: false,
         decimals: 2,
-        extract: |s| s.vol_lock_write_unlock_us,
+        rvisor_note: TMPFS_NOTE,
     },
     MetricSpec {
+        key: "vol_lock_write_fsync_us",
         label: "vol_lock_write_fsync_us (50 x fcntl+pwrite+fdatasync)",
+        workload: WorkloadKind::Volume,
         unit: "us/txn",
         higher_is_better: false,
         decimals: 1,
-        extract: |s| s.vol_lock_write_fsync_us,
+        rvisor_note: " (warden tmpfs /tmp, not a shared volume; fdatasync reaches no disk)",
     },
     MetricSpec {
+        key: "vol_create_tree_ms",
         label: "vol_create_tree_ms (500 x 1 KiB across 20 dirs)",
+        workload: WorkloadKind::Volume,
         unit: "ms",
         higher_is_better: false,
         decimals: 2,
-        extract: |s| s.vol_create_tree_ms,
+        rvisor_note: TMPFS_NOTE,
     },
     MetricSpec {
+        key: "vol_seq_rw_mibs",
         label: "vol_seq_rw_mibs (4 MiB write + 4 MiB verified read)",
+        workload: WorkloadKind::Volume,
         unit: "MiB/s",
         higher_is_better: true,
         decimals: 1,
-        extract: |s| s.vol_seq_rw_mibs,
+        rvisor_note: TMPFS_NOTE,
     },
     MetricSpec {
+        key: "coldstart_cold_wall_ms",
         label: "coldstart_cold_wall_ms (evicted cache, spawn+4 MiB+exit)",
+        workload: WorkloadKind::Coldstart,
         unit: "ms",
         higher_is_better: false,
         decimals: 2,
-        extract: |s| s.coldstart_cold_wall_ms,
+        rvisor_note: "",
     },
     MetricSpec {
+        key: "coldstart_cold_read_ms",
         label: "coldstart_cold_read_ms (evicted cache, in-guest 4 MiB read)",
+        workload: WorkloadKind::Coldstart,
         unit: "ms",
         higher_is_better: false,
         decimals: 3,
-        extract: |s| s.coldstart_cold_read_ms,
+        rvisor_note: "",
     },
     MetricSpec {
+        key: "coldstart_warm_wall_ms",
         label: "coldstart_warm_wall_ms (warm cache, spawn+4 MiB+exit)",
+        workload: WorkloadKind::Coldstart,
         unit: "ms",
         higher_is_better: false,
         decimals: 2,
-        extract: |s| s.coldstart_warm_wall_ms,
+        rvisor_note: "",
     },
     MetricSpec {
+        key: "coldstart_warm_read_ms",
         label: "coldstart_warm_read_ms (warm cache, in-guest 4 MiB read)",
+        workload: WorkloadKind::Coldstart,
         unit: "ms",
         higher_is_better: false,
         decimals: 3,
-        extract: |s| s.coldstart_warm_read_ms,
+        rvisor_note: "",
     },
 ];
 
-fn fmt_cell(runs: &[RunSample], spec: &MetricSpec) -> (String, f64) {
-    let vals: Vec<f64> = runs.iter().map(spec.extract).collect();
-    let (med, min, max) = min_max_median(&vals);
+fn fmt_cell(vals: &Result<Vec<f64>, String>, spec: &MetricSpec) -> String {
+    let vals = match vals {
+        Ok(v) => v,
+        Err(reason) => return format!("— ({reason})"),
+    };
+    let (med, min, max) = min_max_median(vals);
     let d = spec.decimals;
-    let text = if runs.len() > 1 {
+    if vals.len() > 1 {
         format!("{med:.d$} {} [{min:.d$} .. {max:.d$}]", spec.unit)
     } else {
         format!("{med:.d$} {}", spec.unit)
+    }
+}
+
+/// `subject` against `base` by median, in the metric's own direction ("2.00x slower" means twice
+/// the time or half the throughput); says when the two `[min .. max]` ranges overlap.
+fn fmt_ratio(
+    subject: &Result<Vec<f64>, String>,
+    base: &Result<Vec<f64>, String>,
+    spec: &MetricSpec,
+) -> String {
+    let (Ok(s), Ok(b)) = (subject, base) else {
+        return "—".to_owned();
     };
-    (text, med)
+    let (sm, smin, smax) = min_max_median(s);
+    let (bm, bmin, bmax) = min_max_median(b);
+    if sm <= 0.0 || bm <= 0.0 {
+        return "—".to_owned();
+    }
+    let slower = if spec.higher_is_better { bm / sm } else { sm / bm };
+    let mut text = if slower >= 1.0 {
+        format!("{slower:.2}x slower")
+    } else {
+        format!("{:.2}x faster", 1.0 / slower)
+    };
+    if s.len() > 1 && smin <= bmax && bmin <= smax {
+        text.push_str(" (ranges overlap)");
+    }
+    text
 }
 
 fn print_run_line(runner_name: &str, run_idx: usize, total_runs: usize, s: &RunSample) {
+    let cells: Vec<String> = METRICS
+        .iter()
+        .map(|m| match s.values.get(m.key) {
+            Some(v) => format!("{}={v:.3}", m.key),
+            None => format!("{}=—", m.key),
+        })
+        .collect();
     println!(
-        "  [{runner_name:<6} run {run_idx}/{total_runs}] \
-         rootfs(seq={:.1}MiB/s/{:.3}ms, rand={:.2}us, walk={:.3}ms, sw={:.2}us, fsync={:.1}us) | \
-         vol(lock={:.2}us, lock_fsync={:.1}us, tree={:.2}ms, seq_rw={:.1}MiB/s) | \
-         coldstart(cold={:.2}ms[read={:.3}ms], warm={:.2}ms[read={:.3}ms])",
-        s.rootfs_seq_read_mibs,
-        s.rootfs_seq_read_ms,
-        s.rootfs_rand_read_us,
-        s.rootfs_walk_ms,
-        s.rootfs_small_write_us,
-        s.rootfs_small_fsync_us,
-        s.vol_lock_write_unlock_us,
-        s.vol_lock_write_fsync_us,
-        s.vol_create_tree_ms,
-        s.vol_seq_rw_mibs,
-        s.coldstart_cold_wall_ms,
-        s.coldstart_cold_read_ms,
-        s.coldstart_warm_wall_ms,
-        s.coldstart_warm_read_ms,
+        "  [{runner_name:<6} run {run_idx}/{total_runs}] {}",
+        cells.join(" ")
     );
+    for (key, reason) in &s.gaps {
+        println!("  [{runner_name:<6} run {run_idx}/{total_runs}] gap {key}: {reason}");
+    }
 }
 
 #[test]
@@ -1650,12 +1869,15 @@ fn storage_workload_binary_compiles_and_smoke_passes_native() {
     let params = BenchParams::smoke();
     let fixture = prepare_rvim_fixture(
         tmp.path(),
+        &compiled.bin_path,
         params.payload_bytes,
         params.etc_dirs,
         params.etc_files_per_dir,
         params.rootfs_rand_ops,
     )
     .expect("prepare RVIM fixture");
+    assert!(!fixture.payload_blob_paths.is_empty());
+    assert!(fixture.payload_blob_paths.iter().all(|p| p.is_file()));
 
     let run_dir = tmp.path().join("run_native_smoke");
     fs::create_dir_all(&run_dir).expect("create run dir");
@@ -1665,20 +1887,13 @@ fn storage_workload_binary_compiles_and_smoke_passes_native() {
         &fixture,
         &run_dir,
         &params,
-    )
-    .expect("native storage workload smoke execution");
+    );
 
-    assert!(sample.rootfs_seq_read_mibs > 0.0 && sample.rootfs_seq_read_mibs.is_finite());
-    assert!(sample.rootfs_rand_read_us > 0.0 && sample.rootfs_rand_read_us.is_finite());
-    assert!(sample.rootfs_walk_ms > 0.0 && sample.rootfs_walk_ms.is_finite());
-    assert!(sample.rootfs_small_write_us > 0.0 && sample.rootfs_small_write_us.is_finite());
-    assert!(sample.rootfs_small_fsync_us > 0.0 && sample.rootfs_small_fsync_us.is_finite());
-    assert!(sample.vol_lock_write_unlock_us > 0.0 && sample.vol_lock_write_unlock_us.is_finite());
-    assert!(sample.vol_lock_write_fsync_us > 0.0 && sample.vol_lock_write_fsync_us.is_finite());
-    assert!(sample.vol_create_tree_ms > 0.0 && sample.vol_create_tree_ms.is_finite());
-    assert!(sample.vol_seq_rw_mibs > 0.0 && sample.vol_seq_rw_mibs.is_finite());
-    assert!(sample.coldstart_cold_wall_ms > 0.0 && sample.coldstart_cold_wall_ms.is_finite());
-    assert!(sample.coldstart_warm_wall_ms > 0.0 && sample.coldstart_warm_wall_ms.is_finite());
+    assert!(sample.gaps.is_empty(), "native gaps: {:?}", sample.gaps);
+    for spec in METRICS {
+        let v = sample.get(spec.key);
+        assert!(v > 0.0 && v.is_finite(), "{} = {v}", spec.key);
+    }
 }
 
 #[test]
@@ -1701,6 +1916,7 @@ fn bench_storage_runsc_3col() {
     let compiled = compile_workload(tmp.path(), false).expect("compile static C workload");
     let fixture = prepare_rvim_fixture(
         tmp.path(),
+        &compiled.bin_path,
         params.payload_bytes,
         params.etc_dirs,
         params.etc_files_per_dir,
@@ -1733,11 +1949,12 @@ fn bench_storage_runsc_3col() {
         compiled.compiler, compiled.size_bytes
     );
     println!(
-        "RVIM fixture: image_id={}.. ({} inodes, {} data blobs, payload={} B, nested_files={}, ingest={:.2} ms, materialize={:.2} ms)",
-        &fixture.image_id_hex[..16],
+        "RVIM fixture: image_id={} ({} inodes, {} data blobs, payload={} B in {} blob file(s), nested_files={}, ingest={:.2} ms, materialize={:.2} ms)",
+        fixture.image_id_hex,
         fixture.inode_count,
         fixture.blob_ref_count,
         fixture.payload_bytes,
+        fixture.payload_blob_paths.len(),
         fixture.nested_files,
         fixture.ingest_ms,
         fixture.materialize_ms
@@ -1747,13 +1964,32 @@ fn bench_storage_runsc_3col() {
         runsc_version.as_deref().unwrap_or("not found"),
         runsc_platform
     );
+    let warden_runner = resolve_warden_runner(&fixture);
+    match &warden_runner {
+        Ok(RunnerKind::RvisorWarden { platform, .. }) => {
+            println!("rvisor: rvisor-warden --platform {platform} --image <image_id> --blob-dir <store>")
+        }
+        Ok(_) => unreachable!(),
+        Err(reason) => println!("rvisor: not run ({reason})"),
+    }
+    println!(
+        "columns: native runs the binary on the host against the image tree materialized to the host \
+         file system; runsc runs the same binary against the same host tree (rootfs: --overlay2=none \
+         -force-overlay=false, directfs to the host file system; volume: -volume=<dir>; coldstart: \
+         plain `runsc do`); rvisor boots the RVIM image itself as the guest's / (ExtentFs over \
+         LocalDirStore data blobs, in-memory copy-up overlay) and loads the binary from it: rootfs \
+         reads come from the image and writes go to the overlay, volume runs on the warden's tmpfs \
+         /tmp (no shared-volume mount yet), coldstart reads the payload from the image. Cold = the \
+         host page cache of the payload's backing file evicted (native/runsc: the host file; rvisor: \
+         its data blob file(s))."
+    );
     println!();
 
     // Execute runs interleaved (`native` then `runsc` then optional `rvisor` per run index)
     // so shared-host jitter affects all columns evenly in the same run.
     let mut native_runs = Vec::with_capacity(params.runs);
     let mut runsc_runs = Vec::with_capacity(params.runs);
-    let mut runsc_err: Option<String> = None;
+    let mut rvisor_runs = Vec::with_capacity(params.runs);
 
     let runsc_runner = runsc_bin.map(|bin| {
         let root_dir = tmp.path().join("runsc_root");
@@ -1764,10 +2000,6 @@ fn bench_storage_runsc_3col() {
             platform: runsc_platform.clone(),
         }
     });
-
-    let warden_runner = resolve_warden_runner();
-    let mut rvisor_runs = Vec::with_capacity(params.runs);
-    let mut rvisor_err: Option<String> = None;
 
     println!("--- Raw Per-Run Measurements ---");
     for r in 0..params.runs {
@@ -1781,64 +2013,36 @@ fn bench_storage_runsc_3col() {
             &fixture,
             &native_scratch,
             &params,
-        )
-        .expect("native workload run failed");
+        );
         print_run_line("native", run_num, params.runs, &ns);
+        assert!(ns.gaps.is_empty(), "native workload run failed: {:?}", ns.gaps);
         native_runs.push(ns);
 
-        if let Some(ref rr) = runsc_runner
-            && runsc_err.is_none()
-        {
+        if let Some(ref rr) = runsc_runner {
             let runsc_scratch = tmp.path().join(format!("scratch_runsc_{r}"));
             fs::create_dir_all(&runsc_scratch).expect("mkdir runsc scratch");
-            match execute_one_run(rr, &compiled.bin_path, &fixture, &runsc_scratch, &params) {
-                Ok(gs) => {
-                    print_run_line("runsc", run_num, params.runs, &gs);
-                    runsc_runs.push(gs);
-                }
-                Err(e) => {
-                    eprintln!("  [runsc  run {run_num}/{}] unavailable: {e}", params.runs);
-                    runsc_err = Some(e);
-                }
-            }
+            let gs = execute_one_run(rr, &compiled.bin_path, &fixture, &runsc_scratch, &params);
+            print_run_line("runsc", run_num, params.runs, &gs);
+            runsc_runs.push(gs);
         }
 
-        if let Some(ref wr) = warden_runner
-            && rvisor_err.is_none()
-        {
+        if let Ok(ref wr) = warden_runner {
             let warden_scratch = tmp.path().join(format!("scratch_rvisor_{r}"));
             fs::create_dir_all(&warden_scratch).expect("mkdir rvisor scratch");
-            match execute_one_run(wr, &compiled.bin_path, &fixture, &warden_scratch, &params) {
-                Ok(rs) => {
-                    print_run_line("rvisor", run_num, params.runs, &rs);
-                    rvisor_runs.push(rs);
-                }
-                Err(e) => {
-                    eprintln!("  [rvisor run {run_num}/{}] unavailable: {e}", params.runs);
-                    rvisor_err = Some(e);
-                }
-            }
+            let rs = execute_one_run(wr, &compiled.bin_path, &fixture, &warden_scratch, &params);
+            print_run_line("rvisor", run_num, params.runs, &rs);
+            rvisor_runs.push(rs);
         }
     }
 
-    let runsc_col = if runsc_runs.len() == params.runs {
-        ColumnResult::Measured { runs: runsc_runs }
-    } else if let Some(err) = runsc_err {
-        ColumnResult::Empty { reason: err }
-    } else {
-        ColumnResult::Empty {
-            reason: "runsc not found in PATH".to_owned(),
-        }
+    let native_col = Column::Runs(native_runs);
+    let runsc_col = match runsc_runner {
+        Some(_) => Column::Runs(runsc_runs),
+        None => Column::Empty("runsc not found in PATH".to_owned()),
     };
-
-    let rvisor_col = if rvisor_runs.len() == params.runs {
-        ColumnResult::Measured { runs: rvisor_runs }
-    } else if let Some(err) = rvisor_err {
-        ColumnResult::Empty { reason: err }
-    } else {
-        ColumnResult::Empty {
-            reason: "rvisor-warden guest rootfs/volume/pager runtime not yet wired".to_owned(),
-        }
+    let rvisor_col = match warden_runner {
+        Ok(_) => Column::Runs(rvisor_runs),
+        Err(reason) => Column::Empty(reason),
     };
 
     let runsc_hdr = match &runsc_version {
@@ -1851,35 +2055,26 @@ fn bench_storage_runsc_3col() {
         "--- 3-Column Comparison Table (median [min .. max] across {} run(s)) ---",
         params.runs
     );
-    println!("| Workload / Metric | native Linux | {runsc_hdr} | runsc / native | rvisor |");
-    println!("|---|---|---|---|---|");
+    println!(
+        "| Workload / Metric | native Linux | {runsc_hdr} | rvisor | runsc vs native | rvisor vs runsc |"
+    );
+    println!("|---|---|---|---|---|---|");
     for spec in METRICS {
-        let (native_text, native_med) = fmt_cell(&native_runs, spec);
-        let (runsc_text, ratio_text) = match &runsc_col {
-            ColumnResult::Measured { runs } => {
-                let (txt, runsc_med) = fmt_cell(runs, spec);
-                let ratio = if spec.higher_is_better {
-                    if runsc_med > 0.0 {
-                        format!("{:.2}x slower", native_med / runsc_med)
-                    } else {
-                        "—".to_owned()
-                    }
-                } else if native_med > 0.0 {
-                    format!("{:.2}x", runsc_med / native_med)
-                } else {
-                    "—".to_owned()
-                };
-                (txt, ratio)
-            }
-            ColumnResult::Empty { reason } => (format!("— ({reason})"), "—".to_owned()),
-        };
-        let rvisor_text = match &rvisor_col {
-            ColumnResult::Measured { runs } => fmt_cell(runs, spec).0,
-            ColumnResult::Empty { reason } => format!("— ({reason})"),
-        };
+        let native = native_col.values(spec.key);
+        let runsc = runsc_col.values(spec.key);
+        let rvisor = rvisor_col.values(spec.key);
+        let mut rvisor_text = fmt_cell(&rvisor, spec);
+        if rvisor.is_ok() {
+            rvisor_text.push_str(spec.rvisor_note);
+        }
         println!(
-            "| {} | {} | {} | {} | {} |",
-            spec.label, native_text, runsc_text, ratio_text, rvisor_text
+            "| {} | {} | {} | {} | {} | {} |",
+            spec.label,
+            fmt_cell(&native, spec),
+            fmt_cell(&runsc, spec),
+            rvisor_text,
+            fmt_ratio(&runsc, &native, spec),
+            fmt_ratio(&rvisor, &runsc, spec),
         );
     }
 }
