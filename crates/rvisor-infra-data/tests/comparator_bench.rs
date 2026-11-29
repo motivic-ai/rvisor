@@ -3300,11 +3300,30 @@ fn bench_5_sizes(conns: usize) -> (usize, usize, usize, usize) {
     }
 }
 
-fn bench_5_trial() -> usize {
+/// `RVISOR_BENCH_TRIAL`, or the clock when unset.
+fn bench_5_trial() -> u64 {
     env::var("RVISOR_BENCH_TRIAL")
         .ok()
         .and_then(|t| t.parse().ok())
-        .unwrap_or(0)
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        })
+}
+
+/// A shuffled order of `0..n` for row `row` of trial `trial`, the same on every run, so which
+/// server runs first and which precedes which both vary across rows and trials.
+fn bench_5_order(n: usize, trial: u64, row: u64) -> Vec<usize> {
+    let mut x = (trial << 32 ^ row).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut order: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        order.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+    order
 }
 
 fn create_bench_5_objects(addr: SocketAddr) -> (u64, u64) {
@@ -3443,18 +3462,17 @@ fn bench_5_durable_writes() {
     let vk_label = "valkey appendfsync=always";
     let trial = bench_5_trial();
     let servers = rvisor.len() + 1;
-    let mut rows_run = trial;
+    let mut row_index = 0;
 
     println!(
         "\n=== [5] Durable writes: rvisor WAL buffered and fdatasync per group committer vs Valkey appendfsync=always ==="
     );
-    println!("(server order rotates one place per row, starting at RVISOR_BENCH_TRIAL={trial})");
+    println!("(server order shuffled per row from RVISOR_BENCH_TRIAL={trial})");
     for conns in BENCH_5_CONNS {
         println!("\n--- [5] {conns} client(s) ---");
         for row in 0..BENCH_5_ROWS {
-            let first = rows_run % servers;
-            rows_run += 1;
-            for i in (0..servers).map(|i| (first + i) % servers) {
+            row_index += 1;
+            for i in bench_5_order(servers, trial, row_index) {
                 let (name, unit, res, lat, label) = match rvisor.get(i) {
                     Some((label, srv)) => {
                         let tag = format!("c5-{i}-{conns}c");
@@ -3517,20 +3535,19 @@ fn bench_5_commit_counters() {
         })
         .collect();
     let trial = bench_5_trial();
-    let mut rows_run = trial;
+    let mut row_index = 0;
     println!(
         "\n=== [5] Group-commit counters per committer (in-process servers, RVISOR_BENCH_SYNC_DELAY_US={extra_sync_us} after each fdatasync) ==="
     );
-    println!("(committer order rotates one place per row, starting at RVISOR_BENCH_TRIAL={trial})");
+    println!("(committer order shuffled per row from RVISOR_BENCH_TRIAL={trial})");
     println!(
         "(syncs per second of the whole row, warm-up included; per sync: records, writers, write+fdatasync us; coalesce: share of syncs that waited, mean wait; gap: share of syncs that found records queued at the previous completion, mean time to start; wake: mean time from a sync's completion to each waiter it covered running)"
     );
     for conns in BENCH_5_CONNS {
         println!("\n--- [5] {conns} client(s) ---");
         for row in 0..BENCH_5_ROWS {
-            let first = rows_run % servers.len();
-            rows_run += 1;
-            for i in (0..servers.len()).map(|i| (first + i) % servers.len()) {
+            row_index += 1;
+            for i in bench_5_order(servers.len(), trial, row_index) {
                 let (c, log, _, addr, ids, _) = &servers[i];
                 let before = log.commit_stats().expect("group commit");
                 let t0 = Instant::now();

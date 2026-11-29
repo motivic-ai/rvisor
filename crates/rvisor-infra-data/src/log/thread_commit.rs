@@ -1,7 +1,8 @@
 //! The dedicated committer thread that did every WAL write and `fdatasync` before leader/follower
 //! group commit (`RVISOR_DATA_WAL_COMMIT=thread`), kept as the benchmark control. Changed from
 //! `00f8b00` only by counters, an unwind guard, and the review fixes leader/follower got: a token
-//! synced before the log was poisoned stays `Ok`, and an unissued token is an error.
+//! synced before the log was poisoned stays `Ok` (`wait_synced`, `is_synced`), and an unissued
+//! token is an error.
 
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -452,9 +453,7 @@ impl ThreadGroupCommit {
 
     /// Non-blocking check whether `synced_seq >= target_seq`.
     pub(super) fn is_synced(&self, target_seq: u64) -> Result<bool, DataError> {
-        if !self.shared.poisoned_atomic.load(Ordering::Acquire)
-            && self.shared.synced_seq_atomic.load(Ordering::Acquire) >= target_seq
-        {
+        if self.shared.synced_seq_atomic.load(Ordering::Acquire) >= target_seq {
             return Ok(true);
         }
         let s = self
@@ -462,12 +461,15 @@ impl ThreadGroupCommit {
             .sync_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if s.synced_seq >= target_seq {
+            return Ok(true);
+        }
         if let Some(ref err) = s.poisoned_error {
             return Err(DataError::Io(format!(
                 "WAL group-commit committer poisoned after I/O failure: {err}"
             )));
         }
-        Ok(s.synced_seq >= target_seq)
+        Ok(false)
     }
 
     /// Block until `synced_seq >= target_seq`.

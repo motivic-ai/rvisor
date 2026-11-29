@@ -2307,29 +2307,31 @@ Run by the orchestrator on a rented machine of the same shape as the issue 255 r
 
 ### Durable rows, 3-trial min–max, beside the issue 255 run
 
-The issue 255 columns are copied from the section above: same machine shape and same comparator versions, a different machine on a different day, at `fbdce1a` (thread committer, and before the other changes between the two commits). They are context, not a same-run comparison. Valkey's own rows moved little between the two runs (for example `SET` 1c 6,737–6,985 then, 6,963–7,074 now; `MSET` 16c B=64 1,351,801–1,401,061 then, 1,367,060–1,381,382 now).
+The issue 255 columns are copied from the section above: an earlier run the same day on the same machine shape, with the same comparator versions (issue 255 at 16:48-16:52Z, issue 473 at 21:11-21:24Z; whether it was the same instance is not known), at `fbdce1a` (thread committer, and before the other changes between the two commits). They are context, not a same-run comparison. Valkey's own rows moved little between the two runs (for example `SET` 1c 6,737–6,985 then, 6,963–7,074 now; `MSET` 16c B=64 1,351,801–1,401,061 then, 1,367,060–1,381,382 now).
 
 | Workload | rvisor-infra-data (473) | Valkey `appendfsync=always` (473) | p50 us rvisor; Valkey (473) | reading (473) | rvisor (255) | Valkey (255) | reading (255) |
 |---|---:|---:|---:|---|---:|---:|---|
 | DictPut 64 B, 1c, P=1, `fdatasync` | 6,832–7,208 ops/s | SET 6,963–7,074 | 135.0–143.2; 138.1–140.0 | overlap (rvisor/Valkey 0.97–1.04): gap closed | 6,279–6,460 | 6,737–6,985 | Valkey ahead by 4–11%, disjoint |
 | CounterAdd 1c, P=1, `fdatasync` | 7,174–7,462 ops/s | INCRBY 6,940–7,275 | 131.1–135.3; 134.3–143.1 | overlap (0.99–1.08): gap closed | 6,210–6,524 | 6,984–7,192 | Valkey ahead by 7–16%, disjoint |
 | Lock 1c, `fdatasync` | 3,242–3,327 cyc/s | 3,038–3,186 | 292.0–303.4; 308.3–323.8 | rvisor ahead by 2–10%, disjoint | 2,781–2,973 | 3,056–3,152 | Valkey ahead by 3–13%, disjoint |
-| DictPut 64 B, 16c, P=1 | 47,522–50,232 ops/s | 49,654–51,786 | 294.5–318.8; 284.6–290.2 | overlap (0.92–1.01) | 50,807–54,094 | 49,997–50,713 | rvisor ahead by 0–8%, barely disjoint |
+| DictPut 64 B, 16c, P=1 | 47,522–50,232 ops/s | 49,654–51,786 | 294.5–318.8; 284.6–290.2 | overlap (0.92–1.01) here; Valkey ahead by 3–8%, disjoint, in `[5]` (next rows) | 50,807–54,094 | 49,997–50,713 | rvisor ahead by 0–8%, barely disjoint |
 | CounterAdd 16c, P=1 | 52,157–54,248 ops/s | 54,805–55,072 | 277.2–280.9; 259.9–265.6 | Valkey ahead by 1–6%, disjoint | 56,913–62,003 | 52,657–54,601 | rvisor ahead by 4–18% |
 | CounterAdd 16c, P=16 | 507,511–544,417 ops/s | 401,701–413,043 | 360.0–384.9; 534.6–540.3 | rvisor ahead by 1.23–1.36x | 561,112–630,218 | 419,915–450,745 | rvisor ahead by 1.24–1.50x |
 | Lock 16c | 20,053–22,930 cyc/s | 16,400–17,476 | 638.1–700.0; 859.8–918.5 | rvisor ahead by 1.15–1.40x | 22,762–25,014 | 16,745–16,861 | rvisor ahead by 1.35–1.49x |
 | DictPut 64 B, 16c, B=64 | 1,215,799–1,231,373 keys/s | MSET 1,367,060–1,381,382 | 816.4–839.6; 646.2–694.7 | Valkey ahead by 11–14%, disjoint | 1,270,666–1,290,056 | 1,351,801–1,401,061 | Valkey ahead by 5–10%, disjoint |
 | CounterAdd 1c, P=16 (`[5]`) | 109,709–115,789 ops/s | INCRBY 95,921–100,193 | 134.7–144.0; 152.8–158.2 | rvisor ahead by 9–21%, disjoint | not run | not run | |
 | DictPut 64 B, 1c, B=64 (`[5]`) | 318,206–329,668 keys/s | MSET 306,290–320,478 | 191.7–199.7; 196.8–206.8 | overlap (0.99–1.08) | not run | not run | |
+| DictPut 64 B, 16c, P=1 (`[5]`) | 48,893–49,260 ops/s | SET 50,876–52,628 | 314.0–316.4; 282.3–289.0 | Valkey ahead by 3–8%, disjoint | not run | not run | |
+| CounterAdd 16c, P=1 (`[5]`) | 52,205–52,623 ops/s | INCRBY 54,931–55,999 | 292.3–294.4; 261.7–266.5 | Valkey ahead by 4–7%, disjoint | not run | not run | |
 | Ring append durable (12 size/batch rows) | 99,241–2,700,788 msgs/s | NATS JS File `sync_interval=always` 6,260–8,811 | in the raw output | rvisor ahead by 15–319x per row | 95,869–2,612,502 | 5,842–8,770 | rvisor ahead by 14–305x per row |
 
-The first eight rows are from sections `[1C]`, `[2B]` and `[3]`; the two `[5]` rows come from `bench_5_durable_writes`, which the issue 255 code did not have. "Ahead by" runs from the closest pair of trial extremes to the farthest.
+The first eight rows are from sections `[1C]`, `[2B]` and `[3]`; the four `[5]` rows come from `bench_5_durable_writes` in the same trials, which the issue 255 code did not have. "Ahead by" runs from the closest pair of trial extremes to the farthest. Every section runs rvisor before Valkey on every row, in a fixed order (in `[5]`: buffered, fdatasync, Valkey), so a drift over a row would bias the rvisor/Valkey readings one way; this run does not rule that out.
 
 What this run shows, as far as the numbers go:
 
 - **Single client, one op in flight:** the gap of the issue 255 run is closed. `DictPut` and `CounterAdd` at 1c P=1 now overlap Valkey on throughput, and the per-trial p50 difference (rvisor minus Valkey) is -5.0, +4.6 and -2.7 us for `DictPut` and -0.2, +0.3 and -12.0 us for `CounterAdd`, where the issue 255 run had +6.2 to +15.3 and +11.8 to +19.8 us. `Lock 1c` moved from behind Valkey to ahead, disjoint. `DictPut 1c B=64` overlaps.
 - **64-key `DictPut` batches at 16 clients:** not closed. Valkey is ahead by 11–14% here, against 5–10% in the issue 255 run.
-- **16 clients, one op in flight:** `CounterAdd 16c P=1` went from ahead of Valkey (issue 255) to behind it by 1–6%, disjoint; `DictPut 16c P=1` went from barely ahead to overlapping. The pipelined and `Lock` 16-client rows stay well ahead of Valkey, by less than in the issue 255 run. Across days this is context only; the same-run `bench_5` comparison in `BENCHMARKS.md` shows the thread committer ahead of leader/follower on every 16-client row, which is consistent with it.
+- **16 clients, one op in flight:** `CounterAdd 16c P=1` went from ahead of Valkey (issue 255) to behind it, disjoint (by 1–6% in `[2B]`, 4–7% in `[5]`); `DictPut 16c P=1` went from barely ahead to overlapping in `[1C]` and behind Valkey by 3–8%, disjoint, in `[5]`. The pipelined and `Lock` 16-client rows stay well ahead of Valkey, by less than in the issue 255 run. Across the two runs this is context only; the same-run `bench_5` comparison in `BENCHMARKS.md` shows the thread committer ahead of leader/follower on every 16-client row, which is consistent with it.
 - **Ring vs NATS JetStream file `sync_interval=always`:** unchanged in kind, rvisor ahead by 15–319x per row.
 
 #### Machine lines, raw
