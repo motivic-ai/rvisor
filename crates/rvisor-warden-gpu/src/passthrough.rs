@@ -276,6 +276,14 @@ pub trait GuestMemory: Send + Sync {
     }
 }
 
+/// Blocking source of broker poll-readiness notifications. It does not borrow the
+/// transport, so a thread waiting on it never keeps the broker connection open.
+pub trait PollNotifier: Send {
+    /// Blocks until the broker may have latched readiness on some armed descriptor;
+    /// `false` once no further notification can arrive (the broker connection ended).
+    fn wait(&mut self) -> bool;
+}
+
 /// Maps a descriptor number a guest embedded in an ioctl struct to the passthrough
 /// descriptor it names in the calling task's descriptor table.
 pub trait GuestFdTable {
@@ -483,6 +491,12 @@ pub trait BrokerTransport: Send + Sync {
 
     /// Take (read and clear) the latched poll readiness bits for `fd`.
     fn take_poll_latch(&self, fd: BrokerFdId) -> Result<u32, PassthroughError>;
+
+    /// Notifications that some [`Self::arm_poll`] latch may be set: `Ok(None)` if this broker
+    /// never sends them (an `N - 1` broker). At most one per transport; a second call fails.
+    fn poll_notifier(&self) -> Result<Option<Box<dyn PollNotifier>>, PassthroughError> {
+        Ok(None)
+    }
 
     /// Fixed base virtual address where the broker maps its shared parameter arena.
     fn arena_base(&self) -> u64;
