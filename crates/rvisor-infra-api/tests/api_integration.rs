@@ -1463,22 +1463,40 @@ fn auth_www_authenticate_header_multiplicity_and_empty_cli_api_key_fallback() {
     assert_eq!(accepted.status, 200);
 }
 
+/// Run the API binary expecting it to refuse to start: exit 2 within 10 s, stderr containing `needle`.
+fn expect_startup_refusal(cmd: &mut Command, needle: &str) {
+    let mut guard = ChildGuard::spawn(cmd.env_remove("RVISOR_API_KEY"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let child = guard.0.as_mut().expect("child");
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "API started instead of refusing ({needle})"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .expect("read stderr");
+    assert_eq!(status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains(needle), "stderr: {stderr}");
+}
+
 #[test]
 fn cli_refuses_non_loopback_listen_without_a_key() {
     let tmp = TempDir::new("rvisor-api-open-refused");
-    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
-        .env_remove("RVISOR_API_KEY")
-        .arg("--listen")
-        .arg("0.0.0.0:0")
-        .arg("--state-dir")
-        .arg(&tmp.0)
-        .output()
-        .expect("run rvisor-infra-api");
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("without an API key"),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    expect_startup_refusal(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
+            .args(["--listen", "0.0.0.0:0", "--state-dir"])
+            .arg(&tmp.0),
+        "without an API key",
     );
 }
 
@@ -1528,41 +1546,29 @@ fn cli_api_key_file_guards_a_non_loopback_listener() {
 #[test]
 fn cli_guard_covers_rpc_listen_and_bad_key_files() {
     let tmp = TempDir::new("rvisor-api-guard-cases");
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
-            .env_remove("RVISOR_API_KEY")
-            .args(["--listen", "127.0.0.1:0", "--state-dir"])
-            .arg(&tmp.0)
-            .args(args)
-            .output()
-            .expect("run rvisor-infra-api")
+    let api = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"));
+        cmd.args(["--listen", "127.0.0.1:0", "--state-dir"])
+            .arg(&tmp.0);
+        cmd
     };
-    let rpc_open = run(&["--rpc-listen", "0.0.0.0:0"]);
-    assert_eq!(
-        rpc_open.status.code(),
-        Some(2),
-        "non-loopback --rpc-listen without a key"
+    expect_startup_refusal(
+        api().args(["--rpc-listen", "0.0.0.0:0"]),
+        "without an API key",
     );
 
     let empty = tmp.0.join("empty.key");
     fs::write(&empty, "\n").unwrap();
-    let empty_out = run(&["--api-key-file", empty.to_str().unwrap()]);
-    assert_eq!(empty_out.status.code(), Some(2), "empty key file");
+    expect_startup_refusal(api().arg("--api-key-file").arg(&empty), "one key");
 
     let two = tmp.0.join("two.key");
     fs::write(&two, "a b\n").unwrap();
-    assert_eq!(
-        run(&["--api-key-file", two.to_str().unwrap()])
-            .status
-            .code(),
-        Some(2)
-    );
+    expect_startup_refusal(api().arg("--api-key-file").arg(&two), "one key");
 
-    assert_eq!(
-        run(&["--api-key", "k", "--api-key-file", two.to_str().unwrap()])
-            .status
-            .code(),
-        Some(2),
-        "both key flags"
+    let good = tmp.0.join("good.key");
+    fs::write(&good, "good-key\n").unwrap();
+    expect_startup_refusal(
+        api().args(["--api-key", "k", "--api-key-file"]).arg(&good),
+        "only one of",
     );
 }
