@@ -33,8 +33,9 @@ impl Stack {
             ..SimConfig::default()
         })
         .expect("start sim");
-        let client = Client::new(rvisor_sdk::ClientConfig::new(sim.api_url()).with_api_key(API_KEY))
-            .expect("client");
+        let client =
+            Client::new(rvisor_sdk::ClientConfig::new(sim.api_url()).with_api_key(API_KEY))
+                .expect("client");
         Self { sim, client }
     }
 
@@ -61,10 +62,16 @@ impl Stack {
         loop {
             let sandbox = self.only_sandbox();
             if sandbox.exit.is_some() {
-                assert!(self.sim.terminate_requests() >= 1, "client sent no terminate");
+                assert!(
+                    self.sim.terminate_requests() >= 1,
+                    "client sent no terminate"
+                );
                 return sandbox;
             }
-            assert!(Instant::now() < deadline, "sandbox still running: {sandbox:?}");
+            assert!(
+                Instant::now() < deadline,
+                "sandbox still running: {sandbox:?}"
+            );
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -100,7 +107,10 @@ fn shell_on_a_terminal_is_raw_unbuffered_resizable_and_exits_with_the_remote_sta
     let (mut child, screen, at) = shell_on_pty(&stack, &pty);
 
     let at = screen.wait_for(at, b"[resize 30x100]\r\n");
-    assert!(is_raw(&pty), "terminal is not in raw mode during the session");
+    assert!(
+        is_raw(&pty),
+        "terminal is not in raw mode during the session"
+    );
 
     // The terminal does not echo in raw mode, so this byte comes back only if the client
     // sent it on without waiting for a newline.
@@ -141,11 +151,7 @@ fn shell_reports_death_by_signal_as_128_plus_the_signal() {
 
 #[test]
 fn sigterm_restores_the_terminal_and_terminates_the_sandbox() {
-    for (signal, status) in [
-        (Signal::TERM, 143),
-        (Signal::INT, 130),
-        (Signal::HUP, 129),
-    ] {
+    for (signal, status) in [(Signal::TERM, 143), (Signal::INT, 130), (Signal::HUP, 129)] {
         let stack = Stack::start();
         let pty = Pty::open(24, 80);
         let before = pty.termios();
@@ -193,7 +199,10 @@ fn a_flood_is_held_back_by_a_stalled_terminal_and_ctrl_c_still_gets_through() {
     pty.send(b"\x03");
     let screen = pty.screen();
     let end = screen.wait_for(0, b"^C\r\nsim$ ");
-    assert!(end < 256 << 20, "{end} bytes arrived before the Ctrl-C took");
+    assert!(
+        end < 256 << 20,
+        "{end} bytes arrived before the Ctrl-C took"
+    );
 
     pty.send(b"exit\r");
     assert_eq!(child.wait().code(), Some(0));
@@ -282,7 +291,10 @@ fn attach_leaves_the_sandbox_alone_and_output_replays_what_it_wrote() {
     assert_eq!(child.wait().code(), Some(143));
     assert_restored(&pty, &before);
     thread::sleep(Duration::from_millis(300));
-    assert!(stack.only_sandbox().exit.is_none(), "attach ended the sandbox");
+    assert!(
+        stack.only_sandbox().exit.is_none(),
+        "attach ended the sandbox"
+    );
     assert_eq!(stack.sim.terminate_requests(), 0);
 
     let said = b"sim$ [resize 24x80]\r\necho kept\r\nkept\r\nsim$ ";
