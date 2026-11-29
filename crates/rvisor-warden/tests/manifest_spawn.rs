@@ -733,6 +733,7 @@ fn worker_config(
         pass_interval_ms: 0,
         spec_validator: None,
         snapshot_committed_hook: hook,
+        inherit_warden_stdout: false,
     }
 }
 
