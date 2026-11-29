@@ -40,9 +40,10 @@ use crate::arch_regs::{
     load_x86_64_fp_state, load_x86_64_general_regs, store_x86_64_fp_state,
     store_x86_64_general_regs, syscall_insn_len,
 };
+use crate::process::{Kernel, VcpuRegistry};
 use crate::signal::{
     SignalDeliveryResult, arm_syscall_restart_for_arch, decode_group_exit_status,
-    deliver_pending_signals, encode_signal_exit_status, restart_record_matches,
+    deliver_pending_signals_sparing, encode_signal_exit_status, restart_record_matches,
 };
 use crate::{
     GuestMm, RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64,
@@ -250,6 +251,7 @@ pub struct TaskControl {
     thread_group: Handle<ThreadGroup>,
     vcpu_id: VcpuId,
     exited: Arc<ExitNotify>,
+    vcpus: Option<Arc<VcpuRegistry>>,
 }
 
 impl TaskControl {
@@ -266,7 +268,15 @@ impl TaskControl {
             thread_group,
             vcpu_id,
             exited: Arc::new(ExitNotify::new()),
+            vcpus: None,
         }
+    }
+
+    /// Kick every task of the thread group through `vcpus` (multi-task sandboxes)
+    /// instead of the single `vcpu_id`.
+    pub fn with_vcpus(mut self, vcpus: Arc<VcpuRegistry>) -> Self {
+        self.vcpus = Some(vcpus);
+        self
     }
 
     /// Queue a thread-group signal (`signo`) and kick the target vCPU so it
@@ -280,7 +290,7 @@ impl TaskControl {
         let queued = self
             .tasks
             .queue_group_signal(self.thread_group, signo, info, ctrl_thread)?;
-        let _ = self.platform.kick(self.vcpu_id);
+        let _ = self.kick();
         Ok(queued)
     }
 
@@ -296,7 +306,13 @@ impl TaskControl {
 
     /// Interrupt an in-flight [`Platform::run`] on the target vCPU.
     pub fn kick(&self) -> Result<(), PlatformError> {
-        self.platform.kick(self.vcpu_id)
+        match &self.vcpus {
+            Some(v) => {
+                v.kick_thread_group(&self.tasks, self.thread_group);
+                Ok(())
+            }
+            None => self.platform.kick(self.vcpu_id),
+        }
     }
 
     /// Record that the task has exited the run loop, waking any `wait_exit` /
@@ -370,9 +386,10 @@ pub fn run_task_loop(
 #[derive(Copy, Clone, Default)]
 pub struct RunLoopServices<'a> {
     pub vfs: Option<&'a Vfs>,
-    pub fd_table: Option<&'a FdTable>,
+    pub fd_table: Option<&'a Arc<FdTable>>,
     pub fs_ctx: Option<Handle<FsContext>>,
     pub net: Option<&'a Arc<NetSubsystem>>,
+    pub kernel: Option<&'a Arc<Kernel>>,
 }
 
 /// Drive a guest task through [`Platform::run`] with observability [`RunLoopHooks`].
@@ -412,10 +429,10 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
     mm: &dyn GuestMm,
     tasks: &TaskTables,
     vcpu: VcpuId,
-    space: SpaceId,
+    mut space: SpaceId,
     mut owner: PrivateOwner<Task>,
     thread_group: Handle<ThreadGroup>,
-    address_space: Handle<AddressSpace>,
+    mut address_space: Handle<AddressSpace>,
     thread: &mut RegisteredThread,
     hooks: &mut H,
     services: RunLoopServices<'_>,
@@ -431,6 +448,17 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
     tasks.cpu_clock_start(task);
 
     loop {
+        // 0. A sibling's `execve` killed this thread.
+        if is_zapped(&services, &owner, thread_group) {
+            let _ = sync_fp_from_platform(platform, vcpu, tasks, &mut owner);
+            drain_task_deferred_with_hooks(tasks, &mut owner, thread, hooks, &mut stats);
+            return Ok(RunLoopOutcome {
+                exit: TaskExit::Exited(0),
+                owner,
+                stats,
+            });
+        }
+
         // 1. Safe point: park for stop-the-world or per-task stop if requested.
         //    Keep `park_if_stop_requested` INSIDE the request check so a stop
         //    request racing after the check cannot park without first capturing
@@ -458,6 +486,14 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
             return Ok(RunLoopOutcome { exit, owner, stats });
         }
 
+        // 2b. A `CLONE_VFORK` parent waits for its child to exec or exit.
+        if let Some(k) = services.kernel
+            && k.has_vfork_child(owner.handle())
+            && !k.wait_vfork(&mut owner, thread_group, thread)
+        {
+            continue;
+        }
+
         // 3. Deliver any pending unblocked signal before entering guest execution.
         //
         // When unparking from a transparent `RestartKind::StopTheWorld` unwind
@@ -477,8 +513,18 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
         };
         if !defer_signals_for_stw_restart {
             if tasks.has_deliverable_signal(&owner, thread) {
+                // The `SIGKILL` that woke an exec-killed thread must not reach the group.
+                if is_zapped(&services, &owner, thread_group) {
+                    continue;
+                }
                 sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
-                match deliver_pending_signals(
+                let me = owner.handle();
+                let zapped = || {
+                    services
+                        .kernel
+                        .is_some_and(|k| k.is_zapped(me, thread_group))
+                };
+                match deliver_pending_signals_sparing(
                     mm,
                     tasks,
                     &mut owner,
@@ -486,7 +532,9 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                     address_space,
                     thread,
                     None,
+                    &zapped,
                 ) {
+                    SignalDeliveryResult::None if zapped() => continue,
                     SignalDeliveryResult::None => {}
                     SignalDeliveryResult::DeliveredHandler { signo, layout } => {
                         stats.signals_delivered += 1;
@@ -634,11 +682,18 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                         fd_table: services.fd_table,
                         fs_ctx: services.fs_ctx,
                         net: services.net,
+                        kernel: services.kernel,
                     };
                     let outcome = match guest_arch {
                         ArchKind::Arm64 => dispatch_syscall_arm64(nr_usize, &mut ctx, &args),
                         ArchKind::X86_64 => dispatch_syscall_x86_64(nr_usize, &mut ctx, &args),
                     };
+                    if ctx.address_space != address_space {
+                        address_space = ctx.address_space;
+                        if let Ok(s) = mm.platform_space(address_space) {
+                            space = s;
+                        }
+                    }
                     (outcome, ctx.fp_restored)
                 };
 
@@ -706,12 +761,26 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
                         }
                     }
+                    SyscallOutcome::Restart(_) if is_zapped(&services, &owner, thread_group) => {
+                        let _ = sync_fp_from_platform(platform, vcpu, tasks, &mut owner);
+                        return Ok(RunLoopOutcome {
+                            exit: TaskExit::Exited(0),
+                            owner,
+                            stats,
+                        });
+                    }
                     SyscallOutcome::Restart(kind) => {
                         // Slow interrupted-blocking-syscall path: always capture live vCPU
                         // FP/SIMD state before `deliver_pending_signals` so a concurrently
                         // arriving signal never builds a sigframe from stale `TaskFpState`.
                         sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
-                        match deliver_pending_signals(
+                        let me = owner.handle();
+                        let zapped = || {
+                            services
+                                .kernel
+                                .is_some_and(|k| k.is_zapped(me, thread_group))
+                        };
+                        match deliver_pending_signals_sparing(
                             mm,
                             tasks,
                             &mut owner,
@@ -719,7 +788,15 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             address_space,
                             thread,
                             Some(kind),
+                            &zapped,
                         ) {
+                            SignalDeliveryResult::None if zapped() => {
+                                return Ok(RunLoopOutcome {
+                                    exit: TaskExit::Exited(0),
+                                    owner,
+                                    stats,
+                                });
+                            }
                             SignalDeliveryResult::None => {}
                             SignalDeliveryResult::DeliveredHandler { signo, layout } => {
                                 stats.signals_delivered += 1;
@@ -805,6 +882,19 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
     }
 }
 
+/// A sibling's `execve` killed this thread (its wakeup is a task-directed `SIGKILL`
+/// that must not be delivered: that would take the whole group down).
+#[inline]
+fn is_zapped(
+    services: &RunLoopServices<'_>,
+    owner: &PrivateOwner<Task>,
+    thread_group: Handle<ThreadGroup>,
+) -> bool {
+    services
+        .kernel
+        .is_some_and(|k| k.is_zapped(owner.handle(), thread_group))
+}
+
 #[inline]
 fn set_syscall_return(
     arch: ArchKind,
@@ -840,7 +930,7 @@ fn notify_signal_delivered_hooks<H: RunLoopHooks>(
 /// Pull live FP/SIMD state from `vcpu` into `TaskFpState` using the platform's
 /// architecture-native layout (528-byte arm64 FPSIMD or 512-byte x86-64 FXSAVE).
 #[inline]
-fn sync_fp_from_platform(
+pub(crate) fn sync_fp_from_platform(
     platform: &dyn Platform,
     vcpu: VcpuId,
     tasks: &TaskTables,

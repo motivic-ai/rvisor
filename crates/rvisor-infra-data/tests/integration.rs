@@ -92,12 +92,40 @@ impl Drop for ChildGuard {
 }
 
 fn spawn_in_memory_server() -> (DataServerHandle, DataClient) {
-    let svc = Arc::new(DataService::in_memory());
+    serve_and_connect(Arc::new(DataService::in_memory()))
+}
+
+fn serve_and_connect(svc: Arc<DataService>) -> (DataServerHandle, DataClient) {
     let server =
         DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc).expect("bind test server");
     let handle = server.spawn();
     let client = DataClient::connect(handle.bound_addr()).expect("connect client");
     (handle, client)
+}
+
+#[test]
+fn snapshot_carries_sessions_and_their_ephemeral_objects() {
+    let src = Arc::new(DataService::in_memory());
+    let (_src_srv, mut c) = serve_and_connect(Arc::clone(&src));
+    let (sid, _) = c.open_session(30_000, "owner").unwrap();
+    let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "app", sid);
+    req.durable_default = true;
+    let obj = c.create_or_open(&req).unwrap().object_id;
+    c.counter_add(obj, 3, true).unwrap();
+    let snap = src.encode_snapshot(0, Default::default()).unwrap();
+
+    let dst = Arc::new(DataService::in_memory());
+    dst.restore_snapshot(&snap).unwrap();
+    let (_dst_srv, mut d) = serve_and_connect(dst);
+    assert_eq!(d.counter_get(obj, false).unwrap(), 3);
+    d.heartbeat_session(sid, 0).unwrap();
+    let (next_sid, _) = d.open_session(30_000, "other").unwrap();
+    assert!(next_sid > sid, "session ids reused after restore");
+    assert_eq!(d.close_session(sid).unwrap(), 1);
+    assert!(matches!(
+        d.counter_get(obj, false),
+        Err(DataError::NotFound(_))
+    ));
 }
 
 #[test]
