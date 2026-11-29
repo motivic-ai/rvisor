@@ -96,6 +96,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
     let (hdr, msg) = read_frame(&mut conn);
     assert!(matches!(msg, WorkerMessage::JoinRequest(_)));
     let join_resp = WorkerMessage::JoinResponse(JoinResponse {
+        negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         worker_id: 1,
         lease_term: LeaseTerm(1),
         lease_duration_ms: 30_000,
@@ -116,12 +117,14 @@ fn n5_null_worker_full_protocol_lifecycle() {
             job_id,
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
-            source: SpawnSource::Manifest(BlobId::new(
-                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
-                [0x11; 32],
-            )),
+            source: SpawnSource::Manifest {
+                manifest: BlobId::new(
+                    BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                    [0x11; 32],
+                ),
+                spec: BlobId::ZERO,
+            },
             mode: SpawnMode::Clone,
-            spec_digest: [0; 32],
             limits: JobLimits {
                 cpu_millis: 500,
                 memory_mib: 128,
@@ -168,6 +171,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
         lease_term: LeaseTerm(1),
         request_id: [2; 16],
         attempt: Attempt(1),
+        deadline_unix_ms: 4_000_000_000_000,
     });
     conn.write_all(&cancel.encode_frame(4).unwrap()).unwrap();
     let (_, c_resp) = read_frame(&mut conn);
@@ -196,9 +200,11 @@ fn n5_null_worker_full_protocol_lifecycle() {
             job_id: JobId::new(0, 2),
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
-            source: SpawnSource::Manifest(BlobId::ZERO),
+            source: SpawnSource::Manifest {
+                manifest: BlobId::ZERO,
+                spec: BlobId::ZERO,
+            },
             mode: SpawnMode::Clone,
-            spec_digest: [0; 32],
             limits: JobLimits::default(),
             deadline_unix_ms: 4_000_000_000_000,
         }],

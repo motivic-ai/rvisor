@@ -1,0 +1,312 @@
+//! `AF_NETLINK` / `NETLINK_ROUTE` socket implementation.
+//!
+//! Designed without cyclic references between sockets, port tables, and
+//! interface tables (avoiding the multicast/namespace cycle pitfalls in
+//! conventional netlink implementations).
+
+pub mod route;
+pub mod wire;
+
+use std::collections::{BTreeSet, VecDeque};
+
+use rvisor_kernel_abi::errno::Errno;
+
+use crate::abi::{
+    AF_NETLINK, DeferredActions, MsgFlags, PeerCredentials, Readiness, SOCK_DGRAM, SOCK_RAW,
+    WaitToken, net_errno,
+};
+use crate::iface::InterfaceTable;
+use crate::netlink::route::{build_error_msg, dispatch_route_message};
+use crate::netlink::wire::{NETLINK_ROUTE, NlMsgHeader, parse_netlink_messages};
+use crate::sockopt::{SocketOptions, SockoptTarget};
+
+/// Netlink socket address (`struct sockaddr_nl`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct NetlinkAddr {
+    pub port_id: u32,
+    pub groups: u32,
+}
+
+/// Namespace-scoped port-ID allocator for netlink sockets.
+///
+/// Stores only allocated integer port IDs with zero back-pointers to sockets.
+#[derive(Clone, Debug)]
+pub struct NetlinkPortTable {
+    used: BTreeSet<u32>,
+    next_auto: u32,
+}
+
+impl Default for NetlinkPortTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetlinkPortTable {
+    pub fn new() -> Self {
+        Self {
+            used: BTreeSet::new(),
+            next_auto: 1,
+        }
+    }
+
+    /// Bind an explicit port ID (`!= 0`), or auto-allocate a unique port ID when `requested == 0`.
+    pub fn allocate(&mut self, requested: u32) -> Result<u32, Errno> {
+        if requested != 0 {
+            if self.used.insert(requested) {
+                return Ok(requested);
+            }
+            return Err(net_errno::EADDRINUSE);
+        }
+
+        // Auto-assign a free non-zero port ID.
+        for _ in 0..u32::MAX {
+            let candidate = self.next_auto;
+            self.next_auto = if self.next_auto == u32::MAX {
+                1
+            } else {
+                self.next_auto + 1
+            };
+            if candidate != 0 && self.used.insert(candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(net_errno::EADDRNOTAVAIL)
+    }
+
+    /// Release a previously allocated port ID.
+    pub fn release(&mut self, port_id: u32) {
+        if port_id != 0 {
+            self.used.remove(&port_id);
+        }
+    }
+
+    pub fn is_allocated(&self, port_id: u32) -> bool {
+        self.used.contains(&port_id)
+    }
+}
+
+/// Result of [`NetlinkSocket::recv`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct NetlinkRecvResult {
+    pub bytes: usize,
+    pub flags: MsgFlags,
+    pub src: NetlinkAddr,
+}
+
+/// A `NETLINK_ROUTE` socket with plain-data receive queue and options.
+#[derive(Clone, Debug)]
+pub struct NetlinkSocket {
+    sock_type: i32,
+    protocol: i32,
+    bound: bool,
+    addr: NetlinkAddr,
+    recv_queue: VecDeque<Vec<u8>>,
+    recv_bytes: usize,
+    wait_token: WaitToken,
+    options: SocketOptions,
+}
+
+impl NetlinkSocket {
+    /// Create a new `AF_NETLINK` socket (supports `SOCK_DGRAM` and `SOCK_RAW`, `NETLINK_ROUTE`).
+    pub fn new(sock_type: i32, protocol: i32, wait_token: WaitToken) -> Result<Self, Errno> {
+        if sock_type != SOCK_DGRAM && sock_type != SOCK_RAW {
+            return Err(net_errno::ESOCKTNOSUPPORT);
+        }
+        if protocol != NETLINK_ROUTE {
+            return Err(net_errno::EPROTONOSUPPORT);
+        }
+        Ok(Self {
+            sock_type,
+            protocol,
+            bound: false,
+            addr: NetlinkAddr::default(),
+            recv_queue: VecDeque::new(),
+            recv_bytes: 0,
+            wait_token,
+            options: SocketOptions::default(),
+        })
+    }
+
+    pub fn wait_token(&self) -> WaitToken {
+        self.wait_token
+    }
+
+    pub fn getsockname(&self) -> NetlinkAddr {
+        self.addr
+    }
+
+    pub fn is_bound(&self) -> bool {
+        self.bound
+    }
+
+    /// Bind this netlink socket to `addr.port_id` (auto-assigning if 0) and multicast `groups`.
+    pub fn bind(
+        &mut self,
+        addr: NetlinkAddr,
+        ports: &mut NetlinkPortTable,
+    ) -> Result<NetlinkAddr, Errno> {
+        if self.bound {
+            if addr.port_id != 0 && addr.port_id != self.addr.port_id {
+                return Err(Errno::EINVAL);
+            }
+            self.addr.groups = addr.groups;
+            return Ok(self.addr);
+        }
+        let assigned = ports.allocate(addr.port_id)?;
+        self.addr = NetlinkAddr {
+            port_id: assigned,
+            groups: addr.groups,
+        };
+        self.bound = true;
+        Ok(self.addr)
+    }
+
+    /// Release any bound port ID when closing this socket.
+    pub fn close(&mut self, ports: &mut NetlinkPortTable) {
+        if self.bound {
+            ports.release(self.addr.port_id);
+            self.bound = false;
+            self.addr = NetlinkAddr::default();
+        }
+        self.recv_queue.clear();
+        self.recv_bytes = 0;
+    }
+
+    /// Send one or more packed netlink request messages to the kernel (`NETLINK_ROUTE`).
+    ///
+    /// Auto-binds the socket to a fresh port ID if unbound. Queues responses into the
+    /// socket's receive queue and records a deferred `POLLIN` wake in `deferred`.
+    pub fn send(
+        &mut self,
+        data: &[u8],
+        ports: &mut NetlinkPortTable,
+        ifaces: &InterfaceTable,
+        deferred: &mut DeferredActions,
+    ) -> Result<usize, Errno> {
+        if !self.bound {
+            let assigned = ports.allocate(0)?;
+            self.addr.port_id = assigned;
+            self.bound = true;
+        }
+
+        let messages = match parse_netlink_messages(data) {
+            Ok(msgs) => msgs,
+            Err(err) => {
+                // If a full header was present, emit NLMSG_ERROR; otherwise return EINVAL.
+                if data.len() >= NlMsgHeader::LEN
+                    && let Ok(hdr) = NlMsgHeader::from_bytes(data)
+                {
+                    let err_msg = build_error_msg(hdr, self.addr.port_id, -err.raw());
+                    self.enqueue_response(err_msg, deferred);
+                    return Ok(data.len());
+                }
+                return Err(err);
+            }
+        };
+
+        let mut produced = Vec::new();
+        for req in &messages {
+            dispatch_route_message(req, self.addr.port_id, ifaces, &mut produced);
+        }
+
+        for msg in produced {
+            self.enqueue_response(msg, deferred);
+        }
+
+        Ok(data.len())
+    }
+
+    fn enqueue_response(&mut self, msg: Vec<u8>, deferred: &mut DeferredActions) {
+        self.recv_bytes += msg.len();
+        self.recv_queue.push_back(msg);
+        deferred.push_wake(self.wait_token, Readiness::IN);
+    }
+
+    /// Receive the next queued netlink response datagram (`MSG_PEEK` and `MSG_TRUNC` supported).
+    pub fn recv(&mut self, out: &mut [u8], flags: MsgFlags) -> Result<NetlinkRecvResult, Errno> {
+        let Some(front) = self.recv_queue.front() else {
+            return Err(Errno::EAGAIN);
+        };
+
+        let orig_len = front.len();
+        let copy_len = out.len().min(orig_len);
+        out[..copy_len].copy_from_slice(&front[..copy_len]);
+
+        let mut out_flags = MsgFlags::empty();
+        if copy_len < orig_len {
+            out_flags |= MsgFlags::TRUNC;
+        }
+
+        if !flags.contains(MsgFlags::PEEK) {
+            let popped = self.recv_queue.pop_front().expect("checked non-empty");
+            self.recv_bytes -= popped.len();
+        }
+
+        let returned_bytes = if flags.contains(MsgFlags::TRUNC) {
+            orig_len
+        } else {
+            copy_len
+        };
+
+        Ok(NetlinkRecvResult {
+            bytes: returned_bytes,
+            flags: out_flags,
+            // Kernel responses always originate from port_id = 0, groups = 0.
+            src: NetlinkAddr {
+                port_id: 0,
+                groups: 0,
+            },
+        })
+    }
+
+    /// Query current Linux `POLL*` readiness flags.
+    pub fn poll_readiness(&self) -> Readiness {
+        let mut mask = Readiness::OUT;
+        if !self.recv_queue.is_empty() {
+            mask |= Readiness::IN;
+        }
+        if self.options.last_error != 0 {
+            mask |= Readiness::ERR;
+        }
+        mask
+    }
+
+    pub fn queued_messages(&self) -> usize {
+        self.recv_queue.len()
+    }
+
+    pub fn queued_bytes(&self) -> usize {
+        self.recv_bytes
+    }
+}
+
+impl SockoptTarget for NetlinkSocket {
+    fn domain(&self) -> i32 {
+        AF_NETLINK as i32
+    }
+
+    fn sock_type(&self) -> i32 {
+        self.sock_type
+    }
+
+    fn protocol(&self) -> i32 {
+        self.protocol
+    }
+
+    fn is_listening(&self) -> bool {
+        false
+    }
+
+    fn peer_credentials(&self) -> Option<PeerCredentials> {
+        None
+    }
+
+    fn options(&self) -> &SocketOptions {
+        &self.options
+    }
+
+    fn options_mut(&mut self) -> &mut SocketOptions {
+        &mut self.options
+    }
+}

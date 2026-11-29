@@ -81,6 +81,18 @@ When reporting your results (in PR descriptions or summaries):
 - Explicitly state anything that was **not run** or could **not be verified** on your machine (for example: macOS has 128-byte cache lines and 16 KiB pages, and the Mac Docker VM has no KVM or `userfaultfd`, so 64-thread Linux scaling and Linux 6.10 dirty-page numbers cannot be verified there).
 - Never fabricate, estimate, or extrapolate test runs or benchmark numbers.
 
+## Benchmarks
+
+A number that decides something has to come from a measurement anyone could run again: committed code, one command. Expect the digits to move between runs and hosts. Nobody is asked to re-run every benchmark; the point is that they could.
+
+- The benchmark is committed code that one command runs from a clean checkout, in an optimised build: a `benches/` target in the crate it measures (`cargo bench -p <crate> --bench <name>`), or `cargo xtask bench <name>` in `rvisor-bench` when it spans crates. Other committed shapes are fine if one command runs them optimised. A measurement made with code that was never committed is a claim; a choice resting on it may merge as an interim one, marked as such, and is not settled.
+- In `BENCHMARKS.md` in the crate that holds the benchmark, record the exact command, the commit it ran at, the toolchain and build profile, the machine as "Truthful Reporting" asks (hardware, never a hostname), the raw output, and what was decided from it. A swath doc or pull request may repeat the headline numbers and links to that file as the source.
+- Alternatives are compared in the same run on the same machine: one invocation, or back-to-back invocations at one commit when they cannot share a binary. Never against a number from another day or another host. On a shared or virtualised host, repeat the run and report the spread; if the spread is wider than the gap, nothing has been decided. Tracking one benchmark against its own stored baseline over time is a different thing and is fine.
+
+### gVisor is the comparison point
+
+gVisor's `runsc` is the yardstick for what the sandbox runtime costs; Linux stays the reference for behaviour. This starts once the end-to-end suite can run a workload, and covers benchmarks that run a guest workload in a sandbox, not crate-level micro-benchmarks or control-plane scoreboards such as `join`. From then on, for each workload both can run, the end-to-end scoreboard in `rvisor-bench` reports three columns from the same machine and the same run: native Linux (the same binary directly on the host kernel), `runsc`, rvisor. At minimum: start-up, syscall and page-fault cost, memory per sandbox, snapshot and restore. `cargo xtask conform` reports the pass rate on gVisor's own syscall tests in the same three columns. A cell that cannot be measured on the host, or has no meaning (a native snapshot), stays empty with the reason and is never filled from another host. Record the `runsc` release and its `--platform` with the numbers. `runsc` is a comparator only: no product crate invokes it or falls back to it.
+
 ## Swaths and Leads
 
 The work is split into swaths. Each swath has a lead agent that designs, implements and reviews within
