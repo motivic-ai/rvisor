@@ -1,19 +1,19 @@
 //! Guest vDSO (`linux-vdso.so.1`) and seqlock-protected `vvar` data page.
 //!
 //! Architecture-specific vDSO ELF64 builders and hardware counter helpers live
-//! beside one another (`arm64.rs` today, `x86_64.rs` alongside it for x86-64).
+//! beside one another (`arm64.rs` and `x86_64.rs`).
 //!
 //! ## Rule H2 Fixed Layout Inside `AddressSpaceLayout::vdso_reserved`
 //!
-//! Within `vdso_reserved` (`[0x7eff_ffff_0000, 0x7f00_0000_0000)` on arm64 — 16 × 4 KiB pages):
+//! Within `vdso_reserved` (`[0x7eff_ffff_0000, 0x7f00_0000_0000)` on arm64 and x86-64 — 16 × 4 KiB pages):
 //! - **Page 0 (`+0x0000`):** `sigreturn_trampoline_page` (RX, untouched — preserves Rule H2
-//!   invariant for saved signal frames pointing `x30 = sigreturn_trampoline_addr`).
+//!   invariant for saved signal frames pointing to `sigreturn_trampoline_addr`).
 //! - **Page 1 (`+0x1000`):** unmapped guard page separating the signal-return trampoline from
 //!   `vvar` (rejected by [`crate::ptrace::validate_guest_range`]).
 //! - **Page 2 (`+0x2000`):** `vvar` data page (RO to guest, RW to warden via `Host::alloc_region`).
 //! - **Page 3 (`+0x3000`):** `vdso` ELF64 `ET_DYN` code page (`AT_SYSINFO_EHDR`, RX to guest).
 //!   Located at `vvar + page_size` so position-independent guest code reaches `vvar` via a
-//!   fixed `-4096` page-relative offset (`adrp x9, -4096` on arm64).
+//!   fixed `-4096` page-relative offset (`adrp x9, -4096` on arm64, RIP-relative `lea r9, ...` on x86-64).
 //! - **Pages 4..15 (`+0x4000..+0x1_0000`):** unmapped reserved room for future growth.
 //!
 //! ## Seqlock Consistency Protocol
@@ -27,11 +27,12 @@
 //! 3. Store `seq + 2` (even) with `Ordering::Release`.
 //!
 //! Readers (guest vDSO machine code or [`read_vvar_consistent`]) load `seq` with `Acquire`
-//! (`ldar` on arm64), retry while odd, read the counter and payload fields, issue a load
-//! barrier (`dmb ishld` / `fence(Ordering::Acquire)`), and re-read `seq`, retrying if it
-//! changed.
+//! (`ldar` on arm64, TSO load + `lfence` on x86-64), retry while odd, read the counter and
+//! payload fields, issue a load barrier (`dmb ishld` / `lfence` / `fence(Ordering::Acquire)`),
+//! and re-read `seq`, retrying if it changed.
 
 pub mod arm64;
+pub mod x86_64;
 
 use core::cell::UnsafeCell;
 use core::mem::{align_of, offset_of, size_of};
@@ -42,7 +43,7 @@ use rvisor_kernel_abi::elf::{
     ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, ET_DYN, EV_CURRENT, PT_DYNAMIC, PT_LOAD,
 };
 use rvisor_kernel_arch::AddressSpaceLayout;
-use rvisor_kernel_core::HostRegion;
+use rvisor_kernel_core::{HostError, HostRegion, PlatformError};
 
 /// Size in bytes of both the `vvar` data page and the single-page ELF64 vDSO image.
 pub const VDSO_PAGE_SIZE: usize = 4096;
@@ -117,6 +118,44 @@ impl core::fmt::Display for VvarError {
 }
 
 impl std::error::Error for VvarError {}
+
+/// Error returned when installing a guest vDSO and `vvar` page into an address space.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum VdsoInstallError {
+    Host(HostError),
+    Platform(PlatformError),
+    Vvar(VvarError),
+}
+
+impl From<HostError> for VdsoInstallError {
+    fn from(e: HostError) -> Self {
+        Self::Host(e)
+    }
+}
+
+impl From<PlatformError> for VdsoInstallError {
+    fn from(e: PlatformError) -> Self {
+        Self::Platform(e)
+    }
+}
+
+impl From<VvarError> for VdsoInstallError {
+    fn from(e: VvarError) -> Self {
+        Self::Vvar(e)
+    }
+}
+
+impl core::fmt::Display for VdsoInstallError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Host(e) => write!(f, "vdso host error: {e:?}"),
+            Self::Platform(e) => write!(f, "vdso platform error: {e:?}"),
+            Self::Vvar(e) => write!(f, "vdso vvar error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for VdsoInstallError {}
 
 /// Shared, zero-padding `vvar` data block mapped read-only into guests at `vvar` offset `0`.
 ///
@@ -645,6 +684,18 @@ impl VvarUpdater {
         self.freeze_for_snapshot(arm64::read_cntvct_el0())
     }
 
+    /// Freeze `vvar` for snapshot using the live Linux x86-64 `RDTSC` counter
+    /// (falling back to `0` when invariant userspace TSC is unavailable).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn freeze_for_snapshot_from_host(&mut self) -> VvarData {
+        let counter = if x86_64::has_invariant_tsc() {
+            x86_64::read_tsc()
+        } else {
+            0
+        };
+        self.freeze_for_snapshot(counter)
+    }
+
     /// Recalibrate the `vvar` timekeeping state under the seqlock protocol.
     ///
     /// Computes optimal `(mult, shift)` for `counter_freq_hz` and enforces monotonic
@@ -755,6 +806,31 @@ impl VvarUpdater {
         let c1 = arm64::read_cntvct_el0();
         // Midpoint brackets both host clock reads while strictly preceding our seqlock
         // Release store, guaranteeing any guest reading after Release observes `cntvct >= counter`.
+        let counter = c0.wrapping_add(c1.wrapping_sub(c0) / 2);
+        self.calibrate(mono_ns, real_ns, counter, freq_hz)
+    }
+
+    /// Sample `RDTSC`, calibrated TSC frequency, and host monotonic/realtime clocks on
+    /// Linux x86-64 and publish a calibrated snapshot under the seqlock.
+    ///
+    /// If invariant userspace TSC is unavailable or frequency calibration fails, switches
+    /// `vvar` into syscall-fallback mode (`mult = 0, shift = 0`) and returns
+    /// `Err(VvarError::InvalidFrequency)`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn calibrate_from_host(
+        &mut self,
+        host: &dyn rvisor_kernel_core::Host,
+    ) -> Result<VvarData, VvarError> {
+        let Some(freq_hz) = x86_64::calibrate_tsc_freq_hz(host) else {
+            self.set_fallback_required();
+            return Err(VvarError::InvalidFrequency);
+        };
+        let c0 = x86_64::read_tsc();
+        let mono_ns = host.monotonic_nanos();
+        let real_ns = host.realtime_nanos();
+        let c1 = x86_64::read_tsc();
+        // Midpoint brackets both host clock reads while strictly preceding our seqlock
+        // Release store, guaranteeing any guest reading after Release observes `tsc >= counter`.
         let counter = c0.wrapping_add(c1.wrapping_sub(c0) / 2);
         self.calibrate(mono_ns, real_ns, counter, freq_hz)
     }
