@@ -670,6 +670,7 @@ impl PagerCache {
         let (recovered_blobs, recovered_units) = recover_from_disk(
             &blobs_dir,
             &presence_dir,
+            &manifests_dir,
             config.fetch_unit_bytes as u32,
             &mut initial_state,
         )?;
@@ -690,7 +691,7 @@ impl PagerCache {
             None
         };
 
-        Ok(Self {
+        let cache = Self {
             config,
             store,
             blobs_dir,
@@ -711,7 +712,9 @@ impl PagerCache {
             recovered_units,
             boot_cache_discarded,
             shutting_down: AtomicBool::new(false),
-        })
+        };
+        cache.evict_to_budget();
+        Ok(cache)
     }
 
     /// Return the cache configuration.
@@ -791,7 +794,7 @@ impl PagerCache {
                 drop(guard);
 
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                let file = File::open(&hit.path)?;
+                let file = open_shared(&hit.path)?;
                 let (present_offset, present_len) =
                     compute_present_span(hit.unit_range, unit_bytes, hit.total_len);
                 return Ok(ResolvedBlobRange {
@@ -845,7 +848,7 @@ impl PagerCache {
         if total_len == 0 {
             self.ensure_empty_blob_entry(&blob_id, &blob_path, &presence_path)?;
             fetch_hold.commit();
-            let file = File::open(&blob_path)?;
+            let file = open_shared(&blob_path)?;
             return Ok(ResolvedBlobRange {
                 file,
                 present_offset: 0,
@@ -888,7 +891,7 @@ impl PagerCache {
         }
         fetch_hold.commit();
 
-        let file = File::open(&blob_path)?;
+        let file = open_shared(&blob_path)?;
         let (present_offset, present_len) = compute_present_span(unit_range, unit_bytes, total_len);
         Ok(ResolvedBlobRange {
             file,
@@ -903,9 +906,9 @@ impl PagerCache {
     pub fn unpin_blob(&self, job_id: JobId, blob_id: BlobId) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.unpin_blob(job_id, blob_id);
-        let to_remove = self.select_evictions_locked(&mut guard);
+        let evicted = self.select_evictions_locked(&mut guard);
         drop(guard);
-        unlink_paths(&to_remove);
+        drop(evicted);
     }
 
     /// Release ALL pins held by `job_id` (e.g. when that sandbox's ring session disconnects),
@@ -913,27 +916,27 @@ impl PagerCache {
     pub fn release_all_pins(&self, job_id: JobId) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.release_all_pins(job_id);
-        let to_remove = self.select_evictions_locked(&mut guard);
+        let evicted = self.select_evictions_locked(&mut guard);
         drop(guard);
-        unlink_paths(&to_remove);
+        drop(evicted);
     }
 
     /// Replace `job_id`'s pin set with `blobs` (called after a pager daemon restart).
     pub fn redeclare_pins(&self, job_id: JobId, blobs: &[BlobId]) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.redeclare_pins(job_id, blobs);
-        let to_remove = self.select_evictions_locked(&mut guard);
+        let evicted = self.select_evictions_locked(&mut guard);
         drop(guard);
-        unlink_paths(&to_remove);
+        drop(evicted);
     }
 
     /// Explicitly evict unpinned blobs until `accounted_bytes <= max_cache_bytes` (or no unpinned
     /// blobs remain).
     pub fn evict_to_budget(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let to_remove = self.select_evictions_locked(&mut guard);
+        let evicted = self.select_evictions_locked(&mut guard);
         drop(guard);
-        unlink_paths(&to_remove);
+        drop(evicted);
     }
 
     /// Return whether `blob_id` is currently pinned by at least one sandbox.
@@ -1495,10 +1498,11 @@ impl PagerCache {
             file.set_len(meta.total_len)?;
         }
         write_all_at_offset(&file, &unit_bytes, unit_offset)?;
+        let physical = disk_bytes(&file.metadata()?);
 
         // 3. Update in-memory PresenceRecord, serialize atomic `.pres` write under per-blob lock,
         //    update byte accounting, and run pin-aware LRU eviction.
-        let (persist_lock, encoded_pres, paths_to_unlink) = {
+        let (persist_lock, encoded_pres, evicted) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let tick = guard.next_tick();
             if let std::collections::hash_map::Entry::Vacant(vacant) = guard.entries.entry(blob_id)
@@ -1525,7 +1529,11 @@ impl PagerCache {
                     .expect("entry ensured above");
                 let prev_committed = entry.committed_bytes;
                 entry.presence.set_present(unit_idx);
-                let new_committed = entry.presence.committed_bytes();
+                // Account what the file occupies, including units a killed pager wrote but never
+                // recorded; a sparse file only grows until it is unlinked.
+                let new_committed = prev_committed
+                    .max(entry.presence.committed_bytes())
+                    .max(physical);
                 entry.committed_bytes = new_committed;
                 entry.last_access = tick;
                 let delta = new_committed.saturating_sub(prev_committed);
@@ -1534,8 +1542,8 @@ impl PagerCache {
                 (pl, (enc, delta))
             };
             guard.accounted_bytes = guard.accounted_bytes.saturating_add(encoded_pres.1);
-            let evict_paths = self.select_evictions_locked(&mut guard);
-            (persist_lock, encoded_pres.0, evict_paths)
+            let evicted = self.select_evictions_locked(&mut guard);
+            (persist_lock, encoded_pres.0, evicted)
         };
 
         // Persist `.pres` atomically under per-blob lock so concurrent units of the same blob
@@ -1555,7 +1563,7 @@ impl PagerCache {
             write_file_atomic(&self.presence_dir, presence_path, &latest_bytes)?;
         }
 
-        unlink_paths(&paths_to_unlink);
+        drop(evicted);
 
         // 4. In Lazy mode, enqueue asynchronous verification after returning data to cache.
         if self.config.verify_mode == VerifyMode::Lazy
@@ -1572,20 +1580,33 @@ impl PagerCache {
         Ok(())
     }
 
-    fn select_evictions_locked(&self, state: &mut CacheState) -> Vec<PathBuf> {
-        let mut to_unlink = Vec::new();
+    /// Evict least-recently-used blobs until the budget holds, unlinking them under the state lock
+    /// so a concurrent fetch can never recreate a path that is about to be unlinked.
+    ///
+    /// Pinned blobs, blobs with fetches in flight, and blobs whose descriptor a sandbox still
+    /// holds (including across a pager restart, before it re-declares its pins) are skipped:
+    /// unlinking those frees nothing and the next resolve would store a second copy. The returned
+    /// handles keep the last reference to each evicted inode, so the blocks are freed when the
+    /// caller drops them after releasing the lock.
+    fn select_evictions_locked(&self, state: &mut CacheState) -> Vec<Option<File>> {
+        let mut evicted = Vec::new();
+        let mut in_use = HashSet::new();
         while state.accounted_bytes > self.config.max_cache_bytes {
-            // Find the least-recently-used UNPINNED blob with no active fetches in flight.
             let victim = state
                 .entries
                 .iter()
-                .filter(|(id, _)| !state.is_fetching(id) && !state.is_pinned(id))
+                .filter(|(id, _)| {
+                    !state.is_fetching(id) && !state.is_pinned(id) && !in_use.contains(*id)
+                })
                 .min_by_key(|(_, entry)| entry.last_access)
-                .map(|(id, _)| *id);
+                .map(|(id, entry)| (*id, lock_unheld(&entry.path)));
 
-            let Some(victim_id) = victim else {
-                // Only pinned or active blobs remain; never evict a pinned blob!
+            let Some((victim_id, lock)) = victim else {
                 break;
+            };
+            let Ok(lock) = lock else {
+                in_use.insert(victim_id);
+                continue;
             };
 
             if let Some(removed) = state.entries.remove(&victim_id) {
@@ -1594,15 +1615,18 @@ impl PagerCache {
                     .saturating_sub(removed.committed_bytes);
                 state.evictions += 1;
                 state.evicted_bytes = state.evicted_bytes.saturating_add(removed.committed_bytes);
-                to_unlink.push(removed.path);
-                to_unlink.push(removed.presence_path);
+                // The presence record goes first, so a pager killed mid-eviction never leaves one
+                // describing a missing file.
+                let _ = fs::remove_file(&removed.presence_path);
+                let _ = fs::remove_file(&removed.path);
                 if let Ok(lm_path) = self.manifest_file_path(&victim_id) {
-                    to_unlink.push(lm_path);
+                    let _ = fs::remove_file(lm_path);
                 }
             }
             state.metadata.remove(&victim_id);
+            evicted.push(lock);
         }
-        to_unlink
+        evicted
     }
 }
 
@@ -1714,6 +1738,7 @@ fn compute_present_span(
 fn recover_from_disk(
     blobs_dir: &Path,
     presence_dir: &Path,
+    manifests_dir: &Path,
     expected_fetch_unit: u32,
     state: &mut CacheState,
 ) -> Result<(usize, u64), PagerError> {
@@ -1773,7 +1798,7 @@ fn recover_from_disk(
                 reset
             };
 
-            let committed = final_pres.committed_bytes();
+            let committed = final_pres.committed_bytes().max(disk_bytes(&blob_meta));
             let present_units = u64::from(final_pres.present_unit_count());
             let tick = state.next_tick();
             state.accounted_bytes = state.accounted_bytes.saturating_add(committed);
@@ -1793,18 +1818,66 @@ fn recover_from_disk(
         }
     }
 
-    // Any orphan sparse file in `blobs/` without a valid `.pres` record is intentionally NOT
-    // registered as present: its true `total_len` will be verified from the backing store on the
-    // next resolve, and `OpenOptions::truncate(false)` will reuse its inode and overwrite units
-    // in place only after cryptographic verification.
+    // A blob file or manifest without a valid `.pres` record (a pager killed before committing its
+    // first unit) holds bytes nothing accounts for, so it goes. A blob file a sandbox still holds
+    // stays: unlinking it frees nothing, and keeping it lets the next resolve reuse its inode.
+    let recovered =
+        |name: &str| parse_blob_filename(name).is_some_and(|id| state.entries.contains_key(&id));
+    for entry in fs::read_dir(blobs_dir)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !recovered(name)
+            && let Ok(_lock) = lock_unheld(&path)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    for entry in fs::read_dir(manifests_dir)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !name.strip_suffix(".lm").is_some_and(recovered) {
+            let _ = fs::remove_file(&path);
+        }
+    }
 
     Ok((recovered_blobs, recovered_units))
 }
 
-fn unlink_paths(paths: &[PathBuf]) {
-    for p in paths {
-        let _ = fs::remove_file(p);
+/// Bytes `meta`'s file occupies on disk.
+fn disk_bytes(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks() * 512
     }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
+}
+
+/// A blob file some descriptor from [`open_shared`] still holds open or mapped.
+struct InUse;
+
+/// Open `path` and take an exclusive `flock` on it, which succeeds only if no descriptor handed
+/// out by [`open_shared`] (in any process, including sandboxes that outlived a pager restart) is
+/// still open or mapped. A missing file is not in use.
+fn lock_unheld(path: &Path) -> Result<Option<File>, InUse> {
+    let Ok(file) = File::open(path) else {
+        return Ok(None);
+    };
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => Err(InUse),
+        _ => Ok(Some(file)),
+    }
+}
+
+/// Open a blob file for a resolver, taking a shared `flock` that lives as long as the descriptor
+/// or any mapping of it, so eviction can tell the blob is still in use.
+fn open_shared(path: &Path) -> std::io::Result<File> {
+    let file = File::open(path)?;
+    let _ = file.try_lock_shared();
+    Ok(file)
 }
 
 #[cfg(unix)]

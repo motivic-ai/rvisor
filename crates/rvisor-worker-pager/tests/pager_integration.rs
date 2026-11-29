@@ -498,8 +498,10 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
     let b1_ino_before = res_a1_before.file.metadata().unwrap().ino();
     let b1_cache_path = daemon1.cache().blob_file_path(&b1).unwrap();
 
-    // Sandbox B resolves b2 unit 0 (256 KiB), then disconnects -> b2 becomes unpinned in cache!
-    let _res_b2 = client_b.resolve_blob(b2, 0, 4096).unwrap();
+    // Sandbox B resolves b2 unit 0 (256 KiB), then exits (closing its descriptor) -> b2 becomes
+    // unpinned and unheld in cache!
+    let res_b2 = client_b.resolve_blob(b2, 0, 4096).unwrap();
+    drop(res_b2);
     drop(client_b);
     // Wait briefly for daemon1 session thread to release job_b's pins.
     for _ in 0..50 {
@@ -539,7 +541,12 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
     assert!(!boot_stats.boot_cache_discarded);
     assert_eq!(boot_stats.recovered_blobs, 2);
     assert_eq!(boot_stats.recovered_units, 2);
+    // The torn unit is not present, but its bytes occupy disk and are accounted: 512 KiB for b1
+    // plus 256 KiB for b2 is over budget, so opening evicts b2 (unpinned, unheld) right away,
+    // while b1's still-open descriptor keeps it.
     assert_eq!(boot_stats.accounted_bytes, 512 * 1024);
+    assert_eq!(boot_stats.evictions, 1);
+    assert!(!daemon2.cache().contains_blob(&b2));
 
     daemon2.bind_unix(&sock_path).unwrap();
     daemon2
@@ -576,8 +583,8 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
         data1[256 * 1024..]
     );
 
-    // (c & d) Budget held: committing b1 unit 1 pushed total to 768 KiB > 512 KiB, so unpinned b2
-    // MUST have been evicted (both blob file and .pres unlinked), while pinned b1 survived!
+    // (c & d) Budget held: unpinned b2 was evicted at open (both blob file and .pres unlinked),
+    // while pinned b1 survived, and re-fetching its torn unit added no disk bytes!
     assert!(daemon2.cache().contains_blob(&b1));
     assert!(!daemon2.cache().contains_blob(&b2));
     assert!(!daemon2.cache().blob_file_path(&b2).unwrap().exists());
@@ -606,8 +613,14 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
         .collect();
     assert_eq!(blob_files.len(), 2);
 
-    // Unpin b1 -> b1 (512 KiB, LRU) is evicted immediately, leaving b4 (256 KiB) <= 512 KiB!
+    // Unpinned but still mapped, b1 is not unlinked: that would free nothing and store it twice.
     client_a.unpin_blob(b1).unwrap();
+    assert!(daemon2.cache().contains_blob(&b1));
+
+    // Sandbox A drops its b1 descriptors -> b1 (512 KiB, LRU) is evicted on the next eviction
+    // pass, leaving b4 (256 KiB) <= 512 KiB!
+    drop((res_a1_before, res_a1_u0_after, res_a1_u1_after));
+    daemon2.cache().evict_to_budget();
     assert!(!daemon2.cache().contains_blob(&b1));
     assert!(daemon2.cache().contains_blob(&b4));
     assert_eq!(daemon2.cache_stats().accounted_bytes, 256 * 1024);
