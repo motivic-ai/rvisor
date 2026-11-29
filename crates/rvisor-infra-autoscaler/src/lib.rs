@@ -2,7 +2,7 @@
 
 //! Autoscaler host, fleet signals, pure-function scaling policy & Wasm plugin seam,
 //! cloud drivers (`StaticDriver`, `AwsDriver`), spot reclaim/rebalance/drain orchestration,
-//! and spot-aware rollout controller (`rvisor-infra-autoscaler`, M5 Package C5).
+//! spot-aware rollout controller, and service/function replica-pool scaling (`rvisor-infra-autoscaler`).
 
 pub mod cloud;
 pub mod drain;
@@ -11,6 +11,7 @@ pub mod host;
 pub mod json;
 pub mod membership_adapter;
 pub mod policy;
+pub mod pool_scaler;
 pub mod rollout;
 pub mod signals;
 
@@ -42,6 +43,10 @@ pub use policy::{
     ScaleDecision, ScalePluginAdapter, ScalePluginRuntime, ScalePolicy, ScaleReason, ScaleTrace,
     ShadowComparison, ShadowPolicyRunner, TargetBandConfig, TargetBandScalePolicy,
     decode_fleet_signals, decode_scale_decision, encode_fleet_signals, encode_scale_decision,
+};
+pub use pool_scaler::{
+    PoolAutoscaler, PoolDecision, PoolLoad, PoolReason, PoolScaler, PoolScalerConfig, PoolSignals,
+    PoolSpec,
 };
 pub use rollout::{
     EventClassification, RolloutAction, RolloutConfig, RolloutController, RolloutPhase,
