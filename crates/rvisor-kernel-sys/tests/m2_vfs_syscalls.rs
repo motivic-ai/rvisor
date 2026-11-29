@@ -525,6 +525,7 @@ fn every_vfs_syscall_is_registered_at_its_linux_number() {
         ("preadv", 69, 295),
         ("pwritev", 70, 296),
         ("sendfile", 71, 40),
+        ("pselect6", 72, 270),
         ("readlinkat", 78, 267),
         ("newfstatat", 79, 262),
         ("fstat", 80, 5),
@@ -543,6 +544,7 @@ fn every_vfs_syscall_is_registered_at_its_linux_number() {
         ("lstat", 6),
         ("access", 21),
         ("pipe", 22),
+        ("select", 23),
         ("dup2", 33),
         ("rename", 82),
         ("mkdir", 83),
@@ -1708,6 +1710,110 @@ fn mmap_tmpfs_snapshot_devzero_and_errnos() {
             mmap(env, PAGE, PROT_READ, MAP_SHARED | MAP_PRIVATE | 4, fd, 0),
             SyscallOutcome::Error(Errno::EINVAL)
         ));
+    });
+}
+
+// ============================================================================
+// select and pselect6
+// ============================================================================
+
+fn fd_set(env: &Env, fds: &[u64]) -> u64 {
+    env.put(&fds.iter().fold(0u64, |m, fd| m | 1 << fd).to_le_bytes())
+}
+
+fn fd_bits(env: &Env, set: u64) -> u64 {
+    u64::from_le_bytes(env.read(set, 8).try_into().unwrap())
+}
+
+fn timeout(env: &Env, sec: i64, frac: i64) -> u64 {
+    env.put(&[sec.to_le_bytes(), frac.to_le_bytes()].concat())
+}
+
+fn time_left(env: &Env, ptr: u64) -> (i64, i64) {
+    let raw = env.read(ptr, 16);
+    let word = |i: usize| i64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+    (word(0), word(1))
+}
+
+/// Linux `select`/`pselect6`: sets are rewritten with only the ready bits, the
+/// count is the number of bits set, the time left is written back, a zero
+/// timeout polls, and bad sets, counts, timeouts and masks fail.
+fn check_select(env: &mut Env, name: &str, per_sec: i64, sig: impl Fn(&Env) -> u64) {
+    let fds = env.alloc(8);
+    env.ok("pipe2", &[fds, 0]);
+    let r = u64::from(env.u32_at(fds));
+    let w = u64::from(env.u32_at(fds + 4));
+    let nfds = w.max(r) + 1;
+
+    let (rs, ws) = (fd_set(env, &[r]), fd_set(env, &[r, w]));
+    let tmo = timeout(env, 5, 0);
+    let sigarg = sig(env);
+    assert_eq!(env.ok(name, &[nfds, rs, ws, 0, tmo, sigarg]), 1);
+    assert_eq!((fd_bits(env, rs), fd_bits(env, ws)), (0, 1 << w));
+    let (sec, frac) = time_left(env, tmo);
+    assert!(
+        (4..=5).contains(&sec) && (0..per_sec).contains(&frac),
+        "{sec}.{frac}"
+    );
+
+    env.write_fd(w, b"x");
+    let (rs, ws) = (fd_set(env, &[r]), fd_set(env, &[w]));
+    assert_eq!(env.ok(name, &[nfds, rs, ws, 0, 0, sigarg]), 2);
+    assert_eq!((fd_bits(env, rs), fd_bits(env, ws)), (1 << r, 1 << w));
+    env.read_fd(r, 1);
+
+    let rs = fd_set(env, &[r]);
+    let zero = timeout(env, 0, 0);
+    assert_eq!(env.ok(name, &[nfds, rs, 0, 0, zero, sigarg]), 0);
+    assert_eq!(fd_bits(env, rs), 0);
+    let short = timeout(env, 0, per_sec / 100);
+    assert_eq!(
+        env.ok(name, &[nfds, fd_set(env, &[r]), 0, 0, short, sigarg]),
+        0
+    );
+    assert_eq!(time_left(env, short), (0, 0));
+    assert_eq!(env.ok(name, &[0, 0, 0, 0, zero, sigarg]), 0);
+
+    let bad_fd = fd_set(env, &[40]);
+    assert_eq!(
+        env.err(name, &[41, bad_fd, 0, 0, zero, sigarg]),
+        Errno::EBADF
+    );
+    assert_eq!(
+        env.err(name, &[u64::MAX, 0, 0, 0, zero, sigarg]),
+        Errno::EINVAL
+    );
+    let neg = timeout(env, -1, 0);
+    assert_eq!(env.err(name, &[nfds, rs, 0, 0, neg, sigarg]), Errno::EINVAL);
+    let over = timeout(env, 0, per_sec);
+    assert_eq!(
+        env.err(name, &[nfds, rs, 0, 0, over, sigarg]),
+        Errno::EINVAL
+    );
+    assert_eq!(
+        env.err(name, &[nfds, BAD, 0, 0, zero, sigarg]),
+        Errno::EFAULT
+    );
+}
+
+#[test]
+fn pselect6_and_select_wait_on_fd_sets() {
+    each_arch(|env| {
+        let mask = env.put(&0u64.to_le_bytes());
+        check_select(env, "pselect6", 1_000_000_000, |env| {
+            env.put(&[mask.to_le_bytes(), 8u64.to_le_bytes()].concat())
+        });
+        let bad_len = env.put(&[mask.to_le_bytes(), 7u64.to_le_bytes()].concat());
+        let zero = timeout(env, 0, 0);
+        assert_eq!(
+            env.err("pselect6", &[0, 0, 0, 0, zero, bad_len]),
+            Errno::EINVAL
+        );
+        let no_mask = env.put(&[0u64.to_le_bytes(), 7u64.to_le_bytes()].concat());
+        assert_eq!(env.ok("pselect6", &[0, 0, 0, 0, zero, no_mask]), 0);
+        if env.arch == ArchKind::X86_64 {
+            check_select(env, "select", 1_000_000, |_| 0);
+        }
     });
 }
 
