@@ -9,13 +9,13 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_blob::LocalDirStore;
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
     DrainResponse, ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JoinRequest, LeaderTerm,
@@ -31,7 +31,7 @@ use crate::exposure::{
     ExposureConfig, ExposureTracker, LocalSnapshotBackend, SnapshotBackend, SnapshotTask,
 };
 use crate::hooks::{
-    BlobSpecValidator, GpuCleanupReason, SnapshotCommitEvent, SnapshotCommittedHook,
+    GpuCleanupReason, ReadOnlyLocalDirSpecValidator, SnapshotCommitEvent, SnapshotCommittedHook,
     SpecValidatorHook, WorkerHooks,
 };
 use crate::imds::{ImdsClient, ImdsConfig, ImdsEndpoint, RebalanceNotice, ReclaimNotice};
@@ -389,6 +389,7 @@ pub struct WorkerShared {
     shutdown: AtomicBool,
     in_flight_snapshots: AtomicUsize,
     next_corr_id: AtomicU64,
+    next_snapshot_id: AtomicU64,
 }
 
 impl WorkerShared {
@@ -687,6 +688,10 @@ impl WorkerShared {
 
     fn next_correlation_id(&self) -> u64 {
         self.next_corr_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn next_snapshot_id(&self) -> u64 {
+        self.next_snapshot_id.fetch_add(1, Ordering::Relaxed)
     }
 
     fn sandbox_paths(
@@ -1031,17 +1036,13 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     let pass_interval = (config.reclaimable && config.pass_interval_ms > 0)
         .then(|| Duration::from_millis(config.pass_interval_ms));
 
-    // Install the configured spec validator (or default fail-closed `BlobSpecValidator`
-    // backed by `--blob-dir`) strictly OFF the join critical path.
-    let spec_validator: Option<Arc<dyn SpecValidatorHook>> = match config.spec_validator {
-        Some(validator) => Some(validator),
-        None => {
-            let local_store = LocalDirStore::open(&config.blob_dir).map_err(|e| {
-                io::Error::other(format!("failed to open blob_dir for spec validation: {e}"))
-            })?;
-            Some(Arc::new(BlobSpecValidator::from_store(local_store)))
-        }
-    };
+    // Install the configured spec validator (or default strictly read-only
+    // `ReadOnlyLocalDirSpecValidator` backed by `--blob-dir`, performing zero
+    // directory creation and never failing post-join) strictly OFF the join path.
+    let spec_validator: Option<Arc<dyn SpecValidatorHook>> =
+        Some(config.spec_validator.unwrap_or_else(|| {
+            Arc::new(ReadOnlyLocalDirSpecValidator::new(config.blob_dir.clone()))
+        }));
     let snapshot_committed_hook = config.snapshot_committed_hook;
 
     let shared = Arc::new(WorkerShared {
@@ -1068,6 +1069,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         shutdown: AtomicBool::new(false),
         in_flight_snapshots: AtomicUsize::new(0),
         next_corr_id: AtomicU64::new(1_000_000),
+        next_snapshot_id: AtomicU64::new(1),
     });
 
     let cp_writer = Arc::new(FrameWriter::with_protocol_version(
@@ -1510,6 +1512,9 @@ fn check_locked_fence_or_existing(
     if leader_term < state.highest_leader_term {
         return Ok(Some(ItemAdmission::Refuse(RefusalReason::StaleLeaderTerm)));
     }
+    if state.shutdown {
+        return Ok(Some(ItemAdmission::Refuse(RefusalReason::Draining)));
+    }
 
     state.prune_expired_entries(now_ms);
     let key = (item.request_id, item.attempt);
@@ -1617,11 +1622,15 @@ fn process_single_spawn_item(
             resolved
         } else {
             // Phase 2: validate spec blob WITHOUT holding `shared.state` mutex so
-            // lease renewal, telemetry, and exit callbacks stay unblocked.
+            // background threads (`lease-monitor`, `worker-telemetry`, `exit-outbox`,
+            // and sandbox supervisors) are never blocked on state contention. Because
+            // this runs synchronously on `run_connection_loop`, `SpecValidatorHook`
+            // implementations must remain fast, O(1), bounded local checks so
+            // subsequent control-plane frames (e.g., `LeaseRenewResponse`) are not delayed.
             let spec_validation = validator.validate_spawn(&item);
 
-            // Phase 3: re-acquire mutex and re-verify fencing/tombstones atomically
-            // before admitting or refusing.
+            // Phase 3: re-acquire mutex and re-verify fencing, shutdown, tombstones,
+            // and idempotency atomically before admitting or refusing.
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             let now_ms = now_unix_ms();
@@ -1737,7 +1746,7 @@ fn admit_fresh_item(
     // re-executing a finished attempt.
     let refusal = if item.deadline_unix_ms <= now_ms {
         Some(RefusalReason::Tombstoned)
-    } else if state.draining {
+    } else if state.draining || state.shutdown {
         Some(RefusalReason::Draining)
     } else if let Err(reason) = spec_validation {
         Some(reason)
@@ -2218,14 +2227,19 @@ fn handle_snapshot_request(
     let lookup = {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if state.self_fenced
+        if state.shutdown
+            || state.self_fenced
             || req.lease_term != state.lease_term
             || state.lease_expired(now)
             || req.leader_term < state.highest_leader_term
         {
             Lookup::Immediate(
                 SnapshotStatus::StaleTerm,
-                "stale lease or leader term".into(),
+                if state.shutdown {
+                    "worker shutting down".into()
+                } else {
+                    "stale lease or leader term".into()
+                },
             )
         } else {
             if req.leader_term > state.highest_leader_term {
@@ -2307,14 +2321,8 @@ fn handle_snapshot_request(
             let thread_name = format!("snap-{}-{}", req.job_id.shard, req.job_id.sequence);
             if let Err(err) = thread::Builder::new().name(thread_name).spawn(move || {
                 let _slot = slot_guard;
-                let resp = execute_snapshot_fenced(
-                    &exec_shared,
-                    worker_id,
-                    correlation_id,
-                    req,
-                    dirty_bytes,
-                    &control,
-                );
+                let resp =
+                    execute_snapshot_fenced(&exec_shared, worker_id, req, dirty_bytes, &control);
                 let _ = exec_writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
             }) {
                 let resp = SnapshotResponse {
@@ -2333,10 +2341,23 @@ fn handle_snapshot_request(
     Ok(())
 }
 
+fn invoke_snapshot_committed_hook(shared: &WorkerShared, event: SnapshotCommitEvent) {
+    if let Some(ref hook) = shared.snapshot_committed_hook
+        && catch_unwind(AssertUnwindSafe(|| {
+            hook.on_snapshot_committed(event);
+        }))
+        .is_err()
+    {
+        eprintln!(
+            "rvisor-worker: SnapshotCommittedHook panicked for job {}:{} snapshot_id={}",
+            event.job_id.shard, event.job_id.sequence, event.snapshot_id
+        );
+    }
+}
+
 fn execute_snapshot_fenced(
     shared: &WorkerShared,
     worker_id: WorkerId,
-    snapshot_id: u64,
     req: SnapshotRequest,
     dirty_bytes: u64,
     control: &SandboxControl,
@@ -2363,19 +2384,37 @@ fn execute_snapshot_fenced(
         blob_dir: &shared.blob_dir,
     }) {
         Ok(exec) => {
-            // Re-verify worker fencing, lease/leader terms, and sandbox liveness
+            // Reject malformed backend results before mutating exposure or notifying hooks.
+            if exec.manifest.is_zero() || exec.captured_parts.validate().is_err() {
+                return SnapshotResponse {
+                    job_id: req.job_id,
+                    epoch: req.epoch,
+                    status: SnapshotStatus::Failed,
+                    captured_parts: SnapshotParts::NONE,
+                    manifest: BlobId::ZERO,
+                    dirty_bytes: 0,
+                    message: "snapshot backend produced invalid manifest or captured_parts".into(),
+                };
+            }
+
+            // Re-verify worker shutdown, fencing, lease/leader terms, and sandbox liveness
             // after snapshot execution before mutating exposure or stopping the sandbox.
             let post_check = {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
-                if state.self_fenced
+                if state.shutdown
+                    || state.self_fenced
                     || req.lease_term != state.lease_term
                     || state.lease_expired(now)
                     || req.leader_term < state.highest_leader_term
                 {
                     Err((
                         SnapshotStatus::StaleTerm,
-                        "worker fenced while snapshot was in flight".into(),
+                        if state.shutdown {
+                            "worker shutting down while snapshot was in flight".into()
+                        } else {
+                            "worker fenced while snapshot was in flight".into()
+                        },
                     ))
                 } else if let Some(entry) = state.sandboxes.get(&req.job_id) {
                     if entry.record.epoch != req.epoch {
@@ -2424,17 +2463,18 @@ fn execute_snapshot_fenced(
                     // off-loop snapshot worker thread (never holding state mutex or blocking
                     // the control-plane read loop), BEFORE terminating a `Stop` sandbox or
                     // sending `SnapshotResponse` so downstream registries observe the commit
-                    // before the job can exit or callers act on the manifest.
-                    if let Some(ref hook) = shared.snapshot_committed_hook {
-                        hook.on_snapshot_committed(SnapshotCommitEvent {
-                            job_id: req.job_id,
-                            snapshot_id,
-                            manifest_blob_id: exec.manifest,
-                            captured_parts: exec.captured_parts,
-                            duration_ms: u64::try_from(exec.elapsed.as_millis())
-                                .unwrap_or(u64::MAX),
-                        });
-                    }
+                    // before the job can exit or callers act on the manifest. Guarded with
+                    // `catch_unwind` so a panicking hook never skips `Stop` termination.
+                    let event = SnapshotCommitEvent {
+                        job_id: req.job_id,
+                        snapshot_id: shared.next_snapshot_id(),
+                        epoch: req.epoch,
+                        mode: req.mode,
+                        manifest_blob_id: exec.manifest,
+                        captured_parts: exec.captured_parts,
+                        duration_ms: u64::try_from(exec.elapsed.as_millis()).unwrap_or(u64::MAX),
+                    };
+                    invoke_snapshot_committed_hook(shared, event);
                     if matches!(req.mode, SnapshotMode::Stop) {
                         let _ = control.request_terminate(1_000);
                     }
@@ -2754,77 +2794,97 @@ fn run_pass_scheduler(shared: Arc<WorkerShared>, base_interval: Duration) {
             }
         }
 
-        let targets: Vec<(WorkerId, JobId, PlacementEpoch, u64, Arc<SandboxControl>)> = {
-            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.shutdown || state.self_fenced {
-                continue;
-            }
-            state
-                .exposure
-                .jobs_needing_pass()
-                .into_iter()
-                .filter_map(|jid| {
-                    let entry = state.sandboxes.get(&jid)?;
-                    let dirty = state.exposure.job_exposure_bytes(jid);
-                    (dirty > 0 && entry.control.is_alive()).then(|| {
-                        (
-                            state.worker_id,
-                            jid,
-                            entry.record.epoch,
-                            dirty,
-                            Arc::clone(&entry.control),
-                        )
-                    })
-                })
-                .collect()
-        };
+        run_pass_scheduler_once(&shared);
+    }
+}
 
-        for (worker_id, job_id, epoch, dirty_bytes, control) in targets {
-            if shared.shutdown.load(Ordering::Acquire) {
+fn run_pass_scheduler_once(shared: &WorkerShared) {
+    let targets: Vec<(WorkerId, JobId, PlacementEpoch, u64, Arc<SandboxControl>)> = {
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if state.shutdown || state.self_fenced || state.lease_expired(now) {
+            return;
+        }
+        state
+            .exposure
+            .jobs_needing_pass()
+            .into_iter()
+            .filter_map(|jid| {
+                let entry = state.sandboxes.get(&jid)?;
+                let dirty = state.exposure.job_exposure_bytes(jid);
+                (dirty > 0 && entry.control.is_alive()).then(|| {
+                    (
+                        state.worker_id,
+                        jid,
+                        entry.record.epoch,
+                        dirty,
+                        Arc::clone(&entry.control),
+                    )
+                })
+            })
+            .collect()
+    };
+
+    for (worker_id, job_id, epoch, dirty_bytes, control) in targets {
+        // Re-check shutdown, self-fence, and monotonic lease before starting each pass I/O.
+        {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if state.shutdown || state.self_fenced || state.lease_expired(now) {
                 break;
             }
-            if !control.is_alive() {
+        }
+        if shared.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if !control.is_alive() {
+            continue;
+        }
+        if let Ok(exec) = shared.snapshot_backend.execute_snapshot(SnapshotTask {
+            worker_id,
+            job_id,
+            epoch,
+            mode: SnapshotMode::Pass,
+            parts: SnapshotParts::FS_AND_MEMORY,
+            dirty_bytes,
+            blob_dir: &shared.blob_dir,
+        }) {
+            if exec.manifest.is_zero() || exec.captured_parts.validate().is_err() {
                 continue;
             }
-            if let Ok(exec) = shared.snapshot_backend.execute_snapshot(SnapshotTask {
-                worker_id,
-                job_id,
-                epoch,
-                mode: SnapshotMode::Pass,
-                parts: SnapshotParts::FS_AND_MEMORY,
-                dirty_bytes,
-                blob_dir: &shared.blob_dir,
-            }) {
-                let committed = {
-                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let now = Instant::now();
-                    if !state.self_fenced
-                        && !state.lease_expired(now)
-                        && state.sandboxes.get(&job_id).is_some_and(|entry| {
-                            entry.record.epoch == epoch && entry.control.is_alive()
-                        })
-                    {
-                        state.exposure.record_snapshot_committed(
-                            job_id,
-                            SnapshotMode::Pass,
-                            exec.uploaded_bytes,
-                            exec.elapsed,
-                            now,
-                        );
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if committed && let Some(ref hook) = shared.snapshot_committed_hook {
-                    hook.on_snapshot_committed(SnapshotCommitEvent {
+            let committed = {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if !state.shutdown
+                    && !state.self_fenced
+                    && !state.lease_expired(now)
+                    && state.sandboxes.get(&job_id).is_some_and(|entry| {
+                        entry.record.epoch == epoch && entry.control.is_alive()
+                    })
+                {
+                    state.exposure.record_snapshot_committed(
                         job_id,
-                        snapshot_id: shared.next_correlation_id(),
-                        manifest_blob_id: exec.manifest,
-                        captured_parts: exec.captured_parts,
-                        duration_ms: u64::try_from(exec.elapsed.as_millis()).unwrap_or(u64::MAX),
-                    });
+                        SnapshotMode::Pass,
+                        exec.uploaded_bytes,
+                        exec.elapsed,
+                        now,
+                    );
+                    true
+                } else {
+                    false
                 }
+            };
+            if committed {
+                let event = SnapshotCommitEvent {
+                    job_id,
+                    snapshot_id: shared.next_snapshot_id(),
+                    epoch,
+                    mode: SnapshotMode::Pass,
+                    manifest_blob_id: exec.manifest,
+                    captured_parts: exec.captured_parts,
+                    duration_ms: u64::try_from(exec.elapsed.as_millis()).unwrap_or(u64::MAX),
+                };
+                invoke_snapshot_committed_hook(shared, event);
             }
         }
     }
@@ -3132,6 +3192,7 @@ mod tests {
             shutdown: AtomicBool::new(false),
             in_flight_snapshots: AtomicUsize::new(0),
             next_corr_id: AtomicU64::new(1),
+            next_snapshot_id: AtomicU64::new(1),
         })
     }
 
@@ -3225,7 +3286,6 @@ mod tests {
         let resp = execute_snapshot_fenced(
             &shared,
             1,
-            777,
             SnapshotRequest {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
@@ -3314,7 +3374,6 @@ mod tests {
         let resp = execute_snapshot_fenced(
             &shared,
             1,
-            888,
             SnapshotRequest {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
@@ -3334,5 +3393,341 @@ mod tests {
             0,
             "Failed snapshot must NEVER fire SnapshotCommittedHook"
         );
+    }
+
+    #[test]
+    fn execute_snapshot_fenced_rejects_invalid_backend_output_and_mid_flight_shutdown() {
+        struct MalformedBackend {
+            manifest: BlobId,
+            parts: SnapshotParts,
+        }
+        impl SnapshotBackend for MalformedBackend {
+            fn execute_snapshot(
+                &self,
+                _task: SnapshotTask<'_>,
+            ) -> Result<crate::exposure::SnapshotExecution, String> {
+                Ok(crate::exposure::SnapshotExecution {
+                    manifest: self.manifest,
+                    captured_parts: self.parts,
+                    cleared_dirty_bytes: 1024,
+                    uploaded_bytes: 0,
+                    elapsed: Duration::from_millis(1),
+                    message: "bad".into(),
+                })
+            }
+        }
+
+        struct CountingHook(AtomicUsize);
+        impl SnapshotCommittedHook for CountingHook {
+            fn on_snapshot_committed(&self, _event: SnapshotCommitEvent) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let tmp = TestTempDir::new("rvisor-unit-snap-invalid-and-shutdown");
+        let job_id = JobId::new(1, 44);
+        let epoch = PlacementEpoch(2);
+        let control = Arc::new(SandboxControl::new());
+
+        let make_state_with_job = || {
+            let mut st = test_worker_state(30_000, 5_000);
+            st.sandboxes.insert(
+                job_id,
+                ActiveSandboxEntry {
+                    record: ActiveSandboxRecord {
+                        job_id,
+                        request_id: [0xAD; 16],
+                        attempt: Attempt(1),
+                        epoch,
+                        worker_id: 1,
+                        limits: JobLimits {
+                            cpu_millis: 100,
+                            memory_mib: 64,
+                        },
+                        deadline_unix_ms: 4_000_000_000_000,
+                        control_socket_path: tmp.0.join("s.sock"),
+                        exit_journal_path: tmp.0.join("s.exit"),
+                    },
+                    control: Arc::clone(&control),
+                },
+            );
+            st.exposure
+                .register_job(job_id, 4096, PreemptionOutcome::Move, Instant::now());
+            st
+        };
+
+        // 1. Zero manifest OR invalid captured_parts -> SnapshotStatus::Failed, 0 hook calls.
+        let valid_blob = BlobId::new(
+            rvisor_protocol::BlobTag::new(
+                rvisor_protocol::HashAlgorithm::Sha256Leaf,
+                rvisor_protocol::BlobClass::Index,
+            ),
+            [0x11; 32],
+        );
+        for (manifest, parts) in [
+            (BlobId::ZERO, SnapshotParts::FS_AND_MEMORY),
+            (valid_blob, SnapshotParts::NONE),
+            (valid_blob, SnapshotParts::MEMORY),
+        ] {
+            let hook = Arc::new(CountingHook(AtomicUsize::new(0)));
+            let shared = make_test_shared(
+                &tmp,
+                make_state_with_job(),
+                Arc::new(MalformedBackend { manifest, parts }),
+                Some(Arc::clone(&hook) as Arc<dyn SnapshotCommittedHook>),
+            );
+            let resp = execute_snapshot_fenced(
+                &shared,
+                1,
+                SnapshotRequest {
+                    leader_term: LeaderTerm(1),
+                    lease_term: LeaseTerm(1),
+                    job_id,
+                    epoch,
+                    mode: SnapshotMode::Pass,
+                    parts: SnapshotParts::FS_AND_MEMORY,
+                },
+                4096,
+                &control,
+            );
+            assert_eq!(resp.status, SnapshotStatus::Failed);
+            assert_eq!(hook.0.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .exposure
+                    .job_exposure_bytes(job_id),
+                4096
+            );
+        }
+
+        // 2. Mid-flight worker shutdown -> SnapshotStatus::StaleTerm, 0 hook calls, no Stop terminate.
+        let backend = Arc::new(MidFlightFencingBackend {
+            on_execute: Mutex::new(None),
+        });
+        let hook = Arc::new(CountingHook(AtomicUsize::new(0)));
+        let shared = make_test_shared(
+            &tmp,
+            make_state_with_job(),
+            backend.clone(),
+            Some(Arc::clone(&hook) as Arc<dyn SnapshotCommittedHook>),
+        );
+        let shutdown_shared = Arc::clone(&shared);
+        *backend.on_execute.lock().unwrap() = Some(Box::new(move || {
+            let mut st = shutdown_shared.state.lock().unwrap();
+            st.shutdown = true;
+            shutdown_shared.shutdown.store(true, Ordering::Release);
+        }));
+        let resp = execute_snapshot_fenced(
+            &shared,
+            1,
+            SnapshotRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                job_id,
+                epoch,
+                mode: SnapshotMode::Stop,
+                parts: SnapshotParts::FS_AND_MEMORY,
+            },
+            4096,
+            &control,
+        );
+        assert_eq!(resp.status, SnapshotStatus::StaleTerm);
+        assert_eq!(hook.0.load(Ordering::Relaxed), 0);
+        assert!(!control.was_terminated());
+
+        // 3. Panicking hook during SnapshotMode::Stop still terminates sandbox & returns Committed.
+        struct PanickingHook;
+        impl SnapshotCommittedHook for PanickingHook {
+            fn on_snapshot_committed(&self, _event: SnapshotCommitEvent) {
+                panic!("simulated user hook panic");
+            }
+        }
+        let shared_panic = make_test_shared(
+            &tmp,
+            make_state_with_job(),
+            Arc::new(LocalSnapshotBackend),
+            Some(Arc::new(PanickingHook)),
+        );
+        let resp_stop = execute_snapshot_fenced(
+            &shared_panic,
+            1,
+            SnapshotRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                job_id,
+                epoch,
+                mode: SnapshotMode::Stop,
+                parts: SnapshotParts::FS_AND_MEMORY,
+            },
+            4096,
+            &control,
+        );
+        assert_eq!(resp_stop.status, SnapshotStatus::Committed);
+        assert!(
+            control.was_terminated(),
+            "SnapshotMode::Stop must still terminate sandbox even if SnapshotCommittedHook panics"
+        );
+    }
+
+    #[test]
+    fn pass_scheduler_fires_hook_on_commit_and_suppresses_on_lease_expiry_or_shutdown() {
+        struct RecordingHook(Mutex<Vec<SnapshotCommitEvent>>);
+        impl SnapshotCommittedHook for RecordingHook {
+            fn on_snapshot_committed(&self, event: SnapshotCommitEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let tmp = TestTempDir::new("rvisor-unit-pass-sched-hook");
+        let job_id = JobId::new(2, 11);
+        let epoch = PlacementEpoch(4);
+        let control = Arc::new(SandboxControl::new());
+
+        let build_reclaimable_state = |lease_duration_ms: u64, fence_margin_ms: u64| {
+            let mut st = test_worker_state(lease_duration_ms, fence_margin_ms);
+            // 10s notice - 2s reserve = 8s * 10 MiB/s = 80 MiB budget; 70 MiB >= 75% triggers pass.
+            st.exposure = ExposureTracker::new(ExposureConfig::from_worker_flags(
+                true,
+                10_000,
+                Some(2_000),
+                Some(10 * 1024 * 1024),
+            ));
+            st.sandboxes.insert(
+                job_id,
+                ActiveSandboxEntry {
+                    record: ActiveSandboxRecord {
+                        job_id,
+                        request_id: [0xAE; 16],
+                        attempt: Attempt(1),
+                        epoch,
+                        worker_id: 1,
+                        limits: JobLimits {
+                            cpu_millis: 100,
+                            memory_mib: 64,
+                        },
+                        deadline_unix_ms: 4_000_000_000_000,
+                        control_socket_path: tmp.0.join("s.sock"),
+                        exit_journal_path: tmp.0.join("s.exit"),
+                    },
+                    control: Arc::clone(&control),
+                },
+            );
+            st.exposure.register_job(
+                job_id,
+                70 * 1024 * 1024,
+                PreemptionOutcome::Move,
+                Instant::now(),
+            );
+            st
+        };
+
+        // 1. Committed background pass fires hook once with monotonic snapshot_id, Pass mode, and epoch.
+        let hook = Arc::new(RecordingHook(Mutex::new(Vec::new())));
+        let shared = make_test_shared(
+            &tmp,
+            build_reclaimable_state(30_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            Some(Arc::clone(&hook) as Arc<dyn SnapshotCommittedHook>),
+        );
+        run_pass_scheduler_once(&shared);
+        let events = hook.0.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].job_id, job_id);
+        assert_eq!(events[0].snapshot_id, 1);
+        assert_eq!(events[0].epoch, epoch);
+        assert_eq!(events[0].mode, SnapshotMode::Pass);
+        assert_eq!(events[0].captured_parts, SnapshotParts::FS_AND_MEMORY);
+        assert!(!events[0].manifest_blob_id.is_zero());
+
+        // 2. Expired lease BEFORE pass starts suppresses both backend I/O and hook.
+        struct PanicIfCalledBackend;
+        impl SnapshotBackend for PanicIfCalledBackend {
+            fn execute_snapshot(
+                &self,
+                _task: SnapshotTask<'_>,
+            ) -> Result<crate::exposure::SnapshotExecution, String> {
+                panic!("expired lease must suppress pass snapshot before backend I/O");
+            }
+        }
+        let hook_exp = Arc::new(RecordingHook(Mutex::new(Vec::new())));
+        let shared_exp = make_test_shared(
+            &tmp,
+            build_reclaimable_state(5_000, 5_000), // already expired
+            Arc::new(PanicIfCalledBackend),
+            Some(Arc::clone(&hook_exp) as Arc<dyn SnapshotCommittedHook>),
+        );
+        run_pass_scheduler_once(&shared_exp);
+        assert!(hook_exp.0.lock().unwrap().is_empty());
+
+        // 3. Shutdown mid-flight suppresses exposure commit and hook.
+        let mid_backend = Arc::new(MidFlightFencingBackend {
+            on_execute: Mutex::new(None),
+        });
+        let hook_sd = Arc::new(RecordingHook(Mutex::new(Vec::new())));
+        let shared_sd = make_test_shared(
+            &tmp,
+            build_reclaimable_state(30_000, 5_000),
+            mid_backend.clone(),
+            Some(Arc::clone(&hook_sd) as Arc<dyn SnapshotCommittedHook>),
+        );
+        let sd_ref = Arc::clone(&shared_sd);
+        *mid_backend.on_execute.lock().unwrap() = Some(Box::new(move || {
+            let mut st = sd_ref.state.lock().unwrap();
+            st.shutdown = true;
+            sd_ref.shutdown.store(true, Ordering::Release);
+        }));
+        run_pass_scheduler_once(&shared_sd);
+        assert!(
+            hook_sd.0.lock().unwrap().is_empty(),
+            "mid-flight shutdown must suppress SnapshotCommittedHook in pass scheduler"
+        );
+        assert_eq!(
+            shared_sd
+                .state
+                .lock()
+                .unwrap()
+                .exposure
+                .job_exposure_bytes(job_id),
+            70 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn spawn_phase_check_refuses_with_draining_during_shutdown() {
+        let tmp = TestTempDir::new("rvisor-unit-spawn-shutdown");
+        let mut st = test_worker_state(30_000, 5_000);
+        st.shutdown = true;
+        let shared = make_test_shared(&tmp, st, Arc::new(LocalSnapshotBackend), None);
+        let item = SpawnItem {
+            request_id: [0x55; 16],
+            job_id: JobId::new(1, 5),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
+            mode: rvisor_protocol::SpawnMode::Clone,
+            limits: JobLimits {
+                cpu_millis: 100,
+                memory_mib: 64,
+            },
+            deadline_unix_ms: 4_000_000_000_000,
+        };
+        let mut guard = shared.state.lock().unwrap();
+        let resolved = check_locked_fence_or_existing(
+            &shared,
+            &mut guard,
+            LeaderTerm(1),
+            LeaseTerm(1),
+            Instant::now(),
+            1_000,
+            &item,
+        )
+        .unwrap();
+        assert!(matches!(
+            resolved,
+            Some(ItemAdmission::Refuse(RefusalReason::Draining))
+        ));
     }
 }

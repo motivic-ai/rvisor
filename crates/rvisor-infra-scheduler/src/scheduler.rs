@@ -71,6 +71,9 @@ const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const EMBEDDED_POLL_WAIT_MS: u64 = 500;
 const REMOTE_POLL_WAIT_MS: u64 = 50;
 const MAX_REMEMBERED_IDENTITIES: usize = 16_384;
+/// Maximum number of refused job entries retained for [`SchedulerServer::refused_job_reason`]
+/// lookups so long-lived schedulers never grow memory unboundedly on repeated invalid creates.
+pub const MAX_REFUSED_JOBS_HISTORY: usize = 16_384;
 const INITIAL_RETRY_BACKOFF_MS: u64 = 10;
 const MAX_RETRY_BACKOFF_MS: u64 = 1_000;
 
@@ -432,7 +435,6 @@ impl WorkerEntry {
 enum JobPhase {
     Pending,
     Placed,
-    Refused { reason: RefusalKind },
 }
 
 #[derive(Clone, Debug)]
@@ -505,6 +507,8 @@ struct SchedulerState {
     placement_seed: u64,
     identity_to_worker_id: HashMap<String, WorkerId>,
     jobs: HashMap<JobId, TrackedJob>,
+    refused_jobs: HashMap<JobId, (u64, RefusalKind)>,
+    refused_job_order: VecDeque<JobId>,
     pending_queue: VecDeque<JobId>,
     pending_cancels: HashMap<RpcWaiterKey, PendingCancel>,
     pending_drains: HashMap<RpcWaiterKey, Arc<ReplySlot<DrainResponse>>>,
@@ -522,11 +526,44 @@ impl SchedulerState {
             placement_seed: 0,
             identity_to_worker_id: HashMap::new(),
             jobs: HashMap::new(),
+            refused_jobs: HashMap::new(),
+            refused_job_order: VecDeque::new(),
             pending_queue: VecDeque::new(),
             pending_cancels: HashMap::new(),
             pending_drains: HashMap::new(),
             pending_terminates: HashMap::new(),
         }
+    }
+
+    /// Record a permanently refused job in the bounded FIFO refusal history
+    /// (separate from live `self.jobs`), returning `true` if this `(job_id, create_log_index)`
+    /// was newly refused (and `false` if already recorded at `>= create_log_index`).
+    fn record_refused_job(
+        &mut self,
+        job_id: JobId,
+        create_log_index: u64,
+        reason: RefusalKind,
+    ) -> bool {
+        if let Some(&(prev_idx, _)) = self.refused_jobs.get(&job_id)
+            && create_log_index <= prev_idx
+        {
+            return false;
+        }
+        self.jobs.remove(&job_id);
+        let newly_inserted = self
+            .refused_jobs
+            .insert(job_id, (create_log_index, reason))
+            .is_none();
+        if newly_inserted {
+            self.refused_job_order.push_back(job_id);
+        }
+        while self.refused_jobs.len() > MAX_REFUSED_JOBS_HISTORY {
+            let Some(oldest) = self.refused_job_order.pop_front() else {
+                break;
+            };
+            self.refused_jobs.remove(&oldest);
+        }
+        true
     }
 
     fn worker_summary(&self, worker_id: WorkerId) -> Option<WorkerSummary> {
@@ -684,18 +721,19 @@ impl SchedulerState {
 
             // Defense-in-depth exhaustive JobKind check before batch placement.
             if let Err(unsupported) = validate_schedulable_kind(request.kind) {
-                let count = unsupported_kind_refusals
-                    .fetch_add(1, Ordering::Relaxed)
-                    .saturating_add(1);
-                eprintln!(
-                    "rvisor-infra-scheduler: refusing job {}:{} in placement queue: {unsupported} (total_refusals={count})",
-                    job_id.shard, job_id.sequence
-                );
-                if let Some(j) = self.jobs.get_mut(&job_id) {
-                    j.phase = JobPhase::Refused {
-                        reason: RefusalKind::UnsupportedJobKind(unsupported.kind),
-                    };
-                    j.queued = false;
+                let create_log_index = self.jobs.remove(&job_id).map_or(0, |j| j.create_log_index);
+                if self.record_refused_job(
+                    job_id,
+                    create_log_index,
+                    RefusalKind::UnsupportedJobKind(unsupported.kind),
+                ) {
+                    let count = unsupported_kind_refusals
+                        .fetch_add(1, Ordering::Relaxed)
+                        .saturating_add(1);
+                    eprintln!(
+                        "rvisor-infra-scheduler: refusing job {}:{} in placement queue: {unsupported} (total_refusals={count})",
+                        job_id.shard, job_id.sequence
+                    );
                 }
                 continue;
             }
@@ -776,18 +814,22 @@ impl SchedulerState {
                 {
                     Ok(item) => item,
                     Err(unsupported) => {
-                        let count = unsupported_kind_refusals
-                            .fetch_add(1, Ordering::Relaxed)
-                            .saturating_add(1);
-                        eprintln!(
-                            "rvisor-infra-scheduler: refusing job {}:{} in dispatch build: {unsupported} (total_refusals={count})",
-                            cand.job_id.shard, cand.job_id.sequence
-                        );
-                        if let Some(job) = self.jobs.get_mut(&cand.job_id) {
-                            job.phase = JobPhase::Refused {
-                                reason: RefusalKind::UnsupportedJobKind(unsupported.kind),
-                            };
-                            job.queued = false;
+                        let create_log_index = self
+                            .jobs
+                            .remove(&cand.job_id)
+                            .map_or(0, |j| j.create_log_index);
+                        if self.record_refused_job(
+                            cand.job_id,
+                            create_log_index,
+                            RefusalKind::UnsupportedJobKind(unsupported.kind),
+                        ) {
+                            let count = unsupported_kind_refusals
+                                .fetch_add(1, Ordering::Relaxed)
+                                .saturating_add(1);
+                            eprintln!(
+                                "rvisor-infra-scheduler: refusing job {}:{} in dispatch build: {unsupported} (total_refusals={count})",
+                                cand.job_id.shard, cand.job_id.sequence
+                            );
                         }
                         continue;
                     }
@@ -1549,13 +1591,11 @@ impl SchedulerServer {
     }
 
     /// Return the permanent refusal reason for `job_id`, if this scheduler
-    /// explicitly refused it without placing or enqueueing it.
+    /// explicitly refused it without placing or enqueueing it (retained up to
+    /// [`MAX_REFUSED_JOBS_HISTORY`] entries in FIFO order).
     pub fn refused_job_reason(&self, job_id: JobId) -> Option<RefusalKind> {
         let state = self.shared.lock_state();
-        match state.jobs.get(&job_id).map(|j| j.phase) {
-            Some(JobPhase::Refused { reason }) => Some(reason),
-            _ => None,
-        }
+        state.refused_jobs.get(&job_id).map(|&(_, reason)| reason)
     }
 
     /// Attach a live [`MembershipWorkerBridge`] keeping this scheduler's columnar
@@ -3085,8 +3125,11 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                     }
                     for item in batch.items {
                         let should_insert = match state.jobs.get(&item.job_id) {
-                            None => true,
                             Some(existing) => item.log_index > existing.create_log_index,
+                            None => match state.refused_jobs.get(&item.job_id) {
+                                Some(&(refused_idx, _)) => item.log_index > refused_idx,
+                                None => true,
+                            },
                         };
                         if !should_insert {
                             continue;
@@ -3111,6 +3154,7 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                         // fail to compile until explicitly handled.
                         match item.request.kind {
                             JobKind::Sandbox => {
+                                state.refused_jobs.remove(&item.job_id);
                                 state.jobs.insert(
                                     item.job_id,
                                     TrackedJob {
@@ -3131,33 +3175,20 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                             }
                             JobKind::ImageBuild => {
                                 let err = UnsupportedJobKind::new(JobKind::ImageBuild);
-                                let count = shared
-                                    .unsupported_kind_refusals
-                                    .fetch_add(1, Ordering::Relaxed)
-                                    .saturating_add(1);
-                                eprintln!(
-                                    "rvisor-infra-scheduler: refusing job {}:{} at log_index {}: {err} (total_refusals={count})",
-                                    item.job_id.shard, item.job_id.sequence, item.log_index
-                                );
-                                state.jobs.insert(
+                                if state.record_refused_job(
                                     item.job_id,
-                                    TrackedJob {
-                                        create_log_index: item.log_index,
-                                        request: item.request,
-                                        next_attempt: 1,
-                                        next_epoch: item.next_epoch.max(PlacementEpoch(1)),
-                                        excluded_workers: HashSet::new(),
-                                        phase: JobPhase::Refused {
-                                            reason: RefusalKind::UnsupportedJobKind(
-                                                JobKind::ImageBuild,
-                                            ),
-                                        },
-                                        queued: false,
-                                        retry_after: None,
-                                        consecutive_failures: 0,
-                                        active_placement: None,
-                                    },
-                                );
+                                    item.log_index,
+                                    RefusalKind::UnsupportedJobKind(JobKind::ImageBuild),
+                                ) {
+                                    let count = shared
+                                        .unsupported_kind_refusals
+                                        .fetch_add(1, Ordering::Relaxed)
+                                        .saturating_add(1);
+                                    eprintln!(
+                                        "rvisor-infra-scheduler: refusing job {}:{} at log_index {}: {err} (total_refusals={count})",
+                                        item.job_id.shard, item.job_id.sequence, item.log_index
+                                    );
+                                }
                             }
                         }
                     }
@@ -3348,5 +3379,40 @@ mod tests {
 
         let refusal = RefusalKind::UnsupportedJobKind(JobKind::ImageBuild);
         assert!(refusal.to_string().contains("JobKind::ImageBuild"));
+    }
+
+    #[test]
+    fn scheduler_state_refused_jobs_history_is_bounded_and_deduplicates() {
+        let mut state = SchedulerState::new(0, LeaderTerm(1));
+        let reason = RefusalKind::UnsupportedJobKind(JobKind::ImageBuild);
+
+        // First refusal recorded; duplicate at same or lower log_index deduplicated.
+        assert!(state.record_refused_job(JobId::new(0, 1), 10, reason));
+        assert!(!state.record_refused_job(JobId::new(0, 1), 10, reason));
+        assert!(!state.record_refused_job(JobId::new(0, 1), 9, reason));
+        assert!(state.jobs.is_empty());
+
+        // Fill past MAX_REFUSED_JOBS_HISTORY and confirm bounded map + FIFO eviction.
+        let extra = 32usize;
+        for seq in 2..=(MAX_REFUSED_JOBS_HISTORY + extra) as u64 {
+            assert!(state.record_refused_job(JobId::new(0, seq), seq + 10, reason));
+        }
+        assert!(state.jobs.is_empty());
+        assert_eq!(state.refused_jobs.len(), MAX_REFUSED_JOBS_HISTORY);
+        assert_eq!(state.refused_job_order.len(), MAX_REFUSED_JOBS_HISTORY);
+        // Oldest entries (1..=extra) evicted; newest retained.
+        assert!(!state.refused_jobs.contains_key(&JobId::new(0, 1)));
+        assert!(
+            !state
+                .refused_jobs
+                .contains_key(&JobId::new(0, extra as u64))
+        );
+        assert_eq!(
+            state
+                .refused_jobs
+                .get(&JobId::new(0, (MAX_REFUSED_JOBS_HISTORY + extra) as u64))
+                .copied(),
+            Some(((MAX_REFUSED_JOBS_HISTORY + extra) as u64 + 10, reason))
+        );
     }
 }

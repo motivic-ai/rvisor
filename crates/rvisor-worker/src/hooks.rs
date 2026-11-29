@@ -10,32 +10,131 @@
 //! - [`GpuCleanupHook`]: GPU slot scrub & `rvisor-warden-gpuio` broker cleanup
 //!   seam invoked automatically on sandbox exit, startup failure, worker drain,
 //!   and self-fencing.
-//! - [`SpecValidatorHook`] / [`BlobSpecValidator`]: optional admission-time
-//!   spec validation seam refusing `ImageBuildSpec` (`RVBS`) blobs before
-//!   reserving capacity or spawning a warden.
+//! - [`SpecValidatorHook`] / [`BlobSpecValidator`] / [`ReadOnlyLocalDirSpecValidator`]:
+//!   optional admission-time spec validation seam refusing `ImageBuildSpec` (`RVBS`)
+//!   blobs via O(1) bounded header inspection before reserving capacity or spawning
+//!   a warden.
 //! - [`SnapshotCommittedHook`]: off-loop notification seam fired strictly when
 //!   a snapshot commits (consumed by storage's `FamilyRegistry` / GC).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use rvisor_blob::{BlobError, BlobStore, IndexEnvelope, IndexKind, LocalDirStore};
-use rvisor_protocol::{BlobId, JobId, RefusalReason, SnapshotParts, SpawnItem, SpawnSource};
+use rvisor_blob::{
+    BlobError, BlobStore, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_VERSION, IndexKind,
+    LocalDirStore, MIN_ENVELOPE_VERSION, format_key,
+};
+use rvisor_protocol::{
+    BlobId, JobId, PlacementEpoch, RefusalReason, SnapshotMode, SnapshotParts, SpawnItem,
+    SpawnSource,
+};
 
 /// 4-byte payload magic identifying an `ImageBuildSpec` inside an
-/// [`IndexEnvelope`] of kind [`IndexKind::Spec`] (`"RVBS"`).
+/// [`rvisor_blob::IndexEnvelope`] of kind [`IndexKind::Spec`] (`"RVBS"`).
 pub const IMAGE_BUILD_SPEC_MAGIC: [u8; 4] = *b"RVBS";
 
-/// Return `true` iff `raw_blob` decodes as a valid [`IndexEnvelope`] with
+/// Upper bound on `ref_count` accepted during O(1) spec-envelope header inspection
+/// so hostile or corrupt blobs claiming huge reference tables are rejected immediately.
+pub const MAX_SPEC_ENVELOPE_REFS: u32 = 16_384;
+
+/// Outcome of validating the fixed 16-byte [`rvisor_blob::IndexEnvelope`] header
+/// for `ImageBuildSpec` (`RVBS`) detection.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum SpecHeaderCheck {
+    /// Valid `IndexKind::Spec` envelope with at least 4 payload bytes beginning at `offset`.
+    InspectMagicAt(u64),
+    /// Valid envelope that cannot be an `ImageBuildSpec` (non-`Spec` kind or payload < 4 bytes).
+    NotImageBuildSpec,
+    /// Header is truncated, corrupt, unsupported version, non-zero flags, or exceeds bounds.
+    Malformed,
+}
+
+fn parse_spec_envelope_header(
+    header: &[u8; ENVELOPE_HEADER_LEN],
+    total_len: u64,
+) -> SpecHeaderCheck {
+    if header[0..4] != ENVELOPE_MAGIC {
+        return SpecHeaderCheck::Malformed;
+    }
+    let version = u16::from_le_bytes([header[4], header[5]]);
+    if !(MIN_ENVELOPE_VERSION..=ENVELOPE_VERSION).contains(&version) {
+        return SpecHeaderCheck::Malformed;
+    }
+    let Ok(kind) = IndexKind::from_u16(u16::from_le_bytes([header[6], header[7]])) else {
+        return SpecHeaderCheck::Malformed;
+    };
+    let ref_count = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    let flags = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    if flags != 0 || ref_count > MAX_SPEC_ENVELOPE_REFS {
+        return SpecHeaderCheck::Malformed;
+    }
+    let Some(refs_bytes) = u64::from(ref_count).checked_mul(BlobId::WIRE_LEN as u64) else {
+        return SpecHeaderCheck::Malformed;
+    };
+    let Some(payload_offset) = (ENVELOPE_HEADER_LEN as u64).checked_add(refs_bytes) else {
+        return SpecHeaderCheck::Malformed;
+    };
+    if payload_offset > total_len {
+        return SpecHeaderCheck::Malformed;
+    }
+    if kind != IndexKind::Spec {
+        return SpecHeaderCheck::NotImageBuildSpec;
+    }
+    if total_len - payload_offset < IMAGE_BUILD_SPEC_MAGIC.len() as u64 {
+        return SpecHeaderCheck::NotImageBuildSpec;
+    }
+    SpecHeaderCheck::InspectMagicAt(payload_offset)
+}
+
+/// Return `true` iff `raw_blob` is a valid [`rvisor_blob::IndexEnvelope`] with
 /// [`IndexKind::Spec`] whose payload starts with [`IMAGE_BUILD_SPEC_MAGIC`] (`"RVBS"`).
+///
+/// Inspects the fixed header, reference entries, and leading 4 payload bytes
+/// without allocating or copying the payload.
 pub fn is_image_build_spec_envelope(raw_blob: &[u8]) -> bool {
-    matches!(
-        IndexEnvelope::decode(raw_blob),
-        Ok(env) if env.kind == IndexKind::Spec && env.payload.starts_with(&IMAGE_BUILD_SPEC_MAGIC)
-    )
+    if raw_blob.len() < ENVELOPE_HEADER_LEN {
+        return false;
+    }
+    let header: [u8; ENVELOPE_HEADER_LEN] = raw_blob[..ENVELOPE_HEADER_LEN]
+        .try_into()
+        .expect("fixed 16-byte header");
+    let SpecHeaderCheck::InspectMagicAt(payload_offset_u64) =
+        parse_spec_envelope_header(&header, raw_blob.len() as u64)
+    else {
+        return false;
+    };
+    let Ok(payload_offset) = usize::try_from(payload_offset_u64) else {
+        return false;
+    };
+    // Validate every referenced BlobId in-place (zero allocation), matching `IndexEnvelope::decode`.
+    let (ref_chunks, _) =
+        raw_blob[ENVELOPE_HEADER_LEN..payload_offset].as_chunks::<{ BlobId::WIRE_LEN }>();
+    for &arr in ref_chunks {
+        let id = BlobId::from_bytes(arr);
+        if id.is_zero() || id.tag.algorithm().is_err() {
+            return false;
+        }
+    }
+    raw_blob[payload_offset..].starts_with(&IMAGE_BUILD_SPEC_MAGIC)
+}
+
+fn extract_validated_spec_id(item: &SpawnItem) -> Result<Option<BlobId>, RefusalReason> {
+    let spec_id = match item.source {
+        SpawnSource::ColdBoot { spec } => spec,
+        SpawnSource::Manifest { spec, .. } => spec,
+    };
+    if spec_id.is_zero() {
+        return Ok(None);
+    }
+    if spec_id.tag.algorithm().is_err() || !spec_id.tag.is_index() {
+        return Err(RefusalReason::InvalidSpec);
+    }
+    Ok(Some(spec_id))
 }
 
 /// Optional admission-time spec validator invoked before spawning a warden for a [`SpawnItem`].
@@ -43,16 +142,27 @@ pub fn is_image_build_spec_envelope(raw_blob: &[u8]) -> bool {
 /// Returning `Err(RefusalReason)` refuses the item immediately in `SpawnAdmitReply`
 /// without allocating capacity, advancing placement watermarks, acquiring a pooled
 /// warden, or spawning a warden process.
+///
+/// **Performance contract:** `validate_spawn` executes synchronously on the worker's
+/// control-plane read loop (outside `WorkerShared::state` so background threads are not
+/// blocked, though slow calls delay subsequent frames such as `LeaseRenewResponse`).
+/// Implementations MUST perform only fast, bounded, O(1) local checks and MUST NOT
+/// perform unbounded blob reads or remote network RPCs.
 pub trait SpecValidatorHook: Send + Sync {
     fn validate_spawn(&self, item: &SpawnItem) -> Result<(), RefusalReason>;
 }
 
 /// Ready-to-use [`SpecValidatorHook`] backed by any [`BlobStore`].
 ///
-/// Inspects the spec [`BlobId`] carried by [`SpawnSource::ColdBoot`] (or a
-/// non-zero `spec` in [`SpawnSource::Manifest`]) and refuses any
-/// `ImageBuildSpec` (`RVBS`) envelope with [`RefusalReason::InvalidSpec`]
-/// before capacity is reserved or a warden is spawned.
+/// Performs O(1) bounded inspection (`head` + at most 20 bytes via `get_range`:
+/// the 16-byte envelope header plus 4 payload magic bytes) on the spec [`BlobId`]
+/// carried by [`SpawnSource::ColdBoot`] or non-zero `spec` in [`SpawnSource::Manifest`].
+///
+/// **Local-cache miss vs error semantics:**
+/// - `Ok(None)` / `Err(BlobError::NotFound(_))`: spec is not cached locally yet -> `Ok(())`.
+/// - `ImageBuildSpec` (`RVBS`), malformed/oversized envelope header, invalid blob tag, or
+///   ANY non-`NotFound` [`BlobError`] (`Io`, `DigestMismatch`, `BlobIdMismatch`, etc.) ->
+///   fails closed with `Err(RefusalReason::InvalidSpec)`.
 #[derive(Clone)]
 pub struct BlobSpecValidator {
     store: Arc<dyn BlobStore>,
@@ -89,27 +199,108 @@ impl BlobSpecValidator {
 
 impl SpecValidatorHook for BlobSpecValidator {
     fn validate_spawn(&self, item: &SpawnItem) -> Result<(), RefusalReason> {
-        let spec_id = match item.source {
-            SpawnSource::ColdBoot { spec } => spec,
-            SpawnSource::Manifest { spec, .. } => spec,
-        };
-        if spec_id.is_zero() {
+        let Some(spec_id) = extract_validated_spec_id(item)? else {
             return Ok(());
-        }
-        if spec_id.tag.algorithm().is_err() || !spec_id.tag.is_index() {
+        };
+        let total_len = match self.store.head(&spec_id) {
+            Ok(Some(meta)) => meta.size,
+            Ok(None) | Err(BlobError::NotFound(_)) => return Ok(()),
+            Err(_) => return Err(RefusalReason::InvalidSpec),
+        };
+        if total_len < ENVELOPE_HEADER_LEN as u64 {
             return Err(RefusalReason::InvalidSpec);
         }
-        match self.store.get(&spec_id) {
-            Ok(bytes) => {
-                if is_image_build_spec_envelope(&bytes) {
-                    Err(RefusalReason::InvalidSpec)
-                } else {
-                    Ok(())
+        let header_bytes = match self.store.get_range(&spec_id, 0, ENVELOPE_HEADER_LEN) {
+            Ok(bytes) => bytes,
+            Err(BlobError::NotFound(_)) => return Ok(()),
+            Err(_) => return Err(RefusalReason::InvalidSpec),
+        };
+        let Ok(header): Result<[u8; ENVELOPE_HEADER_LEN], _> = header_bytes.try_into() else {
+            return Err(RefusalReason::InvalidSpec);
+        };
+        match parse_spec_envelope_header(&header, total_len) {
+            SpecHeaderCheck::Malformed => Err(RefusalReason::InvalidSpec),
+            SpecHeaderCheck::NotImageBuildSpec => Ok(()),
+            SpecHeaderCheck::InspectMagicAt(payload_offset) => {
+                match self
+                    .store
+                    .get_range(&spec_id, payload_offset, IMAGE_BUILD_SPEC_MAGIC.len())
+                {
+                    Ok(magic) if magic.as_slice() == IMAGE_BUILD_SPEC_MAGIC => {
+                        Err(RefusalReason::InvalidSpec)
+                    }
+                    Ok(magic) if magic.len() == IMAGE_BUILD_SPEC_MAGIC.len() => Ok(()),
+                    Ok(_) => Err(RefusalReason::InvalidSpec),
+                    Err(BlobError::NotFound(_)) => Ok(()),
+                    Err(_) => Err(RefusalReason::InvalidSpec),
                 }
             }
-            Err(BlobError::InvalidBlobTag(_)) => Err(RefusalReason::InvalidSpec),
-            Err(BlobError::NotFound(_)) => Ok(()),
-            Err(_) => Ok(()),
+        }
+    }
+}
+
+/// Lightweight, strictly read-only [`SpecValidatorHook`] inspecting
+/// `<blob_dir>/i/<64-hex>` directly via `File::open` + bounded `seek`/`read_exact`
+/// (at most 20 bytes total, zero directory creation, safe on read-only mounts).
+///
+/// Installed automatically by `worker::run` when `WorkerConfig::spec_validator` is `None`.
+///
+/// **Local-cache miss vs error semantics:**
+/// - `ErrorKind::NotFound`: spec blob is not cached locally yet -> `Ok(())`.
+/// - `ImageBuildSpec` (`RVBS`), malformed/oversized header, invalid blob tag, or any
+///   non-`NotFound` I/O error -> fails closed with `Err(RefusalReason::InvalidSpec)`.
+#[derive(Clone, Debug)]
+pub struct ReadOnlyLocalDirSpecValidator {
+    blob_dir: PathBuf,
+}
+
+impl ReadOnlyLocalDirSpecValidator {
+    /// Create a read-only local spec validator rooted at `blob_dir`.
+    pub fn new(blob_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            blob_dir: blob_dir.into(),
+        }
+    }
+
+    fn inspect_file(mut file: File) -> io::Result<Result<(), RefusalReason>> {
+        let total_len = file.metadata()?.len();
+        if total_len < ENVELOPE_HEADER_LEN as u64 {
+            return Ok(Err(RefusalReason::InvalidSpec));
+        }
+        let mut header = [0u8; ENVELOPE_HEADER_LEN];
+        file.read_exact(&mut header)?;
+        match parse_spec_envelope_header(&header, total_len) {
+            SpecHeaderCheck::Malformed => Ok(Err(RefusalReason::InvalidSpec)),
+            SpecHeaderCheck::NotImageBuildSpec => Ok(Ok(())),
+            SpecHeaderCheck::InspectMagicAt(payload_offset) => {
+                file.seek(SeekFrom::Start(payload_offset))?;
+                let mut magic = [0u8; 4];
+                file.read_exact(&mut magic)?;
+                if magic == IMAGE_BUILD_SPEC_MAGIC {
+                    Ok(Err(RefusalReason::InvalidSpec))
+                } else {
+                    Ok(Ok(()))
+                }
+            }
+        }
+    }
+}
+
+impl SpecValidatorHook for ReadOnlyLocalDirSpecValidator {
+    fn validate_spawn(&self, item: &SpawnItem) -> Result<(), RefusalReason> {
+        let Some(spec_id) = extract_validated_spec_id(item)? else {
+            return Ok(());
+        };
+        let key = format_key(&spec_id).map_err(|_| RefusalReason::InvalidSpec)?;
+        let path = self.blob_dir.join(key);
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(RefusalReason::InvalidSpec),
+        };
+        match Self::inspect_file(file) {
+            Ok(res) => res,
+            Err(_) => Err(RefusalReason::InvalidSpec),
         }
     }
 }
@@ -119,9 +310,12 @@ impl SpecValidatorHook for BlobSpecValidator {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotCommitEvent {
     pub job_id: JobId,
-    /// Snapshot identifier from the committed `SnapshotRequest` frame correlation ID
-    /// (or a worker-assigned monotonic identifier for background pass snapshots).
+    /// Worker-local monotonically increasing snapshot identifier (`>= 1`),
+    /// allocated from a dedicated atomic counter so committed `SnapshotRequest`s
+    /// and background passes never collide with wire `correlation_id`s.
     pub snapshot_id: u64,
+    pub epoch: PlacementEpoch,
+    pub mode: SnapshotMode,
     pub manifest_blob_id: BlobId,
     pub captured_parts: SnapshotParts,
     pub duration_ms: u64,
@@ -991,7 +1185,7 @@ mod tests {
 
     #[test]
     fn is_image_build_spec_envelope_distinguishes_rvbs_from_cold_boot_and_other_kinds() {
-        use rvisor_blob::{ColdBootSpec, MemoryStore};
+        use rvisor_blob::{ColdBootSpec, IndexEnvelope, MemoryStore};
         use rvisor_protocol::{
             Attempt, BlobClass, BlobTag, HashAlgorithm, JobLimits, PlacementEpoch, SpawnMode,
         };
@@ -1090,6 +1284,195 @@ mod tests {
         assert_eq!(
             validator.validate_spawn(&mk_item(SpawnSource::ColdBoot { spec: missing_id })),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn blob_spec_validator_fails_closed_on_non_not_found_errors_and_uses_bounded_reads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use rvisor_blob::{BlobMeta, MemoryStore};
+        use rvisor_protocol::{
+            Attempt, BlobClass, BlobTag, HashAlgorithm, JobLimits, PlacementEpoch, SpawnMode,
+        };
+
+        enum ErrorMode {
+            IoOnHead,
+            DigestMismatchOnRange,
+            BlobIdMismatchOnRange,
+            OversizedRefCountHeader,
+            CorruptMagicHeader,
+        }
+
+        struct FaultyStore {
+            mode: ErrorMode,
+            full_get_calls: AtomicUsize,
+            range_bytes_requested: AtomicUsize,
+        }
+
+        impl BlobStore for FaultyStore {
+            fn put(&self, _id: &BlobId, _data: &[u8]) -> Result<BlobMeta, BlobError> {
+                unimplemented!()
+            }
+
+            fn get(&self, _id: &BlobId) -> Result<Vec<u8>, BlobError> {
+                self.full_get_calls.fetch_add(1, Ordering::Relaxed);
+                panic!("BlobSpecValidator must use bounded head + get_range, never full get()");
+            }
+
+            fn get_range(
+                &self,
+                id: &BlobId,
+                _offset: u64,
+                len: usize,
+            ) -> Result<Vec<u8>, BlobError> {
+                self.range_bytes_requested.fetch_add(len, Ordering::Relaxed);
+                match self.mode {
+                    ErrorMode::IoOnHead => unreachable!("head fails first"),
+                    ErrorMode::DigestMismatchOnRange => Err(BlobError::DigestMismatch {
+                        expected: id.digest,
+                        actual: [0xFF; 32],
+                    }),
+                    ErrorMode::BlobIdMismatchOnRange => Err(BlobError::BlobIdMismatch {
+                        expected: *id,
+                        actual: BlobId::new(id.tag, [0xEE; 32]),
+                    }),
+                    ErrorMode::OversizedRefCountHeader => {
+                        let mut hdr = Vec::with_capacity(ENVELOPE_HEADER_LEN);
+                        hdr.extend_from_slice(&ENVELOPE_MAGIC);
+                        hdr.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+                        hdr.extend_from_slice(&(IndexKind::Spec as u16).to_le_bytes());
+                        hdr.extend_from_slice(&(MAX_SPEC_ENVELOPE_REFS + 1).to_le_bytes());
+                        hdr.extend_from_slice(&0u32.to_le_bytes());
+                        Ok(hdr)
+                    }
+                    ErrorMode::CorruptMagicHeader => Ok(b"BAD!000000000000".to_vec()),
+                }
+            }
+
+            fn head(&self, _id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+                match self.mode {
+                    ErrorMode::IoOnHead => Err(BlobError::Io(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "permission denied",
+                    ))),
+                    ErrorMode::OversizedRefCountHeader => Ok(Some(BlobMeta {
+                        // Pretend blob is 100 MiB to ensure validator never allocates it.
+                        size: 100 * 1024 * 1024,
+                        last_written_unix_ms: 0,
+                        version_id: None,
+                    })),
+                    _ => Ok(Some(BlobMeta {
+                        size: 64,
+                        last_written_unix_ms: 0,
+                        version_id: None,
+                    })),
+                }
+            }
+
+            fn delete(
+                &self,
+                _id: &BlobId,
+                _expected_version: Option<&str>,
+            ) -> Result<bool, BlobError> {
+                unimplemented!()
+            }
+
+            fn list(
+                &self,
+                _class: Option<BlobClass>,
+            ) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+                unimplemented!()
+            }
+        }
+
+        let spec_id = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0x55; 32],
+        );
+        let item = SpawnItem {
+            request_id: [0x22; 16],
+            job_id: JobId::new(1, 7),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            source: SpawnSource::ColdBoot { spec: spec_id },
+            mode: SpawnMode::Clone,
+            limits: JobLimits {
+                cpu_millis: 100,
+                memory_mib: 64,
+            },
+            deadline_unix_ms: 4_000_000_000_000,
+        };
+
+        for mode in [
+            ErrorMode::IoOnHead,
+            ErrorMode::DigestMismatchOnRange,
+            ErrorMode::BlobIdMismatchOnRange,
+            ErrorMode::OversizedRefCountHeader,
+            ErrorMode::CorruptMagicHeader,
+        ] {
+            let store = Arc::new(FaultyStore {
+                mode,
+                full_get_calls: AtomicUsize::new(0),
+                range_bytes_requested: AtomicUsize::new(0),
+            });
+            let validator = BlobSpecValidator::new(Arc::clone(&store) as Arc<dyn BlobStore>);
+            assert_eq!(
+                validator.validate_spawn(&item),
+                Err(RefusalReason::InvalidSpec),
+                "non-NotFound error or malformed header must fail closed with InvalidSpec"
+            );
+            assert_eq!(store.full_get_calls.load(Ordering::Relaxed), 0);
+            assert!(
+                store.range_bytes_requested.load(Ordering::Relaxed) <= ENVELOPE_HEADER_LEN,
+                "header inspection must stay strictly bounded"
+            );
+        }
+
+        // Verify ReadOnlyLocalDirSpecValidator does not create subdirectories on a fresh dir,
+        // accepts NotFound, rejects RVBS and corrupt/non-NotFound I/O errors.
+        let pid = std::process::id();
+        static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("rvisor-ro-spec-{pid}-{seq}"));
+        std::fs::create_dir_all(&root).unwrap();
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = CleanDir(root.clone());
+
+        let ro = ReadOnlyLocalDirSpecValidator::new(&root);
+        // 1. Missing file returns Ok(()) WITHOUT creating `d/` or `i/` subdirectories.
+        assert_eq!(ro.validate_spawn(&item), Ok(()));
+        assert!(!root.join("i").exists());
+        assert!(!root.join("d").exists());
+
+        // 2. A directory at the blob path triggers a non-NotFound I/O error -> fails closed.
+        let blob_path = root.join(format_key(&spec_id).unwrap());
+        std::fs::create_dir_all(&blob_path).unwrap();
+        assert_eq!(ro.validate_spawn(&item), Err(RefusalReason::InvalidSpec));
+        std::fs::remove_dir(&blob_path).unwrap();
+
+        // 3. Truncated / corrupt blob fails closed.
+        std::fs::write(&blob_path, b"short").unwrap();
+        assert_eq!(ro.validate_spawn(&item), Err(RefusalReason::InvalidSpec));
+
+        // 4. Valid RVBS envelope fails closed with InvalidSpec.
+        let mem = MemoryStore::new();
+        let mut rvbs_payload = Vec::from(IMAGE_BUILD_SPEC_MAGIC);
+        rvbs_payload.extend_from_slice(&[1, 0, 0, 0]);
+        let rvbs_env = rvisor_blob::IndexEnvelope::new(IndexKind::Spec, vec![], rvbs_payload);
+        let (rvbs_id, _) = mem.put_index(&rvbs_env).unwrap();
+        let rvbs_path = root.join(format_key(&rvbs_id).unwrap());
+        std::fs::write(&rvbs_path, rvbs_env.encode().unwrap()).unwrap();
+        let mut rvbs_item = item;
+        rvbs_item.source = SpawnSource::ColdBoot { spec: rvbs_id };
+        assert_eq!(
+            ro.validate_spawn(&rvbs_item),
+            Err(RefusalReason::InvalidSpec)
         );
     }
 }

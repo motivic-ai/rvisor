@@ -154,8 +154,9 @@ pub struct WorkerConfig {
     pub initial_drain_rate_bps: Option<u64>,
     pub pass_interval_ms: u64,
     /// Optional admission-time spec validator invoked before reserving capacity
-    /// or spawning a warden. When `None`, `worker::run` installs a default
-    /// `BlobSpecValidator` backed by `blob_dir` to refuse `ImageBuildSpec` (`RVBS`).
+    /// or spawning a warden. When `None`, `worker::run` installs a read-only
+    /// `ReadOnlyLocalDirSpecValidator` backed by `blob_dir` to refuse
+    /// `ImageBuildSpec` (`RVBS`) via O(1) bounded header inspection.
     pub spec_validator: Option<Arc<dyn SpecValidatorHook>>,
     /// Optional off-loop callback invoked strictly when a snapshot commits with
     /// `SnapshotStatus::Committed`.

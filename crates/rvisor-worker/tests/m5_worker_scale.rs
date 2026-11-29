@@ -3158,7 +3158,12 @@ fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
     );
     let (event, thread_name) = &events[0];
     assert_eq!(event.job_id, job_id);
-    assert_eq!(event.snapshot_id, 9003);
+    assert_eq!(
+        event.snapshot_id, 1,
+        "first committed snapshot must receive monotonic worker-local snapshot_id=1"
+    );
+    assert_eq!(event.epoch, PlacementEpoch(1));
+    assert_eq!(event.mode, SnapshotMode::Pass);
     assert_eq!(event.manifest_blob_id, committed_resp.manifest);
     assert_eq!(event.captured_parts, expected_parts);
     assert!(
@@ -3167,6 +3172,42 @@ fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
             .is_some_and(|n| n.starts_with("snap-")),
         "hook must run on the off-loop snapshot thread, got thread name: {thread_name:?}"
     );
+
+    // A second committed snapshot (Fork, FILESYSTEM-only) must receive strictly monotonic
+    // snapshot_id=2 independent of caller correlation_id (even reusing correlation_id=9003).
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::SnapshotRequest(SnapshotRequest {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(2),
+            job_id,
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Fork,
+            parts: SnapshotParts::FILESYSTEM,
+        }),
+        9003,
+    );
+    let fork_resp = loop {
+        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        if let WorkerMessage::SnapshotResponse(r) = m {
+            assert_eq!(r.status, SnapshotStatus::Committed);
+            assert_eq!(r.captured_parts, SnapshotParts::FILESYSTEM);
+            assert!(!r.manifest.is_zero());
+            break r;
+        }
+    };
+    {
+        let events = hook.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        let (ev2, _) = &events[1];
+        assert_eq!(ev2.job_id, job_id);
+        assert_eq!(ev2.snapshot_id, 2);
+        assert_eq!(ev2.epoch, PlacementEpoch(1));
+        assert_eq!(ev2.mode, SnapshotMode::Fork);
+        assert_eq!(ev2.manifest_blob_id, fork_resp.manifest);
+        assert_eq!(ev2.captured_parts, SnapshotParts::FILESYSTEM);
+    }
 
     // Verify the committed manifest blob exists and decodes cleanly in blob_dir.
     let store = LocalDirStore::open(&blob_dir).unwrap();
@@ -3228,7 +3269,7 @@ fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
     }
     assert_eq!(
         hook.events.lock().unwrap().len(),
-        1,
+        2,
         "AlreadyExited snapshot must NEVER invoke SnapshotCommittedHook"
     );
 

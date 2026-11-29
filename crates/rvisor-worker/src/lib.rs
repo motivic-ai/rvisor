@@ -34,7 +34,8 @@ pub use exposure::{
 };
 pub use hooks::{
     BlobSpecValidator, DefaultGpuCleanupAdapter, GpuCleanupHook, GpuCleanupReason,
-    GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC, RedactedKeyMaterial,
+    GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC,
+    MAX_SPEC_ENVELOPE_REFS, ReadOnlyLocalDirSpecValidator, RedactedKeyMaterial,
     SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, TlsKeyId, TlsSignError,
     TlsSignRateLimit, TlsSignatureScheme, TlsSignerBackend, TlsSignerHook, WorkerHooks,
     is_image_build_spec_envelope, validate_tls13_server_verify_payload,
