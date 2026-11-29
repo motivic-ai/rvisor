@@ -22,8 +22,8 @@ use rvisor_infra_scheduler::{SchedulerConfig, SchedulerServer};
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason,
     ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
-    JobId, JobKind, JobTier, JoinRequest, LeaseRenewRequest, PreemptionOutcome, RECORD_VERSION,
-    ReadyOutcome, SpawnAdmitReply, SpawnReadyEvent, WorkerMessage,
+    JobId, JobKind, JobRuntime, JobTier, JoinRequest, LeaseRenewRequest, PreemptionOutcome,
+    RECORD_VERSION, ReadyOutcome, SpawnAdmitReply, SpawnReadyEvent, WorkerMessage,
 };
 
 const BURST: usize = 500;
@@ -77,6 +77,7 @@ fn create(tag: u64) -> JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
+        runtime: JobRuntime::Rvisor,
         shape_class: 1,
         tenant_id: 1,
         request_id,

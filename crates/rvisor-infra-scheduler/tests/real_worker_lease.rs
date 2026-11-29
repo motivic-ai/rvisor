@@ -21,7 +21,7 @@ use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_infra_log::{JobState, LogClient};
 use rvisor_protocol::{
     AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, HashAlgorithm,
-    JobCreateRequest, JobId, JobKind, JobTier, PreemptionOutcome, RECORD_VERSION,
+    JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, PreemptionOutcome, RECORD_VERSION,
 };
 
 const LEASE_MS: u64 = 2_000;
@@ -241,6 +241,7 @@ impl Stack {
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
             shape_class: 1,
             tenant_id: 1,
             request_id: [tag; 16],

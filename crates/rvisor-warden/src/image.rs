@@ -23,7 +23,7 @@ const DEFAULT_ARGV0: &[u8] = b"/init";
 /// Resolved executable image bytes and process startup vectors ready for `load_static_elf64`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedColdBoot {
-    /// Raw static ELF64 binary bytes.
+    /// Raw static ELF64 binary bytes; empty means "load `execfn` from the sandbox root".
     pub elf_bytes: Vec<u8>,
     /// Guest `argv` entries (never empty).
     pub argv: Vec<Vec<u8>>,
@@ -105,6 +105,16 @@ pub fn resolve_cold_boot_from_store<S: BlobStore + ?Sized>(
     }
 }
 
+/// Boot vectors for `--rootfs <dir> --run <guest-path>`: the ELF is loaded from the
+/// sandbox root at launch (empty `elf_bytes`, see `SandboxFs::prepare_boot`).
+pub fn resolve_rootfs_elf(guest_path: &Path, guest_args: &[OsString]) -> ResolvedColdBoot {
+    let mut boot = direct_vectors(guest_path, guest_args);
+    if boot.execfn.first() != Some(&b'/') {
+        boot.execfn.insert(0, b'/');
+    }
+    boot
+}
+
 /// Load a static ELF binary directly from the host filesystem for `--run <elf-path>`.
 pub fn resolve_direct_elf(
     elf_path: &Path,
@@ -121,6 +131,13 @@ pub fn resolve_direct_elf(
         )));
     }
 
+    Ok(ResolvedColdBoot {
+        elf_bytes,
+        ..direct_vectors(elf_path, guest_args)
+    })
+}
+
+fn direct_vectors(elf_path: &Path, guest_args: &[OsString]) -> ResolvedColdBoot {
     let argv0 = os_str_to_bytes(elf_path.as_os_str());
     let mut argv = Vec::with_capacity(1 + guest_args.len());
     argv.push(argv0.clone());
@@ -142,12 +159,12 @@ pub fn resolve_direct_elf(
         envp.push(entry);
     }
 
-    Ok(ResolvedColdBoot {
-        elf_bytes,
+    ResolvedColdBoot {
+        elf_bytes: Vec::new(),
         argv,
         envp,
         execfn: argv0,
-    })
+    }
 }
 
 fn resolve_executable_in_image(
