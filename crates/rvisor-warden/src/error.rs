@@ -5,6 +5,7 @@ use std::io;
 
 use rvisor_blob::BlobError;
 use rvisor_image::ImageError;
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::{HostError, PlatformError};
 use rvisor_kernel_mm::MmError;
 use rvisor_kernel_sys::{ElfLoadError, RunLoopError};
@@ -61,6 +62,8 @@ pub enum WardenError {
     Platform(PlatformError),
     /// Guest virtual memory manager error (`rvisor-kernel-mm`).
     Mm(MmError),
+    /// Sandbox VFS assembly error (`rvisor-kernel-fs`).
+    Fs { context: String, errno: Errno },
     /// Static ELF64 loader error (`rvisor-kernel-sys`).
     Elf(ElfLoadError),
     /// Unrecoverable error while driving `run_task_loop`.
@@ -83,7 +86,7 @@ impl WardenError {
             Self::Image(_) | Self::ImageResolve(_) => warden_error_codes::IMAGE_RESOLVE_FAILED,
             Self::UnsupportedPlatform { .. } => warden_error_codes::UNSUPPORTED_PLATFORM,
             Self::Elf(_) => warden_error_codes::ELF_LOAD_FAILED,
-            Self::Host(_) | Self::Platform(_) | Self::Mm(_) => {
+            Self::Host(_) | Self::Platform(_) | Self::Mm(_) | Self::Fs { .. } => {
                 warden_error_codes::RUNTIME_INIT_FAILED
             }
             Self::Snapshot(_) | Self::SandboxExited => warden_error_codes::SNAPSHOT_FAILED,
@@ -115,6 +118,7 @@ impl fmt::Display for WardenError {
             Self::Host(err) => write!(f, "host error: {err:?}"),
             Self::Platform(err) => write!(f, "platform error: {err}"),
             Self::Mm(err) => write!(f, "memory manager error: {err}"),
+            Self::Fs { context, errno } => write!(f, "filesystem error: {context}: {errno:?}"),
             Self::Elf(err) => write!(f, "ELF load error: {err}"),
             Self::RunLoop(err) => write!(f, "guest run loop error: {err}"),
             Self::Snapshot(err) => write!(f, "snapshot error: {err}"),
@@ -142,6 +146,7 @@ impl std::error::Error for WardenError {
             | Self::ImageResolve(_)
             | Self::UnsupportedPlatform { .. }
             | Self::Host(_)
+            | Self::Fs { .. }
             | Self::SandboxExited
             | Self::Internal(_) => None,
         }

@@ -8,7 +8,7 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use rvisor_protocol::{FrameHeader, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WorkerMessage};
+use rvisor_protocol::{DEFAULT_FRAME_VERSION, FrameHeader, MAX_FRAME_PAYLOAD_LEN, WorkerMessage};
 use rvisor_warden_control::WardenControlMessage;
 
 /// Maximum permitted payload length on a wire frame (16 MiB).
@@ -29,7 +29,7 @@ pub struct FrameWriter {
 
 impl FrameWriter {
     pub fn new(stream: TcpStream) -> Self {
-        Self::with_protocol_version(stream, PROTOCOL_VERSION)
+        Self::with_protocol_version(stream, DEFAULT_FRAME_VERSION)
     }
 
     pub fn with_protocol_version(stream: TcpStream, protocol_version: u16) -> Self {
@@ -67,14 +67,13 @@ impl FrameWriter {
     }
 }
 
-/// Write a single [`WorkerMessage`] frame to `writer` at the current
-/// [`PROTOCOL_VERSION`].
+/// Write a single [`WorkerMessage`] frame to `writer` at [`DEFAULT_FRAME_VERSION`].
 pub fn write_worker_frame<W: Write>(
     writer: &mut W,
     msg: &WorkerMessage,
     correlation_id: u64,
 ) -> io::Result<()> {
-    write_worker_frame_with_version(writer, PROTOCOL_VERSION, msg, correlation_id)
+    write_worker_frame_with_version(writer, DEFAULT_FRAME_VERSION, msg, correlation_id)
 }
 
 /// Write a single [`WorkerMessage`] frame to `writer` at an explicit supported
@@ -143,14 +142,13 @@ pub fn read_worker_frame<R: Read>(
     Ok(Some(decoded))
 }
 
-/// Write a single [`WardenControlMessage`] frame to `writer` at the current
-/// [`PROTOCOL_VERSION`].
+/// Write a single [`WardenControlMessage`] frame to `writer` at [`DEFAULT_FRAME_VERSION`].
 pub fn write_warden_frame<W: Write>(
     writer: &mut W,
     msg: &WardenControlMessage,
     correlation_id: u64,
 ) -> io::Result<()> {
-    write_warden_frame_with_version(writer, PROTOCOL_VERSION, msg, correlation_id)
+    write_warden_frame_with_version(writer, DEFAULT_FRAME_VERSION, msg, correlation_id)
 }
 
 /// Write a single [`WardenControlMessage`] frame to `writer` at an explicit
