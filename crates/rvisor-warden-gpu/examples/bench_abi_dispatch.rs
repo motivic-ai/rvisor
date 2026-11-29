@@ -230,10 +230,10 @@ fn main() {
             + abi.all_uvm_ioctls().len(),
     );
 
-    let static_table_bytes = abi.all_frontend_ioctls().len() * size_of::<IoctlSpec>()
-        + abi.all_rm_controls().len() * size_of::<RmControlSpec>()
-        + abi.all_rm_allocs().len() * size_of::<RmAllocSpec>()
-        + abi.all_uvm_ioctls().len() * size_of::<UvmIoctlSpec>();
+    let static_table_bytes = std::mem::size_of_val(abi.all_frontend_ioctls())
+        + std::mem::size_of_val(abi.all_rm_controls())
+        + std::mem::size_of_val(abi.all_rm_allocs())
+        + std::mem::size_of_val(abi.all_uvm_ioctls());
     let static_idx_bytes = abi.static_index_bytes();
 
     println!("\n--- Memory Footprint (R620 resolved instance) ---");
@@ -363,8 +363,12 @@ fn main() {
     ];
 
     let all_ctrl_cmds: Vec<u32> = abi.all_rm_controls().iter().map(|s| s.cmd).collect();
-    let ctrl_hot_trace: Vec<u32> = (0..TRACE_LEN).map(|_| *rng.choose(&hot_rm_controls)).collect();
-    let ctrl_all_trace: Vec<u32> = (0..TRACE_LEN).map(|_| *rng.choose(&all_ctrl_cmds)).collect();
+    let ctrl_hot_trace: Vec<u32> = (0..TRACE_LEN)
+        .map(|_| *rng.choose(&hot_rm_controls))
+        .collect();
+    let ctrl_all_trace: Vec<u32> = (0..TRACE_LEN)
+        .map(|_| *rng.choose(&all_ctrl_cmds))
+        .collect();
     let fe_trace: Vec<u32> = (0..TRACE_LEN).map(|_| *rng.choose(&hot_frontend)).collect();
     let alloc_trace: Vec<u32> = (0..TRACE_LEN).map(|_| *rng.choose(&hot_rm_alloc)).collect();
     let uvm_trace: Vec<u32> = (0..TRACE_LEN).map(|_| *rng.choose(&hot_uvm)).collect();
