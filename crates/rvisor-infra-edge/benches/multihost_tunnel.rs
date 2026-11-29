@@ -680,6 +680,7 @@ struct Params {
     tunnel_gso: bool,
     switch_run: bool,
     tunnel_rx_gro: bool,
+    internet_tx_gso: bool,
 }
 
 impl Params {
@@ -705,6 +706,7 @@ impl Params {
                 }
             },
             tunnel_rx_gro: env_flag("RVISOR_EDGE_TUNNEL_RX_GRO")?,
+            internet_tx_gso: env_flag("RVISOR_EDGE_INTERNET_TX_GSO")?,
         })
     }
 }
@@ -771,8 +773,9 @@ fn drive(switch_ctl: SocketAddr, mode: &str, p: &Params) -> Res<()> {
         DEFAULT_TUNNEL_RX_THREADS as u64,
     )? as usize;
     println!(
-        "edge tunnel_rx_batch={tunnel_rx_batch} tunnel_rx_threads={tunnel_rx_threads} tunnel_rx_gro={}; switch tunnel_tx_gso={} loop={}",
+        "edge tunnel_rx_batch={tunnel_rx_batch} tunnel_rx_threads={tunnel_rx_threads} tunnel_rx_gro={} internet_tx_gso={}; switch tunnel_tx_gso={} loop={}",
         u8::from(p.tunnel_rx_gro),
+        u8::from(p.internet_tx_gso),
         u8::from(p.tunnel_gso),
         if p.switch_run { "run" } else { "spin" }
     );
@@ -784,6 +787,7 @@ fn drive(switch_ctl: SocketAddr, mode: &str, p: &Params) -> Res<()> {
             tunnel_rx_batch,
             tunnel_rx_threads,
             tunnel_rx_gro: p.tunnel_rx_gro,
+            internet_tx_gso: p.internet_tx_gso,
             ..EdgeRouterConfig::default()
         },
         dir.clone(),

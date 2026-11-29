@@ -189,6 +189,10 @@ pub struct EdgeRouterConfig {
     /// several datagrams of one flow and one size per receive, and each is still verified on
     /// its own. Where the kernel refuses the option the reactor receives one datagram at a time.
     pub tunnel_rx_gro: bool,
+    /// Send each batch's internet-bound packets to the internet egress peer as runs of equal
+    /// size with `UDP_SEGMENT` (Linux; default off), one `sendmsg` per run instead of one per
+    /// packet; where the kernel refuses, one send per packet.
+    pub internet_tx_gso: bool,
 }
 
 impl Default for EdgeRouterConfig {
@@ -211,6 +215,7 @@ impl Default for EdgeRouterConfig {
             tunnel_rx_batch: DEFAULT_TUNNEL_RX_BATCH,
             tunnel_rx_threads: DEFAULT_TUNNEL_RX_THREADS,
             tunnel_rx_gro: false,
+            internet_tx_gso: false,
         }
     }
 }
@@ -1628,6 +1633,7 @@ impl EdgeUdpNode {
         let tunnel_batch = router.tunnel_rx_batch();
         let tunnel_threads = router.config.tunnel_rx_threads.max(1);
         let tunnel_gro = router.config.tunnel_rx_gro;
+        let internet_gso = router.config.internet_tx_gso;
         let tunnel_key = router.config.intra_region_key;
 
         let internet_sock = UdpSocket::bind(internet_bind)?;
@@ -1749,6 +1755,8 @@ impl EdgeUdpNode {
                     let mut lens = Vec::with_capacity(tunnel_batch);
                     let mut emits = Vec::with_capacity(tunnel_batch);
                     let mut cmsg = gro_cmsg_space();
+                    let mut gso_buf = Vec::new();
+                    let mut gso_ok = true;
                     while !stop_bg.load(Ordering::Acquire) {
                         let got = if gro {
                             recv_batch_gro(&tun_rx, &mut rx, &mut lens, &mut cmsg, tunnel_batch)
@@ -1802,11 +1810,18 @@ impl EdgeUdpNode {
                                 | WorkerControlAction::Dropped(_) => {}
                             }
                         }
-                        for payload in emits.drain(..) {
-                            if let Some(peer) = internet_egress_peer {
-                                let _ = inet_tx.send_to(&payload, peer);
+                        match internet_egress_peer {
+                            Some(peer) if internet_gso => {
+                                send_coalesced(&inet_tx, peer, &emits, &mut gso_buf, &mut gso_ok);
                             }
+                            Some(peer) => {
+                                for payload in &emits {
+                                    let _ = inet_tx.send_to(payload, peer);
+                                }
+                            }
+                            None => {}
                         }
+                        emits.clear();
                     }
                 })?;
             node.handles.push(h);
@@ -2172,6 +2187,93 @@ fn gro_cmsg_space() -> Vec<u8> {
 #[cfg(not(target_os = "linux"))]
 fn gro_cmsg_space() -> Vec<u8> {
     Vec::new()
+}
+
+/// Most datagrams and bytes in one `UDP_SEGMENT` send (Linux's `UDP_MAX_SEGMENTS` before it
+/// was raised; the UDP payload limit of one IPv4 datagram).
+const GSO_MAX_SEGMENTS: usize = 64;
+const GSO_MAX_BYTES: usize = 65_507;
+
+/// Send `packets` to `dst` in order, each run of equal sizes (closed by a shorter packet) in
+/// one `UDP_SEGMENT` send. `gso_ok` is cleared, and every packet sent on its own from then on,
+/// once the kernel shows it cannot segment.
+fn send_coalesced(
+    sock: &UdpSocket,
+    dst: SocketAddr,
+    packets: &[Vec<u8>],
+    buf: &mut Vec<u8>,
+    gso_ok: &mut bool,
+) {
+    let mut start = 0;
+    while start < packets.len() {
+        let seg = packets[start].len();
+        let mut end = start + 1;
+        let mut bytes = seg;
+        while end < packets.len()
+            && end - start < GSO_MAX_SEGMENTS
+            && packets[end].len() <= seg
+            && packets[end - 1].len() == seg
+            && bytes + packets[end].len() <= GSO_MAX_BYTES
+        {
+            bytes += packets[end].len();
+            end += 1;
+        }
+        let run = &packets[start..end];
+        if run.len() == 1 || !*gso_ok || !send_gso(sock, dst, run, seg, buf, gso_ok) {
+            for p in run {
+                let _ = sock.send_to(p, dst);
+            }
+        }
+        start = end;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_gso(
+    sock: &UdpSocket,
+    dst: SocketAddr,
+    run: &[Vec<u8>],
+    seg: usize,
+    buf: &mut Vec<u8>,
+    gso_ok: &mut bool,
+) -> bool {
+    use nix::errno::Errno;
+    use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrStorage, sendmsg};
+    use std::os::fd::AsRawFd;
+    let Ok(seg) = u16::try_from(seg) else {
+        return false;
+    };
+    buf.clear();
+    for p in run {
+        buf.extend_from_slice(p);
+    }
+    match sendmsg(
+        sock.as_raw_fd(),
+        &[io::IoSlice::new(buf)],
+        &[ControlMessage::UdpGsoSegments(&seg)],
+        MsgFlags::empty(),
+        Some(&SockaddrStorage::from(dst)),
+    ) {
+        Ok(_) => true,
+        Err(Errno::EIO | Errno::ENOPROTOOPT | Errno::EOPNOTSUPP) => {
+            *gso_ok = false;
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_gso(
+    _: &UdpSocket,
+    _: SocketAddr,
+    _: &[Vec<u8>],
+    _: usize,
+    _: &mut Vec<u8>,
+    gso_ok: &mut bool,
+) -> bool {
+    *gso_ok = false;
+    false
 }
 
 /// Ask the kernel for `UDP_GRO` on `sock`; `false` where it refuses.
@@ -2803,11 +2905,16 @@ mod tests {
     const GRO_KEY: [u8; 32] = [0x5C; 32];
 
     fn gro_edge(gro: bool) -> (EdgeUdpNode, UdpSocket) {
+        gso_edge(gro, false)
+    }
+
+    fn gso_edge(gro: bool, internet_gso: bool) -> (EdgeUdpNode, UdpSocket) {
         let dir = Arc::new(InMemoryDirectory::new(1024, 64));
         let router = EdgeRouter::new(
             EdgeRouterConfig {
                 intra_region_key: Some(GRO_KEY),
                 tunnel_rx_gro: gro,
+                internet_tx_gso: internet_gso,
                 ..EdgeRouterConfig::default()
             },
             dir.clone(),
@@ -2867,6 +2974,13 @@ mod tests {
     }
 
     fn gro_seqs(peer: &UdpSocket, want: usize) -> Vec<u16> {
+        gro_seqs_and_lens(peer, want)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect()
+    }
+
+    fn gro_seqs_and_lens(peer: &UdpSocket, want: usize) -> Vec<(u16, usize)> {
         let mut buf = [0u8; 2048];
         let mut got = Vec::new();
         while got.len() < want {
@@ -2874,9 +2988,83 @@ mod tests {
                 break;
             };
             assert!(n >= 30);
-            got.push(u16::from_be_bytes([buf[28], buf[29]]));
+            got.push((u16::from_be_bytes([buf[28], buf[29]]), n));
         }
         got
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn internet_gso_sends_every_packet_in_order_with_its_size() {
+        let (mut node, peer) = gso_edge(true, true);
+        let switch = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dst = node.tunnel_addr();
+        let mut frames: Vec<Vec<u8>> = (0..40).map(|i| gro_frame(i, 1264)).collect();
+        frames.push(gro_frame(40, 100));
+        gso_send(&switch, dst, &frames);
+        let sizes = [64usize, 64, 1264, 1264, 300, 300, 300, 10, 1264];
+        for (i, &len) in sizes.iter().enumerate() {
+            switch
+                .send_to(&gro_frame(100 + i as u16, len), dst)
+                .unwrap();
+        }
+        let mut want: Vec<(u16, usize)> = (0..41)
+            .map(|i| (i, 28 + if i == 40 { 100 } else { 1264 }))
+            .collect();
+        want.extend(
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| (100 + i as u16, 28 + l)),
+        );
+        assert_eq!(gro_seqs_and_lens(&peer, want.len()), want);
+        node.shutdown();
+    }
+
+    #[test]
+    fn send_coalesced_keeps_order_and_sizes_with_and_without_gso() {
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        configure_udp_socket_buffers(&rx, DEFAULT_UDP_SOCKET_BUF_BYTES, 0);
+        rx.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let dst = rx.local_addr().unwrap();
+        // Runs longer than one send may carry, size changes, short packets closing runs.
+        let lens: Vec<usize> = (0..300)
+            .map(|i| match i % 100 {
+                0..=69 => 1000,
+                70 => 20,
+                71..=89 => 500,
+                _ => 1 + i % 7,
+            })
+            .collect();
+        let packets: Vec<Vec<u8>> = lens
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| {
+                let mut p = vec![0u8; l.max(2)];
+                p[..2].copy_from_slice(&(i as u16).to_be_bytes());
+                p
+            })
+            .collect();
+        for start_ok in [true, false] {
+            let (mut buf, mut ok) = (Vec::new(), start_ok);
+            send_coalesced(&tx, dst, &packets, &mut buf, &mut ok);
+            let mut got = Vec::new();
+            let mut b = [0u8; 2048];
+            while let Ok(n) = rx.recv(&mut b) {
+                got.push((u16::from_be_bytes([b[0], b[1]]), n));
+                if got.len() == packets.len() {
+                    break;
+                }
+            }
+            let want: Vec<(u16, usize)> = packets
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i as u16, p.len()))
+                .collect();
+            assert_eq!(got, want, "gso_ok={start_ok}");
+        }
     }
 
     #[cfg(target_os = "linux")]
