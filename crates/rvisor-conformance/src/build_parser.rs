@@ -128,7 +128,10 @@ fn eval_string_list(expr: &Expr, arch: Arch) -> Vec<String> {
         }
         Expr::Call { func, kw_args, .. } => match func.as_str() {
             "select_gtest" => vec!["@com_google_googletest//:gtest".into()],
-            "select_system" => vec!["__linux__".into()],
+            "select_system" => kw_args.get("linux").map_or_else(
+                || vec!["__linux__".into()],
+                |linux| eval_string_list(linux, arch),
+            ),
             "select_arch" => {
                 let key = arch.gvisor_select_key();
                 if let Some(branch) = kw_args.get(key).or_else(|| kw_args.get("default")) {
