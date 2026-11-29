@@ -25,8 +25,8 @@ const NIC_HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
 /// `--net*` flags of the worker personality.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetConfig {
-    /// Interim: the worker is not told a sandbox's tenant, so every sandbox on this
-    /// worker is placed in this one tenant. This is not tenant isolation.
+    /// Tenant of a sandbox whose spawn push names none (a control plane older than
+    /// `SPAWN_TENANT_PROTOCOL_VERSION`).
     pub tenant_id: TenantId,
     /// Egress port blocks handed out one per sandbox (single machine: no port-block group).
     pub egress_blocks: Vec<(Ipv4Addr, u16, u16)>,
@@ -116,9 +116,10 @@ impl WorkerNet {
         })
     }
 
-    /// Interim seam: the tenant of a sandbox is the worker's configured tenant.
-    fn tenant_of(&self, _job_id: JobId) -> TenantId {
-        self.tenant_id
+    /// The tenant the control plane named for the job, or `--net-tenant` on a session
+    /// older than `SPAWN_TENANT_PROTOCOL_VERSION`, which names none.
+    fn tenant_of(&self, pushed: Option<TenantId>) -> TenantId {
+        pushed.unwrap_or(self.tenant_id)
     }
 
     /// Register `job_id` and send its NIC to the warden (process `warden_pid`) listening on
@@ -126,13 +127,14 @@ impl WorkerNet {
     pub fn attach(
         &self,
         job_id: JobId,
+        tenant_id: Option<TenantId>,
         epoch: PlacementEpoch,
         lease_deadline: Instant,
         nic_socket: &Path,
         warden_pid: u32,
     ) -> Result<(), String> {
         let block = self.take_block()?;
-        let tenant_id = self.tenant_of(job_id);
+        let tenant_id = self.tenant_of(tenant_id);
         let registered = (|| {
             let sock = connect_by(nic_socket, Instant::now() + NIC_HANDOVER_TIMEOUT)
                 .map_err(|e| format!("connect warden NIC socket: {e}"))?;
@@ -310,7 +312,14 @@ mod tests {
         let me = std::process::id();
 
         let err = net
-            .attach(JobId::new(1, 1), PlacementEpoch(1), lease, &path, me + 1)
+            .attach(
+                JobId::new(1, 1),
+                None,
+                PlacementEpoch(1),
+                lease,
+                &path,
+                me + 1,
+            )
             .unwrap_err();
         assert!(err.contains("not by the warden"), "{err}");
         let (mut impostor, _) = listener.accept().unwrap();
@@ -323,7 +332,7 @@ mod tests {
             "no NIC to an impostor"
         );
 
-        net.attach(JobId::new(1, 2), PlacementEpoch(1), lease, &path, me)
+        net.attach(JobId::new(1, 2), None, PlacementEpoch(1), lease, &path, me)
             .unwrap();
         let (warden, _) = listener.accept().unwrap();
         WardenShmNicHandle::attach_from_peer_default(&warden).expect("NIC for the warden");
@@ -363,7 +372,14 @@ mod tests {
         let lease = start + Duration::from_secs(60);
         let job = JobId::new(1, 3);
         let err = net
-            .attach(job, PlacementEpoch(1), lease, &path, std::process::id())
+            .attach(
+                job,
+                None,
+                PlacementEpoch(1),
+                lease,
+                &path,
+                std::process::id(),
+            )
             .unwrap_err();
         let took = start.elapsed();
         assert!(err.contains("connect warden NIC socket"), "{err}");

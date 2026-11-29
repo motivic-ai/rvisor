@@ -26,7 +26,7 @@ use rvisor_protocol::{
     SpawnSource, TerminateRequest, WardenControlMessage, WardenStartColdBoot, WorkerMessage,
 };
 use rvisor_worker::{NetConfig, WorkerConfig};
-use rvisor_worker_switch::{SharedMemNicPort, format_sandbox_internal_name};
+use rvisor_worker_switch::{AddressConfig, SharedMemNicPort, format_sandbox_internal_name};
 
 const PORT: &str = "9090";
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -57,6 +57,8 @@ use std::ffi::{CStr, c_int, c_void};
 const AF_INET6: c_int = 10;
 const SOCK_STREAM: c_int = 1;
 const SOCK_DGRAM: c_int = 2;
+const SOCK_NONBLOCK: c_int = 0o4000;
+const POLLOUT: i16 = 4;
 const POLLIN: i16 = 1;
 const ROUNDS: usize = 4;
 const MSG_LEN: usize = 64;
@@ -275,6 +277,26 @@ fn dial(name: &str, port: u16) -> c_int {
     0
 }
 
+/// A connect to `ip` must not complete: the switch drops traffic across tenants.
+fn unreachable(ip: &str, port: u16) -> c_int {
+    let Ok(ip) = ip.parse::<std::net::Ipv6Addr>() else {
+        return 2;
+    };
+    let fd = unsafe { socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0) };
+    let addr = sa6(ip.octets(), port);
+    if fd < 3 {
+        return fail(40);
+    }
+    if unsafe { connect(fd, (&raw const addr).cast(), 28) } == 0 {
+        return fail(41);
+    }
+    let mut p = PollFd { fd, events: POLLOUT, revents: 0 };
+    if unsafe { poll(&mut p, 1, 2000) } != 0 {
+        return fail(42);
+    }
+    0
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
     let args: Vec<&str> = (0..argc as usize)
@@ -288,6 +310,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
             serve(port(p))
         }
         Some(["dial", name, p]) => dial(name, port(p)),
+        Some(["unreachable", ip, p]) => unreachable(ip, port(p)),
         Some(["exit"]) => 0,
         _ => 2,
     }
@@ -389,7 +412,7 @@ impl ControlPlane {
         assert!(matches!(msg, WorkerMessage::JoinRequest(_)), "{msg:?}");
         cp.send(
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 2,
+                negotiated_protocol_version: 3,
                 worker_id: 41,
                 lease_term: cp.lease_term,
                 lease_duration_ms: 120_000,
@@ -403,7 +426,7 @@ impl ControlPlane {
     }
 
     fn send(&mut self, msg: &WorkerMessage, corr: u64) {
-        let frame = msg.encode_frame_with_version(2, corr).unwrap();
+        let frame = msg.encode_frame_with_version(3, corr).unwrap();
         self.conn.write_all(&frame).expect("write to worker");
     }
 
@@ -453,7 +476,7 @@ impl ControlPlane {
                     });
                     let _ = self
                         .conn
-                        .write_all(&resp.encode_frame_with_version(2, corr).unwrap());
+                        .write_all(&resp.encode_frame_with_version(3, corr).unwrap());
                 }
                 Ok((_, WorkerMessage::ExitReport(rep))) => {
                     let ack = WorkerMessage::ExitAck {
@@ -463,7 +486,7 @@ impl ControlPlane {
                     };
                     let _ = self
                         .conn
-                        .write_all(&ack.encode_frame_with_version(2, 0).unwrap());
+                        .write_all(&ack.encode_frame_with_version(3, 0).unwrap());
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => return,
@@ -520,6 +543,10 @@ impl ControlPlane {
     }
 
     fn spawn(&mut self, job_id: JobId, source: SpawnSource, mode: SpawnMode) {
+        self.spawn_for(0, job_id, source, mode);
+    }
+
+    fn spawn_for(&mut self, tenant_id: u64, job_id: JobId, source: SpawnSource, mode: SpawnMode) {
         let request_id = request_id(job_id);
         let item = SpawnItem {
             request_id,
@@ -533,7 +560,7 @@ impl ControlPlane {
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
-            tenant_id: 0,
+            tenant_id,
         };
         let batch = WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
@@ -771,6 +798,43 @@ fn run_pair(label: &str, pool: usize, shard: u16) {
         fds_after <= fds_before,
         "worker leaked descriptors: {fds_before} before the sandboxes, {fds_after} after"
     );
+}
+
+#[test]
+fn sandboxes_of_two_tenants_neither_resolve_nor_reach_each_other() {
+    let _serial = serial();
+    let mut w = Worker::start("rvisor-worker-net-tenants", Some(net_config()));
+    let (server, stranger, prober, friend) = (
+        JobId::new(7, 1),
+        JobId::new(7, 2),
+        JobId::new(7, 3),
+        JobId::new(7, 4),
+    );
+    let name = format_sandbox_internal_name(server);
+    let ip = AddressConfig::default().sandbox_ipv6(server).to_string();
+    let serve = put_spec(&w.blob_dir(), &["serve", PORT]);
+    let dial = put_spec(&w.blob_dir(), &["dial", &name, PORT]);
+    let probe = put_spec(&w.blob_dir(), &["unreachable", &ip, PORT]);
+    let cold = |spec| SpawnSource::ColdBoot { spec };
+
+    let cp = w.cp();
+    cp.spawn_for(1, server, cold(serve), SpawnMode::Clone);
+    assert!(matches!(cp.ready(server), ReadyOutcome::Ready { .. }));
+    cp.spawn_for(2, stranger, cold(dial), SpawnMode::Clone);
+    let rec = cp.exit_of(stranger);
+    assert_eq!(
+        rec.exit_code, 22,
+        "another tenant's name must not resolve (22: no AAAA): {rec:?}"
+    );
+    cp.spawn_for(2, prober, cold(probe), SpawnMode::Clone);
+    assert_exit_ok(
+        &cp.exit_of(prober),
+        "another tenant's address must be unreachable",
+    );
+    cp.spawn_for(1, friend, cold(dial), SpawnMode::Clone);
+    let (c, s) = (cp.exit_of(friend), cp.exit_of(server));
+    assert_exit_ok(&c, "same-tenant client");
+    assert_exit_ok(&s, "server");
 }
 
 #[test]

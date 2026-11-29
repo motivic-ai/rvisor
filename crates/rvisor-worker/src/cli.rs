@@ -91,7 +91,7 @@ impl Personality {
                    --inherit-warden-stdout       Forward guest console output to the worker's stdout\n\
                    --peer-key-file <path>        Key shared with the API that authenticates console requests\n\
                    --net                         Give every sandbox an eth0 on this worker's virtual switch\n\
-                   --net-tenant <u64>            Tenant of every sandbox on this worker (interim, default: 0)\n\
+                   --net-tenant <u64>            Tenant of sandboxes whose spawn names none (default: 0)\n\
                    --net-egress-block <ip:port:n> Egress port block for one sandbox (repeat for a pool)\n\
                    -h, --help                    Print this help message and exit\n"
             }
