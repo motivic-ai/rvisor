@@ -182,6 +182,8 @@ pub struct EdgeRouterConfig {
     /// Tunnel reactor threads, each on its own `SO_REUSEPORT` socket bound to the one tunnel
     /// port, so the kernel spreads workers (one flow each) across them (default `1`).
     pub tunnel_rx_threads: usize,
+    /// Verify each tunnel frame's MAC before taking the router lock.
+    pub tunnel_verify_unlocked: bool,
 }
 
 impl Default for EdgeRouterConfig {
@@ -204,6 +206,7 @@ impl Default for EdgeRouterConfig {
             tunnel_rx_batch: DEFAULT_TUNNEL_RX_BATCH,
             tunnel_tx_mmsg: false,
             tunnel_rx_threads: 1,
+            tunnel_verify_unlocked: false,
         }
     }
 }
@@ -1154,17 +1157,19 @@ impl EdgeRouter {
 
     /// Handle a UDP frame received from a local worker switch (`Moved`, `UnknownSandbox`, or outbound `Data`).
     pub fn handle_worker_frame(&mut self, frame: &[u8], now: Instant) -> WorkerControlAction {
-        let (hdr, payload) =
-            match decode_intra_region_frame(frame, self.config.intra_region_key.as_ref()) {
-                Ok(decoded) => decoded,
-                Err(
-                    IntraRegionFrameError::AuthenticationFailed
-                    | IntraRegionFrameError::MissingIntraRegionAuth
-                    | IntraRegionFrameError::ConflictingCryptoFlags,
-                ) => return WorkerControlAction::Dropped(DropReason::IntraRegionAuthFailed),
-                Err(_) => return WorkerControlAction::Dropped(DropReason::InvalidTunnelFrame),
-            };
+        match verify_worker_frame(frame, self.config.intra_region_key.as_ref()) {
+            Ok((hdr, payload)) => self.handle_verified_worker_frame(hdr, payload, now),
+            Err(reason) => WorkerControlAction::Dropped(reason),
+        }
+    }
 
+    /// [`Self::handle_worker_frame`] after [`verify_worker_frame`] has accepted the frame.
+    fn handle_verified_worker_frame(
+        &mut self,
+        hdr: TunnelHeader,
+        payload: &[u8],
+        now: Instant,
+    ) -> WorkerControlAction {
         match hdr.msg_type {
             TunnelMessageType::Moved => {
                 let Ok(moved) = MovedPayload::decode(payload) else {
@@ -1499,6 +1504,8 @@ impl EdgeUdpNode {
         let tunnel_batch = router.tunnel_rx_batch();
         let tunnel_mmsg = router.config.tunnel_tx_mmsg;
         let tunnel_threads = router.config.tunnel_rx_threads.max(1);
+        let tunnel_unlocked = router.config.tunnel_verify_unlocked;
+        let tunnel_key = router.config.intra_region_key;
 
         let internet_sock = UdpSocket::bind(internet_bind)?;
         let tunnel_sock = bind_udp(tunnel_bind, tunnel_threads > 1)?;
@@ -1621,13 +1628,24 @@ impl EdgeUdpNode {
                         }
                         let now = Instant::now();
                         for (slot, &n) in rx.iter().zip(&lens) {
-                            if n > 0 {
-                                let action = router_bg
+                            if n == 0 {
+                                continue;
+                            }
+                            let action = if !tunnel_unlocked {
+                                router_bg
                                     .lock()
                                     .unwrap()
-                                    .handle_worker_frame(&slot[..n], now);
-                                actions.push(action);
-                            }
+                                    .handle_worker_frame(&slot[..n], now)
+                            } else {
+                                match verify_worker_frame(&slot[..n], tunnel_key.as_ref()) {
+                                    Ok((hdr, payload)) => router_bg
+                                        .lock()
+                                        .unwrap()
+                                        .handle_verified_worker_frame(hdr, payload, now),
+                                    Err(reason) => WorkerControlAction::Dropped(reason),
+                                }
+                            };
+                            actions.push(action);
                         }
                         for action in actions.drain(..) {
                             match action {
@@ -1895,6 +1913,19 @@ impl Drop for EdgeUdpNode {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Decode a frame from a worker switch and check its intra-region MAC (no router state).
+fn verify_worker_frame<'a>(
+    frame: &'a [u8],
+    intra_region_key: Option<&[u8; 32]>,
+) -> Result<(TunnelHeader, &'a [u8]), DropReason> {
+    decode_intra_region_frame(frame, intra_region_key).map_err(|e| match e {
+        IntraRegionFrameError::AuthenticationFailed
+        | IntraRegionFrameError::MissingIntraRegionAuth
+        | IntraRegionFrameError::ConflictingCryptoFlags => DropReason::IntraRegionAuthFailed,
+        _ => DropReason::InvalidTunnelFrame,
+    })
 }
 
 fn is_retryable_recv_err(err: &io::Error) -> bool {

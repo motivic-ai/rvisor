@@ -7,9 +7,10 @@
 //! ```sh
 //! cargo bench -p rvisor-infra-edge --bench edge_tunnel_rx
 //! ```
-//! Optional: `RVISOR_EDGE_TRIALS` (3), `RVISOR_EDGE_SECS` (2), `RVISOR_EDGE_WORKERS` (4, one
-//! UDP socket and one thread each), `RVISOR_EDGE_VARIANTS` (`1,32,32m,32t2,32t4`: the
-//! `tunnel_rx_batch`, then `m` for `tunnel_tx_mmsg`, then `t<n>` for `tunnel_rx_threads`).
+//! Optional: `RVISOR_EDGE_TRIALS` (3), `RVISOR_EDGE_SECS` (2), `RVISOR_EDGE_WORKERS` (8, one
+//! UDP socket and one thread each), `RVISOR_EDGE_VARIANTS` (`1,32,32m,32t4,32ut2,32ut4`: the
+//! `tunnel_rx_batch`, then `m` for `tunnel_tx_mmsg`, `u` for `tunnel_verify_unlocked`, and
+//! `t<n>` last for `tunnel_rx_threads`).
 //! Everything is on `127.0.0.1` with port 0.
 
 use std::env;
@@ -60,9 +61,9 @@ fn env_num(name: &str, default: u64) -> u64 {
 fn main() {
     let trials = env_num("RVISOR_EDGE_TRIALS", 3) as usize;
     let secs = env_num("RVISOR_EDGE_SECS", 2);
-    let workers = env_num("RVISOR_EDGE_WORKERS", 4) as usize;
+    let workers = env_num("RVISOR_EDGE_WORKERS", 8) as usize;
     let variants: Vec<String> = env::var("RVISOR_EDGE_VARIANTS")
-        .unwrap_or_else(|_| "1,32,32m,32t2,32t4".to_owned())
+        .unwrap_or_else(|_| "1,32,32m,32t4,32ut2,32ut4".to_owned())
         .split(',')
         .map(|b| b.trim().to_owned())
         .collect();
@@ -131,12 +132,13 @@ fn run(variant: &str, secs: u64, workers: usize) -> Run {
         EdgeRouterConfig {
             intra_region_key: Some(KEY),
             tunnel_rx_batch: variant
-                .split(['m', 't'])
+                .split(['m', 't', 'u'])
                 .next()
                 .unwrap()
                 .parse()
                 .expect("batch"),
             tunnel_tx_mmsg: variant.contains('m'),
+            tunnel_verify_unlocked: variant.contains('u'),
             tunnel_rx_threads: variant
                 .split('t')
                 .nth(1)
