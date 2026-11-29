@@ -279,6 +279,11 @@ impl NetlinkSocket {
     pub fn queued_bytes(&self) -> usize {
         self.recv_bytes
     }
+
+    /// Size in bytes of the next queued netlink message (`FIONREAD`/`SIOCINQ`).
+    pub fn unread_bytes(&self) -> usize {
+        self.recv_queue.front().map_or(0, Vec::len)
+    }
 }
 
 impl SockoptTarget for NetlinkSocket {

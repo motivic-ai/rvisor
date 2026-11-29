@@ -932,6 +932,92 @@ impl TcpEngine {
         }
     }
 
+    /// Return the local bound address of `sock` (`getsockname(2)`), mapping dual-stack
+    /// IPv4 connections on `AF_INET6` sockets to RFC 4291 IPv4-mapped IPv6 addresses.
+    pub fn getsockname(&self, sock: TcpSocketId) -> Result<SocketAddr, Errno> {
+        if let Some(h) = self.resolve_conn(sock) {
+            let t = self
+                .lock_shard(h.shard as usize)
+                .tuple(h)
+                .ok_or(Errno::EBADF)?;
+            let ip = if t.domain == AF_INET6 as u8 && t.ip_version == 4 {
+                IpAddrBytes::to_ipv6_mapped(Ipv4Addr::from(t.local_addr().v4_octets()))
+            } else {
+                t.local_addr()
+            };
+            return Ok(SocketAddr::new(ip, t.local_port));
+        }
+        let TcpSocketId::Control(id) = sock else {
+            return Err(Errno::EBADF);
+        };
+        let ctrl = self.control.read().unwrap();
+        let s = ctrl.sockets.get(&id).ok_or(Errno::EBADF)?;
+        let ip = s.bound_ip.unwrap_or(if s.domain == AF_INET as u8 {
+            IpAddrBytes::UNSPEC_V4
+        } else {
+            IpAddrBytes::UNSPEC_V6
+        });
+        let ip = if s.domain == AF_INET6 as u8 && ip.version == 4 {
+            IpAddrBytes::to_ipv6_mapped(Ipv4Addr::from(ip.v4_octets()))
+        } else {
+            ip
+        };
+        Ok(SocketAddr::new(ip, s.bound_port))
+    }
+
+    /// Return the connected peer address of `sock` (`getpeername(2)`), mapping dual-stack
+    /// IPv4 peers on `AF_INET6` sockets to RFC 4291 IPv4-mapped IPv6 addresses.
+    pub fn getpeername(&self, sock: TcpSocketId) -> Result<SocketAddr, Errno> {
+        if let Some(h) = self.resolve_conn(sock) {
+            let shard = self.lock_shard(h.shard as usize);
+            let state = shard.state(h).ok_or(Errno::EBADF)?;
+            let t = shard.tuple(h).ok_or(Errno::EBADF)?;
+            if t.remote_port == 0
+                || matches!(
+                    state,
+                    TcpState::Closed | TcpState::Listen | TcpState::SynSent
+                )
+            {
+                return Err(net_errno::ENOTCONN);
+            }
+            let ip = if t.domain == AF_INET6 as u8 && t.ip_version == 4 {
+                IpAddrBytes::to_ipv6_mapped(Ipv4Addr::from(t.remote_addr().v4_octets()))
+            } else {
+                t.remote_addr()
+            };
+            return Ok(SocketAddr::new(ip, t.remote_port));
+        }
+        let TcpSocketId::Control(id) = sock else {
+            return Err(Errno::EBADF);
+        };
+        let ctrl = self.control.read().unwrap();
+        if !ctrl.sockets.contains_key(&id) {
+            return Err(Errno::EBADF);
+        }
+        Err(net_errno::ENOTCONN)
+    }
+
+    /// Return the number of unread bytes in `sock`'s receive buffer (`FIONREAD`/`SIOCINQ`).
+    ///
+    /// Matches Linux `tcp_ioctl(SIOCINQ)`: returns `EINVAL` on a listening socket.
+    pub fn unread_bytes(&self, sock: TcpSocketId) -> Result<usize, Errno> {
+        if let Some(h) = self.resolve_conn(sock) {
+            return self
+                .lock_shard(h.shard as usize)
+                .unread_bytes(h)
+                .ok_or(Errno::EBADF);
+        }
+        let TcpSocketId::Control(id) = sock else {
+            return Err(Errno::EBADF);
+        };
+        let ctrl = self.control.read().unwrap();
+        let s = ctrl.sockets.get(&id).ok_or(Errno::EBADF)?;
+        if s.listening {
+            return Err(Errno::EINVAL);
+        }
+        Ok(0)
+    }
+
     pub fn poll_readiness(&self, sock: TcpSocketId) -> Readiness {
         if let Some(h) = self.resolve_conn(sock) {
             return self.lock_shard(h.shard as usize).poll_readiness(h);
