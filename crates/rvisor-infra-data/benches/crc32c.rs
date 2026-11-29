@@ -232,34 +232,39 @@ fn wal_row() {
          loopback, {WAVES} waves after {WARMUP_WAVES} warm-up, {TRIALS} trials ---"
     );
     let mut rates = vec![Vec::with_capacity(TRIALS); builds.len()];
-    let mut p50s = Vec::with_capacity(TRIALS);
-    for trial in 1..=TRIALS {
-        for (i, (label, bin)) in builds.iter().enumerate() {
+    let mut p50s = vec![Vec::with_capacity(TRIALS); builds.len()];
+    for trial in 0..TRIALS {
+        for k in 0..builds.len() {
+            let i = (trial + k) % builds.len();
+            let (label, bin) = &builds[i];
             let (rate, p50_us) = append_trial(bin, &items);
-            println!("trial {trial}  {label:<12} {rate:>9.0} msgs/s  batch p50 {p50_us:>7.1} us");
+            println!(
+                "trial {}  {label:<12} {rate:>9.0} msgs/s  batch p50 {p50_us:>7.1} us",
+                trial + 1
+            );
             rates[i].push(rate);
-            if i == 0 {
-                p50s.push(p50_us);
-            }
+            p50s[i].push(p50_us);
         }
     }
-    for ((label, _), rates) in builds.iter().zip(&mut rates) {
-        rates.sort_by(f64::total_cmp);
+    for (i, (label, _)) in builds.iter().enumerate() {
+        rates[i].sort_by(f64::total_cmp);
+        p50s[i].sort_by(f64::total_cmp);
         println!(
-            "{label:<12} {:.0}-{:.0} msgs/s (min-max of {TRIALS})",
-            rates[0],
-            rates[TRIALS - 1]
+            "{label:<12} {:.0}-{:.0} msgs/s  batch p50 {:.1}-{:.1} us (min-max of {TRIALS})",
+            rates[i][0],
+            rates[i][TRIALS - 1],
+            p50s[i][0],
+            p50s[i][TRIALS - 1]
         );
     }
 
     let record = random_bytes(BATCH * PAYLOAD);
-    let crc_us = (BATCH * PAYLOAD) as f64 / gb_per_s(crc32c_update, &record) / 1e3;
-    let p50_us = median(p50s);
+    let us = |gb_per_s: f64| record.len() as f64 / gb_per_s / 1e3;
     println!(
-        "slice-by-16 over one {} MiB batch: {crc_us:.1} us = {:.1}% of this build's median batch \
-         p50 ({p50_us:.1} us)",
-        (BATCH * PAYLOAD) >> 20,
-        100.0 * crc_us / p50_us
+        "checksum of one {} MiB batch: slice-by-16 {:.1} us, crc32c crate {:.1} us",
+        record.len() >> 20,
+        us(gb_per_s(crc32c_update, &record)),
+        us(gb_per_s(crc32c::crc32c_append, &record))
     );
 }
 
