@@ -127,6 +127,7 @@ fn probe(reclaimable: bool) -> HostProbe {
         reclaimable,
         reclaim_notice_ms: if reclaimable { 30_000 } else { 0 },
         gpu_count: 0,
+        gpu_classes: Vec::new(),
         kernel_major: 6,
         kernel_minor: 12,
         page_size_bytes: 4096,
