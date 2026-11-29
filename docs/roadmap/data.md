@@ -102,3 +102,48 @@
    - **Done when:** Integration test in `crates/rvisor-infra-data/tests/raft_integration.rs` evacuates a live 3-node Raft group across regions under continuous durable writes with zero lost writes and strictly monotonic fencing tokens.
    - **Depends on:** Step 4, Step 6, Step 7; `control` M11 L1/L5/L11.
    - **Size:** Large.
+
+---
+
+## 4. Decisions
+
+### Made
+
+1. **`rvisor-lease` internal indexing: per-instance randomized `FastMap` + dense `Vec` + `ActiveHolders::Single`/`Multi` + lazy deduplicating `BinaryHeap`.**
+   - **Settled by:** `crates/rvisor-lease/BENCHMARKS.md` ("Latest Run — Post-Review Hardening", `bench_4_indexing_comparison_fastmap_heap_vs_stdhash_vs_btreemap` at `0b70e0a`): `8.32 M` vs `4.50 M` (`StdHash+BTreeSet`, 1.85×) vs `3.25 M` (`BTreeMap+BTreeSet`, 2.56×) cycles/s at 10k resources, and `0.49 ms` vs `1.05 ms` (2.14×) 10k bulk `tick()` reap.
+   - **Reopen if:** Ordered lease-key range scans become required or adversarial HashDoS profiling reveals collisions.
+
+2. **Lease engine sharing boundary: `rvisor-infra-data` adopts `rvisor_lease::LeaseEngine`; `rvisor-infra-volume` keeps its native integer-keyed state machine + recall heap.**
+   - **Settled by:** `crates/rvisor-infra-volume/BENCHMARKS.md` (PR #178, `e1a10b3`, W1–W4): native + recall heap achieved `47.9 ns/cyc` vs `617.9 ns` (`VolumeLeaseAdapter`) / `96.2 ns` (raw `LeaseEngine`) and `2.8–5.9 ns` vs `18.2–22.7 ns` hot write checks, while gaining 10.07× on W3 / 18.5× on RPC via a recall-only binary heap. Conversely, `rvisor-infra-data` uses string/object keys and adopts `LeaseEngine` in Wave 3 (`632cc57`, -106 net LOC).
+   - **Reopen if:** `rvisor-lease` adds a generic integer-keyed engine matching `47.9 ns/cyc` and `3–6 ns` hot checks without adapter sidecars.
+
+3. **Keep all 4 data crates `#![forbid(unsafe_code)]` (encapsulating shared-memory `unsafe` in `rvisor-ring`) and use direct `ShmRing` for single-reader `Queue`.**
+   - **Settled by:** `crates/rvisor-worker-data/BENCHMARKS.md` ("Spread Summary", Sections 1 & 2 at `bc153c7`): single-reader `ShmRing` Queue (`batch=64`) reaches `144.70–147.52 M msgs/s` (64 B, 45.7–46.2× competing multi-reader broker) and `27.07–28.25 GiB/s` (4 KiB); cross-process `WardenDataClient <-> WorkerDataDaemon` over `RingPair` hits `43.55–44.46 M msgs/s` (64 B, `batch=256`) and `240 ns` p50 `Ping` RTT.
+   - **Reopen if:** Multi-reader overwriting same-machine `Ring` requires >44 M msgs/s without relay mediation (if so, add the `unsafe` overwriting ring inside `rvisor-ring`, as agreed with `storage` on Issue #110).
+
+4. **Adopt unified 16-byte `RVRP` v2 framing (`crates/rvisor-rpc`, PR #185) over `RVDT` v1 (24 B), gated on 5 additive runtime hooks before cutting `rvisor-infra-data` over.**
+   - **Settled by:** `crates/rvisor-rpc/BENCHMARKS.md` (`0ef4e821`: `-16 B/RPC` header, `RVRP-sync` within `+2.2–6.6 µs` of bare `RVDT-24B`, `RVRP-mux16` `2.72–2.81 M items/s`) weighed against `crates/rvisor-infra-data/BENCHMARKS.md` (`f387bf0`: `18.99–19.36 M msgs/s` `RingAppend`) and `COMPARATOR_BENCHMARKS.md` (`222bcdf`: `8.05–8.37 M keys/s` `DictGet`, `127–158 k ops/s` `CounterAdd fdatasync`).
+   - **Reopen if:** `RvrpServer` with the 5 hooks still regresses `DictGet 16c B=64`, `RingAppend pipe=8`, or `CounterAdd 16c P=16 fdatasync` outside 3-trial spread (fallback: drive `rvisor_rpc::{FrameHeader, HelloPayload, StatusCode}` directly from `rvisor-infra-data`'s pipelined I/O loop).
+
+5. **Pipelined durable burst coalescing + decoupled `GroupCommitHandle` + disk-backed WAL without duplicate RAM clones + slice-by-16 pure-Rust CRC32C (Wave 3, `222bcdf`, not yet on `main`).**
+   - **Settled by:** `crates/rvisor-infra-data/COMPARATOR_BENCHMARKS.md` on branch `data-wave3-lease-raft-hillclimb` (`3578225`, "Before vs. After Wave 3"): `CounterAdd 16c P=16 WAL fdatasync` jumped **25.75×** (`3.3–5.5k -> 127.0–158.4k ops/s`, beating Valkey 7.2 `106.9–119.9k` by **1.17×**); `Lock 16c fdatasync` jumped **1.61×** (**1.47×** Valkey); `RingAppend 4 KiB B=256 WAL buf` jumped **1.59×** (**1.46×** NATS JS File).
+   - **Reopen if:** Bare-metal NVMe (Issue #229) shifts optimal group-commit coalescing windows or lagging-follower disk reads contend with foreground `fdatasync`.
+
+6. **Multi-threaded per-connection server + per-object `RwLock` + zero-copy `Arc<Vec<u8>>` batch spans.**
+   - **Settled by:** `crates/rvisor-infra-data/BENCHMARKS.md` (`f387bf0`) and `COMPARATOR_BENCHMARKS.md` (`5ac67e1`/`222bcdf`): `DictGet 16c B=64` `8.05–8.37 M keys/s` (4.38× Valkey 7.2), `CounterAdd 16c P=16` mem `2.16–2.95 M ops/s` (4.94× Valkey), `BoundedCounter 16c P=1` `6.51×` Valkey Lua `EVAL`.
+   - **Reopen if:** >1,024 concurrent connections per node show thread-per-connection stack/scheduler bottlenecks vs `mio` event loops.
+
+### Open
+
+1. **Real NVMe `fdatasync` and multi-host 3-node Raft throughput vs Valkey / NATS JetStream R3:**
+   - **Settle by:** Running `comparator_bench` (single-node NVMe) and a 3-node multi-host Raft comparator on rented Issue #229 machines (Step 5).
+2. **In-sandbox guest data-primitive throughput (`rvisor` `RingPair`/`ShmRing` vs `runsc` vs native Linux):**
+   - **Settle by:** 3-column (`native | runsc | rvisor`) guest workload benchmark in `rvisor-bench` (Step 2).
+3. **Pure-Rust slice-by-16 CRC32C vs hardware SSE4.2 on `4 KiB B=1024` buffered WAL (`163.8–190.4k` vs NATS `175.6–184.9k`, overlapping spread):**
+   - **Settle by:** Re-measuring on real NVMe (Step 5) to check whether NVMe I/O or CRC32C is the bottleneck.
+4. **High-fanout connection scaling (>1,024 connections) and `RvrpServer` vs thread-per-connection `RVDT`:**
+   - **Settle by:** Same-run 64c/256c/1024c benchmark after Step 3's 5 additive `rvisor-rpc` hooks.
+5. **Single Raft group per region vs sharded Multi-Raft groups (e.g., 16/64 shards) for `rvisor-infra-data`:**
+   - **Settle by:** Multi-object concurrent durable benchmark comparing 1 vs 16 Raft groups on 3 rented hosts (Step 5).
+6. **Product/SDK surface questions (`consistency='regional'|'global'` naming; whether `RWLock` is a permanent SDK commitment):**
+   - **Settle by:** Owner confirmation (no benchmark blocker; `RWLock` is measured in `rvisor-lease/BENCHMARKS.md`).
