@@ -516,7 +516,12 @@ impl Agent {
         let cmd = words.next().unwrap_or_default();
         let args: Vec<&str> = words.collect();
         match cmd {
-            "HELLO" => Ok(format!("{} {} {}", self.id, self.nats_version, build_commit())),
+            "HELLO" => Ok(format!(
+                "{} {} {}",
+                self.id,
+                self.nats_version,
+                build_commit()
+            )),
             "PING" => Ok(String::new()),
             "RV_START" => self.rv_start(),
             "RV_PEERS" => {
@@ -1618,7 +1623,9 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
                         System::Rvisor => rv_cell(&RvGroup::start(n), op, clients, cfg),
                         System::Nats => nats_cell(&NatsGroup::start(n), op, clients, cfg),
                     });
-                    let Some((mut cell, rss)) = cell else { continue };
+                    let Some((mut cell, rss)) = cell else {
+                        continue;
+                    };
                     cell.peak_rss_kib = rss;
                     println!("{what} {cell}");
                     let calls = cell.samples as u64 + cell.errors;
