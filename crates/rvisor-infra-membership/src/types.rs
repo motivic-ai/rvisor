@@ -163,7 +163,7 @@ pub struct RenewLeaseOutcome {
 }
 
 /// Kind of replicated Raft consensus group stored in the membership directory
-/// (`contracts.md` section 12).
+/// for shard discovery and cross-region evacuation.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 #[repr(u8)]
 pub enum GroupKind {

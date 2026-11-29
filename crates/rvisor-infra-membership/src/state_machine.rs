@@ -261,6 +261,8 @@ pub struct MembershipStateMachine {
     next_worker_id: u64,
     next_lease_term: u64,
     last_applied_index: u64,
+    /// Latest [`EventHub`] sequence number published by this state machine.
+    last_event_seq: u64,
     identity_to_worker: BTreeMap<String, WorkerId>,
     workers: BTreeMap<WorkerId, WorkerRecord>,
     groups: BTreeMap<GroupId, Vec<ReplicaEndpoint>>,
@@ -278,10 +280,12 @@ impl Default for MembershipStateMachine {
 impl MembershipStateMachine {
     /// Create a fresh empty [`MembershipStateMachine`] publishing live events to `events`.
     pub fn new(events: Arc<EventHub>) -> Self {
+        let initial_seq = events.current_seq();
         Self {
             next_worker_id: 1,
             next_lease_term: 1,
             last_applied_index: 0,
+            last_event_seq: initial_seq,
             identity_to_worker: BTreeMap::new(),
             workers: BTreeMap::new(),
             groups: BTreeMap::new(),
@@ -300,6 +304,15 @@ impl MembershipStateMachine {
 
     pub fn last_applied_index(&self) -> u64 {
         self.last_applied_index
+    }
+
+    /// Latest monotonic [`EventHub`] sequence number reflected in this state machine.
+    pub fn last_event_seq(&self) -> u64 {
+        self.last_event_seq
+    }
+
+    fn publish_event(&mut self, event: MembershipEvent) {
+        self.last_event_seq = self.events.publish(event);
     }
 
     pub fn worker_count(&self) -> usize {
@@ -344,8 +357,8 @@ impl MembershipStateMachine {
             .collect()
     }
 
-    /// Return `true` when no non-departed worker and no group replica resides in `region_id`
-    /// (`contracts.md` section 12 region evacuation check).
+    /// Return `true` when no non-departed worker and no consensus group replica
+    /// resides in `region_id` (used to verify region evacuation completeness).
     pub fn is_region_empty(&self, region_id: &str) -> bool {
         let has_worker = self
             .workers
@@ -459,8 +472,7 @@ impl MembershipStateMachine {
 
                 // Immediately push WorkerJoined to all subscribers (scheduler shards)
                 // without waiting for any telemetry interval.
-                self.events
-                    .publish(MembershipEvent::WorkerJoined(record.clone()));
+                self.publish_event(MembershipEvent::WorkerJoined(record.clone()));
 
                 let mut out = Vec::with_capacity(256);
                 out.push(REPLY_OK);
@@ -522,7 +534,7 @@ impl MembershipStateMachine {
                 }
 
                 if let Some(until_ms) = emit_draining {
-                    self.events.publish(MembershipEvent::WorkerDraining {
+                    self.publish_event(MembershipEvent::WorkerDraining {
                         worker_id,
                         lease_term,
                         drain_until_ms: until_ms,
@@ -566,7 +578,7 @@ impl MembershipStateMachine {
                 }
 
                 if prev_status != cloned.status {
-                    self.events.publish(MembershipEvent::WorkerDraining {
+                    self.publish_event(MembershipEvent::WorkerDraining {
                         worker_id,
                         lease_term,
                         drain_until_ms,
@@ -595,7 +607,7 @@ impl MembershipStateMachine {
                 self.local_deadlines.remove(&worker_id);
 
                 if !already_departed {
-                    self.events.publish(MembershipEvent::WorkerDeparted {
+                    self.publish_event(MembershipEvent::WorkerDeparted {
                         worker_id,
                         lease_term: cloned.lease_term,
                         reason: DepartureReason::CloudTerminated,
@@ -630,7 +642,7 @@ impl MembershipStateMachine {
                 self.local_deadlines.remove(&worker_id);
 
                 if !already_departed {
-                    self.events.publish(MembershipEvent::WorkerDeparted {
+                    self.publish_event(MembershipEvent::WorkerDeparted {
                         worker_id,
                         lease_term: cloned.lease_term,
                         reason: DepartureReason::DrainCompleted,
@@ -660,11 +672,12 @@ impl MembershipStateMachine {
                         let lt = rec.lease_term;
                         self.local_deadlines.remove(&wid);
                         departed_count += 1;
-                        self.events.publish(MembershipEvent::WorkerDeparted {
-                            worker_id: wid,
-                            lease_term: lt,
-                            reason: DepartureReason::LeaseExpired,
-                        });
+                        self.last_event_seq =
+                            self.events.publish(MembershipEvent::WorkerDeparted {
+                                worker_id: wid,
+                                lease_term: lt,
+                                reason: DepartureReason::LeaseExpired,
+                            });
                     }
                 }
                 let mut out = Vec::with_capacity(5);
@@ -682,8 +695,7 @@ impl MembershipStateMachine {
                 } else {
                     self.groups.insert(group_id, replicas.clone());
                 }
-                self.events
-                    .publish(MembershipEvent::GroupReplicasUpdated { group_id, replicas });
+                self.publish_event(MembershipEvent::GroupReplicasUpdated { group_id, replicas });
                 vec![REPLY_OK]
             }
         }
@@ -831,13 +843,40 @@ impl StateMachine for MembershipStateMachine {
             }
         }
 
+        // Identify any previously live workers that are now departed or absent in
+        // the restored snapshot so departure hooks (switch/edge cache eviction) run.
+        let mut newly_departed: Vec<(WorkerId, LeaseTerm, DepartureReason)> = Vec::new();
+        for (&wid, old_rec) in &self.workers {
+            if old_rec.status.is_departed() {
+                continue;
+            }
+            match workers.get(&wid) {
+                Some(new_rec) => {
+                    if let WorkerStatus::Departed { reason } = new_rec.status {
+                        newly_departed.push((wid, new_rec.lease_term, reason));
+                    }
+                }
+                None => {
+                    newly_departed.push((wid, old_rec.lease_term, DepartureReason::LeaseExpired));
+                }
+            }
+        }
+
         self.next_worker_id = next_worker_id.max(1);
         self.next_lease_term = next_lease_term.max(1);
         self.last_applied_index = last_applied_index;
+        self.last_event_seq = self.events.current_seq();
         self.identity_to_worker = identity_to_worker;
         self.workers = workers;
         self.groups = groups;
         self.local_deadlines = local_deadlines;
+
+        // Disconnect existing event subscribers (while keeping the hub open for
+        // reconnects) so lagged/snapshotted followers force clients to resync cleanly.
+        self.events.disconnect_subscribers();
+        for (wid, lt, reason) in newly_departed {
+            self.events.notify_departure_hooks(wid, lt, reason);
+        }
         Ok(())
     }
 }
@@ -894,13 +933,14 @@ fn encode_departed_reply(
 }
 
 fn encode_invalid_reply(msg: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(3 + msg.len());
-    out.push(REPLY_ERR_INVALID);
-    let clamped = if msg.len() > usize::from(u16::MAX) {
-        &msg[..usize::from(u16::MAX)]
+    let max_len = usize::from(u16::MAX);
+    let clamped = if msg.len() > max_len {
+        &msg[..msg.floor_char_boundary(max_len)]
     } else {
         msg
     };
+    let mut out = Vec::with_capacity(3 + clamped.len());
+    out.push(REPLY_ERR_INVALID);
     let _ = put_str(&mut out, clamped, "reply.invalid");
     out
 }
@@ -1285,5 +1325,110 @@ mod tests {
         bad[12] ^= 0xFF;
         let mut fresh = MembershipStateMachine::default();
         assert!(fresh.restore_snapshot(&bad).is_err());
+    }
+
+    #[test]
+    fn restore_snapshot_disconnects_subscribers_and_fires_departure_hooks() {
+        use crate::events::RecvTimeoutError;
+        use std::sync::Mutex;
+
+        let hub = Arc::new(EventHub::new());
+        let mut sm = MembershipStateMachine::new(Arc::clone(&hub));
+
+        // Join workers 1 and 2 on `sm`.
+        for (idx, id) in [(1u64, "w1"), (2u64, "w2")] {
+            let join = MembershipCommand::Join {
+                negotiated_protocol_version: 1,
+                identity: id.into(),
+                listen_addr: format!("10.0.0.{idx}:9000"),
+                probe: sample_probe(true),
+                locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
+                lease_duration_ms: 30_000,
+                fence_margin_ms: 5_000,
+                tunnel_key: [idx as u8; 32],
+                telemetry_interval_ms: 5_000,
+            };
+            sm.apply(idx, LeaderTerm(1), &join.encode().unwrap());
+        }
+
+        // Snapshot a diverged leader state where worker 1 is CloudTerminated and worker 2 is absent.
+        let mut leader_sm = MembershipStateMachine::default();
+        let join1 = MembershipCommand::Join {
+            negotiated_protocol_version: 1,
+            identity: "w1".into(),
+            listen_addr: "10.0.0.1:9000".into(),
+            probe: sample_probe(true),
+            locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [1; 32],
+            telemetry_interval_ms: 5_000,
+        };
+        leader_sm.apply(1, LeaderTerm(1), &join1.encode().unwrap());
+        leader_sm.apply(
+            2,
+            LeaderTerm(1),
+            &MembershipCommand::MarkCloudTerminated { worker_id: 1 }
+                .encode()
+                .unwrap(),
+        );
+        let snap = leader_sm.encode_snapshot().unwrap();
+
+        let sub = hub.subscribe();
+        let departed: Arc<Mutex<Vec<(WorkerId, LeaseTerm, DepartureReason)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let departed_c = Arc::clone(&departed);
+        hub.register_departure_hook(move |wid, lt, reason| {
+            departed_c.lock().unwrap().push((wid, lt, reason));
+        });
+
+        sm.restore_snapshot(&snap).unwrap();
+
+        // Existing subscriber is disconnected so it reconnects and resyncs.
+        assert_eq!(
+            sub.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Closed)
+        );
+        // Departure hooks fired for both newly-departed worker 1 and absent worker 2!
+        let recorded = departed.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (1, LeaseTerm(1), DepartureReason::CloudTerminated),
+                (2, LeaseTerm(2), DepartureReason::LeaseExpired),
+            ]
+        );
+        // Hub remains open for new subscribers after snapshot install.
+        let sub_after = hub.subscribe();
+        assert_eq!(hub.subscriber_count(), 1);
+        let join3 = MembershipCommand::Join {
+            negotiated_protocol_version: 1,
+            identity: "w3".into(),
+            listen_addr: "10.0.0.3:9000".into(),
+            probe: sample_probe(false),
+            locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [3; 32],
+            telemetry_interval_ms: 5_000,
+        };
+        sm.apply(3, LeaderTerm(2), &join3.encode().unwrap());
+        assert!(matches!(
+            sub_after.try_recv(),
+            Some(MembershipEvent::WorkerJoined(rec)) if rec.worker_id == 2
+        ));
+    }
+
+    #[test]
+    fn encode_invalid_reply_handles_multibyte_utf8_truncation_without_panic() {
+        let huge_utf8 = "🦀".repeat(20_000); // 80,000 bytes (> u16::MAX)
+        let encoded = encode_invalid_reply(&huge_utf8);
+        match check_ok_reply(&encoded) {
+            Err(MembershipError::InvalidRequest(msg)) => {
+                assert!(msg.len() <= usize::from(u16::MAX));
+                assert!(msg.ends_with('🦀'));
+            }
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
     }
 }

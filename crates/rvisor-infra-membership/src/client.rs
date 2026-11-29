@@ -1,7 +1,8 @@
 //! Framed `"RVMB"` TCP RPC client and push-event stream consumer for
-//! `rvisor-infra-membership`.
+//! `rvisor-infra-membership`, with strict stream-poisoning guards against
+//! mid-frame timeouts, I/O failures, framing errors, and correlation mismatches.
 
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::Duration;
 
@@ -9,11 +10,12 @@ use rvisor_infra_log::raft::NodeId;
 use rvisor_protocol::{JoinRequest, LeaderTerm, LeaseTerm, WireError, WorkerId};
 
 use crate::error::MembershipError;
+use crate::server::DEFAULT_FRAME_READ_TIMEOUT;
 use crate::types::{
     GroupId, JoinOutcome, Locality, MembershipEvent, RenewLeaseOutcome, ReplicaEndpoint,
     WorkerRecord,
 };
-use crate::wire::{MembershipMessage, read_membership_frame, write_membership_frame};
+use crate::wire::{MembershipMessage, TcpFrameReadError, read_tcp_frame_with_deadlines};
 
 const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -31,6 +33,8 @@ pub struct PingReply {
 pub struct MembershipClient {
     stream: TcpStream,
     next_corr_id: u64,
+    io_timeout: Option<Duration>,
+    poisoned: bool,
 }
 
 impl MembershipClient {
@@ -48,28 +52,75 @@ impl MembershipClient {
         Ok(Self {
             stream,
             next_corr_id: 1,
+            io_timeout: Some(timeout),
+            poisoned: false,
         })
     }
 
-    pub fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.io_timeout = timeout;
         self.stream.set_read_timeout(timeout)?;
         self.stream.set_write_timeout(timeout)
     }
 
+    /// Returns `true` if the underlying TCP stream has been poisoned by a prior
+    /// I/O error, timeout, framing error, or correlation mismatch.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
     fn call(&mut self, req: &MembershipMessage) -> Result<MembershipMessage, MembershipError> {
+        if self.poisoned {
+            return Err(MembershipError::ConnectionPoisoned);
+        }
         let cid = self.next_corr_id;
         self.next_corr_id += 1;
-        write_membership_frame(&mut self.stream, cid, req)?;
-        let (hdr, resp) = match read_membership_frame(&mut self.stream) {
-            Ok(pair) => pair,
-            Err(MembershipError::Io(e))
-                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
-            {
+
+        // Encode before touching the socket so local encoding errors never poison the stream.
+        let frame = req.encode_frame(cid)?;
+        let _ = self.stream.set_write_timeout(self.io_timeout);
+        if let Err(e) = self
+            .stream
+            .write_all(&frame)
+            .and_then(|()| self.stream.flush())
+        {
+            self.poison();
+            if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
                 return Err(MembershipError::Timeout);
             }
-            Err(other) => return Err(other),
+            return Err(e.into());
+        }
+
+        let frame_timeout = self.io_timeout.unwrap_or(DEFAULT_FRAME_READ_TIMEOUT);
+        let (hdr, resp) = match read_tcp_frame_with_deadlines(
+            &mut self.stream,
+            self.io_timeout,
+            frame_timeout,
+            None,
+        ) {
+            Ok(pair) => pair,
+            Err(TcpFrameReadError::IdleTimeout) => {
+                // Request was already sent; a delayed reply would desynchronize future calls.
+                self.poison();
+                return Err(MembershipError::Timeout);
+            }
+            Err(TcpFrameReadError::Stopped) => {
+                self.poison();
+                return Err(MembershipError::Stopped);
+            }
+            Err(TcpFrameReadError::Fatal(err)) => {
+                self.poison();
+                return Err(err);
+            }
         };
+
         if hdr.correlation_id != cid {
+            self.poison();
             return Err(MembershipError::Wire(WireError::InvalidField(
                 "correlation_id mismatch",
             )));
@@ -93,9 +144,12 @@ impl MembershipClient {
                 leader_term,
                 commit_index,
             }),
-            other => Err(MembershipError::InvalidRequest(format!(
-                "unexpected reply to Ping: {other:?}"
-            ))),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to Ping: {other:?}"
+                )))
+            }
         }
     }
 
@@ -118,9 +172,12 @@ impl MembershipClient {
             MembershipMessage::JoinReply {
                 error: Some(err), ..
             } => Err(err.into_error()),
-            other => Err(MembershipError::InvalidRequest(format!(
-                "unexpected reply to Join: {other:?}"
-            ))),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to Join: {other:?}"
+                )))
+            }
         }
     }
 
@@ -145,9 +202,12 @@ impl MembershipClient {
             MembershipMessage::RenewLeaseReply {
                 error: Some(err), ..
             } => Err(err.into_error()),
-            other => Err(MembershipError::InvalidRequest(format!(
-                "unexpected reply to RenewLease: {other:?}"
-            ))),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to RenewLease: {other:?}"
+                )))
+            }
         }
     }
 
@@ -170,9 +230,12 @@ impl MembershipClient {
             MembershipMessage::MarkDrainingReply {
                 error: Some(err), ..
             } => Err(err.into_error()),
-            other => Err(MembershipError::InvalidRequest(format!(
-                "unexpected reply to MarkDraining: {other:?}"
-            ))),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to MarkDraining: {other:?}"
+                )))
+            }
         }
     }
 
@@ -189,9 +252,12 @@ impl MembershipClient {
             MembershipMessage::MarkCloudTerminatedReply {
                 error: Some(err), ..
             } => Err(err.into_error()),
-            other => Err(MembershipError::InvalidRequest(format!(
-                "unexpected reply to MarkCloudTerminated: {other:?}"
-            ))),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to MarkCloudTerminated: {other:?}"
+                )))
+            }
         }
     }
 
@@ -212,9 +278,12 @@ impl MembershipClient {
             MembershipMessage::MarkDrainCompletedReply {
                 error: Some(err), ..
             } => Err(err.into_error()),
-            other => Err(MembershipError::InvalidRequest(format!(
-                "unexpected reply to MarkDrainCompleted: {other:?}"
-            ))),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to MarkDrainCompleted: {other:?}"
+                )))
+            }
         }
     }
 
@@ -231,9 +300,12 @@ impl MembershipClient {
             MembershipMessage::ListWorkersReply {
                 error: Some(err), ..
             } => Err(err.into_error()),
-            other => Err(MembershipError::InvalidRequest(format!(
-                "unexpected reply to ListWorkers: {other:?}"
-            ))),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to ListWorkers: {other:?}"
+                )))
+            }
         }
     }
 
@@ -250,9 +322,12 @@ impl MembershipClient {
             MembershipMessage::GetGroupReplicasReply {
                 error: Some(err), ..
             } => Err(err.into_error()),
-            other => Err(MembershipError::InvalidRequest(format!(
-                "unexpected reply to GetGroupReplicas: {other:?}"
-            ))),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to GetGroupReplicas: {other:?}"
+                )))
+            }
         }
     }
 
@@ -270,9 +345,12 @@ impl MembershipClient {
             MembershipMessage::SetGroupReplicasReply {
                 error: Some(err), ..
             } => Err(err.into_error()),
-            other => Err(MembershipError::InvalidRequest(format!(
-                "unexpected reply to SetGroupReplicas: {other:?}"
-            ))),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to SetGroupReplicas: {other:?}"
+                )))
+            }
         }
     }
 
@@ -294,13 +372,18 @@ impl MembershipClient {
                 error: None,
             } => Ok(RemoteEventStream {
                 stream: self.stream,
+                frame_read_timeout: self.io_timeout.unwrap_or(DEFAULT_FRAME_READ_TIMEOUT),
+                poisoned: false,
             }),
             MembershipMessage::SubscribeEventsAck {
                 error: Some(err), ..
             } => Err(err.into_error()),
-            other => Err(MembershipError::InvalidRequest(format!(
-                "unexpected reply to SubscribeEvents: {other:?}"
-            ))),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to SubscribeEvents: {other:?}"
+                )))
+            }
         }
     }
 }
@@ -308,38 +391,76 @@ impl MembershipClient {
 /// Active TCP stream receiving server-pushed [`MembershipEvent`] frames.
 pub struct RemoteEventStream {
     stream: TcpStream,
+    frame_read_timeout: Duration,
+    poisoned: bool,
 }
 
 impl RemoteEventStream {
-    /// Block indefinitely until the next pushed [`MembershipEvent`] arrives.
-    pub fn next_event(&mut self) -> Result<MembershipEvent, MembershipError> {
-        self.stream.set_read_timeout(None)?;
-        self.read_one_event()
+    /// Configure the maximum total monotonic duration allowed to finish reading
+    /// an in-progress event frame once its first byte has arrived.
+    pub fn set_frame_read_timeout(&mut self, timeout: Duration) {
+        self.frame_read_timeout = timeout.max(Duration::from_millis(1));
     }
 
-    /// Wait up to `timeout` for the next pushed [`MembershipEvent`].
+    /// Returns `true` if a mid-frame timeout, I/O failure, or wire error poisoned
+    /// this stream (caller must reconnect with `send_initial_workers = true`).
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
+    /// Block indefinitely until the next pushed [`MembershipEvent`] arrives.
+    pub fn next_event(&mut self) -> Result<MembershipEvent, MembershipError> {
+        self.read_one_event(None)
+    }
+
+    /// Wait up to `timeout` for the first byte of the next pushed [`MembershipEvent`].
+    ///
+    /// If `timeout` expires before byte 0 arrives, returns [`MembershipError::Timeout`]
+    /// WITHOUT poisoning the stream. Once byte 0 arrives, switches to
+    /// `frame_read_timeout` and poisons the stream on any mid-frame timeout or error.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<MembershipEvent, MembershipError> {
         let effective = if timeout.is_zero() {
             Duration::from_millis(1)
         } else {
             timeout
         };
-        self.stream.set_read_timeout(Some(effective))?;
-        self.read_one_event()
+        self.read_one_event(Some(effective))
     }
 
-    fn read_one_event(&mut self) -> Result<MembershipEvent, MembershipError> {
-        match read_membership_frame(&mut self.stream) {
+    fn read_one_event(
+        &mut self,
+        idle_timeout: Option<Duration>,
+    ) -> Result<MembershipEvent, MembershipError> {
+        if self.poisoned {
+            return Err(MembershipError::ConnectionPoisoned);
+        }
+        match read_tcp_frame_with_deadlines(
+            &mut self.stream,
+            idle_timeout,
+            self.frame_read_timeout,
+            None,
+        ) {
             Ok((_, MembershipMessage::Event(ev))) => Ok(ev),
-            Ok((_, other)) => Err(MembershipError::InvalidRequest(format!(
-                "unexpected non-event frame on SubscribeEvents stream: {other:?}"
-            ))),
-            Err(MembershipError::Io(e))
-                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
-            {
-                Err(MembershipError::Timeout)
+            Ok((_, other)) => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected non-event frame on SubscribeEvents stream: {other:?}"
+                )))
             }
-            Err(other) => Err(other),
+            Err(TcpFrameReadError::IdleTimeout) => Err(MembershipError::Timeout),
+            Err(TcpFrameReadError::Stopped) => {
+                self.poison();
+                Err(MembershipError::Stopped)
+            }
+            Err(TcpFrameReadError::Fatal(err)) => {
+                self.poison();
+                Err(err)
+            }
         }
     }
 

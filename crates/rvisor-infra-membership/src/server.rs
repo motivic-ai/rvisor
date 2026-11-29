@@ -1,30 +1,52 @@
 //! Framed `"RVMB"` TCP RPC server exposing a [`MembershipNode`] to workers,
-//! scheduler shards, autoscalers, switches, and edges with instant event push
-//! and clean zero-leak thread teardown.
+//! scheduler shards, autoscalers, switches, and edges with slowloris protection,
+//! race-free snapshot-to-stream event push, lag disconnect, quiet peer disconnect
+//! detection, and clean zero-leak thread teardown.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::io::ErrorKind;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::error::{MembershipError, RpcErrorInfo};
-use crate::events::SubChannel;
+use crate::events::{MAX_SUBSCRIBER_QUEUE_LEN, RecvSequencedError, SubChannel};
 use crate::node::MembershipNode;
 use crate::types::{MembershipEvent, WorkerStatus};
-use crate::wire::{MembershipMessage, read_membership_frame, write_membership_frame};
+use crate::wire::{MembershipMessage, read_tcp_frame_with_deadlines, write_membership_frame};
 
 /// Default upper bound on concurrent client TCP connections accepted by [`MembershipServer`].
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
+/// Default maximum idle time waiting for the first byte of the next client RPC frame.
+pub const DEFAULT_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default total monotonic deadline to finish reading a frame once its first byte arrives.
+pub const DEFAULT_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default periodic wakeup interval for probing quiet `SubscribeEvents` TCP peers.
+pub const DEFAULT_SUBSCRIBER_PROBE_INTERVAL: Duration = Duration::from_millis(200);
+
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
 
 /// Configuration for [`MembershipServer`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MembershipServerConfig {
     pub max_connections: usize,
     pub write_timeout: Option<Duration>,
+    /// Maximum idle duration waiting between RPC frames before disconnecting.
+    pub idle_read_timeout: Duration,
+    /// Total monotonic deadline to receive all remaining bytes of a frame once
+    /// byte 0 arrives (defeats 1-byte-per-tick slowloris attacks).
+    pub frame_read_timeout: Duration,
+    /// Interval between liveness probes on idle `SubscribeEvents` TCP connections.
+    pub subscriber_probe_interval: Duration,
+    /// Per-subscriber bounded event queue capacity; lagging TCP subscribers are
+    /// disconnected immediately so they reconnect and resync cleanly.
+    pub subscriber_queue_cap: usize,
 }
 
 impl Default for MembershipServerConfig {
@@ -32,6 +54,10 @@ impl Default for MembershipServerConfig {
         Self {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             write_timeout: Some(WRITE_TIMEOUT),
+            idle_read_timeout: DEFAULT_IDLE_READ_TIMEOUT,
+            frame_read_timeout: DEFAULT_FRAME_READ_TIMEOUT,
+            subscriber_probe_interval: DEFAULT_SUBSCRIBER_PROBE_INTERVAL,
+            subscriber_queue_cap: MAX_SUBSCRIBER_QUEUE_LEN,
         }
     }
 }
@@ -41,6 +67,10 @@ struct ServerShared {
     stop: AtomicBool,
     max_connections: usize,
     write_timeout: Option<Duration>,
+    idle_read_timeout: Duration,
+    frame_read_timeout: Duration,
+    subscriber_probe_interval: Duration,
+    subscriber_queue_cap: usize,
     active_connections: AtomicUsize,
     next_conn_id: AtomicU64,
     active_streams: Mutex<HashMap<u64, TcpStream>>,
@@ -65,10 +95,16 @@ impl ServerShared {
         }
     }
 
-    fn register_sub(&self, weak: Weak<SubChannel>) {
+    /// Register `weak` for server shutdown wakeup, returning `false` if shutdown
+    /// already started.
+    fn register_sub(&self, weak: Weak<SubChannel>) -> bool {
         let mut guard = self.active_subs.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
         guard.retain(|w| w.strong_count() > 0);
         guard.push(weak);
+        true
     }
 }
 
@@ -122,7 +158,29 @@ impl MembershipServer {
                 "max_connections must be > 0".into(),
             ));
         }
+        if config.idle_read_timeout.is_zero() {
+            return Err(MembershipError::InvalidConfig(
+                "idle_read_timeout must be > 0".into(),
+            ));
+        }
+        if config.frame_read_timeout.is_zero() {
+            return Err(MembershipError::InvalidConfig(
+                "frame_read_timeout must be > 0".into(),
+            ));
+        }
+        if config.subscriber_probe_interval.is_zero() {
+            return Err(MembershipError::InvalidConfig(
+                "subscriber_probe_interval must be > 0".into(),
+            ));
+        }
+        if config.subscriber_queue_cap == 0 {
+            return Err(MembershipError::InvalidConfig(
+                "subscriber_queue_cap must be > 0".into(),
+            ));
+        }
+
         let listener = TcpListener::bind(bind_addr)?;
+        listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
 
         let shared = Arc::new(ServerShared {
@@ -130,6 +188,10 @@ impl MembershipServer {
             stop: AtomicBool::new(false),
             max_connections: config.max_connections,
             write_timeout: config.write_timeout,
+            idle_read_timeout: config.idle_read_timeout,
+            frame_read_timeout: config.frame_read_timeout,
+            subscriber_probe_interval: config.subscriber_probe_interval,
+            subscriber_queue_cap: config.subscriber_queue_cap,
             active_connections: AtomicUsize::new(0),
             next_conn_id: AtomicU64::new(1),
             active_streams: Mutex::new(HashMap::new()),
@@ -138,9 +200,11 @@ impl MembershipServer {
         });
 
         let accept_shared = Arc::clone(&shared);
-        let accept_handle = thread::spawn(move || {
-            accept_loop(listener, accept_shared);
-        });
+        let accept_handle = thread::Builder::new()
+            .name("rvmb-accept".into())
+            .spawn(move || {
+                accept_loop(listener, accept_shared);
+            })?;
 
         Ok(Self {
             local_addr,
@@ -162,7 +226,7 @@ impl MembershipServer {
     }
 
     /// Gracefully shut down the listener, close active sockets & event subscriptions,
-    /// and join all accept and client handler threads without leaks.
+    /// and join all accept and client handler threads without leaks or hangs.
     pub fn shutdown(&self) {
         if self.shared.stop.swap(true, Ordering::AcqRel) {
             return;
@@ -194,10 +258,7 @@ impl MembershipServer {
             }
         }
 
-        // Wake the blocking `accept()` call on the listener.
-        let wake_addr = wake_connect_addr(self.local_addr);
-        let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(50));
-
+        // Non-blocking listener observes `stop` within `ACCEPT_POLL_SLEEP` without a wake-dial.
         if let Some(h) = self
             .accept_thread
             .lock()
@@ -228,18 +289,31 @@ impl Drop for MembershipServer {
 }
 
 fn accept_loop(listener: TcpListener, shared: Arc<ServerShared>) {
-    for incoming in listener.incoming() {
-        if shared.stop.load(Ordering::Acquire) {
-            break;
-        }
-        let Ok(stream) = incoming else {
-            if shared.stop.load(Ordering::Acquire) {
-                break;
+    while !shared.stop.load(Ordering::Acquire) {
+        let stream = match listener.accept() {
+            Ok((stream, _peer)) => stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                shared.reap_finished_threads();
+                thread::sleep(ACCEPT_POLL_SLEEP);
+                continue;
             }
-            continue;
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(ACCEPT_POLL_SLEEP);
+                continue;
+            }
         };
 
         shared.reap_finished_threads();
+
+        // Ensure accepted sockets are blocking (BSD/macOS can inherit O_NONBLOCK from listener).
+        if stream.set_nonblocking(false).is_err() {
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        }
 
         // Enforce connection cap atomically.
         let prev = shared.active_connections.fetch_add(1, Ordering::AcqRel);
@@ -255,35 +329,69 @@ fn accept_loop(listener: TcpListener, shared: Arc<ServerShared>) {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(shared.write_timeout);
 
+        // Reject cleanly if we cannot clone the socket for shutdown tracking.
+        let Ok(cloned) = stream.try_clone() else {
+            shared.active_connections.fetch_sub(1, Ordering::AcqRel);
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        };
+
         let conn_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        if let Ok(cloned) = stream.try_clone() {
+        {
             let mut streams = shared
                 .active_streams
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if shared.stop.load(Ordering::Acquire) {
+                drop(streams);
+                shared.active_connections.fetch_sub(1, Ordering::AcqRel);
+                let _ = stream.shutdown(Shutdown::Both);
+                break;
+            }
             streams.insert(conn_id, cloned);
         }
 
         let conn_shared = Arc::clone(&shared);
-        let handle = thread::spawn(move || {
-            let _guard = ConnGuard {
-                conn_id,
-                shared: Arc::clone(&conn_shared),
-            };
-            handle_client(stream, conn_shared);
-        });
+        let spawn_res = thread::Builder::new()
+            .name(format!("rvmb-conn-{conn_id}"))
+            .spawn(move || {
+                let _guard = ConnGuard {
+                    conn_id,
+                    shared: Arc::clone(&conn_shared),
+                };
+                handle_client(stream, conn_shared);
+            });
 
-        let mut threads = shared
-            .client_threads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        threads.push(handle);
+        match spawn_res {
+            Ok(handle) => {
+                let mut threads = shared
+                    .client_threads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                threads.push(handle);
+            }
+            Err(_) => {
+                let mut streams = shared
+                    .active_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(s) = streams.remove(&conn_id) {
+                    let _ = s.shutdown(Shutdown::Both);
+                }
+                shared.active_connections.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
     }
 }
 
 fn handle_client(mut stream: TcpStream, shared: Arc<ServerShared>) {
     while !shared.stop.load(Ordering::Acquire) {
-        let (hdr, msg) = match read_membership_frame(&mut stream) {
+        let (hdr, msg) = match read_tcp_frame_with_deadlines(
+            &mut stream,
+            Some(shared.idle_read_timeout),
+            shared.frame_read_timeout,
+            Some(&shared.stop),
+        ) {
             Ok(pair) => pair,
             Err(_) => break,
         };
@@ -319,13 +427,20 @@ fn handle_subscribe_stream(
     send_initial_workers: bool,
     shared: &ServerShared,
 ) {
-    // 1. Register subscriber BEFORE sending ack so every commit after ack is guaranteed delivered!
-    let sub = shared.node.subscribe();
-    shared.register_sub(sub.weak_channel());
+    // 1. Register subscriber BEFORE snapshotting or sending ack so every event after
+    //    `snapshot_seq` is guaranteed queued on `sub` with zero missed transitions.
+    let sub = shared
+        .node
+        .subscribe_with_capacity(shared.subscriber_queue_cap);
+    if !shared.register_sub(sub.weak_channel()) {
+        return;
+    }
 
-    let initial_workers = if send_initial_workers {
-        match shared.node.list_workers_local(false) {
-            Ok(workers) => workers,
+    // 2. Atomically capture `(initial_workers, snapshot_seq)` on the Raft actor thread
+    //    so all queued live events with `ev_seq <= snapshot_seq` can be skipped cleanly.
+    let (initial_workers, snapshot_seq) = if send_initial_workers {
+        match shared.node.snapshot_workers_with_event_seq(false) {
+            Ok(pair) => pair,
             Err(err) => {
                 let _ = write_membership_frame(
                     stream,
@@ -339,7 +454,7 @@ fn handle_subscribe_stream(
             }
         }
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
 
     if write_membership_frame(
@@ -356,12 +471,10 @@ fn handle_subscribe_stream(
     }
 
     let mut seq = 1u64;
-    let mut initial_join_terms = HashMap::with_capacity(initial_workers.len());
     for w in initial_workers {
         let status = w.status;
         let wid = w.worker_id;
         let lt = w.lease_term;
-        initial_join_terms.insert(wid, lt);
         if write_membership_frame(
             stream,
             seq,
@@ -391,24 +504,50 @@ fn handle_subscribe_stream(
     }
 
     while !shared.stop.load(Ordering::Acquire) {
-        let Some(ev) = sub.recv() else {
-            break;
-        };
-        if shared.stop.load(Ordering::Acquire) {
-            break;
+        match sub.recv_sequenced_timeout(shared.subscriber_probe_interval) {
+            Ok((ev_seq, ev)) => {
+                if shared.stop.load(Ordering::Acquire) || sub.dropped_count() > 0 {
+                    break;
+                }
+                if ev_seq <= snapshot_seq {
+                    continue;
+                }
+                if write_membership_frame(stream, seq, &MembershipMessage::Event(ev)).is_err() {
+                    break;
+                }
+                seq += 1;
+            }
+            Err(RecvSequencedError::Timeout) => {
+                if shared.stop.load(Ordering::Acquire)
+                    || sub.dropped_count() > 0
+                    || is_peer_disconnected(stream, shared.write_timeout)
+                {
+                    break;
+                }
+            }
+            Err(RecvSequencedError::Lagged(_)) | Err(RecvSequencedError::Closed) => break,
         }
-        // Avoid duplicating an identical WorkerJoined already emitted in the initial snapshot.
-        if let MembershipEvent::WorkerJoined(ref rec) = ev
-            && initial_join_terms.get(&rec.worker_id) == Some(&rec.lease_term)
-        {
-            initial_join_terms.remove(&rec.worker_id);
-            continue;
-        }
-        if write_membership_frame(stream, seq, &MembershipMessage::Event(ev)).is_err() {
-            break;
-        }
-        seq += 1;
     }
+}
+
+/// Non-blocking TCP `peek` probe to detect peer FIN/RST on quiet `SubscribeEvents`
+/// streams without waiting for the next membership event.
+fn is_peer_disconnected(stream: &TcpStream, write_timeout: Option<Duration>) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let mut byte = [0u8; 1];
+    let disconnected = match stream.peek(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => false,
+        Err(_) => true,
+    };
+    if stream.set_nonblocking(false).is_err() {
+        return true;
+    }
+    let _ = stream.set_write_timeout(write_timeout);
+    disconnected
 }
 
 fn dispatch_rpc(node: &MembershipNode, msg: MembershipMessage) -> MembershipMessage {
@@ -535,17 +674,5 @@ fn dispatch_rpc(node: &MembershipNode, msg: MembershipMessage) -> MembershipMess
                 format!("unexpected request message: {other:?}"),
             ))),
         },
-    }
-}
-
-fn wake_connect_addr(addr: SocketAddr) -> SocketAddr {
-    match addr.ip() {
-        IpAddr::V4(v4) if v4.is_unspecified() => {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
-        }
-        IpAddr::V6(v6) if v6.is_unspecified() => {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
-        }
-        _ => addr,
     }
 }

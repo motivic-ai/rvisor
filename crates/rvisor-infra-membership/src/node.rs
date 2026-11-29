@@ -136,6 +136,28 @@ impl MembershipNode {
         self.events.subscribe()
     }
 
+    /// Register a live subscriber with a custom bounded queue capacity.
+    pub fn subscribe_with_capacity(&self, capacity: usize) -> EventSubscription {
+        self.events.subscribe_with_capacity(capacity)
+    }
+
+    /// Number of currently active local + remote event subscribers.
+    pub fn subscriber_count(&self) -> usize {
+        self.events.subscriber_count()
+    }
+
+    /// Atomically read `(workers, last_event_seq)` on the Raft actor thread so a
+    /// subscriber registered immediately before this call can drop all queued events
+    /// with `seq <= last_event_seq` for an exact, race-free snapshot-to-stream handoff.
+    pub fn snapshot_workers_with_event_seq(
+        &self,
+        include_departed: bool,
+    ) -> Result<(Vec<WorkerRecord>, u64), MembershipError> {
+        self.node
+            .query_state(move |sm| (sm.list_workers(include_departed), sm.last_event_seq()))
+            .map_err(MembershipError::from)
+    }
+
     /// Register a departure hook invoked immediately whenever a worker departs
     /// (lease expiration, cloud termination, or drain completion), satisfying
     /// `rvisor-worker-switch` / `rvisor-infra-edge` `on_worker_departed` cache eviction.
@@ -165,6 +187,7 @@ impl MembershipNode {
         request: JoinRequest,
         locality: Locality,
     ) -> Result<JoinOutcome, MembershipError> {
+        self.ensure_leader_before_propose()?;
         let payload = self.encode_join_cmd(request, locality)?;
         let receipt = self.node.propose(payload)?;
         decode_join_reply(receipt.index, receipt.term, &receipt.response)
@@ -179,6 +202,7 @@ impl MembershipNode {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
+        self.ensure_leader_before_propose()?;
         let mut payloads = Vec::with_capacity(requests.len());
         for (req, loc) in requests {
             payloads.push(self.encode_join_cmd(req, loc)?);
@@ -193,6 +217,16 @@ impl MembershipNode {
             )?);
         }
         Ok(outcomes)
+    }
+
+    fn ensure_leader_before_propose(&self) -> Result<(), MembershipError> {
+        if !self.node.is_leader() {
+            return Err(MembershipError::NotLeader {
+                leader_hint: self.node.leader_id(),
+                current_term: self.node.leader_term(),
+            });
+        }
+        Ok(())
     }
 
     fn encode_join_cmd(
@@ -289,7 +323,8 @@ impl MembershipNode {
     /// Perform one immediate monotonic lease-expiry sweep on the leader,
     /// returning the number of workers transitioned to `Departed { LeaseExpired }`.
     pub fn sweep_expired_leases_once(&self) -> Result<u32, MembershipError> {
-        sweep_once(&self.node)
+        let mut confirmed_term = None;
+        sweep_once_checked(&self.node, &mut confirmed_term)
     }
 
     /// Linearizable read (`ReadIndex`) listing workers in deterministic `WorkerId` order.
@@ -365,7 +400,8 @@ impl MembershipNode {
             .map_err(MembershipError::from)
     }
 
-    /// Replicate an update to the group-to-replica-set directory (`contracts.md` section 12).
+    /// Replicate an update to the group-to-replica-set directory used for shard
+    /// discovery and planned cross-region evacuation.
     ///
     /// Passing an empty `replicas` vector removes the directory entry for `group_id`.
     pub fn set_group_replicas(
@@ -383,7 +419,7 @@ impl MembershipNode {
     }
 
     /// Linearizable check for whether `region_id` has zero non-departed workers and
-    /// zero consensus group replicas (`contracts.md` section 12 evacuation check).
+    /// zero consensus group replicas (verifying region evacuation completeness).
     pub fn is_region_empty(&self, region_id: impl Into<String>) -> Result<bool, MembershipError> {
         let region = region_id.into();
         self.node
@@ -393,7 +429,7 @@ impl MembershipNode {
 
     /// Snapshot and compact this replica's Raft log up through its current `applied_index`.
     pub fn compact(&self) -> Result<(), MembershipError> {
-        self.compact_up_to(self.node.applied_index())
+        self.compact_up_to(u64::MAX)
     }
 
     /// Snapshot and compact this replica's Raft log up to `up_to_index`.
@@ -479,14 +515,31 @@ impl Drop for MembershipNode {
     }
 }
 
-fn sweep_once(node: &RaftNode<MembershipStateMachine>) -> Result<u32, MembershipError> {
+fn sweep_once_checked(
+    node: &RaftNode<MembershipStateMachine>,
+    confirmed_term: &mut Option<LeaderTerm>,
+) -> Result<u32, MembershipError> {
     if !node.is_leader() {
+        *confirmed_term = None;
         return Err(MembershipError::NotLeader {
             leader_hint: node.leader_id(),
             current_term: node.leader_term(),
         });
     }
     let term = node.leader_term();
+    // Confirm leadership + current-term noop apply once per leader term via `ReadIndex`
+    // so a newly elected leader never proposes redundant expirations on pre-noop local state.
+    if *confirmed_term != Some(term) {
+        node.read_index_with_timeout(Duration::from_secs(2))?;
+        if !node.is_leader() || node.leader_term() != term {
+            *confirmed_term = None;
+            return Err(MembershipError::NotLeader {
+                leader_hint: node.leader_id(),
+                current_term: node.leader_term(),
+            });
+        }
+        *confirmed_term = Some(term);
+    }
     let now = Instant::now();
     let candidates = node.query_state(move |sm| sm.expired_leases(now))?;
     if candidates.is_empty() {
@@ -504,12 +557,15 @@ fn lease_sweep_loop(
     interval: Duration,
 ) {
     let (lock, cv) = &*wake;
+    let mut confirmed_term: Option<LeaderTerm> = None;
     loop {
         if stop.load(Ordering::Acquire) || node.is_stopped() {
             break;
         }
         if node.is_leader() {
-            let _ = sweep_once(&node);
+            let _ = sweep_once_checked(&node, &mut confirmed_term);
+        } else {
+            confirmed_term = None;
         }
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if *guard || stop.load(Ordering::Acquire) {

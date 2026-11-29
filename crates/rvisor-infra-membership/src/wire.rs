@@ -5,7 +5,10 @@
 //! and caps initial streaming read allocations at 64 KiB (`Read::take`) so
 //! spoofed or truncated frame headers can never cause upfront OOM allocations.
 
-use std::io::{self, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rvisor_infra_log::raft::NodeId;
 use rvisor_protocol::{JoinRequest, LeaderTerm, LeaseTerm, WireError, WorkerId};
@@ -38,6 +41,12 @@ pub const MEMBERSHIP_FRAME_HEADER_LEN: usize = 20;
 
 /// Cap on upfront allocation when reading a frame payload off a stream.
 const INITIAL_READ_CAP: usize = 64 * 1024;
+
+/// Maximum socket read slice while polling for `stop` or enforcing a monotonic deadline.
+const DEADLINE_POLL_SLICE: Duration = Duration::from_millis(50);
+
+/// Chunk size used when streaming payloads under a per-frame deadline.
+const STREAM_SCRATCH_LEN: usize = 16 * 1024;
 
 /// Returns `true` if `version` is within the supported `"RVMB"` version window.
 pub const fn is_supported_membership_version(version: u16) -> bool {
@@ -645,6 +654,12 @@ pub fn read_membership_payload<R: Read>(
     reader: &mut R,
     header: MembershipFrameHeader,
 ) -> Result<(MembershipFrameHeader, MembershipMessage), MembershipError> {
+    if header.payload_len > MAX_MEMBERSHIP_FRAME_PAYLOAD {
+        return Err(MembershipError::FrameTooLarge {
+            len: header.payload_len,
+            max: MAX_MEMBERSHIP_FRAME_PAYLOAD,
+        });
+    }
     let payload_len = header.payload_len as usize;
     let mut payload = Vec::with_capacity(payload_len.min(INITIAL_READ_CAP));
     let mut limited = reader.take(payload_len as u64);
@@ -658,6 +673,172 @@ pub fn read_membership_payload<R: Read>(
     }
     let msg = MembershipMessage::decode_payload(header.version, header.msg_type, &payload)?;
     Ok((header, msg))
+}
+
+/// Error returned by [`read_tcp_frame_with_deadlines`], separating a clean
+/// pre-frame idle timeout (byte 0 never arrived; TCP stream still synchronized)
+/// from fatal mid-frame timeouts/errors that desynchronize the stream.
+pub(crate) enum TcpFrameReadError {
+    /// `idle_timeout` expired before byte 0 of the next frame arrived.
+    IdleTimeout,
+    /// Shutdown signal (`stop`) observed before byte 0 arrived.
+    Stopped,
+    /// Mid-frame timeout (total `frame_timeout` exceeded), EOF, I/O error,
+    /// or wire framing error; caller MUST disconnect/poison the stream.
+    Fatal(MembershipError),
+}
+
+/// Read one `"RVMB"` frame from a blocking [`TcpStream`] with:
+/// - optional `idle_timeout` waiting for byte 0 of the header, and
+/// - a strict total monotonic `frame_timeout` once byte 0 arrives (covering
+///   remaining header bytes and the full payload) so 1-byte-per-tick slowloris
+///   attacks cannot hold connections open indefinitely.
+pub(crate) fn read_tcp_frame_with_deadlines(
+    stream: &mut TcpStream,
+    idle_timeout: Option<Duration>,
+    frame_timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<(MembershipFrameHeader, MembershipMessage), TcpFrameReadError> {
+    let mut hdr_buf = [0u8; MEMBERSHIP_FRAME_HEADER_LEN];
+
+    // Phase A: wait for byte 0 under `idle_timeout` (stream remains synchronized on timeout).
+    let idle_deadline = idle_timeout.and_then(|d| Instant::now().checked_add(d));
+    loop {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(TcpFrameReadError::Stopped);
+        }
+        let read_to = match idle_deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(TcpFrameReadError::IdleTimeout);
+                }
+                let slice = if stop.is_some() {
+                    rem.min(DEADLINE_POLL_SLICE)
+                } else {
+                    rem
+                };
+                Some(slice.max(Duration::from_millis(1)))
+            }
+            None => stop.map(|_| DEADLINE_POLL_SLICE),
+        };
+        stream
+            .set_read_timeout(read_to)
+            .map_err(|e| TcpFrameReadError::Fatal(e.into()))?;
+
+        match stream.read(&mut hdr_buf[0..1]) {
+            Ok(0) => {
+                return Err(TcpFrameReadError::Fatal(
+                    io::Error::new(ErrorKind::UnexpectedEof, "peer closed RVMB stream").into(),
+                ));
+            }
+            Ok(_) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(e) => return Err(TcpFrameReadError::Fatal(e.into())),
+        }
+    }
+
+    // Phase B: first byte arrived -> enforce one hard monotonic `frame_timeout` across
+    // the remaining 19 header bytes AND the entire payload!
+    let frame_deadline = Instant::now().checked_add(frame_timeout);
+    read_exact_deadline(stream, &mut hdr_buf[1..], frame_deadline, stop)?;
+
+    let header = MembershipFrameHeader::decode(&hdr_buf)
+        .map_err(|e| TcpFrameReadError::Fatal(MembershipError::from(e)))?;
+
+    let payload_len = header.payload_len as usize;
+    let mut payload = Vec::with_capacity(payload_len.min(INITIAL_READ_CAP));
+    let mut scratch = [0u8; STREAM_SCRATCH_LEN];
+    while payload.len() < payload_len {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(TcpFrameReadError::Fatal(MembershipError::Stopped));
+        }
+        let read_to = remaining_frame_slice(frame_deadline, stop)?;
+        stream
+            .set_read_timeout(read_to)
+            .map_err(|e| TcpFrameReadError::Fatal(e.into()))?;
+        let want = (payload_len - payload.len()).min(scratch.len());
+        match stream.read(&mut scratch[..want]) {
+            Ok(0) => {
+                return Err(TcpFrameReadError::Fatal(
+                    io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        format!(
+                            "truncated RVMB payload: expected {payload_len} bytes, got {}",
+                            payload.len()
+                        ),
+                    )
+                    .into(),
+                ));
+            }
+            Ok(n) => payload.extend_from_slice(&scratch[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(e) => return Err(TcpFrameReadError::Fatal(e.into())),
+        }
+    }
+
+    let msg = MembershipMessage::decode_payload(header.version, header.msg_type, &payload)
+        .map_err(|e| TcpFrameReadError::Fatal(MembershipError::from(e)))?;
+    Ok((header, msg))
+}
+
+fn remaining_frame_slice(
+    frame_deadline: Option<Instant>,
+    stop: Option<&AtomicBool>,
+) -> Result<Option<Duration>, TcpFrameReadError> {
+    match frame_deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(TcpFrameReadError::Fatal(MembershipError::Timeout));
+            }
+            let slice = if stop.is_some() {
+                rem.min(DEADLINE_POLL_SLICE)
+            } else {
+                rem
+            };
+            Ok(Some(slice.max(Duration::from_millis(1))))
+        }
+        None => Ok(stop.map(|_| DEADLINE_POLL_SLICE)),
+    }
+}
+
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    frame_deadline: Option<Instant>,
+    stop: Option<&AtomicBool>,
+) -> Result<(), TcpFrameReadError> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(TcpFrameReadError::Fatal(MembershipError::Stopped));
+        }
+        let read_to = remaining_frame_slice(frame_deadline, stop)?;
+        stream
+            .set_read_timeout(read_to)
+            .map_err(|e| TcpFrameReadError::Fatal(e.into()))?;
+        match stream.read(&mut buf[offset..]) {
+            Ok(0) => {
+                return Err(TcpFrameReadError::Fatal(
+                    io::Error::new(ErrorKind::UnexpectedEof, "truncated RVMB header").into(),
+                ));
+            }
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(e) => return Err(TcpFrameReadError::Fatal(e.into())),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -888,6 +1069,23 @@ mod tests {
         assert!(matches!(
             read_membership_frame(&mut r3),
             Err(MembershipError::Wire(WireError::InvalidMagic(_)))
+        ));
+
+        // 4. Direct call to `read_membership_payload` with manually constructed oversized header
+        //    also enforces MAX_MEMBERSHIP_FRAME_PAYLOAD before allocating.
+        let manual_hdr = MembershipFrameHeader {
+            version: MEMBERSHIP_PROTOCOL_VERSION,
+            msg_type: 1,
+            payload_len: MAX_MEMBERSHIP_FRAME_PAYLOAD + 1,
+            correlation_id: 1,
+        };
+        let mut empty: &[u8] = &[];
+        assert!(matches!(
+            read_membership_payload(&mut empty, manual_hdr),
+            Err(MembershipError::FrameTooLarge {
+                len,
+                max: MAX_MEMBERSHIP_FRAME_PAYLOAD
+            }) if len == MAX_MEMBERSHIP_FRAME_PAYLOAD + 1
         ));
     }
 }

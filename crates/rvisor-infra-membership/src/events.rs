@@ -9,8 +9,8 @@ use rvisor_protocol::{LeaseTerm, WorkerId};
 
 use crate::types::{DepartureReason, MembershipEvent};
 
-/// Maximum queued events retained per subscriber before dropping oldest events
-/// so a stalled consumer can never backpressure or OOM the Raft actor thread.
+/// Default maximum queued events retained per subscriber before dropping oldest
+/// events so a stalled consumer can never backpressure or OOM the Raft actor thread.
 pub const MAX_SUBSCRIBER_QUEUE_LEN: usize = 8192;
 
 /// Error returned by [`EventSubscription::recv_timeout`].
@@ -20,8 +20,17 @@ pub enum RecvTimeoutError {
     Closed,
 }
 
+/// Error returned by [`EventSubscription::recv_sequenced_timeout`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RecvSequencedError {
+    Timeout,
+    Closed,
+    Lagged(u64),
+}
+
 struct SubQueue {
-    events: VecDeque<MembershipEvent>,
+    events: VecDeque<(u64, MembershipEvent)>,
+    capacity: usize,
     closed: bool,
     dropped: u64,
 }
@@ -32,10 +41,12 @@ pub(crate) struct SubChannel {
 }
 
 impl SubChannel {
-    fn new() -> Self {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
         Self {
             queue: Mutex::new(SubQueue {
-                events: VecDeque::with_capacity(64),
+                events: VecDeque::with_capacity(cap.min(64)),
+                capacity: cap,
                 closed: false,
                 dropped: 0,
             }),
@@ -43,16 +54,16 @@ impl SubChannel {
         }
     }
 
-    pub(crate) fn push(&self, event: MembershipEvent) {
+    pub(crate) fn push(&self, seq: u64, event: MembershipEvent) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
             return;
         }
-        if q.events.len() >= MAX_SUBSCRIBER_QUEUE_LEN {
+        if q.events.len() >= q.capacity {
             q.events.pop_front();
             q.dropped = q.dropped.saturating_add(1);
         }
-        q.events.push_back(event);
+        q.events.push_back((seq, event));
         self.cv.notify_one();
     }
 
@@ -77,7 +88,7 @@ impl EventSubscription {
     pub fn recv(&self) -> Option<MembershipEvent> {
         let mut q = self.channel.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(ev) = q.events.pop_front() {
+            if let Some((_, ev)) = q.events.pop_front() {
                 return Some(ev);
             }
             if q.closed {
@@ -89,20 +100,62 @@ impl EventSubscription {
 
     /// Block up to `timeout` (strictly monotonic [`Instant`]) for the next event.
     pub fn recv_timeout(&self, timeout: Duration) -> Result<MembershipEvent, RecvTimeoutError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut q = self.channel.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(ev) = q.events.pop_front() {
+            if let Some((_, ev)) = q.events.pop_front() {
                 return Ok(ev);
             }
             if q.closed {
                 return Err(RecvTimeoutError::Closed);
             }
+            let Some(dl) = deadline else {
+                q = self.channel.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
             let now = Instant::now();
-            if now >= deadline {
+            if now >= dl {
                 return Err(RecvTimeoutError::Timeout);
             }
-            let wait = deadline.saturating_duration_since(now);
+            let wait = dl.saturating_duration_since(now);
+            let (next_q, _) = self
+                .channel
+                .cv
+                .wait_timeout(q, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            q = next_q;
+        }
+    }
+
+    /// Block up to `timeout` for the next sequenced `(event_seq, MembershipEvent)`.
+    ///
+    /// Returns [`RecvSequencedError::Lagged`] immediately if ANY event was dropped
+    /// before forwarding post-gap events so TCP stream consumers can close and resync.
+    pub(crate) fn recv_sequenced_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<(u64, MembershipEvent), RecvSequencedError> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut q = self.channel.queue.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if q.dropped > 0 {
+                return Err(RecvSequencedError::Lagged(q.dropped));
+            }
+            if let Some(item) = q.events.pop_front() {
+                return Ok(item);
+            }
+            if q.closed {
+                return Err(RecvSequencedError::Closed);
+            }
+            let Some(dl) = deadline else {
+                q = self.channel.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let now = Instant::now();
+            if now >= dl {
+                return Err(RecvSequencedError::Timeout);
+            }
+            let wait = dl.saturating_duration_since(now);
             let (next_q, _) = self
                 .channel
                 .cv
@@ -115,11 +168,10 @@ impl EventSubscription {
     /// Attempt to dequeue an already-queued event without blocking.
     pub fn try_recv(&self) -> Option<MembershipEvent> {
         let mut q = self.channel.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.events.pop_front()
+        q.events.pop_front().map(|(_, ev)| ev)
     }
 
-    /// Number of oldest events dropped because this subscriber fell behind
-    /// [`MAX_SUBSCRIBER_QUEUE_LEN`].
+    /// Number of oldest events dropped because this subscriber fell behind its queue bound.
     pub fn dropped_count(&self) -> u64 {
         let q = self.channel.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.dropped
@@ -137,6 +189,7 @@ struct HubInner {
     subscribers: Vec<Weak<SubChannel>>,
     departure_hooks: Vec<(u64, DepartureCallback)>,
     next_hook_id: u64,
+    next_seq: u64,
     closed: bool,
 }
 
@@ -159,14 +212,29 @@ impl EventHub {
                 subscribers: Vec::new(),
                 departure_hooks: Vec::new(),
                 next_hook_id: 1,
+                next_seq: 0,
                 closed: false,
             }),
         }
     }
 
-    /// Register a new live event subscriber.
+    /// Latest monotonic event sequence number published by this hub (`0` before first event).
+    pub fn current_seq(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq
+    }
+
+    /// Register a new live event subscriber with the default queue cap
+    /// ([`MAX_SUBSCRIBER_QUEUE_LEN`]).
     pub fn subscribe(&self) -> EventSubscription {
-        let channel = Arc::new(SubChannel::new());
+        self.subscribe_with_capacity(MAX_SUBSCRIBER_QUEUE_LEN)
+    }
+
+    /// Register a new live event subscriber with an explicit bounded queue capacity.
+    pub fn subscribe_with_capacity(&self, capacity: usize) -> EventSubscription {
+        let channel = Arc::new(SubChannel::new(capacity));
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
             channel.close();
@@ -198,13 +266,16 @@ impl EventHub {
         guard.departure_hooks.len() != before
     }
 
-    /// Publish `event` immediately to every active subscriber without blocking.
-    pub fn publish(&self, event: MembershipEvent) {
-        let (live_subs, hooks) = {
+    /// Publish `event` immediately to every active subscriber without blocking,
+    /// returning the strictly monotonic event sequence number assigned to it.
+    pub fn publish(&self, event: MembershipEvent) -> u64 {
+        let (seq, live_subs, hooks) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed {
-                return;
+                return guard.next_seq;
             }
+            guard.next_seq = guard.next_seq.saturating_add(1);
+            let seq = guard.next_seq;
             let mut live = Vec::with_capacity(guard.subscribers.len());
             guard.subscribers.retain(|w| {
                 if let Some(arc) = w.upgrade() {
@@ -223,7 +294,7 @@ impl EventHub {
             } else {
                 Vec::new()
             };
-            (live, hooks)
+            (seq, live, hooks)
         };
 
         if let MembershipEvent::WorkerDeparted {
@@ -238,7 +309,51 @@ impl EventHub {
         }
 
         for sub in live_subs {
-            sub.push(event.clone());
+            sub.push(seq, event.clone());
+        }
+        seq
+    }
+
+    /// Invoke all registered departure hooks directly (used when `InstallSnapshot`
+    /// transitions previously active workers to departed/absent).
+    pub fn notify_departure_hooks(
+        &self,
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+        reason: DepartureReason,
+    ) {
+        let hooks: Vec<DepartureCallback> = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return;
+            }
+            guard
+                .departure_hooks
+                .iter()
+                .map(|(_, cb)| Arc::clone(cb))
+                .collect()
+        };
+        for hook in hooks {
+            hook(worker_id, lease_term, reason);
+        }
+    }
+
+    /// Disconnect all currently attached subscribers without permanently closing
+    /// the hub (for example after `InstallSnapshot` replaces state machine history,
+    /// forcing subscribers to reconnect and resync cleanly from the new snapshot).
+    pub fn disconnect_subscribers(&self) {
+        let live_subs = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(guard.subscribers.len());
+            for w in guard.subscribers.drain(..) {
+                if let Some(arc) = w.upgrade() {
+                    live.push(arc);
+                }
+            }
+            live
+        };
+        for sub in live_subs {
+            sub.close();
         }
     }
 
@@ -249,7 +364,7 @@ impl EventHub {
         guard.subscribers.len()
     }
 
-    /// Close all active subscriptions and prevent future deliveries.
+    /// Permanently close all active subscriptions and prevent future deliveries.
     pub fn close_all(&self) {
         let live_subs = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -298,6 +413,10 @@ mod tests {
             });
         }
         assert_eq!(sub.dropped_count(), 5);
+        assert_eq!(
+            sub.recv_sequenced_timeout(Duration::from_millis(50)),
+            Err(RecvSequencedError::Lagged(5))
+        );
         // First surviving event should be worker_id 5.
         assert_eq!(
             sub.try_recv(),
@@ -323,12 +442,50 @@ mod tests {
         });
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-        // Close wakes receivers cleanly.
-        hub.close_all();
+        // disconnect_subscribers closes existing sub while allowing new subscribers!
+        hub.disconnect_subscribers();
         while sub.try_recv().is_some() {}
         assert_eq!(
             sub.recv_timeout(Duration::from_millis(50)),
             Err(RecvTimeoutError::Closed)
         );
+        let sub2 = hub.subscribe();
+        assert_eq!(hub.subscriber_count(), 1);
+        let seq = hub.publish(MembershipEvent::WorkerDraining {
+            worker_id: 99,
+            lease_term: LeaseTerm(1),
+            drain_until_ms: 500,
+        });
+        assert_eq!(
+            sub2.recv_sequenced_timeout(Duration::from_millis(50)),
+            Ok((
+                seq,
+                MembershipEvent::WorkerDraining {
+                    worker_id: 99,
+                    lease_term: LeaseTerm(1),
+                    drain_until_ms: 500,
+                }
+            ))
+        );
+
+        // Permanent close_all prevents future subscriptions from staying open.
+        hub.close_all();
+        assert_eq!(
+            sub2.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Closed)
+        );
+    }
+
+    #[test]
+    fn recv_timeout_handles_duration_max_without_overflow_panic() {
+        let hub = EventHub::new();
+        let sub = hub.subscribe();
+        hub.publish(MembershipEvent::WorkerDraining {
+            worker_id: 1,
+            lease_term: LeaseTerm(1),
+            drain_until_ms: 10,
+        });
+        let ev = sub.recv_timeout(Duration::MAX).expect("no overflow panic");
+        assert!(matches!(ev, MembershipEvent::WorkerDraining { .. }));
     }
 }

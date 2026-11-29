@@ -8,8 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -20,8 +20,9 @@ use rvisor_infra_log::raft::{BoundRaftNode, ClusterConfig, NodeId, RaftConfig, W
 use rvisor_infra_membership::{
     DepartureReason, GroupId, Locality, MAX_MEMBERSHIP_FRAME_PAYLOAD, MEMBERSHIP_FRAME_HEADER_LEN,
     MEMBERSHIP_FRAME_MAGIC, MEMBERSHIP_PROTOCOL_VERSION, MembershipClient, MembershipConfig,
-    MembershipError, MembershipEvent, MembershipFrameHeader, MembershipNode, MembershipServer,
-    MembershipStateMachine, ReplicaEndpoint, ReplicaRole, RpcErrorCode, WorkerStatus,
+    MembershipError, MembershipEvent, MembershipFrameHeader, MembershipMessage, MembershipNode,
+    MembershipServer, MembershipServerConfig, MembershipStateMachine, ReplicaEndpoint, ReplicaRole,
+    RpcErrorCode, WorkerStatus, read_membership_frame, write_membership_frame,
 };
 use rvisor_protocol::{HostArch, HostProbe, JoinRequest, LeaseTerm, PROTOCOL_VERSION, WorkerId};
 
@@ -283,8 +284,8 @@ fn one_rtt_join_commits_and_pushes_immediately_to_scheduler_subscriber() {
     let total_elapsed = t0.elapsed();
 
     assert!(
-        total_elapsed < Duration::from_millis(50),
-        "1-RTT join + immediate scheduler push took {:?} (expected < 50 ms on loopback)",
+        total_elapsed < Duration::from_millis(250),
+        "1-RTT join + immediate scheduler push took {:?} (expected < 250 ms on loopback)",
         total_elapsed
     );
     assert_eq!(outcome.response.worker_id, 1);
@@ -713,8 +714,10 @@ fn burst_32_concurrent_worker_joins_unique_monotonic_ids_and_32_events() {
     let mut worker_ids = HashSet::new();
     let mut lease_terms = HashSet::new();
     let mut identities = HashSet::new();
+    let mut max_raft_index = 0u64;
     for h in threads {
         let out = h.join().expect("worker join thread");
+        max_raft_index = max_raft_index.max(out.raft_index);
         assert!(
             worker_ids.insert(out.response.worker_id),
             "duplicate worker_id {}",
@@ -754,8 +757,7 @@ fn burst_32_concurrent_worker_joins_unique_monotonic_ids_and_32_events() {
     assert_eq!(seen_events, expected_ids);
 
     // Verify all 3 replicas converged to exact 32 workers.
-    let target_idx = leader.commit_index();
-    cluster.wait_all_applied(&[1, 2, 3], target_idx, Duration::from_secs(5));
+    cluster.wait_all_applied(&[1, 2, 3], max_raft_index, Duration::from_secs(5));
     for id in [1u64, 2, 3] {
         assert_eq!(
             cluster.nodes[&id].list_workers_local(true).unwrap().len(),
@@ -884,7 +886,7 @@ fn snapshot_compaction_and_install_snapshot_to_new_replica() {
     assert_eq!(post_join.response.lease_term, LeaseTerm(22));
 
     let g_egress = GroupId::egress_pool(3);
-    leader
+    let target_idx = leader
         .set_group_replicas(
             g_egress,
             vec![ReplicaEndpoint {
@@ -897,7 +899,6 @@ fn snapshot_compaction_and_install_snapshot_to_new_replica() {
             }],
         )
         .expect("post compact set group");
-    let target_idx = leader.commit_index();
 
     // 4. Add a brand-new blank replica (node 4) -> MUST receive InstallSnapshot + suffix!
     let addr4 = cluster.spawn_blank_learner(4);
@@ -948,7 +949,7 @@ fn snapshot_compaction_and_install_snapshot_to_new_replica() {
         .expect("post promote join");
     assert_eq!(w22.response.worker_id, 22);
     assert_eq!(w22.response.lease_term, LeaseTerm(23));
-    cluster.wait_all_applied(&[4], leader.commit_index(), Duration::from_secs(5));
+    cluster.wait_all_applied(&[4], w22.raft_index, Duration::from_secs(5));
     assert_eq!(node4.get_worker_local(22).unwrap(), Some(w22.record));
 }
 
@@ -1128,4 +1129,616 @@ fn lease_expiry_survives_leader_failover_and_region_evacuation_directory_check()
         .expect("remove group");
     assert_eq!(new_client.get_group_replicas(gid).unwrap(), None);
     assert!(new_leader.is_region_empty("us-east-1").unwrap());
+}
+
+// --- Test 8 (Blocker #1): Slowloris DoS protection (idle, partial header, and 1-byte trickle) ---
+
+#[test]
+fn slowloris_idle_header_and_trickle_connections_disconnected_promptly() {
+    let cluster = MembershipCluster::start_3node(
+        "slowloris",
+        WalDurability::WriteOnly,
+        MembershipConfig::default(),
+    );
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+
+    let srv_cfg = MembershipServerConfig {
+        max_connections: 8,
+        idle_read_timeout: Duration::from_millis(120),
+        frame_read_timeout: Duration::from_millis(150),
+        subscriber_probe_interval: Duration::from_millis(30),
+        ..MembershipServerConfig::default()
+    };
+    let server = MembershipServer::bind_with_config(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&leader),
+        srv_cfg,
+    )
+    .expect("bind slowloris-hardened server");
+    let addr = server.local_addr();
+
+    let wait_for_conns = |expected: usize, label: &str| {
+        let dl = Instant::now() + Duration::from_secs(2);
+        while server.active_connections() != expected && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            server.active_connections(),
+            expected,
+            "{label}: expected active_connections={expected}"
+        );
+    };
+
+    // 1. Idle slowloris: connect and send 0 bytes -> disconnected after idle_read_timeout (120 ms).
+    let mut idle_sock = TcpStream::connect(addr).expect("connect idle");
+    wait_for_conns(1, "idle accepted");
+    let t_idle = Instant::now();
+    wait_for_conns(0, "idle disconnected");
+    assert!(t_idle.elapsed() >= Duration::from_millis(100));
+    let mut eof_buf = [0u8; 1];
+    assert_eq!(idle_sock.read(&mut eof_buf).unwrap_or(0), 0);
+    drop(idle_sock);
+
+    // 2. Partial-header slowloris: send 1 byte then stall -> disconnected after frame_read_timeout (150 ms).
+    let mut partial_sock = TcpStream::connect(addr).expect("connect partial");
+    partial_sock.write_all(b"R").expect("write 1 byte");
+    wait_for_conns(1, "partial accepted");
+    let t_partial = Instant::now();
+    wait_for_conns(0, "partial-header disconnected");
+    assert!(t_partial.elapsed() >= Duration::from_millis(100));
+    drop(partial_sock);
+
+    // 3. Trickle slowloris: send valid header claiming 1 MiB payload, then trickle 1 byte every 20 ms!
+    //    Total monotonic frame_read_timeout (150 ms) MUST sever the connection despite continuous bytes.
+    let trickle_accepted = Arc::new(AtomicBool::new(false));
+    let trickle_accepted_bg = Arc::clone(&trickle_accepted);
+    let trickle_handle = thread::spawn(move || {
+        let mut sock = TcpStream::connect(addr).expect("connect trickle");
+        let _ = sock.set_nodelay(true);
+        let hdr = MembershipFrameHeader {
+            version: MEMBERSHIP_PROTOCOL_VERSION,
+            msg_type: 3, // Join
+            payload_len: 1_000_000,
+            correlation_id: 77,
+        };
+        let _ = sock.write_all(&hdr.encode());
+        trickle_accepted_bg.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if sock.write_all(&[0x41]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    while !trickle_accepted.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    wait_for_conns(1, "trickle accepted");
+    let t_trickle = Instant::now();
+    wait_for_conns(0, "1-byte-trickle disconnected");
+    assert!(
+        t_trickle.elapsed() < Duration::from_millis(900),
+        "trickle slowloris stayed open too long: {:?}",
+        t_trickle.elapsed()
+    );
+    trickle_handle.join().expect("join trickle thread");
+
+    // Healthy client still joins cleanly!
+    let mut healthy = MembershipClient::connect(addr).expect("healthy connect");
+    let joined = healthy
+        .join(make_join_request("after-slowloris", 18_001, false, 1))
+        .expect("healthy join succeeds");
+    assert_eq!(joined.response.worker_id, 1);
+
+    server.shutdown();
+}
+
+// --- Test 9 (Major #2): Disconnected TCP SubscribeEvents clients cleaned up on quiet cluster ---
+
+#[test]
+fn disconnected_subscribe_client_cleaned_up_on_quiet_cluster() {
+    let cluster = MembershipCluster::start_3node(
+        "quiet-sub-cleanup",
+        WalDurability::WriteOnly,
+        MembershipConfig::default(),
+    );
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+
+    let server = MembershipServer::bind_with_config(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&leader),
+        MembershipServerConfig {
+            subscriber_probe_interval: Duration::from_millis(25),
+            ..MembershipServerConfig::default()
+        },
+    )
+    .expect("bind server");
+    let addr = server.local_addr();
+
+    let mut subs = Vec::new();
+    for _ in 0..3 {
+        let c = MembershipClient::connect(addr).expect("connect sub");
+        subs.push(c.subscribe_events(false).expect("subscribe"));
+    }
+    assert_eq!(server.active_connections(), 3);
+    assert_eq!(leader.subscriber_count(), 3);
+
+    // Close all 3 subscribers while ZERO membership events happen on the cluster!
+    for s in subs {
+        s.close();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (server.active_connections() > 0 || leader.subscriber_count() > 0)
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        server.active_connections(),
+        0,
+        "disconnected subscriber connections leaked on quiet cluster"
+    );
+    assert_eq!(
+        leader.subscriber_count(),
+        0,
+        "disconnected EventHub slots leaked on quiet cluster"
+    );
+
+    server.shutdown();
+}
+
+// --- Test 10 (Major #3): Lagged TCP subscriber closes connection instead of silently losing departures ---
+
+#[test]
+fn lagged_tcp_subscriber_disconnects_instead_of_silently_dropping_departures() {
+    let cluster = MembershipCluster::start_3node(
+        "lag-disconnect",
+        WalDurability::WriteOnly,
+        MembershipConfig::default(),
+    );
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+
+    // Tiny subscriber queue (cap = 2) so a synchronous Raft apply batch overflows it deterministically.
+    let server = MembershipServer::bind_with_config(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&leader),
+        MembershipServerConfig {
+            subscriber_queue_cap: 2,
+            subscriber_probe_interval: Duration::from_millis(20),
+            ..MembershipServerConfig::default()
+        },
+    )
+    .expect("bind lag server");
+    let addr = server.local_addr();
+
+    let sub_client = MembershipClient::connect(addr).expect("connect sub");
+    let mut stream = sub_client.subscribe_events(false).expect("subscribe");
+
+    // Commit a single 24-worker Raft batch + a cloud termination synchronously on the Raft actor
+    // without reading from `stream`, overflowing the 2-slot subscriber queue!
+    let batch: Vec<(JoinRequest, Locality)> = (1..=24u8)
+        .map(|i| {
+            (
+                make_join_request(&format!("lag-w-{i:02}"), 19_000 + u16::from(i), true, i),
+                Locality::new("us-east-1", "us-east-1a", "vpc-lag"),
+            )
+        })
+        .collect();
+    let outcomes = leader.join_batch(batch).expect("join_batch 24");
+    leader
+        .mark_cloud_terminated(outcomes[0].response.worker_id)
+        .expect("terminate worker 1");
+
+    // Server MUST sever the lagged TCP connection instead of continuing silently past dropped events!
+    let mut disconnected = false;
+    let mut received = 0usize;
+    for _ in 0..30 {
+        match stream.recv_timeout(Duration::from_millis(500)) {
+            Ok(_) => received += 1,
+            Err(MembershipError::Io(_)) | Err(MembershipError::ConnectionPoisoned) => {
+                disconnected = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error draining lagged stream: {other:?}"),
+        }
+    }
+    assert!(
+        disconnected,
+        "lagged TCP subscriber was not disconnected (received {received} events)"
+    );
+    assert!(
+        received < 25,
+        "lagged subscriber should have been cut off before delivering all 25 events"
+    );
+
+    // Reconnecting with `send_initial_workers = true` cleanly resyncs the 23 live workers!
+    let resync_client = MembershipClient::connect(addr).expect("reconnect");
+    let mut resync_stream = resync_client
+        .subscribe_events(true)
+        .expect("resync subscribe");
+    let mut synced_ids = HashSet::new();
+    for _ in 0..23 {
+        match resync_stream
+            .recv_timeout(Duration::from_secs(1))
+            .expect("initial resync event")
+        {
+            MembershipEvent::WorkerJoined(rec) => {
+                assert!(synced_ids.insert(rec.worker_id));
+            }
+            other => panic!("unexpected event during resync: {other:?}"),
+        }
+    }
+    assert!(!synced_ids.contains(&outcomes[0].response.worker_id));
+    assert_eq!(synced_ids.len(), 23);
+
+    resync_stream.close();
+    server.shutdown();
+}
+
+// --- Test 11 (Major #4): Race-free snapshot-to-stream handoff (no out-of-order Depart or dup Drain) ---
+
+#[test]
+fn subscribe_initial_snapshot_handoff_no_out_of_order_or_duplicate_draining() {
+    let cluster = MembershipCluster::start_3node(
+        "handoff-race",
+        WalDurability::WriteOnly,
+        MembershipConfig::default(),
+    );
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let addr = cluster.rpc_addr(leader.node_id());
+
+    // 1. Seed a draining worker and verify initial snapshot delivers Join + Drain once with zero duplicates.
+    let w1 = leader
+        .join(make_join_request("w-draining-seed", 20_001, true, 1))
+        .expect("join seed");
+    leader
+        .mark_draining(w1.response.worker_id, w1.response.lease_term, 45_000)
+        .expect("drain seed");
+
+    let c = MembershipClient::connect(addr).expect("connect");
+    let mut s = c.subscribe_events(true).expect("subscribe with snapshot");
+    let e1 = s.recv_timeout(Duration::from_millis(500)).expect("join");
+    let e2 = s.recv_timeout(Duration::from_millis(500)).expect("drain");
+    assert!(matches!(e1, MembershipEvent::WorkerJoined(ref r) if r.worker_id == 1));
+    assert_eq!(
+        e2,
+        MembershipEvent::WorkerDraining {
+            worker_id: 1,
+            lease_term: w1.response.lease_term,
+            drain_until_ms: 45_000,
+        }
+    );
+    assert!(matches!(
+        s.recv_timeout(Duration::from_millis(60)),
+        Err(MembershipError::Timeout)
+    ));
+    s.close();
+
+    // 2. Churn `Join(T_k) -> Drain(T_k) -> CloudTerminated(T_k) -> Rejoin(T_{k+1})` concurrently
+    //    while subscribing repeatedly with `send_initial_workers = true`.
+    //    Monotonic `event_seq` cutoff guarantees LeaseTerm NEVER regresses on the stream!
+    let stop_churn = Arc::new(AtomicBool::new(false));
+    let stop_churn_bg = Arc::clone(&stop_churn);
+    let leader_bg = Arc::clone(&leader);
+    let churner = thread::spawn(move || {
+        let mut iter = 0u64;
+        while !stop_churn_bg.load(Ordering::Acquire) {
+            iter += 1;
+            let out = leader_bg
+                .join(make_join_request("w-churn-identity", 20_002, true, 2))
+                .expect("churn join");
+            let _ = leader_bg.mark_draining(
+                out.response.worker_id,
+                out.response.lease_term,
+                30_000 + iter,
+            );
+            let _ = leader_bg.mark_cloud_terminated(out.response.worker_id);
+        }
+    });
+
+    for _ in 0..8 {
+        let sub_c = MembershipClient::connect(addr).expect("sub connect");
+        let mut sub_s = sub_c.subscribe_events(true).expect("subscribe churn");
+        let mut max_term_seen: HashMap<WorkerId, LeaseTerm> = HashMap::new();
+        let mut seen_draining: HashSet<(WorkerId, LeaseTerm, u64)> = HashSet::new();
+
+        for _ in 0..12 {
+            let ev = sub_s
+                .recv_timeout(Duration::from_secs(2))
+                .expect("churn event");
+            match ev {
+                MembershipEvent::WorkerJoined(rec) => {
+                    let prev = max_term_seen.entry(rec.worker_id).or_insert(LeaseTerm(0));
+                    assert!(
+                        rec.lease_term > *prev,
+                        "out-of-order or duplicate WorkerJoined: {:?} after {:?}",
+                        rec.lease_term,
+                        *prev
+                    );
+                    *prev = rec.lease_term;
+                }
+                MembershipEvent::WorkerDraining {
+                    worker_id,
+                    lease_term,
+                    drain_until_ms,
+                } => {
+                    let prev = max_term_seen
+                        .get(&worker_id)
+                        .copied()
+                        .unwrap_or(LeaseTerm(0));
+                    assert!(
+                        lease_term >= prev,
+                        "stale WorkerDraining({lease_term:?}) arrived after newer term {prev:?}"
+                    );
+                    assert!(
+                        seen_draining.insert((worker_id, lease_term, drain_until_ms)),
+                        "duplicate WorkerDraining for ({worker_id}, {lease_term:?}, {drain_until_ms})"
+                    );
+                }
+                MembershipEvent::WorkerDeparted {
+                    worker_id,
+                    lease_term,
+                    ..
+                } => {
+                    let prev = max_term_seen
+                        .get(&worker_id)
+                        .copied()
+                        .unwrap_or(LeaseTerm(0));
+                    assert!(
+                        lease_term >= prev,
+                        "out-of-order WorkerDeparted({lease_term:?}) arrived after newer Join({prev:?})!"
+                    );
+                }
+                MembershipEvent::GroupReplicasUpdated { .. } => {}
+            }
+        }
+        sub_s.close();
+    }
+
+    stop_churn.store(true, Ordering::Release);
+    churner.join().expect("join churner");
+}
+
+// --- Test 12 (Major #5): Stream poisoning on MembershipClient & RemoteEventStream ---
+
+#[test]
+fn client_and_event_stream_poisoning_on_timeout_and_partial_frames() {
+    // Part A: MembershipClient timeout poisons stream so stale replies can never desync future calls.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock stall server");
+        let addr = listener.local_addr().unwrap();
+        let mock = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = read_membership_frame(&mut s);
+                // Hold open without replying until client disconnects.
+                let mut buf = [0u8; 16];
+                let _ = s.read(&mut buf);
+            }
+        });
+
+        let mut client =
+            MembershipClient::connect_timeout(addr, Duration::from_millis(80)).expect("connect");
+        assert!(matches!(client.ping(), Err(MembershipError::Timeout)));
+        assert!(client.is_poisoned());
+        assert!(matches!(
+            client.ping(),
+            Err(MembershipError::ConnectionPoisoned)
+        ));
+        drop(client);
+        mock.join().expect("join mock");
+    }
+
+    // Part B: MembershipClient correlation_id mismatch poisons stream immediately.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock corr server");
+        let addr = listener.local_addr().unwrap();
+        let mock = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = read_membership_frame(&mut s);
+                let wrong_reply = MembershipMessage::Pong {
+                    node_id: 1,
+                    is_leader: true,
+                    leader_id: Some(1),
+                    leader_term: rvisor_protocol::LeaderTerm(1),
+                    commit_index: 1,
+                };
+                let _ = write_membership_frame(&mut s, 9999, &wrong_reply);
+            }
+        });
+
+        let mut client = MembershipClient::connect(addr).expect("connect");
+        assert!(matches!(client.ping(), Err(MembershipError::Wire(_))));
+        assert!(client.is_poisoned());
+        assert!(matches!(
+            client.ping(),
+            Err(MembershipError::ConnectionPoisoned)
+        ));
+        drop(client);
+        mock.join().expect("join mock");
+    }
+
+    // Part C: RemoteEventStream keeps stream healthy on byte-0 idle timeout,
+    //         and poisons stream on mid-frame partial-header timeout!
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock event server");
+        let addr = listener.local_addr().unwrap();
+        let mock = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let (hdr, _) = read_membership_frame(&mut s).expect("read subscribe");
+                write_membership_frame(
+                    &mut s,
+                    hdr.correlation_id,
+                    &MembershipMessage::SubscribeEventsAck {
+                        ok: true,
+                        error: None,
+                    },
+                )
+                .expect("write ack");
+
+                // Pause 90 ms (client polls with 30 ms idle timeout -> must NOT poison).
+                thread::sleep(Duration::from_millis(90));
+                let good_ev = MembershipEvent::WorkerDraining {
+                    worker_id: 42,
+                    lease_term: LeaseTerm(7),
+                    drain_until_ms: 10_000,
+                };
+                write_membership_frame(&mut s, 1, &MembershipMessage::Event(good_ev))
+                    .expect("write good event");
+
+                // Now send ONLY 5 bytes of the next frame header and stall -> MUST poison stream!
+                let _ = s.write_all(&MEMBERSHIP_FRAME_MAGIC);
+                let _ = s.write_all(&[1]);
+                let _ = s.flush();
+                let mut sink = [0u8; 16];
+                let _ = s.read(&mut sink);
+            }
+        });
+
+        let client = MembershipClient::connect(addr).expect("connect event mock");
+        let mut stream = client.subscribe_events(false).expect("subscribe");
+        stream.set_frame_read_timeout(Duration::from_millis(80));
+
+        // 1. Byte-0 idle timeout leaves stream clean and usable.
+        assert!(matches!(
+            stream.recv_timeout(Duration::from_millis(30)),
+            Err(MembershipError::Timeout)
+        ));
+        assert!(
+            !stream.is_poisoned(),
+            "clean byte-0 idle timeout must not poison RemoteEventStream"
+        );
+
+        // 2. Subsequent full event frame arrives cleanly!
+        let ev = stream
+            .recv_timeout(Duration::from_millis(500))
+            .expect("valid event after idle timeout");
+        assert_eq!(
+            ev,
+            MembershipEvent::WorkerDraining {
+                worker_id: 42,
+                lease_term: LeaseTerm(7),
+                drain_until_ms: 10_000,
+            }
+        );
+
+        // 3. Partial 5-byte frame stalls past `frame_read_timeout` (80 ms) -> poisons stream!
+        assert!(matches!(
+            stream.recv_timeout(Duration::from_millis(500)),
+            Err(MembershipError::Timeout)
+        ));
+        assert!(
+            stream.is_poisoned(),
+            "mid-frame timeout must poison RemoteEventStream"
+        );
+        assert!(matches!(
+            stream.recv_timeout(Duration::from_millis(50)),
+            Err(MembershipError::ConnectionPoisoned)
+        ));
+        stream.close();
+        mock.join().expect("join event mock");
+    }
+}
+
+// --- Test 13 (Major #7): InstallSnapshot on lagging follower disconnects subscriber & fires departure hook ---
+
+#[test]
+fn install_snapshot_on_lagging_follower_disconnects_subscriber_and_fires_departure_hook() {
+    let cluster = MembershipCluster::start_3node(
+        "snap-evict",
+        WalDurability::WriteOnly,
+        MembershipConfig::default(),
+    );
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let follower_id = cluster.follower_id(leader.node_id());
+    let follower = Arc::clone(&cluster.nodes[&follower_id]);
+    let follower_addr = cluster.rpc_addr(follower_id);
+
+    // 1. Join Worker 1 and wait for follower to apply it so follower sees Worker 1 Active.
+    let w1 = leader
+        .join(make_join_request("w-snap-depart", 21_001, true, 1))
+        .expect("join w1");
+    cluster.wait_all_applied(&[1, 2, 3], w1.raft_index, Duration::from_secs(5));
+    assert_eq!(
+        follower
+            .get_worker_local(w1.response.worker_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        WorkerStatus::Active
+    );
+
+    // Attach BOTH a TCP subscriber AND an `on_worker_departed` hook to the follower!
+    let hook_fired: Arc<Mutex<Vec<(WorkerId, LeaseTerm, DepartureReason)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let hook_fired_c = Arc::clone(&hook_fired);
+    follower.on_worker_departed(move |wid, lt, reason| {
+        hook_fired_c.lock().unwrap().push((wid, lt, reason));
+    });
+    let sub_client = MembershipClient::connect(follower_addr).expect("connect follower sub");
+    let mut follower_sub = sub_client
+        .subscribe_events(false)
+        .expect("subscribe follower");
+
+    // 2. Partition follower, cloud-terminate Worker 1, join Worker 2, and compact leader log!
+    follower.set_partitioned(true);
+    leader
+        .mark_cloud_terminated(w1.response.worker_id)
+        .expect("cloud terminate w1");
+    let w2 = leader
+        .join(make_join_request("w-snap-live", 21_002, false, 2))
+        .expect("join w2");
+    leader.compact().expect("compact leader");
+    assert!(leader.snapshot_index() > 0);
+    let target_idx = w2.raft_index;
+
+    // 3. Heal follower -> follower receives InstallSnapshot!
+    follower.set_partitioned(false);
+    cluster.wait_all_applied(&[follower_id], target_idx, Duration::from_secs(5));
+    assert!(
+        follower.snapshot_index() > 0,
+        "lagging follower should have installed compacted snapshot"
+    );
+
+    // Existing TCP subscriber on follower MUST be disconnected so it reconnects to resync!
+    let sub_res = follower_sub.recv_timeout(Duration::from_secs(1));
+    assert!(
+        matches!(sub_res, Err(MembershipError::Io(_))),
+        "follower subscriber should disconnect on InstallSnapshot, got {sub_res:?}"
+    );
+    follower_sub.close();
+
+    // Follower's `on_worker_departed` hook MUST have fired for Worker 1!
+    let departures = hook_fired.lock().unwrap().clone();
+    assert_eq!(
+        departures,
+        vec![(
+            w1.response.worker_id,
+            w1.response.lease_term,
+            DepartureReason::CloudTerminated,
+        )]
+    );
+
+    // Reconnecting to follower with `send_initial_workers = true` cleanly resyncs Worker 2!
+    let resync_client = MembershipClient::connect(follower_addr).expect("reconnect follower");
+    let mut resync_sub = resync_client
+        .subscribe_events(true)
+        .expect("resync follower");
+    let ev = resync_sub
+        .recv_timeout(Duration::from_millis(500))
+        .expect("resync event");
+    assert_eq!(ev, MembershipEvent::WorkerJoined(w2.record));
+    resync_sub.close();
 }

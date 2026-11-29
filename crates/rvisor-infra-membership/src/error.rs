@@ -155,6 +155,9 @@ pub enum MembershipError {
     Timeout,
     /// Underlying membership node or stream has been shut down.
     Stopped,
+    /// Client TCP stream was poisoned after an I/O error, mid-frame timeout,
+    /// framing error, or correlation mismatch; caller must reconnect.
+    ConnectionPoisoned,
     /// Underlying Raft consensus engine error.
     Raft(RaftError),
     /// Binary wire framing or decoding error.
@@ -212,6 +215,12 @@ impl fmt::Display for MembershipError {
             Self::EntropyUnavailable(msg) => write!(f, "tunnel key entropy unavailable: {msg}"),
             Self::Timeout => write!(f, "membership operation timed out"),
             Self::Stopped => write!(f, "membership service stopped"),
+            Self::ConnectionPoisoned => {
+                write!(
+                    f,
+                    "membership client connection poisoned; reconnect required"
+                )
+            }
             Self::Raft(e) => write!(f, "membership raft error: {e}"),
             Self::Wire(e) => write!(f, "membership wire error: {e}"),
             Self::FrameTooLarge { len, max } => {

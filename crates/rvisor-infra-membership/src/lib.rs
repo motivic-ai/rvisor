@@ -20,7 +20,10 @@ pub use client::{MembershipClient, PingReply, RemoteEventStream};
 pub use error::{MembershipError, RpcErrorCode, RpcErrorInfo};
 pub use events::{EventHub, EventSubscription, MAX_SUBSCRIBER_QUEUE_LEN, RecvTimeoutError};
 pub use node::MembershipNode;
-pub use server::{DEFAULT_MAX_CONNECTIONS, MembershipServer, MembershipServerConfig};
+pub use server::{
+    DEFAULT_FRAME_READ_TIMEOUT, DEFAULT_IDLE_READ_TIMEOUT, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_SUBSCRIBER_PROBE_INTERVAL, MembershipServer, MembershipServerConfig,
+};
 pub use state_machine::{
     LeaseExpiryCandidate, MembershipCommand, MembershipStateMachine, SNAPSHOT_MAGIC,
     SNAPSHOT_VERSION,
