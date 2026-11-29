@@ -211,7 +211,12 @@ pub enum BuildStepKind {
     Arg(Vec<(String, Option<String>)>),
     Workdir(String),
     User(String),
-    Entrypoint(CommandForm),
+    /// `keep_cmd` is `true` when a `CMD` earlier in the same stage set the command: Docker clears
+    /// only an inherited `CMD` when `ENTRYPOINT` changes.
+    Entrypoint {
+        command: CommandForm,
+        keep_cmd: bool,
+    },
     Cmd(CommandForm),
     Expose(Vec<String>),
     Label(Vec<(String, String)>),
@@ -371,6 +376,7 @@ impl BuildPlan {
                 },
             };
             let mut stage_args: BTreeMap<String, String> = BTreeMap::new();
+            let mut cmd_set = false;
             let mut steps: Vec<BuildStep> = Vec::with_capacity(stage.instructions.len());
 
             for (step_idx, instr) in stage.instructions.iter().enumerate() {
@@ -505,8 +511,14 @@ impl BuildPlan {
                             dest,
                         }
                     }
-                    InstructionKind::Entrypoint(cmd) => BuildStepKind::Entrypoint(cmd.clone()),
-                    InstructionKind::Cmd(cmd) => BuildStepKind::Cmd(cmd.clone()),
+                    InstructionKind::Entrypoint(cmd) => BuildStepKind::Entrypoint {
+                        command: cmd.clone(),
+                        keep_cmd: cmd_set,
+                    },
+                    InstructionKind::Cmd(cmd) => {
+                        cmd_set = true;
+                        BuildStepKind::Cmd(cmd.clone())
+                    }
                     InstructionKind::Expose(ports) => {
                         let mut expanded = Vec::with_capacity(ports.len());
                         for p in ports {
@@ -972,9 +984,9 @@ pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
             h.update([7u8]);
             hash_str(&mut h, u);
         }
-        BuildStepKind::Entrypoint(cmd) => {
-            h.update([8u8]);
-            hash_command_form(&mut h, cmd);
+        BuildStepKind::Entrypoint { command, keep_cmd } => {
+            h.update([8u8, u8::from(*keep_cmd)]);
+            hash_command_form(&mut h, command);
         }
         BuildStepKind::Cmd(cmd) => {
             h.update([9u8]);
@@ -1024,6 +1036,9 @@ pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
 #[derive(Clone, Debug)]
 pub(crate) enum ResolvedCopyEntry {
     Inode(ImageInodeId),
+    /// A file named by a source itself rather than found inside a copied directory; `ADD`
+    /// unpacks these when they are archives.
+    SourceFile(ImageInodeId),
     Heredoc(Vec<u8>),
     RemoteUrl {
         url: String,
@@ -1170,7 +1185,7 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                 hash_str(h, url);
                 hash_opt_str(h, checksum.as_deref());
             }
-            ResolvedCopyEntry::Inode(ino) => {
+            ResolvedCopyEntry::Inode(ino) | ResolvedCopyEntry::SourceFile(ino) => {
                 let src_fs = copy_source
                     .as_ref()
                     .expect("Inode entry only created when copy_source is Some");
@@ -1183,6 +1198,9 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                 h.update(inode.size.to_le_bytes());
                 h.update(inode.rdev_major.to_le_bytes());
                 h.update(inode.rdev_minor.to_le_bytes());
+                // COPY keeps source mtimes, so a cache hit must have the same ones.
+                h.update(inode.mtime_sec.to_le_bytes());
+                h.update(inode.mtime_nsec.to_le_bytes());
                 match inode.kind {
                     InodeKind::Regular => {
                         let extents = src_fs.reader.file_extents(*ino)?;
@@ -1255,7 +1273,8 @@ fn collect_matched_inodes(
         } else {
             format!("/{cleaned}")
         };
-        let Some(ino) = reader.resolve_path(&lookup_path)? else {
+        // A source symlink is followed, as BuildKit does; links inside a copied dir stay links.
+        let Some(ino) = reader.resolve_path_follow(&lookup_path, true)? else {
             return Err(ImageError::BuildPlan(format!(
                 "COPY/ADD source {raw_src:?} does not exist in source image"
             )));
@@ -1281,7 +1300,7 @@ fn collect_matched_inodes(
             } else {
                 abs_dest.to_owned()
             };
-            out.insert(target, ResolvedCopyEntry::Inode(ino));
+            out.insert(target, ResolvedCopyEntry::SourceFile(ino));
         }
         return Ok(false);
     }
@@ -1314,7 +1333,12 @@ fn collect_matched_inodes(
     }
 
     let mut copied_dir = false;
-    for (rel, ino) in matched {
+    for (rel, _) in matched {
+        let ino = reader
+            .resolve_path_follow(&format!("/{rel}"), true)?
+            .ok_or_else(|| {
+                ImageError::BuildPlan(format!("COPY/ADD source {rel:?} is a dangling symlink"))
+            })?;
         let inode = reader.getattr(ino)?;
         if inode.kind.is_dir() {
             copied_dir = true;
@@ -1333,7 +1357,7 @@ fn collect_matched_inodes(
             } else {
                 abs_dest.to_owned()
             };
-            out.insert(target, ResolvedCopyEntry::Inode(ino));
+            out.insert(target, ResolvedCopyEntry::SourceFile(ino));
         }
     }
 
@@ -1348,32 +1372,21 @@ fn walk_image_dir(
     excludes: &[String],
     out: &mut BTreeMap<String, ResolvedCopyEntry>,
 ) -> Result<(), ImageError> {
-    for entry in reader.readdir(dir_ino)? {
-        let name = String::from_utf8_lossy(entry.name);
-        let child_src_rel = if src_rel_prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{src_rel_prefix}/{name}")
-        };
-        if is_excluded(&child_src_rel, excludes)? {
-            continue;
+    let src_skip = if src_rel_prefix.is_empty() {
+        0
+    } else {
+        src_rel_prefix.len() + 1
+    };
+    walk_tree(reader, dir_ino, src_rel_prefix, |rel, ino, _| {
+        if is_excluded(rel, excludes)? {
+            return Ok(false);
         }
-        let child_dest = join_abs(dest_prefix, &name);
-        if entry.kind.is_dir() {
-            out.insert(child_dest.clone(), ResolvedCopyEntry::Inode(entry.inode));
-            walk_image_dir(
-                reader,
-                entry.inode,
-                &child_src_rel,
-                &child_dest,
-                excludes,
-                out,
-            )?;
-        } else {
-            out.insert(child_dest, ResolvedCopyEntry::Inode(entry.inode));
-        }
-    }
-    Ok(())
+        out.insert(
+            join_abs(dest_prefix, &rel[src_skip..]),
+            ResolvedCopyEntry::Inode(ino),
+        );
+        Ok(true)
+    })
 }
 
 fn enumerate_image_paths(
@@ -1382,18 +1395,53 @@ fn enumerate_image_paths(
     prefix: &str,
     out: &mut Vec<(String, ImageInodeId)>,
 ) -> Result<(), ImageError> {
+    walk_tree(reader, dir_ino, prefix, |rel, ino, _| {
+        out.push((rel.to_owned(), ino));
+        Ok(true)
+    })
+}
+
+/// Pre-order walk of everything below `dir_ino`, iterative because contexts are untrusted.
+/// `visit(rel_path, ino, kind)` returns whether to descend into a directory. Names must be UTF-8:
+/// overlay paths are `String`s, and a lossy conversion could merge two names into one.
+fn walk_tree(
+    reader: &ImageReader,
+    dir_ino: ImageInodeId,
+    prefix: &str,
+    mut visit: impl FnMut(&str, ImageInodeId, InodeKind) -> Result<bool, ImageError>,
+) -> Result<(), ImageError> {
+    let mut stack = Vec::new();
+    push_children(reader, dir_ino, prefix, &mut stack)?;
+    while let Some((ino, kind, rel)) = stack.pop() {
+        if visit(&rel, ino, kind)? && kind.is_dir() {
+            push_children(reader, ino, &rel, &mut stack)?;
+        }
+    }
+    Ok(())
+}
+
+fn push_children(
+    reader: &ImageReader,
+    dir_ino: ImageInodeId,
+    prefix: &str,
+    stack: &mut Vec<(ImageInodeId, InodeKind, String)>,
+) -> Result<(), ImageError> {
+    let start = stack.len();
     for entry in reader.readdir(dir_ino)? {
-        let name = String::from_utf8_lossy(entry.name);
+        let name = std::str::from_utf8(entry.name).map_err(|_| {
+            ImageError::BuildPlan(format!(
+                "COPY/ADD source has a non-UTF-8 name {:?} under {prefix:?}",
+                String::from_utf8_lossy(entry.name)
+            ))
+        })?;
         let rel = if prefix.is_empty() {
-            name.into_owned()
+            name.to_owned()
         } else {
             format!("{prefix}/{name}")
         };
-        out.push((rel.clone(), entry.inode));
-        if entry.kind.is_dir() {
-            enumerate_image_paths(reader, entry.inode, &rel, out)?;
-        }
+        stack.push((entry.inode, entry.kind, rel));
     }
+    stack[start..].reverse();
     Ok(())
 }
 

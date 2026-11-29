@@ -1,22 +1,10 @@
-//! Step-cached `JobKind::ImageBuild` execution driver ([`ImageBuildExecutor`]) for Issue #210.
+//! Step-cached `JobKind::ImageBuild` executor ([`ImageBuildExecutor`]).
 //!
-//! Executes compiled [`BuildPlan`](crate::BuildPlan) stages from a canonical [`ImageBuildSpec`]
-//! (`RVBS`) and build context (`RVIM`):
-//! - Serves step cache hits directly from a warm [`BuildIndex`] (`RVBI`), skipping execution.
-//! - Executes metadata-only instructions (`ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, `CMD`, `ARG`,
-//!   `LABEL`, `EXPOSE`, `STOPSIGNAL`, `SHELL`, `VOLUME`, `HEALTHCHECK`, `MAINTAINER`, `ONBUILD`)
-//!   natively via [`apply_overlay_to_image`] with `0` data bytes written.
-//! - Executes `COPY` (from context, earlier build stage, or external image) and local-context
-//!   `ADD` natively via [`OverlayFileData::Extents`], sharing existing [`BlobId`] extents with
-//!   zero data re-hashing or re-uploading.
-//! - Delegates `RUN` steps to a pluggable [`StepRunner`], committing either a returned
-//!   [`ImageOverlay`] or validating a pre-committed `RVIM` image snapshot.
-//! - Supports isolating intermediate step snapshots in a per-build step store (such as a
-//!   [`FamilyOverlayStore`](rvisor_blob::FamilyOverlayStore) backed by a
-//!   [`FamilyArenaStore`](rvisor_blob::FamilyArenaStore)) and copying out ONLY the final target
-//!   stage image's live closure into the global shared [`BlobStore`], so dropping the build family
-//!   reclaims all dead intermediate steps in O(1) while leaving the final image 100%
-//!   self-contained in the shared store.
+//! Runs the stages of a [`BuildPlan`](crate::BuildPlan) compiled from an [`ImageBuildSpec`]:
+//! cache hits come from a warm [`BuildIndex`]; metadata instructions only change the image
+//! config; `COPY` / local `ADD` reuse source extents; `RUN` goes to a [`StepRunner`].
+//! Intermediate snapshots can live in a per-build step store, from which only the final image's
+//! closure is copied into the shared [`BlobStore`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -29,8 +17,8 @@ use crate::build::{
 };
 use crate::dockerfile::{CommandForm, CopySource, Dockerfile, Heredoc, StageBase};
 use crate::error::ImageError;
-use crate::format::{ImageConfig, InodeKind, MODE_PERM_MASK};
-use crate::ingest::IngestOptions;
+use crate::format::{ImageConfig, ImageInodeId, InodeKind, MODE_PERM_MASK};
+use crate::ingest::{IngestOptions, ingest_tar_archive, sniff_tar_archive};
 use crate::overlay::{
     ImageOverlay, OverlayNodeMeta, apply_overlay_to_image, note_extent_end, verify_extent_bounds,
 };
@@ -294,8 +282,7 @@ pub struct ExecutedStepRecord {
 /// Summary returned by [`ImageBuildExecutor::execute`] / [`ImageBuildExecutor::execute_spec`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImageBuildResult {
-    /// Content-addressed `RVIM` [`BlobId`] of the final target stage image (100% self-contained
-    /// in the global shared [`BlobStore`]).
+    /// `RVIM` [`BlobId`] of the final target stage image, self-contained in the shared store.
     pub final_image_id: BlobId,
     /// Content-addressed `RVBI` [`BuildIndex`] [`BlobId`] stored in the global shared
     /// [`BlobStore`].
@@ -349,7 +336,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
     /// Configure an optional per-build step store (e.g. a
     /// [`FamilyOverlayStore`](rvisor_blob::FamilyOverlayStore) backed by a
     /// [`FamilyArenaStore`](rvisor_blob::FamilyArenaStore)) where intermediate step snapshots are
-    /// written before copying ONLY the final target image's live closure into `shared_store`.
+    /// written; only the final image's closure is copied into `shared_store`.
     pub fn with_step_store(mut self, step_store: &'a dyn BlobStore) -> Self {
         self.step_store = Some(step_store);
         self
@@ -586,7 +573,6 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                     continue;
                 }
 
-                // Cache miss: execute step!
                 cache_misses += 1;
                 let exec_out = self.execute_step(
                     &active_store,
@@ -629,9 +615,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
             stage_outputs.insert(stage.stage_index, stage_final);
         }
 
-        // 5. Copy out ONLY the final target stage image + its live data blobs into `shared_store`
-        //    so dropping an isolated build family reclaims all dead intermediate steps in O(1)
-        //    while leaving the final image 100% self-contained in `shared_store`.
+        // 5. Copy the final image and its data blobs into `shared_store`.
         let (final_image_id, final_reader) = stage_outputs
             .get(&plan.target_stage_index)
             .cloned()
@@ -804,6 +788,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
             } => self.execute_copy_or_add(
                 active_store,
                 false,
+                false,
                 sources,
                 dest,
                 &step.workdir,
@@ -820,6 +805,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                 chown,
                 chmod,
                 checksum,
+                unpack,
                 exclude,
                 sources,
                 dest,
@@ -827,6 +813,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
             } => self.execute_copy_or_add(
                 active_store,
                 true,
+                *unpack != Some(false),
                 sources,
                 dest,
                 &step.workdir,
@@ -839,8 +826,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                 copy_source_reader,
             ),
 
-            // Metadata-only instructions: update `ImageConfig` (and ensure `WORKDIR` directory)
-            // via `apply_overlay_to_image` with 0 data bytes written!
+            // Metadata-only instructions: config changes (and the `WORKDIR` directory).
             other => {
                 let mut config = base_reader.map(|r| r.config().clone()).unwrap_or_default();
                 let mut overlay = ImageOverlay::new();
@@ -868,10 +854,11 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                     BuildStepKind::User(u) => {
                         config.user = u.clone();
                     }
-                    BuildStepKind::Entrypoint(cmd) => {
-                        config.entrypoint = command_form_to_argv(cmd, &step.shell);
-                        // Matching OCI/Docker spec: setting ENTRYPOINT clears inherited CMD.
-                        config.cmd.clear();
+                    BuildStepKind::Entrypoint { command, keep_cmd } => {
+                        config.entrypoint = command_form_to_argv(command, &step.shell);
+                        if !keep_cmd {
+                            config.cmd.clear();
+                        }
                     }
                     BuildStepKind::Cmd(cmd) => {
                         config.cmd = command_form_to_argv(cmd, &step.shell);
@@ -913,6 +900,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
         &self,
         active_store: &ActiveBuildStore<'_, S>,
         is_add: bool,
+        unpack: bool,
         sources: &[CopySource],
         dest: &str,
         workdir: &str,
@@ -947,22 +935,21 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
 
         let mut overlay = ImageOverlay::new();
 
-        // Ensure directory destination exists even when copying an empty directory.
+        let mut dir_meta = OverlayNodeMeta::default_dir();
+        apply_copy_overrides(&mut dir_meta, true, chown_override, None);
         let dest_exists = base_reader.is_some_and(|r| is_dir_at(r, &copy_plan.abs_dest));
-        if copy_plan.dest_is_dir && copy_plan.abs_dest != "/" && !dest_exists {
-            let mut dir_meta = OverlayNodeMeta::default_dir();
-            if let Some((u, g)) = chown_override {
-                if let Some(uid) = u {
-                    dir_meta.uid = uid;
-                }
-                if let Some(gid) = g {
-                    dir_meta.gid = gid;
-                }
+        let ensure_dest = |overlay: &mut ImageOverlay| -> Result<(), ImageError> {
+            if copy_plan.abs_dest != "/" && !dest_exists {
+                overlay.mkdir(&copy_plan.abs_dest, dir_meta)?;
             }
-            overlay.mkdir(&copy_plan.abs_dest, dir_meta)?;
+            Ok(())
+        };
+        // The destination exists even when an empty directory is copied.
+        if copy_plan.dest_is_dir {
+            ensure_dest(&mut overlay)?;
         }
 
-        for (dest_path, entry) in copy_plan.entries {
+        for (dest_path, entry) in &copy_plan.entries {
             match entry {
                 ResolvedCopyEntry::RemoteUrl { url, .. } => {
                     return Err(ImageError::BuildPlan(format!(
@@ -972,48 +959,40 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                 ResolvedCopyEntry::Heredoc(bytes) => {
                     let mut meta = OverlayNodeMeta::default_file();
                     apply_copy_overrides(&mut meta, false, chown_override, chmod_override);
-                    overlay.write_file_with_meta(&dest_path, meta, bytes)?;
+                    overlay.write_file_with_meta(dest_path, meta, bytes.clone())?;
                 }
-                ResolvedCopyEntry::Inode(src_ino) => {
-                    let src_reader = source_reader.expect("Inode entry requires source_reader");
-                    let src_inode = src_reader.getattr(src_ino)?;
-                    let mut meta = OverlayNodeMeta::from_inode(src_inode);
-                    let is_dir = src_inode.kind.is_dir();
-                    apply_copy_overrides(&mut meta, is_dir, chown_override, chmod_override);
-
-                    match src_inode.kind {
-                        InodeKind::Directory => {
-                            overlay.mkdir(&dest_path, meta)?;
-                        }
-                        InodeKind::Regular => {
-                            // Zero-copy extent reuse: share existing `BlobId` extents verbatim!
-                            let extents = src_reader.file_extents(src_ino)?;
-                            overlay.put_file_extents(&dest_path, meta, src_inode.size, extents)?;
-                        }
-                        InodeKind::Symlink => {
-                            let target = src_reader.readlink(src_ino)?.to_vec();
-                            overlay.symlink_with_meta(&dest_path, meta, target)?;
-                        }
-                        InodeKind::CharDevice => {
-                            overlay.mknod_char(
-                                &dest_path,
-                                meta,
-                                src_inode.rdev_major,
-                                src_inode.rdev_minor,
-                            )?;
-                        }
-                        InodeKind::BlockDevice => {
-                            overlay.mknod_block(
-                                &dest_path,
-                                meta,
-                                src_inode.rdev_major,
-                                src_inode.rdev_minor,
-                            )?;
-                        }
-                        InodeKind::Fifo => {
-                            overlay.mknod_fifo(&dest_path, meta)?;
+                ResolvedCopyEntry::SourceFile(ino)
+                    if unpack && is_tar_archive(source_reader, active_store, *ino)? =>
+                {
+                    // `ADD` unpacks a local archive into the destination directory.
+                    let src_reader = source_reader.expect("source entry has a reader");
+                    let archive = src_reader.read_file(active_store, *ino)?;
+                    let unpacked =
+                        ingest_tar_archive(active_store, archive.as_slice(), &self.ingest_options)?;
+                    let unpacked = ImageReader::load(active_store, &unpacked.image_id)?;
+                    let root = [CopySource::Path(".".into())];
+                    let plan = resolve_copy_or_add_plan(
+                        false,
+                        &root,
+                        &copy_plan.abs_dest,
+                        "/",
+                        false,
+                        &[],
+                        None,
+                        Some(&unpacked),
+                    )?;
+                    ensure_dest(&mut overlay)?;
+                    for (path, entry) in &plan.entries {
+                        if let ResolvedCopyEntry::Inode(ino) = entry {
+                            let overrides = (chown_override, chmod_override);
+                            copy_inode(&mut overlay, path, &unpacked, *ino, overrides)?;
                         }
                     }
+                }
+                ResolvedCopyEntry::Inode(ino) | ResolvedCopyEntry::SourceFile(ino) => {
+                    let src_reader = source_reader.expect("source entry has a reader");
+                    let overrides = (chown_override, chmod_override);
+                    copy_inode(&mut overlay, dest_path, src_reader, *ino, overrides)?;
                 }
             }
         }
@@ -1028,6 +1007,47 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
             data_bytes_written: committed.data_bytes_written,
         })
     }
+}
+
+type CopyOverrides<'a> = (Option<(Option<u32>, Option<u32>)>, Option<&'a ChmodSpec>);
+
+fn copy_inode(
+    overlay: &mut ImageOverlay,
+    dest_path: &str,
+    src_reader: &ImageReader,
+    ino: ImageInodeId,
+    (chown, chmod): CopyOverrides<'_>,
+) -> Result<(), ImageError> {
+    let inode = src_reader.getattr(ino)?;
+    let mut meta = OverlayNodeMeta::from_inode(inode);
+    apply_copy_overrides(&mut meta, inode.kind.is_dir(), chown, chmod);
+    let (major, minor) = (inode.rdev_major, inode.rdev_minor);
+    match inode.kind {
+        InodeKind::Directory => overlay.mkdir(dest_path, meta)?,
+        InodeKind::Regular => {
+            let extents = src_reader.file_extents(ino)?;
+            overlay.put_file_extents(dest_path, meta, inode.size, extents)?
+        }
+        InodeKind::Symlink => {
+            let target = src_reader.readlink(ino)?.to_vec();
+            overlay.symlink_with_meta(dest_path, meta, target)?
+        }
+        InodeKind::CharDevice => overlay.mknod_char(dest_path, meta, major, minor)?,
+        InodeKind::BlockDevice => overlay.mknod_block(dest_path, meta, major, minor)?,
+        InodeKind::Fifo => overlay.mknod_fifo(dest_path, meta)?,
+    };
+    Ok(())
+}
+
+fn is_tar_archive<S: BlobStore + ?Sized>(
+    reader: Option<&ImageReader>,
+    store: &S,
+    ino: ImageInodeId,
+) -> Result<bool, ImageError> {
+    let Some(reader) = reader.filter(|r| r.getattr(ino).is_ok_and(|i| i.kind.is_regular())) else {
+        return Ok(false);
+    };
+    sniff_tar_archive(&reader.read_file_range(store, ino, 0, 64 * 1024)?)
 }
 
 struct SingleStepOutput {

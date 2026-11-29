@@ -137,7 +137,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; fini
 # `rvisor-image` Overlay Commit (`ImageOverlay`) & Step-Cached `ImageBuildExecutor` Benchmarks
 
 Crate-level storage micro-benchmark comparing:
-1. **Zero-copy extent-level overlay splicing (`apply_overlay_to_image` + `OverlayFileData::ExtentPatches`)** vs **full-file rewrite (`OverlayFileData::Bytes`)** vs **metadata-only copy-up (`chmod` + `chown`)** on a 100 MiB multi-extent file + 200 small files in `LocalDirStore` (`blob_cap = 8 MiB`).
+1. **Zero-copy extent-level overlay splicing (`apply_overlay_to_image` + `ImageOverlay::patch_file_extents`)** vs **full-file rewrite (`ImageOverlay::write_file`)** vs **metadata-only copy-up (`chmod` + `chown`)** on a 100 MiB multi-extent file + 200 small files in `LocalDirStore` (`blob_cap = 8 MiB`).
 2. **Multi-stage `ImageBuildExecutor`** cold builds (with `FamilyArenaStore` isolation + live-closure copy-out + O(1) prefix purge) vs warm 100% cache-hit rebuilds vs partial-invalidation rebuilds.
 
 ## Command
@@ -177,7 +177,7 @@ The 4 KiB splice and metadata-only rows each have one outlier trial near 5 ms; t
 
 ## What Was Decided
 
-- **Extent-level splicing (`OverlayFileData::ExtentPatches`):** a 4 KiB edit inside a 100 MiB multi-extent file commits in `0.397 .. 1.336 ms` (invocation medians) writing exactly `4,096 B`, against `210 .. 234 ms` and `104,857,600 B` for a full-file rewrite in the same runs; metadata-only `chmod`+`chown` of 100 files writes `0 B`.
+- **Extent-level splicing (`ImageOverlay::patch_file_extents`):** a 4 KiB edit inside a 100 MiB multi-extent file commits in `0.397 .. 1.336 ms` (invocation medians) writing exactly `4,096 B`, against `210 .. 234 ms` and `104,857,600 B` for a full-file rewrite in the same runs; metadata-only `chmod`+`chown` of 100 files writes `0 B`.
 - **Per-build `FamilyArenaStore` isolation + live-closure copy-out:** keeps dead multi-stage builder outputs (`16 MiB` intermediate objects + intermediate `RVIM` step indexes) out of the global shared store, copying out only the surviving `1 MiB` binary + final `RVIM` index (`2` blobs, `1,049,375 B`) and purging `17.0 MiB` of dead step state in `1.8 .. 2.6 ms` (invocation medians) with `0 B` GC mark traversal. The `BuildIndex` it writes to the shared store lists only images resident there.
 - **Step-level `BuildIndex` caching:** warm 100% hit rebuilds take `0.85 .. 0.98 ms` and single-file downstream changes `0.98 .. 1.27 ms` (invocation medians), against `39 .. 45 ms` cold in the same runs, with `0` `StepRunner` invocations.
 - **Not decided here:** these runs do not compare the review fixes against the previous commit (`b191f85`) in the same session, so they say nothing about whether the fixes changed any of these timings.
