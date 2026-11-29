@@ -227,6 +227,17 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 else {
                     return None;
                 };
+                // Guest VAs interpreted in the broker's va_space: denied until the native
+                // probe shows broker/stub address-space semantics.
+                if matches!(
+                    cmd,
+                    c::UVM_REGISTER_CHANNEL | c::UVM_MAP_EXTERNAL_ALLOCATION
+                ) {
+                    return Some(Err(PassthroughError::IoctlDenied {
+                        request,
+                        required: crate::passthrough::CapabilityMask::NONE,
+                    }));
+                }
                 let caps = capability_mask_to_driver_caps(fd.capabilities);
                 Some(
                     abi.check_uvm_ioctl(cmd, caps, len as u32)
@@ -944,7 +955,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 required: crate::passthrough::CapabilityMask::NONE,
             });
         }
-        self.require_client(p.h_root.0)?;
+        // A zero `hMemory` (RM picks the handle) only checks the parent; handle 0 is never tracked.
+        let h_memory_in = read_u64(&primary, c::NVOS32_ALLOC_SIZE_HMEMORY_OFFSET as usize) as u32;
+        self.precheck_new_object(p.h_root.0, p.h_object_parent.0, h_memory_in)?;
         let address_off = c::NVOS32_ALLOC_SIZE_ADDRESS_OFFSET as usize;
         let address = read_u64(&primary, address_off);
         let nested = if address == 0 {

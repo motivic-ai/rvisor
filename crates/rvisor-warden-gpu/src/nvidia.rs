@@ -1060,6 +1060,9 @@ const fn is_untranslated_topology_or_isolation_rm_control(cmd: u32) -> bool {
             | c::NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS
             | c::NV2080_CTRL_CMD_GPU_GET_PARTITION_CAPACITY
             | c::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS
+            // Host GPU / compute instance UUIDs (UVM expects the guest-visible ones)
+            | c::NVC637_CTRL_CMD_GET_UUID
+            | c::NVC638_CTRL_CMD_GET_UUID
             // Multicast fabric GPU attach / system-wide CC GPU state / sibling CI listing
             | c::NV00FD_CTRL_CMD_ATTACH_GPU
             | c::NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_GPUS_STATE
@@ -1559,6 +1562,14 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             device_kind,
             Some(VirtualDeviceKind::NvidiaCtl | VirtualDeviceKind::NvidiaGpu { .. })
         );
+        // The driver copies `_IOC_SIZE` bytes, so a different `param_len` would let a block
+        // be translated under one layout and executed under another (gVisor `frontendIoctlCmd`).
+        let ioc_size = ((request >> 16) & 0x3FFF) as usize;
+        if self.driver_abi.is_some() && is_frontend_fd && request > 0xFF && ioc_size != param_len {
+            return Err(PassthroughError::ValidationFailed(format!(
+                "ioctl 0x{request:x}: _IOC_SIZE {ioc_size} != parameter size {param_len}"
+            )));
+        }
         if caller == IoctlCaller::Guest
             && is_frontend_fd
             && extract_frontend_nr(request) == Some(crate::abi::constants::NV_ESC_IOCTL_XFER_CMD)

@@ -266,7 +266,7 @@ back); they differ only in whether FD-bearing ioctls may ride the SHM ring.
 
 ### Environment & Reproduction
 
-- **Machine:** x86-64, 32 hardware threads, WSL2 Linux `6.18.58.1-microsoft-standard-WSL2` (nested
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D (16 cores, 32 hardware threads), WSL2 Linux `6.18.58.1-microsoft-standard-WSL2` (nested
   virtualisation), shared with other agents' builds and tests (load average 33–51 during the run).
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
 - **Benchmark:** `examples/patch_bench` (real `BrokerServer` child process with a no-op executor that

@@ -135,11 +135,18 @@ impl PatchScratch {
         })
     }
 
-    /// Start of a `len`-byte block placed (64-byte aligned) as close to the guard page as possible.
+    /// Start of a `len`-byte block placed (64-byte aligned) as close to the guard page as
+    /// possible; the slack up to the guard page is zeroed so no earlier call's bytes remain.
     fn block(&self, len: usize) -> *mut u8 {
         let start = self.cap - len.next_multiple_of(64).min(self.cap);
-        // SAFETY: `start <= self.cap`, inside the mapping.
-        unsafe { self.ptr.add(start) }
+        let slack_start = (start + len).min(self.cap);
+        // SAFETY: `start <= slack_start <= self.cap`, all inside the read-write mapping.
+        unsafe {
+            self.ptr
+                .add(slack_start)
+                .write_bytes(0, self.cap - slack_start);
+            self.ptr.add(start)
+        }
     }
 }
 

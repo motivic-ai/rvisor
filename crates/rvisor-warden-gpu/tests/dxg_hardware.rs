@@ -2010,7 +2010,8 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
     // 2. `_IOWR('F', NV_ESC_RM_CONTROL, ...)` MUST run RM control validation
     //    and output filtering (never bypass into `_ => Ok(())`)!
     // -----------------------------------------------------------------------
-    let rm_ctrl_iowr = nv_iowr(nv_abi_const::NV_ESC_RM_CONTROL, 32);
+    // `_IOC_SIZE` must equal the (flat) block length on ABI-wired proxies.
+    let rm_ctrl_iowr = |len: usize| nv_iowr(nv_abi_const::NV_ESC_RM_CONTROL, len as u32);
 
     // 2a. Valid GET_ATTACHED_IDS via `_IOWR('F', NV_ESC_RM_CONTROL, ...)` MUST
     //     filter out unassigned host GPU 0x100 and emit ONLY VIRTUAL_GPU_ID_BASE!
@@ -2029,7 +2030,7 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
         .ioctl(
             IoctlCaller::Guest,
             ctl.guest_fd,
-            rm_ctrl_iowr,
+            rm_ctrl_iowr(attached_buf.len()),
             0x55_1000,
             attached_buf.len(),
             mem.as_ref(),
@@ -2071,7 +2072,7 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
         proxy.ioctl(
             IoctlCaller::Guest,
             ctl.guest_fd,
-            rm_ctrl_iowr,
+            rm_ctrl_iowr(bad_id_buf.len()),
             0x55_1400,
             bad_id_buf.len(),
             mem.as_ref(),
@@ -2202,11 +2203,10 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
     // 4. `NV_ESC_RM_ALLOC` oversized payload (> `spec.max_payload` == 48 B)
     //    MUST be rejected with `ParamTooLarge` BEFORE touching broker!
     // -----------------------------------------------------------------------
-    let rm_alloc_iowr = nv_iowr(nv_abi_const::NV_ESC_RM_ALLOC, 48);
     for (req, bad_len) in [
         (NV_ESC_RM_ALLOC, 49usize),
         (NV_ESC_RM_ALLOC, 4096),
-        (rm_alloc_iowr, 64),
+        (nv_iowr(nv_abi_const::NV_ESC_RM_ALLOC, 64), 64),
     ] {
         assert!(
             matches!(

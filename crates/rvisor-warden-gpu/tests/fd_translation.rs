@@ -20,9 +20,8 @@ use rvisor_warden_gpu::abi::structs::{
     Nv0000CtrlOsUnixExportObjectToFdParams, Nv0005AllocParameters, NvIoctlAllocOsEvent,
     NvIoctlNvos02ParametersWithFd, NvIoctlNvos33ParametersWithFd, NvIoctlRegisterFd, NvIoctlXfer,
     Nvos02Parameters, Nvos21Parameters, Nvos32Parameters, Nvos33Parameters, Nvos54Parameters,
-    Nvos55Parameters, Nvos64Parameters, UvmGpuMappingAttributes, UvmMapExternalAllocationParams,
-    UvmMmInitializeParams, UvmRegisterChannelParams, UvmRegisterGpuParams,
-    UvmRegisterGpuVaspaceParams,
+    Nvos55Parameters, Nvos64Parameters, UvmMapExternalAllocationParams, UvmMmInitializeParams,
+    UvmRegisterChannelParams, UvmRegisterGpuParams, UvmRegisterGpuVaspaceParams,
 };
 use rvisor_warden_gpu::abi::{NvHandle, NvP64, NvUuid};
 use rvisor_warden_gpu::nvidia::{
@@ -762,60 +761,51 @@ fn uvm_register_family_translates_rm_ctrl_fd_and_uuid_and_restores_guest_bytes()
     }
     .to_bytes();
     let mut map = UvmMapExternalAllocationParams {
-        gpu_attributes_count: 2,
+        gpu_attributes_count: 1,
         rm_ctrl_fd: rig.ctl.guest_fd.0 as i32,
         h_client: CLIENT,
         ..Default::default()
     };
     map.per_gpu_attributes[0].gpu_uuid = NvUuid { uuid: MIG_UUID };
-    map.per_gpu_attributes[1].gpu_uuid = NvUuid { uuid: MIG_UUID };
     let map = map.to_bytes();
-    let attr0 = offset_of!(UvmMapExternalAllocationParams, per_gpu_attributes)
-        + offset_of!(UvmGpuMappingAttributes, gpu_uuid);
-    let attr1 = attr0 + size_of::<UvmGpuMappingAttributes>();
 
-    for (cmd, bytes, fd_off, uuid_offs) in [
+    // Guest VAs in the broker's va_space: denied until the native probe, even when valid.
+    let before = rig.dispatched();
+    for (cmd, bytes) in [
+        (c::UVM_REGISTER_CHANNEL, channel),
+        (c::UVM_MAP_EXTERNAL_ALLOCATION, map),
+    ] {
+        rig.put(A, &bytes);
+        assert!(matches!(
+            rig.ioctl(&rig.uvm, u64::from(cmd), bytes.len()),
+            Err(PassthroughError::IoctlDenied { .. })
+        ));
+    }
+    assert_eq!(rig.dispatched(), before);
+
+    for (cmd, bytes, fd_off) in [
         (
             c::UVM_REGISTER_GPU,
             reg,
             offset_of!(UvmRegisterGpuParams, rm_ctrl_fd),
-            vec![0],
         ),
         (
             c::UVM_REGISTER_GPU_VASPACE,
             vaspace,
             offset_of!(UvmRegisterGpuVaspaceParams, rm_ctrl_fd),
-            vec![0],
-        ),
-        (
-            c::UVM_REGISTER_CHANNEL,
-            channel,
-            offset_of!(UvmRegisterChannelParams, rm_ctrl_fd),
-            vec![0],
-        ),
-        (
-            c::UVM_MAP_EXTERNAL_ALLOCATION,
-            map,
-            offset_of!(UvmMapExternalAllocationParams, rm_ctrl_fd),
-            vec![attr0, attr1],
         ),
     ] {
         let len = bytes.len();
-        // A driver that echoes host UUIDs into its output.
-        let offs = uuid_offs.clone();
-        rig.respond(move |_, buf| {
-            for &o in &offs {
-                buf[o..o + 16].copy_from_slice(&HOST_UUID);
-            }
+        // A driver that echoes the host UUID into its output.
+        rig.respond(|_, buf| {
+            buf[..16].copy_from_slice(&HOST_UUID);
             0
         });
         rig.put(A, &bytes);
         rig.ioctl(&rig.uvm, u64::from(cmd), len).unwrap();
         let seen = rig.last_seen().2;
         assert_eq!(i32_at(&seen, fd_off), ctl_broker, "cmd 0x{cmd:x}");
-        for &o in &uuid_offs {
-            assert_eq!(&seen[o..o + 16], &HOST_UUID, "driver gets the host UUID");
-        }
+        assert_eq!(&seen[..16], &HOST_UUID, "driver gets the host UUID");
         let out = rig.get(A, len);
         assert_eq!(i32_at(&out, fd_off), rig.ctl.guest_fd.0 as i32);
         assert!(
@@ -838,7 +828,7 @@ fn uvm_register_family_translates_rm_ctrl_fd_and_uuid_and_restores_guest_bytes()
             assert!(rig.ioctl(&rig.uvm, u64::from(cmd), len).is_err());
         }
         let mut host = bytes.clone();
-        host[uuid_offs[0]..uuid_offs[0] + 16].copy_from_slice(&HOST_UUID);
+        host[..16].copy_from_slice(&HOST_UUID);
         rig.put(A, &host);
         assert!(matches!(
             rig.ioctl(&rig.uvm, u64::from(cmd), len),
@@ -848,19 +838,6 @@ fn uvm_register_family_translates_rm_ctrl_fd_and_uuid_and_restores_guest_bytes()
         assert!(rig.ioctl(&rig.uvm, u64::from(cmd), len - 4).is_err());
         assert_eq!(rig.dispatched(), before);
     }
-
-    let count_off = offset_of!(UvmMapExternalAllocationParams, gpu_attributes_count);
-    let mut too_many = vec![0u8; UvmMapExternalAllocationParams::SIZE];
-    too_many[count_off..count_off + 8].copy_from_slice(&257u64.to_le_bytes());
-    rig.put(A, &too_many);
-    assert!(
-        rig.ioctl(
-            &rig.uvm,
-            u64::from(c::UVM_MAP_EXTERNAL_ALLOCATION),
-            too_many.len()
-        )
-        .is_err()
-    );
 }
 
 #[test]
@@ -1028,4 +1005,110 @@ fn staged_path_requires_an_abi_wired_proxy() {
         Err(PassthroughError::IoctlDenied { .. })
     ));
     assert_eq!(proxy.passthrough().dispatched_ioctl_count(), 0);
+}
+
+#[test]
+fn ioc_size_must_equal_param_len_so_real_blocks_never_take_the_flat_path() {
+    let rig = Rig::new();
+    // Review repro: a real NVOS21 for a compute class whose `pAllocParms` is a raw guest
+    // pointer, sent as `_IOWR(.., 32)` with a 40-byte (flat-layout) length.
+    let alloc = Nvos21Parameters {
+        h_root: NvHandle(CLIENT),
+        h_object_parent: NvHandle(DEVICE),
+        h_object_new: NvHandle(0xA0),
+        h_class: 0xC7C0,
+        p_alloc_parms: NvP64(0x7fff_dead_b000),
+        ..Default::default()
+    };
+    let mut block = alloc.to_bytes();
+    block.resize(40, 0);
+    rig.put(A, &block);
+    let before = rig.dispatched();
+    for (r, len) in [
+        (nv_iowr(c::NV_ESC_RM_ALLOC, 32), 40),
+        (nv_iowr(c::NV_ESC_RM_ALLOC, 48), 40),
+        (nv_iowr(c::NV_ESC_RM_ALLOC, 40), 32),
+    ] {
+        assert!(matches!(
+            rig.ioctl(&rig.ctl, r, len),
+            Err(PassthroughError::ValidationFailed(_))
+        ));
+    }
+
+    // RM_CONTROL: a real NVOS54 header followed by flat-looking payload bytes.
+    let mut ctl = Nvos54Parameters {
+        h_client: NvHandle(CLIENT),
+        h_object: NvHandle(CLIENT),
+        cmd: c::NV2080_CTRL_CMD_MC_GET_ARCH_INFO,
+        flags: 0,
+        params: NvP64(0x7fff_dead_b000),
+        params_size: 8,
+        status: 0,
+    }
+    .to_bytes();
+    ctl.resize(56, 0);
+    rig.put(A, &ctl);
+    for (r, len) in [
+        (nv_iowr(c::NV_ESC_RM_CONTROL, 32), 56),
+        (nv_iowr(c::NV_ESC_RM_CONTROL, 56), 32),
+    ] {
+        assert!(matches!(
+            rig.ioctl(&rig.ctl, r, len),
+            Err(PassthroughError::ValidationFailed(_))
+        ));
+    }
+    assert_eq!(rig.dispatched(), before);
+}
+
+#[test]
+fn vid_heap_alloc_size_prechecks_parent_and_handle_before_dispatch() {
+    let rig = Rig::new();
+    let hmem_off = c::NVOS32_ALLOC_SIZE_HMEMORY_OFFSET as usize;
+    let alloc = |parent: u32, h_memory: u32| {
+        let mut p = Nvos32Parameters {
+            h_root: NvHandle(CLIENT),
+            h_object_parent: NvHandle(parent),
+            function: c::NVOS32_FUNCTION_ALLOC_SIZE,
+            ..Default::default()
+        }
+        .to_bytes();
+        p[hmem_off..hmem_off + 4].copy_from_slice(&h_memory.to_le_bytes());
+        p
+    };
+    let req = nv_iowr(c::NV_ESC_RM_VID_HEAP_CONTROL, 184);
+    let before = rig.dispatched();
+    // Unknown parent, and a handle that already exists.
+    for p in [alloc(0x4444, 0), alloc(DEVICE, DEVICE)] {
+        rig.put(A, &p);
+        assert!(rig.ioctl(&rig.ctl, req, 184).is_err());
+    }
+    assert_eq!(rig.dispatched(), before);
+    rig.put(A, &alloc(DEVICE, 0x67));
+    rig.ioctl(&rig.ctl, req, 184).unwrap();
+    assert_eq!(rig.dispatched(), before + 1);
+}
+
+#[test]
+fn real_layout_rm_control_denies_host_instance_uuid_controls() {
+    let rig = Rig::new();
+    let abi = rig.proxy.driver_abi().unwrap();
+    let before = rig.dispatched();
+    for cmd in [c::NVC637_CTRL_CMD_GET_UUID, c::NVC638_CTRL_CMD_GET_UUID] {
+        let size = abi.rm_control(cmd).unwrap().max_payload;
+        let p = Nvos54Parameters {
+            h_client: NvHandle(CLIENT),
+            h_object: NvHandle(CLIENT),
+            cmd,
+            flags: 0,
+            params: NvP64(B),
+            params_size: size,
+            status: 0,
+        };
+        rig.put(A, &p.to_bytes());
+        assert!(matches!(
+            rig.ioctl(&rig.ctl, nv_iowr(c::NV_ESC_RM_CONTROL, 32), 32),
+            Err(PassthroughError::IoctlDenied { .. })
+        ));
+    }
+    assert_eq!(rig.dispatched(), before);
 }
