@@ -13,6 +13,7 @@ pub mod clock;
 pub mod error;
 pub mod log;
 pub mod proto;
+pub mod server;
 pub mod service;
 pub mod tree;
 
@@ -30,6 +31,7 @@ pub use proto::{
     VolumeRequestEnvelope, VolumeResponse, WireVolumeError, is_supported_volume_version,
     negotiate_volume_version,
 };
+pub use server::{BoundAddress, ListenEndpoint, VolumeClient, VolumeServer, VolumeServerHandle};
 pub use service::{SnapshotRecord, VolumeService, VolumeServiceConfig};
 pub use tree::{
     CowVolumeTree, TREE_SHARD_FANOUT, TreeInode, VOLUME_TREE_PAYLOAD_VERSION, VolumeTreeSnapshot,

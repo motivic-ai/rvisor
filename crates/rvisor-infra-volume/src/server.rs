@@ -1,0 +1,452 @@
+//! Framed binary wire server and client for `rvisor-infra-volume` over TCP and Unix domain sockets.
+
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::error::VolumeError;
+use crate::proto::{
+    MIN_VOLUME_PROTO_VERSION, SessionId, VOLUME_PROTO_VERSION, VolumeMessage, VolumeRequest,
+    VolumeRequestEnvelope, VolumeResponse, WireVolumeError, negotiate_volume_version,
+};
+use crate::service::VolumeService;
+
+/// Requested listen endpoint parsed from `--listen`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ListenEndpoint {
+    Tcp(String),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl ListenEndpoint {
+    /// Parse a CLI `--listen` specification into a TCP or Unix socket endpoint.
+    ///
+    /// Prefix `unix://` or `unix:`, or any path starting with `/` or `./`, selects a Unix domain
+    /// socket; otherwise the argument is interpreted as a TCP `host:port` socket address.
+    pub fn parse(spec: &str) -> Result<Self, VolumeError> {
+        if spec.is_empty() {
+            return Err(VolumeError::InvalidArgument(
+                "--listen endpoint cannot be empty".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            if let Some(path) = spec.strip_prefix("unix://") {
+                return Ok(Self::Unix(PathBuf::from(path)));
+            }
+            if let Some(path) = spec.strip_prefix("unix:") {
+                return Ok(Self::Unix(PathBuf::from(path)));
+            }
+            if spec.starts_with('/') || spec.starts_with("./") {
+                return Ok(Self::Unix(PathBuf::from(spec)));
+            }
+        }
+        Ok(Self::Tcp(spec.to_owned()))
+    }
+}
+
+/// Concrete bound listener address reported by [`VolumeServer::bound_addr`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BoundAddress {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl fmt::Display for BoundAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(addr) => write!(f, "{addr}"),
+            #[cfg(unix)]
+            Self::Unix(path) => write!(f, "unix://{}", path.display()),
+        }
+    }
+}
+
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(UnixListener, PathBuf),
+}
+
+/// Running or bound wire server exposing a [`VolumeService`] over [`VolumeMessage`] frames.
+pub struct VolumeServer {
+    listener: Listener,
+    bound: BoundAddress,
+    service: Arc<VolumeService>,
+}
+
+impl VolumeServer {
+    /// Bind a listener on `endpoint` backed by `service`.
+    pub fn bind(
+        endpoint: ListenEndpoint,
+        service: Arc<VolumeService>,
+    ) -> Result<Self, VolumeError> {
+        match endpoint {
+            ListenEndpoint::Tcp(addr_str) => {
+                let listener = TcpListener::bind(&addr_str)?;
+                let local = listener.local_addr()?;
+                listener.set_nonblocking(true)?;
+                Ok(Self {
+                    listener: Listener::Tcp(listener),
+                    bound: BoundAddress::Tcp(local),
+                    service,
+                })
+            }
+            #[cfg(unix)]
+            ListenEndpoint::Unix(path) => {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                let listener = UnixListener::bind(&path)?;
+                listener.set_nonblocking(true)?;
+                Ok(Self {
+                    listener: Listener::Unix(listener, path.clone()),
+                    bound: BoundAddress::Unix(path),
+                    service,
+                })
+            }
+        }
+    }
+
+    /// Return the actual bound address (resolving ephemeral TCP port `0`).
+    pub fn bound_addr(&self) -> &BoundAddress {
+        &self.bound
+    }
+
+    /// Atomically write [`Self::bound_addr`] to `path` so external launchers observe readiness
+    /// without observing partial files.
+    pub fn write_addr_file(&self, path: &Path) -> Result<(), VolumeError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let pid = std::process::id();
+        let tmp = loop {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!(".addr.tmp-{pid}-{n}"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut f) => {
+                    writeln!(f, "{}", self.bound)?;
+                    f.sync_all()?;
+                    break candidate;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(VolumeError::Io(e)),
+            }
+        };
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Run the accept loop on the current thread until the stop flag (never set here) triggers.
+    pub fn serve_forever(self) -> Result<(), VolumeError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        run_accept_loop(self.listener, self.service, stop)
+    }
+
+    /// Spawn the accept loop on a background thread and return a drop-stopping handle.
+    pub fn spawn(self) -> VolumeServerHandle {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let bound = self.bound.clone();
+        let listener = self.listener;
+        let service = self.service;
+        let join = thread::Builder::new()
+            .name("rvisor-volume-server".into())
+            .spawn(move || {
+                let _ = run_accept_loop(listener, service, stop_bg);
+            })
+            .expect("spawn volume server thread");
+        VolumeServerHandle {
+            bound,
+            stop,
+            join: Some(join),
+        }
+    }
+}
+
+/// Handle to a background [`VolumeServer`] that shuts down cleanly on drop.
+pub struct VolumeServerHandle {
+    bound: BoundAddress,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl VolumeServerHandle {
+    pub fn bound_addr(&self) -> &BoundAddress {
+        &self.bound
+    }
+
+    /// Signal the server to stop accepting new connections and wait for the accept thread to exit.
+    pub fn shutdown(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for VolumeServerHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+fn run_accept_loop(
+    listener: Listener,
+    service: Arc<VolumeService>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), VolumeError> {
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        match &listener {
+            Listener::Tcp(tcp) => match tcp.accept() {
+                Ok((stream, _peer)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_nodelay(true);
+                    let svc = Arc::clone(&service);
+                    let stop_conn = Arc::clone(&stop);
+                    if let Ok(h) = thread::Builder::new()
+                        .name("rvisor-vol-conn".into())
+                        .spawn(move || handle_connection(stream, svc, stop_conn))
+                    {
+                        workers.push(h);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(VolumeError::Io(e)),
+            },
+            #[cfg(unix)]
+            Listener::Unix(unix, _) => match unix.accept() {
+                Ok((stream, _peer)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let svc = Arc::clone(&service);
+                    let stop_conn = Arc::clone(&stop);
+                    if let Ok(h) = thread::Builder::new()
+                        .name("rvisor-vol-conn".into())
+                        .spawn(move || handle_connection(stream, svc, stop_conn))
+                    {
+                        workers.push(h);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(VolumeError::Io(e)),
+            },
+        }
+        workers.retain(|h| !h.is_finished());
+    }
+
+    #[cfg(unix)]
+    if let Listener::Unix(_, path) = listener {
+        let _ = fs::remove_file(path);
+    }
+
+    for h in workers {
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+fn handle_connection<S: Read + Write>(
+    mut stream: S,
+    service: Arc<VolumeService>,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        let frame = match VolumeMessage::read_from(&mut stream) {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(_) => break,
+        };
+        let (header, msg) = frame;
+        let reply = match msg {
+            VolumeMessage::Hello {
+                min_version,
+                max_version,
+            } => match negotiate_volume_version(min_version, max_version) {
+                Some(negotiated_version) => VolumeMessage::HelloAck { negotiated_version },
+                None => VolumeMessage::Response(Err(WireVolumeError {
+                    code: 24,
+                    message: format!(
+                        "unsupported volume protocol version range [{min_version}..={max_version}]"
+                    ),
+                })),
+            },
+            VolumeMessage::Request(env) => {
+                let res = service.execute(env).map_err(|e| WireVolumeError::from(&e));
+                VolumeMessage::Response(res)
+            }
+            _ => VolumeMessage::Response(Err(WireVolumeError {
+                code: 20,
+                message: "unexpected message kind sent from client".into(),
+            })),
+        };
+        if reply.write_to(&mut stream, header.correlation_id).is_err() {
+            break;
+        }
+    }
+}
+
+enum ClientStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl Read for ClientStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ClientStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+/// Synchronous wire client for `rvisor-infra-volume` over TCP or Unix domain sockets.
+pub struct VolumeClient {
+    stream: ClientStream,
+    next_corr_id: u64,
+}
+
+impl VolumeClient {
+    /// Connect to a TCP `rvisor-infra-volume` endpoint.
+    pub fn connect_tcp(addr: SocketAddr) -> Result<Self, VolumeError> {
+        let stream = TcpStream::connect(addr)?;
+        let _ = stream.set_nodelay(true);
+        Ok(Self {
+            stream: ClientStream::Tcp(stream),
+            next_corr_id: 1,
+        })
+    }
+
+    /// Connect to a Unix domain socket `rvisor-infra-volume` endpoint.
+    #[cfg(unix)]
+    pub fn connect_unix(path: impl AsRef<Path>) -> Result<Self, VolumeError> {
+        let stream = UnixStream::connect(path)?;
+        Ok(Self {
+            stream: ClientStream::Unix(stream),
+            next_corr_id: 1,
+        })
+    }
+
+    /// Connect using a [`BoundAddress`].
+    pub fn connect(addr: &BoundAddress) -> Result<Self, VolumeError> {
+        match addr {
+            BoundAddress::Tcp(sa) => Self::connect_tcp(*sa),
+            #[cfg(unix)]
+            BoundAddress::Unix(p) => Self::connect_unix(p),
+        }
+    }
+
+    /// Perform protocol version negotiation (`Hello` / `HelloAck`).
+    pub fn handshake(&mut self) -> Result<u16, VolumeError> {
+        let corr = self.next_corr_id;
+        self.next_corr_id = self.next_corr_id.saturating_add(1);
+        VolumeMessage::Hello {
+            min_version: MIN_VOLUME_PROTO_VERSION,
+            max_version: VOLUME_PROTO_VERSION,
+        }
+        .write_to(&mut self.stream, corr)?;
+        let Some((hdr, msg)) = VolumeMessage::read_from(&mut self.stream)? else {
+            return Err(VolumeError::InvalidArgument(
+                "connection closed during volume handshake".into(),
+            ));
+        };
+        if hdr.correlation_id != corr {
+            return Err(VolumeError::InvalidArgument(format!(
+                "correlation id mismatch: expected {corr}, got {}",
+                hdr.correlation_id
+            )));
+        }
+        match msg {
+            VolumeMessage::HelloAck { negotiated_version } => Ok(negotiated_version),
+            VolumeMessage::Response(Err(err)) => Err(err.into()),
+            other => Err(VolumeError::InvalidArgument(format!(
+                "unexpected handshake response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Send a single framed [`VolumeRequest`] and wait for its [`VolumeResponse`].
+    pub fn call(
+        &mut self,
+        session_id: SessionId,
+        seq: u64,
+        request: VolumeRequest,
+    ) -> Result<VolumeResponse, VolumeError> {
+        let corr = self.next_corr_id;
+        self.next_corr_id = self.next_corr_id.saturating_add(1);
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id,
+            seq,
+            request,
+        })
+        .write_to(&mut self.stream, corr)?;
+        let Some((hdr, msg)) = VolumeMessage::read_from(&mut self.stream)? else {
+            return Err(VolumeError::InvalidArgument(
+                "connection closed before volume RPC reply".into(),
+            ));
+        };
+        if hdr.correlation_id != corr {
+            return Err(VolumeError::InvalidArgument(format!(
+                "correlation id mismatch: expected {corr}, got {}",
+                hdr.correlation_id
+            )));
+        }
+        match msg {
+            VolumeMessage::Response(Ok(resp)) => Ok(resp),
+            VolumeMessage::Response(Err(err)) => Err(err.into()),
+            other => Err(VolumeError::InvalidArgument(format!(
+                "unexpected reply frame: {other:?}"
+            ))),
+        }
+    }
+}
