@@ -1,30 +1,32 @@
 # Network Swath Status & Architecture
 
-**Crates owned:** `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge`
+**Crates owned:** `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all strictly `#![forbid(unsafe_code)]` across every crate root, test, benchmark, and evaluation harness)
+**Permanent test suite on `main`:** **209 passed, 0 failed, 0 ignored** (`rvisor-kernel-net`: 126 incl. 71 ported gVisor TCP conformance tests; `rvisor-worker-switch`: 37; `rvisor-infra-edge`: 46 incl. 7 full 3-crate M6 E2E dataplane demos and 6 proxy-tier acceptance tests)
+
 **Cross-swath tracking issues:**
 - `#11` (`[to:storage]` `rvisor-ring` NIC seam) — **Closed** (verified end-to-end in PR `#85`)
-- `#12` (`[to:control]` worker/log/API/membership seams) — Open / aligned
+- `#12` (`[to:control]` worker/log/API/membership seams) — Open / aligned (`rvisor-worker --personality switch` wired in `04af93f`)
 - `#13` (`[to:kernel]` table/frames/fs/snapshot seams) — Open / aligned
 - `#55` (`[to:network]` `#![forbid(unsafe_code)]` on `acceptance_t7_t10.rs`) — **Closed** (fixed in PR `#69`)
-- `#101` (`[to:network]` shared-address port-443 proxy tier & replica-pool balancing) — Active (`net-proxy-tier`)
-- `#105` (`[to:control]` `rvisor-infra-api` name/service directory & cert key source seam for `#101`) — Open
+- `#101` (`[to:network]` shared-address port-443 proxy tier & replica-pool balancing) — **Answered & implemented** in PR `#131` (`e590a41`)
+- `#105` (`[to:control]` `rvisor-infra-api` name/service directory & cert key source seam for `#101`) — Open / aligned with `control`
 
-## Current Status
+## Merged Packages & Deliverables
 
-| Package | Crate | Status | PR / Branch |
+| Package | Crate(s) | Status | PR / Merge Commit |
 |---|---|---|---|
-| **T1** Stack evaluation (`smoltcp 0.14` vs `netstack3-core` vs custom table-backed stack) + `BENCHMARKS.md` | `rvisor-kernel-net` | **Merged** | PR `#64` (`7d2020d`) |
-| **T2 / T8** Production columnar/4 KiB CoW extent-buffered/32-shard TCP/IP/UDP/ICMP stack, egress NAT, guardrail, durable/transient snapshots, clone reset, M8 schema upgrades, `/proc/net`, 71 gVisor TCP conformance tests | `rvisor-kernel-net` | **Merged** | PR `#102` |
+| **T1** Stack evaluation (`smoltcp 0.14` vs `netstack3-core 0.1` vs custom table-backed stack) + `BENCHMARKS.md` | `rvisor-kernel-net` | **Merged** | PR `#64` (`7d2020d`) |
+| **T2 / T8** Production columnar (`420 B/conn` V1), 4 KiB CoW extent-buffered, 32-shard TCP/IPv4/IPv6/UDP/ICMP stack, egress port-block NAT, split-SNI/Host guardrail, durable/transient snapshots, clone reset + `sandbox_epoch`, M8 schema upgrades (`V1->V2->V3` + rollback), `/proc/net`, 71 gVisor packet-level TCP conformance tests | `rvisor-kernel-net` | **Merged** | PR `#102` (`9f2836b`) |
 | **T3** `AF_UNIX` + cycle collector (Hazard O:D11.4 safe) | `rvisor-kernel-net` | **Merged** | PR `#41` (`dbadae6`) |
-| **T4** Route netlink, interfaces & Rule 6 `sockopt/` codegen | `rvisor-kernel-net` | **Merged** | PR `#41` (`dbadae6`) |
-| **T9 (Eval)** TLS 1.3 warden/worker split verification & benchmarks | `rvisor-kernel-net` | **Merged** | PR `#45` (`d79e1b6`) |
-| **T9 (Impl)** Production TLS 1.3 Option A2 handshake, serializable record layer, PROXY v2 & worker signer (`ring = "0.17"`) | `rvisor-kernel-net` | **Merged** | PR `#66` (`7b22edd`) |
-| **T5 / T6 / L4** Virtual NIC ring protocol, worker switch & move cutover | `rvisor-worker-switch` | **Merged** | PR `#48` (`44ce19f`) |
-| **T5 `rvisor-ring` Integration** `SharedMemNicPort` + `WardenShmNicHandle` + standby attach + `drain_unconsumed_from` + 3-transport benchmark | `rvisor-worker-switch` | **Merged** | PR `#85` (`006e60a`) |
-| **T7 / T10 / L10** Stateless edge router, SNI proxy, resumable control streams, port-block allocator & hairpin relay | `rvisor-infra-edge` | **Merged** | PR `#42` (`7c1403e`) |
-| **Wire Harmonize + Benchmarks + #55** Canonical 48 B `RVTN` v2 tunnel across switch & edge, real UDP E2E test, Issue #51 `BENCHMARKS.md` (switch & edge) | `rvisor-worker-switch`, `rvisor-infra-edge` | **Merged** | PR `#69` (`e4ba39c`) |
-| **Issue #101 Proxy Tier** Shared-address port-443 proxy evaluation ((a) pass-through vs (b) shared TLS vs (c) tenant-boundary router + HAProxy comparator), replica-pool balancing policies, scale-from-zero hold, dual draining, domain isolation | `rvisor-infra-edge` | In flight | `net-proxy-tier` |
-| **Wave 3B M6 E2E Dataplane** Full 3-crate M6 demos (`NetStack` + `tls` <-> `SharedMemNicPort`/`Switch` <-> `EdgeUdpNode`/`SniProxyServer`) + consolidated `rvisor-kernel-net/BENCHMARKS.md` | `rvisor-worker-switch`, `rvisor-kernel-net` | In flight | `net-e2e-m6-dataplane` |
+| **T4** Route netlink, interfaces & Rule 6 one-file-per-item `sockopt/` codegen | `rvisor-kernel-net` | **Merged** | PR `#41` (`dbadae6`) |
+| **T9 (Eval)** TLS 1.3 warden/worker split empirical verification & benchmarks | `rvisor-kernel-net` | **Merged** | PR `#45` (`d79e1b6`) |
+| **T9 (Impl)** Production TLS 1.3 Option A2 handshake, 120 B/216 B serializable record layer, lazy AEAD restore, `KeyUpdate`, PROXY v2 & worker remote signer (`ring = "0.17"`) | `rvisor-kernel-net` | **Merged** | PR `#66` (`7b22edd`) |
+| **T5 / T6 / L4** Virtual NIC ring protocol, worker switch & live-move cutover | `rvisor-worker-switch` | **Merged** | PR `#48` (`44ce19f`) |
+| **T5 `rvisor-ring` Integration** `SharedMemNicPort` + `WardenShmNicHandle` + `StandbyWardenShmNic` + exact cursor `drain_unconsumed_from` + 3-transport benchmark | `rvisor-worker-switch` | **Merged** | PR `#85` (`006e60a`) |
+| **T7 / T10 / L10** Stateless edge router, SNI proxy, resumable control streams, port-block allocator (Decision 7) & encrypted cross-region hairpin relay | `rvisor-infra-edge` | **Merged** | PR `#42` (`7c1403e`) |
+| **Wire Harmonize + Benchmarks + #55** Canonical 48 B `RVTN` v2 tunnel across switch & edge, real UDP E2E test, Issue `#51` `BENCHMARKS.md` (switch & edge) | `rvisor-worker-switch`, `rvisor-infra-edge` | **Merged** | PR `#69` (`e4ba39c`) |
+| **Issue `#101` Proxy Tier** Shared-address port-443 empirical evaluation (`(a)` pass-through vs `(b)` shared TLS vs `(c)` tenant-boundary router + `HAProxy 2.8.32` yardstick) & production replica-pool proxy tier (`proxy_tier.rs`, balancing policies, scale-from-zero hold, dual draining, domain isolation, ACME HTTP-01) | `rvisor-infra-edge` | **Merged** | PR `#131` (`e590a41`) |
+| **Wave 3B M6 E2E Dataplane** All 7 full 3-crate M6 E2E dataplane demos (`NetStack` + `tls` <-> `SharedMemNicPort`/`Switch` <-> `EdgeUdpNode`/`SniProxyServer`), `m6_e2e_bench`, and consolidated `rvisor-kernel-net/BENCHMARKS.md` (incl. 6.18.58 T3/T4 re-run) | `rvisor-infra-edge`, `rvisor-kernel-net` | **Merged** | PR `#142` (`59394aa`) |
 
 ## What Other Swaths Can Rely On (Merged on `main`)
 
@@ -47,12 +49,17 @@ Implemented identically in `rvisor_infra_edge::port_blocks::EgressBlock` and `rv
 - Bits `31..16`: `block_index: u16` (from `port_start = 1024`, default `64` ports/block = `1,008` blocks/IP)
 - Bits `15..0`: `port_count: u16` (default `64`; `0` = unassigned)
 
-### Bundle Entrypoints & Worker/Control Contracts
-- `rvisor_worker_switch::run_cli(args: &[String]) -> Result<(), String>` is merged and ready for `rvisor-worker --personality switch`.
-- `rvisor_infra_edge::run_cli(args: &[String]) -> Result<(), String>` is merged for local and regional edge runs.
+### Worker & Control-Plane Contracts
+- **`rvisor-worker --personality switch`:** `rvisor_worker_switch::run_cli(args: &[String]) -> Result<(), String>` is already wired into `rvisor-worker` (`04af93f`).
+- **`rvisor-infra-edge` CLI:** `rvisor_infra_edge::run_cli(args: &[String]) -> Result<(), String>` supports `run`, `bench-t10`, `bench-router`, `bench-sni`.
 - **Worker-authoritative switch registration:** Only `rvisor-worker` calls `Switch::{register_sandbox, unregister_sandbox, update_lease_deadline, export_sandbox_state, import_sandbox_state, begin_move_out, prepare_move_in, attach_moved_sandbox, on_worker_departed}`. Wardens supply nothing the switch trusts.
-- **Shared-memory virtual NIC (`rvisor_worker_switch::shm_nic`, PR `#85`):** `SharedMemNicPort`, `WardenShmNicHandle`, `StandbyWardenShmNic` backed directly by `rvisor-ring` (`SCM_RIGHTS` + `SO_PEERCRED`, 64 KiB GSO/GRO, exact byte-cursor `drain_unconsumed_from`, blue-green standby commit/rollback, `eventfd` wake).
+- **Shared-memory virtual NIC (`rvisor_worker_switch::shm_nic`, PR `#85`):** `SharedMemNicPort`, `WardenShmNicHandle`, `StandbyWardenShmNic` backed directly by `rvisor-ring` (`SCM_RIGHTS` + `SO_PEERCRED`, 64 KiB GSO/GRO, exact byte-cursor `drain_unconsumed_from` / `drain_rx_from_checked`, blue-green standby commit/rollback, `eventfd` wake).
 - **Worker TLS remote signer (`rvisor_kernel_net::tls`, PR `#66`):** `WorkerRemoteSigner` + `RemoteSigner` (in-proc & UDS IPC). Private keys stay strictly inside `rvisor-worker` (keyed by `(JobId, CertId)`), behind a dedicated signing thread with per-job token bucket (Hazard B:F4.3) and strict RFC 8446 §4.4.3 98-byte context prefix validation (`[0x20; 64] || b"TLS 1.3, server CertificateVerify\0"`, total length `130` or `146` bytes).
+- **Shared-address port-443 proxy tier (`rvisor_infra_edge::proxy_tier`, PR `#131`, aligned with `control` in `#105`):**
+  - `IngressDirectory` and `ReplicaWakeup` traits ready to wire to `rvisor-infra-api`.
+  - `DomainConfig` (strictly separates `apps_domain` single-label `<= 63 B` wildcard from `api_domain` / `console_domain`), `CustomDomainState::{PendingOwnership, Verified, Revoked}` (constant-time TXT verify + dangling-CNAME quarantine + `AcmeHttp01Server`), `ExposureMode::{SharedProxy, PublicIpv6, DedicatedUrl}`.
+  - Named balancing policies (zero tenant code in proxy): `BalancingPolicy::{RoundRobin, LeastInFlight, BoundedConsistentHash, LeastLoadedReported}` with RAII `InFlightLease`.
+  - `ScaleFromZeroCoordinator` (proxy ClientHello hold with coalesced wakeups, per-service/global conn & byte caps, explicit TLS fatal `internal_error` / HTTP `503 Retry-After`), dual graceful draining (`begin_replica_drain` + `StickyFrontBalancer` / `StickyTcpFrontBalancer`), `PerServiceTenantRouter`, and client IP preservation on every path (PROXY v2 + `PP2_TYPE_AUTHORITY`, anti-spoofing `X-Forwarded-For` + RFC 7239 `Forwarded`, native L3 on `PublicIpv6`).
 
 ### Kernel Seams (`rvisor-kernel-net`, Merged on `main`)
 - `rvisor_kernel_net::stack::NetStack` (PR `#102`): Unified per-sandbox TCP/IPv4/IPv6/UDP/ICMP stack (`420 B/conn` V1 plain-data columns, 4 KiB CoW extent buffers, 32 flow-hash shards, egress port-block NAT, split-segment SNI/Host `DomainGuardrail`), `snapshot_transient`/`snapshot_durable`, `on_clone` (eager TCP reset preserving listeners & domain policy + `sandbox_epoch` bump + `epoll_needs_rescan` + deferred `DeferredActions` wakes), M8 chained schema upgrades (`V1 -> V2 -> V3` + rollback), and `/proc/net/*` + `/proc/sys/net/*` formatters (`procfs`).
@@ -63,9 +70,9 @@ Implemented identically in `rvisor_infra_edge::port_blocks::EgressBlock` and `rv
 
 ## Settled Decisions & Measured Benchmarks
 
-All Linux `6.18.58` measurements below were repeated 3 times back-to-back in optimized builds on **Linux `6.18.58.1-microsoft-standard-WSL2` x86-64, AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, `rustc 1.100.0`** (full provenance and raw logs live in each crate's `BENCHMARKS.md` or `docs/`). Earlier single-run T3/T4 baseline numbers are labeled with Linux `6.6.87`. Hardware-dependent characteristics not verified here: arm64 (Graviton) AES/NEON/16 KiB-page/128 B-cache-line behavior, bare-metal physical NIC / AF_XDP / kernel `UDP_SEGMENT` PPS, multi-socket NUMA, real WAN Raft quorum RTT, and end-to-end guest comparison vs `runsc`.
+All measurements below were repeated **3 times back-to-back** in optimized builds on **`Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, `rustc 1.100.0`** (full provenance, commands, `[min–max]` spreads, and raw logs live in each crate's `BENCHMARKS.md` and `docs/`). Hardware-dependent characteristics **not** verified on this machine: arm64 (Graviton) AES/NEON/16 KiB-page/128 B-cache-line behavior, bare-metal physical NIC / AF_XDP / kernel `UDP_SEGMENT` / `UDP_GRO` / `io_uring`, multi-socket NUMA, real WAN Raft quorum RTT, and 3-column end-to-end guest sandbox comparison vs native Linux & gVisor `runsc` (which belongs in `rvisor-bench` once M6 warden boot completes).
 
-### 1. T1 Stack Evaluation & T2/T8 Production Stack (`crates/rvisor-kernel-net/BENCHMARKS.md`, `docs/t1-stack-evaluation.md`, `docs/t2-t8-benchmarks.md`, Linux 6.18.58)
+### 1. T1 Stack Evaluation & T2/T8 Production Stack (`crates/rvisor-kernel-net/BENCHMARKS.md`, `docs/t1-stack-evaluation.md`, `docs/t2-t8-benchmarks.md`)
 - **Decision:** Custom columnar plain-data (`420 B/conn` V1), 4 KiB CoW extent-buffered, 32-shard Rust TCP/IP stack (`#![forbid(unsafe_code)]`, zero external deps) over `smoltcp 0.14.0` and `netstack3-core 0.1.0`.
 - **Production T2/T8 (`cargo bench -p rvisor-kernel-net --bench t2_tcp_bench`, 3-run median):**
   - **Single-flow 64 KiB GSO bulk (closed T1 scratch-copy gap):** **83.34 Gbps** software 4-lane SIMD csum (**2.16x** over T1 prototype), **119.83 Gbps** offloaded csum; 64 B RTT **0.482 us p50** offloaded / **0.644 us p50** software.
@@ -73,9 +80,9 @@ All Linux `6.18.58` measurements below were repeated 3 times back-to-back in opt
   - **50,000 established connections (256 KiB lazy cap/dir):** **67.60 MiB RSS delta** (**51x** smaller than `netstack3-core`, **6.4x** smaller than `smoltcp`); incremental snapshot pause **0.221–0.255 ms p50** (1%–10% dirty) / **1.193 ms p50** (100% dirty).
   - **Egress port-block NAT (1,500 B TCP, bidirectional, RFC 1624 incremental csum):** **30.93–33.17 Mpps (371–398 Gbps)** single core.
   - **M8 schema upgrades @ 50k conns:** **17.72 us** (`V1 -> V2` additive), **0.407 ms** (`V2 -> V3` add-then-switch), **0.56 us** (`V3 -> V2` canary rollback).
-  - **Conformance:** **71 ported gVisor packet-level TCP conformance tests** + 10 T2/T8/NAT acceptance tests passing permanently (0 `#[ignore]`).
+  - **T3/T4 (re-measured 3x on Linux `6.18.58` in `crates/rvisor-kernel-net/BENCHMARKS.md`):** `AF_UNIX` `SOCK_STREAM` (32 MiB, 64 KiB chunks) **52.49 GiB/s** (`0.61 ms`); 10k-socket `SCM_RIGHTS` GC pause **0.510 ms**; `NETLINK_ROUTE` dump **0.23 us/dump**.
 
-### 2. T9 TLS 1.3 Warden/Worker Split (`crates/rvisor-kernel-net/docs/t9-production-benchmarks.md`, Linux 6.18.58)
+### 2. T9 TLS 1.3 Warden/Worker Split (`crates/rvisor-kernel-net/docs/t9-production-benchmarks.md`)
 - **Decision:** Production **Option A2** server-only RFC 8446 TLS 1.3 handshake + plain-data 120 B/216 B serializable record layer + lazy AEAD side-table rebuild backed solely by **`ring = "0.17"`** (5 normal Linux crates, 0 proc-macros, no CMake). (`rustls 0.23.46` was empirically disqualified because `dangerous_extract_secrets()` does not export `application_traffic_secret_N`, breaking post-migration `KeyUpdate`.)
 - **Measured numbers (`cargo bench -p rvisor-kernel-net --bench tls_split`, 3-run median):**
   - Single-core 16 KiB AEAD (enc / dec): `TLS_AES_128_GCM_SHA256` **99.15 / 102.58 Gbps**, `TLS_AES_256_GCM_SHA384` **87.81 / 97.89 Gbps**, `TLS_CHACHA20_POLY1305_SHA256` **25.71 / 26.15 Gbps**.
@@ -83,21 +90,31 @@ All Linux `6.18.58` measurements below were repeated 3 times back-to-back in opt
   - Worker `CertificateVerify` hop: **70.1–79.8 us** in-proc / **149.9–163.3 us** over UDS IPC.
   - Live interop verified against `OpenSSL 3.0.13 s_client` across P-256, Ed25519, HRR, live migration, standby guard, and post-migration `KeyUpdate`.
 
-### 3. T10 Egress Port-Block Allocation Strategy (`crates/rvisor-infra-edge/BENCHMARKS.md`, Linux 6.18.58)
-- **Decision (M6 Decision 7):** Use `Placement-Time` for simple single-region bring-up (`<= 10k creates/s`), and **`Leased-Chunk+Detach`** in production at scale (strictly dominates `First-Flow`).
-- **Measured headline (50,000 creates/s, 60 s lifetime, 60 s quarantine, 10% egress, 3-run median):**
-  - `Placement-Time`: 3,274 IPv4s, 48.0 MB edge table, 0 extra consensus writes/s, 0 ms wait, 82.0 ns/op CPU.
-  - `First-Flow`: 596 IPv4s, 4.8 MB edge table, 5,000 writes/s, +1.5/6.0 ms modeled wait, 9.4 ns/op CPU.
-  - `Leased-Chunk+Detach`: **679 IPv4s** (4.8x less than Placement-Time), **0.39 MB edge table** (123x smaller), **112.9 writes/s** (44x less than First-Flow), **0 ms** wait, **0.7 ns/op** local lend CPU.
+### 3. Issue `#101` Shared-Address Port-443 Proxy Tier (`crates/rvisor-infra-edge/BENCHMARKS.md`, `docs/proxy-tier-evaluation.md`)
+- **Decision:** Composed **(a) + (c)** architecture (same-run benchmark on real TCP + TLS 1.3 + multiplexed HTTP/2 against **`HAProxy 2.8.32-6b68c81`**):
+  - **Shared multi-tenant edge = Candidate (a) SNI Pass-Through + PROXY v2:** **311,483 req/s/core** (**5.1x** shared L7 `61,043 req/s/core`), matching HAProxy TCP SNI (`304,376 req/s/core`), `+122.8 us` vs `+127.7 us` warm p50, zero tenant plaintext or keys in the shared edge.
+  - **Multiplexed HTTP/2 / gRPC replica pools = Candidate (c) Pass-Through Edge + Per-Service First-Party Router inside the tenant boundary:** cuts 8-replica load skew from **`8.00x` / `7/8` idle / `21.20 ms` p99** (1 H2 conn) and **`2.80x` / `17.07 ms` p99** (8 skewed conns) down to **`1.05x–1.09x` / `0/8` idle / `7.33–7.50 ms` p99** (matching HAProxy L7 `6.80–7.09 ms`) for only **`+87.1 us`** above `(b)`, keeping tenant plaintext/keys isolated and billing L7 CPU (`~60k req/s/core`) to the tenant boundary.
+  - **Scale-from-zero:** Proxy-side ClientHello hold on shared IPv4 (`52.53 ms` p50 TTFB for 50 ms clone, 0 SYN RTOs, avoids RFC 6298 1s/3s/7s SYN backoff for >1s cold starts); Switch-side SYN hold on `PublicIpv6` (`52.26 ms`).
+  - **Remote signer finding:** Synchronous `rustls::sign::Signer::sign` stalled a single Tokio worker (`-35%` conns/s: `3,039` vs `4,662 conns/s/core`); production remote signing over network hops must run asynchronously / on a dedicated pool.
 
-### 4. Switch, Edge & T3/T4 Microbenchmarks
-- **`rvisor-worker-switch` (`crates/rvisor-worker-switch/BENCHMARKS.md`, Linux 6.18.58, 3-run median):**
-  - `SharedMemNicPort` (`rvisor-ring`, PR `#85`): **8.644 Mpps / 103.73 Gbps** @ 1,500 B MTU (11.5x faster than `UnixNicPort`, 2.46x faster than mutex `InMemoryNicPort`), **219.12 Gbps** @ 64 KiB GSO (zero-alloc `recv_blocking_into`), **0.21 us p50** 64 B ping-pong RTT (145x faster than `UnixNicPort`), **5.77 us p50** live-move drain for 64 queued frames (`90.2 ns/frame`).
-  - Local 64 KiB GSO forwarding: **321.86 Gbps** (`1,629 ns/frame`).
-  - Cross-switch UDP GSO/GRO (32 KiB over `127.0.0.1:0`, canonical 48 B `RVTN` v2): **2,011.5 Mbps**; inter-region ChaCha20-Poly1305 (`1400 B`): **1,102.6 Mbps**.
-  - Split-segment 2 KiB PQ TLS SNI check: **3.32 us/flow**; steady-state verdict: **93.9 ns/pkt**; 10k sandbox registration: **1.81 us/sandbox** (0 host netns/veth).
-- **`rvisor-infra-edge` (`crates/rvisor-infra-edge/BENCHMARKS.md`, Linux 6.18.58, 3-run median):**
-  - Stateless L3/L4 router (`route_internet_packet_fast`, 5M packets, 48 B `RVTN` v2): **16.751 Mpps / 166.174 Gbps** (`59.7 ns/pkt` at 1,240 B), **20.306 Mpps** (`49.2 ns/pkt` at 104 B).
-  - Shared-IPv4 SNI TCP proxy (200 loopback conns, >2 KiB PQ ClientHello + PROXY v2 + 4 KiB splice): **468.5 us p50 / 676.3 us p99**.
-- **T3/T4 `rvisor-kernel-net` (Linux 6.6.87 baseline):**
-  - `AF_UNIX` `SOCK_STREAM` (32 MiB, 64 KiB chunks): **49.88 GiB/s** (`0.64 ms`); 10k-socket `SCM_RIGHTS` GC pause: **0.503 ms**; `NETLINK_ROUTE` dump: **0.23 us/dump**.
+### 4. T10 Egress Port-Block Allocation (`crates/rvisor-infra-edge/BENCHMARKS.md`)
+- **Decision (M6 Decision 7):** `Placement-Time` for simple single-region bring-up (`<= 10k creates/s`), and **`Leased-Chunk+Detach`** in production at scale (strictly dominates `First-Flow`):
+  - At 50,000 creates/s, 60 s life, 60 s quarantine, 10% egress (3-run median): **679 IPv4s** (vs 3,274 `Placement-Time`), **0.39 MB** edge table (vs 48.0 MB), **112.9 writes/s** (vs 5,000 `First-Flow`), **0 ms** wait, **0.7 ns/op** CPU.
+
+### 5. Switch, Edge & Wave 3B Full 3-Crate M6 Dataplane Benchmarks
+- **`rvisor-worker-switch` (`crates/rvisor-worker-switch/BENCHMARKS.md`):**
+  - `SharedMemNicPort` (`rvisor-ring`, PR `#85`): **8.644 Mpps / 103.73 Gbps** @ 1,500 B MTU (**11.5x** `UnixNicPort`, **2.46x** mutex `InMemoryNicPort`), **219.12 Gbps** @ 64 KiB GSO (0-alloc `recv_blocking_into`), **0.21 us p50** 64 B ping-pong RTT (**145x** `UnixNicPort`), **5.77 us p50** live-move drain for 64 queued frames.
+  - Local 64 KiB GSO forwarding: **321.86 Gbps**; cross-switch UDP GSO/GRO (`RVTN` v2 48 B): **2,011.5 Mbps**; inter-region ChaCha20-Poly1305: **1,102.6 Mbps**; 2 KiB PQ split-SNI: **3.32 us/flow**; steady-state verdict: **93.9 ns/pkt**; 10k sandbox registration: **1.81 us/sandbox** (0 host netns/veth).
+- **`rvisor-infra-edge` (`crates/rvisor-infra-edge/BENCHMARKS.md`):**
+  - Stateless L3/L4 router (`route_internet_packet_fast`, 48 B `RVTN` v2): **16.751 Mpps / 166.174 Gbps** (`59.7 ns/pkt` @ 1,240 B), **20.306 Mpps** (`49.2 ns/pkt` @ 104 B).
+  - **Wave 3B 3-crate M6 E2E (`cargo bench -p rvisor-infra-edge --bench m6_e2e_bench`, 3-run median):**
+    - Same-worker 64 KiB GSO bulk (`NetStack` <-> `SharedMemNicPort` <-> `Switch`): **35.65 Gbps** offloaded / **33.05 Gbps** software csum; cross-worker UDP `RVTN` v2 **2.40 Gbps** plain / **0.83 Gbps** HMAC-SHA256.
+    - 3-crate 64 B TCP + NAT + `SharedMemNicPort` + `Switch` + `EdgeRouter` RTT: **2.79 us p50 / 7.72 us p99** in-proc; **2,216.64 us p50** over live `EdgeUdpNode` loopback (dominated by `EdgeUdpNode`'s current 1 ms idle polling sleep).
+    - End-to-end live migration cutover pause (`NetStack` + TLS 1.3 + `SharedMemNicPort::drain_rx_from_checked` + lazy restore): **6.98 us p50** (1 conn, 16 queued RX) / **37.97 us p50** (64 conns, 64 queued RX).
+
+## Recommended Next Integration Steps (Cross-Swath & Optimization)
+
+1. **`EdgeUdpNode` blocking-recv / `epoll` wakeup (`rvisor-infra-edge/src/router.rs`):** Replace the 1 ms idle poll sleep with per-socket blocking `recv_from` threads (or `epoll`) to drop live loopback 3-crate RTT from `2.22 ms` to `< 60 us`.
+2. **Warden socket syscall & NIC driver wiring (`rvisor-kernel-sys` + `rvisor-warden`, `#13`):** Wire `socket`/`bind`/`listen`/`accept4`/`connect`/`send*`/`recv*`/`getsockopt`/`setsockopt`/`shutdown`/epoll/procfs onto `NetStack`, `UnixTable`, `InterfaceTable`, `sockopt`, and `WardenShmNicHandle`.
+3. **Control-plane ingress directory & cert key wire RPC (`rvisor-infra-api` <-> `rvisor-infra-edge`, `#105`):** Implement `IngressDirectory` and `ReplicaWakeup` backed by `rvisor-infra-api` and wire the async remote signer pool.
+4. **3-column end-to-end scoreboard (`rvisor-bench`):** Once M6 warden boot completes, add end-to-end guest networking benchmarks comparing native Linux, gVisor `runsc`, and `rvisor` on the same host and same run.
