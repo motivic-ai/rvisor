@@ -791,7 +791,7 @@ fn x86_64_ptrace_enforces_rule_h2_layout_and_executes_sigreturn_trampoline() {
     assert!(!caps.cpu_feature_masking);
     assert!(!caps.native_dirty_tracking);
     assert!(!caps.precise_fault_access);
-    assert!(!caps.device_mapping);
+    assert!(caps.device_mapping);
     assert_eq!(caps.fp_state, FXSAVE_FP_LAYOUT);
     assert_eq!(dyn_plat.layout(), X86_64_LAYOUT);
     assert_eq!(
@@ -863,7 +863,7 @@ fn x86_64_ptrace_enforces_rule_h2_layout_and_executes_sigreturn_trampoline() {
         Err(PlatformError::InvalidArgument)
     );
 
-    // Reject MapSource::Device with Unsupported.
+    // Reject MapSource::Device naming a device that was never registered.
     assert_eq!(
         dyn_plat.map(
             space,
@@ -876,7 +876,7 @@ fn x86_64_ptrace_enforces_rule_h2_layout_and_executes_sigreturn_trampoline() {
             }),
             Prot::READ,
         ),
-        Err(PlatformError::Unsupported)
+        Err(PlatformError::InvalidArgument)
     );
 
     // Reject out-of-bounds ExtentRun and mismatched run.len != at.len.

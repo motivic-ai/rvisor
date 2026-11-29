@@ -569,10 +569,13 @@ fn family_registry_and_collector_safety_invariants() {
         .register_leased_snapshot(dead_m, Some(f_fc), 100, 9000)
         .unwrap();
     clock.advance(10_000);
-    assert!(
-        collector.collect_direct().is_err(),
+    let r = collector.collect_direct().unwrap();
+    assert_eq!(
+        r.failed_families.iter().map(|f| f.0).collect::<Vec<_>>(),
+        [f_fc],
         "intra-family mark MUST fail closed when a live index blob is missing from both family & shared"
     );
+    assert_eq!(r.blobs_deleted, 0);
     assert!(
         f_fc_store.head(&data_b).unwrap().is_some(),
         "aborted fail-closed sweep must delete zero family data blobs"
