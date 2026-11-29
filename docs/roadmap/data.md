@@ -23,36 +23,26 @@
   - Verify: `cargo test -p rvisor --test local_stack_sigterm` -> `3 passed; 0 failed`; `cargo xtask e2e` -> Python unit tests + unified E2E (including all 7 `data.*` cases, 0 skipped, 0 failed; last run on Wave 3 `222bcdf` passed `38/38` Python unit + `24/24` live E2E).
 - **Swath status doc (PR #213):** `docs/swaths/data.md` synced to all merged PRs above (`#108`, `#132`, `#136`, `#138`, `#144`, `#168`, `#182`, `#185`).
 
+- **Wave 3 (PR #248, merged `1a7dca9`):** `rvisor-infra-data` locks on `rvisor_lease::LeaseEngine`, `rvisor_infra_log::raft` binding (`src/raft_log.rs`; in-process 3-node tests), pipelined durable bursts sharing one `fdatasync`, disk-backed WAL, slice-by-16 CRC32C, Valkey 7.2 / NATS 2.10 comparator suite (`tests/comparator_bench.rs`, `COMPARATOR_BENCHMARKS.md`). A non-author review found 1 blocking + 2 non-blocking bugs, fixed before merge (mixed-sign `CounterAdd` bursts broke regional PN totals after replay; errors reported for already-durable burst runs after a failed fsync; compaction failing after `rename` resumed on the unlinked file).
+  - Verify: `cargo test -p rvisor-infra-data` -> 5 unit + 1 bench smoke + 33 integration + 3 raft = 42 passed, 0 failed; `cargo xtask e2e` at `fbdce1a` -> 49/49 Python unit, 27 passed / 0 skipped / 0 failed live (run by the data lead on the WSL2 host; recorded on PR #248).
+  - Real NVMe (issue 255, rented 4-vCPU machine, `fbdce1a`): `COMPARATOR_BENCHMARKS.md` "Rented NVMe run".
 ---
 
 ## 2. In Flight
 
-- **Branch `data-wave3-lease-raft-hillclimb` (worktree `rvisor-worktrees/data-wave3-lease-raft-hillclimb`, HEAD `edf68df`, pushed to `origin`, no PR opened yet):**
-  - **What it is (strictly `Cargo.lock` + `crates/rvisor-infra-data/**` vs `origin/main`):**
-    1. `632cc57`: Refactors `src/lock.rs` + `src/service.rs` onto `rvisor_lease::LeaseEngine` (-106 net LOC).
-    2. `48b15ac`: Binds `rvisor-infra-data` onto `rvisor_infra_log::raft::{RaftNode, ReplicatedLog, StateMachine}` (`src/raft_log.rs`, `DataRaftStateMachine` with CRC32C-verified `RVDS` snapshots, `on_leader_noop`, `ReadIndex` term sync, `NotLeader` redirect hints, canonical primitive snapshots, and 3 unignored 3-node TCP `WalDurability::Fdatasync` tests in `tests/raft_integration.rs`).
-    3. `222bcdf`: Pipelined `FLAG_DURABLE` burst coalescing (`server.rs`/`service.rs`, folding unbounded contiguous `CounterAdd` deltas with `checked_add` fallback), decoupled `GroupCommitHandle` lock/condvar + atomic fast path (`log.rs`), `DurableApplyQueue` one-shot `drain_synced`, disk-backed `LocalWalDataLog` without duplicate RAM payload clones + zero-copy `writev` `WAL_CMD_RING_APPEND_INLINE`, pure-Rust slice-by-16 CRC32C (`util.rs`), and 3 regression tests (`integration.rs`).
-    4. `3578225`: Imports `tests/comparator_bench.rs` and updates `COMPARATOR_BENCHMARKS.md` + `BENCHMARKS.md` with 3-trial `--release` before-vs-after numbers measured at clean commit `222bcdf` (`CounterAdd 16c P=16 WAL fdatasync`: `3.3–5.5k -> 127.0–158.4k ops/s`, **25.75×** gain, beating Valkey 7.2 `106.9–119.9k` by **1.17×**; `Lock 16c fdatasync`: **1.47×** Valkey; `RingAppend 4 KiB B=256 WAL buf`: **1.46×** NATS JS File).
-    5. `edf68df`: Merges `origin/main` cleanly while preserving PR #138's `replicate_log_batch_applies_earlier_persisted_entries_before_newer_batch` test.
-  - **Builds & passes:** Yes (`edf68df`: `cargo xtask check` exit 0; `cargo test -p rvisor-infra-data` -> `41 passed; 0 failed` [`5` unit + `1` bench smoke + `32` integration + `3` Raft]; live `cargo xtask e2e` verified on `222bcdf` -> `38/38` Python unit + `24/24` E2E; 3-trial `comparator_bench` + `bench` passed on `222bcdf`).
-  - **What is left:** Open `[data]` PR targeting `main`, run independent non-author adversarial critic review (especially on `raft_log.rs`, `GroupCommitHandle`, `DurableApplyQueue`, pipelined durable burst atomicity/error handling, and disk-backed `LocalWalDataLog` compaction/offsets), address findings, verify green `x86_64` + `arm64` CI, merge to `main`, and refresh `docs/swaths/data.md`.
-  - **Review findings not yet answered:** Independent critic review has not yet been run on Wave 3. One non-blocking minor item carried over from PR #138 critic `b9589bd8`: in `handle_replicate_log_batch` (`src/service.rs`), re-read `self.log.last_index()` *after* locking `self.applied_index` so concurrent `ReplicateLogBatch` RPCs cannot observe a stale `local_last`.
-- **Draft PR #174 (`data-bench-comparators`, worktree `rvisor-worktrees/data-bench-comparators`, HEAD `ce2c655`, base `data-infra-core`):**
-  - **What it is:** Baseline pre-hill-climb Valkey 7.2 / NATS 2.10 comparator suite (`5ac67e1`) and 3-trial results (`ce2c655`).
-  - **Builds & passes:** Passed on `data-infra-core`; **superseded** by `data-wave3-lease-raft-hillclimb`.
-  - **What is left:** Close draft PR #174 once Wave 3 PR is opened/merged.
-- **Merged clean worktrees still on disk (safe to prune):** `contract-data-swath` (`edfed53`, #108), `data-lease` (`a84e902`, #132), `data-local-shm` (`467fa22`, #136), `data-python-sdk-e2e` (`0ad7927`, #144), `fix-sigterm-data-child` (`cddc79a`, #168), `data-infra-core` (`a1b8225`, #138), `data-docs-update` (`3e9eb02`, #213), `lead-data` (`485df73`, untouched coordination worktree). No uncommitted changes in any worktree.
+Each item names its branch; every branch is pushed.
+
+- **PR #285 (`data-guest-3col`): guest data file and 3-column guest benchmark.** `rvisor_warden_data::DataFile` (a `FileOps` at `/run/rvisor/data` forwarding a guest's RVDT frames to `rvisor-infra-data` over a host Unix socket), a static musl guest, functional test, `benches/guest_data_3col.rs` (native | runsc systrap | rvisor SeccompTrap, same binary, same server, one invocation). Runs in a harness built from `run_task_loop_with_services` because the warden binary has no file table yet (issue 300). Review: REQUEST_CHANGES (blocking: the guest thread stays online in the quiescence domain while blocked on the host socket; plus partial-write, errno, poll, cleanup and column-order findings); fixes in progress.
+- **PR #296 (`data-raft-cli`): Raft mode in the binary; hand-rolled `ReplicateLogBatch` replication removed.** `--node-id`, `--raft-listen`, `--raft-addr-file`, `--raft-peer`; 3-process leader-kill failover test; every mutation through Raft in Raft mode; ReadIndex on leader reads; post-append failures map to `Timeout`. Same-run bench at `7aab07c` (`refs/pull/296/head`): Raft 1.5k–2.4k vs hand-rolled 149–256 Counter ops/s at 16 clients. Non-author review: APPROVE at `97d0dc2`; caveat docs added at `5b286d0`, `main` merged at `66b3e14`. Waiting on CI.
+- **PR #329 (`data-raft-reads`, base #296): sessions through Raft, stale rejections behind ReadIndex.** Review: REQUEST_CHANGES (blocking: a new leader reaps sessions from its stale local table; WAL version not bumped for new records); fixed in `250ec40`, second pass APPROVE at `7c4b18b`. Merges after #296. A coalesced ReadIndex (added in `7eed393`, reachable as `refs/pull/329/head`) was measured slower and removed in `76d414f`.
+- **PR #315 (`data-rvrp`): RVRP v2 experiment, decision not to migrate yet.** Experimental `src/rpc.rs` (not used by the binary) and `tests/rvrp_bench.rs`; long-poll wakes lose 12/12 trials and durable P=16 is not shown level, because parked calls pay cross-thread hops and `flush_durable_batch` never runs for them (issue 321 to devex). Non-author review: APPROVE at `7b8fddd`. Contract PR #231 merged (`7e57eda`); #315 merges once its CI is green.
+- **This PR (`data-nvme-results`):** the rented NVMe run and this roadmap update.
 
 ---
 
 ## 3. Next Steps, in Order
 
-1. **Review, verify, and merge Wave 3 (`data-wave3-lease-raft-hillclimb`), close PR #174, and refresh `docs/swaths/data.md`.**
-   - **Goal:** Land `rvisor_lease::LeaseEngine` integration, `rvisor_infra_log::raft` 3-node Multi-Raft binding + CRC32C snapshots, and the 25.75× pipelined durable `fdatasync` hill-climb on `main` (unblocking durable `Function`/`Workflow`/`Step` execution on `rvisor-infra-data`, Issue #210/#216).
-   - **Touches:** `crates/rvisor-infra-data/**`, `Cargo.lock`, `docs/swaths/data.md`.
-   - **Done when:** Independent non-author critic issues `APPROVE` on the Wave 3 PR (checking `raft_log.rs`, `GroupCommitHandle`, `DurableApplyQueue`, pipelined durable burst B1/B3/B4 atomicity, disk-backed WAL compaction, and re-reading `last_index()` under `applied_guard` in `handle_replicate_log_batch`); `cargo xtask check` exits 0; `cargo test -p rvisor-infra-data` reports `41 passed; 0 failed` (or higher after review tests); `cargo xtask e2e` reports `0 failed, 0 skipped`; 2/2 CI green (`x86_64` + `arm64`); PR merged to `main`; draft PR #174 closed; `docs/swaths/data.md` updated with Wave 3 numbers.
-   - **Depends on:** None (branch `data-wave3-lease-raft-hillclimb` is pushed at `edf68df` and passes locally).
-   - **Size:** Small.
+1. **Done:** Wave 3 merged (#248), #174 closed.
 
 2. **Wire `rvisor-warden-data` + `rvisor-worker-data` into live `rvisor-warden` guest execution and add a 3-column (`native | runsc | rvisor`) guest data-primitive benchmark.**
    - **Goal:** Run a real static guest workload inside `rvisor-warden` exercising `Ring` and `Queue` through `WardenDataClient <-> rvisor-worker --personality data` (`RingPair`/`ShmRing`) and `LeaseGuardian`, and measure it head-to-head against native Linux and `runsc` in the same run.
@@ -135,12 +125,13 @@
 
 ### Open
 
-1. **Real NVMe `fdatasync` and multi-host 3-node Raft throughput vs Valkey / NATS JetStream R3:**
-   - **Settle by:** Running `comparator_bench` (single-node NVMe) and a 3-node multi-host Raft comparator on rented Issue #229 machines (Step 5).
+1. **Single-client and batched durable writes behind Valkey on real NVMe.** The rented NVMe run (issue 255, `fbdce1a`, `COMPARATOR_BENCHMARKS.md` "Rented NVMe run") settled the single-node question: with 16 clients or pipelining the group-commit path beats Valkey `appendfsync=always` (CounterAdd 16c P=16 1.24–1.50x, Lock 16c 1.35–1.49x); at 1 client with 1 op in flight Valkey is ahead by 3–16%, and on 64-key `DictPut` batches by 5–10%.
+   - **Settle by:** profiling the 1-client durable path on a rented NVMe machine (one more issue-229 run), then the same comparator command.
+   - Multi-host 3-node Raft against NATS JetStream R3 is still open: ask for three machines once PR 296 (Raft mode in the binary) merges.
 2. **In-sandbox guest data-primitive throughput (`rvisor` `RingPair`/`ShmRing` vs `runsc` vs native Linux):**
    - **Settle by:** 3-column (`native | runsc | rvisor`) guest workload benchmark in `rvisor-bench` (Step 2).
-3. **Pure-Rust slice-by-16 CRC32C vs hardware SSE4.2 on `4 KiB B=1024` buffered WAL (`163.8–190.4k` vs NATS `175.6–184.9k`, overlapping spread):**
-   - **Settle by:** Re-measuring on real NVMe (Step 5) to check whether NVMe I/O or CRC32C is the bottleneck.
+3. **Pure-Rust slice-by-16 CRC32C vs hardware SSE4.2 on `4 KiB B=1024` buffered WAL (`163.8–190.4k` vs NATS `175.6–184.9k` on WSL2, overlapping spread):**
+   - **Settle by:** the buffered 4 KiB rows of the rented NVMe run are in `COMPARATOR_BENCHMARKS.md`; a CRC-only micro-benchmark (software against SSE4.2 `crc32` instructions, checking whether `std::arch` use stays inside `#![forbid(unsafe_code)]`) decides whether it matters.
 4. **High-fanout connection scaling (>1,024 connections) and `RvrpServer` vs thread-per-connection `RVDT`:**
    - **Settle by:** Same-run 64c/256c/1024c benchmark after Step 3's 5 additive `rvisor-rpc` hooks.
 5. **Single Raft group per region vs sharded Multi-Raft groups (e.g., 16/64 shards) for `rvisor-infra-data`:**

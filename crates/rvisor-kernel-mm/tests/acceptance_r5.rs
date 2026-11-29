@@ -852,7 +852,8 @@ fn r5_fault_path_lock_order_and_linux_platform_integration() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, PlatformOpKind::Map);
     assert_eq!(events[0].range.start, va);
-    assert_eq!(events[0].range.len, PAGE_U64);
+    // Default fault-around backs the whole 2-page VMA in this single `Platform::map`.
+    assert_eq!(events[0].range.len, 2 * PAGE_U64);
     assert_eq!(events[0].prot, Some(Prot::READ.union(Prot::WRITE)));
     assert!(
         !events[0].holding_mapping_lock,
