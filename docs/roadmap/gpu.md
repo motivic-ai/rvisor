@@ -68,3 +68,36 @@ Ordered to reach a real CUDA guest workload (`nvidia-smi` -> CUDA kernel -> PyTo
    - **Crates / files:** `crates/rvisor-protocol/` (`[contract]` PR), `crates/rvisor-infra-scheduler/`, `crates/rvisor-infra-autoscaler/`, `crates/rvisor-infra-api/`, `crates/rvisor-warden-gpu/src/nvidia.rs`.
    - **Done when:** Two sandboxes on separate MIG slices of one A100/H100/B200 pass isolation checks (neither sees the other's slice or cap node) and scheduler/autoscaler integration tests place and scale by GPU model, MIG profile, and driver version.
    - **Depends on:** Steps 5–6, `[contract]` protocol PR with `control` swath, and MIG-capable datacenter GPU hardware (A100/H100/B200).
+
+## Decisions
+
+### Made
+
+- **Hybrid broker IPC transport (SHM decoupled-slot futex ring + fixed-address sealed `memfd` arena for hot-path `Ioctl`; framed UDS + `SCM_RIGHTS` for control plane):**
+  - *Settled by:* `crates/rvisor-warden-gpuio/BENCHMARKS.md` — sections `## Analysis & Selected Transport`, `## Linux 6.18.58.1 Verification Run (Decoupled-Slot Ring)`, and `## Live RTX 5090 /dev/dxg Direct vs. Broker Hardware Benchmark` (`shm_futex_spin`: `1.47 us` p50 / `4.36M ops/s` at 64 B C=16 and `1.27 us` / `2.55M ops/s` at 1 MiB C=16 vs. `uds_arena_pool` `468.75 us` and `uds_copy_baseline` `6,710.07 us`; live `/dev/dxg` SHM ring `120.45 us` vs. UDS `166.84 us`).
+  - *Reopen if:* Bare-metal Linux `futex` wakeup latency under low-concurrency real NVIDIA ioctls shows adaptive-spin CPU burn starving co-located sandboxes (tune spin budget) or if `io_uring` shared queues measurably beat `FUTEX_WAIT`/`FUTEX_WAKE` on bare-metal `6.18+`.
+- **Compile-time `.rodata` open-addressed `StaticIndex` (`<= 50%` load factor) for NVIDIA ABI tables:**
+  - *Settled by:* `crates/rvisor-warden-gpu/ABI_BENCHMARKS.md` — sections `## Results (Linux 6.18.58.1-microsoft-standard-WSL2, Commit 1eeb2a4)` and `## Selection Rationale` (`for_version(620.70.10)`: `1.40 ns` / `0 B` heap vs. `2,364.73 ns` / `~25.5 KiB` for `HashMap`; mixed CUDA lookup `4.19 ns` vs. `6.50 ns` `match`, `6.92 ns` `HashMap`, `7.75 ns` `binary_search`).
+  - *Reopen if:* Future NVIDIA driver branches exceed ~2,000 tracked commands per profile and `.rodata` binary footprint becomes material across dozens of profiles.
+- **Strict `#![forbid(unsafe_code)]` split between `rvisor-warden-gpu` (proxy/ABI) and `rvisor-warden-gpuio` (tiny ABI-agnostic `unsafe` broker):**
+  - *Settled by:* `crates/rvisor-warden-gpu/BENCHMARKS.md` — section `## 2. Live RTX 5090 End-to-End /dev/dxg Proxy (DxgProxy + GpuioBrokerTransport)` (`### Overhead Analysis & Conclusions`): full safe `DxgProxy + GpuioBrokerTransport` adds `< 1–2 us` over bare `broker_shm_ring` (`121.27 us` vs. `120.45 us` on `LX_DXQUERYADAPTERINFO`; `117.91 us` vs. `119.81 us` on `LX_DXQUERYVIDEOMEMORYINFO`, within WSL2 spread).
+  - *Reopen if:* Native Linux `/dev/nvidia*` hot-path ioctls run at `< 5 us` bare-metal and safe copy-in/copy-out serialization shows `> 10%` measurable regression in `bench_nvidia_proxy` (not yet measured on bare metal).
+- **Zero new external workspace dependencies for GPU crates:**
+  - *Settled by:* Repo simplicity rule (`rvisor-warden-gpu` has 0 external deps; `rvisor-warden-gpuio` uses only workspace `libc`).
+  - *Reopen if:* Device-cgroup BPF attachment (`BPF_PROG_TYPE_CGROUP_DEVICE`) or NVML bindings prove cleaner via a tiny vetted crate than direct `libc::syscall`.
+- **Do not attempt cross-process CUDA compute proxying over WSL2 `/dev/dxg`:**
+  - *Settled by:* Source inspection of `microsoft/WSL2-Linux-Kernel` (`drivers/hv/dxgkrnl/{dxgmodule.c,ioctl.c,dxgvmbus.c}`) + live RTX 5090 probe (`docs/research/gpu-landscape.md`): `dxgk_ioctl` enforces `process->tgid == current->tgid`, `dxgk_fops` has no `.mmap`, `dxg_map_iospace` calls `vm_mmap` directly into `current->mm`, and `cuCheckpointProcessLock` returns `801` (`CUDA_ERROR_NOT_SUPPORTED`).
+  - *Reopen if:* Microsoft changes `dxgkrnl` to support cross-process `.mmap` / `dmabuf` export and WSL2 enables `cuda-checkpoint`.
+
+### Open
+
+- **Stub-process (`systrap`) vs. host-mode KVM for native GPU sandboxes (and whether broker must own stubs under KVM):**
+  - *Measurement to settle:* Step 1 (`native_gpu_probe`) on bare-metal NVIDIA Linux measuring whether a mapped `/dev/nvidia*` FD handed to a new process can be re-`mmap`ped, plus 3-column `systrap` vs. host-mode KVM vs. `runsc --nvproxy` latency/throughput under plain CUDA and `cudaMallocManaged` (UVM).
+- **Baseline `cuda-checkpoint` (guest RAM headroom + spill window) vs. CUDA 13.4+ Custom Storage zero-guest-RAM sink:**
+  - *Measurement to settle:* Step 1 + Step 7 on R615+ bare-metal NVIDIA Linux measuring snapshot pause, peak host RAM at 95% VRAM utilization, residual heap retention after restore, and whether target CPU threads must remain runnable between checkpoint return and `cuCheckpointOperationComplete`.
+- **Cross-variant GPU restore compatibility (exact card model/config vs. same chip family):**
+  - *Measurement to settle:* Empirical `cuCheckpointProcessRestore` UUID-remap test across two distinct board variants of the same GPU architecture (currently pinned strictly to exact card model + PCI vendor/device ID + driver version in `GpuHardwareSpec`).
+- **GPU checkpoint pause semantics (pause non-CUDA processes only vs. full container pause via Custom Storage):**
+  - *Measurement to settle:* Step 1 test verifying whether `cuda-checkpoint` Custom Storage permits freezing all target process threads during the helper's device-to-sink copy without deadlocking the driver restore thread (cf. upstream gVisor `SigsegvLock` restore-thread deadlock).
+- **Broker-side struct-embedded FD translation wire design:**
+  - *Measurement to settle:* Compare a compact descriptor-patch list on `IoctlJobRequest` (fixed small array of `(byte_offset, BrokerFd)` patches applied inside the broker on a private copy before `libc::ioctl`, zero driver ABI knowledge in broker) vs. dedicated UDS control RPC for FD-bearing ioctls; measure impact on `IoctlRing` slot size (`64 B` cache-line alignment) and hot-path `ipc_bench`.
