@@ -158,7 +158,9 @@ pub fn run_builtin_stages(ctx: &StageContext<'_>) -> Result<(), FilterReject> {
     // until explicitly handled by placement guardrails.
     match ctx.request.kind {
         JobKind::Sandbox => {}
-        JobKind::ImageBuild => return Err(FilterReject::UnsupportedJobKind),
+        JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
+            return Err(FilterReject::UnsupportedJobKind);
+        }
     }
     for stage in &BUILTIN_STAGES {
         (stage.check)(ctx)?;

@@ -2960,19 +2960,24 @@ impl<K: ObjectKind> Table<K> {
             col.ensure_chunk(chunk_idx)?;
         }
 
-        // Allocate header chunk via `Host` and explicitly initialize every
-        // Header slot to `gen_floor` (never assuming OS returned zeros).
-        self.headers.ensure_chunk_with(chunk_idx, |hdr_ptr, _| {
-            // SAFETY: `hdr_ptr` points to freshly allocated unshared memory.
-            unsafe {
-                ptr::write(
-                    hdr_ptr,
-                    Header {
-                        generation: AtomicU32::new(gen_floor),
-                    },
-                );
-            }
-        })?;
+        // Allocate the header chunk via `Host`. A zero `gen_floor` matches the
+        // zero-filled region; a reused chunk index writes its raised floor.
+        if gen_floor == 0 {
+            // SAFETY: a `Header` is one `AtomicU32` generation; zero is generation 0.
+            unsafe { self.headers.ensure_zeroed_chunk(chunk_idx)? };
+        } else {
+            self.headers.ensure_chunk_with(chunk_idx, |hdr_ptr, _| {
+                // SAFETY: `hdr_ptr` points to freshly allocated unshared memory.
+                unsafe {
+                    ptr::write(
+                        hdr_ptr,
+                        Header {
+                            generation: AtomicU32::new(gen_floor),
+                        },
+                    );
+                }
+            })?;
+        }
 
         let base_row = (chunk_idx as u32) << self.chunk_shift;
         let free_list = &mut st.chunk_free[chunk_idx];
