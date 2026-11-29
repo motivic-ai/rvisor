@@ -1,5 +1,5 @@
 //! Location lookup trait, monotonic `PlacementEpoch` location cache,
-//! immediate departed-worker eviction (`S:D14.2`), and TTL backstop.
+//! immediate departed-worker eviction, and TTL backstop.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -151,7 +151,7 @@ impl LocationCache {
     }
 
     /// Immediately evict all cached entries pointing to `worker_id` when
-    /// membership reports the worker departed (`S:D14.2`).
+    /// membership reports the worker departed.
     pub fn on_worker_departed(&mut self, worker_id: WorkerId) -> usize {
         let before = self.entries.len();
         self.entries.retain(|_, v| v.entry.worker_id != worker_id);

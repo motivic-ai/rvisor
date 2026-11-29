@@ -617,7 +617,7 @@ impl WardenNicHandle {
     ///
     /// Call [`publish_rx_consumer_idx`](Self::publish_rx_consumer_idx) once the
     /// warden has finished processing a batch so the consumer index advances at
-    /// an exact batch boundary (`S:D14.3`).
+    /// an exact batch boundary.
     pub fn rx_peek_batch(&self, from_seq: u64, out: &mut Vec<NicFrame>, max: usize) -> usize {
         if max == 0 {
             return 0;

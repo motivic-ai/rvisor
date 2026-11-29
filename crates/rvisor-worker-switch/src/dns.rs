@@ -2,9 +2,9 @@
 //! - Deterministic `<shard>-<seq>.rvisor.internal` and tenant-scoped `<alias>.rvisor.internal`
 //!   resolution to `AAAA` records (with cross-tenant isolation),
 //! - External domain resolution via pluggable [`UpstreamResolver`],
-//! - Advertising small EDNS0 UDP payload size (`1232` bytes, hazard F1.4),
+//! - Advertising small EDNS0 UDP payload size (`1232` bytes),
 //! - Stripping Encrypted ClientHello (`SvcParamKey == 5`) from `HTTPS` (type 65) and
-//!   `SVCB` (type 64) records (hazard B:F2.3 / D10.2),
+//!   `SVCB` (type 64) records,
 //! - Learning `(dst_ip, domain, expiry)` allowances into the sandbox's [`SandboxPolicyEngine`].
 
 use std::collections::{HashMap, HashSet};
@@ -42,7 +42,7 @@ pub const DNS_CLASS_IN: u16 = 1;
 /// RFC 9460 SvcParamKey for Encrypted ClientHello (`ech`).
 pub const SVC_PARAM_KEY_ECH: u16 = 5;
 
-/// Small EDNS0 UDP payload size advertised to upstreams to avoid fragmented UDP replies (F1.4).
+/// Small EDNS0 UDP payload size advertised to upstreams to avoid fragmented UDP replies.
 pub const EDNS0_UDP_PAYLOAD_SIZE: u16 = 1232;
 
 /// DNS response codes.
@@ -166,7 +166,7 @@ impl UpstreamResolver for UdpUpstreamResolver {
 
 /// Configurable in-memory upstream resolver for deterministic unit and acceptance tests.
 ///
-/// Records every incoming query's EDNS0 UDP payload size so tests can assert F1.4 compliance.
+/// Records every incoming query's EDNS0 UDP payload size so tests can assert small EDNS0 payload size compliance.
 #[derive(Default)]
 pub struct MockUpstreamResolver {
     records: RwLock<HashMap<(String, u16), Vec<DnsRecord>>>,
@@ -756,7 +756,7 @@ impl<'a> DnsProxy<'a> {
             };
         }
 
-        // 3. Clamp/insert EDNS0 OPT record advertising small UDP payload size (1232 bytes, F1.4).
+        // 3. Clamp/insert EDNS0 OPT record advertising small UDP payload size (1232 bytes).
         req.additional.retain(|rr| rr.rtype != DNS_TYPE_OPT);
         req.additional.push(DnsRecord {
             name: String::new(),

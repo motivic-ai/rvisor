@@ -1,10 +1,8 @@
-//! Core per-machine virtual switch (`Switch`): worker-authoritative registration
-//! (`B:F2.1`), same-worker GSO-preserving fast path, cross-worker & inter-region
-//! UDP tunnels with inner GSO/GRO (`B:F5.3`), tenant isolation (`B:F3.1`),
-//! control-endpoint prefix isolation (`B:F4.4`), egress validation & policy
-//! (`B:F1.5`, `B:F2.1–F2.3`), DNS proxy, token-bucket rate limiting, inline
-//! monotonic lease fencing (`S:D8.4`), and L4 live-migration cutover (`S:D14.2`,
-//! `S:D14.3`).
+//! Core per-machine virtual switch (`Switch`): worker-authoritative registration,
+//! same-worker GSO-preserving fast path, cross-worker & inter-region UDP tunnels
+//! with inner GSO/GRO, tenant isolation, control-endpoint prefix isolation,
+//! egress source validation & policy, DNS proxy, token-bucket rate limiting,
+//! inline monotonic lease fencing, and L4 live-migration cutover.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -205,7 +203,7 @@ impl SwitchConfig {
 }
 
 /// Optional switch-learned state passed by `rvisor-worker` during registration
-/// after a switch restart or sandbox migration (`B:F2.2`, `D10.2`).
+/// after a switch restart or sandbox migration.
 #[derive(Clone, Debug)]
 pub enum ImportedSandboxState {
     /// Opaque HMAC-SHA256 authenticated token produced by [`Switch::export_sealed_sandbox_state`].
@@ -214,7 +212,7 @@ pub enum ImportedSandboxState {
     WorkerHeld(ExportedSandboxState),
 }
 
-/// Worker-authoritative registration for one sandbox (`B:F2.1`).
+/// Worker-authoritative registration for one sandbox.
 ///
 /// Constructed exclusively by `rvisor-worker` from the control-plane spawn push
 /// and spec blob; the warden supplies nothing the switch trusts.
@@ -463,7 +461,7 @@ impl Switch {
     }
 
     // ------------------------------------------------------------------------
-    // Worker-Authoritative Registration & Lifecycle (Hazard B:F2.1)
+    // Worker-Authoritative Registration & Lifecycle
     // ------------------------------------------------------------------------
 
     /// Register a sandbox on this switch (called ONLY by `rvisor-worker`).
@@ -560,7 +558,7 @@ impl Switch {
         Ok(())
     }
 
-    /// Export a sandbox's learned DNS allowances and remembered flow verdicts (`B:F2.2`).
+    /// Export a sandbox's learned DNS allowances and remembered flow verdicts.
     pub fn export_sandbox_state(&self, job_id: JobId) -> Result<ExportedSandboxState, SwitchError> {
         let now = self.clock.now_ms();
         let st = self.state.lock().unwrap();
@@ -629,7 +627,7 @@ impl Switch {
         Ok(())
     }
 
-    /// Evict all cached location entries for a departed worker immediately (`S:D14.2`).
+    /// Evict all cached location entries for a departed worker immediately.
     pub fn on_worker_departed(&self, worker_id: WorkerId) -> usize {
         self.state
             .lock()
@@ -639,10 +637,10 @@ impl Switch {
     }
 
     // ------------------------------------------------------------------------
-    // Live Migration Cutover (Package L4, Hazards S:D14.2 & S:D14.3)
+    // Live Migration Cutover (Package L4)
     // ------------------------------------------------------------------------
 
-    /// Source-side live-migration cutover (`S:D14.3`):
+    /// Source-side live-migration cutover:
     ///
     /// 1. Drains unconsumed RX frames from `rx_consumer_idx` onward (never re-sending
     ///    frames `< rx_consumer_idx` that the freezing source warden already processed).
@@ -927,7 +925,7 @@ impl Switch {
                 if n == 0 {
                     continue;
                 }
-                // Inline monotonic lease-deadline check per batch (S:D8.4)!
+                // Inline monotonic lease-deadline check per batch!
                 if now >= sb.lease_deadline_ms {
                     fenced_drops += n as u64;
                     continue;
@@ -953,7 +951,7 @@ impl Switch {
             return;
         };
 
-        // 1. Control-endpoint prefix is NEVER reachable from any sandbox (B:F4.4).
+        // 1. Control-endpoint prefix is NEVER reachable from any sandbox.
         if let IpAddr::V6(dst_v6) = parsed.dst_ip
             && self.config.address_config.is_control_ipv6(dst_v6)
         {
@@ -1298,7 +1296,7 @@ impl Switch {
                 region_id,
                 epoch,
             } => {
-                // Inner TCP GSO segmentation before UDP tunnel encapsulation (Hazard B:F5.3)!
+                // Inner TCP GSO segmentation before UDP tunnel encapsulation!
                 let segments = segment_tcp_gso(&frame);
                 if segments.len() > 1 {
                     self.state.lock().unwrap().stats.gso_segments_emitted += segments.len() as u64;
@@ -1327,7 +1325,7 @@ impl Switch {
         frame: NicFrame,
         now: u64,
     ) {
-        // Validate worker-registered public source IP/port (B:F1.5) & evaluate egress policy (B:F2.1–F2.3).
+        // Validate worker-registered public source IP/port & evaluate egress policy.
         let (target_region_id, sandbox_epoch, packets_to_send) = {
             let mut st = self.state.lock().unwrap();
             let Some(sb) = st.sandboxes.get_mut(&src_id) else {
@@ -1550,11 +1548,11 @@ impl Switch {
                         .policy
                         .allows_cross_network(header.src_network_id)
                 {
-                    // Destination switch ALWAYS re-validates src_network_id == dst.network_id (B:F3.1)!
+                    // Destination switch ALWAYS re-validates src_network_id == dst.network_id!
                     st.stats.cross_tenant_drops += 1;
                     RxAction::Handled
                 } else if now >= sb.lease_deadline_ms {
-                    // Inline monotonic lease fence (S:D8.4)!
+                    // Inline monotonic lease fence!
                     st.stats.lease_fenced_drops += 1;
                     RxAction::Handled
                 } else if !sb.rx_limiter.allow(payload.len() as u64, 1, now) {

@@ -1,5 +1,5 @@
 //! Inner TCP GSO segmentation (switch TX -> UDP tunnel) and RX GRO coalescing
-//! (UDP tunnel -> warden RX ring) for Hazard B:F5.3.
+//! (UDP tunnel -> warden RX ring).
 //!
 //! Host `UDP_SEGMENT` only slices outer UDP payloads and cannot rewrite inner
 //! IP/TCP headers. When a 64 KiB inner TCP GSO frame leaves over a UDP tunnel,

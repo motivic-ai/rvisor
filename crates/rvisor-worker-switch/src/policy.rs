@@ -1,7 +1,7 @@
-//! Egress source validation (`B:F1.5`), CIDR and domain egress policies,
+//! Egress source validation, CIDR and domain egress policies,
 //! switch-side bounded first-flight TCP reassembly for TLS SNI / HTTP Host
-//! inspection (`B:F2.3`), per-flow remembered verdicts, and HMAC-SHA256
-//! authenticated opaque state tokens (`B:F2.2`, `D10.2`).
+//! inspection, per-flow remembered verdicts, and HMAC-SHA256
+//! authenticated opaque state tokens.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -30,7 +30,7 @@ pub const STATE_TOKEN_MAGIC: [u8; 4] = *b"RVST";
 pub const STATE_TOKEN_VERSION: u16 = 1;
 
 // ============================================================================
-// Egress Port Blocks & Source Validation (Hazard B:F1.5)
+// Egress Port Blocks & Source Validation
 // ============================================================================
 
 /// Worker-registered egress port block owned by a sandbox in a specific region.
@@ -67,13 +67,13 @@ pub struct DedicatedIngressIp {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PolicyDropReason {
     /// Outbound source IP/port/ICMP-echo-ID is outside the sandbox's worker-registered
-    /// egress blocks and dedicated ingress IPs (`B:F1.5`).
+    /// egress blocks and dedicated ingress IPs.
     SpoofedEgressSource,
     /// Destination is in a protected metadata, link-local, or loopback range.
     MetadataOrSpecialRangeBlocked,
     /// Matched an explicit CIDR deny rule or default-deny policy.
     CidrDenied,
-    /// UDP (including QUIC) is denied under domain-only egress policies (`B:F2.3`).
+    /// UDP (including QUIC) is denied under domain-only egress policies.
     UdpDeniedUnderDomainPolicy,
     /// Destination IP was not learned through the switch's DNS proxy under domain rules.
     UnlearnedDomainIp,
@@ -1262,7 +1262,7 @@ pub fn extract_http_host(data: &[u8]) -> ParseOutcome {
 }
 
 // ============================================================================
-// Exportable & HMAC-SHA256 Authenticated State Tokens (B:F2.2, D10.2)
+// Exportable & HMAC-SHA256 Authenticated State Tokens
 // ============================================================================
 
 /// Switch-learned per-sandbox state exported across switch restarts or sandbox moves.
