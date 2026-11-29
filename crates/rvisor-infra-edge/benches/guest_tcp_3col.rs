@@ -62,7 +62,7 @@ fn main() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::fs;
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::net::{
@@ -3488,6 +3488,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             &guest_args,
         );
         let mut guest = CapturedGuest::spawn(tmp_dir, cmd, &format!("rvisor-warden {platform} L2"));
+        let sampler = std::env::var_os("RVISOR_3COL_THREAD_CPU")
+            .map(|_| ThreadSampler::start(guest.guard.0.as_ref().unwrap().id()));
 
         let deadline = Instant::now() + BENCH_TIMEOUT;
         let stream = loop {
@@ -3510,6 +3512,9 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         fixture.register_guest(job_a, Arc::clone(&guest_port));
 
         let sample = guest.finish("external");
+        if let Some(s) = sampler {
+            s.report(&format!("warden {platform}"));
+        }
         drop(stream);
         fixture.finish(&guest_port, sample)
     }
@@ -3752,6 +3757,185 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         )
     }
 
+    /// `RVISOR_3COL_ONLY_L2=1`: only the Layer 2 pairs (in-process harness against the
+    /// `rvisor-warden` binary, same switch and peer), `RVISOR_3COL_TRIALS` trials (default 15),
+    /// the order inside each pair alternating trial by trial. Prints the warden/in-process
+    /// 2 MiB goodput ratio per pair and its median per platform.
+    fn run_layer2_pairs(tmp: &Path, warden: &Path, guest_bin: &Path, guest_elf: &[u8]) {
+        let trials: usize = std::env::var("RVISOR_3COL_TRIALS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15);
+        let state = host_state();
+        println!(
+            "=== Layer 2 pairs: in-process harness vs rvisor-warden binary, trials={trials} ==="
+        );
+        let mut ratios: Vec<(&str, Vec<f64>)> = vec![("SeccompTrap", Vec::new())];
+        if state.kvm.is_some() {
+            ratios.push(("Kvm", Vec::new()));
+        }
+        for trial in 1..=trials {
+            for (name, rows) in &mut ratios {
+                let in_process = || match *name {
+                    "SeccompTrap" => run_rvisor_external_layer2(
+                        Arc::clone(&state.systrap),
+                        "SeccompTrapPlatform",
+                        guest_elf,
+                    ),
+                    _ => run_rvisor_external_layer2(
+                        Arc::clone(state.kvm.as_ref().unwrap()),
+                        "KvmPlatform",
+                        guest_elf,
+                    ),
+                };
+                let env = if *name == "SeccompTrap" {
+                    "systrap"
+                } else {
+                    "kvm"
+                };
+                let binary = || run_warden_external_layer2(tmp, warden, env, guest_bin);
+                let timed = |f: &dyn Fn() -> BenchSample| {
+                    let c0 = self_cpu_ms();
+                    let s = f();
+                    (s, self_cpu_ms() - c0)
+                };
+                let ((a, ca), (b, cb)) = if trial % 2 == 1 {
+                    let a = timed(&in_process);
+                    (a, timed(&binary))
+                } else {
+                    let b = timed(&binary);
+                    (timed(&in_process), b)
+                };
+                println!(
+                    "  trial {trial} | {name} cpu in-process {ca:.0} ms, warden {cb:.0} ms (whole run incl. RTT phase)"
+                );
+                print_w2_trial_line(trial, &format!("rvisor L2 ({name}, in-process)"), &a, "");
+                print_w2_trial_line(trial, &format!("rvisor-warden L2 ({name}, binary)"), &b, "");
+                let r = b.bulk_mbps / a.bulk_mbps;
+                println!("  trial {trial} | {name} warden/in-process goodput {r:.2}");
+                rows.push(r);
+            }
+        }
+        for (name, mut rows) in ratios {
+            rows.sort_by(f64::total_cmp);
+            let below = rows.iter().filter(|&&r| r < 1.0).count();
+            println!(
+                "{name}: warden/in-process 2 MiB goodput median {:.2} [{:.2}-{:.2}], {below} of {} pairs below 1",
+                rows[rows.len() / 2],
+                rows[0],
+                rows[rows.len() - 1],
+                rows.len()
+            );
+        }
+    }
+
+    /// CPU of this process and its reaped children (`/proc/self/stat` utime + stime + cutime +
+    /// cstime), in ms, assuming the usual 100 Hz `CLK_TCK`.
+    fn self_cpu_ms() -> f64 {
+        let stat = fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let after = stat.rsplit_once(')').map_or("", |(_, r)| r);
+        let f: Vec<u64> = after
+            .split_whitespace()
+            .map(|x| x.parse().unwrap_or(0))
+            .collect();
+        // Fields 14-17 of stat(5); `after` starts at field 3.
+        f.get(11..15)
+            .map_or(0.0, |v| v.iter().sum::<u64>() as f64 * 10.0)
+    }
+
+    type ThreadSamples = HashMap<u64, (String, u64, u64, u64)>;
+
+    /// Per-thread CPU (ms) and context switches of a process and its children, sampled every
+    /// 5 ms until it exits, keeping each thread's last sample. `RVISOR_3COL_THREAD_CPU=1`.
+    struct ThreadSampler {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<ThreadSamples>>,
+    }
+
+    impl ThreadSampler {
+        fn start(pid: u32) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let st = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                let mut last: ThreadSamples = HashMap::new();
+                while !st.load(Ordering::Relaxed) {
+                    let mut pids = vec![pid.to_string()];
+                    let mut i = 0;
+                    while i < pids.len() {
+                        let Ok(tasks) = fs::read_dir(format!("/proc/{}/task", pids[i])) else {
+                            i += 1;
+                            continue;
+                        };
+                        let prefix = if i == 0 { "" } else { "child:" };
+                        for t in tasks.flatten() {
+                            let dir = t.path();
+                            let tid: u64 = t.file_name().to_string_lossy().parse().unwrap_or(0);
+                            let comm = fs::read_to_string(dir.join("comm")).unwrap_or_default();
+                            let stat = fs::read_to_string(dir.join("stat")).unwrap_or_default();
+                            let after = stat.rsplit_once(')').map_or("", |(_, r)| r);
+                            let f: Vec<u64> = after
+                                .split_whitespace()
+                                .map(|x| x.parse().unwrap_or(0))
+                                .collect();
+                            let ticks =
+                                f.get(11).copied().unwrap_or(0) + f.get(12).copied().unwrap_or(0);
+                            let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
+                            let field = |k: &str| {
+                                status
+                                    .lines()
+                                    .find(|l| l.starts_with(k))
+                                    .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+                                    .unwrap_or(0u64)
+                            };
+                            if ticks > 0 || last.contains_key(&tid) || !comm.is_empty() {
+                                last.insert(
+                                    tid,
+                                    (
+                                        format!("{prefix}{}", comm.trim_end()),
+                                        ticks,
+                                        field("voluntary_ctxt_switches:"),
+                                        field("nonvoluntary_ctxt_switches:"),
+                                    ),
+                                );
+                            }
+                            if let Ok(children) = fs::read_to_string(dir.join("children")) {
+                                pids.extend(children.split_whitespace().map(str::to_owned));
+                            }
+                        }
+                        i += 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                last
+            });
+            Self {
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        /// Stop and print CPU ms, voluntary and involuntary switches per thread name.
+        fn report(mut self, label: &str) {
+            self.stop.store(true, Ordering::Relaxed);
+            let last = self.handle.take().unwrap().join().unwrap_or_default();
+            let mut by_name: std::collections::BTreeMap<String, (u64, u64, u64, u64)> =
+                Default::default();
+            for (comm, ticks, vcs, nvcs) in last.into_values() {
+                let e = by_name.entry(comm).or_default();
+                e.0 += ticks;
+                e.1 += vcs;
+                e.2 += nvcs;
+                e.3 += 1;
+            }
+            for (comm, (ticks, vcs, nvcs, n)) in by_name {
+                println!(
+                    "    {label} thread {comm:<22} x{n:<3} cpu={:>6} ms vcs={vcs:>7} nvcs={nvcs:>6}",
+                    ticks * 10
+                );
+            }
+        }
+    }
+
     fn print_w2_trial_line(trial: usize, label: &str, s: &BenchSample, extra: &str) {
         let mut retrans_str = match s.peer_retrans {
             Some(pr) => format!("retrans={}/{pr}", s.a_retrans),
@@ -3830,6 +4014,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let warden_platforms: Vec<(&str, &str)> = std::iter::once(("systrap", "SeccompTrap"))
             .chain(state.kvm.as_ref().map(|_| ("kvm", "Kvm")))
             .collect();
+        if std::env::var_os("RVISOR_3COL_ONLY_L2").is_some() {
+            run_layer2_pairs(&tmp.0, &warden, &guest_bin_path, &guest_elf);
+            return;
+        }
 
         // Probe effective 4 MiB UDP socket buffer scaling once for transparent reporting.
         let probe_udp = UdpSocket::bind("127.0.0.1:0").expect("bind probe udp");
