@@ -3631,12 +3631,12 @@ fn apply_volume_mutation(
             atime_unix_ms,
         } => {
             let ownership = vol.config.ownership;
-            let (old_size, kind, cur_uid, cur_gid) = {
+            let (old_size, kind) = {
                 let node = vol
                     .inodes
                     .get(inode)
                     .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
-                (node.attr.size, node.attr.kind, node.attr.uid, node.attr.gid)
+                (node.attr.size, node.attr.kind)
             };
 
             if let Some(new_size) = *size {
@@ -3648,20 +3648,23 @@ fn apply_volume_mutation(
                 }
             }
 
-            let new_uid_gid = if uid.is_some() || gid.is_some() {
-                let u = uid.unwrap_or(cur_uid);
-                let g = gid.unwrap_or(cur_gid);
-                Some(ownership.map_to_canonical(u, g)?)
-            } else {
-                None
+            let new_uid = match *uid {
+                Some(u) => Some(ownership.map_to_canonical(u, 0)?.0),
+                None => None,
+            };
+            let new_gid = match *gid {
+                Some(g) => Some(ownership.map_to_canonical(0, g)?.1),
+                None => None,
             };
 
             let node = vol.inodes.get_mut(inode).expect("inode exists");
             if let Some(m) = *mode {
                 node.attr.mode = m;
             }
-            if let Some((mu, mg)) = new_uid_gid {
+            if let Some(mu) = new_uid {
                 node.attr.uid = mu;
+            }
+            if let Some(mg) = new_gid {
                 node.attr.gid = mg;
             }
             if let Some(mt) = *mtime_unix_ms {
@@ -4294,6 +4297,8 @@ fn apply_volume_mutation(
                             p_mut.attr.mtime_unix_ms = now_ms;
                         }
                         vol.inodes.remove(&child_ino);
+                        vol.file_leases.remove(&child_ino);
+                        vol.locks.remove(&child_ino);
                         if let Some(dl) = vol.dir_leases.get_mut(dir_inode) {
                             dl.nested_dirs.remove(&child_ino);
                         }
@@ -4311,12 +4316,12 @@ fn apply_volume_mutation(
                         gid,
                         mtime_unix_ms,
                     } => {
-                        let (cur_uid, cur_gid, parent) = {
+                        let parent = {
                             let n = vol
                                 .inodes
                                 .get(inode)
                                 .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
-                            (n.attr.uid, n.attr.gid, n.attr.parent)
+                            n.attr.parent
                         };
                         {
                             let dl = vol.dir_leases.get(dir_inode).expect("lease validated");
@@ -4330,21 +4335,22 @@ fn apply_volume_mutation(
                                 )));
                             }
                         }
-                        let new_ug =
-                            if uid.is_some() || gid.is_some() {
-                                Some(ownership.map_to_canonical(
-                                    uid.unwrap_or(cur_uid),
-                                    gid.unwrap_or(cur_gid),
-                                )?)
-                            } else {
-                                None
-                            };
+                        let new_uid = match *uid {
+                            Some(u) => Some(ownership.map_to_canonical(u, 0)?.0),
+                            None => None,
+                        };
+                        let new_gid = match *gid {
+                            Some(g) => Some(ownership.map_to_canonical(0, g)?.1),
+                            None => None,
+                        };
                         let n = vol.inodes.get_mut(inode).expect("inode exists");
                         if let Some(m) = *mode {
                             n.attr.mode = m;
                         }
-                        if let Some((mu, mg)) = new_ug {
+                        if let Some(mu) = new_uid {
                             n.attr.uid = mu;
+                        }
+                        if let Some(mg) = new_gid {
                             n.attr.gid = mg;
                         }
                         if let Some(mt) = *mtime_unix_ms {
@@ -4372,7 +4378,11 @@ fn apply_volume_mutation(
                 .and_then(|m| m.get_mut(&job_id))
                 && lease.epoch == *epoch
             {
-                if let Some(recall) = &mut lease.recall {
+                if let Some(recall) = &mut lease.recall
+                    && recall
+                        .last_bytes_remaining
+                        .is_none_or(|prev| *bytes_remaining < prev || *bytes_remaining == 0)
+                {
                     recall.silence_deadline_ms = recall.silence_deadline_ms.max(new_deadline);
                     recall.last_bytes_remaining = Some(*bytes_remaining);
                 }
@@ -4384,7 +4394,11 @@ fn apply_volume_mutation(
                 && dl.job_id == job_id
                 && dl.epoch == *epoch
             {
-                if let Some(recall) = &mut dl.recall {
+                if let Some(recall) = &mut dl.recall
+                    && recall
+                        .last_bytes_remaining
+                        .is_none_or(|prev| *bytes_remaining < prev || *bytes_remaining == 0)
+                {
                     recall.silence_deadline_ms = recall.silence_deadline_ms.max(new_deadline);
                     recall.last_bytes_remaining = Some(*bytes_remaining);
                 }

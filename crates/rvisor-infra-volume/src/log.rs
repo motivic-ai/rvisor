@@ -488,19 +488,24 @@ impl VolumeLog for LocalWalVolumeLog {
         if target <= guard.compacted_up_to {
             return Ok(());
         }
-        guard.compacted_up_to = target;
-        guard.entries.retain(|&k, _| k > target);
 
         let term = guard.term;
         let last_index = guard.last_index;
-        let compacted = guard.compacted_up_to;
-        if guard.backing.is_some() {
-            // Snapshot retained entries so we can borrow backing mutably cleanly.
-            let entries_snapshot = guard.entries.clone();
-            if let Some(backing) = guard.backing.as_mut() {
-                rewrite_wal_atomic(backing, term, last_index, compacted, &entries_snapshot)?;
-            }
+        let entries_next: BTreeMap<u64, LogEntry> = guard
+            .entries
+            .iter()
+            .filter(|&(&k, _)| k > target)
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+
+        // Persist the compacted WAL atomically BEFORE mutating in-memory state so an I/O
+        // failure never drops entries from memory while disk still retains the old WAL.
+        if let Some(backing) = guard.backing.as_mut() {
+            rewrite_wal_atomic(backing, term, last_index, target, &entries_next)?;
         }
+
+        guard.compacted_up_to = target;
+        guard.entries = entries_next;
         Ok(())
     }
 

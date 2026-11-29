@@ -3495,3 +3495,172 @@ fn opposed_renames_under_two_dir_leases_and_cross_volume_safe_export() {
         updated
     );
 }
+
+#[test]
+fn review_regressions_partial_setattr_offset_stalled_recall_and_idle_server_shutdown() {
+    let dir = TempDir::new("review-reg");
+    let clock = Arc::new(ManualClock::new(200_000));
+    let (_store, _log, svc) = make_service(
+        &dir,
+        clock.clone(),
+        None,
+        VolumeServiceConfig {
+            recall_silence_ms: 5_000,
+            ..VolumeServiceConfig::default()
+        },
+    );
+
+    let vol = 200;
+    svc.create_volume(
+        vol,
+        VolumeConfig {
+            tenant_id: 1,
+            max_bytes: 0,
+            max_inodes: 0,
+            ownership: OwnershipMap::Offset {
+                uid_offset: 100_000,
+                gid_offset: 200_000,
+            },
+            flush_threshold_ops: 64,
+        },
+    )
+    .unwrap();
+    let (s1, _, _) = svc
+        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    let (s2, _, _) = svc
+        .open_session(vol, job(2), PlacementEpoch(1), vec![])
+        .unwrap();
+
+    // 1. Partial Setattr(uid=Some, gid=None) must NOT double-offset canonical gid.
+    let attr = match call(
+        &svc,
+        s1,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "own.bin".into(),
+            mode: 0o644,
+            uid: 10,
+            gid: 20,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(attr.uid, 100_010);
+    assert_eq!(attr.gid, 200_020);
+
+    let after_uid = match call(
+        &svc,
+        s1,
+        2,
+        VolumeRequest::Setattr {
+            inode: attr.inode,
+            mode: None,
+            uid: Some(15),
+            gid: None,
+            size: None,
+            mtime_unix_ms: None,
+            atime_unix_ms: None,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(after_uid.uid, 100_015);
+    assert_eq!(
+        after_uid.gid, 200_020,
+        "gid must not be double-offset when Setattr only updates uid"
+    );
+
+    // 2. Non-decreasing ReportRecallProgress must NOT keep extending recall deadline forever.
+    let ep = match call(
+        &svc,
+        s1,
+        3,
+        VolumeRequest::AcquireLease {
+            inode: attr.inode,
+            mode: LeaseMode::Exclusive,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("unexpected: {other:?}"),
+    };
+    // Trigger recall at T=200_000 (initial deadline 205_000).
+    assert!(matches!(
+        call(
+            &svc,
+            s2,
+            1,
+            VolumeRequest::AcquireLease {
+                inode: attr.inode,
+                mode: LeaseMode::Exclusive,
+            }
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { .. }
+    ));
+    // First progress at T=203_000 sets baseline bytes_remaining=1024 and extends deadline to 208_000.
+    clock.set_ms(203_000);
+    call(
+        &svc,
+        s1,
+        4,
+        VolumeRequest::ReportRecallProgress {
+            inode: attr.inode,
+            epoch: ep,
+            bytes_remaining: 1024,
+        },
+    )
+    .unwrap();
+    // Stalled progress at T=207_000 (same 1024 bytes remaining) must NOT extend past 208_000!
+    clock.set_ms(207_000);
+    call(
+        &svc,
+        s1,
+        5,
+        VolumeRequest::ReportRecallProgress {
+            inode: attr.inode,
+            epoch: ep,
+            bytes_remaining: 1024,
+        },
+    )
+    .unwrap();
+    clock.set_ms(208_000);
+    assert!(matches!(
+        call(
+            &svc,
+            s2,
+            2,
+            VolumeRequest::AcquireLease {
+                inode: attr.inode,
+                mode: LeaseMode::Exclusive,
+            }
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+
+    // 3. VolumeServerHandle::shutdown returns promptly while an idle client holds its socket open.
+    let server = VolumeServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .expect("bind tcp");
+    let addr = server.bound_addr().clone();
+    let handle = server.spawn();
+    let mut idle_client = VolumeClient::connect(&addr).expect("connect idle client");
+    assert_eq!(idle_client.handshake().unwrap(), VOLUME_PROTO_VERSION);
+    let t0 = std::time::Instant::now();
+    handle.shutdown();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "VolumeServerHandle::shutdown stalled on idle client"
+    );
+    drop(idle_client);
+}

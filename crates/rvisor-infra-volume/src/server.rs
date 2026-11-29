@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -231,7 +231,7 @@ fn run_accept_loop(
                     let stop_conn = Arc::clone(&stop);
                     if let Ok(h) = thread::Builder::new()
                         .name("rvisor-vol-conn".into())
-                        .spawn(move || handle_connection(stream, svc, stop_conn))
+                        .spawn(move || handle_connection(ClientStream::Tcp(stream), svc, stop_conn))
                     {
                         workers.push(h);
                     }
@@ -248,9 +248,12 @@ fn run_accept_loop(
                     let _ = stream.set_nonblocking(false);
                     let svc = Arc::clone(&service);
                     let stop_conn = Arc::clone(&stop);
-                    if let Ok(h) = thread::Builder::new()
-                        .name("rvisor-vol-conn".into())
-                        .spawn(move || handle_connection(stream, svc, stop_conn))
+                    if let Ok(h) =
+                        thread::Builder::new()
+                            .name("rvisor-vol-conn".into())
+                            .spawn(move || {
+                                handle_connection(ClientStream::Unix(stream), svc, stop_conn)
+                            })
                     {
                         workers.push(h);
                     }
@@ -276,13 +279,33 @@ fn run_accept_loop(
     Ok(())
 }
 
-fn handle_connection<S: Read + Write>(
-    mut stream: S,
-    service: Arc<VolumeService>,
-    stop: Arc<AtomicBool>,
-) {
+const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+const FRAME_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn handle_connection(mut stream: ClientStream, service: Arc<VolumeService>, stop: Arc<AtomicBool>) {
+    let _ = stream.set_write_timeout(Some(FRAME_IO_TIMEOUT));
     while !stop.load(Ordering::Relaxed) {
-        let frame = match VolumeMessage::read_from(&mut stream) {
+        // Wait for the first byte of the next frame using a short timeout so server shutdown
+        // returns promptly even when idle clients keep sockets open.
+        let _ = stream.set_read_timeout(Some(IDLE_POLL_TIMEOUT));
+        let mut first = [0u8; 1];
+        match stream.read(&mut first) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+
+        let _ = stream.set_read_timeout(Some(FRAME_IO_TIMEOUT));
+        let mut chained = Cursor::new(first).chain(&mut stream);
+        let frame = match VolumeMessage::read_from(&mut chained) {
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(_) => break,
@@ -320,6 +343,24 @@ enum ClientStream {
     Tcp(TcpStream),
     #[cfg(unix)]
     Unix(UnixStream),
+}
+
+impl ClientStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_write_timeout(dur),
+        }
+    }
 }
 
 impl Read for ClientStream {
