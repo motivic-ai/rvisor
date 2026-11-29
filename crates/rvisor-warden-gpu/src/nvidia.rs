@@ -1175,7 +1175,8 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     device_instances: Mutex<BTreeMap<u32, u32>>,
     denied: Mutex<BTreeMap<DeniedCall, u64>>,
     /// Length of the mapping a frontend fd was readied for (gVisor `mmapLength`).
-    mmap_contexts: Mutex<BTreeMap<GuestFd, u64>>,
+    /// `None` while the call that readies it is in flight.
+    mmap_contexts: Mutex<BTreeMap<GuestFd, Option<u64>>>,
     /// Broker mappings of OS-descriptor objects, by `(client, object)`.
     os_desc_pins: Mutex<BTreeMap<(u32, u32), os_desc::OsDescPin>>,
     next_pin: AtomicU64,
@@ -1286,7 +1287,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     /// allocation) readied `fd` for, if any.
     pub fn mmap_length(&self, fd: GuestFd) -> Option<u64> {
         let contexts = self.mmap_contexts.lock().unwrap_or_else(|e| e.into_inner());
-        contexts.get(&fd).copied()
+        contexts.get(&fd).copied().flatten()
     }
 
     /// Every call refused so far, with how often.

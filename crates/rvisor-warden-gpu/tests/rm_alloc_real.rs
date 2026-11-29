@@ -343,3 +343,74 @@ fn device_share_and_target_clients_must_be_this_guests() {
     );
     assert_eq!(a.handle(), 0xD0);
 }
+
+#[test]
+fn a_mapping_fd_keeps_its_first_context_with_the_drivers_length() {
+    use rvisor_warden_gpu::abi::structs::{
+        NvIoctlNvos02ParametersWithFd, NvIoctlNvos33ParametersWithFd, Nvos02Parameters,
+        Nvos33Parameters,
+    };
+    let rig = Rig::new();
+    let client = client_with_device(&rig);
+    let map_fd = rig.proxy.open_gpu(0, 2).unwrap();
+    let map = |len: u64| {
+        let p = NvIoctlNvos33ParametersWithFd {
+            params: Nvos33Parameters {
+                h_client: NvHandle(client),
+                h_device: NvHandle(DEVICE),
+                length: len,
+                ..Default::default()
+            },
+            fd: map_fd.guest_fd.0 as i32,
+        };
+        rig.put(A, &p.to_bytes());
+        let n = NvIoctlNvos33ParametersWithFd::SIZE;
+        rig.ioctl(&rig.ctl, nv_iowr(c::NV_ESC_RM_MAP_MEMORY, n), n)
+    };
+    // A driver status leaves no context; the next call may take the fd.
+    rig.hook(|req, buf| {
+        ((req & 0xFF) as u32 == c::NV_ESC_RM_MAP_MEMORY).then(|| {
+            let st = offset_of!(Nvos33Parameters, status);
+            buf[st..st + 4].copy_from_slice(&0x1Fu32.to_le_bytes());
+            0
+        })
+    });
+    assert_eq!(map(0x1000), Ok(0));
+    assert_eq!(rig.proxy.mmap_length(map_fd.guest_fd), None);
+    rig.hook(|_, _| None);
+    assert_eq!(map(0x2000), Ok(0));
+    assert_eq!(rig.proxy.mmap_length(map_fd.guest_fd), Some(0x2000));
+    // The first context stays.
+    let before = rig.dispatched();
+    assert!(map(0x3000).is_err());
+    assert_eq!(rig.dispatched(), before);
+    assert_eq!(rig.proxy.mmap_length(map_fd.guest_fd), Some(0x2000));
+
+    // A system-memory allocation to map now takes the length the driver answers.
+    let fd2 = rig.proxy.open_gpu(0, 2).unwrap();
+    rig.hook(|req, buf| {
+        ((req & 0xFF) as u32 == c::NV_ESC_RM_ALLOC_MEMORY).then(|| {
+            let limit = offset_of!(Nvos02Parameters, limit);
+            buf[limit..limit + 8].copy_from_slice(&0x1FFFu64.to_le_bytes());
+            0
+        })
+    });
+    let p = NvIoctlNvos02ParametersWithFd {
+        params: Nvos02Parameters {
+            h_root: NvHandle(client),
+            h_object_parent: NvHandle(DEVICE),
+            h_object_new: NvHandle(0x3E01),
+            h_class: c::NV01_MEMORY_SYSTEM.raw(),
+            limit: 0xFFF,
+            ..Default::default()
+        },
+        fd: fd2.guest_fd.0 as i32,
+    };
+    rig.put(A, &p.to_bytes());
+    let n = NvIoctlNvos02ParametersWithFd::SIZE;
+    assert_eq!(
+        rig.ioctl(&rig.ctl, nv_iowr(c::NV_ESC_RM_ALLOC_MEMORY, n), n),
+        Ok(0)
+    );
+    assert_eq!(rig.proxy.mmap_length(fd2.guest_fd), Some(0x2000));
+}
