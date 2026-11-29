@@ -24,7 +24,7 @@ Baseline `origin/main` at handover: `12ef452`.
 
 ## In flight
 
-- **PR #215 (`kernel-f2-w2-w5-fs`, head `c0ec7f4`, worktree `/home/jackie/proj/rvisor-worktrees/kernel-f2-w2-w5-fs`, clean & pushed):**
+- **PR #215 (`kernel-f2-w2-w5-fs`, head `c0ec7f4`, worktree `kernel-f2-w2-w5-fs`, clean & pushed):**
   - Completes M2 `rvisor-kernel-fs`: `ExtentFs` (F2, image-local IDs, extent + metadata copy-up, whiteouts, F3 `FileContent` `mmap`/`SIGBUS`, eviction), `ProcFs` + `SysFs` (W2), `CgroupFs` (W5, wire-compatible with `rvisor-guest`), plus sticky `FileContentSlot::dirty` in `rvisor-kernel-mm`.
   - Builds & passes locally: `cargo test -p rvisor-kernel-fs` (65/65 debug & `--release`), `cargo test -p rvisor-kernel-mm` (39/39), 20/20 `--release` repeats of `audit_residual_cold_lookup_vs_unlink_rename_no_resurrection_or_leak`, `cargo xtask check` (exit 0).
   - Review: independent auditor verified all 20 findings fixed -> **`VERDICT: PASS`** on `c0ec7f4`.
@@ -34,7 +34,7 @@ Baseline `origin/main` at handover: `12ef452`.
   - Author-verified locally after merging `#187` (`live_snapshot_restore` 3/3, `rvisor-warden` 19/19, `acceptance_i1` 2/2, `linux_x86_64_ptrace` 12/12, `cargo xtask check` exit 0; not independently re-run locally by kernel lead on `8f1ad8a`).
   - Review: both `devex` (`+1 / APPROVED`) and `kernel` (**APPROVED**) signed off.
   - Left: wait for `CI/Linux (arm64)` & `CI/Linux (x86_64)` on `8f1ad8a` (in progress at handover), merge, and post final verified x86-64 per-platform Gate G1 matrix on Issue `#172`.
-- **PR #237 (`kernel-snapshot-hardening`, head `14b1eb7`, worktree `/home/jackie/proj/rvisor-worktrees/kernel-snapshot-hardening`, clean & pushed):**
+- **PR #237 (`kernel-snapshot-hardening`, head `14b1eb7`, worktree `kernel-snapshot-hardening`, clean & pushed):**
   - Post-merge hardening of `rvisor-warden-snapshot` (O(resident) STW capture via 3 read-only `MmManager` queries, lazy restore without `tree.collect_all()`, RAII dirty rollback on aborted `FrozenSnapshot`, cross-sandbox `fork_in_memory` `MAP_SHARED` isolation, `LazyBackedRange` invalidation, `ExtentTree` `MAX_TREE_DEPTH=16`/cycle/height/overflow bounds + interval-map `normalize_updates`, `blob_cap`/`read_blob_slices`/`ChainedTableUpgrade`/`BlobProfile`/`ExposureTracker` bounds, refreshed `BENCHMARKS.md`), `FS_ONLY` check in `rvisor-warden/src/snapshot.rs`, `pool.rs`/`space.rs` unit tests, `TaskTables::sigaltstack` Linux boundary/`SS_ONSTACK` fix (Low #3 from `#167`), and deterministic fix for `rvisor-kernel-task`'s `regression_futex_unqueue_vs_concurrent_requeue_stress` CI flake.
   - Builds & passes locally: `cargo test -p rvisor-kernel-frames -p rvisor-kernel-task -p rvisor-kernel-mm -p rvisor-kernel-sys -p rvisor-warden-snapshot -p rvisor-warden` (168 passed, 0 failed, 1 ignored manual bench), `cargo test --release -p rvisor-warden-snapshot` (18/18), 10/10 futex stress, `cargo xtask check` (exit 0).
   - Left: **needs a fresh independent non-author audit** (prior auditor was cut off mid-review at stop), green `CI/Linux (arm64)` & `CI/Linux (x86_64)` (in progress at handover), and a clean merge of `crates/rvisor-kernel-mm/src/file_mm.rs` after PR #215 merges.
@@ -44,8 +44,8 @@ Baseline `origin/main` at handover: `12ef452`.
     1. Add explicit timeout guards on every `unshare`/`runsc` subprocess and pipe read (`probe_unshare_urm`, `UNSHARE_SH_DRIVER`, `runsc wait`, foreground `runsc restore`, `Drop` `delete -force`).
     2. Fix `UnshareRunscSession::drop` deadlock on stalled/poisoned sessions and orphaned `runsc-sandbox`/`runsc-gofer` daemons via a `poisoned` flag + fresh timeout-bounded `unshare -Urm -- runsc --root=... delete -force <cid>`.
     3. Minor: RAII stop+join guard on watcher thread, compute `r13` deadline before `"P1\n"`, re-measure `BENCHMARKS.md` after edits.
-- **Worktree `/home/jackie/proj/rvisor-worktrees/kernel-m2-sys-vfs-proc` (branch `kernel-m2-sys-vfs-proc`, head `d5581d0`):** Clean, zero commits ahead of `origin/main` (`12ef452`), zero uncommitted edits (worker stopped before editing). Reset to `origin/main` before starting Step 5 below.
-- **Worktree `/home/jackie/proj/rvisor-worktrees/lead-kernel` (branch `lead-kernel`, head `d5581d0`):** Clean, zero local commits ahead of `origin/main`.
+- **Worktree `kernel-m2-sys-vfs-proc` (branch `kernel-m2-sys-vfs-proc`, head `d5581d0`):** Clean, zero commits ahead of `origin/main` (`12ef452`), zero uncommitted edits (worker stopped before editing). Reset to `origin/main` before starting Step 5 below.
+- **Worktree `lead-kernel` (branch `lead-kernel`, head `d5581d0`):** Clean, zero local commits ahead of `origin/main`.
 - **WIP summary:** Zero dirty or unpushed worktrees existed in the kernel swath at stop time.
 
 ---
@@ -179,4 +179,30 @@ Baseline `origin/main` at handover: `12ef452`.
 
 ## Asked of others
 
-*(Writing next...)*
+### Waiting on other swaths / orchestrator / owner
+
+- **`platform-arm64` (PR #77, Issue #172):** Land hardened arm64 `SeccompTrapPlatform` (K3) so `rvisor-warden` and `rvisor-kernel-sys` can wire arm64 `--platform=systrap` alongside `PtracePlatform` (today arm64 Gate G1 runs on `PtracePlatform` only).
+- **`platform-x86` (PR #217, PR #226):** PR #217 (`8f1ad8a`) is approved by `kernel` and `devex` and only awaits CI completion to merge; K2 ring-0 design/prototype (PR #226) and K5 vDSO will drive our Step 11/12 kernel integration.
+- **`storage` (PR #233, PR #232, Issue #160):** Resolve the 2 blocking timeout/`Drop` review items posted on PR #233 (`snapshot_runsc_bench.rs`) so we can merge unprivileged `runsc` 16 MiB checkpoint/restore numbers; optional PR #232 (`rvisor-image` overlay) informs Step 7's `ExtentImageSource` adapter.
+- **`network` (PR #191, Issue #13):** PR #183 is merged on `main` (unblocking `#191`); future T8/T9 (`rvisor-kernel-net` TCP snapshot/restore + clone epoll wake) is needed for Step 11.
+- **`orchestrator` / `[contract]` PRs:**
+  - PR #231 (and upcoming `[contract]` PR in Step 8 for F9 `Exec`/`Pty` control-socket wire frames in `rvisor-protocol`).
+  - Owner product/architecture decisions still open in `## Decisions -> Open`: (a) image-local IDs vs raw table images for F2/F4 (currently proceeding with image-local IDs); (b) lazy zeroing of `MADV_WIPEONFORK` memory on clone; (c) strict transparent STW `RestartRecord` vs guest-visible short transfers on blocking syscalls (currently full `RestartRecord`).
+- **`devex` (Issue #6, #200, #210):** Already ready (`rvisor-conformance` presets + `rvisor-bench runtime` freestanding probe); once PR #217 merges, `cargo xtask conform run --preset g1-adjacent` and `cargo xtask bench runtime` run live on x86-64 `rvisor-warden`.
+
+### Hardware requests (Issue #229)
+
+Nothing requested yet; the next kernel lead should request these three targeted runs on a `[to:orchestrator]` hardware issue once ready (exact commands from a clean checkout of `main` or the named branch, zero credentials/hostnames):
+
+1. **Native arm64 Linux (4+ vCPUs, kernel `>= 6.10`, `userfaultfd` enabled, no KVM needed — available now per #229, ~10 min):**
+   - Purpose: Verify arm64 `UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` (`vec_len <= 512`), 128-byte-cache-line/weak-memory Spike 1 table padding, and arm64 `SeqCst` Dekker signal-lock timings (`rvisor-kernel-table`, `rvisor-kernel-task`).
+   - Needs: Rust toolchain from `rust-toolchain.toml`.
+   - Commands: `cargo test --release -p rvisor-kernel-table --test persistence_s2`, `cargo bench -p rvisor-kernel-table --bench spike1`, `cargo bench -p rvisor-kernel-task --bench signal_lock`.
+2. **Real NVMe Linux x86-64 machine + S3 bucket (4+ vCPUs — available now per #229, ~15 min):**
+   - Purpose: Measure `rvisor-warden-snapshot` `LocalDirStore` real NVMe `fsync` pause/commit and `BlobProfile` `WAN_PRELOAD_MAX_GAP_BYTES` (`0` vs `64 KiB`) + `blob_cap` (`2/4/8/16 MiB`) + `fetch_unit` (`64 KiB..1 MiB`) over real S3 RTT (M3 Decision 3 / M4).
+   - Needs: Rust toolchain + `S3_*` bucket env vars (once S3-backed `BlobStore` harness is added to `snapshot_delta_bench`).
+   - Command (NVMe local baseline ready today): `cargo bench -p rvisor-warden-snapshot --bench snapshot_delta_bench`.
+3. **Bare-metal x86-64 (and later bare-metal arm64) with non-nested `/dev/kvm` and `runsc` installed (pending quota increase per #229, ~15 min each):**
+   - Purpose: Replace nested-WSL2 KVM timings with real bare-metal 3-column (`native | runsc --platform=kvm & systrap | rvisor KvmPlatform & SeccompTrapPlatform`) runtime + 16 MiB snapshot/restore numbers (`crates/rvisor-warden/BENCHMARKS.md`), and measure 64-thread multi-socket scaling for `spike1` and `signal_lock`.
+   - Needs: Rust toolchain, `runsc` (`release-20261123.2` or newer), `/dev/kvm` read/write, `unshare -Urm` allowed.
+   - Commands: `cargo build --release --bin rvisor-warden && cargo xtask bench runtime --warden-bin target/release/rvisor-warden` and `cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1`.
