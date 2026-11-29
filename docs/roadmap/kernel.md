@@ -32,7 +32,7 @@ Kept current by the second kernel lead. Each line: PR, branch (same-name worktre
 - **PR #237** `kernel-snapshot-hardening`: snapshot hardening; first review CHANGES REQUESTED, all 9 findings answered (incl. issue 302 data-loss fix); re-review running.
 - **PR #283** `kernel-snapshot-teardown`: deterministic live-frame accounting when a guest exits mid-commit (replaces PR 236's longer sleeps); review running.
 - **PR #307** `[contract]` arm64 `sigaltstack` boundary in `rvisor-kernel-arch` (split out of #237); orchestrator merges.
-- **PR #280** `kernel-mm-eager-fault`: anonymous fault-around (16-page window growing to 512) cuts rvisor page fault from ~26 us to ~4 us per page on SeccompTrap (loaded host, same-session interleaved runs, `crates/rvisor-kernel-mm/BENCHMARKS.md`); review running.
+- **Follow-up to #280** (`kernel-mm-fault-followup`): commit the capture-commits-memfd-holes measurement, decide fault-around vs eager on it, optionally skip never-written window pages at capture.
 - **PR #281** `kernel-sys-files`: M2 file/VFS syscalls; review CHANGES REQUESTED (TmpFs snapshot mmap semantics, unstable `getdents64` cookies), being fixed.
 - **PR #290** `kernel-sys-misc`: futex, signals, identity, system queries (41 syscalls); review running. Conformance tier 0 still 0/9 under rvisor: blocked on `getcwd` (needs the warden VFS).
 - **Branch `kernel-proc-model`**: clone/fork/vfork/execve/wait4/waitid + one host thread per task in the warden (`process.rs`, `tasks.rs`); PR pending. Busybox acceptance waits on #281 and the warden VFS.
@@ -40,7 +40,7 @@ Kept current by the second kernel lead. Each line: PR, branch (same-name worktre
 - **Branch `kernel-dynamic-elf`**: F5 PT_INTERP/PIE loader, auxv, vDSO mapping; live musl dynamic hello passes; glibc test waits on #281.
 - **PR #313** `kernel-lead-2`: this roadmap + native arm64 benchmark records.
 
-Merged this stretch: #215, #217 (step 1), #236 (storage's `--snapshot-roundtrip`; snapshot/restore rows now filled), #254 (arm64 warden defaults to `SeccompTrapPlatform`).
+Merged this stretch: #215, #217 (step 1), #236 (storage's `--snapshot-roundtrip`; snapshot/restore rows now filled), #254 (arm64 warden defaults to `SeccompTrapPlatform`), #280 (anonymous fault-around, step 4).
 
 ---
 
@@ -137,7 +137,7 @@ Merged this stretch: #215, #217 (step 1), #236 (storage's `--snapshot-roundtrip`
 ### Open
 
 - **Task model (G1 Decision 2): host OS thread per guest thread vs green threads:** Currently interim 1 host thread per guest thread behind R4's narrow `WaitTable` interface. Settle with a benchmark in `crates/rvisor-kernel-task/benches/` measuring wake latency, quiescence cost per syscall, and RSS per parked thread at `1`, `64`, and `10,000` guest threads (and note K2 ring-0 arrangement `(b)` would force green threads by construction).
-- **Eager sparse anonymous `mmap` installation in `rvisor-kernel-mm` (Issue #200):** Whether to eagerly map sparse anonymous `memfd` extents into non-KVM stub address spaces (`SeccompTrapPlatform` / `PtracePlatform`). Settle by measuring `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` (page-fault latency + host PSS) and `snapshot_runsc_bench` (STW pause + dirty-page count) before and after in one run on the same machine.
+- **Fault-around window vs eager install (issue 200, after #280):** 16/512 fault-around is settled against one page per fault (`cargo bench -p rvisor-kernel-mm --bench fault_path`, `crates/rvisor-kernel-mm/BENCHMARKS.md`). Against eager install of the whole mapping it is interim: the reviewer's run had eager faster (2.34 vs 2.89 us/page), and the case against eager (snapshot capture commits and hashes untouched memfd pages) is not yet a committed measurement. Settle with the follow-up's committed capture-cost pass plus `snapshot_runsc_bench` dirty-page count and post-snapshot RSS, same run.
 - **Post-restore warm bulk-mapping vs demand faulting (`SnapshotExtentBacking`):** `rvisor` (`KVM`) currently verifies a 16 MiB warm-restored guest in `90.84 ms` vs `runsc` `37.12 ms` (`PR #233`) because preloaded `WarmPageCache` pages still fault page-by-page. Settle by measuring bulk-installing contiguous preloaded extents into guest page tables in `snapshot_runsc_bench` (comparing `time to RESUMED` vs `full 16 MiB verify` and RSS).
 - **Pre-started warden pool vs fresh warden spawn on clone (M3 Decision 2):** Settle by comparing create-to-first-exec latency (`rvisor-bench runtime` + M3 demo 2) with fresh `rvisor-warden` processes vs a warm idle pool.
 - **Blob cap (`2/4/8/16 MiB`) & fetch unit (`64 KiB..1 MiB`) for memory vs files (M3 Decision 3 / M4):** Provisional `DEFAULT_BLOB_CAP = 8 MiB`, `fetch_unit = 256 KiB` (64 pages). Settle with dedupe ratio, upload throughput, host `vm.max_map_count`, and cold-fault latency at `256 MiB`, `4 GiB`, and `64 GiB` over real S3 + local NVMe (`Issue #229`).
