@@ -85,7 +85,7 @@ impl AllocHeader {
 fn dependency_fields(spec: &RmAllocSpec) -> Option<&'static [usize]> {
     macro_rules! layout {
         ($t:ty $(, $f:ident)*) => {
-            if spec.struct_name == Some(<$t>::C_NAME) && spec.max_payload as usize == <$t>::SIZE {
+            if spec.struct_name() == Some(<$t>::C_NAME) && spec.max_payload as usize == <$t>::SIZE {
                 const FIELDS: &[usize] = &[$(offset_of!($t, $f)),*];
                 return Some(FIELDS);
             }
@@ -116,7 +116,7 @@ fn dependency_fields(spec: &RmAllocSpec) -> Option<&'static [usize]> {
         IoctlKind::Custom(HandlerKind::RmAllocDevice) => layout!(Nv0080AllocParameters),
         IoctlKind::Custom(HandlerKind::RmAllocSubdevice) => layout!(Nv2080AllocParameters),
         IoctlKind::Custom(HandlerKind::RmAllocRootClient) => {
-            if spec.struct_name.is_none() && spec.max_payload == 4 {
+            if spec.struct_name().is_none() && spec.max_payload == 4 {
                 return Some(&[]);
             }
         }
@@ -299,7 +299,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let deps = dependency_fields(spec).ok_or_else(|| {
             invalid(format!(
                 "{}: ABI table layout {:?}/{} B matches no generated struct",
-                spec.name, spec.struct_name, spec.max_payload
+                spec.name(), spec.struct_name(), spec.max_payload
             ))
         })?;
         let size = spec.max_payload as usize;
@@ -360,7 +360,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     if vram && q.size > MAX_GPU_ALLOC_BYTES {
                         return Err(invalid(format!(
                             "{}: size {} exceeds cap {MAX_GPU_ALLOC_BYTES}",
-                            spec.name, q.size
+                            spec.name(), q.size
                         )));
                     }
                 }
@@ -446,10 +446,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         nested: Option<Vec<u8>>,
     ) -> Result<i32> {
         const SIZE: usize = Nv0005AllocParameters::SIZE;
-        if spec.struct_name != Some(Nv0005AllocParameters::C_NAME)
+        if spec.struct_name() != Some(Nv0005AllocParameters::C_NAME)
             || spec.max_payload as usize != SIZE
         {
-            return Err(invalid(format!("{}: ABI table layout drift", spec.name)));
+            return Err(invalid(format!("{}: ABI table layout drift", spec.name())));
         }
         if h.rights != 0 || h.params == 0 {
             return Err(invalid(

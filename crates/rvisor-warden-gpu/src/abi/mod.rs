@@ -137,7 +137,7 @@ impl DriverAbi {
     /// Looks up a frontend `/dev/nvidia*` ioctl escape spec by `IOC_NR(cmd)`.
     #[inline]
     pub const fn frontend_ioctl(&self, nr: u32) -> Option<&'static IoctlSpec> {
-        self.tables.frontend_idx.lookup(self.tables.frontend, nr)
+        self.tables.frontend_idx.lookup(&versions::FRONTEND, nr)
     }
 
     /// Looks up an RM control spec by `NVOS54_PARAMETERS.cmd`.
@@ -145,7 +145,7 @@ impl DriverAbi {
     pub const fn rm_control(&self, cmd: u32) -> Option<&'static RmControlSpec> {
         self.tables
             .rm_control_idx
-            .lookup(self.tables.rm_control, cmd)
+            .lookup(&versions::RM_CONTROL, cmd)
     }
 
     /// Looks up an RM allocation class spec by `ClassId`.
@@ -153,13 +153,13 @@ impl DriverAbi {
     pub const fn rm_alloc(&self, class_id: ClassId) -> Option<&'static RmAllocSpec> {
         self.tables
             .rm_alloc_idx
-            .lookup(self.tables.rm_alloc, class_id.raw())
+            .lookup(&versions::RM_ALLOC, class_id.raw())
     }
 
     /// Looks up a `/dev/nvidia-uvm` ioctl spec by command number.
     #[inline]
     pub const fn uvm_ioctl(&self, cmd: u32) -> Option<&'static UvmIoctlSpec> {
-        self.tables.uvm_idx.lookup(self.tables.uvm, cmd)
+        self.tables.uvm_idx.lookup(&versions::UVM, cmd)
     }
 
     /// Validates a frontend ioctl escape against allowlist, capability set, and payload cap.
@@ -175,7 +175,7 @@ impl DriverAbi {
             .ok_or(AbiError::UnknownCommand(nr))?;
         if !spec.is_allowed(enabled_caps) {
             return Err(AbiError::CapabilityDenied {
-                name: spec.name,
+                name: spec.name(),
                 required: spec.required_caps,
                 enabled: enabled_caps,
             });
@@ -183,7 +183,7 @@ impl DriverAbi {
         let cap = spec.max_payload.min(MAX_IOCTL_PAYLOAD_SIZE);
         if payload_size > cap {
             return Err(AbiError::PayloadTooLarge {
-                name: spec.name,
+                name: spec.name(),
                 size: payload_size,
                 max: cap,
             });
@@ -206,7 +206,7 @@ impl DriverAbi {
         let spec = self.rm_control(cmd).ok_or(AbiError::UnknownCommand(cmd))?;
         if !spec.is_allowed(enabled_caps) {
             return Err(AbiError::CapabilityDenied {
-                name: spec.name,
+                name: spec.name(),
                 required: spec.required_caps,
                 enabled: enabled_caps,
             });
@@ -214,7 +214,7 @@ impl DriverAbi {
         let cap = spec.max_payload.min(MAX_IOCTL_PAYLOAD_SIZE);
         if payload_size > cap {
             return Err(AbiError::PayloadTooLarge {
-                name: spec.name,
+                name: spec.name(),
                 size: payload_size,
                 max: cap,
             });
@@ -235,7 +235,7 @@ impl DriverAbi {
             .ok_or(AbiError::UnknownCommand(class_id.raw()))?;
         if !spec.is_allowed(enabled_caps) {
             return Err(AbiError::CapabilityDenied {
-                name: spec.name,
+                name: spec.name(),
                 required: spec.required_caps,
                 enabled: enabled_caps,
             });
@@ -243,7 +243,7 @@ impl DriverAbi {
         let cap = spec.max_payload.min(MAX_IOCTL_PAYLOAD_SIZE);
         if payload_size > cap {
             return Err(AbiError::PayloadTooLarge {
-                name: spec.name,
+                name: spec.name(),
                 size: payload_size,
                 max: cap,
             });
@@ -262,7 +262,7 @@ impl DriverAbi {
         let spec = self.uvm_ioctl(cmd).ok_or(AbiError::UnknownCommand(cmd))?;
         if !spec.is_allowed(enabled_caps) {
             return Err(AbiError::CapabilityDenied {
-                name: spec.name,
+                name: spec.name(),
                 required: spec.required_caps,
                 enabled: enabled_caps,
             });
@@ -270,7 +270,7 @@ impl DriverAbi {
         let cap = spec.max_payload.min(MAX_IOCTL_PAYLOAD_SIZE);
         if payload_size > cap {
             return Err(AbiError::PayloadTooLarge {
-                name: spec.name,
+                name: spec.name(),
                 size: payload_size,
                 max: cap,
             });
@@ -280,30 +280,30 @@ impl DriverAbi {
 
     /// Returns all sorted frontend ioctl specs for this driver version.
     pub const fn all_frontend_ioctls(&self) -> &'static [IoctlSpec] {
-        self.tables.frontend
+        versions::frontend_specs(self.profile)
     }
 
     /// Returns all sorted RM control specs for this driver version.
     pub const fn all_rm_controls(&self) -> &'static [RmControlSpec] {
-        self.tables.rm_control
+        versions::rm_control_specs(self.profile)
     }
 
     /// Returns all sorted RM allocation specs for this driver version.
     pub const fn all_rm_allocs(&self) -> &'static [RmAllocSpec] {
-        self.tables.rm_alloc
+        versions::rm_alloc_specs(self.profile)
     }
 
     /// Returns all sorted UVM ioctl specs for this driver version.
     pub const fn all_uvm_ioctls(&self) -> &'static [UvmIoctlSpec] {
-        self.tables.uvm
+        versions::uvm_specs(self.profile)
     }
 
     /// Returns the static `.rodata` index table size (bytes) for this profile.
     pub const fn static_index_bytes(&self) -> usize {
-        (self.tables.frontend_idx.slots.len()
-            + self.tables.rm_alloc_idx.slots.len()
-            + self.tables.rm_control_idx.slots.len()
-            + self.tables.uvm_idx.slots.len())
+        (self.tables.frontend_idx.slots().len()
+            + self.tables.rm_alloc_idx.slots().len()
+            + self.tables.rm_control_idx.slots().len()
+            + self.tables.uvm_idx.slots().len())
             * core::mem::size_of::<(u32, u16)>()
     }
 }
@@ -349,15 +349,17 @@ mod tests {
     fn verify_static_index_invariants<T>(
         label: &str,
         idx: &versions::StaticIndex,
-        table: &'static [T],
+        all: &'static [T],
+        (start, end): (u32, u32),
         key_of: impl Fn(&T) -> u32,
     ) {
-        let cap = idx.slots.len();
+        let table = &all[start as usize..end as usize];
+        let cap = idx.slots().len();
         assert!(
             cap >= 16 && cap.is_power_of_two(),
             "[{label}] slots len {cap} must be power-of-two >= 16"
         );
-        assert_eq!(idx.mask, cap - 1, "[{label}] invalid mask");
+        assert_eq!(idx.mask as usize, cap - 1, "[{label}] invalid mask");
         assert_eq!(
             idx.shift,
             32 - cap.trailing_zeros(),
@@ -370,18 +372,17 @@ mod tests {
         let mut seen_indices = HashSet::new();
         let mut occupied_slot_positions = Vec::new();
 
-        for (slot_pos, &(stored_key, spec_idx)) in idx.slots.iter().enumerate() {
+        for (slot_pos, &(stored_key, spec_idx)) in idx.slots().iter().enumerate() {
             if spec_idx == u16::MAX {
                 empty_slots += 1;
             } else {
                 let i = spec_idx as usize;
                 assert!(
-                    i < table.len(),
-                    "[{label}] slot {slot_pos} points out of bounds ({i} >= {})",
-                    table.len()
+                    (start as usize..end as usize).contains(&i),
+                    "[{label}] slot {slot_pos} points outside the profile's span ({i} not in {start}..{end})"
                 );
                 assert_eq!(
-                    key_of(&table[i]),
+                    key_of(&all[i]),
                     stored_key,
                     "[{label}] slot {slot_pos} key mismatch"
                 );
@@ -413,18 +414,18 @@ mod tests {
         for entry in table {
             let k = key_of(entry);
             let found = idx
-                .lookup(table, k)
+                .lookup(all, k)
                 .unwrap_or_else(|| panic!("[{label}] missing key 0x{k:x}"));
             assert!(core::ptr::eq(found, entry));
         }
 
         // Boundary miss paths (0 when absent, u32::MAX when absent).
         if !seen_keys.contains(&0) {
-            assert!(idx.lookup(table, 0).is_none(), "[{label}] key=0 must miss");
+            assert!(idx.lookup(all, 0).is_none(), "[{label}] key=0 must miss");
         }
         if !seen_keys.contains(&u32::MAX) {
             assert!(
-                idx.lookup(table, u32::MAX).is_none(),
+                idx.lookup(all, u32::MAX).is_none(),
                 "[{label}] key=u32::MAX must miss"
             );
         }
@@ -448,7 +449,7 @@ mod tests {
                 target_slot
             );
             assert!(
-                idx.lookup(table, miss_key).is_none(),
+                idx.lookup(all, miss_key).is_none(),
                 "[{label}] collision-chain miss key 0x{miss_key:x} targeting slot {target_slot} falsely matched"
             );
         }
@@ -479,22 +480,25 @@ mod tests {
             verify_static_index_invariants(
                 &format!("{profile:?}/frontend"),
                 &t.frontend_idx,
+                &versions::FRONTEND,
                 t.frontend,
                 |s| s.nr,
             );
             verify_static_index_invariants(
                 &format!("{profile:?}/rm_alloc"),
                 &t.rm_alloc_idx,
+                &versions::RM_ALLOC,
                 t.rm_alloc,
                 |s| s.class_id.raw(),
             );
             verify_static_index_invariants(
                 &format!("{profile:?}/rm_control"),
                 &t.rm_control_idx,
+                &versions::RM_CONTROL,
                 t.rm_control,
                 |s| s.cmd,
             );
-            verify_static_index_invariants(&format!("{profile:?}/uvm"), &t.uvm_idx, t.uvm, |s| {
+            verify_static_index_invariants(&format!("{profile:?}/uvm"), &t.uvm_idx, &versions::UVM, t.uvm, |s| {
                 s.cmd
             });
         }

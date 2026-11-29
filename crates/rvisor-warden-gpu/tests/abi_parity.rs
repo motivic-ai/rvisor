@@ -610,8 +610,8 @@ fn parity_all_command_numbers_and_tables_match_clang_snapshot() {
                 .frontend_ioctl(nr)
                 .unwrap_or_else(|| panic!("[{tag}] missing frontend ioctl 0x{nr:x}"));
             assert_eq!(spec, &abi.all_frontend_ioctls()[idx]);
-            assert_eq!(spec.name, item.get("name").as_str());
-            assert_eq!(spec.struct_name, item.get("struct_name").as_opt_str());
+            assert_eq!(spec.name(), item.get("name").as_str());
+            assert_eq!(spec.struct_name(), item.get("struct_name").as_opt_str());
             assert_eq!(spec.max_payload, item.get("max_payload").as_u64() as u32);
             assert_eq!(
                 spec.required_caps,
@@ -629,8 +629,8 @@ fn parity_all_command_numbers_and_tables_match_clang_snapshot() {
                 .rm_alloc(cid)
                 .unwrap_or_else(|| panic!("[{tag}] missing rm_alloc class {cid}"));
             assert_eq!(spec, &abi.all_rm_allocs()[idx]);
-            assert_eq!(spec.name, item.get("name").as_str());
-            assert_eq!(spec.struct_name, item.get("struct_name").as_opt_str());
+            assert_eq!(spec.name(), item.get("name").as_str());
+            assert_eq!(spec.struct_name(), item.get("struct_name").as_opt_str());
             assert_eq!(spec.max_payload, item.get("max_payload").as_u64() as u32);
             assert_eq!(
                 spec.required_caps,
@@ -648,8 +648,8 @@ fn parity_all_command_numbers_and_tables_match_clang_snapshot() {
                 .rm_control(cmd)
                 .unwrap_or_else(|| panic!("[{tag}] missing rm_control cmd 0x{cmd:x}"));
             assert_eq!(spec, &abi.all_rm_controls()[idx]);
-            assert_eq!(spec.name, item.get("name").as_str());
-            assert_eq!(spec.struct_name, item.get("struct_name").as_opt_str());
+            assert_eq!(spec.name(), item.get("name").as_str());
+            assert_eq!(spec.struct_name(), item.get("struct_name").as_opt_str());
             assert_eq!(spec.max_payload, item.get("max_payload").as_u64() as u32);
             assert_eq!(
                 spec.required_caps,
@@ -667,8 +667,8 @@ fn parity_all_command_numbers_and_tables_match_clang_snapshot() {
                 .uvm_ioctl(cmd)
                 .unwrap_or_else(|| panic!("[{tag}] missing uvm_ioctl cmd 0x{cmd:x}"));
             assert_eq!(spec, &abi.all_uvm_ioctls()[idx]);
-            assert_eq!(spec.name, item.get("name").as_str());
-            assert_eq!(spec.struct_name, item.get("struct_name").as_opt_str());
+            assert_eq!(spec.name(), item.get("name").as_str());
+            assert_eq!(spec.struct_name(), item.get("struct_name").as_opt_str());
             assert_eq!(spec.max_payload, item.get("max_payload").as_u64() as u32);
             assert_eq!(
                 spec.required_caps,
@@ -775,16 +775,16 @@ fn audit_simple_ioctls_contain_no_pointers_or_fds() {
         };
 
         for spec in abi.all_frontend_ioctls() {
-            verify_simple(spec.name, spec.struct_name, spec.kind);
+            verify_simple(spec.name(), spec.struct_name(), spec.kind);
         }
         for spec in abi.all_rm_allocs() {
-            verify_simple(spec.name, spec.struct_name, spec.kind);
+            verify_simple(spec.name(), spec.struct_name(), spec.kind);
         }
         for spec in abi.all_rm_controls() {
-            verify_simple(spec.name, spec.struct_name, spec.kind);
+            verify_simple(spec.name(), spec.struct_name(), spec.kind);
         }
         for spec in abi.all_uvm_ioctls() {
-            verify_simple(spec.name, spec.struct_name, spec.kind);
+            verify_simple(spec.name(), spec.struct_name(), spec.kind);
         }
 
         // Positive audit proof: verify structs containing NvP64 or *fd ARE caught by the extractor
@@ -1077,11 +1077,11 @@ fn version_tree_inheritance_and_qualification_policy() {
     assert!(abi_550.rm_alloc(BLACKWELL_COMPUTE_A).is_none());
     assert!(abi_570.rm_alloc(BLACKWELL_COMPUTE_A).is_some());
     assert_eq!(
-        abi_550.rm_control(0x2080_3401).unwrap().name,
+        abi_550.rm_control(0x2080_3401).unwrap().name(),
         "NV2080_CTRL_CMD_ECC_GET_ECI_COUNTERS"
     );
     assert_eq!(
-        abi_570.rm_control(0x2080_3401).unwrap().name,
+        abi_570.rm_control(0x2080_3401).unwrap().name(),
         "NV2080_CTRL_CMD_ECC_GET_VOLATILE_COUNTS"
     );
 
@@ -1216,7 +1216,7 @@ fn payload_cap_1mib_and_unbounded_debug_controls_denied() {
             assert!(
                 s.max_payload <= MAX_IOCTL_PAYLOAD_SIZE,
                 "[{ver}] frontend `{}` max_payload {} > 1 MiB",
-                s.name,
+                s.name(),
                 s.max_payload
             );
             if let IoctlKind::Simple { size } = s.kind {
@@ -1227,7 +1227,7 @@ fn payload_cap_1mib_and_unbounded_debug_controls_denied() {
             assert!(
                 s.max_payload <= MAX_IOCTL_PAYLOAD_SIZE,
                 "[{ver}] rm_alloc `{}` max_payload {} > 1 MiB",
-                s.name,
+                s.name(),
                 s.max_payload
             );
             if let IoctlKind::Simple { size } = s.kind {
@@ -1238,7 +1238,7 @@ fn payload_cap_1mib_and_unbounded_debug_controls_denied() {
             assert!(
                 s.max_payload <= MAX_IOCTL_PAYLOAD_SIZE,
                 "[{ver}] rm_control `{}` max_payload {} > 1 MiB",
-                s.name,
+                s.name(),
                 s.max_payload
             );
             if let IoctlKind::Simple { size } = s.kind {
@@ -1249,7 +1249,7 @@ fn payload_cap_1mib_and_unbounded_debug_controls_denied() {
             assert!(
                 s.max_payload <= MAX_IOCTL_PAYLOAD_SIZE,
                 "[{ver}] uvm `{}` max_payload {} > 1 MiB",
-                s.name,
+                s.name(),
                 s.max_payload
             );
             if let IoctlKind::Simple { size } = s.kind {
@@ -1340,7 +1340,7 @@ fn static_index_dispatch_matches_match_reference_and_handles_misses() {
         assert!(abi.frontend_ioctl(0xDEAD_BEEF).is_none());
 
         // NV01_ROOT has ClassId 0; u32::MAX and 0xDEAD_BEEF must miss
-        assert_eq!(abi.rm_alloc(ClassId::new(0)).unwrap().name, "NV01_ROOT");
+        assert_eq!(abi.rm_alloc(ClassId::new(0)).unwrap().name(), "NV01_ROOT");
         assert!(abi.rm_alloc(ClassId::new(u32::MAX)).is_none());
         assert!(abi.rm_alloc(ClassId::new(0xDEAD_BEEF)).is_none());
 
