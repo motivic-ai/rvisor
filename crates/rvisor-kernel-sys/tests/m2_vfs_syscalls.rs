@@ -2006,6 +2006,7 @@ impl Peer {
             syscall_nr: nr as u64,
             orig_arg0: args[0],
             fp_restored: false,
+            fp_xstate: None,
             vfs: Some(&self.p.vfs),
             fd_table: Some(&self.p.fds),
             fs_ctx: Some(self.p.fs_ctx),
