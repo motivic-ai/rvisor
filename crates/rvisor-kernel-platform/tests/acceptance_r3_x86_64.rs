@@ -22,6 +22,14 @@ use rvisor_kernel_core::{
 };
 use rvisor_kernel_platform::{BackingRegistry, LinuxHost, PtracePlatform};
 
+/// Bytes enough for any platform's `get_fp_state`.
+const FP_BUF: usize = 4096;
+
+/// `fp` as an image of `plat`'s FP layout: x87 and SSE from `fp`, the rest initial.
+fn fx_image<P: Platform + ?Sized>(plat: &P, fp: &FpState) -> Vec<u8> {
+    rvisor_kernel_arch::x86_64::xsave_image(fp, None, plat.caps().fp_state.size as usize)
+}
+
 const PAGE: usize = PAGE_SIZE as usize;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -267,7 +275,7 @@ fn x86_64_ptrace_fp_state_round_trip_and_sse_execution() {
     fp_in.xmm_space[7] = [0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00];
     fp_in.xmm_space[15] = [0xcafe_babe_dead_beef, 0x0102_0304_0506_0708];
 
-    let fp_in_bytes = fp_in.to_le_bytes();
+    let fp_in_bytes = fx_image(dyn_plat, &fp_in);
     dyn_plat
         .set_fp_state(vcpu, &fp_in_bytes)
         .expect("set_fp_state before run");
@@ -292,11 +300,11 @@ fn x86_64_ptrace_fp_state_round_trip_and_sse_execution() {
     );
 
     // Verify get_fp_state sees exact updated xmm0 and preserved xmm1/xmm7/xmm15.
-    let mut fp_out_bytes = [0u8; 512];
+    let mut fp_out_bytes = vec![0u8; FP_BUF];
     dyn_plat
         .get_fp_state(vcpu, &mut fp_out_bytes)
         .expect("get_fp_state after run #1");
-    let fp_out = FpState::from_le_bytes(&fp_out_bytes);
+    let fp_out = FpState::from_le_bytes(fp_out_bytes[..FpState::FXSAVE_SIZE].try_into().unwrap());
     assert_eq!(fp_out.xmm_space[0], [expected_lane0, expected_lane1]);
     assert_eq!(fp_out.xmm_space[1], fp_in.xmm_space[1]);
     assert_eq!(fp_out.xmm_space[7], fp_in.xmm_space[7]);
@@ -311,7 +319,7 @@ fn x86_64_ptrace_fp_state_round_trip_and_sse_execution() {
     dyn_plat
         .get_fp_state(vcpu, &mut fp_out_bytes)
         .expect("get_fp_state after run #2");
-    let fp_out2 = FpState::from_le_bytes(&fp_out_bytes);
+    let fp_out2 = FpState::from_le_bytes(fp_out_bytes[..FpState::FXSAVE_SIZE].try_into().unwrap());
     assert_eq!(
         fp_out2.xmm_space[0],
         [expected_lane0 + 0x2a, expected_lane1 + 0x99]
@@ -679,7 +687,7 @@ fn x86_64_ptrace_kick_prelatched_inflight_and_thread_pinning() {
     let cross_thread_res = thread::spawn(move || {
         let mut regs = X86_64::init_user_regs(code_addr + 8, 0x60_0000);
         let run_err = plat_other.run(vcpu, space, &mut regs);
-        let mut fp = [0u8; 512];
+        let mut fp = vec![0u8; FP_BUF];
         let get_fp_err = plat_other.get_fp_state(vcpu, &mut fp);
         let set_fp_err = plat_other.set_fp_state(vcpu, &fp);
         let destroy_err = plat_other.destroy_vcpu(vcpu);
@@ -790,7 +798,11 @@ fn x86_64_ptrace_enforces_rule_h2_layout_and_executes_sigreturn_trampoline() {
     assert!(!caps.native_dirty_tracking);
     assert!(!caps.precise_fault_access);
     assert!(!caps.device_mapping);
-    assert_eq!(caps.fp_state, FXSAVE_FP_LAYOUT);
+    // The host's XSAVE layout (FXSAVE without XSAVE); checked in detail in xsave_fp_state.rs.
+    assert!(
+        caps.fp_state == FXSAVE_FP_LAYOUT
+            || (caps.fp_state.align == 64 && caps.fp_state.size >= 576)
+    );
     assert_eq!(dyn_plat.layout(), X86_64_LAYOUT);
     assert_eq!(
         dyn_plat.set_dirty_tracking(true),
@@ -1055,7 +1067,7 @@ fn x86_64_ptrace_clean_stub_teardown_and_zero_zombies() {
     // then destroy space1 BEFORE destroying vcpu2.
     let mut fp_switch = FpState::default_user();
     fp_switch.xmm_space[3] = [0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321];
-    plat.set_fp_state(vcpu2, &fp_switch.to_le_bytes())
+    plat.set_fp_state(vcpu2, &fx_image(&plat, &fp_switch))
         .expect("set_fp_state before space switch");
 
     let space2 = plat.new_address_space().expect("space2");
@@ -1071,11 +1083,12 @@ fn x86_64_ptrace_clean_stub_teardown_and_zero_zombies() {
     regs.rip = code_addr;
     assert_eq!(plat.run(vcpu2, space2, &mut regs), Ok(Exit::Syscall));
 
-    let mut fp_after_switch = [0u8; 512];
+    let mut fp_after_switch = vec![0u8; FP_BUF];
     plat.get_fp_state(vcpu2, &mut fp_after_switch)
         .expect("get_fp_state after space switch");
     assert_eq!(
-        FpState::from_le_bytes(&fp_after_switch).xmm_space[3],
+        FpState::from_le_bytes(fp_after_switch[..FpState::FXSAVE_SIZE].try_into().unwrap())
+            .xmm_space[3],
         fp_switch.xmm_space[3],
         "FP state must survive vCPU migration across address spaces"
     );

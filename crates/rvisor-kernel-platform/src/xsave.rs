@@ -48,8 +48,6 @@ pub(crate) struct HostXsave {
     pub user_mask: u64,
     /// The components `set_fp_state` loads: `user_mask` ∩ x87, SSE, AVX, AVX-512.
     pub guest_mask: u64,
-    /// End of the last `guest_mask` component: no image byte at or above it is loaded.
-    pub guest_end: usize,
     /// Size of the `NT_X86_XSTATE` regset (covers every `XCR0` component).
     pub regset_size: usize,
     pub mxcsr_mask: u32,
@@ -59,10 +57,12 @@ pub(crate) struct HostXsave {
 impl HostXsave {
     pub fn get() -> &'static Self {
         static HOST: OnceLock<HostXsave> = OnceLock::new();
-        HOST.get_or_init(Self::detect)
+        HOST.get_or_init(|| Self::detect(usize::MAX))
     }
 
-    fn detect() -> Self {
+    /// The host's layout without the components that end above `cap` bytes: an image
+    /// that fits a buffer of `cap` bytes, still a valid signal frame by Linux's rules.
+    pub fn detect(cap: usize) -> Self {
         use core::arch::x86_64::{__cpuid, __cpuid_count};
         let mxcsr_mask = host_mxcsr_mask();
         // CPUID.1:ECX.OSXSAVE
@@ -71,16 +71,13 @@ impl HostXsave {
                 size: FpState::FXSAVE_SIZE,
                 user_mask: XFEATURE_MASK_FPSSE,
                 guest_mask: XFEATURE_MASK_FPSSE,
-                guest_end: FXSAVE_REGS_SIZE,
                 regset_size: 0,
                 mxcsr_mask,
                 components: Vec::new(),
             };
         }
-        let user_mask = xgetbv0() & !XFEATURE_MASK_XTILE_DATA;
-        let guest_mask = user_mask & XFEATURE_MASK_VECTOR;
+        let mut user_mask = xgetbv0() & !XFEATURE_MASK_XTILE_DATA;
         let mut size = XSTATE_MIN_SIZE;
-        let mut guest_end = XSTATE_MIN_SIZE;
         let mut components = Vec::new();
         for i in 2..63 {
             let bit = 1u64 << i;
@@ -89,17 +86,18 @@ impl HostXsave {
             }
             let leaf = __cpuid_count(0xd, i);
             let (len, offset) = (leaf.eax as usize, leaf.ebx as usize);
-            size = size.max(offset + len);
-            if guest_mask & bit != 0 {
-                guest_end = guest_end.max(offset + len);
+            if offset + len > cap {
+                user_mask &= !bit;
+                continue;
             }
+            size = size.max(offset + len);
             components.push(Component { bit, offset, len });
         }
+        let guest_mask = user_mask & XFEATURE_MASK_VECTOR;
         Self {
             size,
             user_mask,
             guest_mask,
-            guest_end,
             regset_size: __cpuid_count(0xd, 0).ebx as usize,
             mxcsr_mask,
             components,
@@ -164,9 +162,34 @@ impl HostXsave {
             }
         }
         if self.has_header() {
+            // x87 and SSE always present (in their initial values when absent), as Linux
+            // writes them into a signal frame.
             dst[XSAVE_XSTATE_BV_OFFSET..XSAVE_XSTATE_BV_OFFSET + 8]
-                .copy_from_slice(&xstate_bv.to_le_bytes());
+                .copy_from_slice(&(xstate_bv | XFEATURE_MASK_FPSSE).to_le_bytes());
         }
+    }
+
+    /// The `(offset, len)` byte ranges of an image that hold `guest_mask` registers:
+    /// `fcw..xmm15`, then each run of adjacent `guest_mask` components. Unused entries
+    /// are `(0, 0)`. Never covers `_fpx_sw_bytes` (464..512) or the header (512..576).
+    pub fn guest_ranges(&self) -> [[u32; 2]; 5] {
+        let mut out = [[0u32; 2]; 5];
+        out[0] = [0, FXSAVE_REGS_SIZE as u32];
+        let mut n = 0;
+        for c in self
+            .components
+            .iter()
+            .filter(|c| self.guest_mask & c.bit != 0)
+        {
+            let (off, len) = (c.offset as u32, c.len as u32);
+            if n > 0 && out[n][0] + out[n][1] == off {
+                out[n][1] += len;
+            } else {
+                n += 1;
+                out[n] = [off, len];
+            }
+        }
+        out
     }
 
     /// Carry the components outside `guest_mask` (bits and bytes) from `host`, an image
@@ -240,7 +263,6 @@ mod tests {
         let h = HostXsave::get();
         assert_eq!(h.user_mask & XFEATURE_MASK_FPSSE, XFEATURE_MASK_FPSSE);
         assert_eq!(h.guest_mask & !XFEATURE_MASK_VECTOR, 0);
-        assert!(h.guest_end <= h.size);
         assert!(!h.has_header() || h.size <= h.regset_size);
         let mut end = XSTATE_MIN_SIZE;
         for c in &h.components {
@@ -248,6 +270,41 @@ mod tests {
             end = c.offset + c.len;
         }
         assert_eq!(end.max(XSTATE_MIN_SIZE), h.size);
+    }
+
+    #[test]
+    fn guest_ranges_cover_exactly_the_guest_registers() {
+        let h = HostXsave::get();
+        let mut covered = vec![false; h.size];
+        for [off, len] in h.guest_ranges() {
+            for b in &mut covered[off as usize..(off + len) as usize] {
+                assert!(!*b, "ranges overlap");
+                *b = true;
+            }
+        }
+        assert!(covered[..FXSAVE_REGS_SIZE].iter().all(|&b| b));
+        assert!(
+            !covered[FXSAVE_REGS_SIZE..XSTATE_MIN_SIZE.min(h.size)]
+                .iter()
+                .any(|&b| b)
+        );
+        for c in &h.components {
+            let want = h.guest_mask & c.bit != 0;
+            assert!(
+                covered[c.offset..c.offset + c.len]
+                    .iter()
+                    .all(|&b| b == want)
+            );
+        }
+    }
+
+    #[test]
+    fn a_cap_drops_the_components_that_do_not_fit() {
+        let h = HostXsave::get();
+        let capped = HostXsave::detect(XSTATE_MIN_SIZE);
+        assert_eq!(capped.size, h.size.min(XSTATE_MIN_SIZE));
+        assert_eq!(capped.user_mask, h.user_mask & XFEATURE_MASK_FPSSE);
+        assert!(capped.components.is_empty());
     }
 
     #[test]
@@ -273,7 +330,6 @@ mod tests {
                 .iter()
                 .all(|&b| b == 0)
         );
-        assert!(out[h.guest_end..].iter().all(|&b| b == 0));
         for c in &h.components {
             let want = if h.guest_mask & c.bit != 0 { 0xa5 } else { 0 };
             assert!(out[c.offset..c.offset + c.len].iter().all(|&b| b == want));
