@@ -6,7 +6,7 @@
 //! while regular-file bytes live in [`MemFileStore`] keyed by globally unique
 //! `backend_id`s and are automatically reclaimed when an unlinked inode drops to 0 pins.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -41,6 +41,7 @@ pub struct MemFileStore {
     next_id: AtomicU64,
     buffers: RwLock<HashMap<u64, FileCell>>,
     content: Option<Arc<dyn FileContentHost>>,
+    ever_paged: AtomicBool,
 }
 
 fn io_err(e: Errno) -> Errno {
@@ -135,9 +136,16 @@ impl MemFileStore {
             return Err(e);
         }
         *file = MemFile::Paged(fc);
+        self.ever_paged.store(true, Ordering::Release);
         drop(file);
         fs.attach_file_content(inode, fc)?;
         Ok(Some(fc))
+    }
+
+    /// Whether any file has moved into a `FileContent` since the store was made. Snapshots
+    /// do not capture those pages, and a mapping can outlive the file.
+    pub fn ever_paged(&self) -> bool {
+        self.ever_paged.load(Ordering::Acquire)
     }
 
     /// Current byte length of `backend_id`.
@@ -269,6 +277,7 @@ impl Default for MemFileStore {
             next_id: AtomicU64::new(1),
             buffers: RwLock::new(HashMap::new()),
             content: None,
+            ever_paged: AtomicBool::new(false),
         }
     }
 }

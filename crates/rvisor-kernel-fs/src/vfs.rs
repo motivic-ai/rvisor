@@ -804,7 +804,7 @@ impl Vfs {
                 let backend_id = self.mem_store.alloc_buffer();
                 let spec = CreateInodeSpec::regular(perms, backend_id);
                 if let Err(e) = fs.create_entry(thread, parent, &rp.name, &spec, false) {
-                    self.mem_store.remove_buffer(backend_id);
+                    self.mem_store.remove_buffer(thread, backend_id);
                     return Err(e);
                 }
                 return Ok(());
