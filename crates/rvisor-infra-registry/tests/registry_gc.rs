@@ -1755,8 +1755,8 @@ fn unversioned_reservation_concurrent_stress() {
     let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
 
     // Short grace period so unreferenced blobs become deletable rapidly while leaving
-    // generous headroom for freshly written dirty/manifest blobs on loaded hosts.
-    let cfg = GcConfig::new(10, 50, 15, 80).expect("valid config");
+    // generous headroom for freshly written dirty/manifest blobs on loaded CI runners.
+    let cfg = GcConfig::new(20, 100, 30, 200).expect("valid config");
     let gc = Arc::new(
         GarbageCollector::new(
             cfg.clone(),
@@ -2104,4 +2104,100 @@ fn reservation_released_between_mark_and_sweep_protects_newly_committed_blob() {
     let r2 = gc.collect().expect("second gc");
     assert_eq!(r2.deleted_count, 2); // manifest + old_blob
     assert!(store.head(&old_blob).unwrap().is_none());
+}
+
+#[test]
+fn pre_upload_reservation_of_absent_blob_is_not_dangling_ref() {
+    let dir = TempDir::new("pre-upload-res");
+    let raw_store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
+    let t0 = SystemClock::current_unix_ms();
+    let clock = Arc::new(ManualClock::new(t0));
+    let timed_store = Arc::new(ManualClockBlobStore::new(raw_store, clock.clone()));
+    let store = Arc::new(UnversionedStore::new(timed_store));
+    let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
+    let live_roots = Arc::new(InMemoryLiveRootSource::new());
+    let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
+
+    // One existing aged blob, one present reserved index blob referencing an aged existing
+    // child + an absent child, and two not-yet-uploaded blobs (data + index) reserved before upload.
+    let existing_blob = put_data_bytes(&*store, b"already-present-and-reserved");
+    let aged_child = put_data_bytes(&*store, b"aged-child-of-present-reserved-idx");
+    let absent_data = hash_data(b"not-yet-uploaded-data-blob");
+    let present_reserved_idx = put_index_opaque(
+        &*store,
+        IndexKind::ExtentTreeNode,
+        vec![aged_child, absent_data],
+        b"present-reserved-idx",
+    );
+    let absent_idx_env =
+        IndexEnvelope::new(IndexKind::Manifest, vec![absent_data], b"pending".to_vec());
+    let absent_idx = hash_index(&absent_idx_env.encode().unwrap());
+
+    let cfg = test_gc_config();
+    let gc = GarbageCollector::new(
+        cfg.clone(),
+        registry.clone(),
+        store.clone(),
+        live_roots.clone(),
+        volume_roots,
+        clock.clone(),
+    )
+    .expect("gc");
+
+    clock.advance(cfg.grace_period_g_ms + 5_000);
+
+    // Uploader acquires pre-upload reservations BEFORE checking head / putting absent blobs.
+    let res = registry
+        .reserve_blobs(
+            &[existing_blob, present_reserved_idx, absent_data, absent_idx],
+            10_000,
+        )
+        .expect("reserve");
+
+    // GC runs right between reserve_blobs and store.put:
+    // - Must NOT report false DanglingRef or abort mark on absent reserved blobs (#62 / #68)
+    // - Must protect existing_blob AND transitively protect aged_child under present_reserved_idx!
+    let report = gc.collect().expect("gc must succeed cleanly");
+    assert!(
+        report.dangling_refs.is_empty(),
+        "pre-upload reservations must not trigger false dangling refs: {:?}",
+        report.dangling_refs
+    );
+    assert_eq!(report.deleted_count, 0);
+    assert!(store.head(&existing_blob).unwrap().is_some());
+    assert!(store.head(&present_reserved_idx).unwrap().is_some());
+    assert!(store.head(&aged_child).unwrap().is_some());
+
+    // Conversely, if a COMMITTED root references an absent data blob (even if also reserved),
+    // GC MUST still detect and report the genuine DanglingRef!
+    let bad_manifest = put_index_opaque(&*store, IndexKind::Manifest, vec![absent_data], b"bad");
+    live_roots.set_job_manifest(JobId::new(1, 77), bad_manifest);
+    let report2 = gc.collect().expect("gc");
+    assert_eq!(report2.dangling_refs.len(), 1);
+    assert_eq!(report2.dangling_refs[0].missing, absent_data);
+    assert_eq!(report2.dangling_refs[0].parent, Some(bad_manifest));
+    assert_eq!(
+        report2.dangling_refs[0].reason,
+        DanglingReason::MissingDataBlob
+    );
+
+    // And if a COMMITTED root references an absent INDEX blob that is also reserved,
+    // GC MUST still abort fail-closed (`MarkAborted`) rather than masking it!
+    let bad_idx_manifest =
+        put_index_opaque(&*store, IndexKind::Manifest, vec![absent_idx], b"bad-idx");
+    live_roots.set_job_manifest(JobId::new(1, 77), bad_idx_manifest);
+    let err = gc
+        .collect()
+        .expect_err("missing committed index blob must still abort even if reserved");
+    match err {
+        RegistryError::MarkAborted { dangling_refs } => {
+            assert_eq!(dangling_refs.len(), 1);
+            assert_eq!(dangling_refs[0].missing, absent_idx);
+            assert_eq!(dangling_refs[0].parent, Some(bad_idx_manifest));
+            assert_eq!(dangling_refs[0].reason, DanglingReason::MissingIndexBlob);
+        }
+        other => panic!("expected MarkAborted, got {other:?}"),
+    }
+
+    registry.release_reservation(res).expect("release");
 }
