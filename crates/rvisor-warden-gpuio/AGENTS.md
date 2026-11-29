@@ -109,3 +109,17 @@ that ends at a `PROT_NONE` guard page, applies the patches there, runs the ioctl
 restores the patched bytes and copies the block back. Patched fields are input-only. Every pointer
 into a patched block must itself be patched; nested buffers that are not must live in another
 lease.
+
+## `nv_interpose` and the experiment knobs
+
+`examples/nv_interpose/` is an `LD_PRELOAD` bring-up and measuring tool: a native process's
+`/dev/nvidia*` calls go through `NvidiaProxy` and a broker child (see its module doc and
+`crates/rvisor-warden-gpu/tools/native_gpu_scoreboard.sh`). It is not an isolation boundary.
+Its OS-descriptor region backing (`standin.rs`) exists only because a native process's memory
+is not region-backed; rvisor's guest memory is. `tests/nv_interpose.rs` keeps it alive in CI.
+
+Experiment-only knobs, not tuning interfaces and not defaults: `RVISOR_GPUIO_SPIN` (ring spin
+iterations before the futex, both sides, read once per process; default 256),
+`ring::take_thread_ring_ns` (per-thread time from ring submission to completion), and the
+interposer's `RVISOR_NV_PASSTHROUGH` and `RVISOR_NV_BROKER_CPU`. What they measured is in
+`crates/rvisor-warden-gpu/BENCHMARKS.md`, "Where the interposed overhead goes".

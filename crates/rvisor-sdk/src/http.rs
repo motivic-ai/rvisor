@@ -238,7 +238,12 @@ impl HttpTransport {
         }
 
         let target = self.base_url.join_path(path_and_query);
-        let req_bytes = self.build_request_bytes(method, &target, extra_headers, body);
+        let connection = if self.keep_alive {
+            "keep-alive"
+        } else {
+            "close"
+        };
+        let req_bytes = self.build_request_bytes(method, &target, extra_headers, body, connection);
 
         if self.keep_alive
             && let Some(pooled) = self.take_pooled()
@@ -264,12 +269,50 @@ impl HttpTransport {
         }
     }
 
+    /// `GET` asking to switch to `protocol`, on a fresh connection that never joins the pool.
+    /// Returns the connection after a `101`, or the server's ordinary answer.
+    pub(crate) fn upgrade(
+        &self,
+        path_and_query: &str,
+        protocol: &str,
+    ) -> Result<std::result::Result<BufReader<TcpStream>, HttpResponse>> {
+        let target = self.base_url.join_path(path_and_query);
+        let req_bytes =
+            self.build_request_bytes("GET", &target, &[("Upgrade", protocol)], None, "Upgrade");
+        let mut reader = self.connect_fresh()?;
+        reader.get_mut().write_all(&req_bytes)?;
+        let (resp, _) = match read_http_response(&mut reader, "GET", false) {
+            Ok(r) => r,
+            Err(ExchangeError::Fatal(err)) => return Err(err),
+            Err(ExchangeError::RetryableStale) => {
+                return Err(Error::Transport(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "server closed connection before sending response",
+                )));
+            }
+        };
+        if resp.status != 101 {
+            return Ok(Err(resp));
+        }
+        if !resp
+            .header("upgrade")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(protocol))
+        {
+            return Err(Error::Protocol(format!(
+                "server switched to `{}`, not `{protocol}`",
+                resp.header("upgrade").unwrap_or("")
+            )));
+        }
+        Ok(Ok(reader))
+    }
+
     fn build_request_bytes(
         &self,
         method: &str,
         target: &str,
         extra_headers: &[(&str, &str)],
         body: Option<&[u8]>,
+        connection: &str,
     ) -> Vec<u8> {
         let body_bytes = body.unwrap_or(&[]);
         let mut buf = Vec::with_capacity(256 + body_bytes.len());
@@ -294,11 +337,7 @@ impl HttpTransport {
         if !body_bytes.is_empty() || method == "POST" || method == "PUT" || method == "PATCH" {
             let _ = write!(buf, "Content-Length: {}\r\n", body_bytes.len());
         }
-        if self.keep_alive {
-            buf.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
-        } else {
-            buf.extend_from_slice(b"Connection: close\r\n\r\n");
-        }
+        let _ = write!(buf, "Connection: {connection}\r\n\r\n");
         buf.extend_from_slice(body_bytes);
         buf
     }
