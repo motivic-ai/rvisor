@@ -20,9 +20,9 @@ use crate::gso::{GroTable, segment_tcp_gso};
 use crate::location::{LocationCache, LocationEntry, LocationLookup};
 use crate::nic::{NicFrame, NicFrameFlags, NicPort, TxWake, VirtNicFrameHeader};
 use crate::policy::{
-    DedicatedIngressIp, EgressBlock, EgressDecision, EgressPolicy, ExportedSandboxState,
-    SandboxPolicyEngine, StateTokenError, seal_sandbox_state, unseal_sandbox_state,
-    validate_egress_source,
+    DedicatedIngressIp, DeniedDestination, EgressBlock, EgressDecision, EgressPolicy,
+    ExportedSandboxState, IpCidr, SandboxPolicyEngine, StateTokenError, destination_key,
+    is_special_protected_ip, seal_sandbox_state, unseal_sandbox_state, validate_egress_source,
 };
 use crate::ratelimit::{RateLimits, SandboxRateLimiter};
 use crate::tunnel::{
@@ -176,9 +176,45 @@ pub struct SwitchConfig {
     pub default_edge_addr: Option<SocketAddr>,
     /// Peer socket addresses authenticated as edge nodes permitted to send `CONTROL_ENDPOINT` frames.
     pub authenticated_edges: HashSet<SocketAddr>,
+    /// Destinations refused to every sandbox before its policy is consulted, whatever its rules
+    /// or learned DNS allowances say: the worker's own listen address, the control-plane
+    /// addresses it dials, an operator's management ranges. See [`Self::deny_egress`].
+    pub egress_denied: Vec<DeniedDestination>,
+    /// Metadata, link-local, loopback and unspecified destinations
+    /// ([`is_special_protected_ip`]) are refused the same way; an operator may open ranges of
+    /// them here. No tenant rule can.
+    pub special_egress_allow: Vec<IpCidr>,
 }
 
 impl SwitchConfig {
+    /// Refuse `destination` (a `SocketAddr` for one port, an [`IpCidr`] for every port) to
+    /// every sandbox, before and whatever its policy.
+    pub fn deny_egress(&mut self, destination: impl Into<DeniedDestination>) -> &mut Self {
+        self.egress_denied.push(destination.into());
+        self
+    }
+
+    /// Why egress to `parsed`'s destination is refused regardless of the sandbox's policy, if it
+    /// is. The switch runs this on every external egress packet before the policy.
+    pub fn refused_egress(&self, parsed: &crate::address::ParsedIpPacket) -> Option<EgressRefusal> {
+        let port = match parsed.transport {
+            TransportMeta::Tcp { dst_port, .. } | TransportMeta::Udp { dst_port, .. } => {
+                Some(dst_port)
+            }
+            _ => None,
+        };
+        let key = destination_key(parsed.dst_ip);
+        if self.egress_denied.iter().any(|d| d.matches(key, port)) {
+            return Some(EgressRefusal::Denied);
+        }
+        let ip = match parsed.dst_ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(parsed.dst_ip, IpAddr::V4),
+            v4 => v4,
+        };
+        (is_special_protected_ip(ip) && !self.special_egress_allow.iter().any(|c| c.contains(ip)))
+            .then_some(EgressRefusal::ProtectedRange)
+    }
+
     /// Construct a sensible default configuration for `worker_id` in `region_id`.
     pub fn new(
         worker_id: WorkerId,
@@ -205,8 +241,20 @@ impl SwitchConfig {
             edge_addrs: HashMap::new(),
             default_edge_addr: None,
             authenticated_edges: HashSet::new(),
+            egress_denied: Vec::new(),
+            special_egress_allow: Vec::new(),
         }
     }
+}
+
+/// Why [`SwitchConfig::refused_egress`] refuses a destination.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum EgressRefusal {
+    /// On [`SwitchConfig::egress_denied`].
+    Denied,
+    /// Metadata, link-local, loopback or unspecified, not opened by
+    /// [`SwitchConfig::special_egress_allow`].
+    ProtectedRange,
 }
 
 /// Optional switch-learned state passed by `rvisor-worker` during registration
@@ -320,6 +368,11 @@ pub struct SwitchStats {
     pub cross_tenant_drops: u64,
     pub spoofed_egress_drops: u64,
     pub egress_policy_drops: u64,
+    /// Egress to a [`SwitchConfig::egress_denied`] destination, refused before the policy.
+    pub egress_denied_destination_drops: u64,
+    /// Egress to a metadata, link-local, loopback or unspecified destination, refused before
+    /// the policy.
+    pub egress_protected_range_drops: u64,
     pub stale_epoch_drops: u64,
     pub lease_fenced_drops: u64,
     pub rate_limited_drops: u64,
@@ -1529,9 +1582,19 @@ impl Switch {
         frame: NicFrame,
         now: u64,
     ) {
-        // Validate worker-registered public source IP/port & evaluate egress policy.
+        // Destinations no tenant rule can allow, then the worker-registered source and the
+        // sandbox's egress policy.
         let (target_region_id, sandbox_epoch, packets_to_send) = {
             let mut st = self.state.lock().unwrap();
+            match self.config.refused_egress(parsed) {
+                Some(EgressRefusal::Denied) => {
+                    return st.stats.egress_denied_destination_drops += 1;
+                }
+                Some(EgressRefusal::ProtectedRange) => {
+                    return st.stats.egress_protected_range_drops += 1;
+                }
+                None => {}
+            }
             let Some(sb) = st.sandboxes.get_mut(&src_id) else {
                 return;
             };

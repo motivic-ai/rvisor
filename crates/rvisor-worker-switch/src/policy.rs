@@ -159,6 +159,28 @@ pub enum IpCidr {
     V6 { addr: Ipv6Addr, prefix_len: u8 },
 }
 
+/// `10.0.0.0/8`, `fd00::/8`, or a bare address for its host prefix.
+impl std::str::FromStr for IpCidr {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (ip, len) = s
+            .split_once('/')
+            .map_or((s, None), |(ip, len)| (ip, Some(len)));
+        let ip: IpAddr = ip.parse().map_err(|e| format!("`{s}`: {e}"))?;
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        let len = match len {
+            Some(len) => len.parse().ok().filter(|&l| l <= max),
+            None => Some(max),
+        }
+        .ok_or_else(|| format!("`{s}`: prefix length must be 0..={max}"))?;
+        Ok(match ip {
+            IpAddr::V4(addr) => Self::v4(addr, len),
+            IpAddr::V6(addr) => Self::v6(addr, len),
+        })
+    }
+}
+
 impl IpCidr {
     pub const fn v4(addr: Ipv4Addr, prefix_len: u8) -> Self {
         Self::V4 { addr, prefix_len }
@@ -209,6 +231,83 @@ impl IpCidr {
             Self::V4 { prefix_len, .. } => prefix_len >= 8,
             Self::V6 { prefix_len, .. } => prefix_len >= 10,
         }
+    }
+}
+
+/// A destination no tenant rule can allow: an address range, and optionally one TCP/UDP port
+/// within it. Checked by the switch before the sandbox's policy. IPv4 ranges are kept in the
+/// IPv4-mapped IPv6 space, so `::ffff:a.b.c.d` is the same destination as `a.b.c.d`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct DeniedDestination {
+    net: u128,
+    mask: u128,
+    port: Option<u16>,
+}
+
+/// `ip` as a 128-bit key, IPv4 in its IPv4-mapped IPv6 form.
+#[inline]
+pub fn destination_key(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(a) => u128::from(a.to_ipv6_mapped()),
+        IpAddr::V6(a) => u128::from(a),
+    }
+}
+
+impl DeniedDestination {
+    /// `cidr`, every port when `port` is `None`.
+    pub fn new(cidr: IpCidr, port: Option<u16>) -> Self {
+        let (addr, len) = match cidr {
+            IpCidr::V4 { addr, prefix_len } => (IpAddr::V4(addr), 96 + prefix_len.min(32)),
+            IpCidr::V6 { addr, prefix_len } => (IpAddr::V6(addr), prefix_len.min(128)),
+        };
+        let mask = if len == 0 {
+            0
+        } else {
+            !0u128 << (128 - u32::from(len))
+        };
+        Self {
+            net: destination_key(addr) & mask,
+            mask,
+            port,
+        }
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
+    /// Whether a packet to `key` ([`destination_key`]) and TCP/UDP `port`, if any, is refused.
+    #[inline]
+    pub fn matches(&self, key: u128, port: Option<u16>) -> bool {
+        key & self.mask == self.net && self.port.is_none_or(|p| port == Some(p))
+    }
+}
+
+impl From<std::net::SocketAddr> for DeniedDestination {
+    fn from(addr: std::net::SocketAddr) -> Self {
+        let cidr = match addr.ip() {
+            IpAddr::V4(a) => IpCidr::v4(a, 32),
+            IpAddr::V6(a) => IpCidr::v6(a, 128),
+        };
+        Self::new(cidr, Some(addr.port()))
+    }
+}
+
+impl From<IpCidr> for DeniedDestination {
+    fn from(cidr: IpCidr) -> Self {
+        Self::new(cidr, None)
+    }
+}
+
+/// `10.0.0.0/8`, `10.1.2.3`, `10.1.2.3:7000`, `[fd00::1]:7000`.
+impl std::str::FromStr for DeniedDestination {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        if let Ok(addr) = s.parse::<std::net::SocketAddr>() {
+            return Ok(addr.into());
+        }
+        s.parse::<IpCidr>().map(Self::from)
     }
 }
 
