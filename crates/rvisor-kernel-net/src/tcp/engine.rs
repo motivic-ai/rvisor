@@ -1778,13 +1778,22 @@ impl TcpEngine {
         }
 
         // Preserve listening sockets, clear any half-open/queued inherited child connections,
-        // and update their sandbox_epoch to `new_epoch`.
+        // update their sandbox_epoch to `new_epoch`, and ALSO emit wakes for promoted
+        // `Control(id)` handles whose underlying `ConnHandle` was reset (Hazard B:F5.4:
+        // tasks that registered a non-blocking socket in epoll before `connect()`).
         let mut ctrl = self.control.write().unwrap();
         for s in ctrl.sockets.values_mut() {
             if s.listening {
                 s.accept_queue.clear();
                 s.syn_children.clear();
                 s.sandbox_epoch = new_epoch.raw();
+            } else if let Some(h) = s.promoted
+                && actions.wakes.iter().any(|w| w.token == h.wait_token())
+            {
+                actions.push_wake(
+                    TcpSocketId::Control(s.id).wait_token(),
+                    Readiness::ERR | Readiness::HUP | Readiness::IN | Readiness::OUT,
+                );
             }
         }
         (reset_total, actions)
