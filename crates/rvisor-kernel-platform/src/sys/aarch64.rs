@@ -20,6 +20,7 @@ pub const SYS_CLOSE: usize = 57;
 pub const SYS_READ: usize = 63;
 pub const SYS_WRITE: usize = 64;
 pub const SYS_PREAD64: usize = 67;
+pub const SYS_PWRITE64: usize = 68;
 pub const SYS_EXIT: usize = 93;
 pub const SYS_EXIT_GROUP: usize = 94;
 pub const SYS_FUTEX: usize = 98;

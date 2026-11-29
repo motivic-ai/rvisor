@@ -315,6 +315,31 @@ pub fn signal_eventfd(fd: RawFd) {
     }
 }
 
+/// Creates a close-on-exec pipe `(read, write)` whose write end alone is non-blocking.
+pub fn create_notify_pipe() -> Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element `c_int` array for `pipe2` to fill.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(BrokerError::last_os_error("pipe2"));
+    }
+    // SAFETY: `pipe2` succeeded, so both entries are newly created descriptors.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // SAFETY: `F_SETFL` on an open descriptor has no pointer arguments.
+    if unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(BrokerError::last_os_error("fcntl(F_SETFL, O_NONBLOCK)"));
+    }
+    Ok((read, write))
+}
+
+/// Writes one byte to a non-blocking pipe, ignoring `EAGAIN` (unread bytes already wake the reader).
+pub fn signal_pipe(fd: RawFd) {
+    let byte = 1u8;
+    // SAFETY: `byte` is a valid 1-byte stack buffer.
+    unsafe {
+        let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+    }
+}
+
 /// Creates a close-on-exec Linux `epoll` instance.
 pub fn epoll_create() -> Result<OwnedFd> {
     // SAFETY: `epoll_create1(EPOLL_CLOEXEC)` has no pointer arguments.

@@ -29,7 +29,7 @@ use rvisor_warden_snapshot::{
 };
 
 use crate::error::WardenError;
-use crate::fs_mount::{SandboxFs, SandboxFsConfig, WeakMmHost};
+use crate::fs_mount::{RootSource, SandboxFs, SandboxFsConfig, WeakMmHost};
 use crate::image::ResolvedColdBoot;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
@@ -534,10 +534,14 @@ impl RunningSandbox {
     fn launch_with_vdso<P: Platform + 'static>(
         platform: Arc<P>,
         mut boot: ResolvedColdBoot,
-        fs_config: SandboxFsConfig,
+        mut fs_config: SandboxFsConfig,
         vdso_fast_path: bool,
     ) -> Result<Self, WardenError> {
         let _ = ensure_host_initialized();
+        let image = boot.rootfs.take();
+        if let Some(image) = &image {
+            fs_config.root = RootSource::Image(Arc::clone(image) as _);
+        }
 
         let quiescence = QuiescenceDomain::new();
         let pool = Arc::new(ExtentPool::with_min_slab_pages(WARDEN_EXTENT_SLAB_PAGES));
@@ -556,6 +560,12 @@ impl RunningSandbox {
             Arc::new(WeakMmHost(Arc::downgrade(&mm))),
             fs_config,
         )?;
+        if let Some(image) = &image {
+            let working_dir = &image.reader().config().working_dir;
+            if !working_dir.is_empty() {
+                fs.chdir(&setup_thread, working_dir.as_bytes())?;
+            }
+        }
         fs.prepare_boot(&setup_thread, &mut boot)?;
         let as_handle = mm.create_address_space(&setup_thread)?;
 

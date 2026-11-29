@@ -254,6 +254,72 @@ LX_DXQUERYVIDEOMEMORYINFO  | broker_uds_arena   |    166.68 | 165.02..168.69  | 
 3. **Zero extra cost for nested pointer relocation:** `LX_DXQUERYADAPTERINFO` (nested `__u64` user pointer staged in the fixed-address `SharedArena`) adds `< 2 µs` over the flat `LX_DXQUERYVIDEOMEMORYINFO` struct, confirming the fixed-address arena design eliminates broker-side pointer relocation bytecode and ABI awareness completely.
 
 
+## Readiness-Notification Wakeup Primitives (`wake_bench`)
+
+Picks the signal the broker uses to tell the `Active` warden that a poll latch is set
+(`PollNotifier`). A forked waiter process blocks in `read(2)` on a pipe, in `read(2)` on
+an `eventfd`, or in `FUTEX_WAIT` on a word in a `MAP_SHARED` page; the parent stamps
+`CLOCK_MONOTONIC` into shared memory and signals (an 8-byte `write`, or a store +
+`FUTEX_WAKE`); the waiter subtracts the stamp from its own `CLOCK_MONOTONIC` on return.
+The parent waits for the waiter's previous wakeup plus 300 us so it is asleep again.
+The three signals alternate inside each round.
+
+- **Command:** `cargo run --release -p rvisor-warden-gpuio --example wake_bench` (defaults
+  2,000 wakeups per signal per round, 3 rounds), run as 2 back-to-back invocations.
+- **Commit measured:** `b40ade2` (branch `gpu-poll-wakeup`). The review fixes after it (epoll batch size, `/dev/nvidia-uvm`, notifier errors, a child guard in `wake_bench`) do not touch the measured path; not re-run.
+- **Machine:** AMD Ryzen 9 9950X3D (x86-64, 16C/32T), Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2`,
+  nested virtualisation; host shared with other agents' builds and tests (load average 12-17).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+
+### Result (p50 per round, us)
+
+| Invocation | `pipe` | `eventfd` | `futex` |
+|---|---|---|---|
+| 1 | 34.97, 29.77, 29.59 | 30.64, 29.18, 28.02 | 28.05, 29.48, 27.63 |
+| 2 | 30.13, 28.61, 30.92 | 30.46, 29.09, 30.76 | 29.70, 31.06, 33.24 |
+
+### Decision
+
+Nothing is decided by speed: across both invocations the p50 spreads overlap (`pipe`
+28.61..34.97 us, `eventfd` 28.02..30.76 us, `futex` 27.63..33.24 us) and are wider than
+any gap between them. The pipe is chosen on simplicity: it is the only one of the three
+whose reader sees EOF when the broker connection ends (or the broker dies), so the
+warden's wake thread needs no second liveness signal, and it needs no shared memory the
+warden can write (a futex word would sit in client-writable SHM). It works the same for
+an `Active` and a `Standby` attachment (a standby has no SHM ring). WSL2 numbers are
+not representative of bare metal.
+
+### Raw output (`b40ade2`)
+
+```text
+### invocation 1
+wake_bench iters=2000 rounds=3 settle=300µs (us)
+| signal | round | p50 | p95 | p99 | mean |
+|---|---:|---:|---:|---:|---:|
+| `pipe` | 1 | 34.97 | 47.43 | 70.16 | 32.35 |
+| `eventfd` | 1 | 30.64 | 48.41 | 72.47 | 32.68 |
+| `futex` | 1 | 28.05 | 45.49 | 85.66 | 30.55 |
+| `pipe` | 2 | 29.77 | 49.03 | 78.76 | 32.40 |
+| `eventfd` | 2 | 29.18 | 48.41 | 73.50 | 31.99 |
+| `futex` | 2 | 29.48 | 47.90 | 62.39 | 31.63 |
+| `pipe` | 3 | 29.59 | 49.66 | 66.01 | 32.42 |
+| `eventfd` | 3 | 28.02 | 45.59 | 71.34 | 30.28 |
+| `futex` | 3 | 27.63 | 46.19 | 81.05 | 29.97 |
+
+### invocation 2
+wake_bench iters=2000 rounds=3 settle=300µs (us)
+| signal | round | p50 | p95 | p99 | mean |
+|---|---:|---:|---:|---:|---:|
+| `pipe` | 1 | 30.13 | 64.15 | 214.59 | 41.87 |
+| `eventfd` | 1 | 30.46 | 49.73 | 65.02 | 32.85 |
+| `futex` | 1 | 29.70 | 50.16 | 85.10 | 33.00 |
+| `pipe` | 2 | 28.61 | 48.11 | 68.38 | 31.30 |
+| `eventfd` | 2 | 29.09 | 48.17 | 71.53 | 31.51 |
+| `futex` | 2 | 31.06 | 47.98 | 73.00 | 33.09 |
+| `pipe` | 3 | 30.92 | 50.05 | 75.12 | 33.33 |
+| `eventfd` | 3 | 30.76 | 47.75 | 67.11 | 32.78 |
+| `futex` | 3 | 33.24 | 51.11 | 79.55 | 35.01 |
+
 ---
 
 ## Struct-Embedded FD Translation Wire Design (`IoctlPatch`)

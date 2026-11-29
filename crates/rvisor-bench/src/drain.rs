@@ -353,6 +353,7 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
                 memory_mib: 64,
             },
             deadline_unix_ms: 0,
+            tenant_id: 0,
         });
     }
 

@@ -1477,8 +1477,10 @@ impl EpollRegistry {
         out: &mut [EpollEvent],
         thread: &RegisteredThread,
     ) -> (usize, bool) {
-        // Phase 1 (under `EpollReady = 130`): pop a batch of candidate keys.
-        let batch_cap = out.len().max(16);
+        // Phase 1 (under `EpollReady = 130`): pop a batch of candidate keys. Never more than
+        // `out` holds: polling can consume readiness (NVIDIA dataless events), and Linux's
+        // `ep_send_events` likewise only polls items it can return.
+        let batch_cap = out.len();
         let candidates: Vec<(u64, Handle<FileDescription>, u64)> = {
             let _guard = ep.lock.write();
             let mut inner = ep.inner.lock().unwrap();

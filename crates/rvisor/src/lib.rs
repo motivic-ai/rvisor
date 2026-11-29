@@ -4,4 +4,6 @@
 
 pub mod cli;
 pub mod local;
+#[cfg(unix)]
+mod shell;
 pub mod sim;
