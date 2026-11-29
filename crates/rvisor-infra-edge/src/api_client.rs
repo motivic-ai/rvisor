@@ -1151,8 +1151,8 @@ fn decode_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
     }
     let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     let mut out = [0u8; N];
-    for (i, pair) in digits.chunks_exact(2).enumerate() {
-        out[i] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    for (i, [hi, lo]) in digits.as_chunks::<2>().0.iter().enumerate() {
+        out[i] = (nibble(*hi)? << 4) | nibble(*lo)?;
     }
     Some(out)
 }
