@@ -633,5 +633,10 @@ mod tests {
         assert!(parse_args(["--image", "zz", "--blob-dir", "/b"]).is_err());
         assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--run", "/a"]).is_err());
         assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--rootfs", "/r"]).is_err());
+        for net in [["--job-id", "1:2"], ["--nic-socket", "/n.sock"]] {
+            let err =
+                parse_args(["--image", &hex, "--blob-dir", "/b", net[0], net[1]]).unwrap_err();
+            assert!(err.contains(net[0]), "{err}");
+        }
     }
 }

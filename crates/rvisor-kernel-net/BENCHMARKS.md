@@ -15,7 +15,7 @@ This file is the consolidated benchmark index for all four `rvisor-kernel-net` p
 | **Step 2** | `NetStack` TX path: frames routed under the emitting lock so `tx_queue` keeps per-flow order (section 6 of `t2_tcp_bench`) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench` (`-- netstack` for section 6 alone) | Linux 6.18.58 (3x A/B interleaved) | `35695e6` | [Below](#network-roadmap-step-2-netstack-tx-path-and-tx_queue-order) |
 | **Window scale + RACK** | Receive window scale sized for the autotuned buffer (section 7: one flow over an emulated bandwidth-delay product), RACK on every ACK (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bdp` (`-- bulk`, `-- netstack` for sections 1 and 6) | Linux 6.18.58 (3x A/B interleaved) | `6118a2f` | [Below](#receive-window-scale-and-rack-on-every-ack) |
 | **TSval monotonic** | TCP timestamps never go backwards within a connection (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bulk` (`-- netstack`) | Linux 6.18.58 (A/B interleaved, 11 + 9 pairs) | `7c8e877` | [Below](#tcp-timestamps-monotonic-per-connection) |
-| **Bounded `tx_queue`** | `tx_queue` drops at the tail past 4096 frames (section 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- netstack` | Linux 6.18.58 (A/B interleaved, 5 pairs) | `5f9953a` | [Below](#bounded-tx_queue-drop-tail-past-4096-frames) |
+| **Bounded `tx_queue`** | `tx_queue` drops at the tail past 4096 frames (section 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- netstack` | Linux 6.18.58 (A/B interleaved, 5 pairs) | `45554df` | [Below](#bounded-tx_queue-drop-tail-past-4096-frames) |
 | **Native arm64** | First arm64 run of `t2_tcp_bench` and `tls_split`, one invocation each (issue `#373`) | `cargo bench -q -p rvisor-kernel-net --bench t2_tcp_bench`, then `--bench tls_split` | Linux 7.0.0 arm64, Neoverse-V1 (1x) | `3cd2f55` | [Below](#native-arm64-run-of-t2_tcp_bench-and-tls_split-issue-373) |
 
 ---
@@ -2429,7 +2429,7 @@ step=tls_split exit=0
 
 - **Command:** `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench --no-run` at each tree, then the two executables alternately with `--bench netstack`: before, after, before, after, 5 pairs in one script.
 - **Before:** `origin/main` `084d206`. Its `rvisor-kernel-net` is identical to the PR's base `ca60258`.
-- **After:** `5f9953a`. Only `rvisor-kernel-net` and `rvisor-warden` differ between the two, and only `rvisor-kernel-net` is in this binary.
+- **After:** `45554df`. Only `rvisor-kernel-net` and `rvisor-warden` differ between the two, and only `rvisor-kernel-net` is in this binary.
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
 - **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, 1-minute load average 64–67 during the 10 runs.
 
