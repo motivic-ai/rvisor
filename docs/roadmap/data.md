@@ -56,7 +56,7 @@
    - **State:** `DataRpcHandler` / `DataRpcServer` (`src/rpc.rs`) serve `DataService` over `RvrpServer`, tested by `tests/rvrp.rs`. The same-run bench (`tests/rvrp_bench.rs`, decision 4) did not show them level, so `main.rs` serves `RVDT`.
    - **Next:** issue #321 asks devex to call `flush_durable_batch` (or a new end-of-chunk hook) whenever a read chunk contained a `FLAG_DURABLE` call, parked or not. With it, commit parked durable writes as one burst inside the hook on the connection thread and re-run `rvrp_bench`; the long-poll hop needs its own answer. If every row is level, the move also covers `DataClient`, the `replication.rs` peer calls, `python/src/rvisor/data_client.py`, `WIRE_PROTOCOL.md`, the raw-frame tests in `tests/integration.rs`, and the per-connection gaps listed in `WIRE_PROTOCOL.md` section 6.
    - **Done when:** `rvrp_bench` shows every row level; then `cargo test -p rvisor-rpc -p rvisor-infra-data` exits 0, `cargo xtask e2e` passes `0 failed, 0 skipped`, and 3-trial `comparator_bench` matches the `RVDT` numbers within spread.
-   - **Depends on:** Step 1; issue #321 (devex).
+   - **Depends on:** PR #231 (contract) and issue #321 (devex).
    - **Size:** Medium.
 
 4. **Expose Multi-Raft CLI flags on `rvisor-infra-data` and wire `DataService::live_blob_roots()` into `rvisor-infra-registry` GC (M4/M9 GC safety).**

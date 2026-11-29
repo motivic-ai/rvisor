@@ -11,9 +11,12 @@ pub mod packet;
 pub mod port_blocks;
 pub mod proxy_tier;
 pub mod router;
+pub mod service_domains;
 pub mod service_router;
 pub mod sni_proxy;
 pub mod tunnel;
+
+pub use crate::service_router::DEFAULT_SERVICE_AUTH_REQUIRED;
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
