@@ -2452,6 +2452,8 @@ fn regression_stw_duration_max_panic_recovery_and_concurrent_exit() {
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let kick_flag = Arc::new(AtomicBool::new(false));
+    let hold_in_guest = Arc::new(AtomicBool::new(false));
+    let held_in_guest = Arc::new(AtomicBool::new(false));
     let ticks = Arc::new(AtomicUsize::new(0));
     let ready = Arc::new(Barrier::new(2));
 
@@ -2460,6 +2462,8 @@ fn regression_stw_duration_max_panic_recovery_and_concurrent_exit() {
         let t_domain = Arc::clone(&domain);
         let t_stop = Arc::clone(&stop_flag);
         let t_kick = Arc::clone(&kick_flag);
+        let t_hold = Arc::clone(&hold_in_guest);
+        let t_held = Arc::clone(&held_in_guest);
         let t_ticks = Arc::clone(&ticks);
         let t_ready = Arc::clone(&ready);
         thread::spawn(move || {
@@ -2470,12 +2474,15 @@ fn regression_stw_duration_max_panic_recovery_and_concurrent_exit() {
                 t_kick.store(false, Ordering::Release);
                 reg.while_offline(|| {
                     let s = Instant::now();
-                    while !t_kick.load(Ordering::Acquire)
-                        && !t_stop.load(Ordering::Acquire)
-                        && s.elapsed() < Duration::from_millis(2)
-                    {
+                    while !t_kick.load(Ordering::Acquire) && !t_stop.load(Ordering::Acquire) {
+                        if t_hold.load(Ordering::Acquire) {
+                            t_held.store(true, Ordering::Release);
+                        } else if s.elapsed() >= Duration::from_millis(2) {
+                            break;
+                        }
                         core::hint::spin_loop();
                     }
+                    t_held.store(false, Ordering::Release);
                 });
                 t_ticks.fetch_add(1, Ordering::AcqRel);
                 let (o, _) = t_tasks.park_if_stop_requested(owner, &mut reg);
@@ -2526,9 +2533,11 @@ fn regression_stw_duration_max_panic_recovery_and_concurrent_exit() {
         guard.resume();
     }
 
-    // Wait for worker to wake up and resume running so step 2 is guaranteed to invoke `kick_vcpu`.
-    let resumed_before = ticks.load(Ordering::Acquire);
-    while ticks.load(Ordering::Acquire) <= resumed_before {
+    // Hold `worker` inside its simulated vCPU execution (`while_offline`) so it
+    // cannot park voluntarily before `stop_the_world` reaches `kick_vcpu`,
+    // making the `kick_vcpu` panic path 100% deterministic under any scheduling.
+    hold_in_guest.store(true, Ordering::Release);
+    while !held_in_guest.load(Ordering::Acquire) {
         thread::yield_now();
     }
 
@@ -2539,6 +2548,7 @@ fn regression_stw_duration_max_panic_recovery_and_concurrent_exit() {
             panic!("simulated kick_vcpu panic");
         });
     }));
+    hold_in_guest.store(false, Ordering::Release);
     assert!(panic_res.is_err());
     assert!(!stw.is_world_stopped());
     assert!(!tasks.is_task_stop_requested(w_sp.task));

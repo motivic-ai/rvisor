@@ -1344,23 +1344,27 @@ impl TaskTables {
         loop {
             self.waiters.set_parked_for_stop(task, true);
             self.notify_stw_progress();
-            thread.park_with(|| {});
+            if thread.is_park_requested() {
+                thread.park_with(|| {});
+            }
             {
                 let mut st = self.stw_gate.lock().unwrap_or_else(|e| e.into_inner());
-                if st.stop_active || thread.is_park_requested() {
+                if thread.is_park_requested() {
                     continue;
                 }
-                if self.is_task_stop_requested(task) {
+                if st.stop_active || self.is_task_stop_requested(task) {
                     let domain = Arc::clone(thread.domain());
                     let _offline = thread.go_offline();
-                    while self.is_task_stop_requested(task)
-                        && !st.stop_active
+                    while (st.stop_active || self.is_task_stop_requested(task))
                         && !domain.is_park_requested()
                     {
                         st = self.stw_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                     drop(_offline);
-                    if st.stop_active || thread.is_park_requested() {
+                    if st.stop_active
+                        || thread.is_park_requested()
+                        || self.is_task_stop_requested(task)
+                    {
                         continue;
                     }
                 }
@@ -1672,7 +1676,11 @@ impl TaskTables {
             kind,
             deadline,
             &self.clock_rebase,
-            || domain.is_park_requested() || self.is_task_stop_requested(task),
+            || {
+                domain.is_park_requested()
+                    || self.is_stw_active()
+                    || self.is_task_stop_requested(task)
+            },
             || self.has_deliverable_signal_fast(task, tg, blocked) || self.is_group_exiting(tg),
         )
     }

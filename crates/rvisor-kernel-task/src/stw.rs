@@ -184,25 +184,32 @@ impl StopTheWorldCoordinator {
             coord: &'a StopTheWorldCoordinator,
             tasks: &'a TaskTables,
             quiescence: &'a QuiescenceDomain,
+            quiescence_parked: bool,
             armed: bool,
         }
         impl Drop for StopRollbackGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    self.coord.rollback_stop(self.tasks, self.quiescence);
+                    self.coord
+                        .rollback_stop(self.tasks, self.quiescence, self.quiescence_parked);
                 }
             }
         }
 
-        // 2. Publish global stop-requested state before flagging tasks / waking.
+        // 2. Phase 1 (tasks first): publish global stop-requested state and flag
+        //    every alive task WITHOUT calling `quiescence.request_park_all()` yet.
+        //    Non-task service threads registered on `quiescence` (such as pager /
+        //    I/O completion workers) MUST keep running during Phase 1 so any
+        //    in-flight or about-to-enter `WaitKind::Short` wait finishes without
+        //    deadlocking against a parked service thread.
         tasks.set_stw_active(true);
         let mut rollback = StopRollbackGuard {
             coord: self,
             tasks,
             quiescence,
+            quiescence_parked: false,
             armed: true,
         };
-        quiescence.request_park_all();
 
         let initial_alive = tasks.alive_tasks();
         for &task in &initial_alive {
@@ -219,8 +226,11 @@ impl StopTheWorldCoordinator {
         }
 
         // 4. Wait until EVERY alive task has reached its safe point, no task is
-        //    in WaitKind::Short, and zero tasks are mid-exit mutating tables
-        //    (or roll back cleanly on timeout).
+        //    in WaitKind::Short, and zero tasks are mid-exit mutating tables.
+        //    When `caller` is provided, Phase 2 then parks all non-task
+        //    `QuiescenceDomain` threads (now that zero tasks can enter
+        //    `WaitKind::Short`) and re-verifies that no new task was spawned
+        //    before those service threads parked.
         let parked_tasks = loop {
             // Snapshot progress sequence BEFORE scanning alive tasks and
             // `exiting_in_flight` so progress during the scan wakes immediately
@@ -252,6 +262,16 @@ impl StopTheWorldCoordinator {
 
             if all_parked && tasks.exiting_in_flight() == 0 {
                 if let Some(caller_thread) = caller {
+                    // Phase 2: all tasks are parked, so no new `WaitKind::Short`
+                    // wait can start. Now park all `QuiescenceDomain` threads
+                    // (and notify `stw_cv` so tasks parked in Phase 1 enter
+                    // `RegisteredThread::park_with` and publish `slot.parked`).
+                    if !rollback.quiescence_parked {
+                        quiescence.request_park_all();
+                        rollback.quiescence_parked = true;
+                        tasks.notify_stw_progress();
+                    }
+
                     let mut all_threads_parked = false;
                     loop {
                         let now_ns = host().monotonic_nanos();
@@ -272,6 +292,25 @@ impl StopTheWorldCoordinator {
                         drop(stw_guard);
                         return Err(StopWorldError::TimedOut);
                     }
+
+                    // Re-verify that no non-task thread spawned or began exiting
+                    // a task just before parking.
+                    let recheck_alive = tasks.alive_tasks();
+                    let still_all_parked = tasks.exiting_in_flight() == 0
+                        && recheck_alive.iter().all(|&task| {
+                            tasks.waiters().is_parked_for_stop(task)
+                                && tasks.ownership_state(task) == Some(OwnershipState::Parked)
+                                && !tasks.waiters().is_in_short_wait(task)
+                        });
+                    if still_all_parked {
+                        break recheck_alive;
+                    }
+                    // A non-task thread spawned a new task before parking: unpark
+                    // service threads so the new task cannot deadlock on a Short
+                    // wait while we loop back through Phase 1 to stop it.
+                    rollback.quiescence_parked = false;
+                    quiescence.unpark_all();
+                    continue;
                 }
                 break alive;
             }
@@ -290,6 +329,7 @@ impl StopTheWorldCoordinator {
             tasks.wait_stw_progress(observed_seq, slice);
         };
 
+        let quiescence_parked = rollback.quiescence_parked;
         rollback.armed = false;
         self.stop_count.fetch_add(1, Ordering::AcqRel);
         self.world_stopped.store(true, Ordering::Release);
@@ -300,14 +340,22 @@ impl StopTheWorldCoordinator {
             quiescence,
             coord: self,
             parked_tasks,
+            quiescence_parked,
             resumed: false,
         })
     }
 
-    fn rollback_stop(&self, tasks: &TaskTables, quiescence: &QuiescenceDomain) {
+    fn rollback_stop(
+        &self,
+        tasks: &TaskTables,
+        quiescence: &QuiescenceDomain,
+        quiescence_parked: bool,
+    ) {
         tasks.clear_all_task_stop_flags();
         tasks.set_stw_active(false);
-        quiescence.unpark_all();
+        if quiescence_parked {
+            quiescence.unpark_all();
+        }
     }
 }
 
@@ -324,6 +372,7 @@ pub struct WorldStoppedGuard<'a> {
     quiescence: &'a QuiescenceDomain,
     coord: &'a StopTheWorldCoordinator,
     parked_tasks: Vec<Handle<Task>>,
+    quiescence_parked: bool,
     resumed: bool,
 }
 
@@ -381,7 +430,9 @@ impl<'a> WorldStoppedGuard<'a> {
         self.tasks.clear_all_task_stop_flags();
         self.tasks.set_stw_active(false);
         let new_epoch = self.coord.resume_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        self.quiescence.unpark_all();
+        if self.quiescence_parked {
+            self.quiescence.unpark_all();
+        }
         new_epoch
     }
 }
