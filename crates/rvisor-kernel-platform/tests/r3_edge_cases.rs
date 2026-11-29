@@ -357,6 +357,72 @@ mod arm64_ptrace_tests {
             );
         }
 
+        // Regression (M3a): negative syscall number `w8 < -1` (e.g., `x8 = -2`) with
+        // `x0 = -ERESTARTSYS (-512)`. Linux `in_syscall(regs)` checks `syscallno != -1`
+        // (not `>= 0`), so clearing `NT_ARM_SYSTEM_CALL = -1` is required to prevent a
+        // false PC rewind while preserving both `x8` and `x7`.
+        {
+            let neg_x8 = (-2i64) as u64;
+            let erestartsys = (-Errno::ERESTARTSYS.raw() as i64) as u64;
+            let mut regs = Regs::default();
+            regs.general.pt.pc = code_addr;
+            regs.general.pt.x[8] = neg_x8;
+            regs.general.pt.x[0] = erestartsys;
+            regs.general.pt.x[7] = 0x5555_6666_7777_8888;
+
+            assert_eq!(
+                platform.run(&mut vcpu, &space, &mut regs),
+                Ok(Exit::Syscall)
+            );
+            assert_eq!(
+                regs.general.pt.pc,
+                code_addr + 4,
+                "negative x8=-2 with x0=-512 must not suffer false PC rewind"
+            );
+            assert_eq!(regs.general.pt.x[8], neg_x8);
+            assert_eq!(regs.general.pt.x[0], erestartsys);
+            assert_eq!(regs.general.pt.x[7], 0x5555_6666_7777_8888);
+        }
+
+        // Regression (M3b): `x8 = 172`, `x0 = -ERESTART_RESTARTBLOCK (-516)` followed by
+        // `regs.prepare_syscall_restart()` and another `platform.run()`. Without clearing
+        // `NT_ARM_SYSTEM_CALL = -1`, Linux's `do_signal()` rewrites `x8 = 128`
+        // (`SYS_RESTART_SYSCALL`) when resuming out of the signal-delivery-stop.
+        {
+            let restartblock = (-Errno::ERESTART_RESTARTBLOCK.raw() as i64) as u64;
+            let mut regs = Regs::default();
+            regs.general.pt.pc = code_addr;
+            regs.general.pt.x[8] = 172;
+            regs.general.pt.x[0] = restartblock;
+            regs.general.pt.x[7] = 0x9999_AAAA_BBBB_CCCC;
+
+            assert_eq!(
+                platform.run(&mut vcpu, &space, &mut regs),
+                Ok(Exit::Syscall)
+            );
+            assert_eq!(regs.general.pt.pc, code_addr + 4);
+            assert_eq!(regs.general.pt.x[8], 172);
+            assert_eq!(regs.general.pt.x[0], restartblock);
+            assert_eq!(regs.general.orig_x0, restartblock);
+
+            regs.prepare_syscall_restart();
+            assert_eq!(regs.general.pt.pc, code_addr);
+            assert_eq!(regs.general.pt.x[0], restartblock);
+            assert_eq!(regs.general.pt.x[8], 172);
+
+            assert_eq!(
+                platform.run(&mut vcpu, &space, &mut regs),
+                Ok(Exit::Syscall)
+            );
+            assert_eq!(regs.general.pt.pc, code_addr + 4);
+            assert_eq!(
+                regs.general.pt.x[8], 172,
+                "x8 must remain 172 (NOT clobbered to SYS_RESTART_SYSCALL=128)"
+            );
+            assert_eq!(regs.general.pt.x[0], restartblock);
+            assert_eq!(regs.general.pt.x[7], 0x9999_AAAA_BBBB_CCCC);
+        }
+
         host.release_region(code.id).unwrap();
     }
 
@@ -816,7 +882,7 @@ mod arm64_ptrace_tests {
             );
         }
 
-        // 1. Syscall round-trip WITH x7 workaround (production path).
+        // 1. Syscall round-trip WITH x7 workaround + unconditional NT_ARM_SYSTEM_CALL=-1 (production).
         let syscall_iters = 2_000usize;
         let mut samples_with = Vec::with_capacity(syscall_iters);
         for _ in 0..syscall_iters {
@@ -827,7 +893,19 @@ mod arm64_ptrace_tests {
             debug_assert_eq!(exit, Exit::Syscall);
         }
 
-        // 2. Syscall round-trip WITHOUT x7 workaround (to measure workaround delta).
+        // 2. Syscall round-trip WITH x7 workaround + conditional NT_ARM_SYSTEM_CALL=-1 (pre-read NT_PRSTATUS).
+        let mut samples_cond = Vec::with_capacity(syscall_iters);
+        for _ in 0..syscall_iters {
+            regs.general.pt.pc = code_addr;
+            let t0 = Instant::now();
+            let exit = platform
+                .run_with_conditional_syscallno_clear_for_bench(&mut vcpu, &space, &mut regs)
+                .expect("run conditional");
+            samples_cond.push(t0.elapsed().as_nanos() as u64);
+            debug_assert_eq!(exit, Exit::Syscall);
+        }
+
+        // 3. Syscall round-trip WITHOUT x7 workaround (raw PTRACE_SYSEMU baseline).
         let mut samples_without = Vec::with_capacity(syscall_iters);
         for _ in 0..syscall_iters {
             regs.general.pt.pc = code_addr;
@@ -932,6 +1010,7 @@ mod arm64_ptrace_tests {
         }
 
         let (w_avg, w_p50, w_p95) = stats(samples_with);
+        let (c_avg, c_p50, c_p95) = stats(samples_cond);
         let (wo_avg, wo_p50, wo_p95) = stats(samples_without);
         let (m_avg, m_p50, m_p95) = stats(map_ns);
         let (p_avg, p_p50, p_p95) = stats(prot_ns);
@@ -940,15 +1019,23 @@ mod arm64_ptrace_tests {
 
         println!("=== R3 arm64 Linux PtracePlatform & LinuxHost Benchmarks ===");
         println!(
-            "svc #0 round-trip (WITH x7 workaround, n={syscall_iters}):    avg={w_avg:.2} us, p50={w_p50:.2} us, p95={w_p95:.2} us"
+            "svc #0 round-trip (WITH x7 + uncond NT_ARM_SYSTEM_CALL=-1, n={syscall_iters}): avg={w_avg:.2} us, p50={w_p50:.2} us, p95={w_p95:.2} us"
         );
         println!(
-            "svc #0 round-trip (WITHOUT x7 workaround, n={syscall_iters}): avg={wo_avg:.2} us, p50={wo_p50:.2} us, p95={wo_p95:.2} us"
+            "svc #0 round-trip (WITH x7 + cond   NT_ARM_SYSTEM_CALL=-1, n={syscall_iters}): avg={c_avg:.2} us, p50={c_p50:.2} us, p95={c_p95:.2} us"
         );
         println!(
-            "x7 workaround delta:                                    avg={:.2} us, p50={:.2} us",
+            "svc #0 round-trip (WITHOUT x7 workaround, n={syscall_iters}):                  avg={wo_avg:.2} us, p50={wo_p50:.2} us, p95={wo_p95:.2} us"
+        );
+        println!(
+            "x7 + NT_ARM_SYSTEM_CALL workaround delta:                                avg={:.2} us, p50={:.2} us",
             w_avg - wo_avg,
             w_p50 - wo_p50
+        );
+        println!(
+            "unconditional vs conditional NT_ARM_SYSTEM_CALL delta (uncond - cond):   avg={:.2} us, p50={:.2} us",
+            w_avg - c_avg,
+            w_p50 - c_p50
         );
         println!(
             "Platform::map     (4 KiB, n={map_iters}):                     avg={m_avg:.2} us, p50={m_p50:.2} us, p95={m_p95:.2} us"

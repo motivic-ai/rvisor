@@ -45,7 +45,7 @@ pub unsafe fn syscall0(nr: usize) -> isize {
     unsafe {
         asm!(
             "svc #0",
-            in("x8") nr,
+            inlateout("x8") nr => _,
             lateout("x0") ret,
             options(nostack),
         );
@@ -63,7 +63,7 @@ pub unsafe fn syscall1(nr: usize, a0: usize) -> isize {
     unsafe {
         asm!(
             "svc #0",
-            in("x8") nr,
+            inlateout("x8") nr => _,
             inlateout("x0") a0 as isize => ret,
             options(nostack),
         );
@@ -81,7 +81,7 @@ pub unsafe fn syscall2(nr: usize, a0: usize, a1: usize) -> isize {
     unsafe {
         asm!(
             "svc #0",
-            in("x8") nr,
+            inlateout("x8") nr => _,
             inlateout("x0") a0 as isize => ret,
             in("x1") a1,
             options(nostack),
@@ -100,7 +100,7 @@ pub unsafe fn syscall3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
     unsafe {
         asm!(
             "svc #0",
-            in("x8") nr,
+            inlateout("x8") nr => _,
             inlateout("x0") a0 as isize => ret,
             in("x1") a1,
             in("x2") a2,
@@ -120,7 +120,7 @@ pub unsafe fn syscall4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize) ->
     unsafe {
         asm!(
             "svc #0",
-            in("x8") nr,
+            inlateout("x8") nr => _,
             inlateout("x0") a0 as isize => ret,
             in("x1") a1,
             in("x2") a2,
@@ -149,7 +149,7 @@ pub unsafe fn syscall6(
     unsafe {
         asm!(
             "svc #0",
-            in("x8") nr,
+            inlateout("x8") nr => _,
             inlateout("x0") a0 as isize => ret,
             in("x1") a1,
             in("x2") a2,

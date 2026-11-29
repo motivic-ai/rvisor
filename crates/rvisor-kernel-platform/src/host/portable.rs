@@ -234,13 +234,15 @@ impl Host for PortableHost {
 
         let layout = Layout::from_size_align(aligned_len, PORTABLE_PAGE_SIZE)
             .map_err(|_| HostError::InvalidArgument)?;
+        // Allocate `baseline` before the raw `alloc_zeroed` buffer so a `Vec` OOM
+        // cannot leak the raw allocation.
+        let mut baseline = vec![0u8; aligned_len];
         // SAFETY: `layout.size() > 0` and alignment is a power of two.
         let ptr = unsafe { alloc_zeroed(layout) };
         if ptr.is_null() {
             return Err(HostError::OutOfMemory);
         }
 
-        let mut baseline = vec![0u8; aligned_len];
         if offset_usize < src.len() {
             let copy_len = (src.len() - offset_usize).min(aligned_len);
             let slice = &src[offset_usize..offset_usize + copy_len];

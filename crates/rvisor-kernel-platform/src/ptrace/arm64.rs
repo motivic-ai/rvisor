@@ -30,12 +30,12 @@ use std::thread::{self, JoinHandle};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{
-    MAP_ANONYMOUS, MAP_FIXED_NOREPLACE, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE,
+    MAP_ANONYMOUS, MAP_FIXED_NOREPLACE, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 use rvisor_kernel_abi::signal::{
-    SIGBUS, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SigInfo,
+    SIG_SETMASK, SIGBUS, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SigInfo,
 };
-use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, FpState, SYSCALL_INSN_LEN, UserPtRegs, regset};
+use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, FpState, UserPtRegs, regset};
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
 use rvisor_kernel_core::{
     Access, DirtyFrames, Exit, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot,
@@ -46,6 +46,11 @@ use crate::host::BackingRegistry;
 use crate::sys;
 
 use super::{prot_to_linux, resolve_map_source, validate_guest_range};
+
+/// Linux `NT_ARM_SYSTEM_CALL` ptrace regset (`uapi/linux/elf.h`), writing a 4-byte
+/// `int` to `pt_regs->syscallno` (writing `-1` clears `in_syscall(regs)` without
+/// altering `x8`).
+const NT_ARM_SYSTEM_CALL: usize = 0x404;
 
 /// Signal bit OR'd into `WSTOPSIG` by Linux when `PTRACE_O_TRACESYSGOOD` is set.
 const SYSCALL_STOP_BIT: i32 = 0x80;
@@ -295,7 +300,7 @@ unsafe fn clone_to_stub(flags: usize, stub_addr: usize, expected_ppid: usize) ->
             "mov x7, x10",
             "br x9",
             "2:",
-            in("x8") sys::SYS_CLONE,
+            inlateout("x8") sys::SYS_CLONE => _,
             inlateout("x0") flags as isize => ret,
             in("x1") 0usize,
             in("x2") 0usize,
@@ -315,9 +320,10 @@ unsafe fn clone_to_stub(flags: usize, stub_addr: usize, expected_ppid: usize) ->
 
 #[inline]
 fn get_pt_regs(tid: i32, out: &mut UserPtRegs) -> Result<(), PlatformError> {
+    let expected_len = core::mem::size_of::<UserPtRegs>();
     let mut iov = sys::IoVec {
         iov_base: (out as *mut UserPtRegs).cast::<u8>(),
-        iov_len: core::mem::size_of::<UserPtRegs>(),
+        iov_len: expected_len,
     };
     // SAFETY: `iov` points to valid writable `UserPtRegs` (272 bytes).
     unsafe {
@@ -328,8 +334,11 @@ fn get_pt_regs(tid: i32, out: &mut UserPtRegs) -> Result<(), PlatformError> {
             (&mut iov as *mut sys::IoVec) as usize,
         )
     }
-    .map(|_| ())
-    .map_err(PlatformError::Backend)
+    .map_err(PlatformError::Backend)?;
+    if iov.iov_len != expected_len {
+        return Err(PlatformError::Backend(Errno::EIO.raw()));
+    }
+    Ok(())
 }
 
 #[inline]
@@ -353,9 +362,10 @@ fn set_pt_regs(tid: i32, regs: &UserPtRegs) -> Result<(), PlatformError> {
 
 #[inline]
 fn get_fp_regs(tid: i32, out: &mut FpState) -> Result<(), PlatformError> {
+    let expected_len = core::mem::size_of::<FpState>();
     let mut iov = sys::IoVec {
         iov_base: (out as *mut FpState).cast::<u8>(),
-        iov_len: core::mem::size_of::<FpState>(),
+        iov_len: expected_len,
     };
     // SAFETY: `iov` points to valid writable `FpState` (528 bytes).
     unsafe {
@@ -367,6 +377,9 @@ fn get_fp_regs(tid: i32, out: &mut FpState) -> Result<(), PlatformError> {
         )
     }
     .map_err(PlatformError::Backend)?;
+    if iov.iov_len != expected_len {
+        return Err(PlatformError::Backend(Errno::EIO.raw()));
+    }
     out._reserved = [0, 0];
     Ok(())
 }
@@ -392,10 +405,11 @@ fn set_fp_regs(tid: i32, fp: &FpState) -> Result<(), PlatformError> {
 
 #[inline]
 fn get_tls_reg(tid: i32) -> Result<u64, PlatformError> {
+    let expected_len = core::mem::size_of::<u64>();
     let mut tls: u64 = 0;
     let mut iov = sys::IoVec {
         iov_base: (&mut tls as *mut u64).cast::<u8>(),
-        iov_len: core::mem::size_of::<u64>(),
+        iov_len: expected_len,
     };
     // SAFETY: `iov` points to valid writable `u64` (`tpidr_el0`).
     unsafe {
@@ -407,6 +421,9 @@ fn get_tls_reg(tid: i32) -> Result<u64, PlatformError> {
         )
     }
     .map_err(PlatformError::Backend)?;
+    if iov.iov_len != expected_len {
+        return Err(PlatformError::Backend(Errno::EIO.raw()));
+    }
     Ok(tls)
 }
 
@@ -423,6 +440,37 @@ fn set_tls_reg(tid: i32, tls: u64) -> Result<(), PlatformError> {
             sys::PTRACE_SETREGSET,
             tid,
             regset::NT_ARM_TLS,
+            (&mut iov as *mut sys::IoVec) as usize,
+        )
+    }
+    .map(|_| ())
+    .map_err(PlatformError::Backend)
+}
+
+/// Clear `pt_regs->syscallno = -1` (`NO_SYSCALL`) via `NT_ARM_SYSTEM_CALL`.
+///
+/// Leaving `syscallno != -1` across the `x7` signal-delivery stop causes Linux
+/// arm64 `do_signal()` (`arch/arm64/kernel/signal.c`) to treat the guest's `x0`
+/// as a syscall return value: for `-ERESTARTSYS`/`-ERESTARTNOINTR`/`-ERESTARTNOHAND`/
+/// `-ERESTART_RESTARTBLOCK` (with ANY `w8 != -1`, including `w8 < -1`), Linux falsely
+/// rewinds `pc -= 4`, and for `-ERESTART_RESTARTBLOCK` (`-516`) it also overwrites
+/// `x8 = __NR_restart_syscall (128)` when signal delivery is suppressed.
+///
+/// Setting `NT_ARM_SYSTEM_CALL = -1` clears `in_syscall(regs)` cleanly without
+/// modifying `pt_regs->regs[8]` (`x8`), eliminating both bugs at the source.
+#[inline]
+fn clear_arm_syscallno(tid: i32) -> Result<(), PlatformError> {
+    let mut no_syscall: i32 = -1;
+    let mut iov = sys::IoVec {
+        iov_base: (&mut no_syscall as *mut i32).cast::<u8>(),
+        iov_len: core::mem::size_of::<i32>(),
+    };
+    // SAFETY: `PTRACE_SETREGSET(NT_ARM_SYSTEM_CALL)` reads 4 bytes (`int syscallno`).
+    unsafe {
+        sys::ptrace(
+            sys::PTRACE_SETREGSET,
+            tid,
+            NT_ARM_SYSTEM_CALL,
             (&mut iov as *mut sys::IoVec) as usize,
         )
     }
@@ -462,29 +510,13 @@ fn write_all_regs(tid: i32, regs: &Regs) -> Result<(), PlatformError> {
     Ok(())
 }
 
-/// Undo the Linux arm64 false PC rewind in `arch_do_signal_or_restart`.
-///
-/// When resuming from a `PTRACE_SYSEMU` syscall-enter stop to catch the `x7`
-/// workaround signal-delivery-stop, the kernel sees `in_syscall(regs)` (`int32(x8) >= 0`)
-/// and inspects `int32(x0)` as if it were a syscall return value. If the guest's
-/// first syscall argument happens to match `-ERESTARTSYS` (-512), `-ERESTARTNOINTR`
-/// (-513), `-ERESTARTNOHAND` (-514), or `-ERESTART_RESTARTBLOCK` (-516), Linux
-/// rewinds `pc` by 4 bytes before stopping for signal delivery. Advance `pc` back
-/// by 4 so `pc` stays immediately after `svc #0`.
 #[inline]
-fn undo_arm64_false_pc_rewind(pt: &mut UserPtRegs) {
-    if (pt.x[8] as i32) >= 0 {
-        match pt.x[0] as i32 {
-            x if x == -Errno::ERESTARTSYS.raw()
-                || x == -Errno::ERESTARTNOINTR.raw()
-                || x == -Errno::ERESTARTNOHAND.raw()
-                || x == -Errno::ERESTART_RESTARTBLOCK.raw() =>
-            {
-                pt.pc = pt.pc.wrapping_add(SYSCALL_INSN_LEN);
-            }
-            _ => {}
-        }
-    }
+fn is_restart_errno(x0: u64) -> bool {
+    let v = x0 as i32;
+    v == -Errno::ERESTARTSYS.raw()
+        || v == -Errno::ERESTARTNOINTR.raw()
+        || v == -Errno::ERESTARTNOHAND.raw()
+        || v == -Errno::ERESTART_RESTARTBLOCK.raw()
 }
 
 /// Execute a single real Linux syscall inside a stopped stub thread using its
@@ -617,9 +649,11 @@ fn clear_stub_address_space(
     Ok(())
 }
 
-/// Stack-only fallback reader for `/proc/<stub_pid>/maps` (used only on kernels
-/// whose `TASK_SIZE` is smaller than `ARM64_LAYOUT.stub_reserved.end`).
-/// Uses zero heap allocations and zero TLS so it is safe inside the raw control thread.
+/// Stack-only streaming fallback reader for `/proc/<stub_pid>/maps` (used only on
+/// kernels whose `TASK_SIZE` is smaller than `ARM64_LAYOUT.stub_reserved.end`).
+/// Uses zero heap allocations and zero TLS so it is safe inside the raw control
+/// thread, looping across passes until only the stub mapping remains (never
+/// silently truncating at a fixed byte or VMA limit).
 fn unmap_remaining_proc_maps(
     stub_pid: i32,
     init_regs: &UserPtRegs,
@@ -627,56 +661,130 @@ fn unmap_remaining_proc_maps(
 ) -> Result<(), i32> {
     let mut path_buf = [0u8; 32];
     let path_len = format_proc_maps_path(stub_pid, &mut path_buf);
-    let fd = sys::openat(
-        sys::AT_FDCWD,
-        &path_buf[..path_len],
-        sys::O_RDONLY | sys::O_CLOEXEC,
-        0,
-    )?;
 
-    let mut raw = [0u8; 16 * 1024];
-    let mut used = 0usize;
-    while used < raw.len() {
-        match sys::read(fd, &mut raw[used..]) {
-            Ok(0) => break,
-            Ok(n) => used += n,
-            Err(e) => {
-                let _ = sys::close(fd);
-                return Err(e);
+    for _pass in 0..64 {
+        let fd = sys::openat(
+            sys::AT_FDCWD,
+            &path_buf[..path_len],
+            sys::O_RDONLY | sys::O_CLOEXEC,
+            0,
+        )?;
+
+        let mut ranges = [(0u64, 0u64); 128];
+        let mut count = 0usize;
+        let mut overflowed = false;
+
+        let mut line_buf = [0u8; 4096];
+        let mut carry = 0usize;
+        let mut discarding_long_line = false;
+
+        let read_res = (|| -> Result<(), i32> {
+            loop {
+                let n = sys::read(fd, &mut line_buf[carry..])?;
+                if n == 0 {
+                    if carry > 0 && !discarding_long_line {
+                        record_non_stub_vma(
+                            &line_buf[..carry],
+                            stub,
+                            &mut ranges,
+                            &mut count,
+                            &mut overflowed,
+                        );
+                    }
+                    break;
+                }
+                let total = carry + n;
+                let mut start = 0usize;
+                while let Some(rel_nl) = line_buf[start..total].iter().position(|&b| b == b'\n') {
+                    let end = start + rel_nl;
+                    if !discarding_long_line {
+                        record_non_stub_vma(
+                            &line_buf[start..end],
+                            stub,
+                            &mut ranges,
+                            &mut count,
+                            &mut overflowed,
+                        );
+                    }
+                    discarding_long_line = false;
+                    start = end + 1;
+                }
+
+                let rem = total - start;
+                if rem == line_buf.len() {
+                    // Single line exceeded 4 KiB (only possible with an ultra-long pathname);
+                    // the address prefix is already at the start of `line_buf`, so parse it
+                    // once and discard the tail until the next newline.
+                    if !discarding_long_line {
+                        record_non_stub_vma(
+                            &line_buf[..],
+                            stub,
+                            &mut ranges,
+                            &mut count,
+                            &mut overflowed,
+                        );
+                        discarding_long_line = true;
+                    }
+                    carry = 0;
+                } else {
+                    if start > 0 && rem > 0 {
+                        line_buf.copy_within(start..total, 0);
+                    }
+                    carry = rem;
+                }
             }
-        }
-    }
-    let _ = sys::close(fd);
+            Ok(())
+        })();
 
-    let mut ranges = [(0u64, 0u64); 128];
-    let mut count = 0usize;
-    for line in raw[..used].split(|&b| b == b'\n') {
-        let Some(dash) = line.iter().position(|&b| b == b'-') else {
-            continue;
-        };
-        let space = line[dash + 1..]
-            .iter()
-            .position(|&b| b == b' ')
-            .map(|p| dash + 1 + p)
-            .unwrap_or(line.len());
-        let (Some(lo), Some(hi)) = (
-            parse_hex_u64(&line[..dash]),
-            parse_hex_u64(&line[dash + 1..space]),
-        ) else {
-            continue;
-        };
-        if lo == stub.start as u64 && hi == stub.end() as u64 {
-            continue;
+        let _ = sys::close(fd);
+        read_res?;
+
+        if count == 0 {
+            return Ok(());
         }
-        if hi > lo && count < ranges.len() {
-            ranges[count] = (lo, hi - lo);
-            count += 1;
+        for &(lo, len) in &ranges[..count] {
+            inject_syscall(stub_pid, init_regs, sys::SYS_MUNMAP, [lo, len, 0, 0, 0, 0])?;
+        }
+        if !overflowed {
+            return Ok(());
         }
     }
-    for &(lo, len) in &ranges[..count] {
-        inject_syscall(stub_pid, init_regs, sys::SYS_MUNMAP, [lo, len, 0, 0, 0, 0])?;
+
+    Err(Errno::EIO.raw())
+}
+
+fn record_non_stub_vma(
+    line: &[u8],
+    stub: StubPage,
+    ranges: &mut [(u64, u64); 128],
+    count: &mut usize,
+    overflowed: &mut bool,
+) {
+    let Some(dash) = line.iter().position(|&b| b == b'-') else {
+        return;
+    };
+    let space = line[dash + 1..]
+        .iter()
+        .position(|&b| b == b' ')
+        .map(|p| dash + 1 + p)
+        .unwrap_or(line.len());
+    let (Some(lo), Some(hi)) = (
+        parse_hex_u64(&line[..dash]),
+        parse_hex_u64(&line[dash + 1..space]),
+    ) else {
+        return;
+    };
+    if lo == stub.start as u64 && hi == stub.end() as u64 {
+        return;
     }
-    Ok(())
+    if hi > lo {
+        if *count < ranges.len() {
+            ranges[*count] = (lo, hi - lo);
+            *count += 1;
+        } else {
+            *overflowed = true;
+        }
+    }
 }
 
 fn format_proc_maps_path(pid: i32, out: &mut [u8; 32]) -> usize {
@@ -742,7 +850,9 @@ fn parse_hex_u64(bytes: &[u8]) -> Option<u64> {
 // spawned by `ctrl_thread` therefore inherits `rseq == NULL` automatically,
 // without needing `GLIBC_TUNABLES` or glibc-version-specific symbols.
 
+const CTRL_GUARD_SIZE: usize = ARM64_LAYOUT.page_size as usize;
 const CTRL_STACK_SIZE: usize = 64 * 1024;
+const CTRL_MAP_SIZE: usize = CTRL_GUARD_SIZE + CTRL_STACK_SIZE;
 
 const CTRL_STATE_INIT: u32 = 0;
 const CTRL_STATE_IDLE: u32 = 1;
@@ -822,11 +932,11 @@ unsafe fn clone_raw_ctrl_thread(
             "mov x0, x10",
             "br x9",
             "2:",
-            in("x8") sys::SYS_CLONE,
+            inlateout("x8") sys::SYS_CLONE => _,
             inlateout("x0") flags as isize => ret,
             in("x1") stack_top,
             in("x2") 0usize,
-            in("x3") 0usize,
+            in("x3") 0usize, // tls = 0 (with CLONE_SETTLS so ctrl_thread never aliases parent TLS)
             in("x4") ctid as usize,
             in("x9") entry as usize,
             in("x10") arg as usize,
@@ -839,33 +949,52 @@ unsafe fn clone_raw_ctrl_thread(
 struct CtrlHandle {
     stub_pid: i32,
     shared: *mut CtrlShared,
-    stack_base: usize,
+    stack_map_base: usize,
     /// Serializes concurrent callers issuing control commands on the same `AddressSpace`.
     call_lock: Mutex<()>,
     shut_down: AtomicBool,
 }
 
-// SAFETY: `CtrlHandle` exclusively owns `shared` and `stack_base` until `shutdown`
+// SAFETY: `CtrlHandle` exclusively owns `shared` and `stack_map_base` until `shutdown`
 // waits for the kernel thread to exit (`ctid == 0`) and frees both. All calls
 // into `shared` are serialized by `call_lock`.
 unsafe impl Send for CtrlHandle {}
 unsafe impl Sync for CtrlHandle {}
 
+impl Drop for CtrlHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl CtrlHandle {
     fn spawn(stub: StubPage) -> Result<Self, PlatformError> {
-        // SAFETY: `addr == 0` allocates a fresh anonymous stack mapping.
-        let stack_base = unsafe {
+        // Reserve a `PROT_NONE` guard page directly below the 64 KiB control stack.
+        // SAFETY: `addr == 0` allocates a fresh anonymous mapping.
+        let stack_map_base = unsafe {
             sys::mmap(
                 0,
-                CTRL_STACK_SIZE,
-                (PROT_READ | PROT_WRITE) as usize,
+                CTRL_MAP_SIZE,
+                PROT_NONE as usize,
                 (MAP_PRIVATE | MAP_ANONYMOUS) as usize,
                 -1,
                 0,
             )
         }
         .map_err(errno_to_platform)?;
-        let stack_top = (stack_base + CTRL_STACK_SIZE) & !15usize;
+        // SAFETY: `[stack_map_base + CTRL_GUARD_SIZE, stack_map_base + CTRL_MAP_SIZE)`
+        // lies strictly inside the fresh anonymous mapping we just created.
+        if let Err(e) = unsafe {
+            sys::mprotect(
+                stack_map_base + CTRL_GUARD_SIZE,
+                CTRL_STACK_SIZE,
+                (PROT_READ | PROT_WRITE) as usize,
+            )
+        } {
+            let _ = unsafe { sys::munmap(stack_map_base, CTRL_MAP_SIZE) };
+            return Err(errno_to_platform(e));
+        }
+        let stack_top = (stack_map_base + CTRL_MAP_SIZE) & !15usize;
 
         let shared_box = Box::new(CtrlShared {
             ctid: AtomicU32::new(1),
@@ -882,21 +1011,32 @@ impl CtrlHandle {
             | sys::CLONE_FILES
             | sys::CLONE_SIGHAND
             | sys::CLONE_THREAD
+            | sys::CLONE_SETTLS
             | sys::CLONE_CHILD_SETTID
             | sys::CLONE_CHILD_CLEARTID;
+
+        // Block all signals across `clone` so the raw control thread starts with
+        // all signals masked from instruction 0 (preventing host signal handlers
+        // from ever executing on a thread with `TPIDR_EL0 == 0`), then restore
+        // the calling thread's original signal mask immediately afterward.
+        let all_masked = !0u64;
+        let mut old_mask = 0u64;
+        sys::rt_sigprocmask(SIG_SETMASK, Some(&all_masked), Some(&mut old_mask))
+            .map_err(errno_to_platform)?;
 
         // SAFETY: `stack_top` is 16-byte aligned top of `CTRL_STACK_SIZE` RW mapping;
         // `shared_ptr` stays valid until `ctid` drops to 0.
         let raw = unsafe {
-            let ctid_ptr = (&(*shared_ptr).ctid as *const AtomicU32)
-                .cast_mut()
-                .cast::<u32>();
+            let ctid_ptr = (*shared_ptr).ctid.as_ptr();
             clone_raw_ctrl_thread(flags, stack_top, ctid_ptr, ctrl_thread_entry, shared_ptr)
         };
+
+        let _ = sys::rt_sigprocmask(SIG_SETMASK, Some(&old_mask), None);
+
         if let Err(e) = sys::decode_ret(raw) {
             // SAFETY: Thread was never created; safe to reclaim immediately.
             unsafe {
-                let _ = sys::munmap(stack_base, CTRL_STACK_SIZE);
+                let _ = sys::munmap(stack_map_base, CTRL_MAP_SIZE);
                 drop(Box::from_raw(shared_ptr));
             }
             return Err(errno_to_platform(e));
@@ -919,7 +1059,7 @@ impl CtrlHandle {
             Ok(stub_pid) => Ok(Self {
                 stub_pid,
                 shared: shared_ptr,
-                stack_base,
+                stack_map_base,
                 call_lock: Mutex::new(()),
                 shut_down: AtomicBool::new(false),
             }),
@@ -928,7 +1068,7 @@ impl CtrlHandle {
                 wait_ctrl_thread_exit(shared);
                 // SAFETY: Kernel cleared `ctid == 0`; thread is completely gone.
                 unsafe {
-                    let _ = sys::munmap(stack_base, CTRL_STACK_SIZE);
+                    let _ = sys::munmap(stack_map_base, CTRL_MAP_SIZE);
                     drop(Box::from_raw(shared_ptr));
                 }
                 Err(err)
@@ -1016,9 +1156,9 @@ impl CtrlHandle {
         wait_ctrl_thread_exit(shared);
 
         // SAFETY: `ctrl_thread_entry` has exited in the kernel (`ctid == 0`), so
-        // neither `stack_base` nor `self.shared` can be referenced again.
+        // neither `stack_map_base` nor `self.shared` can be referenced again.
         unsafe {
-            let _ = sys::munmap(self.stack_base, CTRL_STACK_SIZE);
+            let _ = sys::munmap(self.stack_map_base, CTRL_MAP_SIZE);
             drop(Box::from_raw(self.shared));
         }
     }
@@ -1154,8 +1294,6 @@ fn raw_thread_exit() -> ! {
     }
 }
 
-type InitPair<T> = Arc<(Mutex<Option<Result<T, PlatformError>>>, Condvar)>;
-
 fn start_stub_leader(stub: StubPage) -> Result<(i32, UserPtRegs), PlatformError> {
     let ppid = sys::getpid() as usize;
     // Pass `SIGCHLD` (NEVER `SIGKILL`!) as the clone exit signal so killing a
@@ -1166,10 +1304,17 @@ fn start_stub_leader(stub: StubPage) -> Result<(i32, UserPtRegs), PlatformError>
     let raw = unsafe { clone_to_stub(flags, stub.start, ppid) };
     let stub_pid = sys::decode_ret(raw).map_err(errno_to_platform)? as i32;
 
+    let mut already_reaped = false;
     let setup_res = (|| -> Result<UserPtRegs, i32> {
         // 1. Wait for the child's self-sent `SIGSTOP`.
         let (_, status) = sys::wait4(stub_pid, sys::__WALL | sys::WUNTRACED)?;
-        if !sys::wifstopped(status) || sys::wstopsig(status) != SIGSTOP {
+        if !sys::wifstopped(status) {
+            if sys::wifexited(status) || sys::wifsignaled(status) {
+                already_reaped = true;
+            }
+            return Err(Errno::EIO.raw());
+        }
+        if sys::wstopsig(status) != SIGSTOP {
             return Err(Errno::EIO.raw());
         }
 
@@ -1177,7 +1322,13 @@ fn start_stub_leader(stub: StubPage) -> Result<(i32, UserPtRegs), PlatformError>
         // SAFETY: `stub_pid` is our stopped child process.
         unsafe { sys::ptrace(sys::PTRACE_ATTACH, stub_pid, 0, 0) }?;
         let (_, status) = sys::wait4(stub_pid, sys::__WALL | sys::WUNTRACED)?;
-        if !sys::wifstopped(status) || sys::wstopsig(status) != SIGSTOP {
+        if !sys::wifstopped(status) {
+            if sys::wifexited(status) || sys::wifsignaled(status) {
+                already_reaped = true;
+            }
+            return Err(Errno::EIO.raw());
+        }
+        if sys::wstopsig(status) != SIGSTOP {
             return Err(Errno::EIO.raw());
         }
 
@@ -1206,7 +1357,9 @@ fn start_stub_leader(stub: StubPage) -> Result<(i32, UserPtRegs), PlatformError>
     match setup_res {
         Ok(init_regs) => Ok((stub_pid, init_regs)),
         Err(e) => {
-            kill_and_reap_stub(stub_pid);
+            if !already_reaped {
+                kill_and_reap_stub(stub_pid);
+            }
             Err(errno_to_platform(e))
         }
     }
@@ -1300,6 +1453,22 @@ impl VcpuKickState {
 // Execution runner OS thread (owns one cloned exec_tid in stub_pid)
 // ============================================================================
 
+type InitPair<T> = Arc<(Mutex<Option<Result<T, PlatformError>>>, Condvar)>;
+
+/// Strategy for handling arm64 `PTRACE_SYSEMU` `x7` clobber + `do_signal()` restart quirks.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum SyscallWorkaroundMode {
+    /// Production path: unconditionally clear `NT_ARM_SYSTEM_CALL = -1`, trigger the
+    /// signal-delivery-stop to recover `x7`, and read regs once afterward.
+    UnconditionalClearSyscallno,
+    /// Benchmark comparison variant: read `NT_PRSTATUS` at syscall-enter stop and only
+    /// clear `NT_ARM_SYSTEM_CALL = -1` when `w8 != -1 && is_restart_errno(x0)`.
+    ConditionalClearSyscallno,
+    /// Benchmark comparison variant: skip the `x7` workaround entirely (isolates raw
+    /// `PTRACE_SYSEMU` baseline cost; does NOT recover `x7`).
+    SkipForBench,
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum RunnerPhase {
     Idle,
@@ -1312,7 +1481,7 @@ struct RunnerSlot {
     phase: RunnerPhase,
     regs: Regs,
     kick: Option<Arc<VcpuKickState>>,
-    skip_x7_workaround: bool,
+    workaround: SyscallWorkaroundMode,
     result: Option<Result<Exit, PlatformError>>,
 }
 
@@ -1334,7 +1503,7 @@ impl ExecRunner {
                 phase: RunnerPhase::Idle,
                 regs: Regs::default(),
                 kick: None,
-                skip_x7_workaround: false,
+                workaround: SyscallWorkaroundMode::UnconditionalClearSyscallno,
                 result: None,
             }),
             cv_req: Condvar::new(),
@@ -1376,12 +1545,12 @@ impl ExecRunner {
         &mut self,
         regs: &mut Regs,
         kick: Arc<VcpuKickState>,
-        skip_x7_workaround: bool,
+        workaround: SyscallWorkaroundMode,
     ) -> Result<Exit, PlatformError> {
         let mut slot = self.chan.state.lock().unwrap_or_else(|e| e.into_inner());
         slot.regs = *regs;
         slot.kick = Some(kick);
-        slot.skip_x7_workaround = skip_x7_workaround;
+        slot.workaround = workaround;
         slot.result = None;
         slot.phase = RunnerPhase::RunReq;
         self.chan.cv_req.notify_one();
@@ -1449,15 +1618,15 @@ fn exec_runner_main(
     }
 
     loop {
-        let (mut regs, kick, skip_x7_workaround) = {
+        let (mut regs, kick, workaround) = {
             let mut slot = chan.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match slot.phase {
                     RunnerPhase::RunReq => {
                         let regs = slot.regs;
                         let kick = slot.kick.take().expect("kick state present");
-                        let skip = slot.skip_x7_workaround;
-                        break (regs, kick, skip);
+                        let mode = slot.workaround;
+                        break (regs, kick, mode);
                     }
                     RunnerPhase::Shutdown => {
                         drop(slot);
@@ -1477,7 +1646,7 @@ fn exec_runner_main(
             }
         };
 
-        let res = run_guest_once(stub_tgid, exec_tid, &mut regs, &kick, skip_x7_workaround);
+        let res = run_guest_once(stub_tgid, exec_tid, &mut regs, &kick, workaround);
 
         let mut slot = chan.state.lock().unwrap_or_else(|e| e.into_inner());
         slot.regs = regs;
@@ -1497,16 +1666,15 @@ fn drain_pending_signal(exec_tid: i32, expected_sig: i32) -> Result<(), Platform
             return Err(PlatformError::Backend(Errno::ESRCH.raw()));
         }
         let sig = sys::wstopsig(status);
-        if sig == SIGSTOP {
-            continue;
-        }
         if sig == expected_sig {
             return Ok(());
         }
         if sig == (SIGTRAP | SYSCALL_STOP_BIT) {
             return Err(PlatformError::Backend(Errno::EIO.raw()));
         }
-        return Ok(());
+        // Any other stop (e.g. sibling `SIGSTOP` group-stop or unrelated async signal):
+        // suppress and keep looping until `expected_sig` is consumed so it cannot leak
+        // into the next `Platform::run`.
     }
 }
 
@@ -1515,7 +1683,7 @@ fn run_guest_once(
     exec_tid: i32,
     regs: &mut Regs,
     kick: &VcpuKickState,
-    skip_x7_workaround: bool,
+    workaround: SyscallWorkaroundMode,
 ) -> Result<Exit, PlatformError> {
     // Load guest general, FP/SIMD, and TLS registers before arming kick delivery.
     write_all_regs(exec_tid, regs)?;
@@ -1588,33 +1756,47 @@ fn run_guest_once(
     }
 
     if stop_sig == (SIGTRAP | SYSCALL_STOP_BIT) {
-        if !skip_x7_workaround {
-            // ARM64 `PTRACE_SYSEMU` Quirk 1 (`x7` clobber):
-            // At a syscall-enter stop (`SIGTRAP | 0x80`), Linux overwrites `x[7]`
-            // with `0` in `tracehook_report_syscall`. Queue a benign signal and
-            // resume with `PTRACE_SYSEMU` so the kernel restores the true `x7`,
-            // skips syscall execution, and stops at signal-delivery-stop before
-            // the next guest instruction.
-            //
-            // If a concurrent `kick()` already queued `SIG_KICK`, reuse that
-            // signal to trigger the stop and drain it simultaneously.
-            let expected_sig = if extra_kick_pending {
-                SIG_KICK
-            } else {
-                sys::tgkill(stub_tgid, exec_tid, SIG_X7_WORKAROUND).map_err(errno_to_platform)?;
-                SIG_X7_WORKAROUND
-            };
-            drain_pending_signal(exec_tid, expected_sig)?;
-            read_all_regs(exec_tid, regs)?;
-
-            // ARM64 `PTRACE_SYSEMU` Quirk 2 (false PC rewind):
-            // Undo `arch_do_signal_or_restart`'s `-4` rewind when `int32(x8) >= 0`
-            // and `int32(x0)` matches a Linux kernel restart code.
-            undo_arm64_false_pc_rewind(&mut regs.general.pt);
-        } else {
-            read_all_regs(exec_tid, regs)?;
-            if extra_kick_pending {
-                drain_pending_signal(exec_tid, SIG_KICK)?;
+        match workaround {
+            SyscallWorkaroundMode::UnconditionalClearSyscallno => {
+                // Clear `pt_regs->syscallno = -1` (`NO_SYSCALL`) BEFORE triggering
+                // the `x7` signal-delivery-stop so Linux `do_signal()` never falsely
+                // rewinds `pc` (even for `w8 < -1`) and never clobbers `x8 = 128`
+                // on `-ERESTART_RESTARTBLOCK` (`-516`), without modifying `x8`.
+                clear_arm_syscallno(exec_tid)?;
+                let expected_sig = if extra_kick_pending {
+                    SIG_KICK
+                } else {
+                    sys::tgkill(stub_tgid, exec_tid, SIG_X7_WORKAROUND)
+                        .map_err(errno_to_platform)?;
+                    SIG_X7_WORKAROUND
+                };
+                drain_pending_signal(exec_tid, expected_sig)?;
+                read_all_regs(exec_tid, regs)?;
+            }
+            SyscallWorkaroundMode::ConditionalClearSyscallno => {
+                // Benchmark comparison variant: inspect `x0`/`x8` at the syscall stop
+                // and only clear `NT_ARM_SYSTEM_CALL = -1` when `do_signal()` would
+                // trigger restart handling (`w8 != -1 && is_restart_errno(x0)`).
+                let mut pre_pt = UserPtRegs::default();
+                get_pt_regs(exec_tid, &mut pre_pt)?;
+                if (pre_pt.x[8] as i32) != -1 && is_restart_errno(pre_pt.x[0]) {
+                    clear_arm_syscallno(exec_tid)?;
+                }
+                let expected_sig = if extra_kick_pending {
+                    SIG_KICK
+                } else {
+                    sys::tgkill(stub_tgid, exec_tid, SIG_X7_WORKAROUND)
+                        .map_err(errno_to_platform)?;
+                    SIG_X7_WORKAROUND
+                };
+                drain_pending_signal(exec_tid, expected_sig)?;
+                read_all_regs(exec_tid, regs)?;
+            }
+            SyscallWorkaroundMode::SkipForBench => {
+                read_all_regs(exec_tid, regs)?;
+                if extra_kick_pending {
+                    drain_pending_signal(exec_tid, SIG_KICK)?;
+                }
             }
         }
         regs.save_orig_x0();
@@ -1662,6 +1844,11 @@ impl PtracePlatform {
 
     /// Create a new arm64 [`PtracePlatform`] using a specific [`BackingRegistry`].
     pub fn with_registry(registry: Arc<BackingRegistry>) -> Result<Self, PlatformError> {
+        // `ptrace` maps guest pages directly into host stub `mmap`s, so 4 KiB
+        // `ARM64_LAYOUT` mappings require a 4 KiB host page size.
+        if sys::host_page_size() != ARM64_LAYOUT.page_size as usize {
+            return Err(PlatformError::Unsupported);
+        }
         let stub = ensure_stub_page()?;
         Ok(Self {
             registry,
@@ -1689,7 +1876,24 @@ impl PtracePlatform {
         space: &PtraceAddressSpace,
         regs: &mut Regs,
     ) -> Result<Exit, PlatformError> {
-        self.run_inner(vcpu, space, regs, true)
+        self.run_inner(vcpu, space, regs, SyscallWorkaroundMode::SkipForBench)
+    }
+
+    /// Internal measurement helper comparing conditional `NT_ARM_SYSTEM_CALL = -1`
+    /// (extra `PTRACE_GETREGSET` pre-check) vs the production unconditional path.
+    #[doc(hidden)]
+    pub fn run_with_conditional_syscallno_clear_for_bench(
+        &self,
+        vcpu: &mut PtraceVcpu,
+        space: &PtraceAddressSpace,
+        regs: &mut Regs,
+    ) -> Result<Exit, PlatformError> {
+        self.run_inner(
+            vcpu,
+            space,
+            regs,
+            SyscallWorkaroundMode::ConditionalClearSyscallno,
+        )
     }
 
     fn run_inner(
@@ -1697,7 +1901,7 @@ impl PtracePlatform {
         vcpu: &mut PtraceVcpu,
         space: &PtraceAddressSpace,
         regs: &mut Regs,
-        skip_x7_workaround: bool,
+        workaround: SyscallWorkaroundMode,
     ) -> Result<Exit, PlatformError> {
         if vcpu.kick.take_pending() {
             return Ok(Exit::Kicked);
@@ -1705,7 +1909,7 @@ impl PtracePlatform {
         let mut checkout = space.checkout_runner()?;
         checkout
             .runner_mut()
-            .run(regs, Arc::clone(&vcpu.kick), skip_x7_workaround)
+            .run(regs, Arc::clone(&vcpu.kick), workaround)
     }
 }
 
@@ -1887,7 +2091,12 @@ impl Platform for PtracePlatform {
         space: &Self::AddressSpace,
         regs: &mut Regs,
     ) -> Result<Exit, PlatformError> {
-        self.run_inner(vcpu, space, regs, false)
+        self.run_inner(
+            vcpu,
+            space,
+            regs,
+            SyscallWorkaroundMode::UnconditionalClearSyscallno,
+        )
     }
 
     fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError> {

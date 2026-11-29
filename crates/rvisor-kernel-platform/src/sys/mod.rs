@@ -34,6 +34,7 @@ pub const CLONE_FILES: usize = 0x0000_0400;
 pub const CLONE_SIGHAND: usize = 0x0000_0800;
 pub const CLONE_PTRACE: usize = 0x0000_2000;
 pub const CLONE_THREAD: usize = 0x0001_0000;
+pub const CLONE_SETTLS: usize = 0x0008_0000;
 pub const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 pub const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 
@@ -333,6 +334,23 @@ pub fn wait4(pid: i32, options: usize) -> Result<(i32, i32), i32> {
     }
 }
 
+/// Raw `rt_sigprocmask(2)` syscall wrapper on 64-bit Linux (`sigsetsize = 8`).
+pub fn rt_sigprocmask(how: i32, set: Option<&u64>, oldset: Option<&mut u64>) -> Result<(), i32> {
+    let set_ptr = set.map_or(0, |p| (p as *const u64) as usize);
+    let old_ptr = oldset.map_or(0, |p| (p as *mut u64) as usize);
+    // SAFETY: `set_ptr` and `old_ptr` are either NULL or point to valid 8-byte signal masks.
+    decode_ret(unsafe {
+        syscall4(
+            SYS_RT_SIGPROCMASK,
+            how as isize as usize,
+            set_ptr,
+            old_ptr,
+            rvisor_kernel_abi::signal::SIGSET_SIZE,
+        )
+    })
+    .map(|_| ())
+}
+
 /// Raw `ptrace(2)` syscall wrapper.
 ///
 /// # Safety
@@ -383,6 +401,9 @@ pub fn host_page_size() -> usize {
                 Ok(n) => {
                     let pair_size = 2 * core::mem::size_of::<usize>();
                     let pairs = n / pair_size;
+                    if pairs == 0 {
+                        break;
+                    }
                     for i in 0..pairs {
                         let base = i * pair_size;
                         let key = usize::from_ne_bytes(

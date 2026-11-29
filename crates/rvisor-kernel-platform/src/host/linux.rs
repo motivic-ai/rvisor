@@ -417,7 +417,8 @@ impl Host for LinuxHost {
             }
         } else {
             // Host page size larger than 4 KiB (e.g. 16 KiB / 64 KiB Linux arm64):
-            // read the host-page pagemap entries spanning the queried guest pages.
+            // read the host-page pagemap entries spanning the queried guest pages
+            // and iterate only the guest-page subrange covered by each batch (O(page_count)).
             let first_va = base_va + page_offset * GUEST_PAGE_SIZE;
             let last_va = base_va + (page_offset + page_count - 1) * GUEST_PAGE_SIZE;
             let first_hp = first_va / host_ps;
@@ -427,16 +428,19 @@ impl Host for LinuxHost {
             let mut hp_done = 0usize;
             while hp_done < total_hp {
                 let batch = (total_hp - hp_done).min(PAGEMAP_BATCH_ENTRIES);
-                let pm_offset = ((first_hp + hp_done) as u64) * 8;
+                let batch_hp_start = first_hp + hp_done;
+                let pm_offset = (batch_hp_start as u64) * 8;
                 read_pagemap_exact(pm_fd, &mut buf[..batch], pm_offset)?;
 
-                for i in 0..page_count {
-                    let hp = (base_va + (page_offset + i) * GUEST_PAGE_SIZE) / host_ps;
-                    let rel = hp - first_hp;
-                    if rel >= hp_done
-                        && rel < hp_done + batch
-                        && is_pagemap_entry_dirty(buf[rel - hp_done], kind)
-                    {
+                let batch_va_start = batch_hp_start.saturating_mul(host_ps);
+                let batch_va_end = (batch_hp_start + batch).saturating_mul(host_ps);
+                let i_start = batch_va_start.saturating_sub(first_va) / GUEST_PAGE_SIZE;
+                let i_end =
+                    (batch_va_end.saturating_sub(first_va) / GUEST_PAGE_SIZE).min(page_count);
+
+                for i in i_start..i_end {
+                    let hp = (first_va + i * GUEST_PAGE_SIZE) / host_ps;
+                    if is_pagemap_entry_dirty(buf[hp - batch_hp_start], kind) {
                         bitmap_out[i / 64] |= 1u64 << (i % 64);
                         dirty_count += 1;
                     }

@@ -134,6 +134,10 @@ pub(crate) fn resolve_map_source(
         .fd_offset
         .checked_add(run.offset)
         .ok_or(PlatformError::InvalidArgument)?;
+    file_offset
+        .checked_add(run.len)
+        .and_then(|end| i64::try_from(end).ok())
+        .ok_or(PlatformError::InvalidArgument)?;
 
     Ok(ResolvedMapBacking {
         fd: entry.fd,
