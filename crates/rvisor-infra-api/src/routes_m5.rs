@@ -15,8 +15,8 @@ use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::router::TenantQuotaMode;
 use crate::routes::{
     ApiState, DEFAULT_TENANT_ID, SandboxView, backend_unavailable_response, format_job_id,
-    get_non_null, job_summary_to_json, now_unix_ms, parse_job_id, parse_json_u32,
-    worker_summary_to_json,
+    get_non_null, job_summary_to_json, membership_unavailable_response, membership_worker_to_json,
+    now_unix_ms, parse_job_id, parse_json_u32, worker_summary_to_json,
 };
 use crate::tenancy::{
     ApiKeyMetadata, AuthIdentity, TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry,
@@ -175,6 +175,38 @@ fn handle_frontend_get_sandbox(id_str: &str, auth: AuthIdentity, state: &ApiStat
 }
 
 fn handle_frontend_list_workers(state: &ApiState) -> HttpResponse {
+    if let Some(ref membership) = state.membership {
+        let workers = match membership.list_membership_workers() {
+            Ok(w) => w,
+            Err(err) => return membership_unavailable_response(&err, true),
+        };
+        let mut ready = 0u64;
+        let mut draining = 0u64;
+        let mut reclaimable = 0u64;
+        for w in &workers {
+            if w.draining {
+                draining += 1;
+            } else {
+                ready += 1;
+            }
+            if w.reclaimable {
+                reclaimable += 1;
+            }
+        }
+        let mut summary = JsonObject::new();
+        summary.insert("total".into(), JsonValue::from(workers.len() as u64));
+        summary.insert("ready".into(), JsonValue::from(ready));
+        summary.insert("draining".into(), JsonValue::from(draining));
+        summary.insert("reclaimable".into(), JsonValue::from(reclaimable));
+
+        let items: Vec<JsonValue> = workers.iter().map(membership_worker_to_json).collect();
+        let mut obj = JsonObject::new();
+        obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+        obj.insert("workers".into(), JsonValue::Array(items));
+        obj.insert("summary".into(), JsonValue::Object(summary));
+        return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
+    }
+
     let workers = match state.backend.list_workers() {
         Ok(w) => w,
         Err(err) => return backend_unavailable_response(&err, true),

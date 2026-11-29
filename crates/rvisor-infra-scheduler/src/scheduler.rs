@@ -27,11 +27,17 @@ use rvisor_protocol::{
 };
 
 use crate::log_handle::{ExitAppendResult, LogHandle, PlacementAppendResult, RemoteLogHandle};
-use crate::plugin::{
-    BatchDecisionTrace, BatchPlacementRequest, PluginError, PluginHost, PluginHostConfig,
-    RecordedBatch, ShadowDiffReport, ShadowMetrics,
+use crate::membership_bridge::{
+    MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipWorkerBridge,
+    MembershipWorkerSink,
 };
-use crate::reservations::{ReservationTracker, TelemetryReconcileOutcome, WorkerTelemetryBatch};
+use crate::plugin::{
+    BatchDecisionTrace, BatchPlacementRequest, BatchPlacementResult, PluginError, PluginHost,
+    PluginHostConfig, RecordedBatch, ShadowDiffReport, ShadowMetrics,
+};
+use crate::reservations::{
+    ReservationTracker, TelemetryReconcileOutcome, WorkerReservedTotals, WorkerTelemetryBatch,
+};
 use crate::table::{
     DEFAULT_JOIN_SHAPE_CLASS, WorkerHostMeta, WorkerLocality, WorkerRow, WorkerTable,
 };
@@ -1164,6 +1170,78 @@ pub struct SchedulerServer {
     accept_thread: Option<JoinHandle<()>>,
     poller_thread: Option<JoinHandle<()>>,
     placer_thread: Option<JoinHandle<()>>,
+    membership_bridge: Mutex<Option<MembershipBridgeHandle>>,
+}
+
+struct SchedulerBridgeSink {
+    shared: Arc<SchedulerShared>,
+}
+
+impl MembershipWorkerSink for SchedulerBridgeSink {
+    fn with_tables(&self, f: &mut dyn FnMut(&mut WorkerTable, &mut ReservationTracker)) {
+        let mut state = self.shared.lock_state();
+        let state_ref = &mut *state;
+        f(&mut state_ref.worker_table, &mut state_ref.reservations);
+    }
+
+    fn on_worker_synced(
+        &self,
+        record: &rvisor_infra_membership::WorkerRecord,
+        locality: WorkerLocality,
+        lease_expires_at: Instant,
+    ) {
+        let mut state = self.shared.lock_state();
+        if let Some(worker) = state.workers.get_mut(&record.worker_id)
+            && worker.lease_term <= record.lease_term
+        {
+            worker.locality = locality;
+            if record.status.is_draining() {
+                worker.draining = true;
+            }
+            if lease_expires_at > worker.lease_expires_at {
+                worker.lease_expires_at = lease_expires_at;
+            }
+        }
+    }
+
+    fn on_worker_draining(&self, worker_id: WorkerId, lease_term: LeaseTerm) {
+        let mut state = self.shared.lock_state();
+        if let Some(worker) = state.workers.get_mut(&worker_id)
+            && worker.lease_term <= lease_term
+        {
+            worker.draining = true;
+        }
+    }
+
+    fn on_worker_departed(&self, worker_id: WorkerId, lease_term: LeaseTerm) {
+        let (removed, old_outbound, rpcs) = {
+            let mut state = self.shared.lock_state();
+            if state
+                .workers
+                .get(&worker_id)
+                .is_some_and(|w| w.lease_term <= lease_term)
+            {
+                let entry = state.workers.remove(&worker_id).expect("checked above");
+                let rpcs = state.drain_rpcs_for_session(worker_id, entry.lease_term);
+                (true, Some(entry.outbound), Some(rpcs))
+            } else {
+                (false, None, None)
+            }
+        };
+        if let Some(outbound) = old_outbound {
+            outbound.shutdown();
+        }
+        if let Some(rpcs) = rpcs {
+            rpcs.notify_all();
+        }
+        if removed && !self.shared.is_shutdown() {
+            let _ = self.shared.log.unregister_worker(worker_id);
+        }
+    }
+
+    fn notify_change(&self) {
+        self.shared.placement_cv.notify_all();
+    }
 }
 
 impl SchedulerServer {
@@ -1270,6 +1348,7 @@ impl SchedulerServer {
             accept_thread: Some(accept_thread),
             poller_thread: Some(poller_thread),
             placer_thread: Some(placer_thread),
+            membership_bridge: Mutex::new(None),
         })
     }
 
@@ -1303,6 +1382,88 @@ impl SchedulerServer {
     /// Snapshot all 64-byte columnar [`WorkerRow`] entries sorted by `worker_id`.
     pub fn worker_table_rows(&self) -> Vec<WorkerRow> {
         self.shared.lock_state().worker_table.rows_sorted()
+    }
+
+    /// Return the current number of workers in the columnar [`WorkerTable`].
+    pub fn worker_table_len(&self) -> usize {
+        self.shared.lock_state().worker_table.len()
+    }
+
+    /// Look up one 64-byte [`WorkerRow`] in the columnar [`WorkerTable`].
+    pub fn worker_table_row(&self, worker_id: WorkerId) -> Option<WorkerRow> {
+        self.shared.lock_state().worker_table.row_by_id(worker_id)
+    }
+
+    /// Evaluate a batch of placement requests against this scheduler's live columnar
+    /// [`WorkerTable`], active [`ReservationTracker`], and live WebAssembly [`PluginHost`].
+    pub fn place_batch(&self, requests: &[BatchPlacementRequest]) -> BatchPlacementResult {
+        let mut state = self.shared.lock_state();
+        let now = Instant::now();
+        state.worker_table.refresh_host_eligibility(now);
+        state.worker_table.sync_soa_bytes();
+        let seed = state.placement_seed;
+        self.shared.plugin_host.place_batch(
+            &state.worker_table,
+            &state.reservations,
+            requests,
+            seed,
+            now,
+        )
+    }
+
+    /// Record an unreflected pending placement reservation against `worker_id`,
+    /// returning the assigned monotonic shard sequence number.
+    pub fn record_reservation(
+        &self,
+        worker_id: WorkerId,
+        job_id: JobId,
+        cpu_millis: u32,
+        memory_mib: u32,
+    ) -> u64 {
+        self.shared
+            .lock_state()
+            .reservations
+            .record(worker_id, job_id, cpu_millis, memory_mib)
+    }
+
+    /// Return the aggregated unreflected reservations currently held for `worker_id`.
+    pub fn reservation_totals(&self, worker_id: WorkerId) -> WorkerReservedTotals {
+        self.shared.lock_state().reservations.totals_for(worker_id)
+    }
+
+    /// Return the total count of unreflected reservations across all workers.
+    pub fn total_reservations(&self) -> usize {
+        self.shared.lock_state().reservations.total_count()
+    }
+
+    /// Attach a live [`MembershipWorkerBridge`] keeping this scheduler's columnar
+    /// [`WorkerTable`] and [`ReservationTracker`] synchronized with C0 membership.
+    ///
+    /// Replaces and cleanly shuts down any previously attached bridge. The attached
+    /// bridge is shut down and joined automatically when [`Self::shutdown`] or `Drop` runs.
+    pub fn attach_membership_bridge(&self, config: MembershipBridgeConfig) -> io::Result<()> {
+        let sink = SchedulerBridgeSink {
+            shared: Arc::clone(&self.shared),
+        };
+        let handle = MembershipWorkerBridge::spawn(config, sink)?;
+        let prev = self
+            .membership_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(handle);
+        if let Some(old) = prev {
+            old.shutdown();
+        }
+        Ok(())
+    }
+
+    /// Snapshot statistics for the currently attached membership bridge, if any.
+    pub fn membership_bridge_stats(&self) -> Option<MembershipBridgeStats> {
+        self.membership_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(MembershipBridgeHandle::stats)
     }
 
     /// Update a connected worker's shape class and `(region, az, vpc)` locality metadata.
@@ -1843,10 +2004,18 @@ impl SchedulerServer {
         Ok(resp)
     }
 
-    /// Stop accepting connections, shut down all open sockets (pre-handshake,
-    /// `"RVSC"`, and `"RVSP"`), wake all background threads, and join cleanly.
-    /// Idempotent.
+    /// Stop accepting connections, shut down any attached membership bridge, close
+    /// all open sockets (pre-handshake, `"RVSC"`, and `"RVSP"`), wake all background
+    /// threads, and join cleanly. Idempotent.
     pub fn shutdown(&mut self) {
+        if let Some(bridge) = self
+            .membership_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            bridge.shutdown();
+        }
         stop_shared(&self.shared);
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();

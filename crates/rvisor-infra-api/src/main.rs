@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, DEFAULT_APPS_DOMAIN, DEFAULT_BATCH_WINDOW, IngressDirectory,
-    MultiShardConfig, ShardEndpoint, probe_remote_log,
+    MembershipApiBridge, MultiShardConfig, ShardEndpoint, probe_remote_log,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_protocol::{LeaderTerm, ShardId};
@@ -27,6 +27,7 @@ const ENV_API_KEY: &str = "RVISOR_API_KEY";
 struct CliArgs {
     listen: String,
     shards: Vec<String>,
+    membership_addrs: Vec<String>,
     log: Option<String>,
     scheduler: Option<String>,
     state_dir: Option<PathBuf>,
@@ -44,6 +45,7 @@ fn usage() -> &'static str {
      Required options:\n\
        --listen <host:port>               Local TCP address to bind (supports 127.0.0.1:0)\n\n\
      Backend options (provide at least one):\n\
+       --membership-addr <host:port>      Replicated C0 membership endpoint (repeatable; discovers shards and serves live workers)\n\
        --shard <id>=<host:port[,...]>     Multi-shard request-log endpoint (repeatable; comma-separated replicas)\n\
        --log <host:port>                  Remote single-shard rvisor-infra-log server address (always remote)\n\
        --scheduler <host:port>            Control-plane scheduler/log address (probes RVSC; falls back to --state-dir if non-RVSC)\n\
@@ -60,6 +62,7 @@ fn usage() -> &'static str {
 fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut listen: Option<String> = None;
     let mut shards: Vec<String> = Vec::new();
+    let mut membership_addrs: Vec<String> = Vec::new();
     let mut log: Option<String> = None;
     let mut scheduler: Option<String> = None;
     let mut state_dir: Option<PathBuf> = None;
@@ -94,6 +97,15 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         match flag {
             "--listen" => listen = Some(next_val()?),
             "--shard" => shards.push(next_val()?),
+            "--membership-addr" => {
+                let raw_list = next_val()?;
+                for part in raw_list.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        membership_addrs.push(trimmed.to_owned());
+                    }
+                }
+            }
             "--log" => log = Some(next_val()?),
             "--scheduler" => scheduler = Some(next_val()?),
             "--state-dir" => state_dir = Some(PathBuf::from(next_val()?)),
@@ -134,9 +146,14 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             usage().trim_end()
         )
     })?;
-    if shards.is_empty() && log.is_none() && scheduler.is_none() && state_dir.is_none() {
+    if shards.is_empty()
+        && membership_addrs.is_empty()
+        && log.is_none()
+        && scheduler.is_none()
+        && state_dir.is_none()
+    {
         return Err(format!(
-            "must specify at least one of `--shard`, `--log`, `--scheduler`, or `--state-dir`\n\n{}",
+            "must specify at least one of `--membership-addr`, `--shard`, `--log`, `--scheduler`, or `--state-dir`\n\n{}",
             usage().trim_end()
         ));
     }
@@ -144,6 +161,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     Ok(Some(CliArgs {
         listen,
         shards,
+        membership_addrs,
         log,
         scheduler,
         state_dir,
@@ -201,7 +219,24 @@ fn resolve_api_key(cli_key: Option<&str>, env_key: Option<&str>) -> Option<Strin
         .map(ToOwned::to_owned)
 }
 
-fn select_backend(cli: &CliArgs) -> Result<ApiBackend, String> {
+fn build_membership_bridge(cli: &CliArgs) -> Result<Option<MembershipApiBridge>, String> {
+    if cli.membership_addrs.is_empty() {
+        return Ok(None);
+    }
+    let mut addrs = Vec::with_capacity(cli.membership_addrs.len());
+    for raw in &cli.membership_addrs {
+        let resolved = resolve_socket_addrs(raw, "--membership-addr")?;
+        addrs.push(resolved[0]);
+    }
+    MembershipApiBridge::new(addrs)
+        .map(Some)
+        .map_err(|e| format!("failed to configure membership bridge: {e}"))
+}
+
+fn select_backend(
+    cli: &CliArgs,
+    membership: Option<&MembershipApiBridge>,
+) -> Result<ApiBackend, String> {
     if !cli.shards.is_empty() {
         let mut endpoints = Vec::with_capacity(cli.shards.len());
         for spec in &cli.shards {
@@ -245,13 +280,22 @@ fn select_backend(cli: &CliArgs) -> Result<ApiBackend, String> {
         return Ok(ApiBackend::RemoteLog(addrs[0]));
     }
 
-    let dir = cli
-        .state_dir
-        .as_ref()
-        .expect("validated at least one backend option");
-    let log = ShardLog::open(dir, 0, LeaderTerm(1))
-        .map_err(|e| format!("failed to open local shard log in `{}`: {e}", dir.display()))?;
-    Ok(ApiBackend::EmbeddedLog(SharedShardLog::new(log)))
+    if let Some(ref dir) = cli.state_dir {
+        let log = ShardLog::open(dir, 0, LeaderTerm(1))
+            .map_err(|e| format!("failed to open local shard log in `{}`: {e}", dir.display()))?;
+        return Ok(ApiBackend::EmbeddedLog(SharedShardLog::new(log)));
+    }
+
+    let bridge = membership.expect("validated at least one backend option");
+    let batch_window = cli
+        .batch_window_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_BATCH_WINDOW);
+    let ms_cfg = bridge
+        .build_multi_shard_config()
+        .map_err(|e| format!("failed to discover shard configs from membership: {e}"))?
+        .with_batch_window(batch_window);
+    Ok(ApiBackend::MultiShard(ms_cfg))
 }
 
 fn write_addr_file_atomic(path: &Path, addr: SocketAddr) -> io::Result<()> {
@@ -302,7 +346,15 @@ fn main() {
         }
     };
 
-    let backend = match select_backend(&cli) {
+    let membership = match build_membership_bridge(&cli) {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("rvisor-infra-api: {msg}");
+            std::process::exit(1);
+        }
+    };
+
+    let backend = match select_backend(&cli, membership.as_ref()) {
         Ok(b) => b,
         Err(msg) => {
             eprintln!("rvisor-infra-api: {msg}");
@@ -324,6 +376,9 @@ fn main() {
     let mut config = ApiConfig::new(listen_addr, backend)
         .with_api_key(api_key)
         .with_ingress(ingress);
+    if let Some(bridge) = membership {
+        config = config.with_membership(bridge);
+    }
     if let Some(ms) = cli.ready_timeout_ms {
         let timeout = Duration::from_millis(ms);
         config = config
@@ -409,5 +464,26 @@ mod tests {
         let ep1 = parse_shard_spec(&parsed.shards[1]).unwrap();
         assert_eq!(ep1.shard_id, 1);
         assert_eq!(ep1.addrs.len(), 2);
+    }
+
+    #[test]
+    fn parses_repeatable_membership_addr_flag_standalone() {
+        let args: Vec<String> = vec![
+            "--listen",
+            "127.0.0.1:0",
+            "--membership-addr",
+            "127.0.0.1:7001",
+            "--membership-addr=127.0.0.1:7002,127.0.0.1:7003",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+
+        let parsed = parse_args(&args).unwrap().unwrap();
+        assert!(parsed.shards.is_empty());
+        assert_eq!(
+            parsed.membership_addrs,
+            vec!["127.0.0.1:7001", "127.0.0.1:7002", "127.0.0.1:7003"]
+        );
     }
 }
