@@ -407,6 +407,160 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv0000CtrlGpuAttachIdsParams, failed_id) == 128);
 };
 
+/// Generated from NVIDIA C struct `NV0000_CTRL_GPU_DETACH_IDS_PARAMS` (verified from `550.54.15`, size=128, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlGpuDetachIdsParams {
+    pub gpu_ids: [u32; 32],
+}
+
+impl Default for Nv0000CtrlGpuDetachIdsParams {
+    fn default() -> Self {
+        Self {
+            gpu_ids: [0u32; 32],
+        }
+    }
+}
+
+impl Nv0000CtrlGpuDetachIdsParams {
+    pub const C_NAME: &'static str = "NV0000_CTRL_GPU_DETACH_IDS_PARAMS";
+    pub const SIZE: usize = 128;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        for i1 in 0..32 {
+            out.gpu_ids[i1] = read_u32(bytes, 0 + i1 * 4);
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        for i1 in 0..32 {
+            write_u32(dst, 0 + i1 * 4, self.gpu_ids[i1]);
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlGpuDetachIdsParams>() == 128);
+    assert!(core::mem::align_of::<Nv0000CtrlGpuDetachIdsParams>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuDetachIdsParams, gpu_ids) == 0);
+};
+
+/// Generated from NVIDIA C struct `NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS` (verified from `550.54.15`, size=128, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlGpuGetAttachedIdsParams {
+    pub gpu_ids: [u32; 32],
+}
+
+impl Default for Nv0000CtrlGpuGetAttachedIdsParams {
+    fn default() -> Self {
+        Self {
+            gpu_ids: [0u32; 32],
+        }
+    }
+}
+
+impl Nv0000CtrlGpuGetAttachedIdsParams {
+    pub const C_NAME: &'static str = "NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS";
+    pub const SIZE: usize = 128;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        for i1 in 0..32 {
+            out.gpu_ids[i1] = read_u32(bytes, 0 + i1 * 4);
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        for i1 in 0..32 {
+            write_u32(dst, 0 + i1 * 4, self.gpu_ids[i1]);
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlGpuGetAttachedIdsParams>() == 128);
+    assert!(core::mem::align_of::<Nv0000CtrlGpuGetAttachedIdsParams>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetAttachedIdsParams, gpu_ids) == 0);
+};
+
 /// Generated from NVIDIA C struct `NV0000_CTRL_GPU_GET_ID_INFO_PARAMS` (verified from `550.54.15`, size=40, align=8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,6 +672,202 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoParams, board_id) == 28);
     assert!(core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoParams, gpu_instance) == 32);
     assert!(core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoParams, numa_id) == 36);
+};
+
+/// Generated from NVIDIA C struct `NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS` (verified from `550.54.15`, size=32, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlGpuGetIdInfoV2Params {
+    pub gpu_id: u32,
+    pub gpu_flags: u32,
+    pub device_instance: u32,
+    pub sub_device_instance: u32,
+    pub sli_status: u32,
+    pub board_id: u32,
+    pub gpu_instance: u32,
+    pub numa_id: i32,
+}
+
+impl Default for Nv0000CtrlGpuGetIdInfoV2Params {
+    fn default() -> Self {
+        Self {
+            gpu_id: 0u32,
+            gpu_flags: 0u32,
+            device_instance: 0u32,
+            sub_device_instance: 0u32,
+            sli_status: 0u32,
+            board_id: 0u32,
+            gpu_instance: 0u32,
+            numa_id: 0i32,
+        }
+    }
+}
+
+impl Nv0000CtrlGpuGetIdInfoV2Params {
+    pub const C_NAME: &'static str = "NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS";
+    pub const SIZE: usize = 32;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.gpu_id = read_u32(bytes, 0);
+        out.gpu_flags = read_u32(bytes, 4);
+        out.device_instance = read_u32(bytes, 8);
+        out.sub_device_instance = read_u32(bytes, 12);
+        out.sli_status = read_u32(bytes, 16);
+        out.board_id = read_u32(bytes, 20);
+        out.gpu_instance = read_u32(bytes, 24);
+        out.numa_id = read_i32(bytes, 28);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.gpu_id);
+        write_u32(dst, 4, self.gpu_flags);
+        write_u32(dst, 8, self.device_instance);
+        write_u32(dst, 12, self.sub_device_instance);
+        write_u32(dst, 16, self.sli_status);
+        write_u32(dst, 20, self.board_id);
+        write_u32(dst, 24, self.gpu_instance);
+        write_i32(dst, 28, self.numa_id);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlGpuGetIdInfoV2Params>() == 32);
+    assert!(core::mem::align_of::<Nv0000CtrlGpuGetIdInfoV2Params>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, gpu_id) == 0);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, gpu_flags) == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, device_instance) == 8);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, sub_device_instance) == 12);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, sli_status) == 16);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, board_id) == 20);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, gpu_instance) == 24);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, numa_id) == 28);
+};
+
+/// Generated from NVIDIA C struct `NV0000_CTRL_GPU_GET_PCI_INFO_PARAMS` (verified from `550.54.15`, size=12, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlGpuGetPciInfoParams {
+    pub gpu_id: u32,
+    pub domain: u32,
+    pub bus: u16,
+    pub slot: u16,
+}
+
+impl Default for Nv0000CtrlGpuGetPciInfoParams {
+    fn default() -> Self {
+        Self {
+            gpu_id: 0u32,
+            domain: 0u32,
+            bus: 0u16,
+            slot: 0u16,
+        }
+    }
+}
+
+impl Nv0000CtrlGpuGetPciInfoParams {
+    pub const C_NAME: &'static str = "NV0000_CTRL_GPU_GET_PCI_INFO_PARAMS";
+    pub const SIZE: usize = 12;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.gpu_id = read_u32(bytes, 0);
+        out.domain = read_u32(bytes, 4);
+        out.bus = read_u16(bytes, 8);
+        out.slot = read_u16(bytes, 10);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.gpu_id);
+        write_u32(dst, 4, self.domain);
+        write_u16(dst, 8, self.bus);
+        write_u16(dst, 10, self.slot);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlGpuGetPciInfoParams>() == 12);
+    assert!(core::mem::align_of::<Nv0000CtrlGpuGetPciInfoParams>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetPciInfoParams, gpu_id) == 0);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetPciInfoParams, domain) == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetPciInfoParams, bus) == 8);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetPciInfoParams, slot) == 10);
 };
 
 /// Generated from NVIDIA C struct `NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS` (verified from `550.54.15`, size=256, align=4).
@@ -787,6 +1137,99 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv0000CtrlGpuGetUuidFromGpuIdParams, flags) == 4);
     assert!(core::mem::offset_of!(Nv0000CtrlGpuGetUuidFromGpuIdParams, gpu_uuid) == 8);
     assert!(core::mem::offset_of!(Nv0000CtrlGpuGetUuidFromGpuIdParams, uuid_str_len) == 264);
+};
+
+/// Generated from NVIDIA C struct `NV0000_CTRL_GPU_GET_UUID_INFO_PARAMS` (verified from `550.54.15`, size=272, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlGpuGetUuidInfoParams {
+    pub gpu_uuid: [u8; 256],
+    pub flags: u32,
+    pub gpu_id: u32,
+    pub device_instance: u32,
+    pub subdevice_instance: u32,
+}
+
+impl Default for Nv0000CtrlGpuGetUuidInfoParams {
+    fn default() -> Self {
+        Self {
+            gpu_uuid: [0u8; 256],
+            flags: 0u32,
+            gpu_id: 0u32,
+            device_instance: 0u32,
+            subdevice_instance: 0u32,
+        }
+    }
+}
+
+impl Nv0000CtrlGpuGetUuidInfoParams {
+    pub const C_NAME: &'static str = "NV0000_CTRL_GPU_GET_UUID_INFO_PARAMS";
+    pub const SIZE: usize = 272;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.gpu_uuid.copy_from_slice(&bytes[0..0 + 256]);
+        out.flags = read_u32(bytes, 256);
+        out.gpu_id = read_u32(bytes, 260);
+        out.device_instance = read_u32(bytes, 264);
+        out.subdevice_instance = read_u32(bytes, 268);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        dst[0..0 + 256].copy_from_slice(&self.gpu_uuid);
+        write_u32(dst, 256, self.flags);
+        write_u32(dst, 260, self.gpu_id);
+        write_u32(dst, 264, self.device_instance);
+        write_u32(dst, 268, self.subdevice_instance);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlGpuGetUuidInfoParams>() == 272);
+    assert!(core::mem::align_of::<Nv0000CtrlGpuGetUuidInfoParams>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetUuidInfoParams, gpu_uuid) == 0);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetUuidInfoParams, flags) == 256);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetUuidInfoParams, gpu_id) == 260);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetUuidInfoParams, device_instance) == 264);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetUuidInfoParams, subdevice_instance) == 268);
 };
 
 /// Generated from NVIDIA C struct `NV0000_CTRL_OS_UNIX_EXPORT_OBJECT` (verified from `550.54.15`, size=16, align=4).
@@ -1771,6 +2214,167 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv0080AllocParameters, va_start_internal) == 32);
     assert!(core::mem::offset_of!(Nv0080AllocParameters, va_limit_internal) == 40);
     assert!(core::mem::offset_of!(Nv0080AllocParameters, va_mode) == 48);
+};
+
+/// Generated from NVIDIA C struct `NV0080_CTRL_FIFO_GET_CHANNELLIST_PARAMS` (verified from `550.54.15`, size=24, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0080CtrlFifoGetChannellistParams {
+    pub num_channels: u32,
+    pub p_channel_handle_list: NvP64,
+    pub p_channel_list: NvP64,
+}
+
+impl Default for Nv0080CtrlFifoGetChannellistParams {
+    fn default() -> Self {
+        Self {
+            num_channels: 0u32,
+            p_channel_handle_list: NvP64::NULL,
+            p_channel_list: NvP64::NULL,
+        }
+    }
+}
+
+impl Nv0080CtrlFifoGetChannellistParams {
+    pub const C_NAME: &'static str = "NV0080_CTRL_FIFO_GET_CHANNELLIST_PARAMS";
+    pub const SIZE: usize = 24;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.num_channels = read_u32(bytes, 0);
+        out.p_channel_handle_list = NvP64(read_u64(bytes, 8));
+        out.p_channel_list = NvP64(read_u64(bytes, 16));
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.num_channels);
+        write_u64(dst, 8, self.p_channel_handle_list.0);
+        write_u64(dst, 16, self.p_channel_list.0);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0080CtrlFifoGetChannellistParams>() == 24);
+    assert!(core::mem::align_of::<Nv0080CtrlFifoGetChannellistParams>() == 8);
+    assert!(core::mem::offset_of!(Nv0080CtrlFifoGetChannellistParams, num_channels) == 0);
+    assert!(core::mem::offset_of!(Nv0080CtrlFifoGetChannellistParams, p_channel_handle_list) == 8);
+    assert!(core::mem::offset_of!(Nv0080CtrlFifoGetChannellistParams, p_channel_list) == 16);
+};
+
+/// Generated from NVIDIA C struct `NV0080_CTRL_GPU_GET_CLASSLIST_PARAMS` (verified from `550.54.15`, size=16, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0080CtrlGpuGetClasslistParams {
+    pub num_classes: u32,
+    pub class_list: NvP64,
+}
+
+impl Default for Nv0080CtrlGpuGetClasslistParams {
+    fn default() -> Self {
+        Self {
+            num_classes: 0u32,
+            class_list: NvP64::NULL,
+        }
+    }
+}
+
+impl Nv0080CtrlGpuGetClasslistParams {
+    pub const C_NAME: &'static str = "NV0080_CTRL_GPU_GET_CLASSLIST_PARAMS";
+    pub const SIZE: usize = 16;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.num_classes = read_u32(bytes, 0);
+        out.class_list = NvP64(read_u64(bytes, 8));
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.num_classes);
+        write_u64(dst, 8, self.class_list.0);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0080CtrlGpuGetClasslistParams>() == 16);
+    assert!(core::mem::align_of::<Nv0080CtrlGpuGetClasslistParams>() == 8);
+    assert!(core::mem::offset_of!(Nv0080CtrlGpuGetClasslistParams, num_classes) == 0);
+    assert!(core::mem::offset_of!(Nv0080CtrlGpuGetClasslistParams, class_list) == 8);
 };
 
 /// Generated from NVIDIA C struct `NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS` (verified from `550.54.15`, size=700, align=4).
@@ -2877,6 +3481,84 @@ const _: () = {
     assert!(core::mem::size_of::<Nv2080AllocParameters>() == 4);
     assert!(core::mem::align_of::<Nv2080AllocParameters>() == 4);
     assert!(core::mem::offset_of!(Nv2080AllocParameters, sub_device_id) == 0);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_BUS_GET_INFO_PARAMS` (verified from `550.54.15`, size=16, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlBusGetInfoParams {
+    pub bus_info_list_size: u32,
+    pub bus_info_list: NvP64,
+}
+
+impl Default for Nv2080CtrlBusGetInfoParams {
+    fn default() -> Self {
+        Self {
+            bus_info_list_size: 0u32,
+            bus_info_list: NvP64::NULL,
+        }
+    }
+}
+
+impl Nv2080CtrlBusGetInfoParams {
+    pub const C_NAME: &'static str = "NV2080_CTRL_BUS_GET_INFO_PARAMS";
+    pub const SIZE: usize = 16;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.bus_info_list_size = read_u32(bytes, 0);
+        out.bus_info_list = NvP64(read_u64(bytes, 8));
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.bus_info_list_size);
+        write_u64(dst, 8, self.bus_info_list.0);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlBusGetInfoParams>() == 16);
+    assert!(core::mem::align_of::<Nv2080CtrlBusGetInfoParams>() == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlBusGetInfoParams, bus_info_list_size) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlBusGetInfoParams, bus_info_list) == 8);
 };
 
 /// Generated from NVIDIA C struct `NVXXXX_CTRL_XXX_INFO` (verified from `550.54.15`, size=8, align=4).
@@ -14474,6 +15156,44 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         ],
     },
     StructLayoutMeta {
+        rust_name: "Nv0000CtrlGpuDetachIdsParams",
+        c_name: "NV0000_CTRL_GPU_DETACH_IDS_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000CtrlGpuDetachIdsParams>(),
+        align: core::mem::align_of::<Nv0000CtrlGpuDetachIdsParams>(),
+        fields: &[FieldLayoutMeta {
+            c_name: "gpuIds",
+            rust_name: "gpu_ids",
+            offset: core::mem::offset_of!(Nv0000CtrlGpuDetachIdsParams, gpu_ids),
+        }],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0000CtrlGpuGetAttachedIdsParams",
+        c_name: "NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000CtrlGpuGetAttachedIdsParams>(),
+        align: core::mem::align_of::<Nv0000CtrlGpuGetAttachedIdsParams>(),
+        fields: &[FieldLayoutMeta {
+            c_name: "gpuIds",
+            rust_name: "gpu_ids",
+            offset: core::mem::offset_of!(Nv0000CtrlGpuGetAttachedIdsParams, gpu_ids),
+        }],
+    },
+    StructLayoutMeta {
         rust_name: "Nv0000CtrlGpuGetIdInfoParams",
         c_name: "NV0000_CTRL_GPU_GET_ID_INFO_PARAMS",
         tags: &[
@@ -14531,6 +15251,98 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
                 c_name: "numaId",
                 rust_name: "numa_id",
                 offset: core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoParams, numa_id),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0000CtrlGpuGetIdInfoV2Params",
+        c_name: "NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000CtrlGpuGetIdInfoV2Params>(),
+        align: core::mem::align_of::<Nv0000CtrlGpuGetIdInfoV2Params>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "gpuId",
+                rust_name: "gpu_id",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, gpu_id),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuFlags",
+                rust_name: "gpu_flags",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, gpu_flags),
+            },
+            FieldLayoutMeta {
+                c_name: "deviceInstance",
+                rust_name: "device_instance",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, device_instance),
+            },
+            FieldLayoutMeta {
+                c_name: "subDeviceInstance",
+                rust_name: "sub_device_instance",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, sub_device_instance),
+            },
+            FieldLayoutMeta {
+                c_name: "sliStatus",
+                rust_name: "sli_status",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, sli_status),
+            },
+            FieldLayoutMeta {
+                c_name: "boardId",
+                rust_name: "board_id",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, board_id),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuInstance",
+                rust_name: "gpu_instance",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, gpu_instance),
+            },
+            FieldLayoutMeta {
+                c_name: "numaId",
+                rust_name: "numa_id",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetIdInfoV2Params, numa_id),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0000CtrlGpuGetPciInfoParams",
+        c_name: "NV0000_CTRL_GPU_GET_PCI_INFO_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000CtrlGpuGetPciInfoParams>(),
+        align: core::mem::align_of::<Nv0000CtrlGpuGetPciInfoParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "gpuId",
+                rust_name: "gpu_id",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetPciInfoParams, gpu_id),
+            },
+            FieldLayoutMeta {
+                c_name: "domain",
+                rust_name: "domain",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetPciInfoParams, domain),
+            },
+            FieldLayoutMeta {
+                c_name: "bus",
+                rust_name: "bus",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetPciInfoParams, bus),
+            },
+            FieldLayoutMeta {
+                c_name: "slot",
+                rust_name: "slot",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetPciInfoParams, slot),
             },
         ],
     },
@@ -14613,6 +15425,47 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
                 c_name: "uuidStrLen",
                 rust_name: "uuid_str_len",
                 offset: core::mem::offset_of!(Nv0000CtrlGpuGetUuidFromGpuIdParams, uuid_str_len),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0000CtrlGpuGetUuidInfoParams",
+        c_name: "NV0000_CTRL_GPU_GET_UUID_INFO_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000CtrlGpuGetUuidInfoParams>(),
+        align: core::mem::align_of::<Nv0000CtrlGpuGetUuidInfoParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "gpuUuid",
+                rust_name: "gpu_uuid",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetUuidInfoParams, gpu_uuid),
+            },
+            FieldLayoutMeta {
+                c_name: "flags",
+                rust_name: "flags",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetUuidInfoParams, flags),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuId",
+                rust_name: "gpu_id",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetUuidInfoParams, gpu_id),
+            },
+            FieldLayoutMeta {
+                c_name: "deviceInstance",
+                rust_name: "device_instance",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetUuidInfoParams, device_instance),
+            },
+            FieldLayoutMeta {
+                c_name: "subdeviceInstance",
+                rust_name: "subdevice_instance",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetUuidInfoParams, subdevice_instance),
             },
         ],
     },
@@ -15090,6 +15943,66 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         ],
     },
     StructLayoutMeta {
+        rust_name: "Nv0080CtrlFifoGetChannellistParams",
+        c_name: "NV0080_CTRL_FIFO_GET_CHANNELLIST_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0080CtrlFifoGetChannellistParams>(),
+        align: core::mem::align_of::<Nv0080CtrlFifoGetChannellistParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "numChannels",
+                rust_name: "num_channels",
+                offset: core::mem::offset_of!(Nv0080CtrlFifoGetChannellistParams, num_channels),
+            },
+            FieldLayoutMeta {
+                c_name: "pChannelHandleList",
+                rust_name: "p_channel_handle_list",
+                offset: core::mem::offset_of!(
+                    Nv0080CtrlFifoGetChannellistParams,
+                    p_channel_handle_list
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "pChannelList",
+                rust_name: "p_channel_list",
+                offset: core::mem::offset_of!(Nv0080CtrlFifoGetChannellistParams, p_channel_list),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0080CtrlGpuGetClasslistParams",
+        c_name: "NV0080_CTRL_GPU_GET_CLASSLIST_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0080CtrlGpuGetClasslistParams>(),
+        align: core::mem::align_of::<Nv0080CtrlGpuGetClasslistParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "numClasses",
+                rust_name: "num_classes",
+                offset: core::mem::offset_of!(Nv0080CtrlGpuGetClasslistParams, num_classes),
+            },
+            FieldLayoutMeta {
+                c_name: "classList",
+                rust_name: "class_list",
+                offset: core::mem::offset_of!(Nv0080CtrlGpuGetClasslistParams, class_list),
+            },
+        ],
+    },
+    StructLayoutMeta {
         rust_name: "Nv0080CtrlGpuGetClasslistV2Params",
         c_name: "NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS",
         tags: &["550.54.15"],
@@ -15465,6 +16378,32 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
             rust_name: "sub_device_id",
             offset: core::mem::offset_of!(Nv2080AllocParameters, sub_device_id),
         }],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlBusGetInfoParams",
+        c_name: "NV2080_CTRL_BUS_GET_INFO_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv2080CtrlBusGetInfoParams>(),
+        align: core::mem::align_of::<Nv2080CtrlBusGetInfoParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "busInfoListSize",
+                rust_name: "bus_info_list_size",
+                offset: core::mem::offset_of!(Nv2080CtrlBusGetInfoParams, bus_info_list_size),
+            },
+            FieldLayoutMeta {
+                c_name: "busInfoList",
+                rust_name: "bus_info_list",
+                offset: core::mem::offset_of!(Nv2080CtrlBusGetInfoParams, bus_info_list),
+            },
+        ],
     },
     StructLayoutMeta {
         rust_name: "NvxxxxCtrlXxxInfo",
