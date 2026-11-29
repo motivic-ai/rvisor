@@ -399,6 +399,12 @@ impl SnapshotExtentBacking {
     }
 }
 
+enum PageInLookup {
+    Found(PageInExtent),
+    ExplicitZero,
+    Missing,
+}
+
 impl SnapshotExtentBacking {
     fn page_in_for_object(
         &self,
@@ -407,7 +413,7 @@ impl SnapshotExtentBacking {
         file_page: u64,
         max_batch: u32,
         pool: &ExtentPool,
-    ) -> Result<Option<PageInExtent>, MmError> {
+    ) -> Result<PageInLookup, MmError> {
         // Fast path: check BlobProfile warm preload cache (0 BlobStore reads!).
         // Coalesce consecutive warm-cached pages up to `max_batch` (bounded by VMA/file
         // size and `fetch_unit_pages`) so warm hits enjoy multi-page batching without
@@ -449,7 +455,7 @@ impl SnapshotExtentBacking {
             self.stats
                 .pages_faulted
                 .fetch_add(count as u64, Ordering::Relaxed);
-            return Ok(Some(PageInExtent {
+            return Ok(PageInLookup::Found(PageInExtent {
                 file_page_start: file_page,
                 slice,
                 cow_on_write: true,
@@ -462,7 +468,7 @@ impl SnapshotExtentBacking {
             .lookup_page(object_id, logical_page)
             .map_err(|_| MmError::BackingIo)?;
         let Some(entry) = entry else {
-            return Ok(None);
+            return Ok(PageInLookup::Missing);
         };
 
         let entry_end = entry.end_page().ok_or(MmError::BackingIo)?;
@@ -472,7 +478,7 @@ impl SnapshotExtentBacking {
             .map_err(|_| MmError::BackingIo)?;
 
         match sub.backing {
-            ExtentBacking::Zero { .. } => Ok(None),
+            ExtentBacking::Zero { .. } => Ok(PageInLookup::ExplicitZero),
             ExtentBacking::Blob {
                 blob_id,
                 blob_offset,
@@ -498,7 +504,7 @@ impl SnapshotExtentBacking {
                     let _ = pool.release_range(slice);
                     return Err(MmError::BackingIo);
                 }
-                Ok(Some(PageInExtent {
+                Ok(PageInLookup::Found(PageInExtent {
                     file_page_start: file_page,
                     slice,
                     cow_on_write: true,
@@ -523,17 +529,25 @@ impl FileBacking for SnapshotExtentBacking {
             .checked_add(file_page)
             .ok_or(MmError::BackingIo)?;
 
-        if let Some(ext) =
-            self.page_in_for_object(self.object_id, logical_page, file_page, max_batch, pool)?
-        {
-            return Ok(Some(ext));
+        match self.page_in_for_object(self.object_id, logical_page, file_page, max_batch, pool)? {
+            PageInLookup::Found(ext) => return Ok(Some(ext)),
+            PageInLookup::ExplicitZero => {
+                // Explicit folded zero override in the private address space MUST NOT
+                // fall through to non-zero bytes in the underlying fallback FileContent!
+                self.stats.zero_faults.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            PageInLookup::Missing => {}
         }
 
         // For MAP_PRIVATE file-backed VMAs, fall back to the underlying FileContent object
-        // (1 page at a time so adjacent CoW private pages in `self.object_id` are never shadowed).
+        // ONLY when `self.object_id` has no entry (1 page at a time so adjacent CoW private
+        // pages in `self.object_id` are never shadowed).
         if let Some((fb_oid, fb_base)) = self.fallback {
             let fb_page = fb_base.checked_add(file_page).ok_or(MmError::BackingIo)?;
-            if let Some(ext) = self.page_in_for_object(fb_oid, fb_page, file_page, 1, pool)? {
+            if let PageInLookup::Found(ext) =
+                self.page_in_for_object(fb_oid, fb_page, file_page, 1, pool)?
+            {
                 return Ok(Some(ext));
             }
         }
