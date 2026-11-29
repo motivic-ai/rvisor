@@ -18,7 +18,9 @@ use rvisor_kernel_arch::x86_64::is_guest_user_addr;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
 use rvisor_kernel_fs::abi::{FD_CLOEXEC, is_reg, is_symlink};
-use rvisor_kernel_fs::{FdTable, LookupFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath, Vfs};
+use rvisor_kernel_fs::{
+    FdTable, LookupFlags, MountFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath, Vfs,
+};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
@@ -940,10 +942,18 @@ impl ExecFile {
             .ok_or(Errno::ENOENT)
             .and_then(|fs| fs.stat_inode(target.inode))
             .map(|st| st.mode);
+        let noexec = {
+            let pin = thread.pin();
+            vfs.mounts()
+                .meta_lockfree(&pin, target.mount)
+                .is_some_and(|m| MountFlags(m.flags).contains(MountFlags::NOEXEC))
+        };
         let refused = match mode {
             Err(e) => Some(e),
             Ok(m) if is_symlink(m) => Some(Errno::ELOOP),
             Ok(m) if !is_reg(m) || m & 0o111 == 0 => Some(Errno::EACCES),
+            // Linux `path_noexec`.
+            Ok(_) if noexec => Some(Errno::EACCES),
             Ok(_) => None,
         };
         if let Some(e) = refused {
@@ -1145,7 +1155,8 @@ struct ExecImage {
     exe: ExecFile,
     /// `bprm->filename`: `AT_EXECFN`, and what a `#!` interpreter is handed.
     filename: Vec<u8>,
-    comm: Vec<u8>,
+    /// `None`: Linux 6.14+ `comm_from_dentry`, the name of the file finally run.
+    comm: Option<Vec<u8>>,
     /// `filename` names a close-on-exec descriptor, which no interpreter could open.
     inaccessible: bool,
 }
@@ -1185,19 +1196,17 @@ fn open_exec_target(
     if !by_fd {
         return Ok(ExecImage {
             exe,
-            comm: path.rsplit(|&b| b == b'/').next().unwrap_or(&path).to_vec(),
+            comm: Some(path.rsplit(|&b| b == b'/').next().unwrap_or(&path).to_vec()),
             filename: path,
             inaccessible: false,
         });
     }
     let mut filename = format!("/dev/fd/{dirfd}").into_bytes();
-    let comm = if path.is_empty() {
-        exe.name(vfs, thread).unwrap_or_default()
-    } else {
+    let comm = (!path.is_empty()).then(|| {
         filename.push(b'/');
         filename.extend_from_slice(&path);
         path.rsplit(|&b| b == b'/').next().unwrap_or(&path).to_vec()
-    };
+    });
     let cloexec = ctx
         .fd_table
         .and_then(|t| t.get_fd_flags(dirfd as u32).ok())
@@ -1281,6 +1290,9 @@ fn execve_inner(
     }
     let (path, comm) = (image.filename.clone(), image.comm.clone());
     let exe = resolve_scripts(vfs, ctx.thread, fs_ctx, image, &mut argv)?;
+    let comm = comm
+        .or_else(|| exe.name(vfs, ctx.thread))
+        .unwrap_or_default();
     let Some(elf_mm) = ctx.mm.elf_mm() else {
         exe.close(vfs, ctx.thread);
         return Err(Errno::ENOSYS);

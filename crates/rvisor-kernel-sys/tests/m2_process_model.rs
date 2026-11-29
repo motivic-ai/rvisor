@@ -1184,6 +1184,23 @@ fn execveat_resolves_dirfd_empty_path_and_nofollow() {
         env.vfs
             .mknod(thread, fs, b"/bin/fifo", 0o1_0755, 0)
             .unwrap();
+        env.vfs.mkdir(thread, fs, b"/noexec", 0o755).unwrap();
+        let noexec = MemFs::new(
+            Arc::clone(&env._quiescence),
+            thread,
+            Arc::clone(env.vfs.mem_store()),
+        )
+        .unwrap();
+        env.vfs
+            .mount_at(
+                thread,
+                fs,
+                b"/noexec",
+                noexec.filesystem(),
+                MountFlags::NOEXEC,
+            )
+            .unwrap();
+        env.put_file(&init, b"/noexec/prog", &elf);
 
         let dir = env.open(&init, b"/bin", OpenFlags::DIRECTORY);
         let file = env.open(&init, b"/bin/prog", OpenFlags::RDONLY);
@@ -1216,6 +1233,7 @@ fn execveat_resolves_dirfd_empty_path_and_nofollow() {
             (dir, b"data", 0, Errno::EACCES),
             (AT_FDCWD, b"/bin", 0, Errno::EACCES),
             (AT_FDCWD, b"/bin/fifo", 0, Errno::EACCES),
+            (AT_FDCWD, b"/noexec/prog", 0, Errno::EACCES),
             (AT_FDCWD, b"/bin/prog/", 0, Errno::ENOTDIR),
         ] {
             assert_eq!(
@@ -1483,7 +1501,7 @@ fn interpreter_scripts_rewrite_argv_like_binfmt_script() {
                 AT_EMPTY_PATH,
                 &[b"a0", b"x"],
                 vec![b"/interp", b"foo bar", &script_fd, b"x"],
-                b"arg",
+                b"prog",
             ),
             (
                 root,
@@ -1510,7 +1528,11 @@ fn interpreter_scripts_rewrite_argv_like_binfmt_script() {
                 want_argv[want_argv.len() - argv.len().max(1)],
                 "AT_EXECFN is the script as it was named to execve"
             );
-            assert_eq!(env.comm(&init), comm, "comm is the script's name");
+            assert_eq!(
+                env.comm(&init),
+                comm,
+                "comm: the script's name, or through its descriptor the final file's (Linux 6.14+)"
+            );
             assert_eq!(
                 env.tasks.general_regs(&init.owner).pc,
                 elf_entry(&elf),
