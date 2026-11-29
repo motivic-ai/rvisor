@@ -436,6 +436,35 @@
     },
     "variant_count": 2
    },
+   "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS": {
+    "by_tag": {
+     "550.54.15": {
+      "align": 4,
+      "size": 1352
+     },
+     "570.133.07": {
+      "align": 4,
+      "size": 1352
+     },
+     "580.196.11": {
+      "align": 4,
+      "size": 1352
+     },
+     "595.112.13": {
+      "align": 4,
+      "size": 1352
+     },
+     "615.78.08": {
+      "align": 4,
+      "size": 1352
+     },
+     "620.70.10": {
+      "align": 4,
+      "size": 1352
+     }
+    },
+    "variant_count": 2
+   },
    "NV0080_CTRL_BSP_GET_CAPS_PARAMS_V2": {
     "by_tag": {
      "550.54.15": {
@@ -2621,6 +2650,57 @@
      "is_union": false,
      "size": 8
     },
+    "NV0000_CTRL_GPU_ACTIVE_DEVICE": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuId",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuInstanceId",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "computeInstanceId",
+       "offset": 8,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 12
+    },
     "NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS": {
      "align": 4,
      "audit": {
@@ -2734,8 +2814,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "numDevices",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        256
+       ],
+       "base_c_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "base_canonical_type": "struct NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "c_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE[256]",
+       "canonical_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE[256]",
+       "is_union": false,
+       "name": "devices",
+       "offset": 4,
+       "record_ref": "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "size": 3072
+      }
+     ],
      "is_union": false,
      "size": 3076
     },
@@ -4075,8 +4183,128 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "grpACount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "grpBCount",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8]",
+       "canonical_type": "NvU32[8]",
+       "name": "gpuIdGrpA",
+       "offset": 8,
+       "size": 32
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8]",
+       "canonical_type": "NvU32[8]",
+       "name": "gpuIdGrpB",
+       "offset": 40,
+       "size": 32
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "p2pCaps",
+       "offset": 72,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "a2bOptimalReadCes",
+       "offset": 328,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "a2bOptimalWriteCes",
+       "offset": 584,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "b2aOptimalReadCes",
+       "offset": 840,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "b2aOptimalWriteCes",
+       "offset": 1096,
+       "size": 256
+      }
+     ],
      "is_union": false,
      "size": 1352
     },
@@ -4227,6 +4455,70 @@
      "is_union": false,
      "size": 8348
     },
+    "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuCount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        32
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[32]",
+       "canonical_type": "NvU32[32]",
+       "name": "gpuIds",
+       "offset": 4,
+       "size": 128
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "boostGroupId",
+       "offset": 132,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bBridgeless",
+       "offset": 136,
+       "size": 1
+      }
+     ],
+     "is_union": false,
+     "size": 140
+    },
     "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS": {
      "align": 4,
      "audit": {
@@ -4238,8 +4530,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "groupCount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        16
+       ],
+       "base_c_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "base_canonical_type": "struct NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "c_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG[16]",
+       "canonical_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG[16]",
+       "is_union": false,
+       "name": "pBoostGroups",
+       "offset": 4,
+       "record_ref": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "size": 2240
+      }
+     ],
      "is_union": false,
      "size": 2244
     },
@@ -18447,6 +18767,57 @@
      "is_union": false,
      "size": 8
     },
+    "NV0000_CTRL_GPU_ACTIVE_DEVICE": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuId",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuInstanceId",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "computeInstanceId",
+       "offset": 8,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 12
+    },
     "NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS": {
      "align": 4,
      "audit": {
@@ -18560,8 +18931,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "numDevices",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        256
+       ],
+       "base_c_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "base_canonical_type": "struct NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "c_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE[256]",
+       "canonical_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE[256]",
+       "is_union": false,
+       "name": "devices",
+       "offset": 4,
+       "record_ref": "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "size": 3072
+      }
+     ],
      "is_union": false,
      "size": 3076
     },
@@ -19914,8 +20313,128 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "grpACount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "grpBCount",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8]",
+       "canonical_type": "NvU32[8]",
+       "name": "gpuIdGrpA",
+       "offset": 8,
+       "size": 32
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8]",
+       "canonical_type": "NvU32[8]",
+       "name": "gpuIdGrpB",
+       "offset": 40,
+       "size": 32
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "p2pCaps",
+       "offset": 72,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "a2bOptimalReadCes",
+       "offset": 328,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "a2bOptimalWriteCes",
+       "offset": 584,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "b2aOptimalReadCes",
+       "offset": 840,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "b2aOptimalWriteCes",
+       "offset": 1096,
+       "size": 256
+      }
+     ],
      "is_union": false,
      "size": 1352
     },
@@ -20066,6 +20585,70 @@
      "is_union": false,
      "size": 8348
     },
+    "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuCount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        32
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[32]",
+       "canonical_type": "NvU32[32]",
+       "name": "gpuIds",
+       "offset": 4,
+       "size": 128
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "boostGroupId",
+       "offset": 132,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bBridgeless",
+       "offset": 136,
+       "size": 1
+      }
+     ],
+     "is_union": false,
+     "size": 140
+    },
     "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS": {
      "align": 4,
      "audit": {
@@ -20077,8 +20660,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "groupCount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        16
+       ],
+       "base_c_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "base_canonical_type": "struct NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "c_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG[16]",
+       "canonical_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG[16]",
+       "is_union": false,
+       "name": "pBoostGroups",
+       "offset": 4,
+       "record_ref": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "size": 2240
+      }
+     ],
      "is_union": false,
      "size": 2244
     },
@@ -34732,6 +35343,57 @@
      "is_union": false,
      "size": 8
     },
+    "NV0000_CTRL_GPU_ACTIVE_DEVICE": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuId",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuInstanceId",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "computeInstanceId",
+       "offset": 8,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 12
+    },
     "NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS": {
      "align": 4,
      "audit": {
@@ -34845,8 +35507,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "numDevices",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        256
+       ],
+       "base_c_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "base_canonical_type": "struct NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "c_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE[256]",
+       "canonical_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE[256]",
+       "is_union": false,
+       "name": "devices",
+       "offset": 4,
+       "record_ref": "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "size": 3072
+      }
+     ],
      "is_union": false,
      "size": 3076
     },
@@ -36212,8 +36902,128 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "grpACount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "grpBCount",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8]",
+       "canonical_type": "NvU32[8]",
+       "name": "gpuIdGrpA",
+       "offset": 8,
+       "size": 32
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8]",
+       "canonical_type": "NvU32[8]",
+       "name": "gpuIdGrpB",
+       "offset": 40,
+       "size": 32
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "p2pCaps",
+       "offset": 72,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "a2bOptimalReadCes",
+       "offset": 328,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "a2bOptimalWriteCes",
+       "offset": 584,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "b2aOptimalReadCes",
+       "offset": 840,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "canonical_type": "NV0000_CTRL_P2P_CAPS_MATRIX_ROW[8]",
+       "name": "b2aOptimalWriteCes",
+       "offset": 1096,
+       "size": 256
+      }
+     ],
      "is_union": false,
      "size": 1352
     },
@@ -36364,6 +37174,70 @@
      "is_union": false,
      "size": 8348
     },
+    "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuCount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        32
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[32]",
+       "canonical_type": "NvU32[32]",
+       "name": "gpuIds",
+       "offset": 4,
+       "size": 128
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "boostGroupId",
+       "offset": 132,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bBridgeless",
+       "offset": 136,
+       "size": 1
+      }
+     ],
+     "is_union": false,
+     "size": 140
+    },
     "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS": {
      "align": 4,
      "audit": {
@@ -36375,8 +37249,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "groupCount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        16
+       ],
+       "base_c_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "base_canonical_type": "struct NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "c_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG[16]",
+       "canonical_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG[16]",
+       "is_union": false,
+       "name": "pBoostGroups",
+       "offset": 4,
+       "record_ref": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "size": 2240
+      }
+     ],
      "is_union": false,
      "size": 2244
     },
@@ -51244,6 +52146,57 @@
      "is_union": false,
      "size": 8
     },
+    "NV0000_CTRL_GPU_ACTIVE_DEVICE": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuId",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuInstanceId",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "computeInstanceId",
+       "offset": 8,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 12
+    },
     "NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS": {
      "align": 4,
      "audit": {
@@ -51357,8 +52310,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "numDevices",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        256
+       ],
+       "base_c_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "base_canonical_type": "struct NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "c_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE[256]",
+       "canonical_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE[256]",
+       "is_union": false,
+       "name": "devices",
+       "offset": 4,
+       "record_ref": "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "size": 3072
+      }
+     ],
      "is_union": false,
      "size": 3076
     },
@@ -52724,8 +53705,128 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "grpACount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "grpBCount",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8]",
+       "canonical_type": "NvU32[8]",
+       "name": "gpuIdGrpA",
+       "offset": 8,
+       "size": 32
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8]",
+       "canonical_type": "NvU32[8]",
+       "name": "gpuIdGrpB",
+       "offset": 40,
+       "size": 32
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "p2pCaps",
+       "offset": 72,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "a2bOptimalReadCes",
+       "offset": 328,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "a2bOptimalWriteCes",
+       "offset": 584,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "b2aOptimalReadCes",
+       "offset": 840,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "b2aOptimalWriteCes",
+       "offset": 1096,
+       "size": 256
+      }
+     ],
      "is_union": false,
      "size": 1352
     },
@@ -52876,6 +53977,70 @@
      "is_union": false,
      "size": 8348
     },
+    "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuCount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        32
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[32]",
+       "canonical_type": "NvU32[32]",
+       "name": "gpuIds",
+       "offset": 4,
+       "size": 128
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "boostGroupId",
+       "offset": 132,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bBridgeless",
+       "offset": 136,
+       "size": 1
+      }
+     ],
+     "is_union": false,
+     "size": 140
+    },
     "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS": {
      "align": 4,
      "audit": {
@@ -52887,8 +54052,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "groupCount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        16
+       ],
+       "base_c_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "base_canonical_type": "struct NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "c_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG[16]",
+       "canonical_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG[16]",
+       "is_union": false,
+       "name": "pBoostGroups",
+       "offset": 4,
+       "record_ref": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "size": 2240
+      }
+     ],
      "is_union": false,
      "size": 2244
     },
@@ -67855,6 +69048,57 @@
      "is_union": false,
      "size": 8
     },
+    "NV0000_CTRL_GPU_ACTIVE_DEVICE": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuId",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuInstanceId",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "computeInstanceId",
+       "offset": 8,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 12
+    },
     "NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS": {
      "align": 4,
      "audit": {
@@ -67968,8 +69212,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "numDevices",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        256
+       ],
+       "base_c_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "base_canonical_type": "struct NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "c_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE[256]",
+       "canonical_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE[256]",
+       "is_union": false,
+       "name": "devices",
+       "offset": 4,
+       "record_ref": "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "size": 3072
+      }
+     ],
      "is_union": false,
      "size": 3076
     },
@@ -69373,8 +70645,128 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "grpACount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "grpBCount",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8]",
+       "canonical_type": "NvU32[8]",
+       "name": "gpuIdGrpA",
+       "offset": 8,
+       "size": 32
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8]",
+       "canonical_type": "NvU32[8]",
+       "name": "gpuIdGrpB",
+       "offset": 40,
+       "size": 32
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "p2pCaps",
+       "offset": 72,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "a2bOptimalReadCes",
+       "offset": 328,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "a2bOptimalWriteCes",
+       "offset": 584,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "b2aOptimalReadCes",
+       "offset": 840,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "b2aOptimalWriteCes",
+       "offset": 1096,
+       "size": 256
+      }
+     ],
      "is_union": false,
      "size": 1352
     },
@@ -69525,6 +70917,70 @@
      "is_union": false,
      "size": 8348
     },
+    "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuCount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        32
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[32]",
+       "canonical_type": "NvU32[32]",
+       "name": "gpuIds",
+       "offset": 4,
+       "size": 128
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "boostGroupId",
+       "offset": 132,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bBridgeless",
+       "offset": 136,
+       "size": 1
+      }
+     ],
+     "is_union": false,
+     "size": 140
+    },
     "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS": {
      "align": 4,
      "audit": {
@@ -69536,8 +70992,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "groupCount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        16
+       ],
+       "base_c_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "base_canonical_type": "struct NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "c_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG[16]",
+       "canonical_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG[16]",
+       "is_union": false,
+       "name": "pBoostGroups",
+       "offset": 4,
+       "record_ref": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "size": 2240
+      }
+     ],
      "is_union": false,
      "size": 2244
     },
@@ -84350,6 +85834,57 @@
      "is_union": false,
      "size": 8
     },
+    "NV0000_CTRL_GPU_ACTIVE_DEVICE": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuId",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuInstanceId",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "computeInstanceId",
+       "offset": 8,
+       "size": 4
+      }
+     ],
+     "is_union": false,
+     "size": 12
+    },
     "NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS": {
      "align": 4,
      "audit": {
@@ -84463,8 +85998,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "numDevices",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        256
+       ],
+       "base_c_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "base_canonical_type": "struct NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "c_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE[256]",
+       "canonical_type": "NV0000_CTRL_GPU_ACTIVE_DEVICE[256]",
+       "is_union": false,
+       "name": "devices",
+       "offset": 4,
+       "record_ref": "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+       "size": 3072
+      }
+     ],
      "is_union": false,
      "size": 3076
     },
@@ -85868,8 +87431,128 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "grpACount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "grpBCount",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8]",
+       "canonical_type": "NvU32[8]",
+       "name": "gpuIdGrpA",
+       "offset": 8,
+       "size": 32
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8]",
+       "canonical_type": "NvU32[8]",
+       "name": "gpuIdGrpB",
+       "offset": 40,
+       "size": 32
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "p2pCaps",
+       "offset": 72,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "a2bOptimalReadCes",
+       "offset": 328,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "a2bOptimalWriteCes",
+       "offset": 584,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "b2aOptimalReadCes",
+       "offset": 840,
+       "size": 256
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        8,
+        8
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[8][8]",
+       "canonical_type": "NvU32[8][8]",
+       "name": "b2aOptimalWriteCes",
+       "offset": 1096,
+       "size": 256
+      }
+     ],
      "is_union": false,
      "size": 1352
     },
@@ -86020,6 +87703,70 @@
      "is_union": false,
      "size": 8348
     },
+    "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "is_simple_safe": true
+     },
+     "codegen": true,
+     "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "gpuCount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        32
+       ],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32[32]",
+       "canonical_type": "NvU32[32]",
+       "name": "gpuIds",
+       "offset": 4,
+       "size": 128
+      },
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "boostGroupId",
+       "offset": 132,
+       "size": 4
+      },
+      {
+       "align": 1,
+       "array_dims": [],
+       "base_c_type": "NvBool",
+       "base_canonical_type": "unsigned char",
+       "c_type": "NvBool",
+       "canonical_type": "unsigned char",
+       "name": "bBridgeless",
+       "offset": 136,
+       "size": 1
+      }
+     ],
+     "is_union": false,
+     "size": 140
+    },
     "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS": {
      "align": 4,
      "audit": {
@@ -86031,8 +87778,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "groupCount",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        16
+       ],
+       "base_c_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "base_canonical_type": "struct NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "c_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG[16]",
+       "canonical_type": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG[16]",
+       "is_union": false,
+       "name": "pBoostGroups",
+       "offset": 4,
+       "record_ref": "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+       "size": 2240
+      }
+     ],
      "is_union": false,
      "size": 2244
     },

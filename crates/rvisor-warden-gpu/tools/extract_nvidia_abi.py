@@ -634,6 +634,9 @@ CODEGEN_NON_UVM_STRUCTS: List[str] = [
     "NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_PARAMS",
     "NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_V2_PARAMS",
     "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PARAMS",
+    "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS",
+    "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS",
+    "NV0000_CTRL_GPU_GET_ACTIVE_DEVICE_IDS_PARAMS",
     "NV0000_CTRL_OS_UNIX_EXPORT_OBJECT",
     "NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TO_FD_PARAMS",
     "NV0000_CTRL_OS_UNIX_IMPORT_OBJECT_FROM_FD_PARAMS",
@@ -921,6 +924,25 @@ class AstIndex:
                 return cur
             cur = nxt
         return cur
+
+    def typedef_array_dims(self, base_name: str) -> List[int]:
+        """Array dimensions a typedef chain adds (e.g. `typedef NvU32 ROW[8]` -> [8])."""
+        dims: List[int] = []
+        seen: Set[str] = set()
+        cur = strip_qualifiers_and_arrays(base_name)
+        while cur and cur not in seen:
+            seen.add(cur)
+            td = self.typedefs_by_name.get(cur)
+            if td is None:
+                break
+            t = td.get("type", {})
+            qt = t.get("qualType", "")
+            dims += parse_array_dims(qt)
+            nxt = strip_qualifiers_and_arrays(t.get("desugaredQualType") or qt)
+            if not nxt or nxt == cur:
+                break
+            cur = nxt
+        return dims
 
     def resolve_record_by_name(self, name: str) -> Optional[Dict[str, Any]]:
         """Resolves a C typedef name or struct/union tag name to its complete RecordDecl."""
@@ -1530,8 +1552,8 @@ def extract_domain(
                 type_obj = ch.get("type", {})
                 qt = type_obj.get("qualType", "")
                 dqt = type_obj.get("desugaredQualType", qt)
-                dims = parse_array_dims(qt)
                 base_qt = strip_qualifiers_and_arrays(qt)
+                dims = parse_array_dims(qt) + idx.typedef_array_dims(base_qt)
                 base_dqt = idx.resolve_typedef_canonical(strip_qualifiers_and_arrays(dqt))
                 foff = base_eval[f"__OFF_{fk}"]
                 fsz = base_eval[f"__FSZ_{fk}"]

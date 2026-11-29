@@ -325,6 +325,89 @@ const _: () = {
     assert!(core::mem::align_of::<Nvos32ParametersDataUnion>() == 8);
 };
 
+/// Generated from NVIDIA C struct `NV0000_CTRL_GPU_ACTIVE_DEVICE` (verified from `550.54.15`, size=12, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlGpuActiveDevice {
+    pub gpu_id: u32,
+    pub gpu_instance_id: u32,
+    pub compute_instance_id: u32,
+}
+
+impl Default for Nv0000CtrlGpuActiveDevice {
+    fn default() -> Self {
+        Self {
+            gpu_id: 0u32,
+            gpu_instance_id: 0u32,
+            compute_instance_id: 0u32,
+        }
+    }
+}
+
+impl Nv0000CtrlGpuActiveDevice {
+    pub const C_NAME: &'static str = "NV0000_CTRL_GPU_ACTIVE_DEVICE";
+    pub const SIZE: usize = 12;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.gpu_id = read_u32(bytes, 0);
+        out.gpu_instance_id = read_u32(bytes, 4);
+        out.compute_instance_id = read_u32(bytes, 8);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.gpu_id);
+        write_u32(dst, 4, self.gpu_instance_id);
+        write_u32(dst, 8, self.compute_instance_id);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlGpuActiveDevice>() == 12);
+    assert!(core::mem::align_of::<Nv0000CtrlGpuActiveDevice>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuActiveDevice, gpu_id) == 0);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuActiveDevice, gpu_instance_id) == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuActiveDevice, compute_instance_id) == 8);
+};
+
 /// Generated from NVIDIA C struct `NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS` (verified from `550.54.15`, size=4, align=4).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -553,6 +636,88 @@ const _: () = {
     assert!(core::mem::size_of::<Nv0000CtrlGpuDetachIdsParams>() == 128);
     assert!(core::mem::align_of::<Nv0000CtrlGpuDetachIdsParams>() == 4);
     assert!(core::mem::offset_of!(Nv0000CtrlGpuDetachIdsParams, gpu_ids) == 0);
+};
+
+/// Generated from NVIDIA C struct `NV0000_CTRL_GPU_GET_ACTIVE_DEVICE_IDS_PARAMS` (verified from `550.54.15`, size=3076, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlGpuGetActiveDeviceIdsParams {
+    pub num_devices: u32,
+    pub devices: [Nv0000CtrlGpuActiveDevice; 256],
+}
+
+impl Default for Nv0000CtrlGpuGetActiveDeviceIdsParams {
+    fn default() -> Self {
+        Self {
+            num_devices: 0u32,
+            devices: [Nv0000CtrlGpuActiveDevice::default(); 256],
+        }
+    }
+}
+
+impl Nv0000CtrlGpuGetActiveDeviceIdsParams {
+    pub const C_NAME: &'static str = "NV0000_CTRL_GPU_GET_ACTIVE_DEVICE_IDS_PARAMS";
+    pub const SIZE: usize = 3076;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.num_devices = read_u32(bytes, 0);
+        for i1 in 0..256 {
+            out.devices[i1] = Nv0000CtrlGpuActiveDevice::from_bytes(&bytes[4 + i1 * 12..])?;
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.num_devices);
+        for i1 in 0..256 {
+            self.devices[i1].write_bytes(&mut dst[4 + i1 * 12..])?;
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlGpuGetActiveDeviceIdsParams>() == 3076);
+    assert!(core::mem::align_of::<Nv0000CtrlGpuGetActiveDeviceIdsParams>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetActiveDeviceIdsParams, num_devices) == 0);
+    assert!(core::mem::offset_of!(Nv0000CtrlGpuGetActiveDeviceIdsParams, devices) == 4);
 };
 
 /// Generated from NVIDIA C struct `NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS` (verified from `550.54.15`, size=128, align=4).
@@ -2332,6 +2497,394 @@ const _: () = {
     );
 };
 
+/// Generated from NVIDIA C struct `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS` (verified from `550.54.15`, size=1352, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlSystemGetP2pCapsMatrixParams {
+    pub grp_a_count: u32,
+    pub grp_b_count: u32,
+    pub gpu_id_grp_a: [u32; 8],
+    pub gpu_id_grp_b: [u32; 8],
+    pub p2p_caps: [[u32; 8]; 8],
+    pub a2b_optimal_read_ces: [[u32; 8]; 8],
+    pub a2b_optimal_write_ces: [[u32; 8]; 8],
+    pub b2a_optimal_read_ces: [[u32; 8]; 8],
+    pub b2a_optimal_write_ces: [[u32; 8]; 8],
+}
+
+impl Default for Nv0000CtrlSystemGetP2pCapsMatrixParams {
+    fn default() -> Self {
+        Self {
+            grp_a_count: 0u32,
+            grp_b_count: 0u32,
+            gpu_id_grp_a: [0u32; 8],
+            gpu_id_grp_b: [0u32; 8],
+            p2p_caps: [[0u32; 8]; 8],
+            a2b_optimal_read_ces: [[0u32; 8]; 8],
+            a2b_optimal_write_ces: [[0u32; 8]; 8],
+            b2a_optimal_read_ces: [[0u32; 8]; 8],
+            b2a_optimal_write_ces: [[0u32; 8]; 8],
+        }
+    }
+}
+
+impl Nv0000CtrlSystemGetP2pCapsMatrixParams {
+    pub const C_NAME: &'static str = "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS";
+    pub const SIZE: usize = 1352;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.grp_a_count = read_u32(bytes, 0);
+        out.grp_b_count = read_u32(bytes, 4);
+        for i1 in 0..8 {
+            out.gpu_id_grp_a[i1] = read_u32(bytes, 8 + i1 * 4);
+        }
+        for i1 in 0..8 {
+            out.gpu_id_grp_b[i1] = read_u32(bytes, 40 + i1 * 4);
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.p2p_caps[i2][i1] = read_u32(bytes, 72 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.a2b_optimal_read_ces[i2][i1] = read_u32(bytes, 328 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.a2b_optimal_write_ces[i2][i1] = read_u32(bytes, 584 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.b2a_optimal_read_ces[i2][i1] = read_u32(bytes, 840 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.b2a_optimal_write_ces[i2][i1] = read_u32(bytes, 1096 + i2 * 32 + i1 * 4);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.grp_a_count);
+        write_u32(dst, 4, self.grp_b_count);
+        for i1 in 0..8 {
+            write_u32(dst, 8 + i1 * 4, self.gpu_id_grp_a[i1]);
+        }
+        for i1 in 0..8 {
+            write_u32(dst, 40 + i1 * 4, self.gpu_id_grp_b[i1]);
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(dst, 72 + i2 * 32 + i1 * 4, self.p2p_caps[i2][i1]);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    328 + i2 * 32 + i1 * 4,
+                    self.a2b_optimal_read_ces[i2][i1],
+                );
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    584 + i2 * 32 + i1 * 4,
+                    self.a2b_optimal_write_ces[i2][i1],
+                );
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    840 + i2 * 32 + i1 * 4,
+                    self.b2a_optimal_read_ces[i2][i1],
+                );
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    1096 + i2 * 32 + i1 * 4,
+                    self.b2a_optimal_write_ces[i2][i1],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlSystemGetP2pCapsMatrixParams>() == 1352);
+    assert!(core::mem::align_of::<Nv0000CtrlSystemGetP2pCapsMatrixParams>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, grp_a_count) == 0);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, grp_b_count) == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, gpu_id_grp_a) == 8);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, gpu_id_grp_b) == 40);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, p2p_caps) == 72);
+    assert!(
+        core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, a2b_optimal_read_ces) == 328
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv0000CtrlSystemGetP2pCapsMatrixParams,
+            a2b_optimal_write_ces
+        ) == 584
+    );
+    assert!(
+        core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, b2a_optimal_read_ces) == 840
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv0000CtrlSystemGetP2pCapsMatrixParams,
+            b2a_optimal_write_ces
+        ) == 1096
+    );
+};
+
+/// Generated from NVIDIA C struct `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS` (verified from `595.112.13`, size=1352, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000CtrlSystemGetP2pCapsMatrixParamsV595 {
+    pub grp_a_count: u32,
+    pub grp_b_count: u32,
+    pub gpu_id_grp_a: [u32; 8],
+    pub gpu_id_grp_b: [u32; 8],
+    pub p2p_caps: [[u32; 8]; 8],
+    pub a2b_optimal_read_ces: [[u32; 8]; 8],
+    pub a2b_optimal_write_ces: [[u32; 8]; 8],
+    pub b2a_optimal_read_ces: [[u32; 8]; 8],
+    pub b2a_optimal_write_ces: [[u32; 8]; 8],
+}
+
+impl Default for Nv0000CtrlSystemGetP2pCapsMatrixParamsV595 {
+    fn default() -> Self {
+        Self {
+            grp_a_count: 0u32,
+            grp_b_count: 0u32,
+            gpu_id_grp_a: [0u32; 8],
+            gpu_id_grp_b: [0u32; 8],
+            p2p_caps: [[0u32; 8]; 8],
+            a2b_optimal_read_ces: [[0u32; 8]; 8],
+            a2b_optimal_write_ces: [[0u32; 8]; 8],
+            b2a_optimal_read_ces: [[0u32; 8]; 8],
+            b2a_optimal_write_ces: [[0u32; 8]; 8],
+        }
+    }
+}
+
+impl Nv0000CtrlSystemGetP2pCapsMatrixParamsV595 {
+    pub const C_NAME: &'static str = "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS";
+    pub const SIZE: usize = 1352;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.grp_a_count = read_u32(bytes, 0);
+        out.grp_b_count = read_u32(bytes, 4);
+        for i1 in 0..8 {
+            out.gpu_id_grp_a[i1] = read_u32(bytes, 8 + i1 * 4);
+        }
+        for i1 in 0..8 {
+            out.gpu_id_grp_b[i1] = read_u32(bytes, 40 + i1 * 4);
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.p2p_caps[i2][i1] = read_u32(bytes, 72 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.a2b_optimal_read_ces[i2][i1] = read_u32(bytes, 328 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.a2b_optimal_write_ces[i2][i1] = read_u32(bytes, 584 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.b2a_optimal_read_ces[i2][i1] = read_u32(bytes, 840 + i2 * 32 + i1 * 4);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                out.b2a_optimal_write_ces[i2][i1] = read_u32(bytes, 1096 + i2 * 32 + i1 * 4);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.grp_a_count);
+        write_u32(dst, 4, self.grp_b_count);
+        for i1 in 0..8 {
+            write_u32(dst, 8 + i1 * 4, self.gpu_id_grp_a[i1]);
+        }
+        for i1 in 0..8 {
+            write_u32(dst, 40 + i1 * 4, self.gpu_id_grp_b[i1]);
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(dst, 72 + i2 * 32 + i1 * 4, self.p2p_caps[i2][i1]);
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    328 + i2 * 32 + i1 * 4,
+                    self.a2b_optimal_read_ces[i2][i1],
+                );
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    584 + i2 * 32 + i1 * 4,
+                    self.a2b_optimal_write_ces[i2][i1],
+                );
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    840 + i2 * 32 + i1 * 4,
+                    self.b2a_optimal_read_ces[i2][i1],
+                );
+            }
+        }
+        for i2 in 0..8 {
+            for i1 in 0..8 {
+                write_u32(
+                    dst,
+                    1096 + i2 * 32 + i1 * 4,
+                    self.b2a_optimal_write_ces[i2][i1],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000CtrlSystemGetP2pCapsMatrixParamsV595>() == 1352);
+    assert!(core::mem::align_of::<Nv0000CtrlSystemGetP2pCapsMatrixParamsV595>() == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParamsV595, grp_a_count) == 0);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParamsV595, grp_b_count) == 4);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParamsV595, gpu_id_grp_a) == 8);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParamsV595, gpu_id_grp_b) == 40);
+    assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParamsV595, p2p_caps) == 72);
+    assert!(
+        core::mem::offset_of!(
+            Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+            a2b_optimal_read_ces
+        ) == 328
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+            a2b_optimal_write_ces
+        ) == 584
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+            b2a_optimal_read_ces
+        ) == 840
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+            b2a_optimal_write_ces
+        ) == 1096
+    );
+};
+
 /// Generated from NVIDIA C struct `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PARAMS` (verified from `550.54.15`, size=176, align=8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2442,6 +2995,181 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsParams, p2p_caps_status) == 144);
     assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsParams, bus_peer_ids) == 160);
     assert!(core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsParams, bus_egm_peer_ids) == 168);
+};
+
+/// Generated from NVIDIA C struct `NV0000_SYNC_GPU_BOOST_GROUP_CONFIG` (verified from `550.54.15`, size=140, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000SyncGpuBoostGroupConfig {
+    pub gpu_count: u32,
+    pub gpu_ids: [u32; 32],
+    pub boost_group_id: u32,
+    pub b_bridgeless: u8,
+}
+
+impl Default for Nv0000SyncGpuBoostGroupConfig {
+    fn default() -> Self {
+        Self {
+            gpu_count: 0u32,
+            gpu_ids: [0u32; 32],
+            boost_group_id: 0u32,
+            b_bridgeless: 0u8,
+        }
+    }
+}
+
+impl Nv0000SyncGpuBoostGroupConfig {
+    pub const C_NAME: &'static str = "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG";
+    pub const SIZE: usize = 140;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.gpu_count = read_u32(bytes, 0);
+        for i1 in 0..32 {
+            out.gpu_ids[i1] = read_u32(bytes, 4 + i1 * 4);
+        }
+        out.boost_group_id = read_u32(bytes, 132);
+        out.b_bridgeless = read_u8(bytes, 136);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.gpu_count);
+        for i1 in 0..32 {
+            write_u32(dst, 4 + i1 * 4, self.gpu_ids[i1]);
+        }
+        write_u32(dst, 132, self.boost_group_id);
+        write_u8(dst, 136, self.b_bridgeless);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000SyncGpuBoostGroupConfig>() == 140);
+    assert!(core::mem::align_of::<Nv0000SyncGpuBoostGroupConfig>() == 4);
+    assert!(core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, gpu_count) == 0);
+    assert!(core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, gpu_ids) == 4);
+    assert!(core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, boost_group_id) == 132);
+    assert!(core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, b_bridgeless) == 136);
+};
+
+/// Generated from NVIDIA C struct `NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS` (verified from `550.54.15`, size=2244, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv0000SyncGpuBoostGroupInfoParams {
+    pub group_count: u32,
+    pub p_boost_groups: [Nv0000SyncGpuBoostGroupConfig; 16],
+}
+
+impl Default for Nv0000SyncGpuBoostGroupInfoParams {
+    fn default() -> Self {
+        Self {
+            group_count: 0u32,
+            p_boost_groups: [Nv0000SyncGpuBoostGroupConfig::default(); 16],
+        }
+    }
+}
+
+impl Nv0000SyncGpuBoostGroupInfoParams {
+    pub const C_NAME: &'static str = "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS";
+    pub const SIZE: usize = 2244;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.group_count = read_u32(bytes, 0);
+        for i1 in 0..16 {
+            out.p_boost_groups[i1] =
+                Nv0000SyncGpuBoostGroupConfig::from_bytes(&bytes[4 + i1 * 140..])?;
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.group_count);
+        for i1 in 0..16 {
+            self.p_boost_groups[i1].write_bytes(&mut dst[4 + i1 * 140..])?;
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv0000SyncGpuBoostGroupInfoParams>() == 2244);
+    assert!(core::mem::align_of::<Nv0000SyncGpuBoostGroupInfoParams>() == 4);
+    assert!(core::mem::offset_of!(Nv0000SyncGpuBoostGroupInfoParams, group_count) == 0);
+    assert!(core::mem::offset_of!(Nv0000SyncGpuBoostGroupInfoParams, p_boost_groups) == 4);
 };
 
 /// Generated from NVIDIA C struct `NV0005_ALLOC_PARAMETERS` (verified from `550.54.15`, size=24, align=8).
@@ -15869,6 +16597,37 @@ const _: () = {
 /// Complete layout metadata table for every generated `#[repr(C)]` struct variant.
 pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
+        rust_name: "Nv0000CtrlGpuActiveDevice",
+        c_name: "NV0000_CTRL_GPU_ACTIVE_DEVICE",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000CtrlGpuActiveDevice>(),
+        align: core::mem::align_of::<Nv0000CtrlGpuActiveDevice>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "gpuId",
+                rust_name: "gpu_id",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuActiveDevice, gpu_id),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuInstanceId",
+                rust_name: "gpu_instance_id",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuActiveDevice, gpu_instance_id),
+            },
+            FieldLayoutMeta {
+                c_name: "computeInstanceId",
+                rust_name: "compute_instance_id",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuActiveDevice, compute_instance_id),
+            },
+        ],
+    },
+    StructLayoutMeta {
         rust_name: "Nv0000CtrlGpuAsyncAttachIdParams",
         c_name: "NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS",
         tags: &[
@@ -15931,6 +16690,32 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
             rust_name: "gpu_ids",
             offset: core::mem::offset_of!(Nv0000CtrlGpuDetachIdsParams, gpu_ids),
         }],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0000CtrlGpuGetActiveDeviceIdsParams",
+        c_name: "NV0000_CTRL_GPU_GET_ACTIVE_DEVICE_IDS_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000CtrlGpuGetActiveDeviceIdsParams>(),
+        align: core::mem::align_of::<Nv0000CtrlGpuGetActiveDeviceIdsParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "numDevices",
+                rust_name: "num_devices",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetActiveDeviceIdsParams, num_devices),
+            },
+            FieldLayoutMeta {
+                c_name: "devices",
+                rust_name: "devices",
+                offset: core::mem::offset_of!(Nv0000CtrlGpuGetActiveDeviceIdsParams, devices),
+            },
+        ],
     },
     StructLayoutMeta {
         rust_name: "Nv0000CtrlGpuGetAttachedIdsParams",
@@ -16690,6 +17475,150 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         ],
     },
     StructLayoutMeta {
+        rust_name: "Nv0000CtrlSystemGetP2pCapsMatrixParams",
+        c_name: "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS",
+        tags: &["550.54.15", "570.133.07", "580.196.11"],
+        size: core::mem::size_of::<Nv0000CtrlSystemGetP2pCapsMatrixParams>(),
+        align: core::mem::align_of::<Nv0000CtrlSystemGetP2pCapsMatrixParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "grpACount",
+                rust_name: "grp_a_count",
+                offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, grp_a_count),
+            },
+            FieldLayoutMeta {
+                c_name: "grpBCount",
+                rust_name: "grp_b_count",
+                offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, grp_b_count),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuIdGrpA",
+                rust_name: "gpu_id_grp_a",
+                offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, gpu_id_grp_a),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuIdGrpB",
+                rust_name: "gpu_id_grp_b",
+                offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, gpu_id_grp_b),
+            },
+            FieldLayoutMeta {
+                c_name: "p2pCaps",
+                rust_name: "p2p_caps",
+                offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParams, p2p_caps),
+            },
+            FieldLayoutMeta {
+                c_name: "a2bOptimalReadCes",
+                rust_name: "a2b_optimal_read_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParams,
+                    a2b_optimal_read_ces
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "a2bOptimalWriteCes",
+                rust_name: "a2b_optimal_write_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParams,
+                    a2b_optimal_write_ces
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "b2aOptimalReadCes",
+                rust_name: "b2a_optimal_read_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParams,
+                    b2a_optimal_read_ces
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "b2aOptimalWriteCes",
+                rust_name: "b2a_optimal_write_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParams,
+                    b2a_optimal_write_ces
+                ),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0000CtrlSystemGetP2pCapsMatrixParamsV595",
+        c_name: "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS",
+        tags: &["595.112.13", "615.78.08", "620.70.10"],
+        size: core::mem::size_of::<Nv0000CtrlSystemGetP2pCapsMatrixParamsV595>(),
+        align: core::mem::align_of::<Nv0000CtrlSystemGetP2pCapsMatrixParamsV595>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "grpACount",
+                rust_name: "grp_a_count",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    grp_a_count
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "grpBCount",
+                rust_name: "grp_b_count",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    grp_b_count
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuIdGrpA",
+                rust_name: "gpu_id_grp_a",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    gpu_id_grp_a
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuIdGrpB",
+                rust_name: "gpu_id_grp_b",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    gpu_id_grp_b
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "p2pCaps",
+                rust_name: "p2p_caps",
+                offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsMatrixParamsV595, p2p_caps),
+            },
+            FieldLayoutMeta {
+                c_name: "a2bOptimalReadCes",
+                rust_name: "a2b_optimal_read_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    a2b_optimal_read_ces
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "a2bOptimalWriteCes",
+                rust_name: "a2b_optimal_write_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    a2b_optimal_write_ces
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "b2aOptimalReadCes",
+                rust_name: "b2a_optimal_read_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    b2a_optimal_read_ces
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "b2aOptimalWriteCes",
+                rust_name: "b2a_optimal_write_ces",
+                offset: core::mem::offset_of!(
+                    Nv0000CtrlSystemGetP2pCapsMatrixParamsV595,
+                    b2a_optimal_write_ces
+                ),
+            },
+        ],
+    },
+    StructLayoutMeta {
         rust_name: "Nv0000CtrlSystemGetP2pCapsParams",
         c_name: "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PARAMS",
         tags: &[
@@ -16748,6 +17677,68 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
                 c_name: "busEgmPeerIds",
                 rust_name: "bus_egm_peer_ids",
                 offset: core::mem::offset_of!(Nv0000CtrlSystemGetP2pCapsParams, bus_egm_peer_ids),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0000SyncGpuBoostGroupConfig",
+        c_name: "NV0000_SYNC_GPU_BOOST_GROUP_CONFIG",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000SyncGpuBoostGroupConfig>(),
+        align: core::mem::align_of::<Nv0000SyncGpuBoostGroupConfig>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "gpuCount",
+                rust_name: "gpu_count",
+                offset: core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, gpu_count),
+            },
+            FieldLayoutMeta {
+                c_name: "gpuIds",
+                rust_name: "gpu_ids",
+                offset: core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, gpu_ids),
+            },
+            FieldLayoutMeta {
+                c_name: "boostGroupId",
+                rust_name: "boost_group_id",
+                offset: core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, boost_group_id),
+            },
+            FieldLayoutMeta {
+                c_name: "bBridgeless",
+                rust_name: "b_bridgeless",
+                offset: core::mem::offset_of!(Nv0000SyncGpuBoostGroupConfig, b_bridgeless),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv0000SyncGpuBoostGroupInfoParams",
+        c_name: "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv0000SyncGpuBoostGroupInfoParams>(),
+        align: core::mem::align_of::<Nv0000SyncGpuBoostGroupInfoParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "groupCount",
+                rust_name: "group_count",
+                offset: core::mem::offset_of!(Nv0000SyncGpuBoostGroupInfoParams, group_count),
+            },
+            FieldLayoutMeta {
+                c_name: "pBoostGroups",
+                rust_name: "p_boost_groups",
+                offset: core::mem::offset_of!(Nv0000SyncGpuBoostGroupInfoParams, p_boost_groups),
             },
         ],
     },
