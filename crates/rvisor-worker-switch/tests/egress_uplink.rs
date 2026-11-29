@@ -205,7 +205,8 @@ fn a_refused_port_is_a_reset_to_the_sandbox_not_an_accepted_connection() {
 fn bulk_both_ways_holds_backpressure_against_a_slow_reader() {
     const TOTAL: usize = 32 << 20;
     // What may sit between a stalled reader and the writer: both stacks' windows, one chunk in
-    // the gateway, and the host kernel's two socket buffers. Far below TOTAL.
+    // the gateway, and the host kernel's two socket buffers. Far below TOTAL, but the server's
+    // autotuned buffers count too, so a host with raised `tcp_rmem`/`tcp_wmem` maxima can exceed it.
     const HELD_BOUND: usize = 24 << 20;
     // Of that, what the gateway itself may hold: its stack's 1 MiB window plus what the
     // sandbox's stack has queued but not yet had acknowledged.
