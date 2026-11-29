@@ -951,6 +951,7 @@ run 1000 1800 && run 100000 10800
 What it does and what to expect:
 
 - Each `run` executes all three columns in one process, so they share the machine and the run. Exit `0` means every column that ran left nothing under its prefix. Exit `124` is the `timeout`.
+- **Missing variables.** The block checks the five variables before it clones anything. The harness checks them again: with either `RVISOR_S3_BUCKET_*` variable set, a missing one of the five panics before any column runs (`AWS column requested by [...] but not run: AWS_REGION unset`), so a half-set environment never yields a run with an empty AWS column. With neither bucket variable set, the AWS column is printed as `empty, not run: ... unset` and the local columns run as usual.
 - **Leftovers.** A column that fails purges its own prefix from a drop guard. If the process is killed instead (the `timeout`, a signal), or the guard fails too, the block runs `purge_aws_run_prefix` on the `rvisor-bench/<hex>` prefix that the header line printed: it deletes every version and delete marker under that prefix in both buckets and exits non-zero unless both are empty. To do the same by hand, with the same environment:
   `RVISOR_S3_BENCH_PURGE_PREFIX=rvisor-bench/<hex> cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench purge_aws_run_prefix -- --ignored --nocapture`
   The lifecycle rule catches whatever is still left a day later.
@@ -1296,6 +1297,7 @@ timeout 1800 cargo test --release -p rvisor-infra-registry --test real_s3_gc_ben
 - **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, WSL2 Linux 6.18, Docker 29.7.2. The host was shared and heavily overloaded: load average 80–130 on 32 threads for the whole time, disk 93% full.
 - **rustfs:** `rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`, plain HTTP. AWS env unset, so the AWS column is empty.
 - **Decided from it:** only that the request counts, the cleanup and the zero-leftover check are unchanged by round 3. **The wall times of this round decide nothing**: they are roughly 2–10× the round 2 figures and move up to 6× between the three runs (rustfs populate 2.9 s, 12.0 s, 2.0 s; rustfs cleanup of the same 1,906 objects 33.2 s, 25.9 s, 18.2 s), which is the load on the host and not the code. `RVISOR_S3_BENCH_OBJECTS=100000` and dimensions 1–5 were not re-run at this commit.
+- **Later commits on PR #354 were not re-run.** They change no measured code: `bench_0` now checks the AWS variables before any column starts, the rest is documentation, and the merges of `main` bring `rvisor-protocol` job-record changes that no S3 or GC path here uses.
 
 #### Raw output, run 1 of 3
 

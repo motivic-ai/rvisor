@@ -12,7 +12,8 @@
 //! rustfs and real AWS S3 and prints them as three columns with per-API request counts. The AWS
 //! column runs only when `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`,
 //! `RVISOR_S3_BUCKET_VERSIONED` and `RVISOR_S3_BUCKET_UNVERSIONED` are set (`AWS_SESSION_TOKEN`
-//! optional); it never creates buckets or changes bucket settings, writes only under a random
+//! optional; a bucket variable set without the rest fails before any column runs). It never
+//! creates buckets or changes bucket settings, writes only under a random
 //! `rvisor-bench/<hex>/` prefix, deletes it all and verifies nothing is left. Credentials,
 //! bucket names, endpoints and request ids are never printed. `RVISOR_S3_BENCH_OBJECTS` sets
 //! the listing scale (default 1000).
@@ -2259,6 +2260,7 @@ const AWS_REQUIRED_ENV: [&str; 5] = [
     "RVISOR_S3_BUCKET_VERSIONED",
     "RVISOR_S3_BUCKET_UNVERSIONED",
 ];
+const AWS_BUCKET_ENV: [&str; 2] = ["RVISOR_S3_BUCKET_VERSIONED", "RVISOR_S3_BUCKET_UNVERSIONED"];
 const SCALE_ENV: &str = "RVISOR_S3_BENCH_OBJECTS";
 
 /// One backend: a versioned and an unversioned bucket, and a counter shared by every store.
@@ -2764,6 +2766,12 @@ fn put_gc_blobs(store: &Arc<S3Store>, live: &Blobs, dead: &Blobs) -> Result<Blob
 #[test]
 #[ignore = "bench-s3: run via cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench -- --ignored --nocapture --test-threads=1"]
 fn bench_0_three_columns_mock_rustfs_aws() {
+    let aws = Target::aws();
+    if let Err(reason) = &aws
+        && AWS_BUCKET_ENV.iter().any(|k| std::env::var_os(k).is_some())
+    {
+        panic!("AWS column requested by {AWS_BUCKET_ENV:?} but {reason}");
+    }
     let n = bench_scale();
     let runs = repeats();
     let (live_n, dead_n) = if cfg!(debug_assertions) {
@@ -2811,7 +2819,7 @@ fn bench_0_three_columns_mock_rustfs_aws() {
             Ok(Target::local(&mock.endpoint(), "tc-ver", "tc-unv")),
         ),
         ("rustfs (local)", rustfs_target),
-        ("AWS S3", Target::aws()),
+        ("AWS S3", aws),
     ];
 
     println!(
