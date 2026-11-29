@@ -21,7 +21,10 @@ pub use records::{
     AffinityHint, CreateFlags, CreateMode, ExitReason, ExitRecord, JobCreateRequest, JobKind,
     JobRuntime, JobTier, PlacementKind, PlacementRecord, PreemptionOutcome,
 };
-pub use warden::{WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate};
+pub use warden::{
+    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
+    WardenStartFromManifest, WardenStatus, WardenTerminate,
+};
 pub use worker::{
     AdmitDecision, CancelRequest, CancelResponse, CancelStatus, DrainRequest, DrainResponse,
     ExitReport, FrameHeader, HostArch, HostProbe, JobLimits, JoinRequest, JoinResponse,
