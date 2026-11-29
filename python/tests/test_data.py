@@ -1,0 +1,1984 @@
+"""Comprehensive unit & loopback integration tests for the RVDT v1 binary Python SDK.
+
+Runs an exact in-process `RVDT` v1 binary server implementing `rvdt-v1-spec.md` over
+ephemeral loopback TCP (`127.0.0.1:0`) and Unix domain sockets inside fresh temp dirs.
+Zero JSON, zero external dependencies.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+import importlib.util
+import os
+import pickle
+import secrets
+import socket
+import tempfile
+import threading
+import time
+from typing import Any
+import unittest
+
+from rvisor import rvisor
+from rvisor.data_client import (
+    BufReader,
+    BufWriter,
+    Consistency,
+    DATA_FRAME_MAGIC,
+    DATA_PROTO_VERSION,
+    DICT_TX_OP_DELETE,
+    DICT_TX_OP_PUT,
+    DataClient,
+    FLAG_DURABLE,
+    FLAG_RESPONSE,
+    FLAG_STALE_OK,
+    FLAG_STREAM_END,
+    HEADER_SIZE,
+    HEADER_STRUCT,
+    KNOWN_FLAGS_MASK,
+    LockMode,
+    MAX_FRAME_PAYLOAD,
+    OBJ_FLAG_SINGLE_READER,
+    ObjectKind,
+    Opcode,
+    RING_FROM_CURSOR,
+    RING_SEEK_EARLIEST,
+    RING_SEEK_TAIL,
+    StatusCode,
+    decode_status_error,
+    resolve_data_url,
+)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray(n)
+    mv = memoryview(buf)
+    got = 0
+    while got < n:
+        r = sock.recv_into(mv[got:], n - got)
+        if r == 0:
+            raise EOFError("client closed connection")
+        got += r
+    return bytes(buf)
+
+
+# ---------------------------------------------------------------------------
+# In-Process Spec-Exact RVDT v1 Binary Server
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _MockRingState:
+    capacity: int = 65536
+    max_bytes: int = 64 * 1024 * 1024
+    earliest_seq: int = 0
+    tail_seq: int = 0
+    entries: deque[tuple[int, bytes]] = field(default_factory=deque)
+    total_bytes: int = 0
+    cursors: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class _MockQueueInFlight:
+    delivery_id: int
+    seq: int
+    attempts: int
+    payload: bytes
+    consumer_id: str
+    visible_at_ms: int
+
+
+@dataclass
+class _MockQueueState:
+    default_vis_ms: int = 30_000
+    single_reader: bool = False
+    next_seq: int = 0
+    next_delivery_id: int = 1
+    queued: deque[tuple[int, int, bytes]] = field(default_factory=deque)  # (seq, attempts, payload)
+    in_flight: dict[int, _MockQueueInFlight] = field(default_factory=dict)
+    total_enqueued: int = 0
+    total_acked: int = 0
+    total_redelivered: int = 0
+
+
+@dataclass
+class _MockDictState:
+    version: int = 0
+    data: dict[bytes, tuple[int, bytes]] = field(default_factory=dict)  # key -> (version, value)
+
+
+@dataclass
+class _MockCounterState:
+    value: int = 0
+    min_val: int | None = None
+    max_val: int | None = None
+
+
+@dataclass
+class _MockLockHolder:
+    holder_id: str
+    mode: int
+    fencing_token: int
+    expires_at_ms: int
+    depth: int
+
+
+@dataclass
+class _MockLockState:
+    default_ttl_ms: int = 30_000
+    next_token: int = 1
+    exclusive: _MockLockHolder | None = None
+    shared: dict[str, _MockLockHolder] = field(default_factory=dict)
+    # Track expired / released leases for accurate LockExpired vs LockTaken checks:
+    # (holder_id, token) -> expired_at_ms
+    expired_leases: dict[tuple[str, int], int] = field(default_factory=dict)
+    last_active_holder: str | None = None
+    last_active_token: int = 0
+
+
+@dataclass
+class _MockFutureState:
+    read_token: int
+    write_token: int
+    resolved: bool = False
+    is_error: bool = False
+    error_code: int = 0
+    payload: bytes = b""
+    resolved_at_ms: int = 0
+    next_delivery_id: int = 1
+    acked_subs: set[str] = field(default_factory=set)
+    deliveries: dict[int, str] = field(default_factory=dict)  # delivery_id -> subscriber_id
+
+
+@dataclass
+class _MockObject:
+    object_id: int
+    kind: ObjectKind
+    namespace: str
+    name: str
+    ephemeral: bool
+    session_id: int
+    consistency: Consistency
+    durable_default: bool
+    state: Any
+
+
+class _MockRvdtServer:
+    """In-process binary `RVDT` v1 server speaking `rvdt-v1-spec.md` byte-for-byte."""
+
+    def __init__(
+        self,
+        *,
+        unix_path: str | None = None,
+        force_hello_version: int | None = None,
+        close_after_first_rpc: bool = False,
+        corrupt_next_response: str | None = None,
+    ) -> None:
+        self.unix_path = unix_path
+        self.force_hello_version = force_hello_version
+        self.close_after_first_rpc = close_after_first_rpc
+        self.corrupt_next_response = corrupt_next_response
+
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._stop = threading.Event()
+        self._next_session_id = 1
+        self._next_object_id = 1
+        self._sessions: dict[int, tuple[int, str]] = {}
+        self._objects: dict[int, _MockObject] = {}
+        self._named: dict[tuple[str, str], int] = {}
+
+        self.accepted_connections = 0
+        self.rpc_count = 0
+        self.recorded_flags: list[tuple[int, int]] = []  # (opcode, flags)
+
+        if unix_path is not None:
+            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._sock.bind(unix_path)
+            self._sock.listen(32)
+            self.addr = unix_path
+            self.url = f"unix://{unix_path}"
+        else:
+            self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._sock.bind(("127.0.0.1", 0))
+            self._sock.listen(32)
+            host, port = self._sock.getsockname()
+            self.addr = f"{host}:{port}"
+            self.url = f"rvdt://{host}:{port}"
+
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=3.0)
+
+    def _accept_loop(self) -> None:
+        self._sock.settimeout(0.1)
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if self.unix_path is None:
+                try:
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            with self._lock:
+                self.accepted_connections += 1
+            threading.Thread(target=self._serve_conn, args=(conn,), daemon=True).start()
+
+    @staticmethod
+    def _err_str(status: StatusCode, msg: str) -> tuple[int, bytes]:
+        w = BufWriter()
+        w.write_str(msg)
+        return int(status), w.to_bytes()
+
+    def _serve_conn(self, conn: socket.socket) -> None:
+        conn.settimeout(0.2)
+        non_hello_count = 0
+        try:
+            while not self._stop.is_set():
+                try:
+                    raw_hdr = _recv_exact(conn, HEADER_SIZE)
+                except socket.timeout:
+                    continue
+                except (EOFError, OSError):
+                    break
+
+                magic, version, flags, opcode, _req_status, stream_id, payload_len = (
+                    HEADER_STRUCT.unpack(raw_hdr)
+                )
+                if magic != DATA_FRAME_MAGIC or version != DATA_PROTO_VERSION:
+                    status, resp = self._err_str(
+                        StatusCode.INVALID_FRAME, "bad magic or unsupported version"
+                    )
+                    self._send_frame(conn, opcode, status, stream_id, resp)
+                    break
+                if (flags & ~KNOWN_FLAGS_MASK) != 0 or payload_len > MAX_FRAME_PAYLOAD:
+                    status, resp = self._err_str(
+                        StatusCode.INVALID_FRAME, "unknown flags or oversized payload"
+                    )
+                    self._send_frame(conn, opcode, status, stream_id, resp)
+                    break
+
+                conn.settimeout(5.0)
+                try:
+                    payload = _recv_exact(conn, payload_len)
+                except (EOFError, OSError):
+                    break
+                conn.settimeout(0.2)
+
+                with self._lock:
+                    self.recorded_flags.append((opcode, flags))
+                    if opcode != Opcode.HELLO:
+                        self.rpc_count += 1
+                        non_hello_count += 1
+
+                status, resp_payload = self._dispatch(opcode, flags, payload)
+                self._send_frame(conn, opcode, status, stream_id, resp_payload)
+
+                if self.close_after_first_rpc and non_hello_count == 1:
+                    break
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _send_frame(
+        self,
+        conn: socket.socket,
+        opcode: int,
+        status: int,
+        stream_id: int,
+        payload: bytes,
+    ) -> None:
+        magic = DATA_FRAME_MAGIC
+        ver = DATA_PROTO_VERSION
+        resp_flags = FLAG_RESPONSE | FLAG_STREAM_END
+        resp_sid = stream_id
+        resp_len = len(payload)
+
+        corrupt = self.corrupt_next_response
+        if corrupt is not None and opcode != Opcode.HELLO:
+            self.corrupt_next_response = None
+            if corrupt == "bad_magic":
+                magic = b"NOPE"
+            elif corrupt == "bad_version":
+                ver = 99
+            elif corrupt == "unknown_flags":
+                resp_flags |= 0x8000
+            elif corrupt == "missing_response_flag":
+                resp_flags = FLAG_STREAM_END
+            elif corrupt == "bad_stream_id":
+                resp_sid = stream_id + 12345
+            elif corrupt == "oversized_len":
+                resp_len = MAX_FRAME_PAYLOAD + 1
+                payload = b""
+
+        hdr = HEADER_STRUCT.pack(magic, ver, resp_flags, opcode, status, resp_sid, resp_len)
+        conn.sendall(hdr + payload)
+
+    def _sweep_queue_locked(self, qs: _MockQueueState, now: int) -> None:
+        expired = [
+            did for did, inf in qs.in_flight.items() if inf.visible_at_ms <= now
+        ]
+        for did in expired:
+            inf = qs.in_flight.pop(did)
+            qs.queued.appendleft((inf.seq, inf.attempts, inf.payload))
+            qs.total_redelivered += 1
+
+    def _sweep_lock_locked(self, ls: _MockLockState, now: int) -> None:
+        if ls.exclusive is not None and ls.exclusive.expires_at_ms <= now:
+            old = ls.exclusive
+            ls.exclusive = None
+            ls.expired_leases[(old.holder_id, old.fencing_token)] = old.expires_at_ms
+        expired_shared = [
+            hid for hid, h in ls.shared.items() if h.expires_at_ms <= now
+        ]
+        for hid in expired_shared:
+            old = ls.shared.pop(hid)
+            ls.expired_leases[(old.holder_id, old.fencing_token)] = old.expires_at_ms
+
+    def _dispatch(self, opcode: int, flags: int, payload: bytes) -> tuple[int, bytes]:
+        r = BufReader(payload)
+
+        if opcode == Opcode.HELLO:
+            min_v = r.read_u16()
+            max_v = r.read_u16()
+            _client_name = r.read_str()
+            if self.force_hello_version is not None:
+                neg = self.force_hello_version
+            elif min_v <= DATA_PROTO_VERSION <= max_v:
+                neg = DATA_PROTO_VERSION
+            else:
+                return self._err_str(StatusCode.INVALID_FRAME, "incompatible protocol version")
+            w = BufWriter()
+            w.write_u16(neg)
+            w.write_u32(1)
+            w.write_str("local-test-region")
+            w.write_u64(42)
+            w.write_u32(MAX_FRAME_PAYLOAD)
+            return int(StatusCode.OK), w.to_bytes()
+
+        if opcode == Opcode.PING:
+            nonce = r.read_u64()
+            w = BufWriter()
+            w.write_u64(nonce)
+            w.write_u64(_now_ms())
+            return int(StatusCode.OK), w.to_bytes()
+
+        if opcode == Opcode.OPEN_SESSION:
+            ttl_ms = r.read_u64() or 60_000
+            label = r.read_str()
+            with self._lock:
+                sid = self._next_session_id
+                self._next_session_id += 1
+                exp = _now_ms() + ttl_ms
+                self._sessions[sid] = (exp, label)
+            w = BufWriter()
+            w.write_u64(sid)
+            w.write_u64(exp)
+            return int(StatusCode.OK), w.to_bytes()
+
+        if opcode == Opcode.HEARTBEAT_SESSION:
+            sid = r.read_u64()
+            ttl_ms = r.read_u64() or 60_000
+            with self._lock:
+                if sid not in self._sessions:
+                    return self._err_str(StatusCode.NOT_FOUND, f"session {sid} not found")
+                _, label = self._sessions[sid]
+                exp = _now_ms() + ttl_ms
+                self._sessions[sid] = (exp, label)
+            w = BufWriter()
+            w.write_u64(exp)
+            return int(StatusCode.OK), w.to_bytes()
+
+        if opcode == Opcode.CLOSE_SESSION:
+            sid = r.read_u64()
+            reaped = 0
+            with self._cond:
+                self._sessions.pop(sid, None)
+                to_del = [
+                    oid
+                    for oid, obj in self._objects.items()
+                    if obj.ephemeral and obj.session_id == sid
+                ]
+                for oid in to_del:
+                    self._objects.pop(oid, None)
+                    reaped += 1
+                self._cond.notify_all()
+            w = BufWriter()
+            w.write_u32(reaped)
+            return int(StatusCode.OK), w.to_bytes()
+
+        if opcode == Opcode.CREATE_OR_OPEN_OBJECT:
+            kind = ObjectKind(r.read_u8())
+            ns = r.read_str()
+            name = r.read_str()
+            session_id = r.read_u64()
+            consistency = Consistency(r.read_u8())
+            durable_default = r.read_u8() != 0
+            capacity = r.read_u64()
+            max_bytes = r.read_u64()
+            ttl_ms = r.read_u64()
+            obj_flags = r.read_u32()
+            min_val = r.read_opt_i64()
+            max_val = r.read_opt_i64()
+            _home_region = r.read_str()
+
+            with self._lock:
+                if name:
+                    existing_id = self._named.get((ns, name))
+                    if existing_id is not None and existing_id in self._objects:
+                        obj = self._objects[existing_id]
+                        if obj.kind != kind:
+                            return self._err_str(
+                                StatusCode.KIND_MISMATCH,
+                                f"object {ns}/{name} has kind {obj.kind.name}, requested {kind.name}",
+                            )
+                        rt = obj.state.read_token if kind == ObjectKind.FUTURE else 0
+                        wt = obj.state.write_token if kind == ObjectKind.FUTURE else 0
+                        w = BufWriter()
+                        w.write_u64(obj.object_id)
+                        w.write_u8(0)
+                        w.write_u8(int(obj.kind))
+                        w.write_u8(int(obj.consistency))
+                        w.write_u128(rt)
+                        w.write_u128(wt)
+                        return int(StatusCode.OK), w.to_bytes()
+
+                oid = self._next_object_id
+                self._next_object_id += 1
+                read_tok = 0
+                write_tok = 0
+                if kind == ObjectKind.RING:
+                    state: Any = _MockRingState(
+                        capacity=capacity if capacity > 0 else 65536,
+                        max_bytes=max_bytes if max_bytes > 0 else 64 * 1024 * 1024,
+                    )
+                elif kind == ObjectKind.QUEUE:
+                    state = _MockQueueState(
+                        default_vis_ms=ttl_ms if ttl_ms > 0 else 30_000,
+                        single_reader=(obj_flags & OBJ_FLAG_SINGLE_READER) != 0,
+                    )
+                elif kind == ObjectKind.DICT:
+                    state = _MockDictState()
+                elif kind == ObjectKind.COUNTER:
+                    state = _MockCounterState(min_val=min_val, max_val=max_val)
+                elif kind in (ObjectKind.LOCK, ObjectKind.RLOCK, ObjectKind.RWLOCK):
+                    state = _MockLockState(default_ttl_ms=ttl_ms if ttl_ms > 0 else 30_000)
+                elif kind == ObjectKind.FUTURE:
+                    read_tok = int.from_bytes(secrets.token_bytes(16), "little")
+                    write_tok = int.from_bytes(secrets.token_bytes(16), "little")
+                    state = _MockFutureState(read_token=read_tok, write_token=write_tok)
+                else:
+                    return self._err_str(StatusCode.INVALID_ARGUMENT, f"unknown kind {kind}")
+
+                obj = _MockObject(
+                    object_id=oid,
+                    kind=kind,
+                    namespace=ns,
+                    name=name,
+                    ephemeral=(name == ""),
+                    session_id=session_id,
+                    consistency=consistency,
+                    durable_default=durable_default,
+                    state=state,
+                )
+                self._objects[oid] = obj
+                if name:
+                    self._named[(ns, name)] = oid
+
+            w = BufWriter()
+            w.write_u64(oid)
+            w.write_u8(1)
+            w.write_u8(int(kind))
+            w.write_u8(int(consistency))
+            w.write_u128(read_tok)
+            w.write_u128(write_tok)
+            return int(StatusCode.OK), w.to_bytes()
+
+        if opcode == Opcode.DELETE_OBJECT:
+            oid = r.read_u64()
+            with self._cond:
+                obj = self._objects.pop(oid, None)
+                if obj is not None and obj.name:
+                    self._named.pop((obj.namespace, obj.name), None)
+                self._cond.notify_all()
+            w = BufWriter()
+            w.write_u8(1 if obj is not None else 0)
+            return int(StatusCode.OK), w.to_bytes()
+
+        if opcode == Opcode.LIST_OBJECTS:
+            ns_filter = r.read_str()
+            kind_filter = r.read_u8()
+            with self._lock:
+                items = [
+                    o
+                    for o in self._objects.values()
+                    if (not ns_filter or o.namespace == ns_filter)
+                    and (kind_filter == 0 or int(o.kind) == kind_filter)
+                ]
+            w = BufWriter()
+            w.write_u32(len(items))
+            for o in items:
+                w.write_u64(o.object_id)
+                w.write_u8(int(o.kind))
+                w.write_u8(1 if o.ephemeral else 0)
+                w.write_u8(int(o.consistency))
+                w.write_str(o.namespace)
+                w.write_str(o.name)
+            return int(StatusCode.OK), w.to_bytes()
+
+        if opcode == Opcode.CANCEL_STREAM:
+            _target = r.read_u64()
+            w = BufWriter()
+            w.write_u8(1)
+            return int(StatusCode.OK), w.to_bytes()
+
+        # All remaining opcodes start with object_id: u64
+        oid = r.read_u64()
+        with self._cond:
+            obj = self._objects.get(oid)
+            if obj is None:
+                return self._err_str(StatusCode.NOT_FOUND, f"object {oid} not found")
+
+            # --- Ring ---
+            if opcode == Opcode.RING_APPEND:
+                if obj.kind != ObjectKind.RING:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Ring")
+                rs: _MockRingState = obj.state
+                count = r.read_u32()
+                items = [r.read_bytes() for _ in range(count)]
+                if count == 0:
+                    first_seq = rs.tail_seq
+                    last_seq = rs.tail_seq
+                else:
+                    first_seq = rs.tail_seq
+                    for raw in items:
+                        seq = rs.tail_seq
+                        rs.tail_seq += 1
+                        rs.entries.append((seq, raw))
+                        rs.total_bytes += len(raw)
+                        while len(rs.entries) > rs.capacity or (
+                            rs.total_bytes > rs.max_bytes and len(rs.entries) > 1
+                        ):
+                            _, old_raw = rs.entries.popleft()
+                            rs.total_bytes -= len(old_raw)
+                    rs.earliest_seq = rs.entries[0][0] if rs.entries else rs.tail_seq
+                    last_seq = rs.tail_seq - 1
+                    self._cond.notify_all()
+                w = BufWriter()
+                w.write_u64(first_seq)
+                w.write_u64(last_seq)
+                w.write_u64(rs.tail_seq)
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.RING_FETCH:
+                if obj.kind != ObjectKind.RING:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Ring")
+                rs = obj.state
+                reader_id = r.read_str()
+                from_seq = r.read_u64()
+                max_items = r.read_u32()
+                max_bytes = r.read_u32() or (4 * 1024 * 1024)
+                wait_ms = r.read_u32()
+                deadline = time.monotonic() + (wait_ms / 1000.0)
+                while True:
+                    cur = (
+                        rs.cursors.get(reader_id, rs.earliest_seq)
+                        if from_seq == RING_FROM_CURSOR
+                        else from_seq
+                    )
+                    if cur < rs.earliest_seq:
+                        w = BufWriter()
+                        w.write_u64(cur)
+                        w.write_u64(rs.earliest_seq)
+                        w.write_u64(rs.tail_seq)
+                        w.write_str("reader lagged behind ring retention")
+                        return int(StatusCode.RING_LAGGED), w.to_bytes()
+
+                    batch: list[tuple[int, bytes]] = []
+                    used_bytes = 0
+                    for seq, raw in rs.entries:
+                        if seq < cur:
+                            continue
+                        if max_items > 0 and len(batch) >= max_items:
+                            break
+                        if batch and used_bytes + len(raw) > max_bytes:
+                            break
+                        batch.append((seq, raw))
+                        used_bytes += len(raw)
+                    if batch or wait_ms == 0 or time.monotonic() >= deadline or self._stop.is_set():
+                        next_seq = (batch[-1][0] + 1) if batch else cur
+                        rs.cursors[reader_id] = next_seq
+                        w = BufWriter()
+                        w.write_u64(next_seq)
+                        w.write_u64(rs.tail_seq)
+                        w.write_u32(len(batch))
+                        for seq, raw in batch:
+                            w.write_u64(seq)
+                            w.write_bytes(raw)
+                        return int(StatusCode.OK), w.to_bytes()
+                    self._cond.wait(timeout=max(0.005, deadline - time.monotonic()))
+
+            if opcode == Opcode.RING_SEEK:
+                if obj.kind != ObjectKind.RING:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Ring")
+                rs = obj.state
+                reader_id = r.read_str()
+                target = r.read_u64()
+                if target == RING_SEEK_TAIL:
+                    new_cur = rs.tail_seq
+                elif target == RING_SEEK_EARLIEST:
+                    new_cur = rs.earliest_seq
+                else:
+                    new_cur = target
+                rs.cursors[reader_id] = new_cur
+                w = BufWriter()
+                w.write_u64(new_cur)
+                w.write_u64(rs.earliest_seq)
+                w.write_u64(rs.tail_seq)
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.RING_STATS:
+                if obj.kind != ObjectKind.RING:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Ring")
+                rs = obj.state
+                w = BufWriter()
+                w.write_u64(rs.earliest_seq)
+                w.write_u64(rs.tail_seq)
+                w.write_u64(len(rs.entries))
+                w.write_u64(rs.total_bytes)
+                w.write_u64(rs.capacity)
+                return int(StatusCode.OK), w.to_bytes()
+
+            # --- Queue ---
+            if opcode == Opcode.QUEUE_PUT:
+                if obj.kind != ObjectKind.QUEUE:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Queue")
+                qs: _MockQueueState = obj.state
+                count = r.read_u32()
+                items = [r.read_bytes() for _ in range(count)]
+                if count == 0:
+                    first_seq = qs.next_seq
+                    last_seq = qs.next_seq
+                else:
+                    first_seq = qs.next_seq
+                    for raw in items:
+                        seq = qs.next_seq
+                        qs.next_seq += 1
+                        qs.queued.append((seq, 0, raw))
+                        qs.total_enqueued += 1
+                    last_seq = qs.next_seq - 1
+                    self._cond.notify_all()
+                w = BufWriter()
+                w.write_u64(first_seq)
+                w.write_u64(last_seq)
+                w.write_u64(len(qs.queued) + len(qs.in_flight))
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.QUEUE_GET:
+                if obj.kind != ObjectKind.QUEUE:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Queue")
+                qs = obj.state
+                consumer_id = r.read_str()
+                max_items = max(1, r.read_u32())
+                wait_ms = r.read_u32()
+                vis_ms = r.read_u64() or qs.default_vis_ms
+                auto_ack = r.read_u8() != 0
+                deadline = time.monotonic() + (wait_ms / 1000.0)
+                while True:
+                    now = _now_ms()
+                    self._sweep_queue_locked(qs, now)
+                    if qs.queued or wait_ms == 0 or time.monotonic() >= deadline or self._stop.is_set():
+                        delivered: list[tuple[int, int, int, bytes]] = []
+                        while qs.queued and len(delivered) < max_items:
+                            seq, prev_attempts, raw = qs.queued.popleft()
+                            attempts = prev_attempts + 1
+                            if qs.single_reader or auto_ack:
+                                qs.total_acked += 1
+                                delivered.append((0, seq, attempts, raw))
+                            else:
+                                did = qs.next_delivery_id
+                                qs.next_delivery_id += 1
+                                qs.in_flight[did] = _MockQueueInFlight(
+                                    delivery_id=did,
+                                    seq=seq,
+                                    attempts=attempts,
+                                    payload=raw,
+                                    consumer_id=consumer_id,
+                                    visible_at_ms=now + vis_ms,
+                                )
+                                delivered.append((did, seq, attempts, raw))
+                        w = BufWriter()
+                        w.write_u32(len(delivered))
+                        for did, seq, attempts, raw in delivered:
+                            w.write_u64(did)
+                            w.write_u64(seq)
+                            w.write_u32(attempts)
+                            w.write_bytes(raw)
+                        return int(StatusCode.OK), w.to_bytes()
+                    self._cond.wait(timeout=min(0.05, max(0.005, deadline - time.monotonic())))
+
+            if opcode == Opcode.QUEUE_ACK:
+                if obj.kind != ObjectKind.QUEUE:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Queue")
+                qs = obj.state
+                count = r.read_u32()
+                acked = 0
+                for _ in range(count):
+                    did = r.read_u64()
+                    if qs.in_flight.pop(did, None) is not None:
+                        qs.total_acked += 1
+                        acked += 1
+                w = BufWriter()
+                w.write_u32(acked)
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.QUEUE_NACK:
+                if obj.kind != ObjectKind.QUEUE:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Queue")
+                qs = obj.state
+                count = r.read_u32()
+                requeued = 0
+                for _ in range(count):
+                    did = r.read_u64()
+                    inf = qs.in_flight.pop(did, None)
+                    if inf is not None:
+                        qs.queued.appendleft((inf.seq, inf.attempts, inf.payload))
+                        qs.total_redelivered += 1
+                        requeued += 1
+                if requeued > 0:
+                    self._cond.notify_all()
+                w = BufWriter()
+                w.write_u32(requeued)
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.QUEUE_STATS:
+                if obj.kind != ObjectKind.QUEUE:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Queue")
+                qs = obj.state
+                self._sweep_queue_locked(qs, _now_ms())
+                w = BufWriter()
+                w.write_u64(len(qs.queued))
+                w.write_u64(len(qs.in_flight))
+                w.write_u64(qs.total_enqueued)
+                w.write_u64(qs.total_acked)
+                w.write_u64(qs.total_redelivered)
+                w.write_u8(1 if qs.single_reader else 0)
+                return int(StatusCode.OK), w.to_bytes()
+
+            # --- Dict ---
+            if opcode == Opcode.DICT_GET:
+                if obj.kind != ObjectKind.DICT:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Dict")
+                ds: _MockDictState = obj.state
+                count = r.read_u32()
+                keys = [r.read_bytes() for _ in range(count)]
+                w = BufWriter()
+                w.write_u32(len(keys))
+                for k in keys:
+                    entry = ds.data.get(k)
+                    if entry is None:
+                        w.write_u8(0)
+                    else:
+                        w.write_u8(1)
+                        w.write_u64(entry[0])
+                        w.write_bytes(entry[1])
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.DICT_PUT:
+                if obj.kind != ObjectKind.DICT:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Dict")
+                ds = obj.state
+                count = r.read_u32()
+                pairs = [(r.read_bytes(), r.read_bytes()) for _ in range(count)]
+                if pairs:
+                    ds.version += 1
+                    for k, v in pairs:
+                        ds.data[k] = (ds.version, v)
+                w = BufWriter()
+                w.write_u64(ds.version)
+                w.write_u32(len(pairs))
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.DICT_DELETE:
+                if obj.kind != ObjectKind.DICT:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Dict")
+                ds = obj.state
+                count = r.read_u32()
+                keys = [r.read_bytes() for _ in range(count)]
+                deleted = 0
+                for k in keys:
+                    if ds.data.pop(k, None) is not None:
+                        deleted += 1
+                if deleted > 0:
+                    ds.version += 1
+                w = BufWriter()
+                w.write_u32(deleted)
+                w.write_u64(ds.version)
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.DICT_CAS:
+                if obj.kind != ObjectKind.DICT:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Dict")
+                ds = obj.state
+                key = r.read_bytes()
+                expected = r.read_opt_bytes()
+                new_val = r.read_opt_bytes()
+                cur_entry = ds.data.get(key)
+                cur_bytes = None if cur_entry is None else cur_entry[1]
+                if cur_bytes == expected:
+                    ds.version += 1
+                    if new_val is None:
+                        ds.data.pop(key, None)
+                    else:
+                        ds.data[key] = (ds.version, new_val)
+                    swapped = 1
+                    out_cur = new_val
+                else:
+                    swapped = 0
+                    out_cur = cur_bytes
+                w = BufWriter()
+                w.write_u8(swapped)
+                w.write_u64(ds.version)
+                w.write_opt_bytes(out_cur)
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.DICT_KEYS:
+                if obj.kind != ObjectKind.DICT:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Dict")
+                ds = obj.state
+                prefix = r.read_bytes()
+                cursor = r.read_u64()
+                limit = r.read_u32()
+                matched = sorted(k for k in ds.data.keys() if k.startswith(prefix))
+                total_len = len(matched)
+                page = matched[cursor : cursor + limit] if limit > 0 else matched[cursor:]
+                next_cur = cursor + len(page)
+                done = 1 if next_cur >= total_len else 0
+                w = BufWriter()
+                w.write_u64(next_cur)
+                w.write_u8(done)
+                w.write_u64(total_len)
+                w.write_u32(len(page))
+                for k in page:
+                    w.write_bytes(k)
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.DICT_TX:
+                if obj.kind != ObjectKind.DICT:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Dict")
+                ds = obj.state
+                check_count = r.read_u32()
+                checks = [(r.read_bytes(), r.read_u64()) for _ in range(check_count)]
+                write_count = r.read_u32()
+                writes: list[tuple[int, bytes, bytes]] = []
+                for _ in range(write_count):
+                    op = r.read_u8()
+                    k = r.read_bytes()
+                    v = r.read_bytes() if op == DICT_TX_OP_PUT else b""
+                    writes.append((op, k, v))
+                for k, exp_ver in checks:
+                    cur = ds.data.get(k)
+                    cur_ver = 0 if cur is None else cur[0]
+                    if cur_ver != exp_ver:
+                        return self._err_str(
+                            StatusCode.TX_CONFLICT,
+                            f"version mismatch on key {k!r}: expected {exp_ver}, actual {cur_ver}",
+                        )
+                ds.version += 1
+                for op, k, v in writes:
+                    if op == DICT_TX_OP_PUT:
+                        ds.data[k] = (ds.version, v)
+                    elif op == DICT_TX_OP_DELETE:
+                        ds.data.pop(k, None)
+                w = BufWriter()
+                w.write_u8(1)
+                w.write_u64(ds.version)
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.DICT_LEN:
+                if obj.kind != ObjectKind.DICT:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Dict")
+                ds = obj.state
+                w = BufWriter()
+                w.write_u64(len(ds.data))
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.DICT_CLEAR:
+                if obj.kind != ObjectKind.DICT:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Dict")
+                ds = obj.state
+                cleared = len(ds.data)
+                ds.data.clear()
+                if cleared > 0:
+                    ds.version += 1
+                w = BufWriter()
+                w.write_u64(cleared)
+                w.write_u64(ds.version)
+                return int(StatusCode.OK), w.to_bytes()
+
+            # --- Counter ---
+            if opcode == Opcode.COUNTER_ADD:
+                if obj.kind != ObjectKind.COUNTER:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Counter")
+                cs: _MockCounterState = obj.state
+                delta = r.read_i64()
+                candidate = cs.value + delta
+                if (cs.min_val is not None and candidate < cs.min_val) or (
+                    cs.max_val is not None and candidate > cs.max_val
+                ):
+                    w = BufWriter()
+                    w.write_i64(cs.value)
+                    w.write_opt_i64(cs.min_val)
+                    w.write_opt_i64(cs.max_val)
+                    w.write_str(f"counter delta {delta} violates bounds")
+                    return int(StatusCode.BOUND_VIOLATED), w.to_bytes()
+                cs.value = candidate
+                w = BufWriter()
+                w.write_i64(cs.value)
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.COUNTER_GET:
+                if obj.kind != ObjectKind.COUNTER:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Counter")
+                cs = obj.state
+                w = BufWriter()
+                w.write_i64(cs.value)
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.COUNTER_SET:
+                if obj.kind != ObjectKind.COUNTER:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Counter")
+                cs = obj.state
+                new_val = r.read_i64()
+                if (cs.min_val is not None and new_val < cs.min_val) or (
+                    cs.max_val is not None and new_val > cs.max_val
+                ):
+                    w = BufWriter()
+                    w.write_i64(cs.value)
+                    w.write_opt_i64(cs.min_val)
+                    w.write_opt_i64(cs.max_val)
+                    w.write_str(f"counter set {new_val} violates bounds")
+                    return int(StatusCode.BOUND_VIOLATED), w.to_bytes()
+                prev = cs.value
+                cs.value = new_val
+                w = BufWriter()
+                w.write_i64(prev)
+                w.write_i64(cs.value)
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.COUNTER_CAS:
+                if obj.kind != ObjectKind.COUNTER:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Counter")
+                cs = obj.state
+                expected = r.read_i64()
+                new_val = r.read_i64()
+                if cs.value != expected:
+                    w = BufWriter()
+                    w.write_u8(0)
+                    w.write_i64(cs.value)
+                    return int(StatusCode.OK), w.to_bytes()
+                if (cs.min_val is not None and new_val < cs.min_val) or (
+                    cs.max_val is not None and new_val > cs.max_val
+                ):
+                    w = BufWriter()
+                    w.write_i64(cs.value)
+                    w.write_opt_i64(cs.min_val)
+                    w.write_opt_i64(cs.max_val)
+                    w.write_str("counter CAS violates bounds")
+                    return int(StatusCode.BOUND_VIOLATED), w.to_bytes()
+                cs.value = new_val
+                w = BufWriter()
+                w.write_u8(1)
+                w.write_i64(cs.value)
+                return int(StatusCode.OK), w.to_bytes()
+
+            # --- Lock / RLock / RWLock ---
+            if opcode == Opcode.LOCK_ACQUIRE:
+                if obj.kind not in (ObjectKind.LOCK, ObjectKind.RLOCK, ObjectKind.RWLOCK):
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Lock")
+                ls: _MockLockState = obj.state
+                holder_id = r.read_str()
+                mode = r.read_u8()
+                ttl_ms = r.read_u64() or ls.default_ttl_ms
+                wait_ms = r.read_u32()
+                deadline = time.monotonic() + (wait_ms / 1000.0)
+                while True:
+                    now = _now_ms()
+                    self._sweep_lock_locked(ls, now)
+                    granted: _MockLockHolder | None = None
+                    if mode == LockMode.SHARED:
+                        if ls.exclusive is None:
+                            if holder_id in ls.shared:
+                                h = ls.shared[holder_id]
+                                h.depth += 1
+                                h.expires_at_ms = now + ttl_ms
+                                granted = h
+                            else:
+                                tok = ls.next_token
+                                ls.next_token += 1
+                                h = _MockLockHolder(
+                                    holder_id=holder_id,
+                                    mode=mode,
+                                    fencing_token=tok,
+                                    expires_at_ms=now + ttl_ms,
+                                    depth=1,
+                                )
+                                ls.shared[holder_id] = h
+                                ls.last_active_holder = holder_id
+                                ls.last_active_token = tok
+                                granted = h
+                    elif mode == LockMode.REENTRANT:
+                        if ls.exclusive is not None and ls.exclusive.holder_id == holder_id:
+                            ls.exclusive.depth += 1
+                            ls.exclusive.expires_at_ms = now + ttl_ms
+                            granted = ls.exclusive
+                        elif ls.exclusive is None and not ls.shared:
+                            tok = ls.next_token
+                            ls.next_token += 1
+                            h = _MockLockHolder(
+                                holder_id=holder_id,
+                                mode=mode,
+                                fencing_token=tok,
+                                expires_at_ms=now + ttl_ms,
+                                depth=1,
+                            )
+                            ls.exclusive = h
+                            ls.last_active_holder = holder_id
+                            ls.last_active_token = tok
+                            granted = h
+                    else:  # Exclusive
+                        if ls.exclusive is None and not ls.shared:
+                            tok = ls.next_token
+                            ls.next_token += 1
+                            h = _MockLockHolder(
+                                holder_id=holder_id,
+                                mode=mode,
+                                fencing_token=tok,
+                                expires_at_ms=now + ttl_ms,
+                                depth=1,
+                            )
+                            ls.exclusive = h
+                            ls.last_active_holder = holder_id
+                            ls.last_active_token = tok
+                            granted = h
+
+                    if granted is not None:
+                        w = BufWriter()
+                        w.write_u64(granted.fencing_token)
+                        w.write_u64(granted.expires_at_ms)
+                        w.write_u32(granted.depth)
+                        return int(StatusCode.OK), w.to_bytes()
+
+                    if wait_ms == 0:
+                        cur_tok = (
+                            ls.exclusive.fencing_token
+                            if ls.exclusive is not None
+                            else next(iter(ls.shared.values())).fencing_token
+                        )
+                        cur_exp = (
+                            ls.exclusive.expires_at_ms
+                            if ls.exclusive is not None
+                            else next(iter(ls.shared.values())).expires_at_ms
+                        )
+                        w = BufWriter()
+                        w.write_u64(cur_tok)
+                        w.write_u64(cur_exp)
+                        w.write_str("lock is held by another holder")
+                        return int(StatusCode.LOCK_CONTENDED), w.to_bytes()
+
+                    if time.monotonic() >= deadline or self._stop.is_set():
+                        return self._err_str(StatusCode.TIMEOUT, "timed out waiting for lock")
+                    self._cond.wait(timeout=min(0.05, max(0.005, deadline - time.monotonic())))
+
+            if opcode == Opcode.LOCK_RELEASE:
+                ls = obj.state
+                holder_id = r.read_str()
+                token = r.read_u64()
+                now = _now_ms()
+                self._sweep_lock_locked(ls, now)
+                if ls.exclusive is not None and ls.exclusive.holder_id == holder_id and ls.exclusive.fencing_token == token:
+                    ls.exclusive.depth -= 1
+                    rem = ls.exclusive.depth
+                    if rem == 0:
+                        ls.exclusive = None
+                        self._cond.notify_all()
+                    w = BufWriter()
+                    w.write_u32(rem)
+                    return int(StatusCode.OK), w.to_bytes()
+                if holder_id in ls.shared and ls.shared[holder_id].fencing_token == token:
+                    ls.shared[holder_id].depth -= 1
+                    rem = ls.shared[holder_id].depth
+                    if rem == 0:
+                        ls.shared.pop(holder_id, None)
+                        self._cond.notify_all()
+                    w = BufWriter()
+                    w.write_u32(rem)
+                    return int(StatusCode.OK), w.to_bytes()
+                return self._check_failed_lock(ls, holder_id, token)
+
+            if opcode == Opcode.LOCK_RENEW:
+                ls = obj.state
+                holder_id = r.read_str()
+                token = r.read_u64()
+                ttl_ms = r.read_u64() or ls.default_ttl_ms
+                now = _now_ms()
+                self._sweep_lock_locked(ls, now)
+                if ls.exclusive is not None and ls.exclusive.holder_id == holder_id and ls.exclusive.fencing_token == token:
+                    ls.exclusive.expires_at_ms = now + ttl_ms
+                    w = BufWriter()
+                    w.write_u64(token)
+                    w.write_u64(ls.exclusive.expires_at_ms)
+                    return int(StatusCode.OK), w.to_bytes()
+                if holder_id in ls.shared and ls.shared[holder_id].fencing_token == token:
+                    ls.shared[holder_id].expires_at_ms = now + ttl_ms
+                    w = BufWriter()
+                    w.write_u64(token)
+                    w.write_u64(ls.shared[holder_id].expires_at_ms)
+                    return int(StatusCode.OK), w.to_bytes()
+                return self._check_failed_lock(ls, holder_id, token)
+
+            if opcode == Opcode.LOCK_CHECK:
+                ls = obj.state
+                holder_id = r.read_str()
+                token = r.read_u64()
+                now = _now_ms()
+                self._sweep_lock_locked(ls, now)
+                if ls.exclusive is not None and ls.exclusive.holder_id == holder_id and ls.exclusive.fencing_token == token:
+                    w = BufWriter()
+                    w.write_u64(token)
+                    w.write_u64(ls.exclusive.expires_at_ms)
+                    w.write_u32(ls.exclusive.depth)
+                    w.write_u8(0)
+                    return int(StatusCode.OK), w.to_bytes()
+                if holder_id in ls.shared and ls.shared[holder_id].fencing_token == token:
+                    h = ls.shared[holder_id]
+                    w = BufWriter()
+                    w.write_u64(token)
+                    w.write_u64(h.expires_at_ms)
+                    w.write_u32(h.depth)
+                    w.write_u8(0)
+                    return int(StatusCode.OK), w.to_bytes()
+                return self._check_failed_lock(ls, holder_id, token)
+
+            # --- Future ---
+            if opcode == Opcode.FUTURE_RESOLVE:
+                if obj.kind != ObjectKind.FUTURE:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Future")
+                fs: _MockFutureState = obj.state
+                wt = r.read_u128()
+                is_err = r.read_u8() != 0
+                err_code = r.read_u32()
+                raw_payload = r.read_bytes()
+                if wt != fs.write_token:
+                    return self._err_str(StatusCode.UNAUTHORIZED, "invalid write_token")
+                if fs.resolved:
+                    return self._err_str(
+                        StatusCode.FUTURE_ALREADY_RESOLVED, "future already resolved"
+                    )
+                fs.resolved = True
+                fs.is_error = is_err
+                fs.error_code = err_code
+                fs.payload = raw_payload
+                fs.resolved_at_ms = _now_ms()
+                self._cond.notify_all()
+                w = BufWriter()
+                w.write_u64(fs.resolved_at_ms)
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.FUTURE_AWAIT:
+                if obj.kind != ObjectKind.FUTURE:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Future")
+                fs = obj.state
+                rt = r.read_u128()
+                wait_ms = r.read_u32()
+                if rt != fs.read_token:
+                    return self._err_str(StatusCode.UNAUTHORIZED, "invalid read_token")
+                deadline = time.monotonic() + (wait_ms / 1000.0)
+                while not fs.resolved and wait_ms > 0 and time.monotonic() < deadline and not self._stop.is_set():
+                    self._cond.wait(timeout=min(0.05, max(0.005, deadline - time.monotonic())))
+                w = BufWriter()
+                if fs.resolved:
+                    w.write_u8(1)
+                    w.write_u8(1 if fs.is_error else 0)
+                    w.write_u32(fs.error_code)
+                    w.write_bytes(fs.payload)
+                else:
+                    w.write_u8(0)
+                    w.write_u8(0)
+                    w.write_u32(0)
+                    w.write_bytes(b"")
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.FUTURE_SUBSCRIBE:
+                if obj.kind != ObjectKind.FUTURE:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Future")
+                fs = obj.state
+                rt = r.read_u128()
+                sub_id = r.read_str()
+                wait_ms = r.read_u32()
+                if rt != fs.read_token:
+                    return self._err_str(StatusCode.UNAUTHORIZED, "invalid read_token")
+                deadline = time.monotonic() + (wait_ms / 1000.0)
+                while not fs.resolved and wait_ms > 0 and time.monotonic() < deadline and not self._stop.is_set():
+                    self._cond.wait(timeout=min(0.05, max(0.005, deadline - time.monotonic())))
+                w = BufWriter()
+                if fs.resolved and sub_id not in fs.acked_subs:
+                    did = fs.next_delivery_id
+                    fs.next_delivery_id += 1
+                    fs.deliveries[did] = sub_id
+                    w.write_u8(1)
+                    w.write_u64(did)
+                    w.write_u8(1 if fs.is_error else 0)
+                    w.write_u32(fs.error_code)
+                    w.write_bytes(fs.payload)
+                else:
+                    w.write_u8(0)
+                    w.write_u64(0)
+                    w.write_u8(0)
+                    w.write_u32(0)
+                    w.write_bytes(b"")
+                return int(StatusCode.OK), w.to_bytes()
+
+            if opcode == Opcode.FUTURE_ACK_NOTIFICATION:
+                if obj.kind != ObjectKind.FUTURE:
+                    return self._err_str(StatusCode.KIND_MISMATCH, "not a Future")
+                fs = obj.state
+                did = r.read_u64()
+                sub = fs.deliveries.pop(did, None)
+                acked = 0
+                if sub is not None:
+                    fs.acked_subs.add(sub)
+                    acked = 1
+                w = BufWriter()
+                w.write_u8(acked)
+                return int(StatusCode.OK), w.to_bytes()
+
+        return self._err_str(StatusCode.INVALID_FRAME, f"unknown opcode 0x{opcode:04x}")
+
+    def _check_failed_lock(
+        self,
+        ls: _MockLockState,
+        holder_id: str,
+        token: int,
+    ) -> tuple[int, bytes]:
+        # If another holder currently holds the lock -> LockTaken!
+        if ls.exclusive is not None and (
+            ls.exclusive.holder_id != holder_id or ls.exclusive.fencing_token != token
+        ):
+            w = BufWriter()
+            w.write_u64(ls.exclusive.fencing_token)
+            w.write_str(ls.exclusive.holder_id)
+            w.write_str(f"lock taken by {ls.exclusive.holder_id}")
+            return int(StatusCode.LOCK_TAKEN), w.to_bytes()
+        if ls.shared and (
+            holder_id not in ls.shared or ls.shared[holder_id].fencing_token != token
+        ):
+            other = next(iter(ls.shared.values()))
+            w = BufWriter()
+            w.write_u64(other.fencing_token)
+            w.write_str(other.holder_id)
+            w.write_str(f"lock taken by {other.holder_id}")
+            return int(StatusCode.LOCK_TAKEN), w.to_bytes()
+        # If this lease expired -> LockExpired!
+        exp_at = ls.expired_leases.get((holder_id, token))
+        if exp_at is not None:
+            w = BufWriter()
+            w.write_u64(exp_at)
+            w.write_u64(token)
+            w.write_str("lock lease expired")
+            return int(StatusCode.LOCK_EXPIRED), w.to_bytes()
+        return self._err_str(StatusCode.LOCK_NOT_HELD, "lock not held")
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+
+class TestRvdtWireAndTransport(unittest.TestCase):
+    def test_url_resolution_and_validation(self) -> None:
+        self.assertEqual(resolve_data_url(None, {"RVISOR_DATA_URL": "127.0.0.1:9000"}), "127.0.0.1:9000")
+        self.assertEqual(resolve_data_url("rvdt://127.0.0.1:9001", {}), "rvdt://127.0.0.1:9001")
+        with self.assertRaises(rvisor.ConfigurationError):
+            resolve_data_url(None, {})
+
+        for bad in (
+            "",
+            "http://127.0.0.1:9000",
+            "rvdt://127.0.0.1:0",
+            "rvdt://127.0.0.1:70000",
+            "rvdt://user@127.0.0.1:9000",
+            "rvdt://127.0.0.1:9000/path",
+            "rvdt://127.0.0.1:9000?q=1",
+            "rvdt://[::1",
+            "127.0.0.1",
+            "unix://host/path.sock",
+            "unix://",
+            "127.0.0.1:9000\r\n",
+        ):
+            with self.assertRaises(rvisor.ConfigurationError, msg=f"bad={bad!r}"):
+                DataClient(url=bad)
+
+    def test_all_status_codes_0_through_20_decoding(self) -> None:
+        # 1..5, 10, 11, 12, 13, 15, 16, 17, 19, 20 carry `msg: str`
+        simple_cases = [
+            (1, rvisor.DataError),
+            (2, rvisor.DataError),
+            (3, rvisor.DataError),
+            (4, rvisor.DataError),
+            (5, rvisor.DataError),
+            (10, rvisor.LockNotHeldError),
+            (11, rvisor.FutureResolvedError),
+            (12, rvisor.DataError),
+            (13, rvisor.CasMismatchError),
+            (15, rvisor.TxConflictError),
+            (16, rvisor.DataTimeoutError),
+            (17, rvisor.DataError),
+            (19, rvisor.DataError),
+            (20, rvisor.DataError),
+        ]
+        for code, expected_cls in simple_cases:
+            w = BufWriter()
+            w.write_str(f"msg-{code}")
+            err = decode_status_error(code, w.to_bytes())
+            self.assertIsInstance(err, expected_cls)
+            self.assertIsInstance(err, rvisor.DataError)
+            self.assertEqual(err.status_code, code)
+            self.assertEqual(err.message, f"msg-{code}")
+            if code == 16:
+                self.assertIsInstance(err, rvisor.TimeoutError)
+
+        # 6 RingLagged
+        w = BufWriter()
+        w.write_u64(10)
+        w.write_u64(50)
+        w.write_u64(100)
+        w.write_str("lagged")
+        e6 = decode_status_error(6, w.to_bytes())
+        self.assertIsInstance(e6, rvisor.RingLaggedError)
+        assert isinstance(e6, rvisor.RingLaggedError)
+        self.assertEqual((e6.requested_seq, e6.earliest_seq, e6.tail_seq, e6.message), (10, 50, 100, "lagged"))
+
+        # 7 LockContended
+        w = BufWriter()
+        w.write_u64(77)
+        w.write_u64(99999)
+        w.write_str("busy")
+        e7 = decode_status_error(7, w.to_bytes())
+        self.assertIsInstance(e7, rvisor.LockContendedError)
+        assert isinstance(e7, rvisor.LockContendedError)
+        self.assertEqual((e7.current_token, e7.expires_at_ms, e7.message), (77, 99999, "busy"))
+
+        # 8 LockExpired
+        w = BufWriter()
+        w.write_u64(123456)
+        w.write_u64(9)
+        w.write_str("expired")
+        e8 = decode_status_error(8, w.to_bytes())
+        self.assertIsInstance(e8, rvisor.LockExpiredError)
+        assert isinstance(e8, rvisor.LockExpiredError)
+        self.assertEqual((e8.expired_at_ms, e8.last_token, e8.message), (123456, 9, "expired"))
+
+        # 9 LockTaken
+        w = BufWriter()
+        w.write_u64(12)
+        w.write_str("holder-b")
+        w.write_str("taken")
+        e9 = decode_status_error(9, w.to_bytes())
+        self.assertIsInstance(e9, rvisor.LockTakenError)
+        assert isinstance(e9, rvisor.LockTakenError)
+        self.assertEqual((e9.current_token, e9.current_holder, e9.message), (12, "holder-b", "taken"))
+
+        # 14 BoundViolated
+        w = BufWriter()
+        w.write_i64(-5)
+        w.write_opt_i64(0)
+        w.write_opt_i64(None)
+        w.write_str("below min")
+        e14 = decode_status_error(14, w.to_bytes())
+        self.assertIsInstance(e14, rvisor.BoundViolationError)
+        assert isinstance(e14, rvisor.BoundViolationError)
+        self.assertEqual((e14.current_value, e14.min_value, e14.max_value, e14.message), (-5, 0, None, "below min"))
+
+        # 18 NotLeader
+        w = BufWriter()
+        w.write_str("10.0.0.2:9000")
+        w.write_str("redirect")
+        e18 = decode_status_error(18, w.to_bytes())
+        self.assertIsInstance(e18, rvisor.NotLeaderError)
+        assert isinstance(e18, rvisor.NotLeaderError)
+        self.assertEqual((e18.leader_addr, e18.message), ("10.0.0.2:9000", "redirect"))
+
+    def test_hello_version_mismatch_and_frame_corruption_rejected(self) -> None:
+        bad_ver_srv = _MockRvdtServer(force_hello_version=2)
+        try:
+            with DataClient(url=bad_ver_srv.addr) as dc:
+                with self.assertRaises(rvisor.TransportError):
+                    dc.ping(1)
+        finally:
+            bad_ver_srv.close()
+
+        for fault in (
+            "bad_magic",
+            "bad_version",
+            "unknown_flags",
+            "missing_response_flag",
+            "bad_stream_id",
+            "oversized_len",
+        ):
+            srv = _MockRvdtServer(corrupt_next_response=fault)
+            try:
+                with DataClient(url=srv.url) as dc:
+                    with self.assertRaises(rvisor.TransportError, msg=f"fault={fault}"):
+                        dc.ping(7)
+            finally:
+                srv.close()
+
+    def test_all_url_schemes_unix_socket_pool_reconnect_and_control_ops(self) -> None:
+        srv = _MockRvdtServer()
+        try:
+            # Bare host:port, tcp://, and rvdt:// all connect cleanly.
+            for endpoint in (srv.addr, f"tcp://{srv.addr}", f"rvdt://{srv.addr}"):
+                with DataClient(url=endpoint) as dc:
+                    pong = dc.ping(12345)
+                    self.assertEqual(pong.nonce, 12345)
+                    self.assertGreater(pong.server_time_ms, 0)
+                    self.assertIsNotNone(dc.server_info)
+                    assert dc.server_info is not None
+                    self.assertEqual(dc.server_info.negotiated_version, 1)
+                    self.assertEqual(dc.server_info.region_name, "local-test-region")
+
+            # ListObjects & CancelStream & Session heartbeat/close.
+            with DataClient(url=srv.url) as dc:
+                with dc.session(ttl_ms=5000, label="unit-sess", auto_heartbeat=True) as sess:
+                    exp = sess.heartbeat(ttl_ms=10_000)
+                    self.assertGreater(exp, 0)
+                    desc = dc.create_or_open_object(
+                        ObjectKind.DICT,
+                        namespace="ns-a",
+                        name="",
+                        session_id=sess.session_id,
+                    )
+                    listed = dc.list_objects(namespace="ns-a", kind_filter=ObjectKind.DICT)
+                    self.assertTrue(any(o.object_id == desc.object_id and o.ephemeral for o in listed))
+                    self.assertTrue(dc.cancel_stream(999))
+                # Session exit reaped the ephemeral object.
+                listed_after = dc.list_objects(namespace="ns-a")
+                self.assertFalse(any(o.object_id == desc.object_id for o in listed_after))
+        finally:
+            srv.close()
+
+        # Unix domain socket (`unix:///path/to.sock`) support.
+        with tempfile.TemporaryDirectory(prefix="rvisor-rvdt-unix-") as tmpdir:
+            sock_path = os.path.join(tmpdir, "data.sock")
+            usock_srv = _MockRvdtServer(unix_path=sock_path)
+            try:
+                with DataClient(url=f"unix://{sock_path}") as dc:
+                    self.assertEqual(dc.ping(99).nonce, 99)
+            finally:
+                usock_srv.close()
+
+        # Stale socket reconnect + concurrent thread pool safety.
+        drop_srv = _MockRvdtServer(close_after_first_rpc=True)
+        try:
+            with DataClient(url=drop_srv.url) as dc:
+                self.assertEqual(dc.ping(1).nonce, 1)
+                # Server closed socket after 1st RPC; idempotent ping transparently reconnects.
+                self.assertEqual(dc.ping(2).nonce, 2)
+                self.assertGreaterEqual(drop_srv.accepted_connections, 2)
+
+                with ThreadPoolExecutor(max_workers=6) as ex:
+                    results = list(ex.map(lambda i: dc.ping(i).nonce == i, range(24)))
+                self.assertTrue(all(results))
+        finally:
+            drop_srv.close()
+
+
+class TestDataPrimitives(unittest.TestCase):
+    def setUp(self) -> None:
+        self._old_data_url = os.environ.get("RVISOR_DATA_URL")
+        self._old_api_url = os.environ.get("RVISOR_API_URL")
+        self.srv = _MockRvdtServer()
+        os.environ["RVISOR_DATA_URL"] = self.srv.url
+        rvisor.reset_default_client()
+
+    def tearDown(self) -> None:
+        rvisor.reset_default_client()
+        self.srv.close()
+        if self._old_data_url is None:
+            os.environ.pop("RVISOR_DATA_URL", None)
+        else:
+            os.environ["RVISOR_DATA_URL"] = self._old_data_url
+        if self._old_api_url is None:
+            os.environ.pop("RVISOR_API_URL", None)
+        else:
+            os.environ["RVISOR_API_URL"] = self._old_api_url
+
+    def test_ring_pickle_bytes_lag_seek_blocking_and_durable_flag(self) -> None:
+        with rvisor.Ring("events", capacity=4, durable=True) as ring:
+            s0 = ring.append({"k": 0})
+            self.assertEqual(s0, 0)
+            batch = ring.append_many([{"k": 1}, {"k": 2}])
+            self.assertEqual((batch.first_seq, batch.last_seq, batch.tail_seq), (1, 2, 3))
+
+            # Verify FLAG_DURABLE was sent on wire.
+            append_flags = [f for op, f in self.srv.recorded_flags if op == Opcode.RING_APPEND]
+            self.assertTrue(all((f & FLAG_DURABLE) != 0 for f in append_flags))
+
+            entries = ring.read(reader="r1")
+            self.assertEqual([e.value for e in entries], [{"k": 0}, {"k": 1}, {"k": 2}])
+            self.assertEqual(ring.read(reader="r1"), [])
+
+            # Blocking read wakes up when producer appends.
+            def producer() -> None:
+                time.sleep(0.03)
+                ring.append({"k": 3})
+
+            t = threading.Thread(target=producer, daemon=True)
+            t.start()
+            woken = ring.read(reader="r1", timeout=2.0)
+            t.join(timeout=2.0)
+            self.assertEqual([e.value for e in woken], [{"k": 3}])
+
+            # Independent reader falls behind when ring rolls over capacity=4.
+            ring.seek(0, reader="laggy")
+            ring.append_many([{"k": 4}, {"k": 5}, {"k": 6}])
+            with self.assertRaises(rvisor.RingLaggedError) as ctx:
+                ring.read(reader="laggy")
+            self.assertEqual(ctx.exception.requested_seq, 0)
+            self.assertGreater(ctx.exception.earliest_seq, 0)
+            self.assertEqual(ctx.exception.tail_seq, 7)
+
+            ring.seek_earliest(reader="laggy")
+            caught = ring.read(reader="laggy")
+            self.assertEqual(len(caught), 4)
+            ring.seek_tail(reader="laggy")
+            self.assertEqual(ring.read(reader="laggy"), [])
+            self.assertEqual(len(ring), 4)
+            ring.delete()
+
+        # Raw bytes codec fast path
+        with rvisor.Ring(codec="bytes") as raw_ring:
+            raw_ring.append(b"raw-0")
+            raw_ring.append(bytearray(b"raw-1"))
+            raw_ring.append(memoryview(b"raw-2"))
+            got = raw_ring.read()
+            self.assertEqual([e.value for e in got], [b"raw-0", b"raw-1", b"raw-2"])
+            with self.assertRaises(TypeError):
+                raw_ring.append("not-bytes")
+
+    def test_queue_single_reader_competing_ack_nack_and_visibility_redelivery(self) -> None:
+        # Single-reader fast path with raw bytes codec
+        with rvisor.Queue(single_reader=True, codec="bytes") as sq:
+            sq.put(b"a")
+            sq.put_many([b"b", b"c"])
+            m = sq.get()
+            assert m is not None
+            self.assertEqual(m.delivery_id, 0)
+            self.assertEqual(m.value, b"a")
+            self.assertEqual([x.value for x in sq.get_many(10)], [b"b", b"c"])
+            self.assertTrue(sq.stats().single_reader)
+
+        # Competing consumers + nack + visibility timeout redelivery + blocking get
+        with rvisor.Queue(visibility_timeout=0.12) as mq:
+            mq.put_many(["t1", "t2"])
+            self.assertEqual(mq.backlog(), 2)
+            self.assertEqual(mq.len(), 2)
+            self.assertEqual(len(mq), 2)
+
+            m1 = mq.get(consumer="c1")
+            m2 = mq.get(consumer="c2")
+            assert m1 is not None and m2 is not None
+            self.assertEqual({m1.value, m2.value}, {"t1", "t2"})
+            self.assertEqual(mq.stats().in_flight, 2)
+
+            # Explicit nack immediately requeues m1.
+            self.assertEqual(mq.nack(m1), 1)
+            m1_redel = mq.get(consumer="c2")
+            assert m1_redel is not None
+            self.assertEqual(m1_redel.value, m1.value)
+            self.assertEqual(m1_redel.attempts, 2)
+            self.assertEqual(m1_redel.ack(), 1)
+
+            # Visibility timeout expires m2 and redelivers it automatically.
+            time.sleep(0.16)
+            m2_redel = mq.get(consumer="c1")
+            assert m2_redel is not None
+            self.assertEqual(m2_redel.value, m2.value)
+            self.assertEqual(m2_redel.attempts, 2)
+            self.assertEqual(mq.ack(m2_redel.delivery_id), 1)
+            self.assertEqual(mq.backlog(), 0)
+
+            # Blocking get wakes on put.
+            def enqueue_later() -> None:
+                time.sleep(0.03)
+                mq.put("late-job")
+
+            th = threading.Thread(target=enqueue_later, daemon=True)
+            th.start()
+            woken = mq.get(timeout=2.0, auto_ack=True)
+            th.join(timeout=2.0)
+            assert woken is not None
+            self.assertEqual(woken.value, "late-job")
+            self.assertEqual(woken.delivery_id, 0)
+
+    def test_dict_full_surface_flags_cas_tx_pagination_and_bytes_codec(self) -> None:
+        with rvisor.Dict("kv-main", consistency="global", durable=True) as d:
+            self.assertEqual(d.consistency, "global")
+            self.assertTrue(d.durable)
+
+            d["a"] = [1, 2, 3]
+            self.assertEqual(d["a"], [1, 2, 3])
+            self.assertIn("a", d)
+            self.assertEqual(len(d), 1)
+            self.assertEqual(d.get("a", stale_ok=True), [1, 2, 3])
+            self.assertEqual(d.get("nope", "def"), "def")
+
+            # Verify FLAG_DURABLE and FLAG_STALE_OK on wire.
+            self.assertTrue(
+                any(op == Opcode.DICT_PUT and (f & FLAG_DURABLE) for op, f in self.srv.recorded_flags)
+            )
+            self.assertTrue(
+                any(op == Opcode.DICT_GET and (f & FLAG_STALE_OK) for op, f in self.srv.recorded_flags)
+            )
+
+            del d["a"]
+            with self.assertRaises(KeyError):
+                _ = d["a"]
+            with self.assertRaises(KeyError):
+                del d["a"]
+
+            d.put_many({"k:1": 10, "k:2": 20, "k:3": 30, "other": 40})
+            self.assertEqual(d.get_many(["k:1", "k:3", "missing"]), {"k:1": 10, "k:3": 30})
+
+            page1 = d.keys_page(prefix="k:", limit=2)
+            self.assertEqual(page1.keys, [b"k:1", b"k:2"])
+            self.assertFalse(page1.done)
+            self.assertEqual(page1.total_len, 3)
+            page2 = d.keys_page(prefix="k:", limit=2, cursor=page1.next_cursor)
+            self.assertEqual(page2.keys, [b"k:3"])
+            self.assertTrue(page2.done)
+
+            self.assertEqual(d.delete_many(["other"]), 1)
+
+            # CAS insert, mismatch, update, delete
+            c1 = d.cas("lockstep", None, "v1")
+            self.assertTrue(c1)
+            c_bad = d.cas("lockstep", "v0", "v2")
+            self.assertFalse(c_bad)
+            self.assertEqual(c_bad.current, "v1")
+            self.assertTrue(d.cas("lockstep", "v1", "v2"))
+            self.assertTrue(d.cas("lockstep", "v2", None))
+            self.assertNotIn("lockstep", d)
+
+            # Optimistic versioned transactions (puts + deletes + TxConflictError)
+            v1 = d.version("k:1")
+            v2 = d.version("k:2")
+            new_v = d.transaction(
+                {"k:1": v1, "k:2": v2, "new-key": 0},
+                [
+                    ("put", "k:1", 11),
+                    ("del", "k:2"),
+                    rvisor.DictTxPut("new-key", "hello"),
+                ],
+            )
+            self.assertGreater(new_v, v1)
+            self.assertEqual(d["k:1"], 11)
+            self.assertNotIn("k:2", d)
+            self.assertEqual(d["new-key"], "hello")
+
+            with self.assertRaises(rvisor.TxConflictError):
+                d.transaction({"k:1": v1}, {"k:1": 999})
+
+            # Named object persists across handles until .delete()
+            d_same = rvisor.Dict("kv-main")
+            self.assertEqual(d_same["new-key"], "hello")
+            self.assertGreaterEqual(d_same.clear(), 2)
+            self.assertEqual(len(d_same), 0)
+            self.assertTrue(d_same.delete())
+
+        # Bytes codec
+        with rvisor.Dict(codec="bytes") as bd:
+            bd[b"bin"] = b"\x00\x01\xff"
+            self.assertEqual(bd[b"bin"], b"\x00\x01\xff")
+            with self.assertRaises(TypeError):
+                bd[b"bin"] = 123
+
+    def test_counter_ops_bounds_cas_and_flags(self) -> None:
+        with rvisor.Counter(consistency="global", min_value=-5, max_value=5, durable=True) as c:
+            self.assertEqual(c.get(stale_ok=True), 0)
+            self.assertEqual(c.inc(), 1)
+            self.assertEqual(c.inc(4), 5)
+            with self.assertRaises(rvisor.BoundViolationError) as hi:
+                c.inc(1)
+            self.assertEqual((hi.exception.current_value, hi.exception.min_value, hi.exception.max_value), (5, -5, 5))
+
+            self.assertEqual(c.dec(10), -5)
+            with self.assertRaises(rvisor.BoundViolationError) as lo:
+                c.dec(1)
+            self.assertEqual(lo.exception.current_value, -5)
+
+            self.assertEqual(c.set(2), 2)
+            self.assertFalse(c.cas(99, 3))
+            self.assertTrue(c.cas(2, 4))
+            self.assertEqual(c.get(), 4)
+
+    def test_lock_rlock_rwlock_blocking_renew_and_expiry_takeover(self) -> None:
+        lk1 = rvisor.Lock("mutex-1", ttl=5.0)
+        lk2 = rvisor.Lock("mutex-1", ttl=5.0)
+        try:
+            with lk1:
+                t1 = lk1.fencing_token
+                assert t1 is not None
+                self.assertIsNone(lk2.try_acquire())
+                renewed = lk1.renew(ttl=10.0)
+                self.assertEqual(renewed.fencing_token, t1)
+                self.assertEqual(lk1.check().fencing_token, t1)
+
+                # Blocking acquire in second thread waits until lk1 exits.
+                acquired_t2: list[int] = []
+
+                def waiter() -> None:
+                    h = lk2.acquire(timeout=2.0)
+                    acquired_t2.append(h.fencing_token)
+                    lk2.release()
+
+                th = threading.Thread(target=waiter, daemon=True)
+                th.start()
+                time.sleep(0.05)
+                self.assertEqual(acquired_t2, [])
+            th.join(timeout=2.0)
+            self.assertEqual(len(acquired_t2), 1)
+            self.assertGreater(acquired_t2[0], t1)
+
+            with self.assertRaises(rvisor.LockNotHeldError):
+                lk1.check()
+        finally:
+            lk1.delete()
+
+        # RLock reentrant depth tracking
+        rl1 = rvisor.RLock("reent-1", ttl=5.0)
+        rl2 = rvisor.RLock("reent-1", ttl=5.0)
+        try:
+            with rl1:
+                self.assertEqual(rl1.depth, 1)
+                with rl1:
+                    self.assertEqual(rl1.depth, 2)
+                    self.assertIsNone(rl2.try_acquire())
+                self.assertEqual(rl1.depth, 1)
+                self.assertIsNone(rl2.try_acquire())
+            self.assertEqual(rl1.depth, 0)
+            self.assertIsNotNone(rl2.try_acquire())
+            rl2.release()
+        finally:
+            rl1.delete()
+
+        # RWLock shared concurrency vs exclusive writer
+        rw = rvisor.RWLock("rw-1", ttl=5.0)
+        try:
+            with rw.read_lock() as r1, rw.read_lock() as r2:
+                self.assertNotEqual(r1.holder_id, r2.holder_id)
+                self.assertIsNone(rw.try_acquire_write())
+                self.assertEqual(rw.check(r1).fencing_token, r1.fencing_token)
+            with rw.write_lock() as w:
+                self.assertIsNone(rw.try_acquire_read())
+                self.assertIsNone(rw.try_acquire_write())
+                w.renew(ttl=10.0)
+        finally:
+            rw.delete()
+
+        # TTL expiry -> LockExpiredError -> takeover -> LockTakenError
+        s1 = rvisor.Lock("ttl-lease-1", ttl=0.12)
+        s2 = rvisor.Lock("ttl-lease-1", ttl=5.0)
+        try:
+            h1 = s1.acquire(ttl=0.12)
+            time.sleep(0.18)
+            with self.assertRaises(rvisor.LockExpiredError) as exp_ctx:
+                s1.check()
+            self.assertEqual(exp_ctx.exception.last_token, h1.fencing_token)
+            self.assertGreater(exp_ctx.exception.expired_at_ms, 0)
+
+            h2 = s2.acquire(ttl=5.0)
+            with self.assertRaises(rvisor.LockTakenError) as taken_ctx:
+                s1.check()
+            self.assertEqual(taken_ctx.exception.current_token, h2.fencing_token)
+            self.assertEqual(taken_ctx.exception.current_holder, s2.holder_id)
+            s2.release()
+        finally:
+            s1.delete()
+
+    def test_future_sync_asyncio_serialize_pickle_error_and_fanout(self) -> None:
+        handle, control = rvisor.Future()
+        self.assertIsNone(handle.poll())
+        self.assertFalse(handle.done())
+
+        # Unauthorized read_token fails with DataError status 12.
+        bad_handle = rvisor.Future.from_handle(handle.object_id, handle.read_token ^ 1)
+        with self.assertRaises(rvisor.DataError) as unauth:
+            bad_handle.poll()
+        self.assertEqual(unauth.exception.status_code, int(StatusCode.UNAUTHORIZED))
+
+        # Binary serialize/deserialize AND pickle round-trip through a Queue!
+        blob = handle.serialize()
+        h_deser = rvisor.FutureHandle.deserialize(blob)
+        with rvisor.Queue() as q:
+            q.put(handle)
+            msg = q.get(auto_ack=True)
+            assert msg is not None
+            h_from_q = msg.value
+            self.assertIsInstance(h_from_q, rvisor.FutureHandle)
+            self.assertEqual(h_from_q.object_id, handle.object_id)
+
+        def resolve_soon() -> None:
+            time.sleep(0.03)
+            control.set_result({"status": "ok", "items": [1, 2, 3]})
+
+        th = threading.Thread(target=resolve_soon, daemon=True)
+        th.start()
+
+        async def gather_both() -> tuple[Any, Any]:
+            return await asyncio.gather(h_deser, h_from_q)
+
+        res1, res2 = asyncio.run(gather_both())
+        th.join(timeout=2.0)
+        self.assertEqual(res1, {"status": "ok", "items": [1, 2, 3]})
+        self.assertEqual(res2, res1)
+        self.assertTrue(handle.done())
+        self.assertEqual(handle.poll(), res1)
+
+        with self.assertRaises(rvisor.FutureResolvedError):
+            control.result("twice")
+
+        # Error resolution (Exception and str)
+        h_err1, c_err1 = rvisor.Future()
+        c_err1.err(ValueError("bad value"))
+        with self.assertRaises(rvisor.FutureError) as fe1:
+            h_err1.get(timeout=1.0)
+        self.assertIn("ValueError: bad value", fe1.exception.message)
+        with self.assertRaises(rvisor.FutureResolvedError):
+            c_err1.set_exception("again")
+
+        h_err2, c_err2 = rvisor.Future()
+        c_err2.err("plain string failure", error_code=42)
+        with self.assertRaises(rvisor.FutureError) as fe2:
+            h_err2.poll()
+        self.assertEqual(fe2.exception.error_code, 42)
+        self.assertEqual(fe2.exception.message, "plain string failure")
+
+        # Timeout on pending future raises rvisor.TimeoutError
+        h_pend, c_pend = rvisor.Future()
+        with self.assertRaises(rvisor.TimeoutError):
+            h_pend.get(timeout=0.05)
+
+        # At-least-once fanout subscribe + redelivery before ack + ack stops redelivery
+        h_fan, c_fan = rvisor.Future()
+        c_fan.result("broadcast")
+        n1_a = h_fan.subscribe("sub-alpha", timeout=1.0)
+        n1_b = h_fan.subscribe("sub-alpha", timeout=1.0)  # unacked -> redelivered!
+        n2 = h_fan.subscribe("sub-beta", timeout=1.0)
+        assert n1_a is not None and n1_b is not None and n2 is not None
+        self.assertEqual(n1_a.value, "broadcast")
+        self.assertEqual(n1_b.value, "broadcast")
+        self.assertEqual(n2.value, "broadcast")
+        self.assertTrue(h_fan.ack(n1_a.delivery_id))
+        self.assertTrue(n2.ack())
+        # Already acked subscriber gets None on subsequent subscribe.
+        self.assertIsNone(h_fan.subscribe("sub-alpha", timeout=0.0))
+
+        for ctrl in (control, c_err1, c_err2, c_pend, c_fan):
+            ctrl.delete()
+
+    def test_app_run_lazy_sessions_ephemeral_cleanup_and_isolation(self) -> None:
+        # 1. Data-only App.run() works even when RVISOR_API_URL is UNSET!
+        os.environ.pop("RVISOR_API_URL", None)
+        app = rvisor.App("data-app")
+        with app.run():
+            eph_dict = rvisor.Dict()
+            eph_dict["x"] = 1
+            eph_id = eph_dict.object_id
+
+            eph_ring = app.ring()
+            eph_ring_id = eph_ring.object_id
+
+            named_dict = app.dict("persisted-state")
+            named_dict["y"] = 2
+            self.assertEqual(named_dict.namespace, "data-app")
+
+        # Ephemeral objects reaped on app.run() exit; named object survives!
+        with DataClient(url=self.srv.url) as dc:
+            for reaped_id in (eph_id, eph_ring_id):
+                with self.assertRaises(rvisor.DataError) as nf:
+                    dc.dict_len(reaped_id)
+                self.assertEqual(nf.exception.status_code, int(StatusCode.NOT_FOUND))
+
+        reopened = app.dict("persisted-state")
+        self.assertEqual(reopened["y"], 2)
+        reopened.delete()
+
+        # 2. Standalone `with rvisor.Dict() as d:` reaps ephemeral object on __exit__.
+        with rvisor.Dict() as standalone:
+            standalone["k"] = "v"
+            standalone_id = standalone.object_id
+        with DataClient(url=self.srv.url) as dc:
+            with self.assertRaises(rvisor.DataError) as nf2:
+                dc.dict_len(standalone_id)
+            self.assertEqual(nf2.exception.status_code, int(StatusCode.NOT_FOUND))
+
+        # 3. Control-plane-only App.run() works even when RVISOR_DATA_URL is UNSET!
+        os.environ.pop("RVISOR_DATA_URL", None)
+        rvisor.reset_default_client()
+        empty_app = rvisor.App("no-data-url-app")
+        with empty_app.run():
+            # Neither API nor Data client is eagerly opened.
+            pass
+
+    def test_e2e_run_data_tier_all_cases_pass_against_rvdt_v1_server(self) -> None:
+        import sys
+
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        e2e_path = os.path.join(repo_root, "e2e", "run_e2e.py")
+        mod_name = "rvisor_e2e_runner"
+        spec = importlib.util.spec_from_file_location(mod_name, e2e_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+            results = mod.run_data_tier(strict=True)
+        finally:
+            sys.modules.pop(mod_name, None)
+
+        self.assertEqual(len(results), 7)
+        for case in results:
+            self.assertEqual(
+                case.status,
+                "pass",
+                msg=f"e2e data case {case.name} did not pass: {case.status} ({case.detail})",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
