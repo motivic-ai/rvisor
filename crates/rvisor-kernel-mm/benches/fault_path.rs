@@ -69,6 +69,7 @@ mod live {
         capture_us: u64,
         scanned: u64,
         zero_folded: u64,
+        zero_discarded: u64,
         memfd_before_kib: u64,
         memfd_after_kib: u64,
         shmem_delta_kib: i64,
@@ -136,6 +137,7 @@ mod live {
             capture_us,
             scanned: snap.stats.dirty_pages_scanned,
             zero_folded: snap.stats.zero_pages_folded,
+            zero_discarded: snap.stats.zero_pages_discarded,
             memfd_before_kib,
             memfd_after_kib: memfd_committed_kib(),
             shmem_delta_kib: shmem_after - shmem_before,
@@ -331,12 +333,13 @@ mod live {
         }
         if let Some(c) = &s.capture {
             println!(
-                "{name:<11} fault_around={:>4}/{:<4} sparse Full capture discard_zero_pages={discard:<5}: {:>6} us dirty_pages_scanned={} zero_pages_folded={} memfd_committed={} -> {} KiB warden_rss_shmem_delta={} KiB",
+                "{name:<11} fault_around={:>4}/{:<4} sparse Full capture discard_zero_pages={discard:<5}: {:>6} us dirty_pages_scanned={} zero_pages_folded={} zero_pages_discarded={} memfd_committed={} -> {} KiB warden_rss_shmem_delta={} KiB",
                 w.0,
                 w.1,
                 c.capture_us,
                 c.scanned,
                 c.zero_folded,
+                c.zero_discarded,
                 c.memfd_before_kib,
                 c.memfd_after_kib,
                 c.shmem_delta_kib,

@@ -14,9 +14,9 @@ use crate::proto::{
     DATA_PROTO_VERSION, DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictTxWrite,
     FLAG_DURABLE, FLAG_STALE_OK, FrameHeader, FutureAwaitResp, FutureSubscribeResp, HelloResp,
     LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, MIN_DATA_PROTO_VERSION, ObjectKind,
-    ObjectSummary, Opcode, QueueDelivery, QueuePutResp, QueueStatsResp, ReplicateLogBatchResp,
-    ReplicateLogEntry, RingAppendResp, RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp,
-    decode_error_payload, read_raw_frame, write_frame,
+    ObjectSummary, Opcode, QueueDelivery, QueuePutResp, QueueStatsResp, RingAppendResp,
+    RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp, decode_error_payload,
+    read_raw_frame, write_frame,
 };
 use crate::server::BoundAddress;
 
@@ -1186,33 +1186,5 @@ impl DataClient {
         let val = r.read_i64()?;
         r.finish()?;
         Ok(val)
-    }
-
-    pub fn replicate_log_batch(
-        &mut self,
-        leader_term: u64,
-        prev_log_index: u64,
-        commit_index: u64,
-        entries: &[ReplicateLogEntry],
-    ) -> Result<ReplicateLogBatchResp, DataError> {
-        self.req_buf.clear();
-        self.req_buf.write_u64(leader_term);
-        self.req_buf.write_u64(prev_log_index);
-        self.req_buf.write_u64(commit_index);
-        self.req_buf.write_u32(entries.len() as u32);
-        for e in entries {
-            self.req_buf.write_u64(e.index);
-            self.req_buf.write_u64(e.term);
-            self.req_buf.write_bytes(&e.payload);
-        }
-        self.call_unary(Opcode::ReplicateLogBatch, 0)?;
-        let mut r = BinReader::new(&self.resp_buf);
-        let resp = ReplicateLogBatchResp {
-            success: r.read_bool_u8("success")?,
-            match_index: r.read_u64()?,
-            current_term: r.read_u64()?,
-        };
-        r.finish()?;
-        Ok(resp)
     }
 }

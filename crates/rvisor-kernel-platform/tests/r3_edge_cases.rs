@@ -167,6 +167,16 @@ fn linux_host_validation_multiword_bitmap_console_and_drop_cleanup() {
         let data = vec![0x7Au8; ps * num_host_pages];
         fs::write(&path, &data).expect("write big file");
 
+        let rw = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open rw");
+        assert_eq!(
+            host.register_readonly_file(rw),
+            Err(HostError::InvalidArgument)
+        );
+
         let src = host.register_readonly_path(&path).expect("register big");
         let reg = host
             .map_readonly_private(src, 0, ps * num_host_pages)

@@ -64,9 +64,20 @@ fn r7a_static_elf_loader_maps_segments_stack_auxv_and_trampoline() {
             .expect("lookup_vma")
             .expect("PT_LOAD VMA mapped");
         assert_eq!(vma.start, page_start);
-        assert_eq!(vma.end, page_end);
         assert_eq!(vma.prot, expected_prot);
         assert_eq!(vma.kind, MappingKind::ElfLoad);
+        // BSS pages past the last file page are a lazy anonymous mapping, as on Linux.
+        if vma.end < page_end {
+            let bss = env
+                .mm
+                .lookup_vma(env.as_handle, vma.end)
+                .expect("lookup_vma")
+                .expect("BSS VMA mapped");
+            assert_eq!((bss.start, bss.end), (vma.end, page_end));
+            assert_eq!(bss.prot, expected_prot);
+        } else {
+            assert_eq!(vma.end, page_end);
+        }
 
         // Verify initial file bytes match guest memory.
         let sample_len = (seg.p_filesz as usize).min(256);

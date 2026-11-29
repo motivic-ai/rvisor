@@ -2717,6 +2717,2266 @@ fn restore_handles_high_and_max_sandbox_epoch_resume_sync_and_arch_mismatch() {
     assert!(matches!(arch_err, SnapshotError::InvalidManifest(_)));
 }
 
+// ===========================================================================
+// Test 11: Item #1 — Cross-sandbox `fork_in_memory` isolation for file-backed
+//          & anonymous `MAP_SHARED` VMAs + partial-error cleanup (0 frame leaks)
+// ===========================================================================
+
+struct FailingCloneHook;
+
+impl CloneResetHook for FailingCloneHook {
+    fn name(&self) -> &str {
+        "failing-clone-hook"
+    }
+
+    fn on_clone_reset(&self, _ctx: &CloneContext<'_>) -> Result<(), SnapshotError> {
+        Err(SnapshotError::HookFailed {
+            hook_name: "failing-clone-hook".into(),
+            reason: "injected mid-fork failure".into(),
+        })
+    }
+}
+
+#[test]
+fn fork_in_memory_isolates_shared_file_and_anon_mappings_and_cleans_up_on_error() {
+    use rvisor_kernel_abi::mm::MAP_SHARED;
+    use rvisor_kernel_table::Handle;
+
+    let _h = test_host();
+    let q = QuiescenceDomain::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let pool = Arc::new(ExtentPool::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg = q.register();
+
+    let parent_as = mm.create_address_space(&reg).unwrap();
+    let enum_fc = mm.create_file_content(&reg).unwrap();
+    let unenum_fc = mm.create_file_content(&reg).unwrap();
+
+    // Seed both FileContents with 4 pages each.
+    for p in 0..4u64 {
+        mm.write_file(enum_fc, p * PAGE_SIZE_U64, &page_pattern(10, p))
+            .unwrap();
+        mm.write_file(unenum_fc, p * PAGE_SIZE_U64, &page_pattern(20, p))
+            .unwrap();
+    }
+
+    let va_file_shared = 0x1000_0000u64;
+    let va_file_priv = 0x1100_0000u64;
+    let va_unenum_shared = 0x1200_0000u64;
+    let va_anon_shared = 0x1300_0000u64;
+    let va_anon_shared_ro = 0x1400_0000u64;
+
+    // 1. Enumerated file-backed MAP_SHARED VMA.
+    mm.mmap_file(
+        &reg,
+        parent_as,
+        va_file_shared,
+        4 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_SHARED | MAP_FIXED,
+        enum_fc,
+        0,
+    )
+    .unwrap();
+
+    // 2. Enumerated file-backed MAP_PRIVATE VMA with page 1 already CoW-broken.
+    mm.mmap_file(
+        &reg,
+        parent_as,
+        va_file_priv,
+        4 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_PRIVATE | MAP_FIXED,
+        enum_fc,
+        0,
+    )
+    .unwrap();
+    let cow_priv_p1 = page_pattern(15, 1);
+    mm.copy_out(parent_as, va_file_priv + PAGE_SIZE_U64, &cow_priv_p1)
+        .unwrap();
+
+    // 3. Unenumerated file-backed MAP_SHARED VMA (not passed in `parent_files`).
+    mm.mmap_file(
+        &reg,
+        parent_as,
+        va_unenum_shared,
+        4 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_SHARED | MAP_FIXED,
+        unenum_fc,
+        0,
+    )
+    .unwrap();
+
+    // 4. Anonymous MAP_SHARED VMA (RW) + read-only mprotected anonymous MAP_SHARED VMA.
+    mm.mmap_anonymous(
+        &reg,
+        parent_as,
+        va_anon_shared,
+        4 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    for p in 0..4u64 {
+        mm.copy_out(
+            parent_as,
+            va_anon_shared + p * PAGE_SIZE_U64,
+            &page_pattern(30, p),
+        )
+        .unwrap();
+    }
+    mm.mmap_anonymous(
+        &reg,
+        parent_as,
+        va_anon_shared_ro,
+        2 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm.copy_out(parent_as, va_anon_shared_ro, &page_pattern(40, 0))
+        .unwrap();
+    mm.copy_out(
+        parent_as,
+        va_anon_shared_ro + PAGE_SIZE_U64,
+        &page_pattern(40, 1),
+    )
+    .unwrap();
+    mm.mprotect(
+        &reg,
+        parent_as,
+        va_anon_shared_ro,
+        2 * PAGE_SIZE_U64,
+        Prot::READ,
+    )
+    .unwrap();
+
+    // Fork into child sandbox.
+    let forked = SnapshotEngine::fork_in_memory(
+        &mm,
+        &tasks,
+        &stw,
+        &q,
+        &reg,
+        None,
+        &[(1, parent_as)],
+        &[(1, enum_fc)],
+        JobId::new(1, 701),
+        None,
+        Duration::from_secs(2),
+        None,
+        &[],
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(forked.blobs_written, 0);
+    assert_eq!(forked.bytes_hashed, 0);
+    let child_as = forked.child_spaces[0].1;
+    let child_fc = forked.child_files[0].1;
+
+    // Mutate EVERY writable mapping in child and verify parent sees ZERO child mutations!
+    let child_f_mod = page_pattern(901, 0);
+    let child_u_mod = page_pattern(902, 0);
+    let child_a_mod = page_pattern(903, 0);
+    mm.copy_out(child_as, va_file_shared, &child_f_mod).unwrap();
+    mm.copy_out(child_as, va_unenum_shared, &child_u_mod)
+        .unwrap();
+    mm.copy_out(child_as, va_anon_shared, &child_a_mod).unwrap();
+
+    // Also mutate `enum_fc` in parent (page 2) and verify child's MAP_SHARED & MAP_PRIVATE
+    // file VMAs stay isolated at pre-fork contents!
+    let parent_f_p2_mod = page_pattern(904, 2);
+    mm.write_file(enum_fc, 2 * PAGE_SIZE_U64, &parent_f_p2_mod)
+        .unwrap();
+
+    let mut buf = [0u8; PAGE_SIZE];
+    // Parent untouched by child's MAP_SHARED writes:
+    mm.copy_in(parent_as, va_file_shared, &mut buf).unwrap();
+    assert_eq!(
+        buf,
+        page_pattern(10, 0),
+        "child file MAP_SHARED leaked to parent"
+    );
+    mm.copy_in(parent_as, va_unenum_shared, &mut buf).unwrap();
+    assert_eq!(
+        buf,
+        page_pattern(20, 0),
+        "child unenumerated file MAP_SHARED leaked to parent"
+    );
+    mm.copy_in(parent_as, va_anon_shared, &mut buf).unwrap();
+    assert_eq!(
+        buf,
+        page_pattern(30, 0),
+        "child anon MAP_SHARED leaked to parent"
+    );
+
+    // Child sees its own writes, preserved CoW-private page 1, RO anon shared data,
+    // and is isolated from parent's post-fork write to `enum_fc` page 2!
+    mm.copy_in(child_as, va_file_shared, &mut buf).unwrap();
+    assert_eq!(buf, child_f_mod);
+    mm.copy_in(child_as, va_unenum_shared, &mut buf).unwrap();
+    assert_eq!(buf, child_u_mod);
+    mm.copy_in(child_as, va_anon_shared, &mut buf).unwrap();
+    assert_eq!(buf, child_a_mod);
+    mm.copy_in(child_as, va_file_priv + PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(buf, cow_priv_p1, "MAP_PRIVATE CoW page must survive rebind");
+    mm.copy_in(child_as, va_file_priv + 2 * PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(
+        buf,
+        page_pattern(10, 2),
+        "parent post-fork FileContent write leaked into child MAP_PRIVATE VMA"
+    );
+    mm.copy_in(child_as, va_file_shared + 2 * PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(
+        buf,
+        page_pattern(10, 2),
+        "parent post-fork FileContent write leaked into child MAP_SHARED VMA"
+    );
+    mm.copy_in(child_as, va_anon_shared_ro, &mut buf).unwrap();
+    assert_eq!(buf, page_pattern(40, 0));
+    assert_eq!(
+        mm.lookup_vma(child_as, va_anon_shared_ro)
+            .unwrap()
+            .unwrap()
+            .prot,
+        Prot::READ
+    );
+
+    // Tear down child cleanly.
+    mm.destroy_address_space(&reg, child_as).unwrap();
+    mm.destroy_file_content(&reg, child_fc).unwrap();
+
+    // Verify partial-error cleanup leaks ZERO frames in BOTH failure modes:
+    // (a) Invalid second AddressSpace handle mid-STW after first AS + FileContent succeeded.
+    let frames_before_err = pool.live_frames();
+    let mid_err = SnapshotEngine::fork_in_memory(
+        &mm,
+        &tasks,
+        &stw,
+        &q,
+        &reg,
+        None,
+        &[(1, parent_as), (2, Handle::INVALID)],
+        &[(1, enum_fc)],
+        JobId::new(1, 702),
+        None,
+        Duration::from_secs(2),
+        None,
+        &[],
+        |_| {},
+    );
+    assert!(mid_err.is_err());
+    assert_eq!(
+        pool.live_frames(),
+        frames_before_err,
+        "mid-STW fork error must clean up already-cloned child spaces and files"
+    );
+
+    // (b) Post-STW failing CloneResetHook after ALL child spaces & files were created.
+    let fail_hook = FailingCloneHook;
+    let hook_err = SnapshotEngine::fork_in_memory(
+        &mm,
+        &tasks,
+        &stw,
+        &q,
+        &reg,
+        None,
+        &[(1, parent_as)],
+        &[(1, enum_fc)],
+        JobId::new(1, 703),
+        None,
+        Duration::from_secs(2),
+        None,
+        &[&fail_hook],
+        |_| {},
+    );
+    assert!(matches!(hook_err, Err(SnapshotError::HookFailed { .. })));
+    assert_eq!(
+        pool.live_frames(),
+        frames_before_err,
+        "post-STW hook error must destroy all forked child spaces and files"
+    );
+
+    mm.destroy_address_space(&reg, parent_as).unwrap();
+    mm.destroy_file_content(&reg, enum_fc).unwrap();
+    mm.destroy_file_content(&reg, unenum_fc).unwrap();
+    assert_eq!(
+        pool.live_frames(),
+        1,
+        "only shared trampoline frame should remain"
+    );
+}
+
+#[test]
+fn fork_in_memory_keeps_sharing_between_child_spaces_but_not_with_parents() {
+    use rvisor_kernel_abi::mm::MAP_SHARED;
+
+    let _h = test_host();
+    let q = QuiescenceDomain::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let pool = Arc::new(ExtentPool::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg = q.register();
+
+    let va_anon = 0x1000_0000u64;
+    let va_file_a = 0x1100_0000u64;
+    let va_file_b = 0x1200_0000u64;
+    let parent_a = mm.create_address_space(&reg).unwrap();
+    let unlisted_fc = mm.create_file_content(&reg).unwrap();
+    for p in 0..4u64 {
+        mm.write_file(unlisted_fc, p * PAGE_SIZE_U64, &page_pattern(50, p))
+            .unwrap();
+    }
+    mm.mmap_anonymous(
+        &reg,
+        parent_a,
+        va_anon,
+        4 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm.copy_out(parent_a, va_anon, &page_pattern(60, 0))
+        .unwrap();
+    // The same unlisted file mapped twice, the second VMA one page further into it.
+    mm.mmap_file(
+        &reg,
+        parent_a,
+        va_file_a,
+        3 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_SHARED | MAP_FIXED,
+        unlisted_fc,
+        0,
+    )
+    .unwrap();
+    mm.mmap_file(
+        &reg,
+        parent_a,
+        va_file_b,
+        3 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_SHARED | MAP_FIXED,
+        unlisted_fc,
+        PAGE_SIZE_U64,
+    )
+    .unwrap();
+    // Guest fork: parent spaces A and B share the anonymous memory and the file.
+    let parent_b = mm.fork_cow(&reg, parent_a).unwrap();
+    let probe = page_pattern(61, 1);
+    mm.copy_out(parent_b, va_anon + PAGE_SIZE_U64, &probe)
+        .unwrap();
+    let mut buf = [0u8; PAGE_SIZE];
+    mm.copy_in(parent_a, va_anon + PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(buf, probe, "precondition: parents share anon memory");
+    let frames_before = pool.live_frames();
+
+    let forked = SnapshotEngine::fork_in_memory(
+        &mm,
+        &tasks,
+        &stw,
+        &q,
+        &reg,
+        None,
+        &[(1, parent_a), (2, parent_b)],
+        &[],
+        JobId::new(1, 704),
+        None,
+        Duration::from_secs(2),
+        None,
+        &[],
+        |_| {},
+    )
+    .unwrap();
+    let child_a = forked.child_spaces[0].1;
+    let child_b = forked.child_spaces[1].1;
+
+    mm.copy_in(child_b, va_anon + PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(buf, probe, "child inherits shared anon contents");
+    let anon_write = page_pattern(70, 0);
+    mm.copy_out(child_a, va_anon, &anon_write).unwrap();
+    mm.copy_in(child_b, va_anon, &mut buf).unwrap();
+    assert_eq!(buf, anon_write, "A' anon write must be visible in B'");
+    for parent in [parent_a, parent_b] {
+        mm.copy_in(parent, va_anon, &mut buf).unwrap();
+        assert_eq!(
+            buf,
+            page_pattern(60, 0),
+            "child anon write leaked to parent"
+        );
+    }
+    let unbacked_write = page_pattern(71, 3);
+    mm.copy_out(child_b, va_anon + 3 * PAGE_SIZE_U64, &unbacked_write)
+        .unwrap();
+    mm.copy_in(child_a, va_anon + 3 * PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(
+        buf, unbacked_write,
+        "never-touched shared page stays shared"
+    );
+
+    // File page 1 is page 1 of the first mapping and page 0 of the second.
+    let file_write = page_pattern(72, 1);
+    mm.copy_out(child_b, va_file_a + PAGE_SIZE_U64, &file_write)
+        .unwrap();
+    for va in [va_file_a + PAGE_SIZE_U64, va_file_b] {
+        for child in [child_a, child_b] {
+            mm.copy_in(child, va, &mut buf).unwrap();
+            assert_eq!(
+                buf, file_write,
+                "child file write must reach every child mapping"
+            );
+        }
+        for parent in [parent_a, parent_b] {
+            mm.copy_in(parent, va, &mut buf).unwrap();
+            assert_eq!(
+                buf,
+                page_pattern(50, 1),
+                "child file write leaked to parent"
+            );
+        }
+    }
+    mm.copy_in(child_a, va_file_b + 2 * PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(buf, page_pattern(50, 3));
+
+    mm.destroy_address_space(&reg, child_a).unwrap();
+    mm.destroy_address_space(&reg, child_b).unwrap();
+    assert_eq!(
+        pool.live_frames(),
+        frames_before,
+        "child copies of shared backings must be freed with the child spaces"
+    );
+    mm.destroy_address_space(&reg, parent_a).unwrap();
+    mm.destroy_address_space(&reg, parent_b).unwrap();
+    mm.destroy_file_content(&reg, unlisted_fc).unwrap();
+    assert_eq!(
+        pool.live_frames(),
+        1,
+        "only shared trampoline frame should remain"
+    );
+}
+
+// ===========================================================================
+// Test 12: Item #2 — Non-destructive STW dirty-state rollback when
+//          FrozenSnapshot is dropped or BlobStore commit fails
+// ===========================================================================
+
+struct FailingBlobStore {
+    inner: Arc<MemoryStore>,
+    fail_puts: AtomicBool,
+}
+
+impl BlobStore for FailingBlobStore {
+    fn put(
+        &self,
+        id: &BlobId,
+        data: &[u8],
+    ) -> Result<rvisor_blob::BlobMeta, rvisor_blob::BlobError> {
+        if self.fail_puts.load(Ordering::Acquire) {
+            return Err(rvisor_blob::BlobError::Io(std::io::Error::other(
+                "injected put failure",
+            )));
+        }
+        self.inner.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        self.inner.get(id)
+    }
+
+    fn get_range(
+        &self,
+        id: &BlobId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        self.inner.get_range(id, offset, len)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<rvisor_blob::BlobMeta>, rvisor_blob::BlobError> {
+        self.inner.head(id)
+    }
+
+    fn delete(
+        &self,
+        id: &BlobId,
+        expected_version: Option<&str>,
+    ) -> Result<bool, rvisor_blob::BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+
+    fn list(
+        &self,
+        class: Option<rvisor_blob::BlobClass>,
+    ) -> Result<Vec<(BlobId, rvisor_blob::BlobMeta)>, rvisor_blob::BlobError> {
+        self.inner.list(class)
+    }
+}
+
+#[test]
+fn aborted_or_failed_snapshot_rolls_back_dirty_state_without_losing_pages() {
+    let _h = test_host();
+    let backing_store = Arc::new(MemoryStore::new());
+    let flakey = Arc::new(FailingBlobStore {
+        inner: Arc::clone(&backing_store),
+        fail_puts: AtomicBool::new(false),
+    });
+    let store: Arc<dyn BlobStore> = flakey.clone();
+
+    let q = QuiescenceDomain::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let pool = Arc::new(ExtentPool::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg = q.register();
+
+    let wt = ts.create_table_with_schema_version::<Task>(
+        TableConfig {
+            chunk_shift: 4,
+            ..TableConfig::small()
+        },
+        1,
+    );
+    let wl = wt.add_padded_lock_column(LockLevel::ProcessTree).unwrap();
+    let wc = wt
+        .add_named_guarded_column::<WidgetRowV1>(ColumnSpec::new("widget"), wl.domain())
+        .unwrap();
+    let mut d = wt.alloc_draft(&reg).unwrap();
+    wc.init(&mut d, WidgetRowV1 { id: 1, value: 100 });
+    let row_h = d.publish();
+
+    let as_h = mm.create_address_space(&reg).unwrap();
+    let va = 0x2000_0000u64;
+    mm.mmap_anonymous(
+        &reg,
+        as_h,
+        va,
+        8 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    for p in 0..8u64 {
+        mm.copy_out(as_h, va + p * PAGE_SIZE_U64, &page_pattern(1, p))
+            .unwrap();
+    }
+
+    let tbl_src = TableSource::new("widgets", &wt);
+    let input = CaptureInput {
+        tasks: &tasks,
+        stw: &stw,
+        quiescence: &q,
+        clock_rebase: None,
+        mm: Some(&mm),
+        address_spaces: &[(1, as_h)],
+        file_contents: &[],
+        tables: &[&tbl_src],
+        secrets_provider: None,
+    };
+    let mut lineage = SnapshotLineage::new();
+
+    // Baseline S1 committed. After S1 drops its FrozenExtentHold, page extents are refcount == 1,
+    // so subsequent guest writes modify the SAME ExtentId in-place!
+    let _s1 = SnapshotEngine::capture_snapshot(
+        &input,
+        &store,
+        CaptureOptions::durable_full(JobId::new(1, 50), HostArch::Arm64),
+        &mut lineage,
+        |_| {},
+    )
+    .unwrap();
+
+    // Modify page 2 in-place + mutate table row, then take FrozenSnapshot and DROP it without committing!
+    let mod_p2 = page_pattern(200, 2);
+    mm.copy_out(as_h, va + 2 * PAGE_SIZE_U64, &mod_p2).unwrap();
+    wl.write(&wt, row_h).unwrap().write(&wc).value = 222;
+    let frames_before_drop = pool.live_frames();
+    {
+        let dropped_frozen = SnapshotEngine::prepare_snapshot_stw(
+            &input,
+            CaptureOptions::durable_delta(JobId::new(1, 50), HostArch::Arm64),
+            &lineage,
+            |_| {},
+        )
+        .unwrap();
+        drop(dropped_frozen);
+    }
+    assert_eq!(pool.live_frames(), frames_before_drop);
+
+    // Next Delta S2 MUST STILL capture mod_p2 AND table row value == 222 (no lost dirty pages)!
+    let s2 = SnapshotEngine::capture_snapshot(
+        &input,
+        &store,
+        CaptureOptions::durable_delta(JobId::new(1, 50), HostArch::Arm64),
+        &mut lineage,
+        |_| {},
+    )
+    .unwrap();
+    let r2 = rvisor_warden_snapshot::ExtentTreeReader::new(
+        Arc::clone(&store),
+        s2.manifest.memory_tree_root.unwrap(),
+    );
+    assert_eq!(
+        r2.read_page_bytes(address_space_object_id(1), (va / PAGE_SIZE_U64) + 2)
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        mod_p2.as_slice(),
+        "dropped FrozenSnapshot must roll back dirty state so next delta captures page 2"
+    );
+
+    // Now modify page 5 in-place + mutate table row to 333, and fail commit in BlobStore!
+    let mod_p5 = page_pattern(300, 5);
+    mm.copy_out(as_h, va + 5 * PAGE_SIZE_U64, &mod_p5).unwrap();
+    wl.write(&wt, row_h).unwrap().write(&wc).value = 333;
+    flakey.fail_puts.store(true, Ordering::Release);
+    let fail_res = SnapshotEngine::capture_snapshot(
+        &input,
+        &store,
+        CaptureOptions::durable_delta(JobId::new(1, 50), HostArch::Arm64),
+        &mut lineage,
+        |_| {},
+    );
+    assert!(matches!(fail_res, Err(SnapshotError::Blob(_))));
+    assert_eq!(pool.live_frames(), frames_before_drop);
+
+    // Re-enable BlobStore and retry Delta S3 -> MUST capture mod_p5 AND table row value == 333!
+    flakey.fail_puts.store(false, Ordering::Release);
+    let s3 = SnapshotEngine::capture_snapshot(
+        &input,
+        &store,
+        CaptureOptions::durable_delta(JobId::new(1, 50), HostArch::Arm64),
+        &mut lineage,
+        |_| {},
+    )
+    .unwrap();
+    let r3 = rvisor_warden_snapshot::ExtentTreeReader::new(
+        Arc::clone(&store),
+        s3.manifest.memory_tree_root.unwrap(),
+    );
+    assert_eq!(
+        r3.read_page_bytes(address_space_object_id(1), (va / PAGE_SIZE_U64) + 5)
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        mod_p5.as_slice(),
+        "failed BlobStore commit must roll back dirty state so retry captures page 5"
+    );
+
+    // Restore S3 table and verify row value == 333 survived BOTH the dropped and failed snapshots!
+    let q_r = QuiescenceDomain::new();
+    let ts_r = TableSet::new(Arc::clone(&q_r));
+    let mut wt_r = ts_r.create_table_with_schema_version::<Task>(
+        TableConfig {
+            chunk_shift: 4,
+            ..TableConfig::small()
+        },
+        1,
+    );
+    let wl_r = wt_r.add_padded_lock_column(LockLevel::ProcessTree).unwrap();
+    let wc_r = wt_r
+        .add_named_guarded_column::<WidgetRowV1>(ColumnSpec::new("widget"), wl_r.domain())
+        .unwrap();
+    let sr = SchemaRegistry::new();
+    let clk = ClockRebase::new();
+    let mut tgt = TableTarget::new("widgets", &mut wt_r);
+    let mut targets: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 1] = [&mut tgt];
+    let mut r_in: RestoreInput<'_, MockPlatform> = RestoreInput {
+        schema_registry: &sr,
+        clock_rebase: &clk,
+        tasks: None,
+        mm: None,
+        thread: None,
+        deferred: None,
+        tables: &mut targets,
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    SnapshotEngine::restore_snapshot(
+        &store,
+        &s3.manifest_id,
+        RestoreOptions::resume(1),
+        &mut r_in,
+    )
+    .unwrap();
+    let restored_val = wl_r.read(&wt_r, row_h).unwrap().read(&wc_r).value;
+    assert_eq!(restored_val, 333);
+
+    mm.destroy_address_space(&reg, as_h).unwrap();
+}
+
+// ===========================================================================
+// Test 13: Items #3 & #6 — Lazy restore WITHOUT `tree.collect_all()`, plus exact
+//          lazy invalidation on `munmap`, `munmap + mmap_anonymous`, and `truncate_file`
+// ===========================================================================
+
+struct CountingBlobStore {
+    inner: Arc<MemoryStore>,
+    index_reads: AtomicU64,
+}
+
+impl BlobStore for CountingBlobStore {
+    fn put(
+        &self,
+        id: &BlobId,
+        data: &[u8],
+    ) -> Result<rvisor_blob::BlobMeta, rvisor_blob::BlobError> {
+        self.inner.put(id, data)
+    }
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        if id.tag.class() == rvisor_blob::BlobClass::Index {
+            self.index_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.get(id)
+    }
+    fn get_range(
+        &self,
+        id: &BlobId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        self.inner.get_range(id, offset, len)
+    }
+    fn head(&self, id: &BlobId) -> Result<Option<rvisor_blob::BlobMeta>, rvisor_blob::BlobError> {
+        self.inner.head(id)
+    }
+    fn delete(
+        &self,
+        id: &BlobId,
+        expected_version: Option<&str>,
+    ) -> Result<bool, rvisor_blob::BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+    fn list(
+        &self,
+        class: Option<rvisor_blob::BlobClass>,
+    ) -> Result<Vec<(BlobId, rvisor_blob::BlobMeta)>, rvisor_blob::BlobError> {
+        self.inner.list(class)
+    }
+}
+
+#[test]
+fn lazy_restore_skips_full_tree_walk_and_invalidates_munmap_remap_and_truncate() {
+    use rvisor_warden_snapshot::{ExtentTreeConfig, file_content_object_id};
+
+    let _h = test_host();
+    let counting = Arc::new(CountingBlobStore {
+        inner: Arc::new(MemoryStore::new()),
+        index_reads: AtomicU64::new(0),
+    });
+    let store: Arc<dyn BlobStore> = counting.clone();
+
+    let q1 = QuiescenceDomain::new();
+    let ts1 = TableSet::new(Arc::clone(&q1));
+    let tasks1 = TaskTables::new(Arc::clone(&q1)).unwrap();
+    let stw1 = StopTheWorldCoordinator::new();
+    let mm1 = MmManager::new(
+        &ts1,
+        Arc::new(ExtentPool::new()),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg1 = q1.register();
+
+    let as1 = mm1.create_address_space(&reg1).unwrap();
+    let va = 0x3000_0000u64;
+    let pages = 64u64;
+    mm1.mmap_anonymous(
+        &reg1,
+        as1,
+        va,
+        pages * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    for p in 0..pages {
+        mm1.copy_out(as1, va + p * PAGE_SIZE_U64, &page_pattern(77, p))
+            .unwrap();
+    }
+
+    let fc1 = mm1.create_file_content(&reg1).unwrap();
+    for p in 0..16u64 {
+        mm1.write_file(fc1, p * PAGE_SIZE_U64, &page_pattern(88, p))
+            .unwrap();
+    }
+
+    let mut lin1 = SnapshotLineage::new();
+    let mut cap_opts = CaptureOptions::durable_full(JobId::new(1, 60), HostArch::Arm64);
+    cap_opts.tree_config = ExtentTreeConfig {
+        max_leaf_entries: 4,
+        max_internal_children: 4,
+    };
+    cap_opts.blob_cap = 4 * PAGE_SIZE; // force many distinct leaf entries -> multi-level tree!
+    let cap1 = CaptureInput {
+        tasks: &tasks1,
+        stw: &stw1,
+        quiescence: &q1,
+        clock_rebase: None,
+        mm: Some(&mm1),
+        address_spaces: &[(1, as1)],
+        file_contents: &[(1, fc1)],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let s1 = SnapshotEngine::capture_snapshot(&cap1, &store, cap_opts, &mut lin1, |_| {}).unwrap();
+    mm1.destroy_address_space(&reg1, as1).unwrap();
+    mm1.destroy_file_content(&reg1, fc1).unwrap();
+
+    // Restore lazily WITHOUT preload_profile:
+    // MUST read ONLY the 1 SnapshotManifest index blob and ZERO ExtentTreeNode blobs!
+    counting.index_reads.store(0, Ordering::Release);
+    let q2 = QuiescenceDomain::new();
+    let ts2 = TableSet::new(Arc::clone(&q2));
+    let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
+    let stw2 = StopTheWorldCoordinator::new();
+    let mm2 = MmManager::new(
+        &ts2,
+        Arc::new(ExtentPool::new()),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg2 = q2.register();
+    let sr = SchemaRegistry::new();
+    let clk2 = ClockRebase::new();
+    let mut restored = {
+        let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+        let mut r_in = RestoreInput {
+            schema_registry: &sr,
+            clock_rebase: &clk2,
+            tasks: None,
+            mm: Some(&mm2),
+            thread: Some(&reg2),
+            deferred: None,
+            tables: &mut empty_tables,
+            resource_rebuilders: &[],
+            identity_hook: None,
+            clone_hooks: &[],
+        };
+        let mut r_opts = RestoreOptions::resume(1);
+        r_opts.fetch_unit_pages = 1;
+        SnapshotEngine::restore_snapshot(&store, &s1.manifest_id, r_opts, &mut r_in).unwrap()
+    };
+
+    assert_eq!(
+        counting.index_reads.load(Ordering::Acquire),
+        1,
+        "lazy restore without preload must read ONLY the manifest (0 ExtentTreeNode walks!)"
+    );
+    assert_eq!(
+        restored.extent_tree.as_ref().unwrap().cached_node_count(),
+        0,
+        "restore_snapshot must NOT eagerly call tree.collect_all()"
+    );
+    assert!(
+        restored.lineage.clean_pages.is_empty(),
+        "restore_snapshot must NOT populate an eager per-page HashMap"
+    );
+
+    let as2 = restored.restored_spaces[0].1;
+    let fc2 = restored.restored_files[0].1;
+
+    // 1. Read-only fault page 2 (must match base via on-demand false-dirt check: 0 data uploaded!).
+    let mut tmp = [0u8; PAGE_SIZE];
+    mm2.copy_in(as2, va + 2 * PAGE_SIZE_U64, &mut tmp).unwrap();
+    assert_eq!(tmp, page_pattern(77, 2));
+
+    // 2. Partial munmap of unfaulted lazy pages [4..8).
+    mm2.munmap(&reg2, as2, va + 4 * PAGE_SIZE_U64, 4 * PAGE_SIZE_U64)
+        .unwrap();
+
+    // 3. Unmap unfaulted lazy pages [12..16) AND immediately map a brand-new anonymous VMA
+    //    at the exact same VA, writing ONLY page 14 (leaving 12, 13, 15 untouched zero!).
+    mm2.munmap(&reg2, as2, va + 12 * PAGE_SIZE_U64, 4 * PAGE_SIZE_U64)
+        .unwrap();
+    mm2.mmap_anonymous(
+        &reg2,
+        as2,
+        va + 12 * PAGE_SIZE_U64,
+        4 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    let new_p14 = page_pattern(999, 14);
+    mm2.copy_out(as2, va + 14 * PAGE_SIZE_U64, &new_p14)
+        .unwrap();
+
+    // 4. Truncate lazily restored FileContent down to 4 pages, then regrow back to 16 pages!
+    mm2.truncate_file(fc2, 4 * PAGE_SIZE_U64).unwrap();
+    mm2.truncate_file(fc2, 16 * PAGE_SIZE_U64).unwrap();
+
+    // Capture Delta S2 AND Full S3!
+    let cap2 = CaptureInput {
+        tasks: &tasks2,
+        stw: &stw2,
+        quiescence: &q2,
+        clock_rebase: None,
+        mm: Some(&mm2),
+        address_spaces: &[(1, as2)],
+        file_contents: &[(1, fc2)],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let s2_delta = SnapshotEngine::capture_snapshot(
+        &cap2,
+        &store,
+        CaptureOptions::durable_delta(JobId::new(1, 60), HostArch::Arm64),
+        &mut restored.lineage,
+        |_| {},
+    )
+    .unwrap();
+    // Only page 14 (4 KiB) should be uploaded as new data; read-only page 2 must be false-dirt skipped!
+    assert_eq!(s2_delta.stats.memory_data_bytes_written, PAGE_SIZE_U64);
+    assert_eq!(s2_delta.stats.false_dirty_pages, 1);
+
+    let s3_full = SnapshotEngine::capture_snapshot(
+        &cap2,
+        &store,
+        CaptureOptions::durable_full(JobId::new(1, 60), HostArch::Arm64),
+        &mut restored.lineage,
+        |_| {},
+    )
+    .unwrap();
+
+    // Verify BOTH s2_delta and s3_full in the extent tree!
+    let base_page = va / PAGE_SIZE_U64;
+    let as_oid = address_space_object_id(1);
+    let fc_oid = file_content_object_id(1);
+    for snap in [&s2_delta, &s3_full] {
+        let reader = rvisor_warden_snapshot::ExtentTreeReader::new(
+            Arc::clone(&store),
+            snap.manifest.memory_tree_root.unwrap(),
+        );
+        // Unmapped [4..8) MUST be absent!
+        for p in 4..8u64 {
+            assert!(
+                reader.lookup_page(as_oid, base_page + p).unwrap().is_none(),
+                "unmapped lazy page {p} must be removed"
+            );
+        }
+        // Remapped anonymous pages 12, 13, 15 MUST NOT resurrect old S1 data!
+        for p in [12u64, 13, 15] {
+            assert!(
+                reader
+                    .read_page_bytes(as_oid, base_page + p)
+                    .unwrap()
+                    .is_none(),
+                "remapped fresh anonymous page {p} must be zero/absent, not stale S1 data"
+            );
+        }
+        // Newly written page 14 has exact new bytes!
+        assert_eq!(
+            reader
+                .read_page_bytes(as_oid, base_page + 14)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            new_p14.as_slice()
+        );
+        // Untouched lazy pages outside [4..8) and [12..16) remain intact!
+        for p in [0u64, 2, 3, 8, 11, 16, 63] {
+            assert_eq!(
+                reader
+                    .read_page_bytes(as_oid, base_page + p)
+                    .unwrap()
+                    .unwrap()
+                    .as_slice(),
+                page_pattern(77, p).as_slice()
+            );
+        }
+        // FileContent [0..4) intact; truncated+regrown [4..16) MUST NOT resurrect pre-truncate bytes!
+        for p in 0..4u64 {
+            assert_eq!(
+                reader
+                    .read_page_bytes(fc_oid, p)
+                    .unwrap()
+                    .unwrap()
+                    .as_slice(),
+                page_pattern(88, p).as_slice()
+            );
+        }
+        for p in 4..16u64 {
+            assert!(
+                reader.read_page_bytes(fc_oid, p).unwrap().is_none(),
+                "truncated+regrown file page {p} must not resurrect stale S1 bytes"
+            );
+        }
+    }
+
+    mm2.destroy_address_space(&reg2, as2).unwrap();
+    mm2.destroy_file_content(&reg2, fc2).unwrap();
+    for lfc in restored.lazy_backing_files {
+        mm2.destroy_file_content(&reg2, lfc).unwrap();
+    }
+}
+
+#[test]
+fn lazy_restore_invalidates_brk_shrink() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let brk_start = 0x4000_0000u64;
+    let pages = 8u64;
+
+    let q1 = QuiescenceDomain::new();
+    let ts1 = TableSet::new(Arc::clone(&q1));
+    let tasks1 = TaskTables::new(Arc::clone(&q1)).unwrap();
+    let stw1 = StopTheWorldCoordinator::new();
+    let mm1 = MmManager::new(
+        &ts1,
+        Arc::new(ExtentPool::new()),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg1 = q1.register();
+    let as1 = mm1.create_address_space(&reg1).unwrap();
+    mm1.init_brk(as1, brk_start).unwrap();
+    mm1.brk(&reg1, as1, brk_start + pages * PAGE_SIZE_U64)
+        .unwrap();
+    for p in 0..pages {
+        mm1.copy_out(as1, brk_start + p * PAGE_SIZE_U64, &page_pattern(55, p))
+            .unwrap();
+    }
+    let mut lin1 = SnapshotLineage::new();
+    let cap1 = CaptureInput {
+        tasks: &tasks1,
+        stw: &stw1,
+        quiescence: &q1,
+        clock_rebase: None,
+        mm: Some(&mm1),
+        address_spaces: &[(1, as1)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let s1 = SnapshotEngine::capture_snapshot(
+        &cap1,
+        &store,
+        CaptureOptions::durable_full(JobId::new(1, 61), HostArch::Arm64),
+        &mut lin1,
+        |_| {},
+    )
+    .unwrap();
+    mm1.destroy_address_space(&reg1, as1).unwrap();
+
+    let q2 = QuiescenceDomain::new();
+    let ts2 = TableSet::new(Arc::clone(&q2));
+    let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
+    let stw2 = StopTheWorldCoordinator::new();
+    let mm2 = MmManager::new(
+        &ts2,
+        Arc::new(ExtentPool::new()),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg2 = q2.register();
+    let sr = SchemaRegistry::new();
+    let clk2 = ClockRebase::new();
+    let mut restored = {
+        let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+        let mut r_in = RestoreInput {
+            schema_registry: &sr,
+            clock_rebase: &clk2,
+            tasks: None,
+            mm: Some(&mm2),
+            thread: Some(&reg2),
+            deferred: None,
+            tables: &mut empty_tables,
+            resource_rebuilders: &[],
+            identity_hook: None,
+            clone_hooks: &[],
+        };
+        let mut r_opts = RestoreOptions::resume(1);
+        r_opts.fetch_unit_pages = 1;
+        SnapshotEngine::restore_snapshot(&store, &s1.manifest_id, r_opts, &mut r_in).unwrap()
+    };
+    let as2 = restored.restored_spaces[0].1;
+
+    // Shrink the unfaulted lazy heap to 2 pages, grow it back, and write only page 5.
+    mm2.brk(&reg2, as2, brk_start + 2 * PAGE_SIZE_U64).unwrap();
+    mm2.brk(&reg2, as2, brk_start + pages * PAGE_SIZE_U64)
+        .unwrap();
+    let new_p5 = page_pattern(555, 5);
+    mm2.copy_out(as2, brk_start + 5 * PAGE_SIZE_U64, &new_p5)
+        .unwrap();
+    let mut tmp = [0u8; PAGE_SIZE];
+    mm2.copy_in(as2, brk_start + 3 * PAGE_SIZE_U64, &mut tmp)
+        .unwrap();
+    assert_eq!(tmp, [0u8; PAGE_SIZE], "regrown heap reads zero");
+
+    let cap2 = CaptureInput {
+        tasks: &tasks2,
+        stw: &stw2,
+        quiescence: &q2,
+        clock_rebase: None,
+        mm: Some(&mm2),
+        address_spaces: &[(1, as2)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let mut snaps = Vec::new();
+    for opts in [
+        CaptureOptions::durable_delta(JobId::new(1, 61), HostArch::Arm64),
+        CaptureOptions::durable_full(JobId::new(1, 61), HostArch::Arm64),
+    ] {
+        snaps.push(
+            SnapshotEngine::capture_snapshot(&cap2, &store, opts, &mut restored.lineage, |_| {})
+                .unwrap(),
+        );
+    }
+    let base_page = brk_start / PAGE_SIZE_U64;
+    let as_oid = address_space_object_id(1);
+    for snap in &snaps {
+        let reader = rvisor_warden_snapshot::ExtentTreeReader::new(
+            Arc::clone(&store),
+            snap.manifest.memory_tree_root.unwrap(),
+        );
+        for p in 0..2u64 {
+            assert_eq!(
+                reader.read_page_bytes(as_oid, base_page + p).unwrap(),
+                Some(page_pattern(55, p).to_vec()),
+                "heap page {p} below the shrink point keeps its contents"
+            );
+        }
+        for p in [2u64, 3, 4, 6, 7] {
+            assert!(
+                reader
+                    .read_page_bytes(as_oid, base_page + p)
+                    .unwrap()
+                    .is_none(),
+                "heap page {p} released by brk shrink must not resurrect stale bytes"
+            );
+        }
+        assert_eq!(
+            reader.read_page_bytes(as_oid, base_page + 5).unwrap(),
+            Some(new_p5.to_vec())
+        );
+    }
+
+    mm2.destroy_address_space(&reg2, as2).unwrap();
+    for lfc in restored.lazy_backing_files {
+        mm2.destroy_file_content(&reg2, lfc).unwrap();
+    }
+}
+
+// ===========================================================================
+// Test 14: Items #4 & #5 — ExtentTree hardening (MAX_TREE_DEPTH, cycles,
+//          duplicate children, out-of-range child keys, uneven heights,
+//          u64::MAX guards, cross-leaf overlap, full Peer JobId, chronological normalize)
+// ===========================================================================
+
+struct CyclicOverlayStore {
+    inner: MemoryStore,
+    override_id: BlobId,
+    override_bytes: Vec<u8>,
+}
+
+impl BlobStore for CyclicOverlayStore {
+    fn put(
+        &self,
+        id: &BlobId,
+        data: &[u8],
+    ) -> Result<rvisor_blob::BlobMeta, rvisor_blob::BlobError> {
+        self.inner.put(id, data)
+    }
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        if *id == self.override_id {
+            return Ok(self.override_bytes.clone());
+        }
+        self.inner.get(id)
+    }
+    fn get_index(&self, id: &BlobId) -> Result<IndexEnvelope, rvisor_blob::BlobError> {
+        if *id == self.override_id {
+            return IndexEnvelope::decode(&self.override_bytes);
+        }
+        self.inner.get_index(id)
+    }
+    fn get_range(
+        &self,
+        id: &BlobId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        self.inner.get_range(id, offset, len)
+    }
+    fn head(&self, id: &BlobId) -> Result<Option<rvisor_blob::BlobMeta>, rvisor_blob::BlobError> {
+        self.inner.head(id)
+    }
+    fn delete(
+        &self,
+        id: &BlobId,
+        expected_version: Option<&str>,
+    ) -> Result<bool, rvisor_blob::BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+    fn list(
+        &self,
+        class: Option<rvisor_blob::BlobClass>,
+    ) -> Result<Vec<(BlobId, rvisor_blob::BlobMeta)>, rvisor_blob::BlobError> {
+        self.inner.list(class)
+    }
+}
+
+#[test]
+fn extent_tree_hardening_validation_peer_jobid_and_chronological_normalize() {
+    use rvisor_blob::{hash_data, hash_index};
+    use rvisor_warden_snapshot::{
+        ExtentBacking, ExtentEntry, ExtentKey, ExtentTreeConfig, ExtentTreeNode, ExtentTreeReader,
+        ExtentTreeWriter, ExtentUpdate, InternalChild, MAX_TREE_DEPTH,
+    };
+
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let oid = address_space_object_id(1);
+
+    // 1. ExtentBacking::Peer encodes & decodes full 80-bit JobId losslessly (shard + sequence)!
+    let peer_job = JobId::new(0xBEEF, 0x1234_5678_9ABC_DEF0);
+    let peer_entry = ExtentEntry::new(
+        oid,
+        42,
+        2,
+        ExtentBacking::Peer {
+            worker_id: 0x7777,
+            job_id: peer_job,
+            placement_epoch: 9,
+            extent_id: 55,
+            start_page: 3,
+            len: (2 * PAGE_SIZE) as u32,
+        },
+    );
+    let peer_env = ExtentTreeNode::Leaf(vec![peer_entry])
+        .to_envelope()
+        .unwrap();
+    let peer_dec = ExtentTreeNode::from_envelope(&peer_env).unwrap();
+    assert_eq!(peer_dec, ExtentTreeNode::Leaf(vec![peer_entry]));
+
+    // 2. Duplicate child BlobIds inside an Internal node MUST be rejected on encode & decode!
+    let (leaf_a, _) = ExtentTreeNode::Leaf(vec![ExtentEntry::new(
+        oid,
+        0,
+        1,
+        ExtentBacking::Zero {
+            len: PAGE_SIZE as u32,
+        },
+    )])
+    .store_to(store.as_ref())
+    .unwrap();
+    let dup_internal = ExtentTreeNode::Internal(vec![
+        InternalChild {
+            first_key: ExtentKey::new(oid, 0),
+            child: leaf_a,
+        },
+        InternalChild {
+            first_key: ExtentKey::new(oid, 10),
+            child: leaf_a,
+        },
+    ]);
+    assert!(matches!(
+        dup_internal.to_envelope(),
+        Err(SnapshotError::InvalidExtentTree(_))
+    ));
+
+    // 3. Cross-leaf overlap in `build_from_sorted` MUST be rejected!
+    let b0 = hash_data(b"cross-leaf-blob");
+    let small_cfg = ExtentTreeConfig {
+        max_leaf_entries: 4,
+        max_internal_children: 4,
+    };
+    let writer = ExtentTreeWriter::new(store.as_ref(), small_cfg).unwrap();
+    let overlapping_cross_leaf = vec![
+        ExtentEntry::new(oid, 0, 1, ExtentBacking::Zero { len: 4096 }),
+        ExtentEntry::new(oid, 2, 1, ExtentBacking::Zero { len: 4096 }),
+        ExtentEntry::new(oid, 4, 1, ExtentBacking::Zero { len: 4096 }),
+        ExtentEntry::new(oid, 10, 10, ExtentBacking::Zero { len: 40960 }), // ends at 20
+        ExtentEntry::new(oid, 15, 2, ExtentBacking::Zero { len: 8192 }), // starts in leaf 2 at 15 < 20!
+    ];
+    assert!(matches!(
+        writer.build_from_sorted(&overlapping_cross_leaf),
+        Err(SnapshotError::InvalidExtentTree(_))
+    ));
+
+    // 4. Reject tree exceeding MAX_TREE_DEPTH!
+    let mut deep_id = leaf_a;
+    for _ in 0..MAX_TREE_DEPTH {
+        let (next_id, _) = ExtentTreeNode::Internal(vec![InternalChild {
+            first_key: ExtentKey::new(oid, 0),
+            child: deep_id,
+        }])
+        .store_to(store.as_ref())
+        .unwrap();
+        deep_id = next_id;
+    }
+    let deep_reader = ExtentTreeReader::new(Arc::clone(&store), deep_id);
+    assert!(matches!(
+        deep_reader.lookup_page(oid, 0),
+        Err(SnapshotError::InvalidExtentTree(_))
+    ));
+    assert!(matches!(
+        deep_reader.collect_all(),
+        Err(SnapshotError::InvalidExtentTree(_))
+    ));
+    assert!(matches!(
+        deep_reader.height(),
+        Err(SnapshotError::InvalidExtentTree(_))
+    ));
+
+    // 5. Reject cycle (self-loop root)!
+    let fake_root = hash_index(b"synthetic-cyclic-root");
+    let cyclic_env = ExtentTreeNode::Internal(vec![InternalChild {
+        first_key: ExtentKey::new(oid, 0),
+        child: fake_root,
+    }])
+    .to_envelope()
+    .unwrap();
+    let cyclic_store: Arc<dyn BlobStore> = Arc::new(CyclicOverlayStore {
+        inner: MemoryStore::new(),
+        override_id: fake_root,
+        override_bytes: cyclic_env.encode().unwrap(),
+    });
+    let cyclic_reader = ExtentTreeReader::new(cyclic_store, fake_root);
+    assert!(matches!(
+        cyclic_reader.lookup_page(oid, 0),
+        Err(SnapshotError::InvalidExtentTree(_))
+    ));
+    assert!(matches!(
+        cyclic_reader.collect_all(),
+        Err(SnapshotError::InvalidExtentTree(_))
+    ));
+
+    // 6. Reject out-of-range child keys (leaf entry extending past next sibling separator)!
+    let (bad_left_leaf, _) = ExtentTreeNode::Leaf(vec![ExtentEntry::new(
+        oid,
+        0,
+        20, // extends to page 20 > right child first_key 10!
+        ExtentBacking::Zero { len: 20 * 4096 },
+    )])
+    .store_to(store.as_ref())
+    .unwrap();
+    let (right_leaf, _) = ExtentTreeNode::Leaf(vec![ExtentEntry::new(
+        oid,
+        10,
+        2,
+        ExtentBacking::Zero { len: 8192 },
+    )])
+    .store_to(store.as_ref())
+    .unwrap();
+    let (bad_bounds_root, _) = ExtentTreeNode::Internal(vec![
+        InternalChild {
+            first_key: ExtentKey::new(oid, 0),
+            child: bad_left_leaf,
+        },
+        InternalChild {
+            first_key: ExtentKey::new(oid, 10),
+            child: right_leaf,
+        },
+    ])
+    .store_to(store.as_ref())
+    .unwrap();
+    let bad_bounds_reader = ExtentTreeReader::new(Arc::clone(&store), bad_bounds_root);
+    assert!(matches!(
+        bad_bounds_reader.lookup_page(oid, 5),
+        Err(SnapshotError::InvalidExtentTree(_))
+    ));
+
+    // 7. Uneven heights (child 0 at depth 2, child 1 at depth 3), as earlier releases wrote
+    //    after deletions, stay readable.
+    let (deep_right_internal, _) = ExtentTreeNode::Internal(vec![InternalChild {
+        first_key: ExtentKey::new(oid, 10),
+        child: right_leaf,
+    }])
+    .store_to(store.as_ref())
+    .unwrap();
+    let (non_uniform_root, _) = ExtentTreeNode::Internal(vec![
+        InternalChild {
+            first_key: ExtentKey::new(oid, 0),
+            child: leaf_a,
+        },
+        InternalChild {
+            first_key: ExtentKey::new(oid, 10),
+            child: deep_right_internal,
+        },
+    ])
+    .store_to(store.as_ref())
+    .unwrap();
+    let non_uniform_reader = ExtentTreeReader::new(Arc::clone(&store), non_uniform_root);
+    assert_eq!(non_uniform_reader.collect_all().unwrap().len(), 2);
+
+    // 8. u64::MAX arithmetic guards + uniform height preservation across multi-level deletion!
+    let entries_h3: Vec<ExtentEntry> = (0..32u64)
+        .map(|i| {
+            ExtentEntry::new(
+                oid,
+                i * 4,
+                2,
+                ExtentBacking::Blob {
+                    blob_id: b0,
+                    blob_offset: (i as u32) * 8192,
+                    len: 8192,
+                },
+            )
+        })
+        .collect();
+    let (root_h3, st_h3) = writer.build_from_sorted(&entries_h3).unwrap();
+    assert_eq!(st_h3.tree_height, 3);
+    // Delete entries 0..12 so left subtree collapses to 1 leaf while right subtree stays height 2 ->
+    // writer MUST preserve uniform B-tree height so `collect_all` succeeds!
+    let (root_after_del, _) = writer
+        .apply_updates(Some(root_h3), &[ExtentUpdate::remove(oid, 0, 12 * 4)])
+        .unwrap();
+    let reader_after_del = ExtentTreeReader::new(Arc::clone(&store), root_after_del);
+    assert_eq!(reader_after_del.collect_all().unwrap().len(), 20);
+    // u64::MAX lookups never panic or wrap!
+    assert_eq!(
+        reader_after_del.read_page_bytes(oid, u64::MAX).unwrap(),
+        None
+    );
+    assert!(matches!(
+        reader_after_del.lookup_range(oid, u64::MAX, 1),
+        Err(SnapshotError::InvalidExtentTree(_))
+    ));
+
+    // 9. Chronological overlapping `normalize_updates`:
+    //    seq 0: [5..10) -> blob A
+    //    seq 1: [0..20) -> blob B  (later update starts EARLIER — must overwrite seq 0!)
+    //    seq 2: [3..7)  -> remove  (carves hole out of B)
+    //    seq 3: [6..12) -> blob C  (overlaps hole [6..7) and B [7..12))
+    let blob_a = hash_data(b"blob-A");
+    let blob_b = hash_data(b"blob-B");
+    let blob_c = hash_data(b"blob-C");
+    let batch = [
+        ExtentUpdate::set(
+            oid,
+            5,
+            5,
+            ExtentBacking::Blob {
+                blob_id: blob_a,
+                blob_offset: 0,
+                len: 5 * 4096,
+            },
+        ),
+        ExtentUpdate::set(
+            oid,
+            0,
+            20,
+            ExtentBacking::Blob {
+                blob_id: blob_b,
+                blob_offset: 0,
+                len: 20 * 4096,
+            },
+        ),
+        ExtentUpdate::remove(oid, 3, 4),
+        ExtentUpdate::set(
+            oid,
+            6,
+            6,
+            ExtentBacking::Blob {
+                blob_id: blob_c,
+                blob_offset: 0,
+                len: 6 * 4096,
+            },
+        ),
+    ];
+    let (norm_root, _) = writer.apply_updates(None, &batch).unwrap();
+    let norm_reader = ExtentTreeReader::new(Arc::clone(&store), norm_root);
+    let all = norm_reader.collect_all().unwrap();
+    assert_eq!(
+        all,
+        vec![
+            ExtentEntry::new(
+                oid,
+                0,
+                3,
+                ExtentBacking::Blob {
+                    blob_id: blob_b,
+                    blob_offset: 0,
+                    len: 3 * 4096,
+                }
+            ),
+            ExtentEntry::new(
+                oid,
+                6,
+                6,
+                ExtentBacking::Blob {
+                    blob_id: blob_c,
+                    blob_offset: 0,
+                    len: 6 * 4096,
+                }
+            ),
+            ExtentEntry::new(
+                oid,
+                12,
+                8,
+                ExtentBacking::Blob {
+                    blob_id: blob_b,
+                    blob_offset: 12 * 4096,
+                    len: 8 * 4096,
+                }
+            ),
+        ]
+    );
+}
+
+/// Version 1 node payload header as written before the `Peer` job id widening.
+fn v1_node_header(kind: u8, count: u32) -> Vec<u8> {
+    let mut p = b"RVWT".to_vec();
+    p.extend_from_slice(&1u16.to_le_bytes());
+    p.extend_from_slice(&[kind, 0]);
+    p.extend_from_slice(&count.to_le_bytes());
+    p
+}
+
+fn v1_zero_leaf(entries: &[(u64, u64, u32)]) -> IndexEnvelope {
+    let mut p = v1_node_header(0, entries.len() as u32);
+    for &(oid, start, count) in entries {
+        p.extend_from_slice(&oid.to_le_bytes());
+        p.extend_from_slice(&start.to_le_bytes());
+        p.extend_from_slice(&count.to_le_bytes());
+        p.push(0);
+        p.extend_from_slice(&(count * PAGE_SIZE as u32).to_le_bytes());
+    }
+    IndexEnvelope::new(IndexKind::ExtentTreeNode, Vec::new(), p)
+}
+
+fn v1_internal(children: &[(u64, u64, BlobId)]) -> IndexEnvelope {
+    let mut p = v1_node_header(1, children.len() as u32);
+    for (i, &(oid, start, _)) in children.iter().enumerate() {
+        p.extend_from_slice(&oid.to_le_bytes());
+        p.extend_from_slice(&start.to_le_bytes());
+        p.extend_from_slice(&(i as u32).to_le_bytes());
+    }
+    let refs = children.iter().map(|&(_, _, id)| id).collect();
+    IndexEnvelope::new(IndexKind::ExtentTreeNode, refs, p)
+}
+
+#[test]
+fn extent_tree_reads_version_1_trees_with_uneven_heights() {
+    use rvisor_warden_snapshot::{
+        EXTENT_TREE_VERSION, ExtentBacking, ExtentEntry, ExtentTreeConfig, ExtentTreeNode,
+        ExtentTreeReader, ExtentTreeWriter, ExtentUpdate,
+    };
+
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let oid = address_space_object_id(1);
+    let zero = |start: u64, count: u32| {
+        ExtentEntry::new(
+            oid,
+            start,
+            count,
+            ExtentBacking::Zero {
+                len: count * PAGE_SIZE as u32,
+            },
+        )
+    };
+
+    // Nodes without a Peer entry are still written byte-identical to version 1.
+    let left_env = v1_zero_leaf(&[(oid, 0, 2)]);
+    assert_eq!(
+        ExtentTreeNode::Leaf(vec![zero(0, 2)])
+            .to_envelope()
+            .unwrap()
+            .encode()
+            .unwrap(),
+        left_env.encode().unwrap()
+    );
+
+    // Shape the old `update_node` left behind after deletions: the right subtree is one
+    // level deeper than the left leaf.
+    let (left, _) = store.put_index(&left_env).unwrap();
+    let (right_leaf, _) = store.put_index(&v1_zero_leaf(&[(oid, 10, 3)])).unwrap();
+    let (right, _) = store
+        .put_index(&v1_internal(&[(oid, 10, right_leaf)]))
+        .unwrap();
+    let (root, _) = store
+        .put_index(&v1_internal(&[(oid, 0, left), (oid, 10, right)]))
+        .unwrap();
+
+    let reader = ExtentTreeReader::new(Arc::clone(&store), root);
+    assert_eq!(reader.lookup_page(oid, 11).unwrap(), Some(zero(10, 3)));
+    assert_eq!(reader.lookup_page(oid, 1).unwrap(), Some(zero(0, 2)));
+    assert_eq!(reader.lookup_page(oid, 5).unwrap(), None);
+    assert_eq!(reader.lookup_range(oid, 0, 20).unwrap().len(), 2);
+    assert_eq!(reader.collect_all().unwrap(), vec![zero(0, 2), zero(10, 3)]);
+
+    let writer = ExtentTreeWriter::new(store.as_ref(), ExtentTreeConfig::default()).unwrap();
+    let (added, _) = writer
+        .apply_updates(
+            Some(root),
+            &[ExtentUpdate::set(oid, 5, 1, zero(5, 1).backing)],
+        )
+        .unwrap();
+    assert_eq!(
+        ExtentTreeReader::new(Arc::clone(&store), added)
+            .collect_all()
+            .unwrap(),
+        vec![zero(0, 2), zero(5, 1), zero(10, 3)]
+    );
+    let (removed, _) = writer
+        .apply_updates(Some(root), &[ExtentUpdate::remove(oid, 10, 3)])
+        .unwrap();
+    assert_eq!(
+        ExtentTreeReader::new(Arc::clone(&store), removed)
+            .collect_all()
+            .unwrap(),
+        vec![zero(0, 2)]
+    );
+
+    // A version 1 Peer entry carries only 8 bytes of job id and cannot name the shard.
+    let mut peer_v1 = v1_node_header(0, 1);
+    peer_v1.extend_from_slice(&oid.to_le_bytes());
+    peer_v1.extend_from_slice(&0u64.to_le_bytes());
+    peer_v1.extend_from_slice(&1u32.to_le_bytes());
+    peer_v1.push(2);
+    for v in [7u64, 42, 1, 9] {
+        peer_v1.extend_from_slice(&v.to_le_bytes());
+    }
+    peer_v1.extend_from_slice(&0u32.to_le_bytes());
+    peer_v1.extend_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+    let peer_env = IndexEnvelope::new(IndexKind::ExtentTreeNode, Vec::new(), peer_v1);
+    assert!(matches!(
+        ExtentTreeNode::from_envelope(&peer_env),
+        Err(SnapshotError::InvalidExtentTree(_))
+    ));
+    let peer_v2 = ExtentTreeNode::Leaf(vec![ExtentEntry::new(
+        oid,
+        0,
+        1,
+        ExtentBacking::Peer {
+            worker_id: 7,
+            job_id: JobId::new(3, 42),
+            placement_epoch: 1,
+            extent_id: 9,
+            start_page: 0,
+            len: PAGE_SIZE as u32,
+        },
+    )])
+    .to_envelope()
+    .unwrap();
+    assert_eq!(
+        u16::from_le_bytes([peer_v2.payload[4], peer_v2.payload[5]]),
+        EXTENT_TREE_VERSION
+    );
+}
+
+// ===========================================================================
+// Test 15: Items #7, #8, #9, #10, #11, #12 — blob_cap alignment, TableImageIndex
+//          allocation cap, ChainedTableUpgrade real target schema & OOB error,
+//          64-bit BlobProfile budget, O(resident) sparse 1 GiB STW capture,
+//          and ExposureTracker zero-exposure guard
+// ===========================================================================
+
+struct OobDirectUpgrade;
+
+impl MultiHopSchemaStep for OobDirectUpgrade {
+    fn plan(
+        &self,
+        _source: &TableSchemaDescriptor,
+        target: &TableSchemaDescriptor,
+    ) -> Result<Vec<ColumnUpgradePlan>, PersistError> {
+        Ok(vec![
+            ColumnUpgradePlan::DirectFromSource {
+                source_col_idx: 99
+            };
+            target.columns.len()
+        ])
+    }
+}
+
+#[test]
+fn hardening_blob_cap_table_cap_schema_profile_sparse_stw_and_exposure() {
+    use rvisor_blob::{BlobSlice, hash_data};
+    use rvisor_warden_snapshot::{
+        ExtentBacking, ExtentEntry, ExtentTreeConfig, ExtentTreeReader, ExtentTreeWriter,
+        MAX_TABLE_IMAGE_BYTES, MAX_TABLE_IMAGE_SLICES, TableImageIndex, TablePersistMode,
+        file_content_object_id,
+    };
+
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+
+    // --- Item #7: Misaligned or undersized `blob_cap` rejected cleanly ---
+    let q = QuiescenceDomain::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let mm = MmManager::new(
+        &ts,
+        Arc::new(ExtentPool::new()),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg = q.register();
+    let cap_in = CaptureInput {
+        tasks: &tasks,
+        stw: &stw,
+        quiescence: &q,
+        clock_rebase: None,
+        mm: Some(&mm),
+        address_spaces: &[],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let lin = SnapshotLineage::new();
+    for bad_cap in [0usize, 1024, 4095, 5000, 8193] {
+        let mut opts = CaptureOptions::durable_delta(JobId::new(1, 70), HostArch::Arm64);
+        opts.blob_cap = bad_cap;
+        let err = SnapshotEngine::prepare_snapshot_stw(&cap_in, opts, &lin, |_| {});
+        assert!(
+            matches!(err, Err(SnapshotError::InvalidArgument(_))),
+            "blob_cap {bad_cap} must be rejected"
+        );
+    }
+
+    // --- Item #8: `TableImageIndex::read_blob_slices` rejects oversized allocation cap ---
+    let fake_blob = hash_data(b"oversized-table-slice");
+    let oversized_slices: Vec<BlobSlice> = (0..((MAX_TABLE_IMAGE_BYTES / (4 * 1024 * 1024)) + 2))
+        .map(|_| BlobSlice {
+            blob_id: fake_blob,
+            offset: 0,
+            len: 4 * 1024 * 1024,
+        })
+        .collect();
+    let bad_idx = TableImageIndex {
+        table_name: "evil".into(),
+        kind_id: 1,
+        schema_version: 1,
+        schema_digest: 1,
+        persist_mode: TablePersistMode::Full,
+        base_slices: oversized_slices,
+        delta_layers: Vec::new(),
+    };
+    assert!(matches!(
+        bad_idx.load_base_bytes(store.as_ref()),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
+    // The write path refuses what restore would refuse, before any blob is written.
+    let blobs_before = store.list(None).unwrap().len();
+    assert!(matches!(
+        bad_idx.store_to(store.as_ref()),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
+    let full_chain = TableImageIndex {
+        base_slices: vec![
+            BlobSlice {
+                blob_id: fake_blob,
+                offset: 0,
+                len: 1,
+            };
+            MAX_TABLE_IMAGE_SLICES
+        ],
+        ..bad_idx.clone()
+    };
+    assert!(matches!(
+        full_chain.append_delta(store.as_ref(), 4096, &[1u8]),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
+    assert_eq!(store.list(None).unwrap().len(), blobs_before);
+
+    // --- Item #9: ChainedTableUpgrade uses real target schema without final `target_schema`
+    //     AND returns Err (never panics) on out-of-bounds `DirectFromSource` ---
+    {
+        let (_base_id, _) = store.put_data(PREV_BUILD_V1_TABLE_BASE).unwrap();
+        let idx_env = IndexEnvelope::decode(PREV_BUILD_V1_TABLE_INDEX).unwrap();
+        let (_idx_id, _) = store.put_index(&idx_env).unwrap();
+        let man_env = IndexEnvelope::decode(PREV_BUILD_V1_MANIFEST).unwrap();
+        let (v1_manifest_id, _) = store.put_index(&man_env).unwrap();
+
+        let q_v2 = QuiescenceDomain::new();
+        let ts_v2 = TableSet::new(Arc::clone(&q_v2));
+        let table_v2 = ts_v2.create_table_with_schema_version::<Task>(
+            TableConfig {
+                chunk_shift: 4,
+                ..TableConfig::small()
+            },
+            2,
+        );
+        let lock_v2 = table_v2
+            .add_padded_lock_column(LockLevel::ProcessTree)
+            .unwrap();
+        let _ = table_v2
+            .add_named_guarded_column::<WidgetRowV1>(ColumnSpec::new("widget"), lock_v2.domain())
+            .unwrap();
+        let _ = table_v2
+            .add_named_guarded_column::<WidgetExtraV2>(
+                ColumnSpec::new("extra_v2"),
+                lock_v2.domain(),
+            )
+            .unwrap();
+        let v2_schema = table_v2.schema_descriptor();
+
+        let q_v3 = QuiescenceDomain::new();
+        let ts_v3 = TableSet::new(Arc::clone(&q_v3));
+        let mut table_v3 = ts_v3.create_table_with_schema_version::<Task>(
+            TableConfig {
+                chunk_shift: 4,
+                ..TableConfig::small()
+            },
+            3,
+        );
+        let lock_v3 = table_v3
+            .add_padded_lock_column(LockLevel::ProcessTree)
+            .unwrap();
+        let c_w = table_v3
+            .add_named_guarded_column::<WidgetRowV1>(ColumnSpec::new("widget"), lock_v3.domain())
+            .unwrap();
+        let c_v2 = table_v3
+            .add_named_guarded_column::<WidgetExtraV2>(
+                ColumnSpec::new("extra_v2"),
+                lock_v3.domain(),
+            )
+            .unwrap();
+        let c_v3 = table_v3
+            .add_named_guarded_column::<WidgetExtraV3>(
+                ColumnSpec::new("extra_v3"),
+                lock_v3.domain(),
+            )
+            .unwrap();
+        let c_z = table_v3
+            .add_named_guarded_column::<WidgetExtraV3>(
+                ColumnSpec::new("zero_added"),
+                lock_v3.domain(),
+            )
+            .unwrap();
+
+        // Notice final hop `2 -> 3` has `target_schema: None`! Must still succeed using real target schema!
+        let mut sr = SchemaRegistry::new();
+        sr.register_multi_hop_step(
+            "widgets",
+            1,
+            2,
+            Some(v2_schema.clone()),
+            Box::new(WidgetV1ToV2Upgrade),
+        );
+        sr.register_multi_hop_step("widgets", 2, 3, None, Box::new(WidgetV2ToV3Upgrade));
+        {
+            let mut tgt = TableTarget::new("widgets", &mut table_v3);
+            let mut targets: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 1] = [&mut tgt];
+            let mut r_in: RestoreInput<'_, MockPlatform> = RestoreInput {
+                schema_registry: &sr,
+                clock_rebase: &ClockRebase::new(),
+                tasks: None,
+                mm: None,
+                thread: None,
+                deferred: None,
+                tables: &mut targets,
+                resource_rebuilders: &[],
+                identity_hook: None,
+                clone_hooks: &[],
+            };
+            SnapshotEngine::restore_snapshot(
+                &store,
+                &v1_manifest_id,
+                RestoreOptions::resume(3),
+                &mut r_in,
+            )
+            .unwrap();
+        }
+        let mut rows = Vec::new();
+        table_v3.for_each_live(|h| {
+            let g = lock_v3.read(&table_v3, h).unwrap();
+            rows.push((
+                g.read(&c_w).id,
+                g.read(&c_v2).scaled,
+                g.read(&c_v3).tag,
+                g.read(&c_z).tag,
+            ));
+        });
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            vec![
+                (10, 307, 10_307, 0),
+                (20, 607, 10_607, 0),
+                (30, 907, 10_907, 0)
+            ]
+        );
+
+        // Out-of-bounds DirectFromSource index returns clean error (never panics).
+        let q_v3_bad = QuiescenceDomain::new();
+        let ts_v3_bad = TableSet::new(Arc::clone(&q_v3_bad));
+        let mut table_v3_bad = ts_v3_bad.create_table_with_schema_version::<Task>(
+            TableConfig {
+                chunk_shift: 4,
+                ..TableConfig::small()
+            },
+            3,
+        );
+        let lock_v3_bad = table_v3_bad
+            .add_padded_lock_column(LockLevel::ProcessTree)
+            .unwrap();
+        let _ = table_v3_bad
+            .add_named_guarded_column::<WidgetRowV1>(
+                ColumnSpec::new("widget"),
+                lock_v3_bad.domain(),
+            )
+            .unwrap();
+        let _ = table_v3_bad
+            .add_named_guarded_column::<WidgetExtraV2>(
+                ColumnSpec::new("extra_v2"),
+                lock_v3_bad.domain(),
+            )
+            .unwrap();
+        let _ = table_v3_bad
+            .add_named_guarded_column::<WidgetExtraV3>(
+                ColumnSpec::new("extra_v3"),
+                lock_v3_bad.domain(),
+            )
+            .unwrap();
+        let _ = table_v3_bad
+            .add_named_guarded_column::<WidgetExtraV3>(
+                ColumnSpec::new("zero_added"),
+                lock_v3_bad.domain(),
+            )
+            .unwrap();
+        let mut bad_sr = SchemaRegistry::new();
+        bad_sr.register_multi_hop_step(
+            "widgets",
+            1,
+            2,
+            Some(v2_schema),
+            Box::new(OobDirectUpgrade),
+        );
+        bad_sr.register_multi_hop_step("widgets", 2, 3, None, Box::new(WidgetV2ToV3Upgrade));
+        let mut tgt = TableTarget::new("widgets", &mut table_v3_bad);
+        let mut targets: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 1] = [&mut tgt];
+        let mut bad_in: RestoreInput<'_, MockPlatform> = RestoreInput {
+            schema_registry: &bad_sr,
+            clock_rebase: &ClockRebase::new(),
+            tasks: None,
+            mm: None,
+            thread: None,
+            deferred: None,
+            tables: &mut targets,
+            resource_rebuilders: &[],
+            identity_hook: None,
+            clone_hooks: &[],
+        };
+        assert!(matches!(
+            SnapshotEngine::restore_snapshot(
+                &store,
+                &v1_manifest_id,
+                RestoreOptions::resume(3),
+                &mut bad_in
+            ),
+            Err(SnapshotError::SchemaUpgradeFailed { .. })
+        ));
+    }
+
+    // --- Item #10: 64-bit budget `(1usize << 44)` must NOT truncate to 0 pages ---
+    {
+        let oid = address_space_object_id(9);
+        let (blob_id, _) = store.put_data(&vec![0xCDu8; 4 * PAGE_SIZE]).unwrap();
+        let writer = ExtentTreeWriter::new(store.as_ref(), ExtentTreeConfig::default()).unwrap();
+        let (root, _) = writer
+            .build_from_sorted(&[ExtentEntry::new(
+                oid,
+                100,
+                4,
+                ExtentBacking::Blob {
+                    blob_id,
+                    blob_offset: 0,
+                    len: (4 * PAGE_SIZE) as u32,
+                },
+            )])
+            .unwrap();
+        let tree = ExtentTreeReader::new(Arc::clone(&store), root);
+        let prof = BlobProfile::new("huge-budget", vec![LogicalPageRange::new(oid, 100, 4)]);
+        let huge_budget = 1usize << 44; // `(1usize << 44) / 4096 == 1 << 32` -> previously truncated to 0!
+        let resolved = prof.resolve(&tree, huge_budget).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].page_count, 4);
+    }
+
+    // --- Item #11: O(resident) STW capture across 1 GiB sparse VMA + 1 GiB sparse FileContent ---
+    {
+        let as_h = mm.create_address_space(&reg).unwrap();
+        let va = 0x4000_0000u64;
+        let one_gib = 1024u64 * 1024 * 1024;
+        mm.mmap_anonymous(
+            &reg,
+            as_h,
+            va,
+            one_gib,
+            rw_prot(),
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+        let p_first = page_pattern(111, 0);
+        let p_last = page_pattern(111, 1);
+        mm.copy_out(as_h, va, &p_first).unwrap();
+        mm.copy_out(as_h, va + one_gib - PAGE_SIZE_U64, &p_last)
+            .unwrap();
+
+        let fc = mm.create_file_content_with_size(&reg, one_gib).unwrap();
+        let f_last = page_pattern(222, 0);
+        mm.write_file(fc, one_gib - PAGE_SIZE_U64, &f_last).unwrap();
+
+        let sparse_in = CaptureInput {
+            tasks: &tasks,
+            stw: &stw,
+            quiescence: &q,
+            clock_rebase: None,
+            mm: Some(&mm),
+            address_spaces: &[(1, as_h)],
+            file_contents: &[(1, fc)],
+            tables: &[],
+            secrets_provider: None,
+        };
+        let mut sparse_lin = SnapshotLineage::new();
+        let t0 = Instant::now();
+        let snap = SnapshotEngine::capture_snapshot(
+            &sparse_in,
+            &store,
+            CaptureOptions::durable_delta(JobId::new(1, 71), HostArch::Arm64),
+            &mut sparse_lin,
+            |_| {},
+        )
+        .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "O(resident) capture over 2 GiB of sparse holes took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(snap.stats.memory_data_bytes_written, 3 * PAGE_SIZE_U64);
+
+        let reader =
+            ExtentTreeReader::new(Arc::clone(&store), snap.manifest.memory_tree_root.unwrap());
+        let base_p = va / PAGE_SIZE_U64;
+        let last_p = (va + one_gib - PAGE_SIZE_U64) / PAGE_SIZE_U64;
+        assert_eq!(
+            reader
+                .read_page_bytes(address_space_object_id(1), base_p)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            p_first.as_slice()
+        );
+        assert_eq!(
+            reader
+                .read_page_bytes(address_space_object_id(1), last_p)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            p_last.as_slice()
+        );
+        assert_eq!(
+            reader
+                .read_page_bytes(file_content_object_id(1), (one_gib / PAGE_SIZE_U64) - 1)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            f_last.as_slice()
+        );
+
+        mm.destroy_address_space(&reg, as_h).unwrap();
+        mm.destroy_file_content(&reg, fc).unwrap();
+    }
+
+    // --- Item #12: ExposureTracker `exposure > 0` guard when budget == 0 ---
+    {
+        // `reclaim_notice_ms <= reclaim_reserve_ms` -> drain_exposure_budget_bytes() == Some(0).
+        let zero_budget_policy =
+            PassPolicy::spot_default(60_000, 0).with_spot_drain_budget(10_000, 10_000, 15_000);
+        assert_eq!(zero_budget_policy.drain_exposure_budget_bytes(), Some(0));
+        let mut tracker = ExposureTracker::new(zero_budget_policy, 0);
+        assert!(
+            tracker.is_within_budget(),
+            "zero exposure must remain within budget even when drain budget is 0"
+        );
+        assert_eq!(tracker.evaluate_trigger(1_000_000), PassTrigger::None);
+
+        // Once exposure > 0, budget == 0 immediately triggers ExposureBudgetExceeded!
+        tracker.record_dirty_bytes(1);
+        assert!(!tracker.is_within_budget());
+        assert_eq!(
+            tracker.evaluate_trigger(1_000_000),
+            PassTrigger::ExposureBudgetExceeded {
+                exposure_bytes: 1,
+                budget_bytes: 0,
+            }
+        );
+    }
+}
+
+#[test]
+fn lazy_restore_keeps_private_file_links_across_restore_capture_restore() {
+    use rvisor_warden_snapshot::file_content_object_id;
+
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let va = 0x5000_0000u64;
+    let new_mm = |q: &Arc<QuiescenceDomain>| {
+        let ts = TableSet::new(Arc::clone(q));
+        MmManager::new(
+            &ts,
+            Arc::new(ExtentPool::new()),
+            MockPlatform::new(),
+            MmConfig::default(),
+        )
+        .unwrap()
+    };
+    let restore =
+        |mm: &MmManager<MockPlatform>, reg: &rvisor_kernel_table::RegisteredThread, id: &BlobId| {
+            let sr = SchemaRegistry::new();
+            let clk = ClockRebase::new();
+            let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+            let mut r_in = RestoreInput {
+                schema_registry: &sr,
+                clock_rebase: &clk,
+                tasks: None,
+                mm: Some(mm),
+                thread: Some(reg),
+                deferred: None,
+                tables: &mut empty_tables,
+                resource_rebuilders: &[],
+                identity_hook: None,
+                clone_hooks: &[],
+            };
+            let mut o = RestoreOptions::resume(1);
+            o.fetch_unit_pages = 1;
+            SnapshotEngine::restore_snapshot(&store, id, o, &mut r_in).unwrap()
+        };
+    let q1 = QuiescenceDomain::new();
+    let tasks1 = TaskTables::new(Arc::clone(&q1)).unwrap();
+    let stw1 = StopTheWorldCoordinator::new();
+    let mm1 = new_mm(&q1);
+    let reg1 = q1.register();
+    let as1 = mm1.create_address_space(&reg1).unwrap();
+    let fc1 = mm1.create_file_content(&reg1).unwrap();
+    for p in 0..4u64 {
+        mm1.write_file(fc1, p * PAGE_SIZE_U64, &page_pattern(44, p))
+            .unwrap();
+    }
+    // Map file pages 1..4 so the link must carry a non-zero file offset.
+    mm1.mmap_file(
+        &reg1,
+        as1,
+        va,
+        3 * PAGE_SIZE_U64,
+        Prot::READ,
+        MAP_PRIVATE | MAP_FIXED,
+        fc1,
+        PAGE_SIZE_U64,
+    )
+    .unwrap();
+    let mut lin = SnapshotLineage::new();
+    let cap = CaptureInput {
+        tasks: &tasks1,
+        stw: &stw1,
+        quiescence: &q1,
+        clock_rebase: None,
+        mm: Some(&mm1),
+        address_spaces: &[(1, as1)],
+        file_contents: &[(1, fc1)],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let s1 = SnapshotEngine::capture_snapshot(
+        &cap,
+        &store,
+        CaptureOptions::durable_full(JobId::new(1, 62), HostArch::Arm64),
+        &mut lin,
+        |_| {},
+    )
+    .unwrap();
+
+    let q2 = QuiescenceDomain::new();
+    let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
+    let stw2 = StopTheWorldCoordinator::new();
+    let mm2 = new_mm(&q2);
+    let reg2 = q2.register();
+    let mut r2 = restore(&mm2, &reg2, &s1.manifest_id);
+    let (as2, fc2) = (r2.restored_spaces[0].1, r2.restored_files[0].1);
+    let cap2 = CaptureInput {
+        tasks: &tasks2,
+        stw: &stw2,
+        quiescence: &q2,
+        clock_rebase: None,
+        mm: Some(&mm2),
+        address_spaces: &[(1, as2)],
+        file_contents: &[(1, fc2)],
+        tables: &[],
+        secrets_provider: None,
+    };
+    for (name, opts) in [
+        (
+            "delta",
+            CaptureOptions::durable_delta(JobId::new(1, 62), HostArch::Arm64),
+        ),
+        (
+            "full",
+            CaptureOptions::durable_full(JobId::new(1, 62), HostArch::Arm64),
+        ),
+    ] {
+        let s2 =
+            SnapshotEngine::capture_snapshot(&cap2, &store, opts, &mut r2.lineage, |_| {}).unwrap();
+        let q3 = QuiescenceDomain::new();
+        let mm3 = new_mm(&q3);
+        let reg3 = q3.register();
+        let r3 = restore(&mm3, &reg3, &s2.manifest_id);
+        let vma = s2.manifest.memory_spaces[0]
+            .vmas
+            .iter()
+            .find(|v| v.start == va)
+            .unwrap();
+        assert_eq!(
+            vma.file_object_id,
+            Some(file_content_object_id(1)),
+            "{name}: VMA lost its file"
+        );
+        assert_eq!(vma.file_offset, PAGE_SIZE_U64, "{name}");
+        let mut buf = [0u8; PAGE_SIZE];
+        for p in 0..3u64 {
+            mm3.copy_in(r3.restored_spaces[0].1, va + p * PAGE_SIZE_U64, &mut buf)
+                .unwrap();
+            assert_eq!(
+                buf,
+                page_pattern(44, p + 1),
+                "{name}: unfaulted private file page {p}"
+            );
+        }
+    }
+}
+
 #[test]
 fn discarding_zero_folded_pages_keeps_neighbouring_content() {
     let _h = test_host();
@@ -2788,6 +5048,7 @@ fn discarding_zero_folded_pages_keeps_neighbouring_content() {
     )
     .unwrap();
     assert_eq!(full.stats.zero_pages_folded, pages - 6);
+    assert_eq!(full.stats.zero_pages_discarded, pages - 6);
     check(&expected);
 
     // Delta path: write into a discarded page and zero a data page next to one.
@@ -2803,6 +5064,7 @@ fn discarding_zero_folded_pages_keeps_neighbouring_content() {
     )
     .unwrap();
     assert!(delta.stats.zero_pages_folded >= 1);
+    assert!(delta.stats.zero_pages_discarded >= 1);
     check(&expected);
 
     mm.destroy_address_space(&reg, as_h).unwrap();
@@ -2913,7 +5175,7 @@ fn live_pwrite_to_clean_private_file_page_survives_capture() {
         };
         let mut options = CaptureOptions::durable_full(JobId::new(1, 41), HostArch::Arm64);
         options.discard_zero_pages = discard;
-        SnapshotEngine::capture_snapshot(
+        let snap = SnapshotEngine::capture_snapshot(
             &input,
             &store,
             options,
@@ -2921,12 +5183,15 @@ fn live_pwrite_to_clean_private_file_page_survives_capture() {
             |_| {},
         )
         .unwrap();
-
         let mut live = [0u8; 9];
         mm.read_file(fc, 0, &mut live).unwrap();
         assert_eq!(
             &live, b"LIVE DATA",
             "discard_zero_pages={discard}: live file write lost"
+        );
+        assert_eq!(
+            snap.stats.zero_pages_discarded, 0,
+            "file page must not be discarded"
         );
         mm.destroy_address_space(&reg, as_h).unwrap();
     }

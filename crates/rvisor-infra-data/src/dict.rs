@@ -9,7 +9,7 @@ use rvisor_blob::BlobId;
 use crate::catalog::{BlobSpiller, StoredValue};
 use crate::error::DataError;
 use crate::proto::{
-    BinWriter, Consistency, DictCasResp, DictDeltaEntry, DictKeysResp, DictTxWrite,
+    BinReader, BinWriter, Consistency, DictCasResp, DictDeltaEntry, DictKeysResp, DictTxWrite,
     MAX_DATA_FRAME_LEN,
 };
 use crate::util::FastBuildHasher;
@@ -786,5 +786,86 @@ impl DictObject {
             }
         }
         Ok(merged)
+    }
+
+    /// Encode canonical self-contained binary state for Raft snapshotting.
+    pub fn encode_snapshot(
+        &self,
+        spiller: &BlobSpiller,
+        w: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        w.write_u64(g.version);
+        w.write_u64(g.last_hlc_ms);
+        w.write_u32(g.last_logical);
+        let mut items: Vec<(&[u8], &DictEntry)> =
+            g.entries.iter().map(|(k, v)| (k.as_slice(), v)).collect();
+        items.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        w.write_u32(items.len() as u32);
+        for (key, entry) in items {
+            w.write_bytes(key);
+            w.write_u64(entry.version);
+            w.write_u64(entry.hlc_ms);
+            w.write_u32(entry.logical);
+            w.write_u32(entry.region_id);
+            match &entry.value {
+                Some(val) => {
+                    w.write_u8(1);
+                    spiller.encode_wal_value(val, true, w)?;
+                }
+                None => {
+                    w.write_u8(0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore dictionary state from a snapshot produced by [`Self::encode_snapshot`].
+    pub fn restore_snapshot(
+        &self,
+        spiller: &BlobSpiller,
+        r: &mut BinReader<'_>,
+    ) -> Result<(), DataError> {
+        let version = r.read_u64()?;
+        let last_hlc_ms = r.read_u64()?;
+        let last_logical = r.read_u32()?;
+        let count = r.read_checked_count(29)?;
+        let mut entries = HashMap::with_capacity_and_hasher(count, FastBuildHasher::new());
+        let mut live_len = 0u64;
+        for _ in 0..count {
+            let key = r.read_bytes_vec()?;
+            let entry_ver = r.read_u64()?;
+            let hlc_ms = r.read_u64()?;
+            let logical = r.read_u32()?;
+            let region_id = r.read_u32()?;
+            let present = r.read_bool_u8("present")?;
+            let value = if present {
+                live_len += 1;
+                Some(spiller.decode_wal_value(r)?)
+            } else {
+                None
+            };
+            entries.insert(
+                key,
+                DictEntry {
+                    value,
+                    version: entry_ver,
+                    hlc_ms,
+                    logical,
+                    region_id,
+                },
+            );
+        }
+
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        g.version = version;
+        g.live_len = live_len;
+        g.last_hlc_ms = last_hlc_ms;
+        g.last_logical = last_logical;
+        g.dirty_gen = 0;
+        g.dirty_keys.clear();
+        g.entries = entries;
+        Ok(())
     }
 }
