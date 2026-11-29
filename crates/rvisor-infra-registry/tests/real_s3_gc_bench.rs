@@ -8,6 +8,15 @@
 //! cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench -- --ignored --nocapture --test-threads=1
 //! ```
 //!
+//! `bench_0_three_columns_mock_rustfs_aws` runs one workload against `MockS3Server`, local
+//! rustfs and real AWS S3 and prints them as three columns with per-API request counts. The AWS
+//! column runs only when `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`,
+//! `RVISOR_S3_BUCKET_VERSIONED` and `RVISOR_S3_BUCKET_UNVERSIONED` are set (`AWS_SESSION_TOKEN`
+//! optional); it never creates buckets or changes bucket settings, writes only under a random
+//! `rvisor-bench/<hex>/` prefix, deletes it all and verifies nothing is left. Credentials,
+//! bucket names, endpoints and request ids are never printed. `RVISOR_S3_BENCH_OBJECTS` sets
+//! the listing scale (default 1000).
+//!
 //! Marked `#[ignore]` so default `cargo test --workspace` stays offline and fast.
 //! - Under `cfg!(debug_assertions)`: if Docker is unavailable, prints a clear skip message and
 //!   returns cleanly; when Docker is available, scales counts down so `cargo xtask test` verifies
@@ -34,12 +43,13 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobStore, BlobTag, HashAlgorithm, HttpRequest, HttpResponse,
     HttpTransport, IndexEnvelope, IndexKind, MockS3Server, PlainHttpTransport, RustlsHttpTransport,
-    S3Config, S3Store, hash_data,
+    S3Api, S3Config, S3RequestCounter, S3RequestCounts, S3Store, hash_data,
 };
 use rvisor_infra_registry::{
     FreshnessExistenceCache, GarbageCollector, GcConfig, InMemoryLiveRootSource,
-    InMemoryVolumeRootSource, ManifestRegistry, ManualClock, S3StagingTier, StagingBlobStore,
-    StagingGarbageCollector, StagingGcConfig, StoreStagingTier, SystemClock, upload_with_dedupe,
+    InMemoryVolumeRootSource, ManifestRegistry, ManualClock, RegistryError, S3StagingTier,
+    StagingBlobStore, StagingGarbageCollector, StagingGcConfig, StoreStagingTier, SystemClock,
+    upload_with_dedupe,
 };
 
 const RUSTFS_IMAGE: &str = "rustfs/rustfs:latest";
@@ -2236,4 +2246,611 @@ fn bench_5_real_s3_versioning_copy_tls_and_lifecycle_verification() {
     println!("         - Default WebPKI roots rejected untrusted CA: {webpki_err}");
     println!("         - Wrong private CA rejected server cert: {wrong_ca_err}");
     println!("         - PlainHttpTransport rejected https:// with InvalidConfig");
+}
+
+// -----------------------------------------------------------------------------
+// Three columns, one workload: MockS3Server | rustfs (local Docker) | AWS S3 (env)
+// -----------------------------------------------------------------------------
+
+const AWS_REQUIRED_ENV: [&str; 5] = [
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_REGION",
+    "RVISOR_S3_BUCKET_VERSIONED",
+    "RVISOR_S3_BUCKET_UNVERSIONED",
+];
+const SCALE_ENV: &str = "RVISOR_S3_BENCH_OBJECTS";
+
+/// One backend: a versioned and an unversioned bucket, and a counter shared by every store.
+struct Target {
+    versioned: S3Config,
+    unversioned: S3Config,
+    transport: Arc<dyn HttpTransport>,
+    counter: Arc<S3RequestCounter>,
+}
+
+impl Target {
+    fn local(endpoint: &str, ver_bucket: &str, unv_bucket: &str) -> Self {
+        let cfg = |bucket: &str, versioned: bool| {
+            let mut c = S3Config::new(endpoint, REGION, bucket, ACCESS_KEY, SECRET_KEY);
+            c.versioned = versioned;
+            c
+        };
+        Self {
+            versioned: cfg(ver_bucket, true),
+            unversioned: cfg(unv_bucket, false),
+            transport: Arc::new(PlainHttpTransport::new(
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+            )),
+            counter: Arc::default(),
+        }
+    }
+
+    /// Everything from the environment; nothing about it is ever printed.
+    fn aws() -> Result<Self, String> {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let missing: Vec<&str> = AWS_REQUIRED_ENV
+            .into_iter()
+            .filter(|k| env(k).is_none())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!("not run: {} unset", missing.join(", ")));
+        }
+        let cfg = |bucket_var: &str, versioned: bool| {
+            let mut c = S3Config::aws(
+                env("AWS_REGION").unwrap_or_default(),
+                env(bucket_var).unwrap_or_default(),
+                env("AWS_ACCESS_KEY_ID").unwrap_or_default(),
+                env("AWS_SECRET_ACCESS_KEY").unwrap_or_default(),
+            );
+            c.session_token = env("AWS_SESSION_TOKEN");
+            c.versioned = versioned;
+            c
+        };
+        Ok(Self {
+            versioned: cfg("RVISOR_S3_BUCKET_VERSIONED", true),
+            unversioned: cfg("RVISOR_S3_BUCKET_UNVERSIONED", false),
+            transport: Arc::new(RustlsHttpTransport::new(
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+            )),
+            counter: Arc::default(),
+        })
+    }
+
+    fn store(&self, versioned: bool, prefix: &str) -> Result<Arc<S3Store>, String> {
+        let mut cfg = if versioned {
+            self.versioned.clone()
+        } else {
+            self.unversioned.clone()
+        };
+        cfg.prefix = Some(prefix.to_owned());
+        S3Store::with_transport(cfg, self.transport.clone())
+            .map(|s| Arc::new(s.with_request_counter(self.counter.clone())))
+            .map_err(|e| scrub(&e))
+    }
+}
+
+/// Error text safe to print for a real account: no bucket, host, key id, account or request id.
+fn scrub(e: &BlobError) -> String {
+    match e {
+        BlobError::HttpStatus { status, message } => {
+            let code: String = message
+                .split("<Code>")
+                .nth(1)
+                .or_else(|| message.split("first code: ").nth(1))
+                .unwrap_or("")
+                .chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .take(64)
+                .collect();
+            format!("HTTP {status} {code}")
+        }
+        BlobError::Io(io) => format!("I/O error ({:?})", io.kind()),
+        BlobError::NotFound(_) => "NotFound".into(),
+        BlobError::VersionMismatch { .. } => "VersionMismatch".into(),
+        BlobError::InvalidConfig(_) => "InvalidConfig (details withheld)".into(),
+        _ => "BlobError (details withheld)".into(),
+    }
+}
+
+fn scrub_registry(e: RegistryError) -> String {
+    match e {
+        RegistryError::Blob(b) => scrub(&b),
+        other => format!("registry error: {other}"),
+    }
+}
+
+fn bench_scale() -> usize {
+    match std::env::var(SCALE_ENV) {
+        Ok(v) => v
+            .replace('_', "")
+            .parse()
+            .unwrap_or_else(|_| panic!("{SCALE_ENV} must be a positive integer")),
+        Err(_) if cfg!(debug_assertions) => 200,
+        Err(_) => 1_000,
+    }
+}
+
+fn random_run_prefix() -> String {
+    let mut bytes = [0u8; 8];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .expect("read /dev/urandom");
+    format!("rvisor-bench/{}", rvisor_blob::hex_encode(&bytes))
+}
+
+/// Run `f(0..count)` on `workers` threads; stop at and return the first (scrubbed) error.
+fn par_for(
+    count: usize,
+    workers: usize,
+    f: impl Fn(usize) -> Result<(), BlobError> + Sync,
+) -> Result<(), String> {
+    let next = AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(None::<String>);
+    thread::scope(|s| {
+        for _ in 0..workers.clamp(1, count.max(1)) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    if let Err(e) = f(i) {
+                        failed.lock().unwrap().get_or_insert(scrub(&e));
+                        next.store(count, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    match failed.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+#[derive(Default)]
+struct Acc {
+    durs: Vec<Duration>,
+    req: S3RequestCounts,
+}
+
+impl Acc {
+    fn timed<T>(
+        &mut self,
+        counter: &S3RequestCounter,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let before = counter.snapshot();
+        let t0 = Instant::now();
+        let out = f()?;
+        self.durs.push(t0.elapsed());
+        self.req = self.req + counter.snapshot().since(&before);
+        Ok(out)
+    }
+
+    fn cell(&self, note: &str) -> String {
+        let (mn, md, mx) = spread_ms(&self.durs);
+        let time = if self.durs.len() > 1 {
+            format!("{md:.1} ms [{mn:.1}-{mx:.1}]")
+        } else {
+            format!("{md:.1} ms")
+        };
+        format!("{time} {} req{note}", self.req.total())
+    }
+}
+
+fn api_breakdown(c: &S3RequestCounts) -> String {
+    S3Api::ALL
+        .into_iter()
+        .filter(|&a| c.get(a) > 0)
+        .map(|a| format!("{}={}", a.name(), c.get(a)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Purges the run prefix from both buckets if the column bails out before its own cleanup.
+struct PurgeGuard {
+    stores: [Arc<S3Store>; 2],
+    prefix: String,
+    armed: bool,
+}
+
+impl Drop for PurgeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for store in &self.stores {
+            match store.purge_prefix(&self.prefix) {
+                Ok(n) => eprintln!("  [cleanup guard] purged {n} objects under {}", self.prefix),
+                Err(e) => eprintln!(
+                    "  [cleanup guard] purge under {} FAILED: {}",
+                    self.prefix,
+                    scrub(&e)
+                ),
+            }
+        }
+    }
+}
+
+struct ColumnReport {
+    rows: Vec<(String, String)>,
+    counts: S3RequestCounts,
+    leftover: String,
+}
+
+enum Column {
+    NotRun(String),
+    Failed(String),
+    Done(ColumnReport),
+}
+
+type Blobs = Vec<(BlobId, Vec<u8>)>;
+
+fn run_column(
+    name: &str,
+    t: &Target,
+    run: &str,
+    n: usize,
+    (live, dead): (&Blobs, &Blobs),
+    runs: usize,
+) -> Result<ColumnReport, String> {
+    let c = &*t.counter;
+    let start = c.snapshot();
+    let run_prefix = format!("{run}/");
+    let ver_root = t.store(true, run)?;
+    let unv_root = t.store(false, run)?;
+    let mut guard = PurgeGuard {
+        stores: [ver_root.clone(), unv_root.clone()],
+        prefix: run_prefix.clone(),
+        armed: true,
+    };
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut push = |label: String, acc: &Acc, note: String| {
+        println!(
+            "  [{name}] {label}: {} | {}",
+            acc.cell(&note),
+            api_breakdown(&acc.req)
+        );
+        rows.push((label, acc.cell(&note)));
+    };
+
+    // Listing scale on the versioned bucket: N keys, then 10% overwrites + 10% deletes.
+    let list = t.store(true, &format!("{run}/list"))?;
+    let tiny = [0x33u8; 64];
+    let mut acc = Acc::default();
+    acc.timed(c, || {
+        par_for(n, 32, |i| {
+            list.put(&synthetic_blob_id(i as u64), &tiny).map(drop)
+        })
+    })?;
+    push(
+        format!("populate: PUT {n} x 64 B, 32 thr"),
+        &acc,
+        String::new(),
+    );
+
+    let churn = n / 10;
+    let mut acc = Acc::default();
+    acc.timed(c, || {
+        par_for(2 * churn, 32, |i| {
+            let id = synthetic_blob_id(i as u64);
+            if i < churn {
+                list.put(&id, &[0x77u8; 64]).map(drop)
+            } else {
+                list.delete(&id, None).map(drop)
+            }
+        })
+    })?;
+    push(
+        format!("churn: {churn} overwrites + {churn} deletes"),
+        &acc,
+        String::new(),
+    );
+
+    let list_prefix = format!("{run}/list/d/");
+    let mut acc = Acc::default();
+    let mut st = rvisor_blob::ListPageStats::default();
+    for _ in 0..runs {
+        st = acc.timed(c, || {
+            list.list_objects_v2_paginated(&list_prefix, Some(1000), |_| Ok(()))
+                .map_err(|e| scrub(&e))
+        })?;
+    }
+    push(
+        format!("ListObjectsV2 full scan x{runs}"),
+        &acc,
+        format!(", {} keys", st.objects),
+    );
+    let mut acc = Acc::default();
+    for _ in 0..runs {
+        st = acc.timed(c, || {
+            list.list_versions_paginated(&list_prefix, Some(1000), |_, _| Ok(()))
+                .map_err(|e| scrub(&e))
+        })?;
+    }
+    push(
+        format!("ListObjectVersions full scan x{runs}"),
+        &acc,
+        format!(", {} ver + {} dm", st.objects, st.delete_markers),
+    );
+
+    // Current GarbageCollector on the versioned bucket (DELETE ?versionId=).
+    let g = dead.len();
+    let mut setup = Acc::default();
+    let mut acc = Acc::default();
+    for r in 0..runs {
+        let s3 = t.store(true, &format!("{run}/gc-{r}"))?;
+        let manifest = setup.timed(c, || put_gc_blobs(&s3, live, dead))?;
+        let clock = Arc::new(ManualClock::new(SystemClock::current_unix_ms() + 100_000));
+        let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
+        reg.register_template("t", manifest, 1)
+            .map_err(scrub_registry)?;
+        let gc = GarbageCollector::new(
+            GcConfig::new(10_000, 5_000, 1_000, 20_000).map_err(scrub_registry)?,
+            reg,
+            s3,
+            Arc::new(InMemoryLiveRootSource::new()),
+            Arc::new(InMemoryVolumeRootSource::new()),
+            clock,
+        )
+        .map_err(scrub_registry)?;
+        let rep = acc.timed(c, || gc.collect().map_err(scrub_registry))?;
+        if rep.deleted_count != g {
+            return Err(format!("current GC deleted {} of {g}", rep.deleted_count));
+        }
+    }
+    let gc_setup = format!("GC setup: PUT {}+{g} x 64 KiB + index", live.len());
+    push(format!("ver {gc_setup}"), &setup, String::new());
+    push(format!("ver current GC sweep x{runs}"), &acc, String::new());
+
+    // S3StagingTier on the unversioned bucket (CopyObject condemn, then purge).
+    let mut setup = Acc::default();
+    let mut p1 = Acc::default();
+    let mut p2 = Acc::default();
+    for r in 0..runs {
+        let main = t.store(false, &format!("{run}/stg-{r}/main"))?;
+        let staging = t.store(false, &format!("{run}/stg-{r}/staging"))?;
+        let manifest = setup.timed(c, || put_gc_blobs(&main, live, dead))?;
+        let clock = Arc::new(ManualClock::new(SystemClock::current_unix_ms() + 100_000));
+        let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
+        reg.register_template("t", manifest, 1)
+            .map_err(scrub_registry)?;
+        let cfg = StagingGcConfig::new(0, 5_000, 1_000, 0, 10_000).map_err(scrub_registry)?;
+        let gc = StagingGarbageCollector::new(
+            cfg.clone(),
+            reg,
+            Arc::new(S3StagingTier::new(main, staging)),
+            Arc::new(InMemoryLiveRootSource::new()),
+            Arc::new(InMemoryVolumeRootSource::new()),
+            clock.clone(),
+        )
+        .map_err(scrub_registry)?;
+        let r1 = p1.timed(c, || gc.collect().map_err(scrub_registry))?;
+        clock.advance(cfg.staging_grace_ms + 5_000);
+        let r2 = p2.timed(c, || gc.collect().map_err(scrub_registry))?;
+        if r1.condemned_count != g || r2.purged_count != g {
+            return Err(format!(
+                "staging GC condemned {} / purged {} of {g}",
+                r1.condemned_count, r2.purged_count
+            ));
+        }
+    }
+    push(format!("unv {gc_setup}"), &setup, String::new());
+    push(
+        format!("unv staging P1 condemn x{runs}"),
+        &p1,
+        String::new(),
+    );
+    push(format!("unv staging P2 purge x{runs}"), &p2, String::new());
+
+    // Delete everything this column wrote, then prove nothing is left.
+    let mut acc = Acc::default();
+    let purged = acc.timed(c, || {
+        Ok(ver_root.purge_prefix(&run_prefix).map_err(|e| scrub(&e))?
+            + unv_root.purge_prefix(&run_prefix).map_err(|e| scrub(&e))?)
+    })?;
+    push(
+        "cleanup: list + DeleteObjects".into(),
+        &acc,
+        format!(", {purged} obj"),
+    );
+
+    let mut acc = Acc::default();
+    let (vk, vv, vm, uk) = acc.timed(c, || {
+        let lv2 = |s: &S3Store| {
+            s.list_objects_v2_paginated(&run_prefix, None, |_| Ok(()))
+                .map_err(|e| scrub(&e))
+        };
+        let ver = ver_root
+            .list_versions_paginated(&run_prefix, None, |_, _| Ok(()))
+            .map_err(|e| scrub(&e))?;
+        Ok((
+            lv2(&ver_root)?.objects,
+            ver.objects,
+            ver.delete_markers,
+            lv2(&unv_root)?.objects,
+        ))
+    })?;
+    push("verify: list run prefix".into(), &acc, String::new());
+    let leftover = format!("ver {vk} keys/{vv} versions/{vm} markers, unv {uk} keys");
+    println!("  [{name}] leftover under run prefix: {leftover}");
+    if vk + vv + vm + uk != 0 {
+        return Err(format!("leftover objects after cleanup: {leftover}"));
+    }
+    guard.armed = false;
+
+    Ok(ColumnReport {
+        rows,
+        counts: c.snapshot().since(&start),
+        leftover,
+    })
+}
+
+fn put_gc_blobs(store: &Arc<S3Store>, live: &Blobs, dead: &Blobs) -> Result<BlobId, String> {
+    let all: Vec<&(BlobId, Vec<u8>)> = live.iter().chain(dead).collect();
+    par_for(all.len(), 16, |i| store.put(&all[i].0, &all[i].1).map(drop))?;
+    let env = IndexEnvelope::new(
+        IndexKind::Manifest,
+        live.iter().map(|(id, _)| *id).collect(),
+        b"three-column-bench".to_vec(),
+    );
+    store
+        .put_index(&env)
+        .map(|(id, _)| id)
+        .map_err(|e| scrub(&e))
+}
+
+#[test]
+#[ignore = "bench-s3: run via cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench -- --ignored --nocapture --test-threads=1"]
+fn bench_0_three_columns_mock_rustfs_aws() {
+    let n = bench_scale();
+    let runs = repeats();
+    let (live_n, dead_n) = if cfg!(debug_assertions) {
+        (10, 10)
+    } else {
+        (100, 100)
+    };
+    let blobs = |seed: u64, count: usize| -> Blobs {
+        (0..count as u64)
+            .map(|i| {
+                let b = make_blob_payload(seed + i, 64 * 1024);
+                (hash_data(&b), b)
+            })
+            .collect()
+    };
+    let (live, dead) = (blobs(700_000, live_n), blobs(800_000, dead_n));
+    let run = random_run_prefix();
+
+    let mock = MockS3Server::start().expect("start MockS3Server");
+    mock.create_bucket("tc-ver", true);
+    mock.create_bucket("tc-unv", false);
+    let rustfs = docker_available().then(|| RustFsContainer::start_http("three-col"));
+
+    let targets: [(&str, Result<Target, String>); 3] = [
+        (
+            "MockS3",
+            Ok(Target::local(&mock.endpoint(), "tc-ver", "tc-unv")),
+        ),
+        (
+            "rustfs (local)",
+            match &rustfs {
+                Some(c) => {
+                    let t = Target::local(c.endpoint(), "tc-ver", "tc-unv");
+                    for versioned in [true, false] {
+                        let s = t.store(versioned, "setup").expect("rustfs setup store");
+                        setup_bucket(&s, versioned);
+                    }
+                    Ok(t)
+                }
+                None => Err("not run: docker unavailable".into()),
+            },
+        ),
+        ("AWS S3", Target::aws()),
+    ];
+
+    println!(
+        "\n=== THREE COLUMNS: MockS3 | rustfs (local) | AWS S3 ({}, {SCALE_ENV}={n}, GC {live_n} live + {dead_n} dead x 64 KiB, {runs} runs, run prefix {run}/, rustfs image {}) ===",
+        mode_label(),
+        rustfs_image_digest()
+    );
+    let columns: Vec<(&str, Column)> = targets
+        .into_iter()
+        .map(|(name, target)| {
+            let col = match target {
+                Err(reason) => Column::NotRun(reason),
+                Ok(t) => {
+                    println!("--- {name} ---");
+                    match run_column(name, &t, &run, n, (&live, &dead), runs) {
+                        Ok(rep) => Column::Done(rep),
+                        Err(e) => {
+                            // Counter snapshot survives the failure, so the cost is still known.
+                            println!(
+                                "  [{name}] FAILED: {e}; requests sent: {}",
+                                api_breakdown(&t.counter.snapshot())
+                            );
+                            Column::Failed(e)
+                        }
+                    }
+                }
+            };
+            (name, col)
+        })
+        .collect();
+    drop(rustfs);
+
+    let labels: Vec<String> = columns
+        .iter()
+        .find_map(|(_, c)| match c {
+            Column::Done(r) => Some(r.rows.iter().map(|(l, _)| l.clone()).collect()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let cell = |c: &Column, f: &dyn Fn(&ColumnReport) -> String| match c {
+        Column::Done(r) => f(r),
+        _ => "-".into(),
+    };
+    let print_row = |label: &str, cells: Vec<String>| {
+        println!(
+            "{label:<46} | {:<44} | {:<44} | {:<44}",
+            cells[0], cells[1], cells[2]
+        );
+    };
+
+    println!();
+    print_row(
+        "phase (wall: median [min-max], requests)",
+        columns.iter().map(|(n, _)| n.to_string()).collect(),
+    );
+    for (i, label) in labels.iter().enumerate() {
+        print_row(
+            label,
+            columns
+                .iter()
+                .map(|(_, c)| cell(c, &|r| r.rows.get(i).map_or("-".into(), |x| x.1.clone())))
+                .collect(),
+        );
+    }
+    println!("requests by API, whole column:");
+    for api in S3Api::ALL {
+        print_row(
+            &format!("  {}", api.name()),
+            columns
+                .iter()
+                .map(|(_, c)| cell(c, &|r| r.counts.get(api).to_string()))
+                .collect(),
+        );
+    }
+    print_row(
+        "  TOTAL",
+        columns
+            .iter()
+            .map(|(_, c)| cell(c, &|r| r.counts.total().to_string()))
+            .collect(),
+    );
+    print_row(
+        "leftover under run prefix after cleanup",
+        columns
+            .iter()
+            .map(|(_, c)| cell(c, &|r| r.leftover.clone()))
+            .collect(),
+    );
+    for (name, c) in &columns {
+        match c {
+            Column::NotRun(reason) => println!("{name}: empty, {reason}"),
+            Column::Failed(e) => println!("{name}: FAILED, {e}"),
+            Column::Done(_) => {}
+        }
+    }
+
+    let failed: Vec<&str> = columns
+        .iter()
+        .filter(|(_, c)| matches!(c, Column::Failed(_)))
+        .map(|(n, _)| *n)
+        .collect();
+    assert!(failed.is_empty(), "columns failed: {failed:?}");
 }

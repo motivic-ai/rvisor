@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{
     BlobClass, BlobError, BlobStore, BucketMountGrant, Codec, ColdBootSpec, DEFAULT_LEAF_SIZE,
     ExternalPin, ExternalRangeStore, HttpRequest, HttpResponse, HttpTransport, IndexEnvelope,
-    IndexKind, LeafManifest, LocalDirStore, MemoryStore, MockS3Server, PlainHttpTransport,
-    S3Config, S3Credentials, S3Store, SigV4Request, Tier, TieredStore, encode_framed, format_key,
-    hash_data, hmac_sha256, sign_request, validate_key_within_prefix,
+    IndexKind, LeafManifest, LocalDirStore, MemoryStore, MockS3Server, PlainHttpTransport, S3Api,
+    S3Config, S3Credentials, S3RequestCounter, S3Store, SigV4Request, Tier, TieredStore,
+    encode_framed, format_key, hash_data, hmac_sha256, sign_request, validate_key_within_prefix,
 };
 
 struct TempDir(PathBuf);
@@ -1660,5 +1660,166 @@ fn review_pr189_pagination_loop_guard_copy_object_200_error_and_request_validati
             matches!(tls.send(bad.clone()), Err(BlobError::InvalidFormat(_))),
             "RustlsHttpTransport must reject malformed request: {bad:?}"
         );
+    }
+}
+
+#[test]
+fn s3_request_counter_delete_objects_and_purge_prefix() {
+    let server = MockS3Server::start().expect("start mock s3");
+    server.create_bucket("purge-v", true);
+    server.create_bucket("purge-u", false);
+    let creds = S3Credentials::new("AKIA_RVISOR_TEST", "secret-key-for-testing-only")
+        .with_session_token("sts-session-token");
+    server.add_credentials(creds.clone());
+    server.set_require_auth(true);
+
+    for (bucket, versioned) in [("purge-v", true), ("purge-u", false)] {
+        let counter = Arc::new(S3RequestCounter::default());
+        let store = |prefix: &str, token: &str| {
+            let mut cfg = s3_config_for(&server, bucket, versioned);
+            cfg.session_token = Some(token.into());
+            cfg.prefix = Some(prefix.into());
+            S3Store::new(cfg)
+                .expect("create S3Store")
+                .with_request_counter(counter.clone())
+        };
+        let run_a = store("run/a", "sts-session-token");
+        let run_b = store("run/b", "sts-session-token");
+        let keep = store("keep", "sts-session-token");
+
+        let ids: Vec<_> = (0u32..1203)
+            .map(|i| {
+                let target = if i % 2 == 0 { &run_a } else { &run_b };
+                target.put_data(&i.to_le_bytes()).expect("put").0
+            })
+            .collect();
+        for &id in &ids[..10] {
+            run_a.put(&id, b"overwrite").expect("overwrite");
+        }
+        keep.put_data(b"keep-1").expect("put keep");
+        keep.put_data(b"keep-2").expect("put keep");
+
+        let before = counter.snapshot();
+        assert_eq!(before.get(S3Api::PutObject), 1203 + 10 + 2);
+        assert_eq!(before.total(), 1215, "only PutObject issued so far");
+
+        let purged = run_a.purge_prefix("run/").expect("purge run/");
+        let expected_purged = if versioned { 1213 } else { 1208 };
+        assert_eq!(purged, expected_purged);
+
+        let delta = counter.snapshot().since(&before);
+        let list_api = if versioned {
+            S3Api::ListObjectVersions
+        } else {
+            S3Api::ListObjectsV2
+        };
+        assert_eq!(delta.get(S3Api::DeleteObjects), 2, "1000 + remainder");
+        assert_eq!(delta.get(list_api), 3, "two full pages + final empty page");
+        assert_eq!(delta.total(), 5);
+
+        let v2 = run_a
+            .list_objects_v2_paginated("run/", None, |_| Ok(()))
+            .expect("list v2");
+        assert_eq!(v2.objects, 0);
+        if versioned {
+            let ver = run_a
+                .list_versions_paginated("run/", None, |_, _| Ok(()))
+                .expect("list versions");
+            assert_eq!((ver.objects, ver.delete_markers), (0, 0));
+        }
+        assert_eq!(keep.list(None).expect("list keep").len(), 2);
+        assert_eq!(keep.purge_prefix("keep/").expect("purge keep"), 2);
+        assert!(matches!(
+            keep.purge_prefix("/"),
+            Err(BlobError::InvalidConfig(_))
+        ));
+
+        let wrong_token = store("run/a", "stale-token");
+        assert!(matches!(
+            wrong_token.delete_objects(&[("run/a/x".into(), None)]),
+            Err(BlobError::HttpStatus { status: 403, .. })
+        ));
+    }
+}
+
+#[test]
+fn s3_config_aws_addressing_and_delete_objects_request_shape() {
+    struct Capture(std::sync::Mutex<Vec<HttpRequest>>);
+    impl HttpTransport for Capture {
+        fn send(&self, req: HttpRequest) -> Result<HttpResponse, BlobError> {
+            self.0.lock().unwrap().push(req);
+            Ok(HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                headers: vec![("content-length".into(), "0".into())],
+                body: Vec::new(),
+            })
+        }
+    }
+    let header = |req: &HttpRequest, name: &str| {
+        req.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+    let id = hash_data(b"aws-shape");
+    let key = format_key(&id).unwrap();
+
+    for (bucket, url_host, host, target) in [
+        (
+            "rvisor-bench",
+            "rvisor-bench.s3.eu-west-2.amazonaws.com:443",
+            "rvisor-bench.s3.eu-west-2.amazonaws.com",
+            format!("/p/{key}"),
+        ),
+        (
+            "rvisor.bench",
+            "s3.eu-west-2.amazonaws.com:443",
+            "s3.eu-west-2.amazonaws.com",
+            format!("/rvisor.bench/p/{key}"),
+        ),
+    ] {
+        let capture = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let mut cfg = S3Config::aws("eu-west-2", bucket, "AKIDEXAMPLE", "secret");
+        cfg.session_token = Some("session-token".into());
+        cfg.prefix = Some("p".into());
+        let store = S3Store::with_transport(cfg, capture.clone()).expect("aws store");
+        store.head(&id).expect("head");
+        store
+            .delete_objects(&[("p/a&b".into(), Some("v1".into())), ("p/c".into(), None)])
+            .expect("delete_objects");
+
+        let reqs = capture.0.lock().unwrap();
+        let head = &reqs[0];
+        assert_eq!(head.scheme, "https");
+        assert_eq!(head.method, "HEAD");
+        assert_eq!(head.url_host, url_host);
+        assert_eq!(head.host_header, host);
+        assert_eq!(head.target, target);
+        assert_eq!(
+            header(head, "x-amz-security-token").as_deref(),
+            Some("session-token")
+        );
+        let auth = header(head, "authorization").unwrap();
+        assert!(auth.contains("/eu-west-2/s3/aws4_request"));
+        assert!(
+            auth.contains(
+                "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+            )
+        );
+
+        let del = &reqs[1];
+        assert_eq!(del.method, "POST");
+        assert!(del.target.ends_with("?delete="));
+        assert!(header(del, "content-md5").is_some());
+        let body = String::from_utf8(del.body.clone()).unwrap();
+        assert!(body.contains("<Quiet>true</Quiet>"));
+        assert!(body.contains("<Object><Key>p/a&amp;b</Key><VersionId>v1</VersionId></Object>"));
+        assert!(body.contains("<Object><Key>p/c</Key></Object>"));
+        assert_eq!(
+            store.request_counter().snapshot().get(S3Api::DeleteObjects),
+            1
+        );
+        assert_eq!(store.request_counter().snapshot().get(S3Api::HeadObject), 1);
     }
 }
