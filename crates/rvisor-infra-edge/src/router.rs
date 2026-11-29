@@ -26,12 +26,13 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 
+use crate::control_stream::{DEFAULT_CONTROL_PREFIX_48, extract_sandbox_from_control_ipv6};
 use crate::crypto::ReplayWindow;
 use crate::packet::{Ipv4TransportInfo, ParsedPacket, parse_ip_packet};
 use crate::tunnel::{
-    MovedPayload, TUNNEL_FLAG_DEDICATED_IP, TUNNEL_FLAG_EGRESS_RETURN,
-    TUNNEL_FLAG_HAIRPIN_OUTBOUND, TUNNEL_FLAG_HAIRPIN_RETURN, TunnelHeader, TunnelMessageType,
-    encode_data_frame_into, open_hairpin_frame, peek_hairpin_meta, seal_hairpin_frame,
+    IntraRegionFrameError, MovedPayload, TunnelFlags, TunnelHeader, TunnelMessageType,
+    decode_intra_region_frame, encode_intra_region_frame_into, open_hairpin_frame,
+    peek_hairpin_meta, seal_hairpin_frame,
 };
 
 /// Authoritative location of a running sandbox.
@@ -106,6 +107,11 @@ pub struct EdgeRouterConfig {
     pub max_total_held: usize,
     /// Maximum time a packet is held waiting for a cold lookup before dropping.
     pub hold_ttl: Duration,
+    /// Dedicated `/48` IPv6 prefix for control-endpoint packets (`fd00:7276:0001::/48`).
+    pub control_prefix_48: [u8; 6],
+    /// Optional 32-byte HMAC-SHA256 key (`JoinResponse.tunnel_key`) for intra-region
+    /// edge <-> worker switch authentication.
+    pub intra_region_key: Option<[u8; 32]>,
 }
 
 impl Default for EdgeRouterConfig {
@@ -121,6 +127,8 @@ impl Default for EdgeRouterConfig {
             max_held_per_key: 16,
             max_total_held: 4096,
             hold_ttl: Duration::from_millis(50),
+            control_prefix_48: DEFAULT_CONTROL_PREFIX_48,
+            intra_region_key: None,
         }
     }
 }
@@ -141,6 +149,8 @@ pub enum DropReason {
     HairpinAuthFailed,
     HairpinReplayRejected,
     HairpinSourceNotOwned,
+    IntraRegionAuthFailed,
+    InvalidControlAddress,
     StaleEpoch,
     InvalidTunnelFrame,
 }
@@ -286,7 +296,7 @@ struct CachedLocation {
 struct HeldPacket {
     raw_packet: Vec<u8>,
     received_at: Instant,
-    flags: u16,
+    flags: TunnelFlags,
     /// Used when already decrypted from an L10 hairpin return frame.
     pre_resolved_sandbox: Option<JobId>,
 }
@@ -483,6 +493,59 @@ impl EdgeRouter {
         }
     }
 
+    /// Route an authenticated edge control-endpoint IPv6 packet destined to a sandbox's
+    /// dedicated `/48` control prefix (`fd00:7276:0001::/48`) into a canonical
+    /// `CONTROL_ENDPOINT` UDP tunnel datagram.
+    pub fn route_control_packet(
+        &mut self,
+        job_id: JobId,
+        raw_control_packet: &[u8],
+        now: Instant,
+    ) -> RouteAction {
+        let Ok(ParsedPacket::Ipv6 { dst_ip, .. }) = parse_ip_packet(raw_control_packet) else {
+            return RouteAction::Dropped(DropReason::InvalidControlAddress);
+        };
+        if extract_sandbox_from_control_ipv6(self.config.control_prefix_48, dst_ip) != Some(job_id)
+        {
+            return RouteAction::Dropped(DropReason::InvalidControlAddress);
+        }
+        let mut frame = Vec::new();
+        match self.forward_to_sandbox_fast(
+            job_id,
+            raw_control_packet,
+            TunnelFlags::CONTROL_ENDPOINT,
+            now,
+            &mut frame,
+        ) {
+            FastRouteOutcome::ForwardToWorker {
+                worker_id,
+                worker_addr,
+                job_id,
+                epoch,
+            } => RouteAction::ForwardToWorker {
+                worker_id,
+                worker_addr,
+                job_id,
+                epoch,
+                frame,
+            },
+            FastRouteOutcome::HairpinToRegion {
+                target_region_id,
+                peer_edge_addr,
+                job_id,
+                epoch,
+            } => RouteAction::HairpinToRegion {
+                target_region_id,
+                peer_edge_addr,
+                job_id,
+                epoch,
+                frame,
+            },
+            FastRouteOutcome::Held(key) => RouteAction::Held { key },
+            FastRouteOutcome::Dropped(reason) => RouteAction::Dropped(reason),
+        }
+    }
+
     /// Zero-allocation hot path for routing an inbound internet packet into a reusable `out_frame` buffer.
     pub fn route_internet_packet_fast(
         &mut self,
@@ -584,7 +647,7 @@ impl EdgeRouter {
                     HeldPacket {
                         raw_packet: raw_packet.to_vec(),
                         received_at: now,
-                        flags: TUNNEL_FLAG_EGRESS_RETURN,
+                        flags: TunnelFlags::EGRESS_RETURN,
                         pre_resolved_sandbox: None,
                     },
                 );
@@ -594,7 +657,7 @@ impl EdgeRouter {
         let outcome = self.forward_to_sandbox_fast(
             job_id,
             raw_packet,
-            TUNNEL_FLAG_EGRESS_RETURN,
+            TunnelFlags::EGRESS_RETURN,
             now,
             out_frame,
         );
@@ -632,7 +695,7 @@ impl EdgeRouter {
                     HeldPacket {
                         raw_packet: raw_packet.to_vec(),
                         received_at: now,
-                        flags: TUNNEL_FLAG_DEDICATED_IP,
+                        flags: TunnelFlags::DEDICATED_INGRESS,
                         pre_resolved_sandbox: None,
                     },
                 );
@@ -642,7 +705,7 @@ impl EdgeRouter {
         let outcome = self.forward_to_sandbox_fast(
             job_id,
             raw_packet,
-            TUNNEL_FLAG_DEDICATED_IP,
+            TunnelFlags::DEDICATED_INGRESS,
             now,
             out_frame,
         );
@@ -665,7 +728,7 @@ impl EdgeRouter {
         &mut self,
         job_id: JobId,
         raw_packet: &[u8],
-        flags: u16,
+        flags: TunnelFlags,
         now: Instant,
         out_frame: &mut Vec<u8>,
     ) -> FastRouteOutcome {
@@ -698,7 +761,14 @@ impl EdgeRouter {
                 flags,
                 raw_packet.len() as u32,
             );
-            if encode_data_frame_into(&hdr, raw_packet, out_frame).is_err() {
+            if encode_intra_region_frame_into(
+                &hdr,
+                raw_packet,
+                self.config.intra_region_key.as_ref(),
+                out_frame,
+            )
+            .is_err()
+            {
                 return FastRouteOutcome::Dropped(DropReason::InvalidTunnelFrame);
             }
             FastRouteOutcome::ForwardToWorker {
@@ -720,7 +790,7 @@ impl EdgeRouter {
                 loc.epoch,
                 self.config.local_region_id,
                 loc.region_id,
-                flags | TUNNEL_FLAG_HAIRPIN_RETURN,
+                flags.union(TunnelFlags::HAIRPIN_RETURN),
                 0,
             );
             match seal_hairpin_frame(
@@ -996,14 +1066,16 @@ impl EdgeRouter {
 
     /// Handle a UDP frame received from a local worker switch (`Moved`, `UnknownSandbox`, or outbound `Data`).
     pub fn handle_worker_frame(&mut self, frame: &[u8], now: Instant) -> WorkerControlAction {
-        let Ok(hdr) = TunnelHeader::decode(frame) else {
-            return WorkerControlAction::Dropped(DropReason::InvalidTunnelFrame);
-        };
-        let body = &frame[TunnelHeader::WIRE_LEN..];
-        if body.len() < hdr.payload_len as usize {
-            return WorkerControlAction::Dropped(DropReason::InvalidTunnelFrame);
-        }
-        let payload = &body[..hdr.payload_len as usize];
+        let (hdr, payload) =
+            match decode_intra_region_frame(frame, self.config.intra_region_key.as_ref()) {
+                Ok(decoded) => decoded,
+                Err(
+                    IntraRegionFrameError::AuthenticationFailed
+                    | IntraRegionFrameError::MissingIntraRegionAuth
+                    | IntraRegionFrameError::ConflictingCryptoFlags,
+                ) => return WorkerControlAction::Dropped(DropReason::IntraRegionAuthFailed),
+                Err(_) => return WorkerControlAction::Dropped(DropReason::InvalidTunnelFrame),
+            };
 
         match hdr.msg_type {
             TunnelMessageType::Moved => {
@@ -1083,7 +1155,9 @@ impl EdgeRouter {
                         hdr.epoch,
                         self.config.local_region_id,
                         origin_region_id,
-                        hdr.flags | TUNNEL_FLAG_HAIRPIN_OUTBOUND,
+                        hdr.flags
+                            .without(TunnelFlags::AUTHENTICATED)
+                            .union(TunnelFlags::HAIRPIN_OUTBOUND),
                         0,
                     );
                     match seal_hairpin_frame(
@@ -1160,7 +1234,7 @@ impl EdgeRouter {
         }
 
         let flags = verified_meta.header.flags;
-        if (flags & TUNNEL_FLAG_HAIRPIN_RETURN) != 0 {
+        if flags.contains(TunnelFlags::HAIRPIN_RETURN) {
             // Return traffic arriving from origin region -> forward to local worker hosting sandbox.
             let sid = verified_meta.header.job_id;
             if let Some(&highest) = self.highest_seen_epoch.get(&sid)
@@ -1181,7 +1255,9 @@ impl EdgeRouter {
                         HeldPacket {
                             raw_packet: plaintext,
                             received_at: now,
-                            flags: flags & !TUNNEL_FLAG_HAIRPIN_RETURN,
+                            flags: flags
+                                .without(TunnelFlags::HAIRPIN_RETURN)
+                                .without(TunnelFlags::ENCRYPTED),
                             pre_resolved_sandbox: Some(sid),
                         },
                     ) {
@@ -1194,17 +1270,26 @@ impl EdgeRouter {
             if loc.region_id != self.config.local_region_id {
                 return InterRegionAction::Dropped(DropReason::LocationNotFound);
             }
+            // Local hop (Edge -> local Worker Switch) is intra-region within `local_region_id`
+            // (retaining `HAIRPIN_RETURN` while stripping the inter-region `ENCRYPTED` flag).
             let data_hdr = TunnelHeader::data(
                 loc.job_id,
                 loc.network_id,
                 loc.epoch,
-                verified_meta.header.src_region_id,
                 self.config.local_region_id,
-                flags,
+                self.config.local_region_id,
+                flags.without(TunnelFlags::ENCRYPTED),
                 plaintext.len() as u32,
             );
             let mut out = Vec::new();
-            if encode_data_frame_into(&data_hdr, &plaintext, &mut out).is_err() {
+            if encode_intra_region_frame_into(
+                &data_hdr,
+                &plaintext,
+                self.config.intra_region_key.as_ref(),
+                &mut out,
+            )
+            .is_err()
+            {
                 return InterRegionAction::Dropped(DropReason::InvalidTunnelFrame);
             }
             self.metrics.hairpin_return_received += 1;
@@ -1215,7 +1300,7 @@ impl EdgeRouter {
                 epoch: loc.epoch,
                 frame: out,
             }
-        } else if (flags & TUNNEL_FLAG_HAIRPIN_OUTBOUND) != 0 {
+        } else if flags.contains(TunnelFlags::HAIRPIN_OUTBOUND) {
             // Outbound reply arriving from remote worker region stamped with THIS region's public IP.
             let Ok(parsed) = parse_ip_packet(&plaintext) else {
                 self.metrics.malformed_packets_dropped += 1;
@@ -1299,6 +1384,8 @@ pub struct EdgeUdpNode {
     internet_addr: SocketAddr,
     tunnel_addr: SocketAddr,
     inter_region_addr: SocketAddr,
+    tunnel_tx_sock: UdpSocket,
+    inter_region_tx_sock: UdpSocket,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -1323,6 +1410,8 @@ impl EdgeUdpNode {
         let internet_addr = internet_sock.local_addr()?;
         let tunnel_addr = tunnel_sock.local_addr()?;
         let inter_region_addr = inter_region_sock.local_addr()?;
+        let tunnel_tx_sock = tunnel_sock.try_clone()?;
+        let inter_region_tx_sock = inter_region_sock.try_clone()?;
 
         let router = Arc::new(Mutex::new(router));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1439,6 +1528,8 @@ impl EdgeUdpNode {
             internet_addr,
             tunnel_addr,
             inter_region_addr,
+            tunnel_tx_sock,
+            inter_region_tx_sock,
             stop,
             handle: Some(handle),
         })
@@ -1454,6 +1545,47 @@ impl EdgeUdpNode {
 
     pub fn inter_region_addr(&self) -> SocketAddr {
         self.inter_region_addr
+    }
+
+    /// Return the currently cached [`SandboxLocation`] for `job_id`, if valid and unexpired.
+    pub fn cached_location(&self, job_id: JobId) -> Option<SandboxLocation> {
+        self.router
+            .lock()
+            .unwrap()
+            .cached_location(job_id, Instant::now())
+            .cloned()
+    }
+
+    /// Encapsulate and send an authenticated control-endpoint IPv6 packet to `job_id`
+    /// from this edge node's bound `tunnel_addr()` (or `inter_region_addr()` if remote).
+    pub fn send_control_packet(
+        &self,
+        job_id: JobId,
+        raw_control_packet: &[u8],
+    ) -> Result<(), DropReason> {
+        let action = self.router.lock().unwrap().route_control_packet(
+            job_id,
+            raw_control_packet,
+            Instant::now(),
+        );
+        match action {
+            RouteAction::ForwardToWorker {
+                worker_addr, frame, ..
+            } => {
+                let _ = self.tunnel_tx_sock.send_to(&frame, worker_addr);
+                Ok(())
+            }
+            RouteAction::HairpinToRegion {
+                peer_edge_addr,
+                frame,
+                ..
+            } => {
+                let _ = self.inter_region_tx_sock.send_to(&frame, peer_edge_addr);
+                Ok(())
+            }
+            RouteAction::Held { .. } => Ok(()),
+            RouteAction::Dropped(reason) => Err(reason),
+        }
     }
 
     pub fn add_remote_region_peer(&self, peer: RemoteRegionPeer) {
