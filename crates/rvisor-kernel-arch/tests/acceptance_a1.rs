@@ -43,9 +43,8 @@ fn write_u64_le(buf: &mut [u8], off: usize, val: u64) {
 #[test]
 fn a1_signal_frame_roundtrip_general_and_fp_state() {
     let mut interrupted = Regs::default();
-    for i in 0..31 {
-        interrupted.general.pt.x[i] =
-            0x0123_4567_89ab_c000u64.wrapping_add((i as u64 + 1) * 0x10_0001);
+    for (i, reg) in interrupted.general.pt.x.iter_mut().enumerate() {
+        *reg = 0x0123_4567_89ab_c000u64.wrapping_add((i as u64 + 1) * 0x10_0001);
     }
     // Use an unaligned SP (+8) to confirm frame placement aligns down to 16 bytes.
     interrupted.general.pt.sp = ARM64_LAYOUT.default_stack_top - 8;
@@ -53,8 +52,8 @@ fn a1_signal_frame_roundtrip_general_and_fp_state() {
     // Live ARMv8.6-A EL0t user pstate (NZCV + SSBS bit 12).
     interrupted.general.pt.pstate = 0x6000_1000;
     interrupted.general.tpidr_el0 = 0x0000_7efe_1234_5670;
-    for i in 0..32 {
-        interrupted.fp.vregs[i] = [
+    for (i, vreg) in interrupted.fp.vregs.iter_mut().enumerate() {
+        *vreg = [
             0x1111_0000_0000_0000 | ((i as u64) << 16) | 0x0001,
             0x2222_0000_0000_0000 | ((i as u64) << 16) | 0x0002,
         ];
@@ -131,14 +130,14 @@ fn a1_signal_frame_roundtrip_general_and_fp_state() {
         read_u32_le(&built.bytes, res + FPSIMD_FPCR_OFFSET),
         interrupted.fp.fpcr
     );
-    for i in 0..32 {
+    for (i, vreg) in interrupted.fp.vregs.iter().enumerate() {
         assert_eq!(
             read_u64_le(&built.bytes, res + FPSIMD_VREGS_OFFSET + i * 16),
-            interrupted.fp.vregs[i][0]
+            vreg[0]
         );
         assert_eq!(
             read_u64_le(&built.bytes, res + FPSIMD_VREGS_OFFSET + i * 16 + 8),
-            interrupted.fp.vregs[i][1]
+            vreg[1]
         );
     }
     assert_eq!(read_u32_le(&built.bytes, res + END_MARKER_OFFSET), 0);

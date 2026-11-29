@@ -531,8 +531,8 @@ mod tests {
 
     fn sample_interrupted_regs() -> Regs {
         let mut regs = Regs::default();
-        for i in 0..31 {
-            regs.general.pt.x[i] = 0x1000_0000_0000_0000 + (i as u64) * 0x0101_0101_0001;
+        for (i, reg) in regs.general.pt.x.iter_mut().enumerate() {
+            *reg = 0x1000_0000_0000_0000 + (i as u64) * 0x0101_0101_0001;
         }
         // Intentionally unaligned SP (+8) to verify frame_addr aligns down to 16 bytes.
         regs.general.pt.sp = ARM64_LAYOUT.default_stack_top - 8;
@@ -541,8 +541,8 @@ mod tests {
         regs.general.pt.pstate = 0x6000_1000;
         regs.general.tpidr_el0 = 0x0000_7efe_0012_3450;
         regs.general.orig_x0 = 0xdead_beef;
-        for i in 0..32 {
-            regs.fp.vregs[i] = [
+        for (i, vreg) in regs.fp.vregs.iter_mut().enumerate() {
+            *vreg = [
                 0xa000_0000_0000_0000 | ((i as u64) << 8) | 0x01,
                 0xb000_0000_0000_0000 | ((i as u64) << 8) | 0x02,
             ];
