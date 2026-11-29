@@ -5,7 +5,7 @@
 //! stays capped at `65535 << shift` however large the buffer gets.
 
 use rvisor_kernel_net::stack::{PeerConnState, TestNet};
-use rvisor_kernel_net::tcp::{TcpConfig, TcpSocketId, TcpShard};
+use rvisor_kernel_net::tcp::{TcpConfig, TcpShard, TcpSocketId};
 use rvisor_kernel_net::wire::nic::ChecksumMode;
 use rvisor_kernel_net::wire::tcp::{TCP_ACK, TcpOptions, parse_ip_tcp};
 
@@ -44,7 +44,7 @@ fn syn_window_scale_covers_the_autotuning_maximum() {
     );
 }
 
-/// Right edge of the window advertised by the last ACK in `frames`, and the window in bytes.
+/// Right edge and size of the window advertised by the last ACK the stack sent.
 fn last_advert(net: &mut TestNet, shift: u8) -> Option<(u32, u32)> {
     net.drain_all_tx()
         .iter()
@@ -54,7 +54,7 @@ fn last_advert(net: &mut TestNet, shift: u8) -> Option<(u32, u32)> {
             let wnd = (s.window as u32) << shift;
             (s.ack.wrapping_add(wnd), wnd)
         })
-        .last()
+        .next_back()
 }
 
 fn fill_window(net: &mut TestNet, peer: &PeerConnState, seq: &mut u32, edge: u32) {

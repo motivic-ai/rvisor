@@ -344,7 +344,10 @@ fn go_back_n_after_rto_does_not_resend_a_hole_a_duplicate_ack_resent() {
     net.advance_ms(2);
     peer_ack_sacks(&mut net, &peer, sent[0].seq, &sacks);
     let loss = data_segments(&mut net);
-    assert_eq!(loss.iter().map(|s| s.seq).collect::<Vec<_>>(), [sent[5].seq]);
+    assert_eq!(
+        loss.iter().map(|s| s.seq).collect::<Vec<_>>(),
+        [sent[5].seq]
+    );
 
     // The RTO copy of 0 arrives: the partial ACK must not send 5 a second time.
     net.advance_ms(2);
