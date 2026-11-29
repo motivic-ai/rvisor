@@ -21,10 +21,11 @@ use rvisor_infra_log::{
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
     DrainRequest, DrainResponse, ExitReport, FRAME_MAGIC, HostProbe, JobCreateRequest, JobId,
-    JobKind, JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord,
-    ReadyOutcome, RefusalReason, RequestId, ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse,
-    WorkerId, WorkerMessage, negotiate_protocol_version,
+    JobKind, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch,
+    PlacementRecord, ReadyOutcome, RefusalReason, RequestId, SPAWN_BARE_PROTOCOL_VERSION,
+    ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
+    SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage,
+    negotiate_protocol_version,
 };
 
 use crate::log_handle::{ExitAppendResult, LogHandle, PlacementAppendResult, RemoteLogHandle};
@@ -253,6 +254,8 @@ impl UnsupportedJobKind {
         match self.kind {
             JobKind::Sandbox => "JobKind::Sandbox",
             JobKind::ImageBuild => "JobKind::ImageBuild",
+            JobKind::Function => "JobKind::Function",
+            JobKind::Workflow => "JobKind::Workflow",
         }
     }
 }
@@ -291,7 +294,9 @@ impl fmt::Display for RefusalKind {
 pub const fn validate_schedulable_kind(kind: JobKind) -> Result<(), UnsupportedJobKind> {
     match kind {
         JobKind::Sandbox => Ok(()),
-        JobKind::ImageBuild => Err(UnsupportedJobKind::new(JobKind::ImageBuild)),
+        JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
+            Err(UnsupportedJobKind::new(kind))
+        }
     }
 }
 
@@ -699,7 +704,7 @@ impl SchedulerState {
             let Some(job_id) = self.pending_queue.pop_front() else {
                 break;
             };
-            let Some((request, excluded, retry_after, next_attempt, next_epoch)) =
+            let Some((request, mut excluded, retry_after, next_attempt, next_epoch)) =
                 self.jobs.get(&job_id).and_then(|j| {
                     if j.phase == JobPhase::Pending {
                         Some((
@@ -745,6 +750,16 @@ impl SchedulerState {
                 earliest_retry = Some(earliest_retry.map_or(retry_at, |e| e.min(retry_at)));
                 self.pending_queue.push_back(job_id);
                 continue;
+            }
+
+            // A worker whose session predates `SpawnSource::Bare` cannot be sent one.
+            if request.runtime == JobRuntime::Bare {
+                excluded.extend(
+                    self.workers
+                        .values()
+                        .filter(|w| w.outbound.protocol_version() < SPAWN_BARE_PROTOCOL_VERSION)
+                        .map(|w| w.worker_id),
+                );
             }
 
             // Refuse to wrap or saturate Attempt / PlacementEpoch counters.
@@ -3183,12 +3198,13 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                 state.enqueue_pending_back(item.job_id);
                                 woke = true;
                             }
-                            JobKind::ImageBuild => {
-                                let err = UnsupportedJobKind::new(JobKind::ImageBuild);
+                            kind
+                            @ (JobKind::ImageBuild | JobKind::Function | JobKind::Workflow) => {
+                                let err = UnsupportedJobKind::new(kind);
                                 if state.record_refused_job(
                                     item.job_id,
                                     item.log_index,
-                                    RefusalKind::UnsupportedJobKind(JobKind::ImageBuild),
+                                    RefusalKind::UnsupportedJobKind(kind),
                                 ) {
                                     let count = shared
                                         .unsupported_kind_refusals
@@ -3277,13 +3293,13 @@ pub fn build_spawn_item(
     } else {
         BlobId::ZERO
     };
-    let source = if req.manifest_digest != [0u8; 32] {
-        SpawnSource::Manifest {
+    let source = match req.runtime {
+        JobRuntime::Bare => SpawnSource::Bare { spec: spec_blob },
+        JobRuntime::Rvisor if req.manifest_digest != [0u8; 32] => SpawnSource::Manifest {
             manifest: BlobId::new(req.blob_tag, req.manifest_digest),
             spec: spec_blob,
-        }
-    } else {
-        SpawnSource::ColdBoot { spec: spec_blob }
+        },
+        JobRuntime::Rvisor => SpawnSource::ColdBoot { spec: spec_blob },
     };
     let mode = match req.flags.mode() {
         CreateMode::Create => SpawnMode::Clone,
@@ -3335,6 +3351,7 @@ mod tests {
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             shape_class: 1,
             tenant_id: 42,
             request_id: [0x11; 16],
@@ -3352,6 +3369,7 @@ mod tests {
             policy_id: 0,
             affinity_hint: AffinityHint::default(),
             job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
         }
     }
 
@@ -3389,6 +3407,20 @@ mod tests {
 
         let refusal = RefusalKind::UnsupportedJobKind(JobKind::ImageBuild);
         assert!(refusal.to_string().contains("JobKind::ImageBuild"));
+
+        for (kind, name) in [
+            (JobKind::Function, "JobKind::Function"),
+            (JobKind::Workflow, "JobKind::Workflow"),
+        ] {
+            let err = validate_schedulable_kind(kind).unwrap_err();
+            assert_eq!(err.kind_name(), name);
+            assert!(err.to_string().contains(name));
+            let req = sample_create_request(kind);
+            assert_eq!(
+                build_spawn_item(JobId::new(0, 3), &req, Attempt(1), PlacementEpoch(1)),
+                Err(UnsupportedJobKind::new(kind))
+            );
+        }
     }
 
     #[test]

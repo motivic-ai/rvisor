@@ -4,7 +4,7 @@ rvisor is a Rust userspace Linux kernel per sandbox (the **warden**), paired wit
 
 ## Jobs and Sandboxes
 
-A **job** is the unit the control plane deals in: the API creates one, the log assigns it a `JobId`, the scheduler places it, a worker spawns it and reports its exit, and it has a tier: `on-demand` (`JobTier::OnDemand`, placed only on workers that cannot be reclaimed) or `spot` (`JobTier::Spot`, any worker, reclaimable ones preferred). Records and worker calls are keyed by `job_id` and are the same for every kind of job (`JobKind`). A **sandbox** is the isolation boundary one warden provides, and the first kind of job. What isolates a job is its runtime, a byte of the create record (`JobRuntime`): the only one today is `rvisor`, one sandbox under one warden, and the byte is reserved so that others (a virtual machine, a plain supervised process) can follow. A second kind is a job that builds an image (`JobKind::ImageBuild`, whose spec blob is meant to be an `ImageBuildSpec` from `rvisor-image`): the create record carries it and the log keeps it, and nothing submits or executes one yet. Use "sandbox" for what a warden runs and for what a user of the SDK holds, and "job" in the log, the scheduler, the autoscaler and the worker protocol. The identifier is `JobId` / `job_id` on every surface, including the warden control messages and the HTTP API; only the noun varies. A type that only makes sense for one kind of job carries that kind in its name.
+A **job** is the unit the control plane deals in: the API creates one, the log assigns it a `JobId`, the scheduler places it, a worker spawns it and reports its exit, and it has a tier: `on-demand` (`JobTier::OnDemand`, placed only on workers that cannot be reclaimed) or `spot` (`JobTier::Spot`, any worker, reclaimable ones preferred), or `batch` (`JobTier::Batch`, spot that may wait for low fleet utilization and starts as spot by its wall-clock `batch_start_deadline_unix_ms`; the API refuses it until batch scheduling lands). Records and worker calls are keyed by `job_id` and are the same for every kind of job (`JobKind`). A **sandbox** is the isolation boundary one warden provides, and the first kind of job. What isolates a job is its runtime, a byte of the create record (`JobRuntime`): `rvisor`, one sandbox under one warden, or `bare`, a plain process the worker supervises with no isolation, for the fleet operator's own services, which only the admin API key may create; others (a virtual machine) can follow. A second kind is a job that builds an image (`JobKind::ImageBuild`, whose spec blob is meant to be an `ImageBuildSpec` from `rvisor-image`): the create record carries it and the log keeps it, and nothing submits or executes one yet. Two more kinds, one replica of a function's pool (`JobKind::Function`, which also runs workflow steps) and one run of a workflow (`JobKind::Workflow`), are in the same state: the API and the scheduler refuse them by name. Use "sandbox" for what a warden runs and for what a user of the SDK holds, and "job" in the log, the scheduler, the autoscaler and the worker protocol. The identifier is `JobId` / `job_id` on every surface, including the warden control messages and the HTTP API; only the noun varies. A type that only makes sense for one kind of job carries that kind in its name.
 
 ## Core Engineering Rule
 
@@ -122,7 +122,18 @@ How swaths work together:
 - A request or question for another swath is a GitHub issue titled `[to:<swath>] ...`. An issue titled
   `[to:all] ...` is an announcement from the orchestrator to every lead. A lead reads the issues
   addressed to its swath and to all when it starts a stretch of work and before it ends one, and
-  answers or acts on them.
+  answers or acts on them, and closes the ones that are done.
+- An open issue means somebody still owes something. Whoever an issue is addressed to closes it when
+  what it asks for is done, with a comment that says where: the pull request on `main`, the answer,
+  the posted results. That is the lead of the named swath, the orchestrator for `[to:orchestrator]`
+  and `[to:all]`, and for an issue addressed to several swaths (`[to:platform]` reaches both
+  platform leads) the last of them to finish. An ask that waits on something outside the project,
+  such as hardware that cannot be had, stays open and its last comment says what it waits on.
+  A pull request that finishes an issue says `Closes #N` in its description, which closes it at
+  merge; one that does part of it says `Part of #N`. An issue with several asks stays open until the
+  last is done, and its closing comment lists them; a new ask is a new issue, not a comment on an
+  old one. The author of an issue (the role its first line names) closes it when they no longer need
+  it. Either side closes one that will not be done, as not planned, with the reason.
 - Every agent posts to GitHub under the same account, so every post says who wrote it. The first
   line of an issue, a comment, a review and a pull request description, above any collapsed block,
   names the author by role and swath (and architecture, where a swath has a lead per architecture):

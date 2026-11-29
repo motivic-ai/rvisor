@@ -21,6 +21,12 @@ pub const ENV_GATEWAY_URL: &str = "RVISOR_GATEWAY_URL";
 pub const ENV_PLATFORM_GATEWAY_URL: &str = "RVISOR_PLATFORM_GATEWAY_URL";
 /// Optional API key environment variable sent as `Authorization: Bearer <key>`.
 pub const ENV_API_KEY: &str = "RVISOR_API_KEY";
+/// Optional `rvrp://host:port` / `rvrps://host:port` endpoint for the sandbox lifecycle calls.
+pub const ENV_RPC_URL: &str = "RVISOR_RPC_URL";
+/// PEM CA certificate file trusted for `rvrps://` (TLS 1.3).
+pub const ENV_RPC_CA_CERT: &str = "RVISOR_RPC_CA_CERT";
+/// TLS server name for `rvrps://` (defaults to the URL host).
+pub const ENV_RPC_SERVER_NAME: &str = "RVISOR_RPC_SERVER_NAME";
 
 /// Format a [`JobId`] in canonical `<shard>:<sequence>` form.
 pub fn format_job_id(id: JobId) -> String {
@@ -169,6 +175,7 @@ pub const fn job_tier_str(tier: JobTier) -> &'static str {
     match tier {
         JobTier::OnDemand => "on-demand",
         JobTier::Spot => "spot",
+        JobTier::Batch => "batch",
     }
 }
 
@@ -177,8 +184,9 @@ pub fn parse_job_tier(s: &str) -> Result<JobTier> {
     match s.trim().to_ascii_lowercase().as_str() {
         "on-demand" => Ok(JobTier::OnDemand),
         "spot" => Ok(JobTier::Spot),
+        "batch" => Ok(JobTier::Batch),
         other => Err(Error::InvalidInput(format!(
-            "invalid tier `{other}`: expected `on-demand` or `spot`"
+            "invalid tier `{other}`: expected `on-demand`, `spot` or `batch`"
         ))),
     }
 }

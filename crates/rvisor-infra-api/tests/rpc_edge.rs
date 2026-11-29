@@ -1610,6 +1610,34 @@ fn cli_rpc_flag_validation_live_startup_and_http_kind_validation() {
         );
     }
 
+    for (body, name) in [
+        (r#"{"kind":"function"}"#, "JobKind::Function"),
+        (r#"{"kind":"workflow"}"#, "JobKind::Workflow"),
+    ] {
+        let resp = http_post_json(http_addr, "/v1/sandboxes", Some("cli-secret-key"), body);
+        assert_eq!(resp.status, 501, "{body}: {}", resp.body);
+        assert!(
+            resp.body.contains(r#""error":"unsupported_job_kind""#),
+            "{}",
+            resp.body
+        );
+        assert!(resp.body.contains(name), "expected {name} in {}", resp.body);
+    }
+
+    let batch = http_post_json(
+        http_addr,
+        "/v1/sandboxes",
+        Some("cli-secret-key"),
+        r#"{"kind":"sandbox","tier":"batch"}"#,
+    );
+    assert_eq!(batch.status, 501, "tier=batch: {}", batch.body);
+    assert!(
+        batch.body.contains(r#""error":"unsupported_job_tier""#),
+        "{}",
+        batch.body
+    );
+    assert!(batch.body.contains("JobTier::Batch"), "{}", batch.body);
+
     for bad_body in [r#"{"kind":"bogus"}"#, r#"{"kind":123}"#] {
         let resp = http_post_json(http_addr, "/v1/sandboxes", Some("cli-secret-key"), bad_body);
         assert_eq!(

@@ -67,6 +67,29 @@ pub trait ReadinessListener: Send + Sync {
     fn on_ready(&self, events: PollEvents);
 }
 
+/// Calling task's guest memory, handed to [`FileOps::ioctl_with_memory`] so a
+/// device can copy its parameter block in and out.
+pub trait GuestMemoryIo: Send + Sync {
+    fn copy_in(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno>;
+    fn copy_out(&self, addr: u64, src: &[u8]) -> Result<(), Errno>;
+
+    /// The open file description behind descriptor `fd` of the calling task, for
+    /// parameter blocks that name other descriptors. It stays pinned (a concurrent
+    /// `close` or `dup2` cannot release it) until the ioctl returns.
+    fn pin_fd(&self, _fd: u32) -> Result<CallerFile, Errno> {
+        Err(Errno::EBADF)
+    }
+}
+
+/// What [`GuestMemoryIo::pin_fd`] reports about an open file description.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CallerFile {
+    pub kind: FileKind,
+    pub flags: OpenFlags,
+    pub backend_id: u64,
+    pub backend_aux: u64,
+}
+
 /// Context passed into every [`FileOps`] dispatch call.
 ///
 /// Gives the file-kind handler direct access to the open file description's
@@ -128,6 +151,31 @@ pub trait FileOps: Send + Sync {
     fn ioctl(&self, _ctx: &FileOpContext<'_>, _cmd: u64, _arg: u64) -> Result<u64, Errno> {
         Err(Errno::ENOTTY)
     }
+
+    /// `ioctl` with access to the caller's guest memory (defaults to [`Self::ioctl`]).
+    fn ioctl_with_memory(
+        &self,
+        ctx: &FileOpContext<'_>,
+        cmd: u64,
+        arg: u64,
+        _mem: &dyn GuestMemoryIo,
+    ) -> Result<u64, Errno> {
+        self.ioctl(ctx, cmd, arg)
+    }
+
+    /// Path-open hook for custom kinds (`>= FileKind::CUSTOM_BASE`, never `O_PATH`):
+    /// maps the inode's `backend_id` to the new file description's `(backend_id, backend_aux)`.
+    fn on_open(
+        &self,
+        _thread: &RegisteredThread,
+        inode_backend_id: u64,
+        _flags: OpenFlags,
+    ) -> Result<(u64, u64), Errno> {
+        Ok((inode_backend_id, 0))
+    }
+
+    /// Undo a successful [`Self::on_open`] whose file description could not be allocated.
+    fn abort_open(&self, _thread: &RegisteredThread, _backend_id: u64, _backend_aux: u64) {}
 
     /// Flush on `close(2)`, invoked outside all locks so errors propagate to `close`.
     fn flush(&self, _ctx: &FileOpContext<'_>) -> Result<(), Errno> {

@@ -61,11 +61,11 @@ pub mod walk;
 pub use abi::{
     AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, DT_BLK, DT_CHR, DT_DIR, DT_FIFO,
     DT_LNK, DT_REG, DT_SOCK, DT_UNKNOWN, Dirent, FD_CLOEXEC, MAXSYMLINKS, MountFlags, NAME_MAX,
-    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK,
-    O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, OpenFlags, PATH_MAX, PollEvents, RENAME_EXCHANGE,
-    RENAME_NOREPLACE, S_ALLPERMS, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG,
-    S_IFSOCK, S_ISGID, S_ISUID, S_ISVTX, SEEK_CUR, SEEK_END, SEEK_SET, SeekFrom, Stat, UtimeSpec,
-    major, makedev, minor,
+    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOCTTY,
+    O_NOFOLLOW, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, OpenFlags, PATH_MAX,
+    PollEvents, RENAME_EXCHANGE, RENAME_NOREPLACE, S_ALLPERMS, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO,
+    S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, S_ISGID, S_ISUID, S_ISVTX, SEEK_CUR, SEEK_END, SEEK_SET,
+    SeekFrom, Stat, UtimeSpec, major, makedev, minor,
 };
 pub use attr::{
     AttrContext, AttrFileStore, AttrNotifier, AttrOps, AttrReadMode, AttrTree, DeferredAttrNotify,
@@ -78,7 +78,7 @@ pub use cgroupfs::{
 };
 pub use devfs::{
     CHAR_DEV_FULL, CHAR_DEV_NULL, CHAR_DEV_PTMX, CHAR_DEV_RANDOM, CHAR_DEV_TTY, CHAR_DEV_URANDOM,
-    CHAR_DEV_ZERO, CharDevFileOps, DevFs,
+    CHAR_DEV_ZERO, CharDevFileOps, DevFs, char_dev_for_rdev,
 };
 pub use epoll::{
     EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLERR, EPOLLET, EPOLLEXCLUSIVE,
@@ -113,11 +113,12 @@ pub use memfs::{DirectoryFileOps, MemFileStore, MemFs, SymlinkFileOps, dir_cooki
 pub use mount::{MountInfo, MountMeta, MountTable, PathHandle, PinnedPath};
 pub use name::{FROZEN_CHUNK_INLINE, FrozenStrChunk, FrozenStrTable, hash_name, hash_parent_name};
 pub use ops::{
-    FileKind, FileOpContext, FileOps, FileOpsRegistry, MAX_FILE_KINDS, ReadinessListener,
+    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, MAX_FILE_KINDS,
+    ReadinessListener,
 };
 pub use pipe::{
     DEFAULT_PIPE_CAPACITY, F_GETPIPE_SZ, F_SETPIPE_SZ, MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY,
-    PIPE_BUF, PIPE_END_READ, PIPE_END_WRITE, Pipe, PipeStore,
+    PIPE_BUF, PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE, Pipe, PipeStore,
 };
 pub use procfs::{
     CurrentTgidFn, DEFAULT_PROC_VERSION, DEFAULT_PROCFS_MAX_CACHED_DENTRIES,

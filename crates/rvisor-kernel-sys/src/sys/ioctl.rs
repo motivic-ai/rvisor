@@ -1,18 +1,22 @@
 //! `ioctl(2)` — handle `FIONREAD`, `FIONBIO`, `SIOCGIF*` interface queries via
-//! `NetSubsystem::socket_ifreq_ioctl`, and fall back to `Vfs::ioctl`.
+//! `NetSubsystem::socket_ifreq_ioctl`, and fall back to `Vfs::ioctl_with_memory`.
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::O_NONBLOCK;
 use rvisor_kernel_arch::arm64::syscall::SYS_IOCTL as SYS_IOCTL_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_IOCTL as SYS_IOCTL_X86_64;
-use rvisor_kernel_fs::{FileKind, OpenFlags};
+use rvisor_kernel_core::kind::AddressSpace;
+use rvisor_kernel_fs::{FileKind, GuestMemoryIo, OpenFlags};
+use rvisor_kernel_mm::MmError;
 use rvisor_kernel_net::sockabi::{
     FIONBIO, FIONREAD, IFREQ_LEN, SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX,
     SIOCGIFMTU, SIOCGIFNETMASK,
 };
 
+use rvisor_kernel_table::Handle;
+
 use crate::sys::_sock::{fd_from_arg, require_vfs};
-use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
+use crate::{GuestMm, SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "ioctl";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_IOCTL_ARM64 as usize);
@@ -121,9 +125,34 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                 Err(err) => err.into(),
             }
         }
-        _ => match vfs.ioctl(ctx.thread, fd_table, fd, cmd, arg) {
-            Ok(v) => SyscallOutcome::Return(v),
-            Err(err) => err.into(),
-        },
+        _ => {
+            let mem = TaskMemory {
+                mm: ctx.mm,
+                address_space: ctx.address_space,
+            };
+            match vfs.ioctl_with_memory(ctx.thread, fd_table, fd, cmd, arg, &mem) {
+                Ok(v) => SyscallOutcome::Return(v),
+                Err(err) => err.into(),
+            }
+        }
+    }
+}
+
+struct TaskMemory<'a> {
+    mm: &'a dyn GuestMm,
+    address_space: Handle<AddressSpace>,
+}
+
+impl GuestMemoryIo for TaskMemory<'_> {
+    fn copy_in(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
+        self.mm
+            .copy_in(self.address_space, addr, dst)
+            .map_err(MmError::to_errno)
+    }
+
+    fn copy_out(&self, addr: u64, src: &[u8]) -> Result<(), Errno> {
+        self.mm
+            .copy_out(self.address_space, addr, src)
+            .map_err(MmError::to_errno)
     }
 }

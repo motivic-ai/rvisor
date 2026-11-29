@@ -24,12 +24,13 @@ use std::time::{Duration, Instant};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGUSR1, SIGWINCH, SigInfo};
 use rvisor_kernel_core::kind::{FsContext, Task};
-use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
+use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, enter_scoped_host, init_host};
 use rvisor_kernel_fs::{
-    AttrTree, DEFAULT_PIPE_CAPACITY, ECHO, ECHONL, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE,
-    EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLERR, EPOLLET, EPOLLHUP,
-    EPOLLIN, EPOLLONESHOT, EpollEvent, EpollWaitOutcome, EventCounterAttr, FD_CLOEXEC, FIONREAD,
-    FdTable, ICANON, MemFs, MountFlags, O_CLOEXEC, O_NONBLOCK, OPOST, OpenFlags, PIPE_BUF,
+    AttrTree, CallerFile, CreateInodeSpec, DEFAULT_PIPE_CAPACITY, ECHO, ECHONL, EFD_CLOEXEC,
+    EFD_NONBLOCK, EFD_SEMAPHORE, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD,
+    EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLONESHOT, EpollEvent, EpollWaitOutcome,
+    EventCounterAttr, FD_CLOEXEC, FIONREAD, FdTable, FileKind, FileOpContext, FileOps,
+    GuestMemoryIo, ICANON, MemFs, MountFlags, O_CLOEXEC, O_NONBLOCK, OPOST, OpenFlags, PIPE_BUF,
     PollEvents, PollFd, PollOutcome, PtyIoctl, PtyIoctlResult, PtySignalEvent, PtySignalSink,
     S_IFCHR, S_IFIFO, S_IFMT, S_ISVTX, SeekFrom, TIOCGPGRP, TIOCGPTN, TIOCSPGRP, TIOCSPTLCK,
     Termios, TmpFsConfig, UtimeSpec, VERASE, VMIN, VTIME, Vfs, Winsize, major, makedev, minor,
@@ -3770,4 +3771,352 @@ fn audit_6_minor_select_hup_write_isig_same_len_and_epoll_poll_readiness() {
     env.vfs.close(&env.thread, &env.fds, rfd).unwrap();
     env.vfs.close(&env.thread, &env.fds, wfd).unwrap();
     env.vfs.close(&env.thread, &env.fds, ep).unwrap();
+}
+
+/// Custom char-device kind used by the per-open hook / guest-memory ioctl seam tests.
+#[derive(Default)]
+struct SeamDevOps {
+    opens: AtomicUsize,
+    releases: Mutex<Vec<(u64, u64)>>,
+    aborts: Mutex<Vec<(u64, u64)>>,
+    /// What `SEAM_PIN_IOCTL` got from `pin_fd`.
+    pinned: Mutex<Vec<Result<CallerFile, Errno>>>,
+    /// Held by a test to keep `SEAM_PIN_IOCTL` inside the call after it pinned.
+    mid_call: Mutex<()>,
+}
+
+const SEAM_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE + 7);
+const SEAM_NODE_OK: u64 = 5;
+const SEAM_NODE_DENIED: u64 = 6;
+const SEAM_IOCTL: u64 = 0xC008_4601;
+/// Pins the descriptor whose number is the `u32` at `arg`.
+const SEAM_PIN_IOCTL: u64 = 0xC004_4602;
+
+impl FileOps for SeamDevOps {
+    fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn write(&self, _ctx: &FileOpContext<'_>, _data: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn on_open(
+        &self,
+        _thread: &RegisteredThread,
+        inode_backend_id: u64,
+        _flags: OpenFlags,
+    ) -> Result<(u64, u64), Errno> {
+        if inode_backend_id == SEAM_NODE_DENIED {
+            return Err(Errno::ENXIO);
+        }
+        let n = self.opens.fetch_add(1, Ordering::AcqRel) as u64;
+        Ok((100 + n, inode_backend_id))
+    }
+
+    fn ioctl_with_memory(
+        &self,
+        ctx: &FileOpContext<'_>,
+        cmd: u64,
+        arg: u64,
+        mem: &dyn GuestMemoryIo,
+    ) -> Result<u64, Errno> {
+        if cmd == SEAM_PIN_IOCTL {
+            let mut fd = [0u8; 4];
+            mem.copy_in(arg, &mut fd)?;
+            let file = mem.pin_fd(u32::from_le_bytes(fd));
+            self.pinned.lock().unwrap().push(file);
+            drop(self.mid_call.lock().unwrap());
+            return file.map(|_| 0);
+        }
+        if cmd != SEAM_IOCTL {
+            return Err(Errno::ENOTTY);
+        }
+        let mut word = [0u8; 8];
+        mem.copy_in(arg, &mut word)?;
+        let out = u64::from_le_bytes(word) ^ ctx.backend_id;
+        mem.copy_out(arg, &out.to_le_bytes())?;
+        Ok(ctx.backend_aux)
+    }
+
+    fn abort_open(&self, _thread: &RegisteredThread, backend_id: u64, backend_aux: u64) {
+        self.aborts.lock().unwrap().push((backend_id, backend_aux));
+    }
+
+    fn release(&self, ctx: &FileOpContext<'_>) {
+        self.releases
+            .lock()
+            .unwrap()
+            .push((ctx.backend_id, ctx.backend_aux));
+    }
+}
+
+/// Thread-scoped host that fails every region allocation, so the first
+/// `FileDescription` row (lazily backed) cannot be allocated.
+struct NoAllocHost;
+
+impl Host for NoAllocHost {
+    fn page_size(&self) -> usize {
+        test_host().page_size()
+    }
+
+    fn alloc_region(&self, _len: usize) -> Result<HostRegion, HostError> {
+        Err(HostError::OutOfMemory)
+    }
+
+    fn alloc_backing(&self, _len: usize) -> Result<HostRegion, HostError> {
+        Err(HostError::OutOfMemory)
+    }
+
+    fn map_readonly_private(
+        &self,
+        source_id: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<HostRegion, HostError> {
+        test_host().map_readonly_private(source_id, offset, len)
+    }
+
+    fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+        test_host().release_region(region)
+    }
+
+    fn discard_pages(
+        &self,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
+    ) -> Result<(), HostError> {
+        test_host().discard_pages(region, page_offset, page_count)
+    }
+
+    fn dirty_pages(
+        &self,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
+        bitmap_out: &mut [u64],
+    ) -> Result<usize, HostError> {
+        test_host().dirty_pages(region, page_offset, page_count, bitmap_out)
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        test_host().fill_random(buf)
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        test_host().monotonic_nanos()
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        test_host().boottime_nanos()
+    }
+
+    fn realtime_nanos(&self) -> u64 {
+        test_host().realtime_nanos()
+    }
+
+    fn write_console(&self, bytes: &[u8]) {
+        test_host().write_console(bytes)
+    }
+}
+
+struct FlatGuestMemory {
+    base: u64,
+    bytes: Mutex<Vec<u8>>,
+}
+
+impl GuestMemoryIo for FlatGuestMemory {
+    fn copy_in(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
+        let off = addr.checked_sub(self.base).ok_or(Errno::EFAULT)? as usize;
+        let bytes = self.bytes.lock().unwrap();
+        let src = bytes.get(off..off + dst.len()).ok_or(Errno::EFAULT)?;
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn copy_out(&self, addr: u64, src: &[u8]) -> Result<(), Errno> {
+        let off = addr.checked_sub(self.base).ok_or(Errno::EFAULT)? as usize;
+        let mut bytes = self.bytes.lock().unwrap();
+        let dst = bytes.get_mut(off..off + src.len()).ok_or(Errno::EFAULT)?;
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+#[test]
+fn devfs_custom_char_dev_open_hook_guest_memory_ioctl_and_release() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/dev", 0o755)
+        .unwrap();
+    let (devfs, _devpts) = env
+        .vfs
+        .mount_devfs(&env.thread, env.fs_ctx, b"/dev")
+        .unwrap();
+    let ops = Arc::new(SeamDevOps::default());
+    env.vfs
+        .register_file_ops(SEAM_KIND, Arc::clone(&ops) as Arc<dyn FileOps>);
+    let fs = devfs.filesystem();
+    for (name, tag) in [
+        (&b"seam"[..], SEAM_NODE_OK),
+        (b"seam-denied", SEAM_NODE_DENIED),
+    ] {
+        let spec = CreateInodeSpec::char_dev(0o666, makedev(240, tag as u32), SEAM_KIND, tag);
+        fs.create_entry(&env.thread, fs.root_dentry(), name, &spec, false)
+            .unwrap();
+    }
+
+    let open = |path: &[u8], flags| {
+        env.vfs
+            .open(&env.thread, env.fs_ctx, &env.fds, path, flags, 0)
+    };
+    let mem = FlatGuestMemory {
+        base: 0x1000,
+        bytes: Mutex::new(vec![0u8; 64]),
+    };
+
+    // A file description that cannot be allocated undoes the hook's open.
+    {
+        static NO_ALLOC: NoAllocHost = NoAllocHost;
+        let _scoped = enter_scoped_host(&NO_ALLOC);
+        assert!(open(b"/dev/seam", OpenFlags::RDWR).is_err());
+    }
+    assert_eq!(*ops.aborts.lock().unwrap(), vec![(100, SEAM_NODE_OK)]);
+    assert!(ops.releases.lock().unwrap().is_empty());
+
+    // Each open gets its own per-open backend id; the inode tag lands in backend_aux.
+    let fd_a = open(b"/dev/seam", OpenFlags::RDWR).unwrap();
+    let fd_b = open(b"/dev/seam", OpenFlags::RDWR).unwrap();
+    assert_eq!(ops.opens.load(Ordering::Acquire), 3);
+
+    mem.copy_out(0x1008, &0xF0u64.to_le_bytes()).unwrap();
+    let ret = env
+        .vfs
+        .ioctl_with_memory(&env.thread, &env.fds, fd_b, SEAM_IOCTL, 0x1008, &mem)
+        .unwrap();
+    assert_eq!(ret, SEAM_NODE_OK);
+    let mut word = [0u8; 8];
+    mem.copy_in(0x1008, &mut word).unwrap();
+    assert_eq!(u64::from_le_bytes(word), 0xF0 ^ 102);
+    assert_eq!(
+        env.vfs
+            .ioctl_with_memory(&env.thread, &env.fds, fd_b, SEAM_IOCTL, 0x9000, &mem),
+        Err(Errno::EFAULT)
+    );
+
+    // Hook errors fail the open; O_PATH opens never reach the hook and cannot ioctl.
+    assert_eq!(
+        open(b"/dev/seam-denied", OpenFlags::RDWR),
+        Err(Errno::ENXIO)
+    );
+    let path_fd = open(b"/dev/seam", OpenFlags::PATH).unwrap();
+    assert_eq!(ops.opens.load(Ordering::Acquire), 3);
+    assert_eq!(
+        env.vfs
+            .ioctl_with_memory(&env.thread, &env.fds, path_fd, SEAM_IOCTL, 0x1008, &mem),
+        Err(Errno::EBADF)
+    );
+
+    // Built-in kinds keep their scalar `ioctl` behaviour through the memory-aware path.
+    let null_fd = open(b"/dev/null", OpenFlags::RDWR).unwrap();
+    assert_eq!(
+        env.vfs
+            .ioctl_with_memory(&env.thread, &env.fds, null_fd, SEAM_IOCTL, 0x1008, &mem),
+        Err(Errno::ENOTTY)
+    );
+
+    for fd in [fd_a, fd_b, null_fd] {
+        env.vfs.close(&env.thread, &env.fds, fd).unwrap();
+    }
+    let mut released = ops.releases.lock().unwrap().clone();
+    released.sort_unstable();
+    assert_eq!(released, vec![(101, SEAM_NODE_OK), (102, SEAM_NODE_OK)]);
+    env.vfs.close(&env.thread, &env.fds, path_fd).unwrap();
+}
+
+#[test]
+fn devfs_custom_char_dev_ioctl_pins_caller_descriptors_until_it_returns() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/dev", 0o755)
+        .unwrap();
+    let (devfs, _devpts) = env
+        .vfs
+        .mount_devfs(&env.thread, env.fs_ctx, b"/dev")
+        .unwrap();
+    let ops = Arc::new(SeamDevOps::default());
+    env.vfs
+        .register_file_ops(SEAM_KIND, Arc::clone(&ops) as Arc<dyn FileOps>);
+    let fs = devfs.filesystem();
+    let spec = CreateInodeSpec::char_dev(0o666, makedev(240, 5), SEAM_KIND, SEAM_NODE_OK);
+    fs.create_entry(&env.thread, fs.root_dentry(), b"seam", &spec, false)
+        .unwrap();
+    let open = |path: &[u8], flags| {
+        env.vfs
+            .open(&env.thread, env.fs_ctx, &env.fds, path, flags, 0)
+            .unwrap()
+    };
+    let mem = FlatGuestMemory {
+        base: 0x1000,
+        bytes: Mutex::new(vec![0u8; 16]),
+    };
+    let pin = |on: u32, named: u32| {
+        mem.copy_out(0x1000, &named.to_le_bytes()).unwrap();
+        let ret =
+            env.vfs
+                .ioctl_with_memory(&env.thread, &env.fds, on, SEAM_PIN_IOCTL, 0x1000, &mem);
+        (ret, ops.pinned.lock().unwrap().pop().unwrap())
+    };
+
+    let dev = open(b"/dev/seam", OpenFlags::RDWR);
+    let other = open(b"/dev/seam", OpenFlags::RDWR);
+    let path_fd = open(b"/dev/seam", OpenFlags::PATH);
+    let null_fd = open(b"/dev/null", OpenFlags::RDWR);
+    // Descriptor numbers are not open order: `other` is reached through a dup.
+    let other_dup = env.vfs.dup(&env.thread, &env.fds, other).unwrap();
+    env.vfs.close(&env.thread, &env.fds, other).unwrap();
+
+    let seam = |backend_id, flags| CallerFile {
+        kind: SEAM_KIND,
+        flags,
+        backend_id,
+        backend_aux: SEAM_NODE_OK,
+    };
+    assert_eq!(pin(dev, other_dup), (Ok(0), Ok(seam(101, OpenFlags::RDWR))));
+    assert_eq!(pin(dev, dev), (Ok(0), Ok(seam(100, OpenFlags::RDWR))));
+    // An `O_PATH` descriptor never went through `on_open`: the device tells by the flags.
+    let (_, path_file) = pin(dev, path_fd);
+    assert!(path_file.unwrap().flags.contains(OpenFlags::PATH));
+    assert_eq!(pin(dev, null_fd).1.unwrap().kind, FileKind::CHAR_DEV);
+    for closed in [other, 9999] {
+        assert_eq!(pin(dev, closed), (Err(Errno::EBADF), Err(Errno::EBADF)));
+    }
+    assert!(ops.releases.lock().unwrap().is_empty());
+
+    // Closing the named descriptor while the ioctl runs does not release its file;
+    // the release comes when the ioctl returns.
+    let held = ops.mid_call.lock().unwrap();
+    mem.copy_out(0x1000, &other_dup.to_le_bytes()).unwrap();
+    thread::scope(|s| {
+        let call = s.spawn(|| {
+            let thread = env.domain.register();
+            env.vfs
+                .ioctl_with_memory(&thread, &env.fds, dev, SEAM_PIN_IOCTL, 0x1000, &mem)
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while ops.pinned.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "ioctl never reached pin_fd");
+            thread::sleep(Duration::from_millis(1));
+        }
+        env.vfs.close(&env.thread, &env.fds, other_dup).unwrap();
+        assert!(ops.releases.lock().unwrap().is_empty());
+        drop(held);
+        assert_eq!(call.join().unwrap(), Ok(0));
+    });
+    assert_eq!(*ops.releases.lock().unwrap(), vec![(101, SEAM_NODE_OK)]);
+
+    for fd in [dev, path_fd, null_fd] {
+        env.vfs.close(&env.thread, &env.fds, fd).unwrap();
+    }
 }

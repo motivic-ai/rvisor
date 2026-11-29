@@ -435,7 +435,48 @@ fn run_idle(strategy: Strategy, trickle: bool) -> f64 {
     cpu as f64 / wall.as_nanos() as f64 * 100.0
 }
 
+fn open_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd").map_or(0, Iterator::count)
+}
+
+fn soft_open_file_limit() -> Option<usize> {
+    std::fs::read_to_string("/proc/self/limits")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("Max open files"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Exits before measuring anything when the soft open-file limit cannot hold [`IDLE_PUMPS`]
+/// pumps, rather than panicking in the first idle window.
+fn require_open_file_limit() {
+    let before = open_fds();
+    let (port, warden) = SharedMemNicPort::pair().expect("probe pair");
+    let sink = Arc::new(SinkDriver {
+        rx: AtomicU64::new(0),
+    });
+    let pump = WardenShmNicPump::spawn(warden, sink, STRATEGIES[0].config()).expect("probe pump");
+    let per_pump = open_fds() - before;
+    drop((pump, port));
+
+    let need = before + per_pump * IDLE_PUMPS + 32;
+    let Some(soft) = soft_open_file_limit() else {
+        return;
+    };
+    if soft < need {
+        eprintln!(
+            "l2_wakeup_bench: {IDLE_PUMPS} idle pumps hold {per_pump} descriptors each and need an open-file soft limit of at least {need}; it is {soft}. Raise it first, for example `ulimit -n {}`.",
+            need.next_power_of_two()
+        );
+        std::process::exit(1);
+    }
+}
+
 fn main() {
+    require_open_file_limit();
     println!("=== L2 wakeup strategy: WardenShmNicPump + Switch local forwarding ===");
     println!(
         "trials={TRIALS} rtt={RTT_WARMUP}+{RTT_ITERS} x 64 B echo | idle/trickle: {IDLE_PUMPS} pumps, {} s window, trickle 1 frame/pump/{} ms",

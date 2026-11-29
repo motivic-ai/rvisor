@@ -2412,6 +2412,7 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
                 record_version: RECORD_VERSION,
                 blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
                 kind: JobKind::Sandbox,
+                runtime: rvisor_protocol::JobRuntime::Rvisor,
                 shape_class: 0,
                 tenant_id: 10, // Owned by Tenant 10!
                 request_id: b_stored_scoped_req_id,
@@ -2429,6 +2430,7 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
                 policy_id: 0,
                 affinity_hint: AffinityHint::default(),
                 job_id: JobId::ZERO,
+                batch_start_deadline_unix_ms: 0,
             },
             1_000,
         )

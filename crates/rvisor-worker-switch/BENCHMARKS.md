@@ -150,6 +150,123 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; fini
 4. **Default 512 KiB NIC ring with `SHM_NIC_MAX_MSG_LEN = 65_824` bytes**:
    - Sizing `default_shm_nic_ring_config()` from `RingConfig::nic_default()` with `max_msg_len = 32 + 65_536 + 256` guarantees full 64 KiB TCP GSO payloads plus IPv6/TCP/options headers traverse without truncation while staying interoperable with `rvisor_ring::NicFrameMeta`.
 
+### Native arm64 Run (Issue `#373`)
+
+One invocation, run by the orchestrator on a rented machine and posted on issue `#373`. The
+x86-64 column repeats the medians above so both can be read in one place. It is a different
+host, kernel and commit: not a comparison, and a gap between the columns decides nothing.
+
+- **Command**: `cargo bench -q -p rvisor-worker-switch --bench nic_ring_bench` under
+  `timeout 1500`, from a clean clone of `main`. Exit `0`.
+- **Commit**: `3cd2f55`
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: rented native arm64, Neoverse-V1 (Graviton3), 8 vCPUs, 30 GiB, 4 KiB pages, Linux
+  `7.0.0-1018-aws`, Ubuntu 24.04.5. Nothing else ran on it.
+- **Repetitions**: one, so there is no spread.
+
+| Case | arm64, this run | x86-64 median above (`c2d92a7`; different host, not a comparison) |
+|---|---:|---:|
+| 64 KiB GSO, `InMemoryNicPort`, Gbps | 237.41 | 629.39 |
+| 64 KiB GSO, `SharedMemNicPort` 0-alloc, Gbps | 145.93 | 219.12 |
+| 64 KiB GSO, `SharedMemNicPort` via `NicPort::tx_dequeue_batch`, Gbps | 18.61 | 23.26 |
+| 64 KiB GSO, `UnixNicPort`, Gbps | 19.29 | 19.57 |
+| 1,500 B batches, `SharedMemNicPort`, Mpps | 3.232 | 8.644 |
+| 1,500 B batches, `InMemoryNicPort`, Mpps | 1.638 | 3.513 |
+| 1,500 B batches, `UnixNicPort`, Mpps | 0.497 | 0.753 |
+| 64 B round trip, `SharedMemNicPort` spin, p50 / p99 us | 0.68 / 4.06 | 0.21 / 4.10 |
+| 64 B round trip, `InMemoryNicPort` spin, p50 / p99 us | 1.04 / 6.42 | 0.35 / 0.56 |
+| 64 B round trip, `SharedMemNicPort` `eventfd` `spin=0`, p50 / p99 us | 8.75 / 12.87 | 51.72 / 99.26 |
+| 64 B round trip, `SharedMemNicPort` `eventfd` idle 50 us, p50 / p99 us | 9.12 / 13.71 | 51.80 / 117.03 |
+| 64 B round trip, `UnixNicPort`, p50 / p99 us | 10.51 / 14.27 | 30.54 / 54.17 |
+| Cutover drain of 64 frames, `SharedMemNicPort`, p50 / p99 us | 13.28 / 19.38 | 5.77 / 8.59 |
+| Cutover drain of 64 frames, `UnixNicPort`, p50 / p99 us | 1.43 / 1.85 | 1.66 / 3.30 |
+| Cutover drain of 64 frames, `InMemoryNicPort`, p50 / p99 us | 0.55 / 0.60 | 0.22 / 0.28 |
+
+What it decides, comparing rows of this one invocation:
+
+1. **Decision 1 holds on arm64.** `SharedMemNicPort` moves 1,500 B batches at 6.5x `UnixNicPort`
+   and 2.0x `InMemoryNicPort`, and its spinning 64 B round trip is 0.68 us against
+   `UnixNicPort`'s 10.51 us.
+2. **Decision 2 holds.** The 0-alloc receive path carries 64 KiB frames at 145.93 Gbps against
+   18.61 Gbps through the allocating `NicPort::tx_dequeue_batch`, which is level with
+   `UnixNicPort` (19.29 Gbps).
+3. **Decision 3 holds in substance, not in its figure.** Draining 64 queued frames out of shared
+   memory took 13.28 us p50 / 19.38 us p99 here, not under 10 us. It is still microseconds.
+4. **Nothing closer is settled.** A blocking `eventfd` round trip (8.75 us) and a Unix stream
+   round trip (10.51 us) are near each other, and one run has no spread to judge that by.
+
+Not run: a second invocation; warden and switch in separate processes (threads of one process
+here, as above); 64 KiB pages (the machine has 4 KiB pages).
+
+<details>
+<summary>Machine facts printed by the setup step (verbatim from issue 373)</summary>
+
+```text
+net.core.rmem_max = 4194304
+net.core.wmem_max = 4194304
+step=sysctl exit=0
+7.0.0-1018-aws
+4096
+CPU(s):                                  8
+Model name:                              Neoverse-V1
+Flags:                                   fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm paca pacg dcpodp svei8mm svebf16 i8mm bf16 dgh rng
+               total        used        free      shared  buff/cache   available
+Mem:              30           1          26           0           3          29
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+```
+
+</details>
+
+<details>
+<summary>Raw output: <code>nic_ring_bench</code> on native arm64 at <code>3cd2f55</code> (verbatim from issue 373)</summary>
+
+```text
+=== rvisor-worker-switch nic_ring_bench ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+=== rvisor-worker-switch NIC Transport Benchmark (InMemory vs SharedMem vs Unix) ===
+
+=== 1. 64 KiB GSO Throughput (8192 x 65596 B frames, 2-thread TX -> Switch) ===
+  InMemoryNicPort            |   237.41 Gbps |   2210.4 ns/frame | bytes=537362432
+  SharedMemNicPort (NicPort) |    18.61 Gbps |  28198.4 ns/frame | bytes=537362432
+  SharedMemNicPort (0-alloc) |   145.93 Gbps |   3596.1 ns/frame | bytes=537362432
+  UnixNicPort                |    19.29 Gbps |  27206.6 ns/frame | bytes=537362432
+
+=== 2. 1,500 B MTU Batch Throughput (100000 x 1500 B frames, batch=32) ===
+  InMemoryNicPort  |   1.638 Mpps |   19.65 Gbps | elapsed=0.061s
+  SharedMemNicPort |   3.232 Mpps |   38.78 Gbps | elapsed=0.031s
+  UnixNicPort      |   0.497 Mpps |    5.97 Gbps | elapsed=0.201s
+
+=== 3. 64 B Ping-Pong Round-Trip Latency (p50 / p99 us) ===
+  InMemoryNicPort (spin)                 | n=10000 | mean=   1.52 us | p50=   1.04 us | p99=   6.42 us
+  SharedMemNicPort (spin=4096)           | n=10000 | mean=   0.75 us | p50=   0.68 us | p99=   4.06 us
+  SharedMemNicPort (eventfd spin=0)      | n= 5000 | mean=   8.90 us | p50=   8.75 us | p99=  12.87 us
+  SharedMemNicPort (eventfd-idle 50us)   | n= 1000 | mean=   9.34 us | p50=   9.12 us | p99=  13.71 us
+  UnixNicPort (framed unix stream)       | n= 5000 | mean=   9.93 us | p50=  10.51 us | p99=  14.27 us
+
+=== 4. Live-Move Cutover Drain Latency (64 queued x 1,500 B RX frames) ===
+  InMemoryNicPort  | n= 500 | p50=   0.55 us (   8.6 ns/frame) | p99=   0.60 us
+  SharedMemNicPort | n= 500 | p50=  13.28 us ( 207.6 ns/frame) | p99=  19.38 us
+  UnixNicPort      | n= 200 | p50=   1.43 us (  22.4 ns/frame) | p99=   1.85 us
+step=nic_ring_bench exit=0
+```
+
+</details>
+
 ### What Was Not Measured Here
 
 - Multi-process NUMA / cross-socket scaling across 64+ sandboxes on bare-metal Linux (measured across threads on a single WSL2 Linux 6.18.58 host).
@@ -321,14 +438,163 @@ Run 2:
    trip. A 200 us window tried earlier (uncommitted run) burned `~250%` of a core under trickle
    traffic. Reopen on a quiet bare-metal host if spin shows an RTT win beyond spread there.
 
+### Native arm64 Run (Issue `#373`)
+
+One invocation of 5 interleaved trials, run by the orchestrator on a rented machine and posted
+on issue `#373`. The x86-64 columns repeat the medians above so both can be read in one place.
+They come from a different, loaded host and another commit: not a comparison, and a gap between
+the columns decides nothing.
+
+- **Command**: `ulimit -n 65536`, then
+  `cargo bench -q -p rvisor-worker-switch --bench l2_wakeup_bench` under `timeout 1500`, from a
+  clean clone of `main`. Exit `0`.
+- **Commit**: `c41fb73`. The other five benchmarks of issue `#373` ran at `3cd2f55` on a first
+  machine of the same shape. There this one exited `101`: the session's soft open-file limit was
+  1024 and the idle window panicked with "Too many open files" (output below). It ran again alone
+  on a second machine after `main` had moved. No commit between `3cd2f55` and `c41fb73` touches
+  `crates/rvisor-worker-switch` or `crates/rvisor-ring`; `c41fb73` changes `rvisor-protocol`, but
+  only by adding warden control messages the switch does not use.
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: rented native arm64, Neoverse-V1, 8 vCPUs, 30 GiB, 4 KiB pages, Linux
+  `7.0.0-1018-aws`, Ubuntu 24.04.5. Nothing else ran on it.
+- **Open files**: 100 idle pumps hold 14 descriptors each (counted on x86-64 Linux 6.18). The
+  benchmark now reads its soft limit from `/proc/self/limits` before measuring and exits `1`
+  with the limit it needs (1,436 as counted there) when the limit is lower.
+
+| Strategy | RTT p50 (us) | RTT p99 (us) | pump CPU / RTT (us) | idle CPU, 100 pumps (% core) | trickle CPU, 100 pumps (% core) |
+|---|---:|---:|---:|---:|---:|
+| blocking, 25ms (old) | 21.84 `[21.50–22.06]` | 29.16 `[28.10–29.78]` | 18.13 `[17.61–18.82]` | 1.167 `[1.159–1.223]` | 8.52 `[8.42–8.77]` |
+| inline TX | 15.56 `[15.48–15.73]` | 22.67 `[21.72–23.03]` | 8.95 `[8.61–9.24]` | 0.061 `[0.058–0.061]` | 3.93 `[3.87–3.98]` |
+| inline TX + 25us spin | 7.07 `[7.00–7.10]` | 13.40 `[12.59–13.97]` | 14.83 `[14.63–14.85]` | 0.059 `[0.059–0.061]` | 29.05 `[28.97–29.06]` |
+| inline TX + 50us spin | 7.07 `[6.89–7.25]` | 13.59 `[12.28–14.52]` | 14.65 `[14.36–14.72]` | 0.060 `[0.058–0.065]` | 54.06 `[54.04–54.07]` |
+
+The x86-64 medians above (`d1eb164`, run 1 / run 2; different host, not a comparison):
+
+| Strategy | RTT p50 (us) | pump CPU / RTT (us) | idle CPU (% core) | trickle CPU (% core) |
+|---|---:|---:|---:|---:|
+| blocking, 25ms (old) | 166.55 / 160.03 | 111.93 / 107.26 | 7.940 / 6.950 | 40.98 / 43.62 |
+| inline TX | 47.86 / 32.77 | 32.10 / 25.00 | 0.225 / 0.196 | 18.48 / 14.86 |
+| inline TX + 25us spin | 86.22 / 96.76 | 73.30 / 87.69 | 0.211 / 0.196 | 43.22 / 41.76 |
+| inline TX + 50us spin | 34.38 / 33.21 | 66.99 / 71.23 | 0.214 / 0.204 | 69.87 / 67.02 |
+
+What it decides, comparing rows of this one invocation (spreads are over its 5 trials):
+
+1. **Decisions 1 and 2 hold on a quiet arm64 machine.** Inline TX against the old pump: RTT p50
+   15.56 against 21.84 us, pump CPU per round trip 8.95 against 18.13 us, 100 idle pumps 0.061%
+   against 1.167% of a core, trickle 3.93% against 8.52%. No spread overlaps in any column. The
+   RTT gain is beyond spread here, which the loaded x86-64 host could not show.
+2. **Decision 3 (RX spin off) does not meet the condition it set for being reopened** (a quiet
+   bare-metal host; this rented 8-vCPU machine is not known to be bare metal), but on a quiet host
+   a 25 us spin window halves RTT p50, 7.07
+   `[7.00–7.10]` against 15.56 `[15.48–15.73]` us. The price in the same run is 14.83 against
+   8.95 us of pump CPU per round trip and 29.05% against 3.93% of a core for 100 trickling pumps
+   (7.4x). A 50 us window gives the same RTT for 54.06% of a core, so it has no case. The default
+   (`rx_spin = 0`) is not changed by this record: it is one invocation on one machine, and the
+   trade is 8.5 us per round trip against CPU spent spinning in every sandbox that receives
+   traffic.
+
+Not run: a second invocation; this benchmark on the same machine and commit as the other five;
+warden and switch in separate processes; the production switch loop (the bench's switch thread
+spins); 64 KiB pages.
+
+<details>
+<summary>Raw output: <code>l2_wakeup_bench</code> on native arm64 at <code>c41fb73</code>, open-file limit raised (verbatim from issue 373)</summary>
+
+```text
+open files before: soft 1024 hard 1048576
+open files now: soft 65536
+=== rvisor-worker-switch l2_wakeup_bench ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:50:1
+   |
+50 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+=== L2 wakeup strategy: WardenShmNicPump + Switch local forwarding ===
+trials=5 rtt=200+2000 x 64 B echo | idle/trickle: 100 pumps, 3 s window, trickle 1 frame/pump/10 ms
+  trial 1 | blocking, 25ms (old)     | rtt p50=  21.84 us p99=  28.10 us cpu/rtt= 18.13 us | idle= 1.223% | trickle=  8.77%
+  trial 1 | inline TX                | rtt p50=  15.48 us p99=  22.74 us cpu/rtt=  9.24 us | idle= 0.058% | trickle=  3.97%
+  trial 1 | inline TX + 25us spin    | rtt p50=   7.00 us p99=  13.40 us cpu/rtt= 14.63 us | idle= 0.059% | trickle= 29.05%
+  trial 1 | inline TX + 50us spin    | rtt p50=   7.25 us p99=  13.03 us cpu/rtt= 14.72 us | idle= 0.059% | trickle= 54.06%
+  trial 2 | blocking, 25ms (old)     | rtt p50=  21.50 us p99=  29.42 us cpu/rtt= 17.61 us | idle= 1.167% | trickle=  8.48%
+  trial 2 | inline TX                | rtt p50=  15.57 us p99=  22.45 us cpu/rtt=  8.95 us | idle= 0.061% | trickle=  3.87%
+  trial 2 | inline TX + 25us spin    | rtt p50=   7.10 us p99=  12.59 us cpu/rtt= 14.83 us | idle= 0.059% | trickle= 28.97%
+  trial 2 | inline TX + 50us spin    | rtt p50=   7.07 us p99=  12.28 us cpu/rtt= 14.70 us | idle= 0.058% | trickle= 54.07%
+  trial 3 | blocking, 25ms (old)     | rtt p50=  22.06 us p99=  29.16 us cpu/rtt= 18.82 us | idle= 1.163% | trickle=  8.42%
+  trial 3 | inline TX                | rtt p50=  15.56 us p99=  21.72 us cpu/rtt=  8.61 us | idle= 0.061% | trickle=  3.98%
+  trial 3 | inline TX + 25us spin    | rtt p50=   7.07 us p99=  13.97 us cpu/rtt= 14.85 us | idle= 0.059% | trickle= 29.05%
+  trial 3 | inline TX + 50us spin    | rtt p50=   7.11 us p99=  13.59 us cpu/rtt= 14.65 us | idle= 0.061% | trickle= 54.07%
+  trial 4 | blocking, 25ms (old)     | rtt p50=  22.00 us p99=  29.78 us cpu/rtt= 18.72 us | idle= 1.159% | trickle=  8.77%
+  trial 4 | inline TX                | rtt p50=  15.73 us p99=  23.03 us cpu/rtt=  9.21 us | idle= 0.059% | trickle=  3.89%
+  trial 4 | inline TX + 25us spin    | rtt p50=   7.04 us p99=  12.72 us cpu/rtt= 14.67 us | idle= 0.059% | trickle= 29.06%
+  trial 4 | inline TX + 50us spin    | rtt p50=   6.89 us p99=  14.52 us cpu/rtt= 14.36 us | idle= 0.060% | trickle= 54.04%
+  trial 5 | blocking, 25ms (old)     | rtt p50=  21.52 us p99=  28.55 us cpu/rtt= 17.77 us | idle= 1.168% | trickle=  8.52%
+  trial 5 | inline TX                | rtt p50=  15.51 us p99=  22.67 us cpu/rtt=  8.64 us | idle= 0.061% | trickle=  3.93%
+  trial 5 | inline TX + 25us spin    | rtt p50=   7.09 us p99=  13.47 us cpu/rtt= 14.83 us | idle= 0.061% | trickle= 29.01%
+  trial 5 | inline TX + 50us spin    | rtt p50=   7.07 us p99=  14.23 us cpu/rtt= 14.63 us | idle= 0.065% | trickle= 54.06%
+
+| Strategy | RTT p50 (us) | RTT p99 (us) | pump CPU / RTT (us) | idle CPU, 100 pumps (% core) | trickle CPU, 100 pumps (% core) |
+|---|---:|---:|---:|---:|---:|
+| blocking, 25ms (old) | 21.84 `[21.50–22.06]` | 29.16 `[28.10–29.78]` | 18.13 `[17.61–18.82]` | 1.167 `[1.159–1.223]` | 8.52 `[8.42–8.77]` |
+| inline TX | 15.56 `[15.48–15.73]` | 22.67 `[21.72–23.03]` | 8.95 `[8.61–9.24]` | 0.061 `[0.058–0.061]` | 3.93 `[3.87–3.98]` |
+| inline TX + 25us spin | 7.07 `[7.00–7.10]` | 13.40 `[12.59–13.97]` | 14.83 `[14.63–14.85]` | 0.059 `[0.059–0.061]` | 29.05 `[28.97–29.06]` |
+| inline TX + 50us spin | 7.07 `[6.89–7.25]` | 13.59 `[12.28–14.52]` | 14.65 `[14.36–14.72]` | 0.060 `[0.058–0.065]` | 54.06 `[54.04–54.07]` |
+step=l2_wakeup_bench exit=0
+```
+
+</details>
+
+<details>
+<summary>Raw output: the first attempt at <code>3cd2f55</code>, soft open-file limit 1024, exit 101 (verbatim from issue 373)</summary>
+
+```text
+=== rvisor-worker-switch l2_wakeup_bench ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+=== L2 wakeup strategy: WardenShmNicPump + Switch local forwarding ===
+trials=5 rtt=200+2000 x 64 B echo | idle/trickle: 100 pumps, 3 s window, trickle 1 frame/pump/10 ms
+
+thread 'main' (4107) panicked at crates/rvisor-worker-switch/benches/l2_wakeup_bench.rs:390:10:
+idle pump: Ring(Io(Os { code: 24, kind: TooManyOpenFiles, message: "Too many open files" }))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+error: bench failed, to rerun pass `-p rvisor-worker-switch --bench l2_wakeup_bench`
+step=l2_wakeup_bench exit=101
+```
+
+</details>
+
 ### What Was Not Measured Here
 
-- Bare-metal or non-virtualised Linux, arm64: wakeup cost under WSL2 nested virtualisation is
-  likely much higher than bare metal, which inflates every hop this change removes.
+- Bare-metal Linux: wakeup cost under WSL2 nested virtualisation is likely much higher than
+  bare metal, which inflates every hop this change removes. One native arm64 run on a rented
+  machine is recorded above.
 - A quiet host: other agents were compiling throughout (load figures above).
 - Cross-process warden/switch (`SCM_RIGHTS`); both pumps and the switch run in one process.
-- A production switch loop: `Switch` has no blocking wait yet (`run_until` sleeps, the bench loop
-  spins), so the switch hop here is a spinning thread.
+- The production switch loop: when this was measured `Switch` had no blocking wait (`run_until`
+  slept 1 ms, the bench loop spins), so the switch hop here is a spinning thread. `Switch::run`
+  (PR `#342`, `## Switch Loop` below) now blocks in epoll.
 
 ### Raw Output
 
@@ -441,9 +707,230 @@ What one intra-region tunnel datagram costs to authenticate: the sender builds `
 5. **AES-128-GCM encrypt is the fastest option by 3.3-3.9x over `ring::hmac`** (439-534 ns per 1,500 B) and would also add confidentiality, but it is not adopted here. It needs a new wire version (a per-datagram nonce or sequence on every intra-region frame and a 16 B tag in place of the 32 B HMAC), and it makes the region-wide `tunnel_key` depend on every switch and edge never repeating a nonce, across restarts too. A repeated GCM nonce exposes the authentication key and allows forgeries; HMAC has no such failure mode. If the end-to-end MAC cost is still significant after this change, this is the next candidate, with per-sender nonce prefixes and a key that is new for every process lifetime.
 6. **One MAC per 65,000 B GSO super-frame is not adopted.** With `ring::hmac` it costs 54-59 us against 72-80 us for 44 per-segment MACs (about 25% less). But the tunnel never carries super-frames: `Switch` cuts inner TCP GSO frames into MSS segments (`segment_tcp_gso`) before UDP encapsulation, and each segment is its own datagram that the edge verifies and forwards on its own. A MAC over the super-frame would mean sending datagrams larger than the MTU (IP fragmentation on a real NIC), or the receiver putting the pieces back together before it can verify any of them.
 
+### Native arm64 Run (Issue `#373`)
+
+One invocation of 5 interleaved rounds, run by the orchestrator on a rented machine and posted
+on issue `#373`. The x86-64 column repeats the three invocations above so both can be read in
+one place. It is a different host, kernel and commit: not a comparison, and a gap between the
+columns decides nothing.
+
+- **Command**: `cargo bench -q -p rvisor-worker-switch --bench tunnel_mac_bench` under
+  `timeout 1500`, from a clean clone of `main`. Exit `0`.
+- **Commit**: `3cd2f55`
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: rented native arm64, Neoverse-V1 (Graviton3), 8 vCPUs, 30 GiB, 4 KiB pages, Linux
+  `7.0.0-1018-aws`, Ubuntu 24.04.5. CPU flags include `aes pmull sha1 sha2 sha3 sha512`. Nothing
+  else ran on it.
+- **Repetitions**: one invocation; median `[min-max]` over its 5 rounds, ns per encode + verify.
+
+| MAC | arm64, 1 x 1,500 B | arm64, 1 x 65,000 B | arm64, 44 x <=1,500 B | x86-64 above, 1 x 1,500 B (`2623bf4`, invocations 1 / 2 / 3; different host, not a comparison) |
+|---|---:|---:|---:|---:|
+| crate path, no MAC (Layer 3 baseline) | 135.4 `[135.1-135.6]` | 2,479.3 `[2,478.8-2,490.0]` | 6,128.1 `[6,123.1-6,135.9]` | 79 / 66 / 71 |
+| pure-Rust HMAC-SHA256 (old) | 15,853.4 `[15,851.6-15,854.2]` | 567,617.1 `[567,507.1-567,857.3]` | 689,393.6 `[689,262.1-690,277.8]` | 11,488 / 9,149 / 10,874 |
+| `ring::hmac`, key built per packet | 2,489.1 `[2,480.2-2,489.9]` | 81,680.6 `[81,668.2-81,694.8]` | 108,821.3 `[108,447.3-108,889.7]` | 1,790 / 1,644 / 1,741 |
+| crate path, HMAC-SHA256 (shipped, via `ring::hmac`) | 2,616.5 `[2,611.9-2,618.4]` | 81,450.0 `[81,443.4-81,464.5]` | 113,967.2 `[113,883.7-114,128.2]` | 1,871 / 1,831 / 1,900 |
+| `ring::hmac`, cached key | 2,376.1 `[2,366.9-2,379.0]` | 81,565.9 `[81,559.7-81,583.6]` | 103,828.6 `[103,639.3-103,983.5]` | 1,700 / 1,602 / 1,720 |
+| `ring` AES-128-GCM, MAC only | 3,339.8 `[3,338.0-3,342.3]` | 134,250.2 `[134,112.1-134,424.4]` | 145,542.0 `[145,425.6-145,581.1]` | 1,815 / 1,745 / 1,984 |
+| `ring` AES-128-GCM, encrypt | 1,067.2 `[1,066.4-1,067.8]` | 30,202.3 `[30,187.3-30,233.0]` | 47,109.1 `[46,922.0-47,113.8]` | 458 / 439 / 534 |
+| `ring` ChaCha20-Poly1305, MAC only | 1,953.6 `[1,949.9-1,958.9]` | 55,687.4 `[55,670.8-55,715.6]` | 85,344.1 `[85,232.7-85,446.4]` | 995 / 975 / 1,134 |
+| `ring` ChaCha20-Poly1305, encrypt | 3,220.2 `[3,217.8-3,221.8]` | 110,100.9 `[110,088.8-110,251.2]` | 140,176.0 `[140,158.4-140,207.4]` | 1,344 / 1,288 / 1,445 |
+
+What it decides, comparing rows of this one invocation against the numbered decisions above:
+
+1. **Decision 2 (`ring::hmac` shipped) holds on arm64.** The crate path costs 2,616.5 ns per
+   1,500 B segment against 15,853.4 ns for the old pure-Rust HMAC, 6.1x, with round spreads
+   under 0.3% of either. The MAC is 95% of the crate path's per-segment cost (135.4 ns without).
+2. **Decision 3 (cached key or key per packet) reads differently here, and stays undecided.** The
+   cached key is 4.5% faster at 1,500 B (2,376.1 against 2,489.1 ns) and 4.6% at 44 segments,
+   and the round spreads do not overlap, where on x86-64 they did. One invocation on one
+   machine; what shipped is unchanged.
+3. **Decision 4 holds.** AES-128-GCM over AAD only costs 34% more than `ring::hmac`
+   here (3,339.8 against 2,489.1 ns). ChaCha20-Poly1305 MAC-only is 1.27x faster than `ring::hmac`.
+4. **Decision 5 is unchanged.** AES-128-GCM encrypt is still the fastest row, 2.3x faster than
+   `ring::hmac` (1,067.2 ns). The reasons it is not adopted are about nonces, not speed.
+5. **Decision 6 is unchanged.** One MAC over a 65,000 B super-frame costs 25% less than 44
+   per-segment MACs (81,680.6 against 108,821.3 ns), as on x86-64, and the tunnel still never
+   carries a super-frame.
+
+Not run: a second invocation, so there is no spread between invocations; more than one thread;
+any network I/O; an arm64 CPU without the SHA2 and AES instructions.
+
+<details>
+<summary>Raw output: <code>tunnel_mac_bench</code> on native arm64 at <code>3cd2f55</code> (verbatim from issue 373)</summary>
+
+```text
+=== rvisor-worker-switch tunnel_mac_bench ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+round 1 | crate path, no MAC (L3 baseline)   | 1 x 1,500 B  |      135.1 ns/op |   88.80 Gbps
+round 1 | crate path, no MAC (L3 baseline)   | 1 x 65,000 B |     2490.0 ns/op |  208.84 Gbps
+round 1 | crate path, no MAC (L3 baseline)   | 44 x <=1,500 B |     6134.2 ns/op |   84.77 Gbps
+round 1 | crate path, HMAC-SHA256 (shipped)  | 1 x 1,500 B  |     2611.9 ns/op |    4.59 Gbps
+round 1 | crate path, HMAC-SHA256 (shipped)  | 1 x 65,000 B |    81446.7 ns/op |    6.38 Gbps
+round 1 | crate path, HMAC-SHA256 (shipped)  | 44 x <=1,500 B |   113883.7 ns/op |    4.57 Gbps
+round 1 | pure-Rust HMAC-SHA256 (old)        | 1 x 1,500 B  |    15852.2 ns/op |    0.76 Gbps
+round 1 | pure-Rust HMAC-SHA256 (old)        | 1 x 65,000 B |   567621.5 ns/op |    0.92 Gbps
+round 1 | pure-Rust HMAC-SHA256 (old)        | 44 x <=1,500 B |   689264.9 ns/op |    0.75 Gbps
+round 1 | ring::hmac, key per packet         | 1 x 1,500 B  |     2480.2 ns/op |    4.84 Gbps
+round 1 | ring::hmac, key per packet         | 1 x 65,000 B |    81693.4 ns/op |    6.37 Gbps
+round 1 | ring::hmac, key per packet         | 44 x <=1,500 B |   108447.3 ns/op |    4.79 Gbps
+round 1 | ring::hmac, cached key             | 1 x 1,500 B  |     2366.9 ns/op |    5.07 Gbps
+round 1 | ring::hmac, cached key             | 1 x 65,000 B |    81569.1 ns/op |    6.37 Gbps
+round 1 | ring::hmac, cached key             | 44 x <=1,500 B |   103737.7 ns/op |    5.01 Gbps
+round 1 | ring AES-128-GCM, MAC only         | 1 x 1,500 B  |     3338.0 ns/op |    3.59 Gbps
+round 1 | ring AES-128-GCM, MAC only         | 1 x 65,000 B |   134112.1 ns/op |    3.88 Gbps
+round 1 | ring AES-128-GCM, MAC only         | 44 x <=1,500 B |   145425.6 ns/op |    3.58 Gbps
+round 1 | ring AES-128-GCM, encrypt          | 1 x 1,500 B  |     1066.4 ns/op |   11.25 Gbps
+round 1 | ring AES-128-GCM, encrypt          | 1 x 65,000 B |    30187.3 ns/op |   17.23 Gbps
+round 1 | ring AES-128-GCM, encrypt          | 44 x <=1,500 B |    46922.0 ns/op |   11.08 Gbps
+round 1 | ring ChaCha20-Poly1305, MAC only   | 1 x 1,500 B  |     1949.9 ns/op |    6.15 Gbps
+round 1 | ring ChaCha20-Poly1305, MAC only   | 1 x 65,000 B |    55670.8 ns/op |    9.34 Gbps
+round 1 | ring ChaCha20-Poly1305, MAC only   | 44 x <=1,500 B |    85232.7 ns/op |    6.10 Gbps
+round 1 | ring ChaCha20-Poly1305, encrypt    | 1 x 1,500 B  |     3217.8 ns/op |    3.73 Gbps
+round 1 | ring ChaCha20-Poly1305, encrypt    | 1 x 65,000 B |   110185.0 ns/op |    4.72 Gbps
+round 1 | ring ChaCha20-Poly1305, encrypt    | 44 x <=1,500 B |   140177.4 ns/op |    3.71 Gbps
+round 2 | crate path, no MAC (L3 baseline)   | 1 x 1,500 B  |      135.6 ns/op |   88.51 Gbps
+round 2 | crate path, no MAC (L3 baseline)   | 1 x 65,000 B |     2479.3 ns/op |  209.74 Gbps
+round 2 | crate path, no MAC (L3 baseline)   | 44 x <=1,500 B |     6128.1 ns/op |   84.86 Gbps
+round 2 | crate path, HMAC-SHA256 (shipped)  | 1 x 1,500 B  |     2616.7 ns/op |    4.59 Gbps
+round 2 | crate path, HMAC-SHA256 (shipped)  | 1 x 65,000 B |    81450.0 ns/op |    6.38 Gbps
+round 2 | crate path, HMAC-SHA256 (shipped)  | 44 x <=1,500 B |   113967.2 ns/op |    4.56 Gbps
+round 2 | pure-Rust HMAC-SHA256 (old)        | 1 x 1,500 B  |    15854.2 ns/op |    0.76 Gbps
+round 2 | pure-Rust HMAC-SHA256 (old)        | 1 x 65,000 B |   567507.1 ns/op |    0.92 Gbps
+round 2 | pure-Rust HMAC-SHA256 (old)        | 44 x <=1,500 B |   690277.8 ns/op |    0.75 Gbps
+round 2 | ring::hmac, key per packet         | 1 x 1,500 B  |     2489.9 ns/op |    4.82 Gbps
+round 2 | ring::hmac, key per packet         | 1 x 65,000 B |    81668.2 ns/op |    6.37 Gbps
+round 2 | ring::hmac, key per packet         | 44 x <=1,500 B |   108791.7 ns/op |    4.78 Gbps
+round 2 | ring::hmac, cached key             | 1 x 1,500 B  |     2376.5 ns/op |    5.05 Gbps
+round 2 | ring::hmac, cached key             | 1 x 65,000 B |    81565.1 ns/op |    6.38 Gbps
+round 2 | ring::hmac, cached key             | 44 x <=1,500 B |   103828.6 ns/op |    5.01 Gbps
+round 2 | ring AES-128-GCM, MAC only         | 1 x 1,500 B  |     3341.4 ns/op |    3.59 Gbps
+round 2 | ring AES-128-GCM, MAC only         | 1 x 65,000 B |   134182.0 ns/op |    3.88 Gbps
+round 2 | ring AES-128-GCM, MAC only         | 44 x <=1,500 B |   145581.1 ns/op |    3.57 Gbps
+round 2 | ring AES-128-GCM, encrypt          | 1 x 1,500 B  |     1067.8 ns/op |   11.24 Gbps
+round 2 | ring AES-128-GCM, encrypt          | 1 x 65,000 B |    30212.7 ns/op |   17.21 Gbps
+round 2 | ring AES-128-GCM, encrypt          | 44 x <=1,500 B |    47112.1 ns/op |   11.04 Gbps
+round 2 | ring ChaCha20-Poly1305, MAC only   | 1 x 1,500 B  |     1953.6 ns/op |    6.14 Gbps
+round 2 | ring ChaCha20-Poly1305, MAC only   | 1 x 65,000 B |    55687.4 ns/op |    9.34 Gbps
+round 2 | ring ChaCha20-Poly1305, MAC only   | 44 x <=1,500 B |    85344.1 ns/op |    6.09 Gbps
+round 2 | ring ChaCha20-Poly1305, encrypt    | 1 x 1,500 B  |     3220.2 ns/op |    3.73 Gbps
+round 2 | ring ChaCha20-Poly1305, encrypt    | 1 x 65,000 B |   110251.2 ns/op |    4.72 Gbps
+round 2 | ring ChaCha20-Poly1305, encrypt    | 44 x <=1,500 B |   140176.0 ns/op |    3.71 Gbps
+round 3 | crate path, no MAC (L3 baseline)   | 1 x 1,500 B  |      135.4 ns/op |   88.64 Gbps
+round 3 | crate path, no MAC (L3 baseline)   | 1 x 65,000 B |     2478.8 ns/op |  209.78 Gbps
+round 3 | crate path, no MAC (L3 baseline)   | 44 x <=1,500 B |     6123.1 ns/op |   84.92 Gbps
+round 3 | crate path, HMAC-SHA256 (shipped)  | 1 x 1,500 B  |     2618.4 ns/op |    4.58 Gbps
+round 3 | crate path, HMAC-SHA256 (shipped)  | 1 x 65,000 B |    81464.5 ns/op |    6.38 Gbps
+round 3 | crate path, HMAC-SHA256 (shipped)  | 44 x <=1,500 B |   114018.9 ns/op |    4.56 Gbps
+round 3 | pure-Rust HMAC-SHA256 (old)        | 1 x 1,500 B  |    15851.6 ns/op |    0.76 Gbps
+round 3 | pure-Rust HMAC-SHA256 (old)        | 1 x 65,000 B |   567857.3 ns/op |    0.92 Gbps
+round 3 | pure-Rust HMAC-SHA256 (old)        | 44 x <=1,500 B |   689469.7 ns/op |    0.75 Gbps
+round 3 | ring::hmac, key per packet         | 1 x 1,500 B  |     2489.1 ns/op |    4.82 Gbps
+round 3 | ring::hmac, key per packet         | 1 x 65,000 B |    81694.8 ns/op |    6.37 Gbps
+round 3 | ring::hmac, key per packet         | 44 x <=1,500 B |   108821.3 ns/op |    4.78 Gbps
+round 3 | ring::hmac, cached key             | 1 x 1,500 B  |     2379.0 ns/op |    5.04 Gbps
+round 3 | ring::hmac, cached key             | 1 x 65,000 B |    81565.9 ns/op |    6.38 Gbps
+round 3 | ring::hmac, cached key             | 44 x <=1,500 B |   103983.5 ns/op |    5.00 Gbps
+round 3 | ring AES-128-GCM, MAC only         | 1 x 1,500 B  |     3342.3 ns/op |    3.59 Gbps
+round 3 | ring AES-128-GCM, MAC only         | 1 x 65,000 B |   134424.4 ns/op |    3.87 Gbps
+round 3 | ring AES-128-GCM, MAC only         | 44 x <=1,500 B |   145542.0 ns/op |    3.57 Gbps
+round 3 | ring AES-128-GCM, encrypt          | 1 x 1,500 B  |     1067.7 ns/op |   11.24 Gbps
+round 3 | ring AES-128-GCM, encrypt          | 1 x 65,000 B |    30202.3 ns/op |   17.22 Gbps
+round 3 | ring AES-128-GCM, encrypt          | 44 x <=1,500 B |    47113.8 ns/op |   11.04 Gbps
+round 3 | ring ChaCha20-Poly1305, MAC only   | 1 x 1,500 B  |     1953.5 ns/op |    6.14 Gbps
+round 3 | ring ChaCha20-Poly1305, MAC only   | 1 x 65,000 B |    55680.5 ns/op |    9.34 Gbps
+round 3 | ring ChaCha20-Poly1305, MAC only   | 44 x <=1,500 B |    85338.5 ns/op |    6.09 Gbps
+round 3 | ring ChaCha20-Poly1305, encrypt    | 1 x 1,500 B  |     3221.8 ns/op |    3.72 Gbps
+round 3 | ring ChaCha20-Poly1305, encrypt    | 1 x 65,000 B |   110098.9 ns/op |    4.72 Gbps
+round 3 | ring ChaCha20-Poly1305, encrypt    | 44 x <=1,500 B |   140207.4 ns/op |    3.71 Gbps
+round 4 | crate path, no MAC (L3 baseline)   | 1 x 1,500 B  |      135.4 ns/op |   88.64 Gbps
+round 4 | crate path, no MAC (L3 baseline)   | 1 x 65,000 B |     2478.9 ns/op |  209.77 Gbps
+round 4 | crate path, no MAC (L3 baseline)   | 44 x <=1,500 B |     6135.9 ns/op |   84.75 Gbps
+round 4 | crate path, HMAC-SHA256 (shipped)  | 1 x 1,500 B  |     2616.5 ns/op |    4.59 Gbps
+round 4 | crate path, HMAC-SHA256 (shipped)  | 1 x 65,000 B |    81443.4 ns/op |    6.38 Gbps
+round 4 | crate path, HMAC-SHA256 (shipped)  | 44 x <=1,500 B |   114128.2 ns/op |    4.56 Gbps
+round 4 | pure-Rust HMAC-SHA256 (old)        | 1 x 1,500 B  |    15853.5 ns/op |    0.76 Gbps
+round 4 | pure-Rust HMAC-SHA256 (old)        | 1 x 65,000 B |   567544.9 ns/op |    0.92 Gbps
+round 4 | pure-Rust HMAC-SHA256 (old)        | 44 x <=1,500 B |   689262.1 ns/op |    0.75 Gbps
+round 4 | ring::hmac, key per packet         | 1 x 1,500 B  |     2489.2 ns/op |    4.82 Gbps
+round 4 | ring::hmac, key per packet         | 1 x 65,000 B |    81680.6 ns/op |    6.37 Gbps
+round 4 | ring::hmac, key per packet         | 44 x <=1,500 B |   108848.8 ns/op |    4.78 Gbps
+round 4 | ring::hmac, cached key             | 1 x 1,500 B  |     2376.1 ns/op |    5.05 Gbps
+round 4 | ring::hmac, cached key             | 1 x 65,000 B |    81583.6 ns/op |    6.37 Gbps
+round 4 | ring::hmac, cached key             | 44 x <=1,500 B |   103849.6 ns/op |    5.01 Gbps
+round 4 | ring AES-128-GCM, MAC only         | 1 x 1,500 B  |     3339.8 ns/op |    3.59 Gbps
+round 4 | ring AES-128-GCM, MAC only         | 1 x 65,000 B |   134250.2 ns/op |    3.87 Gbps
+round 4 | ring AES-128-GCM, MAC only         | 44 x <=1,500 B |   145519.9 ns/op |    3.57 Gbps
+round 4 | ring AES-128-GCM, encrypt          | 1 x 1,500 B  |     1067.1 ns/op |   11.25 Gbps
+round 4 | ring AES-128-GCM, encrypt          | 1 x 65,000 B |    30195.1 ns/op |   17.22 Gbps
+round 4 | ring AES-128-GCM, encrypt          | 44 x <=1,500 B |    47109.1 ns/op |   11.04 Gbps
+round 4 | ring ChaCha20-Poly1305, MAC only   | 1 x 1,500 B  |     1958.9 ns/op |    6.13 Gbps
+round 4 | ring ChaCha20-Poly1305, MAC only   | 1 x 65,000 B |    55705.4 ns/op |    9.33 Gbps
+round 4 | ring ChaCha20-Poly1305, MAC only   | 44 x <=1,500 B |    85446.4 ns/op |    6.09 Gbps
+round 4 | ring ChaCha20-Poly1305, encrypt    | 1 x 1,500 B  |     3220.8 ns/op |    3.73 Gbps
+round 4 | ring ChaCha20-Poly1305, encrypt    | 1 x 65,000 B |   110088.8 ns/op |    4.72 Gbps
+round 4 | ring ChaCha20-Poly1305, encrypt    | 44 x <=1,500 B |   140158.4 ns/op |    3.71 Gbps
+round 5 | crate path, no MAC (L3 baseline)   | 1 x 1,500 B  |      135.3 ns/op |   88.66 Gbps
+round 5 | crate path, no MAC (L3 baseline)   | 1 x 65,000 B |     2481.1 ns/op |  209.59 Gbps
+round 5 | crate path, no MAC (L3 baseline)   | 44 x <=1,500 B |     6127.9 ns/op |   84.86 Gbps
+round 5 | crate path, HMAC-SHA256 (shipped)  | 1 x 1,500 B  |     2616.0 ns/op |    4.59 Gbps
+round 5 | crate path, HMAC-SHA256 (shipped)  | 1 x 65,000 B |    81459.8 ns/op |    6.38 Gbps
+round 5 | crate path, HMAC-SHA256 (shipped)  | 44 x <=1,500 B |   113935.4 ns/op |    4.56 Gbps
+round 5 | pure-Rust HMAC-SHA256 (old)        | 1 x 1,500 B  |    15853.4 ns/op |    0.76 Gbps
+round 5 | pure-Rust HMAC-SHA256 (old)        | 1 x 65,000 B |   567617.1 ns/op |    0.92 Gbps
+round 5 | pure-Rust HMAC-SHA256 (old)        | 44 x <=1,500 B |   689393.6 ns/op |    0.75 Gbps
+round 5 | ring::hmac, key per packet         | 1 x 1,500 B  |     2483.3 ns/op |    4.83 Gbps
+round 5 | ring::hmac, key per packet         | 1 x 65,000 B |    81679.4 ns/op |    6.37 Gbps
+round 5 | ring::hmac, key per packet         | 44 x <=1,500 B |   108889.7 ns/op |    4.78 Gbps
+round 5 | ring::hmac, cached key             | 1 x 1,500 B  |     2373.1 ns/op |    5.06 Gbps
+round 5 | ring::hmac, cached key             | 1 x 65,000 B |    81559.7 ns/op |    6.38 Gbps
+round 5 | ring::hmac, cached key             | 44 x <=1,500 B |   103639.3 ns/op |    5.02 Gbps
+round 5 | ring AES-128-GCM, MAC only         | 1 x 1,500 B  |     3339.7 ns/op |    3.59 Gbps
+round 5 | ring AES-128-GCM, MAC only         | 1 x 65,000 B |   134291.9 ns/op |    3.87 Gbps
+round 5 | ring AES-128-GCM, MAC only         | 44 x <=1,500 B |   145545.0 ns/op |    3.57 Gbps
+round 5 | ring AES-128-GCM, encrypt          | 1 x 1,500 B  |     1067.2 ns/op |   11.24 Gbps
+round 5 | ring AES-128-GCM, encrypt          | 1 x 65,000 B |    30233.0 ns/op |   17.20 Gbps
+round 5 | ring AES-128-GCM, encrypt          | 44 x <=1,500 B |    47073.8 ns/op |   11.05 Gbps
+round 5 | ring ChaCha20-Poly1305, MAC only   | 1 x 1,500 B  |     1955.4 ns/op |    6.14 Gbps
+round 5 | ring ChaCha20-Poly1305, MAC only   | 1 x 65,000 B |    55715.6 ns/op |    9.33 Gbps
+round 5 | ring ChaCha20-Poly1305, MAC only   | 44 x <=1,500 B |    85417.0 ns/op |    6.09 Gbps
+round 5 | ring ChaCha20-Poly1305, encrypt    | 1 x 1,500 B  |     3219.7 ns/op |    3.73 Gbps
+round 5 | ring ChaCha20-Poly1305, encrypt    | 1 x 65,000 B |   110100.9 ns/op |    4.72 Gbps
+round 5 | ring ChaCha20-Poly1305, encrypt    | 44 x <=1,500 B |   140175.4 ns/op |    3.71 Gbps
+
+=== Encode + verify, single thread, 5 interleaved rounds: median [min-max] ns/op (payload Gbps at median) ===
+| MAC | 1 x 1,500 B | 1 x 65,000 B | 44 x <=1,500 B |
+|---|---:|---:|---:|
+| crate path, no MAC (L3 baseline) | 135.4 [135.1-135.6] (88.64 Gbps) | 2479.3 [2478.8-2490.0] (209.74 Gbps) | 6128.1 [6123.1-6135.9] (84.86 Gbps) |
+| crate path, HMAC-SHA256 (shipped) | 2616.5 [2611.9-2618.4] (4.59 Gbps) | 81450.0 [81443.4-81464.5] (6.38 Gbps) | 113967.2 [113883.7-114128.2] (4.56 Gbps) |
+| pure-Rust HMAC-SHA256 (old) | 15853.4 [15851.6-15854.2] (0.76 Gbps) | 567617.1 [567507.1-567857.3] (0.92 Gbps) | 689393.6 [689262.1-690277.8] (0.75 Gbps) |
+| ring::hmac, key per packet | 2489.1 [2480.2-2489.9] (4.82 Gbps) | 81680.6 [81668.2-81694.8] (6.37 Gbps) | 108821.3 [108447.3-108889.7] (4.78 Gbps) |
+| ring::hmac, cached key | 2376.1 [2366.9-2379.0] (5.05 Gbps) | 81565.9 [81559.7-81583.6] (6.38 Gbps) | 103828.6 [103639.3-103983.5] (5.01 Gbps) |
+| ring AES-128-GCM, MAC only | 3339.8 [3338.0-3342.3] (3.59 Gbps) | 134250.2 [134112.1-134424.4] (3.87 Gbps) | 145542.0 [145425.6-145581.1] (3.57 Gbps) |
+| ring AES-128-GCM, encrypt | 1067.2 [1066.4-1067.8] (11.24 Gbps) | 30202.3 [30187.3-30233.0] (17.22 Gbps) | 47109.1 [46922.0-47113.8] (11.04 Gbps) |
+| ring ChaCha20-Poly1305, MAC only | 1953.6 [1949.9-1958.9] (6.14 Gbps) | 55687.4 [55670.8-55715.6] (9.34 Gbps) | 85344.1 [85232.7-85446.4] (6.09 Gbps) |
+| ring ChaCha20-Poly1305, encrypt | 3220.2 [3217.8-3221.8] (3.73 Gbps) | 110100.9 [110088.8-110251.2] (4.72 Gbps) | 140176.0 [140158.4-140207.4] (3.71 Gbps) |
+step=tunnel_mac_bench exit=0
+```
+
+</details>
+
 ### What Was Not Measured Here
 
-- arm64 (ARMv8 SHA2 / AES instructions), and x86-64 CPUs without SHA-NI.
+- x86-64 CPUs without SHA-NI, and arm64 beyond the one run above (a CPU with the ARMv8 SHA2 / AES instructions).
 - More than one thread, and any network I/O: the numbers are CPU cost only.
 - `UDP_SEGMENT` / `UDP_GRO` and the end-to-end effect, which is in `crates/rvisor-infra-edge/BENCHMARKS.md`.
 
@@ -491,4 +978,230 @@ Invocation 3:
 | ring AES-128-GCM, encrypt | 533.8 [424.3-594.6] (22.48 Gbps) | 13213.1 [10574.3-15357.1] (39.35 Gbps) | 24574.3 [18404.5-26601.4] (21.16 Gbps) |
 | ring ChaCha20-Poly1305, MAC only | 1133.8 [951.6-1180.6] (10.58 Gbps) | 31558.1 [26902.7-32772.3] (16.48 Gbps) | 49975.0 [42134.9-51161.1] (10.41 Gbps) |
 | ring ChaCha20-Poly1305, encrypt | 1444.5 [1266.1-1558.2] (8.31 Gbps) | 44313.9 [40555.3-49647.1] (11.73 Gbps) | 61890.8 [55087.8-72189.7] (8.40 Gbps) |
+```
+
+## Switch Loop: Polling vs Event-Driven `Switch::run`
+
+`Switch::run` replaces `run_until(stop, idle_sleep)`. One epoll set (`mio`) holds every
+sandbox's TX ring wake fd (`rvisor-ring` `eventfd`, armed with the same Dekker handshake the
+warden pump uses), the tunnel UDP socket, and a waker for registration changes and stop. The loop
+blocks with no timeout while idle. It serves only the rings that signalled, one `tx_batch_size`
+batch each per pass, and re-arms a ring when it comes up empty. Ports or transports without a
+wake fd (`InMemoryNicPort`, `UnixNicPort`) are still polled: every pass while any of them fills
+its batch, every 1 ms while idle. The switch has no timers. Lease fences, TTLs and straggler
+grace are read from the clock on the packet path.
+
+### Environment & Reproduction
+
+- **Commit**: `02fed97` (after merging `origin/main` with PR `#310`)
+- **Command**: `cargo bench -p rvisor-worker-switch --bench switch_loop_bench`, run twice back to
+  back (`5` trials each, every strategy in every trial, interleaved)
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`,
+  `bench` profile
+- **Machine**: x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB, Ubuntu 24.04 under
+  WSL2, kernel `6.18.58.1-microsoft-standard-WSL2`, nested KVM
+- **Host load**: shared with other agents. The 1-minute load average was `11.70` and `18.54` at
+  the start of the two runs.
+- **Topology**: sandboxes are bare `WardenShmNicHandle` endpoints on threads blocking on the ring
+  `eventfd` (`spin_iters = 0`), so the rows differ only in the switch loop. Switch CPU comes from
+  `/proc/self/task/*/schedstat` of the switch threads. During bulk it is sampled every 2 ms and
+  taken up to the last delivered frame.
+- **Rows**:
+  - `poll + 1 ms sleep` is the old production CLI loop.
+  - `poll + spin/yield/50us` is the switch pump that `guest_tcp_3col` and `l2_wakeup_bench` used.
+  - `epoll run, N us spin` is `Switch::run` with `SwitchConfig::idle_spin = N us` (keep polling
+    for `N` us after the last frame before blocking).
+
+### Summary (median `[min–max]` over 5 trials; run 1 / run 2)
+
+| Loop | local RTT p50 (us) | tunnel RTT p50 (us) | idle CPU, 100 sandboxes (% core) | trickle CPU, 100 x 1 frame / 10 ms (% core) |
+|---|---:|---:|---:|---:|
+| poll + 1 ms sleep (old CLI) | 2223.01 `[17.27–2240.66]` / 2198.45 `[2188.05–2232.29]` | 3334.49 `[3326.24–3342.62]` / 3288.51 `[3280.93–3302.17]` | 2.760 `[1.949–2.921]` / 1.845 `[1.304–2.059]` | 5.58 `[5.05–6.42]` / 4.97 `[4.01–5.29]` |
+| poll + spin/yield/50us (old bench) | 66.38 `[15.76–79.42]` / 62.86 `[58.49–76.24]` | 76.58 `[28.38–94.61]` / 89.68 `[76.39–100.72]` | 13.963 `[10.332–15.205]` / 10.946 `[10.001–12.331]` | 99.97 `[66.19–99.99]` / 99.67 `[97.72–99.98]` |
+| **epoll run, no spin (default)** | **143.15** `[24.85–145.39]` / **129.29** `[111.60–158.05]` | **235.92** `[44.19–249.49]` / **214.30** `[195.91–246.97]` | **0.000** `[0.000–0.000]` / **0.000** `[0.000–0.000]` | **12.86** `[8.83–20.05]` / **23.00** `[21.72–23.65]` |
+| epoll run, 25 us spin | 22.56 `[17.38–81.61]` / 69.36 `[62.30–74.85]` | 128.13 `[123.69–185.44]` / 144.97 `[138.72–158.03]` | 0.000 / 0.000 | 34.93 `[29.94–34.98]` / 42.38 `[35.30–45.93]` |
+| epoll run, 50 us spin | 77.57 `[18.11–90.34]` / 66.57 `[62.12–69.50]` | 159.57 `[40.03–206.57]` / 144.86 `[82.60–170.45]` | 0.000 / 0.000 | 49.70 `[33.86–56.23]` / 65.85 `[61.65–67.58]` |
+| epoll run, 100 us spin | 73.84 `[18.34–84.48]` / 64.36 `[61.12–73.55]` | 106.39 `[72.49–258.86]` / 84.87 `[81.65–86.09]` | 0.000 / 0.000 | 78.10 `[64.81–92.94]` / 96.40 `[89.19–96.84]` |
+
+Bulk, 1,500 B frames, median over 5 trials, run 1 / run 2:
+
+| Loop | 1 pair (Gbps) | 8 pairs (Gbps) | switch CPU, 1 pair (% core) | switch CPU, 8 pairs (% core) |
+|---|---:|---:|---:|---:|
+| poll + 1 ms sleep (old CLI) | 6.86 / 9.89 | 5.85 / 10.15 | 87.9 / 97.5 | 93.2 / 98.1 |
+| poll + spin/yield/50us (old bench) | 6.58 / 10.08 | 7.68 / 6.85 | 97.5 / 98.0 | 98.4 / 98.1 |
+| **epoll run, no spin (default)** | 6.55 / 10.08 | 6.10 / 9.79 | 97.7 / 97.6 | 92.4 / 98.0 |
+| epoll run, 25 us spin | 5.39 / 10.97 | 6.08 / 10.15 | 70.7 / 98.0 | 95.1 / 97.5 |
+| epoll run, 50 us spin | 5.07 / 9.39 | 5.83 / 9.77 | 86.2 / 97.2 | 91.1 / 97.4 |
+| epoll run, 100 us spin | 5.68 / 10.80 | 4.77 / 10.31 | 91.3 / 97.4 | 78.6 / 98.5 |
+
+The p99 values, switch CPU per round trip, the bulk spreads and the delivered fractions are in the
+raw output. Single low trials (`15-25 us` local p50) recur in several rows of both runs. They look
+like moments when the host kept the endpoint vCPUs awake, and they do not change any median except
+`25 us spin` in run 1, which therefore decides nothing.
+
+### What this decides
+
+- **`Switch::run` with no spin is the default** (`SwitchConfig::idle_spin = 0`). Against the old
+  production loop:
+  - local RTT p50 drops from `~2,200` to `~130-145 us`;
+  - tunnel RTT p50 drops from `~3,300` to `~215-235 us`;
+  - idle CPU with 100 registered sandboxes drops from `1.3-2.9%` of a core (up to `1,000`
+    wakeups/s) to `0.000%` in all 10 trials.
+
+  Bulk throughput is within spread of every other row.
+- **Against the spinning bench pump the cost is the wakeups**. Local round trips (two switch
+  wakeups) go from `~63-66` to `~129-143 us` (`+66-77 us`). Tunnel round trips cross two switches
+  (four wakeups) and go from `~77-90` to `~214-236 us` (`+125-159 us`). The previous run at
+  `80e0ee6` gave `+59-63` and `+133-154 us`.
+- **What the old loop bought cheaply, and the new one does not**: under trickle traffic (10,000
+  frames/s spread over 100 sandboxes) the 1 ms sleep batched about 10 frames per wakeup, at
+  `5-6%` of a core. `Switch::run` wakes once per frame and used `13-23%`. That is the price of not
+  adding up to 1 ms per hop.
+- **Spin windows trade CPU for RTT**: each step (`25`, `50`, `100` us) costs `15-31` points of a
+  core under trickle. With `100 us`, tunnel RTT comes within the spinning pump's spread (`85-106`
+  vs `77-90 us`). Any spin brings local RTT to the spinning pump's (`~65-78 us`). Idle CPU stays at
+  `0%` with any spin, since spinning only follows traffic. `idle_spin` stays a knob, off by default
+  as in the warden pump (`WardenNicPumpConfig::rx_spin`, PR `#310`). Turning it on is a
+  latency/CPU policy call.
+- **In run 2 one switch thread was busy near a full core at `~10 Gbps` of 1,500 B frames**:
+  - Every row ran at `97.2-98.5%` of a core (median) during bulk and delivered `9.4-11.0 Gbps`
+    with 1 pair and `6.9-10.3 Gbps` with 8 pairs. 8 pairs did not raise the aggregate.
+  - Run 1, at load `~12-20`, delivered `5.1-6.9 Gbps` at `71-98%` of a core. That is the host
+    varying, not a second ceiling, so it decides nothing about the rate.
+  - Every loop row lands at the same rate, so the switch's per-frame work (decode, copies,
+    policy) is what fills the core, not the loop.
+  - The guest path peaks at `~2.4 Gbps` at Layer 2 (`guest_tcp_3col`), well below this, so
+    per-core shards can wait until a workload gets near it.
+
+### Not measured here
+
+- No arm64 run and no bare-metal run. The per-wakeup cost (`~30-35 us` of switch CPU per wakeup
+  here) is this nested-virtualised host's and will differ on bare metal.
+- The endpoints are bare ring handles, not `WardenShmNicPump` + `NetStack`. The guest-level
+  effect is in `crates/rvisor-infra-edge/BENCHMARKS.md` (section 12).
+
+### Raw Output
+
+```text
+# run 1 commit 02fed97 start=2026-11-29T18:43:27Z load=11.70 20.72 22.68
+=== Switch loop: polling vs epoll, same run ===
+trials=5 rtt=100+1000 x 64 B | bulk 100000 x 1,500 B over 1 and 8 pairs | idle 100 sandboxes, 3 s
+  trial 1 | poll + 1 ms sleep (old CLI)        | local p50= 2223.01 p99= 2353.03 cpu/rtt=  76.70 us | tunnel p50= 3326.62 p99= 4522.21 cpu/rtt= 195.72 us | bulk 1p=  4.13 Gbps (93.9%, sw cpu 64%) 8p=  5.85 Gbps (100.0%, sw cpu 90%) | idle=  2.794% trickle=  5.44%
+  trial 1 | poll + spin/yield/50us (old bench) | local p50=   66.38 p99=  118.30 cpu/rtt=  68.00 us | tunnel p50=   76.58 p99=  140.33 cpu/rtt= 159.99 us | bulk 1p=  6.58 Gbps (98.9%, sw cpu 97%) 8p=  7.74 Gbps (100.0%, sw cpu 99%) | idle= 10.332% trickle= 99.98%
+  trial 1 | epoll run, no spin                 | local p50=  143.15 p99=  227.57 cpu/rtt=  61.15 us | tunnel p50=  207.74 p99=  342.00 cpu/rtt= 142.38 us | bulk 1p=  7.50 Gbps (100.0%, sw cpu 98%) 8p=  6.11 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle=  9.27%
+  trial 1 | epoll run, 25 us spin              | local p50=   22.03 p99=  158.64 cpu/rtt=  19.26 us | tunnel p50=  124.05 p99= 3341.95 cpu/rtt= 114.54 us | bulk 1p=  2.82 Gbps (92.7%, sw cpu 48%) 8p=  2.02 Gbps (94.2%, sw cpu 53%) | idle=  0.000% trickle= 29.94%
+  trial 1 | epoll run, 50 us spin              | local p50=   18.11 p99=  882.17 cpu/rtt=  37.09 us | tunnel p50=  159.57 p99=  447.43 cpu/rtt= 167.18 us | bulk 1p=  2.26 Gbps (93.9%, sw cpu 42%) 8p=  2.09 Gbps (99.8%, sw cpu 52%) | idle=  0.000% trickle= 37.52%
+  trial 1 | epoll run, 100 us spin             | local p50=   18.34 p99=  149.91 cpu/rtt=  21.73 us | tunnel p50=  123.55 p99=  680.61 cpu/rtt= 174.83 us | bulk 1p=  2.85 Gbps (84.3%, sw cpu 55%) 8p=  4.67 Gbps (99.5%, sw cpu 74%) | idle=  0.000% trickle= 64.81%
+  trial 2 | poll + 1 ms sleep (old CLI)        | local p50=   17.27 p99= 2986.16 cpu/rtt=  12.28 us | tunnel p50= 3326.24 p99= 7177.91 cpu/rtt= 189.35 us | bulk 1p=  6.88 Gbps (89.7%, sw cpu 88%) 8p=  5.81 Gbps (100.0%, sw cpu 93%) | idle=  2.760% trickle=  6.30%
+  trial 2 | poll + spin/yield/50us (old bench) | local p50=   15.76 p99=  134.32 cpu/rtt=  25.64 us | tunnel p50=   30.12 p99=  216.66 cpu/rtt=  99.23 us | bulk 1p=  3.99 Gbps (83.1%, sw cpu 87%) 8p=  6.39 Gbps (100.0%, sw cpu 98%) | idle= 13.963% trickle= 66.19%
+  trial 2 | epoll run, no spin                 | local p50=   24.85 p99=   90.50 cpu/rtt=  14.97 us | tunnel p50=   44.19 p99=   98.45 cpu/rtt=  35.60 us | bulk 1p=  1.92 Gbps (90.4%, sw cpu 34%) 8p=  2.60 Gbps (98.5%, sw cpu 56%) | idle=  0.000% trickle=  8.83%
+  trial 2 | epoll run, 25 us spin              | local p50=   17.38 p99=   77.66 cpu/rtt=  17.77 us | tunnel p50=  123.69 p99=  209.96 cpu/rtt= 113.01 us | bulk 1p=  3.05 Gbps (82.9%, sw cpu 57%) 8p=  2.49 Gbps (99.6%, sw cpu 54%) | idle=  0.000% trickle= 33.02%
+  trial 2 | epoll run, 50 us spin              | local p50=   90.34 p99=  178.77 cpu/rtt=  91.59 us | tunnel p50=   40.03 p99=  299.93 cpu/rtt= 125.97 us | bulk 1p=  5.07 Gbps (78.5%, sw cpu 86%) 8p=  6.42 Gbps (100.0%, sw cpu 95%) | idle=  0.000% trickle= 33.86%
+  trial 2 | epoll run, 100 us spin             | local p50=   19.55 p99=  975.66 cpu/rtt=  23.48 us | tunnel p50=  258.86 p99=  566.94 cpu/rtt= 254.92 us | bulk 1p=  5.28 Gbps (84.4%, sw cpu 73%) 8p=  2.54 Gbps (98.1%, sw cpu 59%) | idle=  0.000% trickle= 78.10%
+  trial 3 | poll + 1 ms sleep (old CLI)        | local p50= 2240.66 p99= 2410.43 cpu/rtt=  85.95 us | tunnel p50= 3334.49 p99= 4518.98 cpu/rtt= 199.47 us | bulk 1p=  8.72 Gbps (100.0%, sw cpu 98%) 8p=  8.01 Gbps (100.0%, sw cpu 97%) | idle=  1.949% trickle=  5.58%
+  trial 3 | poll + spin/yield/50us (old bench) | local p50=   16.73 p99=  121.68 cpu/rtt=  29.20 us | tunnel p50=   28.38 p99=  210.37 cpu/rtt=  83.06 us | bulk 1p=  1.28 Gbps (57.5%, sw cpu 55%) 8p=  2.27 Gbps (99.0%, sw cpu 51%) | idle= 15.205% trickle= 99.97%
+  trial 3 | epoll run, no spin                 | local p50=  145.24 p99=  212.74 cpu/rtt=  61.27 us | tunnel p50=  249.49 p99=  361.23 cpu/rtt= 158.69 us | bulk 1p=  8.34 Gbps (100.0%, sw cpu 98%) 8p=  6.10 Gbps (100.0%, sw cpu 92%) | idle=  0.000% trickle= 12.86%
+  trial 3 | epoll run, 25 us spin              | local p50=   22.56 p99=  128.79 cpu/rtt=  18.86 us | tunnel p50=  128.13 p99=  271.41 cpu/rtt= 117.13 us | bulk 1p=  5.39 Gbps (87.6%, sw cpu 71%) 8p=  6.08 Gbps (100.0%, sw cpu 95%) | idle=  0.000% trickle= 34.98%
+  trial 3 | epoll run, 50 us spin              | local p50=   77.57 p99=  132.18 cpu/rtt=  79.80 us | tunnel p50=  175.74 p99=  271.22 cpu/rtt= 272.48 us | bulk 1p=  3.98 Gbps (83.8%, sw cpu 65%) 8p=  5.83 Gbps (100.0%, sw cpu 91%) | idle=  0.000% trickle= 49.70%
+  trial 3 | epoll run, 100 us spin             | local p50=   73.84 p99=  111.97 cpu/rtt=  75.78 us | tunnel p50=  103.70 p99=  160.80 cpu/rtt= 213.32 us | bulk 1p=  8.02 Gbps (100.0%, sw cpu 99%) 8p=  6.19 Gbps (100.0%, sw cpu 94%) | idle=  0.000% trickle= 76.16%
+  trial 4 | poll + 1 ms sleep (old CLI)        | local p50= 1110.86 p99= 3235.82 cpu/rtt=  36.74 us | tunnel p50= 3339.08 p99= 5095.99 cpu/rtt= 201.53 us | bulk 1p=  4.90 Gbps (81.1%, sw cpu 77%) 8p=  4.33 Gbps (100.0%, sw cpu 81%) | idle=  2.237% trickle=  5.05%
+  trial 4 | poll + spin/yield/50us (old bench) | local p50=   72.12 p99=  109.09 cpu/rtt=  71.96 us | tunnel p50=   90.02 p99=  130.12 cpu/rtt= 184.00 us | bulk 1p=  9.73 Gbps (100.0%, sw cpu 98%) 8p=  9.33 Gbps (100.0%, sw cpu 99%) | idle= 14.594% trickle= 97.65%
+  trial 4 | epoll run, no spin                 | local p50=  145.39 p99=  200.78 cpu/rtt=  61.17 us | tunnel p50=  244.47 p99=  449.18 cpu/rtt= 158.59 us | bulk 1p=  6.05 Gbps (96.4%, sw cpu 87%) 8p=  3.27 Gbps (99.0%, sw cpu 60%) | idle=  0.000% trickle= 19.74%
+  trial 4 | epoll run, 25 us spin              | local p50=   78.26 p99=  168.82 cpu/rtt=  79.94 us | tunnel p50=  175.69 p99=  296.12 cpu/rtt= 219.50 us | bulk 1p=  7.88 Gbps (100.0%, sw cpu 97%) 8p=  8.70 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 34.93%
+  trial 4 | epoll run, 50 us spin              | local p50=   90.25 p99=  167.56 cpu/rtt=  91.78 us | tunnel p50=  206.57 p99=  313.05 cpu/rtt= 298.96 us | bulk 1p=  6.67 Gbps (100.0%, sw cpu 98%) 8p=  3.49 Gbps (98.8%, sw cpu 62%) | idle=  0.000% trickle= 51.79%
+  trial 4 | epoll run, 100 us spin             | local p50=   84.48 p99=  160.34 cpu/rtt=  85.04 us | tunnel p50=   72.49 p99=  518.51 cpu/rtt= 169.26 us | bulk 1p=  5.68 Gbps (77.5%, sw cpu 91%) 8p=  4.77 Gbps (100.0%, sw cpu 79%) | idle=  0.000% trickle= 84.99%
+  trial 5 | poll + 1 ms sleep (old CLI)        | local p50= 2240.48 p99= 2818.54 cpu/rtt=  76.71 us | tunnel p50= 3342.62 p99= 7853.22 cpu/rtt= 224.24 us | bulk 1p=  6.86 Gbps (100.0%, sw cpu 97%) 8p=  9.52 Gbps (100.0%, sw cpu 97%) | idle=  2.921% trickle=  6.42%
+  trial 5 | poll + spin/yield/50us (old bench) | local p50=   79.42 p99=  128.03 cpu/rtt=  84.01 us | tunnel p50=   94.61 p99=  146.64 cpu/rtt= 191.96 us | bulk 1p=  7.09 Gbps (100.0%, sw cpu 98%) 8p=  7.68 Gbps (100.0%, sw cpu 98%) | idle= 12.452% trickle= 99.99%
+  trial 5 | epoll run, no spin                 | local p50=  132.29 p99=  219.10 cpu/rtt=  59.27 us | tunnel p50=  235.92 p99=  337.34 cpu/rtt= 151.73 us | bulk 1p=  6.55 Gbps (99.8%, sw cpu 99%) 8p=  7.01 Gbps (100.0%, sw cpu 98%) | idle=  0.000% trickle= 20.05%
+  trial 5 | epoll run, 25 us spin              | local p50=   81.61 p99=  177.73 cpu/rtt=  83.48 us | tunnel p50=  185.44 p99=  280.73 cpu/rtt= 225.47 us | bulk 1p=  7.60 Gbps (99.8%, sw cpu 99%) 8p=  7.89 Gbps (100.0%, sw cpu 100%) | idle=  0.000% trickle= 34.98%
+  trial 5 | epoll run, 50 us spin              | local p50=   74.14 p99=  112.17 cpu/rtt=  76.48 us | tunnel p50=  151.15 p99=  227.68 cpu/rtt= 232.78 us | bulk 1p= 10.22 Gbps (100.0%, sw cpu 99%) 8p=  9.65 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 56.23%
+  trial 5 | epoll run, 100 us spin             | local p50=   78.75 p99=  114.27 cpu/rtt=  79.63 us | tunnel p50=  106.39 p99=  166.03 cpu/rtt= 219.52 us | bulk 1p= 10.39 Gbps (100.0%, sw cpu 97%) 8p= 10.04 Gbps (100.0%, sw cpu 96%) | idle=  0.000% trickle= 92.94%
+
+| Loop | local RTT p50 (us) | local RTT p99 (us) | switch CPU / local RTT (us) | tunnel RTT p50 (us) | tunnel RTT p99 (us) | switch CPU / tunnel RTT (us) | bulk 1 pair (Gbps) | bulk 8 pairs (Gbps) | idle CPU, 100 sandboxes (% core) | trickle CPU, 100 x 1 frame / 10 ms (% core) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| poll + 1 ms sleep (old CLI) | 2223.01 `[17.27–2240.66]` | 2818.54 `[2353.03–3235.82]` | 76.70 `[12.28–85.95]` | 3334.49 `[3326.24–3342.62]` | 5095.99 `[4518.98–7853.22]` | 199.47 `[189.35–224.24]` | 6.86 `[4.13–8.72]` | 5.85 `[4.33–9.52]` | 2.760 `[1.949–2.921]` | 5.58 `[5.05–6.42]` |
+| poll + spin/yield/50us (old bench) | 66.38 `[15.76–79.42]` | 121.68 `[109.09–134.32]` | 68.00 `[25.64–84.01]` | 76.58 `[28.38–94.61]` | 146.64 `[130.12–216.66]` | 159.99 `[83.06–191.96]` | 6.58 `[1.28–9.73]` | 7.68 `[2.27–9.33]` | 13.963 `[10.332–15.205]` | 99.97 `[66.19–99.99]` |
+| epoll run, no spin | 143.15 `[24.85–145.39]` | 212.74 `[90.50–227.57]` | 61.15 `[14.97–61.27]` | 235.92 `[44.19–249.49]` | 342.00 `[98.45–449.18]` | 151.73 `[35.60–158.69]` | 6.55 `[1.92–8.34]` | 6.10 `[2.60–7.01]` | 0.000 `[0.000–0.000]` | 12.86 `[8.83–20.05]` |
+| epoll run, 25 us spin | 22.56 `[17.38–81.61]` | 158.64 `[77.66–177.73]` | 19.26 `[17.77–83.48]` | 128.13 `[123.69–185.44]` | 280.73 `[209.96–3341.95]` | 117.13 `[113.01–225.47]` | 5.39 `[2.82–7.88]` | 6.08 `[2.02–8.70]` | 0.000 `[0.000–0.000]` | 34.93 `[29.94–34.98]` |
+| epoll run, 50 us spin | 77.57 `[18.11–90.34]` | 167.56 `[112.17–882.17]` | 79.80 `[37.09–91.78]` | 159.57 `[40.03–206.57]` | 299.93 `[227.68–447.43]` | 232.78 `[125.97–298.96]` | 5.07 `[2.26–10.22]` | 5.83 `[2.09–9.65]` | 0.000 `[0.000–0.000]` | 49.70 `[33.86–56.23]` |
+| epoll run, 100 us spin | 73.84 `[18.34–84.48]` | 149.91 `[111.97–975.66]` | 75.78 `[21.73–85.04]` | 106.39 `[72.49–258.86]` | 518.51 `[160.80–680.61]` | 213.32 `[169.26–254.92]` | 5.68 `[2.85–10.39]` | 4.77 `[2.54–10.04]` | 0.000 `[0.000–0.000]` | 78.10 `[64.81–92.94]` |
+
+bulk switch-thread CPU, % of one core until the last frame (median [min–max]):
+  poll + 1 ms sleep (old CLI)        1 pair 87.9 `[64.2–98.4]` | 8 pairs 93.2 `[80.8–97.2]`
+  poll + spin/yield/50us (old bench) 1 pair 97.5 `[55.4–98.5]` | 8 pairs 98.4 `[51.1–99.3]`
+  epoll run, no spin                 1 pair 97.7 `[34.3–99.1]` | 8 pairs 92.4 `[56.4–99.2]`
+  epoll run, 25 us spin              1 pair 70.7 `[48.1–98.9]` | 8 pairs 95.1 `[53.3–99.7]`
+  epoll run, 50 us spin              1 pair 86.2 `[42.2–99.4]` | 8 pairs 91.1 `[51.7–99.4]`
+  epoll run, 100 us spin             1 pair 91.3 `[55.3–98.6]` | 8 pairs 78.6 `[59.2–96.5]`
+
+bulk delivered % (median [min–max]):
+  poll + 1 ms sleep (old CLI)        1 pair 93.9 `[81.1–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
+  poll + spin/yield/50us (old bench) 1 pair 98.9 `[57.5–100.0]` | 8 pairs 100.0 `[99.0–100.0]`
+  epoll run, no spin                 1 pair 99.8 `[90.4–100.0]` | 8 pairs 100.0 `[98.5–100.0]`
+  epoll run, 25 us spin              1 pair 92.7 `[82.9–100.0]` | 8 pairs 100.0 `[94.2–100.0]`
+  epoll run, 50 us spin              1 pair 93.9 `[78.5–100.0]` | 8 pairs 100.0 `[98.8–100.0]`
+  epoll run, 100 us spin             1 pair 84.4 `[77.5–100.0]` | 8 pairs 100.0 `[98.1–100.0]`
+exit 0
+```
+
+```text
+# run 2 commit 02fed97 start=2026-11-29T18:48:03Z load=18.54 23.96 23.96
+=== Switch loop: polling vs epoll, same run ===
+trials=5 rtt=100+1000 x 64 B | bulk 100000 x 1,500 B over 1 and 8 pairs | idle 100 sandboxes, 3 s
+  trial 1 | poll + 1 ms sleep (old CLI)        | local p50= 2232.29 p99= 2321.85 cpu/rtt=  80.10 us | tunnel p50= 3300.19 p99=12332.82 cpu/rtt= 187.19 us | bulk 1p=  9.89 Gbps (100.0%, sw cpu 98%) 8p=  8.37 Gbps (100.0%, sw cpu 98%) | idle=  2.059% trickle=  4.97%
+  trial 1 | poll + spin/yield/50us (old bench) | local p50=   71.42 p99=  105.31 cpu/rtt=  71.98 us | tunnel p50=   89.68 p99=  135.15 cpu/rtt= 183.93 us | bulk 1p= 10.08 Gbps (100.0%, sw cpu 97%) 8p=  6.42 Gbps (100.0%, sw cpu 98%) | idle= 11.844% trickle= 99.98%
+  trial 1 | epoll run, no spin                 | local p50=  115.42 p99=  231.52 cpu/rtt=  53.18 us | tunnel p50=  195.91 p99=  294.04 cpu/rtt= 132.90 us | bulk 1p= 10.81 Gbps (100.0%, sw cpu 100%) 8p= 10.22 Gbps (100.0%, sw cpu 100%) | idle=  0.000% trickle= 23.65%
+  trial 1 | epoll run, 25 us spin              | local p50=   62.30 p99=  137.98 cpu/rtt=  64.38 us | tunnel p50=  143.27 p99=  261.56 cpu/rtt= 193.61 us | bulk 1p= 11.20 Gbps (100.0%, sw cpu 96%) 8p= 10.36 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 45.93%
+  trial 1 | epoll run, 50 us spin              | local p50=   63.11 p99=  129.96 cpu/rtt=  65.45 us | tunnel p50=   82.60 p99=  204.64 cpu/rtt= 185.44 us | bulk 1p= 11.40 Gbps (100.0%, sw cpu 97%) 8p= 10.44 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 61.65%
+  trial 1 | epoll run, 100 us spin             | local p50=   73.55 p99=  107.80 cpu/rtt=  71.95 us | tunnel p50=   81.65 p99=  127.62 cpu/rtt= 167.55 us | bulk 1p= 11.13 Gbps (100.0%, sw cpu 96%) 8p= 10.72 Gbps (100.0%, sw cpu 98%) | idle=  0.000% trickle= 95.03%
+  trial 2 | poll + 1 ms sleep (old CLI)        | local p50= 2208.08 p99= 2296.08 cpu/rtt=  69.30 us | tunnel p50= 3288.51 p99= 4378.75 cpu/rtt= 151.02 us | bulk 1p= 10.92 Gbps (100.0%, sw cpu 99%) 8p= 10.15 Gbps (100.0%, sw cpu 96%) | idle=  1.481% trickle=  5.29%
+  trial 2 | poll + spin/yield/50us (old bench) | local p50=   76.24 p99=  177.51 cpu/rtt=  76.63 us | tunnel p50=  100.72 p99=  154.68 cpu/rtt= 207.97 us | bulk 1p=  6.44 Gbps (97.9%, sw cpu 100%) 8p=  4.07 Gbps (100.0%, sw cpu 72%) | idle= 12.331% trickle= 99.67%
+  trial 2 | epoll run, no spin                 | local p50=  158.05 p99=  283.98 cpu/rtt=  68.09 us | tunnel p50=  242.23 p99=  357.74 cpu/rtt= 154.48 us | bulk 1p=  7.06 Gbps (99.8%, sw cpu 98%) 8p=  9.92 Gbps (100.0%, sw cpu 98%) | idle=  0.000% trickle= 23.01%
+  trial 2 | epoll run, 25 us spin              | local p50=   69.97 p99=  146.10 cpu/rtt=  71.56 us | tunnel p50=  144.97 p99=  258.91 cpu/rtt= 195.09 us | bulk 1p= 10.97 Gbps (100.0%, sw cpu 98%) 8p=  8.99 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 45.01%
+  trial 2 | epoll run, 50 us spin              | local p50=   62.12 p99=  125.98 cpu/rtt=  66.34 us | tunnel p50=   87.97 p99=  194.92 cpu/rtt= 196.33 us | bulk 1p= 11.12 Gbps (100.0%, sw cpu 96%) 8p= 10.28 Gbps (100.0%, sw cpu 100%) | idle=  0.000% trickle= 67.05%
+  trial 2 | epoll run, 100 us spin             | local p50=   66.08 p99=  115.47 cpu/rtt=  67.95 us | tunnel p50=   84.87 p99=  136.98 cpu/rtt= 172.20 us | bulk 1p= 10.98 Gbps (100.0%, sw cpu 98%) 8p= 10.31 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 96.84%
+  trial 3 | poll + 1 ms sleep (old CLI)        | local p50= 2198.45 p99= 2284.88 cpu/rtt=  64.30 us | tunnel p50= 3302.17 p99= 4448.13 cpu/rtt= 178.68 us | bulk 1p=  7.11 Gbps (100.0%, sw cpu 97%) 8p=  7.87 Gbps (100.0%, sw cpu 99%) | idle=  1.921% trickle=  4.21%
+  trial 3 | poll + spin/yield/50us (old bench) | local p50=   62.86 p99=   97.55 cpu/rtt=  63.98 us | tunnel p50=   81.18 p99=  130.69 cpu/rtt= 167.90 us | bulk 1p= 11.04 Gbps (100.0%, sw cpu 98%) 8p= 10.31 Gbps (100.0%, sw cpu 98%) | idle= 10.759% trickle= 99.89%
+  trial 3 | epoll run, no spin                 | local p50=  146.87 p99=  245.67 cpu/rtt=  63.82 us | tunnel p50=  246.97 p99=  422.10 cpu/rtt= 159.26 us | bulk 1p= 10.08 Gbps (100.0%, sw cpu 97%) 8p=  9.79 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 23.00%
+  trial 3 | epoll run, 25 us spin              | local p50=   74.85 p99=  143.72 cpu/rtt=  76.17 us | tunnel p50=  155.12 p99=  290.65 cpu/rtt= 204.61 us | bulk 1p=  9.92 Gbps (100.0%, sw cpu 97%) 8p=  6.48 Gbps (100.0%, sw cpu 98%) | idle=  0.000% trickle= 35.30%
+  trial 3 | epoll run, 50 us spin              | local p50=   69.50 p99=  113.67 cpu/rtt=  72.33 us | tunnel p50=  169.33 p99=  241.31 cpu/rtt= 262.79 us | bulk 1p=  9.39 Gbps (100.0%, sw cpu 97%) 8p=  7.86 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 67.58%
+  trial 3 | epoll run, 100 us spin             | local p50=   62.57 p99=  105.21 cpu/rtt=  63.99 us | tunnel p50=   82.48 p99=  133.26 cpu/rtt= 175.50 us | bulk 1p=  7.83 Gbps (100.0%, sw cpu 97%) 8p=  9.81 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 96.40%
+  trial 4 | poll + 1 ms sleep (old CLI)        | local p50= 2188.05 p99= 2284.84 cpu/rtt=  59.56 us | tunnel p50= 3288.47 p99= 4332.39 cpu/rtt= 156.69 us | bulk 1p= 10.74 Gbps (100.0%, sw cpu 96%) 8p= 10.52 Gbps (100.0%, sw cpu 99%) | idle=  1.845% trickle=  5.06%
+  trial 4 | poll + spin/yield/50us (old bench) | local p50=   62.84 p99=  102.33 cpu/rtt=  67.99 us | tunnel p50=   90.52 p99=  147.47 cpu/rtt= 184.04 us | bulk 1p=  8.41 Gbps (100.0%, sw cpu 99%) 8p=  6.85 Gbps (100.0%, sw cpu 100%) | idle= 10.946% trickle= 98.52%
+  trial 4 | epoll run, no spin                 | local p50=  111.60 p99=  184.26 cpu/rtt=  51.50 us | tunnel p50=  211.43 p99=  325.19 cpu/rtt= 144.68 us | bulk 1p= 11.26 Gbps (100.0%, sw cpu 98%) 8p=  9.75 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 21.72%
+  trial 4 | epoll run, 25 us spin              | local p50=   68.09 p99=  142.84 cpu/rtt=  70.04 us | tunnel p50=  138.72 p99=  235.47 cpu/rtt= 187.96 us | bulk 1p= 11.41 Gbps (100.0%, sw cpu 99%) 8p= 10.15 Gbps (100.0%, sw cpu 98%) | idle=  0.000% trickle= 39.86%
+  trial 4 | epoll run, 50 us spin              | local p50=   66.61 p99=  156.19 cpu/rtt=  69.29 us | tunnel p50=  170.45 p99=  339.51 cpu/rtt= 249.06 us | bulk 1p=  7.24 Gbps (100.0%, sw cpu 95%) 8p=  5.91 Gbps (99.9%, sw cpu 95%) | idle=  0.000% trickle= 65.85%
+  trial 4 | epoll run, 100 us spin             | local p50=   64.36 p99=  110.66 cpu/rtt=  67.83 us | tunnel p50=   85.58 p99=  154.25 cpu/rtt= 180.55 us | bulk 1p= 10.80 Gbps (100.0%, sw cpu 99%) 8p= 10.42 Gbps (100.0%, sw cpu 98%) | idle=  0.000% trickle= 96.47%
+  trial 5 | poll + 1 ms sleep (old CLI)        | local p50= 2193.82 p99= 2287.25 cpu/rtt=  61.21 us | tunnel p50= 3280.93 p99= 4359.12 cpu/rtt= 143.25 us | bulk 1p=  9.54 Gbps (100.0%, sw cpu 98%) 8p= 10.49 Gbps (100.0%, sw cpu 96%) | idle=  1.304% trickle=  4.01%
+  trial 5 | poll + spin/yield/50us (old bench) | local p50=   58.49 p99=  121.93 cpu/rtt=  60.00 us | tunnel p50=   76.39 p99=  113.66 cpu/rtt= 160.00 us | bulk 1p= 11.15 Gbps (100.0%, sw cpu 96%) 8p= 10.44 Gbps (100.0%, sw cpu 97%) | idle= 10.001% trickle= 97.72%
+  trial 5 | epoll run, no spin                 | local p50=  129.29 p99=  212.26 cpu/rtt=  58.45 us | tunnel p50=  214.30 p99=  360.43 cpu/rtt= 146.07 us | bulk 1p=  8.57 Gbps (100.0%, sw cpu 97%) 8p=  5.91 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 22.74%
+  trial 5 | epoll run, 25 us spin              | local p50=   69.36 p99=  123.71 cpu/rtt=  71.37 us | tunnel p50=  158.03 p99=  251.10 cpu/rtt= 204.32 us | bulk 1p= 10.58 Gbps (100.0%, sw cpu 99%) 8p= 10.46 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 42.38%
+  trial 5 | epoll run, 50 us spin              | local p50=   66.57 p99=  162.83 cpu/rtt=  63.12 us | tunnel p50=  144.86 p99=  247.45 cpu/rtt= 228.15 us | bulk 1p=  7.36 Gbps (100.0%, sw cpu 98%) 8p=  9.77 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 64.47%
+  trial 5 | epoll run, 100 us spin             | local p50=   61.12 p99=  111.80 cpu/rtt=  63.76 us | tunnel p50=   86.09 p99=  152.94 cpu/rtt= 181.31 us | bulk 1p= 10.67 Gbps (100.0%, sw cpu 97%) 8p=  6.67 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 89.19%
+
+| Loop | local RTT p50 (us) | local RTT p99 (us) | switch CPU / local RTT (us) | tunnel RTT p50 (us) | tunnel RTT p99 (us) | switch CPU / tunnel RTT (us) | bulk 1 pair (Gbps) | bulk 8 pairs (Gbps) | idle CPU, 100 sandboxes (% core) | trickle CPU, 100 x 1 frame / 10 ms (% core) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| poll + 1 ms sleep (old CLI) | 2198.45 `[2188.05–2232.29]` | 2287.25 `[2284.84–2321.85]` | 64.30 `[59.56–80.10]` | 3288.51 `[3280.93–3302.17]` | 4378.75 `[4332.39–12332.82]` | 156.69 `[143.25–187.19]` | 9.89 `[7.11–10.92]` | 10.15 `[7.87–10.52]` | 1.845 `[1.304–2.059]` | 4.97 `[4.01–5.29]` |
+| poll + spin/yield/50us (old bench) | 62.86 `[58.49–76.24]` | 105.31 `[97.55–177.51]` | 67.99 `[60.00–76.63]` | 89.68 `[76.39–100.72]` | 135.15 `[113.66–154.68]` | 183.93 `[160.00–207.97]` | 10.08 `[6.44–11.15]` | 6.85 `[4.07–10.44]` | 10.946 `[10.001–12.331]` | 99.67 `[97.72–99.98]` |
+| epoll run, no spin | 129.29 `[111.60–158.05]` | 231.52 `[184.26–283.98]` | 58.45 `[51.50–68.09]` | 214.30 `[195.91–246.97]` | 357.74 `[294.04–422.10]` | 146.07 `[132.90–159.26]` | 10.08 `[7.06–11.26]` | 9.79 `[5.91–10.22]` | 0.000 `[0.000–0.000]` | 23.00 `[21.72–23.65]` |
+| epoll run, 25 us spin | 69.36 `[62.30–74.85]` | 142.84 `[123.71–146.10]` | 71.37 `[64.38–76.17]` | 144.97 `[138.72–158.03]` | 258.91 `[235.47–290.65]` | 195.09 `[187.96–204.61]` | 10.97 `[9.92–11.41]` | 10.15 `[6.48–10.46]` | 0.000 `[0.000–0.000]` | 42.38 `[35.30–45.93]` |
+| epoll run, 50 us spin | 66.57 `[62.12–69.50]` | 129.96 `[113.67–162.83]` | 66.34 `[63.12–72.33]` | 144.86 `[82.60–170.45]` | 241.31 `[194.92–339.51]` | 228.15 `[185.44–262.79]` | 9.39 `[7.24–11.40]` | 9.77 `[5.91–10.44]` | 0.000 `[0.000–0.000]` | 65.85 `[61.65–67.58]` |
+| epoll run, 100 us spin | 64.36 `[61.12–73.55]` | 110.66 `[105.21–115.47]` | 67.83 `[63.76–71.95]` | 84.87 `[81.65–86.09]` | 136.98 `[127.62–154.25]` | 175.50 `[167.55–181.31]` | 10.80 `[7.83–11.13]` | 10.31 `[6.67–10.72]` | 0.000 `[0.000–0.000]` | 96.40 `[89.19–96.84]` |
+
+bulk switch-thread CPU, % of one core until the last frame (median [min–max]):
+  poll + 1 ms sleep (old CLI)        1 pair 97.5 `[96.4–98.6]` | 8 pairs 98.1 `[95.8–99.0]`
+  poll + spin/yield/50us (old bench) 1 pair 98.0 `[96.5–99.6]` | 8 pairs 98.1 `[72.2–99.6]`
+  epoll run, no spin                 1 pair 97.6 `[97.0–99.5]` | 8 pairs 98.0 `[97.3–99.5]`
+  epoll run, 25 us spin              1 pair 98.0 `[96.2–99.0]` | 8 pairs 97.5 `[96.7–99.0]`
+  epoll run, 50 us spin              1 pair 97.2 `[95.2–98.3]` | 8 pairs 97.4 `[95.1–99.6]`
+  epoll run, 100 us spin             1 pair 97.4 `[96.5–98.7]` | 8 pairs 98.5 `[97.6–99.5]`
+
+bulk delivered % (median [min–max]):
+  poll + 1 ms sleep (old CLI)        1 pair 100.0 `[100.0–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
+  poll + spin/yield/50us (old bench) 1 pair 100.0 `[97.9–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
+  epoll run, no spin                 1 pair 100.0 `[99.8–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
+  epoll run, 25 us spin              1 pair 100.0 `[100.0–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
+  epoll run, 50 us spin              1 pair 100.0 `[100.0–100.0]` | 8 pairs 100.0 `[99.9–100.0]`
+  epoll run, 100 us spin             1 pair 100.0 `[100.0–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
+exit 0
 ```
