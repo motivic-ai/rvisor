@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use rvisor_blob::{BlobStore, IndexEnvelope, LocalDirStore, hex_encode};
+use rvisor_blob::{BlobId, BlobStore, IndexEnvelope, LocalDirStore, hex_decode_32, hex_encode};
 use rvisor_image::{
     HttpRegistryTransport, ImageError, ImageReader, ImageRef, OciRegistryClient, PullOptions,
     RegistryAuth, RegistryHttpTransport, RegistryRequest, RegistryResponse, TargetPlatform,
@@ -1354,6 +1354,68 @@ fn regression_http_transport_bounds_1xx_trailers_and_duplicate_content_length() 
         .expect("conflicting duplicate Content-Length must fail");
     assert!(matches!(e3, ImageError::Registry { .. }), "got {e3:?}");
     let _ = h3.join();
+}
+
+#[test]
+fn cli_pull_writes_the_image_and_a_spec_for_it() {
+    let mut b = MockOciRegistryBuilder::new("tok-cli");
+    let layer = build_gzip_layer(&[("bin/app", b"app-bytes", 0o755)]);
+    let layer_digest = sha256_oci(&layer);
+    b.add_blob(&layer_digest, layer.clone());
+    let cfg = br#"{"config":{"Cmd":["/bin/app"]}}"#.to_vec();
+    let cfg_digest = sha256_oci(&cfg);
+    b.add_blob(&cfg_digest, cfg.clone());
+    let manifest = make_image_manifest(
+        &cfg_digest,
+        cfg.len(),
+        &[(
+            &layer_digest,
+            layer.len(),
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+        )],
+    );
+    b.add_manifest(
+        "repo/app",
+        "v1",
+        "application/vnd.oci.image.manifest.v1+json",
+        manifest,
+    );
+    let server = b.start();
+    let tmp = TempDir::new("cli-pull");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rvisor-image"))
+        .arg("pull")
+        .arg(format!("{}/repo/app:v1", server.registry_addr))
+        .arg("--blob-dir")
+        .arg(tmp.path())
+        .args(["--insecure-http", "--", "/bin/app", "x"])
+        .output()
+        .expect("run rvisor-image");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let value = |key: &str| {
+        let line = stdout.lines().find(|l| l.starts_with(key)).expect(key);
+        hex_decode_32(&line[line.len() - 64..]).unwrap()
+    };
+
+    let store = LocalDirStore::open(tmp.path()).expect("open store");
+    let library = pull_oci_image(
+        &store,
+        &format!("{}/repo/app:v1", server.registry_addr),
+        &PullOptions::default().with_insecure_http(true),
+    )
+    .unwrap();
+    assert_eq!(value("image_digest="), library.image_id.digest);
+    assert_eq!(value("image_id="), library.image_id.digest);
+    let spec = store
+        .get_cold_boot_spec(&BlobId::new(library.image_id.tag, value("spec_digest=")))
+        .unwrap();
+    assert_eq!(spec.image, library.image_id);
+    assert_eq!(spec.argv, ["/bin/app", "x"]);
 }
 
 /// Optional live HTTPS pull verification against Docker Hub (`registry-1.docker.io`).

@@ -17,7 +17,7 @@ Keep the crate `#![forbid(unsafe_code)]`.
 
 ```sh
 rvisor-worker \
-  [--personality <worker|pager|switch|gpuio>] \
+  [--personality <worker|pager|switch|gpuio|data|bare>] \
   --control-plane <host:port> \
   --listen <host:port> \
   --blob-dir <dir> \
@@ -44,3 +44,15 @@ cargo xtask test rvisor-worker acceptance_n4
 - **Worker process restarts:** Tombstones, highest leader terms, and undelivered exits must survive a worker process restart without losing exits or admitting a previously cancelled `(request_id, attempt)`.
 - **Lease deadline and fence margin:** Track the lease on a monotonic clock (never wall clock) and pass each warden its fenced deadline (`lease_duration_ms - fence_margin_ms`).
 - **Fast join path:** Do not block `join` on DNS lookups, clock synchronization, huge-page setup, or cache pre-warming.
+
+## Bare runtime (`JobRuntime::Bare`, `SpawnSource::Bare`)
+
+- A bare job runs under `rvisor-worker --personality bare` (`src/bare.rs`) in place of a warden. It speaks the warden control protocol, so spawn, `RenewLease`, terminate, re-attach after a worker restart and the exit journal are the warden paths unchanged. Do not add a second supervision path in `supervisor.rs`.
+- The job's executable is the data-class image of its cold-boot spec, copied into the job directory `<journal-dir>/s-<tag>.d/` (also its cwd, environment cleared to the spec's), which is removed once the exit is journalled.
+- The job is started through `--personality bare --exec`, which sets `PR_SET_PDEATHSIG(SIGKILL)` before `exec`, so the job's leader dies with its supervisor however the supervisor dies. If the worker itself dies, the supervisor's own lease fence kills the job.
+- The job leads its own process group. TERM and KILL go to the group, and the group is killed when the leader exits (before it is reaped). Before the worker SIGKILLs a bare supervisor (self-fence, hard-kill deadline) it sends `Terminate(0)` and waits up to 100 ms, so the supervisor kills the group first. PDEATHSIG reaches only the leader, so if the supervisor dies any other way (killed from outside, or not answering within the 100 ms), descendants of the job survive: a bare service must not leave long-lived helpers behind.
+- `cpu_millis` and `memory_mib` are counted against worker capacity but not enforced on a bare job (no rlimit or cgroup).
+- The worker journal is written at v3, with a runtime byte per active job, only while a bare job is active; otherwise it stays v2, which the previous build reads. v2 journals load as all `rvisor`.
+- Linux only (`src/bare/linux.rs`). Elsewhere a bare item is refused at admission with `UnsupportedBuild` and `--personality bare` exits with an error.
+- `SpawnSource::Bare` exists from protocol version 3 (`SPAWN_BARE_PROTOCOL_VERSION`); the scheduler places a bare job only on a worker whose session negotiated it. Frames built without a version (`encode_frame`, a fresh warden, replies to an inbound peer) stay at `DEFAULT_FRAME_VERSION` (2), which an N-1 peer reads.
+- Inbound `--listen` peers are unauthenticated and may only send `TerminateRequest`; every other control message is accepted only on the outbound control-plane session.
