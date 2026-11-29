@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Package F5 benchmarks on `SeccompTrapPlatform`, one run, dynamically linked musl guests:
 //!
 //! 1. `clock_gettime(CLOCK_MONOTONIC)` cost: native on the host, rvisor without a vDSO

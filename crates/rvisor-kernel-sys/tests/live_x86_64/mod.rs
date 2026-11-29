@@ -2,6 +2,7 @@
 //! compile a C guest with the host toolchain, load it through `load_elf64` with the
 //! host's own interpreter bytes, and run it on `SeccompTrapPlatform`.
 
+#![forbid(unsafe_code)]
 #![allow(dead_code)]
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -15,15 +16,22 @@ use std::time::{Duration, Instant};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::x86_64::{Regs as X86_64Regs, syscall as x86_sys};
 use rvisor_kernel_core::host;
+use rvisor_kernel_core::{GuestRange, Host, MapSource, Prot, SpaceId};
 use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host};
 use rvisor_kernel_frames::ExtentPool;
+use rvisor_kernel_frames::ExtentSlice;
 use rvisor_kernel_fs::{
     FdTable, FileKind, FileOpContext, FileOps, MemFs, MountFlags, OpenFlags, Vfs,
 };
 use rvisor_kernel_mm::{MmConfig, MmManager};
+use rvisor_kernel_platform::vdso::x86_64::{calibrate_tsc_freq_hz, read_tsc};
+use rvisor_kernel_platform::vdso::{
+    VVAR_OFF_CNTFRQ_HZ, VVAR_OFF_CNTVCT_BASE, VVAR_OFF_MONO_BASE_NS, VVAR_OFF_MONO_CLAMP_NS,
+    VVAR_OFF_MULT, VVAR_OFF_REAL_BASE_NS, VVAR_OFF_SHIFT,
+};
 use rvisor_kernel_platform::{
-    BackingRegistry, InstalledX86_64Vdso, LinuxHost, SeccompTrapPlatform, X86_64_VDSO_PAGE,
-    install_x86_64_vdso,
+    BackingRegistry, LinuxHost, SeccompTrapPlatform, VDSO_PAGE_SIZE, X86_64_VDSO_PAGE,
+    X86_64_VVAR_PAGE, build_x86_64_vdso_image, compute_mult_shift,
 };
 use rvisor_kernel_sys::{
     ElfImage, ElfLoadSpec, InterpResolver, RunLoopHooks, RunLoopServices, SyscallArgs, TaskControl,
@@ -368,6 +376,57 @@ impl Drop for Watchdog {
     }
 }
 
+/// Safe test-local stand-in for `install_x86_64_vdso`, which is `unsafe` and so not
+/// callable from `#![forbid(unsafe_code)]` crates: the platform's vDSO image and one
+/// calibrated `vvar` snapshot (no later updates) go into pool extents mapped RX / RO at
+/// the platform's fixed pages.
+fn map_vdso(
+    host: &LinuxHost,
+    pool: &ExtentPool,
+    platform: &SeccompTrapPlatform,
+    space: SpaceId,
+) -> [ExtentSlice; 2] {
+    let mut vvar = [0u8; VDSO_PAGE_SIZE];
+    if let Some(freq) = calibrate_tsc_freq_hz(host)
+        && let Some((mult, shift)) = compute_mult_shift(freq)
+    {
+        let t0 = read_tsc();
+        let mono = host.monotonic_nanos();
+        let real = host.realtime_nanos();
+        let t1 = read_tsc();
+        let mut put =
+            |off: usize, bytes: &[u8]| vvar[off..off + bytes.len()].copy_from_slice(bytes);
+        put(VVAR_OFF_CNTVCT_BASE, &(t0 + (t1 - t0) / 2).to_le_bytes());
+        put(VVAR_OFF_MONO_BASE_NS, &mono.to_le_bytes());
+        put(VVAR_OFF_REAL_BASE_NS, &real.to_le_bytes());
+        put(VVAR_OFF_MULT, &mult.to_le_bytes());
+        put(VVAR_OFF_SHIFT, &shift.to_le_bytes());
+        put(VVAR_OFF_CNTFRQ_HZ, &freq.to_le_bytes());
+        put(VVAR_OFF_MONO_CLAMP_NS, &mono.to_le_bytes());
+    }
+    let image = build_x86_64_vdso_image();
+    let mut slices = Vec::new();
+    for (addr, bytes, prot) in [
+        (X86_64_VVAR_PAGE, &vvar, Prot::READ),
+        (X86_64_VDSO_PAGE, &image, Prot::READ.union(Prot::EXEC)),
+    ] {
+        let slice = pool.alloc_extent(1).expect("alloc vDSO page");
+        pool.copy_to_guest(slice.extent, 0, bytes)
+            .expect("write vDSO page");
+        let run = pool.extent_run(slice).expect("extent_run");
+        platform
+            .map(
+                space,
+                GuestRange::new(addr, VDSO_PAGE_SIZE as u64),
+                MapSource::Extents(run),
+                prot,
+            )
+            .expect("map vDSO page");
+        slices.push(slice);
+    }
+    [slices[0], slices[1]]
+}
+
 /// Load `exe` (resolving its interpreter from the host) and run it to completion.
 /// With `opts.vdso`, the platform's vDSO is installed and passed as `AT_SYSINFO_EHDR`.
 pub fn run_guest(
@@ -411,12 +470,9 @@ pub fn run_guest(
     let pspace = mm.platform_space(as_handle).expect("platform_space");
     let guest_files = (!files.is_empty()).then(|| build_files(&tasks, &quiescence, &thread, files));
 
-    // SAFETY: `state.host` is leaked ('static) and the returned handle is released
-    // through `InstalledX86_64Vdso::release` after the address space is destroyed.
-    let installed: Option<InstalledX86_64Vdso> = opts.vdso.then(|| {
-        unsafe { install_x86_64_vdso(state.host, platform.as_ref(), pspace) }
-            .expect("install_x86_64_vdso")
-    });
+    let installed = opts
+        .vdso
+        .then(|| map_vdso(state.host, &pool, platform.as_ref(), pspace));
 
     let mut spec = ElfLoadSpec::new(argv, &[]);
     spec.vdso_base = installed.as_ref().map(|_| X86_64_VDSO_PAGE);
@@ -498,8 +554,8 @@ pub fn run_guest(
     for fc in fcs {
         let _ = mm.destroy_file_content(&thread, fc);
     }
-    if let Some(v) = installed {
-        let _ = v.release(state.host);
+    for slice in installed.into_iter().flatten() {
+        let _ = pool.release_range(slice);
     }
 
     GuestRun {

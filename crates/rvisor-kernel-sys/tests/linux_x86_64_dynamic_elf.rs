@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 //! Package F5 live: dynamically linked C programs built on the host run to completion on
