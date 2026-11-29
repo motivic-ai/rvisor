@@ -46,6 +46,7 @@ Second network lead, from 2026-11-29. PRs `#191` and `#235` merged (`9eb231a`, `
 3. **`net-nic-wakeup`** — step 5 below (Layer 2 wakeup RTT, idle CPU of 100 pumps).
 4. **`net-warden-attach`** — step 3 below, smallest version: `NetSubsystem` + switch NIC in the `rvisor-warden` binary (`[network][kernel]`, issue `#249`).
 5. **`net-auth-wake-cost`** — issue `#210` ask: cost of an always-up `ServiceRouter` vs a refused replica wake, same run.
+6. **`net-edge-rx-scale`** — edge tunnel receive ceiling from section 9 of `crates/rvisor-infra-edge/BENCHMARKS.md`; decision 7 below.
 
 ---
 
@@ -152,6 +153,11 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 6. **Per-service auth default switch (`DEFAULT_SERVICE_AUTH_REQUIRED`, PR `#235`):**
    - **Choice (interim pending owner answer on Issue `#210`):** Implemented as one constant `pub const DEFAULT_SERVICE_AUTH_REQUIRED: bool = true;` in `crates/rvisor-infra-edge/src/service_router.rs` (fail-closed `BearerTokens(vec![])` -> `401` before pool/scale-from-zero), so flipping to public-by-default is a one-line change.
    - **What would reopen it:** Owner decision on Issue `#210`.
+
+7. **Edge tunnel reactor: batched receive, MAC verified before the router lock, 4 `SO_REUSEPORT` reactors (branch `net-edge-rx-scale`):**
+   - **Choice:** `EdgeUdpNode` takes up to `tunnel_rx_batch = 32` datagrams per wake-up (`recv(MSG_DONTWAIT)` via `rustix`) and sends them back to back; `verify_worker_frame` checks the HMAC before the router lock; `tunnel_rx_threads = 4` reactors share the tunnel port in one `SO_REUSEPORT` group, so each worker's flow stays on one reactor and in order. `sendmmsg` was measured and dropped (spreads overlapped).
+   - **Settled by:** `cargo bench -p rvisor-infra-edge --bench edge_tunnel_rx` and `multihost_tunnel` before/after (`crates/rvisor-infra-edge/BENCHMARKS.md` section 10), loopback on one WSL2 host only: 8 workers 47-66k -> 244-412k datagrams/s medians; one worker end to end 0.58-0.65 -> 0.79-0.84 Gbit/s, loss 67-71% -> 49-62%.
+   - **What would reopen it:** a real-NIC run (section 9's rented machines) where the single-flow ceiling or the reactor count behaves differently; `UDP_SEGMENT` / `sendmmsg` re-measured with `ring::hmac`.
 
 ### Open
 
