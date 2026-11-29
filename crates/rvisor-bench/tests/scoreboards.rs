@@ -465,3 +465,44 @@ fn runtime_platform_matrix_gets_one_keyed_column_per_platform() {
     let auto = RuntimeColumn::unavailable("rvisor", None, Some("auto".into()), "p");
     assert_eq!(auto.key(), "rvisor");
 }
+
+#[cfg(unix)]
+#[test]
+fn runtime_platform_matrix_passes_rvisor_platform_to_each_warden_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("platform-env");
+    let mock_warden = tmp.path().join("mock-warden");
+    fs::write(
+        &mock_warden,
+        "#!/bin/sh\nset -e\n[ \"${RVISOR_PLATFORM:-}\" = kvm ] || exit 1\nBIN=\"$2\"\nshift 2\nif [ \"${1:-}\" = \"--\" ]; then shift; fi\nexec \"$BIN\" \"$@\"\n",
+    )
+    .expect("write mock warden");
+    let mut perms = fs::metadata(&mock_warden).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_warden, perms).unwrap();
+
+    let cfg = RuntimeBenchConfig {
+        startup_iters: 2,
+        syscall_iters: 5_000,
+        pagefault_pages: 64,
+        runsc_bin: None,
+        runsc_platform: "systrap".to_owned(),
+        warden_bin: Some(mock_warden),
+        rvisor_platforms: vec!["kvm".to_owned(), "systrap".to_owned()],
+        probe_bin: None,
+        skip_runsc: true,
+    };
+    let report = run_runtime_scoreboard(&cfg).expect("run runtime platform matrix");
+    assert_eq!(report.rvisor.len(), 2);
+    assert_eq!(report.rvisor[0].key(), "rvisor-kvm");
+    assert!(matches!(
+        report.rvisor[0].startup_ms,
+        MetricCell::Measured { .. }
+    ));
+    assert_eq!(report.rvisor[1].key(), "rvisor-systrap");
+    assert!(matches!(
+        report.rvisor[1].startup_ms,
+        MetricCell::Empty { .. }
+    ));
+}

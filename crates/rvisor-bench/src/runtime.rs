@@ -1125,9 +1125,10 @@ fn measure_rvisor(
     }
     let warden_cmd = || {
         let mut cmd = Command::new(warden_bin);
-        if let Some(p) = plat {
-            cmd.env("RVISOR_PLATFORM", p);
-        }
+        match plat {
+            Some(p) => cmd.env("RVISOR_PLATFORM", p),
+            None => cmd.env_remove("RVISOR_PLATFORM"),
+        };
         cmd
     };
     let mut col = measure_runner(

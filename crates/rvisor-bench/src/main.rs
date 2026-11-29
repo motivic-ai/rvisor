@@ -314,12 +314,13 @@ fn cmd_runtime(args: &[String]) {
                 cfg.warden_bin = Some(PathBuf::from(next_arg(args, &mut i, "--warden-bin")));
             }
             "--rvisor-platforms" => {
-                cfg.rvisor_platforms = next_arg(args, &mut i, "--rvisor-platforms")
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_owned)
-                    .collect();
+                cfg.rvisor_platforms.clear();
+                for p in next_arg(args, &mut i, "--rvisor-platforms").split(',') {
+                    let p = p.trim().to_ascii_lowercase();
+                    if !p.is_empty() && p != "auto" && !cfg.rvisor_platforms.contains(&p) {
+                        cfg.rvisor_platforms.push(p);
+                    }
+                }
             }
             "--probe-bin" => {
                 cfg.probe_bin = Some(PathBuf::from(next_arg(args, &mut i, "--probe-bin")));
