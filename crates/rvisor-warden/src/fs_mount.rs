@@ -128,6 +128,9 @@ pub struct SandboxFs {
     live: bool,
 }
 
+/// Largest boot program [`SandboxFs::prepare_boot`] reads from the root into memory.
+const MAX_BOOT_ELF_BYTES: usize = 256 << 20;
+
 impl SandboxFs {
     /// Build the VFS for one sandbox. `content_host` backs `ExtentFs` file pages
     /// (normally the sandbox's `MmManager`, see [`WeakMmHost`]).
@@ -402,7 +405,12 @@ impl SandboxFs {
         res
     }
 
-    fn read_file(&self, thread: &RegisteredThread, path: &[u8]) -> Result<Vec<u8>, Errno> {
+    fn read_file(
+        &self,
+        thread: &RegisteredThread,
+        path: &[u8],
+        limit: usize,
+    ) -> Result<Vec<u8>, Errno> {
         let fds = FdTable::new(4);
         let fd = self
             .vfs
@@ -412,6 +420,7 @@ impl SandboxFs {
         let res = loop {
             match self.vfs.read(thread, &fds, fd, &mut chunk) {
                 Ok(0) => break Ok(()),
+                Ok(n) if out.len() + n > limit => break Err(Errno::EFBIG),
                 Ok(n) => out.extend_from_slice(&chunk[..n]),
                 Err(e) => break Err(e),
             }
@@ -430,12 +439,22 @@ impl SandboxFs {
     ) -> Result<(), WardenError> {
         let path = absolute(&boot.execfn);
         if boot.elf_bytes.is_empty() {
-            boot.elf_bytes = self.read_file(thread, &path).map_err(|errno| {
-                WardenError::ImageResolve(format!(
-                    "cannot load `{}` from the sandbox root: {errno:?}",
-                    show(&path)
-                ))
-            })?;
+            boot.elf_bytes = self
+                .read_file(thread, &path, MAX_BOOT_ELF_BYTES)
+                .map_err(|errno| {
+                    WardenError::ImageResolve(if errno == Errno::EFBIG {
+                        format!(
+                            "`{}` in the sandbox root is larger than the {} MiB a boot program may be",
+                            show(&path),
+                            MAX_BOOT_ELF_BYTES >> 20
+                        )
+                    } else {
+                        format!(
+                            "cannot load `{}` from the sandbox root: {errno:?}",
+                            show(&path)
+                        )
+                    })
+                })?;
             if boot.elf_bytes.is_empty() {
                 return Err(WardenError::ImageResolve(format!(
                     "`{}` in the sandbox root is empty",
@@ -517,6 +536,18 @@ impl SandboxFs {
         self.fs_ctx
     }
 
+    /// Set the root `FsContext`'s working directory (an image's `working_dir`).
+    pub fn chdir(&self, thread: &RegisteredThread, dir: &[u8]) -> Result<(), WardenError> {
+        self.vfs
+            .chdir(thread, self.fs_ctx, dir)
+            .map_err(|e| fs_error(format!("chdir {}", show(dir)), e))
+    }
+
+    /// The `ExtentFs` root for [`RootSource::Image`]; its overlay holds the guest's copy-ups.
+    pub fn extent_root(&self) -> Option<&ExtentFs> {
+        self.extent_root.as_deref()
+    }
+
     /// Baseline of the guest-visible file state as of now (call once the boot
     /// image is in place); see [`FsSnapshotGuard::check`].
     pub fn snapshot_guard(&self) -> FsSnapshotGuard {
@@ -562,8 +593,8 @@ impl SandboxFs {
         self.vfs.close_all_fds(thread, &self.fd_table);
         self.vfs.release_file_contents(thread);
         self.vfs.unpin_fs_context(thread, self.fs_ctx);
-        if let Some(efs) = &self.extent_root {
-            let _ = efs.unmount(thread);
+        if let Some(Err(errno)) = self.extent_root.as_ref().map(|efs| efs.unmount(thread)) {
+            eprintln!("rvisor-warden: ExtentFs root unmount left mapped file contents: {errno:?}");
         }
         self.vfs
             .tasks()

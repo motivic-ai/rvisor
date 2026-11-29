@@ -18,10 +18,10 @@ use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{HostArch, JobId};
 use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions};
 
-use crate::cli::DirectRunArgs;
+use crate::cli::{DirectImageArgs, DirectRunArgs};
 use crate::error::WardenError;
 use crate::fs_mount::{RootSource, SandboxFsConfig};
-use crate::image::{ResolvedColdBoot, resolve_direct_elf, resolve_rootfs_elf};
+use crate::image::{ResolvedColdBoot, resolve_direct_elf, resolve_image_boot, resolve_rootfs_elf};
 use crate::runtime::{RunningSandbox, SandboxCompletion, set_console_sink};
 use crate::tty::HostTerminal;
 
@@ -283,7 +283,7 @@ where
 fn run_direct_inner<F>(
     args: &DirectRunArgs,
     host_tty: Option<&HostTerminal>,
-    mut launcher: F,
+    launcher: F,
 ) -> Result<i32, WardenError>
 where
     F: FnMut(ResolvedColdBoot) -> Result<RunningSandbox, WardenError>,
@@ -292,6 +292,32 @@ where
         Some(_) => resolve_rootfs_elf(&args.elf_path, &args.guest_args),
         None => resolve_direct_elf(&args.elf_path, &args.guest_args)?,
     };
+    run_boot_with_launcher(boot, host_tty, launcher)
+}
+
+/// Boot the entry program of `args.image` with the image mounted as the guest's `/`.
+pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&args.blob_dir)?);
+    let argv = args
+        .guest_args
+        .iter()
+        .map(|a| a.clone().into_string())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| WardenError::Cli("`--image` guest argv must be valid UTF-8".into()))?;
+    let boot = resolve_image_boot(&store, &args.image, argv, &[])?;
+    run_boot_with_launcher(boot, None, |boot| {
+        RunningSandbox::launch_with_fs(args.platform, boot, SandboxFsConfig::default())
+    })
+}
+
+fn run_boot_with_launcher<F>(
+    boot: ResolvedColdBoot,
+    host_tty: Option<&HostTerminal>,
+    mut launcher: F,
+) -> Result<i32, WardenError>
+where
+    F: FnMut(ResolvedColdBoot) -> Result<RunningSandbox, WardenError>,
+{
     let signals = DirectSignalForwarder::install();
     let mut sandbox = launcher(boot)?;
 
