@@ -100,6 +100,7 @@ pub fn make_create_batch_with_ids(
             policy_id: 1,
             affinity_hint: AffinityHint::default(),
             job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
         };
         let encoded = req.encode().expect("valid JobCreateRequest");
         buf.extend_from_slice(&encoded);
