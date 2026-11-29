@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use rvisor_kernel_core::BackingId;
+use rvisor_kernel_core::RegionId;
 
 /// Configurable console output sink used by [`LinuxHost`] and [`PortableHost`].
 pub type ConsoleSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
@@ -33,9 +33,12 @@ pub enum RegionKind {
 
 /// Descriptor stored in [`BackingRegistry`] for a host memory backing.
 ///
-/// The contract `BackingId(region.id.0)` holds for all regions allocated by
-/// [`LinuxHost`], allowing `rvisor-kernel-frames` (`Host::alloc_region`) to plug
-/// directly into `Platform::map` (`ExtentRun { backing: BackingId(region.id.0), .. }`).
+/// Shareable backings allocated by [`Host::alloc_backing`](rvisor_kernel_core::Host::alloc_backing)
+/// and read-only file mappings/sources are registered under their [`RegionId`] so
+/// `rvisor-kernel-frames` plugs directly into `Platform::map`
+/// (`ExtentRun { region: region.id, .. }`). Private regions from
+/// [`Host::alloc_region`](rvisor_kernel_core::Host::alloc_region) are not
+/// shareable guest backings and are rejected by `Platform::map`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct BackingEntry {
     /// Underlying host file descriptor (`-1` when not fd-backed).
@@ -88,14 +91,14 @@ struct StoredBacking {
 /// across parallel tests or host instances. Starts at `1` (`0` is reserved).
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Thread-safe registry mapping [`BackingId`]s to host backing descriptors.
+/// Thread-safe registry mapping [`RegionId`]s to host backing descriptors.
 ///
-/// Shared between [`LinuxHost`] (which registers allocated regions and read-only
+/// Shared between [`LinuxHost`] (which registers shareable backings and read-only
 /// file sources) and `Platform` backends (which look up the underlying file
 /// descriptor during `Platform::map`).
 #[derive(Debug, Default)]
 pub struct BackingRegistry {
-    entries: RwLock<HashMap<BackingId, StoredBacking>>,
+    entries: RwLock<HashMap<RegionId, StoredBacking>>,
 }
 
 impl BackingRegistry {
@@ -119,7 +122,7 @@ impl BackingRegistry {
     }
 
     /// Register a backing descriptor under `id`.
-    pub fn register(&self, id: BackingId, entry: BackingEntry) {
+    pub fn register(&self, id: RegionId, entry: BackingEntry) {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         guard.insert(
             id,
@@ -136,7 +139,7 @@ impl BackingRegistry {
     #[cfg(target_os = "linux")]
     pub(crate) fn register_owned(
         &self,
-        id: BackingId,
+        id: RegionId,
         entry: BackingEntry,
         fd_guard: Option<Arc<OwnedFd>>,
     ) {
@@ -145,13 +148,13 @@ impl BackingRegistry {
     }
 
     /// Remove and return the backing descriptor for `id`, if present.
-    pub fn unregister(&self, id: BackingId) -> Option<BackingEntry> {
+    pub fn unregister(&self, id: RegionId) -> Option<BackingEntry> {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         guard.remove(&id).map(|stored| stored.entry)
     }
 
     /// Look up the backing descriptor for `id`.
-    pub fn get(&self, id: BackingId) -> Option<BackingEntry> {
+    pub fn get(&self, id: RegionId) -> Option<BackingEntry> {
         let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
         guard.get(&id).map(|stored| stored.entry)
     }
@@ -164,7 +167,7 @@ impl BackingRegistry {
     #[allow(dead_code)]
     pub(crate) fn get_with_guard(
         &self,
-        id: BackingId,
+        id: RegionId,
     ) -> Option<(BackingEntry, Option<Arc<OwnedFd>>)> {
         let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
         guard

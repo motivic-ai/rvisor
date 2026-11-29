@@ -135,7 +135,7 @@ pub struct IngestResult {
 /// Reads `manifest.json`, selects the requested `opts.repo_tag` (or the first image entry),
 /// extracts optional image runtime config JSON, and applies all `Layers` in exact order
 /// (auto-detecting raw `.tar` vs gzip `.tar.gz` layers by magic bytes `0x1f 0x8b`).
-pub fn ingest_docker_save<S: BlobStore>(
+pub fn ingest_docker_save<S: BlobStore + ?Sized>(
     store: &S,
     tar_reader: impl Read,
     opts: &IngestOptions,
@@ -199,7 +199,7 @@ pub fn ingest_docker_save<S: BlobStore>(
 }
 
 /// Ingest an OCI Image Layout tarball (raw `.tar` or gzip-compressed `.tar.gz`) into `store`.
-pub fn ingest_oci_tar<S: BlobStore>(
+pub fn ingest_oci_tar<S: BlobStore + ?Sized>(
     store: &S,
     tar_reader: impl Read,
     opts: &IngestOptions,
@@ -211,7 +211,7 @@ pub fn ingest_oci_tar<S: BlobStore>(
 
 /// Ingest an unpacked OCI Image Layout directory (`oci-layout`, `index.json`, `blobs/...`)
 /// into `store`.
-pub fn ingest_oci_dir<S: BlobStore>(
+pub fn ingest_oci_dir<S: BlobStore + ?Sized>(
     store: &S,
     dir: &Path,
     opts: &IngestOptions,
@@ -236,7 +236,7 @@ pub fn ingest_oci_dir<S: BlobStore>(
 }
 
 /// Ingest a local host directory tree as a single-layer image into `store`.
-pub fn ingest_dir<S: BlobStore>(
+pub fn ingest_dir<S: BlobStore + ?Sized>(
     store: &S,
     root: &Path,
     config: ImageConfig,
@@ -262,7 +262,7 @@ pub fn ingest_dir<S: BlobStore>(
 
 /// Build a minimal rootfs image containing a single executable binary at `bin_path_in_guest`
 /// (creating any intermediate directories with mode `0o755`, binary mode `0o755`).
-pub fn ingest_single_binary<S: BlobStore>(
+pub fn ingest_single_binary<S: BlobStore + ?Sized>(
     store: &S,
     bin_path_in_guest: &str,
     bytes: &[u8],
@@ -310,7 +310,7 @@ trait ArchiveSource {
     }
 }
 
-fn ingest_oci_source<S: BlobStore, A: ArchiveSource>(
+fn ingest_oci_source<S: BlobStore + ?Sized, A: ArchiveSource>(
     store: &S,
     source: &A,
     opts: &IngestOptions,
@@ -1087,7 +1087,7 @@ impl TreeState {
     }
 
     /// Stream and apply a single tar layer (raw or gzip-compressed) at 1-based `layer_idx`.
-    fn apply_tar_layer<S: BlobStore>(
+    fn apply_tar_layer<S: BlobStore + ?Sized>(
         &mut self,
         store: &S,
         layer_reader: impl Read,
@@ -1296,7 +1296,7 @@ impl TreeState {
 
     /// Assign canonical image-local inode IDs, persist deduplicated/packed file data blobs,
     /// encode the `RVIM` [`ImageIndex`] inside an [`IndexEnvelope`], and store it in `store`.
-    fn finalize<S: BlobStore>(
+    fn finalize<S: BlobStore + ?Sized>(
         &self,
         store: &S,
         config: ImageConfig,
@@ -1703,7 +1703,7 @@ fn parse_pax_timestamp(raw: &str) -> Option<(i64, u32)> {
     }
 }
 
-fn read_tar_file_content<S: BlobStore, R: Read>(
+fn read_tar_file_content<S: BlobStore + ?Sized, R: Read>(
     store: &S,
     entry: &mut tar::Entry<'_, R>,
     blob_cap: usize,
@@ -1777,7 +1777,7 @@ fn normalize_path_components(raw: &[u8]) -> Result<Vec<Vec<u8>>, ImageError> {
 // Host Directory Walk (`ingest_dir`)
 // ---------------------------------------------------------------------------
 
-fn walk_host_dir<S: BlobStore>(
+fn walk_host_dir<S: BlobStore + ?Sized>(
     store: &S,
     host_dir: &Path,
     dir_node_idx: usize,
@@ -1887,7 +1887,7 @@ fn walk_host_dir<S: BlobStore>(
     Ok(())
 }
 
-fn read_host_file_content<S: BlobStore>(
+fn read_host_file_content<S: BlobStore + ?Sized>(
     store: &S,
     path: &Path,
     size: u64,

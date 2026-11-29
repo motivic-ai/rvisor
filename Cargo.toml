@@ -45,11 +45,13 @@ rvisor-worker-switch = { path = "crates/rvisor-worker-switch" }
 rvisor-infra-log = { path = "crates/rvisor-infra-log" }
 rvisor-infra-membership = { path = "crates/rvisor-infra-membership" }
 rvisor-infra-scheduler = { path = "crates/rvisor-infra-scheduler" }
+rvisor-infra-data = { path = "crates/rvisor-infra-data" }
 
 # Shared tier
 rvisor-protocol = { path = "crates/rvisor-protocol" }
 rvisor-blob = { path = "crates/rvisor-blob" }
 rvisor-ring = { path = "crates/rvisor-ring" }
+rvisor-lease = { path = "crates/rvisor-lease" }
 
 # Clients and tools
 rvisor-sdk = { path = "crates/rvisor-sdk" }
