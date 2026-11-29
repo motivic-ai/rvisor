@@ -34,16 +34,20 @@ pub mod edge;
 pub mod server;
 pub mod wire;
 
-pub use server::{RequestContext, RpcHandler, RvrpServer, RvrpServerConfig, ServerStream};
+pub use server::{
+    LazyResponder, RequestContext, RpcHandler, RvrpServer, RvrpServerConfig, ServerStream,
+    UnaryAction, UnaryResponder,
+};
 pub use wire::{
-    CURRENT_PROTOCOL_VERSION, CallOptions, ClientConn, ClientConnectConfig, ClientStream,
-    DATA_METHOD_BASE, DEFAULT_CONN_WINDOW, DEFAULT_MAX_MSG_BYTES, DEFAULT_STREAM_WINDOW,
-    EDGE_METHOD_MAX, EDGE_METHOD_MIN, FLAG_ACK, FLAG_DURABLE, FLAG_END_STREAM, FLAG_HALF_CLOSE,
-    FLAG_HAS_DETAILS, FLAG_NO_META, FLAG_STALE_OK, FRAME_CANCEL, FRAME_DATA, FRAME_END_STREAM,
-    FRAME_GOAWAY, FRAME_HEADER_LEN, FRAME_HELLO, FRAME_OPEN, FRAME_PING, FRAME_WINDOW_UPDATE,
-    FrameHeader, HelloPayload, KNOWN_FLAGS_MASK, MAX_HARD_FRAME_PAYLOAD, MIN_PROTOCOL_VERSION,
-    MioTransport, OpenMeta, OutBuf, RVRP_MAGIC, RawFrame, RecvItem, RpcError, StatusCode,
-    SyncClientConn, WireBuf, WireCursor, build_client_tls_config, build_server_tls_config,
-    data_method_id, decode_end_stream_payload, decode_open_payload, decode_open_payload_with_flags,
-    encode_end_stream_payload, encode_open_payload,
+    ADAPTIVE_READ_CAP_CEILING, CURRENT_PROTOCOL_VERSION, CallOptions, ClientConn,
+    ClientConnectConfig, ClientStream, DATA_METHOD_BASE, DEFAULT_CONN_WINDOW,
+    DEFAULT_MAX_MSG_BYTES, DEFAULT_STREAM_WINDOW, EDGE_METHOD_MAX, EDGE_METHOD_MIN, FLAG_ACK,
+    FLAG_DURABLE, FLAG_END_STREAM, FLAG_HALF_CLOSE, FLAG_HAS_DETAILS, FLAG_NO_META, FLAG_STALE_OK,
+    FRAME_CANCEL, FRAME_DATA, FRAME_END_STREAM, FRAME_GOAWAY, FRAME_HEADER_LEN, FRAME_HELLO,
+    FRAME_OPEN, FRAME_PING, FRAME_WINDOW_UPDATE, FrameHeader, HelloPayload, KNOWN_FLAGS_MASK,
+    MAX_HARD_FRAME_PAYLOAD, MAX_READ_BYTES_PER_TICK, MIN_PROTOCOL_VERSION, MioTransport, OpenMeta,
+    OutBuf, RVRP_MAGIC, RawFrame, RecvItem, RpcError, StatusCode, SyncClientConn, UnaryCall,
+    WireBuf, WireCursor, build_client_tls_config, build_server_tls_config, data_method_id,
+    decode_end_stream_payload, decode_open_payload, decode_open_payload_with_flags,
+    effective_read_cap_per_tick, encode_end_stream_payload, encode_open_payload,
 };

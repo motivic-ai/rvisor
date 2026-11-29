@@ -4081,8 +4081,10 @@ impl StubProcess {
     fn rpc_munmap(&self, addr: u64, len: u64) -> Result<(), PlatformError> {
         let mut mm = self.lock_mm();
         self.mm_rpc_locked(&mut mm, CMD_MUNMAP, [addr, len, 0, 0, 0, 0], None)?;
-        // Backings are released after their last unmap: stop pinning them in the stub.
-        self.close_dead_fds_locked(&mut mm)
+        // Backings are released after their last unmap: stop pinning them in the stub. The
+        // unmap already took effect, so a failed close (stub already killed) is not its error.
+        let _ = self.close_dead_fds_locked(&mut mm);
+        Ok(())
     }
 
     fn rpc_get_fp(&self, t: &StubThread) -> Result<FpState, PlatformError> {

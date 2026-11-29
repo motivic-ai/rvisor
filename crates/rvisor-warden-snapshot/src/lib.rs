@@ -17,23 +17,24 @@ pub mod schema;
 
 pub use capture::{
     BackgroundCommitHandle, CaptureInput, CaptureOptions, CleanPageRecord, CommittedSnapshot,
-    FrozenExtentHold, FrozenSnapshot, InMemoryForkResult, SnapshotCommitStats, SnapshotEngine,
-    SnapshotLineage, SnapshotTableSource, TableLineage, TableSource, TransientSecretsProvider,
-    alloc_family_id,
+    FrozenExtentHold, FrozenSnapshot, InMemoryForkResult, LazyBackedRange, SnapshotCommitStats,
+    SnapshotEngine, SnapshotLineage, SnapshotTableSource, TableLineage, TableSource,
+    TransientSecretsProvider, alloc_family_id,
 };
 pub use error::SnapshotError;
 pub use extent_tree::{
     DEFAULT_MAX_INTERNAL_CHILDREN, DEFAULT_MAX_LEAF_ENTRIES, EXTENT_TREE_MAGIC,
     EXTENT_TREE_VERSION, ExtentBacking, ExtentEntry, ExtentKey, ExtentTreeConfig, ExtentTreeNode,
     ExtentTreeReader, ExtentTreeWriteStats, ExtentTreeWriter, ExtentUpdate, InternalChild,
-    OBJECT_NS_ADDRESS_SPACE, OBJECT_NS_FILE_CONTENT, OBJECT_NS_GPU_MEMORY, address_space_object_id,
-    file_content_object_id, gpu_memory_object_id,
+    MAX_TREE_DEPTH, OBJECT_NS_ADDRESS_SPACE, OBJECT_NS_FILE_CONTENT, OBJECT_NS_GPU_MEMORY,
+    address_space_object_id, file_content_object_id, gpu_memory_object_id,
 };
 pub use manifest::{
-    CapturedTaskState, FileContentDesc, FsRootRef, GpuSnapshotMeta, MIN_SNAPSHOT_MANIFEST_VERSION,
-    MemorySpaceDesc, SNAPSHOT_MANIFEST_MAGIC, SNAPSHOT_MANIFEST_VERSION, SavedClocks,
-    SnapshotManifest, SnapshotMode, SnapshotParts, TABLE_IMAGE_INDEX_MAGIC,
-    TABLE_IMAGE_INDEX_VERSION, TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc,
+    CapturedTaskState, FileContentDesc, FsRootRef, GpuSnapshotMeta, MAX_TABLE_IMAGE_BYTES,
+    MAX_TABLE_IMAGE_SLICES, MIN_SNAPSHOT_MANIFEST_VERSION, MemorySpaceDesc,
+    SNAPSHOT_MANIFEST_MAGIC, SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest,
+    SnapshotMode, SnapshotParts, TABLE_IMAGE_INDEX_MAGIC, TABLE_IMAGE_INDEX_VERSION,
+    TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc,
 };
 pub use passes::{ExposureTracker, PassMetrics, PassPolicy, PassScheduler, PassTrigger};
 pub use profile::{
