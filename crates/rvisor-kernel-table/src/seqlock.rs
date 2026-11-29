@@ -159,6 +159,9 @@ impl Drop for SeqWriteGuard<'_> {
 
 impl AtomicRow for SeqLock {
     const PLAIN_SIZE: usize = 4;
+    // Never direct-mappable: `restore_bytes` must always clear the odd writer
+    // bit (`& !1`) so a corrupt snapshot cannot cause infinite reader spin.
+    const DIRECT_MAP_COMPATIBLE: bool = false;
 
     #[inline]
     fn new_zeroed() -> Self {
@@ -172,7 +175,7 @@ impl AtomicRow for SeqLock {
 
     #[inline]
     fn snapshot_bytes(&self, dst: &mut [u8]) {
-        self.seq.load(Ordering::Relaxed).write_plain(dst);
+        self.seq.load(Ordering::Acquire).write_plain(dst);
     }
 
     #[inline]

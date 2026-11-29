@@ -454,3 +454,132 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         Err(WireError::InvalidField(_))
     ));
 }
+
+#[test]
+fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
+    use rvisor_protocol::{
+        LeaseRenewRequest, LeaseRenewResponse, ShardWatermark, SnapshotMode, SnapshotRequest,
+        SnapshotResponse, SnapshotStatus, TelemetryBatch,
+    };
+
+    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(negotiate_protocol_version(1, 1), Some(1));
+    assert_eq!(negotiate_protocol_version(1, 2), Some(2));
+    assert_eq!(negotiate_protocol_version(2, 2), Some(2));
+
+    let v2_worker_msgs = [
+        WorkerMessage::TelemetryBatch(TelemetryBatch {
+            worker_id: 42,
+            lease_term: LeaseTerm(7),
+            region_id: 1,
+            az_id: 3,
+            vpc_id: 900,
+            free_cpu_millis: 12_000,
+            free_memory_mib: 32_768,
+            active_jobs: 19,
+            pending_exits: 2,
+            draining: true,
+            drain_deadline_ms: 120_000,
+            reclaim_notice_received: true,
+            reclaim_deadline_ms: 95_000,
+            exposure_bytes: 256 * 1024 * 1024,
+            drain_rate_bps: 1024 * 1024 * 1024,
+            watermarks: vec![
+                ShardWatermark {
+                    shard_id: 0,
+                    last_applied_sequence: 1001,
+                },
+                ShardWatermark {
+                    shard_id: 7,
+                    last_applied_sequence: 55_432,
+                },
+            ],
+        }),
+        WorkerMessage::LeaseRenewRequest(LeaseRenewRequest {
+            worker_id: 42,
+            current_lease_term: LeaseTerm(7),
+            draining: false,
+            drain_until_ms: 0,
+        }),
+        WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+            worker_id: 42,
+            lease_term: LeaseTerm(8),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            accepted: true,
+        }),
+        WorkerMessage::SnapshotRequest(SnapshotRequest {
+            leader_term: LeaderTerm(11),
+            lease_term: LeaseTerm(8),
+            job_id: JobId::new(2, 99),
+            epoch: PlacementEpoch(4),
+            mode: SnapshotMode::Stop,
+        }),
+        WorkerMessage::SnapshotResponse(SnapshotResponse {
+            job_id: JobId::new(2, 99),
+            epoch: PlacementEpoch(4),
+            status: SnapshotStatus::Committed,
+            manifest: BlobId::new(BlobTag::default(), [0x5A; 32]),
+            dirty_bytes: 16 * 1024 * 1024,
+            message: String::new(),
+        }),
+    ];
+
+    for (i, msg) in v2_worker_msgs.iter().enumerate() {
+        // v2 round-trip succeeds.
+        let frame = msg
+            .encode_frame_with_version(2, 500 + i as u64)
+            .expect("encode v2 worker message");
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode v2 worker message");
+        assert_eq!(hdr.version, 2);
+        assert_eq!(hdr.correlation_id, 500 + i as u64);
+        assert_eq!(&decoded, msg);
+
+        // Encoding with v1 is rejected cleanly.
+        assert_eq!(
+            msg.encode_frame_with_version(1, 500 + i as u64),
+            Err(WireError::UnsupportedVersion(1))
+        );
+        // Decoding a v2 msg_type tagged with header version 1 is rejected cleanly.
+        assert_eq!(
+            WorkerMessage::decode_payload(1, hdr.msg_type, &frame[FrameHeader::WIRE_LEN..]),
+            Err(WireError::UnsupportedVersion(1))
+        );
+    }
+
+    // WardenControlMessage v2 RenewLease / RenewLeaseAck round-trip and v1 rejection.
+    for (i, msg) in [
+        WardenControlMessage::RenewLease {
+            lease_deadline_ms: 45_000,
+        },
+        WardenControlMessage::RenewLeaseAck,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let frame = msg
+            .encode_frame_with_version(2, 900 + i as u64)
+            .expect("encode v2 warden message");
+        let (hdr, decoded) =
+            WardenControlMessage::decode_frame(&frame).expect("decode v2 warden message");
+        assert_eq!(hdr.version, 2);
+        assert_eq!(&decoded, msg);
+        assert_eq!(
+            msg.encode_frame_with_version(1, 900 + i as u64),
+            Err(WireError::UnsupportedVersion(1))
+        );
+        assert_eq!(
+            WardenControlMessage::decode_payload(1, hdr.msg_type, &frame[FrameHeader::WIRE_LEN..]),
+            Err(WireError::UnsupportedVersion(1))
+        );
+    }
+
+    // Wire v1 messages continue to round-trip identically under version 1 (N - 1).
+    let v1_ready = WardenControlMessage::Ready
+        .encode_frame_with_version(1, 77)
+        .expect("encode v1 Ready");
+    let (hdr, decoded) = WardenControlMessage::decode_frame(&v1_ready).expect("decode v1 Ready");
+    assert_eq!(hdr.version, 1);
+    assert_eq!(decoded, WardenControlMessage::Ready);
+}

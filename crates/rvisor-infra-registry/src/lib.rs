@@ -50,6 +50,7 @@ pub mod gc;
 pub mod http;
 pub mod registry;
 pub mod roots;
+pub mod staging;
 pub mod state;
 pub mod uploader;
 
@@ -61,6 +62,12 @@ pub use registry::{ManifestRegistry, MarkLease};
 pub use roots::{
     InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource,
     ShardLogLiveRootSource, VolumeRootSource, VolumeRoots,
+};
+pub use staging::{
+    BlobCollector, CollectionSummary, CondemnOutcome, CondemnPhaseResult, LocalStagingTier,
+    ResurrectOutcome, StagingBlobStore, StagingGarbageCollector, StagingGcConfig, StagingGcReport,
+    StagingLookupStats, StagingMarkResult, StagingTier, StagingUploadOutcome, StoreStagingTier,
+    UploaderCheckOutcome,
 };
 pub use state::{
     BuildEntry, ManifestMetadata, RegistryState, ReservationEntry, ReservationId, STATE_FILE_NAME,
