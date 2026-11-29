@@ -641,23 +641,23 @@ fn write_manifest_atomic(
     if merge_existing
         && let Ok(existing_text) = fs::read_to_string(manifest_path)
         && let Ok(existing_val) = crate::json::parse(&existing_text)
-        && let Some(existing_outcomes) = existing_val.get("outcomes").and_then(JsonValue::as_array)
+        && let Some(existing_targets) = existing_val.get("targets").and_then(JsonValue::as_array)
         && let JsonValue::Object(ref mut obj) = final_json
-        && let Some(JsonValue::Array(new_outcomes)) = obj.get("outcomes").cloned()
+        && let Some(JsonValue::Array(new_targets)) = obj.get("targets").cloned()
     {
         let mut by_name: BTreeMap<String, JsonValue> = BTreeMap::new();
-        for item in existing_outcomes {
+        for item in existing_targets {
             if let Some(name) = item.get("name").and_then(JsonValue::as_str) {
                 by_name.insert(name.to_string(), item.clone());
             }
         }
-        for item in new_outcomes {
+        for item in new_targets {
             if let Some(name) = item.get("name").and_then(JsonValue::as_str) {
                 by_name.insert(name.to_string(), item);
             }
         }
         obj.insert(
-            "outcomes".into(),
+            "targets".into(),
             JsonValue::Array(by_name.into_values().collect()),
         );
     }
@@ -1617,5 +1617,61 @@ pub fn format_duration_ms(ms: u64) -> String {
         format!("{:.2}s", d.as_secs_f64())
     } else {
         format!("{ms}ms")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn write_manifest_atomic_merges_existing_targets_on_filtered_build() {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let dir = env::temp_dir().join(format!(
+            "rvisor-manifest-merge-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("manifest.json");
+
+        let make_report = |name: &str| BuildReport {
+            arch: Arch::X86_64,
+            compiler: "g++".into(),
+            out_dir: dir.clone(),
+            cache_dir: dir.clone(),
+            deps_elapsed_ms: 0,
+            util_elapsed_ms: 0,
+            libs_elapsed_ms: 0,
+            targets_elapsed_ms: 1,
+            total_elapsed_ms: 1,
+            outcomes: vec![TargetBuildOutcome {
+                name: name.into(),
+                is_helper: false,
+                tier: Some(Tier::G1Adjacent),
+                categories: Vec::new(),
+                status: BuildStatus::Built,
+                duration_ms: 1,
+                binary_size_bytes: Some(1234),
+                verified_static: true,
+                error: None,
+            }],
+        };
+
+        write_manifest_atomic(&manifest, &make_report("brk_test"), false).unwrap();
+        write_manifest_atomic(&manifest, &make_report("mmap_test"), true).unwrap();
+
+        let parsed = crate::json::parse(&fs::read_to_string(&manifest).unwrap()).unwrap();
+        let names: Vec<&str> = parsed
+            .get("targets")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("name").and_then(JsonValue::as_str))
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(names, vec!["brk_test", "mmap_test"]);
     }
 }
