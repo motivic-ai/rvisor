@@ -416,9 +416,10 @@ fn run_plane_snapshot(
     let traces = plane.traces();
     for s in &mut clones {
         for (stage, _) in &STAGES[..CREATE_STAGES] {
-            if let Some(&ns) = traces.get(&((*stage).to_owned(), s.job.clone())) {
-                s.stages_ns.insert(stage, ns);
-            }
+            let ns = traces
+                .get(&((*stage).to_owned(), s.job.clone()))
+                .ok_or_else(|| format!("stage trace `{stage}` missing for clone {}", s.job))?;
+            s.stages_ns.insert(stage, *ns);
         }
     }
     Ok((clones, stop, resume))
@@ -972,7 +973,7 @@ fn format_spread(trials: &[Trial]) -> String {
         let p50s: Vec<f64> = trials
             .iter()
             .filter_map(|t| t.snapshot.rows.get(idx)?.1.as_ref().ok())
-            .map(|xs| percentile(xs, 50.0))
+            .map(|xs| percentile(xs, 50))
             .collect();
         if p50s.is_empty() {
             let _ = writeln!(out, "{label}: not measured");

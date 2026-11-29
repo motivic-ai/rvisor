@@ -9,9 +9,8 @@ use std::fmt;
 use std::io::{Read, Write};
 
 use rvisor_protocol::{
-    Attempt, BlobId, Digest, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId,
-    LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, ShardId, TenantId, WireError,
-    WorkerId,
+    Attempt, BlobId, Digest, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, LeaderTerm,
+    LeaseTerm, PlacementEpoch, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
 };
 
 use crate::log::{CreateOutcome, ExitOutcome, JobState, LiveJobRoot, PlacementOutcome};

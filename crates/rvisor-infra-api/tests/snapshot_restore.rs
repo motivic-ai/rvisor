@@ -729,7 +729,7 @@ fn http_restore_from_another_tenants_manifest_is_404_like_an_unknown_one() {
     let (status, body) = stack.post_as(
         KEY_B,
         "/v1/sandboxes",
-        &format!(r#"{{"mode":"resume"{}}}"#, &job_field(job_b)),
+        &format!(r#"{{"mode":"resume"{}}}"#, job_field(job_b)),
     );
     assert_eq!(status, 400, "{body}");
 

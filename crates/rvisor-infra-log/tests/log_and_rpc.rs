@@ -2414,7 +2414,10 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
     plain
         .record_manifest_owner(term, JobId::new(shard, 1), m1)
         .unwrap();
-    assert_eq!(plain.encode_snapshot().unwrap().len(), plain_snap.len() + 8 + 40);
+    assert_eq!(
+        plain.encode_snapshot().unwrap().len(),
+        plain_snap.len() + 8 + 40
+    );
 
     // Over the RPC surface the tenant still comes from the job, not from the caller.
     let shared = SharedShardLog::new(log);
@@ -2424,7 +2427,10 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
             manifest: [0xA3; 32],
         })
         .unwrap();
-    assert_eq!(reply, ControlMessage::RecordManifestOwnerReply { error: None });
+    assert_eq!(
+        reply,
+        ControlMessage::RecordManifestOwnerReply { error: None }
+    );
     let owned = |tenant_id| {
         shared
             .handle_control_message(ControlMessage::ManifestOwned {
@@ -2434,7 +2440,10 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
             .unwrap()
     };
     assert_eq!(owned(7), ControlMessage::ManifestOwnedReply { owned: true });
-    assert_eq!(owned(99), ControlMessage::ManifestOwnedReply { owned: false });
+    assert_eq!(
+        owned(99),
+        ControlMessage::ManifestOwnedReply { owned: false }
+    );
     assert!(matches!(
         shared
             .handle_control_message(ControlMessage::RecordManifestOwner {
