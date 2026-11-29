@@ -1,9 +1,11 @@
 //! `JobTier::Batch` deferral: the backlog of batch jobs waiting for room, their start deadlines
-//! converted to monotonic instants, and the fleet-wide room a waiting batch job may take.
+//! converted to monotonic instants, and the room a shard may give them.
 //!
-//! A waiting batch job is placed only in a pass that leaves no other job waiting, and only while
-//! the fleet keeps [`BATCH_FLEET_HEADROOM_PERCENT`] of its CPU and memory free after it. At its
-//! start deadline it joins the ordinary queue and is placed as spot.
+//! A waiting batch job is offered only after the ordinary pass, in a pass that dispatched nothing
+//! else, and only within this shard's share of the fleet's room above
+//! [`BATCH_FLEET_HEADROOM_PERCENT`]. The fleet keeps that headroom while at most `shards`
+//! schedulers place onto it; with more, each extra shard can take another share per telemetry
+//! interval. At its start deadline a batch job joins the ordinary queue and is placed as spot.
 
 use std::collections::BTreeSet;
 use std::ops::Bound;
@@ -14,13 +16,18 @@ use rvisor_protocol::JobId;
 use crate::reservations::ReservationTracker;
 use crate::table::{REGION_FLAG_HOST_ELIGIBLE, WorkerTable};
 
-/// Share of the fleet's CPU and memory that waiting batch jobs leave free for other work.
+/// Share of the fleet's CPU and memory that waiting batch jobs leave free for other work. It holds
+/// while at most `--batch-room-shards` schedulers place onto the fleet; `S` schedulers configured
+/// with `n < S` can together take `S/n` times the room per telemetry interval (issue #513).
 pub const BATCH_FLEET_HEADROOM_PERCENT: u64 = 50;
 
-/// Longest deferral the scheduler honours; a later deadline is treated as this far away.
-pub const MAX_BATCH_DEFER_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+/// Longest deferral the scheduler honours: the API's bound plus an hour of clock skew.
+pub const MAX_BATCH_DEFER_MS: u64 = rvisor_infra_log::MAX_BATCH_WITHIN_MS + 60 * 60 * 1000;
 
 /// Convert a wall-clock start deadline to the monotonic instant it is promoted at.
+///
+/// The conversion happens once, at ingest: a scheduler clock that is behind (or ahead) of the
+/// API's by `E` starts the job `E` later (or earlier), until the record is ingested again.
 pub fn batch_promote_at(deadline_unix_ms: u64, now_unix_ms: u64, now: Instant) -> Instant {
     let wait_ms = deadline_unix_ms
         .saturating_sub(now_unix_ms)
@@ -36,8 +43,9 @@ pub struct FleetRoom {
 }
 
 impl FleetRoom {
-    /// Room over eligible workers, net of this shard's unreflected reservations, in `O(W + R)`.
-    pub fn measure(table: &WorkerTable, reservations: &ReservationTracker) -> Self {
+    /// This shard's `1/shards` share of the room over eligible workers, net of its own unreflected
+    /// reservations, in `O(W + R)`.
+    pub fn measure(table: &WorkerTable, reservations: &ReservationTracker, shards: u16) -> Self {
         let eligible = |idx: usize| table.region_flags[idx] & REGION_FLAG_HOST_ELIGIBLE != 0;
         let (mut free_cpu, mut free_mem, mut total_cpu, mut total_mem) = (0u64, 0u64, 0u64, 0u64);
         for idx in (0..table.len()).filter(|&i| eligible(i)) {
@@ -52,9 +60,12 @@ impl FleetRoom {
                 free_mem = free_mem.saturating_sub(u64::from(totals.memory_mib));
             }
         }
+        let shards = u64::from(shards.max(1));
         Self {
-            cpu_millis: free_cpu.saturating_sub(total_cpu * BATCH_FLEET_HEADROOM_PERCENT / 100),
-            memory_mib: free_mem.saturating_sub(total_mem * BATCH_FLEET_HEADROOM_PERCENT / 100),
+            cpu_millis: free_cpu.saturating_sub(total_cpu * BATCH_FLEET_HEADROOM_PERCENT / 100)
+                / shards,
+            memory_mib: free_mem.saturating_sub(total_mem * BATCH_FLEET_HEADROOM_PERCENT / 100)
+                / shards,
         }
     }
 
@@ -70,7 +81,8 @@ impl FleetRoom {
     }
 }
 
-/// Waiting batch jobs ordered by promotion instant, with a rotating window for opportunistic fill.
+/// Waiting batch jobs ordered by promotion instant. Fill windows start at the earliest deadline
+/// and move past it only after a window that placed nothing.
 #[derive(Debug, Default)]
 pub struct BatchBacklog {
     waiting: BTreeSet<(Instant, JobId)>,
@@ -113,6 +125,11 @@ impl BatchBacklog {
             Some(&(at, _)) if at <= now => self.waiting.pop_first(),
             _ => None,
         }
+    }
+
+    /// Start the next window at the earliest deadline again.
+    pub fn rewind(&mut self) {
+        self.cursor = None;
     }
 
     /// Up to `n` entries after the previous window, wrapping to the earliest deadline.
@@ -172,6 +189,8 @@ mod tests {
         assert_eq!(ids(b.window(2)), vec![3, 2]);
         assert_eq!(ids(b.window(2)), vec![1]);
         assert_eq!(ids(b.window(2)), vec![5, 4]);
+        b.rewind();
+        assert_eq!(ids(b.window(2)), vec![5, 4]);
 
         let later = now + Duration::from_secs(7);
         assert_eq!(b.pop_due(later).map(|(_, j)| j.sequence), Some(5));
@@ -206,12 +225,19 @@ mod tests {
         res.record(1, JobId::new(0, 9), 500, 1000);
         res.record(3, JobId::new(0, 10), 500, 1000);
 
-        let mut room = FleetRoom::measure(&table, &res);
+        let mut room = FleetRoom::measure(&table, &res, 1);
         assert_eq!(
             room,
             FleetRoom {
                 cpu_millis: 4000 + 3000 - 500 - 4000,
                 memory_mib: 8000 + 6000 - 1000 - 8000,
+            }
+        );
+        assert_eq!(
+            FleetRoom::measure(&table, &res, 2),
+            FleetRoom {
+                cpu_millis: 1250,
+                memory_mib: 2500,
             }
         );
         assert!(room.take(2000, 2000));
@@ -222,7 +248,7 @@ mod tests {
         table.set_draining(2, true);
         table.refresh_host_eligibility(now);
         assert_eq!(
-            FleetRoom::measure(&table, &res),
+            FleetRoom::measure(&table, &res, 1),
             FleetRoom {
                 cpu_millis: 4000 - 500 - 2000,
                 memory_mib: 8000 - 1000 - 4000,

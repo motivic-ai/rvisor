@@ -24,3 +24,9 @@ pub use server::{
 };
 pub use util::{FastBuildHasher, FastHasher};
 pub use wal::SyncMode;
+
+/// Shortest `within_ms` the API accepts for a `JobTier::Batch` create (60 s, interim).
+pub const MIN_BATCH_WITHIN_MS: u64 = 60_000;
+
+/// Longest `within_ms` the API accepts for a `JobTier::Batch` create (7 days).
+pub const MAX_BATCH_WITHIN_MS: u64 = 7 * 24 * 60 * 60 * 1000;

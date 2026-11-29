@@ -78,6 +78,9 @@ const MAX_REMEMBERED_IDENTITIES: usize = 16_384;
 /// lookups so long-lived schedulers never grow memory unboundedly on repeated invalid creates.
 pub const MAX_REFUSED_JOBS_HISTORY: usize = 16_384;
 const INITIAL_RETRY_BACKOFF_MS: u64 = 10;
+/// Pause after a batch fill that placed nothing, so an unplaceable backlog head is not offered
+/// to the plugin on every pass.
+const BATCH_FILL_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_RETRY_BACKOFF_MS: u64 = 1_000;
 
 /// Backing request-log mode for [`SchedulerServer`].
@@ -148,6 +151,8 @@ pub struct SchedulerConfig {
     pub telemetry_interval_ms: u32,
     /// Upper bound on concurrent inbound TCP connections.
     pub max_connections: usize,
+    /// Schedulers placing onto the same fleet; each gives waiting batch jobs `1/n` of the room.
+    pub batch_room_shards: u16,
 }
 
 impl SchedulerConfig {
@@ -165,6 +170,7 @@ impl SchedulerConfig {
             fence_margin_ms: DEFAULT_FENCE_MARGIN_MS,
             telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            batch_room_shards: 1,
         }
     }
 
@@ -180,6 +186,7 @@ impl SchedulerConfig {
             fence_margin_ms: DEFAULT_FENCE_MARGIN_MS,
             telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            batch_room_shards: 1,
         }
     }
 
@@ -194,6 +201,7 @@ impl SchedulerConfig {
             fence_margin_ms: DEFAULT_FENCE_MARGIN_MS,
             telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            batch_room_shards: 1,
         }
     }
 
@@ -519,6 +527,8 @@ struct SchedulerState {
     refused_job_order: VecDeque<JobId>,
     pending_queue: VecDeque<JobId>,
     batch_backlog: BatchBacklog,
+    batch_room_shards: u16,
+    batch_fill_after: Option<Instant>,
     pending_cancels: HashMap<RpcWaiterKey, PendingCancel>,
     pending_drains: HashMap<RpcWaiterKey, Arc<ReplySlot<DrainResponse>>>,
     pending_terminates: HashMap<RpcWaiterKey, Arc<ReplySlot<TerminateResponse>>>,
@@ -539,6 +549,8 @@ impl SchedulerState {
             refused_job_order: VecDeque::new(),
             pending_queue: VecDeque::new(),
             batch_backlog: BatchBacklog::new(),
+            batch_room_shards: 1,
+            batch_fill_after: None,
             pending_cancels: HashMap::new(),
             pending_drains: HashMap::new(),
             pending_terminates: HashMap::new(),
@@ -633,13 +645,18 @@ impl SchedulerState {
         }
     }
 
-    /// Waiting batch jobs offered this pass: none while other work waits, then a window of the
-    /// backlog cut to the fleet's room above [`crate::BATCH_FLEET_HEADROOM_PERCENT`].
+    fn batch_fill_due(&self, now: Instant) -> bool {
+        !self.batch_backlog.is_empty() && self.batch_fill_after.is_none_or(|at| now >= at)
+    }
+
+    /// One window of waiting batch jobs, cut to this shard's share of the fleet's room above
+    /// [`crate::BATCH_FLEET_HEADROOM_PERCENT`].
     fn batch_fill_candidates(&mut self, now: Instant) -> Vec<CandidateJob> {
-        if !self.pending_queue.is_empty() || self.batch_backlog.is_empty() {
-            return Vec::new();
-        }
-        let mut room = FleetRoom::measure(&self.worker_table, &self.reservations);
+        let mut room = FleetRoom::measure(
+            &self.worker_table,
+            &self.reservations,
+            self.batch_room_shards,
+        );
         if room == FleetRoom::default() {
             return Vec::new();
         }
@@ -814,8 +831,7 @@ impl SchedulerState {
             ready_jobs.push(cand);
         }
 
-        let may_fill = self.pending_queue.is_empty() && !self.batch_backlog.is_empty();
-        if ready_jobs.is_empty() && !may_fill {
+        if ready_jobs.is_empty() && !self.batch_fill_due(now) {
             return (Vec::new(), earliest_retry);
         }
 
@@ -832,8 +848,10 @@ impl SchedulerState {
                 &mut dispatches,
             );
         }
-        let fill = self.batch_fill_candidates(now);
-        if !fill.is_empty() {
+        // Batch fill runs after the ordinary pass has offered every ready job, and only when that
+        // pass dispatched nothing, so it takes nothing a waiting job could have used this pass.
+        if dispatches.is_empty() && self.batch_fill_due(now) {
+            let fill = self.batch_fill_candidates(now);
             self.place_candidates(
                 &fill,
                 plugin_host,
@@ -841,6 +859,12 @@ impl SchedulerState {
                 now,
                 &mut dispatches,
             );
+            if dispatches.is_empty() {
+                self.batch_fill_after = Some(now + BATCH_FILL_BACKOFF);
+            } else {
+                self.batch_fill_after = None;
+                self.batch_backlog.rewind();
+            }
         }
 
         (dispatches, earliest_retry)
@@ -854,6 +878,9 @@ impl SchedulerState {
         now: Instant,
         dispatches: &mut Vec<DispatchItem>,
     ) {
+        if chunk.is_empty() {
+            return;
+        }
         let leader_term = self.leader_term;
         let batch_reqs: Vec<BatchPlacementRequest> =
             chunk.iter().map(|c| c.batch_req.clone()).collect();
@@ -1554,7 +1581,10 @@ impl SchedulerServer {
             max_connections: config.max_connections,
             log: log_handle,
             plugin_host,
-            state: Mutex::new(SchedulerState::new(shard_id, initial_leader_term)),
+            state: Mutex::new(SchedulerState {
+                batch_room_shards: config.batch_room_shards.max(1),
+                ..SchedulerState::new(shard_id, initial_leader_term)
+            }),
             placement_cv: Condvar::new(),
             commit_cv: Condvar::new(),
             stop: AtomicBool::new(false),

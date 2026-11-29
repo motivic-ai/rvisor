@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! `JobTier::Batch`: deferred on a busy fleet, placed when room appears or on an idle fleet,
-//! placed as spot at its start deadline, and deferred across a scheduler restart.
+//! `JobTier::Batch`: deferred on a busy fleet, placed when room appears or on an idle fleet (also
+//! when another job is stuck), placed as spot at its start deadline, back in the backlog after a
+//! refusal, and deferred across a scheduler restart.
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -17,7 +18,7 @@ use rvisor_protocol::{
     AdmitDecision, AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason,
     ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
     JobId, JobKind, JobTier, JoinRequest, JoinResponse, PreemptionOutcome, RECORD_VERSION,
-    SpawnAdmitReply, SpawnItem, WorkerMessage,
+    RefusalReason, SpawnAdmitReply, SpawnItem, WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -203,6 +204,19 @@ fn wait_deferred(sched: &SchedulerServer, job_id: JobId, timeout: Duration) -> u
     }
 }
 
+fn refuse(stream: &mut TcpStream, item: &SpawnItem, corr: u64) {
+    send_frame(
+        stream,
+        &WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
+            request_id: item.request_id,
+            job_id: item.job_id,
+            attempt: item.attempt,
+            decision: AdmitDecision::Refused(RefusalReason::NoCapacity),
+        }),
+        corr,
+    );
+}
+
 fn exit(stream: &mut TcpStream, join: &JoinResponse, item: &SpawnItem, corr: u64) {
     send_frame(
         stream,
@@ -299,10 +313,11 @@ fn batch_is_placed_as_spot_at_its_start_deadline_on_a_busy_fleet() {
     let filler = create(&log, 1, JobTier::OnDemand, 3000, 0);
     wait_spawn(&mut steady, filler, Duration::from_secs(3));
 
-    let start_deadline = now_unix_ms() + 800;
+    let start_deadline = now_unix_ms() + 4_000;
     let batch = create(&log, 2, JobTier::Batch, 1500, start_deadline);
-    wait_deferred(&sched, batch, Duration::from_secs(1));
-    assert!(spawns_within(&mut reclaimable, Duration::from_millis(400)).is_empty());
+    wait_deferred(&sched, batch, Duration::from_secs(3));
+    let quiet = Duration::from_millis(start_deadline.saturating_sub(now_unix_ms() + 500));
+    assert!(spawns_within(&mut reclaimable, quiet).is_empty());
     assert!(spawns_within(&mut steady, Duration::from_millis(1)).is_empty());
 
     let (_, spawned_at) = wait_spawn(&mut reclaimable, batch, Duration::from_secs(3));
@@ -322,7 +337,7 @@ fn batch_is_placed_as_spot_at_its_start_deadline_on_a_busy_fleet() {
 #[test]
 fn deferral_survives_a_scheduler_restart_with_the_record_deadline() {
     let tmp = TempDir::new("rvisor-sched-batch-restart");
-    let start_deadline = now_unix_ms() + 2_000;
+    let start_deadline = now_unix_ms() + 5_000;
     let batch = {
         let mut sched =
             SchedulerServer::start(SchedulerConfig::embedded("127.0.0.1:0", tmp.0.clone()))
@@ -355,5 +370,85 @@ fn deferral_survives_a_scheduler_restart_with_the_record_deadline() {
         spawned_at < start_deadline + 2_000,
         "spawned {}ms late",
         spawned_at - start_deadline
+    );
+}
+
+/// Starts within 2 s although `blocker` stays waiting on the shard.
+fn batch_starts_past(sched: &SchedulerServer, log: &SharedShardLog, w: &mut TcpStream, seed: u8) {
+    let t0 = Instant::now();
+    let batch = create(log, seed, JobTier::Batch, 100, now_unix_ms() + 60_000);
+    wait_spawn(w, batch, Duration::from_secs(3));
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    assert!(sched.deferred_batch_jobs().is_empty());
+}
+
+#[test]
+fn a_job_larger_than_every_worker_does_not_hold_back_batch_on_an_idle_fleet() {
+    let sched =
+        SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0")).expect("start");
+    let log = sched.shared_log().expect("embedded log").clone();
+    let (mut w, _) = join(&sched, "idle", false);
+    create(&log, 1, JobTier::OnDemand, 100_000, 0);
+    assert!(spawns_within(&mut w, Duration::from_millis(300)).is_empty());
+    batch_starts_past(&sched, &log, &mut w, 2);
+}
+
+#[test]
+fn a_refused_job_in_backoff_does_not_hold_back_batch() {
+    let sched =
+        SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0")).expect("start");
+    let log = sched.shared_log().expect("embedded log").clone();
+    let (mut w, _) = join(&sched, "refuser", false);
+    let stuck = create(&log, 1, JobTier::OnDemand, 500, 0);
+    let (item, _) = wait_spawn(&mut w, stuck, Duration::from_secs(3));
+    refuse(&mut w, &item, 10);
+    batch_starts_past(&sched, &log, &mut w, 2);
+}
+
+#[test]
+fn on_demand_waiting_for_steady_capacity_does_not_hold_back_batch_on_idle_spot_workers() {
+    let sched =
+        SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0")).expect("start");
+    let log = sched.shared_log().expect("embedded log").clone();
+    let (mut steady, _) = join(&sched, "steady", false);
+    let (mut spot_a, _) = join(&sched, "spot-a", true);
+    let (mut spot_b, _) = join(&sched, "spot-b", true);
+    let full = create(&log, 1, JobTier::OnDemand, 4000, 0);
+    wait_spawn(&mut steady, full, Duration::from_secs(3));
+    create(&log, 2, JobTier::OnDemand, 1000, 0);
+
+    let t0 = Instant::now();
+    let batch = create(&log, 3, JobTier::Batch, 500, now_unix_ms() + 60_000);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let on_spot = loop {
+        assert!(Instant::now() < deadline, "batch never started");
+        if spawns_within(&mut spot_a, Duration::from_millis(50))
+            .iter()
+            .any(|i| i.job_id == batch)
+            || spawns_within(&mut spot_b, Duration::from_millis(50))
+                .iter()
+                .any(|i| i.job_id == batch)
+        {
+            break true;
+        }
+    };
+    assert!(on_spot);
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    assert!(spawns_within(&mut steady, Duration::from_millis(1)).is_empty());
+}
+
+#[test]
+fn a_refused_batch_job_goes_back_to_the_backlog_with_its_deadline() {
+    let sched =
+        SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0")).expect("start");
+    let log = sched.shared_log().expect("embedded log").clone();
+    let (mut w, _) = join(&sched, "refuser", false);
+    let start_deadline = now_unix_ms() + 60_000;
+    let batch = create(&log, 1, JobTier::Batch, 100, start_deadline);
+    let (item, _) = wait_spawn(&mut w, batch, Duration::from_secs(3));
+    refuse(&mut w, &item, 10);
+    assert_eq!(
+        wait_deferred(&sched, batch, Duration::from_secs(3)),
+        start_deadline
     );
 }

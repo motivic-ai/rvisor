@@ -93,10 +93,11 @@ impl TierQuota {
         Self::new(200, 100, 131_072)
     }
 
-    /// Default quota for `JobTier::Batch`: each step down the ladder doubles the one above.
-    /// A waiting batch job counts against it from acceptance, not from start.
+    /// Default quota for `JobTier::Batch`: the same as spot's (interim; whether a promoted batch
+    /// job is charged to the spot line is the owner's open question). A waiting batch job counts
+    /// against it from acceptance, not from start.
     pub const fn default_batch() -> Self {
-        Self::new(400, 200, 262_144)
+        Self::default_spot()
     }
 
     /// Effective token-bucket burst size.

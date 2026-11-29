@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
-use rvisor_infra_log::{JobQueryStatus, JobReadyStatus, JobState, stage_trace};
+use rvisor_infra_log::{
+    JobQueryStatus, JobReadyStatus, JobState, MAX_BATCH_WITHIN_MS, MIN_BATCH_WITHIN_MS, stage_trace,
+};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
     ExitRecord, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
@@ -43,8 +45,6 @@ const DEFAULT_MAX_PIDS: u32 = 256;
 const DEFAULT_MAX_OPEN_FDS: u32 = 1024;
 const DEFAULT_EGRESS_KBPS: u32 = 0;
 pub(crate) const DEFAULT_DEADLINE_OFFSET_MS: u64 = 300_000;
-/// Longest `within_ms` a batch create may ask for (7 days).
-pub(crate) const MAX_BATCH_WITHIN_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub(crate) const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
 const TERMINATE_PLACE_SLICE_MS: u64 = 500;
@@ -369,7 +369,7 @@ struct ParsedCreate {
     spec_digest: Digest,
     manifest_digest: Digest,
     tier: JobTier,
-    within_ms: Option<u64>,
+    within_ms: Option<Result<u64, String>>,
     preemption_outcome: PreemptionOutcome,
     explicit_preemption_outcome: bool,
     cpu_millis: u32,
@@ -491,25 +491,6 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
         }
     }
 
-    match (out.tier, out.within_ms) {
-        (JobTier::Batch, None) => {
-            return Err(CreateParseError::InvalidRequest(
-                "`within_ms` is required when tier is `batch`".to_owned(),
-            ));
-        }
-        (JobTier::Batch, Some(ms)) if ms == 0 || ms > MAX_BATCH_WITHIN_MS => {
-            return Err(CreateParseError::InvalidRequest(format!(
-                "`within_ms` must be between 1 and {MAX_BATCH_WITHIN_MS}"
-            )));
-        }
-        (JobTier::OnDemand | JobTier::Spot, Some(_)) => {
-            return Err(CreateParseError::InvalidRequest(
-                "`within_ms` is only valid when tier is `batch`".to_owned(),
-            ));
-        }
-        (JobTier::Batch, Some(_)) | (JobTier::OnDemand | JobTier::Spot, None) => {}
-    }
-
     Ok(out)
 }
 
@@ -544,6 +525,31 @@ fn validate_bare_create(parsed: &mut ParsedCreate) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// `batch_start_deadline_unix_ms` for a create accepted at `now_ms`: `now_ms + within_ms` for
+/// `JobTier::Batch`, `0` for every other tier.
+fn batch_start_deadline(
+    tier: JobTier,
+    within_ms: Option<Result<u64, String>>,
+    now_ms: u64,
+) -> Result<u64, String> {
+    match (tier, within_ms) {
+        (JobTier::Batch, None) => Err("`within_ms` is required when tier is `batch`".to_owned()),
+        (JobTier::Batch, Some(Err(msg))) => Err(msg),
+        (JobTier::Batch, Some(Ok(ms)))
+            if (MIN_BATCH_WITHIN_MS..=MAX_BATCH_WITHIN_MS).contains(&ms) =>
+        {
+            Ok(now_ms.saturating_add(ms))
+        }
+        (JobTier::Batch, Some(Ok(_))) => Err(format!(
+            "`within_ms` must be between {MIN_BATCH_WITHIN_MS} and {MAX_BATCH_WITHIN_MS}"
+        )),
+        (JobTier::OnDemand | JobTier::Spot, Some(_)) => {
+            Err("`within_ms` is only valid when tier is `batch`".to_owned())
+        }
+        (JobTier::OnDemand | JobTier::Spot, None) => Ok(0),
+    }
 }
 
 fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParseError> {
@@ -625,7 +631,7 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
     if let Some(v) = get_non_null(obj, "within_ms") {
         out.within_ms = Some(
             v.as_u64()
-                .ok_or_else(|| "`within_ms` must be an unsigned integer".to_owned())?,
+                .ok_or_else(|| "`within_ms` must be an unsigned integer".to_owned()),
         );
     }
     if let Some(v) =
@@ -719,7 +725,7 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
     if let Some(s) = kv.get("within_ms") {
         out.within_ms = Some(
             s.parse::<u64>()
-                .map_err(|_| format!("invalid within_ms `{s}`"))?,
+                .map_err(|_| format!("invalid within_ms `{s}`")),
         );
     }
     if let Some(s) = kv
@@ -835,6 +841,20 @@ fn handle_create_sandbox(
             );
         }
     }
+    let now_ms = now_unix_ms();
+    let batch_start_deadline_unix_ms =
+        match batch_start_deadline(parsed.tier, parsed.within_ms.take(), now_ms) {
+            Ok(d) => d,
+            Err(msg) => {
+                return HttpResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    &msg,
+                );
+            }
+        };
 
     match (parsed.runtime, auth) {
         (JobRuntime::Rvisor, _) | (JobRuntime::Bare, AuthIdentity::Admin) => {}
@@ -894,7 +914,6 @@ fn handle_create_sandbox(
         }
     }
 
-    let now_ms = now_unix_ms();
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
     let deadline_unix_ms = parsed
         .deadline_unix_ms
@@ -917,7 +936,7 @@ fn handle_create_sandbox(
         policy_id: parsed.policy_id,
         affinity_hint: AffinityHint::default(),
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),
-        batch_start_deadline_unix_ms: parsed.within_ms.map_or(0, |ms| now_ms.saturating_add(ms)),
+        batch_start_deadline_unix_ms,
     };
 
     let quota_mode = state.tenants.quota_mode_for(effective_tenant_id);
@@ -1052,8 +1071,8 @@ fn handle_create_sandbox(
             )
         };
 
-        let mut view = SandboxView::from_ready_status(&ready_status, Some(tier), Some(preemption));
-        view.batch_start_deadline_unix_ms = batch_deadline;
+        let view = SandboxView::from_ready_status(&ready_status, Some(tier), Some(preemption))
+            .with_batch_start_deadline(batch_deadline);
         return format_sandbox_response(&view, status_code, reason, wants_json, false);
     }
 
@@ -1070,9 +1089,8 @@ fn handle_create_sandbox(
             }
         }
     } else {
-        let mut view = SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome);
-        view.batch_start_deadline_unix_ms = job_req.batch_start_deadline_unix_ms;
-        view
+        SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome)
+            .with_batch_start_deadline(job_req.batch_start_deadline_unix_ms)
     };
 
     format_sandbox_response(&view, status_code, reason, wants_json, false)
@@ -1876,6 +1894,11 @@ pub(crate) struct SandboxView {
 }
 
 impl SandboxView {
+    fn with_batch_start_deadline(mut self, batch_start_deadline_unix_ms: u64) -> Self {
+        self.batch_start_deadline_unix_ms = batch_start_deadline_unix_ms;
+        self
+    }
+
     fn pending(job_id: JobId, tier: JobTier, preemption_outcome: PreemptionOutcome) -> Self {
         Self {
             job_id,
@@ -2551,7 +2574,7 @@ mod tests {
             .ok()
             .expect("batch tier should parse");
         assert_eq!(batch.tier, JobTier::Batch);
-        assert_eq!(batch.within_ms, Some(5));
+        assert_eq!(batch.within_ms, Some(Ok(5)));
         assert_eq!(job_tier_str(JobTier::Batch), "batch");
 
         // Unknown strings and non-strings return `InvalidJobKind` (400).

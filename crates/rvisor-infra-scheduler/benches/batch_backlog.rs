@@ -14,6 +14,10 @@
 //! - `on-demand, 100k placed`: the same, after 100,000 on-demand creates are placed (a control for
 //!   the size of the log and the scheduler's job table, without any batch job).
 //! - `batch fill, idle fleet`: 100,000 batch creates on an idle fleet, drained by the fill pass.
+//! - `trickle`: one on-demand create at a time (`TRICKLE` of them, each waited for) on a fleet
+//!   pre-filled to 20%, with no backlog, and with 100,000 batch jobs that fit the fleet's room but
+//!   no worker (a shape class no worker has), so every fill pass offers a full window to the
+//!   plugin and places nothing. Reports create-to-spawn latency percentiles.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -36,6 +40,7 @@ const WORKER_MEM: u32 = 1_000_000;
 const MEASURED: usize = 20_000;
 const BACKLOG: usize = 100_000;
 const TRIALS: usize = 3;
+const TRICKLE: usize = 2_000;
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -135,7 +140,7 @@ fn join_worker(sched: &SchedulerServer, idx: usize, spawned: Arc<AtomicU64>) -> 
     }
 }
 
-fn request(seq: u64, tier: JobTier, cpu: u32, mem: u32) -> JobCreateRequest {
+fn request(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape_class: u32) -> JobCreateRequest {
     let now = now_unix_ms();
     let mut request_id = [0u8; 16];
     request_id[..8].copy_from_slice(&seq.to_le_bytes());
@@ -144,7 +149,7 @@ fn request(seq: u64, tier: JobTier, cpu: u32, mem: u32) -> JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        shape_class: 1,
+        shape_class,
         tenant_id: 1,
         request_id,
         manifest_digest: [0; 32],
@@ -168,7 +173,7 @@ fn append(log: &SharedShardLog, seq: &mut u64, n: usize, tier: JobTier, cpu: u32
     let now = now_unix_ms();
     for _ in 0..n {
         *seq += 1;
-        log.append_create(None, request(*seq, tier, cpu, mem), now)
+        log.append_create(None, request(*seq, tier, cpu, mem, 1), now)
             .expect("append create");
     }
 }
@@ -274,6 +279,58 @@ fn fill_arm() -> f64 {
     BACKLOG as f64 / t0.elapsed().as_secs_f64()
 }
 
+/// Create-to-spawn latency percentiles (p50, p99, max) in microseconds for `TRICKLE` sequential
+/// on-demand creates.
+fn trickle_arm(fragmented_backlog: bool) -> (u64, u64, u64) {
+    let (sched, log, spawned, _workers) = fleet();
+    let mut seq = 0u64;
+    append(
+        &log,
+        &mut seq,
+        WORKERS,
+        JobTier::OnDemand,
+        WORKER_CPU / 5,
+        WORKER_MEM / 5,
+    );
+    wait_count(&spawned, WORKERS as u64, Duration::from_secs(30));
+    if fragmented_backlog {
+        let now = now_unix_ms();
+        for _ in 0..BACKLOG {
+            seq += 1;
+            log.append_create(None, request(seq, JobTier::Batch, 1, 1, 2), now)
+                .expect("append create");
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while sched.deferred_batch_jobs().len() < BACKLOG {
+            assert!(Instant::now() < deadline, "backlog not ingested");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let mut lat = Vec::with_capacity(TRICKLE);
+    for _ in 0..TRICKLE {
+        let target = spawned.load(Ordering::Relaxed) + 1;
+        let t0 = Instant::now();
+        append(&log, &mut seq, 1, JobTier::OnDemand, 1, 1);
+        while spawned.load(Ordering::Relaxed) < target {
+            assert!(
+                t0.elapsed() < Duration::from_secs(30),
+                "trickle create not spawned"
+            );
+            thread::yield_now();
+        }
+        lat.push(t0.elapsed().as_micros() as u64);
+    }
+    if fragmented_backlog {
+        assert_eq!(
+            sched.deferred_batch_jobs().len(),
+            BACKLOG,
+            "a batch job started"
+        );
+    }
+    lat.sort_unstable();
+    (lat[TRICKLE / 2], lat[TRICKLE * 99 / 100], lat[TRICKLE - 1])
+}
+
 fn main() {
     println!(
         "=== rvisor-infra-scheduler batch backlog benchmark (W={WORKERS}, N={MEASURED}, backlog={BACKLOG}) ==="
@@ -298,6 +355,11 @@ fn main() {
         for (row, v) in rows.iter_mut().zip(r) {
             row.1.push(v);
         }
+        let (a50, a99, amax) = trickle_arm(false);
+        let (b50, b99, bmax) = trickle_arm(true);
+        println!(
+            "trial {trial}: trickle no backlog p50 {a50} us p99 {a99} us max {amax} us | trickle 100k unplaceable batch p50 {b50} us p99 {b99} us max {bmax} us"
+        );
     }
     for (name, v) in &rows {
         let min = v.iter().copied().fold(f64::INFINITY, f64::min);

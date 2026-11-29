@@ -13,7 +13,9 @@ use rvisor_infra_api::{ApiBackend, ApiConfig, ApiServer};
 use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_protocol::{JobId, JobTier, LeaderTerm};
 
-const MAX_WITHIN_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+use rvisor_infra_log::{
+    MAX_BATCH_WITHIN_MS as MAX_WITHIN_MS, MIN_BATCH_WITHIN_MS as MIN_WITHIN_MS,
+};
 
 struct Resp {
     status: u16,
@@ -115,13 +117,16 @@ fn job_id(body: &str) -> JobId {
 #[test]
 fn batch_is_refused_with_501_while_the_flag_is_off() {
     let (api, _log) = start(false, None);
-    let r = create(
-        api.local_addr(),
-        &[],
+    for body in [
         r#"{"tier":"batch","within_ms":60000}"#,
-    );
-    assert_eq!(r.status, 501, "{}", r.body);
-    assert!(r.body.contains("unsupported_job_tier"), "{}", r.body);
+        r#"{"tier":"batch"}"#,
+        r#"{"tier":"batch","within_ms":0}"#,
+        r#"{"tier":"batch","within_ms":"soon"}"#,
+    ] {
+        let r = create(api.local_addr(), &[], body);
+        assert_eq!(r.status, 501, "{body}: {}", r.body);
+        assert!(r.body.contains("unsupported_job_tier"), "{}", r.body);
+    }
     let spot = create(api.local_addr(), &[], r#"{"tier":"spot"}"#);
     assert_eq!(spot.status, 201, "{}", spot.body);
 }
@@ -182,7 +187,7 @@ fn batch_converts_within_ms_once_and_a_retry_keeps_the_deadline() {
         "POST",
         "/v1/sandboxes",
         &[("Content-Type", "text/plain")],
-        "tier=batch\nwithin_ms=1000\n",
+        "tier=batch\nwithin_ms=60000\n",
     );
     assert_eq!(text.status, 201, "{}", text.body);
     assert!(text.body.contains("tier=batch"), "{}", text.body);
@@ -204,10 +209,12 @@ fn batch_converts_within_ms_once_and_a_retry_keeps_the_deadline() {
 #[test]
 fn within_ms_is_refused_on_other_tiers_and_out_of_bounds() {
     let (api, log) = start(true, None);
+    let too_small = format!(r#"{{"tier":"batch","within_ms":{}}}"#, MIN_WITHIN_MS - 1);
     let too_large = format!(r#"{{"tier":"batch","within_ms":{}}}"#, MAX_WITHIN_MS + 1);
     for body in [
         r#"{"tier":"batch"}"#,
         r#"{"tier":"batch","within_ms":0}"#,
+        too_small.as_str(),
         too_large.as_str(),
         r#"{"tier":"batch","within_ms":"60000"}"#,
         r#"{"tier":"batch","within_ms":-5}"#,
@@ -219,15 +226,18 @@ fn within_ms_is_refused_on_other_tiers_and_out_of_bounds() {
         assert_eq!(r.status, 400, "{body}: {}", r.body);
         assert!(r.body.contains("within_ms"), "{body}: {}", r.body);
     }
-    let max = format!(r#"{{"tier":"batch","within_ms":{MAX_WITHIN_MS}}}"#);
-    let ok = create(api.local_addr(), &[], &max);
-    assert_eq!(ok.status, 201, "{}", ok.body);
+    let min = format!(r#"{{"tier":"batch","within_ms":{MIN_WITHIN_MS}}}"#);
+    let first = create(api.local_addr(), &[], &min);
+    assert_eq!(first.status, 201, "{}", first.body);
     assert_eq!(
-        job_id(&ok.body),
+        job_id(&first.body),
         JobId::new(0, 1),
         "no refused create spent a sequence"
     );
-    assert!(log.query_job(JobId::new(0, 1)).found);
+    let max = format!(r#"{{"tier":"batch","within_ms":{MAX_WITHIN_MS}}}"#);
+    let ok = create(api.local_addr(), &[], &max);
+    assert_eq!(ok.status, 201, "{}", ok.body);
+    assert!(log.query_job(JobId::new(0, 2)).found);
 }
 
 #[test]
