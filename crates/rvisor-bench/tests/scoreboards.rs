@@ -194,10 +194,6 @@ fn runtime_scoreboard_measures_native_and_handles_missing_runsc_and_warden_truth
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     assert!(diff.contains("native.syscall_libc_ns"), "{diff}");
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
     assert!(diff.contains("native.tcp_rtt_us") && diff.contains("native.tcp_bulk_mbps"));
 }
 

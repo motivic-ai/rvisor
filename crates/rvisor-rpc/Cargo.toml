@@ -16,6 +16,10 @@ path = "src/bin/rvrpc_codegen.rs"
 name = "rvrp_vs_rvdt"
 harness = false
 
+[[bench]]
+name = "parked_durable"
+harness = false
+
 [dependencies]
 mio = { workspace = true }
 rustls = { workspace = true }
