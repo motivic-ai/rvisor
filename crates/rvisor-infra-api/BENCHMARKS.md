@@ -263,3 +263,33 @@ Topology: loopback TCP HTTP/1.1 keep-alive + RVRP binary ApiServer + remote LogS
 - **Durable `SyncMode::Always` (`fdatasync`) and 3-node Raft quorum shard commit latency:** Arms 1 and 5 back each remote `LogServer` shard with `SyncMode::Buffered` WAL files on a virtualized WSL2 `ext4` disk to isolate `rvisor-infra-api` front-door cost from virtualized `fdatasync` jitter (see `crates/rvisor-infra-log/BENCHMARKS.md` and `crates/rvisor-infra-membership/BENCHMARKS.md`).
 - **Real cryptographic ECDSA P-256 / Ed25519 signing latency or external KMS/HSM RTT:** Arm 4b uses a fast in-memory mock `IngressRemoteSigner`.
 - **High-fan-in concurrency (`c >= 64`), multi-process `ApiServer` scaling, and bare-metal Linux / native `arm64` hardware:** All trials ran on a single 16-core / 32-thread `x86_64` WSL2 VM.
+
+## Arm 6: accept loop, 5 ms poll vs blocking accept (fresh connection per create)
+
+**Command:** `cargo bench -p rvisor-infra-api --bench api_perf -- arm6` (one `POST /v1/sandboxes` per fresh TCP connection, 1 shard, buffered WAL, c=1, n=2,000 after 200 warm-up).
+**Build:** `bench` profile, `rustc 1.100.0 (0ef1bc386 2026-11-09)`. "poll" is the same bench binary built with `src/lib.rs` from `origin/main` at `2a9273a` (non-blocking listener, 5 ms sleep on `WouldBlock`); "blocking" is commit `9449b86` (blocking `accept`, shutdown wakes it with one loopback connect). Both binaries built back to back and run alternately in one session.
+**Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, load average 43–54 during the runs (other swaths' builds), which widens the tails.
+
+| trial | poll p50 | poll p99 | blocking p50 | blocking p99 |
+|---|---|---|---|---|
+| 1 | 5125.6 µs | 11209.7 µs | 745.5 µs | 7116.3 µs |
+| 2 | 5159.3 µs | 12486.3 µs | 700.4 µs | 4360.3 µs |
+| 3 | 5144.8 µs | 17572.0 µs | 742.4 µs | 1816.1 µs |
+| 4 | 5183.2 µs | 21914.2 µs | 761.3 µs | 12191.1 µs |
+
+Raw output (verbatim):
+
+```
+trial 1 poll: fresh-conn c=1 n=2000: p50 5125.6 us, p95 7886.5 us, p99 11209.7 us, mean 5336.7 us
+trial 1 blocking: fresh-conn c=1 n=2000: p50 745.5 us, p95 4300.1 us, p99 7116.3 us, mean 1451.9 us
+trial 2 poll: fresh-conn c=1 n=2000: p50 5159.3 us, p95 9105.1 us, p99 12486.3 us, mean 5582.5 us
+trial 2 blocking: fresh-conn c=1 n=2000: p50 700.4 us, p95 2015.3 us, p99 4360.3 us, mean 884.0 us
+trial 3 poll: fresh-conn c=1 n=2000: p50 5144.8 us, p95 9177.3 us, p99 17572.0 us, mean 5693.5 us
+trial 3 blocking: fresh-conn c=1 n=2000: p50 742.4 us, p95 993.6 us, p99 1816.1 us, mean 783.9 us
+trial 4 poll: fresh-conn c=1 n=2000: p50 5183.2 us, p95 11999.0 us, p99 21914.2 us, mean 6195.2 us
+trial 4 blocking: fresh-conn c=1 n=2000: p50 761.3 us, p95 5095.3 us, p99 12191.1 us, mean 1739.0 us
+```
+
+(The first attempt at trial 3 was cut short by the host disk filling; trials 3 and 4 above were rerun after space was freed.)
+
+**Decision:** blocking accept. The poll put a 0–5 ms wait in front of every new connection; with the client arriving right after the loop went to sleep it costs the full 5 ms (p50 5.1 ms vs 0.70–0.76 ms blocking, spread far smaller than the gap). Keep-alive arms 1 and 5 are unaffected by this change. **Reopen if:** the API moves to an event loop that multiplexes the listener with other sources.
