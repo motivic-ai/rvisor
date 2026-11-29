@@ -4003,3 +4003,710 @@ nvcc cuda_plain.cu: exit=0
 nvcc cuda_uvm.cu: exit=0
 native_gpu_scoreboard.sh: every cell correct
 ```
+
+## Where the interposed overhead goes: proxy, ring hop, driver; spin, pinning, pass-through
+
+Command, one from a clean checkout on the NVIDIA host:
+`SCOREBOARD_SPLIT=1 SCOREBOARD_RUNS=5 NVIDIA_USERSPACE_ROOT=<dir> crates/rvisor-warden-gpu/tools/native_gpu_scoreboard.sh`.
+Commit `95acc77`, release profile, rustc 1.100.0, `runsc release-20261123.2`; the machine of
+the section above (KVM virtual machine, 15 vCPUs, one RTX 5090, kernel 6.8.0-59, module and
+userspace 580.95.05, CUDA 13.0). Exit status 0, every cell correct, 5 runs per cell, columns
+interleaved, adapter held open, `gpu_holders_before=1` on all 105 cells.
+
+The variants, all in the same run as the default columns:
+
+- `passthrough`: `nv_interpose` with `RVISOR_NV_PASSTHROUGH=1`: the same hooks, no proxy, no
+  broker; device calls go to the driver and are timed (interposition alone).
+- `interposed-spin`: `RVISOR_GPUIO_SPIN=262144`: the client and the broker worker spin that
+  many iterations before sleeping on the ring's futex (default 256). The knob is an
+  environment variable read once per process, added for this experiment.
+- `interposed-pinned`: `RVISOR_NV_BROKER_CPU=14` (the broker on the last CPU) and the program
+  under `taskset -c 0-13`.
+
+The split (section "split of the interposed time" below; per kind the median over runs of
+its total, summed over the kinds the column shares with native): `call` is the time in the
+interposer's ioctl hook, `ring` the part of it from ring submission to completion, `driver`
+the native column's time for the same kinds, `proxy = call - ring` (the proxy's copy-in,
+validation, translation and copy-out, and the OS-descriptor stand-in, which runs before the
+ring: about 3.3 ms in the CUDA programs, `X standin`), `hop = ring - driver` (the broker's
+side: the futex wake, its staging and patching, and the cross-process cache traffic).
+
+`cuda_plain`, ms (413 calls):
+
+| column | wall (median [min-max]) | call | ring | driver | proxy | hop |
+|---|---|---|---|---|---|---|
+| native | 182 [180-183] | | | 100.5 | | |
+| passthrough | 182 [179-183] | 100.6 | | 100.4 | | |
+| interposed | 195 [192-197] | 114.0 | 109.2 | 100.5 | 4.8 | 8.8 |
+| interposed-spin | 196 [194-210] | 110.1 | 105.5 | 100.5 | 4.6 | 5.1 |
+| interposed-pinned | 192 [189-192] | 110.8 | 106.3 | 100.5 | 4.5 | 5.8 |
+
+`cuda_uvm` gives the same picture (interposed hop 9.2 ms, spin 5.1, pinned 6.6; proxy 4.6-4.8).
+Per-run totals of time in device ioctls, `cuda_plain`, us: interposed 115103
+[112856-115869], spin 111459 [110071-118255], pinned 111549 [110310-112366].
+
+What it shows:
+
+- Interposition alone costs nothing measurable: `passthrough` equals native in wall time
+  (182 [179-183] against 182 [180-183]) and in ioctl time (100.6 against 100.5 ms).
+- Of the interposed column's 13.5 ms over the driver, the hop is 8.8 ms (about 21 us per
+  call) and the proxy side 4.8 ms, of which about 3.3 ms is the stand-in that rvisor does
+  not have; the proxy's own work is then about 1.5 ms over 413 calls (about 4 us per call).
+  Guest-memory copies are 0.5 ms of it (`X copy`).
+- Pinning the broker to its own CPU lowers the device-ioctl time by about 3.5 ms, outside
+  the spread (111549 [110310-112366] against 115103 [112856-115869]); its wall time (192
+  [189-192] against 195 [192-197]) touches the default's range, so the wall-time gain is not
+  decided.
+- A longer spin lowers the hop's median by 3.7 ms, but its spread (110071-118255) covers the
+  default's: nothing decided; its wall time is not lower (196 [194-210]), and the spin burns
+  a CPU on each side.
+- What remains of the hop with either (5-6 ms, 12-14 us per call) is far above the 0.23 us the
+  confirmation probe measured in a tight loop on the same machine: this run does not split it
+  further (futex wake, the broker's copy of the block, cache misses).
+- It is a virtual machine: futex wake-up and cross-CPU latency there are not bare metal's,
+  so the size of the hop, and what spinning or pinning buys, may differ on a bare-metal host.
+
+Raw output (the cargo build's unused-workspace-dependency warnings removed):
+
+```text
+
+######## native_gpu_scoreboard.sh ########
+date_utc: 2026-11-29T21:47:10Z
+commit: 95acc771073b1d3502e6f7c41b20d2e9450afa91
+kernel: Linux 6.8.0-59-generic x86_64
+PRETTY_NAME="Ubuntu 22.04.5 LTS"
+CPU(s):                               15
+Model name:                           AMD Ryzen 7 9700X 8-Core Processor
+MemTotal:       49524080 kB
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+runs per cell: 5
+
+######## driver and userspace ########
+loaded module: 580.95.05
+installed userspace: 580.178.04
+userspace used: 580.95.05 (unpacked under $NVIDIA_USERSPACE_ROOT, selected by LD_LIBRARY_PATH)
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+runsc version release-20261123.2
+spec: 1.2.1
+/dev/kvm: present
+
+######## build ########
+--- cargo build nv_interpose + broker + nv_trace_audit
+$ cargo build --quiet --release --manifest-path ./Cargo.toml -p rvisor-warden-gpuio --example nv_interpose --bin rvisor-warden-gpuio -p rvisor-warden-gpu --example nv_trace_audit
+--- cargo build nv_interpose + broker + nv_trace_audit: exit=0 wall_ms=9182
+--- layout tables
+$ sh -c "$0" --driver "$1" --shim-tables > "$2" $TARGET/release/examples/nv_trace_audit 580.95.05 $WORK/nvtrace_tables.h
+--- layout tables: exit=0 wall_ms=1
+--- cc nvtrace.c
+$ cc -O2 -fPIC -shared -pthread -DNVT_TABLES="nvtrace_tables.h" -I$WORK -o $WORK/libnvtrace.so ./crates/rvisor-warden-gpu/tools/native_gpu_trace/nvtrace.c -ldl
+--- cc nvtrace.c: exit=0 wall_ms=202
+--- nvcc cuda_plain.cu
+$ /usr/local/cuda/bin/nvcc -O2 -o $WORK/cuda_plain ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_plain.cu
+--- nvcc cuda_plain.cu: exit=0 wall_ms=421
+--- nvcc cuda_uvm.cu
+$ /usr/local/cuda/bin/nvcc -O2 -o $WORK/cuda_uvm ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_uvm.cu
+--- nvcc cuda_uvm.cu: exit=0 wall_ms=367
+
+######## cells ########
+columns: native = the program on the host kernel (with the statistics shim preloaded);
+  runsc-<platform> = runsc --nvproxy on that platform (shim preloaded inside the sandbox);
+  interposed = the program on the host kernel with nv_interpose preloaded: every /dev/nvidia*
+  call through NvidiaProxy and a broker child. Not a sandbox; no rvisor kernel, no trap cost.
+adapter: held open by the script for the whole run (gpu_holders_before counts that descriptor)
+C column=native workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=13 ioctls=40 ioctl_us=1246 gpu_holders_before=1
+    out: 0, NVIDIA GeForce RTX 5090, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=native ioctls=40 ioctl_ns=1246350 samples=40 dropped=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=483788 p50_ns=204975 p99_ns=267863 max_ns=267863
+    stat: K ctl 0x2b 0x80 count=1 total_ns=405521 p50_ns=405521 p99_ns=405521 max_ns=405521
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=203015 p50_ns=203015 p99_ns=203015 max_ns=203015
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=42998 p50_ns=42998 p99_ns=42998 max_ns=42998
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=25779 p50_ns=12969 p99_ns=12969 max_ns=12969
+    stat: K ctl 0x2b 0x0 count=1 total_ns=17490 p50_ns=17490 p99_ns=17490 max_ns=17490
+    stat: K ctl 0x2a 0x214 count=2 total_ns=7370 p50_ns=6030 p99_ns=6030 max_ns=6030
+    stat: K ctl 0x2a 0x202 count=4 total_ns=7270 p50_ns=1810 p99_ns=2810 max_ns=2810
+C column=runsc-systrap workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=36 ioctls=37 ioctl_us=1702 gpu_holders_before=1
+    out: 0, NVIDIA GeForce RTX 5090, uuid=as-native, bus=differs
+    stat: nvstat 1 pid=N mode=native ioctls=37 ioctl_ns=1702082 samples=37 dropped=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=622437 p50_ns=224035 p99_ns=385942 max_ns=385942
+    stat: K ctl 0x2b 0x80 count=1 total_ns=403401 p50_ns=403401 p99_ns=403401 max_ns=403401
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=260614 p50_ns=260614 p99_ns=260614 max_ns=260614
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=63559 p50_ns=46989 p99_ns=46989 max_ns=46989
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=54140 p50_ns=54140 p99_ns=54140 max_ns=54140
+    stat: K ctl 0x2b 0x0 count=1 total_ns=43890 p50_ns=43890 p99_ns=43890 max_ns=43890
+    stat: K ctl 0x2a 0x2080014a count=2 total_ns=38919 p50_ns=20509 p99_ns=20509 max_ns=20509
+    stat: K ctl 0x2a 0x202 count=4 total_ns=23719 p50_ns=6340 p99_ns=9410 max_ns=9410
+C column=runsc-kvm workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=129 ioctls=37 ioctl_us=2459 gpu_holders_before=1
+    out: 0, NVIDIA GeForce RTX 5090, uuid=as-native, bus=differs
+    stat: nvstat 1 pid=N mode=native ioctls=37 ioctl_ns=2459237 samples=37 dropped=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=638905 p50_ns=231944 p99_ns=385311 max_ns=385311
+    stat: K ctl 0x2b 0x80 count=1 total_ns=491758 p50_ns=491758 p99_ns=491758 max_ns=491758
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=275364 p50_ns=275364 p99_ns=275364 max_ns=275364
+    stat: K ctl 0x2b 0x0 count=1 total_ns=121057 p50_ns=121057 p99_ns=121057 max_ns=121057
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=117677 p50_ns=92188 p99_ns=92188 max_ns=92188
+    stat: K ctl 0x2a 0x214 count=2 total_ns=104048 p50_ns=90338 p99_ns=90338 max_ns=90338
+    stat: K ctl 0x2a 0x202 count=4 total_ns=82499 p50_ns=22189 p99_ns=34719 max_ns=34719
+    stat: K ctl 0xd2 0x0 count=1 total_ns=74389 p50_ns=74389 p99_ns=74389 max_ns=74389
+C column=interposed workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=15 ioctls=38 ioctl_us=1761 gpu_holders_before=1
+    out: 0, NVIDIA GeForce RTX 5090, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=interposed ioctls=38 ioctl_ns=1761130
+    stat: X copy count=145 total_ns=49697
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=6 total_ns=87737
+    stat: X broker_start count=1 total_ns=1364867
+    stat: X standin count=0 total_ns=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=627343 p50_ns=218534 p99_ns=384610 max_ns=384610 ring_total_ns=618883 ring_p50_ns=213604
+    stat: K ctl 0x2b 0x80 count=1 total_ns=404201 p50_ns=404201 p99_ns=404201 max_ns=404201 ring_total_ns=395470 ring_p50_ns=395470
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=220705 p50_ns=220705 p99_ns=220705 max_ns=220705 ring_total_ns=217055 ring_p50_ns=217055
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=57710 p50_ns=30761 p99_ns=30761 max_ns=30761 ring_total_ns=53509 ring_p50_ns=28530
+    stat: K ctl 0x2a 0x214 count=2 total_ns=41389 p50_ns=23680 p99_ns=23680 max_ns=23680 ring_total_ns=30169 ring_p50_ns=18560
+    stat: K ctl 0x2a 0x202 count=4 total_ns=38359 p50_ns=6950 p99_ns=22159 max_ns=22159 ring_total_ns=27419 ring_p50_ns=3930
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=36299 p50_ns=36299 p99_ns=36299 max_ns=36299 ring_total_ns=33269 ring_p50_ns=33269
+    stat: K ctl 0x2b 0x0 count=1 total_ns=36278 p50_ns=36278 p99_ns=36278 max_ns=36278 ring_total_ns=31300 ring_p50_ns=31300
+    log: refused open /dev/nvidia-caps/nvidia-cap1: errno 2
+    log: refused open /dev/nvidia-caps/nvidia-cap1: errno 2
+    log: refused open /dev/nvidia-caps/nvidia-cap2: errno 2
+    log: refused open /dev/nvidia-caps/nvidia-cap2: errno 2
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=passthrough workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=12 ioctls=40 ioctl_us=1187 gpu_holders_before=1
+    out: 0, NVIDIA GeForce RTX 5090, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=passthrough ioctls=40 ioctl_ns=1187190
+    stat: X copy count=27 total_ns=11800
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=0 total_ns=0
+    stat: X broker_start count=0 total_ns=0
+    stat: X standin count=0 total_ns=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=491518 p50_ns=204005 p99_ns=275463 max_ns=275463 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0x80 count=1 total_ns=358091 p50_ns=358091 p99_ns=358091 max_ns=358091 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=186575 p50_ns=186575 p99_ns=186575 max_ns=186575 ring_total_ns=0 ring_p50_ns=0
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=33720 p50_ns=33720 p99_ns=33720 max_ns=33720 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=26621 p50_ns=13490 p99_ns=13490 max_ns=13490 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0x41 count=1 total_ns=21469 p50_ns=21469 p99_ns=21469 max_ns=21469 ring_total_ns=0 ring_p50_ns=0
+    stat: K gpu 0xd7 0x0 count=1 total_ns=7660 p50_ns=7660 p99_ns=7660 max_ns=7660 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2a 0x214 count=2 total_ns=7660 p50_ns=5960 p99_ns=5960 max_ns=5960 ring_total_ns=0 ring_p50_ns=0
+C column=interposed-spin workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=21 ioctls=38 ioctl_us=1518 gpu_holders_before=1
+    out: 0, NVIDIA GeForce RTX 5090, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=interposed ioctls=38 ioctl_ns=1518983
+    stat: X copy count=145 total_ns=56546
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=6 total_ns=2089019
+    stat: X broker_start count=1 total_ns=4042812
+    stat: X standin count=0 total_ns=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=597826 p50_ns=210265 p99_ns=371581 max_ns=371581 ring_total_ns=588866 ring_p50_ns=204765
+    stat: K ctl 0x2b 0x80 count=1 total_ns=386540 p50_ns=386540 p99_ns=386540 max_ns=386540 ring_total_ns=382430 ring_p50_ns=382430
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=212295 p50_ns=212295 p99_ns=212295 max_ns=212295 ring_total_ns=206055 ring_p50_ns=206055
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=43000 p50_ns=26230 p99_ns=26230 max_ns=26230 ring_total_ns=37980 ring_p50_ns=23030
+    stat: K ctl 0x2b 0x0 count=1 total_ns=29810 p50_ns=29810 p99_ns=29810 max_ns=29810 ring_total_ns=25210 ring_p50_ns=25210
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=27779 p50_ns=27779 p99_ns=27779 max_ns=27779 ring_total_ns=24799 ring_p50_ns=24799
+    stat: K ctl 0x2a 0x214 count=2 total_ns=25129 p50_ns=13839 p99_ns=13839 max_ns=13839 ring_total_ns=17270 ring_p50_ns=8860
+    stat: K ctl 0x2a 0x202 count=4 total_ns=22418 p50_ns=5320 p99_ns=8219 max_ns=8219 ring_total_ns=13368 ring_p50_ns=3300
+    log: refused open /dev/nvidia-caps/nvidia-cap1: errno 2
+    log: refused open /dev/nvidia-caps/nvidia-cap1: errno 2
+    log: refused open /dev/nvidia-caps/nvidia-cap2: errno 2
+    log: refused open /dev/nvidia-caps/nvidia-cap2: errno 2
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=interposed-pinned workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=15 ioctls=38 ioctl_us=1523 gpu_holders_before=1
+    out: 0, NVIDIA GeForce RTX 5090, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=interposed ioctls=38 ioctl_ns=1523993
+    stat: X copy count=145 total_ns=40978
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=6 total_ns=87659
+    stat: X broker_start count=1 total_ns=1008606
+    stat: X standin count=0 total_ns=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=590306 p50_ns=202015 p99_ns=374281 max_ns=374281 ring_total_ns=582946 ring_p50_ns=197595
+    stat: K ctl 0x2b 0x80 count=1 total_ns=371901 p50_ns=371901 p99_ns=371901 max_ns=371901 ring_total_ns=368081 ring_p50_ns=368081
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=207805 p50_ns=207805 p99_ns=207805 max_ns=207805 ring_total_ns=205275 ring_p50_ns=205275
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=45548 p50_ns=45548 p99_ns=45548 max_ns=45548 ring_total_ns=42219 ring_p50_ns=42219
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=42059 p50_ns=22250 p99_ns=22250 max_ns=22250 ring_total_ns=38479 ring_p50_ns=20520
+    stat: K ctl 0x2b 0x0 count=1 total_ns=31429 p50_ns=31429 p99_ns=31429 max_ns=31429 ring_total_ns=27279 ring_p50_ns=27279
+    stat: K ctl 0x2a 0x202 count=4 total_ns=29539 p50_ns=4800 p99_ns=15569 max_ns=15569 ring_total_ns=21739 ring_p50_ns=3120
+    stat: K ctl 0x2a 0x214 count=2 total_ns=27310 p50_ns=14300 p99_ns=14300 max_ns=14300 ring_total_ns=20199 ring_p50_ns=10829
+    log: refused open /dev/nvidia-caps/nvidia-cap1: errno 2
+    log: refused open /dev/nvidia-caps/nvidia-cap1: errno 2
+    log: refused open /dev/nvidia-caps/nvidia-cap2: errno 2
+    log: refused open /dev/nvidia-caps/nvidia-cap2: errno 2
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=native workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=12 ioctls=40 ioctl_us=1214 gpu_holders_before=1
+C column=runsc-systrap workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=38 ioctls=37 ioctl_us=1699 gpu_holders_before=1
+C column=runsc-kvm workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=127 ioctls=37 ioctl_us=2492 gpu_holders_before=1
+C column=interposed workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=14 ioctls=38 ioctl_us=1726 gpu_holders_before=1
+C column=passthrough workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=12 ioctls=40 ioctl_us=1192 gpu_holders_before=1
+C column=interposed-spin workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=21 ioctls=38 ioctl_us=1451 gpu_holders_before=1
+C column=interposed-pinned workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=14 ioctls=38 ioctl_us=1473 gpu_holders_before=1
+C column=native workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=12 ioctls=40 ioctl_us=1199 gpu_holders_before=1
+C column=runsc-systrap workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=38 ioctls=37 ioctl_us=1684 gpu_holders_before=1
+C column=runsc-kvm workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=137 ioctls=37 ioctl_us=2455 gpu_holders_before=1
+C column=interposed workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=14 ioctls=38 ioctl_us=1752 gpu_holders_before=1
+C column=passthrough workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=12 ioctls=40 ioctl_us=1200 gpu_holders_before=1
+C column=interposed-spin workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=19 ioctls=38 ioctl_us=1458 gpu_holders_before=1
+C column=interposed-pinned workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=14 ioctls=38 ioctl_us=1558 gpu_holders_before=1
+C column=native workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=12 ioctls=40 ioctl_us=1251 gpu_holders_before=1
+C column=runsc-systrap workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=36 ioctls=37 ioctl_us=1731 gpu_holders_before=1
+C column=runsc-kvm workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=132 ioctls=37 ioctl_us=2609 gpu_holders_before=1
+C column=interposed workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=14 ioctls=38 ioctl_us=1696 gpu_holders_before=1
+C column=passthrough workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=12 ioctls=40 ioctl_us=1165 gpu_holders_before=1
+C column=interposed-spin workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=18 ioctls=38 ioctl_us=1472 gpu_holders_before=1
+C column=interposed-pinned workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=14 ioctls=38 ioctl_us=1510 gpu_holders_before=1
+C column=native workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=12 ioctls=40 ioctl_us=1197 gpu_holders_before=1
+C column=runsc-systrap workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=39 ioctls=37 ioctl_us=1598 gpu_holders_before=1
+C column=runsc-kvm workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=127 ioctls=37 ioctl_us=2460 gpu_holders_before=1
+C column=interposed workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=14 ioctls=38 ioctl_us=1711 gpu_holders_before=1
+C column=passthrough workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=13 ioctls=40 ioctl_us=2018 gpu_holders_before=1
+C column=interposed-spin workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=20 ioctls=38 ioctl_us=1474 gpu_holders_before=1
+C column=interposed-pinned workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=14 ioctls=38 ioctl_us=1531 gpu_holders_before=1
+C column=native workload=cuda_plain run=1 exit=0 correct=yes wall_ms=182 ioctls=414 ioctl_us=101568 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=native ioctls=414 ioctl_ns=101568963 samples=414 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=48103292 p50_ns=48103292 p99_ns=48103292 max_ns=48103292
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14441835 p50_ns=967837 p99_ns=1526674 max_ns=1526674
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10360703 p50_ns=607545 p99_ns=918178 max_ns=918178
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5414853 p50_ns=5710 p99_ns=4521382 max_ns=4521382
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=2757023 p50_ns=285733 p99_ns=732012 max_ns=732012
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2597788 p50_ns=2597788 p99_ns=2597788 max_ns=2597788
+    stat: K ctl 0x2b 0xa06c count=3 total_ns=2026991 p50_ns=663204 p99_ns=724442 max_ns=724442
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=1921443 p50_ns=157107 p99_ns=198955 max_ns=198955
+C column=runsc-systrap workload=cuda_plain run=1 exit=0 correct=yes wall_ms=229 ioctls=411 ioctl_us=108819 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=native ioctls=411 ioctl_ns=108819566 samples=411 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=46853953 p50_ns=46853953 p99_ns=46853953 max_ns=46853953
+    stat: K uvm 0x1b 0x0 count=16 total_ns=15390453 p50_ns=970647 p99_ns=1718819 max_ns=1718819
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10406390 p50_ns=608836 p99_ns=905138 max_ns=905138
+    stat: K ctl 0x2b 0x3e count=22 total_ns=6179355 p50_ns=14030 p99_ns=4850834 max_ns=4850834
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3553775 p50_ns=408481 p99_ns=740272 max_ns=740272
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3207706 p50_ns=260183 p99_ns=330152 max_ns=330152
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2696976 p50_ns=2696976 p99_ns=2696976 max_ns=2696976
+    stat: K ctl 0x2b 0xa06c count=3 total_ns=2213306 p50_ns=734152 p99_ns=790501 max_ns=790501
+C column=runsc-kvm workload=cuda_plain run=1 exit=0 correct=yes wall_ms=509 ioctls=411 ioctl_us=115969 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=native ioctls=411 ioctl_ns=115969740 samples=411 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=47587825 p50_ns=47587825 p99_ns=47587825 max_ns=47587825
+    stat: K uvm 0x1b 0x0 count=16 total_ns=15109180 p50_ns=969707 p99_ns=1609342 max_ns=1609342
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10747005 p50_ns=618294 p99_ns=950868 max_ns=950868
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5176761 p50_ns=24450 p99_ns=3811269 max_ns=3811269
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=3774630 p50_ns=3774630 p99_ns=3774630 max_ns=3774630
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3591796 p50_ns=401890 p99_ns=770622 max_ns=770622
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3268685 p50_ns=271284 p99_ns=320523 max_ns=320523
+    stat: K ctl 0x2a 0x2080200a count=1 total_ns=2779274 p50_ns=2779274 p99_ns=2779274 max_ns=2779274
+C column=interposed workload=cuda_plain run=1 exit=0 correct=yes wall_ms=192 ioctls=413 ioctl_us=112856 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=interposed ioctls=413 ioctl_ns=112856550
+    stat: X copy count=1670 total_ns=510433
+    stat: X mmap count=27 total_ns=1070157
+    stat: X open count=41 total_ns=689167
+    stat: X broker_start count=1 total_ns=1031246
+    stat: X standin count=4 total_ns=3487856
+    stat: K uvm 0x25 0x0 count=1 total_ns=47554148 p50_ns=47554148 p99_ns=47554148 max_ns=47554148 ring_total_ns=47542468 ring_p50_ns=47542468
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14662171 p50_ns=947938 p99_ns=1745069 max_ns=1745069 ring_total_ns=14639522 ring_p50_ns=946778
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10795873 p50_ns=627446 p99_ns=910629 max_ns=910629 ring_total_ns=10743735 ring_p50_ns=623016
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5747302 p50_ns=28210 p99_ns=4228669 max_ns=4228669 ring_total_ns=5678824 ring_p50_ns=23789
+    stat: K gpu 0x27 0x0 count=4 total_ns=4105322 p50_ns=1016526 p99_ns=1206131 max_ns=1206131 ring_total_ns=498499 ring_p50_ns=126078
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3545523 p50_ns=397281 p99_ns=736952 max_ns=736952 ring_total_ns=3524334 ring_p50_ns=395151
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3250282 p50_ns=268823 p99_ns=319392 max_ns=319392 ring_total_ns=3222512 ring_p50_ns=266513
+    stat: K ctl 0x2b 0xa06c count=3 total_ns=2514401 p50_ns=838661 p99_ns=901938 max_ns=901938 ring_total_ns=2503652 ring_p50_ns=835081
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=passthrough workload=cuda_plain run=1 exit=0 correct=yes wall_ms=179 ioctls=414 ioctl_us=98775 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=passthrough ioctls=414 ioctl_ns=98775496
+    stat: X copy count=266 total_ns=95548
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=0 total_ns=0
+    stat: X broker_start count=0 total_ns=0
+    stat: X standin count=0 total_ns=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=47039510 p50_ns=47039510 p99_ns=47039510 max_ns=47039510 ring_total_ns=0 ring_p50_ns=0
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14052195 p50_ns=940408 p99_ns=1597632 max_ns=1597632 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10344301 p50_ns=599845 p99_ns=902848 max_ns=902848 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0x3e count=22 total_ns=4739515 p50_ns=5660 p99_ns=3919467 max_ns=3919467 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=2813304 p50_ns=289413 p99_ns=765512 max_ns=765512 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2483461 p50_ns=2483461 p99_ns=2483461 max_ns=2483461 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=2014781 p50_ns=148306 p99_ns=332772 max_ns=332772 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xa06c count=3 total_ns=1988133 p50_ns=669065 p99_ns=692474 max_ns=692474 ring_total_ns=0 ring_p50_ns=0
+C column=interposed-spin workload=cuda_plain run=1 exit=0 correct=yes wall_ms=196 ioctls=413 ioctl_us=113772 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=interposed ioctls=413 ioctl_ns=113772035
+    stat: X copy count=1670 total_ns=519039
+    stat: X mmap count=27 total_ns=841222
+    stat: X open count=41 total_ns=1364147
+    stat: X broker_start count=1 total_ns=1005446
+    stat: X standin count=4 total_ns=3421978
+    stat: K uvm 0x25 0x0 count=1 total_ns=50983936 p50_ns=50983936 p99_ns=50983936 max_ns=50983936 ring_total_ns=50972286 ring_p50_ns=50972286
+    stat: K uvm 0x1b 0x0 count=16 total_ns=15419044 p50_ns=964918 p99_ns=1715589 max_ns=1715589 ring_total_ns=15399656 ring_p50_ns=963938
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10469141 p50_ns=606726 p99_ns=908528 max_ns=908528 ring_total_ns=10418150 ring_p50_ns=603856
+    stat: K ctl 0x2b 0x3e count=22 total_ns=6275370 p50_ns=14259 p99_ns=5125368 max_ns=5125368 ring_total_ns=6216541 ring_p50_ns=12049
+    stat: K gpu 0x27 0x0 count=4 total_ns=4042493 p50_ns=1035455 p99_ns=1097394 max_ns=1097394 ring_total_ns=493307 ring_p50_ns=115876
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3656030 p50_ns=414960 p99_ns=745422 max_ns=745422 ring_total_ns=3639351 ring_p50_ns=412880
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3319391 p50_ns=267624 p99_ns=328042 max_ns=328042 ring_total_ns=3295002 ring_p50_ns=265464
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2445791 p50_ns=2445791 p99_ns=2445791 max_ns=2445791 ring_total_ns=2442611 ring_p50_ns=2442611
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=interposed-pinned workload=cuda_plain run=1 exit=0 correct=yes wall_ms=190 ioctls=413 ioctl_us=110530 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=interposed ioctls=413 ioctl_ns=110530272
+    stat: X copy count=1670 total_ns=512270
+    stat: X mmap count=27 total_ns=1005678
+    stat: X open count=41 total_ns=924911
+    stat: X broker_start count=1 total_ns=1033216
+    stat: X standin count=4 total_ns=3211466
+    stat: K uvm 0x25 0x0 count=1 total_ns=47561607 p50_ns=47561607 p99_ns=47561607 max_ns=47561607 ring_total_ns=47552298 ring_p50_ns=47552298
+    stat: K uvm 0x1b 0x0 count=16 total_ns=15536422 p50_ns=970378 p99_ns=1627021 max_ns=1627021 ring_total_ns=15515922 ring_p50_ns=969238
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10386592 p50_ns=603086 p99_ns=897540 max_ns=897540 ring_total_ns=10329744 ring_p50_ns=600746
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5765743 p50_ns=20660 p99_ns=4675270 max_ns=4675270 ring_total_ns=5687985 ring_p50_ns=15400
+    stat: K gpu 0x27 0x0 count=4 total_ns=3747812 p50_ns=960988 p99_ns=1052275 max_ns=1052275 ring_total_ns=430879 ring_p50_ns=109588
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3629394 p50_ns=411381 p99_ns=728863 max_ns=728863 ring_total_ns=3599074 ring_p50_ns=409251
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3344271 p50_ns=263304 p99_ns=333432 max_ns=333432 ring_total_ns=3306901 ring_p50_ns=261164
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2557830 p50_ns=2557830 p99_ns=2557830 max_ns=2557830 ring_total_ns=2555310 ring_p50_ns=2555310
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=native workload=cuda_plain run=2 exit=0 correct=yes wall_ms=180 ioctls=414 ioctl_us=100591 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_plain run=2 exit=0 correct=yes wall_ms=230 ioctls=411 ioctl_us=111232 gpu_holders_before=1
+C column=runsc-kvm workload=cuda_plain run=2 exit=0 correct=yes wall_ms=513 ioctls=411 ioctl_us=114963 gpu_holders_before=1
+C column=interposed workload=cuda_plain run=2 exit=0 correct=yes wall_ms=197 ioctls=413 ioctl_us=115869 gpu_holders_before=1
+C column=passthrough workload=cuda_plain run=2 exit=0 correct=yes wall_ms=181 ioctls=414 ioctl_us=100199 gpu_holders_before=1
+C column=interposed-spin workload=cuda_plain run=2 exit=0 correct=yes wall_ms=194 ioctls=413 ioctl_us=111459 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_plain run=2 exit=0 correct=yes wall_ms=192 ioctls=413 ioctl_us=111549 gpu_holders_before=1
+C column=native workload=cuda_plain run=3 exit=0 correct=yes wall_ms=183 ioctls=414 ioctl_us=102954 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_plain run=3 exit=0 correct=yes wall_ms=229 ioctls=411 ioctl_us=109567 gpu_holders_before=1
+C column=runsc-kvm workload=cuda_plain run=3 exit=0 correct=yes wall_ms=512 ioctls=411 ioctl_us=114760 gpu_holders_before=1
+C column=interposed workload=cuda_plain run=3 exit=0 correct=yes wall_ms=195 ioctls=413 ioctl_us=114863 gpu_holders_before=1
+C column=passthrough workload=cuda_plain run=3 exit=0 correct=yes wall_ms=183 ioctls=414 ioctl_us=102803 gpu_holders_before=1
+C column=interposed-spin workload=cuda_plain run=3 exit=0 correct=yes wall_ms=201 ioctls=413 ioctl_us=110071 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_plain run=3 exit=0 correct=yes wall_ms=192 ioctls=413 ioctl_us=112366 gpu_holders_before=1
+C column=native workload=cuda_plain run=4 exit=0 correct=yes wall_ms=180 ioctls=414 ioctl_us=100341 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_plain run=4 exit=0 correct=yes wall_ms=228 ioctls=411 ioctl_us=110234 gpu_holders_before=1
+C column=runsc-kvm workload=cuda_plain run=4 exit=0 correct=yes wall_ms=514 ioctls=411 ioctl_us=115339 gpu_holders_before=1
+C column=interposed workload=cuda_plain run=4 exit=0 correct=yes wall_ms=197 ioctls=413 ioctl_us=115103 gpu_holders_before=1
+C column=passthrough workload=cuda_plain run=4 exit=0 correct=yes wall_ms=182 ioctls=414 ioctl_us=100367 gpu_holders_before=1
+C column=interposed-spin workload=cuda_plain run=4 exit=0 correct=yes wall_ms=196 ioctls=413 ioctl_us=110378 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_plain run=4 exit=0 correct=yes wall_ms=192 ioctls=413 ioctl_us=111918 gpu_holders_before=1
+C column=native workload=cuda_plain run=5 exit=0 correct=yes wall_ms=182 ioctls=414 ioctl_us=101277 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_plain run=5 exit=0 correct=yes wall_ms=229 ioctls=411 ioctl_us=111002 gpu_holders_before=1
+C column=runsc-kvm workload=cuda_plain run=5 exit=0 correct=yes wall_ms=516 ioctls=411 ioctl_us=115598 gpu_holders_before=1
+C column=interposed workload=cuda_plain run=5 exit=0 correct=yes wall_ms=195 ioctls=413 ioctl_us=115411 gpu_holders_before=1
+C column=passthrough workload=cuda_plain run=5 exit=0 correct=yes wall_ms=182 ioctls=414 ioctl_us=101382 gpu_holders_before=1
+C column=interposed-spin workload=cuda_plain run=5 exit=0 correct=yes wall_ms=210 ioctls=413 ioctl_us=118255 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_plain run=5 exit=0 correct=yes wall_ms=189 ioctls=413 ioctl_us=110310 gpu_holders_before=1
+C column=native workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=181 ioctls=416 ioctl_us=100693 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+    stat: nvstat 1 pid=N mode=native ioctls=416 ioctl_ns=100693480 samples=416 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=47699271 p50_ns=47699271 p99_ns=47699271 max_ns=47699271
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14123849 p50_ns=960428 p99_ns=1560404 max_ns=1560404
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10341909 p50_ns=605276 p99_ns=925149 max_ns=925149
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5063939 p50_ns=5590 p99_ns=4212561 max_ns=4212561
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=3765842 p50_ns=3765842 p99_ns=3765842 max_ns=3765842
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=2852812 p50_ns=297362 p99_ns=745093 max_ns=745093
+    stat: K ctl 0x2b 0xa06c count=3 total_ns=2016992 p50_ns=671814 p99_ns=705923 max_ns=705923
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=1836006 p50_ns=149866 p99_ns=187055 max_ns=187055
+C column=runsc-systrap workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=226 ioctls=413 ioctl_us=109167 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+    stat: nvstat 1 pid=N mode=native ioctls=413 ioctl_ns=109167027 samples=413 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=47768621 p50_ns=47768621 p99_ns=47768621 max_ns=47768621
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14647645 p50_ns=967498 p99_ns=1598872 max_ns=1598872
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10609211 p50_ns=615685 p99_ns=915048 max_ns=915048
+    stat: K ctl 0x2b 0x3e count=22 total_ns=6644325 p50_ns=17459 p99_ns=5195358 max_ns=5195358
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3618626 p50_ns=415771 p99_ns=739523 max_ns=739523
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3238646 p50_ns=267044 p99_ns=337012 max_ns=337012
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2462491 p50_ns=2462491 p99_ns=2462491 max_ns=2462491
+    stat: K ctl 0x2b 0xa06c count=3 total_ns=2384294 p50_ns=842230 p99_ns=886149 max_ns=886149
+C column=runsc-kvm workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=549 ioctls=413 ioctl_us=115023 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+    stat: nvstat 1 pid=N mode=native ioctls=413 ioctl_ns=115023238 samples=413 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=46934940 p50_ns=46934940 p99_ns=46934940 max_ns=46934940
+    stat: K uvm 0x1b 0x0 count=16 total_ns=15493495 p50_ns=943997 p99_ns=1633510 max_ns=1633510
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10656919 p50_ns=617916 p99_ns=964517 max_ns=964517
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5878268 p50_ns=25950 p99_ns=4450025 max_ns=4450025
+    stat: K uvm 0x21 0x0 count=27 total_ns=4669734 p50_ns=72909 p99_ns=2123978 max_ns=2123978
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3626034 p50_ns=410860 p99_ns=770342 max_ns=770342
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3268014 p50_ns=269134 p99_ns=343511 max_ns=343511
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2504062 p50_ns=2504062 p99_ns=2504062 max_ns=2504062
+C column=interposed workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=195 ioctls=415 ioctl_us=115382 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+    stat: nvstat 1 pid=N mode=interposed ioctls=415 ioctl_ns=115382240
+    stat: X copy count=1671 total_ns=491122
+    stat: X mmap count=28 total_ns=1150473
+    stat: X open count=41 total_ns=720531
+    stat: X broker_start count=1 total_ns=921138
+    stat: X standin count=4 total_ns=3485808
+    stat: K uvm 0x25 0x0 count=1 total_ns=47631755 p50_ns=47631755 p99_ns=47631755 max_ns=47631755 ring_total_ns=47618087 ring_p50_ns=47618087
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14788284 p50_ns=962557 p99_ns=1639211 max_ns=1639211 ring_total_ns=14767175 ring_p50_ns=961397
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10682550 p50_ns=623456 p99_ns=986707 max_ns=986707 ring_total_ns=10633953 ring_p50_ns=620426
+    stat: K ctl 0x2b 0x3e count=22 total_ns=6564105 p50_ns=32249 p99_ns=4723929 max_ns=4723929 ring_total_ns=6488328 ring_p50_ns=28179
+    stat: K gpu 0x27 0x0 count=4 total_ns=4075885 p50_ns=1012416 p99_ns=1239741 max_ns=1239741 ring_total_ns=478631 ring_p50_ns=123217
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3610495 p50_ns=411720 p99_ns=742702 max_ns=742702 ring_total_ns=3589195 ring_p50_ns=409401
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3285151 p50_ns=268514 p99_ns=323981 max_ns=323981 ring_total_ns=3259415 ring_p50_ns=266274
+    stat: K ctl 0x2b 0xa06c count=3 total_ns=2574990 p50_ns=849230 p99_ns=906139 max_ns=906139 ring_total_ns=2566550 ring_p50_ns=846270
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=passthrough workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=182 ioctls=416 ioctl_us=100897 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+    stat: nvstat 1 pid=N mode=passthrough ioctls=416 ioctl_ns=100897180
+    stat: X copy count=265 total_ns=93907
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=0 total_ns=0
+    stat: X broker_start count=0 total_ns=0
+    stat: X standin count=0 total_ns=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=47482190 p50_ns=47482190 p99_ns=47482190 max_ns=47482190 ring_total_ns=0 ring_p50_ns=0
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14428771 p50_ns=950887 p99_ns=1618622 max_ns=1618622 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10368915 p50_ns=603866 p99_ns=957907 max_ns=957907 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5646843 p50_ns=5850 p99_ns=4705550 max_ns=4705550 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=2880856 p50_ns=326673 p99_ns=751133 max_ns=751133 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2540841 p50_ns=2540841 p99_ns=2540841 max_ns=2540841 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xa06c count=3 total_ns=2072992 p50_ns=657065 p99_ns=775292 max_ns=775292 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=1985726 p50_ns=158387 p99_ns=276674 max_ns=276674 ring_total_ns=0 ring_p50_ns=0
+C column=interposed-spin workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=204 ioctls=415 ioctl_us=110424 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+    stat: nvstat 1 pid=N mode=interposed ioctls=415 ioctl_ns=110424950
+    stat: X copy count=1671 total_ns=581401
+    stat: X mmap count=28 total_ns=1116024
+    stat: X open count=41 total_ns=729822
+    stat: X broker_start count=1 total_ns=8476042
+    stat: X standin count=4 total_ns=4264019
+    stat: K uvm 0x25 0x0 count=1 total_ns=47594356 p50_ns=47594356 p99_ns=47594356 max_ns=47594356 ring_total_ns=47585027 ring_p50_ns=47585027
+    stat: K uvm 0x1b 0x0 count=16 total_ns=15478229 p50_ns=984367 p99_ns=1617753 max_ns=1617753 ring_total_ns=15455290 ring_p50_ns=983057
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10408850 p50_ns=605856 p99_ns=889779 max_ns=889779 ring_total_ns=10356782 ring_p50_ns=602996
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5948684 p50_ns=12830 p99_ns=4878907 max_ns=4878907 ring_total_ns=5883367 ring_p50_ns=9710
+    stat: K gpu 0x27 0x0 count=4 total_ns=4860075 p50_ns=1299130 p99_ns=1331719 max_ns=1331719 ring_total_ns=462570 ring_p50_ns=118478
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3648524 p50_ns=418330 p99_ns=726032 max_ns=726032 ring_total_ns=3628474 ring_p50_ns=415980
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3267835 p50_ns=269414 p99_ns=327553 max_ns=327553 ring_total_ns=3238386 ring_p50_ns=266915
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2406384 p50_ns=2406384 p99_ns=2406384 max_ns=2406384 ring_total_ns=2403354 ring_p50_ns=2403354
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=interposed-pinned workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=191 ioctls=415 ioctl_us=110998 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+    stat: nvstat 1 pid=N mode=interposed ioctls=415 ioctl_ns=110998840
+    stat: X copy count=1671 total_ns=490068
+    stat: X mmap count=28 total_ns=952821
+    stat: X open count=41 total_ns=807053
+    stat: X broker_start count=1 total_ns=968967
+    stat: X standin count=4 total_ns=3460840
+    stat: K uvm 0x25 0x0 count=1 total_ns=47493999 p50_ns=47493999 p99_ns=47493999 max_ns=47493999 ring_total_ns=47487179 ring_p50_ns=47487179
+    stat: K uvm 0x1b 0x0 count=16 total_ns=16014234 p50_ns=1138683 p99_ns=1565654 max_ns=1565654 ring_total_ns=15994045 ring_p50_ns=1137573
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10502575 p50_ns=611966 p99_ns=941828 max_ns=941828 ring_total_ns=10459167 ring_p50_ns=609226
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5587327 p50_ns=15690 p99_ns=4422587 max_ns=4422587 ring_total_ns=5523919 ring_p50_ns=12079
+    stat: K gpu 0x27 0x0 count=4 total_ns=4005247 p50_ns=985397 p99_ns=1209252 max_ns=1209252 ring_total_ns=430370 ring_p50_ns=111658
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3609586 p50_ns=416611 p99_ns=730573 max_ns=730573 ring_total_ns=3592296 ring_p50_ns=414391
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3401546 p50_ns=287403 p99_ns=328261 max_ns=328261 ring_total_ns=3375497 ring_p50_ns=284774
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2432933 p50_ns=2432933 p99_ns=2432933 max_ns=2432933 ring_total_ns=2429443 ring_p50_ns=2429443
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=native workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=181 ioctls=416 ioctl_us=100640 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=229 ioctls=413 ioctl_us=112729 gpu_holders_before=1
+C column=runsc-kvm workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=545 ioctls=413 ioctl_us=114640 gpu_holders_before=1
+C column=interposed workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=195 ioctls=415 ioctl_us=112765 gpu_holders_before=1
+C column=passthrough workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=180 ioctls=416 ioctl_us=100215 gpu_holders_before=1
+C column=interposed-spin workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=199 ioctls=415 ioctl_us=111835 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=190 ioctls=415 ioctl_us=110573 gpu_holders_before=1
+C column=native workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=179 ioctls=416 ioctl_us=99602 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=228 ioctls=413 ioctl_us=109232 gpu_holders_before=1
+C column=runsc-kvm workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=552 ioctls=413 ioctl_us=114103 gpu_holders_before=1
+C column=interposed workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=193 ioctls=415 ioctl_us=113955 gpu_holders_before=1
+C column=passthrough workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=180 ioctls=416 ioctl_us=100553 gpu_holders_before=1
+C column=interposed-spin workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=198 ioctls=415 ioctl_us=109214 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=193 ioctls=415 ioctl_us=112805 gpu_holders_before=1
+C column=native workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=179 ioctls=416 ioctl_us=98764 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=225 ioctls=413 ioctl_us=110059 gpu_holders_before=1
+C column=runsc-kvm workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=542 ioctls=413 ioctl_us=116031 gpu_holders_before=1
+C column=interposed workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=193 ioctls=415 ioctl_us=113061 gpu_holders_before=1
+C column=passthrough workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=183 ioctls=416 ioctl_us=103016 gpu_holders_before=1
+C column=interposed-spin workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=193 ioctls=415 ioctl_us=109867 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=189 ioctls=415 ioctl_us=110643 gpu_holders_before=1
+C column=native workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=180 ioctls=416 ioctl_us=100386 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=222 ioctls=413 ioctl_us=107683 gpu_holders_before=1
+C column=runsc-kvm workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=550 ioctls=413 ioctl_us=114343 gpu_holders_before=1
+C column=interposed workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=194 ioctls=415 ioctl_us=113340 gpu_holders_before=1
+C column=passthrough workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=178 ioctls=416 ioctl_us=99224 gpu_holders_before=1
+C column=interposed-spin workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=195 ioctls=415 ioctl_us=108532 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=192 ioctls=415 ioctl_us=112258 gpu_holders_before=1
+
+######## scoreboard ########
+wall_ms and ioctl_us: median [min-max] over the runs; ok: correct runs / runs
+workload    column         ok     wall_ms                ioctls     ioctl_us
+nvidia-smi  native         5/5    12 [12-13]             40         1214 [1197-1251]
+nvidia-smi  runsc-systrap  5/5    38 [36-39]             37         1699 [1598-1731]
+nvidia-smi  runsc-kvm      5/5    129 [127-137]          37         2460 [2455-2609]
+nvidia-smi  interposed     5/5    14 [14-15]             38         1726 [1696-1761]
+nvidia-smi  passthrough    5/5    12 [12-13]             40         1192 [1165-2018]
+nvidia-smi  interposed-spin 5/5    20 [18-21]             38         1472 [1451-1518]
+nvidia-smi  interposed-pinned 5/5    14 [14-15]             38         1523 [1473-1558]
+cuda_plain  native         5/5    182 [180-183]          414        101277 [100341-102954]
+cuda_plain  runsc-systrap  5/5    229 [228-230]          411        110234 [108819-111232]
+cuda_plain  runsc-kvm      5/5    513 [509-516]          411        115339 [114760-115969]
+cuda_plain  interposed     5/5    195 [192-197]          413        115103 [112856-115869]
+cuda_plain  passthrough    5/5    182 [179-183]          414        100367 [98775-102803]
+cuda_plain  interposed-spin 5/5    196 [194-210]          413        111459 [110071-118255]
+cuda_plain  interposed-pinned 5/5    192 [189-192]          413        111549 [110310-112366]
+cuda_uvm    native         5/5    180 [179-181]          416        100386 [98764-100693]
+cuda_uvm    runsc-systrap  5/5    226 [222-229]          413        109232 [107683-112729]
+cuda_uvm    runsc-kvm      5/5    549 [542-552]          413        114640 [114103-116031]
+cuda_uvm    interposed     5/5    194 [193-195]          415        113340 [112765-115382]
+cuda_uvm    passthrough    5/5    180 [178-183]          416        100553 [99224-103016]
+cuda_uvm    interposed-spin 5/5    198 [193-204]          415        109867 [108532-111835]
+cuda_uvm    interposed-pinned 5/5    191 [189-193]          415        110998 [110573-112805]
+
+######## hot ioctl kinds ########
+per workload the five kinds with the most native time; p50/p99 in us, median [min-max] over correct and failed runs alike
+nvidia-smi:
+  ctl 0x29 0x0               native         count=3 3 3 3 3 p50_us=208.0 [205.0-212.1] p99_us=270.8 [267.9-273.8]
+  ctl 0x29 0x0               runsc-systrap  count=3 3 3 3 3 p50_us=224.0 [215.2-249.5] p99_us=373.7 [367.3-395.5]
+  ctl 0x29 0x0               runsc-kvm      count=3 3 3 3 3 p50_us=231.9 [226.7-254.6] p99_us=379.4 [371.4-388.2]
+  ctl 0x29 0x0               interposed     count=3 3 3 3 3 p50_us=218.5 [216.1-222.6] p99_us=384.6 [373.5-407.7]
+  ctl 0x29 0x0               passthrough    count=3 3 3 3 3 p50_us=205.5 [204.0-217.3] p99_us=273.5 [264.2-402.1]
+  ctl 0x29 0x0               interposed-spin count=3 3 3 3 3 p50_us=201.7 [198.5-210.3] p99_us=374.6 [370.8-386.1]
+  ctl 0x29 0x0               interposed-pinned count=3 3 3 3 3 p50_us=204.3 [200.7-206.3] p99_us=378.1 [374.3-386.6]
+  ctl 0x2b 0x80              native         count=1 1 1 1 1 p50_us=368.2 [358.7-405.5] p99_us=368.2 [358.7-405.5]
+  ctl 0x2b 0x80              runsc-systrap  count=1 1 1 1 1 p50_us=403.4 [388.3-425.1] p99_us=403.4 [388.3-425.1]
+  ctl 0x2b 0x80              runsc-kvm      count=1 1 1 1 1 p50_us=475.3 [469.8-491.8] p99_us=475.3 [469.8-491.8]
+  ctl 0x2b 0x80              interposed     count=1 1 1 1 1 p50_us=390.8 [379.7-404.2] p99_us=390.8 [379.7-404.2]
+  ctl 0x2b 0x80              passthrough    count=1 1 1 1 1 p50_us=358.1 [353.6-368.2] p99_us=358.1 [353.6-368.2]
+  ctl 0x2b 0x80              interposed-spin count=1 1 1 1 1 p50_us=374.1 [366.4-386.5] p99_us=374.1 [366.4-386.5]
+  ctl 0x2b 0x80              interposed-pinned count=1 1 1 1 1 p50_us=374.1 [371.1-385.6] p99_us=374.1 [371.1-385.6]
+  ctl 0x2b 0x2080            native         count=1 1 1 1 1 p50_us=199.6 [186.9-211.5] p99_us=199.6 [186.9-211.5]
+  ctl 0x2b 0x2080            runsc-systrap  count=1 1 1 1 1 p50_us=235.7 [225.6-278.3] p99_us=235.7 [225.6-278.3]
+  ctl 0x2b 0x2080            runsc-kvm      count=1 1 1 1 1 p50_us=258.6 [248.0-303.2] p99_us=258.6 [248.0-303.2]
+  ctl 0x2b 0x2080            interposed     count=1 1 1 1 1 p50_us=224.2 [219.3-232.7] p99_us=224.2 [219.3-232.7]
+  ctl 0x2b 0x2080            passthrough    count=1 1 1 1 1 p50_us=186.6 [178.5-884.9] p99_us=186.6 [178.5-884.9]
+  ctl 0x2b 0x2080            interposed-spin count=1 1 1 1 1 p50_us=190.2 [180.2-212.3] p99_us=190.2 [180.2-212.3]
+  ctl 0x2b 0x2080            interposed-pinned count=1 1 1 1 1 p50_us=194.1 [181.0-207.8] p99_us=194.1 [181.0-207.8]
+  uvm 0x30000001 0x0         native         count=1 1 1 1 1 p50_us=43.0 [35.9-69.7] p99_us=43.0 [35.9-69.7]
+  uvm 0x30000001 0x0         runsc-systrap  count=1 1 1 1 1 p50_us=49.0 [39.6-61.1] p99_us=49.0 [39.6-61.1]
+  uvm 0x30000001 0x0         runsc-kvm      count=1 1 1 1 1 p50_us=62.4 [52.9-75.5] p99_us=62.4 [52.9-75.5]
+  uvm 0x30000001 0x0         interposed     count=1 1 1 1 1 p50_us=41.8 [34.8-59.3] p99_us=41.8 [34.8-59.3]
+  uvm 0x30000001 0x0         passthrough    count=1 1 1 1 1 p50_us=38.4 [24.6-47.5] p99_us=38.4 [24.6-47.5]
+  uvm 0x30000001 0x0         interposed-spin count=1 1 1 1 1 p50_us=27.8 [25.3-39.6] p99_us=27.8 [25.3-39.6]
+  uvm 0x30000001 0x0         interposed-pinned count=1 1 1 1 1 p50_us=37.7 [34.2-46.0] p99_us=37.7 [34.2-46.0]
+  ctl 0x2a 0x20800406        native         count=2 2 2 2 2 p50_us=13.2 [13.0-14.2] p99_us=13.2 [13.0-14.2]
+  ctl 0x2a 0x20800406        runsc-systrap  count=2 2 2 2 2 p50_us=44.2 [28.6-49.3] p99_us=44.2 [28.6-49.3]
+  ctl 0x2a 0x20800406        runsc-kvm      count=2 2 2 2 2 p50_us=92.2 [70.3-132.0] p99_us=92.2 [70.3-132.0]
+  ctl 0x2a 0x20800406        interposed     count=2 2 2 2 2 p50_us=30.8 [29.4-36.1] p99_us=30.8 [29.4-36.1]
+  ctl 0x2a 0x20800406        passthrough    count=2 2 2 2 2 p50_us=13.5 [13.4-15.8] p99_us=13.5 [13.4-15.8]
+  ctl 0x2a 0x20800406        interposed-spin count=2 2 2 2 2 p50_us=19.8 [18.1-26.2] p99_us=19.8 [18.1-26.2]
+  ctl 0x2a 0x20800406        interposed-pinned count=2 2 2 2 2 p50_us=24.0 [22.2-49.7] p99_us=24.0 [22.2-49.7]
+cuda_plain:
+  uvm 0x25 0x0               native         count=1 1 1 1 1 p50_us=47961.1 [47073.9-48212.9] p99_us=47961.1 [47073.9-48212.9]
+  uvm 0x25 0x0               runsc-systrap  count=1 1 1 1 1 p50_us=47555.0 [46854.0-47819.0] p99_us=47555.0 [46854.0-47819.0]
+  uvm 0x25 0x0               runsc-kvm      count=1 1 1 1 1 p50_us=47640.4 [47361.5-48153.7] p99_us=47640.4 [47361.5-48153.7]
+  uvm 0x25 0x0               interposed     count=1 1 1 1 1 p50_us=47876.8 [47220.6-48447.1] p99_us=47876.8 [47220.6-48447.1]
+  uvm 0x25 0x0               passthrough    count=1 1 1 1 1 p50_us=47487.4 [47039.5-47697.8] p99_us=47487.4 [47039.5-47697.8]
+  uvm 0x25 0x0               interposed-spin count=1 1 1 1 1 p50_us=47745.3 [47269.0-50983.9] p99_us=47745.3 [47269.0-50983.9]
+  uvm 0x25 0x0               interposed-pinned count=1 1 1 1 1 p50_us=47799.8 [47301.8-47966.5] p99_us=47799.8 [47301.8-47966.5]
+  uvm 0x1b 0x0               native         count=16 16 16 16 16 p50_us=967.8 [943.0-975.7] p99_us=1576.4 [1526.7-1611.7]
+  uvm 0x1b 0x0               runsc-systrap  count=16 16 16 16 16 p50_us=970.6 [938.3-1124.1] p99_us=1715.8 [1623.5-1739.7]
+  uvm 0x1b 0x0               runsc-kvm      count=16 16 16 16 16 p50_us=1130.2 [969.7-1166.7] p99_us=1609.3 [1584.0-1704.8]
+  uvm 0x1b 0x0               interposed     count=16 16 16 16 16 p50_us=951.4 [943.1-982.4] p99_us=1721.7 [1611.5-1768.8]
+  uvm 0x1b 0x0               passthrough    count=16 16 16 16 16 p50_us=951.2 [940.4-974.0] p99_us=1597.6 [1577.3-1611.7]
+  uvm 0x1b 0x0               interposed-spin count=16 16 16 16 16 p50_us=968.8 [951.5-1137.9] p99_us=1708.8 [1665.1-1736.4]
+  uvm 0x1b 0x0               interposed-pinned count=16 16 16 16 16 p50_us=970.4 [962.1-978.5] p99_us=1627.0 [1582.5-1645.6]
+  ctl 0x2b 0xc96f            native         count=16 16 16 16 16 p50_us=603.5 [594.5-608.2] p99_us=918.2 [905.8-926.0]
+  ctl 0x2b 0xc96f            runsc-systrap  count=16 16 16 16 16 p50_us=618.1 [608.8-625.1] p99_us=911.4 [905.1-938.4]
+  ctl 0x2b 0xc96f            runsc-kvm      count=16 16 16 16 16 p50_us=618.9 [614.1-657.2] p99_us=930.4 [907.0-975.3]
+  ctl 0x2b 0xc96f            interposed     count=16 16 16 16 16 p50_us=627.4 [618.4-643.6] p99_us=910.6 [905.9-930.8]
+  ctl 0x2b 0xc96f            passthrough    count=16 16 16 16 16 p50_us=599.8 [596.2-617.8] p99_us=928.2 [902.8-939.5]
+  ctl 0x2b 0xc96f            interposed-spin count=16 16 16 16 16 p50_us=604.1 [597.2-610.5] p99_us=908.5 [879.6-967.3]
+  ctl 0x2b 0xc96f            interposed-pinned count=16 16 16 16 16 p50_us=609.0 [603.1-614.5] p99_us=923.7 [896.7-939.6]
+  ctl 0x2b 0x3e              native         count=22 22 22 22 22 p50_us=5.7 [5.5-6.4] p99_us=4521.4 [4276.7-5304.3]
+  ctl 0x2b 0x3e              runsc-systrap  count=22 22 22 22 22 p50_us=14.5 [13.3-16.5] p99_us=4576.1 [4481.9-4850.8]
+  ctl 0x2b 0x3e              runsc-kvm      count=22 22 22 22 22 p50_us=24.4 [23.9-30.1] p99_us=4404.0 [3811.3-4815.1]
+  ctl 0x2b 0x3e              interposed     count=22 22 22 22 22 p50_us=28.6 [27.5-32.2] p99_us=4822.4 [4228.7-5215.2]
+  ctl 0x2b 0x3e              passthrough    count=22 22 22 22 22 p50_us=5.8 [5.6-6.0] p99_us=4591.7 [3919.5-4654.6]
+  ctl 0x2b 0x3e              interposed-spin count=22 22 22 22 22 p50_us=13.1 [12.2-14.3] p99_us=5125.4 [4549.7-6261.7]
+  ctl 0x2b 0x3e              interposed-pinned count=22 22 22 22 22 p50_us=16.1 [15.4-21.1] p99_us=4529.4 [4456.3-4901.8]
+  ctl 0x2a 0x801909          native         count=1 1 1 1 1 p50_us=2507.1 [2459.0-5532.8] p99_us=2507.1 [2459.0-5532.8]
+  ctl 0x2a 0x801909          runsc-systrap  count=1 1 1 1 1 p50_us=2697.0 [2529.1-3661.9] p99_us=2697.0 [2529.1-3661.9]
+  ctl 0x2a 0x801909          runsc-kvm      count=1 1 1 1 1 p50_us=2583.1 [2443.7-4092.2] p99_us=2583.1 [2443.7-4092.2]
+  ctl 0x2a 0x801909          interposed     count=1 1 1 1 1 p50_us=2480.5 [2446.5-3822.8] p99_us=2480.5 [2446.5-3822.8]
+  ctl 0x2a 0x801909          passthrough    count=1 1 1 1 1 p50_us=2483.5 [2469.8-3656.2] p99_us=2483.5 [2469.8-3656.2]
+  ctl 0x2a 0x801909          interposed-spin count=1 1 1 1 1 p50_us=2466.9 [2421.4-4049.8] p99_us=2466.9 [2421.4-4049.8]
+  ctl 0x2a 0x801909          interposed-pinned count=1 1 1 1 1 p50_us=2557.8 [2453.4-3821.3] p99_us=2557.8 [2453.4-3821.3]
+cuda_uvm:
+  uvm 0x25 0x0               native         count=1 1 1 1 1 p50_us=47357.8 [46739.1-47699.3] p99_us=47357.8 [46739.1-47699.3]
+  uvm 0x25 0x0               runsc-systrap  count=1 1 1 1 1 p50_us=47768.6 [47117.9-48020.4] p99_us=47768.6 [47117.9-48020.4]
+  uvm 0x25 0x0               runsc-kvm      count=1 1 1 1 1 p50_us=47324.4 [46732.1-47671.2] p99_us=47324.4 [46732.1-47671.2]
+  uvm 0x25 0x0               interposed     count=1 1 1 1 1 p50_us=47631.8 [46773.1-47796.2] p99_us=47631.8 [46773.1-47796.2]
+  uvm 0x25 0x0               passthrough    count=1 1 1 1 1 p50_us=47482.2 [46763.0-47607.0] p99_us=47482.2 [46763.0-47607.0]
+  uvm 0x25 0x0               interposed-spin count=1 1 1 1 1 p50_us=47594.4 [47371.2-49630.2] p99_us=47594.4 [47371.2-49630.2]
+  uvm 0x25 0x0               interposed-pinned count=1 1 1 1 1 p50_us=47437.6 [47256.8-47719.7] p99_us=47437.6 [47256.8-47719.7]
+  uvm 0x1b 0x0               native         count=16 16 16 16 16 p50_us=956.8 [935.5-972.4] p99_us=1577.6 [1560.4-1586.4]
+  uvm 0x1b 0x0               runsc-systrap  count=16 16 16 16 16 p50_us=964.1 [943.4-1101.2] p99_us=1623.6 [1590.1-1636.6]
+  uvm 0x1b 0x0               runsc-kvm      count=16 16 16 16 16 p50_us=1133.6 [944.0-1166.5] p99_us=1623.4 [1618.0-1633.5]
+  uvm 0x1b 0x0               interposed     count=16 16 16 16 16 p50_us=961.7 [944.5-964.7] p99_us=1655.2 [1589.4-1786.2]
+  uvm 0x1b 0x0               passthrough    count=16 16 16 16 16 p50_us=950.9 [931.7-968.8] p99_us=1615.6 [1468.6-1620.0]
+  uvm 0x1b 0x0               interposed-spin count=16 16 16 16 16 p50_us=978.8 [942.6-1134.8] p99_us=1607.2 [1547.9-1731.8]
+  uvm 0x1b 0x0               interposed-pinned count=16 16 16 16 16 p50_us=985.5 [963.0-1145.4] p99_us=1613.7 [1565.7-1628.1]
+  ctl 0x2b 0xc96f            native         count=16 16 16 16 16 p50_us=597.0 [588.6-615.8] p99_us=928.9 [898.1-983.1]
+  ctl 0x2b 0xc96f            runsc-systrap  count=16 16 16 16 16 p50_us=611.3 [602.1-619.0] p99_us=926.9 [915.0-958.2]
+  ctl 0x2b 0xc96f            runsc-kvm      count=16 16 16 16 16 p50_us=625.2 [617.9-627.8] p99_us=939.8 [910.4-964.5]
+  ctl 0x2b 0xc96f            interposed     count=16 16 16 16 16 p50_us=626.7 [608.7-630.0] p99_us=953.1 [906.8-986.7]
+  ctl 0x2b 0xc96f            passthrough    count=16 16 16 16 16 p50_us=603.9 [602.7-628.7] p99_us=914.2 [893.5-957.9]
+  ctl 0x2b 0xc96f            interposed-spin count=16 16 16 16 16 p50_us=605.9 [601.7-636.5] p99_us=892.9 [889.2-925.6]
+  ctl 0x2b 0xc96f            interposed-pinned count=16 16 16 16 16 p50_us=615.1 [612.0-623.9] p99_us=898.7 [886.5-941.8]
+  ctl 0x2b 0x3e              native         count=22 22 22 22 22 p50_us=5.7 [5.6-5.8] p99_us=4258.0 [3921.5-4670.3]
+  ctl 0x2b 0x3e              runsc-systrap  count=22 22 22 22 22 p50_us=17.5 [14.8-19.3] p99_us=4356.5 [4131.0-5195.4]
+  ctl 0x2b 0x3e              runsc-kvm      count=22 22 22 22 22 p50_us=25.9 [24.9-30.6] p99_us=4334.0 [4018.2-5251.9]
+  ctl 0x2b 0x3e              interposed     count=22 22 22 22 22 p50_us=30.4 [25.6-32.2] p99_us=4709.6 [4060.9-5247.7]
+  ctl 0x2b 0x3e              passthrough    count=22 22 22 22 22 p50_us=5.8 [5.8-5.9] p99_us=4562.9 [4363.0-4745.4]
+  ctl 0x2b 0x3e              interposed-spin count=22 22 22 22 22 p50_us=12.8 [12.4-13.1] p99_us=4296.7 [3757.4-4878.9]
+  ctl 0x2b 0x3e              interposed-pinned count=22 22 22 22 22 p50_us=15.7 [14.7-17.6] p99_us=4422.6 [4117.6-4817.5]
+  ctl 0x2b 0xcec0            native         count=8 8 8 8 8 p50_us=297.4 [295.1-305.4] p99_us=745.7 [737.1-763.2]
+  ctl 0x2b 0xcec0            runsc-systrap  count=8 8 8 8 8 p50_us=414.2 [404.1-423.1] p99_us=741.2 [731.0-763.7]
+  ctl 0x2b 0xcec0            runsc-kvm      count=8 8 8 8 8 p50_us=412.5 [406.1-420.4] p99_us=779.1 [756.1-788.9]
+  ctl 0x2b 0xcec0            interposed     count=8 8 8 8 8 p50_us=403.8 [396.4-433.3] p99_us=744.4 [741.4-753.3]
+  ctl 0x2b 0xcec0            passthrough    count=8 8 8 8 8 p50_us=304.0 [279.5-326.7] p99_us=751.1 [740.0-764.5]
+  ctl 0x2b 0xcec0            interposed-spin count=8 8 8 8 8 p50_us=418.3 [404.3-424.0] p99_us=731.2 [726.0-753.1]
+  ctl 0x2b 0xcec0            interposed-pinned count=8 8 8 8 8 p50_us=416.6 [413.3-427.5] p99_us=737.1 [730.6-782.4]
+
+######## where the interposed column spends more ########
+per workload: per ioctl kind, median over runs of its total time, interposed minus native;
+the ten largest differences, then the sum over every kind both columns issued
+nvidia-smi:        133.5 us  ctl 0x29 0x0               count=3
+nvidia-smi:         33.9 us  ctl 0x2a 0x214             count=2
+nvidia-smi:         31.7 us  ctl 0x2a 0x20800406        count=2
+nvidia-smi:         31.2 us  gpu 0xc9 0x0               count=2
+nvidia-smi:         31.2 us  ctl 0x2a 0x202             count=4
+nvidia-smi:         24.6 us  ctl 0x2b 0x2080            count=1
+nvidia-smi:         22.6 us  ctl 0x2b 0x80              count=1
+nvidia-smi:         22.0 us  ctl 0x2b 0x0               count=1
+nvidia-smi:         21.1 us  ctl 0x2a 0x2080014a        count=2
+nvidia-smi:         19.4 us  uvm 0x4b 0x0               count=1
+nvidia-smi:        506.9 us  over 38 calls of the kinds both columns issued
+cuda_plain:       3071.9 us  gpu 0x27 0x0               count=4
+cuda_plain:       1389.4 us  ctl 0x2b 0xcab5            count=12
+cuda_plain:        972.8 us  ctl 0x2b 0x3e              count=22
+cuda_plain:        851.4 us  uvm 0x21 0x0               count=28
+cuda_plain:        771.0 us  ctl 0x2b 0xcec0            count=8
+cuda_plain:        614.4 us  uvm 0x1b 0x0               count=16
+cuda_plain:        512.7 us  ctl 0x4e 0x0               count=26
+cuda_plain:        469.1 us  ctl 0x2b 0x40              count=18
+cuda_plain:        424.9 us  ctl 0x2b 0xc96f            count=16
+cuda_plain:        374.7 us  gpu 0x2b 0x79              count=7
+cuda_plain:      13546.1 us  over 413 calls of the kinds both columns issued
+cuda_uvm:       3158.8 us  gpu 0x27 0x0               count=4
+cuda_uvm:       1421.6 us  ctl 0x2b 0xcab5            count=12
+cuda_uvm:       1213.6 us  ctl 0x2b 0x3e              count=22
+cuda_uvm:        880.6 us  uvm 0x21 0x0               count=27
+cuda_uvm:        724.3 us  ctl 0x2b 0xcec0            count=8
+cuda_uvm:        561.6 us  uvm 0x1b 0x0               count=16
+cuda_uvm:        489.5 us  ctl 0x4e 0x0               count=26
+cuda_uvm:        430.7 us  ctl 0x2b 0x40              count=17
+cuda_uvm:        390.0 us  gpu 0x2b 0x79              count=7
+cuda_uvm:        312.6 us  ctl 0x2b 0xc96f            count=16
+cuda_uvm:      13895.3 us  over 415 calls of the kinds both columns issued
+
+######## split of the interposed time ########
+per workload and interposed column, summed over the kinds it shares with native (median
+over runs per kind), ms: call = in the interposer's hook; ring = of it, ring submission
+to completion; driver = the native column's time for the same kinds; proxy = call - ring;
+hop = ring - driver (the broker's hop, its staging and the driver call there)
+nvidia-smi  interposed         calls=38 call=1.7 ring=1.6 driver=1.2 proxy=0.1 hop=0.4
+nvidia-smi  interposed-spin    calls=38 call=1.5 ring=1.4 driver=1.2 proxy=0.1 hop=0.1
+nvidia-smi  interposed-pinned  calls=38 call=1.5 ring=1.4 driver=1.2 proxy=0.1 hop=0.2
+nvidia-smi  passthrough        calls=39 call=1.2 ring=0.0 driver=1.2 proxy=1.2 hop=-1.2
+cuda_plain  interposed         calls=413 call=114.0 ring=109.2 driver=100.5 proxy=4.8 hop=8.8
+cuda_plain  interposed-spin    calls=413 call=110.1 ring=105.5 driver=100.5 proxy=4.6 hop=5.1
+cuda_plain  interposed-pinned  calls=413 call=110.8 ring=106.3 driver=100.5 proxy=4.5 hop=5.8
+cuda_plain  passthrough        calls=412 call=100.6 ring=0.0 driver=100.4 proxy=100.6 hop=-100.4
+cuda_uvm    interposed         calls=415 call=113.3 ring=108.6 driver=99.4 proxy=4.7 hop=9.2
+cuda_uvm    interposed-spin    calls=415 call=109.2 ring=104.5 driver=99.4 proxy=4.8 hop=5.1
+cuda_uvm    interposed-pinned  calls=415 call=110.6 ring=106.0 driver=99.4 proxy=4.6 hop=6.6
+cuda_uvm    passthrough        calls=414 call=100.5 ring=0.0 driver=99.4 proxy=100.5 hop=-99.4
+
+######## summary ########
+cargo build nv_interpose + broker + nv_trace_audit: exit=0
+layout tables: exit=0
+cc nvtrace.c: exit=0
+nvcc cuda_plain.cu: exit=0
+nvcc cuda_uvm.cu: exit=0
+native_gpu_scoreboard.sh: every cell correct
+```
