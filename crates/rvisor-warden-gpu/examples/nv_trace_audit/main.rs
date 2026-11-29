@@ -2,6 +2,7 @@
 //! recorded through an ABI-wired `NvidiaProxy` and prints what the proxy handled, denied
 //! and changed. Also emits the layout tables the recorder is compiled with. Driven by
 //! `crates/rvisor-warden-gpu/tools/native_gpu_trace.sh`.
+#![forbid(unsafe_code)]
 
 mod audit;
 mod gvisor;
