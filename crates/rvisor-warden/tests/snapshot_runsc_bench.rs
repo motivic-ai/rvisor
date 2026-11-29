@@ -35,7 +35,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -54,7 +54,7 @@ use rvisor_protocol::{HostArch, JobId, PlacementEpoch};
 use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 use rvisor_warden::snapshot::connect_pager_blob_store;
-use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions};
+use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions, SnapshotMode};
 use rvisor_worker_pager::{PagerBlobStore, PagerConfig, PagerDaemon, SandboxRegistration};
 
 const PAGE_SIZE: usize = 4096;
@@ -660,6 +660,33 @@ fn run_command_expect_ok(cmd: &mut Command, label: &str) -> Duration {
     out.elapsed
 }
 
+/// `RVISOR_BENCH_KEEP_ZERO_PAGES=1` turns off `CaptureOptions::discard_zero_pages`, for
+/// before/after runs of the same binary.
+fn capture_options(job: JobId, mode: SnapshotMode) -> CaptureOptions {
+    let mut opts = CaptureOptions::durable_delta(job, HostArch::X86_64);
+    opts.mode = mode;
+    opts.discard_zero_pages = std::env::var_os("RVISOR_BENCH_KEEP_ZERO_PAGES").is_none();
+    opts
+}
+
+/// Host memory committed (`st_blocks`) across this process's memfds, one count per inode.
+fn memfd_committed_kib() -> u64 {
+    let mut inodes = std::collections::HashMap::new();
+    for entry in fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let path = entry.path();
+        let is_memfd =
+            fs::read_link(&path).is_ok_and(|t| t.to_string_lossy().starts_with("/memfd:"));
+        if let Some(m) = is_memfd.then(|| fs::metadata(&path).ok()).flatten() {
+            inodes.insert((m.dev(), m.ino()), m.blocks() / 2);
+        }
+    }
+    inodes.values().sum()
+}
+
 #[derive(Default)]
 struct BackendBenchMetrics {
     full_stw_ms: Vec<f64>,
@@ -667,6 +694,9 @@ struct BackendBenchMetrics {
     full_total_ms: Vec<f64>,
     full_data_bytes: u64,
     full_index_bytes: u64,
+    full_scanned: u64,
+    /// Committed memfd KiB before the Full snapshot, after it, and after the Delta.
+    memfd_kib: [u64; 3],
 
     delta_stw_ms: Vec<f64>,
     delta_bg_ms: Vec<f64>,
@@ -675,6 +705,7 @@ struct BackendBenchMetrics {
     delta_index_bytes: u64,
     delta_dirty_pages: u64,
     delta_clean_reused: u64,
+    delta_scanned: u64,
 
     cold_restore_ready_ms: Vec<f64>,
     cold_restore_total_ms: Vec<f64>,
@@ -719,11 +750,14 @@ fn bench_rvisor_backend(
 
         // 1. Live STW Full snapshot (16 MiB)
         let job1 = JobId::new(10, (trial as u64) * 10 + 1);
+        let memfd_before = memfd_committed_kib();
         let t_full = Instant::now();
         let full = orig
-            .snapshot_live(&store, CaptureOptions::durable_full(job1, HostArch::X86_64))
+            .snapshot_live(&store, capture_options(job1, SnapshotMode::Full))
             .expect("live Full snapshot");
         let full_wall = t_full.elapsed().as_secs_f64() * 1000.0;
+        let memfd_after_full = memfd_committed_kib();
+        m.full_scanned = full.stats.dirty_pages_scanned;
         m.full_stw_ms.push(full.stats.stw_pause_ns as f64 / 1e6);
         m.full_bg_ms
             .push(full.stats.background_commit_ns as f64 / 1e6);
@@ -739,12 +773,11 @@ fn bench_rvisor_backend(
         let p1_seen = Instant::now();
         let t_delta = Instant::now();
         let delta = orig
-            .snapshot_live(
-                &store,
-                CaptureOptions::durable_delta(job1, HostArch::X86_64),
-            )
+            .snapshot_live(&store, capture_options(job1, SnapshotMode::Delta))
             .expect("live Delta snapshot");
         let delta_wall = t_delta.elapsed().as_secs_f64() * 1000.0;
+        m.memfd_kib = [memfd_before, memfd_after_full, memfd_committed_kib()];
+        m.delta_scanned = delta.stats.dirty_pages_scanned;
         m.delta_stw_ms.push(delta.stats.stw_pause_ns as f64 / 1e6);
         m.delta_bg_ms
             .push(delta.stats.background_commit_ns as f64 / 1e6);
@@ -1889,6 +1922,18 @@ fn bench_three_column_startup_and_live_snapshot_restore() {
             fmt_ms(&rm.restore_fg_exit0_ms),
         ),
         Err(reason) => println!("runsc_details:  unavailable ({reason})"),
+    }
+    println!(
+        "discard_zero_pages={}",
+        std::env::var_os("RVISOR_BENCH_KEEP_ZERO_PAGES").is_none()
+    );
+    for (label, m) in
+        std::iter::once(("ptrace", &ptrace_m)).chain(kvm_m.as_ref().map(|k| ("kvm", k)))
+    {
+        println!(
+            "{label}_capture (last trial): full_dirty_pages_scanned={} delta_dirty_pages_scanned={} memfd_committed_kib before_full={} after_full={} after_delta={}",
+            m.full_scanned, m.delta_scanned, m.memfd_kib[0], m.memfd_kib[1], m.memfd_kib[2],
+        );
     }
     println!(
         "ptrace_details: full_data={} B full_idx={} B delta_data={} B delta_idx={} B delta_dirty_pages={} delta_clean_reused={} cold_pages_faulted={} cold_blob_reads={} cold_pager_resolves={} cold_local_span_hits={} warm_cache_hits={} warm_blob_reads={}",
