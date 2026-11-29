@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use rvisor_warden_gpu::abi::constants as c;
-use rvisor_warden_gpu::abi::{DriverAbi, DriverVersion};
+use rvisor_warden_gpu::abi::{AbiProfile, DriverAbi, DriverVersion};
 
 use crate::hop::{self, HopSpec};
 use crate::issuer::{Broker, Direct, Issuer, Nested, broker_err};
@@ -17,15 +17,20 @@ use crate::share::{self, share_mapping};
 use crate::sys;
 
 const USAGE: &str = "\
-Usage: native_gpu_probe [--self-test] [--rounds N] [--iters N]
+Usage: native_gpu_probe [--self-test] [--only PROBE] [--abi-profile VER] [--rounds N] [--iters N]
 
 Probes the NVIDIA driver on this host: broker hop latency of a real RM control,
 cross-process mmap of a device descriptor, and UVM process binding. Prints one raw
 report. Exits 0 with a 'no NVIDIA device nodes' line when /dev/nvidiactl is absent.
 
-  --self-test   exercise everything that needs no NVIDIA device and assert on it
-  --rounds N    latency rounds per transport (default 3)
-  --iters N     timed calls per round (default 2000)";
+  --self-test         exercise everything that needs no NVIDIA device and assert on it
+  --only PROBE        run one of: env, q2, q3-sysmem, q3-vidmem, q4-flags0, q4-mps
+                      (default: all, in one process)
+  --abi-profile VER   use this version-tree profile (e.g. 580.196.11) for layouts
+  --rounds N          latency rounds per transport (default 3)
+  --iters N           timed calls per round (default 2000)";
+
+const PROBES: &[&str] = &["env", "q2", "q3-sysmem", "q3-vidmem", "q4-flags0", "q4-mps"];
 
 const FIONREAD: u64 = 0x541b;
 const SIOCGIFCONF: u64 = 0x8912;
@@ -34,6 +39,8 @@ const SIOCGIFCONF: u64 = 0x8912;
 struct Opts {
     self_test: bool,
     help: bool,
+    only: Option<String>,
+    abi_profile: Option<DriverVersion>,
     rounds: usize,
     iters: usize,
 }
@@ -42,6 +49,8 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         self_test: false,
         help: false,
+        only: None,
+        abi_profile: None,
         rounds: 3,
         iters: 2000,
     };
@@ -58,6 +67,14 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             "-h" | "--help" => o.help = true,
             "--rounds" => o.rounds = num("--rounds")?,
             "--iters" => o.iters = num("--iters")?,
+            "--only" => {
+                let p = it.next().filter(|p| PROBES.contains(&p.as_str()));
+                o.only = Some(p.ok_or(format!("--only needs one of {PROBES:?}"))?.clone());
+            }
+            "--abi-profile" => {
+                let v = it.next().and_then(|v| DriverVersion::parse(v).ok());
+                o.abi_profile = Some(v.ok_or("--abi-profile needs a version like 580.196.11")?);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -190,7 +207,7 @@ fn rm_hop(abi: &DriverAbi, rounds: usize, iters: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn env_report() -> Option<DriverAbi> {
+fn env_report(opts: &Opts, print: bool) -> Option<DriverAbi> {
     section("env (probe view)");
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| format!("<{e}>"));
     println!("  kernel: {}", read("/proc/sys/kernel/osrelease").trim());
@@ -217,7 +234,7 @@ fn env_report() -> Option<DriverAbi> {
         );
     }
     let abi = match nv::parse_proc_version(&proc_version).ok_or("unparsable driver version") {
-        Ok(v) => match nv::resolve_abi(v) {
+        Ok(v) => match nv::resolve_abi(v, opts.abi_profile) {
             Ok((abi, how)) => {
                 println!("  abi: driver {v} -> profile {:?} ({how})", abi.profile());
                 Some(abi)
@@ -232,7 +249,7 @@ fn env_report() -> Option<DriverAbi> {
             None
         }
     };
-    if let Some(abi) = &abi {
+    if let Some(abi) = abi.as_ref().filter(|_| print) {
         let mut direct = Direct::default();
         let info = direct
             .open(nv::CTL)
@@ -265,46 +282,66 @@ fn env_report() -> Option<DriverAbi> {
 
 fn probe_nvidia(opts: &Opts) -> i32 {
     println!("== native_gpu_probe (rvisor-warden-gpuio example) ==");
-    let abi = env_report();
+    let want = |p: &str| opts.only.as_deref().is_none_or(|o| o == p);
+    let abi = env_report(opts, want("env"));
     let mut failures = 0;
     let Some(abi) = abi else {
-        section("q2 broker hop (transport baseline only)");
-        probe(&mut failures, "pipe hop", || {
-            pipe_hop(&spawn_broker()?, opts.rounds, opts.iters)
-        });
+        if want("q2") {
+            section("q2 broker hop (transport baseline only)");
+            probe(&mut failures, "pipe hop", || {
+                pipe_hop(&spawn_broker()?, opts.rounds, opts.iters)
+            });
+        }
         println!("\nnative_gpu_probe: RM/UVM probes skipped (ABI fail-closed)");
         return 1;
     };
-    section("q2 broker hop: direct vs rvisor-warden-gpuio broker");
-    probe(&mut failures, "rm hop", || {
-        rm_hop(&abi, opts.rounds, opts.iters)
-    });
-
-    section("q3 device-descriptor mmap across processes");
-    for vidmem in [false, true] {
-        let kind = if vidmem {
-            "vidmem NV01_MEMORY_LOCAL_USER via /dev/nvidia#"
-        } else {
-            "sysmem NV01_MEMORY_SYSTEM via /dev/nvidiactl"
-        };
-        probe(&mut failures, &format!("q3 {kind} direct"), || {
+    if want("q2") {
+        section("q2 broker hop: direct vs rvisor-warden-gpuio broker");
+        probe(&mut failures, "q2 rm hop", || {
+            rm_hop(&abi, opts.rounds, opts.iters)
+        });
+    }
+    for (name, vidmem, kind) in [
+        (
+            "q3-sysmem",
+            false,
+            "sysmem NV01_MEMORY_SYSTEM via /dev/nvidiactl",
+        ),
+        (
+            "q3-vidmem",
+            true,
+            "vidmem NV01_MEMORY_LOCAL_USER via /dev/nvidia#",
+        ),
+    ] {
+        if !want(name) {
+            continue;
+        }
+        section(&format!("{name}: device-descriptor mmap across processes"));
+        probe(&mut failures, &format!("{name} {kind} direct"), || {
             nv::probe_mapping(&mut Direct::default(), &abi, vidmem)
         });
-        probe(&mut failures, &format!("q3 {kind} broker"), || {
+        probe(&mut failures, &format!("{name} {kind} broker"), || {
             nv::probe_mapping(&mut spawn_broker()?, &abi, vidmem)
         });
     }
-
-    section("q4 UVM: issuer initializes, second process maps");
-    for flags in [0, c::UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE] {
+    for (name, flags) in [
+        ("q4-flags0", 0),
+        ("q4-mps", c::UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE),
+    ] {
+        if !want(name) {
+            continue;
+        }
+        section(&format!(
+            "{name}: UVM, issuer initializes, second process maps"
+        ));
         probe(
             &mut failures,
-            &format!("q4 direct flags={flags:#x}"),
+            &format!("{name} direct flags={flags:#x}"),
             || nv::probe_uvm(&mut Direct::default(), flags),
         );
         probe(
             &mut failures,
-            &format!("q4 broker flags={flags:#x}"),
+            &format!("{name} broker flags={flags:#x}"),
             || nv::probe_uvm(&mut spawn_broker()?, flags),
         );
     }
@@ -373,12 +410,15 @@ fn self_test_static(f: &mut usize) {
         "parse /proc/driver/nvidia/version",
         nv::parse_proc_version(line) == Some(DriverVersion::new(580, 105, 8)),
     );
-    let v = |s: &str| nv::resolve_abi(DriverVersion::parse(s).unwrap());
+    let v = |s: &str| nv::resolve_abi(DriverVersion::parse(s).unwrap(), None);
     for (ver, want) in [
         ("580.196.11", Some("Supported")),
         ("570.172.08", Some("Unqualified")),
         ("580.105.08", Some("same-branch fallback to 580.196.11")),
-        ("575.51.03", None),
+        ("575.51.03", Some("nearest-lower fallback to 570.172.08")),
+        ("590.48.01", Some("nearest-lower fallback to 580.196.11")),
+        ("610.57.04", Some("nearest-lower fallback to 595.112.13")),
+        ("545.29.06", None),
     ] {
         let got = v(ver);
         println!(
@@ -391,6 +431,23 @@ fn self_test_static(f: &mut usize) {
         };
         expect(f, &format!("ABI policy for {ver}"), ok);
     }
+    let forced = nv::resolve_abi(
+        DriverVersion::new(545, 29, 6),
+        Some(DriverVersion::new(580, 196, 11)),
+    );
+    expect(
+        f,
+        "--abi-profile override beats fail-closed",
+        forced.is_ok_and(|(a, h)| a.profile() == AbiProfile::R580 && h.contains("override")),
+    );
+    expect(
+        f,
+        "--only / --abi-profile parse",
+        a(&["--only", "q3-vidmem", "--abi-profile", "615.78.08"]).is_ok_and(|o| {
+            o.only.as_deref() == Some("q3-vidmem")
+                && o.abi_profile == Some(DriverVersion::new(615, 78, 8))
+        }) && a(&["--only", "q9"]).is_err(),
+    );
     let size = |ver: &str, cmd: u32| {
         v(ver)
             .ok()
@@ -416,6 +473,13 @@ fn self_test_static(f: &mut usize) {
         "status names",
         nv::status_name(0x10006) == "0x10006(NV_WARN_NOTHING_TO_DO)",
     );
+    let refused = share::Shared {
+        second: "mmap=err errno=22".into(),
+        third: None,
+        issuer_mapped: true,
+        issuer_sees_second: None,
+    };
+    expect(f, "a refused second-process mmap is a failure", refused.verdict().is_err());
     let st = hop::stats((1..=100).map(|v| v * 1000).collect());
     expect(
         f,
@@ -465,14 +529,14 @@ fn self_test_live(f: &mut usize, opts: &Opts) -> Result<(), String> {
     expect(
         f,
         "direct: issuer sees second-process bytes",
-        shared.issuer_sees_second == Some(true),
+        shared.issuer_sees_second == Some(true) && shared.verdict().is_ok(),
     );
     let fd = broker.adopt(memfd()?).map_err(|e| e.to_string())?;
     let shared = share_mapping(&mut broker, fd, len, false)?;
     expect(
         f,
-        "broker: second process maps exported fd, broker maps it too",
-        shared.second.contains("mmap=ok") && shared.issuer_mapped,
+        "broker: second and third process map the exported fd and see each other's bytes",
+        shared.verdict().is_ok(),
     );
     let bad = broker
         .client

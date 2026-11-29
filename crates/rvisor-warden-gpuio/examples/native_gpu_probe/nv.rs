@@ -71,35 +71,49 @@ pub fn parse_proc_version(text: &str) -> Option<DriverVersion> {
         .and_then(|t| DriverVersion::parse(t).ok())
 }
 
-/// Exact version-tree match, else the newest profile of the same driver branch
-/// (every struct this probe uses is identical across all extracted releases), else
-/// fail closed.
-pub fn resolve_abi(v: DriverVersion) -> Result<(DriverAbi, String), String> {
+/// Oldest branch whose probe layouts all match the newer extracted profiles: from R570
+/// on, every struct and control size this probe uses is identical across 570..620.
+const NEAREST_LOWER_FLOOR: u32 = 570;
+
+/// Exact version-tree match; else the newest profile of the same branch; else (R570+)
+/// the nearest older profile; else fail closed. `profile_override` names a tree version
+/// to use regardless of the running driver.
+pub fn resolve_abi(
+    v: DriverVersion,
+    profile_override: Option<DriverVersion>,
+) -> Result<(DriverAbi, String), String> {
+    let pick = |p: DriverVersion| DriverAbi::for_version(p, true).map_err(|e| e.to_string());
+    if let Some(p) = profile_override {
+        return Ok((
+            pick(p)?,
+            format!("--abi-profile override {p} (unqualified)"),
+        ));
+    }
     if let Ok(abi) = DriverAbi::for_version(v, true) {
         return Ok((abi, format!("{:?} in version tree", abi.status())));
     }
-    let branch = DriverAbi::version_nodes()
-        .iter()
-        .filter(|n| n.version.major == v.major)
-        .map(|n| n.version)
-        .max();
-    match branch {
-        Some(b) => {
-            let abi = DriverAbi::for_version(b, true).map_err(|e| e.to_string())?;
-            Ok((abi, format!("same-branch fallback to {b} (unqualified)")))
-        }
-        None => {
-            let known: Vec<String> = DriverAbi::version_nodes()
-                .iter()
-                .map(|n| n.version.to_string())
-                .collect();
-            Err(format!(
-                "driver {v}: branch R{} not in the ABI version tree ({}); RM/UVM probes skipped",
-                v.major,
-                known.join(", ")
-            ))
-        }
+    let nodes = || DriverAbi::version_nodes().iter().map(|n| n.version);
+    if let Some(b) = nodes().filter(|n| n.major == v.major).max() {
+        return Ok((
+            pick(b)?,
+            format!("same-branch fallback to {b} (unqualified)"),
+        ));
     }
+    if v.major >= NEAREST_LOWER_FLOOR
+        && let Some(b) = nodes().filter(|n| *n < v).max()
+    {
+        return Ok((
+            pick(b)?,
+            format!("unqualified, nearest-lower fallback to {b}"),
+        ));
+    }
+    let known: Vec<String> = nodes().map(|n| n.to_string()).collect();
+    Err(format!(
+        "driver {v}: no profile for branch R{} and below the R{NEAREST_LOWER_FLOOR} \
+         nearest-lower floor (tree: {}); RM/UVM probes skipped (override with --abi-profile)",
+        v.major,
+        known.join(", ")
+    ))
 }
 
 fn control_size(abi: &DriverAbi, cmd: u32) -> Result<usize, String> {
@@ -300,14 +314,8 @@ pub fn open_session(io: &mut dyn Issuer, abi: &DriverAbi) -> Result<Session, Str
     let mut sp = s::Nv2080AllocParameters { sub_device_id: 0 }.to_bytes();
     rm_alloc(io, ctl, root, device, c::NV20_SUBDEVICE_0, Some(&mut sp))?;
     println!(
-        "    session: minor={minor} gpu_id={:#x} device_instance={device_instance} pci={:04x}:{:02x}:{:02x}.{} vendor={:#06x} device={:#06x}",
-        card.gpu_id,
-        card.pci_info.domain,
-        card.pci_info.bus,
-        card.pci_info.slot,
-        card.pci_info.function,
-        card.pci_info.vendor_id,
-        card.pci_info.device_id
+        "    session: minor={minor} gpu_id={:#x} device_instance={device_instance} vendor={:#06x} device={:#06x}",
+        card.gpu_id, card.pci_info.vendor_id, card.pci_info.device_id
     );
     Ok(Session {
         ctl,
@@ -393,8 +401,9 @@ pub fn probe_mapping(io: &mut dyn Issuer, abi: &DriverAbi, vidmem: bool) -> Resu
     println!("    RM_MAP_MEMORY: ok len={MAP_LEN} pLinearAddress={linear:#x} mapfd={mapfd}");
     let issuer_first = io.name() == "direct";
     let res = share_mapping(io, mapfd, MAP_LEN as usize, issuer_first);
-    rm_free_client(io, s.ctl, s.root)?;
-    res.map(|_| ())
+    let freed = rm_free_client(io, s.ctl, s.root);
+    res?.verdict()?;
+    freed
 }
 
 fn uvm_call(io: &dyn Issuer, op: &str, fd: i32, cmd: u32, b: &mut [u8]) -> Result<(), String> {
@@ -462,10 +471,8 @@ pub fn uvm_mm_initialize_fresh(uvm_fd: i32) -> String {
 /// Q4: `UVM_INITIALIZE` / `UVM_MM_INITIALIZE` in the issuer, `mmap` in a second process.
 pub fn probe_uvm(io: &mut dyn Issuer, flags: u64) -> Result<(), String> {
     let uvm = io.open(UVM).map_err(|e| format!("open {UVM}: {e}"))?;
-    println!(
-        "    issuer UVM_INITIALIZE flags={flags:#x}: {}",
-        uvm_initialize(io, uvm, flags)
-    );
+    let init = uvm_initialize(io, uvm, flags);
+    println!("    issuer UVM_INITIALIZE flags={flags:#x}: {init}");
     let mm = io.open(UVM).map_err(|e| format!("open {UVM}: {e}"))?;
     println!(
         "    issuer UVM_MM_INITIALIZE(uvmFd=issuer fd): {}",
@@ -477,12 +484,13 @@ pub fn probe_uvm(io: &mut dyn Issuer, flags: u64) -> Result<(), String> {
         len: MAP_LEN as usize,
         addr: UVM_VA,
         expect_a: false,
+        expect_b: false,
         uvm: true,
     };
-    match child.request(&exported, &req) {
-        Ok(reply) => println!("    second process mmap(addr=offset={UVM_VA:#x}): {reply}"),
-        Err(e) => println!("    second process: error: {e}"),
-    }
+    let reply = child
+        .request(&exported, &req)
+        .unwrap_or_else(|e| format!("error: {e}"));
+    println!("    second process mmap(addr=offset={UVM_VA:#x}): {reply}");
     println!(
         "    issuer UVM_VALIDATE_VA_RANGE(second-process range): {}",
         uvm_validate(io, uvm, UVM_VA, MAP_LEN)
@@ -499,5 +507,12 @@ pub fn probe_uvm(io: &mut dyn Issuer, flags: u64) -> Result<(), String> {
         "    issuer UVM_VALIDATE_VA_RANGE after second process exit: {}",
         uvm_validate(io, uvm, UVM_VA, MAP_LEN)
     );
+    // A refused mmap (EOPNOTSUPP from another mm) is an answer; no answer is a failure.
+    if !init.starts_with("0x0(") {
+        return Err(format!("UVM_INITIALIZE: {init}"));
+    }
+    if !reply.starts_with("mmap=") {
+        return Err(format!("second process: {reply}"));
+    }
     Ok(())
 }

@@ -9,6 +9,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use rvisor_warden_gpuio::{BrokerClient, BrokerError, BrokerFd};
 
@@ -17,6 +19,7 @@ use crate::sys::{self, Mapping};
 pub const ARENA_BASE: u64 = 0x0000_3900_0000_0000;
 pub const ARENA_SIZE: usize = 4 * 1024 * 1024;
 const NESTED_ALIGN: usize = 64;
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A pointer field at `ptr_at` inside the ioctl struct that must point at `buf`.
 pub struct Nested<'a> {
@@ -154,13 +157,18 @@ impl Broker {
             .spawn()?;
         let mut guard = ChildGuard(Some(child));
         let stdout = guard.0.as_mut().and_then(|c| c.stdout.take());
-        let mut line = String::new();
-        if let Some(out) = stdout {
-            BufReader::new(out).read_line(&mut line)?;
-        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if let Some(out) = stdout {
+                let _ = BufReader::new(out).read_line(&mut line);
+            }
+            let _ = tx.send(line);
+        });
+        let line = rx.recv_timeout(READY_TIMEOUT).unwrap_or_default();
         if !line.starts_with("READY ") {
             return Err(io::Error::other(format!(
-                "broker child did not report READY: {line:?}"
+                "broker child did not report READY within {READY_TIMEOUT:?}: {line:?}"
             )));
         }
         let client = BrokerClient::connect(&socket).map_err(broker_err)?;
