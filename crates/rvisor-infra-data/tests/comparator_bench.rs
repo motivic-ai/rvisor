@@ -3333,7 +3333,7 @@ fn bench_5_durable_committers() {
         let (p1, p16, batches, cycles) = if conns == 1 {
             (2_000, 300, 300, 500)
         } else {
-            (300, 60, 60, 60)
+            (600, 150, 200, 150)
         };
         println!("\n--- [5] {conns} client(s) ---");
         for ((label, srv), &(cnt, _)) in rvisor.iter().zip(&ids) {
