@@ -17,7 +17,7 @@ Keep the crate `#![forbid(unsafe_code)]`.
 
 ```sh
 rvisor-worker \
-  [--personality <worker|pager|switch|gpuio>] \
+  [--personality <worker|pager|switch|gpuio|data|bare>] \
   --control-plane <host:port> \
   --listen <host:port> \
   --blob-dir <dir> \
@@ -44,3 +44,9 @@ cargo xtask test rvisor-worker acceptance_n4
 - **Worker process restarts:** Tombstones, highest leader terms, and undelivered exits must survive a worker process restart without losing exits or admitting a previously cancelled `(request_id, attempt)`.
 - **Lease deadline and fence margin:** Track the lease on a monotonic clock (never wall clock) and pass each warden its fenced deadline (`lease_duration_ms - fence_margin_ms`).
 - **Fast join path:** Do not block `join` on DNS lookups, clock synchronization, huge-page setup, or cache pre-warming.
+
+## Bare runtime (`JobRuntime::Bare`, `SpawnSource::Bare`)
+
+- A bare job runs under `rvisor-worker --personality bare` (`src/bare.rs`) in place of a warden. It speaks the warden control protocol, so spawn, `RenewLease`, terminate, re-attach after a worker restart and the exit journal are the warden paths unchanged. Do not add a second supervision path in `supervisor.rs`.
+- The job's executable is the data-class image of its cold-boot spec, copied into the job directory `<journal-dir>/s-<tag>.d/` (also its cwd, environment cleared to the spec's), which is removed once the exit is journalled.
+- The job is started through `--personality bare --exec`, which sets `PR_SET_PDEATHSIG(SIGKILL)` before `exec`: when the worker SIGKILLs the supervisor (self-fence, hard-kill deadline), the job dies with it. If the worker itself dies, the supervisor's own lease fence kills the job.

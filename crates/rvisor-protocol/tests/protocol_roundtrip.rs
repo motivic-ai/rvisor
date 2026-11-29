@@ -102,18 +102,58 @@ fn create_record_fixed_192_bytes_and_flags() {
     let rbytes = resume.encode().unwrap();
     assert_eq!(JobCreateRequest::decode(&rbytes).unwrap(), resume);
 
-    // Byte 146 is the runtime: only `rvisor` (0) exists and anything else is refused.
+    // Byte 146 is the runtime: `rvisor` (0), `bare` (1), and anything else is refused.
     assert_eq!(rbytes[146], JobRuntime::Rvisor as u8);
     assert_eq!(JobRuntime::Rvisor as u8, 0);
-    let mut other_runtime = rbytes;
-    other_runtime[146] = 1;
-    assert_eq!(
-        JobCreateRequest::decode(&other_runtime),
-        Err(WireError::InvalidDiscriminant {
-            field: "create_record.runtime",
-            value: 1
-        })
-    );
+    assert_eq!(JobRuntime::Bare as u8, 1);
+    assert_eq!(JobRuntime::default(), JobRuntime::Rvisor);
+    assert_eq!(JobRuntime::Rvisor.as_str(), "rvisor");
+    assert_eq!(JobRuntime::Bare.as_str(), "bare");
+    for value in [2u8, 0x7F, 0xFF] {
+        let mut unknown_runtime = rbytes;
+        unknown_runtime[146] = value;
+        assert_eq!(
+            JobCreateRequest::decode(&unknown_runtime),
+            Err(WireError::InvalidDiscriminant {
+                field: "create_record.runtime",
+                value: u64::from(value)
+            })
+        );
+    }
+
+    // A bare job starts from a spec blob only: it round-trips as a create without a manifest,
+    // and is refused on both encode and decode as a resume or with a manifest.
+    let mut bare = req;
+    bare.runtime = JobRuntime::Bare;
+    bare.manifest_digest = [0u8; 32];
+    let bare_bytes = bare.encode().unwrap();
+    assert_eq!(bare_bytes[146], JobRuntime::Bare as u8);
+    assert_eq!(JobCreateRequest::decode(&bare_bytes).unwrap(), bare);
+    let mut bare_manifest = bare;
+    bare_manifest.manifest_digest = [0x11; 32];
+    assert!(matches!(
+        bare_manifest.encode(),
+        Err(WireError::InvalidField(_))
+    ));
+    let mut bare_resume = resume;
+    bare_resume.runtime = JobRuntime::Bare;
+    bare_resume.manifest_digest = [0u8; 32];
+    assert!(matches!(
+        bare_resume.encode(),
+        Err(WireError::InvalidField(_))
+    ));
+    let mut decoded_bare_resume = rbytes;
+    decoded_bare_resume[146] = JobRuntime::Bare as u8;
+    assert!(matches!(
+        JobCreateRequest::decode(&decoded_bare_resume),
+        Err(WireError::InvalidField(_))
+    ));
+    let mut decoded_bare_manifest = bytes;
+    decoded_bare_manifest[146] = JobRuntime::Bare as u8;
+    assert!(matches!(
+        JobCreateRequest::decode(&decoded_bare_manifest),
+        Err(WireError::InvalidField(_))
+    ));
 
     // Reserved bytes must be zero.
     let mut dirty = rbytes;
@@ -160,6 +200,44 @@ fn placement_and_exit_records_fixed_64_bytes() {
     };
     let e_bytes = e.encode().unwrap();
     assert_eq!(ExitRecord::decode(&e_bytes).unwrap(), e);
+}
+
+#[test]
+fn spawn_source_bare_has_its_own_wire_tag() {
+    let item = SpawnItem {
+        request_id: [9; 16],
+        job_id: JobId::new(1, 1),
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        source: SpawnSource::Bare {
+            spec: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0xDD; 32],
+            ),
+        },
+        mode: SpawnMode::Clone,
+        limits: JobLimits::default(),
+        deadline_unix_ms: 1,
+    };
+    let batch = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        items: vec![item],
+    });
+    let frame = batch.encode_frame(1).unwrap();
+    // Header, two terms, count, request id, job id, attempt, epoch, then the source tag.
+    let tag_at = FrameHeader::WIRE_LEN + 8 + 8 + 4 + 16 + 10 + 4 + 8;
+    assert_eq!(frame[tag_at], 2);
+    assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, batch);
+    let mut unknown = frame.clone();
+    unknown[tag_at] = 3;
+    assert_eq!(
+        WorkerMessage::decode_frame(&unknown),
+        Err(WireError::InvalidDiscriminant {
+            field: "spawn_item.source",
+            value: 3
+        })
+    );
 }
 
 #[test]
@@ -230,6 +308,21 @@ fn worker_and_warden_messages_roundtrip() {
                     limits: JobLimits {
                         cpu_millis: 2000,
                         memory_mib: 1024,
+                    },
+                    deadline_unix_ms: 1_900_000_000_000,
+                },
+                SpawnItem {
+                    request_id: [3; 16],
+                    job_id: JobId::new(2, 102),
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    source: SpawnSource::Bare {
+                        spec: BlobId::new(idx_tag, [0xDD; 32]),
+                    },
+                    mode: SpawnMode::Clone,
+                    limits: JobLimits {
+                        cpu_millis: 500,
+                        memory_mib: 128,
                     },
                     deadline_unix_ms: 1_900_000_000_000,
                 },
