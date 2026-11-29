@@ -20,7 +20,7 @@ use rvisor_kernel_arch::x86_64::X86_64_LAYOUT;
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
 use rvisor_kernel_core::Access;
 use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
-use rvisor_kernel_fs::{EDEADLK, EOVERFLOW, FdTable, MemFs, MountFlags, SeekFrom, Vfs};
+use rvisor_kernel_fs::{EDEADLK, EOVERFLOW, FdTable, MemFs, MountFlags, Vfs};
 use rvisor_kernel_mm::{FaultError, FaultResolution, MmError};
 use rvisor_kernel_sys::{
     GuestMm, RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64,
@@ -69,6 +69,9 @@ const CLOSE: (usize, usize) = (57, 3);
 const FCNTL: (usize, usize) = (25, 72);
 const FLOCK: (usize, usize) = (32, 73);
 const WRITE: (usize, usize) = (64, 1);
+const LSEEK: (usize, usize) = (62, 8);
+const DUP3: (usize, usize) = (24, 292);
+const PIPE2: (usize, usize) = (59, 293);
 
 // ============================================================================
 // Flat guest memory: only copy_in / copy_out are needed.
@@ -537,9 +540,7 @@ fn whence_lengths_and_argument_errors() {
         let pid = a.tgid;
         a.write(fa, 50);
 
-        a.vfs
-            .lseek(&a.thread, &a.fds, fa as u32, SeekFrom::Start(20))
-            .unwrap();
+        assert_eq!(ok(a.sys(LSEEK, [fa, 20, 0, 0, 0, 0])), 20);
         assert_eq!(a.lk_at(fa, F_SETLK, (WR, SEEK_CUR, -5, 10, 0)), OK);
         assert_eq!(b.blocker(fb, 0, 0), Some((WR, 15, 10, pid)));
         assert_eq!(a.lk_at(fa, F_SETLK, (WR, SEEK_END, -10, 0, 0)), OK);
@@ -614,13 +615,11 @@ fn closing_any_fd_of_the_file_drops_the_process_locks() {
         let dup = ok(a.sys(FCNTL, [fa, F_DUPFD, 10, 0, 0, 0]));
         a.vfs.dup2(&a.thread, &a.fds, fa as u32, fa as u32).unwrap();
         assert!(b.blocker(fb, 0, 0).is_some(), "dup2(fd, fd) closes nothing");
-        a.vfs
-            .dup2(&a.thread, &a.fds, fa as u32, dup as u32)
-            .unwrap();
+        assert_eq!(ok(a.sys(DUP3, [fa, dup, 0, 0, 0, 0])), dup);
         assert_eq!(
             b.blocker(fb, 0, 0),
             None,
-            "dup2 over an fd of the file drops it"
+            "dup3 over an fd of the file drops it"
         );
     }
 }
@@ -756,8 +755,10 @@ fn flock_semantics() {
 fn pipe_ends_share_one_lock_target() {
     let sb = Sandbox::new();
     let mut a = sb.process(ArchKind::X86_64);
-    let (r, w) = a.vfs.create_pipe(&a.thread, &a.fds, 0).unwrap();
-    let (r, w) = (u64::from(r), u64::from(w));
+    assert_eq!(a.sys(PIPE2, [DATA_VA, 0, 0, 0, 0, 0]), OK);
+    let fds = a.peek(DATA_VA, 8);
+    let r = u64::from(u32::from_le_bytes(fds[0..4].try_into().unwrap()));
+    let w = u64::from(u32::from_le_bytes(fds[4..8].try_into().unwrap()));
     assert_eq!(a.flock(r, LOCK_EX | LOCK_NB), OK);
     assert_eq!(a.flock(w, LOCK_EX | LOCK_NB), err(Errno::EAGAIN));
     assert_eq!(

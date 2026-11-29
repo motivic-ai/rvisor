@@ -810,27 +810,51 @@ impl Vfs {
         oldpath: &[u8],
         newpath: &[u8],
     ) -> Result<(), Errno> {
-        let target = self.lookup_path(thread, fs_ctx, oldpath, LookupFlags::EMPTY)?;
-        let (root, cwd) = match self
+        self.link_at(thread, fs_ctx, None, oldpath, None, newpath, false)
+    }
+
+    /// `linkat(2)`: `old_dir` / `new_dir` (caller-pinned) replace `cwd` as the start of
+    /// relative paths; `follow` resolves a trailing symlink in `oldpath` (`AT_SYMLINK_FOLLOW`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn link_at(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        old_dir: Option<PathHandle>,
+        oldpath: &[u8],
+        new_dir: Option<PathHandle>,
+        newpath: &[u8],
+        follow: bool,
+    ) -> Result<(), Errno> {
+        let (root, cwd) = self
             .fs_contexts
-            .pin_root_and_cwd(thread, &self.mounts, fs_ctx)
-        {
-            Ok(p) => p,
-            Err(e) => {
-                self.unpin_path(thread, target);
-                return Err(e);
-            }
+            .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
+        let lookup_flags = if follow {
+            LookupFlags::FOLLOW_LAST_SYMLINK
+        } else {
+            LookupFlags::EMPTY
         };
-        let rp = lookup_parent(
-            &self.mounts,
+        let target = self.lookup_path_from(
             thread,
             root.as_handle(),
-            cwd.as_handle(),
-            newpath,
-            Some(&self.walk_stats),
+            old_dir.unwrap_or(cwd.as_handle()),
+            oldpath,
+            lookup_flags,
         );
+        let rp = match &target {
+            Ok(_) => lookup_parent(
+                &self.mounts,
+                thread,
+                root.as_handle(),
+                new_dir.unwrap_or(cwd.as_handle()),
+                newpath,
+                Some(&self.walk_stats),
+            ),
+            Err(e) => Err(*e),
+        };
         self.mounts.unpin_path(thread, root);
         self.mounts.unpin_path(thread, cwd);
+        let target = target?;
         let rp = match rp {
             Ok(r) => r,
             Err(e) => {
@@ -868,6 +892,22 @@ impl Vfs {
         newpath: &[u8],
         flags: u32,
     ) -> Result<(), Errno> {
+        self.rename_at(thread, fs_ctx, None, oldpath, None, newpath, flags)
+    }
+
+    /// `renameat2(2)`: `old_dir` / `new_dir` (caller-pinned) replace `cwd` as the start
+    /// of relative paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename_at(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        old_dir: Option<PathHandle>,
+        oldpath: &[u8],
+        new_dir: Option<PathHandle>,
+        newpath: &[u8],
+        flags: u32,
+    ) -> Result<(), Errno> {
         let (root, cwd) = self
             .fs_contexts
             .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
@@ -875,7 +915,7 @@ impl Vfs {
             &self.mounts,
             thread,
             root.as_handle(),
-            cwd.as_handle(),
+            old_dir.unwrap_or(cwd.as_handle()),
             oldpath,
             Some(&self.walk_stats),
         );
@@ -884,7 +924,7 @@ impl Vfs {
                 &self.mounts,
                 thread,
                 root.as_handle(),
-                cwd.as_handle(),
+                new_dir.unwrap_or(cwd.as_handle()),
                 newpath,
                 Some(&self.walk_stats),
             ),

@@ -115,7 +115,7 @@ pub use lock::{
     F_SETLKW, F_UNLCK, F_WRLCK, FLOCK_LEN, FileLocks, Flock, LOCK_EOF, LOCK_EX, LOCK_MAND, LOCK_NB,
     LOCK_SH, LOCK_UN, LockKey, LockOwner, LockRange, RangeLock, RangeLocks, RangeRequest,
 };
-pub use memfs::{DirectoryFileOps, MemFileStore, MemFs, SymlinkFileOps};
+pub use memfs::{DirectoryFileOps, MemFileStore, MemFs, SymlinkFileOps, dir_cookie};
 pub use mount::{MountInfo, MountMeta, MountTable, PathHandle, PinnedPath};
 pub use name::{FROZEN_CHUNK_INLINE, FrozenStrChunk, FrozenStrTable, hash_name, hash_parent_name};
 pub use ops::{
