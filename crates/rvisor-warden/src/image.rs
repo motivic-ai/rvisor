@@ -312,6 +312,7 @@ mod tests {
             image: elf_id,
             argv: vec!["/bin/spinloop".into(), "--flag".into()],
             env: vec!["A=1".into()],
+            tty: false,
         };
         let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
 
@@ -352,6 +353,7 @@ mod tests {
             image: ingested.image_id,
             argv: vec![],
             env: vec!["FOO=from_spec".into(), "BAR=2".into()],
+            tty: false,
         };
         let (spec_default_id, _) = store.put_cold_boot_spec(&spec_default).unwrap();
         let resolved_default = resolve_cold_boot_from_store(&store, &spec_default_id).unwrap();
@@ -375,6 +377,7 @@ mod tests {
             image: ingested.image_id,
             argv: vec!["app".into(), "arg1".into()],
             env: vec![],
+            tty: false,
         };
         let (spec_bare_id, _) = store.put_cold_boot_spec(&spec_bare).unwrap();
         let resolved_bare = resolve_cold_boot_from_store(&store, &spec_bare_id).unwrap();
@@ -387,6 +390,7 @@ mod tests {
             image: ingested.image_id,
             argv: vec!["/bin/does-not-exist".into()],
             env: vec![],
+            tty: false,
         };
         let (spec_missing_id, _) = store.put_cold_boot_spec(&spec_missing).unwrap();
         let err = resolve_cold_boot_from_store(&store, &spec_missing_id).unwrap_err();
@@ -418,6 +422,7 @@ mod tests {
             image: ingested_rel.image_id,
             argv: vec!["app".into()],
             env: vec!["PATH=/usr/bin/app:bin".into(), "DUP=override".into()],
+            tty: false,
         };
         let (spec_rel_id, _) = store.put_cold_boot_spec(&spec_rel).unwrap();
         let resolved_rel = resolve_cold_boot_from_store(&store, &spec_rel_id).unwrap();

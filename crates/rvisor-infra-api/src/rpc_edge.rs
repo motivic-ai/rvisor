@@ -1144,6 +1144,7 @@ mod tests {
             ingress_remote_signer: None,
             ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),
             membership: None,
+            spec_store: None,
             worker_rpc_timeout: Duration::from_secs(1),
             terminate_wait_timeout: Duration::from_secs(1),
             default_wait_timeout_ms: 1000,

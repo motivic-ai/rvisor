@@ -4,7 +4,7 @@
 //!
 //! Usage:
 //! ```sh
-//! rvisor-infra-api --listen <host:port> [--shard <id>=<host:port>...] [--log <host:port>] [--scheduler <host:port>] [--state-dir <dir>] [--addr-file <path>] [--api-key <key>] [--ingress-signer-token <token>] [--ready-timeout-ms <ms>] [--batch-window-ms <ms>] [--apps-domain <domain>]
+//! rvisor-infra-api --listen <host:port> [--shard <id>=<host:port>...] [--log <host:port>] [--scheduler <host:port>] [--state-dir <dir>] [--addr-file <path>] [--api-key <key>] [--ingress-signer-token <token>] [--ready-timeout-ms <ms>] [--batch-window-ms <ms>] [--apps-domain <domain>] [--blob-dir <dir>] [--image-alias <name>=<blob id hex>...]
 //! ```
 
 use std::env;
@@ -15,10 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rvisor_blob::LocalDirStore;
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, DEFAULT_APPS_DOMAIN, DEFAULT_BATCH_WINDOW, IngressDirectory,
-    MembershipApiBridge, MultiShardConfig, RingIngressRemoteSigner, ShardEndpoint,
-    probe_remote_log,
+    MembershipApiBridge, MultiShardConfig, RingIngressRemoteSigner, ShardEndpoint, SpecStore,
+    parse_image_alias, probe_remote_log,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_protocol::{LeaderTerm, ShardId};
@@ -43,6 +44,8 @@ struct CliArgs {
     ready_timeout_ms: Option<u64>,
     batch_window_ms: Option<u64>,
     apps_domain: Option<String>,
+    blob_dir: Option<PathBuf>,
+    image_aliases: Vec<String>,
 }
 
 fn usage() -> &'static str {
@@ -67,6 +70,8 @@ fn usage() -> &'static str {
        --ready-timeout-ms <ms>            Default readiness/terminate wait timeout in milliseconds\n\
        --batch-window-ms <ms>             Multi-shard leader batching window in milliseconds\n\
        --apps-domain <domain>             Platform apps wildcard domain (default: apps.rvisor.local)\n\
+       --blob-dir <dir>                   Blob directory for specs composed from a create's image/argv/env/tty (the worker's --blob-dir on one machine)\n\
+       --image-alias <name>=<blob id hex> Name a create may give as `image` (repeatable; 66 hex digits; requires --blob-dir)\n\
        -h, --help                         Print this help message and exit\n"
 }
 
@@ -86,6 +91,8 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut ready_timeout_ms: Option<u64> = None;
     let mut batch_window_ms: Option<u64> = None;
     let mut apps_domain: Option<String> = None;
+    let mut blob_dir: Option<PathBuf> = None;
+    let mut image_aliases: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -157,6 +164,8 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                 );
             }
             "--apps-domain" => apps_domain = Some(next_val()?),
+            "--blob-dir" => blob_dir = Some(PathBuf::from(next_val()?)),
+            "--image-alias" => image_aliases.push(next_val()?),
             other => {
                 return Err(format!(
                     "unknown argument `{other}`\n\n{}",
@@ -178,6 +187,9 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     }
     if rpc_tls_cert.is_some() && rpc_listen.is_none() {
         return Err("`--rpc-tls-cert` and `--rpc-tls-key` require `--rpc-listen`".to_owned());
+    }
+    if blob_dir.is_none() && !image_aliases.is_empty() {
+        return Err("`--image-alias` requires `--blob-dir`".to_owned());
     }
     if shards.is_empty()
         && membership_addrs.is_empty()
@@ -207,7 +219,20 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         ready_timeout_ms,
         batch_window_ms,
         apps_domain,
+        blob_dir,
+        image_aliases,
     }))
+}
+
+fn build_spec_store(blob_dir: &Path, image_aliases: &[String]) -> Result<SpecStore, String> {
+    let store = LocalDirStore::open(blob_dir)
+        .map_err(|e| format!("failed to open --blob-dir `{}`: {e}", blob_dir.display()))?;
+    let mut specs = SpecStore::new(Arc::new(store));
+    for raw in image_aliases {
+        let (name, image) = parse_image_alias(raw)?;
+        specs = specs.with_image_alias(name, image)?;
+    }
+    Ok(specs)
 }
 
 fn parse_shard_spec(spec: &str) -> Result<ShardEndpoint, String> {
@@ -420,6 +445,15 @@ fn main() {
         .with_ingress_signer_token(ingress_signer_token)
         .with_ingress(ingress)
         .with_ingress_remote_signer(Arc::new(RingIngressRemoteSigner::new()));
+    if let Some(ref blob_dir) = cli.blob_dir {
+        match build_spec_store(blob_dir, &cli.image_aliases) {
+            Ok(specs) => config = config.with_spec_store(specs),
+            Err(msg) => {
+                eprintln!("rvisor-infra-api: {msg}");
+                std::process::exit(2);
+            }
+        }
+    }
     if let Some(ref raw_rpc) = cli.rpc_listen {
         let rpc_addr = match resolve_socket_addrs(raw_rpc, "--rpc-listen") {
             Ok(addrs) => addrs[0],
@@ -550,6 +584,38 @@ mod tests {
         let ep1 = parse_shard_spec(&parsed.shards[1]).unwrap();
         assert_eq!(ep1.shard_id, 1);
         assert_eq!(ep1.addrs.len(), 2);
+    }
+
+    #[test]
+    fn parses_blob_dir_and_repeatable_image_alias() {
+        let hex = format!("01{}", "ab".repeat(32));
+        let to_args = |v: &[&str]| -> Vec<String> { v.iter().map(|s| (*s).to_owned()).collect() };
+        let base = ["--listen", "127.0.0.1:0", "--state-dir", "s"];
+
+        let ubuntu = format!("ubuntu={hex}");
+        let bash = format!("--image-alias=library/bash:5={hex}");
+        let mut args = to_args(&base);
+        args.extend(to_args(&[
+            "--blob-dir",
+            "b",
+            "--image-alias",
+            &ubuntu,
+            &bash,
+        ]));
+        let parsed = parse_args(&args).unwrap().unwrap();
+        assert_eq!(parsed.blob_dir, Some(PathBuf::from("b")));
+        assert_eq!(parsed.image_aliases.len(), 2);
+        let (name, image) = parse_image_alias(&parsed.image_aliases[1]).unwrap();
+        assert_eq!(name, "library/bash:5");
+        assert_eq!(image.digest, [0xab; 32]);
+
+        let mut no_dir = to_args(&base);
+        no_dir.extend(to_args(&["--image-alias", &ubuntu]));
+        assert!(parse_args(&no_dir).err().unwrap().contains("--blob-dir"));
+
+        for bad in ["ubuntu", "ubuntu=abcd", "ubuntu=zz"] {
+            assert!(parse_image_alias(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -2826,6 +2826,7 @@ fn spec_validator_refuses_image_build_spec_before_warden_spawn_and_admits_sandbo
         image: image_id,
         argv: vec!["/bin/sh".into()],
         env: vec![],
+        tty: false,
     };
 
     // Part A: Explicit BlobSpecValidator backed by MemoryStore holding an RVBS spec

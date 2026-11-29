@@ -26,6 +26,7 @@ mod routes;
 mod routes_m5;
 mod rpc_edge;
 pub mod service_auth;
+pub mod spec;
 pub mod tenancy;
 mod worker_rpc;
 
@@ -71,6 +72,10 @@ pub use service_auth::{
     ServiceAuthError, ServiceAuthMode, ServiceAuthSnapshot, ServiceTokenHash, ServiceTokenMetadata,
     ServiceTokenScope, ServiceTokenStore, authorize_service_request, service_auth_snapshot,
     service_token_hash,
+};
+pub use spec::{
+    MAX_IMAGE_ALIAS_LEN, MAX_INLINE_SPEC_BYTES, MAX_INLINE_SPEC_STRINGS, SpecStore,
+    parse_blob_id_hex, parse_image_alias,
 };
 pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
@@ -131,6 +136,9 @@ pub struct ApiConfig {
     pub ingress_sign_rate_limit: IngressSignRateLimit,
     /// Optional live C0 membership bridge for replicated worker listing and shard discovery.
     pub membership: Option<MembershipApiBridge>,
+    /// Blob store for specs composed from a create's `image`, `argv`, `env` and `tty`, with
+    /// the image aliases. Without it such a create is refused with `501`.
+    pub spec_store: Option<SpecStore>,
     /// Hard cap on concurrently serviced HTTP client connections.
     pub max_connections: usize,
     /// Overall per-request read deadline covering headers + body (prevents slowloris stalls).
@@ -175,6 +183,10 @@ impl fmt::Debug for ApiConfig {
             )
             .field("ingress_sign_rate_limit", &self.ingress_sign_rate_limit)
             .field("membership", &self.membership)
+            .field(
+                "spec_store",
+                &self.spec_store.as_ref().map(SpecStore::image_alias_count),
+            )
             .field("max_connections", &self.max_connections)
             .field("request_read_timeout", &self.request_read_timeout)
             .field("log_rpc_timeout", &self.log_rpc_timeout)
@@ -204,6 +216,7 @@ impl ApiConfig {
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
             membership: None,
+            spec_store: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             request_read_timeout: http::DEFAULT_REQUEST_READ_TIMEOUT,
             log_rpc_timeout: DEFAULT_LOG_RPC_TIMEOUT,
@@ -290,6 +303,12 @@ impl ApiConfig {
     /// Attach a live [`MembershipApiBridge`] so worker listing endpoints serve live C0 state.
     pub fn with_membership(mut self, membership: MembershipApiBridge) -> Self {
         self.membership = Some(membership);
+        self
+    }
+
+    /// Accept creates that name `image`, `argv`, `env` and `tty`, writing their specs to `specs`.
+    pub fn with_spec_store(mut self, specs: SpecStore) -> Self {
+        self.spec_store = Some(specs);
         self
     }
 
@@ -430,6 +449,7 @@ impl ApiServer {
             ingress_remote_signer: config.ingress_remote_signer,
             ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
             membership: config.membership,
+            spec_store: config.spec_store,
             worker_rpc_timeout: config.worker_rpc_timeout,
             terminate_wait_timeout: config.terminate_wait_timeout,
             default_wait_timeout_ms: config.default_wait_timeout_ms,

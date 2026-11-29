@@ -786,6 +786,7 @@ fn seed_fixture_blobs(blob_dir: &Path, fixtures_dir: &Path) -> Result<LocalGuest
             image,
             argv: vec![name.clone()],
             env: Vec::new(),
+            tty: false,
         };
         let (spec_id, _) = store
             .put_cold_boot_spec(&spec)

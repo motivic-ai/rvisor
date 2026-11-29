@@ -28,8 +28,9 @@ use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::membership_bridge::{MembershipApiBridge, MembershipApiError, MembershipWorkerView};
 use crate::routes_m5;
 use crate::service_auth::{self, ServiceTokenStore};
+use crate::spec::{ComposeError, InlineSpec, SpecStore, parse_argv, parse_env};
 use crate::tenancy::{
-    AuthIdentity, QuotaDenial, TenantRegistry, constant_time_eq, fill_random_bytes,
+    AuthIdentity, QuotaDenial, TenantRegistry, constant_time_eq, encode_hex, fill_random_bytes,
     salted_key_hash, scope_request_id_for_tenant,
 };
 use crate::worker_rpc::send_terminate_request;
@@ -80,6 +81,7 @@ pub(crate) struct ApiState {
     pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
     pub(crate) ingress_sign_limiter: SignRateLimiter,
     pub(crate) membership: Option<MembershipApiBridge>,
+    pub(crate) spec_store: Option<SpecStore>,
     pub(crate) worker_rpc_timeout: Duration,
     pub(crate) terminate_wait_timeout: Duration,
     pub(crate) default_wait_timeout_ms: u64,
@@ -362,6 +364,10 @@ struct ParsedCreate {
     job_id: Option<JobId>,
     spec_digest: Digest,
     manifest_digest: Digest,
+    /// `image` is always kept; it names what to run only when `inline_given`.
+    inline: InlineSpec,
+    /// `argv`, `env` or `tty` was present.
+    inline_given: bool,
     tier: JobTier,
     preemption_outcome: PreemptionOutcome,
     cpu_millis: u32,
@@ -384,6 +390,8 @@ impl Default for ParsedCreate {
             job_id: None,
             spec_digest: [0u8; 32],
             manifest_digest: [0u8; 32],
+            inline: InlineSpec::default(),
+            inline_given: false,
             tier: JobTier::OnDemand,
             preemption_outcome: PreemptionOutcome::Move,
             cpu_millis: DEFAULT_CPU_MILLIS,
@@ -454,6 +462,17 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
         out.wait_timeout_ms = Some(timeout_q.trim().parse::<u64>().map_err(|_| {
             CreateParseError::InvalidRequest(format!("invalid wait_timeout_ms `{timeout_q}`"))
         })?);
+    }
+
+    if out.inline_given
+        && (out.spec_digest != [0u8; 32]
+            || out.manifest_digest != [0u8; 32]
+            || out.mode == CreateMode::Resume)
+    {
+        return Err(CreateParseError::InvalidRequest(
+            "`argv`, `env` and `tty` cannot be combined with `spec_digest`, `manifest_digest` or `mode=resume`"
+                .to_owned(),
+        ));
     }
 
     match out.mode {
@@ -536,11 +555,26 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             .ok_or_else(|| "`manifest_digest` must be a 64-char hex string".to_owned())?;
         out.manifest_digest = parse_digest(s, "manifest_digest")?;
     }
-    // `image_digest` and `image` are accepted gracefully without error.
-    if let Some(v) = get_non_null(obj, "image")
-        && v.as_str().is_none()
-    {
-        return Err("`image` must be a string".to_owned().into());
+    // `image_digest` is accepted and ignored; so is `image` without `argv`, `env` or `tty`.
+    if let Some(v) = get_non_null(obj, "image") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "`image` must be a string".to_owned())?;
+        out.inline.image = Some(s.to_owned());
+    }
+    if let Some(v) = get_non_null(obj, "argv") {
+        out.inline.argv = parse_argv(v)?;
+        out.inline_given = true;
+    }
+    if let Some(v) = get_non_null(obj, "env") {
+        out.inline.env = parse_env(v)?;
+        out.inline_given = true;
+    }
+    if let Some(v) = get_non_null(obj, "tty") {
+        out.inline.tty = v
+            .as_bool()
+            .ok_or_else(|| "`tty` must be a boolean".to_owned())?;
+        out.inline_given = true;
     }
     if let Some(v) = get_non_null(obj, "image_digest")
         && v.as_str().is_none()
@@ -633,7 +667,23 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
     {
         out.manifest_digest = parse_digest(s, "manifest_digest")?;
     }
-    // `image_digest` and `image` are accepted gracefully without error.
+    // `image_digest` is accepted and ignored; so is `image` without `argv`, `env` or `tty`.
+    // `argv` and `env` take the JSON forms: `argv=["/bin/sh","-c","true"]`, `env={"K":"V"}`.
+    out.inline.image = kv.get("image").cloned();
+    if let Some(s) = kv.get("argv") {
+        let v = parse_json(s).map_err(|e| format!("invalid `argv`: {e}"))?;
+        out.inline.argv = parse_argv(&v)?;
+        out.inline_given = true;
+    }
+    if let Some(s) = kv.get("env") {
+        let v = parse_json(s).map_err(|e| format!("invalid `env`: {e}"))?;
+        out.inline.env = parse_env(&v)?;
+        out.inline_given = true;
+    }
+    if let Some(s) = kv.get("tty") {
+        out.inline.tty = parse_bool_str(s, "tty")?;
+        out.inline_given = true;
+    }
     if let Some(s) = kv.get("tier") {
         out.tier = parse_job_tier(s)?;
     }
@@ -712,7 +762,7 @@ fn handle_create_sandbox(
     wants_json: bool,
 ) -> HttpResponse {
     let accept_ns = stage_trace::stamp();
-    let parsed = match parse_create_request(req) {
+    let mut parsed = match parse_create_request(req) {
         Ok(p) => p,
         Err(CreateParseError::InvalidRequest(msg)) => {
             return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
@@ -770,6 +820,45 @@ fn handle_create_sandbox(
         }
     }
 
+    let composed = if parsed.inline_given {
+        let Some(specs) = &state.spec_store else {
+            return HttpResponse::error(
+                wants_json,
+                501,
+                "Not Implemented",
+                "inline_spec_unavailable",
+                "this API has no blob store (`--blob-dir`): create with `spec_digest`",
+            );
+        };
+        match specs.compose(std::mem::take(&mut parsed.inline)) {
+            Ok(spec) => {
+                parsed.spec_digest = spec.id.digest;
+                Some((specs, spec))
+            }
+            Err(ComposeError::Invalid(msg)) => {
+                return HttpResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    &msg,
+                );
+            }
+            Err(ComposeError::UnknownImage) => {
+                return HttpResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "unknown_image",
+                    "`image` is not an image alias or the 66-hex id of a stored blob",
+                );
+            }
+            Err(ComposeError::Store(err)) => return spec_store_unavailable(&err, wants_json),
+        }
+    } else {
+        None
+    };
+
     let now_ms = now_unix_ms();
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
     let deadline_unix_ms = parsed
@@ -822,6 +911,12 @@ fn handle_create_sandbox(
         Err(denial) => return quota_denial_response(&denial, wants_json),
     };
 
+    if let Some((specs, spec)) = &composed
+        && let Err(err) = specs.put(spec)
+    {
+        return spec_store_unavailable(&err, wants_json);
+    }
+
     let (outcome, verified_dedup_status) =
         match state
             .backend
@@ -836,18 +931,19 @@ fn handle_create_sandbox(
                 // Defense-in-depth (B5): on any deduplicated create for a Tenant principal,
                 // verify fail-closed that the existing job actually belongs to `auth_tid`
                 // BEFORE committing known_requests or returning any sandbox view.
-                let dedup_status = if out.deduplicated
-                    && let AuthIdentity::Tenant(auth_tid) = auth
-                {
+                let dedup_status = if out.deduplicated {
                     let queried = match state.backend.query_job(out.job_id) {
                         Ok(st) => st,
                         Err(err) => return backend_unavailable_response(&err, wants_json),
                     };
-                    if !queried.found
-                        || queried
-                            .create_request
-                            .is_none_or(|r| r.tenant_id != auth_tid)
-                    {
+                    let other_tenant = matches!(auth, AuthIdentity::Tenant(auth_tid)
+                        if !queried.found
+                            || queried.create_request.is_none_or(|r| r.tenant_id != auth_tid));
+                    // The record this request id wrote names something else to run.
+                    let other_spec = queried.create_request.is_some_and(|r| {
+                        r.request_id == log_request_id && r.spec_digest != parsed.spec_digest
+                    });
+                    if other_tenant || other_spec {
                         return HttpResponse::error(
                             wants_json,
                             409,
@@ -872,6 +968,11 @@ fn handle_create_sandbox(
     } else {
         (201, "Created")
     };
+
+    let spec_digest = verified_dedup_status
+        .as_ref()
+        .and_then(|q| q.create_request)
+        .map_or(parsed.spec_digest, |r| r.spec_digest);
 
     let wait_ready = parsed.wait_ready.unwrap_or(false);
     let wait_timeout_ms = parsed
@@ -921,7 +1022,8 @@ fn handle_create_sandbox(
             (parsed.tier, parsed.preemption_outcome)
         };
 
-        let view = SandboxView::from_ready_status(&ready_status, Some(tier), Some(preemption));
+        let view = SandboxView::from_ready_status(&ready_status, Some(tier), Some(preemption))
+            .with_spec_digest(spec_digest);
         return format_sandbox_response(&view, status_code, reason, wants_json, false);
     }
 
@@ -933,15 +1035,27 @@ fn handle_create_sandbox(
                 Ok(q) if q.found => SandboxView::from_query_status(&q),
                 Ok(_) => {
                     SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome)
+                        .with_spec_digest(spec_digest)
                 }
                 Err(err) => return backend_unavailable_response(&err, wants_json),
             }
         }
     } else {
         SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome)
+            .with_spec_digest(spec_digest)
     };
 
     format_sandbox_response(&view, status_code, reason, wants_json, false)
+}
+
+fn spec_store_unavailable(err: &rvisor_blob::BlobError, wants_json: bool) -> HttpResponse {
+    HttpResponse::error(
+        wants_json,
+        503,
+        "Service Unavailable",
+        "spec_store_unavailable",
+        &err.to_string(),
+    )
 }
 
 fn quota_denial_response(denial: &QuotaDenial, wants_json: bool) -> HttpResponse {
@@ -1736,11 +1850,18 @@ pub(crate) struct SandboxView {
     control_endpoint: Option<String>,
     tier: Option<JobTier>,
     preemption_outcome: Option<PreemptionOutcome>,
+    /// All zero: the job has no spec.
+    spec_digest: Digest,
     exit: Option<ExitRecord>,
     exit_count: u64,
 }
 
 impl SandboxView {
+    fn with_spec_digest(mut self, spec_digest: Digest) -> Self {
+        self.spec_digest = spec_digest;
+        self
+    }
+
     fn pending(job_id: JobId, tier: JobTier, preemption_outcome: PreemptionOutcome) -> Self {
         Self {
             job_id,
@@ -1751,6 +1872,7 @@ impl SandboxView {
             control_endpoint: None,
             tier: Some(tier),
             preemption_outcome: Some(preemption_outcome),
+            spec_digest: [0u8; 32],
             exit: None,
             exit_count: 0,
         }
@@ -1773,6 +1895,7 @@ impl SandboxView {
             control_endpoint,
             tier,
             preemption_outcome,
+            spec_digest: [0u8; 32],
             exit: st.exit,
             exit_count: st.exit_count,
         }
@@ -1795,6 +1918,7 @@ impl SandboxView {
             control_endpoint,
             tier,
             preemption_outcome,
+            spec_digest: st.create_request.map_or([0u8; 32], |r| r.spec_digest),
             exit: st.exit,
             exit_count: st.exit_count,
         }
@@ -1823,6 +1947,12 @@ impl SandboxView {
             obj.insert(
                 "preemption_outcome".into(),
                 JsonValue::from(preemption_outcome_str(p)),
+            );
+        }
+        if self.spec_digest != [0u8; 32] {
+            obj.insert(
+                "spec_digest".into(),
+                JsonValue::from(encode_hex(&self.spec_digest)),
             );
         }
         if let Some(exit) = self.exit {
@@ -1863,6 +1993,9 @@ impl SandboxView {
         }
         if let Some(p) = self.preemption_outcome {
             let _ = writeln!(out, "preemption_outcome={}", preemption_outcome_str(p));
+        }
+        if self.spec_digest != [0u8; 32] {
+            let _ = writeln!(out, "spec_digest={}", encode_hex(&self.spec_digest));
         }
         if let Some(exit) = self.exit {
             let _ = writeln!(out, "exit_reason={}", exit_reason_str(exit.reason));
