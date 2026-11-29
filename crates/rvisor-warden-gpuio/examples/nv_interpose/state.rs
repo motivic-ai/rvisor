@@ -530,12 +530,9 @@ pub fn open(node: Node, path: *const c_char, flags: c_int) -> Result<c_int, c_in
     let t0 = Instant::now();
     let fd = st
         .open_node(node, (flags & libc::O_ACCMODE) as u32)
-        .map_err(|e| {
-            log(format_args!("refused open {node:?}: {e}"));
-            match e {
-                PassthroughError::DeviceNotAssigned(_) => libc::ENOENT,
-                e => errno_of(&e),
-            }
+        .map_err(|e| match e {
+            PassthroughError::DeviceNotAssigned(_) => libc::ENOENT,
+            e => errno_of(&e),
         })?;
     let placeholder = real_openat(
         libc::AT_FDCWD,

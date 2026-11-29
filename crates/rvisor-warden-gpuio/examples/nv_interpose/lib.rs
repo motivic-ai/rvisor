@@ -119,7 +119,11 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
         if let Some(node) = state::node_of(bytes) {
             return match state::open(node, path, flags) {
                 Ok(fd) => fd,
-                Err(errno) => fail(errno),
+                Err(errno) => {
+                    let path = String::from_utf8_lossy(bytes);
+                    state::log(format_args!("refused open {path}: errno {errno}"));
+                    fail(errno)
+                }
             };
         }
     }
