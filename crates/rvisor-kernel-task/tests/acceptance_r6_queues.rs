@@ -345,6 +345,7 @@ fn r6_shared_handler_set_concurrent_sigaction_and_delivery() {
     const ITERS: usize = 4_000;
     let barrier = Arc::new(Barrier::new(3));
     let updater_done = Arc::new(AtomicBool::new(false));
+    let sender_done = Arc::new(AtomicBool::new(false));
     let delivered_count = Arc::new(AtomicUsize::new(0));
 
     // Thread 1: mutates shared SignalHandlers via sigaction on tg1.
@@ -365,7 +366,20 @@ fn r6_shared_handler_set_concurrent_sigaction_and_delivery() {
                 prev == valid_a || prev == valid_b || prev == valid_dfl || prev == valid_ign,
                 "observed torn previous KernelSigAction: {prev:?}"
             );
+            if (i & 0xff) == 0xff {
+                thread::yield_now();
+            }
         }
+        // Leave SIGUSR1 caught before signalling completion so the final
+        // post-barrier wave from `h_sender` is never discarded as SIG_IGN even
+        // on heavily loaded 2-vCPU CI runners.
+        let prev = t1_tasks
+            .sigaction(tg1, SIGUSR1, Some(valid_a), &reg)
+            .expect("final sigaction must succeed");
+        assert!(
+            prev == valid_a || prev == valid_b || prev == valid_dfl || prev == valid_ign,
+            "observed torn previous KernelSigAction: {prev:?}"
+        );
         t1_done.store(true, Ordering::Release);
     });
 
@@ -373,12 +387,16 @@ fn r6_shared_handler_set_concurrent_sigaction_and_delivery() {
     let t2_tasks = Arc::clone(&tasks);
     let t2_domain = Arc::clone(&domain);
     let t2_bar = Arc::clone(&barrier);
-    let t2_done = Arc::clone(&updater_done);
+    let t2_updater_done = Arc::clone(&updater_done);
+    let t2_sender_done = Arc::clone(&sender_done);
     let t2_deliv = Arc::clone(&delivered_count);
     let h_deliver = thread::spawn(move || {
         let mut reg = t2_domain.register();
         t2_bar.wait();
-        while !t2_done.load(Ordering::Acquire) || t2_tasks.has_deliverable_signal(&owner2, &reg) {
+        while !t2_updater_done.load(Ordering::Acquire)
+            || !t2_sender_done.load(Ordering::Acquire)
+            || t2_tasks.has_deliverable_signal(&owner2, &reg)
+        {
             if let Some(d) = t2_tasks.dequeue_deliverable_signal(&owner2, &reg) {
                 assert_eq!(d.signo, SIGUSR1);
                 // Must NEVER see SIG_IGN returned as delivered, and must NEVER see torn fields!
@@ -401,16 +419,33 @@ fn r6_shared_handler_set_concurrent_sigaction_and_delivery() {
     let t3_tasks = Arc::clone(&tasks);
     let t3_domain = Arc::clone(&domain);
     let t3_bar = Arc::clone(&barrier);
+    let t3_updater_done = Arc::clone(&updater_done);
+    let t3_sender_done = Arc::clone(&sender_done);
     let h_sender = thread::spawn(move || {
         let reg = t3_domain.register();
         t3_bar.wait();
-        for i in 0..ITERS {
+        let mut i = 0usize;
+        while i < ITERS || !t3_updater_done.load(Ordering::Acquire) {
             if (i & 1) == 0 {
                 let _ = t3_tasks.queue_task_signal(task2, SIGUSR1, SigInfo::default(), &reg);
             } else {
                 let _ = t3_tasks.queue_group_signal(tg2, SIGUSR1, SigInfo::default(), &reg);
             }
+            i += 1;
+            if (i & 0xff) == 0xff {
+                thread::yield_now();
+            }
         }
+        // Queue a guaranteed non-ignored final wave after `h_updater` has
+        // installed `valid_a`.
+        for j in 0..16usize {
+            if (j & 1) == 0 {
+                let _ = t3_tasks.queue_task_signal(task2, SIGUSR1, SigInfo::default(), &reg);
+            } else {
+                let _ = t3_tasks.queue_group_signal(tg2, SIGUSR1, SigInfo::default(), &reg);
+            }
+        }
+        t3_sender_done.store(true, Ordering::Release);
     });
 
     h_updater.join().unwrap();
