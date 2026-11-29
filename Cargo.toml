@@ -73,3 +73,6 @@ ring = "0.17"
 
 # External dependencies (devex swath: safe SIGTERM/SIGINT handling for local stack cleanup; 0 proc-macros)
 signal-hook = { version = "0.3", default-features = false }
+
+# External dependencies (control swath: M5 C4 WebAssembly scheduler plugin host, pruned Cranelift JIT)
+wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime", "std"] }
