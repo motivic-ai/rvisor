@@ -3,8 +3,8 @@
 //! Regressions for spurious retransmissions seen in `guest_tcp_3col` once `tx_queue` order was
 //! fixed: repeated SACK retransmits of one hole, RACK losses from clocks read out of order by
 //! concurrent callers, and window-update ACKs identical to the previous ACK (peer dupacks).
-//! Also covers the recovery paths those fixes must not break: a tail loss on a partial ACK, and
-//! SACK holes after an RTO.
+//! Also covers the recovery paths those fixes must not break: a tail loss on a partial ACK, SACK
+//! holes after an RTO, RACK on partial ACKs, the RACK reorder timer, and go-back-N after an RTO.
 
 use rvisor_kernel_net::stack::{PeerConnState, TcpHeaderSnapshot, TestNet};
 use rvisor_kernel_net::tcp::{TcpConfig, TcpSocketId};
@@ -240,5 +240,118 @@ fn sack_holes_below_an_old_high_rxt_are_resent_after_rto() {
         resent,
         [sent[5].seq],
         "hole 5 must be resent once after the RTO, and segment 0 not again"
+    );
+}
+
+/// One MSS sent and ACKed 2 ms later, so RACK's min RTT is 2 ms.
+fn warm_up(net: &mut TestNet, sock: TcpSocketId, peer: &PeerConnState) {
+    net.stack.tcp_send(sock, &[1; MSS], net.now_us).unwrap();
+    let warm = data_segments(net);
+    net.advance_ms(2);
+    peer_ack(net, peer, seg_end(&warm[0]), None);
+    net.drain_all_tx();
+}
+
+#[test]
+fn rack_resends_a_lost_retransmission_on_a_partial_ack() {
+    let (mut net, sock, peer) = established(TcpConfig::default(), Some(7));
+    warm_up(&mut net, sock, &peer);
+    net.stack
+        .tcp_send(sock, &[4; 10 * MSS], net.now_us)
+        .unwrap();
+    let sent = data_segments(&mut net);
+    assert_eq!(sent.len(), 10);
+
+    // Holes at 0, 3 and 6: three duplicate ACKs retransmit each once.
+    net.advance_ms(2);
+    let sacks = [
+        (sent[1].seq, seg_end(&sent[2])),
+        (sent[4].seq, seg_end(&sent[5])),
+        (sent[7].seq, seg_end(&sent[9])),
+    ];
+    let mut rtx = Vec::new();
+    for _ in 0..3 {
+        peer_ack_sacks(&mut net, &peer, sent[0].seq, &sacks);
+        rtx.extend(data_segments(&mut net).iter().map(|s| s.seq));
+        net.advance_us(100);
+    }
+    assert_eq!(rtx, [sent[0].seq, sent[3].seq, sent[6].seq]);
+
+    // The retransmissions of 0 and 6 arrive, the one of 3 is lost. 3 is below HighRxt and has
+    // fewer than DupThresh SACKed segments above it, so only RACK can see it is lost.
+    net.advance_ms(2);
+    peer_ack_sacks(
+        &mut net,
+        &peer,
+        sent[3].seq,
+        &[(sent[4].seq, seg_end(&sent[9]))],
+    );
+    let out = data_segments(&mut net);
+    assert!(
+        out.iter().any(|s| s.seq == sent[3].seq),
+        "RACK must resend 3 on the partial ACK, not after an RTO"
+    );
+}
+
+#[test]
+fn rack_reorder_timer_resends_a_hole_inside_the_reorder_window() {
+    let (mut net, sock, peer) = established(TcpConfig::default(), Some(7));
+    warm_up(&mut net, sock, &peer);
+    net.stack.tcp_send(sock, &[5; 2 * MSS], net.now_us).unwrap();
+    let sent = data_segments(&mut net);
+    assert_eq!(sent.len(), 2);
+
+    // Segment 1 is SACKed one RTT later. 0 was sent with it, so it is still within the reorder
+    // window: not lost yet, but RACK arms its reorder timer.
+    net.advance_ms(2);
+    peer_ack(
+        &mut net,
+        &peer,
+        sent[0].seq,
+        Some((sent[1].seq, seg_end(&sent[1]))),
+    );
+    assert!(data_segments(&mut net).is_empty());
+
+    // The reorder window (min RTT / 4) is long past after 1 ms; the PTO is 10+ ms away.
+    net.advance_ms(1);
+    let out = data_segments(&mut net);
+    assert!(
+        out.iter().any(|s| s.seq == sent[0].seq),
+        "the reorder timer must resend 0 without waiting for the TLP or the RTO"
+    );
+}
+
+#[test]
+fn go_back_n_after_rto_does_not_resend_a_hole_a_duplicate_ack_resent() {
+    let (mut net, sock, peer) = established(TcpConfig::default(), Some(7));
+    net.stack
+        .tcp_send(sock, &[6; 10 * MSS], net.now_us)
+        .unwrap();
+    let sent = data_segments(&mut net);
+    assert_eq!(sent.len(), 10);
+    let sacks = [
+        (sent[1].seq, seg_end(&sent[4])),
+        (sent[6].seq, seg_end(&sent[9])),
+    ];
+    for _ in 0..4 {
+        peer_ack_sacks(&mut net, &peer, sent[0].seq, &sacks);
+    }
+    data_segments(&mut net);
+
+    // The fast-recovery retransmissions are lost; the RTO resends 0, a dupack in Loss resends 5.
+    net.advance_ms(1_500);
+    data_segments(&mut net);
+    net.advance_ms(2);
+    peer_ack_sacks(&mut net, &peer, sent[0].seq, &sacks);
+    let loss = data_segments(&mut net);
+    assert_eq!(loss.iter().map(|s| s.seq).collect::<Vec<_>>(), [sent[5].seq]);
+
+    // The RTO copy of 0 arrives: the partial ACK must not send 5 a second time.
+    net.advance_ms(2);
+    peer_ack_sacks(&mut net, &peer, sent[5].seq, &sacks[1..]);
+    let out = data_segments(&mut net);
+    assert!(
+        out.iter().all(|s| s.seq != sent[5].seq),
+        "5 was already resent in this Loss episode"
     );
 }

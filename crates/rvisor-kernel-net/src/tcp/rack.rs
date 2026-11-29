@@ -32,6 +32,8 @@ pub struct SentSegRecord {
     pub xmit_ts_us: u64,
     pub retransmitted: bool,
     pub lost: bool,
+    /// Already delivered by a SACK, so a later ACK does not count it again.
+    pub sacked: bool,
 }
 
 /// Compact per-connection transmitted-segment tracker driving RFC 8985 RACK-TLP.
@@ -69,7 +71,10 @@ impl SentSegTracker {
         if !seq_lt(seq_start, seq_end) {
             return;
         }
-        let now_us = now_us.max(self.last_xmit_us);
+        // Equal times fall back to sequence order, which only holds for original sends: a
+        // retransmission is stamped strictly after everything sent before it.
+        let floor = self.last_xmit_us + u64::from(retransmitted);
+        let now_us = now_us.max(floor);
         self.last_xmit_us = now_us;
         if retransmitted {
             // Update existing overlapping records' timestamp & mark retransmitted.
@@ -79,6 +84,7 @@ impl SentSegTracker {
                     rec.xmit_ts_us = now_us;
                     rec.retransmitted = true;
                     rec.lost = false;
+                    rec.sacked = false;
                     updated = true;
                 }
             }
@@ -95,6 +101,7 @@ impl SentSegTracker {
             xmit_ts_us: now_us,
             retransmitted,
             lost: false,
+            sacked: false,
         });
     }
 
@@ -126,7 +133,10 @@ impl SentSegTracker {
         }
 
         // Check every tracked segment that was newly acknowledged (cumulatively or by SACK).
-        for rec in &self.records {
+        for rec in &mut self.records {
+            if rec.sacked {
+                continue;
+            }
             let newly_cum_acked = seq_gt(new_una, prev_una)
                 && seq_ge(rec.seq_start, prev_una)
                 && seq_le(rec.seq_end, new_una);
@@ -137,6 +147,7 @@ impl SentSegTracker {
             if !newly_cum_acked && !newly_sacked {
                 continue;
             }
+            rec.sacked = newly_sacked;
 
             // RFC 8985 §6.2 Step 2: ignore retransmitted segments whose xmit_ts + min_rtt > now.
             let sample = now_us.saturating_sub(rec.xmit_ts_us);
@@ -155,8 +166,8 @@ impl SentSegTracker {
                 rtt_sample_us = Some(sample32);
             }
 
-            // Detect reordering: a segment with end_seq < fack was delivered out of order.
-            if self.has_fack && seq_lt(rec.seq_end, self.fack) {
+            // Detect reordering: an original transmission delivered below fack (§6.2 step 3).
+            if !rec.retransmitted && self.has_fack && seq_lt(rec.seq_end, self.fack) {
                 warm.warm_flags |= WARM_FLAG_REORDERED;
             }
             if !self.has_fack || seq_gt(rec.seq_end, self.fack) {
