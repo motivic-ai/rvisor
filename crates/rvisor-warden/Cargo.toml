@@ -15,11 +15,13 @@ rvisor-kernel-abi = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-table = { workspace = true }
 rvisor-kernel-frames = { workspace = true }
+rvisor-kernel-fs = { workspace = true }
 rvisor-kernel-task = { workspace = true }
 rvisor-kernel-mm = { workspace = true }
 rvisor-kernel-sys = { workspace = true }
 rvisor-kernel-platform = { workspace = true }
 rvisor-warden-control = { workspace = true }
+rvisor-warden-guestfs = { workspace = true }
 rvisor-warden-snapshot = { workspace = true }
 rvisor-worker-pager = { workspace = true }
 signal-hook = { workspace = true }

@@ -18,8 +18,8 @@ use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
-    ElfLoadSpec, RunLoopError, RunLoopStats, TaskControl, TaskExit, load_static_elf64,
-    run_task_loop,
+    ElfLoadSpec, NoopHooks, RunLoopError, RunLoopStats, TaskControl, TaskExit, load_static_elf64,
+    run_task_loop_with_services,
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
@@ -31,6 +31,7 @@ use rvisor_warden_snapshot::{
 };
 
 use crate::error::WardenError;
+use crate::fs_mount::{SandboxFs, SandboxFsConfig, WeakMmHost};
 use crate::image::ResolvedColdBoot;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 
@@ -55,6 +56,39 @@ pub enum PlatformBackend {
     Kvm,
     /// Linux seccomp-BPF SIGSYS trap backend (`linux/x86_64`).
     SeccompTrap,
+}
+
+impl PlatformBackend {
+    /// Backend chosen by `auto`: `SeccompTrap` on Linux `x86_64`, `Ptrace` elsewhere.
+    pub const fn host_default() -> Self {
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Self::SeccompTrap
+        } else {
+            Self::Ptrace
+        }
+    }
+
+    /// Parse a `--platform` / `RVISOR_PLATFORM` value (`auto|systrap|kvm|ptrace`);
+    /// `auto` resolves to [`Self::host_default`].
+    pub fn parse(name: &str) -> Result<Self, String> {
+        let x86 = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        match name.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::host_default()),
+            "ptrace" => Ok(Self::Ptrace),
+            "systrap" | "seccomp-trap" if x86 => Ok(Self::SeccompTrap),
+            "kvm" if x86 => Ok(Self::Kvm),
+            other => Err(format!(
+                "unsupported platform {other:?} on {}/{} (expected one of: {})",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                if x86 {
+                    "auto, systrap, kvm, ptrace"
+                } else {
+                    "auto, ptrace"
+                }
+            )),
+        }
+    }
 }
 
 /// Outcome produced once the guest task loop finishes AND full kernel/stub
@@ -178,54 +212,17 @@ pub struct RunningSandbox {
 impl RunningSandbox {
     /// Resolve `PlatformBackend::Auto` using `RVISOR_PLATFORM` (ignored when an explicit
     /// `PlatformBackend::{Ptrace, Kvm, SeccompTrap}` variant is passed via the Rust API).
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn resolve_auto_backend() -> Result<PlatformBackend, WardenError> {
-        let selected = match std::env::var("RVISOR_PLATFORM") {
-            Ok(v) => v.trim().to_ascii_lowercase(),
-            Err(std::env::VarError::NotPresent) => String::new(),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(WardenError::Cli(
-                    "RVISOR_PLATFORM must be valid UTF-8 on linux/x86_64 (expected one of: auto, systrap, kvm, ptrace)"
-                        .into(),
-                ));
-            }
-        };
-        match selected.as_str() {
-            "" | "auto" | "systrap" | "seccomp-trap" => Ok(PlatformBackend::SeccompTrap),
-            "kvm" => Ok(PlatformBackend::Kvm),
-            "ptrace" => Ok(PlatformBackend::Ptrace),
-            other => Err(WardenError::Cli(format!(
-                "unsupported RVISOR_PLATFORM={other:?} on linux/x86_64 (expected one of: auto, systrap, kvm, ptrace)"
-            ))),
+        match std::env::var("RVISOR_PLATFORM") {
+            Err(std::env::VarError::NotPresent) => Ok(PlatformBackend::host_default()),
+            Ok(v) if v.trim().is_empty() => Ok(PlatformBackend::host_default()),
+            Ok(v) => PlatformBackend::parse(&v)
+                .map_err(|e| WardenError::Cli(format!("RVISOR_PLATFORM: {e}"))),
+            Err(std::env::VarError::NotUnicode(_)) => Err(WardenError::Cli(
+                "RVISOR_PLATFORM must be valid UTF-8 (expected one of: auto, systrap, kvm, ptrace)"
+                    .into(),
+            )),
         }
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    fn resolve_auto_backend() -> Result<PlatformBackend, WardenError> {
-        let selected = match std::env::var("RVISOR_PLATFORM") {
-            Ok(v) => v.trim().to_ascii_lowercase(),
-            Err(std::env::VarError::NotPresent) => String::new(),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(WardenError::Cli(
-                    "RVISOR_PLATFORM must be valid UTF-8 on linux/aarch64 (expected one of: auto, ptrace)"
-                        .into(),
-                ));
-            }
-        };
-        match selected.as_str() {
-            "" | "auto" | "ptrace" => Ok(PlatformBackend::Ptrace),
-            other => Err(WardenError::Cli(format!(
-                "unsupported RVISOR_PLATFORM={other:?} on linux/aarch64 (expected one of: auto, ptrace)"
-            ))),
-        }
-    }
-
-    #[cfg(not(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    )))]
-    fn resolve_auto_backend() -> Result<PlatformBackend, WardenError> {
-        Ok(PlatformBackend::Ptrace)
     }
 
     /// Launch a resolved cold-boot ELF binary on the host's default native guest
@@ -246,6 +243,15 @@ impl RunningSandbox {
         backend: PlatformBackend,
         boot: ResolvedColdBoot,
     ) -> Result<Self, WardenError> {
+        Self::launch_with_fs(backend, boot, SandboxFsConfig::default())
+    }
+
+    /// Launch on `backend` with the sandbox root and `/run/rvisor` identity in `fs`.
+    pub fn launch_with_fs(
+        backend: PlatformBackend,
+        boot: ResolvedColdBoot,
+        fs: SandboxFsConfig,
+    ) -> Result<Self, WardenError> {
         let registry = ensure_host_initialized();
         let resolved = match backend {
             PlatformBackend::Auto => Self::resolve_auto_backend()?,
@@ -253,10 +259,10 @@ impl RunningSandbox {
         };
         match resolved {
             PlatformBackend::Auto | PlatformBackend::Ptrace => {
-                Self::launch_ptrace_with_registry(registry, boot)
+                Self::launch_ptrace_with_registry(registry, boot, fs)
             }
-            PlatformBackend::Kvm => Self::launch_kvm_with_registry(registry, boot),
-            PlatformBackend::SeccompTrap => Self::launch_systrap_with_registry(registry, boot),
+            PlatformBackend::Kvm => Self::launch_kvm_with_registry(registry, boot, fs),
+            PlatformBackend::SeccompTrap => Self::launch_systrap_with_registry(registry, boot, fs),
         }
     }
 
@@ -267,11 +273,12 @@ impl RunningSandbox {
     fn launch_ptrace_with_registry(
         registry: Arc<BackingRegistry>,
         boot: ResolvedColdBoot,
+        fs: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
         use rvisor_kernel_platform::PtracePlatform;
 
         let platform = Arc::new(PtracePlatform::with_registry(registry)?);
-        Self::launch_with_platform(platform, boot)
+        Self::launch_with_platform_and_fs(platform, boot, fs)
     }
 
     #[cfg(not(all(
@@ -281,6 +288,7 @@ impl RunningSandbox {
     fn launch_ptrace_with_registry(
         _registry: Arc<BackingRegistry>,
         _boot: ResolvedColdBoot,
+        _fs: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
@@ -293,17 +301,19 @@ impl RunningSandbox {
     fn launch_kvm_with_registry(
         registry: Arc<BackingRegistry>,
         boot: ResolvedColdBoot,
+        fs: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
         use rvisor_kernel_platform::KvmPlatform;
 
         let platform = Arc::new(KvmPlatform::with_registry(registry)?);
-        Self::launch_with_platform(platform, boot)
+        Self::launch_with_platform_and_fs(platform, boot, fs)
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     fn launch_kvm_with_registry(
         _registry: Arc<BackingRegistry>,
         _boot: ResolvedColdBoot,
+        _fs: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
@@ -316,17 +326,19 @@ impl RunningSandbox {
     fn launch_systrap_with_registry(
         registry: Arc<BackingRegistry>,
         boot: ResolvedColdBoot,
+        fs: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
         use rvisor_kernel_platform::SeccompTrapPlatform;
 
         let platform = Arc::new(SeccompTrapPlatform::with_registry(registry)?);
-        Self::launch_with_platform(platform, boot)
+        Self::launch_with_platform_and_fs(platform, boot, fs)
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     fn launch_systrap_with_registry(
         _registry: Arc<BackingRegistry>,
         _boot: ResolvedColdBoot,
+        _fs: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
@@ -471,6 +483,15 @@ impl RunningSandbox {
         platform: Arc<P>,
         boot: ResolvedColdBoot,
     ) -> Result<Self, WardenError> {
+        Self::launch_with_platform_and_fs(platform, boot, SandboxFsConfig::default())
+    }
+
+    /// [`Self::launch_with_platform`] with an explicit sandbox filesystem config.
+    pub fn launch_with_platform_and_fs<P: Platform + 'static>(
+        platform: Arc<P>,
+        mut boot: ResolvedColdBoot,
+        fs_config: SandboxFsConfig,
+    ) -> Result<Self, WardenError> {
         let _ = ensure_host_initialized();
 
         let quiescence = QuiescenceDomain::new();
@@ -484,6 +505,13 @@ impl RunningSandbox {
         )?);
 
         let setup_thread = quiescence.register();
+        let fs = SandboxFs::build(
+            &setup_thread,
+            &tasks,
+            Arc::new(WeakMmHost(Arc::downgrade(&mm))),
+            fs_config,
+        )?;
+        fs.prepare_boot(&setup_thread, &mut boot)?;
         let as_handle = mm.create_address_space(&setup_thread)?;
 
         let SpawnedTask {
@@ -491,7 +519,7 @@ impl RunningSandbox {
             thread_group,
             mut owner,
             tid: _,
-            tgid: _,
+            tgid,
         } = match tasks.spawn_init_process(
             &setup_thread,
             TaskHandleSet {
@@ -544,6 +572,7 @@ impl RunningSandbox {
         };
 
         loaded.install_into_task(&tasks, &mut owner);
+        fs.register_init_process(tgid, Some(&boot));
 
         Self::spawn_runner(
             platform,
@@ -551,6 +580,7 @@ impl RunningSandbox {
             pool,
             tasks,
             mm,
+            fs,
             setup_thread,
             as_handle,
             1,
@@ -625,6 +655,26 @@ impl RunningSandbox {
             )));
         };
 
+        let fs = match SandboxFs::build(
+            &setup_thread,
+            &tasks,
+            Arc::new(WeakMmHost(Arc::downgrade(&mm))),
+            SandboxFsConfig::default(),
+        ) {
+            Ok(fs) => fs,
+            Err(err) => {
+                let _ = mm.destroy_address_space(&setup_thread, as_handle);
+                destroy_file_contents(
+                    mm.as_ref(),
+                    &restored.lazy_backing_files,
+                    &restored.restored_files,
+                    &setup_thread,
+                );
+                drop(mm);
+                return Err(err);
+            }
+        };
+
         let Some(task_state) = restored.manifest.live_tasks.first().cloned() else {
             let _ = mm.destroy_address_space(&setup_thread, as_handle);
             destroy_file_contents(
@@ -644,7 +694,7 @@ impl RunningSandbox {
             thread_group,
             mut owner,
             tid: _,
-            tgid: _,
+            tgid,
         } = match tasks.spawn_init_process(
             &setup_thread,
             TaskHandleSet {
@@ -700,6 +750,7 @@ impl RunningSandbox {
             preload_report: restored.preload_report,
         };
         let as_raw_id = as_oid & OBJECT_ID_RAW_MASK;
+        fs.register_init_process(tgid, None);
 
         let sandbox = Self::spawn_runner(
             platform,
@@ -707,6 +758,7 @@ impl RunningSandbox {
             pool,
             tasks,
             mm,
+            fs,
             setup_thread,
             as_handle,
             as_raw_id,
@@ -730,6 +782,7 @@ impl RunningSandbox {
         pool: Arc<ExtentPool>,
         tasks: Arc<TaskTables>,
         mm: Arc<MmManager<P>>,
+        fs: SandboxFs,
         setup_thread: RegisteredThread,
         as_handle: Handle<AddressSpace>,
         as_raw_id: u64,
@@ -756,6 +809,7 @@ impl RunningSandbox {
                     &restored_files,
                     &setup_thread,
                 );
+                fs.teardown(&setup_thread);
                 drop(mm);
                 return Err(WardenError::Mm(err));
             }
@@ -788,6 +842,7 @@ impl RunningSandbox {
                 quiescence: Arc::clone(&quiescence),
                 tasks: Arc::clone(&tasks),
                 mm,
+                fs,
                 owner,
                 thread_group,
                 as_handle,
@@ -807,6 +862,7 @@ impl RunningSandbox {
                         quiescence: _,
                         tasks: _,
                         mm,
+                        fs,
                         owner,
                         thread_group,
                         as_handle,
@@ -832,6 +888,7 @@ impl RunningSandbox {
                                 &restored_files,
                                 &thread,
                             );
+                            fs.teardown(&thread);
                             drop(mm);
                             drop(runner_tasks);
                             drop(thread);
@@ -850,7 +907,7 @@ impl RunningSandbox {
                     );
                     let _ = vcpu_init_tx.send(Ok((vcpu, runner_control.clone())));
                     let vcpu_guard = VcpuCleanupGuard::new(Arc::clone(&runner_platform), vcpu);
-                    let run_res = run_task_loop(
+                    let run_res = run_task_loop_with_services(
                         runner_platform.as_ref(),
                         mm.as_ref(),
                         &runner_tasks,
@@ -860,6 +917,8 @@ impl RunningSandbox {
                         thread_group,
                         as_handle,
                         &mut thread,
+                        &mut NoopHooks,
+                        fs.services(),
                     );
                     drop(vcpu_guard);
 
@@ -900,6 +959,7 @@ impl RunningSandbox {
                         }
                     };
 
+                    fs.teardown(&thread);
                     // Drop `MmManager` explicitly before sampling `pool.live_frames()` so the
                     // shared trampoline extent is released as well. Because `teardown_gate` is
                     // now closed and `LiveSnapshotState` only holds a `Weak<MmManager>`, the
@@ -1155,6 +1215,7 @@ struct PreSpawnState<P: Platform> {
     quiescence: Arc<QuiescenceDomain>,
     tasks: Arc<TaskTables>,
     mm: Arc<MmManager<P>>,
+    fs: SandboxFs,
     owner: PrivateOwner<Task>,
     thread_group: Handle<ThreadGroup>,
     as_handle: Handle<AddressSpace>,
@@ -1187,6 +1248,7 @@ impl<P: Platform> Drop for PreSpawnCleanupGuard<P> {
                 &state.restored_files,
                 &thread,
             );
+            state.fs.teardown(&thread);
             drop(state.mm);
             drop(thread);
         }
