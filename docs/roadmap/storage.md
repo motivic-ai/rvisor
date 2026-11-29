@@ -127,12 +127,11 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
    - Depends on: Step 1 (PR `#233`), `kernel` PR `#237`.
    - Size: `small`.
 
-7. **Make `real_s3_gc_bench` AWS-env-var ready with request-cost counters & 3-column output (Issues `#139`, `#229`)**
-   - Goal: Drive `MockS3 | local RustFS | real AWS S3` in one invocation using standard AWS env vars (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `RVISOR_S3_BUCKET_VERSIONED`, `RVISOR_S3_BUCKET_UNVERSIONED`), print per-API request counts without leaking secrets/bucket/account IDs, clean up all keys, and leave the real-S3 column empty when unset.
-   - Touches: `crates/rvisor-blob/src/s3.rs` (add `AWS_SESSION_TOKEN` `X-Amz-Security-Token` header signing + request counter), `crates/rvisor-infra-registry/tests/real_s3_gc_bench.rs`, `crates/rvisor-infra-registry/BENCHMARKS.md`.
-   - Done when: `cargo test -p rvisor-blob && cargo test -p rvisor-infra-registry` exits 0 and `cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench -- --ignored --nocapture --test-threads=1` exits 0 printing all 3 columns (real column empty when unset) plus exact `PUT`/`GET`/`HEAD`/`DELETE`/`CopyObject`/`List*` counts and zero leftover test keys.
-   - Depends on: None for code; rented AWS buckets (`#139`/`#229`) for the real-S3 column run.
-   - Size: `medium`.
+7. **Run `real_s3_gc_bench` against real AWS S3 (Issues `#139`, `#229`): harness built, AWS column not run yet**
+   - Built (PR `#354`): `S3Store` per-API request counter, `DeleteObjects` + `purge_prefix` (confined to the store prefix), `S3Config::aws`, SigV4 session-token signing checked against the AWS test-suite vectors, and `bench_0_three_columns_mock_rustfs_aws` (`MockS3 | rustfs (local) | AWS S3` in one invocation, per-API request counts, random `rvisor-bench/<hex>/` prefix, purge + zero-leftover check, no account details in the output).
+   - Left: the owner runs Owner/Orchestrator item 1 below; record the output in `crates/rvisor-infra-registry/BENCHMARKS.md` and re-check the `#62` GC decision against the AWS column.
+   - Depends on: owner AWS buckets + credentials (`#139`/`#229`).
+   - Size: `small`.
 
 8. **Wire `JobKind::ImageBuild` `StepRunner`, `SnapshotParts::FILESYSTEM`, and worker->registry family/profile hooks (`#161`, `#210`)**
    - Goal: Implement a live warden `StepRunner` for `ImageBuildExecutor`, wire `SnapshotParts::FILESYSTEM` through `commit_extentfs_overlay_to_image`, and connect `rvisor-worker`'s `SnapshotCommittedHook` (PR `#219`) to `rvisor-infra-registry` `/v1/families` & `/v1/profiles`.
@@ -241,16 +240,10 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 
 ### Owner / Orchestrator — Rented hardware & AWS S3 (Issues `#139` & `#229`)
 
-1. **Real AWS S3 buckets (`#139`, `#229`) — run ONLY after Next step 7 lands (`AWS_SESSION_TOKEN` signing + 3-column env-var harness + request counters):**
-   - **Pre-provisioned bucket settings (created once up front; harness makes zero bucket-admin or IAM calls):**
-     - `RVISOR_S3_BUCKET_VERSIONED`: S3 Versioning `Enabled`; optional 1-day expiration on noncurrent versions + incomplete multiparts. IAM: `s3:PutObject`, `s3:GetObject`, `s3:GetObjectVersion`, `s3:DeleteObject`, `s3:DeleteObjectVersion`, `s3:ListBucket`, `s3:ListBucketVersions` on this bucket only.
-     - `RVISOR_S3_BUCKET_UNVERSIONED`: S3 Versioning `Disabled`; pre-configured Lifecycle rule expiring prefix `staging/` after `1` day. IAM: `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, `s3:ListBucket` on this bucket only (`CopyObject` uses `GetObject` + `PutObject`).
-   - **Estimated request counts per scale (budget check before running; exact counts will be printed by Next step 7):**
-     - Functional + 1 MiB sweep comparison (`100` live + `100` dead objects, 3 trials, ~5 min): ~`3,500` requests (`~1,200 PUT`, `~450 CopyObject`, `~1,300 DELETE`, `~400 GET/HEAD`, `~150 List*`).
-     - `10^5` object listing scale (`100k` objects + `10k` overwrites/delete markers, ~15 min): `~110k PUT`, `~10k DELETE` markers, `~100 ListObjectsV2`, `~120 ListObjectVersions`, plus cleanup (`~120k` single `DELETE`, or `~120` if `DeleteObjects` batching is added first).
-     - `10^6` object listing scale (~45–60 min): `~1.1M PUT`, `~1,000 ListObjectsV2`, `~1,200 ListObjectVersions`, plus cleanup (`~1.2M` single `DELETE`, or `~1.2k` batched).
-     - `10^7` object listing scale: `~10M PUT` (~$50 in `PUT` fees alone before cleanup) — skip unless owner explicitly budgets it; `10^5` and `10^6` settle the listing curve.
-   - **Command (once Next step 7 merges):** `cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench -- --ignored --nocapture --test-threads=1` with `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `RVISOR_S3_BUCKET_VERSIONED`, `RVISOR_S3_BUCKET_UNVERSIONED` in env (plus optional `RUSTFS_ENDPOINT` / Docker for the middle column). Needs `rustc 1.100.0`, `gcc`, optional Docker.
+1. **Real AWS S3 buckets (`#139`, `#229`): harness ready (Next step 7), AWS column not run yet.**
+   - Everything needed is in `crates/rvisor-infra-registry/BENCHMARKS.md`, "Running the AWS column": one unattended command block, the IAM policy, the lifecycle rule, request counts and runtime per scale, and the purge for an interrupted run.
+   - From the owner: one bucket with Versioning `Enabled` and one that never had versioning, both with a 1-day lifecycle expiry on prefix `rvisor-bench/` (required from `RVISOR_S3_BENCH_OBJECTS=100000` up); credentials limited to those two buckets (`s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, `s3:DeleteObjectVersion`, `s3:ListBucket`, `s3:ListBucketVersions`) that stay valid for the whole run; `rustc 1.100.0`, `gcc`, Docker optional (rustfs column).
+   - Requests per run: 5,366 at `1000` and 144,845 at `100000` (measured on rustfs), 1,412,855 at `1000000` (formula, not measured). The harness makes no bucket-admin or IAM calls and writes only under `rvisor-bench/<random hex>/`.
 2. **1x small Linux VM with local NVMe (4 vCPUs, ~10 min):**
    - Purpose: Real NVMe `fsync`/`rename` latency to settle local-disk vs S3 durability (M4/M9) and `LocalDirStore` throughput.
    - Command: `cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1` (plus NVMe WAL/registry `fsync` microbench — **not yet written**). Needs `rustc 1.100.0`, `gcc`.
