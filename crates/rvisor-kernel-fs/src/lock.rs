@@ -26,6 +26,7 @@ use crate::file::{FileReleaseHook, PinnedFile};
 use crate::vfs::Vfs;
 
 pub const EDEADLK: Errno = Errno(35);
+pub const ENOLCK: Errno = Errno(37);
 pub const EOVERFLOW: Errno = Errno(75);
 
 pub const F_GETLK: i32 = 5;
@@ -204,7 +205,7 @@ impl RangeLocks {
         pid: i32,
     ) -> bool {
         let mut new = range;
-        let mut split = None;
+        let mut tail = None;
         let mut released = false;
         self.0.retain_mut(|l| {
             if l.owner != owner || !l.range.touches(new) {
@@ -219,44 +220,56 @@ impl RangeLocks {
                 return true;
             }
             released = true;
-            if l.range.start < range.start && l.range.end > range.end {
-                split = Some(RangeLock {
+            if l.range.end > range.end {
+                tail = Some(RangeLock {
                     range: LockRange {
                         start: range.end,
                         end: l.range.end,
                     },
                     ..*l
                 });
-                l.range.end = range.start;
-                true
-            } else if l.range.start < range.start {
-                l.range.end = range.start;
-                true
-            } else if l.range.end > range.end {
-                l.range.start = range.end;
-                true
-            } else {
-                false
             }
+            l.range.end = range.start;
+            l.range.start < range.start
         });
-        self.0.extend(split);
-        if let Some(write) = kind {
-            self.0.push(RangeLock {
-                range: new,
-                write,
-                owner,
-                pid,
-            });
+        let new = kind.map(|write| RangeLock {
+            range: new,
+            write,
+            owner,
+            pid,
+        });
+        for l in tail.into_iter().chain(new) {
+            let at = self.0.partition_point(|x| x.range.start <= l.range.start);
+            self.0.insert(at, l);
         }
-        self.0.sort_by_key(|l| l.range.start);
         released
     }
 
-    /// Drop every range `owner` holds. Returns whether there were any.
-    pub fn remove_owner(&mut self, owner: LockOwner) -> bool {
+    /// The most records [`set`](Self::set) can add for this request (it may add fewer).
+    fn growth(&self, range: LockRange, kind: Option<bool>, owner: LockOwner) -> usize {
+        let split = self.0.iter().any(|l| {
+            l.owner == owner
+                && Some(l.write) != kind
+                && l.range.start < range.start
+                && l.range.end > range.end
+        });
+        usize::from(kind.is_some()) + usize::from(split)
+    }
+
+    /// The first of `owner`'s own ranges that overlaps `range`.
+    pub fn held(&self, range: LockRange, owner: LockOwner) -> Option<RangeLock> {
+        self.0
+            .iter()
+            .take_while(|l| l.range.start < range.end)
+            .find(|l| l.owner == owner && l.range.overlaps(range))
+            .copied()
+    }
+
+    /// Drop every range `owner` holds. Returns how many there were.
+    pub fn remove_owner(&mut self, owner: LockOwner) -> usize {
         let before = self.0.len();
         self.0.retain(|l| l.owner != owner);
-        self.0.len() != before
+        before - self.0.len()
     }
 }
 
@@ -271,11 +284,11 @@ impl FileLockSet {
         self.ranges.is_empty() && self.flocks.is_empty()
     }
 
-    fn remove_file(&mut self, file: Handle<FileDescription>) -> bool {
+    /// Drop `file`'s OFD and `flock` locks. Returns how many there were.
+    fn remove_file(&mut self, file: Handle<FileDescription>) -> usize {
         let before = self.flocks.len();
         self.flocks.retain(|&(f, _)| f != file);
-        let flock = self.flocks.len() != before;
-        self.ranges.remove_owner(LockOwner::File(file)) | flock
+        before - self.flocks.len() + self.ranges.remove_owner(LockOwner::File(file))
     }
 }
 
@@ -292,10 +305,15 @@ struct State {
     files: HashMap<LockKey, FileLockSet>,
     ofds: HashMap<Handle<FileDescription>, LockKey>,
     waiters: Vec<Waiter>,
+    /// Range and `flock` records held across all files.
+    records: usize,
 }
 
 /// Linux `MAX_DEADLK_ITERATIONS`.
 const MAX_DEADLOCK_STEPS: usize = 10;
+
+/// Sandbox-wide lock records before `ENOLCK`: far above what SQLite, dpkg or tdb hold (a few per file), 640 KiB of 40-byte ranges.
+pub const MAX_LOCK_RECORDS: usize = 1 << 14;
 
 impl State {
     fn entry(&mut self, key: LockKey) -> &mut FileLockSet {
@@ -311,13 +329,16 @@ impl State {
         }
     }
 
-    fn wake(&self, key: LockKey, flock: bool, out: &mut Vec<Handle<Task>>) {
-        out.extend(
-            self.waiters
-                .iter()
-                .filter(|w| w.key == key && w.flock == flock)
-                .map(|w| w.task),
-        );
+    /// Wake `key`'s waiters and forget them, as Linux does: a woken waiter is no
+    /// deadlock edge until its retry blocks again.
+    fn wake(&mut self, key: LockKey, flock: bool, out: &mut Vec<Handle<Task>>) {
+        self.waiters.retain(|w| {
+            let hit = w.key == key && w.flock == flock;
+            if hit {
+                out.push(w.task);
+            }
+            !hit
+        });
     }
 
     fn unwait(&mut self, task: Handle<Task>) {
@@ -453,16 +474,21 @@ impl FileLocks {
         }
     }
 
-    /// `F_GETLK`: the lock that would block `owner` from locking `range`.
+    /// `F_GETLK`: the lock that would block `owner` from locking `range` as `kind`, or
+    /// for `None` (`F_OFD_GETLK` with `F_UNLCK`) `owner`'s own lock on it.
     pub fn test(
         &self,
         key: LockKey,
         range: LockRange,
-        write: bool,
+        kind: Option<bool>,
         owner: LockOwner,
     ) -> Option<RangeLock> {
         let st = self.state.lock().unwrap();
-        st.files.get(&key)?.ranges.conflict(range, write, owner)
+        let ranges = &st.files.get(&key)?.ranges;
+        match kind {
+            Some(write) => ranges.conflict(range, write, owner),
+            None => ranges.held(range, owner),
+        }
     }
 
     fn try_set(
@@ -472,7 +498,7 @@ impl FileLocks {
         waiter: Option<Handle<Task>>,
         wake: &mut Vec<Handle<Task>>,
     ) -> Result<(), Errno> {
-        let set = st.entry(key);
+        let set = st.files.entry(key).or_default();
         if let Some(write) = req.kind
             && let Some(c) = set.ranges.conflict(req.range, write, req.owner)
         {
@@ -480,7 +506,16 @@ impl FileLocks {
             st.tidy(key);
             return Err(err);
         }
-        if set.ranges.set(req.range, req.kind, req.owner, req.pid) {
+        if st.records + 2 > MAX_LOCK_RECORDS
+            && st.records + set.ranges.growth(req.range, req.kind, req.owner) > MAX_LOCK_RECORDS
+        {
+            st.tidy(key);
+            return Err(ENOLCK);
+        }
+        let before = set.ranges.len();
+        let released = set.ranges.set(req.range, req.kind, req.owner, req.pid);
+        st.records = st.records + set.ranges.len() - before;
+        if released {
             st.wake(key, false, wake);
         }
         if let (Some(_), LockOwner::File(file)) = (req.kind, req.owner) {
@@ -525,12 +560,13 @@ impl FileLocks {
                 return Ok(());
             }
             set.flocks.swap_remove(i);
+            st.records -= 1;
             st.wake(key, true, wake);
         }
         let res = match kind {
             None => Ok(()),
             Some(write) => {
-                let set = st.entry(key);
+                let set = st.files.entry(key).or_default();
                 match set.flocks.iter().find(|&&(f, w)| f != file && (w || write)) {
                     Some(&(holder, _)) => Err(st.block(
                         waiter,
@@ -539,8 +575,10 @@ impl FileLocks {
                         LockOwner::File(file),
                         LockOwner::File(holder),
                     )),
+                    None if st.records >= MAX_LOCK_RECORDS => Err(ENOLCK),
                     None => {
                         set.flocks.push((file, write));
+                        st.records += 1;
                         st.ofds.insert(file, key);
                         if let Some(task) = waiter {
                             st.unwait(task);
@@ -582,9 +620,12 @@ impl FileLocks {
     /// Drop every POSIX lock `owner` holds on `key` (close of any fd of the file).
     pub fn release_owner(&self, key: LockKey, owner: LockOwner) {
         self.run(|st, wake| {
-            if let Some(set) = st.files.get_mut(&key)
-                && set.ranges.remove_owner(owner)
-            {
+            let Some(set) = st.files.get_mut(&key) else {
+                return;
+            };
+            let removed = set.ranges.remove_owner(owner);
+            if removed != 0 {
+                st.records -= removed;
                 st.wake(key, false, wake);
                 st.tidy(key);
             }
@@ -601,9 +642,12 @@ impl FileReleaseHook for FileLocks {
             let Some(key) = st.ofds.remove(&file) else {
                 return;
             };
-            if let Some(set) = st.files.get_mut(&key)
-                && set.remove_file(file)
-            {
+            let removed = st
+                .files
+                .get_mut(&key)
+                .map_or(0, |set| set.remove_file(file));
+            if removed != 0 {
+                st.records -= removed;
                 st.wake(key, false, wake);
                 st.wake(key, true, wake);
             }
@@ -693,7 +737,9 @@ impl Vfs {
             return Err(Errno::EBADF);
         }
         let getlk = matches!(cmd, F_GETLK | F_OFD_GETLK);
-        if getlk && fl.l_type != F_RDLCK && fl.l_type != F_WRLCK {
+        let queryable =
+            matches!(fl.l_type, F_RDLCK | F_WRLCK) || (cmd == F_OFD_GETLK && fl.l_type == F_UNLCK);
+        if getlk && !queryable {
             return Err(Errno::EINVAL);
         }
         let base = match i32::from(fl.l_whence) {
@@ -727,10 +773,7 @@ impl Vfs {
             (LockOwner::Posix(fd_table.id()), pid)
         };
         if getlk {
-            match self
-                .locks()
-                .test(key, range, kind == Some(true), lock_owner)
-            {
+            match self.locks().test(key, range, kind, lock_owner) {
                 Some(c) => fl.report(&c),
                 None => fl.l_type = F_UNLCK,
             }
@@ -754,7 +797,7 @@ impl Vfs {
             locks.set(key, req)?;
         }
         if !ofd && kind.is_some() && !self.fd_still_refers(thread, fd_table, fd, file) {
-            locks.set(key, RangeRequest { kind: None, ..req })?;
+            locks.release_owner(key, lock_owner);
             return Err(Errno::EBADF);
         }
         Ok(())
@@ -961,7 +1004,9 @@ mod tests {
             if conflict.is_some() {
                 continue;
             }
+            let (before, growth) = (l.len(), l.growth(range, kind, owners[o]));
             l.set(range, kind, owners[o], o as i32);
+            assert!(l.len() <= before + growth);
             for b in s..e {
                 model[o][b as usize] = kind;
             }

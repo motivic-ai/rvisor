@@ -20,7 +20,9 @@ use rvisor_kernel_arch::x86_64::X86_64_LAYOUT;
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
 use rvisor_kernel_core::Access;
 use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
-use rvisor_kernel_fs::{EDEADLK, EOVERFLOW, FdTable, MemFs, MountFlags, Vfs};
+use rvisor_kernel_fs::{
+    EDEADLK, ENOLCK, EOVERFLOW, FdTable, MAX_LOCK_RECORDS, MemFs, MountFlags, Vfs,
+};
 use rvisor_kernel_mm::{FaultError, FaultResolution, MmError};
 use rvisor_kernel_sys::{
     GuestMm, RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64,
@@ -301,6 +303,7 @@ impl Proc {
             fd_table: Some(&self.fds),
             fs_ctx: Some(self.fs_ctx),
             net: None,
+            kernel: None,
         };
         let args = SyscallArgs { args: a };
         match self.arch {
@@ -974,4 +977,149 @@ fn one_unlock_grants_one_of_two_writers() {
             "the winner's close granted the other writer"
         );
     });
+}
+
+#[test]
+fn woken_waiter_is_not_a_deadlock_edge() {
+    for _ in 0..200 {
+        let sb = Sandbox::new();
+        let arch = ArchKind::X86_64;
+        let (mut a, mut b) = (sb.process(arch), sb.process(arch));
+        let fa = a.open("/f", O_RDWR);
+        let fb = b.open("/f", O_RDWR);
+        let a_task = a.task;
+        assert_eq!(a.lk(fa, F_SETLK, WR, 1, 1), OK);
+        assert_eq!(b.lk(fb, F_SETLK, WR, 0, 1), OK);
+        thread::scope(|s| {
+            let h = s.spawn(|| {
+                let r = a.lk(fa, F_SETLKW, WR, 0, 1);
+                thread::sleep(Duration::from_millis(2));
+                assert_eq!(a.lk(fa, F_SETLK, UN, 1, 1), OK);
+                r
+            });
+            wait_parked(&sb.tasks, a_task);
+            assert_eq!(b.lk(fb, F_SETLK, UN, 0, 1), OK);
+            assert_eq!(b.lk(fb, F_SETLKW, WR, 1, 1), OK);
+            assert_eq!(h.join().unwrap(), OK);
+        });
+    }
+}
+
+/// `F_SETLKW` on `want`; on `EDEADLK` give up `held` so the other side is granted.
+fn lock_or_back_off(p: &mut Proc, fd: u64, want: i64, held: i64) -> SyscallOutcome {
+    let r = p.lk(fd, F_SETLKW, WR, want, 1);
+    if r == err(EDEADLK) {
+        assert_eq!(p.lk(fd, F_SETLK, UN, held, 1), OK);
+    }
+    r
+}
+
+#[test]
+fn a_cycle_through_a_woken_waiter_is_caught_by_whichever_side_blocks_second() {
+    for _ in 0..50 {
+        let sb = Sandbox::new();
+        let arch = ArchKind::X86_64;
+        let (mut a, mut b, mut c) = (sb.process(arch), sb.process(arch), sb.process(arch));
+        let fa = a.open("/f", O_RDWR);
+        let fb = b.open("/f", O_RDWR);
+        let fc = c.open("/f", O_RDWR);
+        let a_task = a.task;
+        assert_eq!(a.lk(fa, F_SETLK, WR, 0, 1), OK);
+        assert_eq!(b.lk(fb, F_SETLK, WR, 1, 1), OK);
+        assert_eq!(c.lk(fc, F_SETLK, WR, 5, 1), OK);
+        thread::scope(|s| {
+            let ha = s.spawn(|| lock_or_back_off(&mut a, fa, 1, 0));
+            wait_parked(&sb.tasks, a_task);
+            assert_eq!(
+                c.lk(fc, F_SETLK, UN, 5, 1),
+                OK,
+                "wakes a, which b still blocks"
+            );
+            let hb = s.spawn(|| lock_or_back_off(&mut b, fb, 0, 1));
+            let (ra, rb) = (ha.join().unwrap(), hb.join().unwrap());
+            let dl = err(EDEADLK);
+            assert!(
+                (ra == OK && rb == dl) || (ra == dl && rb == OK),
+                "exactly one side of the cycle gets EDEADLK: {ra:?} {rb:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn lock_records_are_capped_with_enolck_and_freed_on_release() {
+    let sb = Sandbox::new();
+    let arch = ArchKind::X86_64;
+    let (mut a, mut b) = (sb.process(arch), sb.process(arch));
+    let fa = a.open("/f", O_RDWR);
+    let fb = b.open("/f", O_RDWR);
+    let gb = b.open("/g", O_RDWR);
+    let pid = a.tgid;
+    let cap = MAX_LOCK_RECORDS as i64;
+    assert_eq!(a.lk(fa, F_SETLK, WR, 0, 10), OK);
+    for i in 0..cap - 2 {
+        assert_eq!(a.lk(fa, F_SETLK, WR, 20 + 2 * i, 1), OK);
+    }
+    assert_eq!(b.flock(gb, LOCK_EX), OK, "the last record");
+
+    assert_eq!(a.lk(fa, F_SETLK, WR, 1 << 40, 1), err(ENOLCK));
+    assert_eq!(b.lk(fb, F_OFD_SETLK, RD, 1 << 40, 1), err(ENOLCK));
+    assert_eq!(a.lk(fa, F_SETLKW, WR, 1 << 40, 1), err(ENOLCK));
+    assert_eq!(
+        a.lk(fa, F_SETLK, UN, 4, 1),
+        err(ENOLCK),
+        "a splitting unlock"
+    );
+    let gb2 = b.open("/g", O_RDWR);
+    assert_eq!(b.flock(gb2, LOCK_SH | LOCK_NB), err(Errno::EAGAIN));
+    assert_eq!(b.flock(gb, LOCK_SH), OK, "a conversion reuses its record");
+    assert_eq!(b.flock(gb2, LOCK_SH), err(ENOLCK));
+    assert_eq!(b.blocker(fb, 0, 0), Some((WR, 0, 10, pid)), "nothing lost");
+    assert_eq!(b.blocker(fb, 10, 0), Some((WR, 20, 1, pid)));
+    assert_eq!(
+        b.blocker(fb, 20 + 2 * (cap - 3), 0),
+        Some((WR, 20 + 2 * (cap - 3), 1, pid))
+    );
+
+    assert_eq!(a.lk(fa, F_SETLK, UN, 0, 1), OK, "a trimming unlock");
+    assert_eq!(a.lk(fa, F_SETLK, UN, 20, 1), OK, "frees one record");
+    assert_eq!(a.lk(fa, F_SETLK, UN, 4, 1), OK, "now the split fits");
+    assert_eq!(b.blocker(fb, 0, 5), Some((WR, 1, 3, pid)));
+    assert_eq!(b.blocker(fb, 5, 5), Some((WR, 5, 5, pid)));
+    assert_eq!(a.lk(fa, F_SETLK, WR, 1 << 40, 1), err(ENOLCK));
+
+    a.close(fa);
+    b.close(gb);
+    b.close(gb2);
+    for i in 0..cap {
+        assert_eq!(b.lk(fb, F_SETLK, RD, 2 * i, 1), OK, "room for {i}");
+    }
+    assert_eq!(b.lk(fb, F_SETLK, RD, 2 * cap, 1), err(ENOLCK));
+}
+
+#[test]
+fn ofd_getlk_with_unlck_reports_the_description_s_own_lock() {
+    for arch in ARCHES {
+        let sb = Sandbox::new();
+        let (mut a, mut b) = (sb.process(arch), sb.process(arch));
+        let fa = a.open("/f", O_RDWR);
+        let fa2 = a.open("/f", O_RDWR);
+        let fb = b.open("/f", O_RDWR);
+        assert_eq!(a.getlk(fa, F_OFD_GETLK, UN, 0, 0).ty, UN, "nothing held");
+        assert_eq!(a.lk(fa, F_OFD_SETLK, RD, 5, 5), OK);
+        assert_eq!(b.lk(fb, F_SETLK, WR, 20, 1), OK);
+        let g = a.getlk(fa, F_OFD_GETLK, UN, 0, 0);
+        assert_eq!((g.ty, g.start, g.len, g.pid), (RD, 5, 5, -1));
+        assert_eq!(
+            a.getlk(fa, F_OFD_GETLK, UN, 10, 0).ty,
+            UN,
+            "another owner's lock is not reported"
+        );
+        assert_eq!(
+            a.getlk(fa2, F_OFD_GETLK, UN, 0, 0).ty,
+            UN,
+            "nor another description's"
+        );
+        assert_eq!(a.lk(fa, F_GETLK, UN, 0, 0), err(Errno::EINVAL));
+    }
 }
