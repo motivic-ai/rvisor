@@ -50,8 +50,10 @@ const UDP_DATAGRAMS_PER_TURN: usize = 64;
 /// Destinations one UDP socket remembers; replies from any other source are dropped.
 const UDP_PEERS: usize = 32;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
-/// How soon a full sandbox NIC is offered its frames again when nothing else wakes the loop.
+/// How soon a full sandbox NIC is offered its frames again when nothing else wakes the loop,
+/// doubling up to the maximum while it stays full.
 const NIC_FULL_RETRY: Duration = Duration::from_millis(1);
+const NIC_FULL_RETRY_MAX: Duration = Duration::from_millis(64);
 
 const EAGAIN: i32 = 11;
 const TCP_NODELAY: i32 = 1;
@@ -77,6 +79,8 @@ enum Phase {
 
 struct TcpFlow {
     host: TcpStream,
+    /// The admitted address the host socket was asked to connect to.
+    target: SocketAddr,
     token: Token,
     phase: Phase,
     syn: Option<NicFrame>,
@@ -134,8 +138,8 @@ pub(super) struct Gateway {
     touched: Vec<JobId>,
     connect_deadlines: BinaryHeap<Reverse<(Instant, u16, u64, FlowKey)>>,
     next_sweep: Option<Instant>,
-    /// A sandbox's NIC was full at the last flush.
-    nic_full_retry: bool,
+    /// A sandbox's NIC was full at the last flush: when to offer its frames again.
+    nic_full_retry: Option<Duration>,
     scratch: Vec<u8>,
 }
 
@@ -168,7 +172,7 @@ impl Gateway {
             touched: Vec::new(),
             connect_deadlines: BinaryHeap::new(),
             next_sweep: None,
-            nic_full_retry: false,
+            nic_full_retry: None,
             scratch: vec![0u8; CHUNK],
         }
     }
@@ -221,8 +225,8 @@ impl Gateway {
         let now = Instant::now();
         let mut deadline = self.next_sweep;
         let mut sooner = |t: Instant| deadline = Some(deadline.map_or(t, |d| d.min(t)));
-        if self.nic_full_retry {
-            sooner(now + NIC_FULL_RETRY);
+        if let Some(retry) = self.nic_full_retry {
+            sooner(now + retry);
         }
         if let Some(Reverse((t, ..))) = self.connect_deadlines.peek() {
             sooner(*t);
@@ -464,6 +468,7 @@ impl Gateway {
             key,
             TcpFlow {
                 host,
+                target,
                 token,
                 phase: Phase::Connecting,
                 syn: Some(syn),
@@ -820,7 +825,7 @@ impl Gateway {
     /// Send what the touched stacks produced to their sandboxes.
     fn flush(&mut self) {
         let now_us = self.now_us();
-        self.nic_full_retry = false;
+        let mut nic_full = false;
         for job in std::mem::take(&mut self.touched) {
             let Some(sb) = self.sandboxes.get_mut(&job) else {
                 continue;
@@ -834,13 +839,17 @@ impl Gateway {
             let (_, actions) = sb.stack.drain_tx_batch(&mut sink, now_us);
             if sink.nic_full {
                 // The stack keeps what the NIC did not take; offer it again shortly.
-                self.nic_full_retry = true;
+                nic_full = true;
                 self.touch(job);
             }
             if !actions.is_empty() {
                 self.after_stack(job, actions);
             }
         }
+        self.nic_full_retry = nic_full.then(|| {
+            self.nic_full_retry
+                .map_or(NIC_FULL_RETRY, |d| (d * 2).min(NIC_FULL_RETRY_MAX))
+        });
     }
 
     fn remove_sandbox(&mut self, job: JobId) {
@@ -905,12 +914,12 @@ fn connect_turn(sb: &mut Sandbox, key: FlowKey, now_us: u64) -> Turn {
         return failed;
     }
     match flow.host.peer_addr() {
-        Ok(_) => {}
+        Ok(peer) if peer == flow.target => {}
         Err(e) if e.kind() == ErrorKind::NotConnected => {
             flow.host_writable = false;
             return Turn::Idle;
         }
-        Err(_) => return failed,
+        Ok(_) | Err(_) => return failed,
     }
     let _ = flow.host.set_nodelay(true);
     flow.phase = Phase::Accepting;

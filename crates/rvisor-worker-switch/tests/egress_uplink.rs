@@ -7,45 +7,29 @@
 //! The sandbox dials `198.51.100.10`; an uplink redirect sends that to `127.0.0.1`, which the
 //! uplink refuses otherwise.
 
-use std::collections::VecDeque;
+mod support;
+
 use std::io::{ErrorKind, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Shutdown, SocketAddr as StdSocketAddr, TcpListener, TcpStream, UdpSocket,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_kernel_net::abi::{AF_INET, MsgFlags, SOL_SOCKET};
-use rvisor_kernel_net::addr::{JobId as NetJobId, SandboxNetworkIdentity};
-use rvisor_kernel_net::nat::EgressPortBlock;
-use rvisor_kernel_net::stack::NetStack;
-use rvisor_kernel_net::tcp::{SocketAddr, TcpConfig, TcpSocketId, TcpState};
-use rvisor_kernel_net::udp::UdpSocketId;
+use rvisor_kernel_net::abi::{AF_INET, SOL_SOCKET};
+use rvisor_kernel_net::tcp::SocketAddr;
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
-use rvisor_kernel_net::wire::nic::{CapturedFrame, NicFrameMeta as NetNicMeta, VecTxSink};
-use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
-    DNS_CLASS_IN, DNS_TYPE_A, DnsMessage, DnsRecord, EgressBlock, EgressPolicy,
-    HostSocketUplink, HostUplinkConfig, HostUplinkStats, InMemoryAliasDirectory,
-    InMemoryLocationDirectory, IpCidr, MockUpstreamResolver, NicPort, RateLimits,
-    SandboxRegistration, SharedMemNicPort, ShmNicError, Switch, SwitchConfig,
-    SystemMonotonicClock, UdpTunnelTransport, UdpUpstreamResolver, UpstreamResolver,
-    WardenNicDriver, WardenShmNicPump, build_dns_query, build_tls_client_hello,
+    DNS_CLASS_IN, DNS_TYPE_A, DnsMessage, DnsRecord, EgressPolicy, HostUplinkConfig, IpCidr,
+    MockUpstreamResolver, UdpUpstreamResolver, build_tls_client_hello,
 };
+use support::{EAGAIN, WAIT, World, wait_until};
 
-const REGION: u16 = 1;
-const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
 /// What the sandbox dials to reach this host's loopback.
 const DIALLED: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
-const DNS_PROXY: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 53);
-const WAIT: Duration = Duration::from_secs(20);
-
-const EAGAIN: i32 = 11;
 const ECONNREFUSED: i32 = 111;
-const SO_ERROR: i32 = 4;
 
 fn dialled(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddrBytes::from_v4(DIALLED), port)
@@ -55,334 +39,11 @@ fn pattern(i: usize) -> u8 {
     (i.wrapping_mul(131).wrapping_add(i >> 13) & 0xff) as u8
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        thread::sleep(Duration::from_millis(1));
-    }
-}
-
-// ============================================================================
-// The sandbox side: a NetStack behind a shared-memory NIC pump
-// ============================================================================
-
-struct StackDriver {
-    stack: Arc<NetStack>,
-    epoch: Instant,
-    pending_tx: Mutex<VecDeque<CapturedFrame>>,
-}
-
-impl StackDriver {
-    fn now_us(&self) -> u64 {
-        1_000_000 + self.epoch.elapsed().as_micros() as u64
-    }
-}
-
-impl WardenNicDriver for StackDriver {
-    fn process_rx_batch(&self, frames: &[(RingNicMeta, &[u8])]) {
-        let batch: Vec<(NetNicMeta, &[u8])> = frames
-            .iter()
-            .map(|&(m, bytes)| (NetNicMeta::new(m.flags, m.gso_mss, m.payload_len), bytes))
-            .collect();
-        let _ = self.stack.process_rx_batch(&batch, self.now_us());
-    }
-
-    fn drain_tx_batch(
-        &self,
-        emit: &mut dyn FnMut(RingNicMeta, &[u8]) -> Result<(), ShmNicError>,
-    ) -> usize {
-        let mut sink = VecTxSink::new();
-        let _ = self.stack.drain_tx_batch(&mut sink, self.now_us());
-        let mut pending = self.pending_tx.lock().unwrap();
-        pending.extend(sink.frames);
-        let mut emitted = 0;
-        while let Some(frame) = pending.pop_front() {
-            let m = frame.meta;
-            if emit(RingNicMeta::new(m.flags, m.gso_mss, m.payload_len), &frame.bytes).is_err() {
-                pending.push_front(frame);
-                break;
-            }
-            emitted += 1;
-        }
-        emitted
-    }
-
-    fn poll_timers(&self) {
-        let _ = self.stack.poll_timers(self.now_us());
-    }
-
-    fn next_timer_wait(&self) -> Option<Duration> {
-        Some(Duration::from_millis(5))
-    }
-}
-
-/// One sandbox: its stack, the pump that carries its frames, and blocking socket helpers.
-struct Sandbox {
-    job_id: JobId,
-    stack: Arc<NetStack>,
-    driver: Arc<StackDriver>,
-    pump: WardenShmNicPump,
-}
-
-impl Sandbox {
-    fn now_us(&self) -> u64 {
-        self.driver.now_us()
-    }
-
-    fn try_connect(&self, remote: SocketAddr) -> Result<TcpSocketId, i32> {
-        let sock = self.stack.tcp_socket(AF_INET).unwrap();
-        let _ = self.stack.tcp_connect(sock, remote, self.now_us());
-        self.pump.wake_tx();
-        let mut state = None;
-        wait_until("the sandbox's connect to finish", || {
-            state = self.stack.tcp_state(sock);
-            matches!(state, Some(TcpState::Established | TcpState::Closed) | None)
-        });
-        if state == Some(TcpState::Established) {
-            return Ok(sock);
-        }
-        let mut err = [0u8; 4];
-        let _ = self
-            .stack
-            .tcp_getsockopt(sock, SOL_SOCKET, SO_ERROR, &mut err, self.now_us());
-        let _ = self.stack.tcp_close(sock, self.now_us());
-        Err(i32::from_ne_bytes(err))
-    }
-
-    fn connect(&self, remote: SocketAddr) -> TcpSocketId {
-        self.try_connect(remote).expect("sandbox connect")
-    }
-
-    /// Queue as much of `data` as the stack takes now.
-    fn send_some(&self, sock: TcpSocketId, data: &[u8]) -> usize {
-        let n = match self.stack.tcp_send(sock, data, self.now_us()) {
-            Ok((n, _)) => n,
-            Err(e) if e.0 == EAGAIN => 0,
-            Err(e) => panic!("sandbox send: errno {}", e.0),
-        };
-        if n > 0 {
-            self.pump.wake_tx();
-        }
-        n
-    }
-
-    fn send_all(&self, sock: TcpSocketId, data: &[u8]) {
-        let mut sent = 0;
-        wait_until("the sandbox's send", || {
-            sent += self.send_some(sock, &data[sent..]);
-            sent == data.len()
-        });
-    }
-
-    /// `Some(0)` is end of stream, `None` nothing to read yet.
-    fn recv_some(&self, sock: TcpSocketId, buf: &mut [u8]) -> Option<usize> {
-        match self.stack.tcp_recv(sock, buf, false, self.now_us()) {
-            Ok((n, _)) => {
-                self.pump.wake_tx();
-                Some(n)
-            }
-            Err(e) if e.0 == EAGAIN => None,
-            Err(e) => panic!("sandbox recv: errno {}", e.0),
-        }
-    }
-
-    fn recv_exact(&self, sock: TcpSocketId, len: usize) -> Vec<u8> {
-        let mut out = vec![0u8; len];
-        let mut got = 0;
-        wait_until("the sandbox's recv", || {
-            match self.recv_some(sock, &mut out[got..]) {
-                Some(0) => panic!("end of stream after {got} of {len} bytes"),
-                Some(n) => got += n,
-                None => {}
-            }
-            got == len
-        });
-        out
-    }
-
-    fn recv_to_end(&self, sock: TcpSocketId) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        let mut eof = false;
-        wait_until("the sandbox's end of stream", || {
-            match self.recv_some(sock, &mut buf) {
-                Some(0) => eof = true,
-                Some(n) => out.extend_from_slice(&buf[..n]),
-                None => {}
-            }
-            eof
-        });
-        out
-    }
-
-    fn shutdown_write(&self, sock: TcpSocketId) {
-        self.stack
-            .tcp_shutdown(sock, false, true, self.now_us())
-            .unwrap();
-        self.pump.wake_tx();
-    }
-
-    fn close(&self, sock: TcpSocketId) {
-        let _ = self.stack.tcp_close(sock, self.now_us());
-        self.pump.wake_tx();
-    }
-
-    fn udp_socket(&self) -> UdpSocketId {
-        self.stack.udp_socket(AF_INET).unwrap()
-    }
-
-    fn udp_send(&self, sock: UdpSocketId, payload: &[u8], to: SocketAddr) {
-        self.stack
-            .udp_sendto(sock, payload, Some(to), self.now_us())
-            .unwrap();
-        self.pump.wake_tx();
-    }
-
-    fn udp_recv(&self, sock: UdpSocketId) -> (Vec<u8>, SocketAddr) {
-        let mut buf = vec![0u8; 65_536];
-        let mut got = None;
-        wait_until("a datagram for the sandbox", || {
-            got = self
-                .stack
-                .udp_recvfrom(sock, &mut buf, MsgFlags::EMPTY)
-                .ok();
-            got.is_some()
-        });
-        let (n, from, _) = got.unwrap();
-        buf.truncate(n);
-        (buf, from)
-    }
-
-    /// Ask the switch's DNS proxy for `name`'s A records.
-    fn resolve(&self, name: &str) -> Vec<Ipv4Addr> {
-        let sock = self.udp_socket();
-        let proxy = SocketAddr::new(IpAddrBytes::from_v4(DNS_PROXY), 53);
-        self.udp_send(sock, &build_dns_query(0x1234, name, DNS_TYPE_A), proxy);
-        let (reply, from) = self.udp_recv(sock);
-        assert_eq!(from, proxy);
-        let _ = self.stack.udp_close(sock);
-        DnsMessage::parse(&reply)
-            .unwrap()
-            .answers
-            .iter()
-            .filter(|r| r.rtype == DNS_TYPE_A && r.rdata.len() == 4)
-            .map(|r| Ipv4Addr::new(r.rdata[0], r.rdata[1], r.rdata[2], r.rdata[3]))
-            .collect()
-    }
-}
-
-// ============================================================================
-// The worker side: Switch, its loop, and the uplink
-// ============================================================================
-
-struct World {
-    switch: Arc<Switch>,
-    uplink: Arc<HostSocketUplink>,
-    stop: Arc<AtomicBool>,
-    switch_loop: Option<JoinHandle<()>>,
-    next_sequence: AtomicU64,
-}
-
-impl World {
-    fn new(uplink: HostUplinkConfig, upstream: Arc<dyn UpstreamResolver>) -> Self {
-        let transport =
-            Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-        let switch = Arc::new(
-            Switch::new(
-                SwitchConfig::new(1, REGION, [0x5a; 32], [0xc3; 32]),
-                transport,
-                Arc::new(InMemoryLocationDirectory::new()),
-                Arc::new(InMemoryAliasDirectory::new()),
-                upstream,
-                Arc::new(SystemMonotonicClock::new()),
-                None,
-            )
-            .unwrap(),
-        );
-        let uplink = HostSocketUplink::attach(&switch, uplink).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let (sw, stop_bg) = (Arc::clone(&switch), Arc::clone(&stop));
-        let switch_loop = thread::spawn(move || {
-            while !stop_bg.load(Ordering::Acquire) {
-                if sw.poll_once() == 0 {
-                    thread::sleep(Duration::from_micros(200));
-                }
-            }
-        });
-        Self {
-            switch,
-            uplink,
-            stop,
-            switch_loop: Some(switch_loop),
-            next_sequence: AtomicU64::new(1),
-        }
-    }
-
-    /// Loopback reached by dialling [`DIALLED`], nothing else.
-    fn with_loopback_redirect() -> Self {
-        Self::new(redirect_to_loopback(), Arc::new(MockUpstreamResolver::new()))
-    }
-
-    /// Register a sandbox that owns ports 1024..1088 of [`PUBLIC_IP`].
-    fn sandbox(&self, policy: EgressPolicy) -> Sandbox {
-        let job_id = JobId::new(1, self.next_sequence.fetch_add(1, Ordering::Relaxed));
-        let (port, warden_nic) = SharedMemNicPort::pair().unwrap();
-        self.switch
-            .register_sandbox(SandboxRegistration {
-                job_id,
-                tenant_id: 7,
-                network_id: 70,
-                epoch: PlacementEpoch(1),
-                lease_deadline_ms: u64::MAX,
-                egress_blocks: vec![EgressBlock {
-                    region_id: REGION,
-                    public_ipv4: PUBLIC_IP,
-                    port_base: 1024,
-                    port_len: 64,
-                }],
-                dedicated_ingress_ips: vec![],
-                egress_policy: policy,
-                rate_limits: RateLimits::UNLIMITED,
-                nic: Arc::new(port) as Arc<dyn NicPort>,
-                imported_state: None,
-            })
-            .unwrap();
-
-        let identity =
-            SandboxNetworkIdentity::new_default(NetJobId::new(job_id.shard, job_id.sequence));
-        let stack = Arc::new(NetStack::new(identity, 4, TcpConfig::default()));
-        stack.add_egress_block(EgressPortBlock::new(REGION, PUBLIC_IP, 1024, 64));
-        let driver = Arc::new(StackDriver {
-            stack: Arc::clone(&stack),
-            epoch: Instant::now(),
-            pending_tx: Mutex::new(VecDeque::new()),
-        });
-        let pump = WardenShmNicPump::spawn_default(
-            warden_nic,
-            Arc::clone(&driver) as Arc<dyn WardenNicDriver>,
-        )
-        .unwrap();
-        Sandbox {
-            job_id,
-            stack,
-            driver,
-            pump,
-        }
-    }
-
-    fn stats(&self) -> HostUplinkStats {
-        self.uplink.stats()
-    }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.switch_loop.take() {
-            let _ = h.join();
-        }
-    }
+fn loopback_world() -> World {
+    World::new(
+        redirect_to_loopback(),
+        Arc::new(MockUpstreamResolver::new()),
+    )
 }
 
 fn redirect_to_loopback() -> HostUplinkConfig {
@@ -423,7 +84,7 @@ fn accept(listener: &TcpListener) -> TcpStream {
 
 #[test]
 fn tcp_exchange_half_close_and_clean_close_with_a_host_listener() {
-    let world = World::with_loopback_redirect();
+    let world = loopback_world();
     let sandbox = world.sandbox(allow_dialled());
     let (listener, port) = host_listener();
 
@@ -465,7 +126,7 @@ fn tcp_exchange_half_close_and_clean_close_with_a_host_listener() {
 
 #[test]
 fn a_host_close_reaches_the_sandbox_as_end_of_stream_and_a_reset_as_an_error() {
-    let world = World::with_loopback_redirect();
+    let world = loopback_world();
     let sandbox = world.sandbox(allow_dialled());
     let (listener, port) = host_listener();
 
@@ -485,7 +146,10 @@ fn a_host_close_reaches_the_sandbox_as_end_of_stream_and_a_reset_as_an_error() {
     let mut buf = [0u8; 16];
     let mut errno = 0;
     wait_until("the host's reset to reach the sandbox", || {
-        match sandbox.stack.tcp_recv(sock, &mut buf, false, sandbox.now_us()) {
+        match sandbox
+            .stack
+            .tcp_recv(sock, &mut buf, false, sandbox.now_us())
+        {
             Err(e) if e.0 != EAGAIN => errno = e.0,
             _ => {}
         }
@@ -499,7 +163,7 @@ fn a_host_close_reaches_the_sandbox_as_end_of_stream_and_a_reset_as_an_error() {
 
 #[test]
 fn a_sandbox_reset_resets_the_host_connection() {
-    let world = World::with_loopback_redirect();
+    let world = loopback_world();
     let sandbox = world.sandbox(allow_dialled());
     let (listener, port) = host_listener();
 
@@ -523,7 +187,7 @@ fn a_sandbox_reset_resets_the_host_connection() {
 
 #[test]
 fn a_refused_port_is_a_reset_to_the_sandbox_not_an_accepted_connection() {
-    let world = World::with_loopback_redirect();
+    let world = loopback_world();
     let sandbox = world.sandbox(allow_dialled());
     let (listener, port) = host_listener();
     drop(listener);
@@ -545,7 +209,7 @@ fn bulk_both_ways_holds_backpressure_against_a_slow_reader() {
     const GATEWAY_BOUND: u64 = 8 << 20;
     const STALL: Duration = Duration::from_millis(400);
 
-    let world = World::with_loopback_redirect();
+    let world = loopback_world();
     let sandbox = world.sandbox(allow_dialled());
     let (listener, port) = host_listener();
 
@@ -591,7 +255,10 @@ fn bulk_both_ways_holds_backpressure_against_a_slow_reader() {
             thread::sleep(Duration::from_millis(1));
         }
     }
-    assert!(sent < HELD_BOUND, "accepted {sent} bytes from a writer whose reader is stalled");
+    assert!(
+        sent < HELD_BOUND,
+        "accepted {sent} bytes from a writer whose reader is stalled"
+    );
     let to_host = world.stats().bytes_to_host;
     assert!(
         sent as u64 - to_host < GATEWAY_BOUND,
@@ -624,7 +291,12 @@ fn bulk_both_ways_holds_backpressure_against_a_slow_reader() {
             Some(0) => eof = true,
             Some(n) => {
                 for (i, &b) in buf[..n].iter().enumerate() {
-                    assert_eq!(b, pattern((got + i) % (1 << 20)), "download byte {}", got + i);
+                    assert_eq!(
+                        b,
+                        pattern((got + i) % (1 << 20)),
+                        "download byte {}",
+                        got + i
+                    );
                 }
                 got += n;
             }
@@ -718,7 +390,7 @@ fn an_allow_entry_admits_exactly_its_range() {
 
 #[test]
 fn the_switch_policy_still_runs_first() {
-    let world = World::with_loopback_redirect();
+    let world = loopback_world();
     let sandbox = world.sandbox(EgressPolicy::deny_all());
     let (_listener, port) = host_listener();
 
@@ -740,7 +412,7 @@ fn the_switch_policy_still_runs_first() {
 
 #[test]
 fn udp_datagrams_both_ways_with_a_host_socket() {
-    let world = World::with_loopback_redirect();
+    let world = loopback_world();
     let sandbox = world.sandbox(allow_dialled());
     let host = UdpSocket::bind("127.0.0.1:0").unwrap();
     host.set_read_timeout(Some(WAIT)).unwrap();
@@ -755,7 +427,11 @@ fn udp_datagrams_both_ways_with_a_host_socket() {
         let (n, from) = host.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], &payload[..]);
         assert!(from.ip().is_loopback());
-        assert_eq!(*uplink_addr.get_or_insert(from), from, "one host socket per source port");
+        assert_eq!(
+            *uplink_addr.get_or_insert(from),
+            from,
+            "one host socket per source port"
+        );
 
         let mut reply = payload.clone();
         reply.reverse();
@@ -763,12 +439,18 @@ fn udp_datagrams_both_ways_with_a_host_socket() {
         host.send_to(&reply, from).unwrap();
         let (got, got_from) = sandbox.udp_recv(sock);
         assert_eq!(got, reply);
-        assert_eq!(got_from, dialled(port), "the reply comes from the address dialled");
+        assert_eq!(
+            got_from,
+            dialled(port),
+            "the reply comes from the address dialled"
+        );
     }
 
     // A datagram from an address the sandbox never sent to is not forwarded.
     let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
-    stranger.send_to(b"unsolicited", uplink_addr.unwrap()).unwrap();
+    stranger
+        .send_to(b"unsolicited", uplink_addr.unwrap())
+        .unwrap();
     host.send_to(b"marker", uplink_addr.unwrap()).unwrap();
     assert_eq!(sandbox.udp_recv(sock).0, b"marker");
 
@@ -806,7 +488,8 @@ fn an_idle_udp_socket_is_closed() {
 /// A resolver on loopback that answers A queries from a fixed table.
 fn stub_resolver(records: &[(&str, Ipv4Addr)]) -> (StdSocketAddr, Arc<AtomicBool>) {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
     let addr = sock.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
@@ -943,7 +626,8 @@ fn flows_are_capped_per_sandbox_and_released_when_the_sandbox_goes() {
     });
     let mut closed = 0;
     for conn in &mut held {
-        conn.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        conn.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
         let mut buf = [0u8; 1];
         match conn.read(&mut buf) {
             Ok(0) => closed += 1,
@@ -951,13 +635,16 @@ fn flows_are_capped_per_sandbox_and_released_when_the_sandbox_goes() {
             _ => {}
         }
     }
-    assert_eq!(closed, 2, "the removed sandbox's two host connections ended");
+    assert_eq!(
+        closed, 2,
+        "the removed sandbox's two host connections ended"
+    );
     other.send_all(theirs, b"still here");
 }
 
 #[test]
 fn sandboxes_with_the_same_port_block_keep_their_own_flows() {
-    let world = World::with_loopback_redirect();
+    let world = loopback_world();
     // Both own PUBLIC_IP:1024..1088 and both stacks pick the same first port, so the two flows
     // have the same addresses and ports on the wire.
     let a = world.sandbox(allow_dialled());
@@ -985,7 +672,7 @@ fn sandboxes_with_the_same_port_block_keep_their_own_flows() {
 
 #[test]
 fn an_idle_uplink_does_not_wake() {
-    let world = World::with_loopback_redirect();
+    let world = loopback_world();
     let sandbox = world.sandbox(allow_dialled());
     let (listener, port) = host_listener();
 

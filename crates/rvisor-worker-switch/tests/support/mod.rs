@@ -1,0 +1,366 @@
+//! The in-process sandbox and worker shared by the uplink test, benchmark and example: a
+//! sandbox-side `NetStack` with an egress port block behind its shared-memory NIC and pump, and
+//! the `Switch` with its loop and the host-socket uplink.
+
+#![allow(dead_code)]
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rvisor_kernel_net::abi::{AF_INET, MsgFlags, SOL_SOCKET};
+use rvisor_kernel_net::addr::{JobId as NetJobId, SandboxNetworkIdentity};
+use rvisor_kernel_net::nat::EgressPortBlock;
+use rvisor_kernel_net::stack::NetStack;
+use rvisor_kernel_net::tcp::{SocketAddr, TcpConfig, TcpSocketId, TcpState};
+use rvisor_kernel_net::udp::UdpSocketId;
+use rvisor_kernel_net::wire::ip::IpAddrBytes;
+use rvisor_kernel_net::wire::nic::{CapturedFrame, NicFrameMeta as NetNicMeta, VecTxSink};
+use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_ring::NicFrameMeta as RingNicMeta;
+use rvisor_worker_switch::{
+    DNS_TYPE_A, DnsMessage, EgressBlock, EgressPolicy, HostSocketUplink, HostUplinkConfig,
+    HostUplinkStats, InMemoryAliasDirectory, InMemoryLocationDirectory, NicPort, RateLimits,
+    SandboxRegistration, SharedMemNicPort, ShmNicError, Switch, SwitchConfig, SystemMonotonicClock,
+    UdpTunnelTransport, UpstreamResolver, WardenNicDriver, WardenShmNicPump, build_dns_query,
+};
+use std::net::Ipv4Addr;
+
+pub const REGION: u16 = 1;
+pub const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
+pub const DNS_PROXY: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 53);
+pub const WAIT: Duration = Duration::from_secs(20);
+
+pub const EAGAIN: i32 = 11;
+pub const SO_ERROR: i32 = 4;
+
+pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+// ============================================================================
+// The sandbox side: a NetStack behind a shared-memory NIC pump
+// ============================================================================
+
+pub struct StackDriver {
+    pub stack: Arc<NetStack>,
+    epoch: Instant,
+    pending_tx: Mutex<VecDeque<CapturedFrame>>,
+}
+
+impl StackDriver {
+    pub fn now_us(&self) -> u64 {
+        1_000_000 + self.epoch.elapsed().as_micros() as u64
+    }
+}
+
+impl WardenNicDriver for StackDriver {
+    fn process_rx_batch(&self, frames: &[(RingNicMeta, &[u8])]) {
+        let batch: Vec<(NetNicMeta, &[u8])> = frames
+            .iter()
+            .map(|&(m, bytes)| (NetNicMeta::new(m.flags, m.gso_mss, m.payload_len), bytes))
+            .collect();
+        let _ = self.stack.process_rx_batch(&batch, self.now_us());
+    }
+
+    fn drain_tx_batch(
+        &self,
+        emit: &mut dyn FnMut(RingNicMeta, &[u8]) -> Result<(), ShmNicError>,
+    ) -> usize {
+        let mut sink = VecTxSink::new();
+        let _ = self.stack.drain_tx_batch(&mut sink, self.now_us());
+        let mut pending = self.pending_tx.lock().unwrap();
+        pending.extend(sink.frames);
+        let mut emitted = 0;
+        while let Some(frame) = pending.pop_front() {
+            let m = frame.meta;
+            if emit(
+                RingNicMeta::new(m.flags, m.gso_mss, m.payload_len),
+                &frame.bytes,
+            )
+            .is_err()
+            {
+                pending.push_front(frame);
+                break;
+            }
+            emitted += 1;
+        }
+        emitted
+    }
+
+    fn poll_timers(&self) {
+        let _ = self.stack.poll_timers(self.now_us());
+    }
+
+    fn next_timer_wait(&self) -> Option<Duration> {
+        Some(Duration::from_millis(5))
+    }
+}
+
+/// One sandbox: its stack, the pump that carries its frames, and blocking socket helpers.
+pub struct Sandbox {
+    pub job_id: JobId,
+    pub stack: Arc<NetStack>,
+    pub driver: Arc<StackDriver>,
+    pub pump: WardenShmNicPump,
+}
+
+impl Sandbox {
+    pub fn now_us(&self) -> u64 {
+        self.driver.now_us()
+    }
+
+    pub fn try_connect(&self, remote: SocketAddr) -> Result<TcpSocketId, i32> {
+        let sock = self.stack.tcp_socket(AF_INET).unwrap();
+        let _ = self.stack.tcp_connect(sock, remote, self.now_us());
+        self.pump.wake_tx();
+        let mut state = None;
+        wait_until("the sandbox's connect to finish", || {
+            state = self.stack.tcp_state(sock);
+            matches!(state, Some(TcpState::Established | TcpState::Closed) | None)
+        });
+        if state == Some(TcpState::Established) {
+            return Ok(sock);
+        }
+        let mut err = [0u8; 4];
+        let _ = self
+            .stack
+            .tcp_getsockopt(sock, SOL_SOCKET, SO_ERROR, &mut err, self.now_us());
+        let _ = self.stack.tcp_close(sock, self.now_us());
+        Err(i32::from_ne_bytes(err))
+    }
+
+    pub fn connect(&self, remote: SocketAddr) -> TcpSocketId {
+        self.try_connect(remote).expect("sandbox connect")
+    }
+
+    /// Queue as much of `data` as the stack takes now.
+    pub fn send_some(&self, sock: TcpSocketId, data: &[u8]) -> usize {
+        let n = match self.stack.tcp_send(sock, data, self.now_us()) {
+            Ok((n, _)) => n,
+            Err(e) if e.0 == EAGAIN => 0,
+            Err(e) => panic!("sandbox send: errno {}", e.0),
+        };
+        if n > 0 {
+            self.pump.wake_tx();
+        }
+        n
+    }
+
+    pub fn send_all(&self, sock: TcpSocketId, data: &[u8]) {
+        let mut sent = 0;
+        wait_until("the sandbox's send", || {
+            sent += self.send_some(sock, &data[sent..]);
+            sent == data.len()
+        });
+    }
+
+    /// `Some(0)` is end of stream, `None` nothing to read yet.
+    pub fn recv_some(&self, sock: TcpSocketId, buf: &mut [u8]) -> Option<usize> {
+        match self.stack.tcp_recv(sock, buf, false, self.now_us()) {
+            Ok((n, _)) => {
+                self.pump.wake_tx();
+                Some(n)
+            }
+            Err(e) if e.0 == EAGAIN => None,
+            Err(e) => panic!("sandbox recv: errno {}", e.0),
+        }
+    }
+
+    pub fn recv_exact(&self, sock: TcpSocketId, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut got = 0;
+        wait_until("the sandbox's recv", || {
+            match self.recv_some(sock, &mut out[got..]) {
+                Some(0) => panic!("end of stream after {got} of {len} bytes"),
+                Some(n) => got += n,
+                None => {}
+            }
+            got == len
+        });
+        out
+    }
+
+    pub fn recv_to_end(&self, sock: TcpSocketId) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut eof = false;
+        wait_until("the sandbox's end of stream", || {
+            match self.recv_some(sock, &mut buf) {
+                Some(0) => eof = true,
+                Some(n) => out.extend_from_slice(&buf[..n]),
+                None => {}
+            }
+            eof
+        });
+        out
+    }
+
+    pub fn shutdown_write(&self, sock: TcpSocketId) {
+        self.stack
+            .tcp_shutdown(sock, false, true, self.now_us())
+            .unwrap();
+        self.pump.wake_tx();
+    }
+
+    pub fn close(&self, sock: TcpSocketId) {
+        let _ = self.stack.tcp_close(sock, self.now_us());
+        self.pump.wake_tx();
+    }
+
+    pub fn udp_socket(&self) -> UdpSocketId {
+        self.stack.udp_socket(AF_INET).unwrap()
+    }
+
+    pub fn udp_send(&self, sock: UdpSocketId, payload: &[u8], to: SocketAddr) {
+        self.stack
+            .udp_sendto(sock, payload, Some(to), self.now_us())
+            .unwrap();
+        self.pump.wake_tx();
+    }
+
+    pub fn udp_recv(&self, sock: UdpSocketId) -> (Vec<u8>, SocketAddr) {
+        let mut buf = vec![0u8; 65_536];
+        let mut got = None;
+        wait_until("a datagram for the sandbox", || {
+            got = self
+                .stack
+                .udp_recvfrom(sock, &mut buf, MsgFlags::EMPTY)
+                .ok();
+            got.is_some()
+        });
+        let (n, from, _) = got.unwrap();
+        buf.truncate(n);
+        (buf, from)
+    }
+
+    /// Ask the switch's DNS proxy for `name`'s A records.
+    pub fn resolve(&self, name: &str) -> Vec<Ipv4Addr> {
+        let sock = self.udp_socket();
+        let proxy = SocketAddr::new(IpAddrBytes::from_v4(DNS_PROXY), 53);
+        self.udp_send(sock, &build_dns_query(0x1234, name, DNS_TYPE_A), proxy);
+        let (reply, from) = self.udp_recv(sock);
+        assert_eq!(from, proxy);
+        let _ = self.stack.udp_close(sock);
+        DnsMessage::parse(&reply)
+            .unwrap()
+            .answers
+            .iter()
+            .filter(|r| r.rtype == DNS_TYPE_A && r.rdata.len() == 4)
+            .map(|r| Ipv4Addr::new(r.rdata[0], r.rdata[1], r.rdata[2], r.rdata[3]))
+            .collect()
+    }
+}
+
+// ============================================================================
+// The worker side: Switch, its loop, and the uplink
+// ============================================================================
+
+pub struct World {
+    pub switch: Arc<Switch>,
+    pub uplink: Arc<HostSocketUplink>,
+    stop: Arc<AtomicBool>,
+    switch_loop: Option<JoinHandle<()>>,
+    next_sequence: AtomicU64,
+}
+
+impl World {
+    pub fn new(uplink: HostUplinkConfig, upstream: Arc<dyn UpstreamResolver>) -> Self {
+        let transport = Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap());
+        let switch = Arc::new(
+            Switch::new(
+                SwitchConfig::new(1, REGION, [0x5a; 32], [0xc3; 32]),
+                transport,
+                Arc::new(InMemoryLocationDirectory::new()),
+                Arc::new(InMemoryAliasDirectory::new()),
+                upstream,
+                Arc::new(SystemMonotonicClock::new()),
+                None,
+            )
+            .unwrap(),
+        );
+        let uplink = HostSocketUplink::attach(&switch, uplink).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sw, stop_bg) = (Arc::clone(&switch), Arc::clone(&stop));
+        let switch_loop = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                if sw.poll_once() == 0 {
+                    thread::sleep(Duration::from_micros(200));
+                }
+            }
+        });
+        Self {
+            switch,
+            uplink,
+            stop,
+            switch_loop: Some(switch_loop),
+            next_sequence: AtomicU64::new(1),
+        }
+    }
+
+    /// Register a sandbox that owns ports 1024..1088 of [`PUBLIC_IP`].
+    pub fn sandbox(&self, policy: EgressPolicy) -> Sandbox {
+        let job_id = JobId::new(1, self.next_sequence.fetch_add(1, Ordering::Relaxed));
+        let (port, warden_nic) = SharedMemNicPort::pair().unwrap();
+        self.switch
+            .register_sandbox(SandboxRegistration {
+                job_id,
+                tenant_id: 7,
+                network_id: 70,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: vec![EgressBlock {
+                    region_id: REGION,
+                    public_ipv4: PUBLIC_IP,
+                    port_base: 1024,
+                    port_len: 64,
+                }],
+                dedicated_ingress_ips: vec![],
+                egress_policy: policy,
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(port) as Arc<dyn NicPort>,
+                imported_state: None,
+            })
+            .unwrap();
+
+        let identity =
+            SandboxNetworkIdentity::new_default(NetJobId::new(job_id.shard, job_id.sequence));
+        let stack = Arc::new(NetStack::new(identity, 4, TcpConfig::default()));
+        stack.add_egress_block(EgressPortBlock::new(REGION, PUBLIC_IP, 1024, 64));
+        let driver = Arc::new(StackDriver {
+            stack: Arc::clone(&stack),
+            epoch: Instant::now(),
+            pending_tx: Mutex::new(VecDeque::new()),
+        });
+        let pump = WardenShmNicPump::spawn_default(
+            warden_nic,
+            Arc::clone(&driver) as Arc<dyn WardenNicDriver>,
+        )
+        .unwrap();
+        Sandbox {
+            job_id,
+            stack,
+            driver,
+            pump,
+        }
+    }
+
+    pub fn stats(&self) -> HostUplinkStats {
+        self.uplink.stats()
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.switch_loop.take() {
+            let _ = h.join();
+        }
+    }
+}

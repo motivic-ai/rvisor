@@ -62,6 +62,8 @@ fn refused_range_v4(ip: Ipv4Addr) -> Option<&'static str> {
         [169, 254, ..] => "link-local (169.254.0.0/16)",
         [172, b, ..] if b & 0xf0 == 16 => "private (172.16.0.0/12)",
         [192, 168, ..] => "private (192.168.0.0/16)",
+        [192, 0, 0, _] => "protocol assignments (192.0.0.0/24)",
+        [198, b, ..] if b & 0xfe == 18 => "benchmarking (198.18.0.0/15)",
         [a, ..] if a & 0xf0 == 224 => "multicast (224.0.0.0/4)",
         [a, ..] if a >= 240 => "reserved or broadcast (240.0.0.0/4)",
         _ => return None,
@@ -74,10 +76,18 @@ fn refused_range_v6(ip: Ipv6Addr) -> Option<&'static str> {
         Some("unspecified (::)")
     } else if ip.is_loopback() {
         Some("loopback (::1)")
-    } else if s[..5] == [0; 5] {
-        Some("IPv4-mapped or IPv4-compatible (::/80)")
+    } else if s[..4] == [0; 4] {
+        Some("IPv4-mapped, -compatible or -translated (::/64)")
+    } else if s[..4] == [0x100, 0, 0, 0] {
+        Some("discard (100::/64)")
     } else if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
         Some("NAT64 (64:ff9b::/96)")
+    } else if s[..3] == [0x64, 0xff9b, 1] {
+        Some("local NAT64 (64:ff9b:1::/48)")
+    } else if s[0] == 0x2002 {
+        Some("6to4 (2002::/16)")
+    } else if s[..2] == [0x2001, 0] {
+        Some("Teredo (2001::/32)")
     } else if s[0] & 0xfe00 == 0xfc00 {
         Some("unique local (fc00::/7)")
     } else if s[0] & 0xffc0 == 0xfe80 {
@@ -123,6 +133,9 @@ mod tests {
             "172.16.0.1",
             "172.31.255.255",
             "192.168.1.1",
+            "192.0.0.8",
+            "198.18.0.1",
+            "198.19.255.255",
             "224.0.0.1",
             "239.255.255.250",
             "240.0.0.1",
@@ -138,6 +151,12 @@ mod tests {
             "::ffff:10.0.0.1",
             "::7f00:1",
             "64:ff9b::7f00:1",
+            "64:ff9b:1::a00:1",
+            "2002:7f00:1::1",
+            "2001:0:7f00:1::1",
+            "::ffff:169.254.169.254",
+            "::ffff:0:a00:1",
+            "100::1",
             "fc00::1",
             "fd00:ec2::254",
             "fe80::1",
@@ -164,6 +183,9 @@ mod tests {
             "172.32.0.0",
             "192.167.255.255",
             "192.169.0.0",
+            "192.0.1.0",
+            "198.17.255.255",
+            "198.20.0.0",
             "223.255.255.255",
         ] {
             assert_eq!(refused_range(v4(ip)), None, "{ip}");
@@ -171,6 +193,17 @@ mod tests {
         for ip in ["2001:4860:4860::8888", "2606:4700:4700::1111", "fec0::1"] {
             assert_eq!(refused_range(v6(ip)), None, "{ip}");
         }
+    }
+
+    #[test]
+    fn the_hosts_own_outward_address_is_refused() {
+        let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+        if probe.connect("192.0.2.1:9").is_err() {
+            return;
+        }
+        let own = probe.local_addr().unwrap().ip();
+        assert!(is_host_address(own), "{own}");
+        assert!(Admission::default().resolve(own).is_err(), "{own}");
     }
 
     #[test]
