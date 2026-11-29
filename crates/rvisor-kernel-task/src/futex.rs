@@ -667,9 +667,17 @@ impl FutexTable {
                 if let Some(dl) = deadline {
                     rec.set_deadline(dl);
                 }
-                // Preserve possibly-requeued futex key for transparent restart.
+                // Preserve possibly-requeued futex key for transparent restart while
+                // keeping the guest virtual `uaddr` intact for `FutexKey::Shared`.
                 let k = final_key.unwrap_or(key);
-                rec.args[0] = k.addr();
+                rec.args[0] = match k {
+                    FutexKey::Private {
+                        uaddr: final_uaddr, ..
+                    } => final_uaddr,
+                    FutexKey::Shared { .. } if k == key => uaddr,
+                    FutexKey::Shared { offset, .. } => offset,
+                };
+                rec.args[1] = k.addr();
                 rec.args[3] = bitset as u64;
                 rec.pinned_aux = k.id();
                 Err(FutexError::InterruptedForStop)
@@ -696,10 +704,18 @@ impl FutexTable {
                     return (woken, None);
                 }
                 Some(b) if !b.is_valid() => {
-                    // Already unlinked by `futex_wake` / `futex_requeue` wake path.
-                    let woken = self.is_waiter_woken(waiter);
-                    let _ = self.waiters.free(thread, waiter);
-                    return (woken, None);
+                    // Wake paths ALWAYS unlink (`remove_container`) FIRST and then store
+                    // `waiter_woken = 1` (`Release`) under the bucket lock. If `waiter_woken`
+                    // is still `0`, `waiter` is either transiently detached mid-requeue
+                    // (between `remove_container` and `push_back_container`) or between
+                    // `remove_container` and `waiter_woken = 1` on a wake path — NEVER free
+                    // it until `waiter_woken == 1` or it re-attaches to its destination bucket!
+                    if self.is_waiter_woken(waiter) {
+                        let _ = self.waiters.free(thread, waiter);
+                        return (true, None);
+                    }
+                    core::hint::spin_loop();
+                    continue;
                 }
                 Some(bucket_h) => {
                     let Some(mut guard) = self.bucket_lock.write(&self.buckets, bucket_h) else {
@@ -797,9 +813,8 @@ impl FutexTable {
                 && (st.bitset & bitset) != 0
             {
                 let task = st.task;
-                if let Some(flag) = self.waiter_woken.get_guarded(&self.waiters, cur) {
-                    flag.store(1, Ordering::Release);
-                }
+                // Unlink BEFORE publishing `waiter_woken = 1` (`Release`) so
+                // `unqueue_waiter` never frees `cur` before `remove_container` finishes.
                 list.remove_container(
                     guard,
                     &self.waiter_owner,
@@ -807,6 +822,9 @@ impl FutexTable {
                     &self.waiter_links,
                     cur,
                 );
+                if let Some(flag) = self.waiter_woken.get_guarded(&self.waiters, cur) {
+                    flag.store(1, Ordering::Release);
+                }
                 to_wake.push(task);
                 woken += 1;
             }
@@ -992,9 +1010,6 @@ impl FutexTable {
                             .try_read_from_write(&guard, &self.waiter_owner, &self.waiters, cur)
                             .expect("waiter owned by bucket")
                             .task;
-                        if let Some(flag) = self.waiter_woken.get_guarded(&self.waiters, cur) {
-                            flag.store(1, Ordering::Release);
-                        }
                         list.remove_container(
                             &mut guard,
                             &self.waiter_owner,
@@ -1002,6 +1017,9 @@ impl FutexTable {
                             &self.waiter_links,
                             cur,
                         );
+                        if let Some(flag) = self.waiter_woken.get_guarded(&self.waiters, cur) {
+                            flag.store(1, Ordering::Release);
+                        }
                         to_wake.push(task);
                         woken += 1;
                     } else if requeued < max_requeue {
@@ -1101,9 +1119,6 @@ impl FutexTable {
                             .try_read_from_write(g_src, &self.waiter_owner, &self.waiters, cur)
                             .expect("waiter owned by src bucket")
                             .task;
-                        if let Some(flag) = self.waiter_woken.get_guarded(&self.waiters, cur) {
-                            flag.store(1, Ordering::Release);
-                        }
                         src_list.remove_container(
                             g_src,
                             &self.waiter_owner,
@@ -1111,6 +1126,9 @@ impl FutexTable {
                             &self.waiter_links,
                             cur,
                         );
+                        if let Some(flag) = self.waiter_woken.get_guarded(&self.waiters, cur) {
+                            flag.store(1, Ordering::Release);
+                        }
                         to_wake.push(task);
                         woken += 1;
                     } else if requeued < max_requeue {
@@ -1205,12 +1223,17 @@ impl FutexTable {
         let Ok(mut entry) = load_u64_with_fault(mem, head, &mut fault_in) else {
             return report;
         };
-        let Ok(futex_offset_raw) = load_u64_with_fault(mem, head.wrapping_add(8), &mut fault_in)
-        else {
+        let Some(offset_addr) = head.checked_add(8) else {
+            return report;
+        };
+        let Ok(futex_offset_raw) = load_u64_with_fault(mem, offset_addr, &mut fault_in) else {
             return report;
         };
         let futex_offset = futex_offset_raw as i64;
-        let Ok(pending_raw) = load_u64_with_fault(mem, head.wrapping_add(16), &mut fault_in) else {
+        let Some(pending_ptr_addr) = head.checked_add(16) else {
+            return report;
+        };
+        let Ok(pending_raw) = load_u64_with_fault(mem, pending_ptr_addr, &mut fault_in) else {
             return report;
         };
         let pending_addr = pending_raw & !1u64;
@@ -1244,8 +1267,8 @@ impl FutexTable {
                 report.waiters_woken = report.waiters_woken.saturating_add(woken);
             }
 
-            if next_entry == entry {
-                // Self-loop protection.
+            if (next_entry & !1u64) == curr {
+                // Self-loop protection (including PI-bit-toggled self-loops).
                 break;
             }
             entry = next_entry;

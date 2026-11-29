@@ -17,6 +17,7 @@ mod common;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,8 +27,8 @@ use rvisor_kernel_abi::signal::{
     KernelSigAction, SA_SIGINFO, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGUSR1, SIGUSR2, SigInfo,
     SigSet, SignalStack,
 };
-use rvisor_kernel_core::LockLevel;
 use rvisor_kernel_core::kind::{AddressSpace, Credentials, FdTable, FsContext, Namespace};
+use rvisor_kernel_core::{HostError, LockLevel};
 use rvisor_kernel_table::{
     DeferredList, Handle, OwnershipState, QuiescenceDomain, held_lock_count, is_holding_lock_level,
 };
@@ -36,10 +37,10 @@ use rvisor_kernel_task::{
     FUTEX_BITSET_MATCH_ANY, FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS, ForkOptions,
     FutexError, FutexKey, FutexMemError, GuestFutexMemory, ROBUST_LIST_HEAD_SIZE, RestartKind,
     RobustListState, SleepResult, SnapshotClocks, StopTheWorldCoordinator, StopWorldError,
-    TASK_FLAG_STOP_REQUESTED, TaskHandleSet, TaskTables, ThreadCloneOptions, WCONTINUED, WNOHANG,
-    WNOWAIT, WUNTRACED, WaitChildError, WaitChildResult, WaitKind, WaitResult, WakeKind,
-    apply_signed_offset, wcoredump, wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped,
-    wstatus_exited, wstatus_signaled, wstopsig, wtermsig,
+    TASK_FLAG_STOP_REQUESTED, TaskHandleSet, TaskTables, ThreadCloneOptions, WAIT_FLAG_EXCLUSIVE,
+    WCONTINUED, WNOHANG, WNOWAIT, WUNTRACED, WaitChildError, WaitChildResult, WaitKind, WaitResult,
+    WakeKind, apply_signed_offset, wcoredump, wexitstatus, wifcontinued, wifexited, wifsignaled,
+    wifstopped, wstatus_exited, wstatus_signaled, wstopsig, wtermsig,
 };
 
 // ============================================================================
@@ -2188,4 +2189,679 @@ fn s5a_clock_rebase_and_s5b_sandbox_epoch() {
     assert!(tasks.wait_table().destroy_queue(q1, &thread));
     assert!(tasks.wait_table().destroy_queue(q2, &thread));
     let _ = tasks.exit_task(owner, 0, &thread);
+}
+
+// ============================================================================
+// 10. Audit Regressions: High #1 (unqueue vs requeue), Low #12 (Shared uaddr),
+//     and Low #13 (robust-list overflow & PI-bit self-loop)
+// ============================================================================
+
+#[test]
+fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let mut main_thread = domain.register();
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+    let mem = Arc::new(MockFutexMem::new());
+
+    let as_h = Handle::<AddressSpace>::from_raw_parts(77, 1);
+    let mut leader = tasks
+        .spawn_init_process(
+            &main_thread,
+            TaskHandleSet {
+                address_space: as_h,
+                ..TaskHandleSet::default()
+            },
+        )
+        .unwrap();
+    let tg = leader.thread_group;
+
+    // Craft a same-bucket pair and a distinct-bucket pair.
+    let base_addr = 0x7100_0000u64;
+    let key_a = FutexKey::Private {
+        address_space: as_h,
+        uaddr: base_addr,
+    };
+    let bucket_a = tasks.futex_table().bucket_index(key_a);
+    let mut key_same = None;
+    let mut key_diff = None;
+    for step in 1u64..4096 {
+        let cand = FutexKey::Private {
+            address_space: as_h,
+            uaddr: base_addr + step * 4,
+        };
+        let b = tasks.futex_table().bucket_index(cand);
+        if b == bucket_a && key_same.is_none() {
+            key_same = Some(cand);
+        } else if b != bucket_a && key_diff.is_none() {
+            key_diff = Some(cand);
+        }
+        if key_same.is_some() && key_diff.is_some() {
+            break;
+        }
+    }
+    let key_same = key_same.expect("same-bucket key");
+    let key_diff = key_diff.expect("diff-bucket key");
+    mem.write_u32(key_a.addr(), 1);
+    mem.write_u32(key_same.addr(), 1);
+    mem.write_u32(key_diff.addr(), 1);
+
+    // 6 waiters hammering ultra-short deadlines + stop interrupts (triggering
+    // `unqueue_waiter` continuously) while 4 requeuers move them across same
+    // and distinct buckets with `max_wake = 0` and `max_wake = 1`.
+    let barrier = Arc::new(Barrier::new(10));
+    let done = Arc::new(AtomicBool::new(false));
+    let requeue_ops = Arc::new(AtomicUsize::new(0));
+    let waiter_unqueues = Arc::new(AtomicUsize::new(0));
+    let mut waiter_handles = Vec::new();
+    let mut joins = Vec::new();
+
+    for idx in 0..6usize {
+        let mut w = tasks
+            .clone_thread(tg, SigSet::EMPTY, &main_thread, TaskHandleSet::default())
+            .unwrap();
+        waiter_handles.push(w.task);
+        let t_tasks = Arc::clone(&tasks);
+        let t_domain = Arc::clone(&domain);
+        let t_mem = Arc::clone(&mem);
+        let t_bar = Arc::clone(&barrier);
+        let t_done = Arc::clone(&done);
+        let t_cnt = Arc::clone(&waiter_unqueues);
+        joins.push(thread::spawn(move || {
+            let mut reg = t_domain.register();
+            let keys = [key_a, key_same, key_diff];
+            let mut i = 0usize;
+            t_bar.wait();
+            while !t_done.load(Ordering::Acquire) {
+                let k = keys[(idx + i) % keys.len()];
+                // Ultra-short 50-150 us timeout forces constant `unqueue_waiter` racing requeues!
+                let dl = ClockId::Monotonic.deadline_after(50_000 + ((i as u64 % 3) * 50_000));
+                let res = t_tasks.futex_table().futex_wait(
+                    &t_tasks,
+                    &mut w.owner,
+                    k,
+                    1,
+                    Some(dl),
+                    t_mem.as_ref(),
+                    &mut reg,
+                );
+                if res == Err(FutexError::InterruptedForStop) {
+                    t_tasks.clear_task_stop(w.task);
+                }
+                t_cnt.fetch_add(1, Ordering::Relaxed);
+                i += 1;
+                if (i & 31) == 0 {
+                    reg.quiesce();
+                }
+            }
+            let _ = t_tasks.exit_task(w.owner, 0, &reg);
+        }));
+    }
+
+    let waiter_handles = Arc::new(waiter_handles);
+    for ridx in 0..4usize {
+        let t_tasks = Arc::clone(&tasks);
+        let t_domain = Arc::clone(&domain);
+        let t_mem = Arc::clone(&mem);
+        let t_bar = Arc::clone(&barrier);
+        let t_ops = Arc::clone(&requeue_ops);
+        let t_wh = Arc::clone(&waiter_handles);
+        joins.push(thread::spawn(move || {
+            let _reg = t_domain.register();
+            let pairs = match ridx {
+                0 => [(key_a, key_diff), (key_diff, key_a)],
+                1 => [(key_diff, key_a), (key_a, key_same)],
+                2 => [(key_same, key_a), (key_same, key_diff)],
+                _ => [(key_diff, key_same), (key_a, key_diff)],
+            };
+            t_bar.wait();
+            for iter in 0..400usize {
+                let (src, dst) = pairs[iter & 1];
+                // Mix pure requeue (`max_wake = 0`) and wake+requeue (`max_wake = 1`).
+                let max_wake = (iter & 1) as u32;
+                let _ = t_tasks.futex_table().futex_cmp_requeue(
+                    &t_tasks,
+                    src,
+                    dst,
+                    max_wake,
+                    4,
+                    1,
+                    t_mem.as_ref(),
+                );
+                if (iter & 15) == 0 {
+                    let target = t_wh[(ridx + iter) % t_wh.len()];
+                    t_tasks.request_task_stop(target);
+                }
+                t_ops.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    for j in joins.drain(6..) {
+        j.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    for &wh in waiter_handles.iter() {
+        tasks.clear_task_stop(wh);
+    }
+    let _ = tasks.futex_table().futex_wake(&tasks, key_a, 16);
+    let _ = tasks.futex_table().futex_wake(&tasks, key_same, 16);
+    let _ = tasks.futex_table().futex_wake(&tasks, key_diff, 16);
+    for j in joins {
+        j.join().unwrap();
+    }
+    assert_eq!(requeue_ops.load(Ordering::Acquire), 1600);
+    assert!(waiter_unqueues.load(Ordering::Acquire) > 0);
+    assert_eq!(tasks.futex_table().live_waiter_count(), 0);
+
+    // Low #12: Shared-futex `InterruptedForStop` preserves guest virtual `uaddr` in `args[0]`
+    // (not overwritten with backing `offset`!).
+    let shared_uaddr = 0x7200_3400u64;
+    let shared_offset = 0x400u64;
+    let shared_key = FutexKey::Shared {
+        backing_id: 0xABCD,
+        offset: shared_offset,
+    };
+    mem.write_u32(shared_uaddr, 7);
+    let leader_task = leader.task;
+    let s_tasks = Arc::clone(&tasks);
+    let stopper = thread::spawn(move || {
+        while !s_tasks.waiters().is_in_interruptible_wait(leader_task) {
+            thread::yield_now();
+        }
+        s_tasks.request_task_stop(leader_task);
+    });
+    let res = tasks.futex_table().futex_wait_bitset_at(
+        &tasks,
+        &mut leader.owner,
+        shared_key,
+        shared_uaddr,
+        7,
+        0x55,
+        None,
+        mem.as_ref(),
+        &mut main_thread,
+    );
+    stopper.join().unwrap();
+    tasks.clear_task_stop(leader_task);
+    assert_eq!(res, Err(FutexError::InterruptedForStop));
+    assert_eq!(
+        tasks.restart_record(&leader.owner).args[0],
+        shared_uaddr,
+        "Shared futex restart record args[0] must preserve guest virtual uaddr"
+    );
+    assert_eq!(tasks.restart_record(&leader.owner).args[1], shared_offset);
+    assert_eq!(tasks.restart_record(&leader.owner).pinned_aux, 0xABCD);
+    assert_eq!(tasks.restart_record(&leader.owner).args[3], 0x55);
+
+    // Low #13: Robust-list overflow (`head = u64::MAX - 4`) returns cleanly without wrap,
+    // and PI-bit self-loop (`curr -> curr | 1`) terminates immediately on iteration 1!
+    let overflow_state = RobustListState::new(u64::MAX - 4, ROBUST_LIST_HEAD_SIZE).unwrap();
+    let r_overflow = tasks.futex_table().exit_robust_list(
+        &tasks,
+        leader.tid,
+        as_h,
+        overflow_state,
+        mem.as_ref(),
+    );
+    assert_eq!(r_overflow.entries_walked, 0);
+
+    let pi_head = 0x8100_0000u64;
+    let pi_node = 0x8100_0100u64;
+    mem.write_u64(pi_head, pi_node);
+    mem.write_u64(pi_head + 8, (-8i64) as u64);
+    mem.write_u64(pi_head + 16, 0);
+    // Point `pi_node.next` back to `pi_node | 1` (PI-bit self-loop!).
+    mem.write_u64(pi_node, pi_node | 1);
+    mem.write_u32(pi_node - 8, 0);
+    let pi_report = tasks.futex_table().exit_robust_list(
+        &tasks,
+        leader.tid,
+        as_h,
+        RobustListState::new(pi_head, ROBUST_LIST_HEAD_SIZE).unwrap(),
+        mem.as_ref(),
+    );
+    assert_eq!(
+        pi_report.entries_walked, 1,
+        "PI-bit self-loop must break immediately after 1 entry instead of looping ROBUST_LIST_LIMIT times"
+    );
+
+    let _ = tasks.exit_task(leader.owner, 0, &main_thread);
+}
+
+// ============================================================================
+// 11. Audit Regressions: High #2 (`Duration::MAX` & Rule H1), High #3 (exiting
+//     barrier), High #4 (STW panic rollback & mutex poison recovery)
+// ============================================================================
+
+#[test]
+fn regression_stw_duration_max_panic_recovery_and_concurrent_exit() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let coord_reg = domain.register();
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+    let stw = Arc::new(StopTheWorldCoordinator::new());
+
+    let leader = tasks
+        .spawn_init_process(&coord_reg, TaskHandleSet::default())
+        .unwrap();
+    let tg = leader.thread_group;
+    let w_sp = tasks
+        .clone_thread(tg, SigSet::EMPTY, &coord_reg, TaskHandleSet::default())
+        .unwrap();
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let kick_flag = Arc::new(AtomicBool::new(false));
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ready = Arc::new(Barrier::new(2));
+
+    let worker = {
+        let t_tasks = Arc::clone(&tasks);
+        let t_domain = Arc::clone(&domain);
+        let t_stop = Arc::clone(&stop_flag);
+        let t_kick = Arc::clone(&kick_flag);
+        let t_ticks = Arc::clone(&ticks);
+        let t_ready = Arc::clone(&ready);
+        thread::spawn(move || {
+            let mut reg = t_domain.register();
+            let mut owner = w_sp.owner;
+            t_ready.wait();
+            while !t_stop.load(Ordering::Acquire) {
+                t_kick.store(false, Ordering::Release);
+                reg.while_offline(|| {
+                    let s = Instant::now();
+                    while !t_kick.load(Ordering::Acquire)
+                        && !t_stop.load(Ordering::Acquire)
+                        && s.elapsed() < Duration::from_millis(2)
+                    {
+                        core::hint::spin_loop();
+                    }
+                });
+                t_ticks.fetch_add(1, Ordering::AcqRel);
+                let (o, _) = t_tasks.park_if_stop_requested(owner, &mut reg);
+                owner = o;
+            }
+            let _ = t_tasks.exit_task(owner, 0, &reg);
+        })
+    };
+
+    // Keep leader parked cleanly in its own thread so all tasks can participate in STW.
+    let leader_kick = Arc::new(AtomicBool::new(false));
+    let leader_worker = {
+        let t_tasks = Arc::clone(&tasks);
+        let t_domain = Arc::clone(&domain);
+        let t_stop = Arc::clone(&stop_flag);
+        let t_kick = Arc::clone(&leader_kick);
+        thread::spawn(move || {
+            let mut reg = t_domain.register();
+            let mut owner = leader.owner;
+            while !t_stop.load(Ordering::Acquire) {
+                let ticket = t_tasks.prepare_wait(leader.task);
+                let _ = t_tasks.wait_with_ticket(
+                    &owner,
+                    &mut reg,
+                    ticket,
+                    WaitKind::Interruptible,
+                    Some(ClockId::Monotonic.deadline_after(10_000_000)),
+                );
+                let _ = t_kick.swap(false, Ordering::AcqRel);
+                let (o, _) = t_tasks.park_if_stop_requested(owner, &mut reg);
+                owner = o;
+            }
+            let _ = t_tasks.exit_task(owner, 0, &reg);
+        })
+    };
+
+    ready.wait();
+
+    // 1. High #2: `Duration::MAX` MUST NOT panic with `Instant + Duration` overflow!
+    {
+        let guard = stw
+            .stop_the_world_with_caller(&tasks, &domain, Some(&coord_reg), Duration::MAX, |_| {
+                kick_flag.store(true, Ordering::Release);
+                leader_kick.store(true, Ordering::Release);
+            })
+            .expect("stop_the_world_with_caller(Duration::MAX) must succeed cleanly");
+        assert_eq!(guard.parked_count(), 2);
+        guard.resume();
+    }
+
+    // Wait for worker to wake up and resume running so step 2 is guaranteed to invoke `kick_vcpu`.
+    let resumed_before = ticks.load(Ordering::Acquire);
+    while ticks.load(Ordering::Acquire) <= resumed_before {
+        thread::yield_now();
+    }
+
+    // 2. High #4a: Panic inside `kick_vcpu` triggers RAII rollback guard, clears
+    //    stop flags, resumes parked tasks, and leaves `stw_mutex` usable!
+    let panic_res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = stw.stop_the_world(&tasks, &domain, Duration::from_secs(2), |_| {
+            panic!("simulated kick_vcpu panic");
+        });
+    }));
+    assert!(panic_res.is_err());
+    assert!(!stw.is_world_stopped());
+    assert!(!tasks.is_task_stop_requested(w_sp.task));
+    assert!(!tasks.is_task_stop_requested(leader.task));
+
+    // Confirm worker was NOT left frozen after `kick_vcpu` panic!
+    let before = ticks.load(Ordering::Acquire);
+    let wait_s = Instant::now();
+    while ticks.load(Ordering::Acquire) <= before {
+        assert!(
+            wait_s.elapsed() < Duration::from_secs(2),
+            "worker must resume after kick_vcpu panic rollback"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // 3. High #4b: Panic while holding `WorldStoppedGuard` runs `Drop` resume AND
+    //    does NOT poison `stw_mutex` for future stops!
+    let guard_panic = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = stw
+            .stop_the_world(&tasks, &domain, Duration::from_secs(2), |_| {
+                kick_flag.store(true, Ordering::Release);
+                leader_kick.store(true, Ordering::Release);
+            })
+            .unwrap();
+        panic!("simulated panic while holding WorldStoppedGuard");
+    }));
+    assert!(guard_panic.is_err());
+    assert!(!stw.is_world_stopped());
+
+    // Subsequent STW call MUST recover from the poisoned mutex and succeed!
+    {
+        let guard = stw
+            .stop_the_world(&tasks, &domain, Duration::from_secs(2), |_| {
+                kick_flag.store(true, Ordering::Release);
+                leader_kick.store(true, Ordering::Release);
+            })
+            .expect("STW must recover after prior panic while holding WorldStoppedGuard");
+        assert_eq!(guard.parked_count(), 2);
+        guard.resume();
+    }
+
+    // 4. High #3: Concurrent task exits racing STW must NEVER let STW return
+    //    `WorldStoppedGuard` while an exiting task is still mutating tables!
+    let exit_churn_stop = Arc::new(AtomicBool::new(false));
+    let churn_thread = {
+        let t_tasks = Arc::clone(&tasks);
+        let t_domain = Arc::clone(&domain);
+        let t_stop = Arc::clone(&exit_churn_stop);
+        thread::spawn(move || {
+            let mut reg = t_domain.register();
+            while !t_stop.load(Ordering::Acquire) {
+                if let Ok(sp) =
+                    t_tasks.clone_thread(tg, SigSet::EMPTY, &reg, TaskHandleSet::default())
+                {
+                    let _ = t_tasks.exit_task(sp.owner, 0, &reg);
+                }
+                let _ = reg.park_if_requested(|| {});
+                reg.quiesce();
+            }
+        })
+    };
+
+    for _ in 0..10 {
+        let guard = stw
+            .stop_the_world(&tasks, &domain, Duration::from_secs(2), |_| {
+                kick_flag.store(true, Ordering::Release);
+                leader_kick.store(true, Ordering::Release);
+            })
+            .expect("STW must cleanly wait for any exiting_in_flight task");
+        // While WorldStoppedGuard is held (and churn_thread parked or quiescent),
+        // every parked task must be cleanly Parked and claimable!
+        for &t in guard.parked_tasks() {
+            assert_eq!(tasks.ownership_state(t), Some(OwnershipState::Parked));
+            assert!(guard.claim_task(t).is_some());
+        }
+        guard.resume();
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    exit_churn_stop.store(true, Ordering::Release);
+    churn_thread.join().unwrap();
+
+    stop_flag.store(true, Ordering::Release);
+    kick_flag.store(true, Ordering::Release);
+    leader_kick.store(true, Ordering::Release);
+    let _ = tasks.wake_task(leader.task);
+    worker.join().unwrap();
+    leader_worker.join().unwrap();
+}
+
+// ============================================================================
+// 12. Audit Regressions: Medium #5-#9 (group exit drain without exit_group,
+//     clone_thread/clone_process races, reap_thread_group guards,
+//     notify_clone_reset with multiple WAIT_FLAG_EXCLUSIVE, request_stop_all)
+// ============================================================================
+
+#[test]
+fn regression_process_lifecycle_races_and_clone_reset_exclusive() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let mut main_thread = domain.register();
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+    let mut deferred = DeferredList::new();
+
+    // Medium #5: `wait_for_group_threads_exit` wakes on normal sibling exit
+    // WITHOUT `initiate_group_exit` (execve de-threading path)!
+    let leader = tasks
+        .spawn_init_process(&main_thread, TaskHandleSet::default())
+        .unwrap();
+    let tg = leader.thread_group;
+    let s1 = tasks
+        .clone_thread(tg, SigSet::EMPTY, &main_thread, TaskHandleSet::default())
+        .unwrap();
+    let s2 = tasks
+        .clone_thread(tg, SigSet::EMPTY, &main_thread, TaskHandleSet::default())
+        .unwrap();
+    let leader_h = leader.task;
+
+    let t_tasks = Arc::clone(&tasks);
+    let t_domain = Arc::clone(&domain);
+    let exiter = thread::spawn(move || {
+        let reg = t_domain.register();
+        while !t_tasks.waiters().is_in_short_wait(leader_h) {
+            thread::yield_now();
+        }
+        assert!(!t_tasks.exit_task(s1.owner, 0, &reg));
+        assert!(!t_tasks.exit_task(s2.owner, 0, &reg));
+    });
+    assert_eq!(
+        tasks
+            .wait_for_group_threads_exit(&leader.owner, 1, &mut main_thread)
+            .unwrap(),
+        WaitResult::Woken
+    );
+    exiter.join().unwrap();
+    assert_eq!(tasks.thread_group_live_tasks(tg), Some(1));
+
+    // Medium #7a: `reap_thread_group` MUST refuse reaping a live ThreadGroup!
+    assert!(
+        !tasks
+            .reap_thread_group(tg, &main_thread, &mut deferred)
+            .unwrap()
+    );
+    assert!(tasks.thread_groups_table().is_live(tg));
+
+    // Medium #6a: `clone_thread` rejected once `initiate_group_exit` has started!
+    let child = tasks
+        .fork_process(&leader.owner, ForkOptions::default(), &main_thread)
+        .unwrap();
+    let child_tg = child.thread_group;
+    tasks.initiate_group_exit(child_tg, 0);
+    assert!(matches!(
+        tasks.clone_thread(
+            child_tg,
+            SigSet::EMPTY,
+            &main_thread,
+            TaskHandleSet::default()
+        ),
+        Err(HostError::NotFound)
+    ));
+
+    // Medium #6b: `clone_process` on a ZOMBIE parent is rejected AND leaks ZERO SignalHandlers refs!
+    let child_sh = tasks.thread_group_signal_handlers(child_tg).unwrap();
+    assert_eq!(tasks.signal_handlers_refcount(child_sh), Some(1));
+    let sh_live_before = tasks.signal_handlers_table().stats().live_rows;
+    assert!(tasks.exit_task(child.owner, 0, &main_thread));
+    assert_eq!(tasks.thread_group_is_zombie(child_tg), Some(true));
+
+    assert!(matches!(
+        tasks.clone_process(
+            child_tg,
+            true,
+            SigSet::EMPTY,
+            &main_thread,
+            TaskHandleSet::default()
+        ),
+        Err(HostError::NotFound)
+    ));
+    assert_eq!(
+        tasks.signal_handlers_refcount(child_sh),
+        Some(1),
+        "failed CLONE_SIGHAND on zombie parent must decrement SignalHandlers refcount back to 1"
+    );
+    assert!(matches!(
+        tasks.clone_process(
+            child_tg,
+            false,
+            SigSet::EMPTY,
+            &main_thread,
+            TaskHandleSet::default()
+        ),
+        Err(HostError::NotFound)
+    ));
+    assert_eq!(
+        tasks.signal_handlers_table().stats().live_rows,
+        sh_live_before,
+        "failed fork on zombie parent must free newly allocated SignalHandlers row"
+    );
+
+    // Medium #7b: Double `reap_thread_group` returns `Ok(true)` once, then `Ok(false)`!
+    assert!(
+        tasks
+            .reap_thread_group(child_tg, &main_thread, &mut deferred)
+            .unwrap()
+    );
+    assert!(
+        !tasks
+            .reap_thread_group(child_tg, &main_thread, &mut deferred)
+            .unwrap()
+    );
+    tasks.drain_deferred_list(&mut deferred, &main_thread, |_| {});
+    assert!(!tasks.signal_handlers_table().is_live(child_sh));
+
+    // Medium #8: `WaitTable::notify_clone_reset` wakes ALL 3 `WAIT_FLAG_EXCLUSIVE` waiters!
+    let q = tasks.wait_table().create_queue(&main_thread).unwrap();
+    let mut excl_tasks = Vec::new();
+    let mut excl_joins = Vec::new();
+    let woke_count = Arc::new(AtomicUsize::new(0));
+    for _ in 0..3 {
+        let sp = tasks
+            .clone_thread(tg, SigSet::EMPTY, &main_thread, TaskHandleSet::default())
+            .unwrap();
+        let h = sp.task;
+        excl_tasks.push(h);
+        let t_tasks = Arc::clone(&tasks);
+        let t_domain = Arc::clone(&domain);
+        let t_woke = Arc::clone(&woke_count);
+        excl_joins.push(thread::spawn(move || {
+            let mut reg = t_domain.register();
+            let entry = t_tasks
+                .wait_table()
+                .attach(
+                    q,
+                    WakeKind::Task { task: h },
+                    0x1,
+                    WAIT_FLAG_EXCLUSIVE,
+                    &reg,
+                )
+                .unwrap();
+            let ticket = t_tasks.prepare_wait(h);
+            let res = t_tasks.wait_with_ticket(
+                &sp.owner,
+                &mut reg,
+                ticket,
+                WaitKind::Interruptible,
+                None,
+            );
+            assert_eq!(res, WaitResult::Woken);
+            t_woke.fetch_add(1, Ordering::AcqRel);
+            assert!(t_tasks.wait_table().detach(q, entry, &reg));
+            let _ = t_tasks.exit_task(sp.owner, 0, &reg);
+        }));
+    }
+    for &h in &excl_tasks {
+        while !tasks.waiters().is_in_interruptible_wait(h) {
+            thread::yield_now();
+        }
+    }
+    assert_eq!(tasks.wait_table().queue_len(q), Some(3));
+
+    let (_epoch, clone_res) = tasks
+        .bump_sandbox_epoch_and_notify(&[q], 0x18, &main_thread, &mut deferred)
+        .unwrap();
+    assert_eq!(
+        clone_res.task_wakes, 3,
+        "notify_clone_reset must wake ALL 3 WAIT_FLAG_EXCLUSIVE waiters"
+    );
+    for j in excl_joins {
+        j.join().unwrap();
+    }
+    assert_eq!(woke_count.load(Ordering::Acquire), 3);
+    assert!(tasks.wait_table().destroy_queue(q, &main_thread));
+
+    // Medium #9: `request_stop_all()` wakes a task parked in per-task `request_task_stop`
+    // (`stw_cv` branch) so `wait_all_parked` succeeds promptly!
+    let target = tasks
+        .clone_thread(tg, SigSet::EMPTY, &main_thread, TaskHandleSet::default())
+        .unwrap();
+    let target_h = target.task;
+    let entered_park = Arc::new(AtomicBool::new(false));
+    let target_join = {
+        let t_tasks = Arc::clone(&tasks);
+        let t_domain = Arc::clone(&domain);
+        let t_entered = Arc::clone(&entered_park);
+        thread::spawn(move || {
+            let mut reg = t_domain.register();
+            let mut owner = target.owner;
+            while !t_tasks.is_task_stop_requested(target_h) {
+                thread::yield_now();
+            }
+            t_entered.store(true, Ordering::Release);
+            let (o, did_park) = t_tasks.park_if_stop_requested(owner, &mut reg);
+            owner = o;
+            assert!(did_park);
+            let _ = t_tasks.exit_task(owner, 0, &reg);
+        })
+    };
+    tasks.request_task_stop(target_h);
+    while !entered_park.load(Ordering::Acquire) || !tasks.waiters().is_parked_for_stop(target_h) {
+        thread::yield_now();
+    }
+    // Give target a moment to enter the per-task `stw_cv.wait` branch.
+    thread::sleep(Duration::from_millis(5));
+    // Now broadcast `request_stop_all` -> must wake target out of `stw_cv` into `thread.park_with`!
+    tasks.request_stop_all();
+    assert!(
+        tasks.wait_all_parked(Some(&main_thread), Duration::from_secs(2)),
+        "request_stop_all must wake per-task stw_cv sleepers so wait_all_parked succeeds"
+    );
+    tasks.clear_task_stop(target_h);
+    tasks.unpark_all();
+    target_join.join().unwrap();
+
+    // Final cleanup.
+    assert!(tasks.exit_task(leader.owner, 0, &main_thread));
+    assert!(
+        tasks
+            .reap_thread_group(tg, &main_thread, &mut deferred)
+            .unwrap()
+    );
+    tasks.drain_deferred_list(&mut deferred, &main_thread, |_| {});
+    assert_eq!(tasks.tasks_table().stats().live_rows, 0);
+    assert_eq!(tasks.thread_groups_table().stats().live_rows, 0);
+    assert_eq!(tasks.signal_handlers_table().stats().live_rows, 0);
 }

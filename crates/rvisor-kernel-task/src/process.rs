@@ -534,6 +534,21 @@ impl TaskTables {
         status: ExitStatus,
         thread: &RegisteredThread,
     ) -> ExitTaskResult {
+        // RAII guard ensures STW cannot return `WorldStoppedGuard` while this
+        // exiting task is still mutating `ProcessTree`, `ThreadGroupSignal`,
+        // `WaitQueue`, table frees, or `SIGCHLD` delivery. Incremented with
+        // `SeqCst` BEFORE `TASK_FLAG_EXITING` is published so STW's scan of
+        // `alive_tasks()` -> `exiting_in_flight()` can never miss an in-flight exit.
+        struct ExitingInFlightGuard<'a>(&'a TaskTables);
+        impl Drop for ExitingInFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.exiting_in_flight.fetch_sub(1, Ordering::SeqCst);
+                self.0.notify_stw_progress();
+            }
+        }
+        self.exiting_in_flight.fetch_add(1, Ordering::SeqCst);
+        let _exit_guard = ExitingInFlightGuard(self);
+
         let task = owner.handle();
         let (clear_child_tid, robust_list_head, robust_list_len) = {
             let st = self.private_state_mut(&mut owner);
@@ -568,13 +583,12 @@ impl TaskTables {
                 ExitStatus::RawWstatus(raw) => raw,
             };
             a.exit_code.store(code_val, Ordering::Release);
-            a.state_flags.store(TASK_FLAG_EXITING, Ordering::Release);
+            a.state_flags.store(TASK_FLAG_EXITING, Ordering::SeqCst);
         }
 
         owner.unbind(&self.task_ownership, &self.tasks);
         self.waiters.unbind_task(task);
         self.remove_tid_index(tid);
-        self.notify_stw_progress();
 
         let mut items_to_free = Vec::new();
         let mut parent_sig_notify: Option<(Handle<ThreadGroup>, i32, SigInfo)> = None;
@@ -642,13 +656,14 @@ impl TaskTables {
             // Note: `tg_guard` (LockLevel::ThreadGroupSignal) is now DROPPED.
             // We hold ONLY LockLevel::ProcessTree (70).
 
-            // Wake any group-exit waiter (e.g., leader waiting for siblings to drain).
+            // Wake any group-exit / `execve` de-threading waiter unconditionally
+            // whenever a thread leaves this group so `wait_for_group_threads_exit`
+            // never misses a transition to `target_remaining`!
             if let Some(lc) = self
                 .tg_lifecycle
                 .read_with(&pt_guard, &self.thread_groups, tg)
                 .copied()
                 && lc.group_exit_wait_queue.is_valid()
-                && (remaining == 0 || group_exiting_status.is_some())
             {
                 let mut dummy_def = DeferredList::new();
                 let _ = self

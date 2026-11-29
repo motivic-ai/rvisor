@@ -615,7 +615,7 @@ impl WaitTable {
                         WAKE_KIND_TASK => {
                             let is_exclusive = (spec.flags & WAIT_FLAG_EXCLUSIVE) != 0;
                             if result.task_wakes < max_task_wakes
-                                && (!is_exclusive || !woke_exclusive_task)
+                                && (force_clone_reset || !is_exclusive || !woke_exclusive_task)
                             {
                                 let _ = self.waiters.wake_event(spec.task);
                                 on_inline_task_wake(spec.task);

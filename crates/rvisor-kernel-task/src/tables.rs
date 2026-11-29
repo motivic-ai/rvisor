@@ -1,7 +1,7 @@
 //! Columnar `Task`, `ThreadGroup`, and `SignalHandlers` tables, task private
 //! ownership protocol, narrow wait integration, and R6 signal queues/handlers.
 
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
@@ -297,6 +297,9 @@ pub struct TaskTables {
     // Sandbox init (`pid 1`) handle, runtime PID/TID index, and STW coordination gate
     pub(crate) init_tg: AtomicHandle<ThreadGroup>,
     pub(crate) pid_index: RwLock<PidIndex>,
+    stw_active_fast: AtomicBool,
+    stw_progress_seq_fast: AtomicU64,
+    pub(crate) exiting_in_flight: AtomicUsize,
     stw_gate: Mutex<StwGateState>,
     stw_cv: Condvar,
 
@@ -414,6 +417,9 @@ impl TaskTables {
             clock_rebase: ClockRebase::new(),
             init_tg: AtomicHandle::invalid(),
             pid_index: RwLock::new(PidIndex::default()),
+            stw_active_fast: AtomicBool::new(false),
+            stw_progress_seq_fast: AtomicU64::new(0),
+            exiting_in_flight: AtomicUsize::new(0),
             stw_gate: Mutex::new(StwGateState::default()),
             stw_cv: Condvar::new(),
             next_tid: AtomicU32::new(1),
@@ -620,29 +626,50 @@ impl TaskTables {
     }
 
     #[inline]
+    pub(crate) fn exiting_in_flight(&self) -> usize {
+        self.exiting_in_flight.load(Ordering::SeqCst)
+    }
+
+    #[inline]
     pub(crate) fn set_stw_active(&self, active: bool) {
-        let mut st = self.stw_gate.lock().unwrap();
+        let mut st = self.stw_gate.lock().unwrap_or_else(|e| e.into_inner());
         st.stop_active = active;
+        self.stw_active_fast.store(active, Ordering::Release);
         st.progress_seq = st.progress_seq.wrapping_add(1);
+        self.stw_progress_seq_fast
+            .store(st.progress_seq, Ordering::Release);
         self.stw_cv.notify_all();
     }
 
     #[inline]
     pub(crate) fn is_stw_active(&self) -> bool {
-        self.stw_gate.lock().unwrap().stop_active
+        self.stw_active_fast.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn stw_progress_seq(&self) -> u64 {
+        self.stw_progress_seq_fast.load(Ordering::Acquire)
     }
 
     #[inline]
     pub(crate) fn notify_stw_progress(&self) {
-        let mut st = self.stw_gate.lock().unwrap();
+        let mut st = self.stw_gate.lock().unwrap_or_else(|e| e.into_inner());
         st.progress_seq = st.progress_seq.wrapping_add(1);
+        self.stw_progress_seq_fast
+            .store(st.progress_seq, Ordering::Release);
         self.stw_cv.notify_all();
     }
 
     #[inline]
-    pub(crate) fn wait_stw_progress(&self, timeout: Duration) {
-        let st = self.stw_gate.lock().unwrap();
-        let _ = self.stw_cv.wait_timeout(st, timeout).unwrap();
+    pub(crate) fn wait_stw_progress(&self, observed_seq: u64, timeout: Duration) {
+        let st = self.stw_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if st.progress_seq != observed_seq {
+            return;
+        }
+        let _ = self
+            .stw_cv
+            .wait_timeout(st, timeout)
+            .unwrap_or_else(|e| e.into_inner());
     }
 
     pub(crate) fn clear_all_task_stop_flags(&self) {
@@ -769,11 +796,11 @@ impl TaskTables {
 
         let mut task_draft = self.tasks.alloc_draft(thread)?;
         self.init_task_draft(&mut task_draft, tg, tid, tgid, handles, eff_blocked);
-        let task = task_draft.publish();
-        self.waiters.bind_task(task);
 
-        // Link into ThreadGroup under ProcessTree -> ThreadGroupSignal order.
-        {
+        // Validate liveness and exiting state under ProcessTree -> ThreadGroupSignal
+        // BEFORE publishing the draft so an aborted `clone_thread` never exposes a
+        // transient live task handle.
+        let task = {
             let pt_guard = self.process_tree_lock.write();
             let alive = self
                 .tg_lifecycle
@@ -781,16 +808,24 @@ impl TaskTables {
                 .is_some_and(|lc| lc.state == PROC_STATE_ALIVE);
             if !alive {
                 drop(pt_guard);
-                self.waiters.unbind_task(task);
-                let _ = self.tasks.free(thread, task);
+                drop(task_draft);
                 return Err(HostError::NotFound);
             }
             let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
                 drop(pt_guard);
-                self.waiters.unbind_task(task);
-                let _ = self.tasks.free(thread, task);
+                drop(task_draft);
                 return Err(HostError::NotFound);
             };
+            // Reject spawning new threads once group exit (`exit_group` / fatal signal)
+            // has begun so a concurrent `clone_thread` cannot race past `initiate_group_exit`.
+            if tg_guard.read(&self.tg_sig_state).exiting != 0 {
+                drop(tg_guard);
+                drop(pt_guard);
+                drop(task_draft);
+                return Err(HostError::NotFound);
+            }
+            let task = task_draft.publish();
+            self.waiters.bind_task(task);
             let mut list = *tg_guard.read(&self.tg_tasks);
             list.push_back_container(
                 &mut tg_guard,
@@ -803,7 +838,8 @@ impl TaskTables {
             if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
                 a.live_tasks.fetch_add(1, Ordering::AcqRel);
             }
-        }
+            task
+        };
 
         self.insert_tid_index(tid, task);
 
@@ -834,8 +870,21 @@ impl TaskTables {
         let tgid = tid;
         let eff_blocked = inherited_blocked.without_uncatchable();
 
-        let mut tg_draft = self.thread_groups.alloc_draft(thread)?;
-        let mut task_draft = self.tasks.alloc_draft(thread)?;
+        let mut tg_draft = match self.thread_groups.alloc_draft(thread) {
+            Ok(d) => d,
+            Err(e) => {
+                self.release_signal_handlers_direct(sh, thread);
+                return Err(e);
+            }
+        };
+        let mut task_draft = match self.tasks.alloc_draft(thread) {
+            Ok(d) => d,
+            Err(e) => {
+                drop(tg_draft);
+                self.release_signal_handlers_direct(sh, thread);
+                return Err(e);
+            }
+        };
 
         let tg_preview = tg_draft.preview_handle();
         let task_preview = task_draft.preview_handle();
@@ -894,23 +943,46 @@ impl TaskTables {
 
         self.init_task_draft(&mut task_draft, tg_preview, tid, tgid, handles, eff_blocked);
 
-        let tg = tg_draft.publish();
-        let task = task_draft.publish();
-        debug_assert_eq!(tg, tg_preview);
-        debug_assert_eq!(task, task_preview);
-
-        self.waiters.bind_task(task);
-
-        // Attach to ProcessTree and link leader task into ThreadGroup's task list.
-        {
+        // Validate parent liveness under `ProcessTree` BEFORE publishing drafts so a live
+        // child can never attach to a zombie/reaped parent, and clean up `sh` on abort.
+        let (tg, task) = {
             let mut pt_guard = self.process_tree_lock.write();
-            if parent_tg.is_valid()
-                && let Some(parent_links) = self
+            let parent_pgid_sid = if parent_tg.is_valid() {
+                let parent_alive = self
+                    .tg_lifecycle
+                    .read_with(&pt_guard, &self.thread_groups, parent_tg)
+                    .is_some_and(|lc| lc.state == PROC_STATE_ALIVE);
+                if !parent_alive {
+                    drop(pt_guard);
+                    drop(task_draft);
+                    drop(tg_draft);
+                    self.release_signal_handlers_direct(sh, thread);
+                    return Err(HostError::NotFound);
+                }
+                let Some(parent_links) = self
                     .tg_tree
                     .read_with(&pt_guard, &self.thread_groups, parent_tg)
                     .copied()
-            {
-                let (pgid, sid) = (parent_links.pgid, parent_links.sid);
+                else {
+                    drop(pt_guard);
+                    drop(task_draft);
+                    drop(tg_draft);
+                    self.release_signal_handlers_direct(sh, thread);
+                    return Err(HostError::NotFound);
+                };
+                Some((parent_links.pgid, parent_links.sid))
+            } else {
+                None
+            };
+
+            let tg = tg_draft.publish();
+            let task = task_draft.publish();
+            debug_assert_eq!(tg, tg_preview);
+            debug_assert_eq!(task, task_preview);
+
+            self.waiters.bind_task(task);
+
+            if let Some((pgid, sid)) = parent_pgid_sid {
                 if let Some(child_links) =
                     self.tg_tree
                         .write_with(&mut pt_guard, &self.thread_groups, tg)
@@ -934,7 +1006,8 @@ impl TaskTables {
                 task,
             );
             *tg_guard.write(&self.tg_tasks) = list;
-        }
+            (tg, task)
+        };
 
         self.insert_tgid_index(tgid, tg);
         self.insert_tid_index(tid, task);
@@ -1053,9 +1126,7 @@ impl TaskTables {
         deferred: &mut DeferredList,
     ) -> Result<bool, HostError> {
         let mut items_to_free = Vec::new();
-        let mut wqs_to_destroy = (Handle::INVALID, Handle::INVALID);
-        let mut tgid_to_remove = 0u32;
-        let old_sh = {
+        let (old_sh, wqs_to_destroy, tgid_to_remove) = {
             let mut pt_guard = self.process_tree_lock.write();
             let Some(links) = self
                 .tg_tree
@@ -1064,16 +1135,22 @@ impl TaskTables {
             else {
                 return Ok(false);
             };
-            if let Some(lc) = self
+            let Some(lc) = self
                 .tg_lifecycle
                 .write_with(&mut pt_guard, &self.thread_groups, tg)
-            {
-                tgid_to_remove = lc.tgid;
-                wqs_to_destroy = (lc.child_wait_queue, lc.group_exit_wait_queue);
-                lc.child_wait_queue = Handle::INVALID;
-                lc.group_exit_wait_queue = Handle::INVALID;
-                lc.state = crate::process::PROC_STATE_REAPED;
+            else {
+                return Ok(false);
+            };
+            // Refuse double-reap (`PROC_STATE_REAPED`) and refuse reaping a live
+            // thread group (`PROC_STATE_ALIVE`) whose tasks have not exited/reparented.
+            if lc.state != crate::process::PROC_STATE_ZOMBIE {
+                return Ok(false);
             }
+            let tgid_to_remove = lc.tgid;
+            let wqs_to_destroy = (lc.child_wait_queue, lc.group_exit_wait_queue);
+            lc.child_wait_queue = Handle::INVALID;
+            lc.group_exit_wait_queue = Handle::INVALID;
+            lc.state = crate::process::PROC_STATE_REAPED;
             // Unlink from parent's children list.
             if links.parent.is_valid() {
                 self.unlink_child_locked(&mut pt_guard, links.parent, tg);
@@ -1095,7 +1172,7 @@ impl TaskTables {
             st.pending = PendingSignalQueue::zeroed();
             let old_sh = st.signal_handlers;
             st.signal_handlers = Handle::INVALID;
-            old_sh
+            (old_sh, wqs_to_destroy, tgid_to_remove)
         };
 
         for item in items_to_free {
@@ -1269,7 +1346,7 @@ impl TaskTables {
             self.notify_stw_progress();
             thread.park_with(|| {});
             {
-                let mut st = self.stw_gate.lock().unwrap();
+                let mut st = self.stw_gate.lock().unwrap_or_else(|e| e.into_inner());
                 if st.stop_active || thread.is_park_requested() {
                     continue;
                 }
@@ -1280,7 +1357,7 @@ impl TaskTables {
                         && !st.stop_active
                         && !domain.is_park_requested()
                     {
-                        st = self.stw_cv.wait(st).unwrap();
+                        st = self.stw_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                     drop(_offline);
                     if st.stop_active || thread.is_park_requested() {
@@ -1503,6 +1580,7 @@ impl TaskTables {
     pub fn request_stop_all(&self) {
         self.quiescence().request_park_all();
         self.waiters.wake_all_interruptible_for_stop();
+        self.notify_stw_progress();
     }
 
     /// Clear a global stop-the-world request and wake all parked threads.
@@ -2807,6 +2885,20 @@ impl TaskTables {
         let prev = rc.fetch_add(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "inc_signal_handlers_ref on zero refcount");
         Some(prev + 1)
+    }
+
+    fn release_signal_handlers_direct(
+        &self,
+        sh: Handle<SignalHandlers>,
+        thread: &RegisteredThread,
+    ) {
+        if let Some(rc) = self.sh_refcount.get_guarded(&self.signal_handlers, sh) {
+            let prev = rc.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "SignalHandlers refcount underflow");
+            if prev == 1 {
+                let _ = self.signal_handlers.free(thread, sh);
+            }
+        }
     }
 
     /// Decrement `SignalHandlers` refcount; if it reaches 0, push

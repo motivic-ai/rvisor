@@ -11,7 +11,7 @@
 //!   [`RestartRecord`](crate::RestartRecord)) and park at their safe point.
 //! - Running tasks are kicked via the caller's `kick_vcpu` callback so guest
 //!   vCPUs exit to the run loop and park at their safe point.
-//! - **Short-wait timeout rule (`milestones.md` S3):** tasks in
+//! - **Short-wait timeout rule:** tasks in
 //!   [`WaitKind::Short`](crate::WaitKind::Short) are NEVER aborted. The
 //!   coordinator waits up to `timeout` for them to complete and park; if they
 //!   do not finish in time, the coordinator aborts the stop, clears all stop
@@ -24,8 +24,9 @@
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use rvisor_kernel_core::host;
 use rvisor_kernel_core::kind::Task;
 use rvisor_kernel_table::{
     ClaimedPrivateGuard, Handle, OwnershipState, QuiescenceDomain, RegisteredThread,
@@ -34,8 +35,11 @@ use rvisor_kernel_table::{
 
 use crate::tables::TaskTables;
 
-/// Maximum poll/re-kick slice while waiting for tasks to reach their safe point.
-const STW_RECHECK_SLICE: Duration = Duration::from_millis(2);
+/// Maximum poll/re-kick slice in nanoseconds while waiting for tasks to park (2 ms).
+const STW_RECHECK_SLICE_NANOS: u64 = 2_000_000;
+/// Maximum single wait slice passed to `QuiescenceDomain::wait_all_parked` (1 hour)
+/// so huge caller timeouts (including `Duration::MAX`) never overflow `Instant + Duration`.
+const MAX_STW_WAIT_SLICE_NANOS: u64 = 3_600 * 1_000_000_000;
 
 /// Error returned by [`StopTheWorldCoordinator::stop_the_world`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -165,12 +169,39 @@ impl StopTheWorldCoordinator {
             "stop_the_world must not be invoked while holding kernel locks"
         );
 
-        // 1. Serialize concurrent STW callers.
-        let stw_guard = self.stw_mutex.lock().unwrap();
-        let deadline = Instant::now() + timeout;
+        // 1. Serialize concurrent STW callers. Recover from mutex poisoning in case
+        //    a previous caller panicked while holding `WorldStoppedGuard` (whose
+        //    `Drop` already cleanly resumed the world).
+        let stw_guard = self.stw_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let start_ns = host().monotonic_nanos();
+        let timeout_ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
+        let deadline_ns = start_ns.saturating_add(timeout_ns);
+
+        // RAII rollback guard guarantees that a timeout OR a panic inside
+        // `kick_vcpu` always clears stop flags and resumes parked tasks instead
+        // of leaving the sandbox permanently frozen.
+        struct StopRollbackGuard<'a> {
+            coord: &'a StopTheWorldCoordinator,
+            tasks: &'a TaskTables,
+            quiescence: &'a QuiescenceDomain,
+            armed: bool,
+        }
+        impl Drop for StopRollbackGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.coord.rollback_stop(self.tasks, self.quiescence);
+                }
+            }
+        }
 
         // 2. Publish global stop-requested state before flagging tasks / waking.
         tasks.set_stw_active(true);
+        let mut rollback = StopRollbackGuard {
+            coord: self,
+            tasks,
+            quiescence,
+            armed: true,
+        };
         quiescence.request_park_all();
 
         let initial_alive = tasks.alive_tasks();
@@ -187,9 +218,14 @@ impl StopTheWorldCoordinator {
             }
         }
 
-        // 4. Wait until EVERY alive task has reached its safe point and no task
-        //    is in WaitKind::Short (or abort cleanly on timeout).
+        // 4. Wait until EVERY alive task has reached its safe point, no task is
+        //    in WaitKind::Short, and zero tasks are mid-exit mutating tables
+        //    (or roll back cleanly on timeout).
         let parked_tasks = loop {
+            // Snapshot progress sequence BEFORE scanning alive tasks and
+            // `exiting_in_flight` so progress during the scan wakes immediately
+            // without waiting out `STW_RECHECK_SLICE_NANOS`.
+            let observed_seq = tasks.stw_progress_seq();
             let alive = tasks.alive_tasks();
             let mut all_parked = true;
 
@@ -214,12 +250,25 @@ impl StopTheWorldCoordinator {
                 }
             }
 
-            if all_parked {
+            if all_parked && tasks.exiting_in_flight() == 0 {
                 if let Some(caller_thread) = caller {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if !quiescence.wait_all_parked(Some(caller_thread), rem) {
-                        // Roll back cleanly without aborting any short wait.
-                        self.rollback_stop(tasks, quiescence);
+                    let mut all_threads_parked = false;
+                    loop {
+                        let now_ns = host().monotonic_nanos();
+                        let rem_ns = deadline_ns.saturating_sub(now_ns);
+                        let slice_ns = rem_ns.min(MAX_STW_WAIT_SLICE_NANOS);
+                        if quiescence
+                            .wait_all_parked(Some(caller_thread), Duration::from_nanos(slice_ns))
+                        {
+                            all_threads_parked = true;
+                            break;
+                        }
+                        if host().monotonic_nanos() >= deadline_ns {
+                            break;
+                        }
+                    }
+                    if !all_threads_parked {
+                        drop(rollback);
                         drop(stw_guard);
                         return Err(StopWorldError::TimedOut);
                     }
@@ -227,21 +276,21 @@ impl StopTheWorldCoordinator {
                 break alive;
             }
 
-            let now = Instant::now();
-            if now >= deadline {
+            let now_ns = host().monotonic_nanos();
+            if now_ns >= deadline_ns {
                 // Short-wait timeout rule: abort stop, clear stop flags, resume
                 // already-parked tasks, NEVER abort any Short wait!
-                self.rollback_stop(tasks, quiescence);
+                drop(rollback);
                 drop(stw_guard);
                 return Err(StopWorldError::TimedOut);
             }
 
-            let slice = deadline
-                .saturating_duration_since(now)
-                .min(STW_RECHECK_SLICE);
-            tasks.wait_stw_progress(slice);
+            let rem_ns = deadline_ns.saturating_sub(now_ns);
+            let slice = Duration::from_nanos(rem_ns.min(STW_RECHECK_SLICE_NANOS));
+            tasks.wait_stw_progress(observed_seq, slice);
         };
 
+        rollback.armed = false;
         self.stop_count.fetch_add(1, Ordering::AcqRel);
         self.world_stopped.store(true, Ordering::Release);
 
