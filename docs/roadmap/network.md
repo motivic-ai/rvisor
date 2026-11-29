@@ -207,3 +207,36 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
     - When stacking branch B on branch A and branch A is squash-merged to `main`, `git merge origin/main` in B produces `add/add` conflicts; use `git rebase --onto origin/main <A-tip>` instead.
     - Every crate root, `tests/*.rs`, and `benches/*.rs` in the network swath must start with `#![forbid(unsafe_code)]`; `cargo xtask check` enforces the allowlist. (In `guest_tcp_3col.rs` and `live_guest_4layer_e2e.rs`, `unsafe` appears only inside raw string literals compiled externally as the guest musl ELF.)
     - Always check `cargo tree -p <crate>` when adding external workspace deps to ensure **0 proc-macros** and **0 CMake / `aws-lc`** builds (`tokio` without `macros`, `tokio-rustls` with `default-features = false, features = ["ring", "tls12"]`).
+
+---
+
+## 6. Asked of others
+
+### Cross-swath issues
+
+- **`kernel` — Issue `#13` (plus `#172`, `#221`):** Wire `rvisor_kernel_net::vfs_seam::NetSubsystem` + `/proc/net` + `WardenShmNicPump` into `rvisor-warden` spawn/restore/clone (PR `#183` already landed socket syscalls in `rvisor-kernel-sys`), and expose `rvisor-warden-snapshot` `U1` schema registry hook for `rvisor-kernel-net` `V1->V2->V3` steps.
+- **`control` — Issues `#12`, `#105`, `#212` (plus `#216`):**
+  - `#12`: Wire `rvisor-worker` spawn/terminate/move hooks to `rvisor-worker-switch` (`register_sandbox`, `SharedMemNicPort` FD passing to `rvisor-warden`, `begin_move_out`/`prepare_move_in`/`attach_moved_sandbox`) and `PlacementRecord::egress_block` assignment via `ReplicatedPortBlockGroup`.
+  - `#105`: Expose CLI flag/config in standalone `rvisor-infra-api` binary to populate `ingress_remote_signer: Some(...)` (currently hardcoded `None` -> `503 signer_not_configured` on `POST /v1/internal/ingress/sign`).
+  - `#212`: Wire the `@app.server(...)` pool record + `rvisor-infra-autoscaler` polling of `ServiceRouter::signals()` (`ServiceAutoscalerSignals`) + lifecycle of per-service `rvisor-infra-edge service-router` instances.
+- **`devex` — Issues `#192`, `#212` (plus `#6`, `#210`):**
+  - `#192`: Integrate `crates/rvisor-infra-edge/benches/guest_tcp_3col.rs` (once PR `#191` merges) into `rvisor-bench` / `cargo xtask bench` 3-column scoreboard (`native | runsc | rvisor`).
+  - `#212`: Start `rvisor-infra-edge service-router` in local stack (`rvisor local up`) with configurable `service_domain` (e.g. `svc.rvisor.local`) for Python SDK `@app.server(...)` E2E.
+  - `#6`: Include gVisor's static socket/TCP/UDP/Unix/Netlink syscall tests in `rvisor-conformance` so network wide-tail work is test-driven.
+- **Project owner — Issue `#210` & `design-notes/milestones.md` M6 Decision 1:**
+  - Confirm whether `@app.server(...)` is authenticated by default (`DEFAULT_SERVICE_AUTH_REQUIRED = true` in PR `#235`, one-line flip if public-by-default is preferred).
+  - Confirm M6 Decision 1: whether sandbox-to-sandbox networking remains IPv6 + DNS names only, or requires per-tenant private IPv4 allocation.
+  - Register a dedicated production `service_domain` separate from the API domain when deploying outside local stack/tests (does not block development).
+
+### Hardware requested under Issue `#229` (not yet filed on a `[to:orchestrator]` hardware issue — next agent should file once Step 7's env-var peer-address flag is added)
+
+1. **Three small Linux x86-64 VMs (4 vCPUs each, real private network between them, ~15 min total):**
+   - **What it verifies (currently NOT verified; WSL2 is loopback-only):** Real cross-host `RVTN` v2 UDP tunnel throughput/RTT (`rvisor-worker-switch` <-> `rvisor-infra-edge` + `guest_tcp_3col` Layer 3/4), 3-node real-network Multi-Raft `ReplicatedPortBlockGroup` failover latency, and remote-signer WAN handshake CPS (`service_router_bench` over a real hop).
+   - **Needs installed:** Rust toolchain (`1.100.0`), `musl-tools` / `x86_64-linux-musl` target, `iproute2`, `runsc`, Docker (`haproxy:2.8-alpine` for `service_router_bench`).
+   - **Shape of run:** Add env-var peer addresses (`RVISOR_NET_PEER_ADDR`, `RVISOR_EDGE_ADDR`, `RVISOR_SIGNER_URL`) in Step 7 so the orchestrator can run one command per host with zero hardcoded IPs/hostnames.
+2. **One small native arm64 Linux VM (4 vCPUs, ~10 min):**
+   - **What it verifies (currently NOT verified; WSL2 is x86-64):** Native arm64 `t2_tcp_bench`, `tls_split` (NEON/AES-CE), `nic_ring_bench`, `m6_e2e_bench`, and `service_router_bench` on 16 KiB / 4 KiB pages and arm64 cache lines.
+   - **One command (already works from clean checkout of `main`):** `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench && cargo bench -p rvisor-kernel-net --bench tls_split && cargo bench -p rvisor-worker-switch --bench nic_ring_bench && cargo bench -p rvisor-infra-edge --bench m6_e2e_bench` (takes ~5 min).
+3. **One bare-metal Linux x86-64 host with non-nested `/dev/kvm` (once quota granted, ~15 min):**
+   - **What it verifies (currently NOT verified; WSL2 `/dev/kvm` is nested):** Real bare-metal `KvmPlatform` vs `SeccompTrapPlatform` vs `runsc --platform=systrap --network=sandbox` vs `runsc --platform=kvm --network=sandbox` vs `native Linux (veth mtu 1500)` in the same 3-trial invocation.
+   - **One command (once PR `#191` merges to `main`):** `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` (takes ~3 min; requires `rustc 1.100.0`, `x86_64-unknown-linux-musl`, `runsc`, `iproute2`, unprivileged `unshare -Urn`).
