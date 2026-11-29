@@ -120,4 +120,35 @@ Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via
 - **Adaptive vs fixed `spin_ns` in `SeccompTrapPlatform` under host oversubscription:** Fixed `50 µs` spin regresses when warden and stub share 1 CPU (`107.94 µs` vs `5.91 µs` pure futex). Settled by multi-sandbox oversubscribed `k7_microbench` / `rvisor-bench runtime` sweeps.
 - **Fixed `< 2 GiB`-reachable trampoline layout reservation in `X86_64_LAYOUT` for production K3 syscall-site patching:** Settled by a `[contract]` PR with `kernel` and `platform-arm64` leads verifying Rule H2 compatibility with `rvisor-kernel-mm` `mmap` placement and M3/M11 snapshot portability.
 ## Traps
+
+### Shell & tooling hazards
+- **NEVER put backticks inside double-quoted strings on a command line** (for example `gh pr create --body "...\`x86_64\`..."`): bash executes the backticks as a subshell, and `x86_64` is a real Linux command (`setarch` alias) that spawns an interactive shell and hangs forever waiting on stdin. Always use `--body-file - <<'EOF'` (single-quoted heredoc delimiter).
+- **Wrap every command in `timeout <sec>`:** A hung stub or subprocess without a timeout can block an agent turn indefinitely.
+- **Public repo hygiene:** Never paste hostnames, account IDs, or private `design-notes/` files into commits, `BENCHMARKS.md`, PRs, or issues. Always verify `cargo clippy --target aarch64-unknown-linux-musl -p rvisor-kernel-platform --all-targets -- -D warnings` after any change to `rvisor-kernel-platform` (note: cross-checking `rvisor-warden` fails locally in `ring`'s C build because `aarch64-linux-musl-gcc` is not installed; use `CI/Linux (arm64)` for `rvisor-warden`).
+
+### Flaky tests unrelated to `platform-x86`
+- `rvisor-warden` `live_snapshot_restore::live_x86_64_clone_isolation_and_optional_kvm_snapshot_restore` fails intermittently (`live_frames_after_teardown` = 35 or 67 instead of 0; **Issue #227**, `[to:storage]`). Re-run CI if it flakes on a platform PR.
+- `rvisor-kernel-task` stop-the-world tests (**Issue #150**) and a raft test (**Issue #149**) also flake occasionally on `main`.
+- `cargo xtask test rvisor-warden` passes `-- --include-ignored`, which executes `#[ignore = "benchmark"]` `snapshot_runsc_bench` in **debug** mode; unoptimized 16 MiB Full snapshot hashing exceeds the guest's 180 ms sleep and panics (`live Delta snapshot: SandboxExited`) on both `ptrace` and `systrap` (it is a `--release` benchmark).
+
+### Limits of this x86-64 WSL2 / Hyper-V host
+- **Nested AMD-V KVM:** `/dev/kvm` runs nested under Hyper-V; VMEXITs are inflated `~7–15×` (`~6–8.6 µs`) and lazy nested NPT faults cost `~5.6 µs` even on pre-touched host RAM slabs. Never settle bare-metal KVM architecture choices here.
+- **No hardware PKU/MPK:** Hyper-V masks `CPUID(7,0).ECX` (`PKU=0`, `OSPKE=0`) and `SYS_pkey_alloc(0, 0)` returns `-1` (`errno 28 ENOSPC`).
+- **No `ARCH_SET_CPUID`:** `arch_prctl(ARCH_SET_CPUID)` returns `-ENODEV` (`19`) on AMD Zen 5 under Hyper-V (`cpu_feature_masking = false` on non-KVM backends).
+- **Dual-CCD Zen 5 benchmark noise:** Shared-memory spin loops show bimodal latency (`48–63 ns` same-CCD vs `79–90 ns` cross-CCD), and running two benchmarks simultaneously ruins spreads. Always commit benchmark code first, then run 5× quietly one benchmark at a time.
+- **`runsc` unprivileged mode:** `runsc create`/`checkpoint` rejects `--rootless`; use `runsc --rootless --network=none --platform=<systrap|kvm|ptrace> do`.
+
+### Kernel & x86-64 implementation traps
+- **LA57 CI runners (Issue #129 / PR #146):** `1 << 48` is canonical on 5-level paging runners; always use `1 << 60` for non-canonical `#GP` tests.
+- **`F_SEAL_WRITE` `EBUSY` under concurrent `fork`/`clone` (Issue #194 / PR #201):** Never write a `MFD_ALLOW_SEALING` memfd via temporary `MAP_SHARED | PROT_WRITE` before sealing; a concurrent `fork()` inherits `i_mmap_writable > 0` and fails `F_ADD_SEALS(F_SEAL_WRITE)` with `EBUSY`. Serialize under `INIT_LOCK` and populate via `write_all` from a private buffer.
+- **Linux 6.18 `PAGEMAP_SCAN` bug (PR #52):** Cap `PAGEMAP_SCAN_VEC_LEN = 256` (`<= 512`) to avoid tail double-counting in `PAGEMAP_WALK_SIZE`.
+- **KVM setup & guest TSC:** Call `KVM_GET_SUPPORTED_CPUID` + `KVM_SET_CPUID2` before Long Mode `KVM_SET_SREGS` (else `EINVAL`); fresh KVM vCPUs initialize guest TSC near `0` (not `host_rdtsc()`), so measure deltas relative to guest TSC and cross-check with host `Instant::now()`.
+- **K3 dynamic patching `ucontext.rip`:** When replacing `[syscall_va .. syscall_va + 2 + post_len)` during a `SIGSYS` trap, `ucontext.rip` (`syscall_va + 2`) points into bytes `2..5` of the new `e9 <rel32>` jump; always redirect `ucontext.rip` to `slot_resume` before `rt_sigreturn`.
+- **Single-CGU `global_asm!` labels & non-movable vCPUs:** Prefix local asm labels uniquely per backend (`.Lsystrap_*` vs `.Lspawner_*`), and always create/run/destroy `PtracePlatform` vCPUs on the same OS thread (`vcpu_thread_movable == false`).
+
+### Recurring review findings (pre-check before opening PRs)
+- **Full 16-XMM save/restore + `cld` + CPL guard:** Compiled Rust emits SSE2/XMM instructions; Linux `syscall` ABI preserves all `xmm0..xmm15` and does not guarantee `DF=0`. Always save/restore `xmm0..xmm15` with 16-byte stack alignment + `cld`, and check `CS.CPL == 3` before `swapgs` in `#PF` handlers.
+- **Guest pointer alignment & 4-level PT isolation:** Validate `(ts_va & 7) == 0` in `clock_gettime`, enforce `PTE_USER` on all 4 PT levels, `!PDE_PS`, `CANONICAL_USER_MAX`, overflow checks, and `(err_code & 1) == 0` + prot checks in Ring-0 `#PF` handlers.
+- **No Rust `&[u8]`/`&mut` references into shared guest/stub memory:** Use `addr_of!`/`addr_of_mut!` and volatile/raw-pointer copies into owned local buffers.
+- **Exact committed-SHA citations & prototype framing:** Cross-check every baseline table against its exact committed SHA and clearly state when a 6-syscall platform prototype is compared against full gVisor Sentry.
 ## Asked of others
