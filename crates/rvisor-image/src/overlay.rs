@@ -321,7 +321,8 @@ impl ImageOverlay {
     }
 
     /// `pwrite` / `ftruncate` the regular file at `path` (or create it when absent), keeping its
-    /// metadata and every untouched extent. Every hardlink to the inode sees the change.
+    /// metadata and every untouched extent. Every hardlink to the inode sees the change. A
+    /// non-regular entry at `path` (including a symlink, which is not followed) fails the commit.
     pub fn patch_file_extents(
         &mut self,
         path: impl AsRef<str>,
@@ -429,7 +430,8 @@ impl ImageOverlay {
         self.create(path.as_ref(), meta, spec)
     }
 
-    /// Create a hardlink at `link_path` to the non-directory inode at `target_path`.
+    /// Create a hardlink at `link_path` to the non-directory inode at `target_path`, replacing a
+    /// non-directory already at `link_path` (`ln -f`); an existing directory fails the commit.
     pub fn link(
         &mut self,
         link_path: impl AsRef<str>,
@@ -539,32 +541,6 @@ fn validate_symlink_target(target: &[u8]) -> Result<(), ImageError> {
     Ok(())
 }
 
-/// Patches applying `next` after `prev` once the file is resized from `prev_size` to `next_size`.
-fn merge_patches(
-    prev_size: u64,
-    prev: Vec<OverlayExtentPatch>,
-    next_size: u64,
-    next: Vec<OverlayExtentPatch>,
-) -> Vec<OverlayExtentPatch> {
-    let mut out: Vec<OverlayExtentPatch> = prev
-        .into_iter()
-        .filter(|p| p.file_offset < next_size)
-        .map(|p| {
-            let end = p.file_offset.saturating_add(p.len());
-            if end > next_size {
-                slice_patch(&p, p.file_offset, next_size)
-            } else {
-                p
-            }
-        })
-        .collect();
-    if next_size > prev_size {
-        out.push(OverlayExtentPatch::zero(prev_size, next_size - prev_size));
-    }
-    out.extend(next);
-    out
-}
-
 fn slice_patch(p: &OverlayExtentPatch, from: u64, to: u64) -> OverlayExtentPatch {
     let skip = from - p.file_offset;
     let len = to - from;
@@ -589,33 +565,51 @@ fn slice_patch(p: &OverlayExtentPatch, from: u64, to: u64) -> OverlayExtentPatch
     }
 }
 
-/// Sorted, non-overlapping patches where later patches win, so overwritten bytes are never stored.
-fn flatten_patches(patches: Vec<OverlayExtentPatch>) -> Vec<OverlayExtentPatch> {
-    let mut map: BTreeMap<u64, OverlayExtentPatch> = BTreeMap::new();
-    for p in patches {
-        if p.is_empty() {
-            continue;
-        }
-        let (start, end) = (p.file_offset, p.file_offset + p.len());
-        let first = map
-            .range(..start)
-            .next_back()
-            .filter(|(_, q)| q.file_offset + q.len() > start)
-            .map_or(start, |(&k, _)| k);
-        let hit: Vec<u64> = map.range(first..end).map(|(&k, _)| k).collect();
-        for k in hit {
-            let q = map.remove(&k).expect("key from range");
-            let q_end = q.file_offset + q.len();
-            if q.file_offset < start {
-                map.insert(q.file_offset, slice_patch(&q, q.file_offset, start));
-            }
-            if q_end > end {
-                map.insert(end, slice_patch(&q, end, q_end));
-            }
-        }
-        map.insert(start, p);
+/// A file's patches, sorted and non-overlapping, keyed by `file_offset`. Each `pwrite` is one
+/// insert that splits only the patches it overlaps, so overwritten bytes are never stored.
+type PatchSet = BTreeMap<u64, OverlayExtentPatch>;
+
+fn insert_patch(set: &mut PatchSet, p: OverlayExtentPatch) {
+    if p.is_empty() {
+        return;
     }
-    map.into_values().collect()
+    let (start, end) = (p.file_offset, p.file_offset + p.len());
+    let first = set
+        .range(..start)
+        .next_back()
+        .filter(|(_, q)| q.file_offset + q.len() > start)
+        .map_or(start, |(&k, _)| k);
+    let hit: Vec<u64> = set.range(first..end).map(|(&k, _)| k).collect();
+    for k in hit {
+        let q = set.remove(&k).expect("key from range");
+        let q_end = q.file_offset + q.len();
+        if q.file_offset < start {
+            set.insert(q.file_offset, slice_patch(&q, q.file_offset, start));
+        }
+        if q_end > end {
+            set.insert(end, slice_patch(&q, end, q_end));
+        }
+    }
+    set.insert(start, p);
+}
+
+/// `ftruncate` from `prev_size` to `new_size`: drop or clip patches past a shrink, zero-fill
+/// a growth so nothing beneath shows through.
+fn resize_patches(set: &mut PatchSet, prev_size: u64, new_size: u64) {
+    if new_size > prev_size {
+        insert_patch(
+            set,
+            OverlayExtentPatch::zero(prev_size, new_size - prev_size),
+        );
+        return;
+    }
+    set.split_off(&new_size);
+    if let Some((_, last)) = set.last_key_value()
+        && last.file_offset + last.len() > new_size
+    {
+        let clipped = slice_patch(last, last.file_offset, new_size);
+        set.insert(clipped.file_offset, clipped);
+    }
 }
 
 /// Result returned by [`apply_overlay_to_image`].
@@ -728,7 +722,7 @@ enum OverlayFileBody {
     Patched {
         base_extents: Vec<TaggedExtent>,
         new_size: u64,
-        patches: Vec<OverlayExtentPatch>,
+        patches: PatchSet,
     },
 }
 
@@ -739,29 +733,28 @@ impl OverlayFileBody {
     };
 
     fn patched(self, new_size: u64, patches: Vec<OverlayExtentPatch>) -> Self {
-        let (base_extents, patches) = match self {
-            Self::Resolved { extents, .. } => (extents, patches),
+        let (base_extents, prev_size, mut set) = match self {
+            Self::Resolved { extents, size } => (extents, size, PatchSet::new()),
             Self::Patched {
                 base_extents,
-                new_size: prev_size,
-                patches: prev,
-            } => (
-                base_extents,
-                merge_patches(prev_size, prev, new_size, patches),
-            ),
+                new_size,
+                patches,
+            } => (base_extents, new_size, patches),
             Self::NewBytes(b) => {
-                let prev_size = b.len() as u64;
-                let prev = vec![OverlayExtentPatch::bytes(0, b)];
-                (
-                    Vec::new(),
-                    merge_patches(prev_size, prev, new_size, patches),
-                )
+                let mut set = PatchSet::new();
+                let size = b.len() as u64;
+                insert_patch(&mut set, OverlayExtentPatch::bytes(0, b));
+                (Vec::new(), size, set)
             }
         };
+        resize_patches(&mut set, prev_size, new_size);
+        for p in patches {
+            insert_patch(&mut set, p);
+        }
         Self::Patched {
             base_extents,
             new_size,
-            patches: flatten_patches(patches),
+            patches: set,
         }
     }
 }
@@ -1041,9 +1034,16 @@ impl OverlayTree {
         let comps = split_components(path);
         let (name, parents) = comps.split_last().expect("non-root path");
         let parent = self.ensure_parent_dir(parents)?;
-        let existing = self
-            .lookup_child(parent, name)
-            .filter(|&i| self.nodes[i].kind == InodeKind::Regular);
+        let existing = self.lookup_child(parent, name);
+        if let Some(i) = existing
+            && self.nodes[i].kind != InodeKind::Regular
+        {
+            // `pwrite` needs a regular file; symlinks are not followed.
+            return Err(ImageError::InvalidPath(format!(
+                "cannot patch non-regular {:?} at {path:?}",
+                self.nodes[i].kind
+            )));
+        }
         let Some(idx) = existing else {
             let body = OverlayFileBody::EMPTY.patched(new_size, patches);
             let node = OverlayNode::new(
@@ -1082,6 +1082,14 @@ impl OverlayTree {
         let comps = split_components(link);
         let (name, parents) = comps.split_last().expect("non-root path");
         let parent = self.ensure_parent_dir(parents)?;
+        if self
+            .lookup_child(parent, name)
+            .is_some_and(|i| self.nodes[i].kind.is_dir())
+        {
+            return Err(ImageError::InvalidPath(format!(
+                "hardlink path {link:?} is an existing directory"
+            )));
+        }
         self.insert_child(parent, name.clone(), target_node);
         Ok(())
     }
@@ -1316,7 +1324,7 @@ impl OverlayTree {
                     new_size, patches, ..
                 } => {
                     resolved_file_extents[ino_idx].0 = *new_size;
-                    for (patch_idx, patch) in patches.iter().enumerate() {
+                    for (patch_idx, patch) in patches.values().enumerate() {
                         if let OverlayPatchData::Bytes(bytes) = &patch.data
                             && !bytes.is_empty()
                         {
@@ -1365,7 +1373,7 @@ impl OverlayTree {
 
             let mut resolved_patches: Vec<(u64, u64, Vec<TaggedExtent>)> =
                 Vec::with_capacity(patches.len());
-            for (patch_idx, patch) in patches.iter().enumerate() {
+            for (patch_idx, patch) in patches.values().enumerate() {
                 let len = patch.len();
                 if len == 0 {
                     continue;

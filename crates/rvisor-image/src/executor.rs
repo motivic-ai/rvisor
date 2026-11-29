@@ -18,7 +18,7 @@ use crate::build::{
 use crate::dockerfile::{CommandForm, CopySource, Dockerfile, Heredoc, StageBase};
 use crate::error::ImageError;
 use crate::format::{ImageConfig, ImageInodeId, InodeKind, MODE_PERM_MASK};
-use crate::ingest::{IngestOptions, ingest_tar_archive, sniff_tar_archive};
+use crate::ingest::{IngestOptions, sniff_archive};
 use crate::overlay::{
     ImageOverlay, OverlayNodeMeta, apply_overlay_to_image, note_extent_end, verify_extent_bounds,
 };
@@ -683,6 +683,13 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
         let shared_dyn: &dyn BlobStore = &SizedStoreAdapter(self.shared_store);
         let resolved = resolver.resolve_base_image(image_ref, platform, shared_dyn)?;
         let reader = ImageReader::load(active_store, &resolved.image_id)?;
+        // Steps inherit the base's extents unchecked, so its data blobs must all be present.
+        if resident_image(active_store, &resolved.image_id, &mut HashSet::new())?.is_none() {
+            return Err(ImageError::BuildPlan(format!(
+                "base image {image_ref:?} ({:?}) is missing data blobs",
+                resolved.image_id
+            )));
+        }
         cache.insert(key, (resolved.clone(), reader.clone()));
         Ok((resolved, reader))
     }
@@ -935,22 +942,18 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
 
         let mut overlay = ImageOverlay::new();
 
-        let mut dir_meta = OverlayNodeMeta::default_dir();
-        apply_copy_overrides(&mut dir_meta, true, chown_override, None);
-        let dest_exists = base_reader.is_some_and(|r| is_dir_at(r, &copy_plan.abs_dest));
-        let ensure_dest = |overlay: &mut ImageOverlay| -> Result<(), ImageError> {
-            if copy_plan.abs_dest != "/" && !dest_exists {
-                overlay.mkdir(&copy_plan.abs_dest, dir_meta)?;
-            }
-            Ok(())
-        };
         // The destination exists even when an empty directory is copied.
-        if copy_plan.dest_is_dir {
-            ensure_dest(&mut overlay)?;
+        let dest_exists = base_reader.is_some_and(|r| is_dir_at(r, &copy_plan.abs_dest));
+        if copy_plan.dest_is_dir && copy_plan.abs_dest != "/" && !dest_exists {
+            let mut dir_meta = OverlayNodeMeta::default_dir();
+            apply_copy_overrides(&mut dir_meta, true, chown_override, None);
+            overlay.mkdir(&copy_plan.abs_dest, dir_meta)?;
         }
 
+        // Source paths already copied, per hardlinked inode, so later names link to them.
+        let mut linked: HashMap<ImageInodeId, &str> = HashMap::new();
         for (dest_path, entry) in &copy_plan.entries {
-            match entry {
+            let ino = match entry {
                 ResolvedCopyEntry::RemoteUrl { url, .. } => {
                     return Err(ImageError::BuildPlan(format!(
                         "remote URL ADD source {url:?} is not supported by offline ImageBuildExecutor"
@@ -960,41 +963,36 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                     let mut meta = OverlayNodeMeta::default_file();
                     apply_copy_overrides(&mut meta, false, chown_override, chmod_override);
                     overlay.write_file_with_meta(dest_path, meta, bytes.clone())?;
+                    continue;
                 }
-                ResolvedCopyEntry::SourceFile(ino)
-                    if unpack && is_tar_archive(source_reader, active_store, *ino)? =>
-                {
-                    // `ADD` unpacks a local archive into the destination directory.
-                    let src_reader = source_reader.expect("source entry has a reader");
-                    let archive = src_reader.read_file(active_store, *ino)?;
-                    let unpacked =
-                        ingest_tar_archive(active_store, archive.as_slice(), &self.ingest_options)?;
-                    let unpacked = ImageReader::load(active_store, &unpacked.image_id)?;
-                    let root = [CopySource::Path(".".into())];
-                    let plan = resolve_copy_or_add_plan(
-                        false,
-                        &root,
-                        &copy_plan.abs_dest,
-                        "/",
-                        false,
-                        &[],
-                        None,
-                        Some(&unpacked),
-                    )?;
-                    ensure_dest(&mut overlay)?;
-                    for (path, entry) in &plan.entries {
-                        if let ResolvedCopyEntry::Inode(ino) = entry {
-                            let overrides = (chown_override, chmod_override);
-                            copy_inode(&mut overlay, path, &unpacked, *ino, overrides)?;
-                        }
-                    }
-                }
-                ResolvedCopyEntry::Inode(ino) | ResolvedCopyEntry::SourceFile(ino) => {
-                    let src_reader = source_reader.expect("source entry has a reader");
-                    let overrides = (chown_override, chmod_override);
-                    copy_inode(&mut overlay, dest_path, src_reader, *ino, overrides)?;
-                }
+                ResolvedCopyEntry::Inode(ino) | ResolvedCopyEntry::SourceFile(ino) => *ino,
+            };
+            let src_reader = source_reader.expect("source entry has a reader");
+            let inode = src_reader.getattr(ino)?;
+            if unpack
+                && matches!(entry, ResolvedCopyEntry::SourceFile(_))
+                && inode.kind.is_regular()
+                && let Some(kind) =
+                    sniff_archive(&src_reader.read_file_range(active_store, ino, 0, 64 * 1024)?)
+            {
+                return Err(ImageError::BuildPlan(format!(
+                    "ADD cannot unpack the local {kind} archive for {dest_path:?} yet; add --unpack=false to copy it as a file"
+                )));
             }
+            if inode.kind.is_regular() && inode.nlink > 1 {
+                if let Some(first) = linked.get(&ino) {
+                    overlay.link(dest_path, first)?;
+                    continue;
+                }
+                linked.insert(ino, dest_path);
+            }
+            copy_inode(
+                &mut overlay,
+                dest_path,
+                src_reader,
+                ino,
+                (chown_override, chmod_override),
+            )?;
         }
 
         let committed =
@@ -1037,17 +1035,6 @@ fn copy_inode(
         InodeKind::Fifo => overlay.mknod_fifo(dest_path, meta)?,
     };
     Ok(())
-}
-
-fn is_tar_archive<S: BlobStore + ?Sized>(
-    reader: Option<&ImageReader>,
-    store: &S,
-    ino: ImageInodeId,
-) -> Result<bool, ImageError> {
-    let Some(reader) = reader.filter(|r| r.getattr(ino).is_ok_and(|i| i.kind.is_regular())) else {
-        return Ok(false);
-    };
-    sniff_tar_archive(&reader.read_file_range(store, ino, 0, 64 * 1024)?)
 }
 
 struct SingleStepOutput {

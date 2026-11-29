@@ -1422,7 +1422,7 @@ fn p1_write_file_then_patch_file_extents_patches_written_bytes() {
 }
 
 #[test]
-fn p1_create_clears_queued_metadata_patch() {
+fn p1_create_after_chmod_uses_the_new_metadata() {
     let mem = MemoryStore::new();
     let base = base_with(&mem, &[("/f", b"x")]);
     let mut ov = ImageOverlay::new();
@@ -1442,7 +1442,7 @@ fn p1_create_clears_queued_metadata_patch() {
 }
 
 #[test]
-fn p1_mkdir_opaque_clears_queued_children() {
+fn p1_mkdir_opaque_discards_earlier_children() {
     let mem = MemoryStore::new();
     let base = base_with(&mem, &[("/d/old", b"old"), ("/f", b"f")]);
     let mut ov = ImageOverlay::new();
@@ -1575,7 +1575,7 @@ fn p2_empty_symlink_target_rejected() {
 }
 
 #[test]
-fn p2_chained_hardlinks_resolve_regardless_of_order() {
+fn p2_hardlink_to_a_hardlink_shares_the_inode() {
     let mem = MemoryStore::new();
     let mut ov = ImageOverlay::new();
     ov.write_file("/z", b"z")
@@ -2046,29 +2046,44 @@ fn r2_p1_copy_symlink_source_copies_target() {
 }
 
 #[test]
-fn r2_p1_add_local_archive_unpacks() {
+fn r3_p1_add_local_archive_rejected_unless_unpack_false() {
     use std::io::Write as _;
+    let gzip = |bytes: &[u8]| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(bytes).unwrap();
+        gz.finish().unwrap()
+    };
     let mem = MemoryStore::new();
     let tar = tar_bytes(&[("inner/hello.txt", b"hello")]);
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(&tar).unwrap();
-    let tgz = gz.finish().unwrap();
+    let tgz = gzip(&tar);
+    let xz = [0xfd, b'7', b'z', b'X', b'Z', 0, 1, 2, 3];
+    let files: [(&str, &[u8]); 4] = [
+        ("/a.tar", &tar),
+        ("/a.tgz", &tgz),
+        ("/a.xz", &xz),
+        ("/dir/a.tar", &tar),
+    ];
+    for add in ["ADD a.tar /out/", "ADD a.tgz /out/", "ADD a.xz /out/"] {
+        let err = build_in(&mem, &format!("FROM scratch\n{add}\n"), &files, &[])
+            .expect_err("a local archive is neither unpacked nor copied silently");
+        assert!(matches!(err, ImageError::BuildPlan(_)), "{add}: {err:?}");
+    }
+
+    let plain_gz = gzip(b"not a tar");
     let r = build_in(
         &mem,
-        "FROM scratch\nADD a.tar /out/\nADD a.tgz /gz\nADD --unpack=false a.tar /raw/\n",
-        &[("/a.tar", &tar), ("/a.tgz", &tgz)],
+        "FROM scratch\nADD --unpack=false a.tar /raw/\nADD dir/ /d/\nADD p.gz /p.gz\n",
+        &[("/a.tar", &tar), ("/dir/a.tar", &tar), ("/p.gz", &plain_gz)],
         &[],
     )
     .expect("build");
-    assert_eq!(read_path(&r, &mem, "/out/inner/hello.txt"), b"hello");
-    assert_eq!(r.resolve_path("/out/a.tar").unwrap(), None);
-    assert_eq!(read_path(&r, &mem, "/gz/inner/hello.txt"), b"hello");
     assert_eq!(read_path(&r, &mem, "/raw/a.tar"), tar);
-
-    let xz = [0xfd, b'7', b'z', b'X', b'Z', 0, 1, 2, 3];
-    let err = build_in(&mem, "FROM scratch\nADD a.xz /x/\n", &[("/a.xz", &xz)], &[])
-        .expect_err("xz archives are not unpacked yet and must not be copied silently");
-    assert!(matches!(err, ImageError::BuildPlan(_)), "{err:?}");
+    assert_eq!(
+        read_path(&r, &mem, "/d/a.tar"),
+        tar,
+        "only named sources unpack"
+    );
+    assert_eq!(read_path(&r, &mem, "/p.gz"), plain_gz);
 }
 
 #[test]
@@ -2191,4 +2206,114 @@ fn r2_committed_image_extent_beyond_resident_blob_rejected() {
         matches!(res, Err(ImageError::InvalidFormat(_))),
         "extent past the end of a present blob: {res:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Review regressions, round 3 (PR #232)
+// ---------------------------------------------------------------------------
+
+fn time_patch_calls(n: u64) -> std::time::Duration {
+    let mem = MemoryStore::new();
+    let mut ov = ImageOverlay::new();
+    let size = n * 8192;
+    for i in 0..n {
+        let patch = OverlayExtentPatch::bytes(i * 8192, vec![(i % 251) as u8; 4096]);
+        ov.patch_file_extents("/f", size, vec![patch]).unwrap();
+    }
+    let start = std::time::Instant::now();
+    let r = commit(&mem, None, &ov);
+    let elapsed = start.elapsed();
+    let ino = r.resolve_path("/f").unwrap().unwrap();
+    assert_eq!(r.getattr(ino).unwrap().size, size);
+    elapsed
+}
+
+#[test]
+fn r3_p1_many_patch_calls_scale_linearly() {
+    let small = time_patch_calls(4_000);
+    let large = time_patch_calls(16_000);
+    // 4x the calls: linear is ~4x, the old quadratic replay was ~16x. Loose for a shared host.
+    assert!(
+        large < small * 10 + std::time::Duration::from_millis(500),
+        "4k calls {small:?}, 16k calls {large:?}"
+    );
+    assert!(
+        large < std::time::Duration::from_secs(10),
+        "16k calls {large:?}"
+    );
+}
+
+#[test]
+fn r3_p2_patch_onto_non_regular_errors() {
+    let mem = MemoryStore::new();
+    let mut base_ov = ImageOverlay::new();
+    base_ov
+        .write_file("/d/x", b"x")
+        .unwrap()
+        .write_file("/real", b"hello")
+        .unwrap()
+        .symlink("/l", "real")
+        .unwrap()
+        .mknod_fifo("/fifo", OverlayNodeMeta::default_file())
+        .unwrap();
+    let base = commit(&mem, None, &base_ov);
+    for path in ["/d", "/l", "/fifo"] {
+        let mut ov = ImageOverlay::new();
+        ov.patch_file_extents(path, 5, vec![OverlayExtentPatch::bytes(0, b"J".to_vec())])
+            .unwrap();
+        assert!(
+            apply_overlay_to_image(&mem, Some(&base), &ov, &IngestOptions::default()).is_err(),
+            "patching {path} must not replace it"
+        );
+    }
+}
+
+#[test]
+fn r3_p2_link_onto_directory_errors() {
+    let mem = MemoryStore::new();
+    let base = base_with(&mem, &[("/d/x", b"x"), ("/f", b"f")]);
+    let mut ov = ImageOverlay::new();
+    ov.link("/d", "/f").unwrap();
+    assert!(apply_overlay_to_image(&mem, Some(&base), &ov, &IngestOptions::default()).is_err());
+}
+
+#[test]
+fn r3_p3_pinned_base_missing_data_blob_rejected() {
+    let mem = MemoryStore::new();
+    let base = base_with(&mem, &[("/big", &[3u8; 64 * 1024])]);
+    let data = base.refs()[0];
+    assert!(mem.delete(&data, None).unwrap());
+    let err = build_in(
+        &mem,
+        "FROM base:1\nENV A=1\n",
+        &[],
+        &[("base:1", base.image_id())],
+    )
+    .expect_err("a base without its data blobs");
+    assert!(matches!(err, ImageError::BuildPlan(_)), "{err:?}");
+}
+
+#[test]
+fn r3_p3_copy_preserves_hardlinks() {
+    let mem = MemoryStore::new();
+    let mut ctx_ov = ImageOverlay::new();
+    ctx_ov
+        .write_file("/d/a", b"same")
+        .unwrap()
+        .link("/d/b", "/d/a")
+        .unwrap();
+    let r = build_spec_in(
+        &mem,
+        "FROM scratch\nCOPY d /x/\n",
+        ctx_ov,
+        &[],
+        None,
+        &RecordingRunner::default(),
+    )
+    .expect("build");
+    assert_eq!(
+        r.resolve_path("/x/a").unwrap(),
+        r.resolve_path("/x/b").unwrap()
+    );
+    assert_eq!(attr(&r, "/x/a").nlink, 2);
 }

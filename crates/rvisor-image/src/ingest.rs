@@ -231,39 +231,27 @@ pub fn ingest_docker_save<S: BlobStore + ?Sized>(
     tree.finalize(store, config, layers_applied, opts)
 }
 
-/// Unpack one tar archive (raw or gzip) as a single-layer image, for `ADD <local archive>`.
-pub(crate) fn ingest_tar_archive<S: BlobStore + ?Sized>(
-    store: &S,
-    archive: impl Read,
-    opts: &IngestOptions,
-) -> Result<IngestResult, ImageError> {
-    let mut tree = TreeState::new();
-    tree.apply_tar_layer(store, archive, 1, opts)?;
-    tree.finalize(store, ImageConfig::default(), 1, opts)
-}
-
-/// Whether `head` (the start of a file) is a tar or gzip-compressed tar archive. Other
-/// compressed formats Docker would unpack are an error rather than a silent copy.
-pub(crate) fn sniff_tar_archive(head: &[u8]) -> Result<bool, ImageError> {
+/// The kind of archive `head` (the start of a file) holds, if it is one `ADD` would unpack:
+/// a tar, a gzip-compressed tar, or a bzip2 / xz / zstd stream.
+pub(crate) fn sniff_archive(head: &[u8]) -> Option<&'static str> {
     let is_tar = |b: &[u8]| b.get(257..262) == Some(b"ustar".as_slice());
     if head.starts_with(&[0x1f, 0x8b]) {
         let mut block = [0u8; 512];
-        return Ok(GzDecoder::new(head).read_exact(&mut block).is_ok() && is_tar(&block));
+        let tar = GzDecoder::new(head).read_exact(&mut block).is_ok() && is_tar(&block);
+        return tar.then_some("gzip-compressed tar");
     }
-    let unsupported: [(&[u8], &str); 3] = [
+    if is_tar(head) {
+        return Some("tar");
+    }
+    let compressed: [(&[u8], &str); 3] = [
         (b"BZh", "bzip2"),
         (&[0xfd, b'7', b'z', b'X', b'Z', 0], "xz"),
         (&[0x28, 0xb5, 0x2f, 0xfd], "zstd"),
     ];
-    if let Some((_, name)) = unsupported
+    compressed
         .iter()
         .find(|(magic, _)| head.starts_with(magic))
-    {
-        return Err(ImageError::BuildPlan(format!(
-            "ADD cannot unpack {name}-compressed archives; use --unpack=false or a .tar/.tar.gz"
-        )));
-    }
-    Ok(is_tar(head))
+        .map(|(_, name)| *name)
 }
 
 /// Ingest an OCI Image Layout tarball (raw `.tar` or gzip-compressed `.tar.gz`) into `store`.
