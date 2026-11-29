@@ -73,6 +73,62 @@ fn snapshot_parts_invariants_and_manifest_parent_not_in_gc_refs() {
             .validate()
             .is_err()
     );
+    assert_eq!(SnapshotParts::FS_AND_MEMORY, fs_mem);
+    assert_eq!(SnapshotParts::FULL_GPU, fs_mem_gpu);
+
+    // Exhaustive wire <-> blob SnapshotParts conversion agreement over all 256 u8 values
+    // (PR #176 / wire v2 contract).
+    assert_eq!(
+        SnapshotParts::from_wire(rvisor_protocol::SnapshotParts::FILESYSTEM).unwrap(),
+        SnapshotParts::FILESYSTEM
+    );
+    assert_eq!(
+        SnapshotParts::from_wire(rvisor_protocol::SnapshotParts::FS_AND_MEMORY).unwrap(),
+        SnapshotParts::FS_AND_MEMORY
+    );
+    assert_eq!(
+        SnapshotParts::from_wire(rvisor_protocol::SnapshotParts::FULL_GPU).unwrap(),
+        SnapshotParts::FULL_GPU
+    );
+    assert!(SnapshotParts::from_wire(rvisor_protocol::SnapshotParts::NONE).is_err());
+
+    let mut valid_count = 0usize;
+    for raw in 0u8..=u8::MAX {
+        let wire = rvisor_protocol::SnapshotParts(raw);
+        let wire_ok = wire.validate().is_ok();
+        let blob_res = SnapshotParts::try_from(wire);
+        assert_eq!(
+            blob_res.is_ok(),
+            wire_ok,
+            "wire vs blob SnapshotParts validity mismatch for {raw:#04x}"
+        );
+        if let Ok(blob_parts) = blob_res {
+            valid_count += 1;
+            assert_eq!(blob_parts.0, u32::from(raw));
+            let roundtrip: rvisor_protocol::SnapshotParts = blob_parts.try_into().unwrap();
+            assert_eq!(roundtrip, wire);
+            assert_eq!(blob_parts.to_wire().unwrap(), wire);
+        } else {
+            assert!(
+                rvisor_protocol::SnapshotParts::try_from(SnapshotParts(u32::from(raw))).is_err()
+            );
+        }
+    }
+    assert_eq!(
+        valid_count, 3,
+        "only FILESYSTEM, FS_AND_MEMORY, FULL_GPU are valid"
+    );
+
+    // High-order bits above u8 in blob SnapshotParts must be rejected on to_wire().
+    for bad in [
+        SnapshotParts(1 << 8),
+        SnapshotParts(SnapshotParts::FILESYSTEM.0 | (1 << 8)),
+        SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | (1 << 31)),
+        SnapshotParts(u32::MAX),
+    ] {
+        assert!(bad.to_wire().is_err());
+        assert!(rvisor_protocol::SnapshotParts::try_from(bad).is_err());
+    }
 
     // Verify SnapshotManifest round-trips and keeps `parent_snapshot` out of `IndexEnvelope.refs`.
     let tmp = TempDir::new("manifest");
