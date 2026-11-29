@@ -34,6 +34,7 @@
 //!   faulting non-resident pages.
 
 mod active;
+mod device;
 pub mod error;
 pub mod file_content;
 mod file_mm;
@@ -44,6 +45,7 @@ pub mod trampoline;
 pub mod types;
 mod vma;
 
+pub use device::DeviceMapping;
 pub use error::{FaultError, FaultResolution, MmError};
 pub use file_content::{FileBacking, FileContentInfo, FileExtentInit, PageInExtent, RmapEntry};
 pub use guest_word::ResolvedGuestWord;

@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{Dentry, FileDescription, Inode, Mount, WaitQueue};
+use rvisor_kernel_mm::DeviceMapping;
 use rvisor_kernel_table::{Handle, RegisteredThread};
 
 use crate::abi::{Dirent, OpenFlags, PollEvents, SeekFrom, Stat};
@@ -90,6 +91,19 @@ pub struct CallerFile {
     pub backend_aux: u64,
 }
 
+/// A guest `mmap(2)` of a file, as [`FileOps::mmap`] sees it: `addr` is the hint, or the
+/// exact address under `MAP_FIXED` / `MAP_FIXED_NOREPLACE`; `prot` and `flags` are raw
+/// `PROT_*` / `MAP_*` bits (`MAP_SHARED` or `MAP_PRIVATE` plus placement flags); `len` is
+/// as the guest passed it, `offset` page-aligned.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct MmapRequest {
+    pub addr: u64,
+    pub len: u64,
+    pub prot: u32,
+    pub flags: u32,
+    pub offset: u64,
+}
+
 /// Context passed into every [`FileOps`] dispatch call.
 ///
 /// Gives the file-kind handler direct access to the open file description's
@@ -161,6 +175,12 @@ pub trait FileOps: Send + Sync {
         _mem: &dyn GuestMemoryIo,
     ) -> Result<u64, Errno> {
         self.ioctl(ctx, cmd, arg)
+    }
+
+    /// Guest `mmap(2)` of a custom kind: what the device grants (a host descriptor the
+    /// platform maps `MAP_SHARED`), or the errno. Defaults to `ENODEV` (no `.mmap`).
+    fn mmap(&self, _ctx: &FileOpContext<'_>, _req: &MmapRequest) -> Result<DeviceMapping, Errno> {
+        Err(Errno::ENODEV)
     }
 
     /// Path-open hook for custom kinds (`>= FileKind::CUSTOM_BASE`, never `O_PATH`):

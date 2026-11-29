@@ -114,7 +114,7 @@ pub use mount::{MountInfo, MountMeta, MountTable, PathHandle, PinnedPath};
 pub use name::{FROZEN_CHUNK_INLINE, FrozenStrChunk, FrozenStrTable, hash_name, hash_parent_name};
 pub use ops::{
     CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, MAX_FILE_KINDS,
-    ReadinessListener,
+    MmapRequest, ReadinessListener,
 };
 pub use pipe::{
     DEFAULT_PIPE_CAPACITY, F_GETPIPE_SZ, F_SETPIPE_SZ, MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY,
@@ -137,6 +137,7 @@ pub use pty::{
     VDISCARD, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT, VREPRINT, VSTART,
     VSTOP, VSUSP, VSWTC, VTIME, VWERASE, Winsize,
 };
+pub use rvisor_kernel_mm::DeviceMapping;
 pub use sysfs::{SysFs, SysFsConfig, format_cpu_list};
 pub use tmpfs::{
     DEFAULT_TMPFS_MAX_BYTES, DEFAULT_TMPFS_MAX_INODES, TmpFs, TmpFsConfig, TmpFsStats,

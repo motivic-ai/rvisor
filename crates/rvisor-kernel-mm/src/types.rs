@@ -29,6 +29,9 @@ pub enum MappingKind {
     /// Anonymous copy of a file without a [`FileContent`] (TmpFs / MemFs `MAP_PRIVATE`).
     /// `madvise` never discards it, because a refault could not restore the file bytes.
     FileSnapshot = 7,
+    /// Host device descriptor mapped whole by the platform ([`crate::DeviceMapping`]):
+    /// no extents, no copy-on-write, no dirty tracking, not inherited by `fork_cow`.
+    Device = 8,
 }
 
 impl MappingKind {
@@ -42,6 +45,7 @@ impl MappingKind {
             5 => Self::PrivateExtent,
             6 => Self::File,
             7 => Self::FileSnapshot,
+            8 => Self::Device,
             _ => Self::Anonymous,
         }
     }
@@ -80,6 +84,8 @@ impl MappingFlags {
     pub const FILE: Self = Self(1 << 6);
     /// Shared file mapping whose fd was not writable: `mprotect` may not add `PROT_WRITE`.
     pub const NO_MAYWRITE: Self = Self(1 << 7);
+    /// Device mapping ([`MappingKind::Device`]): never executable.
+    pub const DEVICE: Self = Self(1 << 8);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {

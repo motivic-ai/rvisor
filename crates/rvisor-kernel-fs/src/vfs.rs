@@ -34,7 +34,8 @@ use crate::fs_context::FsContextTable;
 use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{
-    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, ReadinessListener,
+    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, MmapRequest,
+    ReadinessListener,
 };
 use crate::pipe::{PIPE_END_READ, PIPE_END_WRITE, PipeStore};
 use crate::procfs::{ProcFs, ProcFsConfig, VfsMountsProvider};
@@ -44,6 +45,7 @@ use crate::pty::{
 use crate::sysfs::{SysFs, SysFsConfig};
 use crate::tmpfs::{TmpFs, TmpFsConfig};
 use crate::walk::{LookupFlags, WalkStats, lookup_parent, lookup_path};
+use rvisor_kernel_mm::DeviceMapping;
 
 /// Core sandbox Virtual Filesystem coordinator.
 pub struct Vfs {
@@ -2348,6 +2350,22 @@ impl Vfs {
                 return Err(Errno::EBADF);
             }
             ops.ioctl_with_memory(ctx, cmd, arg, &caller)
+        })
+    }
+
+    /// [`FileOps::mmap`] of descriptor `fd`: the device mapping its file grants `req`.
+    pub fn mmap_device(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        req: &MmapRequest,
+    ) -> Result<DeviceMapping, Errno> {
+        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            ops.mmap(ctx, req)
         })
     }
 

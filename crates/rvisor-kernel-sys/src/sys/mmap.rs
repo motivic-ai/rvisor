@@ -3,12 +3,13 @@
 //! File mappings over an F3 `FileContent` (ExtentFs) are true `MAP_PRIVATE` / `MAP_SHARED`
 //! mappings. Files without one (TmpFs / MemFs) support `MAP_PRIVATE` as a snapshot copied
 //! into anonymous memory; `MAP_SHARED` on them is `ENODEV` until those filesystems are
-//! `FileContent`-backed.
+//! `FileContent`-backed. Custom file kinds (devices) answer through `FileOps::mmap` with a
+//! host descriptor the platform maps `MAP_SHARED` at the guest address.
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
 use rvisor_kernel_arch::arm64::syscall::SYS_MMAP;
-use rvisor_kernel_fs::{CHAR_DEV_ZERO, FileKind};
+use rvisor_kernel_fs::{CHAR_DEV_ZERO, FileKind, MmapRequest};
 
 use crate::sys::_fs::{file_info, tri};
 use crate::sys::_sock::require_vfs;
@@ -106,6 +107,30 @@ fn mmap_fd(
                     len,
                     prot,
                     flags | MAP_ANONYMOUS,
+                )
+                .map_err(|e| e.to_errno())
+                .into();
+        }
+        kind if kind.raw() >= FileKind::CUSTOM_BASE => {
+            let req = MmapRequest {
+                addr,
+                len,
+                prot,
+                flags,
+                offset,
+            };
+            let map = tri!(vfs.mmap_device(ctx.thread, fd_table, fd, &req));
+            return ctx
+                .mm
+                .mmap_device_abi(
+                    ctx.thread,
+                    ctx.address_space,
+                    addr,
+                    len,
+                    prot,
+                    flags,
+                    info.flags.is_writable(),
+                    map,
                 )
                 .map_err(|e| e.to_errno())
                 .into();
