@@ -31,6 +31,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair};
 use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, ServerName};
+use rvisor_infra_edge::DEFAULT_SERVICE_AUTH_REQUIRED;
 use rvisor_infra_edge::api_client::{
     AsyncRemoteSignerConfig, AsyncRemoteSignerPool, RemoteSignBackend, RemoteSignScheme,
     SignPoolError, SignRequest,
@@ -40,8 +41,13 @@ use rvisor_infra_edge::proxy_tier::{
     InMemoryIngressDirectory, NoopReplicaWakeup, ProxyTierConfig, ProxyTierServer, ReplicaWakeup,
     ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool, ServiceSpec, WakeupError,
 };
+use rvisor_infra_edge::service_domains::{
+    CustomDomainState, DEFAULT_LOCAL_SERVICE_DOMAIN, ServiceDomainError, ServiceDomainRegistry,
+    ServiceDomainResolveError, ServiceUrlSpec, format_service_fqdn, format_service_label,
+    is_valid_rfc1123_label, matches_wildcard_service_domain,
+};
 use rvisor_infra_edge::service_router::{
-    ServiceAuthConfig, ServiceRouter, ServiceRouterConfig, ServiceTlsConfig,
+    ServiceAuthConfig, ServiceRouter, ServiceRouterConfig, ServiceTlsConfig, TlsKeySource,
 };
 use rvisor_protocol::JobId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1877,4 +1883,698 @@ fn service_router_cli_subcommand_smoke() {
     .map(str::to_owned)
     .collect();
     rvisor_infra_edge::run_cli(&args).expect("service-router CLI smoke must succeed");
+}
+
+// ===========================================================================
+// Test 8: Issue #210 Service URLs, Multi-Cert SNI, Custom Domain Lifecycle &
+//         Anti-Subdomain-Takeover Tombstones (TLS 1.3 + HTTP/2 & Cleartext)
+// ===========================================================================
+
+#[test]
+fn service_router_e2e_issue210_service_urls_multi_cert_sni_and_custom_domain_lifecycle() {
+    // Part A: Single-label generated URL formatting, >63-byte truncation, invalid inputs, wildcard matching.
+    let short_no_env = ServiceUrlSpec::new("Acme", None, "Billing", "Web");
+    assert_eq!(
+        format_service_fqdn(&short_no_env, DEFAULT_LOCAL_SERVICE_DOMAIN).unwrap(),
+        "acme--billing--web.svc.rvisor.local"
+    );
+
+    let short_with_env = ServiceUrlSpec::new("acme", Some("prod"), "billing", "api");
+    let generated_fqdn =
+        format_service_fqdn(&short_with_env, DEFAULT_LOCAL_SERVICE_DOMAIN).unwrap();
+    assert_eq!(generated_fqdn, "acme--prod--billing--api.svc.rvisor.local");
+    assert!(matches_wildcard_service_domain(
+        &generated_fqdn,
+        DEFAULT_LOCAL_SERVICE_DOMAIN
+    ));
+    assert!(matches_wildcard_service_domain(
+        "ACME--PROD--BILLING--API.SVC.RVISOR.LOCAL.",
+        "Svc.Rvisor.Local."
+    ));
+    assert!(!matches_wildcard_service_domain(
+        "a.b.svc.rvisor.local",
+        DEFAULT_LOCAL_SERVICE_DOMAIN
+    ));
+
+    let long_a = ServiceUrlSpec::new(
+        "enterprise-customer-tenant",
+        Some("staging-us-west-2"),
+        "realtime-model-serving-gateway",
+        "pool-alpha",
+    );
+    let long_b = ServiceUrlSpec::new(
+        "enterprise-customer-tenant",
+        Some("staging-us-west-2"),
+        "realtime-model-serving-gateway",
+        "pool-beta",
+    );
+    let label_a = format_service_label(&long_a).unwrap();
+    let label_b = format_service_label(&long_b).unwrap();
+    assert!(label_a.len() <= 63 && is_valid_rfc1123_label(&label_a));
+    assert!(label_b.len() <= 63 && is_valid_rfc1123_label(&label_b));
+    assert_ne!(label_a, label_b);
+    assert_eq!(label_a, format_service_label(&long_a).unwrap());
+    assert!(format_service_label(&ServiceUrlSpec::new("acme", Some(""), "app", "web")).is_err());
+    assert!(format_service_label(&ServiceUrlSpec::new("---", None, "app", "web")).is_err());
+
+    // Part B: Full live TLS 1.3 SNI + HTTP/2 & cleartext lifecycle on a SINGLE ServiceRouter.
+    run_async(async {
+        let replica = TestReplica::spawn(0, false).await.expect("spawn replica");
+
+        let registry = Arc::new(
+            ServiceDomainRegistry::new(DEFAULT_LOCAL_SERVICE_DOMAIN).expect("domain registry"),
+        );
+        let svc_rec = registry
+            .register_service("svc-urls", 42, &short_with_env)
+            .expect("register svc-urls");
+        assert_eq!(svc_rec.generated_fqdn, generated_fqdn);
+
+        // Distinct trust roots prove the EXACT certificate chosen by TLS SNI!
+        let wildcard_cert = EphemeralCert::generate_p256(&["*.svc.rvisor.local"]);
+        let custom_domain_local = "api.acme-tenant.test";
+        let custom_cert_local = EphemeralCert::generate_p256(&[custom_domain_local]);
+        let custom_domain_remote = "remote.acme-tenant.test";
+        let custom_cert_remote = EphemeralCert::generate_ed25519(&[custom_domain_remote]);
+
+        let remote_backend = Arc::new(InMemoryRemoteSignerBackend {
+            scheme: custom_cert_remote.scheme,
+            pkcs8_der: custom_cert_remote.pkcs8_der.clone(),
+        });
+        let signer_pool = Arc::new(
+            AsyncRemoteSignerPool::start(AsyncRemoteSignerConfig::default(), remote_backend)
+                .expect("start remote signer pool"),
+        );
+
+        let pool = Arc::new(ServicePool::new(
+            "svc-urls".into(),
+            42,
+            10,
+            BalancingPolicy::LeastInFlight,
+            false,
+        ));
+        pool.add_replica(replica.job_id, replica.addr);
+
+        // Pre-install custom_cert_local BEFORE proof completes to verify cert presence
+        // NEVER bypasses proof-of-ownership!
+        let tls_cfg = ServiceTlsConfig::local_der(
+            vec![wildcard_cert.cert_der.clone()],
+            wildcard_cert.pkcs8_der.clone(),
+        )
+        .with_service_domain(DEFAULT_LOCAL_SERVICE_DOMAIN)
+        .with_custom_domain_cert(
+            custom_domain_local,
+            TlsKeySource::LocalDer {
+                cert_chain_der: vec![custom_cert_local.cert_der.clone()],
+                private_key_der: custom_cert_local.pkcs8_der.clone(),
+            },
+        );
+
+        let mut tls_router = ServiceRouter::start(
+            ServiceRouterConfig {
+                service_id: "svc-urls".into(),
+                tenant_id: 42,
+                worker_threads: 1,
+                tls: Some(tls_cfg),
+                ..ServiceRouterConfig::default()
+            }
+            .with_domain_registry(Arc::clone(&registry)),
+            Arc::clone(&pool),
+        )
+        .expect("start multi-cert TLS ServiceRouter");
+
+        let mut plain_router = ServiceRouter::start(
+            ServiceRouterConfig {
+                service_id: "svc-urls".into(),
+                tenant_id: 42,
+                worker_threads: 1,
+                ..ServiceRouterConfig::default()
+            }
+            .with_domain_registry(Arc::clone(&registry)),
+            Arc::clone(&pool),
+        )
+        .expect("start cleartext ServiceRouter");
+
+        let wildcard_client = wildcard_cert.client_tls_config(&[b"h2"]);
+        let custom_local_client = custom_cert_local.client_tls_config(&[b"h2"]);
+        let custom_remote_client = custom_cert_remote.client_tls_config(&[b"h2"]);
+
+        // 1. Begin verification for custom_domain_local -> PendingProof MUST block both TLS & HTTP!
+        let challenge_local = registry
+            .begin_custom_domain_verification("svc-urls", 42, custom_domain_local)
+            .expect("begin local custom domain verification");
+        assert_eq!(
+            challenge_local.txt_record_name,
+            format!("_rvisor-verify.{custom_domain_local}")
+        );
+        assert!(matches!(
+            registry.custom_domain_state(custom_domain_local),
+            Some(CustomDomainState::PendingProof { .. })
+        ));
+
+        assert!(
+            connect_h2_tls(
+                tls_router.local_addr(),
+                custom_domain_local,
+                Arc::clone(&custom_local_client),
+            )
+            .await
+            .is_err(),
+            "PendingProof custom domain MUST fail closed at TLS SNI handshake"
+        );
+        assert!(
+            connect_h2_tls(
+                tls_router.local_addr(),
+                "a.b.svc.rvisor.local",
+                Arc::clone(&wildcard_client),
+            )
+            .await
+            .is_err(),
+            "multi-label subdomain under service_domain MUST be rejected"
+        );
+
+        // Cleartext HTTP Host for PendingProof custom domain returns 404 without hitting replica.
+        let (mut plain_s, plain_h) = connect_h1_plain(plain_router.local_addr()).await.unwrap();
+        plain_s.ready().await.unwrap();
+        let pending_resp = plain_s
+            .send_request(
+                Request::builder()
+                    .uri("/pending")
+                    .header(header::HOST, custom_domain_local)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending_resp.status(), StatusCode::NOT_FOUND);
+        let _ = pending_resp.into_body().collect().await.unwrap();
+        assert_eq!(
+            replica.count(),
+            0,
+            "PendingProof domain must never reach replica"
+        );
+
+        // Generated URL works via wildcard cert right now!
+        let (mut gen_s, gen_h) = connect_h2_tls(
+            tls_router.local_addr(),
+            &generated_fqdn,
+            Arc::clone(&wildcard_client),
+        )
+        .await
+        .expect("generated FQDN handshake via wildcard cert");
+        gen_s.ready().await.unwrap();
+        let gen_resp = gen_s
+            .send_request(
+                Request::builder()
+                    .uri(format!("https://{generated_fqdn}/generated"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gen_resp.status(), StatusCode::OK);
+        assert_eq!(
+            gen_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"ok-r0"
+        );
+        drop(gen_s);
+        gen_h.abort();
+
+        // 2. Complete TXT verification -> SAME ServiceRouter now serves per-domain cert AND wildcard cert!
+        registry
+            .complete_custom_domain_verification(
+                "svc-urls",
+                42,
+                custom_domain_local,
+                &[challenge_local.txt_record_value.as_str()],
+                7001,
+            )
+            .expect("complete TXT verification");
+
+        // Connect using client trusting ONLY custom_cert_local's CA -> proves per-domain cert selected!
+        let (mut custom_s, custom_h) = connect_h2_tls(
+            tls_router.local_addr(),
+            "API.ACME-TENANT.TEST",
+            Arc::clone(&custom_local_client),
+        )
+        .await
+        .expect("verified custom domain handshake via per-domain cert");
+        custom_s.ready().await.unwrap();
+        let custom_resp = custom_s
+            .send_request(
+                Request::builder()
+                    .uri(format!("https://{custom_domain_local}/custom-ok"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(custom_resp.status(), StatusCode::OK);
+        assert_eq!(
+            custom_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"ok-r0"
+        );
+
+        // Generated URL STILL works alongside the verified custom domain!
+        let (mut gen_s2, gen_h2) = connect_h2_tls(
+            tls_router.local_addr(),
+            &generated_fqdn,
+            Arc::clone(&wildcard_client),
+        )
+        .await
+        .expect("generated URL remains active after custom domain added");
+        gen_s2.ready().await.unwrap();
+        let gen_resp2 = gen_s2
+            .send_request(
+                Request::builder()
+                    .uri(format!("https://{generated_fqdn}/still-active"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gen_resp2.status(), StatusCode::OK);
+        let _ = gen_resp2.into_body().collect().await.unwrap();
+        drop(gen_s2);
+        gen_h2.abort();
+
+        // 3. Dynamically attach a RemoteSigner per-domain cert on the SAME running ServiceRouter!
+        let challenge_remote = registry
+            .begin_custom_domain_verification("svc-urls", 42, custom_domain_remote)
+            .expect("begin remote custom domain verification");
+        registry
+            .complete_custom_domain_verification(
+                "svc-urls",
+                42,
+                custom_domain_remote,
+                &[challenge_remote.txt_record_value.as_str()],
+                7002,
+            )
+            .expect("verify remote custom domain");
+        tls_router
+            .upsert_custom_domain_cert(
+                custom_domain_remote,
+                &TlsKeySource::RemoteSigner {
+                    cert_chain_der: vec![custom_cert_remote.cert_der.clone()],
+                    signer_pool: Arc::clone(&signer_pool),
+                    tenant_id: 42,
+                    hostname: custom_domain_remote.to_owned(),
+                    cert_id: 7002,
+                },
+            )
+            .expect("install live RemoteSigner per-domain cert");
+
+        let (mut rem_s, rem_h) = connect_h2_tls(
+            tls_router.local_addr(),
+            custom_domain_remote,
+            Arc::clone(&custom_remote_client),
+        )
+        .await
+        .expect("remote-signed custom domain handshake");
+        rem_s.ready().await.unwrap();
+        let rem_resp = rem_s
+            .send_request(
+                Request::builder()
+                    .uri(format!("https://{custom_domain_remote}/remote-custom"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rem_resp.status(), StatusCode::OK);
+        let _ = rem_resp.into_body().collect().await.unwrap();
+        assert_eq!(signer_pool.stats().completed, 1);
+        drop(rem_s);
+        rem_h.abort();
+
+        // Removing a custom domain never disables the generated URL.
+        registry
+            .remove_custom_domain("svc-urls", 42, custom_domain_remote)
+            .expect("remove remote custom domain");
+        assert!(tls_router.remove_custom_domain_cert(custom_domain_remote));
+        assert!(
+            connect_h2_tls(
+                tls_router.local_addr(),
+                custom_domain_remote,
+                Arc::clone(&custom_remote_client),
+            )
+            .await
+            .is_err()
+        );
+
+        // 4. Delete service -> tombstones custom domain & generated URL immediately!
+        registry
+            .delete_service("svc-urls")
+            .expect("delete svc-urls");
+        assert!(matches!(
+            registry.custom_domain_state(custom_domain_local),
+            Some(CustomDomainState::DanglingTombstone {
+                former_tenant_id: 42,
+                ..
+            })
+        ));
+        assert_eq!(
+            registry.resolve_hostname(custom_domain_local),
+            Err(ServiceDomainResolveError::ServiceDeleted)
+        );
+        assert_eq!(
+            registry.resolve_hostname(&generated_fqdn),
+            Err(ServiceDomainResolveError::ServiceDeleted)
+        );
+
+        // Even an ALREADY-OPEN HTTP/2 TLS connection immediately returns 404 after deletion!
+        custom_s.ready().await.unwrap();
+        let after_del_h2 = custom_s
+            .send_request(
+                Request::builder()
+                    .uri(format!("https://{custom_domain_local}/after-delete"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_del_h2.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            after_del_h2
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"service deleted"
+        );
+        drop(custom_s);
+        custom_h.abort();
+
+        // New TLS 1.3 handshakes to tombstoned custom domain AND deleted generated URL are REJECTED!
+        assert!(
+            connect_h2_tls(
+                tls_router.local_addr(),
+                custom_domain_local,
+                Arc::clone(&custom_local_client),
+            )
+            .await
+            .is_err(),
+            "tombstoned custom domain MUST be rejected at TLS SNI"
+        );
+        assert!(
+            connect_h2_tls(
+                tls_router.local_addr(),
+                &generated_fqdn,
+                Arc::clone(&wildcard_client),
+            )
+            .await
+            .is_err(),
+            "deleted generated FQDN MUST be rejected at TLS SNI"
+        );
+
+        // Cleartext HTTP requests for both return 404 ("service deleted").
+        for deleted_host in [custom_domain_local, generated_fqdn.as_str()] {
+            plain_s.ready().await.unwrap();
+            let resp = plain_s
+                .send_request(
+                    Request::builder()
+                        .uri("/deleted")
+                        .header(header::HOST, deleted_host)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+        drop(plain_s);
+        plain_h.abort();
+
+        // 5. Cross-tenant takeover against tombstoned domain fails without fresh DNS TXT proof!
+        registry
+            .register_service(
+                "svc-other",
+                99,
+                &ServiceUrlSpec::new("other", None, "app", "web"),
+            )
+            .expect("register attacker/other tenant service");
+        assert_eq!(
+            registry.complete_custom_domain_verification(
+                "svc-other",
+                99,
+                custom_domain_local,
+                &[challenge_local.txt_record_value.as_str()],
+                8001,
+            ),
+            Err(ServiceDomainError::VerificationNotPending(
+                custom_domain_local.to_owned()
+            ))
+        );
+        let fresh_challenge = registry
+            .begin_custom_domain_verification("svc-other", 99, custom_domain_local)
+            .expect("other tenant starts fresh verification");
+        assert_ne!(
+            fresh_challenge.txt_record_value,
+            challenge_local.txt_record_value
+        );
+        assert_eq!(
+            registry.complete_custom_domain_verification(
+                "svc-other",
+                99,
+                custom_domain_local,
+                &[challenge_local.txt_record_value.as_str()],
+                8001,
+            ),
+            Err(ServiceDomainError::OwnershipProofMismatch(
+                custom_domain_local.to_owned()
+            ))
+        );
+        // Only succeeds when proving the brand-new TXT token.
+        registry
+            .complete_custom_domain_verification(
+                "svc-other",
+                99,
+                custom_domain_local,
+                &[fresh_challenge.txt_record_value.as_str()],
+                8001,
+            )
+            .expect("other tenant completes fresh TXT proof");
+        let rebound = registry.resolve_hostname(custom_domain_local).unwrap();
+        assert_eq!(rebound.service_id, "svc-other");
+        assert_eq!(rebound.tenant_id, 99);
+        assert_eq!(rebound.cert_id, Some(8001));
+
+        let _ = tls_router
+            .drain_and_shutdown_async(Duration::from_secs(1))
+            .await;
+        let _ = plain_router
+            .drain_and_shutdown_async(Duration::from_secs(1))
+            .await;
+    });
+}
+
+// ===========================================================================
+// Test 9: Issue #210 `DEFAULT_SERVICE_AUTH_REQUIRED` Single-Constant Default &
+//         Fail-Closed Empty Token List
+// ===========================================================================
+
+#[test]
+fn service_router_e2e_issue210_default_service_auth_constant_and_fail_closed_empty_tokens() {
+    const { assert!(DEFAULT_SERVICE_AUTH_REQUIRED) };
+
+    run_async(async {
+        let replica = TestReplica::spawn(0, false).await.expect("spawn replica");
+
+        // 1. Default service auth with EMPTY token list MUST fail closed with 401 and
+        //    never touch the pool or wake from zero!
+        let pool_empty = Arc::new(ServicePool::new(
+            "svc-default-auth-empty".into(),
+            51,
+            1,
+            BalancingPolicy::LeastInFlight,
+            true,
+        ));
+        let wakeup_calls_empty = Arc::new(AtomicUsize::new(0));
+        let wakeup_empty = Arc::new(CountingDelayedWakeup {
+            calls: Arc::clone(&wakeup_calls_empty),
+            delay: Duration::from_millis(10),
+            pool: Arc::clone(&pool_empty),
+            replica_id: replica.job_id,
+            replica_addr: replica.addr,
+            coord: Mutex::new(None),
+            attach_replica: true,
+        });
+        let coord_empty = Arc::new(ScaleFromZeroCoordinator::new(
+            ScaleFromZeroConfig {
+                cold_start_timeout: Duration::from_secs(2),
+                ..ScaleFromZeroConfig::default()
+            },
+            Arc::clone(&wakeup_empty) as Arc<dyn ReplicaWakeup>,
+        ));
+        *wakeup_empty.coord.lock().unwrap() = Some(Arc::clone(&coord_empty));
+
+        let mut router_empty = ServiceRouter::start(
+            ServiceRouterConfig {
+                service_id: "svc-default-auth-empty".into(),
+                tenant_id: 51,
+                worker_threads: 1,
+                scale_from_zero: Some((
+                    Arc::clone(&coord_empty),
+                    wakeup_empty as Arc<dyn ReplicaWakeup>,
+                )),
+                ..ServiceRouterConfig::default()
+            }
+            .with_default_service_auth(Vec::new()),
+            Arc::clone(&pool_empty),
+        )
+        .expect("start fail-closed default-auth router");
+
+        let (mut s_empty, h_empty) = connect_h1_plain(router_empty.local_addr()).await.unwrap();
+        for auth_hdr in [None, Some("Bearer any-token-at-all"), Some("Bearer ")] {
+            s_empty.ready().await.unwrap();
+            let mut rb = Request::builder()
+                .uri("/check")
+                .header(header::HOST, TEST_HOST);
+            if let Some(val) = auth_hdr {
+                rb = rb.header(header::AUTHORIZATION, val);
+            }
+            let resp = s_empty
+                .send_request(rb.body(Full::new(Bytes::new())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "empty token list with DEFAULT_SERVICE_AUTH_REQUIRED=true must fail closed"
+            );
+            assert_eq!(
+                resp.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+                "Bearer"
+            );
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+        assert_eq!(wakeup_calls_empty.load(Ordering::Acquire), 0);
+        assert_eq!(replica.count(), 0);
+        assert_eq!(router_empty.signals().rejected_auth, 3);
+        drop(s_empty);
+        h_empty.abort();
+        let _ = router_empty
+            .drain_and_shutdown_async(Duration::from_secs(1))
+            .await;
+
+        // 2. Default service auth with a configured token enforces 401 -> 200.
+        let pool_tok = Arc::new(ServicePool::new(
+            "svc-default-auth-tok".into(),
+            52,
+            2,
+            BalancingPolicy::LeastInFlight,
+            false,
+        ));
+        pool_tok.add_replica(replica.job_id, replica.addr);
+        let mut router_tok = ServiceRouter::start(
+            ServiceRouterConfig {
+                service_id: "svc-default-auth-tok".into(),
+                tenant_id: 52,
+                worker_threads: 1,
+                ..ServiceRouterConfig::default()
+            }
+            .with_default_service_auth(vec![b"tok-issue-210".to_vec()]),
+            pool_tok,
+        )
+        .expect("start tokenized default-auth router");
+
+        let (mut s_tok, h_tok) = connect_h1_plain(router_tok.local_addr()).await.unwrap();
+        s_tok.ready().await.unwrap();
+        let unauth = s_tok
+            .send_request(
+                Request::builder()
+                    .uri("/protected")
+                    .header(header::HOST, TEST_HOST)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let _ = unauth.into_body().collect().await.unwrap();
+
+        s_tok.ready().await.unwrap();
+        let authed = s_tok
+            .send_request(
+                Request::builder()
+                    .uri("/protected")
+                    .header(header::HOST, TEST_HOST)
+                    .header(header::AUTHORIZATION, "Bearer tok-issue-210")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+        assert_eq!(
+            authed
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"ok-r0"
+        );
+        drop(s_tok);
+        h_tok.abort();
+        let _ = router_tok
+            .drain_and_shutdown_async(Duration::from_secs(1))
+            .await;
+
+        // 3. Explicit per-service opt-out (`auth_override = Some(false)`) permits public access.
+        let pool_pub = Arc::new(ServicePool::new(
+            "svc-public-override".into(),
+            53,
+            3,
+            BalancingPolicy::LeastInFlight,
+            false,
+        ));
+        pool_pub.add_replica(replica.job_id, replica.addr);
+        let mut router_pub = ServiceRouter::start(
+            ServiceRouterConfig {
+                service_id: "svc-public-override".into(),
+                tenant_id: 53,
+                worker_threads: 1,
+                ..ServiceRouterConfig::default()
+            }
+            .with_service_auth(Some(false), Vec::new()),
+            pool_pub,
+        )
+        .expect("start public override router");
+
+        let (mut s_pub, h_pub) = connect_h1_plain(router_pub.local_addr()).await.unwrap();
+        s_pub.ready().await.unwrap();
+        let pub_resp = s_pub
+            .send_request(
+                Request::builder()
+                    .uri("/public")
+                    .header(header::HOST, TEST_HOST)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pub_resp.status(), StatusCode::OK);
+        let _ = pub_resp.into_body().collect().await.unwrap();
+        drop(s_pub);
+        h_pub.abort();
+        let _ = router_pub
+            .drain_and_shutdown_async(Duration::from_secs(1))
+            .await;
+    });
 }
