@@ -15,8 +15,8 @@ use rvisor_protocol::{JoinRequest, LeaderTerm, LeaseTerm, WireError, WorkerId};
 
 use crate::codec::{
     Cursor, MAX_INITIAL_VEC_CAP, put_group_id, put_join_request, put_join_response, put_locality,
-    put_membership_event, put_opt_u64, put_replicas, put_rpc_error_info, put_u32, put_u64,
-    put_worker_record, put_worker_status,
+    put_membership_event, put_opt_u64, put_replicas, put_rpc_error_info,
+    put_trailing_opt_lease_term, put_u32, put_u64, put_worker_record, put_worker_status,
 };
 use crate::error::{MembershipError, RpcErrorInfo};
 use crate::types::{
@@ -161,6 +161,7 @@ pub enum MembershipMessage {
     },
     MarkCloudTerminated {
         worker_id: WorkerId,
+        expected_lease_term: Option<LeaseTerm>,
     },
     MarkCloudTerminatedReply {
         record: Option<WorkerRecord>,
@@ -323,8 +324,12 @@ impl MembershipMessage {
                 put_opt_error(&mut payload, error.as_ref())?;
                 Self::MSG_MARK_DRAINING_REPLY
             }
-            Self::MarkCloudTerminated { worker_id } => {
+            Self::MarkCloudTerminated {
+                worker_id,
+                expected_lease_term,
+            } => {
                 put_u64(&mut payload, *worker_id);
+                put_trailing_opt_lease_term(&mut payload, *expected_lease_term);
                 Self::MSG_MARK_CLOUD_TERMINATED
             }
             Self::MarkCloudTerminatedReply { record, error } => {
@@ -498,6 +503,8 @@ impl MembershipMessage {
             },
             Self::MSG_MARK_CLOUD_TERMINATED => Self::MarkCloudTerminated {
                 worker_id: cur.get_u64()?,
+                expected_lease_term: cur
+                    .get_trailing_opt_lease_term("mark_cloud_terminated.expected_lease_term")?,
             },
             Self::MSG_MARK_CLOUD_TERMINATED_REPLY => Self::MarkCloudTerminatedReply {
                 record: get_opt_worker_record(&mut cur)?,
@@ -958,7 +965,14 @@ mod tests {
                 record: Some(rec.clone()),
                 error: None,
             },
-            MembershipMessage::MarkCloudTerminated { worker_id: 7 },
+            MembershipMessage::MarkCloudTerminated {
+                worker_id: 7,
+                expected_lease_term: None,
+            },
+            MembershipMessage::MarkCloudTerminated {
+                worker_id: 7,
+                expected_lease_term: Some(LeaseTerm(9)),
+            },
             MembershipMessage::MarkCloudTerminatedReply {
                 record: None,
                 error: Some(err.clone()),
@@ -1086,6 +1100,93 @@ mod tests {
                 len,
                 max: MAX_MEMBERSHIP_FRAME_PAYLOAD
             }) if len == MAX_MEMBERSHIP_FRAME_PAYLOAD + 1
+        ));
+    }
+
+    #[test]
+    fn mark_cloud_terminated_wire_backward_compat_and_validation() {
+        // Legacy 8-byte payload (worker_id only, no trailing optional lease_term) decodes to None.
+        let legacy_payload = 77u64.to_le_bytes();
+        let decoded = MembershipMessage::decode_payload(
+            MEMBERSHIP_PROTOCOL_VERSION,
+            MembershipMessage::MSG_MARK_CLOUD_TERMINATED,
+            &legacy_payload,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded,
+            MembershipMessage::MarkCloudTerminated {
+                worker_id: 77,
+                expected_lease_term: None,
+            }
+        );
+
+        // Encoding expected_lease_term: None emits the exact 8-byte legacy payload.
+        let frame_none = MembershipMessage::MarkCloudTerminated {
+            worker_id: 77,
+            expected_lease_term: None,
+        }
+        .encode_frame(1)
+        .unwrap();
+        assert_eq!(frame_none.len(), MEMBERSHIP_FRAME_HEADER_LEN + 8);
+
+        // Explicit tag 0 also decodes to None.
+        let mut explicit_none = Vec::from(legacy_payload);
+        explicit_none.push(0);
+        assert_eq!(
+            MembershipMessage::decode_payload(
+                MEMBERSHIP_PROTOCOL_VERSION,
+                MembershipMessage::MSG_MARK_CLOUD_TERMINATED,
+                &explicit_none,
+            )
+            .unwrap(),
+            MembershipMessage::MarkCloudTerminated {
+                worker_id: 77,
+                expected_lease_term: None,
+            }
+        );
+
+        // Fenced payload encodes as 17 bytes (8B worker_id + 1B tag + 8B lease_term).
+        let frame_some = MembershipMessage::MarkCloudTerminated {
+            worker_id: 77,
+            expected_lease_term: Some(LeaseTerm(12)),
+        }
+        .encode_frame(2)
+        .unwrap();
+        assert_eq!(frame_some.len(), MEMBERSHIP_FRAME_HEADER_LEN + 17);
+
+        // Invalid trailing tag, truncated term, and extra trailing bytes are rejected cleanly.
+        let mut bad_tag = Vec::from(legacy_payload);
+        bad_tag.push(9);
+        assert!(matches!(
+            MembershipMessage::decode_payload(
+                MEMBERSHIP_PROTOCOL_VERSION,
+                MembershipMessage::MSG_MARK_CLOUD_TERMINATED,
+                &bad_tag,
+            ),
+            Err(WireError::InvalidDiscriminant { .. })
+        ));
+
+        let mut truncated = Vec::from(legacy_payload);
+        truncated.extend_from_slice(&[1, 0, 0, 0]);
+        assert!(matches!(
+            MembershipMessage::decode_payload(
+                MEMBERSHIP_PROTOCOL_VERSION,
+                MembershipMessage::MSG_MARK_CLOUD_TERMINATED,
+                &truncated,
+            ),
+            Err(WireError::BufferTooShort { .. })
+        ));
+
+        let mut extra = Vec::from(legacy_payload);
+        extra.extend_from_slice(&[0, 0xAA]);
+        assert!(matches!(
+            MembershipMessage::decode_payload(
+                MEMBERSHIP_PROTOCOL_VERSION,
+                MembershipMessage::MSG_MARK_CLOUD_TERMINATED,
+                &extra,
+            ),
+            Err(WireError::TrailingBytes(1))
         ));
     }
 }
