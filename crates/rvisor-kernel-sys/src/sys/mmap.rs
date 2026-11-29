@@ -1,12 +1,11 @@
 //! `mmap(2)` — anonymous and file-backed guest memory mapping enforcing Rule H2 and alignment.
 //!
-//! File mappings over an F3 `FileContent` (ExtentFs) are true `MAP_PRIVATE` / `MAP_SHARED`
-//! mappings. Files without one (TmpFs / MemFs) support `MAP_PRIVATE` as a snapshot copied
-//! into anonymous memory; `MAP_SHARED` on them is `ENODEV` until those filesystems are
-//! `FileContent`-backed.
+//! File mappings are true `MAP_PRIVATE` / `MAP_SHARED` mappings of the file's F3
+//! `FileContent` (ExtentFs, and TmpFs / MemFs when the VFS's content host is the
+//! sandbox `MmManager`); a regular file without one is `ENODEV`.
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
+use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_WRITE};
 use rvisor_kernel_arch::arm64::syscall::SYS_MMAP;
 use rvisor_kernel_fs::{CHAR_DEV_ZERO, FileKind};
 
@@ -27,8 +26,6 @@ const MAP_IGNORED: u32 = 0x0800 /* DENYWRITE */
     | 0x4000 /* NORESERVE */
     | 0x8000 /* POPULATE */
     | 0x1_0000 /* NONBLOCK */;
-/// Snapshot copy chunk for files without `FileContent`.
-const COPY_CHUNK: usize = 64 * 1024;
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let addr = args.args[0];
@@ -113,73 +110,21 @@ fn mmap_fd(
         _ => return Errno::ENODEV.into(),
     }
 
-    if let Some(fc) = tri!(vfs.file_content_for_fd(ctx.thread, fd_table, fd)) {
-        return ctx
-            .mm
-            .mmap_file_abi(
-                ctx.thread,
-                ctx.address_space,
-                addr,
-                len,
-                prot,
-                flags,
-                fc,
-                offset,
-                !shared || info.flags.is_writable(),
-            )
-            .map_err(|e| e.to_errno())
-            .into();
-    }
-    if shared {
+    let Some(fc) = tri!(vfs.file_content_for_fd(ctx.thread, fd_table, fd)) else {
         return Errno::ENODEV.into();
-    }
-    mmap_snapshot(ctx, addr, len, prot, flags, fd, offset)
-}
-
-/// Map a private snapshot and fill it from the file at `offset` (bytes past EOF stay zero).
-fn mmap_snapshot(
-    ctx: &mut SyscallCtx<'_>,
-    addr: u64,
-    len: u64,
-    prot: u32,
-    flags: u32,
-    fd: u32,
-    offset: u64,
-) -> SyscallOutcome {
-    let (vfs, fd_table) = tri!(require_vfs(ctx));
-    let va = tri!(
-        ctx.mm
-            .mmap_file_snapshot_abi(
-                ctx.thread,
-                ctx.address_space,
-                addr,
-                len,
-                PROT_READ | PROT_WRITE,
-                flags,
-            )
-            .map_err(|e| e.to_errno())
-    );
-    let fill = (|| {
-        let mut buf = vec![0u8; COPY_CHUNK.min(len as usize)];
-        let mut done = 0u64;
-        while done < len {
-            let want = ((len - done) as usize).min(COPY_CHUNK);
-            let n = vfs.pread(ctx.thread, fd_table, fd, offset + done, &mut buf[..want])?;
-            if n == 0 {
-                break;
-            }
-            ctx.copy_out(va + done, &buf[..n])?;
-            done += n as u64;
-        }
-        if prot != PROT_READ | PROT_WRITE {
-            ctx.mm
-                .mprotect_abi(ctx.thread, ctx.address_space, va, len, prot)
-                .map_err(|e| e.to_errno())?;
-        }
-        Ok(va)
-    })();
-    if fill.is_err() {
-        let _ = ctx.mm.munmap(ctx.thread, ctx.address_space, va, len);
-    }
-    fill.into()
+    };
+    ctx.mm
+        .mmap_file_abi(
+            ctx.thread,
+            ctx.address_space,
+            addr,
+            len,
+            prot,
+            flags,
+            fc,
+            offset,
+            !shared || info.flags.is_writable(),
+        )
+        .map_err(|e| e.to_errno())
+        .into()
 }

@@ -993,6 +993,10 @@ mod tests {
                 code: ErrorCode::Unauthorized,
                 message: "grant denied".into(),
             },
+            PagerResponse::Error {
+                code: ErrorCode::QuotaExceeded,
+                message: "past the job bound".into(),
+            },
         ];
 
         for (i, resp) in responses.iter().enumerate() {

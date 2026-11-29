@@ -55,7 +55,7 @@ jobs:
           targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
 
       - name: Restore compiled dependencies (saved by runs on main)
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -129,10 +129,11 @@ jobs:
           target/debug/rvisor local smoke --mode sim
           target/debug/rvisor local smoke --mode sim --strict-g1
           target/debug/rvisor local smoke --mode real --worker null --strict-g1 --bin-dir target/debug
-          cargo test -p rvisor --test cli_and_local_stack cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack
+          cargo test -p rvisor --test cli_and_local_stack -- cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp local_smoke_real_reports_rvrp_endpoint
           cargo test -p rvisor --test local_stack_sigterm sigterm_reaps_real_control_plane_daemons_when_built
           cargo test -p rvisor --test local_remote_listen
-          PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,frontend,m5,data,compute,perf --perf-iters 15
+          cargo test -p rvisor-sdk --test rpc_client
+          PYTHONDONTWRITEBYTECODE=1 timeout 900 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,rpc,frontend,m5,data,compute,perf --perf-iters 15
 
       - name: Real-worker local stack (rvisor-worker + rvisor-warden) and live real-guest Python E2E
         if: steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false'

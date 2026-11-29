@@ -3,68 +3,165 @@
 //!
 //! Multiple independent [`MemFs`] instances can be mounted simultaneously inside one
 //! [`crate::Vfs`]: each owns its own isolated [`Filesystem`] `TableSet` (Hazard A:F7.1),
-//! while regular-file byte buffers live in [`MemFileStore`] keyed by globally unique
+//! while regular-file bytes live in [`MemFileStore`] keyed by globally unique
 //! `backend_id`s and are automatically reclaimed when an unlinked inode drops to 0 pins.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::host;
-use rvisor_kernel_core::kind::{Dentry, Inode};
+use rvisor_kernel_core::kind::{Dentry, FileContent, Inode};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 
 use crate::abi::{Dirent, OpenFlags, PollEvents, SeekFrom, Stat};
+use crate::extentfs::FileContentHost;
 use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking};
 use crate::name::host_to_errno;
 use crate::ops::{FileKind, FileOpContext, FileOps};
 
-/// Shared in-memory regular-file data store backing [`MemFs`] regular files across all
-/// mounted [`MemFs`] instances in a [`crate::Vfs`].
+/// Bytes of one regular file: inline until first `mmap`, then an F3 `FileContent`
+/// (page cache shared with every mapping) for the rest of its life.
+enum MemFile {
+    Inline(Vec<u8>),
+    Paged(Handle<FileContent>),
+}
+
+type FileCell = Arc<RwLock<MemFile>>;
+
+/// Shared regular-file data store backing [`MemFs`] / [`crate::TmpFs`] regular files across
+/// all mounted instances in a [`crate::Vfs`].
+///
+/// Files start as inline byte vectors (cheapest create, read and append). With a content
+/// host ([`Self::with_content_host`], the sandbox's `MmManager`) [`Self::file_content`]
+/// moves a file into a `FileContent` on its first `mmap`, so `MAP_SHARED` / `MAP_PRIVATE`
+/// map the page cache that `read` / `write` / `truncate` then use.
 pub struct MemFileStore {
     next_id: AtomicU64,
-    buffers: RwLock<HashMap<u64, Arc<RwLock<Vec<u8>>>>>,
+    buffers: RwLock<HashMap<u64, FileCell>>,
+    content: Option<Arc<dyn FileContentHost>>,
+    ever_paged: AtomicBool,
+}
+
+fn io_err(e: Errno) -> Errno {
+    if e == Errno::ENOENT { Errno::EIO } else { e }
 }
 
 impl MemFileStore {
+    /// Store whose files are never `mmap`able (`mmap` sees no `FileContent`).
     pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Store whose files move into `content` (the sandbox's `MmManager`) on first `mmap`.
+    pub fn with_content_host(content: Arc<dyn FileContentHost>) -> Arc<Self> {
         Arc::new(Self {
-            next_id: AtomicU64::new(1),
-            buffers: RwLock::new(HashMap::new()),
+            content: Some(content),
+            ..Self::default()
         })
     }
 
-    /// Allocate a fresh empty regular-file byte buffer and return its `backend_id`.
+    /// Allocate a fresh empty regular file and return its `backend_id`.
     pub fn alloc_buffer(&self) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.buffers
             .write()
             .unwrap()
-            .insert(id, Arc::new(RwLock::new(Vec::new())));
+            .insert(id, Arc::new(RwLock::new(MemFile::Inline(Vec::new()))));
         id
     }
 
-    /// Free the byte buffer for `backend_id` (invoked on final inode reclamation).
-    pub fn remove_buffer(&self, backend_id: u64) {
-        let _ = self.remove_buffer_len(backend_id);
-    }
-
-    /// Free the byte buffer for `backend_id` and return how many content bytes were freed.
-    pub fn remove_buffer_len(&self, backend_id: u64) -> usize {
-        if backend_id == 0 {
+    /// Free `backend_id` (final inode reclamation) and return how many content bytes it
+    /// held. A file still mapped lives on until its last mapping goes away.
+    pub fn remove_buffer(&self, thread: &RegisteredThread, backend_id: u64) -> u64 {
+        let Some(cell) = self.buffers.write().unwrap().remove(&backend_id) else {
             return 0;
-        }
-        self.buffers
-            .write()
-            .unwrap()
-            .remove(&backend_id)
-            .map_or(0, |b| b.read().unwrap().len())
+        };
+        self.release(thread, &cell)
     }
 
-    /// Look up the byte buffer for `backend_id`.
-    pub fn get_buffer(&self, backend_id: u64) -> Option<Arc<RwLock<Vec<u8>>>> {
-        self.buffers.read().unwrap().get(&backend_id).cloned()
+    fn release(&self, thread: &RegisteredThread, cell: &FileCell) -> u64 {
+        match &*cell.read().unwrap() {
+            MemFile::Inline(data) => data.len() as u64,
+            MemFile::Paged(fc) => {
+                let content = self.content.as_ref().expect("paged files have a host");
+                let size = content.file_size(*fc).unwrap_or(0);
+                content.release_file_content(thread, *fc);
+                size
+            }
+        }
+    }
+
+    /// Release every file now (sandbox teardown, after the address spaces are destroyed
+    /// and before the content host is dropped); later inode frees are no-ops.
+    pub fn release_all(&self, thread: &RegisteredThread) {
+        let cells: Vec<FileCell> = self.buffers.write().unwrap().drain().map(|e| e.1).collect();
+        for cell in &cells {
+            self.release(thread, cell);
+        }
+    }
+
+    fn cell(&self, backend_id: u64) -> Result<FileCell, Errno> {
+        self.buffers
+            .read()
+            .unwrap()
+            .get(&backend_id)
+            .cloned()
+            .ok_or(Errno::EIO)
+    }
+
+    /// The `FileContent` of `backend_id` for `mmap`, moving an inline file into the content
+    /// host (and publishing it as `inode`'s `InodeMeta::content`) on first use. `None` without
+    /// a content host.
+    pub fn file_content(
+        &self,
+        thread: &RegisteredThread,
+        backend_id: u64,
+        fs: &Filesystem,
+        inode: Handle<Inode>,
+    ) -> Result<Option<Handle<FileContent>>, Errno> {
+        let Some(content) = &self.content else {
+            return Ok(None);
+        };
+        let cell = self.cell(backend_id)?;
+        let mut file = cell.write().unwrap();
+        let data = match &*file {
+            MemFile::Paged(fc) => return Ok(Some(*fc)),
+            MemFile::Inline(data) => data,
+        };
+        let fc = content.create_file_content(thread, 0, None)?;
+        if let Err(e) = content.write_file(fc, 0, data) {
+            content.release_file_content(thread, fc);
+            return Err(e);
+        }
+        *file = MemFile::Paged(fc);
+        self.ever_paged.store(true, Ordering::Release);
+        drop(file);
+        fs.attach_file_content(inode, fc)?;
+        Ok(Some(fc))
+    }
+
+    /// Whether any file has moved into a `FileContent` since the store was made. Snapshots
+    /// do not capture those pages, and a mapping can outlive the file.
+    pub fn ever_paged(&self) -> bool {
+        self.ever_paged.load(Ordering::Acquire)
+    }
+
+    /// Current byte length of `backend_id`.
+    pub fn file_size(&self, backend_id: u64) -> Result<u64, Errno> {
+        match &*self.cell(backend_id)?.read().unwrap() {
+            MemFile::Inline(data) => Ok(data.len() as u64),
+            MemFile::Paged(fc) => self.paged_size(*fc),
+        }
+    }
+
+    fn host(&self) -> &Arc<dyn FileContentHost> {
+        self.content.as_ref().expect("paged files have a host")
+    }
+
+    fn paged_size(&self, fc: Handle<FileContent>) -> Result<u64, Errno> {
+        self.host().file_size(fc).map_err(io_err)
     }
 
     /// Truncate or extend `backend_id` to `new_len` bytes (zero-filling on growth).
@@ -73,27 +170,103 @@ impl MemFileStore {
     }
 
     /// Truncate or extend `backend_id` to `new_len` bytes, enforcing optional filesystem
-    /// byte quotas via [`Filesystem::adjust_bytes`].
+    /// byte quotas via [`Filesystem::adjust_bytes`]. Shrinking a mapped file unmaps the
+    /// dropped pages from every address space before returning.
     pub fn truncate_with_fs(
         &self,
         backend_id: u64,
         new_len: u64,
         fs: Option<&Filesystem>,
     ) -> Result<(), Errno> {
-        let buf = self.get_buffer(backend_id).ok_or(Errno::ENOENT)?;
         let len = usize::try_from(new_len).map_err(|_| Errno::EFBIG)?;
-        let mut data = buf.write().unwrap();
-        let old_len = data.len();
+        i64::try_from(new_len).map_err(|_| Errno::EFBIG)?;
+        let cell = self.cell(backend_id).map_err(|_| Errno::ENOENT)?;
+        let mut file = cell.write().unwrap();
+        let old_len = match &*file {
+            MemFile::Inline(data) => data.len() as u64,
+            MemFile::Paged(fc) => self.paged_size(*fc)?,
+        };
+        let delta = new_len as i64 - old_len as i64;
         if let Some(fs) = fs {
-            if len > old_len {
-                let delta = i64::try_from(len - old_len).map_err(|_| Errno::EFBIG)?;
+            if delta > 0 {
                 fs.adjust_bytes(delta)?;
-            } else if old_len > len {
-                let delta = i64::try_from(old_len - len).unwrap_or(i64::MAX);
-                let _ = fs.adjust_bytes(-delta);
+            } else {
+                let _ = fs.adjust_bytes(delta);
             }
         }
-        data.resize(len, 0);
+        match &mut *file {
+            MemFile::Inline(data) => data.resize(len, 0),
+            MemFile::Paged(fc) => {
+                if let Err(e) = self.host().truncate_file(*fc, new_len) {
+                    if let Some(fs) = fs {
+                        let _ = fs.adjust_bytes(-delta);
+                    }
+                    return Err(io_err(e));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write `src` at `offset` (at EOF for `O_APPEND`), reserving quota for growth.
+    /// Returns the end offset of the write.
+    fn write_file(&self, ctx: &FileOpContext<'_>, offset: u64, src: &[u8]) -> Result<u64, Errno> {
+        if src.is_empty() {
+            return Ok(offset);
+        }
+        let cell = self.cell(ctx.backend_id)?;
+        let mut file = cell.write().unwrap();
+        let size = match &*file {
+            MemFile::Inline(data) => data.len() as u64,
+            MemFile::Paged(fc) => self.paged_size(*fc)?,
+        };
+        let off = if ctx.flags.contains(OpenFlags::APPEND) {
+            size
+        } else {
+            offset
+        };
+        let end = off.checked_add(src.len() as u64).ok_or(Errno::EFBIG)?;
+        let end_usize = usize::try_from(end).map_err(|_| Errno::EFBIG)?;
+        let growth = i64::try_from(end.saturating_sub(size)).map_err(|_| Errno::EFBIG)?;
+        if let Some(fs) = ctx.fs {
+            fs.adjust_bytes(growth)?;
+        }
+        let new_size = match &mut *file {
+            MemFile::Inline(data) => {
+                if end_usize > data.len() {
+                    data.resize(end_usize, 0);
+                }
+                data[off as usize..end_usize].copy_from_slice(src);
+                data.len() as u64
+            }
+            MemFile::Paged(fc) => {
+                if let Err(e) = self.host().write_file(*fc, off, src) {
+                    if let Some(fs) = ctx.fs {
+                        let _ = fs.adjust_bytes(-growth);
+                    }
+                    return Err(io_err(e));
+                }
+                size.max(end)
+            }
+        };
+        drop(file);
+        if let Some(fs) = ctx.fs {
+            let now = host().realtime_nanos();
+            let _ = fs.update_inode_meta(ctx.inode, |m| {
+                m.size = self.file_size(ctx.backend_id).unwrap_or(new_size);
+                m.mtime_ns = now;
+                m.ctime_ns = now;
+            });
+        }
+        Ok(end)
+    }
+
+    /// Positional write without quota accounting (initial contents of a new file).
+    pub(crate) fn write_initial(&self, backend_id: u64, src: &[u8]) -> Result<(), Errno> {
+        match &mut *self.cell(backend_id)?.write().unwrap() {
+            MemFile::Inline(data) => data.extend_from_slice(src),
+            MemFile::Paged(_) => return Err(Errno::EIO),
+        }
         Ok(())
     }
 }
@@ -103,6 +276,8 @@ impl Default for MemFileStore {
         Self {
             next_id: AtomicU64::new(1),
             buffers: RwLock::new(HashMap::new()),
+            content: None,
+            ever_paged: AtomicBool::new(false),
         }
     }
 }
@@ -123,50 +298,28 @@ impl FileOps for MemFileStore {
         if !ctx.flags.is_readable() {
             return Err(Errno::EBADF);
         }
-        let buf_arc = self.get_buffer(ctx.backend_id).ok_or(Errno::EIO)?;
-        let data = buf_arc.read().unwrap();
-        let off = offset as usize;
-        if off >= data.len() || dst.is_empty() {
-            return Ok(0);
+        let cell = self.cell(ctx.backend_id)?;
+        let file = cell.read().unwrap();
+        match &*file {
+            MemFile::Inline(data) => {
+                let off = offset as usize;
+                if offset >= data.len() as u64 || dst.is_empty() {
+                    return Ok(0);
+                }
+                let n = (data.len() - off).min(dst.len());
+                dst[..n].copy_from_slice(&data[off..off + n]);
+                Ok(n)
+            }
+            MemFile::Paged(fc) => self.host().read_file(*fc, offset, dst).map_err(io_err),
         }
-        let n = (data.len() - off).min(dst.len());
-        dst[..n].copy_from_slice(&data[off..off + n]);
-        Ok(n)
     }
 
     fn write(&self, ctx: &FileOpContext<'_>, src: &[u8]) -> Result<usize, Errno> {
         if !ctx.flags.is_writable() {
             return Err(Errno::EBADF);
         }
-        let buf_arc = self.get_buffer(ctx.backend_id).ok_or(Errno::EIO)?;
-        let mut data = buf_arc.write().unwrap();
-        let write_off = if ctx.flags.contains(OpenFlags::APPEND) {
-            data.len() as u64
-        } else {
-            ctx.offset.load(Ordering::Acquire)
-        };
-        let off = usize::try_from(write_off).map_err(|_| Errno::EFBIG)?;
-        let end = off.checked_add(src.len()).ok_or(Errno::EFBIG)?;
-        if end > data.len() {
-            if let Some(fs) = ctx.fs {
-                let growth = i64::try_from(end - data.len()).map_err(|_| Errno::EFBIG)?;
-                fs.adjust_bytes(growth)?;
-            }
-            data.resize(end, 0);
-        }
-        data[off..end].copy_from_slice(src);
-        let new_size = data.len() as u64;
-        drop(data);
-
-        ctx.offset.store(end as u64, Ordering::Release);
-        if let Some(fs) = ctx.fs {
-            let now = host().realtime_nanos();
-            let _ = fs.update_inode_meta(ctx.inode, |m| {
-                m.size = new_size;
-                m.mtime_ns = now;
-                m.ctime_ns = now;
-            });
-        }
+        let end = self.write_file(ctx, ctx.offset.load(Ordering::Acquire), src)?;
+        ctx.offset.store(end, Ordering::Release);
         Ok(src.len())
     }
 
@@ -174,35 +327,7 @@ impl FileOps for MemFileStore {
         if !ctx.flags.is_writable() {
             return Err(Errno::EBADF);
         }
-        let buf_arc = self.get_buffer(ctx.backend_id).ok_or(Errno::EIO)?;
-        let mut data = buf_arc.write().unwrap();
-        // Linux appends on `O_APPEND` regardless of the `pwrite` offset.
-        let offset = if ctx.flags.contains(OpenFlags::APPEND) {
-            data.len() as u64
-        } else {
-            offset
-        };
-        let off = usize::try_from(offset).map_err(|_| Errno::EFBIG)?;
-        let end = off.checked_add(src.len()).ok_or(Errno::EFBIG)?;
-        if end > data.len() {
-            if let Some(fs) = ctx.fs {
-                let growth = i64::try_from(end - data.len()).map_err(|_| Errno::EFBIG)?;
-                fs.adjust_bytes(growth)?;
-            }
-            data.resize(end, 0);
-        }
-        data[off..end].copy_from_slice(src);
-        let new_size = data.len() as u64;
-        drop(data);
-
-        if let Some(fs) = ctx.fs {
-            let now = host().realtime_nanos();
-            let _ = fs.update_inode_meta(ctx.inode, |m| {
-                m.size = new_size;
-                m.mtime_ns = now;
-                m.ctime_ns = now;
-            });
-        }
+        self.write_file(ctx, offset, src)?;
         Ok(src.len())
     }
 
@@ -215,9 +340,7 @@ impl FileOps for MemFileStore {
             SeekFrom::Start(pos) => pos,
             SeekFrom::Current(delta) => cur.checked_add_signed(delta).ok_or(Errno::EINVAL)?,
             SeekFrom::End(delta) => {
-                let len = self
-                    .get_buffer(ctx.backend_id)
-                    .map_or(0, |b| b.read().unwrap().len() as u64);
+                let len = self.file_size(ctx.backend_id).unwrap_or(0);
                 len.checked_add_signed(delta).ok_or(Errno::EINVAL)?
             }
         };
@@ -375,15 +498,15 @@ impl FsBacking for MemFsBacking {
 
     fn on_inode_free_with_thread(
         &self,
-        _thread: &RegisteredThread,
+        thread: &RegisteredThread,
         _ino: u64,
         _inode: Handle<Inode>,
         file_kind: FileKind,
         backend_id: u64,
         _nlink: u32,
     ) {
-        if file_kind == FileKind::REGULAR && backend_id != 0 {
-            self.store.remove_buffer(backend_id);
+        if file_kind == FileKind::REGULAR {
+            self.store.remove_buffer(thread, backend_id);
         }
     }
 }
@@ -435,18 +558,16 @@ impl MemFs {
         contents: &[u8],
     ) -> Result<(Handle<Dentry>, Handle<Inode>), Errno> {
         let backend_id = self.store.alloc_buffer();
-        if let Some(buf) = self.store.get_buffer(backend_id) {
-            buf.write().unwrap().extend_from_slice(contents);
-        }
         let mut spec = CreateInodeSpec::regular(mode_perms, backend_id);
         spec.size = contents.len() as u64;
-        match self.fs.create_entry(thread, parent, name, &spec, false) {
-            Ok(pair) => Ok(pair),
-            Err(e) => {
-                self.store.remove_buffer(backend_id);
-                Err(e)
-            }
+        let res = self
+            .store
+            .write_initial(backend_id, contents)
+            .and_then(|()| self.fs.create_entry(thread, parent, name, &spec, false));
+        if res.is_err() {
+            self.store.remove_buffer(thread, backend_id);
         }
+        res
     }
 
     /// Convenience helper to create a subdirectory under `parent`.
