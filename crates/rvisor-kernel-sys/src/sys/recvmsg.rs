@@ -13,7 +13,7 @@ use rvisor_kernel_table::RegisteredThread;
 
 use crate::sys::_sock::{
     ARM64_SYS_RECVMSG, MAX_CMSG_LEN, MAX_RW_COUNT, MAX_SOCK_IO, UIO_MAXIOV, fd_from_arg,
-    is_fd_nonblock, require_net, wait_for_fd_readiness,
+    require_net, retry_fd_blocking,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -100,26 +100,11 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let max_rights = max_rights_for_cmsg_buf(cmsg_cap, false);
     let dontwait = flags.contains(MsgFlags::DONTWAIT);
 
-    let out = loop {
-        match net.recvmsg(vfs, ctx.thread, fd_table, fd, &mut buf, flags, max_rights) {
-            Ok(out) => break out,
-            Err(Errno::EAGAIN) => {
-                if dontwait {
-                    return Errno::EAGAIN.into();
-                }
-                let nonblock = match is_fd_nonblock(vfs, ctx.thread, fd_table, fd) {
-                    Ok(nb) => nb,
-                    Err(err) => return err.into(),
-                };
-                if nonblock {
-                    return Errno::EAGAIN.into();
-                }
-                if let Err(outcome) = wait_for_fd_readiness(ctx, fd, PollEvents::IN) {
-                    return outcome;
-                }
-            }
-            Err(err) => return err.into(),
-        }
+    let out = match retry_fd_blocking(ctx, fd, PollEvents::IN, dontwait, |ctx| {
+        net.recvmsg(vfs, ctx.thread, fd_table, fd, &mut buf, flags, max_rights)
+    }) {
+        Ok(out) => out,
+        Err(outcome) => return outcome,
     };
 
     // Scatter received bytes into guest iovecs.

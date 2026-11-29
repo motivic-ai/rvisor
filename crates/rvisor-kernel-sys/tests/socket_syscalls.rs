@@ -26,10 +26,10 @@ use rvisor_kernel_abi::epoll::{
 };
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::{
-    AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, O_CREAT,
-    O_NONBLOCK, O_RDONLY, O_RDWR,
+    AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, O_APPEND,
+    O_CREAT, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR,
 };
-use rvisor_kernel_abi::signal::{SIGTERM, SigInfo};
+use rvisor_kernel_abi::signal::{SIGPIPE, SIGTERM, SigInfo};
 use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
 use rvisor_kernel_arch::arm64::syscall as arm64_sys;
@@ -38,7 +38,7 @@ use rvisor_kernel_arch::x86_64::syscall as x86_sys;
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
 use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Host, HostError, HostRegion, RegionId, init_host};
-use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, Vfs};
+use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, OpenFlags, PtyIoctl, Vfs};
 use rvisor_kernel_mm::{FaultError, FaultResolution, MmError};
 use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, MsgFlags, PeerCredentials, SHUT_WR, SOCK_DGRAM,
@@ -1904,4 +1904,1151 @@ fn blocking_recv_wakeup_signal_interrupt_and_external_connect_completion() {
         pump.join().expect("join pump");
         env.teardown();
     }
+}
+
+// ============================================================================
+// 6. PR #183 review regression tests:
+//    - Critical: half-closed / noisy-readiness blocking send/write NEVER spins
+//      and yields immediately to signal & transparent STW
+//    - High: blocking connect(2) survives transparent STW (no EALREADY/EISCONN)
+//      and returns EINTR on signal
+//    - Medium #1: openat(dev_fd, "tty", ...) propagates controlling TTY
+//    - Medium #2: EPIPE queues SIGPIPE on write/writev/sendto/sendmsg unless
+//      MSG_NOSIGNAL is set
+//    - Medium #3: transparent STW preserves relative deadlines on epoll_pwait,
+//      epoll_wait, ppoll, and poll
+//    - Low: sendto(dest_ptr != 0, addrlen = 0), writev(0) writability/O_PATH,
+//      generic ioctl(FIONBIO) on pipes/files, fcntl(F_SETFL) rejecting O_PATH
+// ============================================================================
+
+#[test]
+fn blocking_half_closed_write_and_sendto_no_busy_spin_yields_to_signal_and_stw() {
+    // 6a. Half-closed AF_UNIX SOCK_STREAM (`shutdown(peer, SHUT_WR)` -> `RDHUP` set
+    //     on local end, equivalent to TCP `CloseWait`) with full send buffer MUST
+    //     block in `wait_with_ticket` rather than busy-spinning on `RDHUP`.
+    {
+        let mut env = SocketTestEnv::new(ArchKind::X86_64, 240);
+        let pair_va = GUEST_MEM_BASE + 0x100;
+        expect_ok(
+            env.syscall(
+                x86_sys::SYS_SOCKETPAIR as usize,
+                [AF_UNIX as u64, SOCK_STREAM as u64, 0, pair_va, 0, 0],
+            ),
+            "socketpair stream",
+        );
+        let fd_a = u64::from(env.mm.read_u32(pair_va));
+        let fd_b = u64::from(env.mm.read_u32(pair_va + 4));
+
+        // Peer half-closes its write end -> `fd_a` now reports `POLLIN | POLLRDHUP`.
+        expect_ok(
+            env.syscall(
+                x86_sys::SYS_SHUTDOWN as usize,
+                [fd_b, SHUT_WR as u64, 0, 0, 0, 0],
+            ),
+            "shutdown(fd_b, SHUT_WR)",
+        );
+
+        // Fill `fd_b`'s receive queue using non-blocking sends on `fd_a` until `EAGAIN`.
+        let tx_va = GUEST_MEM_BASE + 0x1000;
+        let chunk = vec![0xABu8; 4096];
+        env.mm.write_bytes(tx_va, &chunk);
+        let mut filled = false;
+        for _ in 0..512 {
+            match env.syscall(
+                x86_sys::SYS_SENDTO as usize,
+                [
+                    fd_a,
+                    tx_va,
+                    chunk.len() as u64,
+                    u64::from(MsgFlags::DONTWAIT.bits()),
+                    0,
+                    0,
+                ],
+            ) {
+                SyscallOutcome::Return(_) => continue,
+                SyscallOutcome::Error(Errno::EAGAIN) => {
+                    filled = true;
+                    break;
+                }
+                other => panic!("unexpected sendto while filling buffer: {other:?}"),
+            }
+        }
+        assert!(filled, "send buffer must fill up to EAGAIN");
+
+        let task_h = env.task_handle;
+
+        // Blocking `sendto` MUST enter interruptible wait and yield to transparent STW.
+        let tasks_stw = Arc::clone(&env.tasks);
+        let stw_thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !tasks_stw.waiters().is_in_interruptible_wait(task_h) {
+                assert!(
+                    Instant::now() < deadline,
+                    "blocking sendto on half-closed socket busy-spun instead of parking"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            tasks_stw.request_stop_all();
+        });
+        let stw_out = env.syscall(
+            x86_sys::SYS_SENDTO as usize,
+            [fd_a, tx_va, chunk.len() as u64, 0, 0, 0],
+        );
+        stw_thread.join().expect("join stw thread");
+        assert_eq!(stw_out, SyscallOutcome::Restart(RestartKind::StopTheWorld));
+        env.tasks.unpark_all();
+
+        // Blocking `write` MUST enter interruptible wait and yield `RestartKind::Sys` on signal.
+        let tasks_sig = Arc::clone(&env.tasks);
+        let tg = env.thread_group;
+        let sig_thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !tasks_sig.waiters().is_in_interruptible_wait(task_h) {
+                assert!(
+                    Instant::now() < deadline,
+                    "blocking write on half-closed socket busy-spun instead of parking"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            let reg = tasks_sig.quiescence().register();
+            tasks_sig
+                .queue_group_signal(tg, SIGTERM, SigInfo::default(), &reg)
+                .expect("queue SIGTERM");
+        });
+        let sig_out = env.syscall(x86_sys::SYS_WRITE as usize, [fd_a, tx_va, 64, 0, 0, 0]);
+        sig_thread.join().expect("join sig thread");
+        assert_eq!(sig_out, SyscallOutcome::Restart(RestartKind::Sys));
+        let _ = env
+            .tasks
+            .dequeue_deliverable_signal(env.owner.as_ref().unwrap(), &env.thread);
+
+        // Blocking `sendto` wakes and completes once peer drains space from `fd_b`.
+        let tasks_bg = Arc::clone(&env.tasks);
+        let vfs_bg = Arc::clone(&env.vfs);
+        let fds_bg = Arc::clone(&env.fds);
+        let net_bg = Arc::clone(&env.net);
+        let reader = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !tasks_bg.waiters().is_in_interruptible_wait(task_h) {
+                assert!(Instant::now() < deadline, "timed out waiting for writer");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let reg = tasks_bg.quiescence().register();
+            let mut drain = vec![0u8; 8192];
+            let _ = net_bg.recvfrom(
+                &vfs_bg,
+                &reg,
+                &fds_bg,
+                fd_b as u32,
+                &mut drain,
+                MsgFlags::DONTWAIT,
+            );
+        });
+        let sent = expect_ok(
+            env.syscall(x86_sys::SYS_SENDTO as usize, [fd_a, tx_va, 64, 0, 0, 0]),
+            "blocking sendto wakes on peer drain",
+        );
+        reader.join().expect("join reader");
+        assert_eq!(sent, 64);
+
+        env.teardown();
+    }
+
+    // 6b. AF_UNIX SOCK_DGRAM with noisy readiness (partial free space < datagram size)
+    //     MUST still block in `wait_with_ticket` and yield to STW rather than spinning.
+    {
+        let mut env = SocketTestEnv::new(ArchKind::Arm64, 241);
+        let pair_va = GUEST_MEM_BASE + 0x100;
+        expect_ok(
+            env.syscall(
+                ARM64_SOCKETPAIR,
+                [AF_UNIX as u64, SOCK_DGRAM as u64, 0, pair_va, 0, 0],
+            ),
+            "socketpair dgram",
+        );
+        let fd_a = u64::from(env.mm.read_u32(pair_va));
+
+        let tx_va = GUEST_MEM_BASE + 0x1000;
+        let dgram = vec![0xCDu8; 4096];
+        env.mm.write_bytes(tx_va, &dgram);
+        let mut filled = false;
+        for _ in 0..512 {
+            match env.syscall(
+                ARM64_SENDTO,
+                [
+                    fd_a,
+                    tx_va,
+                    dgram.len() as u64,
+                    u64::from(MsgFlags::DONTWAIT.bits()),
+                    0,
+                    0,
+                ],
+            ) {
+                SyscallOutcome::Return(_) => continue,
+                SyscallOutcome::Error(Errno::EAGAIN) => {
+                    filled = true;
+                    break;
+                }
+                other => panic!("unexpected dgram sendto while filling: {other:?}"),
+            }
+        }
+        assert!(filled, "dgram queue must fill up to EAGAIN");
+
+        let task_h = env.task_handle;
+        let tasks_stw = Arc::clone(&env.tasks);
+        let stw_thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !tasks_stw.waiters().is_in_interruptible_wait(task_h) {
+                assert!(
+                    Instant::now() < deadline,
+                    "blocking dgram sendto busy-spun instead of parking"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            tasks_stw.request_stop_all();
+        });
+        let out = env.syscall(ARM64_SENDTO, [fd_a, tx_va, dgram.len() as u64, 0, 0, 0]);
+        stw_thread.join().expect("join stw thread");
+        assert_eq!(out, SyscallOutcome::Restart(RestartKind::StopTheWorld));
+        env.tasks.unpark_all();
+
+        env.teardown();
+    }
+}
+
+#[test]
+fn blocking_connect_survives_transparent_stw_and_signal_returns_eintr() {
+    let mut env = SocketTestEnv::new(ArchKind::X86_64, 242);
+
+    // External peer NetStack at 10.0.0.2 listening on TCP port 9095.
+    let peer_id = SandboxNetworkIdentity::new(
+        SandboxId::new(1, 243),
+        DEFAULT_PRIVATE_PREFIX,
+        DEFAULT_CONTROL_PREFIX,
+        Ipv4Addr::new(10, 0, 0, 2),
+        SandboxEpoch(1),
+    );
+    let peer_stack = Arc::new(NetStack::new(peer_id, 4, TcpConfig::default()));
+    let peer_listener = peer_stack.tcp_socket(AF_INET).unwrap();
+    peer_stack
+        .tcp_bind(
+            peer_listener,
+            SocketAddr::new(IpAddrBytes::v4(10, 0, 0, 2), 9095),
+        )
+        .unwrap();
+    peer_stack.tcp_listen(peer_listener, 16).unwrap();
+
+    // Gate controlling whether the NIC pump forwards packets between guest & peer.
+    let pump_enabled = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let pump_enabled_bg = Arc::clone(&pump_enabled);
+    let stop_bg = Arc::clone(&stop);
+    let guest_net_bg = Arc::clone(&env.net);
+    let peer_bg = Arc::clone(&peer_stack);
+    let pump = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut g_tx = VecTxSink::new();
+        let mut p_tx = VecTxSink::new();
+        while !stop_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+            if !pump_enabled_bg.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let now_us = guest_net_bg.now_us();
+            g_tx.clear();
+            guest_net_bg.drain_nic_tx(&mut g_tx);
+            if !g_tx.is_empty() {
+                let batch: Vec<_> = g_tx
+                    .frames
+                    .iter()
+                    .map(|f| (f.meta, f.bytes.as_slice()))
+                    .collect();
+                let _ = peer_bg.process_rx_batch(&batch, now_us);
+            }
+            p_tx.clear();
+            let _ = peer_bg.drain_tx_batch(&mut p_tx, now_us);
+            if !p_tx.is_empty() {
+                let batch: Vec<_> = p_tx
+                    .frames
+                    .iter()
+                    .map(|f| (f.meta, f.bytes.as_slice()))
+                    .collect();
+                guest_net_bg.process_nic_rx(&batch);
+            }
+            if g_tx.is_empty() && p_tx.is_empty() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+
+    let addr_va = GUEST_MEM_BASE + 0x100;
+    let (ok_wire, ok_len) =
+        encode_sockaddr(&LinuxSockAddr::Inet(Ipv4Addr::new(10, 0, 0, 2), 9095), 128);
+    let connect_pc = 0x0040_1004u64;
+    env.tasks.general_regs_mut(env.owner.as_mut().unwrap()).pc = connect_pc;
+
+    // 6c-1. STW during blocking connect: handshake completes AFTER STW resumes.
+    {
+        let cli = expect_ok(
+            env.syscall(
+                x86_sys::SYS_SOCKET as usize,
+                [AF_INET as u64, SOCK_STREAM as u64, 0, 0, 0, 0],
+            ),
+            "cli1 socket",
+        );
+        env.mm.write_bytes(addr_va, &ok_wire);
+        pump_enabled.store(false, Ordering::Release);
+
+        let task_h = env.task_handle;
+        let tasks_stw = Arc::clone(&env.tasks);
+        let stw_thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !tasks_stw.waiters().is_in_interruptible_wait(task_h) {
+                assert!(Instant::now() < deadline, "timed out waiting for connect");
+                thread::sleep(Duration::from_millis(1));
+            }
+            tasks_stw.request_stop_all();
+        });
+
+        let out1 = env.syscall(
+            x86_sys::SYS_CONNECT as usize,
+            [cli, addr_va, u64::from(ok_len), 0, 0, 0],
+        );
+        stw_thread.join().expect("join stw thread");
+        assert_eq!(out1, SyscallOutcome::Restart(RestartKind::StopTheWorld));
+
+        let rec = *env.tasks.restart_record(env.owner.as_ref().unwrap());
+        assert!(rec.is_active(), "RestartRecord must be active after STW");
+        assert!(rec.bypass_seccomp(), "STW restart must bypass seccomp");
+        assert_eq!(rec.syscall_nr, x86_sys::SYS_CONNECT);
+        assert_eq!(rec.pinned_aux, connect_pc);
+        assert_eq!(rec.args[0], cli);
+
+        // Unpark, corrupt guest sockaddr buffer to prove resume skips `read_sockaddr`
+        // and `connect_with_creds`, and enable NIC pump so the handshake completes.
+        env.tasks.unpark_all();
+        env.mm.write_bytes(addr_va, &[0xFFu8; 16]);
+        pump_enabled.store(true, Ordering::Release);
+
+        let out2 = env.syscall(
+            x86_sys::SYS_CONNECT as usize,
+            [cli, addr_va, u64::from(ok_len), 0, 0, 0],
+        );
+        assert_eq!(
+            out2,
+            SyscallOutcome::Return(0),
+            "resumed connect after STW must complete with 0 (not EALREADY/EISCONN)"
+        );
+        assert!(
+            !env.tasks
+                .restart_record(env.owner.as_ref().unwrap())
+                .is_active(),
+            "RestartRecord must be cleared once connect completes"
+        );
+    }
+
+    // 6c-2. STW during blocking connect where handshake completes WHILE parked:
+    //       resuming MUST still return 0 (NOT EISCONN)!
+    {
+        let cli2 = expect_ok(
+            env.syscall(
+                x86_sys::SYS_SOCKET as usize,
+                [AF_INET as u64, SOCK_STREAM as u64, 0, 0, 0, 0],
+            ),
+            "cli2 socket",
+        );
+        env.mm.write_bytes(addr_va, &ok_wire);
+        pump_enabled.store(false, Ordering::Release);
+
+        let task_h = env.task_handle;
+        let tasks_stw = Arc::clone(&env.tasks);
+        let stw_thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !tasks_stw.waiters().is_in_interruptible_wait(task_h) {
+                assert!(Instant::now() < deadline, "timed out waiting for connect2");
+                thread::sleep(Duration::from_millis(1));
+            }
+            tasks_stw.request_stop_all();
+        });
+
+        let out1 = env.syscall(
+            x86_sys::SYS_CONNECT as usize,
+            [cli2, addr_va, u64::from(ok_len), 0, 0, 0],
+        );
+        stw_thread.join().expect("join stw thread");
+        assert_eq!(out1, SyscallOutcome::Restart(RestartKind::StopTheWorld));
+
+        // Let the handshake finish completely BEFORE resuming the connect syscall.
+        pump_enabled.store(true, Ordering::Release);
+        let accept_dl = Instant::now() + Duration::from_secs(3);
+        let mut peer_accepted = 0usize;
+        while Instant::now() < accept_dl {
+            if peer_stack.tcp_accept(peer_listener).is_ok() {
+                peer_accepted += 1;
+                if peer_accepted >= 2 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Give the guest NIC pump a moment to ingest SYN|ACK and transition to Established.
+        thread::sleep(Duration::from_millis(10));
+
+        env.tasks.unpark_all();
+        env.mm.write_bytes(addr_va, &[0xEEu8; 16]);
+        let out2 = env.syscall(
+            x86_sys::SYS_CONNECT as usize,
+            [cli2, addr_va, u64::from(ok_len), 0, 0, 0],
+        );
+        assert_eq!(
+            out2,
+            SyscallOutcome::Return(0),
+            "resumed connect after handshake completed during STW must return 0 (not EISCONN)"
+        );
+    }
+
+    // 6c-3. Signal interrupting blocking connect MUST return EINTR (not RestartKind::Sys)
+    //       and clear any RestartRecord.
+    {
+        let cli3 = expect_ok(
+            env.syscall(
+                x86_sys::SYS_SOCKET as usize,
+                [AF_INET as u64, SOCK_STREAM as u64, 0, 0, 0, 0],
+            ),
+            "cli3 socket",
+        );
+        env.mm.write_bytes(addr_va, &ok_wire);
+        pump_enabled.store(false, Ordering::Release);
+
+        let task_h = env.task_handle;
+        let tasks_sig = Arc::clone(&env.tasks);
+        let tg = env.thread_group;
+        let sig_thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !tasks_sig.waiters().is_in_interruptible_wait(task_h) {
+                assert!(Instant::now() < deadline, "timed out waiting for connect3");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let reg = tasks_sig.quiescence().register();
+            tasks_sig
+                .queue_group_signal(tg, SIGTERM, SigInfo::default(), &reg)
+                .expect("queue SIGTERM");
+        });
+
+        let out = env.syscall(
+            x86_sys::SYS_CONNECT as usize,
+            [cli3, addr_va, u64::from(ok_len), 0, 0, 0],
+        );
+        sig_thread.join().expect("join sig thread");
+        assert_eq!(out, SyscallOutcome::Error(Errno::EINTR));
+        assert!(
+            !env.tasks
+                .restart_record(env.owner.as_ref().unwrap())
+                .is_active(),
+            "RestartRecord must be cleared on EINTR"
+        );
+    }
+
+    stop.store(true, Ordering::Release);
+    pump.join().expect("join pump");
+    env.teardown();
+}
+
+#[test]
+fn epipe_queues_sigpipe_unless_msg_nosignal_and_openat_propagates_ctty() {
+    let mut env = SocketTestEnv::new(ArchKind::X86_64, 244);
+
+    // 6d. SIGPIPE queuing on EPIPE for write, writev, sendto, sendmsg (suppressed by MSG_NOSIGNAL).
+    let pair_va = GUEST_MEM_BASE + 0x100;
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SOCKETPAIR as usize,
+            [AF_UNIX as u64, SOCK_STREAM as u64, 0, pair_va, 0, 0],
+        ),
+        "socketpair",
+    );
+    let fd_a = u64::from(env.mm.read_u32(pair_va));
+    let fd_b = u64::from(env.mm.read_u32(pair_va + 4));
+    expect_ok(
+        env.syscall(x86_sys::SYS_CLOSE as usize, [fd_b, 0, 0, 0, 0, 0]),
+        "close peer",
+    );
+
+    let data_va = GUEST_MEM_BASE + 0x200;
+    env.mm.write_bytes(data_va, b"ping");
+
+    let has_sigpipe = |env: &SocketTestEnv| -> bool {
+        env.tasks
+            .pending_signals(env.owner.as_ref().unwrap(), &env.thread)
+            .contains(SIGPIPE)
+    };
+    let drain_sigpipe = |env: &SocketTestEnv| {
+        let sig = env
+            .tasks
+            .dequeue_deliverable_signal(env.owner.as_ref().unwrap(), &env.thread)
+            .expect("SIGPIPE must be deliverable");
+        assert_eq!(sig.signo, SIGPIPE);
+    };
+
+    // 1. write(2) -> EPIPE + SIGPIPE queued.
+    assert_eq!(
+        env.syscall(x86_sys::SYS_WRITE as usize, [fd_a, data_va, 4, 0, 0, 0]),
+        SyscallOutcome::Error(Errno::EPIPE)
+    );
+    assert!(has_sigpipe(&env), "write EPIPE must queue SIGPIPE");
+    drain_sigpipe(&env);
+    assert!(!has_sigpipe(&env));
+
+    // 2. writev(2) -> EPIPE + SIGPIPE queued.
+    let iov_va = GUEST_MEM_BASE + 0x300;
+    env.mm.write_bytes(
+        iov_va,
+        &LinuxIovec {
+            iov_base: data_va,
+            iov_len: 4,
+        }
+        .encode(),
+    );
+    assert_eq!(
+        env.syscall(x86_sys::SYS_WRITEV as usize, [fd_a, iov_va, 1, 0, 0, 0]),
+        SyscallOutcome::Error(Errno::EPIPE)
+    );
+    assert!(has_sigpipe(&env), "writev EPIPE must queue SIGPIPE");
+    drain_sigpipe(&env);
+
+    // 3. sendto(2) without MSG_NOSIGNAL -> EPIPE + SIGPIPE queued.
+    assert_eq!(
+        env.syscall(x86_sys::SYS_SENDTO as usize, [fd_a, data_va, 4, 0, 0, 0],),
+        SyscallOutcome::Error(Errno::EPIPE)
+    );
+    assert!(has_sigpipe(&env), "sendto EPIPE must queue SIGPIPE");
+    drain_sigpipe(&env);
+
+    // 4. sendto(2) WITH MSG_NOSIGNAL -> EPIPE and NO SIGPIPE!
+    assert_eq!(
+        env.syscall(
+            x86_sys::SYS_SENDTO as usize,
+            [fd_a, data_va, 4, u64::from(MsgFlags::NOSIGNAL.bits()), 0, 0,],
+        ),
+        SyscallOutcome::Error(Errno::EPIPE)
+    );
+    assert!(
+        !has_sigpipe(&env),
+        "sendto with MSG_NOSIGNAL must NOT queue SIGPIPE"
+    );
+
+    // 5. sendmsg(2) without MSG_NOSIGNAL -> EPIPE + SIGPIPE queued.
+    let msg_va = GUEST_MEM_BASE + 0x400;
+    let mh = LinuxMsgHdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        msg_iov: iov_va,
+        msg_iovlen: 1,
+        msg_control: 0,
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    env.mm.write_bytes(msg_va, &mh.encode());
+    assert_eq!(
+        env.syscall(x86_sys::SYS_SENDMSG as usize, [fd_a, msg_va, 0, 0, 0, 0]),
+        SyscallOutcome::Error(Errno::EPIPE)
+    );
+    assert!(has_sigpipe(&env), "sendmsg EPIPE must queue SIGPIPE");
+    drain_sigpipe(&env);
+
+    // 6. sendmsg(2) WITH MSG_NOSIGNAL -> EPIPE and NO SIGPIPE!
+    assert_eq!(
+        env.syscall(
+            x86_sys::SYS_SENDMSG as usize,
+            [fd_a, msg_va, u64::from(MsgFlags::NOSIGNAL.bits()), 0, 0, 0,],
+        ),
+        SyscallOutcome::Error(Errno::EPIPE)
+    );
+    assert!(
+        !has_sigpipe(&env),
+        "sendmsg with MSG_NOSIGNAL must NOT queue SIGPIPE"
+    );
+
+    // 7. Pipe write with closed read end -> EPIPE + SIGPIPE queued.
+    let (pr, pw) = env
+        .vfs
+        .create_pipe(&env.thread, &env.fds, 0)
+        .expect("create_pipe");
+    env.vfs.close(&env.thread, &env.fds, pr).expect("close pr");
+    assert_eq!(
+        env.syscall(
+            x86_sys::SYS_WRITE as usize,
+            [u64::from(pw), data_va, 4, 0, 0, 0],
+        ),
+        SyscallOutcome::Error(Errno::EPIPE)
+    );
+    assert!(has_sigpipe(&env), "pipe write EPIPE must queue SIGPIPE");
+    drain_sigpipe(&env);
+
+    // 6e. Medium #1: `openat(dev_fd, "tty", O_RDWR, 0)` propagates controlling TTY.
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/dev", 0o755)
+        .expect("mkdir /dev");
+    let (_devfs, _devpts) = env
+        .vfs
+        .mount_devfs(&env.thread, env.fs_ctx, b"/dev")
+        .expect("mount_devfs");
+    let master = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/dev/ptmx",
+            OpenFlags::RDWR,
+            0,
+        )
+        .expect("open /dev/ptmx");
+    env.vfs
+        .pty_ioctl(&env.thread, &env.fds, master, PtyIoctl::TiocSPtlck(false))
+        .expect("unlock pty slave");
+    let pty_id = {
+        let pf = env
+            .fds
+            .get_and_pin(&env.thread, env.vfs.file_table(), master)
+            .expect("pin master");
+        let pin = env.thread.pin();
+        let id = env
+            .vfs
+            .file_table()
+            .meta_lockfree(&pin, pf.handle())
+            .expect("master meta")
+            .backend_id;
+        env.vfs.unpin_file(&env.thread, pf);
+        id
+    };
+    env.vfs
+        .set_controlling_tty(env.fs_ctx, Some(pty_id))
+        .expect("set_controlling_tty");
+
+    let dev_path_va = GUEST_MEM_BASE + 0x500;
+    let tty_rel_va = GUEST_MEM_BASE + 0x520;
+    env.mm.write_bytes(dev_path_va, b"/dev\0");
+    env.mm.write_bytes(tty_rel_va, b"tty\0");
+    let dev_fd = expect_ok(
+        env.syscall(
+            x86_sys::SYS_OPENAT as usize,
+            [
+                AT_FDCWD as i64 as u64,
+                dev_path_va,
+                u64::from(O_RDONLY | rvisor_kernel_abi::x86_64::O_DIRECTORY),
+                0,
+                0,
+                0,
+            ],
+        ),
+        "openat /dev",
+    );
+    let tty_fd = expect_ok(
+        env.syscall(
+            x86_sys::SYS_OPENAT as usize,
+            [dev_fd, tty_rel_va, u64::from(O_RDWR), 0, 0, 0],
+        ),
+        "openat(dev_fd, \"tty\") must propagate controlling TTY",
+    );
+    env.vfs
+        .write(&env.thread, &env.fds, master, b"ok\r")
+        .expect("write master");
+    let rx_va = GUEST_MEM_BASE + 0x600;
+    let n = expect_ok(
+        env.syscall(x86_sys::SYS_READ as usize, [tty_fd, rx_va, 16, 0, 0, 0]),
+        "read from openat /dev/tty",
+    );
+    assert!(n >= 2);
+    assert_eq!(&env.mm.read_bytes(rx_va, 2), b"ok");
+
+    env.teardown();
+}
+
+#[test]
+fn stw_preserves_relative_deadlines_on_epoll_pwait_epoll_wait_ppoll_and_poll() {
+    let mut env = SocketTestEnv::new(ArchKind::X86_64, 245);
+
+    let pair_va = GUEST_MEM_BASE + 0x100;
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SOCKETPAIR as usize,
+            [AF_UNIX as u64, SOCK_STREAM as u64, 0, pair_va, 0, 0],
+        ),
+        "socketpair",
+    );
+    let fd_a = u64::from(env.mm.read_u32(pair_va));
+    let epfd = expect_ok(
+        env.syscall(x86_sys::SYS_EPOLL_CREATE1 as usize, [0, 0, 0, 0, 0, 0]),
+        "epoll_create1",
+    );
+
+    // Register quiet `fd_a` for EPOLLIN (12-byte packed x86_64 epoll_event).
+    let ev_va = GUEST_MEM_BASE + 0x200;
+    let mut reg_ev = [0u8; 12];
+    reg_ev[0..4].copy_from_slice(&EPOLLIN.to_le_bytes());
+    reg_ev[4..12].copy_from_slice(&0x1234u64.to_le_bytes());
+    env.mm.write_bytes(ev_va, &reg_ev);
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_EPOLL_CTL as usize,
+            [epfd, EPOLL_CTL_ADD as u64, fd_a, ev_va, 0, 0],
+        ),
+        "epoll_ctl ADD",
+    );
+
+    let out_va = GUEST_MEM_BASE + 0x300;
+    let task_h = env.task_handle;
+
+    // 6f-1. epoll_pwait preserves relative deadline across STW.
+    {
+        let ep_pc = 0x0050_1004u64;
+        env.tasks.general_regs_mut(env.owner.as_mut().unwrap()).pc = ep_pc;
+        let tasks_stw = Arc::clone(&env.tasks);
+        let stw = thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !tasks_stw.waiters().is_in_interruptible_wait(task_h) {
+                assert!(Instant::now() < dl);
+                thread::sleep(Duration::from_millis(1));
+            }
+            tasks_stw.request_stop_all();
+        });
+        let r1 = env.syscall(
+            x86_sys::SYS_EPOLL_PWAIT as usize,
+            [epfd, out_va, 4, 80, 0, 8],
+        );
+        stw.join().expect("join stw");
+        assert_eq!(r1, SyscallOutcome::Restart(RestartKind::StopTheWorld));
+        let rec = *env.tasks.restart_record(env.owner.as_ref().unwrap());
+        assert!(rec.is_active());
+        assert!(rec.bypass_seccomp());
+        assert!(
+            rec.deadline().is_some(),
+            "epoll_pwait must persist deadline"
+        );
+
+        // Unpark and wait past the original 80ms deadline, then resume with a huge
+        // 5000ms arg: it MUST reuse the persisted expired deadline and return 0 promptly!
+        env.tasks.unpark_all();
+        thread::sleep(Duration::from_millis(95));
+        let t0 = Instant::now();
+        let r2 = env.syscall(
+            x86_sys::SYS_EPOLL_PWAIT as usize,
+            [epfd, out_va, 4, 5_000, 0, 8],
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(r2, SyscallOutcome::Return(0));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "resumed epoll_pwait reset its timeout instead of reusing persisted deadline: {elapsed:?}"
+        );
+        assert!(
+            !env.tasks
+                .restart_record(env.owner.as_ref().unwrap())
+                .is_active(),
+            "RestartRecord must clear on TimedOut"
+        );
+    }
+
+    // 6f-2. epoll_wait preserves relative deadline across STW and clears on signal.
+    {
+        let ep_pc = 0x0050_2004u64;
+        env.tasks.general_regs_mut(env.owner.as_mut().unwrap()).pc = ep_pc;
+        let tasks_stw = Arc::clone(&env.tasks);
+        let stw = thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !tasks_stw.waiters().is_in_interruptible_wait(task_h) {
+                assert!(Instant::now() < dl);
+                thread::sleep(Duration::from_millis(1));
+            }
+            tasks_stw.request_stop_all();
+        });
+        let r1 = env.syscall(
+            x86_sys::SYS_EPOLL_WAIT as usize,
+            [epfd, out_va, 4, 2_000, 0, 0],
+        );
+        stw.join().expect("join stw");
+        assert_eq!(r1, SyscallOutcome::Restart(RestartKind::StopTheWorld));
+        let saved_dl = env
+            .tasks
+            .restart_record(env.owner.as_ref().unwrap())
+            .deadline()
+            .expect("epoll_wait must persist deadline");
+        env.tasks.unpark_all();
+
+        // Interrupt resumed epoll_wait with SIGTERM -> Restart(NoHand) + cleared RestartRecord.
+        let tasks_sig = Arc::clone(&env.tasks);
+        let tg = env.thread_group;
+        let sig = thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !tasks_sig.waiters().is_in_interruptible_wait(task_h) {
+                assert!(Instant::now() < dl);
+                thread::sleep(Duration::from_millis(1));
+            }
+            let reg = tasks_sig.quiescence().register();
+            tasks_sig
+                .queue_group_signal(tg, SIGTERM, SigInfo::default(), &reg)
+                .expect("queue SIGTERM");
+        });
+        let r2 = env.syscall(
+            x86_sys::SYS_EPOLL_WAIT as usize,
+            [epfd, out_va, 4, 2_000, 0, 0],
+        );
+        sig.join().expect("join sig");
+        assert_eq!(r2, SyscallOutcome::Restart(RestartKind::NoHand));
+        assert!(saved_dl.expiry_nanos > 0);
+        assert!(
+            !env.tasks
+                .restart_record(env.owner.as_ref().unwrap())
+                .is_active(),
+            "RestartRecord must clear on InterruptedBySignal"
+        );
+        let _ = env
+            .tasks
+            .dequeue_deliverable_signal(env.owner.as_ref().unwrap(), &env.thread);
+    }
+
+    // 6f-3. ppoll preserves relative Timespec deadline across STW without re-reading `tmo_p`.
+    {
+        let pfd_va = GUEST_MEM_BASE + 0x400;
+        let mut pfd = [0u8; 8];
+        pfd[0..4].copy_from_slice(&(fd_a as i32).to_le_bytes());
+        pfd[4..6].copy_from_slice(&(EPOLLIN as u16).to_le_bytes());
+        env.mm.write_bytes(pfd_va, &pfd);
+
+        let tmo_va = GUEST_MEM_BASE + 0x420;
+        let mut ts = [0u8; 16];
+        ts[0..8].copy_from_slice(&0i64.to_le_bytes());
+        ts[8..16].copy_from_slice(&80_000_000i64.to_le_bytes()); // 80 ms
+        env.mm.write_bytes(tmo_va, &ts);
+
+        let ppoll_pc = 0x0050_3004u64;
+        env.tasks.general_regs_mut(env.owner.as_mut().unwrap()).pc = ppoll_pc;
+
+        let tasks_stw = Arc::clone(&env.tasks);
+        let stw = thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !tasks_stw.waiters().is_in_interruptible_wait(task_h) {
+                assert!(Instant::now() < dl);
+                thread::sleep(Duration::from_millis(1));
+            }
+            tasks_stw.request_stop_all();
+        });
+        let r1 = env.syscall(x86_sys::SYS_PPOLL as usize, [pfd_va, 1, tmo_va, 0, 8, 0]);
+        stw.join().expect("join stw");
+        assert_eq!(r1, SyscallOutcome::Restart(RestartKind::StopTheWorld));
+        assert!(
+            env.tasks
+                .restart_record(env.owner.as_ref().unwrap())
+                .deadline()
+                .is_some(),
+            "ppoll must persist deadline"
+        );
+
+        // Unpark, wait past 80ms, and overwrite `tmo_va` with an invalid negative timespec
+        // to prove resumed ppoll reuses the saved deadline and never re-reads `tmo_p`.
+        env.tasks.unpark_all();
+        thread::sleep(Duration::from_millis(95));
+        let mut bad_ts = [0u8; 16];
+        bad_ts[0..8].copy_from_slice(&(-42i64).to_le_bytes());
+        bad_ts[8..16].copy_from_slice(&(-1i64).to_le_bytes());
+        env.mm.write_bytes(tmo_va, &bad_ts);
+
+        let t0 = Instant::now();
+        let r2 = env.syscall(x86_sys::SYS_PPOLL as usize, [pfd_va, 1, tmo_va, 0, 8, 0]);
+        let elapsed = t0.elapsed();
+        assert_eq!(r2, SyscallOutcome::Return(0));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "resumed ppoll took too long: {elapsed:?}"
+        );
+        assert!(
+            !env.tasks
+                .restart_record(env.owner.as_ref().unwrap())
+                .is_active()
+        );
+    }
+
+    // 6f-4. poll preserves relative millisecond deadline across STW.
+    {
+        let pfd_va = GUEST_MEM_BASE + 0x400;
+        let poll_pc = 0x0050_4004u64;
+        env.tasks.general_regs_mut(env.owner.as_mut().unwrap()).pc = poll_pc;
+
+        let tasks_stw = Arc::clone(&env.tasks);
+        let stw = thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !tasks_stw.waiters().is_in_interruptible_wait(task_h) {
+                assert!(Instant::now() < dl);
+                thread::sleep(Duration::from_millis(1));
+            }
+            tasks_stw.request_stop_all();
+        });
+        let r1 = env.syscall(x86_sys::SYS_POLL as usize, [pfd_va, 1, 80, 0, 0, 0]);
+        stw.join().expect("join stw");
+        assert_eq!(r1, SyscallOutcome::Restart(RestartKind::StopTheWorld));
+        assert!(
+            env.tasks
+                .restart_record(env.owner.as_ref().unwrap())
+                .deadline()
+                .is_some(),
+            "poll must persist deadline"
+        );
+
+        env.tasks.unpark_all();
+        thread::sleep(Duration::from_millis(95));
+        let t0 = Instant::now();
+        let r2 = env.syscall(x86_sys::SYS_POLL as usize, [pfd_va, 1, 5_000, 0, 0, 0]);
+        let elapsed = t0.elapsed();
+        assert_eq!(r2, SyscallOutcome::Return(0));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "resumed poll reset its timeout: {elapsed:?}"
+        );
+        assert!(
+            !env.tasks
+                .restart_record(env.owner.as_ref().unwrap())
+                .is_active()
+        );
+    }
+
+    env.teardown();
+}
+
+#[test]
+fn low_edge_cases_sendto_addrlen0_writev_zero_fionbio_generic_and_fcntl_opath() {
+    let mut env = SocketTestEnv::new(ArchKind::X86_64, 246);
+
+    // 6g-1. sendto(dest_ptr != 0, addrlen = 0) treats dest as None on connected sockets;
+    //       negative addrlen still returns EINVAL.
+    let pair_va = GUEST_MEM_BASE + 0x100;
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SOCKETPAIR as usize,
+            [AF_UNIX as u64, SOCK_STREAM as u64, 0, pair_va, 0, 0],
+        ),
+        "socketpair",
+    );
+    let fd_a = u64::from(env.mm.read_u32(pair_va));
+    let fd_b = u64::from(env.mm.read_u32(pair_va + 4));
+
+    let tx_va = GUEST_MEM_BASE + 0x200;
+    let rx_va = GUEST_MEM_BASE + 0x240;
+    let dummy_dest_va = GUEST_MEM_BASE + 0x280;
+    env.mm.write_bytes(tx_va, b"hello");
+
+    let sent = expect_ok(
+        env.syscall(
+            x86_sys::SYS_SENDTO as usize,
+            [fd_a, tx_va, 5, 0, dummy_dest_va, 0],
+        ),
+        "sendto with non-null dest_ptr and addrlen == 0",
+    );
+    assert_eq!(sent, 5);
+    let recvd = expect_ok(
+        env.syscall(x86_sys::SYS_RECVFROM as usize, [fd_b, rx_va, 16, 0, 0, 0]),
+        "recvfrom after sendto addrlen=0",
+    );
+    assert_eq!(recvd, 5);
+    assert_eq!(&env.mm.read_bytes(rx_va, 5), b"hello");
+
+    assert_eq!(
+        env.syscall(
+            x86_sys::SYS_SENDTO as usize,
+            [fd_a, tx_va, 5, 0, dummy_dest_va, (-1i32) as u32 as u64],
+        ),
+        SyscallOutcome::Error(Errno::EINVAL)
+    );
+
+    // 6g-2. writev(iovcnt = 0) and writev(total_requested = 0) validate writability & O_PATH.
+    let file_va = GUEST_MEM_BASE + 0x300;
+    env.mm.write_bytes(file_va, b"/edge.txt\0");
+    let rw_fd = expect_ok(
+        env.syscall(
+            x86_sys::SYS_OPENAT as usize,
+            [
+                AT_FDCWD as i64 as u64,
+                file_va,
+                u64::from(O_CREAT | O_RDWR | O_APPEND),
+                0o644,
+                0,
+                0,
+            ],
+        ),
+        "openat /edge.txt O_CREAT|O_RDWR|O_APPEND",
+    );
+    let ro_fd = expect_ok(
+        env.syscall(
+            x86_sys::SYS_OPENAT as usize,
+            [
+                AT_FDCWD as i64 as u64,
+                file_va,
+                u64::from(O_RDONLY),
+                0,
+                0,
+                0,
+            ],
+        ),
+        "openat /edge.txt O_RDONLY",
+    );
+    let path_fd = expect_ok(
+        env.syscall(
+            x86_sys::SYS_OPENAT as usize,
+            [AT_FDCWD as i64 as u64, file_va, u64::from(O_PATH), 0, 0, 0],
+        ),
+        "openat /edge.txt O_PATH",
+    );
+
+    let zero_iov_va = GUEST_MEM_BASE + 0x340;
+    env.mm.write_bytes(
+        zero_iov_va,
+        &LinuxIovec {
+            iov_base: tx_va,
+            iov_len: 0,
+        }
+        .encode(),
+    );
+
+    assert_eq!(
+        env.syscall(x86_sys::SYS_WRITEV as usize, [ro_fd, 0, 0, 0, 0, 0]),
+        SyscallOutcome::Error(Errno::EBADF)
+    );
+    assert_eq!(
+        env.syscall(
+            x86_sys::SYS_WRITEV as usize,
+            [ro_fd, zero_iov_va, 1, 0, 0, 0],
+        ),
+        SyscallOutcome::Error(Errno::EBADF)
+    );
+    assert_eq!(
+        env.syscall(x86_sys::SYS_WRITEV as usize, [path_fd, 0, 0, 0, 0, 0]),
+        SyscallOutcome::Error(Errno::EBADF)
+    );
+    assert_eq!(
+        env.syscall(
+            x86_sys::SYS_WRITEV as usize,
+            [path_fd, zero_iov_va, 1, 0, 0, 0],
+        ),
+        SyscallOutcome::Error(Errno::EBADF)
+    );
+    assert_eq!(
+        env.syscall(x86_sys::SYS_WRITEV as usize, [rw_fd, 0, 0, 0, 0, 0]),
+        SyscallOutcome::Return(0)
+    );
+    assert_eq!(
+        env.syscall(
+            x86_sys::SYS_WRITEV as usize,
+            [rw_fd, zero_iov_va, 1, 0, 0, 0],
+        ),
+        SyscallOutcome::Return(0)
+    );
+
+    // 6g-3. ioctl(FIONBIO) works generically on pipes & regular files (preserving O_APPEND)
+    //       and rejects O_PATH with EBADF.
+    let (pr, _pw) = env
+        .vfs
+        .create_pipe(&env.thread, &env.fds, 0)
+        .expect("create_pipe");
+    let one_va = GUEST_MEM_BASE + 0x380;
+    let zero_va = GUEST_MEM_BASE + 0x384;
+    env.mm.write_i32(one_va, 1);
+    env.mm.write_i32(zero_va, 0);
+
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_IOCTL as usize,
+            [u64::from(pr), FIONBIO, one_va, 0, 0, 0],
+        ),
+        "ioctl(FIONBIO, 1) on pipe",
+    );
+    let pr_fl = expect_ok(
+        env.syscall(
+            x86_sys::SYS_FCNTL as usize,
+            [u64::from(pr), F_GETFL as u64, 0, 0, 0, 0],
+        ),
+        "fcntl(F_GETFL) on pipe after FIONBIO=1",
+    ) as u32;
+    assert_ne!(
+        pr_fl & O_NONBLOCK,
+        0,
+        "FIONBIO=1 must set O_NONBLOCK on pipe"
+    );
+    assert_eq!(
+        env.syscall(
+            x86_sys::SYS_READ as usize,
+            [u64::from(pr), rx_va, 8, 0, 0, 0]
+        ),
+        SyscallOutcome::Error(Errno::EAGAIN),
+        "non-blocking pipe read after FIONBIO=1 must return EAGAIN"
+    );
+
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_IOCTL as usize,
+            [u64::from(pr), FIONBIO, zero_va, 0, 0, 0],
+        ),
+        "ioctl(FIONBIO, 0) on pipe",
+    );
+    let pr_fl2 = expect_ok(
+        env.syscall(
+            x86_sys::SYS_FCNTL as usize,
+            [u64::from(pr), F_GETFL as u64, 0, 0, 0, 0],
+        ),
+        "fcntl(F_GETFL) on pipe after FIONBIO=0",
+    ) as u32;
+    assert_eq!(pr_fl2 & O_NONBLOCK, 0, "FIONBIO=0 must clear O_NONBLOCK");
+
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_IOCTL as usize,
+            [rw_fd, FIONBIO, one_va, 0, 0, 0],
+        ),
+        "ioctl(FIONBIO, 1) on regular file",
+    );
+    let rw_fl = expect_ok(
+        env.syscall(
+            x86_sys::SYS_FCNTL as usize,
+            [rw_fd, F_GETFL as u64, 0, 0, 0, 0],
+        ),
+        "fcntl(F_GETFL) on regular file",
+    ) as u32;
+    assert_ne!(
+        rw_fl & O_NONBLOCK,
+        0,
+        "FIONBIO=1 must set O_NONBLOCK on file"
+    );
+    assert_ne!(
+        rw_fl & O_APPEND,
+        0,
+        "FIONBIO=1 must preserve O_APPEND on file"
+    );
+
+    assert_eq!(
+        env.syscall(
+            x86_sys::SYS_IOCTL as usize,
+            [path_fd, FIONBIO, one_va, 0, 0, 0],
+        ),
+        SyscallOutcome::Error(Errno::EBADF),
+        "ioctl(FIONBIO) on O_PATH must return EBADF"
+    );
+
+    // 6g-4. fcntl(F_SETFL) rejects O_PATH with EBADF while F_GETFL succeeds.
+    let path_fl = expect_ok(
+        env.syscall(
+            x86_sys::SYS_FCNTL as usize,
+            [path_fd, F_GETFL as u64, 0, 0, 0, 0],
+        ),
+        "fcntl(F_GETFL) on O_PATH",
+    ) as u32;
+    assert_ne!(path_fl & O_PATH, 0);
+    assert_eq!(
+        env.syscall(
+            x86_sys::SYS_FCNTL as usize,
+            [path_fd, F_SETFL as u64, u64::from(O_NONBLOCK), 0, 0, 0],
+        ),
+        SyscallOutcome::Error(Errno::EBADF),
+        "fcntl(F_SETFL) on O_PATH must return EBADF"
+    );
+
+    env.teardown();
 }

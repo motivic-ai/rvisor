@@ -9,6 +9,7 @@ use rvisor_kernel_abi::fcntl::{
     AT_FDCWD, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_NOCTTY, O_NONBLOCK, O_PATH,
     O_TRUNC,
 };
+use rvisor_kernel_abi::signal::{SIGPIPE, SigInfo};
 use rvisor_kernel_arch::ArchKind;
 use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{FileDescription, WaitEntry, WaitQueue};
@@ -21,6 +22,7 @@ use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, RegisteredThread};
 use rvisor_kernel_task::{ClockId, Deadline, TaskTables, WaitKind, WaitResult, WakeKind};
 
+use crate::signal::restart_record_matches;
 use crate::{RestartKind, SyscallCtx, SyscallOutcome};
 
 // Linux arm64 (`include/uapi/asm-generic/unistd.h`) socket syscall numbers.
@@ -211,12 +213,79 @@ impl Drop for WaitEntriesGuard<'_> {
     }
 }
 
-/// Block interruptibly until `fd` reports any bit in `wanted_events` (or `ERR | HUP | RDHUP | NVAL`).
+/// Queue a task-directed `SIGPIPE` on the calling task (POSIX `EPIPE` delivery).
+#[inline]
+pub(crate) fn queue_sigpipe(ctx: &SyscallCtx<'_>) {
+    let _ =
+        ctx.tasks
+            .queue_task_signal(ctx.owner.handle(), SIGPIPE, SigInfo::default(), ctx.thread);
+}
+
+/// Return any armed absolute [`Deadline`] persisted in `RestartRecord` for the
+/// current `(syscall_nr, post_svc_pc)` call site so transparent STW restarts
+/// never reset relative timeouts.
+#[inline]
+pub(crate) fn resumed_restart_deadline(ctx: &SyscallCtx<'_>, current_pc: u64) -> Option<Deadline> {
+    let rec = ctx.tasks.restart_record(ctx.owner);
+    if restart_record_matches(rec, ctx.syscall_nr, current_pc) {
+        rec.deadline()
+    } else {
+        None
+    }
+}
+
+/// Clear `RestartRecord` only if it matches the current `(syscall_nr, post_svc_pc)`
+/// call site, preserving any outer syscall's record (e.g. when called from a signal handler).
+#[inline]
+pub(crate) fn clear_matching_restart_record(ctx: &mut SyscallCtx<'_>, current_pc: u64) {
+    let rec = ctx.tasks.restart_record_mut(ctx.owner);
+    if restart_record_matches(rec, ctx.syscall_nr, current_pc) {
+        rec.clear();
+    }
+}
+
+/// Arm `RestartRecord` for a transparent stop-the-world pause, optionally persisting
+/// an absolute `deadline` so resuming never resets a relative timeout.
+#[inline]
+pub(crate) fn arm_stw_deadline_restart(
+    ctx: &mut SyscallCtx<'_>,
+    current_pc: u64,
+    deadline: Option<Deadline>,
+) {
+    let rec = ctx.tasks.restart_record_mut(ctx.owner);
+    rec.clear();
+    rec.arm(
+        ctx.syscall_nr,
+        rvisor_kernel_task::RestartKind::StopTheWorld,
+        0,
+    );
+    rec.pinned_aux = current_pc;
+    if let Some(dl) = deadline {
+        rec.set_deadline(dl);
+    }
+    rec.set_bypass_seccomp(true);
+}
+
+/// Compute the wait-queue wake mask for `wanted_events`: always include
+/// `ERR | HUP | NVAL`, and include `RDHUP` ONLY when waiting for readability (`IN`).
+#[inline]
+fn readiness_wake_mask(wanted_events: PollEvents) -> PollEvents {
+    let mut mask = wanted_events | PollEvents::ERR | PollEvents::HUP | PollEvents::NVAL;
+    if wanted_events.contains(PollEvents::IN) {
+        mask |= PollEvents::RDHUP;
+    }
+    mask
+}
+
+/// Block interruptibly until `fd` reports any bit in `wanted_events` (or `ERR | HUP | NVAL`,
+/// plus `RDHUP` ONLY when `wanted_events` includes `IN`).
 ///
 /// Registers on the file's `WaitQueue`(s) (`FileOps::wait_queues`) and re-checks
 /// `FileOps::poll_readiness` after `prepare_wait` so wakeups can never be lost.
+/// If the file exposes no wait queues, returns `Err(SyscallOutcome::Error(Errno::EAGAIN))`
+/// unconditionally rather than spinning.
 ///
-/// - On `WaitResult::Woken` (or already ready): returns `Ok(())` so the caller retries.
+/// - On `WaitResult::Woken` (or already ready): returns `Ok(())` so the caller proceeds.
 /// - On `WaitResult::InterruptedBySignal`: returns `Err(SyscallOutcome::Restart(RestartKind::Sys))`.
 /// - On `WaitResult::InterruptedByStop`: returns `Err(SyscallOutcome::Restart(RestartKind::StopTheWorld))`.
 pub(crate) fn wait_for_fd_readiness(
@@ -240,21 +309,12 @@ pub(crate) fn wait_for_fd_readiness(
             }
         };
 
-    let ready_mask =
-        wanted_events | PollEvents::ERR | PollEvents::HUP | PollEvents::RDHUP | PollEvents::NVAL;
-
     if queues.is_empty() {
-        let ev = vfs
-            .with_pinned_file_ops(ctx.thread, file_h, |ops, fctx| Ok(ops.poll_readiness(fctx)))
-            .map_err(SyscallOutcome::Error);
         pinned_guard.unpin(ctx.thread);
-        return match ev {
-            Ok(mask) if !(mask & ready_mask).is_empty() => Ok(()),
-            Ok(_) => Err(SyscallOutcome::Error(Errno::EAGAIN)),
-            Err(outcome) => Err(outcome),
-        };
+        return Err(SyscallOutcome::Error(Errno::EAGAIN));
     }
 
+    let ready_mask = readiness_wake_mask(wanted_events);
     let task = ctx.owner.handle();
     let mut entries_guard = WaitEntriesGuard::new(ctx.tasks);
     for q in queues {
@@ -312,59 +372,167 @@ pub(crate) fn wait_for_fd_readiness(
     wait_outcome
 }
 
+/// Unified blocking-I/O retry loop (mirroring `rvisor-kernel-fs/src/pipe.rs`).
+///
+/// 1. Fast path: runs `op(ctx)` once BEFORE pinning or attaching to wait queues.
+///    Returns immediately on `Ok`, non-`EAGAIN` error, or `EAGAIN` with `dontwait`/`O_NONBLOCK`.
+/// 2. Blocking path: pins `fd`, attaches to `FileOps::wait_queues` using
+///    `readiness_wake_mask(wanted_events)` (`RDHUP` included ONLY for `PollEvents::IN`),
+///    and loops:
+///    - `ticket = prepare_wait(task)`
+///    - retry `op(ctx)` directly (never skipping `wait_with_ticket` based on noisy `poll_readiness`!)
+///    - on `EAGAIN`, block in `wait_with_ticket(WaitKind::Interruptible, None)` so signals
+///      and transparent STW are always observed immediately with zero busy-spin livelock.
+pub(crate) fn retry_fd_blocking<'a, T>(
+    ctx: &mut SyscallCtx<'a>,
+    fd: u32,
+    wanted_events: PollEvents,
+    dontwait: bool,
+    mut op: impl FnMut(&mut SyscallCtx<'a>) -> Result<T, Errno>,
+) -> Result<T, SyscallOutcome> {
+    match op(ctx) {
+        Ok(val) => return Ok(val),
+        Err(Errno::EAGAIN) => {}
+        Err(err) => return Err(SyscallOutcome::Error(err)),
+    }
+
+    if dontwait {
+        return Err(SyscallOutcome::Error(Errno::EAGAIN));
+    }
+
+    let (vfs, fd_table) = require_vfs(ctx).map_err(SyscallOutcome::Error)?;
+    let tasks = ctx.tasks;
+    let pinned = fd_table
+        .get_and_pin(ctx.thread, vfs.file_table(), fd)
+        .map_err(SyscallOutcome::Error)?;
+    let pinned_guard = PinnedFileGuard::new(vfs, pinned);
+    let file_h = pinned_guard.handle();
+
+    let nonblock = {
+        let pin = ctx.thread.pin();
+        vfs.file_table()
+            .status_flags(&pin, file_h)
+            .map(|flags| flags.contains(OpenFlags::NONBLOCK))
+    };
+    let Some(nonblock) = nonblock else {
+        pinned_guard.unpin(ctx.thread);
+        return Err(SyscallOutcome::Error(Errno::EBADF));
+    };
+    if nonblock {
+        pinned_guard.unpin(ctx.thread);
+        return Err(SyscallOutcome::Error(Errno::EAGAIN));
+    }
+
+    let queues =
+        match vfs.with_pinned_file_ops(ctx.thread, file_h, |ops, fctx| Ok(ops.wait_queues(fctx))) {
+            Ok(q) => q,
+            Err(err) => {
+                pinned_guard.unpin(ctx.thread);
+                return Err(SyscallOutcome::Error(err));
+            }
+        };
+
+    if queues.is_empty() {
+        pinned_guard.unpin(ctx.thread);
+        return Err(SyscallOutcome::Error(Errno::EAGAIN));
+    }
+
+    let ready_mask = readiness_wake_mask(wanted_events);
+    let task = ctx.owner.handle();
+    let mut entries_guard = WaitEntriesGuard::new(tasks);
+    for q in queues {
+        match tasks.wait_table().attach(
+            q,
+            WakeKind::Task { task },
+            ready_mask.bits(),
+            0,
+            ctx.thread,
+        ) {
+            Ok(entry) => entries_guard.push(q, entry),
+            Err(err) => {
+                entries_guard.detach_all(ctx.thread);
+                pinned_guard.unpin(ctx.thread);
+                return Err(SyscallOutcome::Error(host_err_to_errno(err)));
+            }
+        }
+    }
+
+    let result = loop {
+        let ticket = tasks.prepare_wait(task);
+        match op(ctx) {
+            Ok(val) => break Ok(val),
+            Err(Errno::EAGAIN) => {}
+            Err(err) => break Err(SyscallOutcome::Error(err)),
+        }
+
+        // Re-check `O_NONBLOCK` in case another thread toggled it via `fcntl`/`FIONBIO`.
+        let now_nonblock = {
+            let pin = ctx.thread.pin();
+            vfs.file_table()
+                .status_flags(&pin, file_h)
+                .is_some_and(|f| f.contains(OpenFlags::NONBLOCK))
+        };
+        if now_nonblock {
+            break Err(SyscallOutcome::Error(Errno::EAGAIN));
+        }
+
+        match tasks.wait_with_ticket(ctx.owner, ctx.thread, ticket, WaitKind::Interruptible, None) {
+            WaitResult::Woken | WaitResult::TimedOut => continue,
+            WaitResult::InterruptedBySignal => {
+                break Err(SyscallOutcome::Restart(RestartKind::Sys));
+            }
+            WaitResult::InterruptedByStop => {
+                break Err(SyscallOutcome::Restart(RestartKind::StopTheWorld));
+            }
+        }
+    };
+
+    entries_guard.detach_all(ctx.thread);
+    pinned_guard.unpin(ctx.thread);
+    result
+}
+
 /// Shared blocking VFS read helper used by `read(2)`.
-pub(crate) fn vfs_read_blocking(
-    ctx: &mut SyscallCtx<'_>,
-    vfs: &Vfs,
-    fd_table: &FdTable,
+pub(crate) fn vfs_read_blocking<'a>(
+    ctx: &mut SyscallCtx<'a>,
+    vfs: &'a Vfs,
+    fd_table: &'a FdTable,
     fd: u32,
     buf: &mut [u8],
 ) -> Result<usize, SyscallOutcome> {
-    loop {
-        match vfs.read_blocking(fd_table, fd, buf, ctx.owner, ctx.thread) {
-            Ok(n) => return Ok(n),
-            Err(Errno::EAGAIN) => {
-                let nonblock =
-                    is_fd_nonblock(vfs, ctx.thread, fd_table, fd).map_err(SyscallOutcome::Error)?;
-                if nonblock {
-                    return Err(SyscallOutcome::Error(Errno::EAGAIN));
-                }
-                wait_for_fd_readiness(ctx, fd, PollEvents::IN)?;
-            }
-            Err(Errno::EINTR) => return Err(SyscallOutcome::Restart(RestartKind::Sys)),
-            Err(Errno::ERESTARTNOINTR) => {
-                return Err(SyscallOutcome::Restart(RestartKind::StopTheWorld));
-            }
-            Err(err) => return Err(SyscallOutcome::Error(err)),
+    match retry_fd_blocking(ctx, fd, PollEvents::IN, false, |ctx| {
+        vfs.read_blocking(fd_table, fd, buf, ctx.owner, ctx.thread)
+    }) {
+        Ok(n) => Ok(n),
+        Err(SyscallOutcome::Error(Errno::EINTR)) => Err(SyscallOutcome::Restart(RestartKind::Sys)),
+        Err(SyscallOutcome::Error(Errno::ERESTARTNOINTR)) => {
+            Err(SyscallOutcome::Restart(RestartKind::StopTheWorld))
         }
+        Err(other) => Err(other),
     }
 }
 
 /// Shared blocking VFS write helper used by `write(2)` and `writev(2)`.
-pub(crate) fn vfs_write_blocking(
-    ctx: &mut SyscallCtx<'_>,
-    vfs: &Vfs,
-    fd_table: &FdTable,
+pub(crate) fn vfs_write_blocking<'a>(
+    ctx: &mut SyscallCtx<'a>,
+    vfs: &'a Vfs,
+    fd_table: &'a FdTable,
     fd: u32,
     data: &[u8],
 ) -> Result<usize, SyscallOutcome> {
-    loop {
-        match vfs.write_blocking(fd_table, fd, data, ctx.owner, ctx.thread) {
-            Ok(n) => return Ok(n),
-            Err(Errno::EAGAIN) => {
-                let nonblock =
-                    is_fd_nonblock(vfs, ctx.thread, fd_table, fd).map_err(SyscallOutcome::Error)?;
-                if nonblock {
-                    return Err(SyscallOutcome::Error(Errno::EAGAIN));
-                }
-                wait_for_fd_readiness(ctx, fd, PollEvents::OUT)?;
-            }
-            Err(Errno::EINTR) => return Err(SyscallOutcome::Restart(RestartKind::Sys)),
-            Err(Errno::ERESTARTNOINTR) => {
-                return Err(SyscallOutcome::Restart(RestartKind::StopTheWorld));
-            }
-            Err(err) => return Err(SyscallOutcome::Error(err)),
+    match retry_fd_blocking(ctx, fd, PollEvents::OUT, false, |ctx| {
+        vfs.write_blocking(fd_table, fd, data, ctx.owner, ctx.thread)
+    }) {
+        Ok(n) => Ok(n),
+        Err(SyscallOutcome::Error(Errno::EINTR)) => Err(SyscallOutcome::Restart(RestartKind::Sys)),
+        Err(SyscallOutcome::Error(Errno::ERESTARTNOINTR)) => {
+            Err(SyscallOutcome::Restart(RestartKind::StopTheWorld))
         }
+        Err(SyscallOutcome::Error(Errno::EPIPE)) => {
+            queue_sigpipe(ctx);
+            Err(SyscallOutcome::Error(Errno::EPIPE))
+        }
+        Err(other) => Err(other),
     }
 }
 
@@ -394,32 +562,20 @@ pub(crate) fn accept_impl(
         }
     }
 
-    loop {
-        match net.accept4(vfs, ctx.thread, fd_table, fd, flags) {
-            Ok((child_fd, peer_addr)) => {
-                if addr_ptr != 0
-                    && let Err(err) = ctx.write_sockaddr(addr_ptr, addrlen_ptr, &peer_addr)
-                {
-                    let _ = vfs.close(ctx.thread, fd_table, child_fd);
-                    return err.into();
-                }
-                return SyscallOutcome::Return(u64::from(child_fd));
-            }
-            Err(Errno::EAGAIN) => {
-                let nonblock = match is_fd_nonblock(vfs, ctx.thread, fd_table, fd) {
-                    Ok(nb) => nb,
-                    Err(err) => return err.into(),
-                };
-                if nonblock {
-                    return Errno::EAGAIN.into();
-                }
-                if let Err(outcome) = wait_for_fd_readiness(ctx, fd, PollEvents::IN) {
-                    return outcome;
-                }
-            }
-            Err(err) => return err.into(),
-        }
+    let (child_fd, peer_addr) = match retry_fd_blocking(ctx, fd, PollEvents::IN, false, |ctx| {
+        net.accept4(vfs, ctx.thread, fd_table, fd, flags)
+    }) {
+        Ok(pair) => pair,
+        Err(outcome) => return outcome,
+    };
+
+    if addr_ptr != 0
+        && let Err(err) = ctx.write_sockaddr(addr_ptr, addrlen_ptr, &peer_addr)
+    {
+        let _ = vfs.close(ctx.thread, fd_table, child_fd);
+        return err.into();
     }
+    SyscallOutcome::Return(u64::from(child_fd))
 }
 
 /// Translate architecture-specific Linux `open(2)`/`openat(2)` flags into [`OpenFlags`].
@@ -492,36 +648,46 @@ pub(crate) fn openat_impl(
         Ok(p) => p,
         Err(err) => return err.into(),
     };
+    let pinned_guard = PinnedFileGuard::new(vfs, pinned);
     let meta = {
         let pin = ctx.thread.pin();
-        vfs.file_table().meta_lockfree(&pin, pinned.handle())
+        vfs.file_table().meta_lockfree(&pin, pinned_guard.handle())
     };
-    vfs.unpin_file(ctx.thread, pinned);
     let Some(meta) = meta else {
+        pinned_guard.unpin(ctx.thread);
         return Errno::EBADF.into();
     };
     if FileKind::from_raw(meta.kind) != FileKind::DIRECTORY || !meta.mount.is_valid() {
+        pinned_guard.unpin(ctx.thread);
         return Errno::ENOTDIR.into();
     }
 
-    let (root, old_cwd) = match vfs
-        .fs_contexts()
-        .pin_root_and_cwd(ctx.thread, vfs.mounts(), fs_ctx)
-    {
-        Ok(pair) => pair,
-        Err(err) => return err.into(),
-    };
-    vfs.unpin_path(ctx.thread, old_cwd);
-    let umask = vfs.fs_contexts().umask(fs_ctx).unwrap_or(0o022);
+    // Keep `pinned_guard` alive until AFTER `pin_path` succeeds so a concurrent
+    // `close` + `rmdir` on a `CLONE_FILES` sibling cannot release `dir_ph` first.
     let dir_ph = PathHandle {
         mount: meta.mount,
         dentry: meta.dentry,
         inode: meta.inode,
     };
     let Some(new_cwd) = vfs.mounts().pin_path(ctx.thread, dir_ph) else {
-        vfs.unpin_path(ctx.thread, root);
+        pinned_guard.unpin(ctx.thread);
         return Errno::ENOENT.into();
     };
+    pinned_guard.unpin(ctx.thread);
+
+    let (root, old_cwd) = match vfs
+        .fs_contexts()
+        .pin_root_and_cwd(ctx.thread, vfs.mounts(), fs_ctx)
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            vfs.unpin_path(ctx.thread, new_cwd);
+            return err.into();
+        }
+    };
+    vfs.unpin_path(ctx.thread, old_cwd);
+    let umask = vfs.fs_contexts().umask(fs_ctx).unwrap_or(0o022);
+    let ctty = vfs.controlling_tty(fs_ctx).ok().flatten();
     let tmp_fs_ctx = match vfs
         .fs_contexts()
         .create(ctx.thread, vfs.mounts(), root, new_cwd, umask)
@@ -529,6 +695,9 @@ pub(crate) fn openat_impl(
         Ok(h) => h,
         Err(err) => return err.into(),
     };
+    if let Some(pty_id) = ctty {
+        let _ = vfs.set_controlling_tty(tmp_fs_ctx, Some(pty_id));
+    }
     let res = vfs.open(ctx.thread, tmp_fs_ctx, fd_table, &path, flags, perms);
     vfs.unpin_fs_context(ctx.thread, tmp_fs_ctx);
     match res {
@@ -585,13 +754,21 @@ pub(crate) fn epoll_wait_impl(
         return Errno::EFAULT.into();
     }
 
+    let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
+    let deadline =
+        resumed_restart_deadline(ctx, current_pc).or_else(|| millis_to_deadline(timeout_ms));
+
     let installed_sigmask = if sigmask_ptr != 0 {
         if sigsetsize != 8 {
+            clear_matching_restart_record(ctx, current_pc);
             return Errno::EINVAL.into();
         }
         let temp_mask = match ctx.read_sigset(sigmask_ptr) {
             Ok(m) => m,
-            Err(err) => return err.into(),
+            Err(err) => {
+                clear_matching_restart_record(ctx, current_pc);
+                return err.into();
+            }
         };
         ctx.tasks.enter_saved_sigmask(ctx.owner, temp_mask);
         true
@@ -599,12 +776,12 @@ pub(crate) fn epoll_wait_impl(
         false
     };
 
-    let deadline = millis_to_deadline(timeout_ms);
     let mut out = vec![EpollEvent::default(); count];
     let res = vfs.epoll_wait(fd_table, epfd, &mut out, deadline, ctx.owner, ctx.thread);
 
     match res {
         Ok(EpollWaitOutcome::Ready(n)) => {
+            clear_matching_restart_record(ctx, current_pc);
             if installed_sigmask {
                 let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
             }
@@ -619,12 +796,14 @@ pub(crate) fn epoll_wait_impl(
             SyscallOutcome::Return(n as u64)
         }
         Ok(EpollWaitOutcome::TimedOut) => {
+            clear_matching_restart_record(ctx, current_pc);
             if installed_sigmask {
                 let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
             }
             SyscallOutcome::Return(0)
         }
         Ok(EpollWaitOutcome::InterruptedBySignal) => {
+            clear_matching_restart_record(ctx, current_pc);
             // Preserve `saved_sigmask` (if installed) so `deliver_pending_signals`
             // embeds the original mask in the signal frame and restores it cleanly.
             SyscallOutcome::Restart(RestartKind::NoHand)
@@ -633,9 +812,11 @@ pub(crate) fn epoll_wait_impl(
             if installed_sigmask {
                 let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
             }
+            arm_stw_deadline_restart(ctx, current_pc, deadline);
             SyscallOutcome::Restart(RestartKind::StopTheWorld)
         }
         Err(err) => {
+            clear_matching_restart_record(ctx, current_pc);
             if installed_sigmask {
                 let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
             }
@@ -653,15 +834,21 @@ pub(crate) fn poll_impl(
     sigmask_ptr: u64,
     sigsetsize: u64,
 ) -> SyscallOutcome {
+    let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
     let (vfs, fd_table) = match require_vfs(ctx) {
         Ok(v) => v,
-        Err(err) => return err.into(),
+        Err(err) => {
+            clear_matching_restart_record(ctx, current_pc);
+            return err.into();
+        }
     };
     let Ok(nfds) = usize::try_from(nfds_raw) else {
+        clear_matching_restart_record(ctx, current_pc);
         return Errno::EINVAL.into();
     };
     let max_nfds = (fd_table.nofile_limit() as usize).clamp(1024, MAX_POLL_NFDS);
     if nfds > max_nfds {
+        clear_matching_restart_record(ctx, current_pc);
         return Errno::EINVAL.into();
     }
 
@@ -669,13 +856,18 @@ pub(crate) fn poll_impl(
     if nfds > 0 {
         let total_bytes = match nfds.checked_mul(POLLFD_WIRE_LEN) {
             Some(b) => b,
-            None => return Errno::EFAULT.into(),
+            None => {
+                clear_matching_restart_record(ctx, current_pc);
+                return Errno::EFAULT.into();
+            }
         };
         if fds_ptr == 0 || fds_ptr.checked_add(total_bytes as u64).is_none() {
+            clear_matching_restart_record(ctx, current_pc);
             return Errno::EFAULT.into();
         }
         let mut raw = vec![0u8; total_bytes];
         if let Err(err) = ctx.copy_in(fds_ptr, &mut raw) {
+            clear_matching_restart_record(ctx, current_pc);
             return err.into();
         }
         for chunk in raw.as_chunks::<POLLFD_WIRE_LEN>().0 {
@@ -691,11 +883,15 @@ pub(crate) fn poll_impl(
 
     let installed_sigmask = if sigmask_ptr != 0 {
         if sigsetsize != 8 {
+            clear_matching_restart_record(ctx, current_pc);
             return Errno::EINVAL.into();
         }
         let temp_mask = match ctx.read_sigset(sigmask_ptr) {
             Ok(m) => m,
-            Err(err) => return err.into(),
+            Err(err) => {
+                clear_matching_restart_record(ctx, current_pc);
+                return err.into();
+            }
         };
         ctx.tasks.enter_saved_sigmask(ctx.owner, temp_mask);
         true
@@ -707,6 +903,7 @@ pub(crate) fn poll_impl(
 
     match res {
         Ok(PollOutcome::Ready(n)) => {
+            clear_matching_restart_record(ctx, current_pc);
             if installed_sigmask {
                 let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
             }
@@ -718,6 +915,7 @@ pub(crate) fn poll_impl(
             SyscallOutcome::Return(n as u64)
         }
         Ok(PollOutcome::TimedOut) => {
+            clear_matching_restart_record(ctx, current_pc);
             if installed_sigmask {
                 let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
             }
@@ -728,14 +926,19 @@ pub(crate) fn poll_impl(
             }
             SyscallOutcome::Return(0)
         }
-        Ok(PollOutcome::InterruptedBySignal) => SyscallOutcome::Restart(RestartKind::NoHand),
+        Ok(PollOutcome::InterruptedBySignal) => {
+            clear_matching_restart_record(ctx, current_pc);
+            SyscallOutcome::Restart(RestartKind::NoHand)
+        }
         Ok(PollOutcome::InterruptedByStop) => {
             if installed_sigmask {
                 let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
             }
+            arm_stw_deadline_restart(ctx, current_pc, deadline);
             SyscallOutcome::Restart(RestartKind::StopTheWorld)
         }
         Err(err) => {
+            clear_matching_restart_record(ctx, current_pc);
             if installed_sigmask {
                 let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
             }

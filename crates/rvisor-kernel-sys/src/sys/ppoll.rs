@@ -4,7 +4,7 @@ use rvisor_kernel_arch::arm64::syscall::SYS_PPOLL as SYS_PPOLL_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_PPOLL as SYS_PPOLL_X86_64;
 use rvisor_kernel_task::{ClockId, Deadline, timespec_to_nanos};
 
-use crate::sys::_sock::poll_impl;
+use crate::sys::_sock::{poll_impl, resumed_restart_deadline};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "ppoll";
@@ -18,7 +18,10 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let sigmask_ptr = args.args[3];
     let sigsetsize = args.args[4];
 
-    let deadline = if tmo_p == 0 {
+    let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
+    let deadline = if let Some(saved) = resumed_restart_deadline(ctx, current_pc) {
+        Some(saved)
+    } else if tmo_p == 0 {
         None
     } else {
         let ts = match ctx.read_timespec(tmo_p) {

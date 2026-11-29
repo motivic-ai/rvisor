@@ -6,8 +6,7 @@ use rvisor_kernel_fs::PollEvents;
 use rvisor_kernel_net::abi::MsgFlags;
 
 use crate::sys::_sock::{
-    ARM64_SYS_RECVFROM, MAX_SOCK_IO, fd_from_arg, is_fd_nonblock, require_net,
-    wait_for_fd_readiness,
+    ARM64_SYS_RECVFROM, MAX_SOCK_IO, fd_from_arg, require_net, retry_fd_blocking,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -47,47 +46,33 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let mut buf = vec![0u8; len];
     let dontwait = flags.contains(MsgFlags::DONTWAIT);
 
-    loop {
-        match net.recvfrom(vfs, ctx.thread, fd_table, fd, &mut buf, flags) {
-            Ok((n, src_addr, _out_flags)) => {
-                let copy_len = n.min(buf.len());
-                if copy_len > 0
-                    && let Err(err) = ctx.copy_out(buf_ptr, &buf[..copy_len])
-                {
+    let (n, src_addr, _out_flags) =
+        match retry_fd_blocking(ctx, fd, PollEvents::IN, dontwait, |ctx| {
+            net.recvfrom(vfs, ctx.thread, fd_table, fd, &mut buf, flags)
+        }) {
+            Ok(res) => res,
+            Err(outcome) => return outcome,
+        };
+
+    let copy_len = n.min(buf.len());
+    if copy_len > 0
+        && let Err(err) = ctx.copy_out(buf_ptr, &buf[..copy_len])
+    {
+        return err.into();
+    }
+    if src_ptr != 0 {
+        match src_addr {
+            Some(addr) => {
+                if let Err(err) = ctx.write_sockaddr(src_ptr, addrlen_ptr, &addr) {
                     return err.into();
                 }
-                if src_ptr != 0 {
-                    match src_addr {
-                        Some(addr) => {
-                            if let Err(err) = ctx.write_sockaddr(src_ptr, addrlen_ptr, &addr) {
-                                return err.into();
-                            }
-                        }
-                        None => {
-                            if let Err(err) = ctx.write_u32(addrlen_ptr, 0) {
-                                return err.into();
-                            }
-                        }
-                    }
-                }
-                return SyscallOutcome::Return(n as u64);
             }
-            Err(Errno::EAGAIN) => {
-                if dontwait {
-                    return Errno::EAGAIN.into();
-                }
-                let nonblock = match is_fd_nonblock(vfs, ctx.thread, fd_table, fd) {
-                    Ok(nb) => nb,
-                    Err(err) => return err.into(),
-                };
-                if nonblock {
-                    return Errno::EAGAIN.into();
-                }
-                if let Err(outcome) = wait_for_fd_readiness(ctx, fd, PollEvents::IN) {
-                    return outcome;
+            None => {
+                if let Err(err) = ctx.write_u32(addrlen_ptr, 0) {
+                    return err.into();
                 }
             }
-            Err(err) => return err.into(),
         }
     }
+    SyscallOutcome::Return(n as u64)
 }

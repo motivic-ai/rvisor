@@ -87,11 +87,15 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             };
             let res = {
                 let pin = ctx.thread.pin();
-                vfs.file_table().set_status_flags(
-                    &pin,
-                    pinned.handle(),
-                    OpenFlags::from_bits(arg as u32),
-                )
+                match vfs.file_table().status_flags(&pin, pinned.handle()) {
+                    Some(cur) if cur.contains(OpenFlags::PATH) => Err(Errno::EBADF),
+                    Some(_) => vfs.file_table().set_status_flags(
+                        &pin,
+                        pinned.handle(),
+                        OpenFlags::from_bits(arg as u32),
+                    ),
+                    None => Err(Errno::EBADF),
+                }
             };
             vfs.unpin_file(ctx.thread, pinned);
             match res {
