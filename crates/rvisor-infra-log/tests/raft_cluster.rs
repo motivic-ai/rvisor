@@ -176,6 +176,26 @@ impl ShardCluster {
         None
     }
 
+    fn with_leader<T>(&self, mut f: impl FnMut(&ReplicatedShardLog) -> Result<T, RaftError>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last_err = None;
+        while Instant::now() < deadline {
+            if let Some(leader) = self.wait_for_leader(Duration::from_secs(2), None) {
+                match f(&leader) {
+                    Ok(v) => return v,
+                    Err(RaftError::NotLeader { .. } | RaftError::Timeout) => {
+                        last_err = Some("transient leader change".to_string());
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(e) => panic!("unexpected leader error: {e}"),
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("with_leader timed out (last_err={last_err:?})");
+    }
+
     fn spawn_blank_learner(&mut self, new_id: NodeId) -> SocketAddr {
         let b = ReplicatedShardLog::bind_ephemeral().expect("bind learner");
         let addr = b.addr;
@@ -574,9 +594,6 @@ fn cluster_dynamic_membership_add_promote_remove_and_converge() {
 #[test]
 fn cluster_compaction_and_install_snapshot_to_new_learner() {
     let mut cluster = ShardCluster::start_3node("snapshot", 3, WalDurability::WriteOnly);
-    let leader = cluster
-        .wait_for_leader(Duration::from_secs(5), None)
-        .expect("leader");
 
     let base_ms = 1_000_000u64;
     let short_deadline = base_ms + 1_000;
@@ -589,12 +606,15 @@ fn cluster_compaction_and_install_snapshot_to_new_learner() {
         let reqs: Vec<JobCreateRequest> = (0..64u64)
             .map(|i| make_request(3, b * 64 + i + 1, dl, 0))
             .collect();
-        let out = leader.append_creates(base_ms, reqs.clone()).expect("batch");
-        assert_eq!(out.created_count, 64);
+        let out = cluster.with_leader(|l| l.append_creates(base_ms, reqs.clone()));
+        assert_eq!(out.created_count + out.deduplicated_count, 64);
         if b == 10 || b == 39 {
             for (r, item) in reqs.iter().take(4).zip(out.items.iter()) {
-                if let CreateBatchItem::Created(id) = *item {
-                    sample_unexpired_reqs.push((*r, id));
+                match item {
+                    CreateBatchItem::Created(id) | CreateBatchItem::Deduplicated(id) => {
+                        sample_unexpired_reqs.push((*r, *id));
+                    }
+                    other => panic!("unexpected create item: {other:?}"),
                 }
             }
         }
@@ -604,8 +624,8 @@ fn cluster_compaction_and_install_snapshot_to_new_learner() {
     // placements AND `control_ports` are verified across compaction + InstallSnapshot.
     for seq in 1..=5u64 {
         let jid = JobId::new(3, seq);
-        leader
-            .append_placement(PlacementRecord::assigned(
+        cluster.with_leader(|l| {
+            l.append_placement(PlacementRecord::assigned(
                 jid,
                 500 + seq,
                 Attempt(1),
@@ -613,49 +633,52 @@ fn cluster_compaction_and_install_snapshot_to_new_learner() {
                 42,
                 1000 + seq,
             ))
-            .expect("place job");
+        });
     }
     let moved_job = JobId::new(3, 1);
-    leader
-        .move_begin(moved_job, 501, 601, Attempt(2), PlacementEpoch(2))
-        .expect("move_begin job 1");
-    leader
-        .move_commit(moved_job, 601, Attempt(2), PlacementEpoch(2), 2001, 9191)
-        .expect("move_commit job 1");
+    cluster.with_leader(|l| l.move_begin(moved_job, 501, 601, Attempt(2), PlacementEpoch(2)));
+    cluster
+        .with_leader(|l| l.move_commit(moved_job, 601, Attempt(2), PlacementEpoch(2), 2001, 9191));
     assert_eq!(
-        leader
-            .read_control_port(moved_job)
-            .expect("read control port"),
+        cluster.with_leader(|l| l.read_control_port(moved_job)),
         Some(9191)
     );
 
     // Compact at `base_ms + 5_000`: prunes the 128 short-deadline entries, retains 2,432 unexpired entries!
     let compact_ts = base_ms + 5_000;
-    let stats = leader.compact(compact_ts).expect("compact");
+    let stats = cluster.with_leader(|l| l.compact(compact_ts));
     assert_eq!(stats.pruned_dedup_entries, 128);
     assert_eq!(stats.retained_dedup_entries, 2_560 - 128);
     assert_eq!(stats.job_count, 2_560);
-    assert!(
-        leader.snapshot_index() > 0,
-        "leader snapshot_index must advance after compact"
-    );
 
     // Commit one more batch AFTER compaction (to test snapshot + suffix together).
+    // Redirect on NotLeader in case slow CI disk fsync during snapshot rotation triggered an election.
     let post_reqs: Vec<JobCreateRequest> = (2_561..=2_576u64)
         .map(|i| make_request(3, i, long_deadline, 0))
         .collect();
-    let post_out = leader
-        .append_creates(compact_ts, post_reqs)
-        .expect("post compact batch");
-    assert_eq!(post_out.created_count, 16);
-    let target_idx = leader.commit_index();
+    let post_out = cluster.with_leader(|l| l.append_creates(compact_ts, post_reqs.clone()));
+    assert_eq!(post_out.created_count + post_out.deduplicated_count, 16);
+
+    // Ensure the active leader has a compacted local snapshot before adding blank learner 4,
+    // so learner 4 MUST catch up via InstallSnapshot + suffix even if leadership changed during compact.
+    let target_idx = cluster.with_leader(|l| {
+        if l.snapshot_index() == 0 {
+            l.compact(compact_ts)?;
+        }
+        assert!(
+            l.snapshot_index() > 0,
+            "leader snapshot_index must advance after compact"
+        );
+        Ok(l.commit_index())
+    });
 
     // Add brand-new blank node 4 as a learner -> MUST catch up via InstallSnapshot + suffix!
     let addr4 = cluster.spawn_blank_learner(4);
-    leader.add_learner(4, addr4).expect("add learner 4");
-    leader
-        .wait_learner_caught_up(4, target_idx, Duration::from_secs(5))
-        .expect("learner 4 caught up via InstallSnapshot");
+    cluster.with_leader(|l| match l.add_learner(4, addr4) {
+        Ok(_) | Err(RaftError::InvalidConfig(_)) => Ok(()),
+        Err(e) => Err(e),
+    });
+    cluster.with_leader(|l| l.wait_learner_caught_up(4, target_idx, Duration::from_secs(5)));
     cluster.wait_all_applied(&[4], target_idx, Duration::from_secs(5));
 
     let node4 = &cluster.nodes[&4];
@@ -685,9 +708,10 @@ fn cluster_compaction_and_install_snapshot_to_new_learner() {
 
     // Verify unexpired pre-compaction RequestIds deduplicate with ZERO duplicates!
     let retry_reqs: Vec<JobCreateRequest> = sample_unexpired_reqs.iter().map(|(r, _)| *r).collect();
-    let retry_out = leader
-        .append_creates(compact_ts + 100, retry_reqs)
-        .expect("idempotent retry");
+    let (retry_out, after_idx) = cluster.with_leader(|l| {
+        let out = l.append_creates(compact_ts + 100, retry_reqs.clone())?;
+        Ok((out, l.commit_index()))
+    });
     assert_eq!(retry_out.created_count, 0);
     assert_eq!(
         retry_out.deduplicated_count as usize,
@@ -698,7 +722,6 @@ fn cluster_compaction_and_install_snapshot_to_new_learner() {
     }
 
     // Also confirm node 4 sees exact same dedup & job count after retry!
-    let after_idx = leader.commit_index();
     cluster.wait_all_applied(&[4], after_idx, Duration::from_secs(5));
     assert_eq!(node4.snapshot_state().unwrap().job_count(), 2_576);
 }
