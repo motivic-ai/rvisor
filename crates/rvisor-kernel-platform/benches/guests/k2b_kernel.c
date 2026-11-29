@@ -155,7 +155,7 @@ static inline uint8_t *phys_to_bytes(uint64_t gpa) {
     return (uint8_t *)(uintptr_t)(DIRECT_MAP_BASE + gpa);
 }
 
-/* Walk guest 4-level page table to translate user VA -> GPA (if present). */
+/* Walk guest 4-level page table to translate user VA -> GPA (if present and user-accessible). */
 static int translate_user_va(struct K2bShared *st, uint64_t va, uint64_t *out_gpa, uint64_t *out_pte) {
     if (va >= CANONICAL_USER_MAX) return 0;
     uint64_t pml4_i = (va >> 39) & 0x1ffULL;
@@ -164,13 +164,14 @@ static int translate_user_va(struct K2bShared *st, uint64_t va, uint64_t *out_gp
     uint64_t pt_i   = (va >> 12) & 0x1ffULL;
 
     uint64_t pml4e = phys_to_ptr(st->pml4_gpa)[pml4_i];
-    if (!(pml4e & PTE_PRESENT)) return 0;
+    if ((pml4e & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER)) return 0;
     uint64_t pdpte = phys_to_ptr(pml4e & PTE_ADDR_MASK)[pdpt_i];
-    if (!(pdpte & PTE_PRESENT)) return 0;
+    if ((pdpte & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER)) return 0;
     uint64_t pde = phys_to_ptr(pdpte & PTE_ADDR_MASK)[pd_i];
-    if (!(pde & PTE_PRESENT)) return 0;
+    if ((pde & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER)) return 0;
+    if (pde & (1ULL << 7)) return 0; /* Reject 2 MiB supervisor/huge PDEs */
     uint64_t pte = phys_to_ptr(pde & PTE_ADDR_MASK)[pt_i];
-    if (!(pte & PTE_PRESENT)) return 0;
+    if ((pte & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER)) return 0;
 
     *out_gpa = (pte & PTE_ADDR_MASK) | (va & 0xfffULL);
     if (out_pte) *out_pte = pte;
@@ -222,6 +223,9 @@ static int map_user_page(struct K2bShared *st, uint64_t va, uint64_t leaf_gpa, u
 }
 
 static void unmap_user_range(struct K2bShared *st, uint64_t start, uint64_t len) {
+    if (start >= CANONICAL_USER_MAX || len == 0 || len > CANONICAL_USER_MAX - start) {
+        return;
+    }
     uint64_t end = start + len;
     for (uint64_t va = start; va < end; va += PAGE_SIZE) {
         uint64_t pml4_i = (va >> 39) & 0x1ffULL;
@@ -229,13 +233,14 @@ static void unmap_user_range(struct K2bShared *st, uint64_t start, uint64_t len)
         uint64_t pd_i   = (va >> 21) & 0x1ffULL;
         uint64_t pt_i   = (va >> 12) & 0x1ffULL;
         uint64_t pml4e = phys_to_ptr(st->pml4_gpa)[pml4_i];
-        if (!(pml4e & PTE_PRESENT)) continue;
+        if ((pml4e & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER)) continue;
         uint64_t pdpte = phys_to_ptr(pml4e & PTE_ADDR_MASK)[pdpt_i];
-        if (!(pdpte & PTE_PRESENT)) continue;
+        if ((pdpte & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER)) continue;
         uint64_t pde = phys_to_ptr(pdpte & PTE_ADDR_MASK)[pd_i];
-        if (!(pde & PTE_PRESENT)) continue;
+        if ((pde & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER)) continue;
+        if (pde & (1ULL << 7)) continue;
         uint64_t *pt = phys_to_ptr(pde & PTE_ADDR_MASK);
-        if (pt[pt_i] & PTE_PRESENT) {
+        if ((pt[pt_i] & (PTE_PRESENT | PTE_USER)) == (PTE_PRESENT | PTE_USER)) {
             pt[pt_i] = 0;
             invlpg_va(va);
         }
@@ -244,11 +249,23 @@ static void unmap_user_range(struct K2bShared *st, uint64_t start, uint64_t len)
 
 /* Demand page fault handler executed 100% in Ring 0 (0 VMEXITs). */
 uint64_t k2b_handle_pagefault(struct K2bShared *st, uint64_t fault_va, uint64_t err_code) {
+    /* Only resolve not-present (bit 0 == 0) user faults; protection violations fail closed. */
+    if ((err_code & 1ULL) != 0 || fault_va >= CANONICAL_USER_MAX) {
+        st->fault_error_va = fault_va;
+        st->fault_error_code = err_code;
+        return 1;
+    }
     uint64_t page_va = fault_va & ~0xfffULL;
     for (uint64_t i = 0; i < st->vma_count; i++) {
         uint64_t vstart = st->vmas[i].start;
         uint64_t vlen = st->vmas[i].len;
         if (vlen > 0 && page_va >= vstart && page_va < vstart + vlen) {
+            if (((err_code & 2ULL) != 0 && !(st->vmas[i].prot & PROT_WRITE)) ||
+                ((err_code & 16ULL) != 0 && !(st->vmas[i].prot & PROT_EXEC))) {
+                st->fault_error_va = fault_va;
+                st->fault_error_code = err_code;
+                return 1;
+            }
             if (st->slab_next_gpa + PAGE_SIZE > st->slab_limit_gpa) {
                 st->fault_error_va = fault_va;
                 st->fault_error_code = err_code | 0x10000ULL;
@@ -299,7 +316,7 @@ void k2b_handle_syscall(struct K2bShared *st, struct K2bTrapFrame *f) {
         uint64_t tv_sec = ns / 1000000000ULL;
         uint64_t tv_nsec = ns % 1000000000ULL;
 
-        if ((ts_va & 0xfffULL) <= (PAGE_SIZE - 16) &&
+        if ((ts_va & 7ULL) == 0 && (ts_va & 0xfffULL) <= (PAGE_SIZE - 16) &&
             translate_user_va(st, ts_va, &ts_gpa, &pte) && (pte & PTE_WRITABLE)) {
             uint64_t *dst = (uint64_t *)(uintptr_t)(DIRECT_MAP_BASE + ts_gpa);
             dst[0] = tv_sec;
@@ -491,7 +508,10 @@ __asm__(
 
     ".globl k2b_pf_entry\n"
     "k2b_pf_entry:\n"
+    "  testb $3, 16(%rsp)\n" /* Ensure fault came from Ring 3 before swapgs */
+    "  jz 1f\n"
     "  swapgs\n"
+    "  cld\n"
     "  pushq %rax\n"
     "  pushq %rcx\n"
     "  pushq %rdx\n"

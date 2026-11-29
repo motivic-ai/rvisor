@@ -546,6 +546,7 @@ mod x86_64_k2 {
                 "-O2",
                 "-ffreestanding",
                 "-nostdlib",
+                "-fno-builtin",
                 "-fno-stack-protector",
                 "-mno-red-zone",
                 "-mno-sse",
@@ -1282,26 +1283,27 @@ mod x86_64_k2 {
         let pdpt_i = ((va >> 30) & 0x1ff) as usize;
         let pd_i = ((va >> 21) & 0x1ff) as usize;
         let pt_i = ((va >> 12) & 0x1ff) as usize;
-        // SAFETY: Walks mapped page tables in arena.
+        let pu = PTE_PRESENT | PTE_USER;
+        // SAFETY: Walks mapped page tables in arena and requires `PTE_USER` at every level.
         unsafe {
             let pml4e =
                 core::ptr::read_volatile(k2a_gpa_to_u64_ptr(st, (*st).pml4_gpa).add(pml4_i));
-            if (pml4e & PTE_PRESENT) == 0 {
+            if (pml4e & pu) != pu {
                 return (false, 0, 0);
             }
             let pdpte =
                 core::ptr::read_volatile(k2a_gpa_to_u64_ptr(st, pml4e & PTE_ADDR_MASK).add(pdpt_i));
-            if (pdpte & PTE_PRESENT) == 0 {
+            if (pdpte & pu) != pu {
                 return (false, 0, 0);
             }
             let pde =
                 core::ptr::read_volatile(k2a_gpa_to_u64_ptr(st, pdpte & PTE_ADDR_MASK).add(pd_i));
-            if (pde & PTE_PRESENT) == 0 {
+            if (pde & pu) != pu || (pde & PDE_PS) != 0 {
                 return (false, 0, 0);
             }
             let pte =
                 core::ptr::read_volatile(k2a_gpa_to_u64_ptr(st, pde & PTE_ADDR_MASK).add(pt_i));
-            if (pte & PTE_PRESENT) == 0 {
+            if (pte & pu) != pu {
                 return (false, 0, 0);
             }
             let gpa = (pte & PTE_ADDR_MASK) | (va & 0xfff);
@@ -1380,9 +1382,13 @@ mod x86_64_k2 {
 
     #[inline(always)]
     unsafe fn k2a_unmap_user_range(st: *mut K2aState, start: u64, len: u64) {
+        if start >= CANONICAL_USER_MAX || len == 0 || len > CANONICAL_USER_MAX.wrapping_sub(start) {
+            return;
+        }
         let end = start.wrapping_add(len);
         let mut va = start;
-        // SAFETY: Clears leaf PTEs in arena and invalidates TLB via `invlpg`.
+        let pu = PTE_PRESENT | PTE_USER;
+        // SAFETY: Clears user leaf PTEs in arena and invalidates TLB via `invlpg`.
         unsafe {
             while va < end {
                 let pml4_i = ((va >> 39) & 0x1ff) as usize;
@@ -1391,17 +1397,17 @@ mod x86_64_k2 {
                 let pt_i = ((va >> 12) & 0x1ff) as usize;
                 let pml4e =
                     core::ptr::read_volatile(k2a_gpa_to_u64_ptr(st, (*st).pml4_gpa).add(pml4_i));
-                if (pml4e & PTE_PRESENT) != 0 {
+                if (pml4e & pu) == pu {
                     let pdpte = core::ptr::read_volatile(
                         k2a_gpa_to_u64_ptr(st, pml4e & PTE_ADDR_MASK).add(pdpt_i),
                     );
-                    if (pdpte & PTE_PRESENT) != 0 {
+                    if (pdpte & pu) == pu {
                         let pde = core::ptr::read_volatile(
                             k2a_gpa_to_u64_ptr(st, pdpte & PTE_ADDR_MASK).add(pd_i),
                         );
-                        if (pde & PTE_PRESENT) != 0 {
+                        if (pde & pu) == pu && (pde & PDE_PS) == 0 {
                             let pt = k2a_gpa_to_u64_ptr(st, pde & PTE_ADDR_MASK);
-                            if (core::ptr::read_volatile(pt.add(pt_i)) & PTE_PRESENT) != 0 {
+                            if (core::ptr::read_volatile(pt.add(pt_i)) & pu) == pu {
                                 core::ptr::write_volatile(pt.add(pt_i), 0);
                                 asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
                             }
@@ -1416,15 +1422,28 @@ mod x86_64_k2 {
     /// Hosted Rust `#PF` handler executed directly in KVM guest Ring 0 (0 VMEXITs).
     #[inline(never)]
     extern "C" fn k2a_handle_pagefault(st: *mut K2aState, fault_va: u64, err_code: u64) -> u64 {
-        let page_va = fault_va & !0xfffu64;
         // SAFETY: Runs in KVM Ring 0 with `st` mapped 1:1 at Host VA == Guest VA.
         unsafe {
+            // Only resolve not-present (`bit 0 == 0`) faults in user canonical space.
+            if (err_code & 1) != 0 || fault_va >= CANONICAL_USER_MAX {
+                (*st).fault_error_va = fault_va;
+                (*st).fault_error_code = err_code;
+                return 1;
+            }
+            let page_va = fault_va & !0xfffu64;
             let count = (*st).vma_count as usize;
             let mut i = 0usize;
             while i < count && i < MAX_VMAS {
                 let vma = core::ptr::read_volatile((*st).vmas.as_ptr().add(i));
                 if vma.len > 0 && page_va >= vma.start && page_va < vma.start.wrapping_add(vma.len)
                 {
+                    if ((err_code & 2) != 0 && (vma.prot & 2) == 0)
+                        || ((err_code & 16) != 0 && (vma.prot & 4) == 0)
+                    {
+                        (*st).fault_error_va = fault_va;
+                        (*st).fault_error_code = err_code;
+                        return 1;
+                    }
                     let gpa = (*st).slab_next_gpa;
                     if gpa.wrapping_add(PAGE_U64) > (*st).slab_limit_gpa {
                         (*st).fault_error_va = fault_va;
@@ -1487,7 +1506,7 @@ mod x86_64_k2 {
                     let tv_nsec = ns % 1_000_000_000;
 
                     let ts_va = (*f).rsi;
-                    if (ts_va & 0xfff) <= (PAGE_U64 - 16) {
+                    if (ts_va & 7) == 0 && (ts_va & 0xfff) <= (PAGE_U64 - 16) {
                         let (ok, gpa, pte) = k2a_translate(st, ts_va);
                         if ok && (pte & PTE_WRITABLE) != 0 {
                             let dst = k2a_gpa_to_u64_ptr(st, gpa);
@@ -1666,10 +1685,46 @@ mod x86_64_k2 {
             "push r12",
             "push r13",
             "push r14",
-            "push r15", // 16 pushes = 128B (RSP 16B-aligned)
-            "mov rdi, gs:[16]",
+            "push r15", // 16 pushes = 128B (RSP 16B-aligned; points to K2aTrapFrame)
             "mov rsi, rsp",
+            // Save all 16 guest XMM registers (256B, preserves 16B alignment) because
+            // hosted Rust (`+sse,+sse2`) may emit SSE2 instructions in Ring 0.
+            "sub rsp, 256",
+            "movaps [rsp + 0], xmm0",
+            "movaps [rsp + 16], xmm1",
+            "movaps [rsp + 32], xmm2",
+            "movaps [rsp + 48], xmm3",
+            "movaps [rsp + 64], xmm4",
+            "movaps [rsp + 80], xmm5",
+            "movaps [rsp + 96], xmm6",
+            "movaps [rsp + 112], xmm7",
+            "movaps [rsp + 128], xmm8",
+            "movaps [rsp + 144], xmm9",
+            "movaps [rsp + 160], xmm10",
+            "movaps [rsp + 176], xmm11",
+            "movaps [rsp + 192], xmm12",
+            "movaps [rsp + 208], xmm13",
+            "movaps [rsp + 224], xmm14",
+            "movaps [rsp + 240], xmm15",
+            "mov rdi, gs:[16]",
             "call qword ptr gs:[24]",
+            "movaps xmm0, [rsp + 0]",
+            "movaps xmm1, [rsp + 16]",
+            "movaps xmm2, [rsp + 32]",
+            "movaps xmm3, [rsp + 48]",
+            "movaps xmm4, [rsp + 64]",
+            "movaps xmm5, [rsp + 80]",
+            "movaps xmm6, [rsp + 96]",
+            "movaps xmm7, [rsp + 112]",
+            "movaps xmm8, [rsp + 128]",
+            "movaps xmm9, [rsp + 144]",
+            "movaps xmm10, [rsp + 160]",
+            "movaps xmm11, [rsp + 176]",
+            "movaps xmm12, [rsp + 192]",
+            "movaps xmm13, [rsp + 208]",
+            "movaps xmm14, [rsp + 224]",
+            "movaps xmm15, [rsp + 240]",
+            "add rsp, 256",
             "pop r15",
             "pop r14",
             "pop r13",
@@ -1694,7 +1749,10 @@ mod x86_64_k2 {
     #[unsafe(naked)]
     extern "C" fn k2a_pf_trampoline() {
         naked_asm!(
+            "test byte ptr [rsp + 16], 3", // Ensure fault came from Ring 3 before swapgs
+            "jz 2f",
             "swapgs",
+            "cld",
             "push rax",
             "push rcx",
             "push rdx",
@@ -1704,11 +1762,45 @@ mod x86_64_k2 {
             "push r9",
             "push r10",
             "push r11",
-            "sub rsp, 8",
+            "sub rsp, 8", // 48B CPU frame + 72B pushes + 8B pad = 128B (16B-aligned)
+            "mov rdx, [rsp + 80]",
+            "sub rsp, 256",
+            "movaps [rsp + 0], xmm0",
+            "movaps [rsp + 16], xmm1",
+            "movaps [rsp + 32], xmm2",
+            "movaps [rsp + 48], xmm3",
+            "movaps [rsp + 64], xmm4",
+            "movaps [rsp + 80], xmm5",
+            "movaps [rsp + 96], xmm6",
+            "movaps [rsp + 112], xmm7",
+            "movaps [rsp + 128], xmm8",
+            "movaps [rsp + 144], xmm9",
+            "movaps [rsp + 160], xmm10",
+            "movaps [rsp + 176], xmm11",
+            "movaps [rsp + 192], xmm12",
+            "movaps [rsp + 208], xmm13",
+            "movaps [rsp + 224], xmm14",
+            "movaps [rsp + 240], xmm15",
             "mov rdi, gs:[16]",
             "mov rsi, cr2",
-            "mov rdx, [rsp + 80]",
             "call qword ptr gs:[32]",
+            "movaps xmm0, [rsp + 0]",
+            "movaps xmm1, [rsp + 16]",
+            "movaps xmm2, [rsp + 32]",
+            "movaps xmm3, [rsp + 48]",
+            "movaps xmm4, [rsp + 64]",
+            "movaps xmm5, [rsp + 80]",
+            "movaps xmm6, [rsp + 96]",
+            "movaps xmm7, [rsp + 112]",
+            "movaps xmm8, [rsp + 128]",
+            "movaps xmm9, [rsp + 144]",
+            "movaps xmm10, [rsp + 160]",
+            "movaps xmm11, [rsp + 176]",
+            "movaps xmm12, [rsp + 192]",
+            "movaps xmm13, [rsp + 208]",
+            "movaps xmm14, [rsp + 224]",
+            "movaps xmm15, [rsp + 240]",
+            "add rsp, 256",
             "test rax, rax",
             "jnz 2f",
             "add rsp, 8",
@@ -2279,27 +2371,28 @@ mod x86_64_k2 {
                     if sq != seen {
                         // SAFETY: Producer published descriptor before Release store to `sq_tail`.
                         unsafe {
-                            let op = core::ptr::read_volatile(&(*ring).op);
-                            let fd = core::ptr::read_volatile(&(*ring).fd);
-                            let len = (core::ptr::read_volatile(&(*ring).len) as usize).min(3840);
+                            let op = core::ptr::read_volatile(core::ptr::addr_of!((*ring).op));
+                            let fd = core::ptr::read_volatile(core::ptr::addr_of!((*ring).fd));
+                            let len = (core::ptr::read_volatile(core::ptr::addr_of!((*ring).len))
+                                as usize)
+                                .min(3840);
+                            let data_ptr = core::ptr::addr_of!((*ring).data).cast::<u8>();
                             let ret: i64 = if op == 1 {
-                                let slice = core::slice::from_raw_parts((*ring).data.as_ptr(), len);
                                 if fd == 1 {
-                                    stdout.extend_from_slice(slice);
+                                    for k in 0..len {
+                                        stdout.push(core::ptr::read_volatile(data_ptr.add(k)));
+                                    }
                                     len as i64
                                 } else if fd == 2 {
-                                    write(
-                                        devnull_dup.as_raw_fd(),
-                                        slice.as_ptr().cast::<c_void>(),
-                                        len,
-                                    ) as i64
+                                    write(devnull_dup.as_raw_fd(), data_ptr.cast::<c_void>(), len)
+                                        as i64
                                 } else {
                                     -9
                                 }
                             } else {
                                 -38
                             };
-                            core::ptr::write_volatile(&mut (*ring).ret, ret);
+                            core::ptr::write_volatile(core::ptr::addr_of_mut!((*ring).ret), ret);
                             seen = sq;
                             (*ring).cq_head.store(seen, Ordering::Release);
                         }
@@ -2775,12 +2868,38 @@ mod x86_64_k2 {
         o.map(|n| n.to_string()).unwrap_or_else(|| "-".into())
     }
 
+    fn host_is_virtualized() -> bool {
+        let ecx: u32;
+        // SAFETY: Standard CPUID leaf 1; preserves `rbx`.
+        unsafe {
+            let mut out_ecx: u32;
+            asm!(
+                "push rbx",
+                "mov eax, 1",
+                "cpuid",
+                "mov {ecx_out:e}, ecx",
+                "pop rbx",
+                ecx_out = out(reg) out_ecx,
+                out("eax") _,
+                out("ecx") _,
+                out("edx") _,
+            );
+            ecx = out_ecx;
+        }
+        ((ecx >> 31) & 1) != 0
+    }
+
     pub fn run() {
         let tmp = TempDir::new("bench");
         let guest_bin = compile_scoreboard_guest(&tmp.0);
         let guest_elf = fs::read(&guest_bin).expect("read scoreboard_guest");
         let k2b_kernel_bin = compile_k2b_kernel(&tmp.0);
         let devnull = open_dev_null();
+        let kvm_env = if host_is_virtualized() {
+            "nested KVM"
+        } else {
+            "bare-metal KVM"
+        };
 
         let sy_arg = SYSCALL_ITERS.to_string();
         let pf_arg = PAGEFAULT_PAGES.to_string();
@@ -2811,8 +2930,9 @@ mod x86_64_k2 {
 
         // 2. gVisor `runsc` (`--platform=kvm` and `--platform=systrap`)
         if let Some((ref runsc_path, ref runsc_ver)) = runsc_info {
+            let kvm_note = format!("gVisor Ring-0 Sentry ({kvm_env})");
             for (plat, note) in [
-                ("kvm", "gVisor Ring-0 Sentry (nested AMD-V)"),
+                ("kvm", kvm_note.as_str()),
                 ("systrap", "gVisor systrap (non-KVM comparator)"),
             ] {
                 let run_one = |mode: &str, arg: &str, discard_err: bool| {
@@ -2895,7 +3015,7 @@ mod x86_64_k2 {
                         syscall_ns: sy.and_then(|r| parse_kv_f64(&r.stdout, "syscall_ns")),
                         pagefault_us: pf.and_then(|r| parse_kv_f64(&r.stdout, "page_fault_us")),
                         writeio_ns: io.and_then(|r| parse_kv_f64(&r.stdout, "writeio_ns")),
-                        note: "nested KVM; 1 VMEXIT per syscall, #PF, and write".into(),
+                        note: format!("{kvm_env}; 1 VMEXIT per syscall, #PF, and write"),
                     });
                 }
                 Err(PlatformError::Unsupported) => {
@@ -2949,7 +3069,7 @@ mod x86_64_k2 {
                 .unwrap_or_else(|| "wall-err".into());
             let detail = match (&sy, &pf, &io) {
                 (Ok(rs), Ok(rp), Ok(ri)) => format!(
-                    "nested KVM; Ring-0 Rust syscalls={}/{}/{}, #PFs={} (warm-slab #PF={}), {}",
+                    "{kvm_env}; Ring-0 Rust (+XMM save) syscalls={}/{}/{}, #PFs={} (warm-slab #PF={}), {}",
                     rs.ring0_syscalls,
                     rp.ring0_syscalls,
                     ri.ring0_syscalls,
@@ -2957,7 +3077,7 @@ mod x86_64_k2 {
                     warm_pf_str,
                     wall_str
                 ),
-                _ => "nested KVM; hosted Rust in Ring 0".into(),
+                _ => format!("{kvm_env}; hosted Rust in Ring 0"),
             };
             rows.push(RowResult {
                 label: "rvisor K2(a) (hosted Rust Ring-0, bluepill)".into(),
@@ -3029,7 +3149,7 @@ mod x86_64_k2 {
                 .unwrap_or_else(|| "wall-err".into());
             let detail = match (&sy, &pf, &io) {
                 (Ok(rs), Ok(rp), Ok(ri)) => format!(
-                    "nested KVM; Ring-0 syscalls={}/{}/{}, #PFs={} (warm-slab #PF={}), ring-IOs={}, k2b={}B, {}",
+                    "{kvm_env}; Ring-0 (-mno-sse) syscalls={}/{}/{}, #PFs={} (warm-slab #PF={}), ring-IOs={}, k2b={}B, {}",
                     rs.ring0_syscalls,
                     rp.ring0_syscalls,
                     ri.ring0_syscalls,
@@ -3039,7 +3159,7 @@ mod x86_64_k2 {
                     k2b_kernel_bin.len(),
                     wall_str
                 ),
-                _ => "nested KVM; freestanding Ring-0 + shm I/O ring".into(),
+                _ => format!("{kvm_env}; freestanding Ring-0 + shm I/O ring"),
             };
             rows.push(RowResult {
                 label: "rvisor K2(b) (freestanding Ring-0 + shm ring)".into(),
