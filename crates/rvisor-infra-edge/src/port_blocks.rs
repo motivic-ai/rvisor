@@ -9,13 +9,16 @@
 //!    Detach-on-Move) across create rates, egress fractions, lifetimes, quarantine, and
 //!    worker churn/moves.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_infra_log::raft::{
+    BoundRaftNode, NodeId, RaftConfig, RaftError, RaftNode, ReplicatedLog, StateMachine,
+};
+use rvisor_protocol::{JobId, LeaderTerm, TenantId, WorkerId};
 
 use crate::router::{LookupResult, PortBlockLookup};
 
@@ -35,6 +38,18 @@ pub enum PoolId {
     Shared,
     /// Tenant-reserved static public IPv4 egress pool.
     Tenant(TenantId),
+}
+
+impl PoolId {
+    /// Alias constructor for the regional shared public IPv4 egress pool.
+    pub const fn shared_region() -> Self {
+        Self::Shared
+    }
+
+    /// Alias constructor for a tenant-reserved static public IPv4 egress pool.
+    pub const fn tenant_reserved(tenant_id: TenantId) -> Self {
+        Self::Tenant(tenant_id)
+    }
 }
 
 /// Configuration for port slicing and quarantine within [`PortBlockAllocator`].
@@ -116,11 +131,17 @@ impl EgressBlock {
 }
 
 /// Deterministic commands applied to [`PortBlockAllocator`] (suitable for replicated log replay).
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AllocatorCommand {
     RegisterAddress {
         pool: PoolId,
         ip: Ipv4Addr,
+        region_id: u16,
+    },
+    /// Atomically register one or more public IPv4 addresses into `pool`.
+    RegisterAddresses {
+        pool: PoolId,
+        ips: Vec<Ipv4Addr>,
         region_id: u16,
     },
     AllocateInitial {
@@ -130,6 +151,30 @@ pub enum AllocatorCommand {
     AllocateGrowth {
         pool: PoolId,
         job_id: JobId,
+    },
+    /// Decision 7 `Leased-Chunk+Detach`: lease a contiguous/batch chunk of `chunk_size` blocks to `worker_id`.
+    AllocateChunk {
+        worker_id: WorkerId,
+        pool: PoolId,
+        chunk_size: u16,
+    },
+    /// Decision 7 `Leased-Chunk+Detach`: detach a single block from `worker_id`'s chunk into
+    /// replicated owning-group ownership for `job_id` when the sandbox moves off `worker_id`.
+    DetachBlock {
+        job_id: JobId,
+        ip: Ipv4Addr,
+        block_index: u16,
+        worker_id: WorkerId,
+    },
+    /// Reclaim non-detached blocks still leased to a departing/evicted `worker_id` in `pool`.
+    ///
+    /// If `chunk_blocks` is empty, reclaims ALL remaining non-detached blocks leased to `worker_id`
+    /// in `pool`. Any block already detached to a live moved sandbox is strictly preserved intact.
+    ReleaseWorkerChunk {
+        worker_id: WorkerId,
+        pool: PoolId,
+        chunk_blocks: Vec<(Ipv4Addr, u16)>,
+        was_used: bool,
     },
     ReleaseSandbox {
         job_id: JobId,
@@ -151,7 +196,21 @@ pub enum AllocatorEvent {
         ip: Ipv4Addr,
         blocks_added: usize,
     },
+    AddressesRegistered {
+        pool: PoolId,
+        ips_added: usize,
+        blocks_added: usize,
+    },
     BlockAllocated(EgressBlock),
+    ChunkAllocated {
+        worker_id: WorkerId,
+        blocks: Vec<EgressBlock>,
+    },
+    BlockDetached {
+        job_id: JobId,
+        worker_id: WorkerId,
+        block: EgressBlock,
+    },
     BlocksReleased {
         released: Vec<EgressBlock>,
         quarantined: bool,
@@ -169,6 +228,11 @@ pub enum AllocatorError {
     PoolExhausted(PoolId),
     BlockNotFound(Ipv4Addr, u16),
     BlockNotAssigned(Ipv4Addr, u16),
+    BlockNotInWorkerChunk {
+        ip: Ipv4Addr,
+        block_index: u16,
+        expected_worker_id: WorkerId,
+    },
     InvalidConfig,
 }
 
@@ -182,6 +246,14 @@ impl fmt::Display for AllocatorError {
             Self::BlockNotAssigned(ip, idx) => {
                 write!(f, "port block ({ip}, {idx}) is not assigned")
             }
+            Self::BlockNotInWorkerChunk {
+                ip,
+                block_index,
+                expected_worker_id,
+            } => write!(
+                f,
+                "port block ({ip}, {block_index}) is not in worker {expected_worker_id}'s leased chunk"
+            ),
             Self::InvalidConfig => write!(f, "invalid port-block pool configuration"),
         }
     }
@@ -196,14 +268,50 @@ pub struct PoolStats {
     pub total_blocks: usize,
     pub free_blocks: usize,
     pub assigned_blocks: usize,
+    pub leased_chunk_blocks: usize,
     pub quarantined_blocks: usize,
+}
+
+/// Current ownership state of a `(public_ipv4, port)` slot inside [`PortBlockAllocator`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SlotOwner {
+    /// IP address or port is not registered in any pool.
+    Unknown,
+    /// Block is free and immediately allocatable.
+    Free,
+    /// Block is directly owned by `job_id` (placement, growth, or detached-on-move).
+    Sandbox(JobId),
+    /// Block is currently leased inside `worker_id`'s chunk (not yet detached).
+    WorkerChunk(WorkerId),
+    /// Block is in `TIME_WAIT` quarantine until `expires_at_ms`.
+    Quarantined { expires_at_ms: u64 },
+}
+
+/// Canonical point-in-time read-only state summary of [`PortBlockAllocator`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PortBlockSnapshot {
+    pub config: PoolConfig,
+    pub last_time_ms: u64,
+    pub pools: BTreeMap<PoolId, PoolStats>,
+    pub assigned_blocks: BTreeMap<JobId, Vec<EgressBlock>>,
+    pub worker_chunks: BTreeMap<WorkerId, Vec<EgressBlock>>,
+    pub quarantined_blocks: Vec<(EgressBlock, u64)>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum SlotState {
     Free,
-    Assigned { job_id: JobId, granted_at_ms: u64 },
-    Quarantined { expires_at_ms: u64 },
+    Assigned {
+        job_id: JobId,
+        granted_at_ms: u64,
+    },
+    Quarantined {
+        expires_at_ms: u64,
+    },
+    LeasedChunk {
+        worker_id: WorkerId,
+        leased_at_ms: u64,
+    },
 }
 
 struct RegisteredAddress {
@@ -213,13 +321,13 @@ struct RegisteredAddress {
     slots: Vec<SlotState>,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct SlotRef {
     addr_idx: usize,
     block_idx: u16,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct QuarantineEntry {
     expires_at_ms: u64,
     slot: SlotRef,
@@ -230,6 +338,7 @@ struct PoolState {
     ip_count: usize,
     total_blocks: usize,
     assigned_blocks: usize,
+    leased_chunk_blocks: usize,
     free_queue: VecDeque<SlotRef>,
     quarantine_queue: VecDeque<QuarantineEntry>,
 }
@@ -240,6 +349,10 @@ struct PoolState {
 /// - **Zero home-worker dependency**: ownership maps `(ip, block_idx) -> JobId` inside
 ///   the group; moving a sandbox across workers or draining/terminating its original worker
 ///   never invalidates or strands its port block(s).
+/// - **Decision 7 `Leased-Chunk+Detach`**: workers may lease chunks of blocks with zero
+///   per-flow consensus writes, detaching individual blocks into replicated `JobId` ownership
+///   only when a sandbox moves; evicting the worker reclaims only non-detached blocks and
+///   never disturbs detached live sandboxes.
 /// - **Strict quarantine**: a released block with `was_used == true` cannot be assigned to
 ///   any sandbox until `now_ms >= released_at_ms + quarantine_ms`. Unused blocks
 ///   (`was_used == false`) are reusable immediately.
@@ -248,10 +361,12 @@ struct PoolState {
 pub struct PortBlockAllocator {
     config: PoolConfig,
     blocks_per_ip: u16,
+    last_time_ms: u64,
     addresses: Vec<RegisteredAddress>,
     ip_to_addr_idx: HashMap<Ipv4Addr, usize>,
     pools: HashMap<PoolId, PoolState>,
     sandbox_blocks: HashMap<JobId, Vec<SlotRef>>,
+    worker_chunks: HashMap<WorkerId, Vec<SlotRef>>,
 }
 
 impl PortBlockAllocator {
@@ -264,16 +379,31 @@ impl PortBlockAllocator {
         Ok(Self {
             config,
             blocks_per_ip,
+            last_time_ms: 0,
             addresses: Vec::new(),
             ip_to_addr_idx: HashMap::new(),
             pools: HashMap::new(),
             sandbox_blocks: HashMap::new(),
+            worker_chunks: HashMap::new(),
         })
     }
 
     /// Return the allocator's [`PoolConfig`].
     pub const fn config(&self) -> PoolConfig {
         self.config
+    }
+
+    /// Return the monotonic clock watermark observed by committed commands.
+    pub const fn last_time_ms(&self) -> u64 {
+        self.last_time_ms
+    }
+
+    #[inline]
+    fn advance_clock(&mut self, now_ms: u64) -> u64 {
+        if now_ms > self.last_time_ms {
+            self.last_time_ms = now_ms;
+        }
+        self.last_time_ms
     }
 
     /// Apply a deterministic replicated-group command at monotonic timestamp `now_ms`.
@@ -295,6 +425,19 @@ impl PortBlockAllocator {
                     blocks_added,
                 })
             }
+            AllocatorCommand::RegisterAddresses {
+                pool,
+                ips,
+                region_id,
+            } => {
+                let ips_added = ips.len();
+                let blocks_added = self.register_addresses(pool, &ips, region_id)?;
+                Ok(AllocatorEvent::AddressesRegistered {
+                    pool,
+                    ips_added,
+                    blocks_added,
+                })
+            }
             AllocatorCommand::AllocateInitial { pool, job_id } => {
                 let block = self.allocate_block(pool, job_id, now_ms)?;
                 Ok(AllocatorEvent::BlockAllocated(block))
@@ -303,9 +446,44 @@ impl PortBlockAllocator {
                 let block = self.allocate_additional_block(pool, job_id, now_ms)?;
                 Ok(AllocatorEvent::BlockAllocated(block))
             }
+            AllocatorCommand::AllocateChunk {
+                worker_id,
+                pool,
+                chunk_size,
+            } => {
+                let blocks = self.allocate_chunk(worker_id, pool, chunk_size, now_ms)?;
+                Ok(AllocatorEvent::ChunkAllocated { worker_id, blocks })
+            }
+            AllocatorCommand::DetachBlock {
+                job_id,
+                ip,
+                block_index,
+                worker_id,
+            } => {
+                let block = self.detach_block(job_id, ip, block_index, worker_id, now_ms)?;
+                Ok(AllocatorEvent::BlockDetached {
+                    job_id,
+                    worker_id,
+                    block,
+                })
+            }
+            AllocatorCommand::ReleaseWorkerChunk {
+                worker_id,
+                pool,
+                chunk_blocks,
+                was_used,
+            } => {
+                let released =
+                    self.release_worker_chunk(worker_id, pool, &chunk_blocks, was_used, now_ms)?;
+                let quarantined = was_used && self.config.quarantine_ms > 0 && !released.is_empty();
+                Ok(AllocatorEvent::BlocksReleased {
+                    released,
+                    quarantined,
+                })
+            }
             AllocatorCommand::ReleaseSandbox { job_id, was_used } => {
                 let released = self.release_sandbox_blocks(job_id, was_used, now_ms);
-                let quarantined = was_used && !released.is_empty();
+                let quarantined = was_used && self.config.quarantine_ms > 0 && !released.is_empty();
                 Ok(AllocatorEvent::BlocksReleased {
                     released,
                     quarantined,
@@ -319,7 +497,7 @@ impl PortBlockAllocator {
                 let block = self.release_block(ip, block_index, was_used, now_ms)?;
                 Ok(AllocatorEvent::BlocksReleased {
                     released: vec![block],
-                    quarantined: was_used,
+                    quarantined: was_used && self.config.quarantine_ms > 0,
                 })
             }
             AllocatorCommand::ReapExpiredQuarantine => {
@@ -362,6 +540,29 @@ impl PortBlockAllocator {
         Ok(count)
     }
 
+    /// Atomically register one or more public IPv4 addresses under `pool`.
+    pub fn register_addresses(
+        &mut self,
+        pool: PoolId,
+        ips: &[Ipv4Addr],
+        region_id: u16,
+    ) -> Result<usize, AllocatorError> {
+        if ips.is_empty() {
+            return Err(AllocatorError::InvalidConfig);
+        }
+        let mut seen = HashSet::with_capacity(ips.len());
+        for &ip in ips {
+            if self.ip_to_addr_idx.contains_key(&ip) || !seen.insert(ip) {
+                return Err(AllocatorError::AddressAlreadyRegistered(ip));
+            }
+        }
+        let mut total = 0usize;
+        for &ip in ips {
+            total += self.register_address(pool, ip, region_id)?;
+        }
+        Ok(total)
+    }
+
     /// Allocate an initial port block for `job_id` from `pool` at monotonic `now_ms`.
     pub fn allocate_block(
         &mut self,
@@ -388,7 +589,8 @@ impl PortBlockAllocator {
         job_id: JobId,
         now_ms: u64,
     ) -> Result<EgressBlock, AllocatorError> {
-        self.reap_pool_expired(pool, now_ms);
+        let effective_now = self.advance_clock(now_ms);
+        self.reap_pool_expired_inner(pool, effective_now);
         let ps = self
             .pools
             .get_mut(&pool)
@@ -402,7 +604,7 @@ impl PortBlockAllocator {
         debug_assert_eq!(addr.slots[slot_ref.block_idx as usize], SlotState::Free);
         addr.slots[slot_ref.block_idx as usize] = SlotState::Assigned {
             job_id,
-            granted_at_ms: now_ms,
+            granted_at_ms: effective_now,
         };
         ps.assigned_blocks += 1;
 
@@ -412,6 +614,195 @@ impl PortBlockAllocator {
             .push(slot_ref);
 
         Ok(self.make_block_grant(slot_ref))
+    }
+
+    /// Lease a chunk of `chunk_size` blocks from `pool` to `worker_id` (Decision 7 `Leased-Chunk+Detach`).
+    ///
+    /// Atomic: if fewer than `chunk_size` free blocks exist after reaping expired quarantines,
+    /// returns [`AllocatorError::PoolExhausted`] without partially allocating any blocks.
+    pub fn allocate_chunk(
+        &mut self,
+        worker_id: WorkerId,
+        pool: PoolId,
+        chunk_size: u16,
+        now_ms: u64,
+    ) -> Result<Vec<EgressBlock>, AllocatorError> {
+        if chunk_size == 0 {
+            return Err(AllocatorError::InvalidConfig);
+        }
+        let effective_now = self.advance_clock(now_ms);
+        self.reap_pool_expired_inner(pool, effective_now);
+        let need = usize::from(chunk_size);
+        let ps = self
+            .pools
+            .get_mut(&pool)
+            .ok_or(AllocatorError::PoolNotFound(pool))?;
+        if ps.free_queue.len() < need {
+            return Err(AllocatorError::PoolExhausted(pool));
+        }
+
+        let mut granted_refs = Vec::with_capacity(need);
+        let worker_list = self.worker_chunks.entry(worker_id).or_default();
+        for _ in 0..need {
+            let slot_ref = ps
+                .free_queue
+                .pop_front()
+                .expect("checked free_queue.len() >= need");
+            let addr = &mut self.addresses[slot_ref.addr_idx];
+            debug_assert_eq!(addr.slots[slot_ref.block_idx as usize], SlotState::Free);
+            addr.slots[slot_ref.block_idx as usize] = SlotState::LeasedChunk {
+                worker_id,
+                leased_at_ms: effective_now,
+            };
+            ps.leased_chunk_blocks += 1;
+            worker_list.push(slot_ref);
+            granted_refs.push(slot_ref);
+        }
+
+        Ok(granted_refs
+            .into_iter()
+            .map(|s| self.make_block_grant(s))
+            .collect())
+    }
+
+    /// Detach a single block from `from_worker_id`'s leased chunk into direct owning-group
+    /// assignment for `job_id` when the sandbox moves off `from_worker_id`.
+    ///
+    /// Once detached, evicting or draining `from_worker_id` never disturbs `job_id`'s block.
+    pub fn detach_block(
+        &mut self,
+        job_id: JobId,
+        ip: Ipv4Addr,
+        block_index: u16,
+        from_worker_id: WorkerId,
+        now_ms: u64,
+    ) -> Result<EgressBlock, AllocatorError> {
+        let effective_now = self.advance_clock(now_ms);
+        let &addr_idx = self
+            .ip_to_addr_idx
+            .get(&ip)
+            .ok_or(AllocatorError::BlockNotFound(ip, block_index))?;
+        let addr = &mut self.addresses[addr_idx];
+        let slot = addr
+            .slots
+            .get_mut(block_index as usize)
+            .ok_or(AllocatorError::BlockNotFound(ip, block_index))?;
+        match *slot {
+            SlotState::LeasedChunk { worker_id, .. } if worker_id == from_worker_id => {}
+            _ => {
+                return Err(AllocatorError::BlockNotInWorkerChunk {
+                    ip,
+                    block_index,
+                    expected_worker_id: from_worker_id,
+                });
+            }
+        }
+        let pool = addr.pool;
+        let slot_ref = SlotRef {
+            addr_idx,
+            block_idx: block_index,
+        };
+        *slot = SlotState::Assigned {
+            job_id,
+            granted_at_ms: effective_now,
+        };
+        let ps = self.pools.get_mut(&pool).expect("pool exists for slot");
+        ps.leased_chunk_blocks = ps.leased_chunk_blocks.saturating_sub(1);
+        ps.assigned_blocks += 1;
+
+        if let Some(list) = self.worker_chunks.get_mut(&from_worker_id) {
+            list.retain(|s| !(s.addr_idx == addr_idx && s.block_idx == block_index));
+            if list.is_empty() {
+                self.worker_chunks.remove(&from_worker_id);
+            }
+        }
+        self.sandbox_blocks
+            .entry(job_id)
+            .or_default()
+            .push(slot_ref);
+
+        Ok(self.make_block_grant(slot_ref))
+    }
+
+    /// Reclaim non-detached blocks still leased to `worker_id` in `pool` on worker eviction/departure.
+    ///
+    /// - If `chunk_blocks` is empty, reclaims ALL remaining non-detached blocks leased to `worker_id` in `pool`.
+    /// - If `chunk_blocks` is non-empty, inspects each listed `(ip, block_index)` and reclaims ONLY those
+    ///   still in `LeasedChunk { worker_id }`; blocks already detached to live sandboxes remain intact.
+    /// - If `was_used == true`, reclaimed blocks enter `TIME_WAIT` quarantine; otherwise they return to the free queue immediately.
+    pub fn release_worker_chunk(
+        &mut self,
+        worker_id: WorkerId,
+        pool: PoolId,
+        chunk_blocks: &[(Ipv4Addr, u16)],
+        was_used: bool,
+        now_ms: u64,
+    ) -> Result<Vec<EgressBlock>, AllocatorError> {
+        let effective_now = self.advance_clock(now_ms);
+        if !self.pools.contains_key(&pool) {
+            return Err(AllocatorError::PoolNotFound(pool));
+        }
+
+        let target_slots: Vec<SlotRef> = if chunk_blocks.is_empty() {
+            self.worker_chunks
+                .get(&worker_id)
+                .map(|list| {
+                    list.iter()
+                        .copied()
+                        .filter(|s| self.addresses[s.addr_idx].pool == pool)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            let mut out = Vec::with_capacity(chunk_blocks.len());
+            for &(ip, block_idx) in chunk_blocks {
+                if let Some(&addr_idx) = self.ip_to_addr_idx.get(&ip)
+                    && self.addresses[addr_idx].pool == pool
+                    && (block_idx as usize) < self.addresses[addr_idx].slots.len()
+                {
+                    out.push(SlotRef {
+                        addr_idx,
+                        block_idx,
+                    });
+                }
+            }
+            out
+        };
+
+        let mut released = Vec::with_capacity(target_slots.len());
+        let mut released_refs = Vec::with_capacity(target_slots.len());
+        for slot_ref in target_slots {
+            let slot = &mut self.addresses[slot_ref.addr_idx].slots[slot_ref.block_idx as usize];
+            if !matches!(slot, SlotState::LeasedChunk { worker_id: w, .. } if *w == worker_id) {
+                continue;
+            }
+            let ps = self.pools.get_mut(&pool).expect("pool exists for slot");
+            ps.leased_chunk_blocks = ps.leased_chunk_blocks.saturating_sub(1);
+            if was_used && self.config.quarantine_ms > 0 {
+                let expires_at_ms = effective_now.saturating_add(self.config.quarantine_ms);
+                *slot = SlotState::Quarantined { expires_at_ms };
+                ps.quarantine_queue.push_back(QuarantineEntry {
+                    expires_at_ms,
+                    slot: slot_ref,
+                });
+            } else {
+                *slot = SlotState::Free;
+                ps.free_queue.push_back(slot_ref);
+            }
+            released_refs.push(slot_ref);
+            released.push(self.make_block_grant(slot_ref));
+        }
+
+        if !released_refs.is_empty()
+            && let Some(list) = self.worker_chunks.get_mut(&worker_id)
+        {
+            list.retain(|s| !released_refs.contains(s));
+            if list.is_empty() {
+                self.worker_chunks.remove(&worker_id);
+            }
+        }
+
+        Ok(released)
     }
 
     /// Release all blocks owned by `job_id` when the sandbox exits.
@@ -424,6 +815,7 @@ impl PortBlockAllocator {
         was_used: bool,
         now_ms: u64,
     ) -> Vec<EgressBlock> {
+        let effective_now = self.advance_clock(now_ms);
         let Some(slots) = self.sandbox_blocks.remove(&job_id) else {
             return Vec::new();
         };
@@ -436,7 +828,7 @@ impl PortBlockAllocator {
                 let ps = self.pools.get_mut(&pool).expect("pool exists for slot");
                 ps.assigned_blocks = ps.assigned_blocks.saturating_sub(1);
                 if was_used && self.config.quarantine_ms > 0 {
-                    let expires_at_ms = now_ms.saturating_add(self.config.quarantine_ms);
+                    let expires_at_ms = effective_now.saturating_add(self.config.quarantine_ms);
                     *state = SlotState::Quarantined { expires_at_ms };
                     ps.quarantine_queue.push_back(QuarantineEntry {
                         expires_at_ms,
@@ -460,6 +852,7 @@ impl PortBlockAllocator {
         was_used: bool,
         now_ms: u64,
     ) -> Result<EgressBlock, AllocatorError> {
+        let effective_now = self.advance_clock(now_ms);
         let &addr_idx = self
             .ip_to_addr_idx
             .get(&ip)
@@ -471,7 +864,7 @@ impl PortBlockAllocator {
             .ok_or(AllocatorError::BlockNotFound(ip, block_index))?;
         let job_id = match *slot {
             SlotState::Assigned { job_id, .. } => job_id,
-            SlotState::Free | SlotState::Quarantined { .. } => {
+            SlotState::Free | SlotState::Quarantined { .. } | SlotState::LeasedChunk { .. } => {
                 return Err(AllocatorError::BlockNotAssigned(ip, block_index));
             }
         };
@@ -484,7 +877,7 @@ impl PortBlockAllocator {
         ps.assigned_blocks = ps.assigned_blocks.saturating_sub(1);
 
         if was_used && self.config.quarantine_ms > 0 {
-            let expires_at_ms = now_ms.saturating_add(self.config.quarantine_ms);
+            let expires_at_ms = effective_now.saturating_add(self.config.quarantine_ms);
             *slot = SlotState::Quarantined { expires_at_ms };
             ps.quarantine_queue.push_back(QuarantineEntry {
                 expires_at_ms,
@@ -507,12 +900,17 @@ impl PortBlockAllocator {
 
     /// Reclaim all expired quarantined blocks in `pool` whose `expires_at_ms <= now_ms`.
     pub fn reap_pool_expired(&mut self, pool: PoolId, now_ms: u64) -> usize {
+        let effective_now = self.advance_clock(now_ms);
+        self.reap_pool_expired_inner(pool, effective_now)
+    }
+
+    fn reap_pool_expired_inner(&mut self, pool: PoolId, effective_now: u64) -> usize {
         let Some(ps) = self.pools.get_mut(&pool) else {
             return 0;
         };
         let mut reclaimed = 0usize;
         while let Some(&front) = ps.quarantine_queue.front() {
-            if front.expires_at_ms <= now_ms {
+            if front.expires_at_ms <= effective_now {
                 ps.quarantine_queue.pop_front();
                 let state =
                     &mut self.addresses[front.slot.addr_idx].slots[front.slot.block_idx as usize];
@@ -528,36 +926,64 @@ impl PortBlockAllocator {
         reclaimed
     }
 
-    /// Reclaim expired quarantined blocks across all pools.
+    /// Reclaim expired quarantined blocks across all pools (in canonical `PoolId` order).
     pub fn reap_all_expired(&mut self, now_ms: u64) -> usize {
-        let pool_ids: Vec<PoolId> = self.pools.keys().copied().collect();
+        let effective_now = self.advance_clock(now_ms);
+        let mut pool_ids: Vec<PoolId> = self.pools.keys().copied().collect();
+        pool_ids.sort_unstable();
         let mut total = 0;
         for pid in pool_ids {
-            total += self.reap_pool_expired(pid, now_ms);
+            total += self.reap_pool_expired_inner(pid, effective_now);
         }
         total
     }
 
     /// `O(1)` lookup of the owning [`JobId`] for `(public_ip, port)`.
     ///
-    /// Returns `None` for unregistered IPs, out-of-range ports, free blocks, and quarantined blocks.
+    /// Returns `None` for unregistered IPs, out-of-range ports, free blocks, non-detached worker
+    /// chunk blocks, and quarantined blocks.
     #[inline]
     pub fn lookup_owner(&self, public_ip: Ipv4Addr, port: u16) -> Option<JobId> {
-        if port < self.config.port_start || (port as u32) >= self.config.port_end {
-            return None;
-        }
-        let block_idx = ((port - self.config.port_start) / self.config.block_size) as usize;
-        let &addr_idx = self.ip_to_addr_idx.get(&public_ip)?;
-        match *self.addresses[addr_idx].slots.get(block_idx)? {
-            SlotState::Assigned { job_id, .. } => Some(job_id),
-            SlotState::Free | SlotState::Quarantined { .. } => None,
+        match self.lookup_slot(public_ip, port) {
+            SlotOwner::Sandbox(job_id) => Some(job_id),
+            _ => None,
         }
     }
 
-    /// Return all blocks currently held by `job_id`.
+    /// `O(1)` detailed lookup of `(public_ip, port)` returning sandbox, worker-chunk, free, or
+    /// quarantined ownership state.
+    #[inline]
+    pub fn lookup_slot(&self, public_ip: Ipv4Addr, port: u16) -> SlotOwner {
+        if port < self.config.port_start || (port as u32) >= self.config.port_end {
+            return SlotOwner::Unknown;
+        }
+        let block_idx = ((port - self.config.port_start) / self.config.block_size) as usize;
+        let Some(&addr_idx) = self.ip_to_addr_idx.get(&public_ip) else {
+            return SlotOwner::Unknown;
+        };
+        let Some(&slot) = self.addresses[addr_idx].slots.get(block_idx) else {
+            return SlotOwner::Unknown;
+        };
+        match slot {
+            SlotState::Free => SlotOwner::Free,
+            SlotState::Assigned { job_id, .. } => SlotOwner::Sandbox(job_id),
+            SlotState::LeasedChunk { worker_id, .. } => SlotOwner::WorkerChunk(worker_id),
+            SlotState::Quarantined { expires_at_ms } => SlotOwner::Quarantined { expires_at_ms },
+        }
+    }
+
+    /// Return all blocks currently held directly by `job_id`.
     pub fn blocks_for_sandbox(&self, job_id: JobId) -> Vec<EgressBlock> {
         self.sandbox_blocks
             .get(&job_id)
+            .map(|list| list.iter().map(|&s| self.make_block_grant(s)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Return all non-detached chunk blocks currently leased to `worker_id`.
+    pub fn worker_chunk_blocks(&self, worker_id: WorkerId) -> Vec<EgressBlock> {
+        self.worker_chunks
+            .get(&worker_id)
             .map(|list| list.iter().map(|&s| self.make_block_grant(s)).collect())
             .unwrap_or_default()
     }
@@ -570,7 +996,391 @@ impl PortBlockAllocator {
             total_blocks: ps.total_blocks,
             free_blocks: ps.free_queue.len(),
             assigned_blocks: ps.assigned_blocks,
+            leased_chunk_blocks: ps.leased_chunk_blocks,
             quarantined_blocks: ps.quarantine_queue.len(),
+        })
+    }
+
+    /// Capture a canonical point-in-time summary snapshot of all pools, assignments,
+    /// worker chunks, and active `TIME_WAIT` quarantines.
+    pub fn snapshot_state(&self) -> PortBlockSnapshot {
+        let mut pools = BTreeMap::new();
+        for (&pool_id, ps) in &self.pools {
+            pools.insert(
+                pool_id,
+                PoolStats {
+                    registered_ips: ps.ip_count,
+                    total_blocks: ps.total_blocks,
+                    free_blocks: ps.free_queue.len(),
+                    assigned_blocks: ps.assigned_blocks,
+                    leased_chunk_blocks: ps.leased_chunk_blocks,
+                    quarantined_blocks: ps.quarantine_queue.len(),
+                },
+            );
+        }
+
+        let mut assigned_blocks: BTreeMap<JobId, Vec<EgressBlock>> = BTreeMap::new();
+        let mut worker_chunks: BTreeMap<WorkerId, Vec<EgressBlock>> = BTreeMap::new();
+        let mut quarantined_blocks = Vec::new();
+        for (addr_idx, addr) in self.addresses.iter().enumerate() {
+            for (block_idx, &slot) in addr.slots.iter().enumerate() {
+                let sref = SlotRef {
+                    addr_idx,
+                    block_idx: block_idx as u16,
+                };
+                match slot {
+                    SlotState::Free => {}
+                    SlotState::Assigned { job_id, .. } => {
+                        assigned_blocks
+                            .entry(job_id)
+                            .or_default()
+                            .push(self.make_block_grant(sref));
+                    }
+                    SlotState::LeasedChunk { worker_id, .. } => {
+                        worker_chunks
+                            .entry(worker_id)
+                            .or_default()
+                            .push(self.make_block_grant(sref));
+                    }
+                    SlotState::Quarantined { expires_at_ms } => {
+                        quarantined_blocks.push((self.make_block_grant(sref), expires_at_ms));
+                    }
+                }
+            }
+        }
+
+        PortBlockSnapshot {
+            config: self.config,
+            last_time_ms: self.last_time_ms,
+            pools,
+            assigned_blocks,
+            worker_chunks,
+            quarantined_blocks,
+        }
+    }
+
+    /// Serialize the full allocator state into a deterministic, CRC-32-protected binary snapshot
+    /// (`RVPB` v1) suitable for Raft log compaction and `InstallSnapshot`.
+    pub fn encode_snapshot(&self) -> Result<Vec<u8>, String> {
+        let addr_count = u32::try_from(self.addresses.len())
+            .map_err(|_| "registered address count exceeds u32::MAX".to_owned())?;
+        let mut sorted_pools: Vec<PoolId> = self.pools.keys().copied().collect();
+        sorted_pools.sort_unstable();
+        let pool_count = u32::try_from(sorted_pools.len())
+            .map_err(|_| "pool count exceeds u32::MAX".to_owned())?;
+
+        let mut out = Vec::with_capacity(SNAP_HEADER_LEN + 64 + self.addresses.len() * 64);
+        out.resize(SNAP_HEADER_LEN, 0);
+
+        // PoolConfig + monotonic watermark.
+        out.extend_from_slice(&self.config.port_start.to_le_bytes());
+        out.extend_from_slice(&self.config.port_end.to_le_bytes());
+        out.extend_from_slice(&self.config.block_size.to_le_bytes());
+        out.extend_from_slice(&self.config.quarantine_ms.to_le_bytes());
+        out.extend_from_slice(&self.last_time_ms.to_le_bytes());
+
+        // Addresses & exact per-slot states.
+        out.extend_from_slice(&addr_count.to_le_bytes());
+        for addr in &self.addresses {
+            out.extend_from_slice(&addr.ip.octets());
+            encode_pool_id(addr.pool, &mut out);
+            out.extend_from_slice(&addr.region_id.to_le_bytes());
+            debug_assert_eq!(addr.slots.len(), self.blocks_per_ip as usize);
+            for &slot in &addr.slots {
+                match slot {
+                    SlotState::Free => out.push(SLOT_TAG_FREE),
+                    SlotState::Assigned {
+                        job_id,
+                        granted_at_ms,
+                    } => {
+                        out.push(SLOT_TAG_ASSIGNED);
+                        out.extend_from_slice(&job_id.to_le_bytes());
+                        out.extend_from_slice(&granted_at_ms.to_le_bytes());
+                    }
+                    SlotState::Quarantined { expires_at_ms } => {
+                        out.push(SLOT_TAG_QUARANTINED);
+                        out.extend_from_slice(&expires_at_ms.to_le_bytes());
+                    }
+                    SlotState::LeasedChunk {
+                        worker_id,
+                        leased_at_ms,
+                    } => {
+                        out.push(SLOT_TAG_LEASED_CHUNK);
+                        out.extend_from_slice(&worker_id.to_le_bytes());
+                        out.extend_from_slice(&leased_at_ms.to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        // Canonical pool queue orderings (free_queue + quarantine_queue).
+        out.extend_from_slice(&pool_count.to_le_bytes());
+        for pid in sorted_pools {
+            let ps = &self.pools[&pid];
+            encode_pool_id(pid, &mut out);
+            let free_len = u32::try_from(ps.free_queue.len())
+                .map_err(|_| "free_queue length exceeds u32::MAX".to_owned())?;
+            out.extend_from_slice(&free_len.to_le_bytes());
+            for s in &ps.free_queue {
+                let aidx = u32::try_from(s.addr_idx)
+                    .map_err(|_| "addr_idx exceeds u32::MAX".to_owned())?;
+                out.extend_from_slice(&aidx.to_le_bytes());
+                out.extend_from_slice(&s.block_idx.to_le_bytes());
+            }
+            let q_len = u32::try_from(ps.quarantine_queue.len())
+                .map_err(|_| "quarantine_queue length exceeds u32::MAX".to_owned())?;
+            out.extend_from_slice(&q_len.to_le_bytes());
+            for q in &ps.quarantine_queue {
+                out.extend_from_slice(&q.expires_at_ms.to_le_bytes());
+                let aidx = u32::try_from(q.slot.addr_idx)
+                    .map_err(|_| "addr_idx exceeds u32::MAX".to_owned())?;
+                out.extend_from_slice(&aidx.to_le_bytes());
+                out.extend_from_slice(&q.slot.block_idx.to_le_bytes());
+            }
+        }
+
+        let crc = crc32_ieee(&out[SNAP_HEADER_LEN..]);
+        out[0..4].copy_from_slice(&SNAP_MAGIC);
+        out[4..6].copy_from_slice(&SNAP_VERSION.to_le_bytes());
+        // out[6..8] reserved zero
+        out[8..12].copy_from_slice(&crc.to_le_bytes());
+        // out[12..16] reserved zero
+        Ok(out)
+    }
+
+    /// Reconstruct and strictly cross-validate a [`PortBlockAllocator`] from snapshot bytes
+    /// produced by [`Self::encode_snapshot`].
+    pub fn from_snapshot(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < SNAP_HEADER_LEN {
+            return Err(format!(
+                "truncated port-block snapshot: {} bytes",
+                bytes.len()
+            ));
+        }
+        if bytes[0..4] != SNAP_MAGIC {
+            return Err(format!(
+                "invalid port-block snapshot magic: {:?}",
+                &bytes[0..4]
+            ));
+        }
+        let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
+        if version != SNAP_VERSION {
+            return Err(format!(
+                "unsupported port-block snapshot version: {version}"
+            ));
+        }
+        if bytes[6..8] != [0, 0] || bytes[12..16] != [0, 0, 0, 0] {
+            return Err("non-zero reserved bytes in port-block snapshot header".into());
+        }
+        let expected_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let payload = &bytes[SNAP_HEADER_LEN..];
+        let actual_crc = crc32_ieee(payload);
+        if actual_crc != expected_crc {
+            return Err(format!(
+                "port-block snapshot CRC mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            ));
+        }
+
+        let mut r = BinReader::new(payload);
+        let config = PoolConfig {
+            port_start: r.read_u16()?,
+            port_end: r.read_u32()?,
+            block_size: r.read_u16()?,
+            quarantine_ms: r.read_u64()?,
+        };
+        let blocks_per_ip = config.blocks_per_ip();
+        if blocks_per_ip == 0 {
+            return Err("invalid PoolConfig in port-block snapshot (blocks_per_ip == 0)".into());
+        }
+        let last_time_ms = r.read_u64()?;
+
+        let addr_count = r.read_u32()? as usize;
+        let min_addr_bytes = 4usize + 1 + 2 + usize::from(blocks_per_ip);
+        if addr_count > r.remaining() / min_addr_bytes.max(1) {
+            return Err("port-block snapshot addr_count exceeds remaining bytes".into());
+        }
+
+        let mut addresses = Vec::with_capacity(addr_count);
+        let mut ip_to_addr_idx = HashMap::with_capacity(addr_count);
+        let mut pools: HashMap<PoolId, PoolState> = HashMap::new();
+        let mut sandbox_blocks: HashMap<JobId, Vec<SlotRef>> = HashMap::new();
+        let mut worker_chunks: HashMap<WorkerId, Vec<SlotRef>> = HashMap::new();
+        let mut expected_free_by_pool: HashMap<PoolId, usize> = HashMap::new();
+        let mut expected_quar_by_pool: HashMap<PoolId, usize> = HashMap::new();
+
+        for addr_idx in 0..addr_count {
+            let ip = r.read_ipv4()?;
+            if ip_to_addr_idx.contains_key(&ip) {
+                return Err(format!("duplicate IPv4 {ip} in port-block snapshot"));
+            }
+            let pool = r.read_pool_id()?;
+            let region_id = r.read_u16()?;
+
+            let slot_count = usize::from(blocks_per_ip);
+            let mut slots = Vec::with_capacity(slot_count);
+            let ps = pools.entry(pool).or_default();
+            ps.ip_count += 1;
+            ps.total_blocks += slot_count;
+
+            for block_idx in 0..blocks_per_ip {
+                let sref = SlotRef {
+                    addr_idx,
+                    block_idx,
+                };
+                let state = match r.read_u8()? {
+                    SLOT_TAG_FREE => {
+                        *expected_free_by_pool.entry(pool).or_default() += 1;
+                        SlotState::Free
+                    }
+                    SLOT_TAG_ASSIGNED => {
+                        let job_id = r.read_job_id()?;
+                        let granted_at_ms = r.read_u64()?;
+                        ps.assigned_blocks += 1;
+                        sandbox_blocks.entry(job_id).or_default().push(sref);
+                        SlotState::Assigned {
+                            job_id,
+                            granted_at_ms,
+                        }
+                    }
+                    SLOT_TAG_QUARANTINED => {
+                        let expires_at_ms = r.read_u64()?;
+                        *expected_quar_by_pool.entry(pool).or_default() += 1;
+                        SlotState::Quarantined { expires_at_ms }
+                    }
+                    SLOT_TAG_LEASED_CHUNK => {
+                        let worker_id = r.read_u64()?;
+                        let leased_at_ms = r.read_u64()?;
+                        ps.leased_chunk_blocks += 1;
+                        worker_chunks.entry(worker_id).or_default().push(sref);
+                        SlotState::LeasedChunk {
+                            worker_id,
+                            leased_at_ms,
+                        }
+                    }
+                    other => {
+                        return Err(format!("unknown slot tag {other} in port-block snapshot"));
+                    }
+                };
+                slots.push(state);
+            }
+
+            ip_to_addr_idx.insert(ip, addr_idx);
+            addresses.push(RegisteredAddress {
+                ip,
+                pool,
+                region_id,
+                slots,
+            });
+        }
+
+        let pool_count = r.read_u32()? as usize;
+        if pool_count != pools.len() {
+            return Err(format!(
+                "port-block snapshot pool count mismatch: header says {pool_count}, addresses define {}",
+                pools.len()
+            ));
+        }
+
+        let mut seen_pools = HashSet::with_capacity(pool_count);
+        for _ in 0..pool_count {
+            let pid = r.read_pool_id()?;
+            if !seen_pools.insert(pid) {
+                return Err(format!("duplicate pool {pid:?} in port-block snapshot"));
+            }
+            let ps = pools.get_mut(&pid).ok_or_else(|| {
+                format!("port-block snapshot pool {pid:?} has no registered addresses")
+            })?;
+
+            let free_len = r.read_u32()? as usize;
+            if free_len > r.remaining() / 6 {
+                return Err("port-block snapshot free_queue exceeds remaining bytes".into());
+            }
+            let expected_free = expected_free_by_pool.get(&pid).copied().unwrap_or(0);
+            if free_len != expected_free {
+                return Err(format!(
+                    "pool {pid:?} free_queue len {free_len} != free slot count {expected_free}"
+                ));
+            }
+            let mut seen_free = HashSet::with_capacity(free_len);
+            ps.free_queue.reserve(free_len);
+            for _ in 0..free_len {
+                let addr_idx = r.read_u32()? as usize;
+                let block_idx = r.read_u16()?;
+                let addr = addresses
+                    .get(addr_idx)
+                    .ok_or_else(|| "free_queue addr_idx out of bounds".to_owned())?;
+                if addr.pool != pid {
+                    return Err("free_queue slot pool mismatch".into());
+                }
+                let slot = addr
+                    .slots
+                    .get(usize::from(block_idx))
+                    .ok_or_else(|| "free_queue block_idx out of bounds".to_owned())?;
+                if *slot != SlotState::Free {
+                    return Err("free_queue references non-free slot".into());
+                }
+                if !seen_free.insert((addr_idx, block_idx)) {
+                    return Err("duplicate slot in free_queue".into());
+                }
+                ps.free_queue.push_back(SlotRef {
+                    addr_idx,
+                    block_idx,
+                });
+            }
+
+            let q_len = r.read_u32()? as usize;
+            if q_len > r.remaining() / 14 {
+                return Err("port-block snapshot quarantine_queue exceeds remaining bytes".into());
+            }
+            let expected_quar = expected_quar_by_pool.get(&pid).copied().unwrap_or(0);
+            if q_len != expected_quar {
+                return Err(format!(
+                    "pool {pid:?} quarantine_queue len {q_len} != quarantined slot count {expected_quar}"
+                ));
+            }
+            let mut seen_quar = HashSet::with_capacity(q_len);
+            ps.quarantine_queue.reserve(q_len);
+            for _ in 0..q_len {
+                let expires_at_ms = r.read_u64()?;
+                let addr_idx = r.read_u32()? as usize;
+                let block_idx = r.read_u16()?;
+                let addr = addresses
+                    .get(addr_idx)
+                    .ok_or_else(|| "quarantine_queue addr_idx out of bounds".to_owned())?;
+                if addr.pool != pid {
+                    return Err("quarantine_queue slot pool mismatch".into());
+                }
+                let slot = addr
+                    .slots
+                    .get(usize::from(block_idx))
+                    .ok_or_else(|| "quarantine_queue block_idx out of bounds".to_owned())?;
+                if *slot != (SlotState::Quarantined { expires_at_ms }) {
+                    return Err("quarantine_queue entry does not match slot state".into());
+                }
+                if !seen_quar.insert((addr_idx, block_idx)) {
+                    return Err("duplicate slot in quarantine_queue".into());
+                }
+                ps.quarantine_queue.push_back(QuarantineEntry {
+                    expires_at_ms,
+                    slot: SlotRef {
+                        addr_idx,
+                        block_idx,
+                    },
+                });
+            }
+        }
+
+        r.finish()?;
+
+        Ok(Self {
+            config,
+            blocks_per_ip,
+            last_time_ms,
+            addresses,
+            ip_to_addr_idx,
+            pools,
+            sandbox_blocks,
+            worker_chunks,
         })
     }
 
@@ -602,6 +1412,1221 @@ impl PortBlockLookup for AllocatorPortBlockLookup {
             Some(sid) => LookupResult::Found(sid),
             None => LookupResult::NotFound,
         }
+    }
+}
+
+// ===========================================================================
+// Deterministic Binary Codec (Commands, Replies, and `RVPB` v1 Snapshots)
+// ===========================================================================
+
+const CMD_WIRE_VERSION: u8 = 1;
+const CMD_TAG_REGISTER_ADDRESS: u8 = 1;
+const CMD_TAG_REGISTER_ADDRESSES: u8 = 2;
+const CMD_TAG_ALLOCATE_INITIAL: u8 = 3;
+const CMD_TAG_ALLOCATE_GROWTH: u8 = 4;
+const CMD_TAG_ALLOCATE_CHUNK: u8 = 5;
+const CMD_TAG_DETACH_BLOCK: u8 = 6;
+const CMD_TAG_RELEASE_WORKER_CHUNK: u8 = 7;
+const CMD_TAG_RELEASE_SANDBOX: u8 = 8;
+const CMD_TAG_RELEASE_BLOCK: u8 = 9;
+const CMD_TAG_REAP_EXPIRED_QUARANTINE: u8 = 10;
+
+const POOL_TAG_SHARED: u8 = 0;
+const POOL_TAG_TENANT: u8 = 1;
+
+const SLOT_TAG_FREE: u8 = 0;
+const SLOT_TAG_ASSIGNED: u8 = 1;
+const SLOT_TAG_QUARANTINED: u8 = 2;
+const SLOT_TAG_LEASED_CHUNK: u8 = 3;
+
+const REPLY_OK: u8 = 0;
+const REPLY_ERR: u8 = 1;
+const REPLY_CODEC_ERR: u8 = 2;
+
+const EV_TAG_ADDRESS_REGISTERED: u8 = 1;
+const EV_TAG_ADDRESSES_REGISTERED: u8 = 2;
+const EV_TAG_BLOCK_ALLOCATED: u8 = 3;
+const EV_TAG_CHUNK_ALLOCATED: u8 = 4;
+const EV_TAG_BLOCK_DETACHED: u8 = 5;
+const EV_TAG_BLOCKS_RELEASED: u8 = 6;
+const EV_TAG_QUARANTINE_REAPED: u8 = 7;
+
+const ERR_TAG_ADDRESS_ALREADY_REGISTERED: u8 = 1;
+const ERR_TAG_POOL_NOT_FOUND: u8 = 2;
+const ERR_TAG_POOL_EXHAUSTED: u8 = 3;
+const ERR_TAG_BLOCK_NOT_FOUND: u8 = 4;
+const ERR_TAG_BLOCK_NOT_ASSIGNED: u8 = 5;
+const ERR_TAG_BLOCK_NOT_IN_WORKER_CHUNK: u8 = 6;
+const ERR_TAG_INVALID_CONFIG: u8 = 7;
+
+const SNAP_MAGIC: [u8; 4] = *b"RVPB";
+const SNAP_VERSION: u16 = 1;
+const SNAP_HEADER_LEN: usize = 16;
+
+impl AllocatorCommand {
+    /// Encode `(now_ms, self)` into a compact, deterministic little-endian binary Raft entry payload.
+    pub fn encode(&self, now_ms: u64) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(48);
+        out.push(CMD_WIRE_VERSION);
+        out.extend_from_slice(&now_ms.to_le_bytes());
+        match self {
+            Self::RegisterAddress {
+                pool,
+                ip,
+                region_id,
+            } => {
+                out.push(CMD_TAG_REGISTER_ADDRESS);
+                encode_pool_id(*pool, &mut out);
+                out.extend_from_slice(&ip.octets());
+                out.extend_from_slice(&region_id.to_le_bytes());
+            }
+            Self::RegisterAddresses {
+                pool,
+                ips,
+                region_id,
+            } => {
+                let count = u32::try_from(ips.len())
+                    .map_err(|_| "RegisterAddresses ip count exceeds u32::MAX".to_owned())?;
+                out.push(CMD_TAG_REGISTER_ADDRESSES);
+                encode_pool_id(*pool, &mut out);
+                out.extend_from_slice(&region_id.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                for ip in ips {
+                    out.extend_from_slice(&ip.octets());
+                }
+            }
+            Self::AllocateInitial { pool, job_id } => {
+                out.push(CMD_TAG_ALLOCATE_INITIAL);
+                encode_pool_id(*pool, &mut out);
+                out.extend_from_slice(&job_id.to_le_bytes());
+            }
+            Self::AllocateGrowth { pool, job_id } => {
+                out.push(CMD_TAG_ALLOCATE_GROWTH);
+                encode_pool_id(*pool, &mut out);
+                out.extend_from_slice(&job_id.to_le_bytes());
+            }
+            Self::AllocateChunk {
+                worker_id,
+                pool,
+                chunk_size,
+            } => {
+                out.push(CMD_TAG_ALLOCATE_CHUNK);
+                out.extend_from_slice(&worker_id.to_le_bytes());
+                encode_pool_id(*pool, &mut out);
+                out.extend_from_slice(&chunk_size.to_le_bytes());
+            }
+            Self::DetachBlock {
+                job_id,
+                ip,
+                block_index,
+                worker_id,
+            } => {
+                out.push(CMD_TAG_DETACH_BLOCK);
+                out.extend_from_slice(&job_id.to_le_bytes());
+                out.extend_from_slice(&ip.octets());
+                out.extend_from_slice(&block_index.to_le_bytes());
+                out.extend_from_slice(&worker_id.to_le_bytes());
+            }
+            Self::ReleaseWorkerChunk {
+                worker_id,
+                pool,
+                chunk_blocks,
+                was_used,
+            } => {
+                let count = u32::try_from(chunk_blocks.len())
+                    .map_err(|_| "ReleaseWorkerChunk block count exceeds u32::MAX".to_owned())?;
+                out.push(CMD_TAG_RELEASE_WORKER_CHUNK);
+                out.extend_from_slice(&worker_id.to_le_bytes());
+                encode_pool_id(*pool, &mut out);
+                out.push(u8::from(*was_used));
+                out.extend_from_slice(&count.to_le_bytes());
+                for &(ip, idx) in chunk_blocks {
+                    out.extend_from_slice(&ip.octets());
+                    out.extend_from_slice(&idx.to_le_bytes());
+                }
+            }
+            Self::ReleaseSandbox { job_id, was_used } => {
+                out.push(CMD_TAG_RELEASE_SANDBOX);
+                out.extend_from_slice(&job_id.to_le_bytes());
+                out.push(u8::from(*was_used));
+            }
+            Self::ReleaseBlock {
+                ip,
+                block_index,
+                was_used,
+            } => {
+                out.push(CMD_TAG_RELEASE_BLOCK);
+                out.extend_from_slice(&ip.octets());
+                out.extend_from_slice(&block_index.to_le_bytes());
+                out.push(u8::from(*was_used));
+            }
+            Self::ReapExpiredQuarantine => {
+                out.push(CMD_TAG_REAP_EXPIRED_QUARANTINE);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decode `(now_ms, AllocatorCommand)` from bytes produced by [`Self::encode`].
+    pub fn decode(bytes: &[u8]) -> Result<(u64, Self), String> {
+        let mut r = BinReader::new(bytes);
+        let ver = r.read_u8()?;
+        if ver != CMD_WIRE_VERSION {
+            return Err(format!("unsupported allocator command wire version: {ver}"));
+        }
+        let now_ms = r.read_u64()?;
+        let cmd = match r.read_u8()? {
+            CMD_TAG_REGISTER_ADDRESS => {
+                let pool = r.read_pool_id()?;
+                let ip = r.read_ipv4()?;
+                let region_id = r.read_u16()?;
+                Self::RegisterAddress {
+                    pool,
+                    ip,
+                    region_id,
+                }
+            }
+            CMD_TAG_REGISTER_ADDRESSES => {
+                let pool = r.read_pool_id()?;
+                let region_id = r.read_u16()?;
+                let count = r.read_u32()? as usize;
+                if count > r.remaining() / 4 {
+                    return Err("RegisterAddresses count exceeds remaining bytes".into());
+                }
+                let mut ips = Vec::with_capacity(count);
+                for _ in 0..count {
+                    ips.push(r.read_ipv4()?);
+                }
+                Self::RegisterAddresses {
+                    pool,
+                    ips,
+                    region_id,
+                }
+            }
+            CMD_TAG_ALLOCATE_INITIAL => {
+                let pool = r.read_pool_id()?;
+                let job_id = r.read_job_id()?;
+                Self::AllocateInitial { pool, job_id }
+            }
+            CMD_TAG_ALLOCATE_GROWTH => {
+                let pool = r.read_pool_id()?;
+                let job_id = r.read_job_id()?;
+                Self::AllocateGrowth { pool, job_id }
+            }
+            CMD_TAG_ALLOCATE_CHUNK => {
+                let worker_id = r.read_u64()?;
+                let pool = r.read_pool_id()?;
+                let chunk_size = r.read_u16()?;
+                Self::AllocateChunk {
+                    worker_id,
+                    pool,
+                    chunk_size,
+                }
+            }
+            CMD_TAG_DETACH_BLOCK => {
+                let job_id = r.read_job_id()?;
+                let ip = r.read_ipv4()?;
+                let block_index = r.read_u16()?;
+                let worker_id = r.read_u64()?;
+                Self::DetachBlock {
+                    job_id,
+                    ip,
+                    block_index,
+                    worker_id,
+                }
+            }
+            CMD_TAG_RELEASE_WORKER_CHUNK => {
+                let worker_id = r.read_u64()?;
+                let pool = r.read_pool_id()?;
+                let was_used = r.read_bool()?;
+                let count = r.read_u32()? as usize;
+                if count > r.remaining() / 6 {
+                    return Err("ReleaseWorkerChunk count exceeds remaining bytes".into());
+                }
+                let mut chunk_blocks = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let ip = r.read_ipv4()?;
+                    let idx = r.read_u16()?;
+                    chunk_blocks.push((ip, idx));
+                }
+                Self::ReleaseWorkerChunk {
+                    worker_id,
+                    pool,
+                    chunk_blocks,
+                    was_used,
+                }
+            }
+            CMD_TAG_RELEASE_SANDBOX => {
+                let job_id = r.read_job_id()?;
+                let was_used = r.read_bool()?;
+                Self::ReleaseSandbox { job_id, was_used }
+            }
+            CMD_TAG_RELEASE_BLOCK => {
+                let ip = r.read_ipv4()?;
+                let block_index = r.read_u16()?;
+                let was_used = r.read_bool()?;
+                Self::ReleaseBlock {
+                    ip,
+                    block_index,
+                    was_used,
+                }
+            }
+            CMD_TAG_REAP_EXPIRED_QUARANTINE => Self::ReapExpiredQuarantine,
+            other => return Err(format!("unknown allocator command tag: {other}")),
+        };
+        r.finish()?;
+        Ok((now_ms, cmd))
+    }
+}
+
+fn encode_pool_id(pool: PoolId, out: &mut Vec<u8>) {
+    match pool {
+        PoolId::Shared => out.push(POOL_TAG_SHARED),
+        PoolId::Tenant(tid) => {
+            out.push(POOL_TAG_TENANT);
+            out.extend_from_slice(&tid.to_le_bytes());
+        }
+    }
+}
+
+fn encode_egress_block(b: &EgressBlock, out: &mut Vec<u8>) {
+    out.extend_from_slice(&b.public_ip.octets());
+    out.extend_from_slice(&b.block_index.to_le_bytes());
+    out.extend_from_slice(&b.port_start.to_le_bytes());
+    out.extend_from_slice(&b.port_count.to_le_bytes());
+    out.extend_from_slice(&b.region_id.to_le_bytes());
+    encode_pool_id(b.pool, out);
+}
+
+fn encode_apply_reply(res: Result<AllocatorEvent, AllocatorError>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    match res {
+        Ok(ev) => {
+            out.push(REPLY_OK);
+            match ev {
+                AllocatorEvent::AddressRegistered {
+                    pool,
+                    ip,
+                    blocks_added,
+                } => {
+                    out.push(EV_TAG_ADDRESS_REGISTERED);
+                    encode_pool_id(pool, &mut out);
+                    out.extend_from_slice(&ip.octets());
+                    out.extend_from_slice(&(blocks_added as u64).to_le_bytes());
+                }
+                AllocatorEvent::AddressesRegistered {
+                    pool,
+                    ips_added,
+                    blocks_added,
+                } => {
+                    out.push(EV_TAG_ADDRESSES_REGISTERED);
+                    encode_pool_id(pool, &mut out);
+                    out.extend_from_slice(&(ips_added as u64).to_le_bytes());
+                    out.extend_from_slice(&(blocks_added as u64).to_le_bytes());
+                }
+                AllocatorEvent::BlockAllocated(block) => {
+                    out.push(EV_TAG_BLOCK_ALLOCATED);
+                    encode_egress_block(&block, &mut out);
+                }
+                AllocatorEvent::ChunkAllocated { worker_id, blocks } => {
+                    out.push(EV_TAG_CHUNK_ALLOCATED);
+                    out.extend_from_slice(&worker_id.to_le_bytes());
+                    out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+                    for b in &blocks {
+                        encode_egress_block(b, &mut out);
+                    }
+                }
+                AllocatorEvent::BlockDetached {
+                    job_id,
+                    worker_id,
+                    block,
+                } => {
+                    out.push(EV_TAG_BLOCK_DETACHED);
+                    out.extend_from_slice(&job_id.to_le_bytes());
+                    out.extend_from_slice(&worker_id.to_le_bytes());
+                    encode_egress_block(&block, &mut out);
+                }
+                AllocatorEvent::BlocksReleased {
+                    released,
+                    quarantined,
+                } => {
+                    out.push(EV_TAG_BLOCKS_RELEASED);
+                    out.push(u8::from(quarantined));
+                    out.extend_from_slice(&(released.len() as u32).to_le_bytes());
+                    for b in &released {
+                        encode_egress_block(b, &mut out);
+                    }
+                }
+                AllocatorEvent::QuarantineReaped { reclaimed_blocks } => {
+                    out.push(EV_TAG_QUARANTINE_REAPED);
+                    out.extend_from_slice(&(reclaimed_blocks as u64).to_le_bytes());
+                }
+            }
+        }
+        Err(err) => {
+            out.push(REPLY_ERR);
+            match err {
+                AllocatorError::AddressAlreadyRegistered(ip) => {
+                    out.push(ERR_TAG_ADDRESS_ALREADY_REGISTERED);
+                    out.extend_from_slice(&ip.octets());
+                }
+                AllocatorError::PoolNotFound(pool) => {
+                    out.push(ERR_TAG_POOL_NOT_FOUND);
+                    encode_pool_id(pool, &mut out);
+                }
+                AllocatorError::PoolExhausted(pool) => {
+                    out.push(ERR_TAG_POOL_EXHAUSTED);
+                    encode_pool_id(pool, &mut out);
+                }
+                AllocatorError::BlockNotFound(ip, idx) => {
+                    out.push(ERR_TAG_BLOCK_NOT_FOUND);
+                    out.extend_from_slice(&ip.octets());
+                    out.extend_from_slice(&idx.to_le_bytes());
+                }
+                AllocatorError::BlockNotAssigned(ip, idx) => {
+                    out.push(ERR_TAG_BLOCK_NOT_ASSIGNED);
+                    out.extend_from_slice(&ip.octets());
+                    out.extend_from_slice(&idx.to_le_bytes());
+                }
+                AllocatorError::BlockNotInWorkerChunk {
+                    ip,
+                    block_index,
+                    expected_worker_id,
+                } => {
+                    out.push(ERR_TAG_BLOCK_NOT_IN_WORKER_CHUNK);
+                    out.extend_from_slice(&ip.octets());
+                    out.extend_from_slice(&block_index.to_le_bytes());
+                    out.extend_from_slice(&expected_worker_id.to_le_bytes());
+                }
+                AllocatorError::InvalidConfig => {
+                    out.push(ERR_TAG_INVALID_CONFIG);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn encode_codec_err_reply(msg: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + msg.len());
+    out.push(REPLY_CODEC_ERR);
+    let len = u16::try_from(msg.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&msg.as_bytes()[..usize::from(len)]);
+    out
+}
+
+fn decode_apply_reply(bytes: &[u8]) -> Result<AllocatorEvent, ReplicatedAllocatorError> {
+    let mut r = BinReader::new(bytes);
+    let status = r.read_u8().map_err(ReplicatedAllocatorError::Codec)?;
+    match status {
+        REPLY_OK => {
+            let ev_tag = r.read_u8().map_err(ReplicatedAllocatorError::Codec)?;
+            let ev = match ev_tag {
+                EV_TAG_ADDRESS_REGISTERED => {
+                    let pool = r.read_pool_id().map_err(ReplicatedAllocatorError::Codec)?;
+                    let ip = r.read_ipv4().map_err(ReplicatedAllocatorError::Codec)?;
+                    let blocks_added =
+                        r.read_u64().map_err(ReplicatedAllocatorError::Codec)? as usize;
+                    AllocatorEvent::AddressRegistered {
+                        pool,
+                        ip,
+                        blocks_added,
+                    }
+                }
+                EV_TAG_ADDRESSES_REGISTERED => {
+                    let pool = r.read_pool_id().map_err(ReplicatedAllocatorError::Codec)?;
+                    let ips_added = r.read_u64().map_err(ReplicatedAllocatorError::Codec)? as usize;
+                    let blocks_added =
+                        r.read_u64().map_err(ReplicatedAllocatorError::Codec)? as usize;
+                    AllocatorEvent::AddressesRegistered {
+                        pool,
+                        ips_added,
+                        blocks_added,
+                    }
+                }
+                EV_TAG_BLOCK_ALLOCATED => {
+                    let block = r
+                        .read_egress_block()
+                        .map_err(ReplicatedAllocatorError::Codec)?;
+                    AllocatorEvent::BlockAllocated(block)
+                }
+                EV_TAG_CHUNK_ALLOCATED => {
+                    let worker_id = r.read_u64().map_err(ReplicatedAllocatorError::Codec)?;
+                    let count = r.read_u32().map_err(ReplicatedAllocatorError::Codec)? as usize;
+                    if count > r.remaining() / 13 {
+                        return Err(ReplicatedAllocatorError::Codec(
+                            "ChunkAllocated block count exceeds reply length".into(),
+                        ));
+                    }
+                    let mut blocks = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        blocks.push(
+                            r.read_egress_block()
+                                .map_err(ReplicatedAllocatorError::Codec)?,
+                        );
+                    }
+                    AllocatorEvent::ChunkAllocated { worker_id, blocks }
+                }
+                EV_TAG_BLOCK_DETACHED => {
+                    let job_id = r.read_job_id().map_err(ReplicatedAllocatorError::Codec)?;
+                    let worker_id = r.read_u64().map_err(ReplicatedAllocatorError::Codec)?;
+                    let block = r
+                        .read_egress_block()
+                        .map_err(ReplicatedAllocatorError::Codec)?;
+                    AllocatorEvent::BlockDetached {
+                        job_id,
+                        worker_id,
+                        block,
+                    }
+                }
+                EV_TAG_BLOCKS_RELEASED => {
+                    let quarantined = r.read_bool().map_err(ReplicatedAllocatorError::Codec)?;
+                    let count = r.read_u32().map_err(ReplicatedAllocatorError::Codec)? as usize;
+                    if count > r.remaining() / 13 {
+                        return Err(ReplicatedAllocatorError::Codec(
+                            "BlocksReleased count exceeds reply length".into(),
+                        ));
+                    }
+                    let mut released = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        released.push(
+                            r.read_egress_block()
+                                .map_err(ReplicatedAllocatorError::Codec)?,
+                        );
+                    }
+                    AllocatorEvent::BlocksReleased {
+                        released,
+                        quarantined,
+                    }
+                }
+                EV_TAG_QUARANTINE_REAPED => {
+                    let reclaimed_blocks =
+                        r.read_u64().map_err(ReplicatedAllocatorError::Codec)? as usize;
+                    AllocatorEvent::QuarantineReaped { reclaimed_blocks }
+                }
+                other => {
+                    return Err(ReplicatedAllocatorError::Codec(format!(
+                        "unknown allocator event tag: {other}"
+                    )));
+                }
+            };
+            r.finish().map_err(ReplicatedAllocatorError::Codec)?;
+            Ok(ev)
+        }
+        REPLY_ERR => {
+            let err_tag = r.read_u8().map_err(ReplicatedAllocatorError::Codec)?;
+            let err = match err_tag {
+                ERR_TAG_ADDRESS_ALREADY_REGISTERED => {
+                    let ip = r.read_ipv4().map_err(ReplicatedAllocatorError::Codec)?;
+                    AllocatorError::AddressAlreadyRegistered(ip)
+                }
+                ERR_TAG_POOL_NOT_FOUND => {
+                    let pool = r.read_pool_id().map_err(ReplicatedAllocatorError::Codec)?;
+                    AllocatorError::PoolNotFound(pool)
+                }
+                ERR_TAG_POOL_EXHAUSTED => {
+                    let pool = r.read_pool_id().map_err(ReplicatedAllocatorError::Codec)?;
+                    AllocatorError::PoolExhausted(pool)
+                }
+                ERR_TAG_BLOCK_NOT_FOUND => {
+                    let ip = r.read_ipv4().map_err(ReplicatedAllocatorError::Codec)?;
+                    let idx = r.read_u16().map_err(ReplicatedAllocatorError::Codec)?;
+                    AllocatorError::BlockNotFound(ip, idx)
+                }
+                ERR_TAG_BLOCK_NOT_ASSIGNED => {
+                    let ip = r.read_ipv4().map_err(ReplicatedAllocatorError::Codec)?;
+                    let idx = r.read_u16().map_err(ReplicatedAllocatorError::Codec)?;
+                    AllocatorError::BlockNotAssigned(ip, idx)
+                }
+                ERR_TAG_BLOCK_NOT_IN_WORKER_CHUNK => {
+                    let ip = r.read_ipv4().map_err(ReplicatedAllocatorError::Codec)?;
+                    let block_index = r.read_u16().map_err(ReplicatedAllocatorError::Codec)?;
+                    let expected_worker_id =
+                        r.read_u64().map_err(ReplicatedAllocatorError::Codec)?;
+                    AllocatorError::BlockNotInWorkerChunk {
+                        ip,
+                        block_index,
+                        expected_worker_id,
+                    }
+                }
+                ERR_TAG_INVALID_CONFIG => AllocatorError::InvalidConfig,
+                other => {
+                    return Err(ReplicatedAllocatorError::Codec(format!(
+                        "unknown allocator error tag: {other}"
+                    )));
+                }
+            };
+            r.finish().map_err(ReplicatedAllocatorError::Codec)?;
+            Err(ReplicatedAllocatorError::Allocator(err))
+        }
+        REPLY_CODEC_ERR => {
+            let len = usize::from(r.read_u16().map_err(ReplicatedAllocatorError::Codec)?);
+            let slice = r.read_slice(len).map_err(ReplicatedAllocatorError::Codec)?;
+            let msg = String::from_utf8_lossy(slice).into_owned();
+            Err(ReplicatedAllocatorError::Codec(msg))
+        }
+        other => Err(ReplicatedAllocatorError::Codec(format!(
+            "unknown allocator reply status: {other}"
+        ))),
+    }
+}
+
+struct BinReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "binary reader offset overflow".to_owned())?;
+        if end > self.buf.len() {
+            return Err(format!(
+                "truncated binary payload: need {len} bytes at offset {}, only {} remain",
+                self.pos,
+                self.remaining()
+            ));
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let slice = self.read_slice(N)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.read_array::<1>()?[0])
+    }
+
+    fn read_bool(&mut self) -> Result<bool, String> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(format!("invalid boolean byte: {other}")),
+        }
+    }
+
+    fn read_u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.read_array::<2>()?))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.read_array::<8>()?))
+    }
+
+    fn read_ipv4(&mut self) -> Result<Ipv4Addr, String> {
+        Ok(Ipv4Addr::from(self.read_array::<4>()?))
+    }
+
+    fn read_job_id(&mut self) -> Result<JobId, String> {
+        Ok(JobId::from_le_bytes(self.read_array::<10>()?))
+    }
+
+    fn read_pool_id(&mut self) -> Result<PoolId, String> {
+        match self.read_u8()? {
+            POOL_TAG_SHARED => Ok(PoolId::Shared),
+            POOL_TAG_TENANT => Ok(PoolId::Tenant(self.read_u64()?)),
+            other => Err(format!("unknown PoolId tag: {other}")),
+        }
+    }
+
+    fn read_egress_block(&mut self) -> Result<EgressBlock, String> {
+        let public_ip = self.read_ipv4()?;
+        let block_index = self.read_u16()?;
+        let port_start = self.read_u16()?;
+        let port_count = self.read_u16()?;
+        let region_id = self.read_u16()?;
+        let pool = self.read_pool_id()?;
+        Ok(EgressBlock {
+            public_ip,
+            block_index,
+            port_start,
+            port_count,
+            region_id,
+            pool,
+        })
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        if self.pos != self.buf.len() {
+            return Err(format!(
+                "trailing {} unexpected bytes in binary payload",
+                self.buf.len() - self.pos
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Pure-Rust IEEE 802.3 CRC-32 checksum used to protect `RVPB` v1 snapshots.
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+// ===========================================================================
+// Replicated Egress Port-Block Owning Group (`rvisor-infra-log` Multi-Raft)
+// ===========================================================================
+
+/// Errors returned by [`ReplicatedPortBlockGroup`] consensus-backed operations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReplicatedAllocatorError {
+    /// Underlying Raft consensus, leadership, WAL, or transport error.
+    Raft(RaftError),
+    /// Deterministic domain error returned by [`PortBlockAllocator`] after quorum commit.
+    Allocator(AllocatorError),
+    /// Command or reply binary codec error.
+    Codec(String),
+}
+
+impl fmt::Display for ReplicatedAllocatorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Raft(err) => write!(f, "raft consensus error: {err}"),
+            Self::Allocator(err) => write!(f, "port-block allocator error: {err}"),
+            Self::Codec(msg) => write!(f, "port-block codec error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ReplicatedAllocatorError {}
+
+impl From<RaftError> for ReplicatedAllocatorError {
+    fn from(err: RaftError) -> Self {
+        Self::Raft(err)
+    }
+}
+
+impl From<AllocatorError> for ReplicatedAllocatorError {
+    fn from(err: AllocatorError) -> Self {
+        Self::Allocator(err)
+    }
+}
+
+/// Deterministic `rvisor_infra_log::raft::StateMachine` driving [`PortBlockAllocator`].
+///
+/// The Raft actor thread is the sole writer inside [`StateMachine::apply`] and
+/// [`StateMachine::restore_snapshot`]; readers (such as [`ReplicatedPortBlockLookup`]
+/// wired into [`crate::router::EdgeRouter`]) perform lock-minimal `O(1)` reads directly
+/// against the committed state machine with zero duplicate memory.
+pub struct PortBlockStateMachine {
+    shared: Arc<RwLock<PortBlockAllocator>>,
+    last_applied_raft_index: u64,
+}
+
+impl PortBlockStateMachine {
+    /// Construct a new [`PortBlockStateMachine`] initialized with `config`.
+    pub fn new(config: PoolConfig) -> Result<Self, AllocatorError> {
+        let allocator = PortBlockAllocator::new(config)?;
+        Ok(Self {
+            shared: Arc::new(RwLock::new(allocator)),
+            last_applied_raft_index: 0,
+        })
+    }
+
+    /// Clone a shared read handle to the committed [`PortBlockAllocator`].
+    pub fn shared_handle(&self) -> Arc<RwLock<PortBlockAllocator>> {
+        Arc::clone(&self.shared)
+    }
+
+    /// Convenience alias matching [`StateMachine::encode_snapshot`].
+    pub fn snapshot(&self) -> Result<Vec<u8>, String> {
+        self.encode_snapshot()
+    }
+
+    /// Convenience alias matching [`StateMachine::restore_snapshot`].
+    pub fn restore(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.restore_snapshot(bytes)
+    }
+}
+
+impl StateMachine for PortBlockStateMachine {
+    fn apply(&mut self, index: u64, _term: LeaderTerm, payload: &[u8]) -> Vec<u8> {
+        if index <= self.last_applied_raft_index {
+            return Vec::new();
+        }
+        self.last_applied_raft_index = index;
+
+        let (now_ms, cmd) = match AllocatorCommand::decode(payload) {
+            Ok(decoded) => decoded,
+            Err(msg) => return encode_codec_err_reply(&msg),
+        };
+        let mut guard = self.shared.write().unwrap_or_else(|e| e.into_inner());
+        let res = guard.apply(cmd, now_ms);
+        encode_apply_reply(res)
+    }
+
+    fn encode_snapshot(&self) -> Result<Vec<u8>, String> {
+        let guard = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        guard.encode_snapshot()
+    }
+
+    fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let restored = PortBlockAllocator::from_snapshot(bytes)?;
+        let mut guard = self.shared.write().unwrap_or_else(|e| e.into_inner());
+        *guard = restored;
+        self.last_applied_raft_index = 0;
+        Ok(())
+    }
+}
+
+/// Thread-safe [`PortBlockLookup`] reading committed `(public_ipv4, port) -> JobId`
+/// directly from a [`ReplicatedPortBlockGroup`]'s Raft state machine.
+#[derive(Clone)]
+pub struct ReplicatedPortBlockLookup {
+    shared: Arc<RwLock<PortBlockAllocator>>,
+}
+
+impl ReplicatedPortBlockLookup {
+    /// Inspect detailed committed ownership state for `(public_ip, port)`.
+    pub fn lookup_slot(&self, public_ip: Ipv4Addr, port: u16) -> SlotOwner {
+        self.shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_slot(public_ip, port)
+    }
+}
+
+impl PortBlockLookup for ReplicatedPortBlockLookup {
+    fn lookup_port_block(&self, public_ip: Ipv4Addr, port: u16) -> LookupResult<JobId> {
+        let guard = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        match guard.lookup_owner(public_ip, port) {
+            Some(job_id) => LookupResult::Found(job_id),
+            None => LookupResult::NotFound,
+        }
+    }
+}
+
+/// High-level replicated egress port-block owning group backed by `rvisor-infra-log`'s
+/// Multi-Raft consensus engine (`Arc<RaftNode<PortBlockStateMachine>>`).
+#[derive(Clone)]
+pub struct ReplicatedPortBlockGroup {
+    node: Arc<RaftNode<PortBlockStateMachine>>,
+    shared: Arc<RwLock<PortBlockAllocator>>,
+}
+
+impl ReplicatedPortBlockGroup {
+    /// Pre-bind an ephemeral loopback TCP listener (`127.0.0.1:0`) for a Raft replica.
+    pub fn bind_ephemeral() -> Result<BoundRaftNode<PortBlockStateMachine>, RaftError> {
+        BoundRaftNode::bind_ephemeral()
+    }
+
+    /// Spawn a Raft replica owning a [`PortBlockStateMachine`] configured with `pool_config`.
+    pub fn spawn(
+        pool_config: PoolConfig,
+        raft_config: RaftConfig,
+        bound: Option<BoundRaftNode<PortBlockStateMachine>>,
+    ) -> Result<Self, RaftError> {
+        let sm = PortBlockStateMachine::new(pool_config)
+            .map_err(|e| RaftError::InvalidConfig(e.to_string()))?;
+        let shared = sm.shared_handle();
+        let node = Arc::new(RaftNode::spawn(raft_config, sm, bound)?);
+        Ok(Self { node, shared })
+    }
+
+    /// Wrap an already-spawned `Arc<RaftNode<PortBlockStateMachine>>`.
+    pub fn from_node(node: Arc<RaftNode<PortBlockStateMachine>>) -> Result<Self, RaftError> {
+        let shared = node.query_state(PortBlockStateMachine::shared_handle)?;
+        Ok(Self { node, shared })
+    }
+
+    /// Access the underlying `Arc<RaftNode<PortBlockStateMachine>>`.
+    pub fn node(&self) -> &Arc<RaftNode<PortBlockStateMachine>> {
+        &self.node
+    }
+
+    /// Build a [`ReplicatedPortBlockLookup`] suitable for wiring directly into
+    /// [`crate::router::EdgeRouter`].
+    pub fn lookup(&self) -> ReplicatedPortBlockLookup {
+        ReplicatedPortBlockLookup {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.node.node_id()
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.node.local_addr()
+    }
+
+    pub fn is_leader(&self) -> bool {
+        self.node.is_leader()
+    }
+
+    pub fn leader_id(&self) -> Option<NodeId> {
+        self.node.leader_id()
+    }
+
+    pub fn leader_term(&self) -> LeaderTerm {
+        self.node.leader_term()
+    }
+
+    pub fn commit_index(&self) -> u64 {
+        self.node.commit_index()
+    }
+
+    pub fn applied_index(&self) -> u64 {
+        self.node.applied_index()
+    }
+
+    pub fn snapshot_index(&self) -> u64 {
+        self.node.snapshot_index()
+    }
+
+    pub fn read_index(&self) -> Result<u64, RaftError> {
+        self.node.read_index()
+    }
+
+    pub fn compact_up_to(&self, up_to_index: u64) -> Result<(), RaftError> {
+        self.node.compact_up_to(up_to_index)
+    }
+
+    pub fn add_learner(&self, node_id: NodeId, addr: SocketAddr) -> Result<u64, RaftError> {
+        self.node.add_learner(node_id, addr)
+    }
+
+    pub fn promote_learner(&self, node_id: NodeId) -> Result<u64, RaftError> {
+        self.node.promote_learner(node_id)
+    }
+
+    pub fn remove_voter(&self, node_id: NodeId) -> Result<u64, RaftError> {
+        self.node.remove_voter(node_id)
+    }
+
+    pub fn wait_learner_caught_up(
+        &self,
+        learner_id: NodeId,
+        target_index: u64,
+        timeout: Duration,
+    ) -> Result<(), RaftError> {
+        self.node
+            .wait_learner_caught_up(learner_id, target_index, timeout)
+    }
+
+    pub fn set_partitioned(&self, isolated: bool) {
+        self.node.set_partitioned(isolated);
+    }
+
+    pub fn shutdown(&self) {
+        self.node.shutdown();
+    }
+
+    pub fn kill(&self) {
+        self.node.kill();
+    }
+
+    /// Propose any [`AllocatorCommand`] at timestamp `now_ms` through Raft and wait for commit.
+    pub fn propose_command(
+        &self,
+        cmd: AllocatorCommand,
+        now_ms: u64,
+    ) -> Result<AllocatorEvent, ReplicatedAllocatorError> {
+        let payload = cmd
+            .encode(now_ms)
+            .map_err(ReplicatedAllocatorError::Codec)?;
+        let receipt = self.node.propose(payload)?;
+        decode_apply_reply(&receipt.response)
+    }
+
+    /// Register a single public IPv4 address into `pool` (`PoolId::Shared` or `PoolId::Tenant(id)`).
+    pub fn register_address(
+        &self,
+        pool: PoolId,
+        ip: Ipv4Addr,
+        region_id: u16,
+    ) -> Result<usize, ReplicatedAllocatorError> {
+        match self.propose_command(
+            AllocatorCommand::RegisterAddress {
+                pool,
+                ip,
+                region_id,
+            },
+            0,
+        )? {
+            AllocatorEvent::AddressRegistered { blocks_added, .. } => Ok(blocks_added),
+            other => Err(ReplicatedAllocatorError::Codec(format!(
+                "unexpected event for RegisterAddress: {other:?}"
+            ))),
+        }
+    }
+
+    /// Atomically add one or more public IPv4 addresses into `pool` (`PoolId::Shared` or
+    /// `PoolId::Tenant(tenant_id)`).
+    pub fn add_pool(
+        &self,
+        pool: PoolId,
+        ips: &[Ipv4Addr],
+        region_id: u16,
+    ) -> Result<usize, ReplicatedAllocatorError> {
+        match self.propose_command(
+            AllocatorCommand::RegisterAddresses {
+                pool,
+                ips: ips.to_vec(),
+                region_id,
+            },
+            0,
+        )? {
+            AllocatorEvent::AddressesRegistered { blocks_added, .. } => Ok(blocks_added),
+            other => Err(ReplicatedAllocatorError::Codec(format!(
+                "unexpected event for RegisterAddresses: {other:?}"
+            ))),
+        }
+    }
+
+    /// Assign an initial egress port block to `job_id` from `pool` at `now_ms`.
+    pub fn assign_placement(
+        &self,
+        job_id: JobId,
+        pool: PoolId,
+        now_ms: u64,
+    ) -> Result<EgressBlock, ReplicatedAllocatorError> {
+        match self.propose_command(AllocatorCommand::AllocateInitial { pool, job_id }, now_ms)? {
+            AllocatorEvent::BlockAllocated(block) => Ok(block),
+            other => Err(ReplicatedAllocatorError::Codec(format!(
+                "unexpected event for AllocateInitial: {other:?}"
+            ))),
+        }
+    }
+
+    /// Allocate an additional growth port block for `job_id` on port exhaustion at `now_ms`.
+    pub fn grow_block(
+        &self,
+        job_id: JobId,
+        pool: PoolId,
+        now_ms: u64,
+    ) -> Result<EgressBlock, ReplicatedAllocatorError> {
+        match self.propose_command(AllocatorCommand::AllocateGrowth { pool, job_id }, now_ms)? {
+            AllocatorEvent::BlockAllocated(block) => Ok(block),
+            other => Err(ReplicatedAllocatorError::Codec(format!(
+                "unexpected event for AllocateGrowth: {other:?}"
+            ))),
+        }
+    }
+
+    /// Lease a chunk of `chunk_size` blocks from `pool` to `worker_id` (Decision 7 `Leased-Chunk+Detach`).
+    pub fn allocate_chunk(
+        &self,
+        worker_id: WorkerId,
+        pool: PoolId,
+        chunk_size: u16,
+        now_ms: u64,
+    ) -> Result<Vec<EgressBlock>, ReplicatedAllocatorError> {
+        match self.propose_command(
+            AllocatorCommand::AllocateChunk {
+                worker_id,
+                pool,
+                chunk_size,
+            },
+            now_ms,
+        )? {
+            AllocatorEvent::ChunkAllocated { blocks, .. } => Ok(blocks),
+            other => Err(ReplicatedAllocatorError::Codec(format!(
+                "unexpected event for AllocateChunk: {other:?}"
+            ))),
+        }
+    }
+
+    /// Detach `block` from `worker_id`'s leased chunk into owning-group ownership for `job_id`
+    /// when `job_id` moves off `worker_id`.
+    pub fn detach_block(
+        &self,
+        job_id: JobId,
+        block: EgressBlock,
+        worker_id: WorkerId,
+        now_ms: u64,
+    ) -> Result<EgressBlock, ReplicatedAllocatorError> {
+        match self.propose_command(
+            AllocatorCommand::DetachBlock {
+                job_id,
+                ip: block.public_ip,
+                block_index: block.block_index,
+                worker_id,
+            },
+            now_ms,
+        )? {
+            AllocatorEvent::BlockDetached { block, .. } => Ok(block),
+            other => Err(ReplicatedAllocatorError::Codec(format!(
+                "unexpected event for DetachBlock: {other:?}"
+            ))),
+        }
+    }
+
+    /// Reclaim non-detached blocks still leased to `worker_id` in `pool` on worker eviction/departure,
+    /// preserving any blocks previously detached to live moved sandboxes.
+    pub fn release_worker_chunk(
+        &self,
+        worker_id: WorkerId,
+        pool: PoolId,
+        chunk_blocks: &[(Ipv4Addr, u16)],
+        was_used: bool,
+        now_ms: u64,
+    ) -> Result<Vec<EgressBlock>, ReplicatedAllocatorError> {
+        match self.propose_command(
+            AllocatorCommand::ReleaseWorkerChunk {
+                worker_id,
+                pool,
+                chunk_blocks: chunk_blocks.to_vec(),
+                was_used,
+            },
+            now_ms,
+        )? {
+            AllocatorEvent::BlocksReleased { released, .. } => Ok(released),
+            other => Err(ReplicatedAllocatorError::Codec(format!(
+                "unexpected event for ReleaseWorkerChunk: {other:?}"
+            ))),
+        }
+    }
+
+    /// Release all port blocks owned by `job_id` on exit (`was_used == true` enters `TIME_WAIT` quarantine).
+    pub fn release_sandbox(
+        &self,
+        job_id: JobId,
+        was_used: bool,
+        now_ms: u64,
+    ) -> Result<Vec<EgressBlock>, ReplicatedAllocatorError> {
+        match self.propose_command(
+            AllocatorCommand::ReleaseSandbox { job_id, was_used },
+            now_ms,
+        )? {
+            AllocatorEvent::BlocksReleased { released, .. } => Ok(released),
+            other => Err(ReplicatedAllocatorError::Codec(format!(
+                "unexpected event for ReleaseSandbox: {other:?}"
+            ))),
+        }
+    }
+
+    /// Release a single assigned port block.
+    pub fn release_block(
+        &self,
+        ip: Ipv4Addr,
+        block_index: u16,
+        was_used: bool,
+        now_ms: u64,
+    ) -> Result<EgressBlock, ReplicatedAllocatorError> {
+        match self.propose_command(
+            AllocatorCommand::ReleaseBlock {
+                ip,
+                block_index,
+                was_used,
+            },
+            now_ms,
+        )? {
+            AllocatorEvent::BlocksReleased { mut released, .. } => {
+                released.pop().ok_or_else(|| {
+                    ReplicatedAllocatorError::Codec("ReleaseBlock returned empty list".into())
+                })
+            }
+            other => Err(ReplicatedAllocatorError::Codec(format!(
+                "unexpected event for ReleaseBlock: {other:?}"
+            ))),
+        }
+    }
+
+    /// Deterministically advance logical allocator time in the Raft log and reap all
+    /// expired `TIME_WAIT` quarantines across every pool.
+    pub fn advance_time(&self, now_ms: u64) -> Result<usize, ReplicatedAllocatorError> {
+        match self.propose_command(AllocatorCommand::ReapExpiredQuarantine, now_ms)? {
+            AllocatorEvent::QuarantineReaped { reclaimed_blocks } => Ok(reclaimed_blocks),
+            other => Err(ReplicatedAllocatorError::Codec(format!(
+                "unexpected event for ReapExpiredQuarantine: {other:?}"
+            ))),
+        }
+    }
+
+    /// Fast `O(1)` lookup of the committed owning [`JobId`] for `(public_ipv4, port)`.
+    pub fn lookup_owner(&self, public_ipv4: Ipv4Addr, port: u16) -> LookupResult<JobId> {
+        let guard = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        match guard.lookup_owner(public_ipv4, port) {
+            Some(job_id) => LookupResult::Found(job_id),
+            None => LookupResult::NotFound,
+        }
+    }
+
+    /// Linearizable quorum-confirmed lookup of `(public_ipv4, port)` via Raft `ReadIndex`.
+    pub fn linearizable_lookup_owner(
+        &self,
+        public_ipv4: Ipv4Addr,
+        port: u16,
+    ) -> Result<LookupResult<JobId>, RaftError> {
+        let _idx = self.node.read_index()?;
+        Ok(self.lookup_owner(public_ipv4, port))
+    }
+
+    /// Inspect detailed committed ownership state for `(public_ipv4, port)`.
+    pub fn lookup_slot(&self, public_ipv4: Ipv4Addr, port: u16) -> SlotOwner {
+        self.shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_slot(public_ipv4, port)
+    }
+
+    /// Return current committed statistics for `pool`.
+    pub fn pool_stats(&self, pool: PoolId) -> Option<PoolStats> {
+        self.shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .pool_stats(pool)
+    }
+
+    /// Return all blocks currently held directly by `job_id`.
+    pub fn blocks_for_sandbox(&self, job_id: JobId) -> Vec<EgressBlock> {
+        self.shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .blocks_for_sandbox(job_id)
+    }
+
+    /// Return all non-detached chunk blocks currently leased to `worker_id`.
+    pub fn worker_chunk_blocks(&self, worker_id: WorkerId) -> Vec<EgressBlock> {
+        self.shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .worker_chunk_blocks(worker_id)
+    }
+
+    /// Capture a canonical point-in-time summary snapshot of the committed allocator state.
+    pub fn snapshot_state(&self) -> PortBlockSnapshot {
+        self.shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_state()
+    }
+
+    /// Encode the full committed allocator state into `RVPB` v1 binary snapshot bytes.
+    pub fn encode_snapshot(&self) -> Result<Vec<u8>, String> {
+        self.shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .encode_snapshot()
     }
 }
 
@@ -1261,5 +3286,170 @@ mod tests {
         assert_eq!(ip, block.public_ip);
         assert_eq!(idx, block.block_index);
         assert_eq!(count, block.port_count);
+    }
+
+    #[test]
+    fn command_and_reply_binary_codec_roundtrip() {
+        let cmds = vec![
+            (
+                100,
+                AllocatorCommand::RegisterAddress {
+                    pool: PoolId::shared_region(),
+                    ip: Ipv4Addr::new(198, 51, 100, 10),
+                    region_id: 1,
+                },
+            ),
+            (
+                200,
+                AllocatorCommand::RegisterAddresses {
+                    pool: PoolId::tenant_reserved(7),
+                    ips: vec![
+                        Ipv4Addr::new(198, 51, 100, 77),
+                        Ipv4Addr::new(198, 51, 100, 78),
+                    ],
+                    region_id: 2,
+                },
+            ),
+            (
+                300,
+                AllocatorCommand::AllocateInitial {
+                    pool: PoolId::Shared,
+                    job_id: JobId::new(1, 10),
+                },
+            ),
+            (
+                400,
+                AllocatorCommand::AllocateGrowth {
+                    pool: PoolId::Tenant(7),
+                    job_id: JobId::new(2, 20),
+                },
+            ),
+            (
+                500,
+                AllocatorCommand::AllocateChunk {
+                    worker_id: 101,
+                    pool: PoolId::Shared,
+                    chunk_size: 4,
+                },
+            ),
+            (
+                600,
+                AllocatorCommand::DetachBlock {
+                    job_id: JobId::new(1, 11),
+                    ip: Ipv4Addr::new(198, 51, 100, 10),
+                    block_index: 2,
+                    worker_id: 101,
+                },
+            ),
+            (
+                700,
+                AllocatorCommand::ReleaseWorkerChunk {
+                    worker_id: 101,
+                    pool: PoolId::Shared,
+                    chunk_blocks: vec![
+                        (Ipv4Addr::new(198, 51, 100, 10), 0),
+                        (Ipv4Addr::new(198, 51, 100, 10), 2),
+                    ],
+                    was_used: true,
+                },
+            ),
+            (
+                800,
+                AllocatorCommand::ReleaseSandbox {
+                    job_id: JobId::new(1, 11),
+                    was_used: true,
+                },
+            ),
+            (
+                900,
+                AllocatorCommand::ReleaseBlock {
+                    ip: Ipv4Addr::new(198, 51, 100, 77),
+                    block_index: 0,
+                    was_used: false,
+                },
+            ),
+            (1000, AllocatorCommand::ReapExpiredQuarantine),
+        ];
+
+        for (ts, cmd) in cmds {
+            let bytes = cmd.encode(ts).expect("encode command");
+            let (dec_ts, dec_cmd) = AllocatorCommand::decode(&bytes).expect("decode command");
+            assert_eq!(dec_ts, ts);
+            assert_eq!(dec_cmd, cmd);
+            // Trailing byte must be rejected.
+            let mut trailing = bytes.clone();
+            trailing.push(0);
+            assert!(AllocatorCommand::decode(&trailing).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_encode_decode_preserves_chunks_detach_and_quarantines_and_rejects_corruption() {
+        let cfg = PoolConfig {
+            port_start: 1024,
+            port_end: 1536, // 8 blocks per IP
+            block_size: 64,
+            quarantine_ms: 60_000,
+        };
+        let mut alloc = PortBlockAllocator::new(cfg).unwrap();
+        let shared_ip = Ipv4Addr::new(198, 51, 100, 10);
+        let tenant_ip = Ipv4Addr::new(198, 51, 100, 77);
+        alloc
+            .register_address(PoolId::Shared, shared_ip, 1)
+            .unwrap();
+        alloc
+            .register_address(PoolId::Tenant(7), tenant_ip, 1)
+            .unwrap();
+
+        let chunk = alloc.allocate_chunk(101, PoolId::Shared, 4, 1_000).unwrap();
+        assert_eq!(chunk.len(), 4);
+        let moved_job = JobId::new(1, 55);
+        alloc
+            .detach_block(
+                moved_job,
+                chunk[1].public_ip,
+                chunk[1].block_index,
+                101,
+                2_000,
+            )
+            .unwrap();
+        let evicted = alloc
+            .release_worker_chunk(
+                101,
+                PoolId::Shared,
+                &chunk
+                    .iter()
+                    .map(|b| (b.public_ip, b.block_index))
+                    .collect::<Vec<_>>(),
+                true,
+                3_000,
+            )
+            .unwrap();
+        assert_eq!(evicted.len(), 3);
+
+        let t_job = JobId::new(2, 77);
+        let _t_b1 = alloc
+            .allocate_block(PoolId::Tenant(7), t_job, 4_000)
+            .unwrap();
+        let _t_chunk = alloc
+            .allocate_chunk(202, PoolId::Tenant(7), 2, 4_500)
+            .unwrap();
+
+        let snap_bytes = alloc.encode_snapshot().unwrap();
+        let restored = PortBlockAllocator::from_snapshot(&snap_bytes).unwrap();
+        assert_eq!(restored.snapshot_state(), alloc.snapshot_state());
+        // Canonical determinism: re-encoding the restored allocator produces byte-identical bytes.
+        assert_eq!(restored.encode_snapshot().unwrap(), snap_bytes);
+
+        // Corrupt a payload byte -> CRC mismatch rejected!
+        let mut corrupt = snap_bytes.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x01;
+        assert!(PortBlockAllocator::from_snapshot(&corrupt).is_err());
+
+        // Corrupt magic -> rejected!
+        let mut bad_magic = snap_bytes;
+        bad_magic[0] = b'X';
+        assert!(PortBlockAllocator::from_snapshot(&bad_magic).is_err());
     }
 }

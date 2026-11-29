@@ -11,11 +11,9 @@ pub mod packet;
 pub mod port_blocks;
 pub mod proxy_tier;
 pub mod router;
+pub mod service_router;
 pub mod sni_proxy;
 pub mod tunnel;
-
-// Reserve the workspace dependency for upcoming replicated-log integration without manifest warnings.
-use rvisor_infra_log as _;
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -31,10 +29,12 @@ use crate::port_blocks::{
     BenchmarkProfile, Decision7BenchmarkReport, PoolConfig, PoolId, PortBlockAllocator,
     run_decision7_benchmark,
 };
+use crate::proxy_tier::{BalancingPolicy, HashKeySource, ServicePool};
 use crate::router::{
     EdgeRouter, EdgeRouterConfig, EdgeUdpNode, FastRouteOutcome, InMemoryDirectory, LookupResult,
     SandboxLocation,
 };
+use crate::service_router::{ServiceAuthConfig, ServiceRouter, ServiceRouterConfig};
 use crate::sni_proxy::{
     InMemorySniDirectory, ProxyV2Header, SniProxyConfig, SniProxyServer, SniTarget,
     build_tls_client_hello,
@@ -295,6 +295,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "run" => run_edge_daemon(&args[1..]),
+        "service-router" => run_service_router_cli(&args[1..]),
         other => Err(format!(
             "unknown subcommand `{other}` (run `rvisor-infra-edge --help`)"
         )),
@@ -406,11 +407,131 @@ fn run_edge_daemon(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_all_str_flags<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let prefix = format!("{flag}=");
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if a == flag {
+            if let Some(v) = iter.next() {
+                out.push(v.as_str());
+            }
+        } else if let Some(rest) = a.strip_prefix(&prefix) {
+            out.push(rest);
+        }
+    }
+    out
+}
+
+fn run_service_router_cli(args: &[String]) -> Result<(), String> {
+    let listen_addr: SocketAddr = parse_str_flag(args, "--listen")
+        .unwrap_or("127.0.0.1:0")
+        .parse()
+        .map_err(|e| format!("invalid --listen addr: {e}"))?;
+    let service_id = parse_str_flag(args, "--service-id")
+        .unwrap_or("default")
+        .to_owned();
+    let policy_str = parse_str_flag(args, "--policy").unwrap_or("least-in-flight");
+    let drain_timeout_ms = parse_u64_flag(args, "--drain-timeout-ms").unwrap_or(30_000);
+    let load_ttl_ms = parse_u64_flag(args, "--load-ttl-ms").unwrap_or(30_000);
+    let load_bound_pct = parse_u64_flag(args, "--load-bound-pct").unwrap_or(125) as u32;
+    let worker_threads = parse_u64_flag(args, "--worker-threads").unwrap_or(1) as usize;
+    let expect_proxy_v2 = args.iter().any(|a| a == "--expect-proxy-v2");
+    let upstream_h2 = args.iter().any(|a| a == "--upstream-h2");
+    let run_ms = parse_u64_flag(args, "--run-ms");
+
+    let policy = match policy_str {
+        "round-robin" => BalancingPolicy::RoundRobin,
+        "least-in-flight" => BalancingPolicy::LeastInFlight,
+        "bounded-hash" => {
+            let key_source = if let Some(hdr) = parse_str_flag(args, "--hash-header") {
+                HashKeySource::Header(hdr.to_owned())
+            } else if let Some(ck) = parse_str_flag(args, "--hash-cookie") {
+                HashKeySource::Cookie(ck.to_owned())
+            } else {
+                HashKeySource::ClientAddr
+            };
+            BalancingPolicy::BoundedConsistentHash {
+                key_source,
+                load_bound_pct,
+            }
+        }
+        "least-loaded" => BalancingPolicy::LeastLoadedReported {
+            max_staleness_ms: load_ttl_ms,
+        },
+        other => {
+            return Err(format!(
+                "invalid --policy `{other}` (expected round-robin|least-in-flight|bounded-hash|least-loaded)"
+            ));
+        }
+    };
+
+    let backend_strs = parse_all_str_flags(args, "--backend");
+    let mut backends = Vec::with_capacity(backend_strs.len());
+    for raw in backend_strs {
+        let addr: SocketAddr = raw
+            .parse()
+            .map_err(|e| format!("invalid --backend `{raw}`: {e}"))?;
+        backends.push(addr);
+    }
+
+    let tokens: Vec<Vec<u8>> = parse_all_str_flags(args, "--bearer-token")
+        .into_iter()
+        .map(|t| t.as_bytes().to_vec())
+        .collect();
+    let auth = if tokens.is_empty() {
+        ServiceAuthConfig::Public
+    } else {
+        ServiceAuthConfig::BearerTokens(tokens)
+    };
+
+    let pool = Arc::new(ServicePool::new(service_id.clone(), 0, 0, policy, false));
+    for (idx, addr) in backends.iter().enumerate() {
+        pool.add_replica(JobId::new(1, (idx as u64) + 1), *addr);
+    }
+
+    let drain_timeout = Duration::from_millis(drain_timeout_ms);
+    let cfg = ServiceRouterConfig {
+        service_id: service_id.clone(),
+        tenant_id: 0,
+        listen_addr,
+        worker_threads: worker_threads.max(1),
+        tls: None,
+        expect_proxy_v2,
+        auth,
+        drain_timeout,
+        upstream_h2_prior_knowledge: upstream_h2,
+        load_ttl: Duration::from_millis(load_ttl_ms),
+        ..ServiceRouterConfig::default()
+    };
+
+    let mut router =
+        ServiceRouter::start(cfg, pool).map_err(|e| format!("start service-router: {e}"))?;
+    println!(
+        "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}",
+        service_id,
+        router.local_addr(),
+        policy_str,
+        backends.len()
+    );
+
+    if let Some(ms) = run_ms {
+        thread::sleep(Duration::from_millis(ms));
+        let _ = router.drain_and_shutdown(drain_timeout);
+    } else {
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+    Ok(())
+}
+
 fn print_usage() {
     println!(
         "Usage: rvisor-infra-edge <command> [options]\n\n\
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
+         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> --backend ADDR [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--bearer-token TOK] [--worker-threads N] [--run-ms MS]\n\
          \x20 bench-t10 [--full|--quick]              Run T10 Decision 7 port-block strategy benchmark\n\
          \x20 bench-router [--packets N] [--payload B] Measure stateless L3/L4 router throughput\n\
          \x20 bench-sni [--connections N] [--payload B] Measure SNI TCP proxy overhead\n\

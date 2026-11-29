@@ -149,6 +149,9 @@ impl StageRejectionCounts {
             FilterReject::RegionPinnedMismatch => {
                 self.region_pinned = self.region_pinned.saturating_add(1)
             }
+            FilterReject::UnsupportedJobKind => {
+                self.other_filter = self.other_filter.saturating_add(1)
+            }
         }
     }
 
