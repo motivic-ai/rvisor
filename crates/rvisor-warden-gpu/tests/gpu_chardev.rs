@@ -692,6 +692,7 @@ mod embedded_fds {
         let card = NvIoctlCardInfo {
             gpu_id: VIRTUAL_GPU_ID,
             minor_number: 0,
+            interrupt_line: 0,
             dev_name: [0; 10],
             ..host_card(1)
         };
