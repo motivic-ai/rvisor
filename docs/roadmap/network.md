@@ -159,8 +159,14 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
    - **What would reopen it:** Hardware NIC `AF_XDP` / `io_uring` zero-copy benchmarks on bare-metal Linux outperforming UDP sockets + `socket2` on multi-host 25–100 Gbps links.
 
 6. **Per-service auth default switch (`DEFAULT_SERVICE_AUTH_REQUIRED`, PR `#235`):**
-   - **Choice (interim pending owner answer on Issue `#210`):** Implemented as one constant `pub const DEFAULT_SERVICE_AUTH_REQUIRED: bool = true;` in `crates/rvisor-infra-edge/src/service_router.rs` (fail-closed `BearerTokens(vec![])` -> `401` before pool/scale-from-zero), so flipping to public-by-default is a one-line change.
-   - **What would reopen it:** Owner decision on Issue `#210`.
+   - **Choice (owner decided on Issue `#210`: authenticated by default):** One constant `pub const DEFAULT_SERVICE_AUTH_REQUIRED: bool = true;` in `crates/rvisor-infra-edge/src/service_router.rs` (fail-closed `BearerTokens(vec![])` -> `401` before pool/scale-from-zero), so flipping to public-by-default is a one-line change.
+   - **What would reopen it:** The owner reversing the default on Issue `#210` (a one-line change).
+
+7. **Where the service token check sits — the pool's `ServiceRouter`, up whenever the server is, including at zero replicas (Issue `#210`):**
+   - **Choice:** The bearer-token check stays in `ServiceRouter`, before the pool and scale-from-zero, and not in the replica's warden, so a refused request never wakes a replica.
+   - **Settled by:** `crates/rvisor-infra-edge/BENCHMARKS.md` (`## 8. Where the Service Auth Check Sits`), `cargo bench -p rvisor-infra-edge --bench auth_wake_bench`, six trials: an idle router uses `0 us` CPU and `0` context switches per minute; refusing a stranger on a new TLS 1.3 connection costs `0.45–0.55 ms` router CPU, against `4.8–6.9 ms` (`systrap`) / `5.1–10.4 ms` (`kvm`) for the floor of a wake (bare `rvisor-warden` boot + teardown, no TLS); `0` of `127,200` refusals reached the scale-from-zero hook. CPU break-even is `0` strangers per minute.
+   - **What it costs:** `2,698–2,876 KiB` PSS per router. Against the wake floor's memory-time the router wins only above `1,747–7,404` strangers/min (`systrap`) or `316–738` (`kvm`), unsettled by the spread; the floor excludes warden TLS, placement, image and post-wake linger, so the real break-even is lower.
+   - **What would reopen it:** Measured full wakes (warden TLS, placement, linger) showing many idle authenticated servers whose per-server router memory outweighs them, or routers shared across servers changing that per-server cost.
 
 ### Open
 

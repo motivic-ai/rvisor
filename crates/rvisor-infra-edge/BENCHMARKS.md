@@ -892,3 +892,281 @@ haproxy_comparator="HAProxy version 2.8.32-6b68c81 2026/11/18 - https://haproxy.
 | Skew 8 skewed conns (max/mean; p99) | pass-through: 2.80 [2.80–2.80] x; 16.49 [16.33–17.50] ms | 1.12 [1.09–1.12] x; 6.49 [6.48–6.58] ms | 1.06 [1.05–1.09] x; 7.02 [6.79–7.05] ms |
 | 50 ms Scale-From-Zero Hold TTFB (p50; p99) | N/A | 51.67 [51.59–51.67] ms; 51.76 [51.74–51.85] ms | N/A |
 ```
+
+---
+
+## 8. Where the Service Auth Check Sits: Router Always Up vs Refused Wake (Issue #210)
+
+Issue #210 made a server authenticated by default and asked for the cost of each place the
+token check can sit, in the same run: in the pool's `ServiceRouter`, which must then be up
+before any replica, or in the replica's warden, where a stranger's connection wakes a replica
+to be told no. The network swath built the router arrangement (PR #235); this measures both.
+
+### Environment & Reproduction
+
+- **Commit**: `e2d0d81` (benchmark code; both runs below ran at this commit)
+- **Command** (both runs; I wrapped each in `timeout 1500`):
+  ```bash
+  cargo bench -p rvisor-infra-edge --bench auth_wake_bench
+  ```
+  The bench builds `rvisor-warden` itself with `cargo build --release -p rvisor-warden`.
+  `AUTH_WAKE_IDLE_SECS` shortens the idle window for development; the runs below use the default 60 s.
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile**: `bench` (optimised) for the bench, `release` for `rvisor-warden`
+- **Machine**: AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under WSL2,
+  `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, nested KVM. Shared with about eight other
+  agents building at the same time.
+- **Repetitions**: two invocations back to back, three trials each (six trials).
+
+### What is measured
+
+1. **Router always up.** The bench re-executes itself as two child processes: an empty process
+   (prints `READY`, blocks on stdin) and a `ServiceRouter` built the way a default server is
+   (`with_default_service_auth`, so `DEFAULT_SERVICE_AUTH_REQUIRED` decides; TLS 1.3 with a local
+   ECDSA P-256 key, `worker_threads = 1`, zero replicas, scale-from-zero on, a wakeup hook that
+   counts calls). Per trial:
+   - 1,000 unauthenticated requests, each on a new TCP + TLS 1.3 + H2 connection (wall time from
+     connect to the `401`), then 20,000 on one warm H2 connection; router CPU is the sum of
+     `/proc/<pid>/task/*/schedstat` run time across the router's threads, before and after.
+   - The hook count after all refusals (`21,200` per trial, with warm-up) must be `0`; then one
+     request with the right token must reach the hook (`1` call, `503` after a 200 ms hold), so the
+     zero is not a disconnected hook. The bench exits non-zero otherwise.
+   - Both children idle for 60 s: CPU from `schedstat`, context switches from
+     `/proc/<pid>/task/*/status`, RSS / PSS (`smaps_rollup`), threads, fds.
+2. **Refused wake.** Release `rvisor-warden --run` of a 193-byte static x86-64 ELF built by the
+   bench (`write(1, "R", 1); nanosleep; exit_group(0)`), on `RVISOR_PLATFORM=systrap` (the x86-64
+   default) and `kvm`. 100 cold boots per platform per trial: wall time from `spawn` to the guest's
+   byte on the warden's stdout (the first guest instruction is a few instructions before it), and to
+   the warden's exit. CPU per wake is the growth of the bench process's `cutime + cstime` over the
+   100 reaped wardens, which includes the systrap stub the warden reaps (resolution 10 ms over 100
+   runs, so 0.1 ms per wake). Peak RSS (`VmHWM`) and PSS of the warden's process tree come from five
+   more boots whose guest sleeps 300 ms after its byte, sampled every 10 ms.
+3. **Break-even** per trial, on that trial's numbers:
+   - CPU: router idle CPU per minute / (wake CPU − router CPU to refuse on a new connection).
+   - Memory: router PSS × 60 s / (wake peak PSS × wake exit time p50).
+
+**The refused wake is a lower bound.** The warden cannot terminate TLS yet, so the wake numbers
+exclude the TLS handshake inside the warden and the check itself, and also everything a real wake
+adds before the warden starts (the scheduler placing it, the worker starting it, the image) and any
+time the replica stays up after refusing. Nothing here estimates those parts.
+
+### Summary (six trials, median [min–max])
+
+| Metric | Run 1 (3 trials) | Run 2 (3 trials) |
+|---|---:|---:|
+| Router idle CPU (60 s window) | **0 us/min** [0–0] | **0 us/min** [0–0] |
+| Router idle context switches | 0/min [0–0] | 0/min [0–0] |
+| Router PSS / RSS after traffic, idle | 2,712 [2,698–2,783] / 6,792 KiB | 2,822 [2,752–2,876] / 6,804 KiB |
+| Router PSS minus empty process PSS | 2,056 [1,990–2,151] KiB | 2,164 [2,103–2,245] KiB |
+| Router threads / fds | 3 / 8 | 3 / 8 |
+| Refuse on new TLS 1.3 + H2 conn: p50 / p99 | 843 [760–943] / 3,413 [1,168–5,047] us | 931 [914–1,005] / 4,950 [2,136–9,670] us |
+| Refuse on new conn: router CPU | **498 us** [450–520] | **490 us** [468–554] |
+| Refuse on warm H2: p50 / p99 | 50 [48–175] / 273 [267–276] us | 47 [45–176] / 269 [256–2,000] us |
+| Refuse on warm H2: router CPU | 40 [31–73] us | 39 [29–84] us |
+| Scale-from-zero hook calls on refusals | **0** of 63,600 | **0** of 63,600 |
+| Wake `systrap`: first guest byte p50 | 8.54 [7.83–11.64] ms | 3.68 [3.48–5.08] ms |
+| Wake `systrap`: exit p50 | 11.42 [10.90–15.12] ms | 5.21 [4.94–7.10] ms |
+| Wake `systrap`: CPU per wake | **6.5 ms** [6.0–6.9] | **5.2 ms** [4.8–6.3] |
+| Wake `systrap`: peak PSS / RSS | 4,519 [4,519–4,603] / 6,552 KiB | 4,542 [4,510–4,546] / 6,572 KiB |
+| Wake `kvm`: first guest byte p50 | 7.34 [4.33–9.28] ms | 4.22 [3.39–11.61] ms |
+| Wake `kvm`: exit p50 | 71.98 [63.72–77.98] ms | 56.07 [48.18–91.78] ms |
+| Wake `kvm`: CPU per wake | 8.9 ms [6.3–10.4] | 5.8 ms [5.1–6.5] |
+| Wake `kvm`: peak PSS / RSS | 4,561 [4,550–4,643] / 6,468 KiB | 4,645 [4,644–4,652] / 6,544 KiB |
+| Break-even CPU (`systrap` and `kvm`) | **0 refused conns/min** in every trial | **0** in every trial |
+| Break-even memory, `systrap` (router PSS; minus empty) | 3,176 [2,369–3,303]; 2,455 [1,747–2,504] /min | 7,144 [5,348–7,404]; 5,479 [4,175–5,658] /min |
+| Break-even memory, `kvm` (router PSS; minus empty) | 484 [471–560]; 364 [357–424] /min | 649 [405–738]; 498 [316–564] /min |
+
+The wake wall times moved by 2x between the two invocations (host load from other agents); the
+router CPU numbers did not. The new-connection p99 tails are host noise of the same kind.
+
+### Decision Guided by These Numbers
+
+**The check stays in the pool's `ServiceRouter`, and the router is up whenever the server is,
+including at zero replicas.**
+
+- An idle router costs no CPU: zero run time and zero context switches in each of six 60 s windows,
+  so on CPU the always-up router is cheaper at any rate of strangers above zero.
+- Refusing at the router costs 0.45–0.55 ms of router CPU per stranger on a new TLS 1.3 connection
+  (0.03–0.08 ms on a warm one). The floor of a wake, a bare warden boot and teardown with no TLS,
+  costs 4.8–6.9 ms (`systrap`) and 5.1–10.4 ms (`kvm`) in the same runs: more than 8x the refusal
+  across all six trials, and the gap is far wider than the spread.
+- A refused request never reached the scale-from-zero hook (0 of 127,200), and the authorized control
+  request did, in every trial.
+- Memory is the router's one standing cost: 2,698–2,876 KiB PSS (1,990–2,245 KiB over an empty process
+  of the same binary). Against the wake *floor's* memory-time, the router comes out ahead above
+  1,747–7,404 strangers per minute on `systrap` and 316–738 on `kvm`, and the spread between runs is
+  as wide as the numbers, so this run settles no figure for it. Because every part a real wake adds is
+  missing from the floor, the true memory break-even is lower than these.
+
+What would reopen it: a fleet where many authenticated servers sit at zero replicas with almost
+no strangers, so that the router's ~2.7 MiB per server outweighs measured full wakes (with TLS,
+placement and the replica's linger), or routers shared across servers changing that per-server cost.
+
+### What Was Not Measured Here
+
+- TLS termination and the token check inside the warden (not built yet); placement, worker start,
+  image fetch and the time a woken replica stays up. The wake column is a floor.
+- Several routers in one process (each router here is its own process; the PSS includes this bench
+  binary's own pages).
+- arm64: the guest ELF builder is x86-64 only; the bench reports the wake half as not run elsewhere.
+- Bare metal: KVM here is nested under WSL2.
+
+### Raw Output (Run 1 at `e2d0d81`)
+
+```text
+# Auth check placement: router always up vs refused wake (Issue #210)
+trials=3 idle_secs=60 new_conns=1000 warm_reqs=20000 wakes=100 held_wakes=5 hold_ms=300
+warden: rvisor-warden
+
+## Trial 1
+router always up (auth on, 0 replicas, 1 worker thread):
+  empty process, pristine    rss=3400 KiB pss=720 KiB hwm=3400 KiB threads=1 fds=3
+  router process, pristine   rss=5500 KiB pss=2051 KiB hwm=5500 KiB threads=3 fds=7
+  empty process, idle end    rss=3400 KiB pss=708 KiB hwm=3400 KiB threads=1 fds=3
+  router process, idle end   rss=6812 KiB pss=2698 KiB hwm=6812 KiB threads=3 fds=8
+  idle 60 s: empty cpu=0.0 us/min ctx=0.0/min | router cpu=0.0 us/min ctx=0.0/min
+  refuse on new TLS 1.3 + H2 conn (N=1000): p50=760.2 us p99=1167.9 us router_cpu=498.3 us/refusal
+  refuse on warm H2 conn (N=20000): p50=174.9 us p99=267.5 us router_cpu=73.02 us/refusal
+  scale-from-zero hook calls: 0 after 21200 refusals; authorized control request -> 503 and 1 call(s)
+refused wake, rvisor-warden --run (systrap, N=100): first_guest_byte p50=11.64 ms p99=29.02 ms | exit p50=15.12 ms p99=35.63 ms | cpu=6.90 ms/wake | peak (N=5 held) rss=6548 KiB pss=4519 KiB procs=2 threads=5
+refused wake, rvisor-warden --run (kvm, N=100): first_guest_byte p50=9.28 ms p99=37.69 ms | exit p50=71.98 ms p99=132.24 ms | cpu=10.40 ms/wake | peak (N=5 held) rss=6548 KiB pss=4643 KiB procs=1 threads=3
+
+## Trial 2
+router always up (auth on, 0 replicas, 1 worker thread):
+  empty process, pristine    rss=3252 KiB pss=635 KiB hwm=3252 KiB threads=1 fds=3
+  router process, pristine   rss=5472 KiB pss=1938 KiB hwm=5472 KiB threads=3 fds=7
+  empty process, idle end    rss=3252 KiB pss=632 KiB hwm=3252 KiB threads=1 fds=3
+  router process, idle end   rss=6792 KiB pss=2783 KiB hwm=6792 KiB threads=3 fds=8
+  idle 60 s: empty cpu=0.0 us/min ctx=0.0/min | router cpu=0.0 us/min ctx=0.0/min
+  refuse on new TLS 1.3 + H2 conn (N=1000): p50=942.8 us p99=5047.2 us router_cpu=449.7 us/refusal
+  refuse on warm H2 conn (N=20000): p50=48.4 us p99=276.0 us router_cpu=31.45 us/refusal
+  scale-from-zero hook calls: 0 after 21200 refusals; authorized control request -> 503 and 1 call(s)
+refused wake, rvisor-warden --run (systrap, N=100): first_guest_byte p50=7.83 ms p99=21.14 ms | exit p50=11.42 ms p99=23.26 ms | cpu=6.00 ms/wake | peak (N=5 held) rss=6580 KiB pss=4603 KiB procs=2 threads=5
+refused wake, rvisor-warden --run (kvm, N=100): first_guest_byte p50=7.34 ms p99=31.42 ms | exit p50=77.98 ms p99=135.38 ms | cpu=8.90 ms/wake | peak (N=5 held) rss=6408 KiB pss=4550 KiB procs=1 threads=3
+
+## Trial 3
+router always up (auth on, 0 replicas, 1 worker thread):
+  empty process, pristine    rss=3280 KiB pss=660 KiB hwm=3280 KiB threads=1 fds=3
+  router process, pristine   rss=5388 KiB pss=1902 KiB hwm=5388 KiB threads=3 fds=7
+  empty process, idle end    rss=3280 KiB pss=656 KiB hwm=3280 KiB threads=1 fds=3
+  router process, idle end   rss=6672 KiB pss=2712 KiB hwm=6672 KiB threads=3 fds=8
+  idle 60 s: empty cpu=0.0 us/min ctx=0.0/min | router cpu=0.0 us/min ctx=0.0/min
+  refuse on new TLS 1.3 + H2 conn (N=1000): p50=843.2 us p99=3412.9 us router_cpu=519.7 us/refusal
+  refuse on warm H2 conn (N=20000): p50=50.4 us p99=273.4 us router_cpu=39.78 us/refusal
+  scale-from-zero hook calls: 0 after 21200 refusals; authorized control request -> 503 and 1 call(s)
+refused wake, rvisor-warden --run (systrap, N=100): first_guest_byte p50=8.54 ms p99=19.47 ms | exit p50=10.90 ms p99=21.49 ms | cpu=6.50 ms/wake | peak (N=5 held) rss=6552 KiB pss=4519 KiB procs=2 threads=5
+refused wake, rvisor-warden --run (kvm, N=100): first_guest_byte p50=4.33 ms p99=20.44 ms | exit p50=63.72 ms p99=112.28 ms | cpu=6.30 ms/wake | peak (N=5 held) rss=6468 KiB pss=4561 KiB procs=1 threads=3
+
+## Summary over 3 trials: median [min-max]
+router idle cpu (us/min):            0.00 [0.00-0.00]
+empty process idle cpu (us/min):     0.00 [0.00-0.00]
+router idle wakeups (ctx/min):       0.00 [0.00-0.00]
+router pss idle end (KiB):           2712.00 [2698.00-2783.00]
+router rss idle end (KiB):           6792.00 [6672.00-6812.00]
+empty pss idle end (KiB):            656.00 [632.00-708.00]
+router threads / fds:                3.00 [3.00-3.00] / 8.00 [8.00-8.00]
+refuse new conn p50 (us):            843.25 [760.16-942.79]
+refuse new conn p99 (us):            3412.89 [1167.92-5047.21]
+refuse new conn router cpu (us):     498.28 [449.71-519.70]
+refuse warm h2 p50 (us):             50.40 [48.37-174.90]
+refuse warm h2 p99 (us):             273.42 [267.47-275.97]
+refuse warm h2 router cpu (us):      39.78 [31.45-73.02]
+scale-from-zero hook calls on refusals: 0 over 63600 refused requests
+router pss minus empty pss (KiB):    2056.00 [1990.00-2151.00]
+wake systrap  first guest byte p50 (ms): 8.54 [7.83-11.64]
+wake systrap  exit p50 (ms):             11.42 [10.90-15.12]
+wake systrap  cpu per wake (ms):         6.50 [6.00-6.90]
+wake systrap  peak pss (KiB):            4519.00 [4519.00-4603.00]
+wake systrap  peak rss (KiB):            6552.00 [6548.00-6580.00]
+break-even systrap cpu (refused conns/min) = router idle cpu/min / (wake cpu - router refusal cpu): 0.00 [0.00-0.00]
+break-even systrap memory (refused conns/min) = router pss x 60 s / (wake peak pss x exit p50): 3175.90 [2369.20-3302.92]
+break-even systrap memory, router pss minus empty pss: 2454.68 [1747.48-2503.98]
+wake kvm      first guest byte p50 (ms): 7.34 [4.33-9.28]
+wake kvm      exit p50 (ms):             71.98 [63.72-77.98]
+wake kvm      cpu per wake (ms):         8.90 [6.30-10.40]
+wake kvm      peak pss (KiB):            4561.00 [4550.00-4643.00]
+wake kvm      peak rss (KiB):            6468.00 [6408.00-6548.00]
+break-even kvm cpu (refused conns/min) = router idle cpu/min / (wake cpu - router refusal cpu): 0.00 [0.00-0.00]
+break-even kvm memory (refused conns/min) = router pss x 60 s / (wake peak pss x exit p50): 484.37 [470.61-559.89]
+break-even kvm memory, router pss minus empty pss: 363.74 [357.26-424.46]
+```
+
+### Raw Output (Run 2 at `e2d0d81`)
+
+```text
+# Auth check placement: router always up vs refused wake (Issue #210)
+trials=3 idle_secs=60 new_conns=1000 warm_reqs=20000 wakes=100 held_wakes=5 hold_ms=300
+warden: rvisor-warden
+
+## Trial 1
+router always up (auth on, 0 replicas, 1 worker thread):
+  empty process, pristine    rss=3216 KiB pss=629 KiB hwm=3216 KiB threads=1 fds=3
+  router process, pristine   rss=5476 KiB pss=2150 KiB hwm=5476 KiB threads=3 fds=7
+  empty process, idle end    rss=3216 KiB pss=631 KiB hwm=3216 KiB threads=1 fds=3
+  router process, idle end   rss=6944 KiB pss=2876 KiB hwm=6944 KiB threads=3 fds=8
+  idle 60 s: empty cpu=0.0 us/min ctx=0.0/min | router cpu=0.0 us/min ctx=0.0/min
+  refuse on new TLS 1.3 + H2 conn (N=1000): p50=931.2 us p99=2136.2 us router_cpu=489.7 us/refusal
+  refuse on warm H2 conn (N=20000): p50=47.2 us p99=268.8 us router_cpu=39.41 us/refusal
+  scale-from-zero hook calls: 0 after 21200 refusals; authorized control request -> 503 and 1 call(s)
+refused wake, rvisor-warden --run (systrap, N=100): first_guest_byte p50=5.08 ms p99=10.14 ms | exit p50=7.10 ms p99=17.92 ms | cpu=6.30 ms/wake | peak (N=5 held) rss=6572 KiB pss=4542 KiB procs=2 threads=5
+refused wake, rvisor-warden --run (kvm, N=100): first_guest_byte p50=11.61 ms p99=57.95 ms | exit p50=91.78 ms p99=178.18 ms | cpu=6.50 ms/wake | peak (N=5 held) rss=6500 KiB pss=4645 KiB procs=1 threads=3
+
+## Trial 2
+router always up (auth on, 0 replicas, 1 worker thread):
+  empty process, pristine    rss=3276 KiB pss=643 KiB hwm=3276 KiB threads=1 fds=3
+  router process, pristine   rss=5456 KiB pss=1943 KiB hwm=5456 KiB threads=3 fds=7
+  empty process, idle end    rss=3276 KiB pss=649 KiB hwm=3276 KiB threads=1 fds=3
+  router process, idle end   rss=6752 KiB pss=2752 KiB hwm=6752 KiB threads=3 fds=8
+  idle 60 s: empty cpu=0.0 us/min ctx=0.0/min | router cpu=0.0 us/min ctx=0.0/min
+  refuse on new TLS 1.3 + H2 conn (N=1000): p50=1004.7 us p99=9670.4 us router_cpu=468.4 us/refusal
+  refuse on warm H2 conn (N=20000): p50=45.5 us p99=1999.8 us router_cpu=29.09 us/refusal
+  scale-from-zero hook calls: 0 after 21200 refusals; authorized control request -> 503 and 1 call(s)
+refused wake, rvisor-warden --run (systrap, N=100): first_guest_byte p50=3.48 ms p99=5.69 ms | exit p50=4.94 ms p99=7.46 ms | cpu=4.80 ms/wake | peak (N=5 held) rss=6496 KiB pss=4510 KiB procs=2 threads=5
+refused wake, rvisor-warden --run (kvm, N=100): first_guest_byte p50=3.39 ms p99=8.74 ms | exit p50=48.18 ms p99=98.81 ms | cpu=5.10 ms/wake | peak (N=5 held) rss=6544 KiB pss=4644 KiB procs=1 threads=3
+
+## Trial 3
+router always up (auth on, 0 replicas, 1 worker thread):
+  empty process, pristine    rss=3284 KiB pss=663 KiB hwm=3284 KiB threads=1 fds=3
+  router process, pristine   rss=5464 KiB pss=1969 KiB hwm=5464 KiB threads=3 fds=7
+  empty process, idle end    rss=3284 KiB pss=658 KiB hwm=3284 KiB threads=1 fds=3
+  router process, idle end   rss=6804 KiB pss=2822 KiB hwm=6804 KiB threads=3 fds=8
+  idle 60 s: empty cpu=0.0 us/min ctx=0.0/min | router cpu=0.0 us/min ctx=0.0/min
+  refuse on new TLS 1.3 + H2 conn (N=1000): p50=913.5 us p99=4950.2 us router_cpu=554.0 us/refusal
+  refuse on warm H2 conn (N=20000): p50=175.8 us p99=255.7 us router_cpu=84.43 us/refusal
+  scale-from-zero hook calls: 0 after 21200 refusals; authorized control request -> 503 and 1 call(s)
+refused wake, rvisor-warden --run (systrap, N=100): first_guest_byte p50=3.68 ms p99=5.01 ms | exit p50=5.21 ms p99=7.60 ms | cpu=5.20 ms/wake | peak (N=5 held) rss=6576 KiB pss=4546 KiB procs=2 threads=5
+refused wake, rvisor-warden --run (kvm, N=100): first_guest_byte p50=4.22 ms p99=8.93 ms | exit p50=56.07 ms p99=126.64 ms | cpu=5.80 ms/wake | peak (N=5 held) rss=6552 KiB pss=4652 KiB procs=1 threads=3
+
+## Summary over 3 trials: median [min-max]
+router idle cpu (us/min):            0.00 [0.00-0.00]
+empty process idle cpu (us/min):     0.00 [0.00-0.00]
+router idle wakeups (ctx/min):       0.00 [0.00-0.00]
+router pss idle end (KiB):           2822.00 [2752.00-2876.00]
+router rss idle end (KiB):           6804.00 [6752.00-6944.00]
+empty pss idle end (KiB):            649.00 [631.00-658.00]
+router threads / fds:                3.00 [3.00-3.00] / 8.00 [8.00-8.00]
+refuse new conn p50 (us):            931.21 [913.51-1004.70]
+refuse new conn p99 (us):            4950.16 [2136.17-9670.42]
+refuse new conn router cpu (us):     489.73 [468.39-554.05]
+refuse warm h2 p50 (us):             47.22 [45.47-175.81]
+refuse warm h2 p99 (us):             268.82 [255.73-1999.80]
+refuse warm h2 router cpu (us):      39.41 [29.09-84.43]
+scale-from-zero hook calls on refusals: 0 over 63600 refused requests
+router pss minus empty pss (KiB):    2164.00 [2103.00-2245.00]
+wake systrap  first guest byte p50 (ms): 3.68 [3.48-5.08]
+wake systrap  exit p50 (ms):             5.21 [4.94-7.10]
+wake systrap  cpu per wake (ms):         5.20 [4.80-6.30]
+wake systrap  peak pss (KiB):            4542.00 [4510.00-4546.00]
+wake systrap  peak rss (KiB):            6572.00 [6496.00-6576.00]
+break-even systrap cpu (refused conns/min) = router idle cpu/min / (wake cpu - router refusal cpu): 0.00 [0.00-0.00]
+break-even systrap memory (refused conns/min) = router pss x 60 s / (wake peak pss x exit p50): 7144.34 [5348.14-7404.33]
+break-even systrap memory, router pss minus empty pss: 5478.51 [4174.75-5658.18]
+wake kvm      first guest byte p50 (ms): 4.22 [3.39-11.61]
+wake kvm      exit p50 (ms):             56.07 [48.18-91.78]
+wake kvm      cpu per wake (ms):         5.80 [5.10-6.50]
+wake kvm      peak pss (KiB):            4645.00 [4644.00-4652.00]
+wake kvm      peak rss (KiB):            6544.00 [6500.00-6552.00]
+break-even kvm cpu (refused conns/min) = router idle cpu/min / (wake cpu - router refusal cpu): 0.00 [0.00-0.00]
+break-even kvm memory (refused conns/min) = router pss x 60 s / (wake peak pss x exit p50): 649.19 [404.78-737.92]
+break-even kvm memory, router pss minus empty pss: 497.82 [315.97-563.89]
+```
