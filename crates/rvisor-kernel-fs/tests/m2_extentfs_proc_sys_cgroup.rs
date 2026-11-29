@@ -4468,6 +4468,334 @@ fn audit_13_14_15_16_17_procfs_comm_fd_deleted_meminfo_and_extentfs_validation()
     assert_eq!(held_lock_count(), 0);
 }
 
+#[test]
+fn audit_residual_cold_lookup_vs_unlink_rename_no_resurrection_or_leak() {
+    use rvisor_kernel_core::kind::FileContent;
+    use rvisor_kernel_mm::FileBacking;
+
+    struct HookedFileContentHost {
+        inner: Arc<StandaloneFileContentHost>,
+        arm_file_size_pause: AtomicBool,
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+
+    impl FileContentHost for HookedFileContentHost {
+        fn create_file_content(
+            &self,
+            thread: &RegisteredThread,
+            size: u64,
+            backing: Option<Arc<dyn FileBacking>>,
+        ) -> Result<Handle<FileContent>, Errno> {
+            self.inner.create_file_content(thread, size, backing)
+        }
+        fn read_file(
+            &self,
+            fc: Handle<FileContent>,
+            offset: u64,
+            dst: &mut [u8],
+        ) -> Result<usize, Errno> {
+            self.inner.read_file(fc, offset, dst)
+        }
+        fn write_file(
+            &self,
+            fc: Handle<FileContent>,
+            offset: u64,
+            src: &[u8],
+        ) -> Result<usize, Errno> {
+            self.inner.write_file(fc, offset, src)
+        }
+        fn truncate_file(&self, fc: Handle<FileContent>, new_size: u64) -> Result<(), Errno> {
+            self.inner.truncate_file(fc, new_size)
+        }
+        fn file_size(&self, fc: Handle<FileContent>) -> Result<u64, Errno> {
+            if self.arm_file_size_pause.swap(false, Ordering::AcqRel) {
+                self.entered.wait();
+                self.release.wait();
+            }
+            self.inner.file_size(fc)
+        }
+        fn is_page_dirty_writable(&self, fc: Handle<FileContent>, file_page: u64) -> bool {
+            self.inner.is_page_dirty_writable(fc, file_page)
+        }
+        fn has_dirty_pages(&self, fc: Handle<FileContent>) -> bool {
+            self.inner.has_dirty_pages(fc)
+        }
+        fn destroy_file_content(
+            &self,
+            thread: &RegisteredThread,
+            fc: Handle<FileContent>,
+        ) -> Result<(), Errno> {
+            self.inner.destroy_file_content(thread, fc)
+        }
+    }
+
+    let mut env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/resurrect", 0o755)
+        .unwrap();
+
+    // Part A: Deterministic cold-lookup pause right after `get_or_create_base_file`
+    // (`in_flight_lookups == 1`) and before `parent_guard`, while `unlink` installs a
+    // whiteout and drops `nlink == 0` on an evicted dirty base file.
+    let pool = Arc::new(ExtentPool::new());
+    let inner_host = StandaloneFileContentHost::new(Arc::clone(&pool));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let hooked_host = Arc::new(HookedFileContentHost {
+        inner: Arc::clone(&inner_host),
+        arm_file_size_pause: AtomicBool::new(false),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+
+    let mut b = MemoryImageBuilder::new();
+    let dirty_ino = b.add_file(1, b"dirty_race.bin", 0o644, &vec![0x42u8; 2 * PAGE_SIZE]);
+    for i in 0..8 {
+        b.add_file(1, format!("pad_{i}.bin").as_bytes(), 0o644, b"pad");
+    }
+
+    let efs = env
+        .vfs
+        .mount_extentfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/resurrect",
+            b.build(),
+            Arc::clone(&hooked_host) as Arc<dyn FileContentHost>,
+            ExtentFsConfig {
+                budget: FsBudget {
+                    max_dentries: Some(2),
+                    max_bytes: None,
+                },
+                ..ExtentFsConfig::default()
+            },
+        )
+        .unwrap();
+
+    // Materialize `dirty_race.bin`, dirty its `FileContent` directly (simulating a
+    // `MAP_SHARED` write + `munmap` where the dentry remains evictable), then evict dentries.
+    let fd = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/resurrect/dirty_race.bin",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let fc = env
+        .vfs
+        .file_content_for_fd(&env.thread, &env.fds, fd)
+        .unwrap()
+        .expect("FileContent");
+    env.vfs.close(&env.thread, &env.fds, fd).unwrap();
+    inner_host.write_file(fc, 0, &[0xEE; 64]).unwrap();
+    assert!(pool.live_frames() > 0);
+
+    for i in 0..8 {
+        let _ = env
+            .vfs
+            .stat(
+                &env.thread,
+                env.fs_ctx,
+                format!("/resurrect/pad_{i}.bin").as_bytes(),
+            )
+            .unwrap();
+    }
+    let _ = efs.filesystem().evict_to_budget(&mut env.thread);
+    assert!(efs.file_content_for_ino(dirty_ino).is_some());
+
+    // Arm one-shot pause inside `file_size()` on the next cold lookup, then spawn racer.
+    hooked_host
+        .arm_file_size_pause
+        .store(true, Ordering::Release);
+    let v_racer = Arc::clone(&env.vfs);
+    let q_racer = Arc::clone(&env.quiescence);
+    let ctx_racer = env.fs_ctx;
+    let racer = thread::spawn(move || {
+        let thr = q_racer.register();
+        let fds = FdTable::new(16);
+        let res = v_racer.open(
+            &thr,
+            ctx_racer,
+            &fds,
+            b"/resurrect/dirty_race.bin",
+            OpenFlags::RDONLY,
+            0,
+        );
+        assert_eq!(held_lock_count(), 0);
+        res
+    });
+
+    // Wait until racer is paused inside `lookup_with_thread` with `in_flight_lookups == 1`.
+    entered.wait();
+
+    // Unlink `dirty_race.bin` to completion while racer holds `in_flight_lookups == 1`.
+    env.vfs
+        .unlink(&env.thread, env.fs_ctx, b"/resurrect/dirty_race.bin")
+        .unwrap();
+    // Teardown MUST have been deferred (`pending_unlink_reclaim = true`) while racer is live.
+    assert!(
+        pool.live_frames() > 0,
+        "dirty FileContent must stay alive until racing lookup exits"
+    );
+    assert!(efs.file_content_for_ino(dirty_ino).is_some());
+
+    // Release racer: `is_hidden_in_backing` under `parent_guard` rejects resurrection with
+    // `ENOENT`, and `on_lookup_complete` immediately reclaims the deferred dirty `FileContent`!
+    release.wait();
+    let racer_res = racer.join().unwrap();
+    assert_eq!(
+        racer_res.unwrap_err(),
+        Errno::ENOENT,
+        "racing cold lookup must observe ENOENT and never resurrect a whiteout'd entry"
+    );
+    assert_eq!(
+        env.vfs
+            .stat(&env.thread, env.fs_ctx, b"/resurrect/dirty_race.bin")
+            .unwrap_err(),
+        Errno::ENOENT,
+        "whiteout'd base file must stay ENOENT after racing cold lookup exits"
+    );
+    assert_eq!(
+        pool.live_frames(),
+        0,
+        "deferred dirty nlink==0 FileContent must be reclaimed once racing lookup completes"
+    );
+    assert!(efs.file_content_for_ino(dirty_ino).is_none());
+    assert_eq!(env.vfs.extent_store().active_file_count(), 0);
+
+    // Part B: Multi-threaded concurrent stress racing cold `open` against `unlink` & `rename`
+    // across 32 evicted base files (half unlinked, half renamed) under live eviction.
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/resurrect_stress", 0o755)
+        .unwrap();
+    let stress_pool = Arc::new(ExtentPool::new());
+    let stress_host = StandaloneFileContentHost::new(Arc::clone(&stress_pool));
+    let mut b2 = MemoryImageBuilder::new();
+    for i in 0..32usize {
+        let payload = format!("base-payload-{i:02}");
+        b2.add_file(
+            1,
+            format!("item_{i:02}.bin").as_bytes(),
+            0o644,
+            payload.as_bytes(),
+        );
+    }
+    let efs2 = env
+        .vfs
+        .mount_extentfs(
+            &env.thread,
+            env.fs_ctx,
+            b"/resurrect_stress",
+            b2.build(),
+            stress_host,
+            ExtentFsConfig {
+                budget: FsBudget {
+                    max_dentries: Some(4),
+                    max_bytes: None,
+                },
+                ..ExtentFsConfig::default()
+            },
+        )
+        .unwrap();
+
+    // Evict any cached entries so all 32 targets start cold.
+    let _ = efs2.filesystem().evict_to_budget(&mut env.thread);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let v = Arc::clone(&env.vfs);
+        let q = Arc::clone(&env.quiescence);
+        let ctx = env.fs_ctx;
+        let st = Arc::clone(&stop);
+        readers.push(thread::spawn(move || {
+            let thr = q.register();
+            let fds = FdTable::new(64);
+            let mut buf = [0u8; 32];
+            let mut round = 0usize;
+            while !st.load(Ordering::Acquire) {
+                let idx = round % 32;
+                round += 1;
+                let path = format!("/resurrect_stress/item_{idx:02}.bin");
+                match v.open(&thr, ctx, &fds, path.as_bytes(), OpenFlags::RDONLY, 0) {
+                    Ok(fd) => {
+                        let expected = format!("base-payload-{idx:02}");
+                        let n = v.read(&thr, &fds, fd, &mut buf).unwrap();
+                        assert_eq!(&buf[..n], expected.as_bytes());
+                        v.close(&thr, &fds, fd).unwrap();
+                    }
+                    Err(Errno::ENOENT) => {}
+                    Err(other) => panic!("unexpected error racing cold open: {other:?}"),
+                }
+            }
+            assert_eq!(held_lock_count(), 0);
+        }));
+    }
+
+    let fs_ev = efs2.filesystem();
+    let q_ev = Arc::clone(&env.quiescence);
+    let stop_ev = Arc::clone(&stop);
+    let evictor = thread::spawn(move || {
+        let thr = q_ev.register();
+        while !stop_ev.load(Ordering::Acquire) {
+            let _ = fs_ev.evict_unpinned(&thr, 16);
+            thread::yield_now();
+        }
+        assert_eq!(held_lock_count(), 0);
+    });
+
+    // Unlink even indices and rename odd indices concurrently with cold readers & evictor.
+    for i in 0..32usize {
+        let src = format!("/resurrect_stress/item_{i:02}.bin");
+        if i % 2 == 0 {
+            env.vfs
+                .unlink(&env.thread, env.fs_ctx, src.as_bytes())
+                .unwrap();
+        } else {
+            let dst = format!("/resurrect_stress/moved_{i:02}.bin");
+            env.vfs
+                .rename(&env.thread, env.fs_ctx, src.as_bytes(), dst.as_bytes(), 0)
+                .unwrap();
+        }
+    }
+
+    stop.store(true, Ordering::Release);
+    for h in readers {
+        h.join().unwrap();
+    }
+    evictor.join().unwrap();
+
+    // Every single original `item_*` path MUST strictly be ENOENT (zero whiteout resurrection!),
+    // and every odd `moved_*` path MUST retain its exact content.
+    for i in 0..32usize {
+        let src = format!("/resurrect_stress/item_{i:02}.bin");
+        assert_eq!(
+            env.vfs
+                .stat(&env.thread, env.fs_ctx, src.as_bytes())
+                .unwrap_err(),
+            Errno::ENOENT,
+            "whiteout'd base path {src} was resurrected!"
+        );
+        if i % 2 == 1 {
+            let dst = format!("/resurrect_stress/moved_{i:02}.bin");
+            assert_eq!(
+                env.read_to_string(dst.as_bytes()).unwrap(),
+                format!("base-payload-{i:02}")
+            );
+            env.vfs
+                .unlink(&env.thread, env.fs_ctx, dst.as_bytes())
+                .unwrap();
+        }
+    }
+    assert_eq!(stress_pool.live_frames(), 0);
+    assert_eq!(held_lock_count(), 0);
+}
+
 // Keep `S_IFLNK` / `S_IFREG` verified in scope.
 #[allow(dead_code)]
 const _SANITY_MODES: (u32, u32) = (S_IFREG, S_IFLNK);

@@ -1597,6 +1597,9 @@ struct LiveFileEntry {
     /// Number of in-flight `lookup_child_pinned` calls currently holding `(backend_id, fc)`
     /// between `lookup_with_thread` and `on_lookup_complete`.
     in_flight_lookups: u32,
+    /// Set when `on_inode_free_with_thread` observed `nlink == 0` while `in_flight_lookups > 0`,
+    /// deferring teardown of a dirty unlinked base file until the final racing lookup exits.
+    pending_unlink_reclaim: bool,
 }
 
 #[derive(Default)]
@@ -1736,6 +1739,7 @@ impl ExtentFsBacking {
                 fh,
                 active_inode: None,
                 in_flight_lookups: 1,
+                pending_unlink_reclaim: false,
             },
         );
         Ok((backend_id, fc, false))
@@ -1990,6 +1994,10 @@ impl FsBacking for ExtentFsBacking {
         Ok(Some((entry, extra)))
     }
 
+    fn is_hidden_in_backing(&self, parent_ino: u64, name: &[u8]) -> bool {
+        Self::is_base_ino(parent_ino) && self.is_whiteout(parent_ino, name)
+    }
+
     fn register_or_get_inode(
         &self,
         pin: &OnlinePin<'_>,
@@ -2009,6 +2017,7 @@ impl FsBacking for ExtentFsBacking {
         ov.base_inode_handles.insert(ino, candidate);
         if let Some(entry) = ov.live_files.get_mut(&ino) {
             entry.active_inode = Some(candidate);
+            entry.pending_unlink_reclaim = false;
         }
         None
     }
@@ -2021,16 +2030,20 @@ impl FsBacking for ExtentFsBacking {
             let mut ov = self.overlay.lock().unwrap();
             if let Some(entry) = ov.live_files.get_mut(&ino) {
                 entry.in_flight_lookups = entry.in_flight_lookups.saturating_sub(1);
+                let pending_unlink = entry.pending_unlink_reclaim;
                 if entry.in_flight_lookups == 0
                     && entry.active_inode.is_none()
-                    && !entry.fh.is_dirty()
+                    && (pending_unlink || !entry.fh.is_dirty())
                     && !ov.tearing_down.contains(&ino)
                 {
+                    if pending_unlink {
+                        ov.overlay_meta.remove(&ino);
+                    }
                     let removed = ov.live_files.remove(&ino);
                     if removed.is_some() {
                         ov.tearing_down.insert(ino);
                     }
-                    removed
+                    removed.map(|e| (e, pending_unlink))
                 } else {
                     None
                 }
@@ -2038,8 +2051,9 @@ impl FsBacking for ExtentFsBacking {
                 None
             }
         };
-        if let Some(entry) = aborted_entry {
-            self.finish_teardown_entry(thread, ino, entry, 0, true);
+        if let Some((entry, pending_unlink)) = aborted_entry {
+            self.finish_teardown_entry(thread, ino, entry, 0, !pending_unlink);
+            let _ = self.drain_orphaned_fcs(thread);
         }
     }
 
@@ -2110,6 +2124,7 @@ impl FsBacking for ExtentFsBacking {
                 fh,
                 active_inode: None,
                 in_flight_lookups: 0,
+                pending_unlink_reclaim: false,
             },
         );
 
@@ -2366,6 +2381,9 @@ impl FsBacking for ExtentFsBacking {
                     entry.active_inode = None;
                 }
                 if entry.active_inode.is_some() || entry.in_flight_lookups > 0 {
+                    if nlink == 0 && entry.active_inode.is_none() {
+                        entry.pending_unlink_reclaim = true;
+                    }
                     false
                 } else if is_base && nlink > 0 {
                     // Cache eviction of a still-linked base file: reclaim ONLY if clean

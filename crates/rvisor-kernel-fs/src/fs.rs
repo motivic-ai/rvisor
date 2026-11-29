@@ -263,6 +263,16 @@ pub trait FsBacking: Send + Sync {
             .map(|e| (e, BackingMetaExtra::default())))
     }
 
+    /// Leaf-lock-only predicate invoked while holding `parent_guard` (`LockLevel::DentryRow`)
+    /// during [`Filesystem::lookup_child_pinned`] to check whether `(parent_ino, name)` was
+    /// hidden (e.g. whiteout'd by a concurrent `unlink`/`rename`) while the cold backing
+    /// lookup was executing outside the directory lock.
+    ///
+    /// Implementations MUST NOT block on I/O or acquire any `LockLevel::*` locks.
+    fn is_hidden_in_backing(&self, _parent_ino: u64, _name: &[u8]) -> bool {
+        false
+    }
+
     /// Atomically publish `candidate` as the canonical live `Handle<Inode>` for `ino`, or
     /// return `Some(existing)` (already pinned via `fs.try_pin_inode`) if a concurrent
     /// cold lookup already materialized `ino` (prevents duplicate inodes for base hardlinks).
@@ -1866,6 +1876,11 @@ impl Filesystem {
             {
                 return Ok(existing);
             }
+        }
+        // Re-check backing whiteouts atomically under `parent_guard` so a concurrent
+        // `unlink`/`rename` cannot have its whiteout resurrected by a racing cold lookup.
+        if backing.is_hidden_in_backing(parent_ino, name) {
+            return Err(Errno::ENOENT);
         }
 
         let evictable = extra.evictable.unwrap_or(true);
