@@ -1,3 +1,4 @@
+// CI scope probe; this branch is never merged.
 #![forbid(unsafe_code)]
 
 //! Regional stateless L3/L4 edge router, cross-region hairpin relay (L10),
