@@ -13,9 +13,12 @@
 //! - [`snapshot`]: [`DataSessionSnapshot`] binary encode/decode with safe `restore_resume`
 //!   (marking held leases as requiring server verification) and `restore_clone` (stripping 100% of
 //!   held leases and in-flight queue claims while preserving read-only Ring cursor positions).
+//! - [`guest_file`]: [`DataFile`], the guest-visible `/run/rvisor/data` file forwarding `RVDT`
+//!   frames to `rvisor-infra-data` over a host Unix socket.
 
 pub mod client;
 pub mod error;
+pub mod guest_file;
 pub mod guardian;
 pub mod proto;
 pub mod snapshot;
@@ -25,6 +28,7 @@ pub use client::{
     RingSeekAck, WardenDataClient,
 };
 pub use error::WardenDataError;
+pub use guest_file::{DATA_FILE_DIR, DATA_FILE_PATH, DataFile, WriteMode, mount_data_file};
 pub use guardian::{
     BreachCallback, DeadlineBreachEvent, HeldLeaseRecord, LeaseGuardian, LeaseKind,
     LeaseWatchdogHandle, LocalLeaseStatus,
