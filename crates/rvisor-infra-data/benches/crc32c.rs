@@ -12,7 +12,8 @@
 //!
 //! Part 2 starts the `rvisor-infra-data` binary with `--durability buffered` and appends
 //! `4 KiB, B=1024` batches with `durable=true`, the shape of the comparator's
-//! `RingAppend 4 KiB B=1024 WAL buf` row. Other builds of the server can be measured in the same
+//! `RingAppend 4 KiB B=1024 WAL buf` row, and reports the server's on-CPU time per batch from
+//! `/proc/<pid>/task/*/schedstat` (Linux only; `n/a` elsewhere). Other builds of the server can be measured in the same
 //! run, trials alternating, by naming them after `--`:
 //!
 //! ```sh
@@ -189,7 +190,16 @@ impl Drop for Server {
     }
 }
 
-fn append_trial(bin: &Path, items: &[Vec<u8>]) -> (f64, f64) {
+fn cpu_ns(pid: u32) -> Option<u64> {
+    let mut sum = 0;
+    for task in fs::read_dir(format!("/proc/{pid}/task")).ok()? {
+        let stat = fs::read_to_string(task.ok()?.path().join("schedstat")).ok()?;
+        sum += stat.split_whitespace().next()?.parse::<u64>().ok()?;
+    }
+    Some(sum)
+}
+
+fn append_trial(bin: &Path, items: &[Vec<u8>]) -> (f64, f64, Option<f64>) {
     let server = Server::spawn(bin);
     let mut client = DataClient::connect_tcp(server.addr).expect("connect");
     client
@@ -206,6 +216,8 @@ fn append_trial(bin: &Path, items: &[Vec<u8>]) -> (f64, f64) {
             .expect("warmup append");
     }
     let mut waves_us = Vec::with_capacity(WAVES);
+    let pid = server.child.id();
+    let cpu0 = cpu_ns(pid);
     let t0 = Instant::now();
     for _ in 0..WAVES {
         let tw = Instant::now();
@@ -213,7 +225,10 @@ fn append_trial(bin: &Path, items: &[Vec<u8>]) -> (f64, f64) {
         waves_us.push(tw.elapsed().as_secs_f64() * 1e6);
     }
     let rate = (WAVES * BATCH) as f64 / t0.elapsed().as_secs_f64();
-    (rate, median(waves_us))
+    let cpu_us = cpu0
+        .zip(cpu_ns(pid))
+        .map(|(a, b)| (b - a) as f64 / WAVES as f64 / 1e3);
+    (rate, median(waves_us), cpu_us)
 }
 
 fn wal_row() {
@@ -233,28 +248,36 @@ fn wal_row() {
     );
     let mut rates = vec![Vec::with_capacity(TRIALS); builds.len()];
     let mut p50s = vec![Vec::with_capacity(TRIALS); builds.len()];
+    let mut cpus = vec![Vec::with_capacity(TRIALS); builds.len()];
     for trial in 0..TRIALS {
         for k in 0..builds.len() {
             let i = (trial + k) % builds.len();
             let (label, bin) = &builds[i];
-            let (rate, p50_us) = append_trial(bin, &items);
+            let (rate, p50_us, cpu_us) = append_trial(bin, &items);
+            let cpu = cpu_us.map_or("n/a".to_string(), |us| format!("{us:.1} us"));
             println!(
-                "trial {}  {label:<12} {rate:>9.0} msgs/s  batch p50 {p50_us:>7.1} us",
+                "trial {}  {label:<12} {rate:>9.0} msgs/s  batch p50 {p50_us:>7.1} us  \
+                 server cpu/batch {cpu}",
                 trial + 1
             );
             rates[i].push(rate);
             p50s[i].push(p50_us);
+            cpus[i].extend(cpu_us);
         }
     }
+    let span = |v: &mut Vec<f64>, digits: usize| {
+        v.sort_by(f64::total_cmp);
+        match (v.first(), v.last()) {
+            (Some(lo), Some(hi)) => format!("{lo:.digits$}-{hi:.digits$}"),
+            _ => "n/a".to_string(),
+        }
+    };
     for (i, (label, _)) in builds.iter().enumerate() {
-        rates[i].sort_by(f64::total_cmp);
-        p50s[i].sort_by(f64::total_cmp);
         println!(
-            "{label:<12} {:.0}-{:.0} msgs/s  batch p50 {:.1}-{:.1} us (min-max of {TRIALS})",
-            rates[i][0],
-            rates[i][TRIALS - 1],
-            p50s[i][0],
-            p50s[i][TRIALS - 1]
+            "{label:<12} {} msgs/s  batch p50 {} us  server cpu/batch {} us (min-max of {TRIALS})",
+            span(&mut rates[i], 0),
+            span(&mut p50s[i], 1),
+            span(&mut cpus[i], 1)
         );
     }
 
