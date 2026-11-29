@@ -343,6 +343,11 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
+    if (str_eq(argv[1], "hello")) {
+        write_stdout("hello\n", 6);
+        return 0;
+    }
+
     if (str_eq(argv[1], "syscall")) {
         uint64_t iters = (argc >= 3) ? parse_u64(argv[2], 200000ULL) : 200000ULL;
         uint64_t sink = 0;
@@ -638,6 +643,8 @@ pub struct RuntimeBenchConfig {
     pub runsc_platform: String,
     /// Optional path to `rvisor-warden` binary (`--run <elf>`).
     pub warden_bin: Option<PathBuf>,
+    /// `RVISOR_PLATFORM` values to measure, one `rvisor` column each (empty: warden default).
+    pub rvisor_platforms: Vec<String>,
     /// Optional prebuilt static probe binary (otherwise compiled into a fresh temp dir).
     pub probe_bin: Option<PathBuf>,
     /// Skip `runsc` execution (useful in unit tests or hosts without gVisor).
@@ -653,6 +660,7 @@ impl Default for RuntimeBenchConfig {
             runsc_bin: None,
             runsc_platform: "systrap".to_owned(),
             warden_bin: None,
+            rvisor_platforms: Vec::new(),
             probe_bin: None,
             skip_runsc: false,
         }
@@ -770,6 +778,14 @@ impl RuntimeColumn {
         }
     }
 
+    /// JSON key: `rvisor` for the warden default platform, `rvisor-<platform>` otherwise.
+    pub fn key(&self) -> String {
+        match &self.platform {
+            Some(p) if self.name == "rvisor" && p != "auto" => format!("rvisor-{p}"),
+            _ => self.name.to_owned(),
+        }
+    }
+
     fn format_json(&self) -> String {
         let rel = match &self.release {
             Some(r) => format!("\"{}\"", escape_json(r)),
@@ -792,6 +808,8 @@ impl RuntimeColumn {
     }
 }
 
+type CellOf = fn(&RuntimeColumn) -> &MetricCell;
+
 /// Full 3-column runtime scoreboard report.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeBenchReport {
@@ -804,7 +822,7 @@ pub struct RuntimeBenchReport {
     pub pagefault_pages: usize,
     pub native: RuntimeColumn,
     pub runsc: RuntimeColumn,
-    pub rvisor: RuntimeColumn,
+    pub rvisor: Vec<RuntimeColumn>,
 }
 
 impl RuntimeBenchReport {
@@ -827,62 +845,47 @@ impl RuntimeBenchReport {
             self.syscall_iters,
             self.pagefault_pages
         ));
-        out.push_str(&format!(
-            "| Metric | native (host) | {runsc_hdr} | rvisor |\n"
-        ));
-        out.push_str("|---|---|---|---|\n");
-        let rows = [
-            (
-                "Start-up (p50)",
-                &self.native.startup_ms,
-                &self.runsc.startup_ms,
-                &self.rvisor.startup_ms,
-            ),
-            (
-                "Syscall (`getpid`)",
-                &self.native.syscall_ns,
-                &self.runsc.syscall_ns,
-                &self.rvisor.syscall_ns,
-            ),
-            (
-                "Page fault (4 KiB anon)",
-                &self.native.page_fault_us,
-                &self.runsc.page_fault_us,
-                &self.rvisor.page_fault_us,
-            ),
-            (
-                "Memory per sandbox (host PSS)",
-                &self.native.memory_kib,
-                &self.runsc.memory_kib,
-                &self.rvisor.memory_kib,
-            ),
-            (
-                "Snapshot",
-                &self.native.snapshot_ms,
-                &self.runsc.snapshot_ms,
-                &self.rvisor.snapshot_ms,
-            ),
-            (
-                "Restore",
-                &self.native.restore_ms,
-                &self.runsc.restore_ms,
-                &self.rvisor.restore_ms,
-            ),
+        let mut header = format!("| Metric | native (host) | {runsc_hdr} |");
+        let mut rule = "|---|---|---|".to_owned();
+        for col in &self.rvisor {
+            match &col.platform {
+                Some(p) => header.push_str(&format!(" rvisor (RVISOR_PLATFORM={p}) |")),
+                None => header.push_str(" rvisor |"),
+            }
+            rule.push_str("---|");
+        }
+        out.push_str(&format!("{header}\n{rule}\n"));
+        let rows: [(&str, CellOf); 6] = [
+            ("Start-up (p50)", |c| &c.startup_ms),
+            ("Syscall (`getpid`)", |c| &c.syscall_ns),
+            ("Page fault (4 KiB anon)", |c| &c.page_fault_us),
+            ("Memory per sandbox (host PSS)", |c| &c.memory_kib),
+            ("Snapshot", |c| &c.snapshot_ms),
+            ("Restore", |c| &c.restore_ms),
         ];
-        for (label, n, g, r) in rows {
-            out.push_str(&format!(
-                "| {label} | {} | {} | {} |\n",
-                n.display(),
-                g.display(),
-                r.display()
-            ));
+        for (label, cell) in rows {
+            let mut line = format!(
+                "| {label} | {} | {} |",
+                cell(&self.native).display(),
+                cell(&self.runsc).display()
+            );
+            for col in &self.rvisor {
+                line.push_str(&format!(" {} |", cell(col).display()));
+            }
+            out.push_str(&line);
+            out.push('\n');
         }
         out
     }
 
     pub fn format_json(&self) -> String {
+        let rvisor: String = self
+            .rvisor
+            .iter()
+            .map(|c| format!(",\"{}\":{}", escape_json(&c.key()), c.format_json()))
+            .collect();
         format!(
-            "{{\"scoreboard\":\"runtime\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},\"workload_kind\":\"{}\",\"startup_iters\":{},\"syscall_iters\":{},\"pagefault_pages\":{},\"columns\":{{\"native\":{},\"runsc\":{},\"rvisor\":{}}}}}",
+            "{{\"scoreboard\":\"runtime\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},\"workload_kind\":\"{}\",\"startup_iters\":{},\"syscall_iters\":{},\"pagefault_pages\":{},\"columns\":{{\"native\":{},\"runsc\":{}{}}}}}",
             self.host_os,
             self.host_arch,
             self.host_cpus,
@@ -892,7 +895,7 @@ impl RuntimeBenchReport {
             self.pagefault_pages,
             self.native.format_json(),
             self.runsc.format_json(),
-            self.rvisor.format_json(),
+            rvisor,
         )
     }
 
@@ -913,11 +916,8 @@ impl RuntimeBenchReport {
             "--- Runtime Comparison vs Baseline ({}) ---\n",
             baseline_path.display()
         );
-        for (col_name, col) in [
-            ("native", &self.native),
-            ("runsc", &self.runsc),
-            ("rvisor", &self.rvisor),
-        ] {
+        for col in [&self.native, &self.runsc].into_iter().chain(&self.rvisor) {
+            let col_name = col.key();
             let section_key = format!("\"{col_name}\":");
             let Some(col_obj) = extract_json_object(columns_obj, &section_key) else {
                 continue;
@@ -981,7 +981,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-enum ProbeArtifact {
+pub(crate) enum ProbeArtifact {
     FullStatic { path: PathBuf, freestanding: bool },
     NoopOnly(PathBuf),
 }
@@ -1075,46 +1075,19 @@ pub fn run_runtime_scoreboard(cfg: &RuntimeBenchConfig) -> Result<RuntimeBenchRe
         )
     };
 
-    // 3. `rvisor` column (`rvisor-warden --run <elf>`)
-    let rvisor = if let Some(ref warden_bin) = cfg.warden_bin {
-        if !warden_bin.is_file() {
-            RuntimeColumn::unavailable(
-                "rvisor",
-                None,
-                Some("warden".to_owned()),
-                format!("warden binary not found at {}", warden_bin.display()),
-            )
-        } else {
-            let mut col = measure_runner(
-                "rvisor",
-                Some("rvisor-warden".to_owned()),
-                Some("warden-direct".to_owned()),
-                &probe,
-                cfg,
-                tmp.path(),
-                |bin, args| {
-                    let mut cmd = Command::new(warden_bin);
-                    cmd.arg("--run").arg(bin);
-                    if !args.is_empty() {
-                        cmd.arg("--").args(args);
-                    }
-                    cmd
-                },
-            );
-            let (snap_cell, rest_cell) =
-                measure_rvisor_snapshot_restore(warden_bin, &probe, cfg, tmp.path());
-            col.snapshot_ms = snap_cell;
-            col.restore_ms = rest_cell;
-            col
-        }
+    // 3. `rvisor` columns (`rvisor-warden --run <elf>`), one per `RVISOR_PLATFORM`.
+    let platforms: Vec<Option<&str>> = if cfg.rvisor_platforms.is_empty() {
+        vec![None]
     } else {
-        RuntimeColumn::unavailable(
-            "rvisor",
-            None,
-            None,
-            "rvisor-warden not supplied (pass --warden-bin <path>)",
-        )
+        cfg.rvisor_platforms
+            .iter()
+            .map(|p| Some(p.as_str()))
+            .collect()
     };
+    let rvisor = platforms
+        .into_iter()
+        .map(|plat| measure_rvisor(cfg, plat, &probe, tmp.path()))
+        .collect();
 
     Ok(RuntimeBenchReport {
         host_os: std::env::consts::OS,
@@ -1132,7 +1105,63 @@ pub fn run_runtime_scoreboard(cfg: &RuntimeBenchConfig) -> Result<RuntimeBenchRe
     })
 }
 
-fn prepare_probe_binary(cfg: &RuntimeBenchConfig, tmp_dir: &Path) -> Result<ProbeArtifact, String> {
+fn measure_rvisor(
+    cfg: &RuntimeBenchConfig,
+    plat: Option<&str>,
+    probe: &ProbeArtifact,
+    tmp_dir: &Path,
+) -> RuntimeColumn {
+    let label = Some(plat.unwrap_or("auto").to_owned());
+    let Some(warden_bin) = cfg.warden_bin.as_deref() else {
+        return RuntimeColumn::unavailable(
+            "rvisor",
+            None,
+            label,
+            "rvisor-warden not supplied (pass --warden-bin <path>)",
+        );
+    };
+    if !warden_bin.is_file() {
+        return RuntimeColumn::unavailable(
+            "rvisor",
+            None,
+            label,
+            format!("warden binary not found at {}", warden_bin.display()),
+        );
+    }
+    let warden_cmd = || {
+        let mut cmd = Command::new(warden_bin);
+        match plat {
+            Some(p) => cmd.env("RVISOR_PLATFORM", p),
+            None => cmd.env_remove("RVISOR_PLATFORM"),
+        };
+        cmd
+    };
+    let mut col = measure_runner(
+        "rvisor",
+        Some("rvisor-warden".to_owned()),
+        label,
+        probe,
+        cfg,
+        tmp_dir,
+        |bin, args| {
+            let mut cmd = warden_cmd();
+            cmd.arg("--run").arg(bin);
+            if !args.is_empty() {
+                cmd.arg("--").args(args);
+            }
+            cmd
+        },
+    );
+    let (snap_cell, rest_cell) = measure_rvisor_snapshot_restore(warden_cmd, probe, cfg, tmp_dir);
+    col.snapshot_ms = snap_cell;
+    col.restore_ms = rest_cell;
+    col
+}
+
+pub(crate) fn prepare_probe_binary(
+    cfg: &RuntimeBenchConfig,
+    tmp_dir: &Path,
+) -> Result<ProbeArtifact, String> {
     if let Some(ref explicit) = cfg.probe_bin {
         if !explicit.is_file() {
             return Err(format!("probe binary not found: {}", explicit.display()));
@@ -1217,7 +1246,7 @@ fn prepare_probe_binary(cfg: &RuntimeBenchConfig, tmp_dir: &Path) -> Result<Prob
     Err("could not compile static C probe and `/bin/true` was not found".to_owned())
 }
 
-fn resolve_runsc_bin(explicit: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn resolve_runsc_bin(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return p.is_file().then(|| p.to_path_buf());
     }
@@ -1233,7 +1262,7 @@ fn resolve_runsc_bin(explicit: Option<&Path>) -> Option<PathBuf> {
     default.is_file().then_some(default)
 }
 
-fn probe_runsc_version(runsc_bin: &Path) -> Option<String> {
+pub(crate) fn probe_runsc_version(runsc_bin: &Path) -> Option<String> {
     let out = Command::new(runsc_bin)
         .arg("--version")
         .stdout(Stdio::piped())
@@ -1899,7 +1928,7 @@ echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS ckpt_bytes=$CKPT_BYTES"
 /// Falls back cleanly to empty cells with an explicit reason if the supplied `rvisor-warden`
 /// binary does not support `--snapshot-roundtrip` yet.
 fn measure_rvisor_snapshot_restore(
-    warden_bin: &Path,
+    warden_cmd: impl Fn() -> Command,
     probe: &ProbeArtifact,
     cfg: &RuntimeBenchConfig,
     tmp_dir: &Path,
@@ -1918,7 +1947,7 @@ fn measure_rvisor_snapshot_restore(
 
     for trial in 0..SNAPSHOT_BENCH_TRIALS {
         let blob_dir = tmp_dir.join(format!("warden-ckpt-t{trial}"));
-        let mut cmd = Command::new(warden_bin);
+        let mut cmd = warden_cmd();
         cmd.arg("--run")
             .arg(bin_path)
             .arg("--snapshot-roundtrip")

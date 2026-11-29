@@ -22,6 +22,8 @@ pub use x86_64::*;
 pub const AT_FDCWD: isize = -100;
 pub const O_RDONLY: usize = 0;
 pub const O_CLOEXEC: usize = 0o200_0000;
+pub const O_ACCMODE: usize = 3;
+pub const F_GETFL: usize = 3;
 pub const MFD_CLOEXEC: usize = 0x0001;
 pub const MADV_DONTNEED: usize = 4;
 pub const MADV_NOHUGEPAGE: usize = 15;
@@ -109,6 +111,12 @@ pub fn memfd_create(name_nul: &[u8], flags: usize) -> Result<i32, i32> {
 pub fn ftruncate(fd: i32, len: i64) -> Result<(), i32> {
     // SAFETY: Valid `ftruncate` syscall arguments.
     decode_ret(unsafe { syscall2(SYS_FTRUNCATE, fd as isize as usize, len as usize) }).map(|_| ())
+}
+
+/// Return the file status flags of `fd` (`fcntl(F_GETFL)`).
+pub fn fcntl_getfl(fd: i32) -> Result<usize, i32> {
+    // SAFETY: `F_GETFL` takes no pointer argument.
+    decode_ret(unsafe { syscall2(SYS_FCNTL, fd as isize as usize, F_GETFL) })
 }
 
 /// Map memory via `mmap(2)`.
