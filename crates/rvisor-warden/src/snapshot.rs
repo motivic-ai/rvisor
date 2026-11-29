@@ -104,17 +104,20 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
     ) -> Result<CommittedSnapshot, WardenError> {
         let mut lineage_guard = self.lineage.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Phase 1 (STW): acquire read gate, upgrade Weak<MmManager>, pause guest,
-        // write-protect & freeze extents, capture live task regs/FP/restart state,
-        // resume guest immediately, then drop `mm` and `gate` before hashing/uploading.
+        if self.exited.load(Ordering::Acquire) {
+            return Err(WardenError::SandboxExited);
+        }
+        // Held until the frozen extents are released, so a guest that exits mid-commit
+        // waits in `close_teardown_gate` and its teardown frame count sees them freed.
+        let gate = self.teardown_gate.read().unwrap_or_else(|e| e.into_inner());
+        if !*gate || self.exited.load(Ordering::Acquire) {
+            return Err(WardenError::SandboxExited);
+        }
+
+        // Phase 1 (STW): upgrade Weak<MmManager>, pause guest, write-protect & freeze
+        // extents, capture live task regs/FP/restart state, resume guest immediately,
+        // then drop `mm` before hashing/uploading.
         let frozen = {
-            if self.exited.load(Ordering::Acquire) {
-                return Err(WardenError::SandboxExited);
-            }
-            let gate = self.teardown_gate.read().unwrap_or_else(|e| e.into_inner());
-            if !*gate || self.exited.load(Ordering::Acquire) {
-                return Err(WardenError::SandboxExited);
-            }
             let Some(mm) = self.mm.upgrade() else {
                 return Err(WardenError::SandboxExited);
             };
@@ -145,6 +148,7 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
         // Phase 2 (world running): hash frozen extents, filter false dirt, pack blobs,
         // update persistent CoW ExtentTree, commit manifest, and release frozen holds.
         let committed = frozen.commit_to_store(store)?;
+        drop(gate);
         *lineage_guard = committed.lineage.clone();
         Ok(committed)
     }

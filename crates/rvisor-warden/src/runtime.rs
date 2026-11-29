@@ -1086,8 +1086,8 @@ impl Drop for RunningSandbox {
 }
 
 /// Transition `teardown_gate` to `false` while marked offline for quiescence so
-/// an in-progress STW snapshot completes immediately without deadlock and releases
-/// its strong `Arc<MmManager>` before teardown destroys `AddressSpace` and `mm`.
+/// an in-progress snapshot completes without deadlock, releasing its strong
+/// `Arc<MmManager>` and frozen extent holds before teardown destroys `AddressSpace` and `mm`.
 fn close_teardown_gate(gate: &RwLock<bool>, thread: &mut RegisteredThread) {
     thread.while_offline(|| {
         let mut w = gate.write().unwrap_or_else(|e| e.into_inner());
