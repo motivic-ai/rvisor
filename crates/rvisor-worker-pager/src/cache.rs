@@ -316,6 +316,8 @@ pub struct CacheStats {
     pub held_bytes: u64,
     /// Resolves refused because they would take a job past `max_job_bytes`.
     pub quota_denials: u64,
+    /// Blobs whose verified metadata (manifest, length, layout) the daemon keeps in memory.
+    pub metadata_entries: usize,
     pub recovered_blobs: usize,
     pub recovered_units: u64,
     pub boot_cache_discarded: bool,
@@ -360,6 +362,10 @@ struct CacheState {
     charges: HashMap<JobId, JobCharge>,
     active_fetches: HashMap<BlobId, usize>,
     held: HashSet<BlobId>,
+    /// Jobs handed a descriptor to a blob's current file without a shared `flock`, because a
+    /// holder had taken the exclusive one: eviction cannot see those, so it keeps the blob until
+    /// they are released.
+    unlocked: HashMap<BlobId, HashSet<JobId>>,
     accounted_bytes: u64,
     lru_clock: u64,
     evictions: u64,
@@ -376,6 +382,7 @@ impl CacheState {
             charges: HashMap::new(),
             active_fetches: HashMap::new(),
             held: HashSet::new(),
+            unlocked: HashMap::new(),
             accounted_bytes: 0,
             lru_clock: 0,
             evictions: 0,
@@ -489,6 +496,14 @@ impl CacheState {
     fn file_gone(&mut self, blob_id: &BlobId) {
         for charge in self.charges.values_mut() {
             charge.blobs.remove(blob_id);
+        }
+        self.unlocked.remove(blob_id);
+    }
+
+    /// Record that `job_id` was handed `blob_id`'s file without the shared `flock`.
+    fn note_unlocked(&mut self, job_id: Option<JobId>, blob_id: BlobId) {
+        if let Some(job_id) = job_id {
+            self.unlocked.entry(blob_id).or_default().insert(job_id);
         }
     }
 }
@@ -900,12 +915,11 @@ impl PagerCache {
                 }
                 // Opened under the lock, so the descriptor is the file just charged even if
                 // another session unpins and an eviction replaces it right after.
-                let file = File::open(&hit.path)?;
-                let locked = file.try_lock_shared().is_ok();
-                drop(guard);
+                let (file, locked) = open_shared(&hit.path)?;
                 if !locked {
-                    file.lock_shared()?;
+                    guard.note_unlocked(pin_for, blob_id);
                 }
+                drop(guard);
 
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
                 let (present_offset, present_len) =
@@ -927,7 +941,31 @@ impl PagerCache {
             }
         }
 
-        // Slow path: ensure verified blob metadata (manifest + total_len + layout) is loaded.
+        self.resolve_slow(pin_for, blob_id, offset, len)
+            .inspect_err(|_| self.forget_uncached(&blob_id))
+    }
+
+    /// A failed resolve leaves no metadata or `.lm` behind for a blob nobody caches or fetches,
+    /// so failures cannot grow daemon state that no charge pays for.
+    fn forget_uncached(&self, blob_id: &BlobId) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.entries.contains_key(blob_id) || guard.is_fetching(blob_id) {
+            return;
+        }
+        guard.metadata.remove(blob_id);
+        if let Ok(lm_path) = self.manifest_file_path(blob_id) {
+            let _ = fs::remove_file(lm_path);
+        }
+    }
+
+    fn resolve_slow(
+        &self,
+        pin_for: Option<JobId>,
+        blob_id: BlobId,
+        offset: u64,
+        len: u64,
+    ) -> Result<ResolvedBlobRange, PagerError> {
+        let unit_bytes = self.config.fetch_unit_bytes as u64;
         let meta = self.ensure_metadata(blob_id)?;
         let total_len = meta.total_len;
 
@@ -949,17 +987,8 @@ impl PagerCache {
         // while we fetch units. Automatically cleaned up on error/panic via RAII guard.
         let already_pinned = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(job) = pin_for
-                && let Err(err) = self.charge_job(&mut guard, job, blob_id, total_len)
-            {
-                // Leave no manifest behind for a blob nobody caches.
-                if !guard.entries.contains_key(&blob_id) && !guard.is_fetching(&blob_id) {
-                    guard.metadata.remove(&blob_id);
-                    if let Ok(lm_path) = self.manifest_file_path(&blob_id) {
-                        let _ = fs::remove_file(lm_path);
-                    }
-                }
-                return Err(err);
+            if let Some(job) = pin_for {
+                self.charge_job(&mut guard, job, blob_id, total_len)?;
             }
             let prev_pinned = pin_for
                 .is_some_and(|job| guard.pins.get(&blob_id).is_some_and(|s| s.contains(&job)));
@@ -980,7 +1009,7 @@ impl PagerCache {
         // Handle zero-length blobs cleanly.
         if total_len == 0 {
             self.ensure_empty_blob_entry(&blob_id, &blob_path, &presence_path)?;
-            let file = open_shared(&blob_path)?;
+            let file = self.open_for(pin_for, blob_id, &blob_path)?;
             fetch_hold.commit();
             return Ok(ResolvedBlobRange {
                 file,
@@ -1023,7 +1052,7 @@ impl PagerCache {
             }
         }
         // Opened while the fetch hold still keeps eviction off this file, the one just charged.
-        let file = open_shared(&blob_path)?;
+        let file = self.open_for(pin_for, blob_id, &blob_path)?;
         fetch_hold.commit();
         let (present_offset, present_len) = compute_present_span(unit_range, unit_bytes, total_len);
         Ok(ResolvedBlobRange {
@@ -1032,6 +1061,21 @@ impl PagerCache {
             present_len,
             total_len,
         })
+    }
+
+    /// [`open_shared`] for a resolver whose fetch hold keeps eviction off the file.
+    fn open_for(
+        &self,
+        pin_for: Option<JobId>,
+        blob_id: BlobId,
+        path: &Path,
+    ) -> std::io::Result<File> {
+        let (file, locked) = open_shared(path)?;
+        if !locked {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.note_unlocked(pin_for, blob_id);
+        }
+        Ok(file)
     }
 
     /// Unpin `blob_id` for `job_id`, triggering LRU eviction if the cache currently exceeds
@@ -1061,6 +1105,10 @@ impl PagerCache {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.release_all_pins(job_id);
         guard.charges.remove(&job_id);
+        guard.unlocked.retain(|_, jobs| {
+            jobs.remove(&job_id);
+            !jobs.is_empty()
+        });
         let evicted = self.select_evictions_locked(&mut guard, true);
         drop(guard);
         drop(evicted);
@@ -1178,6 +1226,7 @@ impl PagerCache {
             held_blobs: held.len(),
             held_bytes: held.iter().map(|e| e.committed_bytes).sum(),
             quota_denials: self.quota_denials.load(Ordering::Relaxed),
+            metadata_entries: guard.metadata.len(),
             recovered_blobs: self.recovered_blobs,
             recovered_units: self.recovered_units,
             boot_cache_discarded: self.boot_cache_discarded,
@@ -1772,10 +1821,11 @@ impl PagerCache {
     /// so a concurrent fetch can never recreate a path that is about to be unlinked.
     ///
     /// Pinned blobs, blobs with fetches in flight, and blobs whose descriptor a sandbox still
-    /// holds (including across a pager restart, before it re-declares its pins) are skipped:
-    /// unlinking those frees nothing and the next resolve would store a second copy. The returned
-    /// handles keep the last reference to each evicted inode, so the blocks are freed when the
-    /// caller drops them after releasing the lock.
+    /// holds (its shared `flock`, which outlives a pager restart until the sandbox re-declares
+    /// its pins, or a live job's descriptor handed out unlocked) are skipped: unlinking those
+    /// frees nothing and the next resolve would store a second copy. The returned handles keep
+    /// the last reference to each evicted inode, so the blocks are freed when the caller drops
+    /// them after releasing the lock.
     ///
     /// Blobs found held are remembered in `state.held` and only probed again when `recheck_held`
     /// is set (an unpin, release, re-declare or explicit pass), so a pass run on every committed
@@ -1791,7 +1841,10 @@ impl PagerCache {
             .entries
             .iter()
             .filter(|(id, _)| {
-                !state.is_fetching(id) && !state.is_pinned(id) && !state.held.contains(*id)
+                !state.is_fetching(id)
+                    && !state.is_pinned(id)
+                    && !state.held.contains(*id)
+                    && !state.unlocked.contains_key(*id)
             })
             .map(|(id, entry)| (entry.last_access, *id))
             .collect();
@@ -2053,8 +2106,9 @@ fn disk_bytes(meta: &fs::Metadata) -> u64 {
 struct InUse;
 
 /// Open `path` and take an exclusive `flock` on it, which succeeds only if no descriptor handed
-/// out by [`open_shared`] (in any process, including sandboxes that outlived a pager restart) is
-/// still open or mapped. Only a missing file counts as not in use: any other open or lock error
+/// out by [`open_shared`] (in any process, including sandboxes that outlived a pager restart)
+/// still holds a lock. A holder that drops or upgrades its own lock only changes what this says
+/// about its own descriptor. Only a missing file counts as not in use: any other open or lock error
 /// (EMFILE, ENOLCK, ...) proves nothing, so the blob stays.
 fn lock_unheld(path: &Path) -> Result<Option<File>, InUse> {
     let file = match File::open(path) {
@@ -2066,13 +2120,14 @@ fn lock_unheld(path: &Path) -> Result<Option<File>, InUse> {
     Ok(Some(file))
 }
 
-/// Open a blob file for a resolver, taking a shared `flock` that lives as long as the descriptor
-/// or any mapping of it, so eviction can tell the blob is still in use. Only the pager's own
-/// short eviction probes take the exclusive lock, so the wait is brief.
-fn open_shared(path: &Path) -> std::io::Result<File> {
+/// Open a blob file for a resolver and try a shared `flock` that lives as long as the descriptor
+/// or any mapping of it, so eviction can tell the blob is still in use. It never waits: a job can
+/// upgrade the descriptor it was given to the exclusive lock (no write access needed), and every
+/// other job's resolve would then wait for ever. `false` means the descriptor is unlocked.
+fn open_shared(path: &Path) -> std::io::Result<(File, bool)> {
     let file = File::open(path)?;
-    file.lock_shared()?;
-    Ok(file)
+    let locked = file.try_lock_shared().is_ok();
+    Ok((file, locked))
 }
 
 /// Take an exclusive `flock` on `<cache_dir>/.lock` for the cache's lifetime, so a second pager
