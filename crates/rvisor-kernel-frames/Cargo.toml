@@ -13,3 +13,7 @@ rvisor-kernel-table = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "range_refcount"
+harness = false
