@@ -174,8 +174,10 @@ pub(crate) fn resolve_map_source(
 /// - `dev.len` is not checked against the device (a character device has no
 ///   size). Where the driver backs nothing, the host raises `SIGBUS` and
 ///   `Platform::run` returns the same `Exit::Fault` with unknown access as for
-///   a `SIGSEGV`. Only in an area mapped readable and writable is such a fault
-///   known to be a bus error for the guest, not a fault to fix up and retry.
+///   a `SIGSEGV`. Only in an area mapped readable and writable, and only when
+///   the fault address is not in the bytes of the instruction at the
+///   instruction pointer (a fetch fault), is such a fault known to be a bus
+///   error for the guest, not a fault to fix up and retry.
 /// - A `map` that fails before the driver is asked (a bad id, `EACCES`) leaves
 ///   what was at `at` in place. One that fails inside the driver's own `mmap`
 ///   handler may already have replaced it.

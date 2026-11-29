@@ -31,6 +31,7 @@ const RW: Prot = Prot::READ.union(Prot::WRITE);
 
 /// Guest code: `store` at offset 0 writes the value register through the
 /// pointer register and traps; `load` at [`guest::LOAD`] reads it back and traps.
+/// The raw system call helpers below it run in the test process, not the guest.
 #[cfg(target_arch = "x86_64")]
 mod guest {
     use rvisor_kernel_arch::x86_64::X86_64;
@@ -617,9 +618,11 @@ fn device_mmio_rejects_bad_ranges_and_reserved_holes() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn device_mmio_nvidia_uvm_maps_in_the_stub_at_offset_equal_to_address() {
+    // NVIDIA open-gpu-kernel-modules: `uvm_linux_ioctl.h`, `uvm_ioctl.h`,
+    // `uvm_types.h`, `nvstatuscodes.h`.
     const UVM_INITIALIZE: u64 = 0x3000_0001;
     const UVM_VALIDATE_VA_RANGE: u64 = 0x48;
-    const MULTI_PROCESS_SHARING_MODE: u64 = 0x2;
+    const UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE: u64 = 0x2;
     const NV_OK: u32 = 0;
     const NV_ERR_INVALID_ADDRESS: u32 = 0x1e;
     const UVM_VA: u64 = 0x3b00_0000_0000;
@@ -638,11 +641,7 @@ fn device_mmio_nvidia_uvm_maps_in_the_stub_at_offset_equal_to_address() {
     }
 
     let open = |flags: u64| {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/nvidia-uvm")
-            .ok()?;
+        let file = open_device("/dev/nvidia-uvm")?;
         let mut init = Initialize {
             flags,
             rm_status: u32::MAX,
@@ -667,8 +666,7 @@ fn device_mmio_nvidia_uvm_maps_in_the_stub_at_offset_equal_to_address() {
         assert_eq!(rc, 0, "UVM_VALIDATE_VA_RANGE");
         range.rm_status
     };
-    let Some(shared) = open(MULTI_PROCESS_SHARING_MODE) else {
-        eprintln!("skipped: no /dev/nvidia-uvm on this host");
+    let Some(shared) = open(UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE) else {
         return;
     };
     let private = open(0).expect("second open of /dev/nvidia-uvm");
@@ -728,14 +726,34 @@ fn device_mmio_nvidia_uvm_maps_in_the_stub_at_offset_equal_to_address() {
 /// On a host with the NVIDIA driver loaded: a `/dev/nvidiactl` descriptor that
 /// the warden issued `NV_ESC_RM_MAP_MEMORY` on for a system-memory object maps
 /// in a stub, and the guest's writes reach the warden's own mapping of it.
-/// Skipped where `/dev/nvidiactl` is absent; uses GPU 0 (`/dev/nvidia0`).
+/// Uses GPU 0: skipped where `/dev/nvidiactl` or `/dev/nvidia0` is absent.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn device_mmio_nvidia_rm_map_memory_descriptor_maps_in_the_stub() {
+    // NVIDIA open-gpu-kernel-modules: escapes from `nv_escape.h` and
+    // `nv-ioctl-numbers.h`; classes from `cl0000.h`, `cl0080.h`, `cl2080.h`,
+    // `cl003e.h`; parameter blocks and `NVOS32_*` values from `nvos.h`, `cl0080.h`
+    // and `nv-unix-nvos-params-wrappers.h`.
+    const NV_ESC_RM_ALLOC: u64 = 0x2b;
+    const NV_ESC_RM_MAP_MEMORY: u64 = 0x4e;
+    const NV_ESC_REGISTER_FD: u64 = 0xc9;
     const NV01_ROOT_CLIENT: u32 = 0x41;
     const NV01_DEVICE_0: u32 = 0x80;
     const NV20_SUBDEVICE_0: u32 = 0x2080;
     const NV01_MEMORY_SYSTEM: u32 = 0x3e;
+    const NVOS32_TYPE_NOTIFIER: u32 = 13;
+    const NVOS32_ALLOC_FLAGS_IGNORE_BANK_PLACEMENT: u32 = 0x1;
+    const NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE: u32 = 0x100;
+    const NVOS32_ALLOC_FLAGS_MEMORY_HANDLE_PROVIDED: u32 = 0x4000;
+    const NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED: u32 = 0x8000;
+    // `NVOS32_ATTR_PHYSICALITY` (28:27) and `NVOS32_ATTR_LOCATION` (26:25).
+    const NVOS32_ATTR_PHYSICALITY_ALLOW_NONCONTIGUOUS: u32 = 3 << 27;
+    const NVOS32_ATTR_LOCATION_PCI: u32 = 1 << 25;
+    // `NVOS32_ATTR2_ZBC` (1:0) and `NVOS32_ATTR2_GPU_CACHEABLE` (3:2).
+    const NVOS32_ATTR2_ZBC_PREFER_NO_ZBC: u32 = 1;
+    const NVOS32_ATTR2_GPU_CACHEABLE_NO: u32 = 2 << 2;
+    /// `NV_MMU_PTE_KIND_GENERIC_MEMORY` (`dev_mmu.h`), the requested format.
+    const KIND_GENERIC_MEMORY: u32 = 6;
     const LEN: u64 = 2 << 20;
     const AT: u64 = 0x2000_0000;
 
@@ -812,15 +830,10 @@ fn device_mmio_nvidia_rm_map_memory_descriptor_maps_in_the_stub() {
     const _: () = assert!(size_of::<MemoryAlloc>() == 128);
     const _: () = assert!(size_of::<Nvos33WithFd>() == 56);
 
-    let open = |path: &str| {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .ok()
+    let Some(ctl) = open_device("/dev/nvidiactl") else {
+        return;
     };
-    let Some(ctl) = open("/dev/nvidiactl") else {
-        eprintln!("skipped: no /dev/nvidiactl on this host");
+    let Some(gpu) = open_device("/dev/nvidia0") else {
         return;
     };
     let alloc = |root: u32, parent: u32, class: u32, params: Option<&mut [u8]>| {
@@ -835,7 +848,7 @@ fn device_mmio_nvidia_rm_map_memory_descriptor_maps_in_the_stub() {
             p.params_size = params.len() as u32;
         }
         // SAFETY: `Nvos21` is `NVOS21_PARAMETERS`; the nested block outlives the call.
-        let rc = unsafe { guest::ioctl(ctl.as_raw_fd(), nv_iowr(0x2b, 32), &mut p) };
+        let rc = unsafe { guest::ioctl(ctl.as_raw_fd(), nv_iowr(NV_ESC_RM_ALLOC, 32), &mut p) };
         assert_eq!((rc, p.status), (0, 0), "RM_ALLOC class {class:#x}");
         p.h_new
     };
@@ -845,10 +858,9 @@ fn device_mmio_nvidia_rm_map_memory_descriptor_maps_in_the_stub() {
     }
 
     let root = alloc(0, 0, NV01_ROOT_CLIENT, None);
-    let gpu = open("/dev/nvidia0").expect("open /dev/nvidia0");
     let mut ctl_fd = ctl.as_raw_fd();
     // SAFETY: `NV_ESC_REGISTER_FD` takes the control descriptor as one `int`.
-    let rc = unsafe { guest::ioctl(gpu.as_raw_fd(), nv_iowr(0xc9, 4), &mut ctl_fd) };
+    let rc = unsafe { guest::ioctl(gpu.as_raw_fd(), nv_iowr(NV_ESC_REGISTER_FD, 4), &mut ctl_fd) };
     assert_eq!(rc, 0, "REGISTER_FD");
     let mut device_params = Nv0080Alloc {
         h_client_share: root,
@@ -864,11 +876,14 @@ fn device_mmio_nvidia_rm_map_memory_descriptor_maps_in_the_stub() {
     );
     let mut memory_params = MemoryAlloc {
         owner: root,
-        type_: 13,
-        flags: 0x1 | 0x100 | 0x4000 | 0x8000,
-        attr: (3 << 27) | (1 << 25),
-        attr2: (2 << 2) | 1,
-        format: 6,
+        type_: NVOS32_TYPE_NOTIFIER,
+        flags: NVOS32_ALLOC_FLAGS_IGNORE_BANK_PLACEMENT
+            | NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE
+            | NVOS32_ALLOC_FLAGS_MEMORY_HANDLE_PROVIDED
+            | NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED,
+        attr: NVOS32_ATTR_PHYSICALITY_ALLOW_NONCONTIGUOUS | NVOS32_ATTR_LOCATION_PCI,
+        attr2: NVOS32_ATTR2_GPU_CACHEABLE_NO | NVOS32_ATTR2_ZBC_PREFER_NO_ZBC,
+        format: KIND_GENERIC_MEMORY,
         size: LEN,
         alignment: PAGE,
         limit: LEN - 1,
@@ -881,7 +896,7 @@ fn device_mmio_nvidia_rm_map_memory_descriptor_maps_in_the_stub() {
         Some(bytes(&mut memory_params)),
     );
 
-    let mapfd = open("/dev/nvidiactl").expect("open the mapping descriptor");
+    let mapfd = open_device("/dev/nvidiactl").expect("open the mapping descriptor");
     let mut map = Nvos33WithFd {
         h_client: root,
         h_device,
@@ -891,13 +906,12 @@ fn device_mmio_nvidia_rm_map_memory_descriptor_maps_in_the_stub() {
         ..Nvos33WithFd::default()
     };
     // SAFETY: `Nvos33WithFd` is `nv_ioctl_nvos33_parameters_with_fd`.
-    let rc = unsafe { guest::ioctl(ctl.as_raw_fd(), nv_iowr(0x4e, 56), &mut map) };
+    let rc = unsafe { guest::ioctl(ctl.as_raw_fd(), nv_iowr(NV_ESC_RM_MAP_MEMORY, 56), &mut map) };
     assert_eq!((rc, map.status), (0, 0), "RM_MAP_MEMORY");
 
-    let own = guest::mmap_shared(mapfd.as_raw_fd(), LEN);
-    assert!(own > 0, "warden mmap: {own}");
-    let own = own as *mut u64;
-    // SAFETY: `own` is a live shared mapping of `LEN` bytes until the `munmap` below.
+    let warden_map = HostMapping::shared(&mapfd, LEN);
+    let own = warden_map.0 as *mut u64;
+    // SAFETY: `own` is a live shared mapping of `LEN` bytes until the guard drops.
     unsafe { own.write_volatile(0x1111) };
 
     let sb = Sandbox::new();
@@ -921,5 +935,38 @@ fn device_mmio_nvidia_rm_map_memory_descriptor_maps_in_the_stub() {
 
     sb.plat.unmap(sb.space, at).expect("unmap");
     assert_eq!(sb.load(sb.space, AT), Err(fault(AT)));
-    assert_eq!(guest::munmap(own as u64, LEN), 0);
+}
+
+/// Opens a device node read-write, or `None` with a skip line where it does not
+/// exist. Any other error fails the test.
+#[cfg(target_arch = "x86_64")]
+fn open_device(path: &str) -> Option<File> {
+    match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipped: no {path} on this host");
+            None
+        }
+        Err(e) => panic!("open {path}: {e}"),
+    }
+}
+
+/// A shared mapping in the test process, unmapped on drop (also on unwind).
+#[cfg(target_arch = "x86_64")]
+struct HostMapping(u64, u64);
+
+#[cfg(target_arch = "x86_64")]
+impl HostMapping {
+    fn shared(file: &File, len: u64) -> Self {
+        let addr = guest::mmap_shared(file.as_raw_fd(), len);
+        assert!(addr > 0, "mmap: {addr}");
+        Self(addr as u64, len)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for HostMapping {
+    fn drop(&mut self) {
+        guest::munmap(self.0, self.1);
+    }
 }
