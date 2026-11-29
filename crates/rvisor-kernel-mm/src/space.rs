@@ -2145,7 +2145,9 @@ impl<P: Platform> MmManager<P> {
             // Installed whole at mmap: a fault there is the device backing nothing (or a
             // warden copy, which never reads device memory as guest RAM).
             if vma.kind == MappingKind::Device {
-                // An imprecise fault on a read-only device page is taken to be a write.
+                // An imprecise fault on a read-only device page is taken to be a write, so a
+                // driver-side bus error there reaches the guest as SIGSEGV, not Linux's SIGBUS,
+                // until the backend reports the host signal (asked of the platform on #365).
                 if access.is_imprecise() && !vma.prot.write() {
                     return Err(FaultError::access_error(addr));
                 }
