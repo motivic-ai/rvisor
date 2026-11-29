@@ -68,6 +68,17 @@ Moving syscall handling into the guest's own process behind x86-64 MPK/PKU gives
 
 ---
 
-## 4. Measurement Summary
+## 4. Measurement Summary (`931ae5a`, 5 Quiet Runs, `--release`)
 
-*(See `crates/rvisor-kernel-platform/BENCHMARKS.md` "Without KVM: K3 Syscall-Site Patching & K4 MPK/PKU" for exact 5-run medians, min–max spreads, hardware probe output, and raw logs.)*
+| Runtime / Mechanism | `getpid` median (min–max) | Trust Boundary |
+|---|---:|---|
+| native Linux | **78.8 ns** (78.2–79.8) | host kernel |
+| `runsc --platform=systrap` (`release-20261123.2; spec: 1.2.1`) | **2,246.7 ns** (2,140.3–2,285.6) | separate stub process |
+| `rvisor K3 unpatched` (`SeccompTrapPlatform`) | **1,513.8 ns** (1,456.0–1,539.7) | separate stub process |
+| `rvisor K3 + syscall-site patching` (`usertrap`) | **78.6 ns** (48.6–89.5) | **separate stub process (preserved)** |
+| `rvisor K4` (in-process + hardware `WRPKRU`) | *(empty — unavailable: `PKU=0 OSPKE=0`, `pkey_alloc=-ENOSPC`)* | **SINGLE process (guest+warden shared)** |
+| `rvisor K4` lower bound (in-process + 16-XMM save, NO `WRPKRU`) | **3.6 ns** (3.6–3.6) | **SINGLE process (NO memory isolation)** |
+
+**Decision:** **Adopt K3 syscall-site patching (`usertrap`) for non-KVM `SeccompTrapPlatform`, and reject K4 for multi-tenant sandboxes.** K3 patching delivers a **`19.3×` speedup** over unpatched `SeccompTrapPlatform` (`78.6 ns` vs `1,513.8 ns`) and **`28.6×`** over `runsc --platform=systrap` (`2,246.7 ns`) on the trap + IPC floor while preserving the separate jailed seccomp stub process and leaving `MAP_PRIVATE` backing `memfd`s unmutated (`B:F7.2`). K4 saves at most ~45–75 ns even at its zero-isolation lower bound while exposing warden memory to unprivileged `WRPKRU` (`B:F7.1`) and collapsing the sandbox trust boundary (`B:F7.3`).
+
+*(See `crates/rvisor-kernel-platform/BENCHMARKS.md` "Without KVM: K3 Syscall-Site Patching (`usertrap`) & K4 (In-Process MPK/PKU)" for full 5-run details, caveats, hardware probe output, and representative raw logs.)*

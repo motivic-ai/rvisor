@@ -454,3 +454,83 @@ rvisor PtracePlatform                | syscall= 17860.20 ns (17.860 us) | lazy_p
    On demand-paged 4 KiB traps (`lazy_pf`), `SeccompTrapPlatform` pays `6.92 µs` p50 per pure `#PF -> map -> resume -> next #PF` round trip (`8.751 µs/page` end-to-end including host zero-fill), whereas installing a sparse `memfd` backing eagerly at `SYS_mmap` time drops `mmap`+fault to **`1.979 µs/page`** (`4.4×` faster, strictly non-overlapping `1.901–2.291` vs `8.544–9.469`) because host Linux zero-fills touched pages inside the stub without trapping back to the warden — while untouched pages remain uncommitted in the sparse `memfd`. On `PtracePlatform`, the same optimization drops `mmap`+fault from `106.542 µs/page` to **`1.950 µs/page`** (`55×` faster). This directly informs `rvisor-kernel-mm`'s anonymous mapping policy for non-KVM platforms (similar in effect to how `runsc` avoids per-4 KiB platform traps on sequential anonymous touches).
 4. **Why `runsc --platform=kvm` beats host-warden `KvmPlatform` on nested syscalls (`0.694 µs` vs `7.965 µs`):**
    gVisor's KVM Sentry runs inside guest Ring 0 (`bluepill`), avoiding VMEXIT on guest syscalls even under nested virtualization; rvisor's host-warden `KvmPlatform` pays one nested AMD-V VMEXIT per syscall (`~7.7 µs`) and one nested `#PF` VMEXIT per lazy fault (`~9.2 µs`). On eager anonymous `mmap`+touch under nested virtualization, `rvisor KvmPlatform` (`9.318 µs/page`, `8.932–10.387`) and `runsc --platform=kvm` (`8.417 µs/page`, `8.191–9.093`) have overlapping 5-run spreads. Bare-metal KVM numbers remain to be measured on non-nested Linux hardware.
+
+---
+
+# Without KVM: K3 Syscall-Site Patching (`usertrap`) & K4 (In-Process MPK/PKU)
+
+Recorded to evaluate the two non-KVM syscall-acceleration mechanisms in `docs/designs/k3-patching-and-k4-mpk.md` running the **exact same freestanding static x86-64 ELF64 binary** (`benches/guests/scoreboard_guest.c`, `9,728` bytes, 500 warmup + 20,000 measured `SYS_getpid` calls) in one invocation on the same machine:
+
+- **`rvisor K3 unpatched` (`SeccompTrapPlatform`):** Existing hardened `SECCOMP_RET_TRAP` backend (`SIGSYS` + `rt_sigreturn` + cross-process shared-memory spin loop).
+- **`rvisor K3 + syscall-site patching` (`usertrap`):** Keeps the **separate jailed seccomp stub process boundary** (`AUDIT_ARCH_X86_64` + IP-gated `SECCOMP_RET_TRAP` BPF filter), maps guest `.text` **`MAP_PRIVATE`** over shared backing `memfd`s (verified byte-for-byte unmutated after patching, preserving Rule H2 and snapshot portability `B:F7.2`), and dynamically patches hot `syscall` sites (threshold = 4 traps) via forward-relocation `jmp rel32` into a 32-byte micro-stub -> RIP-relative `[rip + disp32]` `common_usertrap` shared-memory spin loop (**0 `SIGSYS`**, **0 `rt_sigreturn`**, **0 red-zone clobber** on hot calls).
+- **`rvisor K4 (in-process + hardware WRPKRU)`:** Hardware probe of `CPUID(7,0).ECX` (`PKU` bit 3, `OSPKE` bit 4) and Linux `SYS_pkey_alloc(0, 0)` (syscall 330). Auto-enables real `WRPKRU` domain switching on bare-metal hosts with `OSPKE=1`; left explicitly empty with reason on hosts where the hypervisor masks PKU.
+- **`rvisor K4 lower bound (in-process, NO WRPKRU)`:** Executes the exact same guest binary in-process with all 12 `syscall` sites patched to a direct Rust handler (saving all 16 guest XMM registers + `cld` + private trampoline stack, **without** `WRPKRU` and **without** memory isolation) to establish the hard lower bound for K4.
+
+## Environment
+
+- **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, dual-CCD Zen 5), 80 GiB RAM
+- **Host environment:** Ubuntu 24.04 (`x86_64`) under WSL 3.0.5 (Hyper-V guest VM)
+- **Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 GNU/Linux` (4 KiB host pages, 64-byte cache lines)
+- **Hardware PKU/MPK probe:** `CPUID(7,0).ECX PKU=0 OSPKE=0 | SYS_pkey_alloc(0,0)=-1 (errno=28 ENOSPC) | usable=false` (Hyper-V masks PKU/OSPKE off)
+- **Comparator:** `/usr/local/bin/runsc` — **`runsc version release-20261123.2; spec: 1.2.1`** (`--rootless --network=none --platform=systrap do`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cc (Ubuntu 13.3.0-6ubuntu2~24.04.1)`, `bench` profile (`--release` optimized)
+- **Measured commit:** `931ae5a` (branch `platform-x86-k3-patch-and-k4`, 5 quiet back-to-back runs in one shell loop)
+
+> **Scope & Caveats (Read Alongside the Table):**
+> 1. **Prototype dispatch scope vs full Sentry:** Both `rvisor K3 + patching` and `rvisor K4 lower bound` dispatch a minimal 6-syscall handler without full `rvisor-kernel-sys` table locking or signal bookkeeping, whereas `runsc --platform=systrap` runs the full gVisor Go Sentry. These numbers measure the **platform trap & cross-process IPC floor** (the part `usertrap` replaces).
+> 2. **Hot-spin vs cross-CCD / preemption spread:** `K3 + patching` uses an active shared-memory spin loop (`pause`). On this dual-CCD Ryzen 9 9950X3D, the 5-run spread (`48.6–89.5 ns`) reflects OS placement of the stub and warden threads on the same CCD (`48.6–62.7 ns`, shared L3 cache-line bounce) vs across CCDs (`78.6–89.5 ns`, Infinity Fabric bounce). Under heavy host oversubscription where the warden thread sleeps via futex rather than spinning, cold-wakeup syscalls pay a futex wakeup (~1.5–4 µs) just like unpatched `SeccompTrapPlatform` and `runsc --platform=systrap`.
+> 3. **Hardware `WRPKRU` not verifiable on this host:** Because Hyper-V masks `PKU`/`OSPKE`, the real `K4 + hardware WRPKRU` cell is left explicitly empty below; on bare-metal Linux with `OSPKE=1`, two `WRPKRU` transitions add ~10–25 ns on top of the `3.6 ns` in-process lower bound (to be measured directly on bare metal via `cargo bench -p rvisor-kernel-platform --bench k3_patch_and_k4`).
+
+## Reproducible Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench k3_patch_and_k4
+```
+
+## Five-Run Summary (`931ae5a`, `--release`, Quiet Unpinned 32-Thread Host)
+
+| Runtime / Mechanism | `getpid` ns/call median (min–max) | Trust Boundary | Notes |
+|---|---:|---|---|
+| **native Linux** | **78.8** (78.2–79.8) | host kernel | host kernel directly |
+| **`runsc --platform=systrap`** | **2,246.7** (2,140.3–2,285.6) | separate stub process | `runsc version release-20261123.2; spec: 1.2.1` |
+| **`rvisor K3 unpatched`** (`SeccompTrapPlatform`) | **1,513.8** (1,456.0–1,539.7) | separate stub process | `SECCOMP_RET_TRAP` (`SIGSYS` + `rt_sigreturn` + shm spin) |
+| **`rvisor K3 + syscall-site patching`** (`usertrap`) | **78.6** (48.6–89.5) | **separate stub process (preserved)** | `patched_sites=2`, `sigsys_traps=12`, `patched_calls=20,492`, `MAP_PRIVATE` CoW backing unmutated (`verified=true`), 100k wall `5.00–10.53 ms` / guest `4.80–10.33 ms` |
+| **`rvisor K4` (in-process + hardware `WRPKRU`)** | *(empty — unavailable)* | **SINGLE process (guest+warden shared)** | `CPUID(7,0).ECX PKU=0 OSPKE=0`, `SYS_pkey_alloc(0,0)=-1` (`ENOSPC`, errno 28); Hyper-V masks PKU |
+| **`rvisor K4` lower bound (in-process, NO `WRPKRU`)** | **3.6** (3.6–3.6) | **SINGLE process (NO memory isolation)** | 16-XMM save/restore + direct call WITHOUT `WRPKRU` (`patched_sites=12`, `calls=20,504`, `used_wrpkru=false`), 500k wall `1.90–2.04 ms` / guest `1.79–1.85 ms` |
+
+> **Plain Security Trade-Off of K4 (`B:F7.1`, `B:F7.3`):**
+> - `WRPKRU` (`0f 01 ef`) is an **unprivileged Ring-3 instruction**: any guest JIT compiler (V8, PyPy, JVM, Wasm/Cranelift), native C/Python extension, or ROP gadget can execute `wrpkru` with `EAX = 0` and immediately gain full read/write access to warden memory.
+> - Guest and warden share **one OS process and one virtual address space**: a single compromised guest thread compromises the entire sandbox kernel (`rvisor-kernel-table`, open host fds, control credentials), and M8 live warden upgrades must replace code inside every running guest process.
+> - **K4 is NOT suitable for multi-tenant hosts without an outer VM boundary.**
+
+## Representative Raw Output (Run 1 of 5, `931ae5a`, `--release`)
+
+```text
+=== Without-KVM Syscall Comparison: K3 Patching vs K4 (MPK/PKU) vs runsc ===
+guest: freestanding scoreboard_guest.c (9728 B) | workload: SYS_getpid (20000 iters, 500 warmup)
+runsc: runsc version release-20261123.2; spec: 1.2.1
+PKU/MPK hardware probe: CPUID(7,0).ECX PKU=0 OSPKE=0 | SYS_pkey_alloc(0,0)=-1 (errno=28) | usable=false
+
+| Runtime / Mechanism | `getpid` latency | Trust Boundary | Notes |
+|---|---:|---|---|
+| native Linux | 79.8 ns (0.080 us) | host kernel | host kernel directly |
+| runsc --platform=systrap | 2246.7 ns (2.247 us) | separate stub process | runsc version release-20261123.2; spec: 1.2.1 |
+| rvisor K3 unpatched (`SeccompTrapPlatform`) | 1456.0 ns (1.456 us) | separate stub process | SECCOMP_RET_TRAP (SIGSYS + rt_sigreturn + shm spin) |
+| rvisor K3 + syscall-site patching (`usertrap`) | 78.6 ns (0.079 us) | **separate stub process (preserved)** | isolated seccomp stub; patched_sites=2, sigsys_traps=12, patched_calls=20492, MAP_PRIVATE CoW verified=true, 100k-wall=10.53ms/guest=10.33ms |
+| rvisor K4 (in-process + hardware WRPKRU) | *(empty — unavailable)* | **SINGLE process (guest+warden shared)** | CPUID PKU=0 OSPKE=0, SYS_pkey_alloc=-1 (errno=28 ENOSPC); hypervisor masks PKU |
+| rvisor K4 lower bound (in-process, NO WRPKRU) | 3.6 ns (0.004 us) | **SINGLE process (NO memory isolation)** | lower bound WITHOUT WRPKRU (hardware PKU unavailable); patched_sites=12, calls=20504, used_wrpkru=false, 500k-wall=1.95ms/guest=1.84ms |
+
+K4 Security Trade-Off (B:F7.1, B:F7.3):
+  - WRPKRU (0f 01 ef) is an unprivileged Ring-3 instruction; any guest JIT, native extension,
+    or ROP gadget can execute WRPKRU(0) and gain full R/W access to warden memory.
+  - Guest and warden share one OS process/address space: one compromised thread compromises
+    the whole sandbox kernel, and M8 live upgrades must replace warden code inside every guest.
+  - Not suitable for multi-tenant hosts without an outer VM boundary.
+```
+
+## Decisions & Engineering Takeaways Driven by These Measurements
+
+1. **K3 syscall-site patching (`usertrap`) captures >95% of the non-KVM latency ceiling while preserving the full guest/warden process boundary (`78.6 ns` vs `1,513.8 ns` unpatched — `19.3×` speedup, `28.6×` faster than `runsc --platform=systrap`, matching native Linux `78.8 ns`):**
+   Eliminating `SIGSYS` + `rt_sigreturn` on hot sites reduces the platform trap + cross-process IPC floor from `1,513.8 ns` to **`78.6 ns`** (`48.6–89.5 ns` across 5 quiet runs, wall-clock verified over 100k calls) while keeping the guest in a separate jailed seccomp stub process and leaving `MAP_PRIVATE` backing `memfd`s 100% unmutated (`B:F7.2`).
+2. **K4 (MPK/PKU) is NOT worth surrendering the process boundary for multi-tenant non-KVM sandboxes:**
+   Even at its absolute lower bound *without* hardware `WRPKRU` (`3.6 ns`, including 16-XMM save/restore), K4 can save at most **~45–75 ns** over K3 syscall-site patching (and even less once two real `WRPKRU` instructions are paid on bare-metal `OSPKE=1` hardware). Giving up OS process isolation (`B:F7.1`, `B:F7.3`) for <75 ns is a clear **no** for multi-tenant non-KVM sandboxes; **K3 syscall-site patching is the clear winner without KVM**. (Real hardware `WRPKRU` timing remains pending a bare-metal Linux host with `OSPKE=1`.)
