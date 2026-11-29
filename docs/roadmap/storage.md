@@ -212,7 +212,7 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
   - `rvisor-infra-membership::fenced_cloud_termination_atomic_across_rejoins_and_leader_failover`: timing flake observed on PR `#199` and PR `#234` on `Linux (x86_64)`; re-run the failed job.
   - Unrelated workspace flakes tracked in Issues `#149` (raft cluster) and `#150` (`rvisor-kernel-task` stop-the-world).
 - **Host & environment limits:**
-  - `wolfram-rtx` runs shared WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested `/dev/kvm`). Background builds from other agents cause tail spikes on benchmark runs; always run 3+ trials and report full spread.
+  - The x86-64 development host runs shared WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested `/dev/kvm`). Background builds from other agents cause tail spikes on benchmark runs; always run 3+ trials and report full spread.
   - Real `rustfs 1.0.7` in local Docker catches S3 protocol quirks `MockS3Server` misses (HTTP `200` with XML `<Error>` body on `CopyObject`, `204` without `x-amz-version-id` on unversioned delete, real `x-amz-expiration` header), but cannot test WAN tail latency, 24h lifecycle expiration, `10^6–10^7` cost, or bare-metal NVMe `fsync` (`#139`).
   - No local arm64 hardware (`Linux (arm64)` is checked only on GitHub Actions CI). Shared machine rules apply: unique temp dirs, port `0`, RAII `Child` guards, never `pkill`/`killall`.
 - **Recurring review findings to check proactively before review:**
