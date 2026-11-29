@@ -244,7 +244,14 @@ impl Escape {
     }
 }
 
-fn pump_stdin(writer: ConsoleWriter, escape: Option<(JobId, Option<Arc<Ephemeral>>)>) {
+/// What `~.` leaves behind, for its note.
+struct EscapeTo {
+    id: JobId,
+    ephemeral: Option<Arc<Ephemeral>>,
+    kill_on_close: bool,
+}
+
+fn pump_stdin(writer: ConsoleWriter, escape: Option<EscapeTo>) {
     thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         let mut buf = [0u8; 4096];
@@ -262,19 +269,25 @@ fn pump_stdin(writer: ConsoleWriter, escape: Option<(JobId, Option<Arc<Ephemeral
                 Ok(n) => {
                     let bytes = match &escape {
                         None => &buf[..n],
-                        Some((id, ephemeral)) => {
+                        Some(to) => {
                             out.clear();
                             if escaper.feed(&buf[..n], &mut out) {
                                 let _ = writer.send_stdin(&out);
-                                let id = format_job_id(*id);
-                                let note = if ephemeral.is_some() {
+                                let id = format_job_id(to.id);
+                                let note = if to.ephemeral.is_some() {
                                     format!("rvisor: closed (~.); terminating sandbox {id}")
+                                } else if to.kill_on_close {
+                                    format!(
+                                        "rvisor: closed (~.); the server ends sandbox {id} (--kill-on-close)"
+                                    )
                                 } else {
-                                    format!("rvisor: detached from sandbox {id} (~.)")
+                                    format!(
+                                        "rvisor: detached from sandbox {id} (~.); it keeps running"
+                                    )
                                 };
                                 leave(
                                     &writer,
-                                    ephemeral.as_deref(),
+                                    to.ephemeral.as_deref(),
                                     EXIT_CONNECTION_LOST,
                                     Some(&note),
                                 );
@@ -313,11 +326,25 @@ pub(crate) fn interact(
     let ephemeral = ephemeral.map(Arc::new);
     let _terminate = ephemeral.clone().map(TerminateOnDrop);
     let exited = ephemeral.clone();
-    let mut session = retry_unavailable(|| client.attach_console(id, options))?;
+    let attached = retry_unavailable(
+        || client.attach_console(id, options),
+        || signals.exit_signal().is_some(),
+    );
+    if let Some(signal) = signals.exit_signal() {
+        return Ok(128 + signal);
+    }
+    let mut session = attached?;
     let writer = session.writer();
     let raw_mode = if raw { Some(RawMode::enter()?) } else { None };
     signals.watch(writer.clone(), ephemeral.clone());
-    pump_stdin(writer.clone(), raw.then_some((id, ephemeral)));
+    pump_stdin(
+        writer.clone(),
+        raw.then_some(EscapeTo {
+            id,
+            ephemeral,
+            kill_on_close: options.kill_on_close,
+        }),
+    );
     let _claim = ClaimExitOnDrop;
 
     let mut stdout = io::stdout().lock();

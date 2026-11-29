@@ -86,12 +86,6 @@ class ConsoleSession:
         heartbeat_timeout: float | None = None,
     ) -> None:
         self._sock = sock
-        # Its own socket object, so the receive timeout does not apply to sends (a TLS socket
-        # cannot be duplicated and shares it).
-        try:
-            self._send_sock = sock.dup()
-        except NotImplementedError:
-            self._send_sock = sock
         self._buf = bytearray(initial)
         self._send_lock = threading.Lock()
         self._heartbeat_timeout = heartbeat_timeout if heartbeat_timeout else None
@@ -107,8 +101,27 @@ class ConsoleSession:
         _, length = _HEADER.unpack_from(self._buf)
         return len(self._buf) >= _HEADER.size + length
 
+    def _wait_readable(self) -> None:
+        """Wait for the socket under the armed heartbeat timeout. The socket itself stays
+        blocking, so sends from other threads keep waiting as backpressure."""
+        if not self.heartbeat_armed or getattr(self._sock, "pending", lambda: 0)():
+            return
+        timeout = self._heartbeat_timeout
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(self._sock, select.POLLIN)
+            ready = poller.poll(timeout * 1000.0)
+        else:
+            ready = select.select([self._sock], [], [], timeout)[0]
+        if not ready:
+            raise TransportError(
+                f"no frame from the server for {timeout} s although it sends heartbeats: "
+                "the connection is dead"
+            )
+
     def _fill(self, n: int) -> None:
         while len(self._buf) < n:
+            self._wait_readable()
             chunk = self._sock.recv(max(65536, n - len(self._buf)))
             if not chunk:
                 raise TransportError("console stream ended without an exit frame")
@@ -123,11 +136,6 @@ class ConsoleSession:
                 if length > MAX_FRAME_PAYLOAD:
                     raise TransportError(f"console frame of {length} bytes exceeds {MAX_FRAME_PAYLOAD}")
                 self._fill(_HEADER.size + length)
-            except socket.timeout as exc:
-                raise TransportError(
-                    f"no frame from the server for {self._heartbeat_timeout} s although it sends "
-                    "heartbeats: the connection is dead"
-                ) from exc
             except OSError as exc:
                 raise TransportError(f"console stream failed: {exc}") from exc
             payload = bytes(self._buf[_HEADER.size : _HEADER.size + length])
@@ -143,15 +151,14 @@ class ConsoleSession:
                 return ConsoleExit(reason, code)
             if frame_type == FRAME_OUTPUT and payload:
                 return payload
-            if frame_type == FRAME_OUTPUT and self._heartbeat_timeout and not self.heartbeat_armed:
-                self._sock.settimeout(self._heartbeat_timeout)
+            if frame_type == FRAME_OUTPUT and self._heartbeat_timeout:
                 self.heartbeat_armed = True
 
     def _send(self, frame_type: int, payload: bytes = b"") -> None:
         frame = _HEADER.pack(frame_type, len(payload)) + payload
         try:
             with self._send_lock:
-                self._send_sock.sendall(frame)
+                self._sock.sendall(frame)
         except OSError as exc:
             raise TransportError(f"console stream failed: {exc}") from exc
 
@@ -174,8 +181,6 @@ class ConsoleSession:
         except OSError:
             pass
         self._sock.close()
-        if self._send_sock is not self._sock:
-            self._send_sock.close()
 
     def __enter__(self) -> ConsoleSession:
         return self

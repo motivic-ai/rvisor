@@ -34,16 +34,28 @@ pub const ENV_SHELL_SPEC_DIGEST: &str = "RVISOR_SHELL_SPEC_DIGEST";
 /// No frame for this long, after the server has shown it sends heartbeats (every 2 s), and
 /// the console counts as dead: five missed heartbeats, longer than TCP takes to recover a
 /// lost segment with three retransmissions (1 + 2 + 4 s).
+#[cfg(unix)]
 const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const UNAVAILABLE_RETRIES: [u64; 5] = [100, 200, 400, 800, 1600];
 
-/// Run `call` again while it answers `503` (the worker is busy or restarting), with backoff.
-pub(crate) fn retry_unavailable<T>(mut call: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+fn worker_unavailable(err: &Error) -> bool {
+    matches!(err, Error::HttpStatus { status: 503, error: Some(code), .. } if code == "worker_unavailable")
+}
+
+/// Run `call` again while it answers `503 worker_unavailable` (the worker is busy or
+/// restarting), with backoff, until `stop` says to give up.
+pub(crate) fn retry_unavailable<T>(
+    mut call: impl FnMut() -> Result<T, Error>,
+    stop: impl Fn() -> bool,
+) -> Result<T, Error> {
     for delay in UNAVAILABLE_RETRIES {
         match call() {
-            Err(Error::HttpStatus { status: 503, .. }) => {
-                std::thread::sleep(Duration::from_millis(delay))
+            Err(e) if worker_unavailable(&e) && !stop() => {
+                let until = std::time::Instant::now() + Duration::from_millis(delay);
+                while std::time::Instant::now() < until && !stop() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
             other => return other,
         }
@@ -109,7 +121,7 @@ impl CliExit {
             Error::NotImplemented { .. } => {
                 "the worker hosting this sandbox, or its control plane, predates the console"
             }
-            Error::HttpStatus { status: 503, .. } => {
+            e if worker_unavailable(e) => {
                 "the worker is busy or restarting; gave up after retrying for 3 s"
             }
             Error::HttpStatus {
@@ -735,8 +747,8 @@ fn cmd_output(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
     let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor output <shard:sequence>"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
-    let out =
-        retry_unavailable(|| client.sandbox_output(id, offset)).map_err(CliExit::from_console)?;
+    let out = retry_unavailable(|| client.sandbox_output(id, offset), || false)
+        .map_err(CliExit::from_console)?;
     if global.json {
         let mut obj = JsonObject::new();
         obj.insert("offset".into(), JsonValue::from(out.offset));
@@ -2153,7 +2165,12 @@ fn parse_timeout_secs(raw: &str, flag: &str) -> Result<Option<Duration>, CliExit
         .ok()
         .filter(|s: &f64| s.is_finite() && *s >= 0.0)
         .ok_or_else(|| CliExit::usage(format!("{flag} takes seconds, got `{raw}`")))?;
-    Ok((secs > 0.0).then(|| Duration::from_secs_f64(secs)))
+    if secs == 0.0 {
+        return Ok(None);
+    }
+    Duration::try_from_secs_f64(secs)
+        .map(Some)
+        .map_err(|_| CliExit::usage(format!("{flag} of `{raw}` seconds is out of range")))
 }
 
 fn parse_u64(raw: &str, flag: &str) -> Result<u64, CliExit> {

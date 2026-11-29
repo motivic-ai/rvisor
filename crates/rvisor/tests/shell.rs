@@ -470,6 +470,12 @@ fn refused_console_requests_are_retried_or_explained() {
     assert_eq!(status, Some(1));
     assert!(stderr.contains("busy or restarting"), "{stderr}");
 
+    // Only `worker_unavailable` is the worker being busy or restarting.
+    stack.sim.refuse_console(1, 503, "too_many_attaches");
+    let (status, _, stderr) = run_piped(&stack, &["output", &id], b"");
+    assert_eq!(status, Some(1), "another 503 is not retried: {stderr}");
+    assert!(!stderr.contains("busy or restarting"), "{stderr}");
+
     stack.sim.refuse_console(1, 501, "not_implemented");
     let (status, _, stderr) = run_piped(&stack, &["attach", &id], b"");
     assert_eq!(status, Some(4));
@@ -479,6 +485,10 @@ fn refused_console_requests_are_retried_or_explained() {
     let (status, _, stderr) = run_piped(&stack, &["output", &id], b"");
     assert_eq!(status, Some(1));
     assert!(stderr.contains("--peer-key-file"), "{stderr}");
+
+    let (status, _, stderr) =
+        run_piped(&stack, &["attach", &id, "--heartbeat-timeout", "1e20"], b"");
+    assert_eq!(status, Some(2), "{stderr}");
 
     // And `rvisor shell`, right after its create.
     let stack = Stack::start();
@@ -505,4 +515,34 @@ fn shell_falls_back_to_the_stacks_shell_spec() {
     );
     assert_eq!(child.wait().code(), Some(0));
     assert_eq!(stack.client.list_sandboxes().unwrap().len(), 1);
+}
+
+#[test]
+fn a_signal_during_the_attach_retries_ends_them_and_the_sandbox() {
+    let stack = Stack::start();
+    stack.sim.refuse_console(1000, 503, "worker_unavailable");
+    let mut child = Proc(
+        stack
+            .rvisor(&["shell"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + pty::WAIT;
+    while stack.client.list_sandboxes().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no sandbox was created");
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(200));
+    child.signal(Signal::INT);
+    let started = Instant::now();
+    assert_eq!(child.wait().code(), Some(130));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    stack.assert_nothing_left(true);
 }
