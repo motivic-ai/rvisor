@@ -11,6 +11,7 @@ pub mod error;
 pub mod frame;
 pub mod hash;
 pub mod key;
+pub mod sigv4;
 pub mod split;
 pub mod store;
 pub mod tiered;
@@ -31,6 +32,9 @@ pub use hash::{
     ROOT_DOMAIN_PREFIX, hash_blob, hash_blob_with_leaf_size, hash_data, hash_index,
 };
 pub use key::{format_key, hex_decode_32, hex_encode, parse_key};
+pub use sigv4::{
+    ParsedAuthorization, S3Credentials, SigV4Request, SignedHeaders, hmac_sha256, sign_request,
+};
 pub use split::{BlobSlice, ExtentPacker, split_fixed};
 pub use store::{BlobMeta, BlobStore, LocalDirStore};
 pub use tiered::{MemoryStore, Tier, TieredStore};
