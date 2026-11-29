@@ -2751,6 +2751,52 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn gpuio_broker_transport_ioctl_staged_patches_fd_on_broker_copy_and_restores_bytes() {
+    use rvisor_warden_gpu::passthrough::{FdPatch, StagedIoctl};
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    const FIONREAD: u64 = 0x541B;
+    let dir = TempDir::new("gpuio-staged");
+    let child = BrokerChild::spawn(&dir, next_test_arena_base(), 2 * 1024 * 1024, "/dev");
+    let t = GpuioBrokerTransport::attach_active(child.socket_path()).unwrap();
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"abc").unwrap();
+    let pipe = t.import_borrowed_fd(reader.as_fd()).unwrap();
+    let null = t.open_device("/dev/null", 2).unwrap();
+
+    // `FIONREAD` writes the readable byte count at offset 0 of the broker's private copy;
+    // the descriptor field (4..8) and nested pointer field (8..16) come back as given.
+    let mut primary = vec![0xEEu8; 16];
+    primary[4..8].copy_from_slice(&77i32.to_le_bytes());
+    let mut staged = StagedIoctl {
+        primary: primary.clone(),
+        nested: Some((8, vec![1, 2, 3, 4])),
+        fd_patch: Some(FdPatch {
+            offset: 4,
+            fd: null,
+        }),
+    };
+    assert_eq!(t.ioctl_staged(pipe, FIONREAD, &mut staged).unwrap(), 0);
+    assert_eq!(&staged.primary[0..4], &3i32.to_le_bytes());
+    assert_eq!(&staged.primary[4..], &primary[4..]);
+    assert_eq!(staged.nested, Some((8, vec![1, 2, 3, 4])));
+
+    staged.fd_patch = Some(FdPatch {
+        offset: 4,
+        fd: BrokerFdId(9999),
+    });
+    assert!(matches!(
+        t.ioctl_staged(pipe, FIONREAD, &mut staged),
+        Err(PassthroughError::UnknownBrokerFd(BrokerFdId(9999)))
+    ));
+    staged.fd_patch = None;
+    assert_eq!(t.ioctl_staged(pipe, FIONREAD, &mut staged).unwrap(), 0);
+    t.detach().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn gpuio_broker_transport_end_to_end_control_and_upgrade_on_dev_null() {
     let dir = TempDir::new("gpuio-transport");
     let arena_base = next_test_arena_base();
